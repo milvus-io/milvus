@@ -27,7 +27,6 @@ import "C"
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"sync"
 	"unsafe"
 
@@ -89,21 +88,13 @@ func BuildRuntimeOptions() (map[string]any, error) {
 	}
 	return map[string]any{
 		"dictionary_versions": archives,
-		LinderaDictURLKey:     buildLinderaDownloadURLs(cfg.FunctionCfg.LinderaDownloadUrls.GetValue()),
+		LinderaDictURLKey:     dictconfig.LinderaDownloadURLs(cfg),
 		DefaultDictPathKey:    cfg.FunctionCfg.LocalResourcePath.GetValue(),
 		"tls_allowed_path":    cfg.TLSAllowedPath.GetValue(),
 		"max_dict_size":       cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
 		"on_error":            cfg.FunctionCfg.AnalyzerOnError.GetValue(),
 		ResourcePathKey:       pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
 	}, nil
-}
-
-func buildLinderaDownloadURLs(values map[string]string) map[string][]string {
-	urls := make(map[string][]string, len(values))
-	for kind, value := range values {
-		urls[strings.TrimPrefix(kind, ".")] = paramtable.ParseAsStings(value)
-	}
-	return urls
 }
 
 func updateParams() error {

@@ -30,12 +30,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/analyzer/canalyzer"
 	"github.com/milvus-io/milvus/internal/util/analyzer/dictconfig"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -150,6 +152,36 @@ func TestConfiguredDictionaryRegistration(t *testing.T) {
 		return builtinResponse("data"), nil
 	})))
 	require.FileExists(t, path)
+}
+
+func TestBuiltinLinderaMirrorsWithoutYAMLKey(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	t.Setenv("MILVUS_CONF_FUNCTION_ANALYZER_LINDERA_DOWNLOAD_URLS_IPADIC", "https://mirror.test/ipadic")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "milvus.yaml"), []byte("function:\n  analyzer:\n    on_error: panic\n"), 0o600))
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.Files([]string{"milvus.yaml"}))
+	t.Cleanup(base.Manager().Close)
+	cfg := paramtable.NewComponentParamForConfigGeneration(base)
+	defer mockey.Mock(paramtable.Get).Return(cfg).Build().UnPatch()
+
+	check := func(want []string) {
+		t.Helper()
+		a, err := lookupBuiltin("lindera:ipadic:2.7.0-20070801")
+		require.NoError(t, err)
+		opts, err := canalyzer.BuildRuntimeOptions()
+		require.NoError(t, err)
+		require.Equal(t, want, opts[canalyzer.LinderaDictURLKey].(map[string][]string)["ipadic"])
+		if len(want) == 0 {
+			want = []string{"https://lindera.dev/" + a.Filename}
+		}
+		require.Equal(t, want, a.URLs)
+	}
+	check([]string{"https://mirror.test/ipadic"})
+	key := cfg.FunctionCfg.LinderaDownloadUrls.KeyPrefix + "ipadic"
+	require.NoError(t, cfg.SaveGroup(map[string]string{key: "https://override.test/ipadic"}))
+	check([]string{"https://override.test/ipadic"})
+	require.NoError(t, cfg.SaveGroup(map[string]string{key: ""}))
+	check([]string{})
 }
 
 func TestBuiltinLinderaMirrors(t *testing.T) {

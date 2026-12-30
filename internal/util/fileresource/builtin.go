@@ -51,7 +51,8 @@ func IsBuiltinSource(path string) bool {
 }
 
 func lookupBuiltin(selector string) (builtinArchive, error) {
-	cfg := &paramtable.Get().FunctionCfg
+	params := paramtable.Get()
+	cfg := &params.FunctionCfg
 	a, shipped := dictconfig.Shipped(selector)
 	if !shipped {
 		versions, err := dictconfig.Parse(cfg.DictionaryVersions.GetValue())
@@ -74,12 +75,7 @@ func lookupBuiltin(selector string) (builtinArchive, error) {
 		official = cfg.KiwiDownloadURLs.DefaultValue
 	default:
 		kind := strings.TrimPrefix(a.Kind, "lindera:")
-		mirrors := cfg.LinderaDownloadUrls.GetValue()
-		raw, ok := mirrors[kind]
-		if !ok {
-			raw = mirrors["."+kind]
-		}
-		a.URLs = paramtable.ParseAsStings(raw)
+		a.URLs = dictconfig.LinderaDownloadURLs(params)[kind]
 		official = "https://lindera.dev/" + a.Filename
 	}
 	if len(a.URLs) == 0 {

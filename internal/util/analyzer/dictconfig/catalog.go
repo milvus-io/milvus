@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Metadata is the only part of a configured archive sent to native analyzers.
@@ -98,6 +99,30 @@ var shipped = map[string]Archive{
 func Shipped(selector string) (Archive, bool) {
 	archive, ok := shipped[selector]
 	return archive, ok
+}
+
+func LinderaDownloadURLs(cfg *paramtable.ComponentParam) map[string][]string {
+	group := &cfg.FunctionCfg.LinderaDownloadUrls
+	urls := make(map[string][]string)
+	// Older YAML files may omit the dotted keys. Only a full-key lookup
+	// can find an environment override for a kind absent from the group.
+	for _, archive := range shipped {
+		kind, ok := strings.CutPrefix(archive.Kind, "lindera:")
+		if !ok {
+			continue
+		}
+		if raw := cfg.GetWithDefault(group.KeyPrefix+kind, ""); raw != "" {
+			urls[kind] = paramtable.ParseAsStings(raw)
+		}
+	}
+	// SaveGroup writes dotted overrides, including explicit empty values.
+	for key, raw := range group.GetValue() {
+		kind := strings.TrimPrefix(key, ".")
+		if key == kind || urls[kind] == nil {
+			urls[kind] = paramtable.ParseAsStings(raw)
+		}
+	}
+	return urls
 }
 
 var (

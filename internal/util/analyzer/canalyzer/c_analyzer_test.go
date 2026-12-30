@@ -367,10 +367,15 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	params := paramtable.Get()
 	localResourcePath := "/tmp/milvus-analyzer-test"
 	urlKey := "function.analyzer.lindera.download_urls.ipadic"
+	aliasKey := "function.analyzer.lindera.download_urls..custom"
 	previousPath := params.FunctionCfg.LocalResourcePath.SwapTempValue(localResourcePath)
-	require.NoError(t, params.SaveGroup(map[string]string{urlKey: "http://a.test/ipadic.tar.gz, http://b.test/ipadic.tar.gz"}))
+	require.NoError(t, params.SaveGroup(map[string]string{
+		urlKey:   "http://a.test/ipadic.tar.gz, http://b.test/ipadic.tar.gz",
+		aliasKey: "http://a.test/custom.tar.gz",
+	}))
 	defer params.FunctionCfg.LocalResourcePath.SwapTempValue(previousPath)
 	defer params.Reset(urlKey)
+	defer params.Reset(aliasKey)
 	previousPolicy := params.FunctionCfg.AnalyzerOnError.SwapTempValue("empty")
 	defer params.FunctionCfg.AnalyzerOnError.SwapTempValue(previousPolicy)
 
@@ -384,10 +389,7 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	urls, ok := options[LinderaDictURLKey].(map[string][]string)
 	require.True(t, ok)
 	assert.Equal(t, []string{"http://a.test/ipadic.tar.gz", "http://b.test/ipadic.tar.gz"}, urls["ipadic"])
-	assert.Equal(t,
-		map[string][]string{"ipadic": {"http://a.test/ipadic.tar.gz"}},
-		buildLinderaDownloadURLs(map[string]string{".ipadic": "http://a.test/ipadic.tar.gz"}),
-	)
+	assert.Equal(t, []string{"http://a.test/custom.tar.gz"}, urls["custom"])
 }
 
 func TestBuildRuntimeOptionsDictionaryVersions(t *testing.T) {
