@@ -111,7 +111,7 @@ if [[ "$(uname)" == "Darwin" ]]; then
 fi
 # Build acceleration options (override via env vars)
 : "${USE_PCH:="ON"}"
-: "${USE_UNITY_BUILD:="OFF"}"
+: "${USE_UNITY_BUILD:="ON"}"
 : "${USE_SPLIT_DWARF:="OFF"}"
 
 while getopts "p:t:s:n:a:T:y:x:G:f:S:R:ulcbZh" arg; do

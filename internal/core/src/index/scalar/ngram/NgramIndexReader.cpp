@@ -77,7 +77,7 @@ split_by_wildcard(const std::string& literal) {
 }
 
 int64_t
-ToUsageBytes(size_t bytes) {
+ToNgramUsageBytes(size_t bytes) {
     if (bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
         ThrowInfo(DataFormatBroken,
                   "NGRAM reader resource size exceeds int64 domain");
@@ -86,7 +86,7 @@ ToUsageBytes(size_t bytes) {
 }
 
 std::string
-OwnString(std::string_view value) {
+OwnNgramString(std::string_view value) {
     return value.empty() ? std::string{}
                          : std::string(value.data(), value.size());
 }
@@ -306,12 +306,12 @@ NgramIndexStorage::MemoryUsage() const {
         }
         total += engine_bytes_;
     }
-    return ToUsageBytes(total);
+    return ToNgramUsageBytes(total);
 }
 
 cachinglayer::ResourceUsage
 NgramIndexStorage::CellByteSize() const {
-    return {MemoryUsage(), mmap_ ? ToUsageBytes(engine_bytes_) : 0};
+    return {MemoryUsage(), mmap_ ? ToNgramUsageBytes(engine_bytes_) : 0};
 }
 
 const std::shared_ptr<const NgramIndexStorage>&
@@ -375,7 +375,7 @@ NgramIndexReader::ConditionTreeCandidates(
 
 bool
 AcceptsNgramLiteral(std::string_view literal, PatternOp op, size_t min_gram) {
-    const auto owned = OwnString(literal);
+    const auto owned = OwnNgramString(literal);
     switch (op) {
         case PatternOp::Match: {
             const auto literals = split_by_wildcard(owned);
@@ -441,7 +441,7 @@ NgramIndexReader::Candidates(std::string_view literal,
         return;
     }
 
-    const auto owned = OwnString(literal);
+    const auto owned = OwnNgramString(literal);
     if (op == PatternOp::RegexMatch) {
         // AND the literals inside each branch, union the OR branches. Every
         // candidate is rechecked with the canonical RE2 matcher in phase 2.

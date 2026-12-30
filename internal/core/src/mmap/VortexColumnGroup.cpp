@@ -65,7 +65,7 @@ MakeFileBackedSparsePath(const VortexColumnGroup::Options& options,
 }
 
 [[noreturn]] void
-ThrowVortexStatus(const arrow::Status& status,
+ThrowVortexGroupStatus(const arrow::Status& status,
                   ErrorCode fallback_code,
                   std::string_view action) {
     auto code = fallback_code;
@@ -212,7 +212,7 @@ VortexColumnGroup::VortexColumnGroup(
         auto fs_result = milvus_storage::FilesystemCache::getInstance().get(
             properties, file.path);
         if (!fs_result.ok()) {
-            ThrowVortexStatus(fs_result.status(),
+            ThrowVortexGroupStatus(fs_result.status(),
                               ErrorCode::FileOpenFailed,
                               fmt::format("failed to get filesystem for vortex "
                                           "file {}",
@@ -220,7 +220,7 @@ VortexColumnGroup::VortexColumnGroup(
         }
         auto uri_result = milvus_storage::StorageUri::Parse(file.path);
         if (!uri_result.ok()) {
-            ThrowVortexStatus(
+            ThrowVortexGroupStatus(
                 uri_result.status(),
                 ErrorCode::PathInvalid,
                 fmt::format("failed to parse vortex file uri {}", file.path));
@@ -259,7 +259,7 @@ VortexColumnGroup::VortexColumnGroup(
         check_cancelled(true);
         auto open_status = state.footer_reader->Open(source_fs);
         if (!open_status.ok()) {
-            ThrowVortexStatus(
+            ThrowVortexGroupStatus(
                 open_status,
                 ErrorCode::DataFormatBroken,
                 fmt::format("failed to open vortex file {}", file.path));
@@ -273,7 +273,7 @@ VortexColumnGroup::VortexColumnGroup(
             milvus_storage::vortex::BuildVortexGroupCellMetas(
                 state.footer_reader, field_names);
         if (!cell_metas_result.ok()) {
-            ThrowVortexStatus(
+            ThrowVortexGroupStatus(
                 cell_metas_result.status(),
                 ErrorCode::DataFormatBroken,
                 fmt::format("failed to build vortex group cell metas for file "
@@ -285,7 +285,7 @@ VortexColumnGroup::VortexColumnGroup(
         auto planner_result = milvus_storage::vortex::VortexPlanner::MakeGroup(
             state.footer_reader, cell_metas);
         if (!planner_result.ok()) {
-            ThrowVortexStatus(
+            ThrowVortexGroupStatus(
                 planner_result.status(),
                 ErrorCode::DataFormatBroken,
                 fmt::format("failed to create vortex group planner for file {}",
@@ -304,7 +304,7 @@ VortexColumnGroup::VortexColumnGroup(
                 milvus_storage::vortex::BuildVortexCellMetas(
                     state.footer_reader, field_name);
             if (!field_cell_metas_result.ok()) {
-                ThrowVortexStatus(field_cell_metas_result.status(),
+                ThrowVortexGroupStatus(field_cell_metas_result.status(),
                                   ErrorCode::DataFormatBroken,
                                   fmt::format("failed to build vortex cell "
                                               "metas for field {} file {}",
@@ -317,7 +317,7 @@ VortexColumnGroup::VortexColumnGroup(
                     field_name,
                     std::move(field_cell_metas_result).ValueOrDie());
             if (!field_planner_result.ok()) {
-                ThrowVortexStatus(
+                ThrowVortexGroupStatus(
                     field_planner_result.status(),
                     ErrorCode::DataFormatBroken,
                     fmt::format(
@@ -382,7 +382,7 @@ VortexColumnGroup::VortexColumnGroup(
             state.sparse_path,
             cache_warmup_policy);
         if (!translater_result.ok()) {
-            ThrowVortexStatus(
+            ThrowVortexGroupStatus(
                 translater_result.status(),
                 ErrorCode::FileOpenFailed,
                 fmt::format(

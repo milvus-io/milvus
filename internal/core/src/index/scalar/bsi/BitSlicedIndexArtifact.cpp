@@ -53,7 +53,7 @@ SliceEntryName(size_t index) {
 namespace {
 
 using Word = uint64_t;
-constexpr size_t kWordBits = 64;
+constexpr size_t kBsiArtifactWordBits = 64;
 constexpr size_t kWordBytes = sizeof(Word);
 static_assert(sizeof(size_t) >= sizeof(uint64_t),
               "persisted row counts must fit in size_t");
@@ -64,7 +64,7 @@ static_assert(std::endian::native == std::endian::little,
 // Words needed for `rows` bits; rows <= BitSlicedIndex<T>::kMaxRows.
 constexpr uint64_t
 WordsFor(uint64_t rows) {
-    return (rows + kWordBits - 1) / kWordBits;
+    return (rows + kBsiArtifactWordBits - 1) / kBsiArtifactWordBits;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +252,7 @@ DeclaredEntries(uint32_t slice_count) {
 }
 
 void
-ValidateEntries(const storage::IndexEntryDirectory& directory,
+ValidateBsiEntries(const storage::IndexEntryDirectory& directory,
                 const std::vector<std::string>& declared,
                 uint64_t bitmap_bytes) {
     for (const auto& entry : directory.Entries()) {
@@ -302,7 +302,7 @@ PlanBitSlicedIndexLoad(const storage::IndexEntryDirectory& directory,
     // words <= 2^58, so the byte count cannot overflow.
     const uint64_t bitmap_bytes = words * kWordBytes;
     const auto declared = DeclaredEntries(shape.slice_count);
-    ValidateEntries(directory, declared, bitmap_bytes);
+    ValidateBsiEntries(directory, declared, bitmap_bytes);
 
     auto state = std::make_shared<typename BitSlicedIndex<T>::State>();
     state->num_rows = shape.num_rows;
@@ -364,7 +364,7 @@ template <BitSlicedIndexValue T>
 size_t
 ValidateBitSlicedIndexSource(const PackedIndexSource& source) {
     const auto shape = DecodeMetadata<T>(source.Metadata());
-    ValidateEntries(source.Directory(),
+    ValidateBsiEntries(source.Directory(),
                     DeclaredEntries(shape.slice_count),
                     WordsFor(shape.num_rows) * kWordBytes);
     return shape.num_rows;

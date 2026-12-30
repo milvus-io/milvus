@@ -29,7 +29,7 @@ namespace milvus::index {
 namespace {
 
 int64_t
-ToUsageBytes(size_t bytes) {
+ToTextUsageBytes(size_t bytes) {
     if (bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
         ThrowInfo(DataFormatBroken,
                   "text reader resource size exceeds int64 domain");
@@ -277,12 +277,12 @@ TextIndexStorage::MemoryUsage() const {
         }
         total += payload_bytes_;
     }
-    return ToUsageBytes(total);
+    return ToTextUsageBytes(total);
 }
 
 cachinglayer::ResourceUsage
 TextIndexStorage::CellByteSize() const {
-    return {MemoryUsage(), file_backed_ ? ToUsageBytes(payload_bytes_) : 0};
+    return {MemoryUsage(), file_backed_ ? ToTextUsageBytes(payload_bytes_) : 0};
 }
 
 const std::shared_ptr<const TextIndexStorage>&

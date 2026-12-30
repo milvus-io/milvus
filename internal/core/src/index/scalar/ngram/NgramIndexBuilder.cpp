@@ -38,12 +38,11 @@ namespace milvus::index {
 namespace {
 
 using ngram_params::ParseJsonPath;
-using ngram_params::ParseString;
 using ngram_params::ParseUnsigned;
 using ngram_params::Upper;
 
 void
-ValidateRowDomain(const Config& params) {
+ValidateNgramRowDomain(const Config& params) {
     if (ReadNestedConfigParam(params, "NGRAM").value_or(false)) {
         ThrowInfo(DataTypeInvalid,
                   "NGRAM supports only the row coordinate domain");
@@ -52,12 +51,12 @@ ValidateRowDomain(const Config& params) {
 
 template <typename T>
 NgramBuildParams
-ParseBuildParams(const Config& params) {
+ParseNgramBuildParams(const Config& params) {
     constexpr bool json_projection = std::is_same_v<T, JsonProjectedString>;
     if (!params.is_object()) {
         ThrowInfo(DataTypeInvalid, "NGRAM build parameters must be an object");
     }
-    ValidateRowDomain(params);
+    ValidateNgramRowDomain(params);
     // TANTIVY_INDEX_VERSION is not consulted: the build adapter writes the
     // generic scalar writer version into every request, and the ngram writer
     // binding always creates Tantivy v7.
@@ -83,7 +82,7 @@ ParseBuildParams(const Config& params) {
         if (!nested_path.has_value()) {
             ThrowInfo(DataTypeInvalid, "JSON NGRAM requires json_path");
         }
-        const auto cast = Upper(ParseString(params, JSON_CAST_TYPE));
+        const auto cast = Upper(ngram_params::ParseString(params, JSON_CAST_TYPE));
         if (cast != "VARCHAR") {
             ThrowInfo(DataTypeInvalid,
                       "JSON NGRAM requires VARCHAR json_cast_type");
@@ -114,12 +113,12 @@ ParseBuildParams(const Config& params) {
     }
     result.min_gram = static_cast<uintptr_t>(min_gram);
     result.max_gram = static_cast<uintptr_t>(max_gram);
-    result.local_dir = ParseString(params, "local_dir");
+    result.local_dir = ngram_params::ParseString(params, "local_dir");
     return result;
 }
 
 void
-CheckAppend(size_t current, size_t count) {
+CheckNgramAppend(size_t current, size_t count) {
     constexpr size_t kMaxDocs = std::numeric_limits<uint32_t>::max();
     if (count > std::numeric_limits<size_t>::max() - current ||
         current > kMaxDocs || count > kMaxDocs - current) {
@@ -226,7 +225,7 @@ class NgramBuilderCore {
     template <typename StateAt, typename ValueAt>
     void
     AddRows(size_t n, StateAt state_at, ValueAt value_at) {
-        CheckAppend(count_, n);
+        CheckNgramAppend(count_, n);
 
         size_t added_bytes = 0;
         size_t added_rows = 0;
@@ -311,12 +310,12 @@ const bool kNgramBuilderRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kNgram, [](const BuildParams& params) {
             return std::make_unique<NgramIndexBuilder<std::string_view>>(
-                ParseBuildParams<std::string_view>(params));
+                ParseNgramBuildParams<std::string_view>(params));
         });
     BuilderRegistry<ScalarBuildInput<JsonProjectedString>>::Instance().Register(
         families::kNgram, [](const BuildParams& params) {
             return std::make_unique<NgramIndexBuilder<JsonProjectedString>>(
-                ParseBuildParams<JsonProjectedString>(params));
+                ParseNgramBuildParams<JsonProjectedString>(params));
         });
     return true;
 }();

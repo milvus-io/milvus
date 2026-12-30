@@ -62,16 +62,15 @@ namespace milvus::index {
 namespace {
 
 using ngram_params::ParseJsonPath;
-using ngram_params::ParseString;
 using ngram_params::ParseUnsigned;
 using ngram_params::Upper;
 
-constexpr std::string_view kAvgRowSizeEntry = "ngram_avg_row_size";
+constexpr std::string_view kNgramLoaderAvgRowSizeEntry = "ngram_avg_row_size";
 constexpr size_t kDefaultAvgRowSize = 5000;
 
 // Reject element-domain input because NGRAM readers expose row coordinates.
 void
-ValidateRowDomain(const Config& params) {
+ValidateNgramLoaderRowDomain(const Config& params) {
     if (ReadNestedConfigParam(params, "NGRAM").value_or(false)) {
         ThrowInfo(DataTypeInvalid,
                   "NGRAM supports only the row coordinate domain");
@@ -81,7 +80,7 @@ ValidateRowDomain(const Config& params) {
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
-struct RuntimeParams {
+struct NgramRuntimeParams {
     DataType value_type{DataType::VARCHAR};
     uintptr_t min_gram{0};
     uintptr_t max_gram{0};
@@ -89,15 +88,15 @@ struct RuntimeParams {
 
 // Validate string/JSON-cast semantics, gram bounds and the supported Tantivy
 // version.
-RuntimeParams
-ParseRuntimeParams(const Config& params) {
+NgramRuntimeParams
+ParseNgramRuntimeParams(const Config& params) {
     if (!params.is_object()) {
         ThrowInfo(DataTypeInvalid, "NGRAM load parameters must be an object");
     }
-    ValidateRowDomain(params);
+    ValidateNgramLoaderRowDomain(params);
 
     const auto path = ParseJsonPath(params);
-    RuntimeParams result;
+    NgramRuntimeParams result;
     const auto field_type =
         ReadDataTypeParam(params, "field_type")
             .value_or(path.has_value() ? DataType::JSON : DataType::VARCHAR);
@@ -113,7 +112,7 @@ ParseRuntimeParams(const Config& params) {
         if (!path.has_value()) {
             ThrowInfo(DataTypeInvalid, "JSON NGRAM requires json_path");
         }
-        if (Upper(ParseString(params, JSON_CAST_TYPE)) != "VARCHAR") {
+        if (Upper(ngram_params::ParseString(params, JSON_CAST_TYPE)) != "VARCHAR") {
             ThrowInfo(DataTypeInvalid,
                       "JSON NGRAM requires VARCHAR json_cast_type");
         }
@@ -149,22 +148,22 @@ ParseRuntimeParams(const Config& params) {
 }
 
 /** @brief Resolved local storage preferences for this load. */
-struct EffectiveLoadOptions {
+struct NgramLoadOptions {
     bool mmap{false};
     std::string directory_parent;
 };
 
 // Resolve explicit load options and legacy config fallbacks for local
 // staging.
-EffectiveLoadOptions
-ResolveLoadOptions(const storage::LoadOptions& opts) {
-    EffectiveLoadOptions result;
+NgramLoadOptions
+ResolveNgramLoadOptions(const storage::LoadOptions& opts) {
+    NgramLoadOptions result;
     result.mmap = opts.enable_mmap || GetValueFromConfigOrFallback<bool>(
                                           opts.params, ENABLE_MMAP, false);
     result.directory_parent = opts.mmap_dir_path;
     if (result.directory_parent.empty() && opts.params.is_object() &&
         opts.params.contains(MMAP_FILE_PATH)) {
-        result.directory_parent = ParseString(opts.params, MMAP_FILE_PATH);
+        result.directory_parent = ngram_params::ParseString(opts.params, MMAP_FILE_PATH);
     }
     if (result.directory_parent.find('\0') != std::string::npos) {
         ThrowInfo(DataTypeInvalid,
@@ -176,7 +175,7 @@ ResolveLoadOptions(const storage::LoadOptions& opts) {
 /**
  * @brief Validated legacy inventory separating engine files from null sidecars.
  */
-struct PersistedEntries {
+struct NgramPersistedEntries {
     std::vector<std::string> engine_files;
     bool has_null{false};
     bool has_avg{false};
@@ -184,16 +183,16 @@ struct PersistedEntries {
 
 // Validate logical entry names and separate engine files from sidecars; no
 // payload I/O.
-PersistedEntries
-ReadPersistedEntries(storage::FileSource& source) {
-    PersistedEntries result;
+NgramPersistedEntries
+ReadNgramPersistedEntries(storage::FileSource& source) {
+    NgramPersistedEntries result;
 
     result.has_null = source.HasEntry(INDEX_NULL_OFFSET);
-    result.has_avg = source.HasEntry(kAvgRowSizeEntry);
+    result.has_avg = source.HasEntry(kNgramLoaderAvgRowSizeEntry);
     std::set<std::string> unique;
     for (const auto& name : source.EntryNames()) {
         storage::ValidateArtifactEntryName(name, "NGRAM index");
-        if (name == INDEX_NULL_OFFSET || name == kAvgRowSizeEntry ||
+        if (name == INDEX_NULL_OFFSET || name == kNgramLoaderAvgRowSizeEntry ||
             name == INDEX_TYPE || name == INDEX_NON_EXIST_OFFSET_FILE_NAME ||
             name == INDEX_FILE_SLICE_META) {
             continue;
@@ -218,7 +217,7 @@ using storage::FileDescriptorGuard;
 // Stage the null sidecar and validate its byte count before allocating the
 // offset vector.
 folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
-ReadNullOffsets(bool use_async,
+ReadNgramNullOffsets(bool use_async,
                 const storage::LoadOptions& opts,
                 storage::FileSource& source,
                 bool has_null,
@@ -294,7 +293,7 @@ ReadAvgRowSize(bool use_async, storage::FileSource& source, bool has_avg) {
         co_return kDefaultAvgRowSize;
     }
     const auto bytes =
-        co_await source.ReadEntryAsync(kAvgRowSizeEntry, use_async);
+        co_await source.ReadEntryAsync(kNgramLoaderAvgRowSizeEntry, use_async);
     if (bytes.size() != sizeof(size_t)) {
         ThrowInfo(DataFormatBroken,
                   "invalid NGRAM average-row-size byte size {}",
@@ -308,7 +307,7 @@ ReadAvgRowSize(bool use_async, storage::FileSource& source, bool has_avg) {
 // Account for retained payload bytes with overflow checks, using local file
 // sizes.
 size_t
-MaterializedBytes(const std::vector<std::string>& paths,
+NgramMaterializedBytes(const std::vector<std::string>& paths,
                   bool ram_payload_only) {
     size_t total = 0;
     for (const auto& path : paths) {
@@ -339,7 +338,7 @@ struct NgramLoadState {
     std::shared_ptr<storage::LocalDirectory> directory;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
     std::shared_ptr<const std::vector<size_t>> null_offsets;
-    RuntimeParams params;
+    NgramRuntimeParams params;
     size_t avg_row_size{0};
     bool mmap{false};
     size_t engine_bytes{0};
@@ -348,13 +347,13 @@ struct NgramLoadState {
 // Open staged Tantivy files and collect gram, null and resource state for
 // reader creation.
 folly::coro::Task<NgramLoadState>
-LoadState(bool use_async,
+LoadNgramState(bool use_async,
           storage::FileSource& source,
           const storage::LoadOptions& opts,
-          RuntimeParams params) {
+          NgramRuntimeParams params) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    const auto effective = ResolveLoadOptions(opts);
-    const auto entries = ReadPersistedEntries(source);
+    const auto effective = ResolveNgramLoadOptions(opts);
+    const auto entries = ReadNgramPersistedEntries(source);
     const auto avg_row_size =
         (co_await ReadAvgRowSize(use_async, source, entries.has_avg));
 
@@ -392,7 +391,7 @@ LoadState(bool use_async,
     size_t engine_bytes = 0;
     {
         auto local_io = [&] {
-            engine_bytes = MaterializedBytes(paths, !effective.mmap);
+            engine_bytes = NgramMaterializedBytes(paths, !effective.mmap);
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -419,7 +418,7 @@ LoadState(bool use_async,
     }
 
     auto null_offsets =
-        (co_await ReadNullOffsets(use_async,
+        (co_await ReadNgramNullOffsets(use_async,
                                   opts,
                                   source,
                                   entries.has_null,
@@ -440,7 +439,7 @@ LoadState(bool use_async,
 // Share initialized state with the reader; retain the directory only for
 // file-backed use.
 std::unique_ptr<NgramIndexStorage>
-MakeStorage(const NgramLoadState& state, const storage::LoadOptions& opts) {
+MakeNgramStorage(const NgramLoadState& state, const storage::LoadOptions& opts) {
     AssertInfo(state.directory != nullptr,
                "NGRAM load state requires a directory owner");
     AssertInfo(state.engine != nullptr, "NGRAM load state requires an engine");
@@ -472,8 +471,8 @@ MakeStorage(const NgramLoadState& state, const storage::LoadOptions& opts) {
  */
 struct PackedNgramState {
     PackedDirectoryTargets targets;
-    RuntimeParams runtime;
-    EffectiveLoadOptions effective;
+    NgramRuntimeParams runtime;
+    NgramLoadOptions effective;
     JsonProjectedOpenPlan projection;
     std::shared_ptr<size_t> avg_row_size;
 };
@@ -488,7 +487,7 @@ NgramIndexLoader::Create(OpenedIndexSource source,
     (void)DeriveCaps(loader->options_.params);
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
-        (void)ReadPersistedEntries(*legacy->source);
+        (void)ReadNgramPersistedEntries(*legacy->source);
     }
     co_return loader;
 }
@@ -503,7 +502,7 @@ NgramIndexLoader::Load(milvus::OpContext* context,
         GetValueFromConfig<int64_t>(options_.params, INDEX_NUM_ROWS_KEY);
     if (rows && *rows > 0)
         count = *rows;
-    const auto runtime = ParseRuntimeParams(options_.params);
+    const auto runtime = ParseNgramRuntimeParams(options_.params);
     auto caps = DeriveCaps(options_.params);
     caps.json_paths = false;
     const IndexMetadata metadata{caps, Domain::Row, runtime.value_type, count};
@@ -550,9 +549,9 @@ NgramIndexLoader::LoadStorage(OpenedIndexSource& source,
             -> folly::coro::Task<std::unique_ptr<NgramIndexStorage>> {
             auto projection =
                 PrepareJsonProjectedOpen(families::kNgram, files, opts);
-            auto storage = MakeStorage(
-                co_await LoadState(
-                    use_async, files, opts, ParseRuntimeParams(opts.params)),
+            auto storage = MakeNgramStorage(
+                co_await LoadNgramState(
+                    use_async, files, opts, ParseNgramRuntimeParams(opts.params)),
                 opts);
             storage->json_exists = co_await LoadJsonExists(
                 use_async, std::move(projection), files, storage->count_);
@@ -563,7 +562,7 @@ NgramIndexLoader::LoadStorage(OpenedIndexSource& source,
 
 ReaderCaps
 NgramIndexLoader::DeriveCaps(const Config& index_meta) {
-    static_cast<void>(ParseRuntimeParams(index_meta));
+    static_cast<void>(ParseNgramRuntimeParams(index_meta));
     return DeriveJsonProjectedCaps(
         families::kNgram,
         index_meta,
@@ -577,14 +576,14 @@ NgramIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     auto state = std::make_shared<PackedNgramState>();
     IndexLoadPlan plan;
     plan.load_context = state;
-    state->runtime = ParseRuntimeParams(opts.params);
-    state->effective = ResolveLoadOptions(opts);
+    state->runtime = ParseNgramRuntimeParams(opts.params);
+    state->effective = ResolveNgramLoadOptions(opts);
     state->projection = PreparePackedJsonProjectedOpen(
         kFamily, directory, metadata, opts, plan);
     state->targets.directory =
         CreateNgramIndexDirectory(state->effective.directory_parent);
     const std::array<std::string_view, 3> reserved{
-        INDEX_TYPE, INDEX_NON_EXIST_OFFSET_FILE_NAME, kAvgRowSizeEntry};
+        INDEX_TYPE, INDEX_NON_EXIST_OFFSET_FILE_NAME, kNgramLoaderAvgRowSizeEntry};
     PlanPackedDirectory(directory,
                         metadata,
                         reserved,
@@ -592,14 +591,14 @@ NgramIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
                         state->effective.mmap,
                         state->targets,
                         plan);
-    if (!directory.HasEntry(kAvgRowSizeEntry) ||
-        directory.At(kAvgRowSizeEntry).plaintext_size != sizeof(size_t)) {
+    if (!directory.HasEntry(kNgramLoaderAvgRowSizeEntry) ||
+        directory.At(kNgramLoaderAvgRowSizeEntry).plaintext_size != sizeof(size_t)) {
         ThrowInfo(DataFormatBroken,
                   "invalid or missing NGRAM average-row-size entry");
     }
     state->avg_row_size = std::make_shared<size_t>(0);
     plan.entries.push_back(
-        {std::string(kAvgRowSizeEntry),
+        {std::string(kNgramLoaderAvgRowSizeEntry),
          storage::MemoryEntryTarget{
              state->avg_row_size,
              reinterpret_cast<uint8_t*>(state->avg_row_size.get()),
@@ -627,7 +626,7 @@ NgramIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
             directory->Path().c_str(), state->effective.mmap, SetBitsetSealed);
 
         materialized_bytes =
-            MaterializedBytes(state->targets.paths, !state->effective.mmap);
+            NgramMaterializedBytes(state->targets.paths, !state->effective.mmap);
     };
     if (use_async) {
         co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -644,7 +643,7 @@ NgramIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     loaded.mmap = state->effective.mmap;
     loaded.engine_bytes = materialized_bytes;
     loaded.avg_row_size = *state->avg_row_size;
-    auto storage = MakeStorage(loaded, opts);
+    auto storage = MakeNgramStorage(loaded, opts);
     storage->json_exists =
         FinishPackedJsonExists(std::move(state->projection), storage->count_);
     co_return storage;

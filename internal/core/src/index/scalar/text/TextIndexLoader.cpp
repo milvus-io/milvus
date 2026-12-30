@@ -59,7 +59,7 @@ namespace {
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
-struct RuntimeParams {
+struct TextRuntimeParams {
     bool nested{false};
     DataType value_type{DataType::NONE};
     std::string analyzer_name;
@@ -69,8 +69,8 @@ struct RuntimeParams {
 
 // Validate string input and resolve analyzer settings required by the loaded
 // engine.
-RuntimeParams
-ParseRuntimeParams(const Config& params) {
+TextRuntimeParams
+ParseTextRuntimeParams(const Config& params) {
     if (!params.is_object()) {
         ThrowInfo(DataTypeInvalid, "text load parameters must be an object");
     }
@@ -87,7 +87,7 @@ ParseRuntimeParams(const Config& params) {
                   static_cast<int>(field_type),
                   static_cast<int>(value_type));
     }
-    RuntimeParams result;
+    TextRuntimeParams result;
     result.nested = ReadRequiredNestedParam(params, "text loader");
     result.value_type = field_type != DataType::NONE ? field_type : value_type;
     if (!IsStringDataType(result.value_type)) {
@@ -107,16 +107,16 @@ ParseRuntimeParams(const Config& params) {
 }
 
 /** @brief Resolved local storage preferences for this load. */
-struct EffectiveLoadOptions {
+struct TextLoadOptions {
     bool file_backed{false};
     std::string directory_parent;
 };
 
 // Resolve explicit load options and legacy config fallbacks for local
 // staging.
-EffectiveLoadOptions
-ResolveLoadOptions(const storage::LoadOptions& opts) {
-    EffectiveLoadOptions result;
+TextLoadOptions
+ResolveTextLoadOptions(const storage::LoadOptions& opts) {
+    TextLoadOptions result;
     result.file_backed = opts.enable_mmap;
     result.file_backed =
         result.file_backed ||
@@ -135,16 +135,16 @@ ResolveLoadOptions(const storage::LoadOptions& opts) {
 /**
  * @brief Validated legacy inventory separating engine files from null sidecars.
  */
-struct PersistedEntries {
+struct TextPersistedEntries {
     std::vector<std::string> engine_files;
     bool has_null{false};
 };
 
 // Validate logical entry names and separate engine files from sidecars; no
 // payload I/O.
-PersistedEntries
-ReadPersistedEntries(storage::FileSource& source) {
-    PersistedEntries result;
+TextPersistedEntries
+ReadTextPersistedEntries(storage::FileSource& source) {
+    TextPersistedEntries result;
 
     result.has_null = source.HasEntry(INDEX_NULL_OFFSET);
     std::set<std::string> unique;
@@ -172,7 +172,7 @@ using storage::FileDescriptorGuard;
 // Require strictly increasing, unique null row IDs within the engine row
 // count.
 void
-ValidateNullOffsets(const std::vector<size_t>& offsets, size_t count) {
+ValidateTextLoaderNullOffsets(const std::vector<size_t>& offsets, size_t count) {
     size_t previous = 0;
     bool first = true;
     for (const auto offset : offsets) {
@@ -190,7 +190,7 @@ ValidateNullOffsets(const std::vector<size_t>& offsets, size_t count) {
 // Stage the null sidecar and validate its byte count before allocating the
 // offset vector.
 folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
-ReadNullOffsets(bool use_async,
+ReadTextNullOffsets(bool use_async,
                 const storage::LoadOptions& opts,
                 storage::FileSource& source,
                 bool has_null,
@@ -248,7 +248,7 @@ ReadNullOffsets(bool use_async,
                          local.Path(),
                          "text NULL staging file");
         descriptor.CloseChecked(local.Path(), "text NULL staging file");
-        ValidateNullOffsets(*result, count);
+        ValidateTextLoaderNullOffsets(*result, count);
         local.RemoveChecked("text NULL staging file");
         return result;
     };
@@ -297,7 +297,7 @@ struct TextLoadState {
     std::shared_ptr<storage::LocalDirectory> directory;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
     std::shared_ptr<const std::vector<size_t>> null_offsets;
-    RuntimeParams params;
+    TextRuntimeParams params;
     int64_t count{0};
     bool reader_file_backed{false};
     size_t payload_bytes{0};
@@ -306,14 +306,14 @@ struct TextLoadState {
 // Open staged Tantivy files, register the analyzer and validate null rows
 // before reader creation.
 folly::coro::Task<void>
-LoadState(bool use_async,
+LoadTextState(bool use_async,
           storage::FileSource& source,
           const storage::LoadOptions& opts,
-          RuntimeParams params,
+          TextRuntimeParams params,
           TextLoadState& result) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    const auto effective = ResolveLoadOptions(opts);
-    const auto entries = ReadPersistedEntries(source);
+    const auto effective = ResolveTextLoadOptions(opts);
+    const auto entries = ReadTextPersistedEntries(source);
 
     // The caller retains owners through failure so it can offload cleanup.
     auto& directory = result.directory;
@@ -370,7 +370,7 @@ LoadState(bool use_async,
     engine->register_tokenizer(params.analyzer_name.c_str(),
                                params.analyzer_params.c_str());
     const auto count = static_cast<int64_t>(engine->count());
-    auto null_offsets = (co_await ReadNullOffsets(use_async,
+    auto null_offsets = (co_await ReadTextNullOffsets(use_async,
                                                   opts,
                                                   source,
                                                   entries.has_null,
@@ -400,7 +400,7 @@ LoadState(bool use_async,
 // Share initialized state with the reader; retain the directory only for
 // file-backed use.
 std::unique_ptr<TextIndexStorage>
-MakeStorage(const TextLoadState& state, const storage::LoadOptions& opts) {
+MakeTextStorage(const TextLoadState& state, const storage::LoadOptions& opts) {
     AssertInfo(state.directory != nullptr,
                "text load state requires a staging directory");
     AssertInfo(state.engine != nullptr,
@@ -431,8 +431,8 @@ MakeStorage(const TextLoadState& state, const storage::LoadOptions& opts) {
  */
 struct PackedTextState {
     PackedDirectoryTargets targets;
-    RuntimeParams runtime;
-    EffectiveLoadOptions effective;
+    TextRuntimeParams runtime;
+    TextLoadOptions effective;
 };
 
 }  // namespace
@@ -445,7 +445,7 @@ TextIndexLoader::Create(OpenedIndexSource source,
     (void)DeriveCaps(loader->options_.params);
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
-        (void)ReadPersistedEntries(*legacy->source);
+        (void)ReadTextPersistedEntries(*legacy->source);
     }
     co_return loader;
 }
@@ -460,7 +460,7 @@ TextIndexLoader::Load(milvus::OpContext* context,
         GetValueFromConfig<int64_t>(options_.params, INDEX_NUM_ROWS_KEY);
     if (rows && *rows > 0)
         count = *rows;
-    const auto runtime = ParseRuntimeParams(options_.params);
+    const auto runtime = ParseTextRuntimeParams(options_.params);
     const IndexMetadata metadata{
         ReaderCaps{.text_match = true, .nested = runtime.nested},
         runtime.nested ? Domain::Element : Domain::Row,
@@ -504,7 +504,7 @@ TextIndexLoader::LoadStorage(OpenedIndexSource& source,
 
 ReaderCaps
 TextIndexLoader::DeriveCaps(const Config& index_meta) {
-    const auto runtime = ParseRuntimeParams(index_meta);
+    const auto runtime = ParseTextRuntimeParams(index_meta);
     return ReaderCaps{.text_match = true, .nested = runtime.nested};
 }
 
@@ -514,9 +514,9 @@ TextIndexLoader::LoadLegacyStorage(storage::FileSource& source,
                                    bool use_async) {
     TextLoadState state;
     auto load = [&]() -> folly::coro::Task<std::unique_ptr<TextIndexStorage>> {
-        co_await LoadState(
-            use_async, source, opts, ParseRuntimeParams(opts.params), state);
-        co_return MakeStorage(state, opts);
+        co_await LoadTextState(
+            use_async, source, opts, ParseTextRuntimeParams(opts.params), state);
+        co_return MakeTextStorage(state, opts);
     };
     auto result = co_await folly::coro::co_awaitTry(load());
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
@@ -539,8 +539,8 @@ TextIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     auto state = std::make_shared<PackedTextState>();
     IndexLoadPlan plan;
     plan.load_context = state;
-    state->runtime = ParseRuntimeParams(opts.params);
-    state->effective = ResolveLoadOptions(opts);
+    state->runtime = ParseTextRuntimeParams(opts.params);
+    state->effective = ResolveTextLoadOptions(opts);
     state->targets.directory =
         CreateTextIndexDirectory(state->effective.directory_parent, "loaded");
     PlanPackedDirectory(directory,
@@ -588,7 +588,7 @@ TextIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     engine->register_tokenizer(state->runtime.analyzer_name.c_str(),
                                state->runtime.analyzer_params.c_str());
     const auto count = static_cast<int64_t>(engine->count());
-    ValidateNullOffsets(*null_offsets, static_cast<size_t>(count));
+    ValidateTextLoaderNullOffsets(*null_offsets, static_cast<size_t>(count));
     TextLoadState loaded;
     loaded.directory = directory;
     loaded.engine = engine;
@@ -599,7 +599,7 @@ TextIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     loaded.payload_bytes = state->effective.file_backed
                                ? file_bytes
                                : TextIndexRamPayloadBytes(*engine);
-    co_return MakeStorage(loaded, opts);
+    co_return MakeTextStorage(loaded, opts);
 }
 
 namespace {

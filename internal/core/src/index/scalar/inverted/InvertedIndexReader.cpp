@@ -31,7 +31,7 @@ namespace milvus::index {
 namespace {
 
 std::string
-OwnString(std::string_view value) {
+OwnInvertedString(std::string_view value) {
     return value.empty() ? std::string{}
                          : std::string(value.data(), value.size());
 }
@@ -60,7 +60,7 @@ CompatibleReaderType(DataType type) {
 }
 
 int64_t
-ToUsageBytes(size_t bytes) {
+ToInvertedUsageBytes(size_t bytes) {
     if (bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
         ThrowInfo(DataFormatBroken,
                   "inverted reader resource size exceeds int64 domain");
@@ -76,7 +76,7 @@ RegexCallback(void* context, const uint8_t* term, uintptr_t length) {
 }
 
 void
-AddUsageBytes(size_t& total, size_t bytes) {
+AddInvertedUsageBytes(size_t& total, size_t bytes) {
     if (bytes > std::numeric_limits<size_t>::max() - total) {
         ThrowInfo(DataFormatBroken, "inverted reader memory size overflows");
     }
@@ -252,26 +252,26 @@ template <typename T>
 int64_t
 InvertedIndexStorage<T>::MemoryUsage() const {
     size_t total = sizeof(InvertedIndexStorage<T>);
-    AddUsageBytes(total, sizeof(milvus::tantivy::TantivyIndexWrapper));
-    AddUsageBytes(total, engine_path_bytes_);
-    AddUsageBytes(total, valid_bitmap_.size_in_bytes());
+    AddInvertedUsageBytes(total, sizeof(milvus::tantivy::TantivyIndexWrapper));
+    AddInvertedUsageBytes(total, engine_path_bytes_);
+    AddInvertedUsageBytes(total, valid_bitmap_.size_in_bytes());
     if (json_exists) {
-        AddUsageBytes(total, sizeof(TargetBitmap));
-        AddUsageBytes(total, json_exists->size_in_bytes());
+        AddInvertedUsageBytes(total, sizeof(TargetBitmap));
+        AddInvertedUsageBytes(total, json_exists->size_in_bytes());
     }
     if (directory_ != nullptr) {
-        AddUsageBytes(total, directory_->HeapBytes());
+        AddInvertedUsageBytes(total, directory_->HeapBytes());
     }
     if (!mmap_) {
-        AddUsageBytes(total, engine_bytes_);
+        AddInvertedUsageBytes(total, engine_bytes_);
     }
-    return ToUsageBytes(total);
+    return ToInvertedUsageBytes(total);
 }
 
 template <typename T>
 cachinglayer::ResourceUsage
 InvertedIndexStorage<T>::CellByteSize() const {
-    return {MemoryUsage(), mmap_ ? ToUsageBytes(engine_bytes_) : 0};
+    return {MemoryUsage(), mmap_ ? ToInvertedUsageBytes(engine_bytes_) : 0};
 }
 
 template <typename T>
@@ -376,7 +376,7 @@ InvertedIndexReader<T>::Range(const T& value, CompareOp op) const {
 
     TargetBitmap result(storage.count_);
     if constexpr (std::is_same_v<T, std::string_view>) {
-        const auto owned = OwnString(value);
+        const auto owned = OwnInvertedString(value);
         switch (op) {
             case CompareOp::GreaterThan:
                 storage.engine_->lower_bound_range_query(owned, false, &result);
@@ -428,8 +428,8 @@ InvertedIndexReader<T>::Range(const T& lo,
     const auto& storage = *pin;
     TargetBitmap result(storage.count_);
     if constexpr (std::is_same_v<T, std::string_view>) {
-        const auto owned_lo = OwnString(lo);
-        const auto owned_hi = OwnString(hi);
+        const auto owned_lo = OwnInvertedString(lo);
+        const auto owned_hi = OwnInvertedString(hi);
         storage.engine_->range_query(
             owned_lo, owned_hi, lo_inc, hi_inc, &result);
     } else {
@@ -460,7 +460,7 @@ InvertedIndexReader<T>::PatternMatchImpl(std::string_view pattern,
                                          PatternOp op) const {
     const auto& pin = GetStorage();
     const auto& storage = *pin;
-    const auto owned = OwnString(pattern);
+    const auto owned = OwnInvertedString(pattern);
     switch (op) {
         case PatternOp::PrefixMatch: {
             TargetBitmap result(storage.count_);
@@ -491,7 +491,7 @@ TargetBitmap
 InvertedIndexReader<T>::PatternQuery(const InvertedIndexStorage<T>& storage,
                                      std::string_view pattern) const {
     PatternMatchTranslator translator;
-    const auto regex = translator(OwnString(pattern));
+    const auto regex = translator(OwnInvertedString(pattern));
     TargetBitmap result(storage.count_);
     storage.engine_->regex_query(regex, &result);
     return result;

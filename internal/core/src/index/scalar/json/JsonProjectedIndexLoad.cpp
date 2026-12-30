@@ -45,7 +45,7 @@ constexpr std::string_view kCompletenessRuntimeKey =
     "__milvus_json_projection_completeness";
 constexpr std::string_view kComplete = "complete";
 constexpr std::string_view kLegacyUnknown = "legacy_unknown";
-constexpr std::string_view kHasNonExistMeta = "has_non_exist";
+constexpr std::string_view kJsonLoadHasNonExistMeta = "has_non_exist";
 
 /** @brief Validated JSON path and cast used to decorate a scalar reader. */
 struct ProjectedParams {
@@ -128,7 +128,7 @@ ParseNormalizedDataType(const Config& params,
 // Require a string parameter and report missing/type errors with the
 // parameter name.
 std::string
-ParseString(const Config& params, std::string_view key) {
+ParseJsonLoadString(const Config& params, std::string_view key) {
     try {
         return params.at(key).get<std::string>();
     } catch (const nlohmann::json::exception& error) {
@@ -165,7 +165,7 @@ ParseCastType(const Config& params) {
                   "typed JSON load requires parameter {}",
                   JSON_CAST_TYPE);
     }
-    const auto text = ParseString(params, JSON_CAST_TYPE);
+    const auto text = ParseJsonLoadString(params, JSON_CAST_TYPE);
     if (text != "BOOL" && text != "DOUBLE" && text != "VARCHAR" &&
         text != "ARRAY_BOOL" && text != "ARRAY_DOUBLE" &&
         text != "ARRAY_VARCHAR") {
@@ -186,7 +186,7 @@ ValidateFamilyCast(std::string_view family,
         ThrowInfo(DataTypeInvalid,
                   "typed JSON load requires normalized index_type");
     }
-    const auto index_type = ParseString(params, INDEX_TYPE);
+    const auto index_type = ParseJsonLoadString(params, INDEX_TYPE);
     if (index_type == HYBRID_INDEX_TYPE) {
         const bool supported =
             (element == JsonCastType::DataType::BOOL ||
@@ -270,9 +270,9 @@ ParseProjectedParams(std::string_view family, const Config& params) {
         ThrowInfo(DataTypeInvalid, "typed JSON projection requires json_path");
     }
     const auto json_path =
-        has_json_path ? ParseString(params, JSON_PATH) : std::string{};
+        has_json_path ? ParseJsonLoadString(params, JSON_PATH) : std::string{};
     const auto nested_path =
-        has_nested_path ? ParseString(params, "nested_path") : std::string{};
+        has_nested_path ? ParseJsonLoadString(params, "nested_path") : std::string{};
     if (has_json_path && has_nested_path && json_path != nested_path) {
         ThrowInfo(DataTypeInvalid,
                   "typed JSON json_path and nested_path disagree");
@@ -317,7 +317,7 @@ ObservedCompleteness
 InspectPackedCompleteness(const storage::IndexEntryDirectory& directory,
                           const nlohmann::json& metadata) {
     ObservedCompleteness result;
-    const auto value = metadata.find(kHasNonExistMeta);
+    const auto value = metadata.find(kJsonLoadHasNonExistMeta);
     if (value == metadata.end()) {
         return result;
     }
@@ -364,10 +364,10 @@ ReadAnnotation(const Config& params) {
 }
 
 /** @brief Remove temporary JSON sidecars when their per-load owner is released. */
-class StagingDirectory final {
+class JsonStagingDirectory final {
  public:
     // Create an owned child under the configured parent or system temp directory.
-    static StagingDirectory
+    static JsonStagingDirectory
     Create(const std::string& parent) {
         std::error_code error;
         auto root = parent.empty() ? std::filesystem::temp_directory_path(error)
@@ -395,7 +395,7 @@ class StagingDirectory final {
                       std::strerror(errno));
         }
         try {
-            return StagingDirectory(mutable_pattern.data());
+            return JsonStagingDirectory(mutable_pattern.data());
         } catch (...) {
             // The unique child is still empty here. Preserve the construction
             // failure and release only the directory created above.
@@ -404,11 +404,11 @@ class StagingDirectory final {
         }
     }
 
-    StagingDirectory(StagingDirectory&& other) noexcept
+    JsonStagingDirectory(JsonStagingDirectory&& other) noexcept
         : path_(std::exchange(other.path_, {})) {
     }
 
-    ~StagingDirectory() {
+    ~JsonStagingDirectory() {
         if (!path_.empty()) {
             std::error_code ignored;
             std::filesystem::remove_all(path_, ignored);
@@ -421,7 +421,7 @@ class StagingDirectory final {
     }
 
  private:
-    explicit StagingDirectory(std::string path) : path_(std::move(path)) {
+    explicit JsonStagingDirectory(std::string path) : path_(std::move(path)) {
     }
 
     std::string path_;
@@ -443,7 +443,7 @@ ReadNonExistOffsets(bool use_async,
                "typed JSON inner count exceeds size_t domain");
     const auto count = static_cast<size_t>(row_count);
 
-    auto directory = StagingDirectory::Create(plan.staging_parent);
+    auto directory = JsonStagingDirectory::Create(plan.staging_parent);
     const auto local_path = (std::filesystem::path(directory.Path()) /
                              INDEX_NON_EXIST_OFFSET_FILE_NAME)
                                 .string();
@@ -588,7 +588,7 @@ PrepareJsonProjectedOpen(std::string_view family,
     result.declared_non_exist_bytes = observed.declared_non_exist_bytes;
     result.staging_parent = opts.mmap_dir_path;
     if (result.staging_parent.empty() && opts.params.contains("local_dir")) {
-        result.staging_parent = ParseString(opts.params, "local_dir");
+        result.staging_parent = ParseJsonLoadString(opts.params, "local_dir");
     }
     return result;
 }
@@ -685,10 +685,10 @@ PreparePackedJsonProjectedOpen(std::string_view family,
             // its declared length for an unbounded heap allocation.
             const auto parent =
                 opts.mmap_dir_path.empty() && opts.params.contains("local_dir")
-                    ? ParseString(opts.params, "local_dir")
+                    ? ParseJsonLoadString(opts.params, "local_dir")
                     : opts.mmap_dir_path;
-            auto staging = std::make_shared<StagingDirectory>(
-                StagingDirectory::Create(parent));
+            auto staging = std::make_shared<JsonStagingDirectory>(
+                JsonStagingDirectory::Create(parent));
             const auto path = (std::filesystem::path(staging->Path()) /
                                INDEX_NON_EXIST_OFFSET_FILE_NAME)
                                   .string();

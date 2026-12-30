@@ -37,16 +37,16 @@ namespace milvus::index {
 namespace {
 
 bool
-ParseNested(const Config& params) {
+ParseSortedNested(const Config& params) {
     return ReadNestedConfigParam(params, "sorted").value_or(false);
 }
 
 SortedBuildParams
-ParseBuildParams(const Config& params,
+ParseSortedBuildParams(const Config& params,
                  DataType default_type,
                  bool array_builder) {
     SortedBuildParams result;
-    result.nested = ParseNested(params);
+    result.nested = ParseSortedNested(params);
     result.field_type =
         ReadDataTypeParam(params, "field_type")
             .value_or(array_builder ? DataType::ARRAY : default_type);
@@ -194,7 +194,7 @@ ValidateTypedBuildParams(SortedBuildParams& params) {
 }
 
 void
-CheckAppend(size_t current, size_t count) {
+CheckSortedAppend(size_t current, size_t count) {
     constexpr auto kLimit =
         static_cast<size_t>(std::numeric_limits<int32_t>::max());
     if (current > kLimit || count > kLimit - current) {
@@ -290,7 +290,7 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
     size_t valid_values = 0;
     for (const auto& batch : input.batches) {
         const auto n = batch.values.size();
-        CheckAppend(total_values, n);
+        CheckSortedAppend(total_values, n);
         total_values += n;
         if (!batch.validity) {
             valid_values += n;
@@ -303,7 +303,7 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
     data_.reserve(valid_values);
     for (const auto& batch : input.batches) {
         const auto n = batch.values.size();
-        CheckAppend(total_num_rows_, n);
+        CheckSortedAppend(total_num_rows_, n);
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
@@ -346,7 +346,7 @@ SortedStringIndexBuilder::Build(
     const ScalarBuildInput<std::string_view>& input) && {
     for (const auto& batch : input.batches) {
         const auto n = batch.values.size();
-        CheckAppend(total_num_rows_, n);
+        CheckSortedAppend(total_num_rows_, n);
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
@@ -475,7 +475,7 @@ class StringArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
 };
 
 std::unique_ptr<SortedArrayIndexBuilder::Impl>
-MakeArrayImpl(DataType element_type) {
+MakeSortedArrayImpl(DataType element_type) {
     switch (element_type) {
         case DataType::BOOL:
             return std::make_unique<NumericArrayBuilderImpl<bool>>();
@@ -524,7 +524,7 @@ SortedArrayIndexBuilder::SortedArrayIndexBuilder(SortedBuildParams params)
                   "sorted ARRAY builder requires a concrete element type");
     }
     params_.field_type = DataType::ARRAY;
-    impl_ = MakeArrayImpl(params_.value_type);
+    impl_ = MakeSortedArrayImpl(params_.value_type);
 }
 
 SortedArrayIndexBuilder::~SortedArrayIndexBuilder() = default;
@@ -543,7 +543,7 @@ SortedArrayIndexBuilder::Build(const ScalarBuildInput<ArrayView>& input) && {
                           static_cast<int>(params_.value_type));
             }
         }
-        CheckAppend(total_num_rows_, n);
+        CheckSortedAppend(total_num_rows_, n);
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
@@ -667,12 +667,12 @@ RegisterSortedBuilder() {
     BuilderRegistry<ScalarBuildInput<T>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
             return MakeSortedBuilder<T, SortedIndexBuilder<T>>(
-                params, ParseBuildParams(params, CppDataType<T>(), false));
+                params, ParseSortedBuildParams(params, CppDataType<T>(), false));
         });
     return true;
 }
 
-const bool kRegistered =
+const bool kSortedRegistered =
     RegisterSortedBuilder<bool>() && RegisterSortedBuilder<int8_t>() &&
     RegisterSortedBuilder<int16_t>() && RegisterSortedBuilder<int32_t>() &&
     RegisterSortedBuilder<int64_t>() && RegisterSortedBuilder<float>() &&
@@ -683,7 +683,7 @@ const bool kStringRegistered = [] {
         families::kSort, [](const BuildParams& params) {
             return MakeSortedBuilder<std::string_view,
                                      SortedStringIndexBuilder>(
-                params, ParseBuildParams(params, DataType::VARCHAR, false));
+                params, ParseSortedBuildParams(params, DataType::VARCHAR, false));
         });
     return true;
 }();
@@ -691,7 +691,7 @@ const bool kStringRegistered = [] {
 const bool kArrayRegistered = [] {
     BuilderRegistry<ScalarBuildInput<ArrayView>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
-            auto parsed = ParseBuildParams(params, DataType::NONE, true);
+            auto parsed = ParseSortedBuildParams(params, DataType::NONE, true);
             if (parsed.value_type == DataType::NONE ||
                 parsed.value_type == DataType::ARRAY) {
                 ThrowInfo(DataTypeInvalid,

@@ -103,4 +103,8 @@ CollectionIndexMeta::ToString() {
     }
     return ss.str();
 }
+
+const IndexMetaPtr empty_index_meta = std::make_shared<CollectionIndexMeta>(
+    1024, std::map<FieldId, FieldIndexMeta>());
+
 }  // namespace milvus

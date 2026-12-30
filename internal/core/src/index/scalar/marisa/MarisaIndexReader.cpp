@@ -46,7 +46,7 @@ MarisaIndexStorage::Validate() const {
 namespace {
 
 size_t
-LookupKeyId(const MarisaIndexStorage& storage, std::string_view value) {
+LookupMarisaReaderKeyId(const MarisaIndexStorage& storage, std::string_view value) {
     marisa::Agent agent;
     agent.set_query(value.data(), value.size());
     if (!storage.trie->lookup(agent)) {
@@ -125,14 +125,14 @@ ReverseKey(const marisa::Trie& trie,
 }
 
 void
-AddUsageBytes(size_t& total, size_t value) {
+AddMarisaUsageBytes(size_t& total, size_t value) {
     AssertInfo(value <= std::numeric_limits<size_t>::max() - total,
                "marisa reader resource usage overflows size_t");
     total += value;
 }
 
 int64_t
-ToUsageBytes(size_t value) {
+ToMarisaUsageBytes(size_t value) {
     AssertInfo(
         value <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
         "marisa reader resource usage exceeds int64 capacity");
@@ -289,22 +289,22 @@ cachinglayer::ResourceUsage
 MarisaIndexStorage::CellByteSize() const {
     size_t bytes = sizeof(MarisaIndexStorage);
     if (json_exists) {
-        AddUsageBytes(bytes, sizeof(TargetBitmap));
-        AddUsageBytes(bytes, json_exists->size_in_bytes());
+        AddMarisaUsageBytes(bytes, sizeof(TargetBitmap));
+        AddMarisaUsageBytes(bytes, json_exists->size_in_bytes());
     }
     if (!mmap_owner) {
-        AddUsageBytes(bytes, trie->total_size());
+        AddMarisaUsageBytes(bytes, trie->total_size());
     }
     if (str_ids_owner) {
-        AddUsageBytes(bytes, str_ids_owner->capacity() * sizeof(int64_t));
+        AddMarisaUsageBytes(bytes, str_ids_owner->capacity() * sizeof(int64_t));
     }
     if (csr_index_owner) {
-        AddUsageBytes(bytes, csr_index_owner->capacity() * sizeof(uint32_t));
+        AddMarisaUsageBytes(bytes, csr_index_owner->capacity() * sizeof(uint32_t));
     }
     if (csr_offsets_owner) {
-        AddUsageBytes(bytes, csr_offsets_owner->capacity() * sizeof(uint32_t));
+        AddMarisaUsageBytes(bytes, csr_offsets_owner->capacity() * sizeof(uint32_t));
     }
-    return {ToUsageBytes(bytes), ToUsageBytes(file_backed_bytes)};
+    return {ToMarisaUsageBytes(bytes), ToMarisaUsageBytes(file_backed_bytes)};
 }
 
 TargetBitmap
@@ -314,7 +314,7 @@ MarisaIndexReader::In(size_t n, const std::string_view* values) const {
     const auto& storage = GetStorage();
     TargetBitmap result(storage->str_ids_size);
     for (size_t i = 0; i < n; ++i) {
-        const auto key_id = LookupKeyId(*storage, values[i]);
+        const auto key_id = LookupMarisaReaderKeyId(*storage, values[i]);
         if (key_id != MARISA_INVALID_KEY_ID) {
             SetRowsForKey(*storage, key_id, true, result);
         }
@@ -329,7 +329,7 @@ MarisaIndexReader::NotIn(size_t n, const std::string_view* values) const {
     const auto& storage = GetStorage();
     TargetBitmap result(storage->str_ids_size, true);
     for (size_t i = 0; i < n; ++i) {
-        const auto key_id = LookupKeyId(*storage, values[i]);
+        const auto key_id = LookupMarisaReaderKeyId(*storage, values[i]);
         if (key_id != MARISA_INVALID_KEY_ID) {
             SetRowsForKey(*storage, key_id, false, result);
         }

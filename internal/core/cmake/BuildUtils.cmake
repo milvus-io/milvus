@@ -226,16 +226,40 @@ MACRO(using_ccache_if_defined MILVUS_USE_CCACHE)
         find_program(CCACHE_FOUND ccache)
         if (CCACHE_FOUND)
             message(STATUS "Using ccache: ${CCACHE_FOUND}")
+            set(_ccache_extra_env "CCACHE_COMMENTS=1")
+            # Normalize workspace paths so CI jobs and git worktrees in different
+            # directories share the same ccache entries (unless overridden in env).
+            get_filename_component(_milvus_repo_root "${CMAKE_SOURCE_DIR}/../.." ABSOLUTE)
+            if (NOT DEFINED ENV{CCACHE_BASEDIR} OR "$ENV{CCACHE_BASEDIR}" STREQUAL "")
+                list(APPEND _ccache_extra_env "CCACHE_BASEDIR=${_milvus_repo_root}")
+            endif()
+            if (NOT DEFINED ENV{CCACHE_NOHASHDIR} OR "$ENV{CCACHE_NOHASHDIR}" STREQUAL "")
+                list(APPEND _ccache_extra_env "CCACHE_NOHASHDIR=1")
+            endif()
+            unset(_milvus_repo_root)
+            # In ccache >= 4.0, depend mode uses the compiler's -MD/-MF depfile
+            # directly instead of running a separate preprocessor (-E) pass on
+            # every cache miss, and enables direct-mode caching with PCH.
+            execute_process(
+                COMMAND "${CCACHE_FOUND}" --version
+                OUTPUT_VARIABLE _ccache_ver_out
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+            if (_ccache_ver_out MATCHES "ccache version ([4-9]|[1-9][0-9]+)\\.")
+                list(APPEND _ccache_extra_env "CCACHE_DEPEND=1")
+            endif()
             set(_ccache_launcher
-                "${CMAKE_COMMAND};-E;env;CCACHE_COMMENTS=1;${CCACHE_FOUND}")
+                "${CMAKE_COMMAND};-E;env;${_ccache_extra_env};${CCACHE_FOUND}")
             set(CMAKE_C_COMPILER_LAUNCHER "${_ccache_launcher}")
             set(CMAKE_CXX_COMPILER_LAUNCHER "${_ccache_launcher}")
 
             # PCH caching needs relaxed checks for state captured in the PCH.
             # Keep those settings separate so only PCH-enabled targets use them.
             set(MILVUS_PCH_CXX_COMPILER_LAUNCHER
-                "${CMAKE_COMMAND};-E;env;CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime;CCACHE_COMMENTS=1;${CCACHE_FOUND}")
+                "${CMAKE_COMMAND};-E;env;CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime;${_ccache_extra_env};${CCACHE_FOUND}")
             unset(_ccache_launcher)
+            unset(_ccache_extra_env)
+            unset(_ccache_ver_out)
         else()
             message(WARNING "ccache not found!")
         endif()

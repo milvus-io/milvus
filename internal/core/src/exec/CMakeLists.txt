@@ -13,11 +13,16 @@ add_source_at_current_directory_recursively()
 
 # Keep the generated unity composition platform-independent. CMake excludes
 # sources with per-architecture flags automatically, but only on architectures
-# where those flags are attached.
+# where those flags are attached. Also isolate the heaviest template-intensive
+# expression TUs so they compile in parallel on dedicated cores instead of
+# serializing inside a large unity batch.
 set_source_files_properties(
     expression/SimdFilter.cpp
     expression/SimdFilterAvx2.cpp
     expression/SimdFilterAvx512.cpp
+    expression/BinaryArithOpEvalRangeExpr.cpp
+    expression/UnaryExpr.cpp
+    expression/JsonContainsExpr.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 add_library(milvus_exec OBJECT ${SOURCE_FILES})

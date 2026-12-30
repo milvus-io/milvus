@@ -36,7 +36,7 @@ namespace milvus::index {
 namespace {
 
 void
-ValidateRowDomain(const Config& params) {
+ValidateTextRowDomain(const Config& params) {
     if (ReadRequiredNestedParam(params, "text builder")) {
         ThrowInfo(DataTypeInvalid,
                   "text indexes support only the row coordinate domain");
@@ -44,7 +44,7 @@ ValidateRowDomain(const Config& params) {
 }
 
 int64_t
-ParseIntegral(const Config& params,
+ParseTextIntegral(const Config& params,
               std::string_view key,
               int64_t fallback,
               bool required) {
@@ -102,11 +102,11 @@ ParseIntegral(const Config& params,
 }
 
 TextIndexBuildParams
-ParseBuildParams(const Config& params) {
+ParseTextBuildParams(const Config& params) {
     if (!params.is_object()) {
         ThrowInfo(DataTypeInvalid, "text builder parameters must be an object");
     }
-    ValidateRowDomain(params);
+    ValidateTextRowDomain(params);
 
     TextIndexBuildParams result;
     const auto field_type =
@@ -130,7 +130,7 @@ ParseBuildParams(const Config& params) {
     result.unique_id = ReadStringParam(params, "unique_id", {}, "text");
     result.field_name = ReadStringParam(params, "field_name", {}, "text");
     if (result.field_name.empty() && params.contains(FIELD_ID)) {
-        const auto field_id = ParseIntegral(params, FIELD_ID, 0, true);
+        const auto field_id = ParseTextIntegral(params, FIELD_ID, 0, true);
         if (field_id < 0) {
             ThrowInfo(DataTypeInvalid, "text field_id must be non-negative");
         }
@@ -154,9 +154,9 @@ ParseBuildParams(const Config& params) {
     result.local_dir = ReadStringParam(params, "local_dir", {}, "text");
 
     const auto scalar_version =
-        ParseIntegral(params, SCALAR_INDEX_ENGINE_VERSION, 2, false);
+        ParseTextIntegral(params, SCALAR_INDEX_ENGINE_VERSION, 2, false);
     const auto configured_tantivy =
-        ParseIntegral(params, TANTIVY_INDEX_VERSION, 0, false);
+        ParseTextIntegral(params, TANTIVY_INDEX_VERSION, 0, false);
     if (scalar_version < 0 || configured_tantivy < 0 ||
         configured_tantivy > std::numeric_limits<uint32_t>::max()) {
         ThrowInfo(DataTypeInvalid,
@@ -212,7 +212,7 @@ NormalizeAndValidate(TextIndexBuildParams& params) {
 }
 
 void
-CheckAppend(size_t current, size_t added) {
+CheckTextAppend(size_t current, size_t added) {
     constexpr size_t kMaxCount = std::numeric_limits<uint32_t>::max();
     if (added > std::numeric_limits<size_t>::max() - current ||
         current > kMaxCount || added > kMaxCount - current) {
@@ -258,7 +258,7 @@ void
 TextIndexBuilder::AddBatch(const ScalarBuildBatch<std::string_view>& batch) {
     AssertInfo(engine_ != nullptr, "text builder has no writer");
     const auto n = batch.values.size();
-    CheckAppend(count_, n);
+    CheckTextAppend(count_, n);
 
     static const std::string empty;
     std::string scratch;
@@ -287,7 +287,7 @@ TextIndexBuilder::AddNullDocuments(size_t count) {
     if (count == 0) {
         return;
     }
-    CheckAppend(count_, count);
+    CheckTextAppend(count_, count);
 
     static const std::string empty;
     null_offsets_.reserve(null_offsets_.size() + count);
@@ -360,7 +360,7 @@ TextIndexBuilder::Finish(size_t expected_rows) && {
 
 std::unique_ptr<TextIndexBuilder>
 CreateTextIndexBuilder(const BuildParams& params) {
-    return std::make_unique<TextIndexBuilder>(ParseBuildParams(params));
+    return std::make_unique<TextIndexBuilder>(ParseTextBuildParams(params));
 }
 
 namespace {
@@ -369,7 +369,7 @@ namespace {
 const bool kTextBuilderRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kText, [](const BuildParams& params) {
-            return std::make_unique<TextIndexBuilder>(ParseBuildParams(params));
+            return std::make_unique<TextIndexBuilder>(ParseTextBuildParams(params));
         });
     return true;
 }();

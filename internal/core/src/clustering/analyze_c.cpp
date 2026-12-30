@@ -34,13 +34,12 @@
 #include "storage/loon_ffi/util.h"
 #include "type_c.h"
 
-using namespace milvus;
-
 CStatus
 Analyze(CAnalyze* res_analyze,
         const uint8_t* serialized_analyze_info,
         const uint64_t len,
         const CPluginContext* plugin_context) {
+    using namespace milvus;
     SCOPE_CGO_CALL_METRIC();
 
     try {
@@ -119,6 +118,7 @@ Analyze(CAnalyze* res_analyze,
 
 CStatus
 DeleteAnalyze(CAnalyze analyze) {
+    using namespace milvus;
     SCOPE_CGO_CALL_METRIC();
 
     auto status = CStatus();
@@ -144,6 +144,7 @@ GetAnalyzeResultMeta(CAnalyze analyze,
                      int64_t* centroid_file_size,
                      void* id_mapping_paths,
                      int64_t* id_mapping_sizes) {
+    using namespace milvus;
     SCOPE_CGO_CALL_METRIC();
 
     auto status = CStatus();

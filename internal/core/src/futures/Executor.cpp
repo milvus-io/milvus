@@ -37,23 +37,23 @@ class SearchFanoutTaskMetrics final
  public:
     void
     taskEnqueued(const folly::ThreadPoolExecutor::TaskInfo&) noexcept override {
-        monitor::internal_storage_pool_task_submitted_total_search_fanout
+        milvus::monitor::internal_storage_pool_task_submitted_total_search_fanout
             .Increment();
     }
 
     void
     taskDequeued(const folly::ThreadPoolExecutor::DequeuedTaskInfo&
                      task) noexcept override {
-        monitor::internal_storage_pool_queue_duration_seconds_search_fanout
+        milvus::monitor::internal_storage_pool_queue_duration_seconds_search_fanout
             .Observe(std::chrono::duration<double>(task.waitTime).count());
     }
 
     void
     taskProcessed(const folly::ThreadPoolExecutor::ProcessedTaskInfo&
                       task) noexcept override {
-        monitor::internal_storage_pool_execute_duration_seconds_search_fanout
+        milvus::monitor::internal_storage_pool_execute_duration_seconds_search_fanout
             .Observe(std::chrono::duration<double>(task.runTime).count());
-        monitor::internal_storage_pool_task_completed_total_search_fanout
+        milvus::monitor::internal_storage_pool_task_completed_total_search_fanout
             .Increment();
     }
 };
@@ -78,7 +78,8 @@ getSearchFanoutCPUExecutor() {
                      drain_and_delete);
         executor->setThreadDeathTimeout(std::chrono::seconds(2));
         executor->addTaskObserver(std::make_unique<SearchFanoutTaskMetrics>());
-        monitor::internal_storage_pool_capacity_search_fanout.Set(threads);
+        milvus::monitor::internal_storage_pool_capacity_search_fanout.Set(
+            threads);
         return executor;
     }();
     // Stop sampling before draining and destroying the executor.
@@ -87,12 +88,15 @@ getSearchFanoutCPUExecutor() {
         sampler->addFunction(
             [pool = executor.get()] {
                 const auto stats = pool->getPoolStats();
-                monitor::internal_storage_pool_active_threads_search_fanout.Set(
-                    stats.activeThreadCount);
-                monitor::internal_storage_pool_idle_threads_search_fanout.Set(
-                    stats.idleThreadCount);
-                monitor::internal_storage_pool_queue_depth_search_fanout.Set(
-                    stats.pendingTaskCount);
+                milvus::monitor::
+                    internal_storage_pool_active_threads_search_fanout.Set(
+                        stats.activeThreadCount);
+                milvus::monitor::
+                    internal_storage_pool_idle_threads_search_fanout.Set(
+                        stats.idleThreadCount);
+                milvus::monitor::
+                    internal_storage_pool_queue_depth_search_fanout.Set(
+                        stats.pendingTaskCount);
             },
             std::chrono::seconds(2),
             "search_fanout_metrics",
@@ -113,7 +117,7 @@ setSearchFanoutThreadNum(int threads) {
     static std::mutex resize_mutex;
     std::lock_guard lock(resize_mutex);
     getSearchFanoutCPUExecutor()->setNumThreads(threads);
-    monitor::internal_storage_pool_capacity_search_fanout.Set(threads);
+    milvus::monitor::internal_storage_pool_capacity_search_fanout.Set(threads);
     LOG_INFO("set search fanout thread count: {}", threads);
 }
 
