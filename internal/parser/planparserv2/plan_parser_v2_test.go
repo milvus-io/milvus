@@ -4788,6 +4788,57 @@ func TestNormalizeNestedEmptyArrayMembership(t *testing.T) {
 	}
 }
 
+func TestNormalizePreservesTemplateRedaction(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+	cases := []struct {
+		name     string
+		expr     string
+		template string
+		values   map[string]*schemapb.TemplateValue
+		secret   string
+	}{
+		{
+			name:     "mixed JSON membership",
+			expr:     `JSONField["a"] in {s}`,
+			template: "s",
+			values: map[string]*schemapb.TemplateValue{
+				"s": generateTemplateValue(schemapb.DataType_Array,
+					generateTemplateArrayValue(schemapb.DataType_JSON, [][]byte{generateJSONData(int64(1)), generateJSONData("template-secret")})),
+			},
+			secret: "template-secret",
+		},
+		{
+			name:     "array membership",
+			expr:     `ArrayField in {t}`,
+			template: "t",
+			values: map[string]*schemapb.TemplateValue{
+				"t": generateTemplateValue(schemapb.DataType_Array,
+					generateTemplateArrayValue(schemapb.DataType_Array, []*schemapb.TemplateArrayValue{
+						generateTemplateArrayValue(schemapb.DataType_Int64, []int64{424242, 1}),
+						generateTemplateArrayValue(schemapb.DataType_Int64, []int64{424243, 2}),
+					})),
+			},
+			secret: "424242",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bound *planpb.Expr
+			_, err := CreateRetrievePlanArgs(helper, tc.expr, tc.values, &ParserVisitorArgs{
+				OnParsedExpr: func(expr *planpb.Expr) { bound = proto.Clone(expr).(*planpb.Expr) },
+			})
+			require.NoError(t, err)
+			require.NotNil(t, bound)
+			normalized := normalization.Normalize(bound)
+			plan := &planpb.PlanNode{Node: &planpb.PlanNode_Predicates{Predicates: normalized}}
+			require.Contains(t, plan.String(), tc.secret, "precondition: normalized plan holds the template value")
+			redacted := RedactPlanForLog(plan).String()
+			require.NotContains(t, redacted, tc.secret)
+			require.Contains(t, redacted, "<template "+tc.template+" elided")
+		})
+	}
+}
+
 func TestExpr_StructSubFieldRowFilterRejections(t *testing.T) {
 	helper := newStructRowFilterSchema(t)
 
