@@ -689,7 +689,6 @@ func (s *dispatchSuite) waitForMix(ctx context.Context, verify func(), ready fun
 }
 
 func (s *pipelineSuite) TestPublicPKSegmentIndex() {
-	s.T().Skip("https://github.com/milvus-io/milvus/issues/57189 - verify public index selection after system PK load")
 	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
 	defer cancel()
 	table := s.newPipeline(ctx, false)

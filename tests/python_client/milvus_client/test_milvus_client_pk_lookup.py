@@ -371,9 +371,6 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         check_replacement()
 
     @pytest.mark.tags(CaseLabel.L3)
-    @pytest.mark.skip(
-        reason="https://github.com/milvus-io/milvus/issues/57568 - BM25 QueryView stalls after rapid flushes"
-    )
     def test_pk_lookup_bm25_rapid_refresh(self):
         """Run on StorageV3 with auto PK readiness and the Proxy management endpoint."""
         from common import common_func as cf
