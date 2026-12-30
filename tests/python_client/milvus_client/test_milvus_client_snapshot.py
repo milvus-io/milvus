@@ -125,7 +125,9 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
             base_path = cls._snapshot_uri_object_key(manifest_ref["base_path"], bucket).rstrip("/")
             ver = int(manifest_ref["ver"])
             assert base_path and ver > 0, manifest_ref
-            packed_manifests[int(item["segment_id"])] = (base_path, ver)
+            seg_id = int(item["segment_id"])
+            assert seg_id not in packed_manifests, f"Duplicate storage manifest mapping for segment {seg_id}"
+            packed_manifests[seg_id] = (base_path, ver)
 
         definitions = {int(idx["indexID"]): idx for idx in metadata.get("indexes", [])}
         # ResolveManifestIndexFiles accounts for all explicit builds before consulting any pinned manifest.
@@ -2445,11 +2447,12 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
         manifest_list = metadata.get("manifest_list") or []
         assert manifest_list, f"Snapshot metadata {metadata_key} has no segment manifests: {metadata}"
-        packed_manifests = {}
+        has_packed_manifest = {}
         for item in metadata.get("storagev2_manifest_list") or []:
+            seg_id = int(item["segment_id"])
+            assert seg_id not in has_packed_manifest, f"Duplicate storage manifest mapping for segment {seg_id}"
             manifest_ref = json.loads(item["manifest"])
-            if manifest_ref.get("base_path") and int(manifest_ref.get("ver", 0)) > 0:
-                packed_manifests[int(item["segment_id"])] = manifest_ref
+            has_packed_manifest[seg_id] = bool(manifest_ref.get("base_path")) and int(manifest_ref.get("ver", 0)) > 0
 
         stats_records = []
         for raw_path in manifest_list:
@@ -2469,7 +2472,7 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
                     "num_of_rows": int(rec["num_of_rows"]),
                     "storage_version": int(rec.get("storage_version", 0)),
                     "binlog_files": rec.get("binlog_files") or [],
-                    "has_packed_manifest": seg_id in packed_manifests,
+                    "has_packed_manifest": has_packed_manifest.get(seg_id, False),
                     **cls._decode_segment_statistics_proto(stats_bytes),
                 }
             )

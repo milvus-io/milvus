@@ -487,10 +487,11 @@ class TestSnapshotOperations(TestBase):
         files_root, collection_id = f"{anchor[1]}/files", anchor[2]
         fields = {field["name"]: int(field.get("fieldID", 0)) for field in metadata["collection"]["schema"]["fields"]}
         definitions = {idx["index_name"]: int(idx["indexID"]) for idx in metadata["indexes"]}
-        manifests = {
-            int(item["segment_id"]): json.loads(item["manifest"])
-            for item in metadata.get("storagev2_manifest_list") or []
-        }
+        manifests = {}
+        for item in metadata.get("storagev2_manifest_list") or []:
+            seg_id = int(item["segment_id"])
+            assert seg_id not in manifests, f"Duplicate storage manifest mapping for segment {seg_id}"
+            manifests[seg_id] = json.loads(item["manifest"])
         expected = {"idx_vec": "vector", "idx_bm25": "sparse_bm25", "idx_meta_cat": "meta", "idx_meta_score": "meta"}
         verified = set()
         text_key = f"text_index.{fields['doc_text']}"
