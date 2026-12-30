@@ -249,6 +249,26 @@ TEST(JsonPathIndexCacheTest,
     CheckCachedStringProjection("MarisaVarchar", true);
 }
 
+// Strings shorter than min_gram have no postings but remain valid for LIKE.
+TEST(JsonPathIndexCacheTest, NgramPreservesShortStringValidity) {
+    const auto& backend = ScalarReaderBackends().Get<JsonProjectedString>(
+        "NgramJsonVarcharMin2Max4Heap");
+    using State = JsonProjectedStringState;
+    ScalarTestData<JsonProjectedString> data(
+        {{"", State::Value}, {"x", State::Value}, {"", State::NoValue}});
+    data.validity_present = false;
+    const ScalarTestInput<JsonProjectedString> input(data);
+    const BackendCaseMetadata metadata{.row_count = data.values.size()};
+    auto artifact = backend.Build(input.View(), metadata);
+    auto reader = OpenV3(backend, SerializeV3(*artifact), metadata);
+    const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+    ASSERT_NE(json, nullptr);
+    auto path = json->Resolve("/a", JsonCastType::FromString("VARCHAR"));
+    const auto* nulls = dynamic_cast<const INullReader*>(path.get());
+    ASSERT_NE(nulls, nullptr);
+    ExpectHits(nulls->IsNotNull(), data.values.size(), {0, 1});
+}
+
 TEST(JsonPathIndexCacheTest, NgramStorageLoadsExistenceWithRequestContext) {
     CheckCachedStringProjection("NgramVarcharMin2Max4Heap");
 }

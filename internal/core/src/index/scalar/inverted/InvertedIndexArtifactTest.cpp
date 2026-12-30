@@ -350,6 +350,18 @@ TEST(InvertedIndexArtifactTest,
     }
 }
 
+// Only JSON scalar projections infer invalidity from missing postings.
+TEST(InvertedIndexArtifactTest, PlainScalarUsesPersistedNullOffsets) {
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("InvertedInt64");
+    auto artifact = BuildInverted(backend, true);
+    auto files = SerializeV1V2(*artifact);
+    ASSERT_EQ(files.entries.erase(INDEX_NULL_OFFSET), 1);
+    auto reader = OpenV1V2(backend, files);
+    const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+    ASSERT_NE(nulls, nullptr);
+    ExpectHits(nulls->IsNotNull(), 4, {0, 1, 2, 3});
+}
+
 TEST(InvertedIndexArtifactTest, MissingFileInventoryIsRejected) {
     const auto& backend =
         ScalarReaderBackends().Get<int64_t>("InvertedInt64NonNull");

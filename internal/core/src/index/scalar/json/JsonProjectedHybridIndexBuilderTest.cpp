@@ -378,6 +378,106 @@ TEST(JsonProjectedHybridIndexBuilderTest,
         "z");
 }
 
+// Old writers left empty documents for failed casts but recorded no null
+// offsets when every parent JSON document was valid.
+template <typename T>
+void
+CheckLegacyScalarProjection(const char* backend_name,
+                            const char* cast,
+                            const std::vector<std::string>& raw,
+                            T key,
+                            const char* cast_function = nullptr) {
+    const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
+    Config params = {{JSON_PATH, "/a"},
+                     {JSON_CAST_TYPE, cast},
+                     {FIELD_ID, 101},
+                     {SCALAR_INDEX_ENGINE_VERSION, 3}};
+    if (cast_function) {
+        params[JSON_CAST_FUNCTION] = cast_function;
+    }
+    const auto adapted = AdaptIndexType({.index_type = INVERTED_INDEX_TYPE,
+                                         .field_type = DataType::JSON,
+                                         .params = params});
+    auto materializer = indexbuilder::MakeScalarBuildInputMaterializer(
+        DataType::JSON,
+        backend.ExpectedValueType(),
+        raw.size(),
+        adapted.family,
+        adapted.params);
+    materializer->Add(RawJsonFieldData(raw));
+    auto artifact = std::move(*materializer).Build();
+    const BackendCaseMetadata metadata{.row_count = raw.size()};
+    for (const bool packed : {false, true}) {
+        for (const bool sidecar : {true, false}) {
+            if (packed && !sidecar) {
+                continue;
+            }
+            SCOPED_TRACE(::testing::Message()
+                         << cast << " packed=" << packed
+                         << " sidecar=" << sidecar);
+            auto files = packed ? SerializeV3(*artifact)
+                                : SerializeV1V2(*artifact);
+            ASSERT_EQ(files.entries.erase(INDEX_NULL_OFFSET), 1);
+            if (packed) {
+                files.metadata[HAS_NULL] = false;
+            } else if (!sidecar) {
+                ASSERT_EQ(files.entries.erase(INDEX_NON_EXIST_OFFSET_FILE_NAME),
+                          1);
+            }
+            auto reader = packed ? OpenV3(backend, files, metadata)
+                                 : OpenV1V2(backend, files, metadata);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_EQ(json != nullptr, sidecar);
+            if (json) {
+                ExpectHits(json->Exists("/a"), raw.size(), {0, 1, 2});
+            }
+            auto resolved =
+                json ? json->Resolve("/a", JsonCastType::FromString(cast))
+                     : JsonResolvedReader::Borrowed(reader.get());
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<T>*>(resolved.get());
+            const auto* nulls = dynamic_cast<const INullReader*>(resolved.get());
+            ASSERT_NE(pred, nullptr);
+            ASSERT_NE(nulls, nullptr);
+            ExpectHits(nulls->IsNotNull(), raw.size(), {0, 1});
+            ExpectHits(pred->In(1, &key), raw.size(), {0});
+            ExpectHits(pred->NotIn(1, &key), raw.size(), {1});
+        }
+    }
+}
+
+// Each projection has two comparable values, a failed cast, a missing path
+// and a JSON null, including values easily mistaken for empty documents.
+TEST(JsonProjectedInvertedTest, LegacyScalarCastBoundaries) {
+    CheckLegacyScalarProjection("JsonProjectedInvertedBool",
+                                "BOOL",
+                                {R"({"a":false})",
+                                 R"({"a":true})",
+                                 R"({"a":0})",
+                                 "{}",
+                                 R"({"a":null})"},
+                                false);
+    CheckLegacyScalarProjection("JsonProjectedInvertedVarchar",
+                                "VARCHAR",
+                                {R"({"a":""})",
+                                 R"({"a":"x"})",
+                                 R"({"a":1})",
+                                 "{}",
+                                 R"({"a":null})"},
+                                std::string_view{""});
+    CheckLegacyScalarProjection("JsonProjectedInvertedDouble",
+                                "DOUBLE",
+                                {R"({"a":"2.5"})",
+                                 R"({"a":0})",
+                                 R"({"a":"x"})",
+                                 "{}",
+                                 R"({"a":null})"},
+                                2.5,
+                                "STRING_TO_DOUBLE");
+}
+
+// A valid empty array contributes no postings but still participates in NOT.
 TEST(JsonProjectedHybridIndexBuilderTest,
      InvertedArrayProjectionRemainsSupported) {
     const std::vector<std::string> raw{R"({"a":[false,1,"a"]})", R"({"a":[]})"};
@@ -414,6 +514,12 @@ TEST(JsonProjectedHybridIndexBuilderTest,
             OpenV3(backend, SerializeV3(*artifact), {.row_count = raw.size()});
         ASSERT_NE(reader, nullptr);
         EXPECT_EQ(reader->Count(), raw.size());
+        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        auto resolved = json->Resolve("/a", JsonCastType::FromString(cast));
+        const auto* nulls = dynamic_cast<const INullReader*>(resolved.get());
+        ASSERT_NE(nulls, nullptr);
+        ExpectHits(nulls->IsNotNull(), raw.size(), {0, 1});
     }
 }
 
