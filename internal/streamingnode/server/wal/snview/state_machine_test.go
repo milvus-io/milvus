@@ -1515,3 +1515,42 @@ func TestPreparationPrioritySurvivesDuplicateAndRecovery(t *testing.T) {
 		require.Equal(t, priority, recovered.Meta().GetControl().GetPreparationPriority())
 	}
 }
+
+func TestRecoveryExplicitCommandFailure(t *testing.T) {
+	for _, command := range []qviews.QueryViewState{qviews.QueryViewStatePreparing, qviews.QueryViewStateUp} {
+		sm := newRecoveringSM()
+		sm.OnCoordStateDelivered(command)
+		if command == qviews.QueryViewStateUp {
+			assertReportState(t, sm, qviews.QueryViewStateUp)
+			require.False(t, sm.waitingRecoveringCommand)
+			sm.OnUnrecoverable()
+			assertNoReport(t, sm)
+		} else {
+			assertNoReport(t, sm)
+			require.True(t, sm.waitingRecoveringCommand)
+			sm.OnUnrecoverable()
+			assertReportState(t, sm, qviews.QueryViewStateUnrecoverable)
+		}
+		assertNoPersist(t, sm)
+		require.False(t, sm.waitingRecoveringCommand)
+
+		sm = newRecoveringSM()
+		sm.OnUnrecoverable()
+		assertNoReport(t, sm)
+		sm.OnCoordStateDelivered(command)
+		assertReportState(t, sm, qviews.QueryViewStateUnrecoverable)
+		assertNoPersist(t, sm)
+		require.False(t, sm.waitingRecoveringCommand)
+	}
+	for _, next := range []qviews.QueryViewState{qviews.QueryViewStateUp, qviews.QueryViewStateDown, qviews.QueryViewStateDropped} {
+		sm := newRecoveringSM()
+		sm.OnCoordStateDelivered(qviews.QueryViewStatePreparing)
+		require.True(t, sm.waitingRecoveringCommand)
+		if next == qviews.QueryViewStateUp {
+			sm.OnRecoveringDone()
+		} else {
+			sm.OnCoordStateDelivered(next)
+		}
+		require.False(t, sm.waitingRecoveringCommand)
+	}
+}

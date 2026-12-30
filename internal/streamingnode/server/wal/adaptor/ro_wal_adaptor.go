@@ -313,7 +313,7 @@ func (w *roWALAdaptorImpl) nextReplicaRequest(ctx context.Context, nextFeedback 
 		wait, cancel := context.WithDeadline(ctx, *nextFeedback)
 		req, err := w.follower.nextRequest(wait, w.replicaBuffer)
 		cancel()
-		if err == nil || ctx.Err() != nil {
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return req, err
 		}
 	}

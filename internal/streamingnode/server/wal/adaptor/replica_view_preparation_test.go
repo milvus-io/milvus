@@ -1369,3 +1369,243 @@ func TestWriterReplayedPreparingKeepsCommittedUpPublished(t *testing.T) {
 		require.Equal(t, 1, commits)
 	})
 }
+
+// Exercise the real publisher and local handler with manually completed
+// resource releases. synctest.Wait separates commands from their continuations.
+func newSeedControl(t *testing.T, recovered, durable []*viewpb.QueryViewOfShard) (*writerViewControl, *queryShutdownTestResMgr, <-chan snview.ReleaseResource, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	res := newQueryShutdownTestResMgr(nil)
+	views := snview.RecoverPChannelSNQueryViewHandler(t.Context(), "p", nil, res, recovered)
+	t.Cleanup(views.CloseForHandoff)
+	releases := holdReplicaRelease(t)
+	local := &roWALAdaptorImpl{readViews: views, follower: newFollower("p", views, recovered)}
+	p := replica.NewPublisher(nil)
+	t.Cleanup(p.Close)
+	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1}, true)
+	catalog := streamingnode.NewCataLog(nil)
+	var deletes, downs atomic.Int32
+	commit := mockey.Mock(mockey.GetMethod(catalog, "CommitReplicaQueryView")).To(func(_ context.Context, _ *streamingpb.WALReplicaTopology, v *viewpb.QueryViewOfShard) error {
+		if v.Meta.State != viewpb.QueryViewState_QueryViewStateUp {
+			deletes.Add(1)
+		}
+		return nil
+	}).Build()
+	t.Cleanup(func() { commit.UnPatch() })
+	var publish func(*replica.Publisher, *viewpb.QueryViewOfShard, viewpb.QueryViewState)
+	patch := mockey.Mock((*replica.Publisher).PublishView).Origin(&publish).To(func(p *replica.Publisher, v *viewpb.QueryViewOfShard, state viewpb.QueryViewState) {
+		if state == viewpb.QueryViewState_QueryViewStateDown {
+			downs.Add(1)
+		}
+		publish(p, v, state)
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+	h := newWriterViewControl(t.Context(), local, p, durable, catalog)
+	t.Cleanup(h.Stop)
+	return h, res, releases, &deletes, &downs
+}
+
+func TestSeedRebuildRetiringInstance(t *testing.T) {
+	for _, scenario := range []string{"down", "dropping", "pendingDown", "coordDown", "coordDropped", "replayUp"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				old := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+				view := proto.CloneOf(old)
+				view.Meta.Version.DataVersion.StreamingVersion++
+				view.Meta.MinimumHandoffDataVersion = proto.CloneOf(view.Meta.Version.DataVersion)
+				key := viewKey(view)
+				durable := []*viewpb.QueryViewOfShard{old, view}
+				h, res, releases, deletes, downs := newSeedControl(t, durable, durable)
+				views := h.readSide.readViews
+				for _, v := range durable {
+					load, ok := res.getAcquired(viewKey(v))
+					require.True(t, ok)
+					load.OnReady()
+				}
+				var active *snview.QueryViewLease
+				if scenario == "pendingDown" {
+					var err error
+					active, err = views.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
+					require.NoError(t, err)
+				}
+				retire := proto.CloneOf(view)
+				retire.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+				if scenario == "dropping" {
+					retire.Meta.State = viewpb.QueryViewState_QueryViewStateDropped
+				}
+				views.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(retire)}})
+				h.seed("p", durable)
+				synctest.Wait()
+				checkFence := func() {
+					t.Helper()
+					lease, err := views.AcquireUpViewForPlanning(ctx, time.Time{}, time.Now(), key.ShardID, nil, snview.PlanningOptions{})
+					require.Nil(t, lease)
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Zero(t, deletes.Load())
+					require.Zero(t, downs.Load())
+				}
+				checkFence()
+				if active != nil {
+					require.Empty(t, releases)
+					active.Release()
+				}
+				require.Len(t, releases, 1)
+				drop := <-releases
+				require.Equal(t, key, drop.Key)
+				f := &replicaPreparationTest{t: t, ctx: ctx, control: h, template: view, key: key}
+				if scenario == "replayUp" {
+					f.reports = f.push(qviews.QueryViewStateUp)
+				}
+				if scenario == "coordDropped" {
+					f.reports = f.push(qviews.QueryViewStateDropped)
+				}
+				drop.OnDropped()
+				synctest.Wait()
+				if scenario == "coordDropped" {
+					f.expectReport(qviews.QueryViewStateDropped)
+					require.EqualValues(t, 1, deletes.Load())
+					require.Empty(t, h.operations)
+					return
+				}
+				checkFence()
+				fresh, ok := res.getAcquired(key)
+				require.True(t, ok)
+				if scenario == "coordDown" {
+					f.reports = f.push(qviews.QueryViewStateDown)
+					synctest.Wait()
+					f.expectReport(qviews.QueryViewStateDown)
+					fresh.OnReady()
+					synctest.Wait()
+					require.EqualValues(t, 1, deletes.Load())
+					require.Empty(t, h.operations)
+					lease, err := views.AcquireLatestUpView(ctx, key.ShardID)
+					require.NoError(t, err)
+					require.Equal(t, viewKey(old).QueryViewVersion, lease.Version)
+					lease.Release()
+					return
+				}
+				fresh.OnReady()
+				synctest.Wait()
+				if scenario == "replayUp" {
+					f.expectReport(qviews.QueryViewStateUp)
+				}
+				require.Empty(t, h.operations)
+				require.True(t, h.up[key])
+				require.Zero(t, deletes.Load())
+				require.Zero(t, downs.Load())
+				lease, err := views.AcquireLatestUpView(ctx, key.ShardID)
+				require.NoError(t, err)
+				require.Equal(t, key.QueryViewVersion, lease.Version)
+				lease.Release()
+			})
+		})
+	}
+}
+
+func TestSeedOrphanRejectsConflictingReplay(t *testing.T) {
+	for _, command := range []qviews.QueryViewState{qviews.QueryViewStatePreparing, qviews.QueryViewStateUp} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			h, res, releases, deletes, downs := newSeedControl(t, nil, nil)
+			v := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStatePreparing)
+			require.NoError(t, h.readSide.follower.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v}}, true))
+			h.seed("p", nil)
+			require.Len(t, releases, 1)
+			drop := <-releases
+			f := &replicaPreparationTest{t: t, ctx: ctx, control: h, template: v, key: viewKey(v)}
+			f.reports = f.push(command)
+			require.Len(t, f.reports, 1)
+			f.expectReport(qviews.QueryViewStateUnrecoverable)
+			drop.OnDropped()
+			// Replay immediately, even before the cleanup worker consumes Dropped.
+			for range 2 {
+				f.key = viewKey(v)
+				f.reports = f.push(qviews.QueryViewStatePreparing)
+				load, ok := res.getAcquired(f.key)
+				require.True(t, ok)
+				load.OnReady()
+				synctest.Wait()
+				f.expectReport(qviews.QueryViewStateReady)
+				require.Empty(t, h.seedCleanups)
+				require.Empty(t, h.authoritativeRetired)
+				require.Empty(t, h.up)
+				v.Meta.Version.QueryVersion++
+			}
+			require.Zero(t, deletes.Load())
+			require.Zero(t, downs.Load())
+		})
+	}
+}
+
+func TestSeedRecoveryFailureRetainsDurableUp(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			v := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+			durable := []*viewpb.QueryViewOfShard{v}
+			h, res, _, deletes, downs := newSeedControl(t, durable, durable)
+			load, ok := res.getAcquired(viewKey(v))
+			require.True(t, ok)
+			if failFirst {
+				load.OnUnrecoverable()
+			}
+			h.seed("p", durable)
+			if !failFirst {
+				load.OnUnrecoverable()
+			}
+			synctest.Wait()
+			require.Empty(t, h.operations)
+			require.True(t, h.up[viewKey(v)])
+			require.Zero(t, deletes.Load())
+			require.Zero(t, downs.Load())
+		})
+	}
+}
+
+func TestWriterRetiredReplayWaitsForActiveLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+		durable := []*viewpb.QueryViewOfShard{v}
+		h, res, releases, deletes, _ := newSeedControl(t, durable, durable)
+		f := &replicaPreparationTest{t: t, ctx: t.Context(), control: h, template: v, key: viewKey(v)}
+		load, ok := res.getAcquired(f.key)
+		require.True(t, ok)
+		load.OnReady()
+		active, err := h.readSide.readViews.AcquireLatestUpView(t.Context(), f.key.ShardID)
+		require.NoError(t, err)
+		v.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+		obsolete := f.push(qviews.QueryViewStateDown)
+		v.Meta.Control = nil
+		f.reports = f.push(qviews.QueryViewStateUp)
+		synctest.Wait()
+		require.Empty(t, obsolete)
+		require.Empty(t, f.reports)
+		require.Zero(t, deletes.Load())
+		require.Empty(t, releases)
+		active.Release()
+		synctest.Wait()
+		f.expectReport(qviews.QueryViewStateDown)
+		require.EqualValues(t, 1, deletes.Load())
+		f.reports = f.push(qviews.QueryViewStateDropped)
+		(<-releases).OnDropped()
+		synctest.Wait()
+		f.expectReport(qviews.QueryViewStateDropped)
+		require.Empty(t, h.authoritativeRetired)
+		require.EqualValues(t, 1, deletes.Load())
+	})
+}
+
+func TestSeedClearsStaleReaderFence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, releases, deletes, _ := newSeedControl(t, nil, nil)
+		view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+		require.NoError(t, h.readSide.follower.apply(t.Context(), &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{view}}, true))
+		h.seed("p", nil)
+		(<-releases).OnDropped()
+		synctest.Wait()
+		require.Empty(t, h.seedCleanups)
+		require.Zero(t, deletes.Load())
+		_, err := h.readSide.readViews.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Now(), viewKey(view).ShardID, nil, snview.PlanningOptions{})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+	})
+}

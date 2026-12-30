@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -1076,4 +1077,148 @@ func TestStopFollowingDrainsFollowerContinuation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("stopFollowing did not complete after follower continuation finished")
 	}
+}
+
+// Hold the asynchronous release callback, never the shard lock.
+func holdReplicaRelease(t *testing.T) <-chan snview.ReleaseResource {
+	t.Helper()
+	releases := make(chan snview.ReleaseResource, 4)
+	patch := mockey.Mock((*queryShutdownTestResMgr).Release).To(func(_ *queryShutdownTestResMgr, req snview.ReleaseResource) {
+		releases <- req
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+	return releases
+}
+
+func TestReplicaFollowerReplacesWatchAfterTeardown(t *testing.T) {
+	const (
+		preparing = viewpb.QueryViewState_QueryViewStatePreparing
+		ready     = viewpb.QueryViewState_QueryViewStateReady
+		up        = viewpb.QueryViewState_QueryViewStateUp
+		dropped   = viewpb.QueryViewState_QueryViewStateDropped
+	)
+	for _, tc := range []struct {
+		name      string
+		blockDrop bool
+		target    viewpb.QueryViewState
+	}{{"dropping", false, up}, {"down", true, up}, {"preparing", false, preparing}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				res := newQueryShutdownTestResMgr(nil)
+				views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+				t.Cleanup(views.CloseForHandoff)
+				releases := holdReplicaRelease(t)
+				f := newFollower("p", views, nil)
+				p := replica.NewPublisher(nil)
+				defer p.Close()
+				p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+				view := newQueryShutdownTestView("p_1v0", 10, preparing)
+				key := viewKey(view)
+				p.PublishView(view, preparing)
+				old, initial, err := p.Subscribe(2)
+				require.NoError(t, err)
+				require.NoError(t, f.apply(ctx, initial, true))
+				first, ok := res.getAcquired(key)
+				require.True(t, ok)
+				first.OnReady()
+				vote, err := f.next(ctx)
+				require.NoError(t, err)
+				require.Equal(t, ready, vote.LocalState)
+				old.Report(vote)
+
+				// Let a replacement command overtake the omission's Down -> Dropped continuation.
+				var pause *mockey.Mocker
+				if tc.blockDrop {
+					pause = mockey.Mock((*replicaFollower).continueCommand).Return().Build()
+				}
+				require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{}, true))
+				synctest.Wait()
+				omitted := f.current[key]
+				if tc.blockDrop {
+					pause.UnPatch()
+					require.Empty(t, releases)
+					require.Equal(t, dropped, omitted.target)
+				} else {
+					require.Len(t, releases, 1)
+				}
+				p.PublishView(view, tc.target)
+				next := proto.CloneOf(view)
+				next.Meta.State = tc.target
+				require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{next}}, false))
+				if tc.blockDrop {
+					f.continueCommand(ctx, key, omitted, dropped)
+				}
+				synctest.Wait()
+				require.Len(t, releases, 1)
+				require.False(t, f.resubscribe)
+				(<-releases).OnDropped()
+				require.Equal(t, tc.target, f.current[key].target)
+				require.True(t, f.resubscribe)
+				// A duplicate frame on the retiring watch cannot reacquire the key.
+				res.mu.Lock()
+				delete(res.acquired, key)
+				res.mu.Unlock()
+				require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{next}}, false))
+				_, reacquired := res.getAcquired(key)
+				require.False(t, reacquired)
+				w := &roWALAdaptorImpl{follower: f, readViews: views, replicaBuffer: replica.NewBuffer(0)}
+				defer w.replicaBuffer.Close()
+				feedback := time.Now().Add(time.Second)
+				req, err := w.nextReplicaRequest(ctx, &feedback)
+				require.Nil(t, req)
+				require.ErrorIs(t, err, errReplicaWatchResubscribe)
+				if tc.target == up {
+					_, err = views.AcquireUpViewForPlanning(ctx, time.Time{}, time.Now(), key.ShardID, nil, snview.PlanningOptions{})
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+
+				fresh, snapshot, err := p.Subscribe(2)
+				require.NoError(t, err)
+				defer fresh.Close()
+				require.NoError(t, f.apply(ctx, snapshot, true))
+				old.Report(vote)
+				confirmed := make(chan error, 1)
+				go func() { confirmed <- p.WaitReports(ctx, key, ready, time.Now().Add(time.Hour)) }()
+				synctest.Wait()
+				require.Empty(t, confirmed, "stale Ready crossed the watch replacement")
+				load, ok := res.getAcquired(key)
+				require.True(t, ok)
+				load.OnReady()
+				synctest.Wait()
+				report, err := f.next(ctx)
+				require.NoError(t, err)
+				if tc.target == up {
+					require.Equal(t, up, report.LocalState)
+					lease, err := views.AcquireLatestUpView(ctx, key.ShardID)
+					require.NoError(t, err)
+					lease.Release()
+				} else {
+					require.Equal(t, ready, report.LocalState)
+				}
+				fresh.Report(report)
+				synctest.Wait()
+				require.Len(t, confirmed, 1)
+				require.NoError(t, <-confirmed)
+			})
+		})
+	}
+}
+
+func TestReplicaFollowerClearsOmittedFence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, newQueryShutdownTestResMgr(nil), nil)
+		defer views.CloseForHandoff()
+		f := newFollower("p", views, nil)
+		v := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+		require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v}}, true))
+		require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{}, true))
+		synctest.Wait()
+		require.Empty(t, f.current)
+		require.False(t, f.resubscribe)
+		_, err := views.AcquireUpViewForPlanning(ctx, time.Time{}, time.Now(), viewKey(v).ShardID, nil, snview.PlanningOptions{})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+	})
 }

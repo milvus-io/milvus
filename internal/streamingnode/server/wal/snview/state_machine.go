@@ -38,9 +38,10 @@ type snQueryViewStateMachine struct {
 	snView     *viewpb.QueryViewOfStreamingNode
 	queryNodes []*viewpb.QueryViewOfQueryNode
 
-	pendingReport  *viewpb.QueryViewOfShard
-	pendingPersist *viewpb.QueryViewOfShard
-	pendingRelease bool
+	pendingReport            *viewpb.QueryViewOfShard
+	pendingPersist           *viewpb.QueryViewOfShard
+	pendingRelease           bool
+	waitingRecoveringCommand bool
 }
 
 // newSNQueryViewStateMachine creates a state machine when the SN receives
@@ -132,6 +133,10 @@ func (sm *snQueryViewStateMachine) UpdateView(view *viewpb.QueryViewOfShard) {
 // so that Coord can learn the node's current state and fast-forward.
 // See design doc Section 1.1 (fast-forward logic) and Section 1.6 (Dropping).
 func (sm *snQueryViewStateMachine) OnCoordStateDelivered(pushedState qviews.QueryViewState) {
+	if sm.IsRecovering() {
+		// Only Preparing waits in UpRecovering without an immediate report.
+		sm.waitingRecoveringCommand = pushedState == qviews.QueryViewStatePreparing
+	}
 	switch pushedState {
 	case qviews.QueryViewStatePreparing:
 		sm.handleCoordPreparing()
@@ -159,14 +164,8 @@ func (sm *snQueryViewStateMachine) OnReady() {
 //
 // Preparing: transitions to Unrecoverable and reports to Coord immediately.
 //
-// UpRecovering: transitions to Unrecoverable but does NOT report to Coord.
-// The view is only marked as locally unavailable. Coord still believes it
-// is Up. Discovery happens through the query path: the query planner
-// detects the unavailable view and reports to Coord to generate a
-// replacement. This avoids dependence on the OnReport callback (which
-// may not be set during SN recovery) and prevents the irreversible
-// cleanup cascade for what may be a transient failure. Persisted Up
-// recovery info is retained for possible retry on SN restart.
+// Passive recovery stays silent. A command waiting for recovery must
+// receive the failure. In both cases retain the durable Up for restart.
 func (sm *snQueryViewStateMachine) OnUnrecoverable() {
 	switch sm.state {
 	case qviews.QueryViewStatePreparing:
@@ -174,9 +173,10 @@ func (sm *snQueryViewStateMachine) OnUnrecoverable() {
 		sm.pendingReport = sm.buildReport()
 	case qviews.QueryViewStateUpRecovering:
 		sm.state = qviews.QueryViewStateUnrecoverable
-		// No pendingReport: Coord is not notified. The query path will
-		// detect the unavailable view and trigger replacement.
-		// No pendingPersist: persisted Up retained for retry on restart.
+		if sm.waitingRecoveringCommand {
+			sm.pendingReport = sm.buildReport()
+			sm.waitingRecoveringCommand = false
+		}
 	}
 }
 
@@ -186,6 +186,7 @@ func (sm *snQueryViewStateMachine) OnRecoveringDone() {
 	if sm.state != qviews.QueryViewStateUpRecovering {
 		return
 	}
+	sm.waitingRecoveringCommand = false
 	sm.state = qviews.QueryViewStateUp
 	sm.pendingReport = sm.buildReport()
 	// No pendingPersist: already persisted as Up before crash.

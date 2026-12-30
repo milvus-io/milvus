@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -28,6 +29,11 @@ func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
 // Durable Up records are fenced in readViews so warm promotion enforces the
 // same MinimumHandoffDataVersion and LoadInfoVersion isolation as cold recovery.
 func (h *writerViewControl) seed(pchannel string, durable []*viewpb.QueryViewOfShard) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ctx.Err() != nil {
+		return
+	}
 	var commands []handler.ApplyView
 	known := make(map[qviews.QueryViewKey]bool, len(durable))
 	for _, v := range durable {
@@ -47,14 +53,24 @@ func (h *writerViewControl) seed(pchannel string, durable []*viewpb.QueryViewOfS
 	}
 	f.mu.Unlock()
 	sort.SliceStable(commands, func(i, j int) bool { return commands[j].View.Version().GT(commands[i].View.Version()) })
-	h.ApplyViews(commands)
+	// Install the new generation before removing stale fences or dispatching
+	// any local command. Every previous watch target is tracked in f.current.
 	h.readSide.readViews.FenceCommittedUpViews(durable)
+	for _, cmd := range commands {
+		if cmd.View.State() == qviews.QueryViewStateDropped {
+			h.readSide.readViews.ClearCommittedUpFence(cmd.View.QueryViewKey())
+		}
+	}
+	h.applyViewsLocked(commands, true)
 }
 
 type viewOperation struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	command           handler.ApplyView
+	isSeedUp          bool
+	isSeedCleanup     bool
+	cleanupDone       atomic.Bool
 	observeMu         sync.Mutex
 	local             chan qviews.QueryViewAtWorkNode
 	publication       <-chan struct{}
@@ -65,6 +81,11 @@ type viewOperation struct {
 // Both the shard and the assignment waiter can report. Replacing the queued
 // result must never block a shard callback on the coordinator.
 func (op *viewOperation) observe(result qviews.QueryViewAtWorkNode) {
+	// A replay can arrive after OnDropped but before coordinate runs.
+	// Publish completion here without acquiring h.mu under the shard lock.
+	if op.isSeedCleanup && result.State() == qviews.QueryViewStateDropped {
+		op.cleanupDone.Store(true)
+	}
 	op.observeMu.Lock()
 	defer op.observeMu.Unlock()
 	select {
@@ -95,13 +116,21 @@ type writerViewControl struct {
 	operations  map[qviews.QueryViewKey]*viewOperation
 	// An entry tracks a published or in-flight Up until its fenced deletion.
 	// A failed RPC can leave the catalog outcome unknown.
-	up       map[qviews.QueryViewKey]bool
-	readSide *roWALAdaptorImpl
+	up                   map[qviews.QueryViewKey]bool
+	seedCleanups         map[qviews.QueryViewKey]bool
+	authoritativeRetired map[qviews.QueryViewKey]bool
+	readSide             *roWALAdaptorImpl
 }
 
 func newWriterViewControl(ctx context.Context, r *roWALAdaptorImpl, p *replica.Publisher, durable []*viewpb.QueryViewOfShard, catalog metastore.StreamingNodeCataLog) *writerViewControl {
 	ctx, cancel := context.WithCancel(ctx)
-	h := &writerViewControl{catalog: catalog, ctx: ctx, cancel: cancel, publisher: p, readSide: r, operations: make(map[qviews.QueryViewKey]*viewOperation), up: make(map[qviews.QueryViewKey]bool)}
+	h := &writerViewControl{
+		catalog: catalog, ctx: ctx, cancel: cancel, publisher: p, readSide: r,
+		operations:           make(map[qviews.QueryViewKey]*viewOperation),
+		up:                   make(map[qviews.QueryViewKey]bool),
+		seedCleanups:         make(map[qviews.QueryViewKey]bool),
+		authoritativeRetired: make(map[qviews.QueryViewKey]bool),
+	}
 	for _, v := range durable {
 		h.up[viewKey(v)] = true
 	}
@@ -126,20 +155,47 @@ func (h *writerViewControl) ViewFeedbackReady() <-chan struct{} {
 func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.ctx.Err() != nil {
-		return
+	if h.ctx.Err() == nil {
+		h.applyViewsLocked(batch, false)
 	}
+}
+
+func (h *writerViewControl) applyViewsLocked(batch []handler.ApplyView, seed bool) {
 	for _, cmd := range batch {
 		key := cmd.View.QueryViewKey()
 		def := cmd.View.IntoProto()
 		target := def.Meta.State
-		if previous := h.operations[key]; previous != nil {
+		committed, mayBeUp := h.up[key]
+		activate := target == viewpb.QueryViewState_QueryViewStatePreparing || target == viewpb.QueryViewState_QueryViewStateUp
+		previous := h.operations[key]
+		if !seed && activate && h.seedCleanups[key] && !h.authoritativeRetired[key] && !mayBeUp && previous != nil && !previous.cleanupDone.Load() {
+			// The orphan release still owns its callback. Reject the conflicting
+			// replay immediately, before publishing or starting an assignment wait.
+			if cmd.OnReport != nil {
+				def.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
+				cmd.OnReport(qviews.NewQueryViewAtWorkNodeFromProto(def))
+			}
+			continue
+		}
+		if previous != nil {
 			previous.cancel()
 		}
 		ctx, cancel := context.WithCancel(h.ctx)
-		op := &viewOperation{ctx: ctx, cancel: cancel, command: cmd, local: make(chan qviews.QueryViewAtWorkNode, 1)}
+		op := &viewOperation{
+			ctx: ctx, cancel: cancel, command: cmd, local: make(chan qviews.QueryViewAtWorkNode, 1),
+			isSeedUp:      seed && target == viewpb.QueryViewState_QueryViewStateUp,
+			isSeedCleanup: seed && target == viewpb.QueryViewState_QueryViewStateDropped,
+		}
 		h.operations[key] = op
-		committed, mayBeUp := h.up[key]
+		if op.isSeedCleanup {
+			h.seedCleanups[key] = true
+		} else {
+			delete(h.seedCleanups, key)
+		}
+		if !seed && (target == viewpb.QueryViewState_QueryViewStateDown || target == viewpb.QueryViewState_QueryViewStateDropped) {
+			h.authoritativeRetired[key] = true
+			h.readSide.readViews.ClearCommittedUpFence(key)
+		}
 		if target == viewpb.QueryViewState_QueryViewStateUp && !mayBeUp {
 			h.up[key] = false
 		}
@@ -155,12 +211,18 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 			// still activate Up instead of stalling at Ready.
 			signal = viewpb.QueryViewState_QueryViewStateUp
 		}
+		// A rejected activation while a lease drains is not a drain
+		// acknowledgement. Reattach the actual Down callback on replay.
+		retired := activate && h.authoritativeRetired[key]
+		if retired {
+			initial = viewpb.QueryViewState_QueryViewStateDown
+		}
 		retireUp := target == viewpb.QueryViewState_QueryViewStateDropped && mayBeUp
 		if retireUp {
 			signal = viewpb.QueryViewState_QueryViewStateDown
 		}
 		gate := signal == viewpb.QueryViewState_QueryViewStatePreparing && def.Meta.RequiredStreamingVersion > 0
-		if !gate {
+		if !gate && !retired {
 			published := def
 			if retireUp {
 				published = viewWithPreemptServingLease(def)
@@ -176,9 +238,7 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 			f.current[key] = &followerView{definition: def, target: target}
 		}
 		f.mu.Unlock()
-		local := cmd.View.IntoProto()
-		local.Meta.State = initial
-		h.readSide.readViews.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(local), OnReport: op.observe}})
+		h.applyLocalLocked(op, initial)
 		if gate {
 			published := make(chan struct{})
 			op.publication = published
@@ -188,7 +248,7 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 				err := h.readSide.readQueries.WaitForAssignments(publicationCtx, def.Meta.Vchannel, def.Meta.RequiredStreamingVersion)
 				h.mu.Lock()
 				defer h.mu.Unlock()
-				if publicationCtx.Err() != nil || errors.Is(err, context.Canceled) {
+				if retired || publicationCtx.Err() != nil || errors.Is(err, context.Canceled) {
 					return
 				}
 				if err != nil {
@@ -203,7 +263,7 @@ func (h *writerViewControl) ApplyViews(batch []handler.ApplyView) {
 		}
 		h.wg.Go(func() {
 			defer cancel()
-			h.coordinate(op, committed, retireUp)
+			h.coordinate(op, committed && !retired, retireUp)
 		})
 	}
 }
@@ -224,7 +284,13 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		}
 		h.mu.Unlock()
 	}()
-	appliedUp := false
+	// A replay can supersede seed while its old instance is still draining.
+	// Complete that same durable activation, including for a Preparing replay.
+	restore := committed && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp)
+	if restore {
+		target = qviews.QueryViewStateUp
+	}
+	appliedUp, rebuiltLocal := false, false
 	for {
 		var result qviews.QueryViewAtWorkNode
 		select {
@@ -248,6 +314,22 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			}
 			h.mu.Unlock()
 		}
+		if restore && (state == qviews.QueryViewStateDown || state == qviews.QueryViewStateDropped) {
+			if rebuiltLocal {
+				return
+			}
+			next := viewpb.QueryViewState_QueryViewStateDropped
+			if state == qviews.QueryViewStateDropped {
+				next = viewpb.QueryViewState_QueryViewStatePreparing
+				rebuiltLocal = true
+			}
+			h.mu.Lock()
+			if op.ctx.Err() == nil {
+				h.applyLocalLocked(op, next)
+			}
+			h.mu.Unlock()
+			continue
+		}
 		switch {
 		case target == qviews.QueryViewStateUp && !appliedUp && (state == qviews.QueryViewStateReady || state == qviews.QueryViewStateUp):
 			upDeadline = h.syncDeadline(op.command.View.IntoProto())
@@ -259,7 +341,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			h.mu.Lock()
 			if op.ctx.Err() == nil {
 				h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateUp)
-				h.readSide.readViews.ApplyViews([]handler.ApplyView{{View: op.command.View, OnReport: op.observe}})
+				h.applyLocalLocked(op, viewpb.QueryViewState_QueryViewStateUp)
 			}
 			h.mu.Unlock()
 			appliedUp = true
@@ -272,13 +354,10 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, h.syncDeadline(op.command.View.IntoProto())) != nil {
 				return
 			}
-		case target == qviews.QueryViewStatePreparing && state == qviews.QueryViewStateUp:
-			// Fast-forwarding a replayed Preparing for an already-committed Up
-			// preserves the Up activation wait before reporting Up to Coord.
-			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateUp, h.syncDeadline(op.command.View.IntoProto())) != nil {
+		case state == qviews.QueryViewStateUnrecoverable && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp):
+			if op.isSeedUp {
 				return
 			}
-		case state == qviews.QueryViewStateUnrecoverable && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp):
 			// Readers drain the failed view, including in a new writer's first
 			// snapshot. Coord still receives the local failure and owns retirement.
 			h.publishDown(op)
@@ -297,6 +376,10 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 
 		h.mu.Lock()
 		if op.ctx.Err() == nil {
+			if state == qviews.QueryViewStateDropped {
+				delete(h.seedCleanups, key)
+				delete(h.authoritativeRetired, key)
+			}
 			if retireUp && state == qviews.QueryViewStateDropped {
 				h.publisher.PublishView(op.command.View.IntoProto(), viewpb.QueryViewState_QueryViewStateDropped)
 			}
@@ -309,6 +392,12 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 			return
 		}
 	}
+}
+
+func (h *writerViewControl) applyLocalLocked(op *viewOperation, state viewpb.QueryViewState) {
+	local := op.command.View.IntoProto()
+	local.Meta.State = state
+	h.readSide.readViews.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(local), OnReport: op.observe}})
 }
 
 func (h *writerViewControl) publishDown(op *viewOperation) {

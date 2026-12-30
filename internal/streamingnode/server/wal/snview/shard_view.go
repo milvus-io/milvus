@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -32,19 +33,20 @@ type snShardView struct {
 	recoveryChanged chan struct{}
 	// queriesStopped fails acquisitions with a shutdown error; set by WAL
 	// shutdown before it waits for in-flight queries.
-	queriesStopped  bool
-	closed          bool
-	detached        bool
-	ctx             context.Context
-	pchannel        string
-	shardID         qviews.ShardID
-	collectionID    int64
-	hasCollectionID bool
-	views           map[qviews.QueryViewVersion]*snViewEntry
-	catalog         metastore.StreamingNodeCataLog
-	resMgr          StreamingNodeResourceManager
-	leaseDuration   time.Duration
-	onEmpty         func(*snShardView) // called (under mu) when the last view entry is removed
+	queriesStopped    bool
+	closed            bool
+	detached          bool
+	ctx               context.Context
+	pchannel          string
+	shardID           qviews.ShardID
+	collectionID      int64
+	hasCollectionID   bool
+	views             map[qviews.QueryViewVersion]*snViewEntry
+	committedUpFences map[qviews.QueryViewVersion]*viewpb.QueryViewOfShard
+	catalog           metastore.StreamingNodeCataLog
+	resMgr            StreamingNodeResourceManager
+	leaseDuration     time.Duration
+	onEmpty           func(*snShardView) // called (under mu) when the last view entry is removed
 }
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
@@ -155,6 +157,7 @@ func (s *snShardView) ApplyViews(views []handler.ApplyView) bool {
 func (s *snShardView) CloseForHandoff() {
 	s.mu.Lock()
 	s.closed = true
+	s.committedUpFences = nil
 	if s.replicas != nil {
 		s.replicas.Set(s.shardID.VChannel, s.shardID.ReplicaID, nil, false)
 	}
@@ -221,6 +224,17 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 		return
 	}
 
+	// Reject stale activation without replacing the real drain callback.
+	if entry.sm.State() == qviews.QueryViewStateUp && (entry.pendingDown || entry.leaseDisabled) &&
+		(pushedState == qviews.QueryViewStatePreparing || pushedState == qviews.QueryViewStateUp) {
+		if av.OnReport != nil {
+			report := entry.sm.buildReport()
+			report.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+			av.OnReport(qviews.NewQueryViewAtWorkNodeFromProto(report))
+		}
+		return
+	}
+
 	// Existing view: replace callback and deliver coord push.
 	entry.ApplyView = *av
 	entry.sm.UpdateView(av.View.IntoProto())
@@ -262,7 +276,7 @@ func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snView
 	key := av.View.QueryViewKey()
 	pb := av.View.IntoProto()
 	sm := newSNQueryViewStateMachine(pb.Meta, pb.StreamingNode, pb.QueryNode)
-	entry := &snViewEntry{ApplyView: *av, sm: sm}
+	entry := &snViewEntry{ApplyView: *av, sm: sm, recovered: s.committedUpFences[key.QueryViewVersion] != nil}
 	if failed != nil {
 		// Keep its DataVersion pinned even if a newer version is already ready.
 		entry.preparing = failed.preparing
@@ -424,7 +438,7 @@ func (s *snShardView) cleanupIfDropped(version qviews.QueryViewVersion, entry *s
 }
 
 func (s *snShardView) detachIfEmptyLocked() {
-	if len(s.views) == 0 && s.onEmpty != nil {
+	if len(s.views) == 0 && len(s.committedUpFences) == 0 && s.onEmpty != nil {
 		s.detached = true
 		s.onEmpty(s)
 	}
@@ -509,13 +523,25 @@ func (e *snViewEntry) isRecoveringUp() bool {
 	return e.sm.IsRecovering() || (e.recovered && (state == qviews.QueryViewStatePreparing || state == qviews.QueryViewStateReady))
 }
 
-func (s *snShardView) fenceCommittedUp(version qviews.QueryViewVersion) {
+func (s *snShardView) fenceCommittedUp(view *viewpb.QueryViewOfShard) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if entry, ok := s.views[version]; ok && !entry.recovered {
-		entry.recovered = true
-		s.notifyRecoveryChangedLocked()
+	if s.detached || s.closed {
+		return false
 	}
+	version := qviews.FromProtoQueryViewVersion(view.Meta.Version)
+	if entry := s.views[version]; entry != nil {
+		if entry.servingView != nil && !entry.pendingDown {
+			return true
+		}
+		entry.recovered = true
+	}
+	if s.committedUpFences == nil {
+		s.committedUpFences = make(map[qviews.QueryViewVersion]*viewpb.QueryViewOfShard)
+	}
+	s.committedUpFences[version] = proto.CloneOf(view)
+	s.notifyRecoveryChangedLocked()
+	return true
 }
 
 func (s *snShardView) isNonEquivalentReplacement(candidate *viewpb.QueryViewOfShard) bool {
@@ -527,17 +553,17 @@ func (s *snShardView) isNonEquivalentReplacement(candidate *viewpb.QueryViewOfSh
 	minDV := qviews.EffectiveHandoffMinimum(candVer.DataVersion, qviews.FromProtoDataVersion(meta.GetMinimumHandoffDataVersion()))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	replaces := func(ver qviews.QueryViewVersion, old *viewpb.QueryViewMeta) bool {
+		return candVer.GT(ver) && (old.GetSchemaVersion() != meta.GetSchemaVersion() ||
+			old.GetLoadInfoVersion() != meta.GetLoadInfoVersion() || minDV.GT(ver.DataVersion))
+	}
 	for ver, entry := range s.views {
-		if ver == candVer || !candVer.GT(ver) {
-			continue
+		if (entry.servingView != nil || entry.isRecoveringUp()) && replaces(ver, planningMeta(entry)) {
+			return true
 		}
-		if entry.servingView == nil && !entry.isRecoveringUp() {
-			continue
-		}
-		old := planningMeta(entry)
-		if old.GetSchemaVersion() != meta.GetSchemaVersion() ||
-			old.GetLoadInfoVersion() != meta.GetLoadInfoVersion() ||
-			minDV.GT(ver.DataVersion) {
+	}
+	for ver, view := range s.committedUpFences {
+		if replaces(ver, view.Meta) {
 			return true
 		}
 	}
@@ -554,12 +580,24 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		return nil, nil, viewerror.NewOnShutdownError("query view %s is shutting down", s.shardID.String())
 	}
 
-	var generation *snViewEntry
+	var generation *viewpb.QueryViewMeta
+	var generationVersion qviews.QueryViewVersion
+	consider := func(version qviews.QueryViewVersion, meta *viewpb.QueryViewMeta) {
+		if schema != nil && meta.SchemaVersion != *schema {
+			return
+		}
+		// Same ordering as newerPlanningCandidate, including schema-less reads.
+		if generation == nil || meta.SchemaVersion > generation.SchemaVersion ||
+			(meta.SchemaVersion == generation.SchemaVersion && (meta.LoadInfoVersion > generation.LoadInfoVersion ||
+				(meta.LoadInfoVersion == generation.LoadInfoVersion && version.GT(generationVersion)))) {
+			generation, generationVersion = meta, version
+		}
+	}
+	for version, view := range s.committedUpFences {
+		consider(version, view.Meta)
+	}
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
-		if schema != nil && planningMeta(entry).GetSchemaVersion() != *schema {
-			continue
-		}
 		// A fenced (unpersisted) Up transition has servingView == nil and must
 		// not advance the planning generation; a fenced Down/Dropped retains
 		// its persisted servingView until deletion commits. Recovering (or
@@ -569,22 +607,20 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 			(entry.leaseDisabled && state == qviews.QueryViewStateUp) ||
 			entry.isRecoveringUp() ||
 			(entry.recovered && state == qviews.QueryViewStateUnrecoverable)
-		if !wasUp {
-			continue
-		}
-		if generation == nil || newerPlanningCandidate(entry, generation) {
-			generation = entry
+		if wasUp {
+			consider(version, planningMeta(entry))
 		}
 	}
-	var minDV qviews.DataVersion
-	if generation != nil {
-		minDV = handoffMinimumDataVersion(generation)
+	minDV := qviews.EffectiveHandoffMinimum(generationVersion.DataVersion, qviews.FromProtoDataVersion(generation.GetMinimumHandoffDataVersion()))
+	eligible := func(version qviews.QueryViewVersion, meta *viewpb.QueryViewMeta) bool {
+		return generation != nil && version.DataVersion.GTE(minDV) &&
+			meta.SchemaVersion == generation.SchemaVersion && meta.LoadInfoVersion == generation.LoadInfoVersion
 	}
 	var selected *snViewEntry
 	var selectedVersion qviews.QueryViewVersion
 	recovering := false
 	for version, entry := range s.views {
-		if generation == nil || !version.DataVersion.GTE(minDV) || planningMeta(entry).GetSchemaVersion() != planningMeta(generation).GetSchemaVersion() || planningMeta(entry).GetLoadInfoVersion() != planningMeta(generation).GetLoadInfoVersion() {
+		if !eligible(version, planningMeta(entry)) {
 			continue
 		}
 		if entry.isRecoveringUp() {
@@ -599,6 +635,11 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		}
 	}
 	if selected != nil {
+		// An equivalent serving view may still have a handoff window from
+		// before the committed generation raised the visibility minimum.
+		if selected.handoff != nil && minDV.GT(selected.handoff.source.DataVersion) {
+			opts.BypassHandoff = true
+		}
 		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts)
 		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, snapshotLease)
 		if mirror != nil {
@@ -611,6 +652,15 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 			}
 		}
 		return lease, nil, nil
+	}
+	// Failed recovery still fences older generations but has no completion
+	// to wait for. A missing or retiring instance can be rebuilt.
+	for version, view := range s.committedUpFences {
+		entry := s.views[version]
+		if eligible(version, view.Meta) && (entry == nil || (entry.servingView == nil && entry.sm.State() != qviews.QueryViewStateUnrecoverable)) {
+			recovering = true
+			break
+		}
 	}
 	if recovering {
 		return nil, &planningWait{changed: s.recoveryChangedLocked(), recovering: true}, nil
@@ -710,6 +760,7 @@ func (s *snShardView) publishReplicaLocked(entry *snViewEntry) {
 		version := entry.View.QueryViewKey().QueryViewVersion
 		if up {
 			entry.servingView = entry.sm.buildReport()
+			delete(s.committedUpFences, version)
 			if s.maxUpVersion == nil || version.GT(*s.maxUpVersion) {
 				s.maxUpVersion = &version
 			}

@@ -260,36 +260,40 @@ func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardVi
 	}
 }
 
-// FenceCommittedUpViews marks already-durable Up views as recovered during
-// warm promotion so planning applies the same MinimumHandoffDataVersion and
-// LoadInfoVersion fence as cold recovery while newer views are still loading.
+// FenceCommittedUpViews preserves the committed planning generation even
+// while a previous local instance of the same version is being released.
 func (h *SNQueryViewHandler) FenceCommittedUpViews(views []*viewpb.QueryViewOfShard) {
-	if len(views) == 0 {
+	for _, view := range views {
+		if view.GetMeta().GetVersion() == nil {
+			continue
+		}
+		id := qviews.NewShardIDFromQVMeta(view.Meta)
+		for {
+			shard := h.getOrCreateShard(id)
+			if shard == nil || shard.fenceCommittedUp(view) {
+				break
+			}
+		}
+	}
+}
+
+// ClearCommittedUpFence withdraws a target retired by the authoritative source.
+func (h *SNQueryViewHandler) ClearCommittedUpFence(key qviews.QueryViewKey) {
+	h.mu.Lock()
+	shard := h.shards[key.ShardID]
+	h.mu.Unlock()
+	if shard == nil {
 		return
 	}
-	h.mu.Lock()
-	shards := make(map[qviews.ShardID]*snShardView, len(views))
-	for _, view := range views {
-		meta := view.GetMeta()
-		if meta == nil || meta.GetVersion() == nil {
-			continue
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if _, ok := shard.committedUpFences[key.QueryViewVersion]; ok {
+		delete(shard.committedUpFences, key.QueryViewVersion)
+		if entry := shard.views[key.QueryViewVersion]; entry != nil {
+			entry.recovered = false
 		}
-		shardID := qviews.NewShardIDFromQVMeta(meta)
-		if shard := h.shards[shardID]; shard != nil {
-			shards[shardID] = shard
-		}
-	}
-	h.mu.Unlock()
-	for _, view := range views {
-		meta := view.GetMeta()
-		if meta == nil || meta.GetVersion() == nil {
-			continue
-		}
-		shard := shards[qviews.NewShardIDFromQVMeta(meta)]
-		if shard == nil {
-			continue
-		}
-		shard.fenceCommittedUp(qviews.FromProtoQueryViewVersion(meta.GetVersion()))
+		shard.notifyRecoveryChangedLocked()
+		shard.detachIfEmptyLocked()
 	}
 }
 
