@@ -4810,15 +4810,15 @@ func formatDurationWithMillisecondFallback(v string) string {
 const loadCPUCgroupPolicyKey = "queryNode.segcore.load.cpuCgroupPolicy"
 
 func formatLoadCPUCgroupPolicy(v string) string {
-	v = strings.ToLower(strings.TrimSpace(v))
-	if v == "off" {
+	if strings.EqualFold(strings.TrimSpace(v), "off") {
 		return "off"
 	}
 
-	parts := strings.Split(v, ";")
-	var schedulingKey string
-	for i, part := range parts {
-		entry := strings.TrimSpace(part)
+	var policy string
+	var position int
+	for part := range strings.SplitSeq(v, ";") {
+		position++
+		entry := strings.ToLower(strings.TrimSpace(part))
 		if entry == "idle" {
 			entry = "cpu.idle=1"
 		}
@@ -4828,21 +4828,21 @@ func formatLoadCPUCgroupPolicy(v string) string {
 		case key == "cpu.idle" && raw == "1",
 			key == "cpu.weight" && err == nil && value >= 1 && value <= 10000,
 			key == "cpu.weight.nice" && err == nil && value >= -20 && value <= 19:
-			// All three settings control scheduling. Independent controls can use separate cases.
-			if schedulingKey != "" {
+			// These settings are mutually exclusive. Stop at the first conflict.
+			if policy != "" {
+				first, _, _ := strings.Cut(policy, "=")
 				mlog.Warn(context.TODO(), "Duplicate or mutually exclusive CPU settings, ignoring the entire policy and using off",
-					mlog.String("config", loadCPUCgroupPolicyKey), mlog.String("first", schedulingKey), mlog.String("second", key))
+					mlog.String("config", loadCPUCgroupPolicyKey), mlog.String("first", first), mlog.String("second", key))
 				return "off"
 			}
-			schedulingKey = key
-			parts[i] = key + "=" + strconv.Itoa(value)
+			policy = key + "=" + strconv.Itoa(value)
 		default:
 			mlog.Warn(context.TODO(), "Invalid CPU cgroup setting, ignoring the entire policy and using off",
-				mlog.String("config", loadCPUCgroupPolicyKey), mlog.Int("entry", i+1))
+				mlog.String("config", loadCPUCgroupPolicyKey), mlog.Int("entry", position))
 			return "off"
 		}
 	}
-	return strings.Join(parts, ";")
+	return policy
 }
 
 func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
