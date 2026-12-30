@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -100,6 +101,7 @@ func newScannerAdaptor(
 		verifyStartPosition: config.verifyStartPosition,
 		writeAheadBuffer:    config.writeAheadBuffer,
 		startupBarrier:      config.startupBarrier,
+		decryptOnRead:       message.HasCipher() && readOption.AllowPlaintext,
 		innerWAL:            l,
 		readOption:          readOption,
 		filterFunc:          options.GetFilterFunc(readOption.MessageFilter),
@@ -129,6 +131,7 @@ type scannerAdaptorImpl struct {
 	startupTxnBuffer    *utility.TxnBuffer // published by delivery of the startup barrier
 	*helper.ScannerHelper
 	writeAheadBuffer wab.ROWriteAheadBuffer
+	decryptOnRead    bool
 	logger           *mlog.Logger
 	innerWAL         walimpls.ROWALImpls
 	readOption       wal.ReadOption
@@ -222,10 +225,8 @@ const bypassWABPersistedSyncInterval = time.Second
 func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMessage) error {
 	var wb wab.ROWriteAheadBuffer
 	var err error
-	clusterEncrypted := message.HasCipher()
-	allowPlaintext := s.writeAheadBuffer != nil || s.readOption.AllowPlaintext || !clusterEncrypted
-	decryptOnRead := clusterEncrypted && allowPlaintext
-	if allowPlaintext {
+	useWAB := s.writeAheadBuffer != nil || s.readOption.AllowPlaintext || !message.HasCipher()
+	if useWAB {
 		wb = s.writeAheadBuffer
 		if wb == nil && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
 			if wb, err = s.waitWriteAheadBuffer(); err != nil {
@@ -243,7 +244,7 @@ func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMe
 		}
 	}
 
-	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier, decryptOnRead)
+	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier)
 	scanner.(*catchupScanner).verifyStartPosition = s.verifyStartPosition
 	s.logger.Info(context.TODO(), "start produce loop of scanner at model", mlog.String("model", getScannerModel(scanner)))
 	for {
@@ -440,13 +441,13 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 			s.replicaPending = nil
 		}
 	}
-	s.enqueue(msgs)
-	return nil
+	return s.enqueue(msgs)
 }
 
-// enqueue applies public control-message projection and delivery filters in one
-// place, after ordering and transaction effects have completed.
-func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) {
+// enqueue applies public control-message projection, delivery filters, and
+// optional WAL egress decryption in one place, after ordering and transaction
+// effects have completed across both catchup and WAB tailing paths.
+func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) error {
 	deliver := msgs[:0]
 	for _, msg := range msgs {
 		if !s.deliverWALControl && msg.MessageType() == message.MessageTypeAlterWAL {
@@ -464,10 +465,24 @@ func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) {
 		if msg.MessageType() == message.MessageTypeTimeTick && !msg.IsPersisted() && (len(deliver) > 0 || s.pendingQueue.Len() > 0) {
 			continue
 		}
+		if s.decryptOnRead {
+			var err error
+			msg, err = message.DecryptImmutableMessage(s.Context(), msg)
+			if err != nil {
+				// DecryptImmutableMessage already retries all retryable cipher/KMS errors
+				// until ctx is done. Any error returned while ctx is still active is
+				// terminal and must propagate as unrecoverable to stop consumer retries.
+				if s.Context().Err() == nil {
+					return errors.Join(status.NewUnrecoverableError("decrypt WAL message failed: %s", err), err)
+				}
+				return err
+			}
+		}
 		deliver = append(deliver, msg)
 	}
 	s.pendingQueue.Add(deliver)
 	s.metrics.UpdatePendingQueueSize(s.pendingQueue.Bytes())
+	return nil
 }
 
 // pushToReorderBuffer reports whether the message was accepted for ordering.

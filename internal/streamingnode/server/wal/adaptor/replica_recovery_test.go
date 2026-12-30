@@ -135,7 +135,7 @@ func TestReplicaCatchupReconnect(t *testing.T) {
 	})
 	defer auto.Close()
 	out := make(chan message.ImmutableMessage, 10)
-	s := newSwithableScanner("replica", mlog.With(), auto, nil, options.DeliverPolicyStartFrom(cp0), out, nil, false)
+	s := newSwithableScanner("replica", mlog.With(), auto, nil, options.DeliverPolicyStartFrom(cp0), out, nil)
 	_, err := s.Do(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []options.DeliverPolicy{options.DeliverPolicyStartFrom(cp0), options.DeliverPolicyStartFrom(insert.MessageID())}, old.reads)
@@ -583,7 +583,7 @@ func TestCatchupScannerRetriesServiceUnavailable(t *testing.T) {
 		},
 	}
 	out := make(chan message.ImmutableMessage, 4)
-	s := newSwithableScanner("normal", mlog.With(), backend, nil, options.DeliverPolicyStartFrom(cp0), out, nil, false)
+	s := newSwithableScanner("normal", mlog.With(), backend, nil, options.DeliverPolicyStartFrom(cp0), out, nil)
 	_, err := s.Do(t.Context())
 	require.NoError(t, err)
 	require.Len(t, backend.reads, 2)

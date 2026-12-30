@@ -243,11 +243,18 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID in
 }
 
 // DecryptImmutableMessage decrypts an encrypted immutable WAL message into a fresh
-// owned plaintext immutable message with _ch removed. The original msg remains
-// unmodified. Messages that are nil or do not carry _ch are returned unchanged with
-// zero allocations and zero cipher lookups.
+// owned plaintext immutable message with _ch removed. For an ImmutableTxnMessage,
+// every encrypted body message is decrypted into a fresh transaction copy without
+// mutating the original. Messages that are nil or carry no _ch are returned unchanged
+// with zero allocations and zero cipher lookups.
 func DecryptImmutableMessage(ctx context.Context, msg ImmutableMessage) (ImmutableMessage, error) {
-	if msg == nil || !HasCipherHeader(msg) {
+	if msg == nil {
+		return nil, nil
+	}
+	if txnMsg, ok := msg.(ImmutableTxnMessage); ok {
+		return decryptImmutableTxnMessage(ctx, txnMsg)
+	}
+	if !HasCipherHeader(msg) {
 		return msg, nil
 	}
 	if err := ValidateMessageFrame(msg); err != nil {
@@ -310,6 +317,45 @@ func DecryptImmutableMessage(ctx context.Context, msg ImmutableMessage) (Immutab
 		bodyCache:   newBodyCacheSlot(),
 		messageImpl: plain,
 	}, nil
+}
+
+func decryptImmutableTxnMessage(ctx context.Context, txnMsg ImmutableTxnMessage) (ImmutableMessage, error) {
+	hasEncrypted := false
+	_ = txnMsg.RangeOver(func(m ImmutableMessage) error {
+		if HasCipherHeader(m) {
+			hasEncrypted = true
+		}
+		return nil
+	})
+	if !hasEncrypted {
+		return txnMsg, nil
+	}
+
+	decrypted := make([]ImmutableMessage, 0, txnMsg.Size())
+	if err := txnMsg.RangeOver(func(m ImmutableMessage) error {
+		plain, err := DecryptImmutableMessage(ctx, m)
+		if err != nil {
+			return err
+		}
+		decrypted = append(decrypted, plain)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if txnImpl, ok := txnMsg.(*immutableTxnMessageImpl); ok {
+		return &immutableTxnMessageImpl{
+			immutableMessageImpl: *txnImpl.clone(),
+			begin:                txnImpl.begin,
+			messages:             decrypted,
+			commit:               txnImpl.commit,
+		}, nil
+	}
+	return newImmutableTxnMesasgeFromWAL(
+		MustAsImmutableBeginTxnMessageV2(txnMsg.Begin()),
+		decrypted,
+		MustAsImmutableCommitTxnMessageV2(txnMsg.Commit()),
+	)
 }
 
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.

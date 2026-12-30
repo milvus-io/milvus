@@ -18,18 +18,9 @@ import (
 )
 
 var (
-	_                  switchableScanner = (*tailingScanner)(nil)
-	_                  switchableScanner = (*catchupScanner)(nil)
-	errTerminalDecrypt                   = errors.New("terminal WAL message decryption error")
+	_ switchableScanner = (*tailingScanner)(nil)
+	_ switchableScanner = (*catchupScanner)(nil)
 )
-
-type terminalDecryptError struct {
-	err error
-}
-
-func (e terminalDecryptError) Error() string        { return e.err.Error() }
-func (e terminalDecryptError) Unwrap() error        { return e.err }
-func (e terminalDecryptError) Is(target error) bool { return target == errTerminalDecrypt }
 
 // newSwitchableScanner creates a new switchable scanner.
 func newSwithableScanner(
@@ -40,7 +31,6 @@ func newSwithableScanner(
 	deliverPolicy options.DeliverPolicy,
 	msgChan chan<- message.ImmutableMessage,
 	startupBarrier *scannerStartupBarrier,
-	decryptOnRead bool,
 ) switchableScanner {
 	return &catchupScanner{
 		switchableScannerImpl: switchableScannerImpl{
@@ -49,7 +39,6 @@ func newSwithableScanner(
 			innerWAL:         innerWAL,
 			msgChan:          msgChan,
 			writeAheadBuffer: writeAheadBuffer,
-			decryptOnRead:    decryptOnRead,
 		},
 		deliverPolicy:          deliverPolicy,
 		exclusiveStartTimeTick: 0,
@@ -71,7 +60,6 @@ type switchableScannerImpl struct {
 	innerWAL         walimpls.ROWALImpls
 	msgChan          chan<- message.ImmutableMessage
 	writeAheadBuffer wab.ROWriteAheadBuffer
-	decryptOnRead    bool
 }
 
 func (s *switchableScannerImpl) HandleMessage(ctx context.Context, msg message.ImmutableMessage) error {
@@ -146,7 +134,7 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 		s.oldVersionLastConfirmedTracker = nil
 		switchedScanner, err := s.consumeWithScanner(ctx, scanner)
 		if err != nil {
-			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame, walimpls.ErrReplayStartTruncated, errTerminalDecrypt) {
+			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame, walimpls.ErrReplayStartTruncated) {
 				return nil, err
 			}
 			s.logger.Warn(ctx, "scanner consuming was interrpurted with error, start a backoff", mlog.Err(err))
@@ -196,19 +184,6 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 					continue
 				}
 				msg = assembled
-			}
-
-			if s.decryptOnRead && message.HasCipherHeader(msg) {
-				msg, err = message.DecryptImmutableMessage(ctx, msg)
-				if err != nil {
-					// DecryptImmutableMessage already retries all retryable cipher/KMS errors
-					// until ctx is done. Any error returned while ctx is still active is
-					// terminal and must stop the scanner instead of spinning on the same record.
-					if ctx.Err() == nil {
-						err = terminalDecryptError{err: err}
-					}
-					return nil, err
-				}
 			}
 
 			if msg.Version() == message.VersionOld {

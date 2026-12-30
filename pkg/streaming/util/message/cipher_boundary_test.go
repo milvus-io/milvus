@@ -1539,6 +1539,99 @@ func TestDecryptImmutableMessageEdgeCases(t *testing.T) {
 		require.True(t, proto.Equal(req, gotReq))
 		require.True(t, HasCipherHeader(encImm))
 	})
+
+	t.Run("transaction message decrypts encrypted bodies into fresh copy without mutating original", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		RegisterCipher(c)
+
+		txnCtx := TxnContext{TxnID: 77, Keepalive: TxnKeepaliveInfinite}
+		begin := MustAsImmutableBeginTxnMessageV2(
+			NewBeginTxnMessageBuilderV2().
+				WithVChannel("v1").
+				WithHeader(&BeginTxnMessageHeader{}).
+				WithBody(&BeginTxnMessageBody{}).
+				MustBuildMutable().
+				WithTimeTick(10).
+				WithLastConfirmedUseMessageID().
+				WithTxnContext(txnCtx).
+				IntoImmutableMessage(testMessageID("10")),
+		)
+		plainBody1 := NewInsertMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&InsertMessageHeader{CollectionId: 901}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 901, CollectionName: "txn_col_1"}).
+			MustBuildMutable().
+			WithTimeTick(11).
+			WithLastConfirmedUseMessageID().
+			WithTxnContext(txnCtx)
+		encBody1Mut, err := EncryptMutableMessageForWAL(plainBody1, 33, 901)
+		require.NoError(t, err)
+		encBody1 := encBody1Mut.IntoImmutableMessage(testMessageID("11"))
+		plainBody2 := NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&DeleteMessageHeader{CollectionId: 901, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 901, NumRows: 1}).
+			MustBuildMutable().
+			WithTimeTick(12).
+			WithLastConfirmedUseMessageID().
+			WithTxnContext(txnCtx).
+			IntoImmutableMessage(testMessageID("12"))
+		commit := MustAsImmutableCommitTxnMessageV2(
+			NewCommitTxnMessageBuilderV2().
+				WithVChannel("v1").
+				WithHeader(&CommitTxnMessageHeader{}).
+				WithBody(&CommitTxnMessageBody{}).
+				MustBuildMutable().
+				WithTimeTick(15).
+				WithLastConfirmedUseMessageID().
+				WithTxnContext(txnCtx).
+				IntoImmutableMessage(testMessageID("15")),
+		)
+
+		// Plaintext txn returns same instance with zero cipher calls.
+		plainTxn, err := NewImmutableTxnMessageBuilder(begin).
+			Add(plainBody1.IntoImmutableMessage(testMessageID("11"))).
+			Add(plainBody2).
+			Build(commit)
+		require.NoError(t, err)
+		gotSame, err := DecryptImmutableMessage(t.Context(), plainTxn)
+		require.NoError(t, err)
+		require.Same(t, plainTxn, gotSame)
+		require.Zero(t, c.decryptCalls.Load())
+
+		// Mixed encrypted+plaintext txn decrypts only encrypted bodies into a fresh copy.
+		encTxn, err := NewImmutableTxnMessageBuilder(begin).
+			Add(encBody1).
+			Add(plainBody2).
+			Build(commit)
+		require.NoError(t, err)
+		gotDec, err := DecryptImmutableMessage(t.Context(), encTxn)
+		require.NoError(t, err)
+		require.NotSame(t, encTxn, gotDec)
+		require.EqualValues(t, 1, c.decryptCalls.Load())
+
+		decTxn := AsImmutableTxnMessage(gotDec)
+		require.NotNil(t, decTxn)
+		require.Equal(t, 2, decTxn.Size())
+		var decBodies []ImmutableMessage
+		require.NoError(t, decTxn.RangeOver(func(m ImmutableMessage) error {
+			decBodies = append(decBodies, m)
+			return nil
+		}))
+		require.False(t, HasCipherHeader(decBodies[0]))
+		require.Equal(t, "txn_col_1", MustAsImmutableInsertMessageV1(decBodies[0]).MustBody().GetCollectionName())
+		require.Equal(t, uint64(15), decBodies[0].TimeTick())
+		require.False(t, HasCipherHeader(decBodies[1]))
+
+		// Original txn stays untouched (shared WAB safety).
+		var origBodies []ImmutableMessage
+		require.NoError(t, encTxn.RangeOver(func(m ImmutableMessage) error {
+			origBodies = append(origBodies, m)
+			return nil
+		}))
+		require.True(t, HasCipherHeader(origBodies[0]))
+	})
 }
 
 func TestDecryptImmutableMessageRetryAndCancel(t *testing.T) {

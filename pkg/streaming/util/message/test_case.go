@@ -10,9 +10,25 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 )
+
+// SwapCipherForTest replaces the registered cipher provider for the duration of t
+// and restores the previous provider on cleanup.
+func SwapCipherForTest(t *testing.T, c hook.Cipher) {
+	t.Helper()
+	var next *func() hook.Cipher
+	if c != nil {
+		fn := func() hook.Cipher { return c }
+		next = &fn
+	}
+	prev := cipherProvider.Swap(next)
+	t.Cleanup(func() {
+		cipherProvider.Store(prev)
+	})
+}
 
 // WithTestMessageBody replaces the stored body bytes while preserving the message header.
 func WithTestMessageBody(msg BasicMessage, body []byte) MutableMessage {

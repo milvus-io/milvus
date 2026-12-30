@@ -48,7 +48,6 @@ func (b *recoveryStreamBuilderImpl) Build(param recovery.BuildRecoveryStreamPara
 		wal.ReadOption{
 			DeliverPolicy:          policy,
 			IgnorePauseConsumption: true,
-			AllowPlaintext:         true,
 		},
 		b.scanMetrics.NewScannerMetrics(),
 		func() {},

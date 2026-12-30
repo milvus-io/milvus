@@ -145,7 +145,12 @@ func (c *ConsumeServer) sendLoop() (err error) {
 		select {
 		case msg, ok := <-c.scanner.Chan():
 			if !ok {
-				return status.NewInner("scanner error: %s", c.scanner.Error())
+				scannerErr := c.scanner.Error()
+				if errors.IsAny(scannerErr, message.ErrCorruptedChunk, message.ErrCorruptedFrame) ||
+					status.AsStreamingError(scannerErr).IsUnrecoverable() {
+					return status.NewUnrecoverableError("scanner error: %s", scannerErr)
+				}
+				return status.NewInner("scanner error: %s", scannerErr)
 			}
 			// If the message is a transaction message, we should send the sub messages one by one,
 			// Otherwise we can send the full message directly.

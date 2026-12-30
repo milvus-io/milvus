@@ -47,15 +47,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// adaptorTestCipherDelegate keeps the once-registered process cipher stable
-// while allowing each subtest to swap its delegate cleanly.
-var adaptorTestCipherDelegate = &struct{ hook.Cipher }{}
-
 func useAdaptorTestCipher(t *testing.T, c hook.Cipher) {
 	t.Helper()
-	adaptorTestCipherDelegate.Cipher = c
-	message.RegisterCipher(adaptorTestCipherDelegate)
-	t.Cleanup(func() { adaptorTestCipherDelegate.Cipher = nil })
+	message.SwapCipherForTest(t, c)
 }
 
 type adaptorTestAESBox struct{ key []byte }
