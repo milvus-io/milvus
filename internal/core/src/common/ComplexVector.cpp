@@ -31,13 +31,12 @@ BaseVector::prepareForReuse() {
 
 void
 RowVector::resize(milvus::vector_size_t new_size, bool setNotNull) {
-    BaseVector::resize(new_size, setNotNull);
-    // Always propagate resize to all children to maintain the invariant that
-    // child->size() == row->size(). This ensures consistency when shrinking
-    // as well as growing, preventing children from being longer than the row.
+    // A bitmap child can reject resize. Update the row length only after
+    // its children accept the new size.
     for (auto& child : childrens()) {
         child->resize(new_size, setNotNull);
     }
+    BaseVector::resize(new_size, setNotNull);
 }
 
 }  // namespace milvus

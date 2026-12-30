@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/EasyAssert.h"
+#include "common/LazyBitmap.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "exec/QueryContext.h"
@@ -290,10 +291,8 @@ PhyFilterBitsNode::GetOutput() {
     if (query_context_->offset_predicate != nullptr) {
         // Leave the visibility mask to the normal MVCC operator.
         num_processed_rows_ = need_process_rows_;
-        return std::make_shared<RowVector>(
-            std::vector<VectorPtr>{std::make_shared<ColumnVector>(
-                TargetBitmap(need_process_rows_),
-                TargetBitmap(need_process_rows_, true))});
+        return MakeLazyBitmapOutput(
+            LazyBitmap::MakeAllZero(need_process_rows_));
     }
     tracer::AutoSpan span(
         "PhyFilterBitsNode::Execute", tracer::GetRootSpan(), true);
@@ -306,13 +305,14 @@ PhyFilterBitsNode::GetOutput() {
             span.SetAttribute("segment_id", segment->get_segment_id());
         }
     }
-    const auto record_result = [&](TargetBitmapView filtered,
+    const auto record_result = [&](const RowVectorPtr& output,
                                    double scalar_work_us,
                                    double prefetch_wait_us) {
         if (recording) {
             // The bitmap marks excluded rows, including UNKNOWN predicate
             // results. Injected TTL predicates are included; downstream
             // MVCC/delete visibility has not been applied yet.
+            const auto& filtered = GetLazyBitmapVector(output)->bitmap();
             span.SetAttribute(
                 "passed_rows",
                 static_cast<int64_t>(filtered.size() - filtered.count()));
@@ -347,12 +347,13 @@ PhyFilterBitsNode::GetOutput() {
                 return;
             }
 
-            std::vector<VectorPtr> col_res;
-            // Get returns a private pair. Keep its lease with the returned
-            // column while moving the bitmaps instead of cloning them again.
-            col_res.push_back(ExprCacheHelper::MoveToColumn(
-                cached.result, cached.valid_result));
-            cached_output = std::make_shared<RowVector>(std::move(col_res));
+            // Get returns a private pair. The cached bits are already an
+            // exclusion mask, so hand them on without a copy; the LazyBitmap
+            // keeps the pointer, and with it the materialization lease,
+            // alive. Validity is not part of what operators exchange.
+            auto* cached_bits = cached.result->data();
+            cached_output = MakeLazyBitmapOutput(LazyBitmap::Borrow(
+                cached.result, cached_bits, need_process_rows_));
             num_processed_rows_ = need_process_rows_;
         });
         if (cached_output != nullptr) {
@@ -361,19 +362,14 @@ PhyFilterBitsNode::GetOutput() {
                 FeatureBit::ExprCacheHit);
             if (recording) {
                 span.SetAttribute("cache_hit", true);
-                const auto cached = std::static_pointer_cast<ColumnVector>(
-                    cached_output->child(0));
-                record_result(
-                    TargetBitmapView(cached->GetRawData(), cached->size()),
-                    0.0,
-                    0.0);
+                record_result(cached_output, 0.0, 0.0);
             }
             return cached_output;
         }
     }
 
     const auto scalar_start = std::chrono::steady_clock::now();
-    const auto record_evaluation = [&](TargetBitmapView filtered) {
+    const auto record_evaluation = [&](const RowVectorPtr& output) {
         const auto elapsed_us =
             std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - scalar_start)
@@ -382,7 +378,7 @@ PhyFilterBitsNode::GetOutput() {
         const double scalar_us = std::max(0.0, elapsed_us - wait_us);
         milvus::monitor::internal_core_search_latency_scalar.Observe(scalar_us /
                                                                      1000);
-        record_result(filtered, scalar_us, wait_us);
+        record_result(output, scalar_us, wait_us);
     };
 
     EvalCtx eval_ctx(operator_context_->get_exec_context());
@@ -405,8 +401,8 @@ PhyFilterBitsNode::GetOutput() {
                    "PhyFilterBitsNode result should be bitmap ColumnVector");
 
         auto col_vec_size = col_vec->size();
-        TargetBitmapView view(col_vec->GetRawData(), col_vec_size);
         ConvertPredicateToFilteredBitset(*col_vec);
+        auto* data = col_vec->MutableRawData();
         num_processed_rows_ = col_vec_size;
 
         AssertInfo(col_vec_size == need_process_rows_,
@@ -421,7 +417,8 @@ PhyFilterBitsNode::GetOutput() {
                     query_context_->get_read_snapshot().get(),
                     *expr_cache_key_);
                 ExprResCacheManager::Value v;
-                v.result = std::make_shared<TargetBitmap>(view);
+                v.result = std::make_shared<TargetBitmap>(
+                    TargetBitmapView(data, col_vec_size));
                 v.valid_result =
                     std::make_shared<TargetBitmap>(col_vec_size, true);
                 v.active_count = need_process_rows_;
@@ -429,12 +426,15 @@ PhyFilterBitsNode::GetOutput() {
             });
         }
 
-        std::vector<VectorPtr> col_res;
-        col_res.push_back(std::move(results_[0]));
+        // The expression result now holds exclusion bits. Hand them on
+        // without a copy; the LazyBitmap keeps the result vector alive.
+        auto output = MakeLazyBitmapOutput(
+            LazyBitmap::Borrow(col_vec, data, col_vec_size));
+        results_[0].reset();
 
-        record_evaluation(view);
+        record_evaluation(output);
 
-        return std::make_shared<RowVector>(std::move(col_res));
+        return output;
     }
 
     // The loop appends one batch at a time until the bitmaps cover the
@@ -484,7 +484,7 @@ PhyFilterBitsNode::GetOutput() {
 
     // Cache write: clone bitset into ExprResCacheManager — Stage 1 of two-stage
     // search. Must clone before move since Stage 1 still owns the bitset for
-    // the ColumnVector return value below.
+    // the LazyBitmap return value below.
     if (can_use_cache) {
         RunExprCacheBestEffort([&]() {
             auto key = ExprCacheHelper::MakeKey(
@@ -501,12 +501,10 @@ PhyFilterBitsNode::GetOutput() {
     }
 
     // num_processed_rows_ = need_process_rows_;
-    std::vector<VectorPtr> col_res;
-    col_res.push_back(std::make_shared<ColumnVector>(std::move(bitset),
-                                                     std::move(valid_bitset)));
-    record_evaluation(bitset_view);
+    auto output = MakeLazyBitmapOutput(LazyBitmap(std::move(bitset)));
+    record_evaluation(output);
 
-    return std::make_shared<RowVector>(std::move(col_res));
+    return output;
 }
 
 }  // namespace exec

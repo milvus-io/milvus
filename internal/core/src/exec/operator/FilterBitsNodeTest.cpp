@@ -25,11 +25,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/LazyBitmap.h"
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/Vector.h"
 #include "exec/Task.h"
+#include "exec/expression/OffsetPredicate.h"
 #include "exec/operator/FilterBitsNode.h"
 #include "opentelemetry/sdk/trace/tracer_provider.h"
 #include "opentelemetry/trace/provider.h"
@@ -285,11 +287,9 @@ class FilterBitsTraceTest : public testing::Test {
         auto output = node.GetOutput();
         EXPECT_NE(output, nullptr);
         if (output != nullptr) {
-            auto column =
-                std::static_pointer_cast<ColumnVector>(output->child(0));
-            EXPECT_EQ(ToVector(TargetBitmapView(column->GetRawData(),
-                                                column->size())),
-                      expected);
+            EXPECT_EQ(
+                ToVector(GetLazyBitmapVector(output)->bitmap().Materialize()),
+                expected);
         }
         if (expected_materialization >= 0) {
             EXPECT_EQ(ExprResCacheManager::Instance().GetMaterializationBytes(),
@@ -322,6 +322,39 @@ class FilterBitsTraceTest : public testing::Test {
     bool previous_enabled_;
     bool previous_cache_enabled_;
 };
+
+TEST_F(FilterBitsTraceTest, DeferredPredicateLeavesVisibilityToMvcc) {
+    auto predicate =
+        std::make_shared<expr::CallExpr>("filter_trace_test",
+                                         std::vector<expr::TypedExprPtr>{},
+                                         NoneTracePredicate);
+    auto filter = std::make_shared<plan::FilterBitsNode>(
+        "filter", predicate, std::vector<plan::PlanNodePtr>{});
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        "mvcc", std::vector<plan::PlanNodePtr>{filter});
+    auto context = std::make_shared<QueryContext>(
+        "deferred-filter",
+        segment_.get(),
+        8,
+        MAX_TIMESTAMP,
+        0,
+        0,
+        query::PlanOptions{},
+        std::make_shared<QueryConfig>(
+            std::unordered_map<std::string, std::string>{}));
+    context->set_read_snapshot(segment_->CaptureReadSnapshot());
+    // Simulate admission. Evaluating NoneTracePredicate here would exclude
+    // every row before the vector search can evaluate the deferred filter.
+    context->offset_predicate =
+        std::make_shared<OffsetPredicate>(predicate, context.get());
+    auto task =
+        Task::Create("deferred-filter", plan::PlanFragment(mvcc), 0, context);
+    auto output = TryGetLazyBitmapVector(task->Next());
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->bitmap().size(), 8);
+    EXPECT_TRUE(output->bitmap().none());
+    EXPECT_EQ(task->Next(), nullptr);
+}
 
 TEST_F(FilterBitsTraceTest, ReportsPredicateCountsIncludingNullExclusion) {
     const auto trace = Run(PartialTracePredicate,

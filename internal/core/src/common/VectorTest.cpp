@@ -32,13 +32,23 @@
 using namespace milvus;
 
 TEST(RowVectorTest, CloneEmptyKeepsLogicalRowsWithoutChildren) {
-    auto input = std::make_shared<RowVector>(std::vector<VectorPtr>{});
-    input->resize(3);
+    auto input = std::make_shared<RowVector>(std::vector<VectorPtr>{}, 3);
+    ASSERT_EQ(input->size(), 3);
 
     auto clone = std::dynamic_pointer_cast<RowVector>(input->cloneEmpty(5));
     ASSERT_NE(clone, nullptr);
     EXPECT_TRUE(clone->childrens().empty());
     EXPECT_EQ(clone->size(), 5);
+}
+
+TEST(RowVectorTest, ExplicitRowCountMustMatchEachChild) {
+    auto column = std::make_shared<ColumnVector>(DataType::INT64, 3);
+    std::vector<VectorPtr> children{column};
+    RowVector row(children, 3);
+    EXPECT_EQ(row.size(), 3);
+    EXPECT_EQ(row.child(0), column);
+    children.push_back(std::make_shared<ColumnVector>(DataType::INT64, 2));
+    EXPECT_THROW(RowVector(children, 3), SegcoreError);
 }
 
 // Helper function to create a bitmap ColumnVector with given data and valid bitmaps
