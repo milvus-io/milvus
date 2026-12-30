@@ -595,3 +595,25 @@ func TestGrepInputBindingSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestGrepUseInvertedIndex(t *testing.T) {
+	for _, value := range []*schemapb.FunctionParamValue{
+		nil,
+		{Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: false}},
+		{Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}},
+	} {
+		repr := grepTestRepr(t)
+		if value != nil {
+			repr.Params["use_inverted_index"] = value
+		}
+		op, err := NewGrepOpFromReprWithContext(repr, grepTestBinding(nil).Build)
+		require.NoError(t, err)
+		require.Equal(t, value.GetBoolValue(), op.(*GrepOp).request.UseInvertedIndex)
+	}
+	for _, key := range []string{"use_inverted_index", "unknown"} {
+		repr := grepTestRepr(t)
+		repr.Params[key] = &schemapb.FunctionParamValue{Value: &schemapb.FunctionParamValue_StringValue{StringValue: "true"}}
+		_, err := NewGrepOpFromReprWithContext(repr, grepTestBinding(nil).Build)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	}
+}

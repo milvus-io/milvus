@@ -389,6 +389,10 @@ class GrepScanTest
  protected:
     void
     SetUp() override {
+        InitSchema(false);
+    }
+    void
+    InitSchema(bool enable_match) {
         schema = std::make_shared<Schema>();
         schema->AddField(FieldMeta(FieldName("pk"),
                                    FieldId(100),
@@ -402,8 +406,8 @@ class GrepScanTest
                                    std::get<1>(GetParam()),
                                    65536,
                                    true,
-                                   false,
-                                   false,
+                                   enable_match,
+                                   enable_match,
                                    params,
                                    std::nullopt));
         config = SegcoreConfig::default_config();
@@ -526,6 +530,23 @@ class GrepScanTest
         lob_files = std::move(directory);
     }
 
+    void
+    AttachTextIndex(const std::vector<std::string>& texts) {
+        const auto type = std::get<1>(GetParam());
+        auto field = std::make_shared<FieldData<std::string>>(type, false);
+        field->FillFieldData(texts.data(), texts.size());
+        auto opened = test::expr_index::BuildIndex(
+            FieldId(101),
+            type,
+            "INVERTED",
+            {field},
+            Config{{"is_text_match", true}, {"analyzer_params", "{}"}});
+        test::expr_index::InstallIndex(
+            *dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get()),
+            FieldId(101),
+            type,
+            std::move(opened));
+    }
     std::shared_ptr<NgramProbe>
     AttachNgram(const std::vector<std::string>& texts,
                 const std::vector<bool>& valid,
@@ -567,6 +588,75 @@ INSTANTIATE_TEST_SUITE_P(SealedAndGrowing,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Values(DataType::VARCHAR,
                                                               DataType::TEXT)));
+
+TEST_P(GrepScanTest, InvertedIndexConditionsAndGrowingFallback) {
+    InitSchema(true);
+    const std::vector<std::string> texts{"foobar",
+                                         "foo",
+                                         "foo bar",
+                                         "foo middle bar",
+                                         "bar",
+                                         "foo :: bar",
+                                         "::",
+                                         "ordinary"};
+    const std::vector<bool> valid(texts.size(), true);
+    Load(texts, valid);
+    const bool growing = std::get<0>(GetParam());
+    if (!growing)
+        AttachTextIndex(texts);
+    options.limit = 100;
+    options.use_inverted_index = 1;
+    const std::vector<int64_t> offsets{0, 1, 2, 3, 4, 5, 6, 7};
+    for (const auto& [pattern, sealed_expected, scan_expected] :
+         std::vector<std::tuple<std::string,
+                                std::vector<int64_t>,
+                                std::vector<int64_t>>>{
+             {"foo", {1, 2, 3, 5}, {0, 1, 2, 3, 5}},
+             {"foo bar", {2}, {2}},
+             {"foo.*bar", {2, 3, 5}, {0, 2, 3, 5}},
+             {"foo|bar", {1, 2, 3, 4, 5}, {0, 1, 2, 3, 4, 5}},
+             {"foo.*::.*bar", {5}, {5}},
+             {"::", {5, 6}, {5, 6}},
+             {"foo|::", {0, 1, 2, 3, 5, 6}, {0, 1, 2, 3, 5, 6}}}) {
+        SCOPED_TRACE(pattern);
+        auto result = Scan(offsets, pattern);
+        ASSERT_NE(result, nullptr);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        const auto& expected = growing ? scan_expected : sealed_expected;
+        ASSERT_EQ(positions->length(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            EXPECT_EQ(positions->Value(i), expected[i]);
+    }
+    options.use_inverted_index = 0;
+    EXPECT_EQ(Scan(offsets, "foo")->num_rows(), 5);
+}
+
+TEST_P(GrepScanTest, InvertedIndexTakesPrecedenceOverNgramAndNeverProbes) {
+    if (std::get<0>(GetParam()))
+        GTEST_SKIP() << "sealed index routing";
+    InitSchema(true);
+    const std::vector<std::string> texts{"foobar", "foo"};
+    Load(texts, {true, true});
+    auto probe = AttachNgram(texts, {true, true});
+    AttachTextIndex(texts);
+    options.limit = 1;
+    options.use_inverted_index = 1;
+    auto indexed = Scan({0, 1}, "foo");
+    ASSERT_EQ(indexed->num_rows(), 1);
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(indexed->column(0))
+                  ->Value(0),
+              1);
+    EXPECT_EQ(probe->queries, 0);
+    options.use_inverted_index = 0;
+    auto raw = Scan({0, 1}, "foo");
+    ASSERT_EQ(raw->num_rows(), 1);
+    EXPECT_EQ(
+        std::static_pointer_cast<arrow::Int64Array>(raw->column(0))->Value(0),
+        0);
+    if (std::get<1>(GetParam()) == DataType::TEXT)
+        EXPECT_EQ(probe->queries, 1);
+}
 
 // The threshold counts matcher inputs, not candidate rows or selected elements.
 // A large match quota keeps the first three rows in one matching group, which

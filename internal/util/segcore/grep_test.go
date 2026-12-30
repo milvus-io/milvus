@@ -143,6 +143,15 @@ func TestGrepSegmentAdapter(t *testing.T) {
 				require.Equal(t, []int{1}, result.Positions)
 				require.Equal(t, 1, result.Details.Len())
 			})
+			t.Run("inverted index option falls back without sealed text index", func(t *testing.T) {
+				request := req
+				request.UseInvertedIndex = true
+				got, err := scanGrepOffsets(context.Background(), adapter, offsets, request)
+				require.NoError(t, err)
+				defer got.Release()
+				require.Equal(t, []int{2}, got.Positions)
+			})
+
 			t.Run("element quota counts only matching documents", func(t *testing.T) {
 				lists := array.NewListBuilder(pool, arrow.PrimitiveTypes.Int32)
 				for _, count := range []int{10, 10, 4, 2} {

@@ -55,36 +55,47 @@ func (*GrepOp) IsRunnable(stage string) bool { return stage == types.StageQueryS
 
 // validateGrepRepr does not parse rg syntax or compile regexes. It is shared by
 // schema-aware static planning and execution-node operator construction.
-func validateGrepRepr(repr *OperatorRepr) (string, error) {
+func validateGrepRepr(repr *OperatorRepr) (string, bool, error) {
 	if repr == nil || repr.Type != types.OpTypeGrep || repr.Function != nil {
-		return "", merr.WrapErrParameterInvalidMsg("grep requires an independent operator without an expression")
+		return "", false, merr.WrapErrParameterInvalidMsg("grep requires an independent operator without an expression")
 	}
 	if len(repr.Inputs) != 1 || len(repr.Outputs) != 1 {
-		return "", merr.WrapErrParameterInvalidMsg("grep requires exactly one input and one output")
+		return "", false, merr.WrapErrParameterInvalidMsg("grep requires exactly one input and one output")
 	}
 	input := repr.Inputs[0]
 	if input == "" || strings.TrimSpace(input) != input || strings.HasPrefix(input, "$") {
-		return "", merr.WrapErrParameterInvalidMsg("invalid grep input name %q", input)
+		return "", false, merr.WrapErrParameterInvalidMsg("invalid grep input name %q", input)
 	}
 	output := repr.Outputs[0]
 	if output == "" || strings.TrimSpace(output) != output || strings.HasPrefix(output, "$") {
-		return "", merr.WrapErrParameterInvalidMsg("invalid grep output name %q", output)
+		return "", false, merr.WrapErrParameterInvalidMsg("invalid grep output name %q", output)
 	}
 	if input == output {
-		return "", merr.WrapErrParameterInvalidMsg("grep output must not overwrite its input field")
+		return "", false, merr.WrapErrParameterInvalidMsg("grep output must not overwrite its input field")
 	}
 	arguments, ok := repr.Params["arguments"].GetValue().(*schemapb.FunctionParamValue_StringValue)
 	if !ok || arguments == nil {
-		return "", merr.WrapErrParameterInvalidMsg("grep arguments must be a string")
+		return "", false, merr.WrapErrParameterInvalidMsg("grep arguments must be a string")
 	}
-	if len(repr.Params) != 1 {
-		return "", merr.WrapErrParameterInvalidMsg("grep accepts only the arguments parameter; use Query limit")
+	useInvertedIndex := false
+	for key, param := range repr.Params {
+		switch key {
+		case "arguments":
+		case "use_inverted_index":
+			value, ok := param.GetValue().(*schemapb.FunctionParamValue_BoolValue)
+			if !ok || value == nil {
+				return "", false, merr.WrapErrParameterInvalidMsg("grep use_inverted_index must be a bool")
+			}
+			useInvertedIndex = value.BoolValue
+		default:
+			return "", false, merr.WrapErrParameterInvalidMsg("unknown grep parameter %q; use Query limit", key)
+		}
 	}
-	return arguments.StringValue, nil
+	return arguments.StringValue, useInvertedIndex, nil
 }
 
 func NewGrepOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBuildContext) (Operator, error) {
-	arguments, err := validateGrepRepr(repr)
+	arguments, useInvertedIndex, err := validateGrepRepr(repr)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +139,7 @@ func NewGrepOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBui
 		segment: binding.Segment,
 		request: native.ScanRequest{
 			FieldID: binding.FieldID, JSONPointer: binding.JSONPointer,
-			Spec: *spec, Limit: limit,
+			Spec: *spec, Limit: limit, UseInvertedIndex: useInvertedIndex,
 			CompileLimits: compileLimits, ExecutionLimits: executionLimits,
 		},
 	}, nil

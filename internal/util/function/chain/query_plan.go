@@ -99,7 +99,8 @@ func prepareQueryOp(op *schemapb.FunctionChainOp,
 		return merr.WrapErrParameterInvalidMsg("QueryScan requires an independent grep operator without an expression")
 	}
 	repr := &OperatorRepr{Type: op.GetOp(), Inputs: op.GetInputs(), Outputs: op.GetOutputs(), Params: op.GetParams()}
-	if _, err := validateGrepRepr(repr); err != nil {
+	_, useInvertedIndex, err := validateGrepRepr(repr)
+	if err != nil {
 		return err
 	}
 	input, output := repr.Inputs[0], repr.Outputs[0]
@@ -114,6 +115,14 @@ func prepareQueryOp(op *schemapb.FunctionChainOp,
 	resolved, err := resolveQueryGrepInput(input, schemaHelper)
 	if err != nil {
 		return err
+	}
+	if useInvertedIndex {
+		if resolved.DataType != schemapb.DataType_VarChar && resolved.DataType != schemapb.DataType_Text {
+			return merr.WrapErrParameterInvalidMsg("grep use_inverted_index requires a VarChar or Text field")
+		}
+		if !schemaHelper.IsFieldTextMatchEnabled(resolved.SourceFieldID) {
+			return merr.WrapErrParameterInvalidMsg("grep use_inverted_index requires enable_match=true on field %q", input)
+		}
 	}
 	// Grep reads the source natively. Only offsets enter the candidate DataFrame.
 	inputs.Inputs = append(inputs.Inputs, resolved)

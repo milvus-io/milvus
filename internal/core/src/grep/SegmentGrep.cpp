@@ -27,6 +27,7 @@
 #include "grep/IndexCondition.h"
 #include "grep/SegmentGrepTestHooks.h"
 #include "index/contracts/query/INgramReader.h"
+#include "index/contracts/query/ITextMatchReader.h"
 #include "log/Log.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
@@ -315,7 +316,8 @@ ReadOwnedGrepBatchAsync(
 // enumerate postings; a successful probe can finish without candidate lookup.
 struct GrepIndex {
     index::IIndexReaderBasePtr owner;
-    const index::INgramReader* reader;
+    const index::INgramReader* ngram_reader = nullptr;
+    const index::ITextMatchReader* text_reader = nullptr;
     RegexLiteralCondition condition;
 };
 
@@ -362,7 +364,7 @@ struct GrepProbeBudget {
     }
 };
 
-// Creates only sealed, whole-field NGRAM readers with complete row coverage.
+// Creates sealed, whole-field readers with complete row coverage.
 // Loading errors propagate; they are not index ineligibility.
 std::optional<GrepIndex>
 PrepareGrepIndex(const SegmentInternalInterface* segment,
@@ -370,26 +372,34 @@ PrepareGrepIndex(const SegmentInternalInterface* segment,
                  const FieldMeta& meta,
                  const Plan& plan,
                  int64_t size,
-                 int64_t rows) {
+                 int64_t rows,
+                 bool use_inverted_index) {
     if (segment->type() != SegmentType::Sealed || size == 0) {
         return std::nullopt;
     }
     const auto registrations = segment->IndexRegistrations(meta.get_id());
-    if (std::none_of(
-            registrations.begin(), registrations.end(), [](const auto& r) {
-                return r.kind == IndexKind::Ngram && r.json_path.empty();
-            })) {
+    if (std::none_of(registrations.begin(),
+                     registrations.end(),
+                     [use_inverted_index](const auto& r) {
+                         return r.kind == (use_inverted_index
+                                               ? IndexKind::Text
+                                               : IndexKind::Ngram) &&
+                                r.json_path.empty();
+                     })) {
         return std::nullopt;
     }
     auto condition = DecodeLiteralConditionTree(plan.ConditionPayload());
+    if (use_inverted_index)
+        condition = PlanTextMatchCondition(condition);
     if (condition.IsTrue()) {
         return std::nullopt;
     }
     const auto capabilities =
         segment->ResolveIndexCapability(op_ctx, meta.get_id());
     for (const auto& entry : capabilities.entries()) {
-        if (!entry.caps.ngram_candidates || entry.caps.nested ||
-            !entry.json_path.empty() ||
+        if (!(use_inverted_index ? entry.caps.text_match
+                                 : entry.caps.ngram_candidates) ||
+            entry.caps.nested || !entry.json_path.empty() ||
             entry.value_type != meta.get_data_type()) {
             continue;
         }
@@ -399,12 +409,21 @@ PrepareGrepIndex(const SegmentInternalInterface* segment,
             owner->ValueType() != meta.get_data_type()) {
             continue;
         }
+        if (use_inverted_index) {
+            const auto* reader =
+                dynamic_cast<const index::ITextMatchReader*>(owner.get());
+            if (!reader)
+                continue;
+            return GrepIndex{
+                std::move(owner), nullptr, reader, std::move(condition)};
+        }
         const auto* reader =
             dynamic_cast<const index::INgramReader*>(owner.get());
         if (!reader || !reader->CanHandleConditionTree(condition)) {
             continue;
         }
-        return GrepIndex{std::move(owner), reader, std::move(condition)};
+        return GrepIndex{
+            std::move(owner), reader, nullptr, std::move(condition)};
     }
     return std::nullopt;
 }
@@ -422,7 +441,42 @@ BuildGrepCandidates(const GrepIndex& index,
             candidates.set(offsets[i]);
         }
     }
-    index.reader->ConditionTreeCandidates(index.condition, candidates);
+    if (index.ngram_reader) {
+        index.ngram_reader->ConditionTreeCandidates(index.condition,
+                                                    candidates);
+    } else {
+        const auto evaluate = [&](const auto& self,
+                                  const RegexLiteralCondition& node,
+                                  TargetBitmap& result) -> void {
+            using Op = RegexLiteralCondition::Op;
+            switch (node.op) {
+                case Op::True:
+                    return;
+                case Op::Literal:
+                    result &=
+                        index.text_reader->PhraseMatchQuery(node.literal, 0);
+                    return;
+                case Op::And:
+                    for (const auto& child : node.children) {
+                        self(self, child, result);
+                        if (result.none())
+                            break;
+                    }
+                    return;
+                case Op::Or: {
+                    TargetBitmap combined(result.size(), false);
+                    for (const auto& child : node.children) {
+                        auto branch = result.clone();
+                        self(self, child, branch);
+                        combined |= branch;
+                    }
+                    result = std::move(combined);
+                    return;
+                }
+            }
+        };
+        evaluate(evaluate, index.condition, candidates);
+    }
     return candidates;
 }
 
@@ -530,7 +584,8 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                "invalid grep service budgets or limit");
     AssertInfo(opt.pattern_kind <= 1 && opt.case_mode <= 1 &&
                    opt.boundary <= 2 && opt.has_max_count <= 1 &&
-                   opt.result_mode <= 2 && opt.only_matching <= 1,
+                   opt.result_mode <= 2 && opt.only_matching <= 1 &&
+                   opt.use_inverted_index <= 1,
                "invalid normalized grep options");
     auto check = [&] {
         if (cancel_token.isCancellationRequested()) {
@@ -591,14 +646,20 @@ ExecuteGrepScan(const SegmentInternalInterface* segment,
                                                    : growing_column.get();
     const bool use_views = view_column != nullptr;
     const auto target = is_json ? TargetType::Json : TargetType::StringView;
-    auto index =
-        is_json ? std::nullopt
-                : PrepareGrepIndex(segment, &op_ctx, meta, plan, size, rows);
+    auto index = is_json ? std::nullopt
+                         : PrepareGrepIndex(segment,
+                                            &op_ctx,
+                                            meta,
+                                            plan,
+                                            size,
+                                            rows,
+                                            opt.use_inverted_index != 0);
     // A borrowed view lets Probe check byte lengths without materializing an
-    // unbounded batch. TEXT and VARCHAR without such views remain index-first.
-    auto mode = !index                                   ? GrepMode::Scan
-                : type == DataType::VARCHAR && use_views ? GrepMode::Probe
-                                                         : GrepMode::Index;
+    // unbounded batch. Text inverted indexes always filter before reading.
+    auto mode = !index ? GrepMode::Scan
+                : index->ngram_reader && type == DataType::VARCHAR && use_views
+                    ? GrepMode::Probe
+                    : GrepMode::Index;
     // Saturate before multiplying: unlike the former policy, all positive
     // limits may use Probe, including values larger than INT64_MAX / 2.
     const auto probe_row_budget =

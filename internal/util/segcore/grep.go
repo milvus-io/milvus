@@ -91,6 +91,9 @@ func (s *grepSegment) ScanGrep(ctx context.Context, input arrow.Record, req nati
 	if req.Spec.OnlyMatching() {
 		options.only_matching = 1
 	}
+	if req.UseInvertedIndex {
+		options.use_inverted_index = 1
+	}
 	if count, present := req.Spec.MaxCount(); present {
 		options.has_max_count = 1
 		options.max_count = C.uint64_t(count)
