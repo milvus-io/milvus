@@ -2188,6 +2188,8 @@ func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotI
 		return 0, 0, merr.WrapErrSnapshotNotFound(name, "snapshot is being deleted")
 	}
 
+	expires := time.Now().UnixMilli() + ttlSeconds*1000
+	renew := false
 	if pinID == 0 {
 		// An export retry can reuse only the exact active pin on
 		// the original snapshot. A replacement can have the same name.
@@ -2196,13 +2198,20 @@ func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotI
 				return 0, 0, ddlrequest.Conflict()
 			}
 			if slices.Contains(current.GetPinIds(), op.PinID) && sm.IsPinActive(op.PinID) {
-				return op.PinID, countActivePins(current), nil
+				// Recovery starts a new job deadline. Extend the same pin
+				// under the reservation CAS, never shorten or duplicate it.
+				if old := current.GetPinExpireAtMs()[op.PinID]; old <= 0 || old >= expires {
+					return op.PinID, countActivePins(current), nil
+				}
+				pinID, renew = op.PinID, true
 			}
 		}
 		var err error
-		pinID, err = sm.generatePinID(current)
-		if err != nil {
-			return 0, 0, err
+		if !renew {
+			pinID, err = sm.generatePinID(current)
+			if err != nil {
+				return 0, 0, err
+			}
 		}
 		ctx, err = ddlrequest.WithPin(ctx, current.GetId(), pinID)
 		if err != nil {
@@ -2215,12 +2224,14 @@ func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotI
 	}
 
 	updated := cloneSnapshotInfo(current)
-	updated.PinIds = append(updated.PinIds, pinID)
+	if !renew {
+		updated.PinIds = append(updated.PinIds, pinID)
+	}
 	if updated.PinExpireAtMs == nil {
 		updated.PinExpireAtMs = make(map[int64]int64)
 	}
 	if ttlSeconds > 0 {
-		updated.PinExpireAtMs[pinID] = time.Now().UnixMilli() + ttlSeconds*1000
+		updated.PinExpireAtMs[pinID] = expires
 	}
 
 	persisted, stillExists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)

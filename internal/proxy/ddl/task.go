@@ -2321,6 +2321,13 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 	if err := resolveCollectionInfo(); err != nil {
 		return err
 	}
+	// Match the resolved target before checking mutable load/schema state.
+	t.result = ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return t.mixCoord.AlterCollection(ctx, t.AlterCollectionRequest)
+	})
+	if t.result != nil {
+		return merr.Error(t.result)
+	}
 	collSchema := collInfo.Schema
 
 	if len(t.GetProperties()) > 0 {
@@ -2487,6 +2494,9 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *AlterCollectionTask) Execute(ctx context.Context) error {
+	if t.result != nil {
+		return merr.Error(t.result)
+	}
 	var err error
 	t.result, err = t.mixCoord.AlterCollection(ctx, t.AlterCollectionRequest)
 	if err = merr.CheckRPCCall(t.result, err); err != nil {

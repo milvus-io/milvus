@@ -257,6 +257,9 @@ func (m *SnapshotExportManager) Submit(
 
 	timeout := Params.DataCoordCfg.SnapshotExportJobTimeout.GetAsDuration(time.Second)
 	pinTTL := int64((snapshotExportPinTTL(timeout) + time.Second - 1) / time.Second)
+	// Include the time spent persisting (or renewing) the pin in the
+	// deadline so the job cannot outlive its protection after a slow CAS.
+	startTime := time.Now()
 	pinID, activePins, err := m.snapshotManager.snapshotMeta.PinSnapshot(
 		ctx,
 		collectionID,
@@ -268,7 +271,6 @@ func (m *SnapshotExportManager) Submit(
 	}
 	copysegment.SetSnapshotActivePinsGauge(collectionID, snapshotName, activePins)
 
-	startTime := time.Now()
 	job := &snapshotExportJobView{
 		record: &datapb.ExportSnapshotJob{
 			JobId:          jobID,

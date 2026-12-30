@@ -8,16 +8,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/server/v3/embed"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -193,6 +197,57 @@ func TestDDLTransactionRejection(t *testing.T) {
 	require.False(t, op.Saved)
 }
 
+func TestDDLRejectionRetention(t *testing.T) {
+	store := newReceiptStore(t)
+	const method = datapb.DataCoord_DropSnapshot_FullMethodName
+	ctx := t.Context()
+	rejection := merr.Status(merr.WrapErrParameterInvalidMsg("invalid snapshot"))
+	for _, tc := range []struct {
+		key    string
+		reject bool
+		short  bool
+	}{
+		{"", true, true},
+		{"caller", true, false},
+		{"", false, false},
+	} {
+		call := ctx
+		if tc.key != "" {
+			call = metadata.NewIncomingContext(ctx, metadata.Pairs(util.HeaderIdempotencyKey, tc.key))
+		}
+		out, err := Outgoing(Ingress(call, "DropSnapshot", nil), method, nil, true)
+		require.NoError(t, err)
+		md, _ := metadata.FromOutgoingContext(out)
+		in := metadata.NewIncomingContext(ctx, md)
+		id, _, err := Incoming(in)
+		require.NoError(t, err)
+		require.True(t, id.Valid())
+		reply := merr.Success()
+		if tc.reject {
+			reply = rejection
+		}
+		op := &Operation{Identity: id, Method: method}
+		require.NoError(t, op.Save(in, store, reply))
+		replayed, err := (&Operation{Identity: id, Method: method}).Load(ctx, store)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(reply, replayed))
+		key := receiptPrefix + id.Key
+		raw, err := store.Load(ctx, key)
+		require.NoError(t, err)
+		var record receipt
+		require.NoError(t, json.Unmarshal([]byte(raw), &record))
+		require.Equal(t, tc.short, record.TransportOnly)
+		record.Written = time.Now().Add(-Window - clockSkew - time.Minute).UnixMilli()
+		aged, err := json.Marshal(record)
+		require.NoError(t, err)
+		require.NoError(t, store.Save(ctx, key, string(aged)))
+		require.NoError(t, Collect(ctx, store))
+		exists, err := store.Has(ctx, key)
+		require.NoError(t, err)
+		require.Equal(t, !tc.short, exists)
+	}
+}
+
 func TestDDLReceiptSweep(t *testing.T) {
 	ctx := t.Context()
 	store := newReceiptStore(t)
@@ -239,7 +294,30 @@ func TestDDLLargeReceipt(t *testing.T) {
 	require.Greater(t, proto.Size(response), 1536<<10)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.Error(t, fresh().Save(canceled, store, response))
+	stopped := fresh()
+	require.Error(t, stopped.Save(canceled, store, response))
+	require.False(t, stopped.Uncertain)
+	for _, tc := range []struct {
+		err   error
+		retry bool
+	}{
+		{merr.WrapErrIoFailedErr(context.DeadlineExceeded, "execute etcd txn failed"), true},
+		{merr.ErrIoFailed, true},
+		{context.DeadlineExceeded, true},
+		{tikverr.ErrResultUndetermined, true},
+		{merr.WrapErrIoFailedErr(rpctypes.ErrRequestTooLarge, "execute etcd txn failed"), false},
+	} {
+		func() {
+			defer mockey.Mock((*etcdkv.EmbedEtcdKV).MultiSave).Return(tc.err).Build().UnPatch()
+			attempt := fresh()
+			require.ErrorIs(t, attempt.Save(ctx, store, response), tc.err)
+			require.Equal(t, tc.retry, attempt.Uncertain)
+			require.False(t, attempt.Saved)
+			partial, err := fresh().Load(ctx, store)
+			require.NoError(t, err)
+			require.Nil(t, partial)
+		}()
+	}
 	op := fresh()
 	require.NoError(t, op.Save(ctx, store, response))
 	require.NoError(t, Collect(ctx, store))

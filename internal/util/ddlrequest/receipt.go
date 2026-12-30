@@ -9,6 +9,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -29,13 +30,14 @@ const (
 // A reservation is replaced by the final receipt or superseded by a durable
 // broadcast. Never treat a reservation as proof that a job was created.
 type receipt struct {
-	Digest     string
-	Written    int64
-	Complete   bool
-	Result     []byte
-	Parts      []string `json:",omitempty"`
-	SnapshotID int64
-	PinID      int64
+	Digest        string
+	Written       int64
+	Complete      bool
+	Result        []byte
+	Parts         []string `json:",omitempty"`
+	SnapshotID    int64
+	PinID         int64
+	TransportOnly bool `json:",omitempty"`
 }
 
 func (op *Operation) Load(ctx context.Context, store kv.MetaKv) (proto.Message, error) {
@@ -124,6 +126,13 @@ func (op *Operation) Save(ctx context.Context, store kv.MetaKv, reply proto.Mess
 		return merr.Wrap(err, "encode DDL result")
 	}
 	r := receipt{Complete: true, Result: data, SnapshotID: op.SnapshotID, PinID: op.PinID}
+	// An internally keyed rejection must survive a lost reply, but no new
+	// submission can reuse it. Missing or ambiguous hints keep full retention.
+	if keys := metadata.ValueFromIncomingContext(ctx, transportHeader); len(keys) == 1 && keys[0] == op.Key && !op.Registered {
+		if st, ok := requestutil.GetStatusFromResponse(reply); ok && !merr.Ok(st) {
+			r.TransportOnly = merr.GetErrorType(merr.Error(st)) == merr.InputError
+		}
+	}
 	if len(data) > partSize {
 		// Flush can return hundreds of thousands of segment IDs. Stage
 		// immutable pieces, then publish their references with one CAS.
@@ -136,7 +145,12 @@ func (op *Operation) Save(ctx context.Context, store kv.MetaKv, reply proto.Mess
 				return merr.Wrap(err, "encode DDL result part")
 			}
 			name := hash(op.Key, string(raw))
-			if err := store.Save(ctx, receiptPrefix+name, string(raw)); err != nil {
+			// The etcd transaction path preserves the driver cause needed
+			// to distinguish size limits from a timed-out write.
+			if err := store.MultiSave(ctx, map[string]string{receiptPrefix + name: string(raw)}); err != nil {
+				// A backend may return an unwrapped, indeterminate commit.
+				// As for the manifest CAS, recover unless definitely rejected.
+				op.Uncertain = ctx.Err() == nil && !rejectedWrite(err)
 				return merr.Wrap(err, "stage DDL result")
 			}
 			r.Parts = append(r.Parts, name)
@@ -203,11 +217,15 @@ func PendingWrite(ctx context.Context) *Write {
 	return w
 }
 
+func rejectedWrite(err error) bool {
+	return errors.Is(err, rpctypes.ErrRequestTooLarge) || errors.Is(err, rpctypes.ErrTooManyOps)
+}
+
 // A timeout may follow a successful commit. Read the fenced value before
 // publishing in-memory metadata or cleaning up a possibly owned reservation.
 func (w *Write) Confirm(ctx context.Context, store kv.MetaKv, err error) error {
 	if err != nil {
-		if errors.Is(err, rpctypes.ErrRequestTooLarge) || errors.Is(err, rpctypes.ErrTooManyOps) {
+		if rejectedWrite(err) {
 			return err
 		}
 		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -236,7 +254,9 @@ func (w *Write) Confirm(ctx context.Context, store kv.MetaKv, err error) error {
 // Collect removes expired records conditionally. A concurrent transition
 // from pin reservation to job receipt must win over an older GC scan.
 func Collect(ctx context.Context, store kv.MetaKv) error {
-	cutoff := time.Now().Add(-Retention).UnixMilli()
+	now := time.Now()
+	cutoff := now.Add(-Retention).UnixMilli()
+	transportCutoff := now.Add(-Window - clockSkew).UnixMilli()
 	// Bound both predicate count and encoded values (notably Flush results)
 	// per transaction. A changed predicate defers just that batch to the
 	// next sweep, without deleting the new value.
@@ -258,12 +278,15 @@ func Collect(ctx context.Context, store kv.MetaKv) error {
 	var invalid error
 	err := store.WalkWithPrefix(ctx, receiptPrefix, maxEntries, func(key, value []byte) error {
 		// Do not decode a potentially large base64 reply on every sweep.
-		var age struct{ Written int64 }
+		var age struct {
+			Written       int64
+			TransportOnly bool
+		}
 		if err := json.Unmarshal(value, &age); err != nil || age.Written <= 0 {
 			invalid = merr.WrapErrDataIntegrityMsg("invalid DDL receipt timestamp")
 			return nil
 		}
-		if age.Written >= cutoff {
+		if age.Written >= cutoff && (!age.TransportOnly || age.Written >= transportCutoff) {
 			return nil
 		}
 		if len(keys) == maxEntries || size+len(value) > maxBytes {

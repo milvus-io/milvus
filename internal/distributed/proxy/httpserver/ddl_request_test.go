@@ -17,6 +17,8 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -36,6 +38,30 @@ func TestDDLV1DropRequiresAuthorizationBeforeLookup(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusUnauthorized, recorder.Code)
+}
+
+func TestDDLRESTDatabaseScope(t *testing.T) {
+	key := func(db, method, rpc string, req any) string {
+		ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(util.HeaderDBName, db, util.HeaderIdempotencyKey, "same"))
+		out, err := ddlrequest.Outgoing(ddlrequest.Ingress(ctx, method, req), rpc, nil, true)
+		require.NoError(t, err)
+		md, _ := metadata.FromOutgoingContext(out)
+		id, _, err := ddlrequest.Incoming(metadata.NewIncomingContext(ctx, md))
+		require.NoError(t, err)
+		require.True(t, id.Valid())
+		return id.Key
+	}
+	create := func(db string) string {
+		return key("default", "v1/CreateCollection", rootcoordpb.RootCoord_CreateCollection_FullMethodName, CreateCollectionReq{DbName: db})
+	}
+	drop := func(db string) string {
+		return key("default", "v1/DropCollection", rootcoordpb.RootCoord_DropCollection_FullMethodName, DropCollectionReq{DbName: db})
+	}
+	require.NotEqual(t, create("a"), create("b"))
+	require.NotEqual(t, drop("a"), drop("b"))
+	role := &DropRoleReq{RoleName: "reader"}
+	const rpc = rootcoordpb.RootCoord_DropRole_FullMethodName
+	require.Equal(t, key("a", "v2/DropRole", rpc, role), key("b", "v2/DropRole", rpc, role))
 }
 
 func TestDDLRESTRestoreDestination(t *testing.T) {

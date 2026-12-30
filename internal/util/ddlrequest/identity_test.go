@@ -56,6 +56,26 @@ func TestDDLProxyIdentity(t *testing.T) {
 	user := func(name, db string) context.Context {
 		return metadata.NewIncomingContext(ctx, metadata.Pairs(util.HeaderIdempotencyKey, "user-key", header, "forged", util.HeaderAuthorize, base64.StdEncoding.EncodeToString([]byte(name+":pw")), util.HeaderDBName, db))
 	}
+	truncate := &milvuspb.TruncateCollectionRequest{DbName: "sales", CollectionName: "orders"}
+	cut := func(db string) Identity {
+		return send(t, Ingress(user("u", db), "TruncateCollection", truncate), rootcoordpb.RootCoord_TruncateCollection_FullMethodName, 10)
+	}
+	sales := cut("sales")
+	require.True(t, sales.Valid())
+	require.Equal(t, sales, cut("default"))
+	truncate.DbName = "archive"
+	require.NotEqual(t, sales.Key, cut("sales").Key)
+	cred := &milvuspb.UpdateCredentialRequest{Username: "alice"}
+	credential := func(db string) Identity {
+		return send(t, Ingress(user("u", db), "UpdateCredential", cred), rootcoordpb.RootCoord_UpdateCredential_FullMethodName, 0)
+	}
+	require.True(t, credential("sales").Valid())
+	require.Equal(t, credential("sales"), credential("default"))
+	flushAll := func(db string) Identity {
+		return send(t, Ingress(user("u", db), "FlushAll", &milvuspb.FlushAllRequest{}), datapb.DataCoord_FlushAll_FullMethodName, 0)
+	}
+	require.True(t, flushAll("sales").Valid())
+	require.Equal(t, flushAll("sales"), flushAll("default"))
 	req := &milvuspb.FlushRequest{Base: &commonpb.MsgBase{MsgID: 1}, CollectionNames: []string{"a"}}
 	first := send(t, Ingress(user("u", "db"), "Flush", req), flush, 10)
 	req.Base.MsgID++
@@ -165,6 +185,7 @@ func TestDDLMixedVersions(t *testing.T) {
 
 func TestDDLResolvedTargets(t *testing.T) {
 	grant := &milvuspb.OperatePrivilegeRequest{Entity: &milvuspb.GrantEntity{DbName: "db", ObjectName: "before"}}
+	require.Equal(t, "db", requestDatabase(t.Context(), "OperatePrivilege", grant))
 	before := target(grant)
 	grant.Entity.ObjectName = "after"
 	require.NotEqual(t, before, target(grant))

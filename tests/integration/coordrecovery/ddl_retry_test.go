@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -395,6 +396,19 @@ func (s *ddlRetrySuite) prepareProxyRetries(ctx context.Context) func() {
 	}
 	s.Require().NoError(merr.CheckRPCCall(client.CreateIndex(ctx, index)))
 
+	props := []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}
+	alter := &milvuspb.AlterCollectionRequest{CollectionName: name, Properties: props}
+	alterIndex := &milvuspb.AlterIndexRequest{CollectionName: name, IndexName: index.IndexName, ExtraParams: props}
+	s.Require().NoError(merr.CheckRPCCall(client.AlterCollection(keyed("alter-mmap"), alter)))
+	s.Require().NoError(merr.CheckRPCCall(client.AlterIndex(keyed("alter-index"), alterIndex)))
+
+	user := &milvuspb.CreateCredentialRequest{Username: "ddl_retry_user", Password: crypto.Base64Encode("initial_password")}
+	s.Require().NoError(merr.CheckRPCCall(client.CreateCredential(ctx, user)))
+	update := &milvuspb.UpdateCredentialRequest{
+		Username: user.Username, OldPassword: user.Password, NewPassword: crypto.Base64Encode("updated_password"),
+	}
+	s.Require().NoError(merr.CheckRPCCall(client.UpdateCredential(keyed("change-password"), update)))
+
 	const createRoute = "/v2/vectordb/collections/create"
 	// A binary vector cannot take an L2 index. CreateCollection commits
 	// but Proxy rejects the index before its first write. A same-schema
@@ -419,6 +433,20 @@ func (s *ddlRetrySuite) prepareProxyRetries(ctx context.Context) func() {
 	s.Require().NotEqual(original.GetCollectionID(), replacement.GetCollectionID())
 	return func() {
 		checkSchema()
+		// Replays recover the original result. New requests must still
+		// observe the changed password and current load state.
+		s.Require().NoError(merr.CheckRPCCall(client.UpdateCredential(keyed("change-password"), update)))
+		s.Require().ErrorIs(merr.CheckRPCCall(client.UpdateCredential(keyed("new-change"), update)), merr.ErrPrivilegeNotAuthenticated)
+		changed := proto.Clone(update).(*milvuspb.UpdateCredentialRequest)
+		changed.NewPassword = crypto.Base64Encode("another_password")
+		s.Require().ErrorIs(merr.CheckRPCCall(client.UpdateCredential(keyed("change-password"), changed)), merr.ErrParameterInvalid)
+		s.Require().NoError(merr.CheckRPCCall(client.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: name})))
+		s.WaitForLoad(ctx, name)
+		s.Require().NoError(merr.CheckRPCCall(client.AlterCollection(keyed("alter-mmap"), alter)))
+		s.Require().NoError(merr.CheckRPCCall(client.AlterIndex(keyed("alter-index"), alterIndex)))
+		s.Require().ErrorIs(merr.CheckRPCCall(client.AlterCollection(keyed("new-alter"), alter)), merr.ErrCollectionLoaded)
+		s.Require().ErrorIs(merr.CheckRPCCall(client.AlterIndex(keyed("new-alter-index"), alterIndex)), merr.ErrCollectionLoaded)
+		s.Require().NoError(merr.CheckRPCCall(client.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})))
 		s.Require().NoError(merr.CheckRPCCall(client.DropIndex(keyed("absent-index"), drop)))
 		describe := &milvuspb.DescribeIndexRequest{CollectionName: name, IndexName: "later"}
 		s.Require().NoError(merr.CheckRPCCall(client.DescribeIndex(ctx, describe)))
@@ -445,7 +473,7 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 	s.create(ctx, data)
 	s.insert(ctx, name)
 	s.insert(ctx, data)
-	truncate := &milvuspb.TruncateCollectionRequest{CollectionName: data}
+	truncate := &milvuspb.TruncateCollectionRequest{DbName: util.DefaultDBName, CollectionName: data}
 	drop := &milvuspb.DropSnapshotRequest{CollectionName: name, Name: "first"}
 	dropped, err := client.DropSnapshot(keyed("no-op"), drop)
 	s.Require().NoError(merr.CheckRPCCall(dropped, err))
@@ -575,7 +603,7 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 	replayedFlush, err := client.Flush(keyed("flush-both"), flushReq)
 	s.Require().NoError(merr.CheckRPCCall(replayedFlush, err))
 	s.Require().True(proto.Equal(firstFlush, replayedFlush), "Flush must return the original segment IDs, seal times and checkpoints for both collections")
-	replayedAll, err := client.FlushAll(keyed("flush-all"), &milvuspb.FlushAllRequest{})
+	replayedAll, err := client.FlushAll(metadata.AppendToOutgoingContext(keyed("flush-all"), util.HeaderDBName, dbName), &milvuspb.FlushAllRequest{})
 	s.Require().NoError(merr.CheckRPCCall(replayedAll, err))
 	s.Require().True(proto.Equal(firstAll, replayedAll), "FlushAll must return the original WAL positions and cluster")
 	s.Require().NoError(merr.CheckRPCCall(client.CreatePartition(keyed("partition"), partition)))
@@ -617,7 +645,9 @@ func (s *ddlRetrySuite) TestRecoveryAndLostReplies() {
 	s.Require().Error(merr.CheckRPCCall(duplicate, err), "different key must preserve AlreadyExists")
 	conflict, err := client.CreateSnapshot(keyed("create"), &milvuspb.CreateSnapshotRequest{CollectionName: name, Name: "other"})
 	s.Require().ErrorIs(merr.CheckRPCCall(conflict, err), merr.ErrParameterInvalid)
-	cut, err := client.TruncateCollection(keyed("cut"), truncate)
+	// A reconnect changes the default DB, but the explicit target is
+	// unchanged. A second truncate here would delete the ten new rows.
+	cut, err := client.TruncateCollection(metadata.AppendToOutgoingContext(keyed("cut"), util.HeaderDBName, dbName), truncate)
 	s.Require().NoError(merr.CheckRPCCall(cut, err))
 	s.Require().Eventually(func() bool {
 		stats, err := client.GetCollectionStatistics(ctx, &milvuspb.GetCollectionStatisticsRequest{CollectionName: data})

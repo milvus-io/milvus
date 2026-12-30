@@ -32,10 +32,14 @@ type CreateCollectionReq struct {
 	EnableDynamicField bool   `json:"enableDynamicField"`
 }
 
+func (req CreateCollectionReq) GetDbName() string { return req.DbName }
+
 type DropCollectionReq struct {
 	DbName         string `json:"dbName"`
 	CollectionName string `json:"collectionName" validate:"required"`
 }
+
+func (req DropCollectionReq) GetDbName() string { return req.DbName }
 
 type QueryReq struct {
 	DbName         string   `json:"dbName"`

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -165,10 +166,24 @@ func TestDDLAtomicSnapshotWrites(t *testing.T) {
 	resumed := ddlrequest.Attach(ctx, retry)
 	_, _, err = meta.PinSnapshot(resumed, 100, "legacy", 300)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	reused, count, err := meta.PinSnapshot(resumed, 100, "payload", 300)
+	deadline := time.Now().Add(time.Hour).UnixMilli()
+	reused, count, err := meta.PinSnapshot(resumed, 100, "payload", 3600)
 	require.NoError(t, err)
 	require.Equal(t, pin, reused)
 	require.Equal(t, 1, count)
+	persisted, exists, err := catalog.LoadSnapshot(ctx, 100, 11)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, []int64{pin}, persisted.GetPinIds())
+	expiry := persisted.GetPinExpireAtMs()[pin]
+	require.GreaterOrEqual(t, expiry, deadline)
+	reused, count, err = meta.PinSnapshot(resumed, 100, "payload", 300)
+	require.NoError(t, err)
+	require.Equal(t, pin, reused)
+	require.Equal(t, 1, count)
+	actual, hasExpiry := meta.PinExpireAtMs(pin)
+	require.True(t, hasExpiry)
+	require.Equal(t, expiry, actual)
 	export, err := NewSnapshotExportMeta(ctx, catalog)
 	require.NoError(t, err)
 	stale, err := NewSnapshotExportMeta(ctx, catalog)

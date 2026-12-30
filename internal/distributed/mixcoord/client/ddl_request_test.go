@@ -103,6 +103,19 @@ func TestDDLPreflightTransport(t *testing.T) {
 	require.Equal(t, delivery{write.id, ddlrequest.LookupOnly, 0}, lookup)
 	require.Equal(t, delivery{write.id, ddlrequest.RecordNoop, 0}, record)
 	require.Equal(t, delivery{write.id, "", 42}, write)
+
+	upgraded := ddlrequest.Ingress(ctx, "DropIndex", req)
+	require.Nil(t, ddlrequest.Lookup(upgraded, func(ctx context.Context) (*commonpb.Status, error) {
+		return legacy.DropIndex(ctx, req)
+	}))
+	require.NoError(t, merr.CheckRPCCall(client.DropIndex(upgraded, req)))
+	require.Len(t, calls, 1)
+	require.Equal(t, write, <-calls)
+	// A real attempt on a capable peer still fences a downgrade.
+	st := ddlrequest.Lookup(upgraded, func(ctx context.Context) (*commonpb.Status, error) {
+		return legacy.DropIndex(ctx, req)
+	})
+	require.ErrorContains(t, merr.Error(st), "capability changed")
 }
 
 func TestDDLRetryConnection(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -38,8 +39,9 @@ const (
 	clockSkew           = time.Minute
 	// A caller can resubmit its own key just before Window expires. Leave
 	// time for all transport retries of that last accepted submission.
-	Retention = 2*Window + clockSkew
-	header    = "milvus-internal-ddl-v1"
+	Retention       = 2*Window + clockSkew
+	header          = "milvus-internal-ddl-v1"
+	transportHeader = header + "-transport-only"
 )
 
 type rootKey struct{}
@@ -49,6 +51,7 @@ type root struct {
 	attempts          *typeutil.ConcurrentMap[string, firstAttempt]
 	created           *atomic.Int64
 	mode              Mode
+	generated         bool
 	err               error
 }
 
@@ -69,30 +72,50 @@ func hash(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Scope a key to the database used by the handler. A connection default
+// cannot change an explicit target or a cluster-wide operation.
+func requestDatabase(ctx context.Context, name string, req any) string {
+	switch name {
+	case "CreateRole", "AlterRole", "DropRole", "FlushAll":
+		// REST role requests and gRPC FlushAll expose DbName, but their
+		// handlers operate on the whole cluster.
+		return util.DefaultDBName
+	}
+	if grant, ok := req.(*milvuspb.OperatePrivilegeRequest); ok {
+		req = grant.GetEntity()
+	}
+	if v, ok := req.(requestutil.DBNameGetter); ok {
+		if db := v.GetDbName(); db != "" {
+			return db
+		}
+		if values := metadata.ValueFromIncomingContext(ctx, util.HeaderDBName); len(values) > 0 && values[0] != "" {
+			return values[0]
+		}
+	}
+	return util.DefaultDBName
+}
+
 // Ingress runs after authentication, before Proxy fills Base, hashes passwords,
 // resolves names, or assigns IDs. Caller keys survive a new user request.
 // Generated keys live only on this request's context.
 func Ingress(ctx context.Context, method string, req any) context.Context {
-	if !entryPoints[shortName(method)] {
+	name := shortName(method)
+	if !entryPoints[name] {
 		return ctx
 	}
 	r := root{attempts: typeutil.NewConcurrentMap[string, firstAttempt]()}
-	if shortName(method) == "CreateCollection" {
+	if name == "CreateCollection" {
 		r.created = new(atomic.Int64)
 	}
 	if key := interceptor.IdempotencyKeyFromContext(ctx); key != "" {
 		user, _ := contextutil.GetCurUserFromContext(ctx)
-		if name := shortName(method); name == "Import" || name == "ImportV2" {
+		if name == "Import" || name == "ImportV2" {
 			// The existing Import contract follows a collection across
 			// renames. Bind to its resolved ID below on both REST and gRPC.
 			r.key = hash("user", user, "Import", key)
 			return context.WithValue(ctx, rootKey{}, r)
 		}
-		db := util.DefaultDBName
-		if values := metadata.ValueFromIncomingContext(ctx, util.HeaderDBName); len(values) > 0 && values[0] != "" {
-			db = values[0]
-		}
-		r.key = hash("user", user, db, method, key)
+		r.key = hash("user", user, requestDatabase(ctx, name, req), method, key)
 		var data []byte
 		if msg, ok := req.(proto.Message); ok {
 			copy := proto.Clone(msg)
@@ -107,6 +130,7 @@ func Ingress(ctx context.Context, method string, req any) context.Context {
 		r.digest = hash(r.key, string(data))
 	} else {
 		r.key = hash("internal", uuid.NewString())
+		r.generated = true
 	}
 	return context.WithValue(ctx, rootKey{}, r)
 }
@@ -238,6 +262,14 @@ func Outgoing(ctx context.Context, method string, req any, supportsReplay bool) 
 	if r.err != nil {
 		return nil, merr.Wrap(r.err, "fingerprint DDL request")
 	}
+	// A legacy lookup is answered locally. It cannot consume the first
+	// attempt budget or bind a future write to a peer it never contacted.
+	// Keep the fence if an earlier attempt actually used a replay peer.
+	if r.mode == LookupOnly && !supportsReplay {
+		if _, attempted := r.attempts.Get(method + r.step); !attempted {
+			return ctx, nil
+		}
+	}
 	first, _ := r.attempts.GetOrInsert(method+r.step, firstAttempt{issued: time.Now().UnixMilli(), replay: supportsReplay})
 	if time.Since(time.UnixMilli(first.issued)) >= Window {
 		return nil, Expired()
@@ -260,6 +292,9 @@ func Outgoing(ctx context.Context, method string, req any, supportsReplay bool) 
 	value := strings.Join([]string{id.Key, id.Digest, strconv.FormatInt(first.issued, 10)}, ":")
 	if r.mode != "" {
 		value += ":" + string(r.mode)
+	}
+	if r.generated {
+		ctx = metadata.AppendToOutgoingContext(ctx, transportHeader, id.Key)
 	}
 	return metadata.AppendToOutgoingContext(ctx, header, value), nil
 }

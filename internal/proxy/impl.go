@@ -1321,6 +1321,12 @@ func (node *Proxy) AlterCollectionFunction(ctx context.Context, request *milvusp
 	defer sp.End()
 	method := "AlterCollectionFunction"
 	tr := timerecord.NewTimeRecorder(method)
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AlterCollectionFunction(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
+
 	task := NewAlterCollectionFunctionTask(ctx, node, request)
 	mlog.Info(ctx, rpcReceived(method))
 
@@ -1377,6 +1383,12 @@ func (node *Proxy) AlterCollectionField(ctx context.Context, request *milvuspb.A
 	defer sp.End()
 	method := "AlterCollectionField"
 	tr := timerecord.NewTimeRecorder(method)
+
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AlterCollectionField(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
 
 	// Check for external collection - alter field is not supported
 	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "alter field"); err != nil {
@@ -1476,6 +1488,12 @@ func (node *Proxy) CreatePartition(ctx context.Context, request *milvuspb.Create
 func (node *Proxy) DropPartition(ctx context.Context, request *milvuspb.DropPartitionRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
+	}
+
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.DropPartition(ctx, request)
+	}); st != nil {
+		return st, nil
 	}
 
 	// Check for external collection - drop partition is not supported
@@ -5189,6 +5207,13 @@ func (node *Proxy) UpdateCredential(ctx context.Context, req *milvuspb.UpdateCre
 			mlog.Error(context.TODO(), "illegal password",
 				mlog.Err(err))
 			return merr.Status(err), nil
+		}
+
+		// A completed password change invalidates its own old-password check.
+		if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+			return node.mixCoord.UpdateCredential(ctx, updateCredReq)
+		}); st != nil {
+			return st, nil
 		}
 
 		skipPasswordVerify := false

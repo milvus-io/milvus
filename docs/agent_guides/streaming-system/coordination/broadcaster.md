@@ -73,7 +73,9 @@ Replicated tasks are indexed too: the query path is unreachable on a secondary (
 
 Proxy assigns an identity after authentication, before request mutation.
 Without a caller key it lasts for one incoming request. A caller key also
-binds the authenticated principal, operation and input. The Proxy client
+binds the authenticated principal, effective database, operation and input.
+An explicit database takes precedence over the connection default.
+Cluster-wide gRPC operations ignore the connection default. The Proxy client
 derives one identity per write RPC and step, including each collection
 in Flush and each index in REST CreateCollection. A multi-collection Flush
 binds the ordered list of resolved collection IDs before the first write,
@@ -93,11 +95,15 @@ another principal's DDL identity rejects that key while the binding is live.
 
 MixCoord advertises support in its session. Old clients and old servers
 keep their existing contracts. A logical RPC cannot switch between peers
-with different capabilities during a retry. Complete the rollout before
+with different capabilities during a retry. A lookup answered locally for
+a legacy peer does not start the retry window or bind the first write to
+that peer. Complete the rollout before
 relying on replay across requests, and drain pending writes before downgrade.
 
 For a caller-supplied key, Proxy can query a final status after authorization
-and before checking mutable state such as a field name. Only an explicit
+and before checking mutable state such as a field name, collection load
+state or the old password on a credential update. When the write binds a
+collection ID, resolve it before the lookup as well. Only an explicit
 miss continues to normal validation. A field-based DropIndex that finds no
 index records its successful no-op before replying. Both modes run under
 the same per-key lock as the write and bypass the write handler. Proxy sends
@@ -115,7 +121,10 @@ A successful no-op also needs a durable answer, or a repeated drop could
 delete a replacement. These answers and post-ACK results use conditional
 MetaKV receipts. Pin changes and export job creation commit the receipt in
 the same transaction as the business record. An export reservation identifies
-a source pin only. A retry still needs the final job ID. For in-cluster
+a source pin only. A retry extends the original pin if necessary to cover
+the new job deadline and still needs the final job ID. A failed Flush part
+write leaves the manifest unpublished. A transient storage error resumes
+from the broadcast before retrying the result write. For in-cluster
 restore, the broadcast supplies the job ID and snapshot generation. The ACK
 callback pins that generation locally on each cluster using the job ID.
 Request bindings and receipts stay local to the cluster that accepted the
@@ -154,6 +163,9 @@ checkpointEligible(T) = for every VChannel v in T's broadcast header:
 Automatic retries stop after five minutes per logical RPC. Local DDL
 tombstones and receipts have an eleven-minute retention floor covering a
 caller resubmission within five minutes, its transport retries and clock skew.
+The exception is an input rejection before registration under a Proxy-generated
+key. It protects only one transport retry window plus clock skew (six minutes).
+Absent or ambiguous transport metadata keeps the full retention period.
 A new submission beyond the window has no deduplication guarantee.
 Count pressure can temporarily exceed maxCount during this protection period.
 

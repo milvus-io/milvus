@@ -794,6 +794,13 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("index name is empty")
 	}
 
+	t.result = ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return t.mixCoord.AlterIndex(ctx, &indexpb.AlterIndexRequest{CollectionID: collection})
+	})
+	if t.result != nil {
+		return merr.Error(t.result)
+	}
+
 	if !indexparams.OnlyHotReloadableIndexParams(t.req.GetExtraParams(), t.req.GetDeleteKeys()) {
 		loaded, err := isCollectionLoaded(ctx, t.mixCoord, collection)
 		if err != nil {
@@ -808,6 +815,9 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *AlterIndexTask) Execute(ctx context.Context) error {
+	if t.result != nil {
+		return merr.Error(t.result)
+	}
 	log := mlog.With(
 		mlog.String("collection", t.req.GetCollectionName()),
 		mlog.String("indexName", t.req.GetIndexName()),
