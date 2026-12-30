@@ -8035,7 +8035,7 @@ func (s *SearchPipelineSuite) TestOrderByOperatorSortsByTimestamptz() {
 						// The placeholder of the NULL row falls between the real values.
 						ValidData: []bool{true, false, true, true},
 						Data: &schemapb.ScalarField_TimestamptzData{
-							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{2000, 0, -1000, 3000}},
+							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{2000, 0, -1000, 2001}},
 						},
 					}},
 				}},
