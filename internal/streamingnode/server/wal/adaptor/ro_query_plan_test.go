@@ -450,7 +450,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 		}).Build().UnPatch()
 		runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 		defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
-		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, _ context.Context, g, tick uint64) error {
+		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _, _ context.Context, g, tick uint64) error {
 			require.EqualValues(t, 91, g)
 			require.EqualValues(t, 88, tick)
 			return nil
@@ -460,8 +460,8 @@ func TestROQueryPlanSelection(t *testing.T) {
 		req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 91, TransformingTimetick: 88}}, Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}}
 		// The explicit pair must survive waiting for the higher growing frontier.
 		w.replicaBuffer.Observe(nil, 88)
-		w.observeWriterTimeTick(1, &streamingpb.WALReplicaTimeTick{PersistedTimeTick: 91, ConfirmedTimeTick: 91})
-		w.clearWriterTimeTick(1)
+		w.writerClock.Observe(1, 91, 91)
+		w.writerClock.Reset(1)
 		start := time.Now()
 		advance := time.AfterFunc(time.Millisecond, func() { w.replicaBuffer.Observe(nil, 91) })
 		defer advance.Stop()
@@ -474,7 +474,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 		req.PrimaryOnly = true
 		req.RoutingConstraints = &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}}
 		// The scanner already covers the floor even if the latest sample trails it.
-		w.observeWriterTimeTick(2, &streamingpb.WALReplicaTimeTick{PersistedTimeTick: 90, ConfirmedTimeTick: 90})
+		w.writerClock.Observe(2, 90, 90)
 		start = time.Now()
 		resp, err = w.GetQueryPlan(t.Context(), req)
 		require.NoError(t, err)

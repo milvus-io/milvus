@@ -1167,7 +1167,7 @@ func TestCandidateRetirementReleasesBeforeRescan(t *testing.T) {
 	planner := queryPlanner{views: &snview.SNQueryViewHandler{}, resources: &vchannel.PChannelRecoveryManager{}, resolve: func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error) {
 		return &viewpb.QueryPlanMVCC{GrowingTimetick: 5}, nil
 	}}
-	resp, err := planner.plan(t.Context(), &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{}}})
+	resp, err := planner.plan(t.Context(), planWait{ready: t.Context(), progress: t.Context()}, &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{}}})
 	require.NoError(t, err)
 	require.Len(t, resp.Groups[0].Routes, 1)
 	require.Equal(t, 2, scans)

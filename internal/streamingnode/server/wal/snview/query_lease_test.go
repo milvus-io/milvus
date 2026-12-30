@@ -386,7 +386,7 @@ func TestInlineStatisticsDoesNotExtendLease(t *testing.T) {
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
 	before := entry.leaseExpireAt
 	ctx := context.WithValue(t.Context(), inlineStatisticsKey{}, true)
-	lease, err := h.acquireView(ctx, ctx, shard.shardID, version, true)
+	lease, err := h.acquireView(ctx, ctx, shard.shardID, version, executionLease)
 	require.NoError(t, err)
 	lease.Release()
 	require.Equal(t, before, entry.leaseExpireAt)
