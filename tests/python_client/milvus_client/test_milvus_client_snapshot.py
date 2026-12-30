@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 import numpy as np
 import pytest
@@ -73,13 +73,19 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
     def _snapshot_uri_object_key(s3_location, bucket):
         """Normalize a snapshot s3_location URI or relative key to its object key inside bucket."""
         loc = (s3_location or "").strip()
-        if "://" in loc:
-            path = unquote(urlparse(loc).path).lstrip("/")
-            bucket_prefix = f"{bucket}/"
-            if path.startswith(bucket_prefix):
-                return path[len(bucket_prefix) :]
-            return path
-        return loc.lstrip("/")
+        if "://" not in loc:
+            return loc.lstrip("/")
+
+        uri = urlsplit(loc)
+        assert uri.netloc and uri.username is None, "Expected a snapshot bucket or endpoint without credentials"
+        uri_bucket = uri.netloc
+        key = uri.path.lstrip("/")
+        if uri.scheme in ("minio", "http", "https", "az", "azure"):
+            uri_bucket, _, key = key.partition("/")
+            uri_bucket = unquote(uri_bucket)
+        assert uri_bucket == bucket, f"Expected snapshot bucket {bucket!r}, got {uri_bucket!r}"
+        assert key, "Missing snapshot object key"
+        return unquote(key)
 
     @staticmethod
     def _read_minio_bytes(store, bucket, key):
