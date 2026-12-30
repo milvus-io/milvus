@@ -374,8 +374,8 @@ schema preparation and snapshot recovery. Each growing segment retains its
 allocation schema and clones the prepared analyzers for its writers. A live
 ALTER prepares analyzers outside the dispatcher worker and application locks.
 Later events on the channel wait for the ALTER. Read schemas also initialize
-analyzers for lazily adding text writers to older segments. Native analyzer
-instances and node-local bindings stay out of persisted field parameters.
+analyzers for lazily adding text writers to older segments. The resource map
+goes directly to `PrepareTextAnalyzers` and stays out of field parameters.
 
 The Kiwi shared library is supplied by the deployment.
 Neither backend accepts paths from the analyzer JSON. Sudachi accepts a

@@ -50,7 +50,7 @@ func TestCollectionMarshalsVersionedSchemaOnce(t *testing.T) {
 	paramtable.Init()
 	schema := mock_segcore.GenTestCollectionSchema("schema-marshal", schemapb.DataType_Int64, false)
 	schema.Version = 2
-	marshal := mockey.Mock(schemautil.MarshalCollectionSchemaWithAnalyzers).Build()
+	marshal := mockey.Mock(schemautil.MarshalCollectionSchemaForNative).Build()
 	defer marshal.UnPatch()
 
 	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{Schema: schema})

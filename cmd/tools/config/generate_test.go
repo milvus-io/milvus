@@ -128,6 +128,10 @@ func TestGenerateOmitsAnalyzerMirrors(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("MILVUSCONF", dir)
 	const input = `function:
+  textEmbedding:
+    providers:
+      example:
+        enable: true
   analyzer:
     dictionary_versions:
       - kind: kiwi
@@ -154,6 +158,10 @@ func TestGenerateOmitsAnalyzerMirrors(t *testing.T) {
 	out.Reset()
 	WriteCsv(&out, definitions)
 	require.NotContains(t, out.String(), "mirror.test")
+	require.NotContains(t, out.String(), "function.analyzer.lindera.download_urls.")
+	require.Contains(t, out.String(), "function.analyzer.kiwi.download_urls,,")
+	require.Contains(t, out.String(), "function.analyzer.sudachi.download_urls,,")
+	require.Contains(t, out.String(), "function.textEmbedding.providers.example.enable,true,")
 }
 
 func TestBrokerAllowlistYamlRoundTrip(t *testing.T) {

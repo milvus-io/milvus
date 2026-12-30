@@ -32,7 +32,7 @@ type CreateCCollectionRequest struct {
 	LoadFieldList []int64
 	// ShareSchema is for immutable QueryView bindings; scope is passed separately.
 	ShareSchema bool
-	// Acquired by the caller for the lifetime of a growing segment or read binding.
+	// Bindings for ShareSchema. The caller pins the resources for the view's lifetime.
 	AnalyzerExtraInfo string
 	// The allocation schema owns immutable analyzer prototypes. Each growing
 	// segment still needs its own index metadata and collection handle.
@@ -61,7 +61,7 @@ func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	if req.PreparedSchema != nil {
 		return bindPreparedSchema(req, req.PreparedSchema)
 	}
-	schemaBlob, err := schemautil.MarshalCollectionSchemaWithAnalyzers(req.Schema, req.AnalyzerExtraInfo)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
 	if err != nil {
 		return nil, merr.Wrap(err, "marshal schema failed")
 	}
@@ -172,7 +172,7 @@ func (c *CCollection) UpdateSchema(sch *schemapb.CollectionSchema, version uint6
 	return c.updateSchema(sch, version, nil)
 }
 
-// Creation reuses the native schema bytes, including any analyzer bindings.
+// Creation reuses the bytes already marshaled for NewCollection.
 func (c *CCollection) updateSchema(sch *schemapb.CollectionSchema, version uint64, schemaBlob []byte) error {
 	if sch == nil {
 		return merr.WrapErrServiceInternal("update collection schema with nil")
@@ -272,11 +272,13 @@ var readCollectionSchemas = struct {
 // PrepareTextSchema constructs analyzer prototypes before publishing a schema.
 // The caller keeps the file resources pinned until the owner is released.
 func PrepareTextSchema(schema *schemapb.CollectionSchema, extra string) (*CCollection, error) {
-	owner, err := createCCollection(&CreateCCollectionRequest{Schema: schema, AnalyzerExtraInfo: extra})
+	owner, err := createCCollection(&CreateCCollectionRequest{Schema: schema})
 	if err != nil {
 		return nil, err
 	}
-	status := C.PrepareTextAnalyzers(owner.ptr)
+	bindings := C.CString(extra)
+	defer C.free(unsafe.Pointer(bindings))
+	status := C.PrepareTextAnalyzers(owner.ptr, bindings)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		owner.Release()
 		return nil, err

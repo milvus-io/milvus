@@ -352,11 +352,11 @@ A cache miss on a replacement node requires access to Milvus storage only.
 Admission or loading fails if the resource cannot be resolved. No fallback
 to local preinstalled data occurs for an explicit reference.
 
-For growing text indexes, StreamingNode initializes each match-enabled field's
-analyzer when preparing the write schema, even if the collection has no
-segments. Snapshot recovery and partition expansion also prepare the historical
-schemas of the selected segments. Each schema owns its native analyzers and
-holds references to any FileResources they use.
+For growing text indexes, StreamingNode pins the files and passes the resource
+map directly to `PrepareTextAnalyzers` once per schema. Field parameters stay
+unchanged. The write schema owns a prepared analyzer per match-enabled field,
+even before the first segment exists. Recovery and partition expansion also
+prepare historical schemas and keep their files pinned.
 
 Each growing segment keeps its allocation schema. At `CreateSegment` or the
 first insert, the writer clones its field's prepared analyzer and opens its
@@ -369,7 +369,6 @@ initializes the new analyzers outside the dispatcher and application locks.
 A construction failure leaves the old write schema and watermark in place.
 The channel retries preparation in WAL order until it succeeds or the runtime
 closes. The dispatcher installs the schema and its analyzers together.
-The prototypes and local resource bindings stay on the node.
 
 ### Lindera system dictionaries
 

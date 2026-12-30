@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -39,9 +40,11 @@ NewCollection(const void* schema_proto_blob,
 }
 
 CStatus
-PrepareTextAnalyzers(CCollection collection) {
+PrepareTextAnalyzers(CCollection collection, const char* analyzer_extra_info) {
     SCOPE_CGO_CALL_METRIC();
     try {
+        const std::string bindings =
+            analyzer_extra_info ? analyzer_extra_info : "";
         auto schema =
             static_cast<milvus::segcore::Collection*>(collection)->get_schema();
         for (const auto& [id, field] : schema->get_fields()) {
@@ -49,8 +52,7 @@ PrepareTextAnalyzers(CCollection collection) {
                 schema->SetTextAnalyzer(
                     id,
                     std::make_shared<milvus::tantivy::Tokenizer>(
-                        field.get_analyzer_params(),
-                        field.get_analyzer_extra_info()));
+                        field.get_analyzer_params(), bindings));
             }
         }
         return milvus::SuccessCStatus();

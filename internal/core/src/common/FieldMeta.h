@@ -313,9 +313,6 @@ class FieldMeta {
     TokenizerParams
     get_analyzer_params() const;
 
-    std::string
-    get_analyzer_extra_info() const;
-
     const tantivy::Tokenizer*
     prepared_analyzer() const {
         return data_->analyzer_.get();

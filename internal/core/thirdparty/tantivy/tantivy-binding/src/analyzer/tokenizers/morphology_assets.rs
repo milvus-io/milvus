@@ -123,9 +123,8 @@ impl Asset {
                     })?,
             ),
             None => {
-                // Older persisted bindings provide only the ID. Look only for
-                // operator-approved names in that ID's cache, never the latest
-                // version, another resource or an arbitrary directory entry.
+                // Runtime bindings may only carry an ID. Match approved
+                // filenames in that ID's cache.
                 let base = helper.get_resource_file_path(name, self.file_name)?;
                 let mut selected = None;
                 for (file, info) in candidates() {

@@ -311,8 +311,7 @@ impl KiwiTokenizer {
     }
 
     fn shared_model(library: &Path, dir: &Path, configured: bool) -> Result<Arc<Model>> {
-        // One operator-selected installation per process. Serialize cold
-        // initialization only; retries remain possible after a load failure.
+        // Keep the most recently opened model warm. Failed loads leave it intact.
         static CACHE: Mutex<Option<(PathBuf, PathBuf, Arc<Model>)>> = Mutex::new(None);
         let mut cache = CACHE
             .lock()

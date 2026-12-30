@@ -161,8 +161,6 @@ ParseTokenizerParams(const TypeParams& params) {
 }
 
 namespace {
-constexpr auto kAnalyzerExtraInfoKey = "__milvus_analyzer_extra_info";
-
 bool
 TextFlag(const TypeParams& params, const char* key) {
     auto it = params.find(key);
@@ -234,17 +232,6 @@ FieldMeta::get_analyzer_params() const {
                                     : data_->string_info_->params);
 }
 
-std::string
-FieldMeta::get_analyzer_extra_info() const {
-    if (!enable_analyzer()) {
-        return {};
-    }
-    const auto& params = is_array_text_field() ? data_->array_type_params_
-                                               : data_->string_info_->params;
-    const auto it = params.find(kAnalyzerExtraInfoKey);
-    return it == params.end() ? std::string{} : it->second;
-}
-
 milvus::proto::schema::FieldSchema
 FieldMeta::ToProto() const {
     milvus::proto::schema::FieldSchema proto;
@@ -267,10 +254,6 @@ FieldMeta::ToProto() const {
 
     auto add_type_param = [&proto](const std::string& key,
                                    const std::string& value) {
-        // FileResource bindings belong to this node's growing segment only.
-        if (key == kAnalyzerExtraInfoKey) {
-            return;
-        }
         auto* param = proto.add_type_params();
         param->set_key(key);
         param->set_value(value);

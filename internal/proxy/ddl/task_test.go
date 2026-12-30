@@ -7669,16 +7669,6 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		{name: "public create", properties: nil},
 		{name: "preserve_field_ids=true", properties: preserve},
 	} {
-		t.Run(tc.name+" rejects internal analyzer bindings on struct children", func(t *testing.T) {
-			const key = "__milvus_analyzer_extra_info"
-			schema := constructCollectionSchemaWithStructArrayField("TestAnalyzerBinding"+funcutil.GenRandomStr(), testStructArrayField, false)
-			sub := schema.GetStructArrayFields()[0].GetFields()[0]
-			sub.TypeParams = append(sub.TypeParams, &commonpb.KeyValuePair{Key: key, Value: "{}"})
-			err := newTask(t, schema, tc.properties).PreExecute(ctx)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, key)
-		})
-
 		t.Run(tc.name+" rejects ArrayTextMatchKey without enable_analyzer=true", func(t *testing.T) {
 			noAnalyzer := constructCollectionSchemaWithStructArrayField("TestMarkerNoAnalyzer"+funcutil.GenRandomStr(), testStructArrayField, false)
 			sub := noAnalyzer.GetStructArrayFields()[0].GetFields()[0]

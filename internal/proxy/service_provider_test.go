@@ -348,9 +348,8 @@ func TestProjectDescribeCollectionSchema_CopyOnWriteAndFinalization(t *testing.T
 	assert.Equal(t, "db", projected.GetDbName())
 }
 
-// Describe keeps the text-match marker for backups but hides node-local bindings and provenance.
+// The struct sub-field origin marker is internal and never reaches users.
 func TestProjectDescribeCollectionSchemaStripsStructSubFieldOriginMarker(t *testing.T) {
-	const bindingKey = "__milvus_analyzer_extra_info"
 	added := &schemapb.FieldSchema{
 		FieldID:  common.StartOfUserFieldID + 2,
 		Name:     "profile[added]",
@@ -358,7 +357,6 @@ func TestProjectDescribeCollectionSchemaStripsStructSubFieldOriginMarker(t *test
 		TypeParams: []*commonpb.KeyValuePair{
 			{Key: common.MaxCapacityKey, Value: "16"},
 			{Key: common.EnableAnalyzerKey, Value: "true"},
-			{Key: bindingKey, Value: "{}"},
 		},
 	}
 	schemautil.MarkAddedStructSubField(added)
@@ -374,9 +372,6 @@ func TestProjectDescribeCollectionSchemaStripsStructSubFieldOriginMarker(t *test
 				Name:       "profile[original]",
 				DataType:   schemapb.DataType_Array,
 				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
-				TypeSchema: &schemapb.TypeSchema{Kind: &schemapb.TypeSchema_ArrayElement{ArrayElement: &schemapb.TypeSchema{
-					TypeParams: []*commonpb.KeyValuePair{{Key: bindingKey, Value: "{}"}},
-				}}},
 			}, added},
 		}},
 	}
@@ -388,15 +383,13 @@ func TestProjectDescribeCollectionSchemaStripsStructSubFieldOriginMarker(t *test
 		assert.False(t, schemautil.IsAddedStructSubField(field), field.GetName())
 	}
 	assert.Equal(t, []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}, projectedFields[0].GetTypeParams())
-	assert.Empty(t, projectedFields[0].GetTypeSchema().GetArrayElement().GetTypeParams())
-	assert.Len(t, source.StructArrayFields[0].Fields[0].GetTypeSchema().GetArrayElement().GetTypeParams(), 1)
 	assert.Equal(t, []*commonpb.KeyValuePair{
 		{Key: common.MaxCapacityKey, Value: "16"},
 		{Key: common.EnableAnalyzerKey, Value: "true"},
 		{Key: common.ArrayTextMatchKey, Value: "true"},
 	}, projectedFields[1].GetTypeParams())
 	assert.True(t, schemautil.IsAddedStructSubField(added), "the cached schema keeps the marker")
-	assert.Len(t, added.GetTypeParams(), 5, "projection must leave the cached parameters intact")
+	assert.Len(t, added.GetTypeParams(), 4, "the cached schema keeps both internal markers")
 }
 
 func TestDescribeCollectionCachedAndRemoteProjectionEquivalent(t *testing.T) {

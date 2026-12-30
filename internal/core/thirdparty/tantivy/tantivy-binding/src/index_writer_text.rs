@@ -1,11 +1,11 @@
 use tantivy::tokenizer::TextAnalyzer;
 
-use crate::analyzer::create_analyzer;
 use crate::error::Result;
 use crate::index_writer::IndexWriterWrapper;
 use crate::{index_writer_v5, index_writer_v7, TantivyIndexVersion};
 
 impl IndexWriterWrapper {
+    #[cfg(test)]
     pub(crate) fn create_text_writer(
         field_name: &str,
         path: &str,
@@ -22,7 +22,7 @@ impl IndexWriterWrapper {
             field_name,
             path,
             analyzer_name,
-            create_analyzer(analyzer_params, analyzer_extra_info)?,
+            crate::analyzer::create_analyzer(analyzer_params, analyzer_extra_info)?,
             num_threads,
             overall_memory_budget_in_bytes,
             in_ram,

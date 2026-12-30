@@ -19,13 +19,11 @@ package schemautil
 import (
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // geometryDefaultForNative uses the same WKB encoding as a default supplied by the proxy on insert.
@@ -46,51 +44,13 @@ func geometryDefaultForNative(field *schemapb.FieldSchema) *schemapb.ValueField 
 
 // MarshalCollectionSchemaForNative prepares schema defaults for native segment readers.
 func MarshalCollectionSchemaForNative(schema *schemapb.CollectionSchema) ([]byte, error) {
-	return MarshalCollectionSchemaWithAnalyzers(schema, "")
-}
-
-// This key only exists in the in-memory copy consumed by FieldMeta.
-const analyzerExtraInfoKey = "__milvus_analyzer_extra_info"
-
-// MarshalCollectionSchemaWithAnalyzers binds the node's FileResource cache to
-// growing text writers. Never trust a binding supplied by a stored or client schema.
-func MarshalCollectionSchemaWithAnalyzers(schema *schemapb.CollectionSchema, extra string) ([]byte, error) {
 	native := schema
-	prepare := func(field *schemapb.FieldSchema, parent, i int) {
-		if field == nil {
-			return
-		}
-		params := stripParamsByKey(field.GetTypeParams(), func(key string) bool { return key == analyzerExtraInfoKey })
-		bind := extra != "" && typeutil.IsTextMatchEnabled(field)
-		value := geometryDefaultForNative(field)
-		if !bind && len(params) == len(field.GetTypeParams()) && value == nil {
-			return
-		}
-		if native == schema {
-			native = proto.CloneOf(schema)
-		}
-		var dst *schemapb.FieldSchema
-		if parent < 0 {
-			dst = native.Fields[i]
-		} else {
-			dst = native.StructArrayFields[parent].Fields[i]
-		}
-		if value != nil {
-			dst.DefaultValue = value
-		}
-		if len(params) != len(field.GetTypeParams()) {
-			dst.TypeParams = params
-		}
-		if bind {
-			dst.TypeParams = append(dst.TypeParams, &commonpb.KeyValuePair{Key: analyzerExtraInfoKey, Value: extra})
-		}
-	}
 	for i, field := range schema.GetFields() {
-		prepare(field, -1, i)
-	}
-	for j, nested := range schema.GetStructArrayFields() {
-		for i, field := range nested.GetFields() {
-			prepare(field, j, i)
+		if value := geometryDefaultForNative(field); value != nil {
+			if native == schema {
+				native = proto.CloneOf(schema)
+			}
+			native.Fields[i].DefaultValue = value
 		}
 	}
 	return externalspec.MarshalCollectionSchema(native)

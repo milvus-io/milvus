@@ -63,11 +63,13 @@
 #include "query/Plan.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/Collection.h"
 #include "segcore/IndexConfigGenerator.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/collection_c.h"
 #include "segcore/indexing/GrowingIndexSet.h"
 #include "index/growing/GrowingBuildOptions.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
@@ -327,7 +329,7 @@ INSTANTIATE_TEST_SUITE_P(
                         knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
                         "FLOAT16")));
 
-TEST(GrowingTextIndexTest, AnalyzerBindingsAreLocalToTheWriter) {
+TEST(GrowingTextIndexTest, PrepareAnalyzersBeforeCreatingWriters) {
     GrowingIndexSet indexes;
     const auto& config = SegcoreConfig::default_config();
     for (const auto type : {proto::schema::DataType::VarChar,
@@ -342,7 +344,6 @@ TEST(GrowingTextIndexTest, AnalyzerBindingsAreLocalToTheWriter) {
             auto* param = field.add_type_params();
             param->set_key(key);
             param->set_value(value);
-            return param;
         };
         add("max_length", "256");
         add("enable_analyzer", "true");
@@ -352,24 +353,22 @@ TEST(GrowingTextIndexTest, AnalyzerBindingsAreLocalToTheWriter) {
             field.set_element_type(proto::schema::DataType::VarChar);
             add("__array_text_match__", "true");
         }
-        EXPECT_TRUE(
-            FieldMeta::ParseFrom(field).get_analyzer_extra_info().empty());
-        auto* extra = add(
-            "__milvus_analyzer_extra_info",
-            R"({"storage_name":"analyzer-demand","resource_map":{"words":7}})");
-        const auto meta = FieldMeta::ParseFrom(field);
-        EXPECT_EQ(meta.get_analyzer_extra_info(), extra->value());
-        EXPECT_TRUE(FieldMeta::ParseFrom(meta.ToProto())
-                        .get_analyzer_extra_info()
-                        .empty());
-        ASSERT_TRUE(
-            indexes.StageAppender(meta, nullptr, config, 1).has_value());
+        auto schema = std::make_shared<Schema>();
+        schema->AddField(FieldMeta::ParseFrom(field));
+        Collection collection(schema);
+        const auto& meta = (*schema)[FieldId(101)];
+        auto status = PrepareTextAnalyzers(
+            &collection, R"({"resource_map":{"words":"invalid-id"}})");
+        ASSERT_NE(status.error_code, 0);
+        free(const_cast<char*>(status.error_msg));
+        EXPECT_EQ(meta.prepared_analyzer(), nullptr);
 
-        // A dropped binding would silently create a writer with global options.
-        extra->set_value(R"({"resource_map":{"words":"invalid-id"}})");
-        EXPECT_THROW(indexes.StageAppender(
-                         FieldMeta::ParseFrom(field), nullptr, config, 1),
-                     SegcoreError);
+        status = PrepareTextAnalyzers(&collection,
+                                      R"({"resource_map":{"words":7}})");
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        ASSERT_NE(meta.prepared_analyzer(), nullptr);
+        EXPECT_TRUE(
+            indexes.StageAppender(meta, nullptr, config, 1).has_value());
     }
 }
 

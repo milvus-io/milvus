@@ -2,6 +2,7 @@ use std::ffi::{c_char, c_void, CStr};
 
 use tantivy::tokenizer::TextAnalyzer;
 
+use crate::analyzer::create_analyzer;
 use crate::array::RustResult;
 use crate::cstr_to_str;
 use crate::index_writer::IndexWriterWrapper;
@@ -34,31 +35,26 @@ pub extern "C" fn tantivy_create_text_writer(
 
     // SAFETY: the schema owns this optional TextAnalyzer for the duration of
     // the call. Each index registers its own clone, never a borrowed pointer.
-    let writer = match unsafe { prepared_analyzer.cast::<TextAnalyzer>().as_ref() } {
-        Some(analyzer) => IndexWriterWrapper::create_text_writer_with_analyzer(
-            field_name_str,
-            path_str,
-            name_str,
-            analyzer.clone(),
-            num_threads,
-            overall_memory_budget_in_bytes,
-            in_ram,
-            enable_background_merge,
-            tantivy_index_version,
-        ),
-        None => IndexWriterWrapper::create_text_writer(
-            field_name_str,
-            path_str,
-            name_str,
+    let analyzer = match unsafe { prepared_analyzer.cast::<TextAnalyzer>().as_ref() } {
+        Some(analyzer) => Ok(analyzer.clone()),
+        None => create_analyzer(
             cstr_to_str!(analyzer_params),
             cstr_to_str!(analyzer_extra_info),
+        ),
+    };
+    let writer = analyzer.and_then(|analyzer| {
+        IndexWriterWrapper::create_text_writer_with_analyzer(
+            field_name_str,
+            path_str,
+            name_str,
+            analyzer,
             num_threads,
             overall_memory_budget_in_bytes,
             in_ram,
             enable_background_merge,
             tantivy_index_version,
-        ),
-    };
+        )
+    });
     match writer {
         Ok(wrapper) => RustResult::from_ptr(create_binding(wrapper)),
         Err(err) => RustResult::from_binding_error_msg(
@@ -70,9 +66,7 @@ pub extern "C" fn tantivy_create_text_writer(
 
 #[test]
 fn writers_own_clones_of_the_prepared_analyzer() {
-    use crate::{
-        analyzer::create_analyzer, array::Value, index_reader::IndexReaderWrapper, util::set_bitset,
-    };
+    use crate::{array::Value, index_reader::IndexReaderWrapper, util::set_bitset};
     use std::{collections::HashSet, ffi::CString};
 
     let prototype =
