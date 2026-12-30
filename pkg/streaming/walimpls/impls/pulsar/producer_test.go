@@ -2,7 +2,6 @@ package pulsar
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -98,7 +97,7 @@ func TestNewWALProducerCompression(t *testing.T) {
 		{"zstd", "default", pulsar.ZSTD, pulsar.Default},
 		{"zstd", "better", pulsar.ZSTD, pulsar.Better},
 		{"invalid", "better", pulsar.ZSTD, pulsar.Better},
-		{"zstd", "invalid", pulsar.ZSTD, pulsar.Default},
+		{"zstd", "invalid", pulsar.ZSTD, pulsar.Faster},
 	} {
 		t.Run(tc.codec+"/"+tc.level, func(t *testing.T) {
 			cfg := &paramtable.Get().PulsarCfg
@@ -111,44 +110,6 @@ func TestNewWALProducerCompression(t *testing.T) {
 			require.Len(t, c.options, 1)
 			assert.Equal(t, tc.wantType, c.options[0].CompressionType)
 			assert.Equal(t, tc.wantLevel, c.options[0].CompressionLevel)
-		})
-	}
-}
-
-func TestPulsarChunkBudget(t *testing.T) {
-	cfg := &paramtable.Get().PulsarCfg
-	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(""))
-	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(""))
-	for _, tc := range []struct {
-		codec                       string
-		limit, reserve, wantReserve int
-	}{
-		{"none", 2 << 20, 8 << 10, 8 << 10},
-		{"zstd", 2 << 20, 8 << 10, 16 << 10},
-		{"invalid", 2 << 20, 8 << 10, 16 << 10}, // producer falls back to ZSTD
-		{"lz4", 2 << 20, 8 << 10, 8192 + 8240},
-		{"lz4", 5 << 20, 8 << 10, 8192 + 20576},
-		// A configured reserve already covers some or all of the compression bound.
-		{"zstd", 2 << 20, 12 << 10, 16 << 10},
-		{"zstd", 2 << 20, 16 << 10, 16 << 10},
-		{"zstd", 2 << 20, 64 << 10, 64 << 10},
-		{"lz4", 2 << 20, 64 << 10, 64 << 10},
-		{"lz4", 20 << 20, 64 << 10, 8192 + 82257},
-		{"lz4", 20 << 20, 128 << 10, 128 << 10},
-	} {
-		t.Run(tc.codec+"/"+strconv.Itoa(tc.limit)+"/"+strconv.Itoa(tc.reserve), func(t *testing.T) {
-			defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(tc.codec))
-			p, err := newWALProducer(t.Context(), (&fakeProducerClient{}).factory(), testProducerTopic, mlog.With())
-			require.NoError(t, err)
-			t.Cleanup(p.Close)
-			w := &walImpl{producer: p}
-			cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(tc.limit))
-			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.reserve))
-			require.Equal(t, tc.limit-tc.wantReserve, walimpls.ChunkPayloadSize(w))
-
-			// Refreshing the reserve must never squeeze a chunk below the supported minimum.
-			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.limit - paramtable.MinWALRecordBudget))
-			require.Equal(t, paramtable.MinWALRecordBudget, walimpls.ChunkPayloadSize(w))
 		})
 	}
 }

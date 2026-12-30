@@ -48,17 +48,6 @@ func New(initial walimpls.WALImpls, open OpenBackend) *WAL {
 func (w *WAL) Channel() types.PChannelInfo { return w.channel }
 func (w *WAL) WALName() message.WALName    { w.mu.Lock(); defer w.mu.Unlock(); return w.current.WALName() }
 
-// CompressionOverhead follows the active writer, including after an AlterWAL switch.
-func (w *WAL) CompressionOverhead(maxMessageSize int) int {
-	w.mu.Lock()
-	current := w.current
-	w.mu.Unlock()
-	if sizer, ok := current.(walimpls.CompressionSizer); ok {
-		return sizer.CompressionOverhead(maxMessageSize)
-	}
-	return 0
-}
-
 func (w *WAL) TruncatedMessageID(ctx context.Context, walName message.WALName) (message.MessageID, error) {
 	b, err := w.backend(ctx, walName, false)
 	if err != nil {

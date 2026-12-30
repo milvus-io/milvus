@@ -20,9 +20,7 @@ A chunk is not a valid standalone body. The Produce ingress keeps its existing r
 
 `WALMaxMessageSize` selects the effective limit for Pulsar or Kafka and the configured chunk threshold for Woodpecker. RocksMQ has no chunk budget. Numeric bounded limits are normalized to at least 256 KiB. External broker/topic limits must support the effective Milvus configuration; local normalization cannot raise an external limit.
 
-The payload budget is the backend limit minus the effective reserve, with a 16 KiB payload floor. The configured total reserve `pulsar.messageReserveSize` defaults to 64 KiB and has an 8 KiB minimum. The adaptor refreshes the cached size within one second and invalidates it on an AlterWAL switch.
-
-For Pulsar the effective reserve is `max(configured reserve, 8192 + expansion)` bytes. This leaves at least 8 KiB for properties, chunk markers and broker metadata. Increase the total reserve if larger metadata and compression expansion together need more room. Pulsar compresses per-message metadata with the payload, so the active producer bounds expansion using the full record limit `n`. The bound is `floor(n / 255) + 16` bytes for LZ4, `floor(n / 256)` for ZSTD at supported limits, and zero for uncompressed writes. At the default 2 MiB limit all three settings keep the 64 KiB default reserve.
+The maximum payload per physical record is `maxMessageSize - pulsar.messageReserveSize`. The reserve defaults to 64 KiB and has an 8 KiB minimum. At least 16 KiB remains for the chunk payload. The adaptor refreshes the cached size within one second and invalidates it on an AlterWAL switch.
 
 The shard interceptor writes the receiver's segment assignments into the message header after successful assignment. Flush and schema DDLs write complete local segment lists. A persisted MVCCBarrier carries every pending scope in one logical message. Each header can span physical records with its body. Volatile confirmations bypass physical append. See [WAL message header body framing](wal/message_header_body_framing.md).
 

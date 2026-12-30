@@ -13,17 +13,17 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 
 StreamingNode reads `pulsar.producerCompressionType` and `pulsar.producerCompressionLevel`
 when it creates a Pulsar WAL producer. Omitting both keys enables `zstd` with the
-`default` preset (level 5 in the pinned CGO client), including on upgrade. ZSTD
-also accepts `faster` and `better`. The `lz4` and `none` types ignore the level.
+`faster` preset (level 1 in the pinned CGO client), including on upgrade.
+Explicit `default` selects level 5 and `better` selects level 9. The `lz4`
+and `none` types ignore the level.
 Set the type to `none` to keep new writes uncompressed. Restart streaming nodes
 to apply configuration changes.
 
-Milvus splits messages before Pulsar compresses them. StreamingNode reserves
-the larger of `pulsar.messageReserveSize` (64 KiB by default) and 8 KiB plus
-the active producer's worst-case compression expansion. This leaves at least
-8 KiB for properties, chunk markers and Pulsar metadata. The expansion bound
-uses the full record limit because Pulsar compresses per-message metadata
-together with the payload.
+StreamingNode uses the existing WAL chunk budget. It subtracts the configured
+`pulsar.messageReserveSize` (64 KiB by default) from the backend limit before
+Pulsar compresses each batch. The reserve must cover both metadata and possible
+compression expansion. It does not grow automatically when the limit changes.
+See the examples in `configs/milvus.yaml` when sizing it for a larger limit.
 
 The Pulsar reader uses each entry's metadata to decode mixed codecs on one
 topic. Each cluster in a CDC topology chooses its own settings.

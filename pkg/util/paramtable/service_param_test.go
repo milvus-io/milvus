@@ -720,24 +720,26 @@ func TestPulsarProducerCompression(t *testing.T) {
 	var params PulsarConfig
 	params.Init(base)
 
-	// Older milvus.yaml files omit both keys.
-	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
-	assert.Equal(t, "default", params.ProducerCompressionLevel.GetValue())
-
-	require.NoError(t, base.Save("pulsar.producerCompressionLevel", "faster"))
+	// Older milvus.yaml files omit the new settings.
+	assert.Equal(t, 2<<20, params.MaxMessageSize.GetAsInt())
+	assert.Equal(t, 64<<10, params.MessageReserveSize.GetAsInt())
 	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
 	assert.Equal(t, "faster", params.ProducerCompressionLevel.GetValue())
+
+	require.NoError(t, base.Save("pulsar.producerCompressionLevel", "default"))
+	assert.Equal(t, "zstd", params.ProducerCompressionType.GetValue())
+	assert.Equal(t, "default", params.ProducerCompressionLevel.GetValue())
 	require.NoError(t, base.Save("pulsar.producerCompressionType", "none"))
 	assert.Equal(t, "none", params.ProducerCompressionType.GetValue())
 }
 
 func TestNormalizePulsarMessageReserve(t *testing.T) {
-	require.Equal(t, 8*1024, MinPulsarMessageReserveSize)
+	require.Equal(t, 8*1024, minPulsarMessageReserveSize)
 	const maxMessageSize = 2 * 1024 * 1024
 
 	t.Run("configured reserve is honored", func(t *testing.T) {
 		assert.Equal(t, 128*1024, normalizePulsarMessageReserve(maxMessageSize, 128*1024))
-		assert.Equal(t, MinPulsarMessageReserveSize, normalizePulsarMessageReserve(maxMessageSize, MinPulsarMessageReserveSize))
+		assert.Equal(t, minPulsarMessageReserveSize, normalizePulsarMessageReserve(maxMessageSize, minPulsarMessageReserveSize))
 	})
 
 	t.Run("reserve below the envelope minimum falls back", func(t *testing.T) {
@@ -745,7 +747,7 @@ func TestNormalizePulsarMessageReserve(t *testing.T) {
 		// full-budget chunk would still be rejected by the backend and retried
 		// forever. The ParamItem formatter prevents these values in production;
 		// keep the helper defensive for direct callers.
-		for _, reserve := range []int{0, 1, MinPulsarMessageReserveSize - 1, -1} {
+		for _, reserve := range []int{0, 1, minPulsarMessageReserveSize - 1, -1} {
 			assert.Equal(t, defaultPulsarMessageReserveSize, normalizePulsarMessageReserve(maxMessageSize, reserve),
 				"reserve=%d", reserve)
 		}
@@ -753,7 +755,7 @@ func TestNormalizePulsarMessageReserve(t *testing.T) {
 
 	t.Run("reserve not fitting under the active limit falls back", func(t *testing.T) {
 		// The default no longer fits, but the minimum still does.
-		assert.Equal(t, MinPulsarMessageReserveSize, normalizePulsarMessageReserve(32*1024, 32*1024))
+		assert.Equal(t, minPulsarMessageReserveSize, normalizePulsarMessageReserve(32*1024, 32*1024))
 		// These values are below the supported WAL message-size minimum and are
 		// unreachable through normalized configuration. Keep zero as a safe
 		// defensive result for direct callers.
@@ -770,7 +772,7 @@ func TestNormalizePulsarMessageReserve(t *testing.T) {
 					// configuration cannot supply a limit this small.
 					continue
 				}
-				assert.GreaterOrEqual(t, effective, MinPulsarMessageReserveSize,
+				assert.GreaterOrEqual(t, effective, minPulsarMessageReserveSize,
 					"maxSize=%d reserve=%d", maxSize, reserve)
 				assert.Less(t, effective, maxSize, "maxSize=%d reserve=%d", maxSize, reserve)
 			}

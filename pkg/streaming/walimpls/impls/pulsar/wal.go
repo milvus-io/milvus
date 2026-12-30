@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/apache/pulsar-client-go/pulsar"
-	"github.com/pierrec/lz4/v4"
 	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -28,23 +27,6 @@ type walImpl struct {
 
 func (w *walImpl) WALName() message.WALName {
 	return message.WALNamePulsar
-}
-
-// CompressionOverhead uses the codec selected at producer creation. Bound the
-// full record because Pulsar compresses per-message metadata with the payload.
-func (w *walImpl) CompressionOverhead(maxMessageSize int) int {
-	if w.producer == nil {
-		return 0
-	}
-	switch w.producer.compressionType {
-	case pulsar.LZ4:
-		return lz4.CompressBlockBound(maxMessageSize) - maxMessageSize
-	case pulsar.ZSTD:
-		// ZSTD_compressBound(n) - n for n >= 128 KiB. Milvus enforces at least 256 KiB.
-		return maxMessageSize / 256
-	default:
-		return 0
-	}
 }
 
 func (w *walImpl) Append(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {

@@ -55,11 +55,11 @@ const (
 	// MinWALRecordBudget leaves space for the framed payload after the reserve.
 	MinWALRecordBudget = 16 * 1024
 
-	// defaultPulsarMessageReserveSize covers metadata, broker framing and compression.
+	// defaultPulsarMessageReserveSize covers record metadata and broker framing.
 	defaultPulsarMessageReserveSize = 64 * 1024
 
-	// MinPulsarMessageReserveSize is the minimum space for properties and broker framing before compression expansion.
-	MinPulsarMessageReserveSize = 8 * 1024
+	// minPulsarMessageReserveSize covers fixed properties and the broker envelope.
+	minPulsarMessageReserveSize = 8 * 1024
 
 	defaultLocalStoragePath = "/var/lib/milvus/data"
 )
@@ -1567,8 +1567,8 @@ type PulsarConfig struct {
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
 
-// GetMessageSizeLimitsFor returns the backend limit and normalized total reserve.
-// The active writer can raise this reserve to preserve the metadata minimum after compression.
+// GetMessageSizeLimitsFor reserves space for record properties and broker metadata
+// under the active backend limit. The remainder holds one framed payload chunk.
 func (p *PulsarConfig) GetMessageSizeLimitsFor(maxMessageSize int) (int, int) {
 	return maxMessageSize, normalizePulsarMessageReserve(maxMessageSize, p.MessageReserveSize.GetAsInt())
 }
@@ -1577,7 +1577,7 @@ func normalizePulsarMessageReserve(maxMessageSize, messageReserveSize int) int {
 	if maxMessageSize <= 0 {
 		return 0
 	}
-	if messageReserveSize >= MinPulsarMessageReserveSize && messageReserveSize <= maxMessageSize-MinWALRecordBudget {
+	if messageReserveSize >= minPulsarMessageReserveSize && messageReserveSize <= maxMessageSize-MinWALRecordBudget {
 		return messageReserveSize
 	}
 	// Bounded WAL configuration is normalized to at least 256 KiB before it
@@ -1594,8 +1594,8 @@ func normalizePulsarMessageReserve(maxMessageSize, messageReserveSize int) int {
 	switch {
 	case defaultPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
 		fallback = defaultPulsarMessageReserveSize
-	case MinPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
-		fallback = MinPulsarMessageReserveSize
+	case minPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
+		fallback = minPulsarMessageReserveSize
 	}
 	mlog.RatedWarn(context.TODO(), rate.Limit(1.0/60.0),
 		"pulsar.messageReserveSize does not fit under the active WAL message size limit, falling back",
@@ -1711,16 +1711,22 @@ Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must 
 		Key:          "pulsar.messageReserveSize",
 		Version:      "3.0.2",
 		DefaultValue: strconv.Itoa(defaultPulsarMessageReserveSize),
-		Doc: `Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression expansion under the active WAL backend's message-size limit.
-For Pulsar, StreamingNode uses the larger of this value and 8192 bytes plus the active producer's worst-case compression expansion.
+		Doc: `Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression under the active WAL limit.
+Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+2 MiB limit  | LZ4 16432 | ZSTD 16384
+5 MiB limit  | LZ4 28768 | ZSTD 28672
+8 MiB limit  | LZ4 41104 | ZSTD 40960
+20 MiB limit | LZ4 90449 | ZSTD 90112
+The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
 The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.`,
 		Export: true,
 		Formatter: func(value string) string {
 			reserveSize, err := strconv.ParseInt(value, 10, 32)
-			if err != nil || reserveSize < MinPulsarMessageReserveSize {
+			if err != nil || reserveSize < minPulsarMessageReserveSize {
 				mlog.Warn(context.TODO(), "pulsar.messageReserveSize must be a 32-bit integer of at least the minimum envelope headroom, using default",
 					mlog.String("configured", value),
-					mlog.Int("minimum", MinPulsarMessageReserveSize),
+					mlog.Int("minimum", minPulsarMessageReserveSize),
 					mlog.Int("default", defaultPulsarMessageReserveSize))
 				return strconv.Itoa(defaultPulsarMessageReserveSize)
 			}
@@ -1840,9 +1846,9 @@ Restart streaming nodes after changing the compression type or level.`,
 	p.ProducerCompressionLevel = ParamItem{
 		Key:          "pulsar.producerCompressionLevel",
 		Version:      "3.1.0",
-		DefaultValue: "default",
+		DefaultValue: "faster",
 		Doc: `ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
-Omitted or invalid values use default. Ignored for lz4 and none.`,
+Omitted or invalid values use faster. Set default explicitly for level 5. Ignored for lz4 and none.`,
 		Export: true,
 	}
 	p.ProducerCompressionLevel.Init(base.mgr)

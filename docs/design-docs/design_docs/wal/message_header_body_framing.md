@@ -460,7 +460,7 @@ After moving `_h` into the body frame, the remaining `Properties` map contains:
 To prevent misconfiguration from shrinking `pulsar.messageReserveSize` below the
 fixed property + broker envelope footprint:
 
-- Raise `MinPulsarMessageReserveSize` in `pkg/util/paramtable/service_param.go`
+- Raise `minPulsarMessageReserveSize` in `pkg/util/paramtable/service_param.go`
   from `1024` (1 KiB) to `8 * 1024` (8 KiB), while keeping
   `defaultPulsarMessageReserveSize = 64 * 1024` (64 KiB) and
   `minWALMessageSize = 256 * 1024` (256 KiB).
@@ -468,8 +468,7 @@ fixed property + broker envelope footprint:
   size floor (`maxMessageSize - reserve >= 16 KiB`) so pathological reserve
   values cannot squeeze chunk size down to a few bytes.
 - **Accepted boundary**: Keeping `_bh` in `Properties` assumes `BroadcastHeader`
-  fits in the effective reserve alongside other metadata and any [compression
-  expansion](../20260822-wal-payload-chunking.md#write-path-and-budget). Should
+  stays within the configured `pulsar.messageReserveSize` headroom. Should
   future clusters scale to thousands of PChannels/shards per broadcast such that
   `_bh` threatens the reserve, a follow-up `_bf = "2"` format can optionally
   move `_bh` into the body frame without breaking `_bf = "1"`.
@@ -566,7 +565,7 @@ This design follows the same 3.0 → 3.1 compatibility contract established by P
    - `broadcast_task.go:MarkIgnore` test verifying `Ignore = true` survives on
      framed `AlterReplicateConfig` messages.
 4. **`pkg/util/paramtable/` tests**:
-   - Verify `MinPulsarMessageReserveSize` updated floor (8 KiB) and clamping
+   - Verify `minPulsarMessageReserveSize` updated floor (8 KiB) and clamping
      behavior.
 5. **Benchmarks**:
    - Compare `Builder.build` (`BodyEncoder`), `AsSpecializedImmutableMessage`

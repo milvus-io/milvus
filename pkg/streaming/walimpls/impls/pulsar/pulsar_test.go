@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/pierrec/lz4/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -20,7 +19,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -117,19 +115,24 @@ func TestPulsarMixedProducerCompression(t *testing.T) {
 	}
 }
 
+// Exercise the manual reserves documented for a 2 MiB Pulsar limit.
 func TestPulsarIncompressibleChunk(t *testing.T) {
-	for _, codec := range []string{"lz4", "zstd"} {
-		t.Run(codec, func(t *testing.T) {
-			testPulsarIncompressibleChunk(t, codec)
+	for _, tc := range []struct {
+		codec   string
+		reserve int
+	}{
+		{"lz4", 16432},
+		{"zstd", 16384},
+	} {
+		t.Run(tc.codec, func(t *testing.T) {
+			testPulsarIncompressibleChunk(t, tc.codec, tc.reserve)
 		})
 	}
 }
 
-func testPulsarIncompressibleChunk(t *testing.T, codec string) {
+func testPulsarIncompressibleChunk(t *testing.T, codec string, reserve int) {
 	const limit = 2 << 20
-	const reserve = 8 << 10
 	cfg := &paramtable.Get().PulsarCfg
-	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(limit)))
 	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(reserve)))
 	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(codec))
 
@@ -144,27 +147,19 @@ func testPulsarIncompressibleChunk(t *testing.T, codec string) {
 		AccessMode: types.AccessModeRW,
 	}})
 	require.NoError(t, err)
-	auto := autowalimpls.New(w, nil)
-	defer auto.Close()
+	defer w.Close()
 
-	// A config change must not change the codec of an already open producer.
-	cfg.ProducerCompressionType.SwapTempValue("none")
-	budget := walimpls.ChunkPayloadSize(auto)
+	_, headroom := cfg.GetMessageSizeLimitsFor(limit)
+	require.Equal(t, reserve, headroom)
 	payload := make([]byte, limit)
 	rand.New(rand.NewSource(42)).Read(payload)
 	msg := message.NewMutableMessageBeforeAppend(payload, map[string]string{}).WithTimeTick(1)
-	chunks := message.SplitIntoChunks(msg, budget)
+	chunks := message.SplitIntoChunks(msg, limit-headroom)
 	require.Len(t, chunks, 2)
 	// Append directly to the physical WAL so a size error cannot retry forever.
 	for _, chunk := range chunks {
 		_, err := w.Append(ctx, chunk)
 		require.NoError(t, err)
-	}
-	n := len(chunks[0].Payload())
-	if codec == "lz4" {
-		require.LessOrEqual(t, lz4.CompressBlockBound(n), limit-reserve)
-	} else {
-		require.LessOrEqual(t, n+n/256, limit-reserve)
 	}
 
 	scanner, err := w.Read(ctx, walimpls.ReadOption{
