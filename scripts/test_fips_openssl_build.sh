@@ -82,8 +82,9 @@ conan=internal/core/output/lib/ossl-modules
 provider=cmake_build/fips_provider/artifacts
 module_config=fipsmodule-validated.cnf
 wheels=cmake_build/runtime/pyudf/wheels
-mkdir -p bin configs/ssl fake-bin "$conan" "$provider" "$wheels"
-touch bin/milvus "$wheels/milvus_pyudf_runtime-fixture.whl"
+pyudf=internal/util/function/pyudf/python
+mkdir -p bin configs/ssl fake-bin "$conan" "$provider" "$wheels" "$pyudf"
+touch bin/milvus "$wheels/milvus_pyudf_runtime-fixture.whl" "$pyudf/requirements.lock"
 printf '%s\n' conan >"$conan/fips.so"
 printf '%s\n' legacy >"$conan/legacy.so"
 printf '%s\n' validated >"$provider/fips.so"

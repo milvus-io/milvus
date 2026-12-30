@@ -764,7 +764,12 @@ The package currently pins PyArrow 23.0.1, grpcio and grpcio-health-checking
 1.74.0, and protobuf 6.33.5. See
 [`pyproject.toml`](../../../internal/util/function/pyudf/python/pyproject.toml)
 for the authoritative runtime dependencies. The codegen extra pins
-grpcio-tools 1.74.0. Generated
+grpcio-tools 1.74.0. Hash-pinned universal lockfiles
+([`requirements.lock`](../../../internal/util/function/pyudf/python/requirements.lock)
+and [`requirements-codegen.lock`](../../../internal/util/function/pyudf/python/requirements-codegen.lock))
+record SHA-256 digests for all direct and transitive wheels; after updating pins
+in `pyproject.toml`, run `make lock-pyudf-python-deps` to regenerate both
+lockfiles. Generated
 Python files ship in the runtime wheel; deployment needs no protoc or codegen
 extra. The user UDF wheel is a separate FileResource artifact loaded at Execute.
 
@@ -797,7 +802,7 @@ the runtime dependencies, while development codegen requires its pinned tools.
 | Python process management | [supervisor.py](../../../internal/util/function/pyudf/python/milvus_pyudf_runtime/supervisor.py) |
 | Worker and IPC | [worker.py](../../../internal/util/function/pyudf/python/milvus_pyudf_runtime/worker.py), [ipc.py](../../../internal/util/function/pyudf/python/milvus_pyudf_runtime/ipc.py) |
 | Loading and UDF contract | [loader.py](../../../internal/util/function/pyudf/python/milvus_pyudf_runtime/loader.py), [instance.py](../../../internal/util/function/pyudf/python/milvus_pyudf_runtime/instance.py) |
-| Packaging and codegen | [pyproject.toml](../../../internal/util/function/pyudf/python/pyproject.toml), [generator](../../../scripts/generate_pyudf_python_proto.py) |
+| Packaging and codegen | [pyproject.toml](../../../internal/util/function/pyudf/python/pyproject.toml), [requirements.lock](../../../internal/util/function/pyudf/python/requirements.lock), [generator](../../../scripts/generate_pyudf_python_proto.py) |
 
 Go unit tests use mocked startup hooks and Go helper processes for lifecycle
 coverage, without requiring Python. Python tests exercise real workers,
@@ -811,9 +816,12 @@ python -m unittest discover -s internal/util/function/pyudf/python/tests -v
 ```
 
 The existing [Python lint workflow](../../../.github/workflows/python-lint.yaml)
-checks runtime formatting and lint, builds and installs the runtime wheel with
-dependencies from `pyproject.toml`, and runs the Python tests on 3.12 in the same
-job. It includes runtime/protocol
+checks runtime formatting and lint, installs hash-pinned third-party
+dependencies from `requirements-codegen.lock`
+(`--require-hashes --only-binary :all: --no-deps --force-reinstall`), builds and
+installs the runtime wheel offline (`--no-index --no-build-isolation --no-deps`),
+verifies `requirements.lock` in a clean virtual environment, and runs the Python
+tests on 3.12 in the same job. It includes runtime, protocol, and Dockerfile
 changes in its trigger paths. No separate workflow or job is required, and Go
 unit tests do not gain a Python dependency.
 

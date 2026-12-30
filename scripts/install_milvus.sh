@@ -128,7 +128,7 @@ if [[ ${#PYUDF_WHEELS[@]} -ne 1 ]]; then
 fi
 rm -rf "$PYUDF_RUNTIME_DIR"
 mkdir -p "$PYUDF_RUNTIME_DIR"
-cp "${PYUDF_WHEELS[0]}" "$PYUDF_RUNTIME_DIR/"
+cp "${PYUDF_WHEELS[0]}" "$PWD/internal/util/function/pyudf/python/requirements.lock" "$PYUDF_RUNTIME_DIR/"
 
 for LIB_PATH in $(ldd ./bin/milvus | grep -E '(asan|tsan|atomic)' | awk '{print $3}'); do
     cp "$LIB_PATH" "$LIBRARY_PATH" 2>/dev/null
