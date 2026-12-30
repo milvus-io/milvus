@@ -69,16 +69,26 @@ GetLoonReader(
     int64_t needed_columns_size,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     CPluginContext* c_plugin_context) {
-    auto result = arrow::ImportSchema(schema);
-    if (!result.ok()) {
-        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
-                  "Import arrow schema failed");
+    // A single explicit fragment can ask the reader to expose physical
+    // column types. A supplied projection would label arrays with the
+    // requested types even when the file contains different ones.
+    std::shared_ptr<arrow::Schema> arrow_schema;
+    if (schema != nullptr) {
+        auto result = arrow::ImportSchema(schema);
+        if (!result.ok()) {
+            ThrowInfo(milvus::storage::ArrowStatusToErrorCode(result),
+                      "Import arrow schema failed");
+        }
+        arrow_schema = result.ValueUnsafe();
     }
-    auto arrow_schema = result.ValueOrDie();
     auto bound_columns = std::make_shared<std::vector<std::string>>(
         needed_columns, needed_columns + needed_columns_size);
     const auto mapping = ReadMilvusTableFieldIdMapping(*column_groups);
     if (mapping != nullptr) {
+        if (!arrow_schema) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Mapped fields require a target schema");
+        }
         std::vector<std::shared_ptr<arrow::Field>> projected_fields;
         std::unordered_set<std::string> seen_physical;
         if (bound_columns->empty()) {

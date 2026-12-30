@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -70,16 +69,7 @@ func NewL0DeltalogReader(ctx context.Context, pkType schemapb.DataType, path str
 
 	r := &l0DeltalogReader{ctx: ctx, pkType: pkType, format: format, expected: o.deltalogEntries}
 	if err == nil && format == l0Packed {
-		if r.expected > 0 {
-			// A path reader still opens V2 with WithVersion(StorageV3).
-			// Each explicit file is an independent [0, EntriesNum) fragment.
-			o.version = StorageV3
-			file := &datapb.Binlog{LogPath: path, EntriesNum: r.expected}
-			r.reader, err = newDeltalogReaderFromBinlogs(ctx, pkType, []*datapb.Binlog{file}, o)
-		} else {
-			o.version = StorageV2
-			r.reader, err = newDeltalogReader(ctx, pkType, []string{path}, o, packed.WithDeltalogValidation())
-		}
+		r.reader, err = openPackedL0(ctx, pkType, path, o)
 	} else if err == nil {
 		if blob == nil {
 			blob, err = downloadL0Deltalog(ctx, path, o)
@@ -87,6 +77,10 @@ func NewL0DeltalogReader(ctx context.Context, pkType schemapb.DataType, path str
 		if err == nil {
 			err = r.openLegacy(blob)
 		}
+	}
+	if err == nil && ctx.Err() != nil {
+		_ = r.reader.Close()
+		err = ctx.Err()
 	}
 	if err != nil {
 		metrics.L0DeltalogReadFiles.WithLabelValues(r.format, metrics.FailLabel).Inc()
@@ -101,6 +95,25 @@ func NewL0DeltalogReader(ctx context.Context, pkType schemapb.DataType, path str
 		}, nil
 	}
 	return r, nil
+}
+
+func openPackedL0(ctx context.Context, pkType schemapb.DataType, path string, o *rwOptions) (RecordReader, error) {
+	if o.deltalogEntries == 0 {
+		// Path-only sources have no trustworthy upper bound for a fragment.
+		o.version = StorageV2
+		return newDeltalogReader(ctx, pkType, []string{path}, o, packed.WithDeltalogValidation())
+	}
+
+	// Use the same file-local range as NewDeltalogReaderFromBinlogs. Request
+	// the stored types so a projected schema cannot hide a corrupt PK or TS.
+	columns := []string{"0", "1"}
+	fragment := deltalogFragment(path, o.deltalogEntries)
+	reader, err := packed.NewFFIPackedReaderWithFragments(columns, "parquet", []packed.Fragment{fragment},
+		nil, columns, o.bufferSize, o.storageConfig, o.pluginContext, o.externalReader)
+	if err != nil {
+		return nil, err
+	}
+	return &ffiPackedRecordReader{reader: reader, field2Col: map[FieldID]int{0: 0, common.TimeStampField: 1}}, nil
 }
 
 func downloadL0Deltalog(ctx context.Context, path string, o *rwOptions) ([]byte, error) {
@@ -254,6 +267,10 @@ func (r *l0DeltalogReader) Next() (Record, error) {
 		r.terminal = err
 		return nil, err
 	}
+	if r.expected > 0 && int64(rec.Len()) > r.expected-r.rows {
+		r.terminal = merr.WrapErrDataIntegrityMsg("L0 deltalog exceeds %d entries", r.expected)
+		return nil, r.terminal
+	}
 	r.rows += int64(rec.Len())
 	return rec, nil
 }
@@ -275,7 +292,7 @@ func (r *l0DeltalogReader) next() (rec Record, err error) {
 
 func (r *l0DeltalogReader) validate(rec Record) error {
 	a, ok := rec.(*simpleArrowRecord)
-	if !ok {
+	if !ok || a == nil || a.r == nil {
 		return merr.WrapErrDataIntegrityMsg("invalid L0 deltalog record")
 	}
 	if r.format == l0Single {

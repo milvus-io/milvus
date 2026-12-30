@@ -948,10 +948,6 @@ func NewDeltalogReaderFromBinlogs(
 	for _, opt := range option {
 		opt(rwOptions)
 	}
-	return newDeltalogReaderFromBinlogs(ctx, pkType, binlogs, rwOptions)
-}
-
-func newDeltalogReaderFromBinlogs(ctx context.Context, pkType schemapb.DataType, binlogs []*datapb.Binlog, rwOptions *rwOptions) (RecordReader, error) {
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
@@ -1026,12 +1022,12 @@ func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragm
 		if entriesNum <= 0 {
 			return nil, merr.WrapErrServiceInternal(fmt.Sprintf("deltalog %s has non-positive entries num %d", path, entriesNum))
 		}
-		fragments = append(fragments, packed.Fragment{
-			FilePath: path,
-			StartRow: 0,
-			EndRow:   entriesNum,
-			RowCount: entriesNum,
-		})
+		fragments = append(fragments, deltalogFragment(path, entriesNum))
 	}
 	return fragments, nil
+}
+
+// Row offsets belong to this file, even when a reader spans multiple files.
+func deltalogFragment(path string, entries int64) packed.Fragment {
+	return packed.Fragment{FilePath: path, StartRow: 0, EndRow: entries, RowCount: entries}
 }

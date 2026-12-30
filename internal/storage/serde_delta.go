@@ -760,6 +760,9 @@ func VisitDeltalog(ctx context.Context, reader RecordReader, pkType schemapb.Dat
 				batch.Tss[i] = Timestamp(timestamps.Value(i))
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := visit(&batch); err != nil {
 			return err
 		}

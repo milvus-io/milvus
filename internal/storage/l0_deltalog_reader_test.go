@@ -136,6 +136,17 @@ func TestL0DeltalogPackedReaderSelection(t *testing.T) {
 			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
 			cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
 			path := writeL0File(t, cfg, cm, l0Packed, pk)
+			otherPK := schemapb.DataType_Int64
+			if pk.Type() == otherPK {
+				otherPK = schemapb.DataType_VarChar
+			}
+			wrong, err := NewL0DeltalogReader(t.Context(), otherPK, path, WithStorageConfig(cfg),
+				WithDeltalogReadAt(cm.ReadAt), WithDeltalogEntries(2))
+			require.NoError(t, err)
+			_, err = wrong.Next()
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.NoError(t, wrong.Close())
+
 			for _, tc := range []struct {
 				name  string
 				count RwOption
