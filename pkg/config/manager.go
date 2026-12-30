@@ -190,6 +190,21 @@ func (m *Manager) CacheEpoch() uint64 {
 func (m *Manager) CASCachedValue(key string, origin string, value interface{}) bool {
 	m.cacheMutex.Lock()
 	defer m.cacheMutex.Unlock()
+	return m.casCachedValueLocked(key, origin, value)
+}
+
+// CASCachedValueWithEpoch rejects values computed across a cache invalidation,
+// even when only a fallback key changed. Capture CacheEpoch before reading inputs.
+func (m *Manager) CASCachedValueWithEpoch(key string, epoch uint64, origin string, value interface{}) bool {
+	m.cacheMutex.Lock()
+	defer m.cacheMutex.Unlock()
+	if m.cacheEpoch.Load() != epoch {
+		return false
+	}
+	return m.casCachedValueLocked(key, origin, value)
+}
+
+func (m *Manager) casCachedValueLocked(key, origin string, value interface{}) bool {
 	_, current, err := m.GetConfig(key)
 	if errors.Is(err, ErrKeyNotFound) {
 		m.configCache[key] = value
