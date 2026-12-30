@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	parser "github.com/milvus-io/milvus/internal/parser/planparserv2"
@@ -35,8 +36,10 @@ func TestJSONSingletonBucketServing(t *testing.T) {
 		for _, list := range []string{`[1, "v", [2]]`, `[[2], "v", 1]`, "{items}"} {
 			got, err := parser.ParseExpr(helper, `JSONField["v"] not in `+list, values)
 			require.NoError(t, err)
-			require.Equal(t, planpb.UnaryExpr_Not, got.GetUnaryExpr().GetOp())
-			body := got.GetUnaryExpr().GetChild()
+			stripped := proto.Clone(got).(*planpb.Expr)
+			clearTemplateMetadata(stripped.ProtoReflect())
+			require.Equal(t, planpb.UnaryExpr_Not, stripped.GetUnaryExpr().GetOp())
+			body := stripped.GetUnaryExpr().GetChild()
 			require.Equal(t, planpb.BinaryExpr_LogicalOr, body.GetBinaryExpr().GetOp())
 			require.Equal(t, planpb.BinaryExpr_LogicalOr, body.GetBinaryExpr().GetLeft().GetBinaryExpr().GetOp())
 			for _, branch := range []string{`JSONField["v"] in [1]`, `JSONField["v"] in ["v"]`} {
@@ -225,4 +228,26 @@ func testValueKind(value *planpb.GenericValue) string {
 	default:
 		return "other"
 	}
+}
+
+// Removes binding annotations so bound and literal inputs can be compared
+// structurally.
+func clearTemplateMetadata(message protoreflect.Message) {
+	message.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		switch field.Name() {
+		case "is_template", "template_variable_name":
+			message.Clear(field)
+		default:
+			if field.Kind() == protoreflect.MessageKind {
+				if field.IsList() {
+					for n := 0; n < value.List().Len(); n++ {
+						clearTemplateMetadata(value.List().Get(n).Message())
+					}
+				} else {
+					clearTemplateMetadata(value.Message())
+				}
+			}
+		}
+		return true
+	})
 }

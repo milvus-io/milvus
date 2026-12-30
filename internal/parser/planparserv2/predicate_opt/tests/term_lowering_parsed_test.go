@@ -120,7 +120,10 @@ func TestRawDuplicateTerms(t *testing.T) {
 		require.Equal(t, "a", result.ChildAt(2).(*expressions.LiteralExpression).Value().VarChar())
 		got, err := result.ToExpr()
 		require.NoError(t, err)
-		require.True(t, proto.Equal(pt.ParseRaw(t, helper, `s in ["a","b"]`), got), "%s", got)
+		plain := proto.Clone(got).(*planpb.Expr)
+		plain.IsTemplate = false
+		plain.GetTermExpr().TemplateVariableName = ""
+		require.True(t, proto.Equal(pt.ParseRaw(t, helper, `s in ["a","b"]`), plain), "%s", got)
 		require.True(t, proto.Equal(before, source))
 	})
 	for _, tc := range []struct{ query, want string }{

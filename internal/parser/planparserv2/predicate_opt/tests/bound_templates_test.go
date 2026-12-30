@@ -91,7 +91,10 @@ func TestBuiltinBoundTemplates(t *testing.T) {
 			if tc.name == "singleton" {
 				require.Equal(t, planpb.OpType_Equal, candidate.GetUnaryRangeExpr().GetOp())
 				require.Equal(t, int64(424242), candidate.GetUnaryRangeExpr().GetValue().GetInt64Val())
-				require.True(t, proto.Equal(control, candidate))
+				plain := proto.Clone(candidate).(*planpb.Expr)
+				plain.IsTemplate = false
+				plain.GetUnaryRangeExpr().TemplateVariableName = ""
+				require.True(t, proto.Equal(control, plain))
 			}
 			if tc.name == "term" {
 				// An unchanged multi-value IN keeps its original metadata.

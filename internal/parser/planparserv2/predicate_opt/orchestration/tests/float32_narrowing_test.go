@@ -123,7 +123,9 @@ func TestFloat32TermNormalization(t *testing.T) {
 			require.NoError(t, err)
 			want, err := parser.ParseExprTemplate(helper, tc.want, nil)
 			require.NoError(t, err)
-			require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
+			gotPlain := proto.Clone(got).(*planpb.Expr)
+			clearTemplateMetadata(gotPlain.ProtoReflect())
+			require.True(t, proto.Equal(want, gotPlain), "want %v, got %v", want, got)
 			require.True(t, proto.Equal(before, source))
 		})
 	}
