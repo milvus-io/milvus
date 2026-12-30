@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -44,6 +45,8 @@ func TestDataViewRetentionRefreshBeforeGC(t *testing.T) {
 func TestDataViewRetentionReleasesOnlyContinuousPrefix(t *testing.T) {
 	m, store := newTransformTestManagerWithStore(t)
 	ctx := t.Context()
+	m.AdvanceGCTimeTick("a", 20)
+	m.AdvanceGCTimeTick("b", 30)
 	m.SetDataViewRetention("idle", 1)
 	m.SetDataViewRetention("a", 15)
 	m.SetDataViewRetention("b", 2)
@@ -62,7 +65,7 @@ func TestDataViewRetentionReleasesOnlyContinuousPrefix(t *testing.T) {
 	require.NoError(t, gcSummary(ctx, m))
 	require.Equal(t, original[1:], m.Manifest().Chunks, "idle/a cannot block a b-only head; mixed chunk blocks the entire suffix")
 	require.Equal(t, uint64(15), m.dataViewRetention["a"], "missing frontier keeps its origin")
-	require.Empty(t, m.gcFrontiers, "no materialization is needed for Summary retirement")
+	require.EqualValues(t, 20, m.gcFrontiers["a"])
 	_, _, err := store.ReadChunk(ctx, original[0].Generation, original[0].Term)
 	require.Error(t, err)
 	for _, chunk := range original[1:] {
@@ -77,11 +80,13 @@ func TestDataViewRetentionReleasesOnlyContinuousPrefix(t *testing.T) {
 func TestDataViewRetentionConcurrentShardKeepsOrigin(t *testing.T) {
 	m, _ := newTransformTestManagerWithStore(t)
 	ctx := t.Context()
+	m.AdvanceGCTimeTick("old", 10)
 	m.SetDataViewRetention("old", 1)
 	m.ObserveMessage(ctx, newTestDeleteMessage(t, "old", 10, 1, 10))
 	require.NoError(t, persistSummary(ctx, m))
 	m.cfg.MaxRetentionBytes = 0
 	m.cfg.FetchDataViewRetention = func(ctx context.Context) (map[string]uint64, error) {
+		m.AdvanceGCTimeTick("new", 20)
 		m.SetDataViewRetention("new", 15)
 		m.ObserveMessage(ctx, newTestDeleteMessage(t, "new", 20, 1, 20))
 		require.NoError(t, persistSummary(ctx, m))
@@ -111,6 +116,7 @@ func TestDataViewRetentionUnknownChannelBlocksOnlyItsPrefix(t *testing.T) {
 func TestDataViewRetentionDropIgnoresInflightRefresh(t *testing.T) {
 	m, _ := newTransformTestManagerWithStore(t)
 	ctx := t.Context()
+	m.AdvanceGCTimeTick("v1", 10)
 	m.SetDataViewRetention("v1", 1)
 	m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 10, 1, 10))
 	require.NoError(t, persistSummary(ctx, m))
@@ -177,6 +183,7 @@ func TestDataViewRetentionDropRecovery(t *testing.T) {
 		t.Run(map[bool]string{false: "before retirement", true: "after retirement"}[retired], func(t *testing.T) {
 			m, store := newTransformTestManagerWithStore(t)
 			ctx := t.Context()
+			m.AdvanceGCTimeTick("v1", 10)
 			m.SetDataViewRetention("v1", 1)
 			m.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 10, 1, 10))
 			require.NoError(t, persistSummary(ctx, m))
@@ -188,6 +195,7 @@ func TestDataViewRetentionDropRecovery(t *testing.T) {
 			recovered := newTestManager(t, NewStore(store.chunkManager, store.PChannel(), 2), 0)
 			require.NoError(t, recovered.Restore(ctx))
 			// Recovery reconstructs the origin from the still-durable VChannelMeta.
+			recovered.RestoreTransformGCTimeTicks(map[string]*streamingpb.VChannelMeta{"v1": {TransformMaterializedTimeTick: 10}})
 			recovered.SetDataViewRetention("v1", 1)
 			require.NoError(t, gcSummary(ctx, recovered))
 			if !retired {
@@ -200,6 +208,9 @@ func TestDataViewRetentionDropRecovery(t *testing.T) {
 			require.True(t, recovered.CanCleanupVChannel("v1", 10))
 			recovered.AdvanceGCTimeTick("v1", DroppedVChannelTimeTick)
 			require.Empty(t, recovered.dataViewRetention)
+			require.Empty(t, recovered.gcFrontiers)
+			require.Empty(t, recovered.materializedFrontiers)
+			require.Empty(t, recovered.queryBarriers)
 		})
 	}
 }

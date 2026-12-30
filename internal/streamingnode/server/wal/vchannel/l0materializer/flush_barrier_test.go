@@ -17,44 +17,180 @@
 package l0materializer
 
 import (
+	"math"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
 func TestFlushBarrierL0Materialization(t *testing.T) {
-	v1, tasks, batches := testWALMaterializer(t, 0, 1)
-	v2 := NewWALMaterializer(WALConfig{VChannel: "v2", MaterializeMaxBytes: 1, Runtime: v1.runtime, Materializer: v1.writer})
+	for _, scope := range []string{"", "v1"} {
+		t.Run(map[string]string{"": "pchannel", "v1": "vchannel"}[scope], func(t *testing.T) {
+			m, tasks, batches := testMaterializer(t, 0)
+			m.materializeMaxRows, m.materializeMaxBytes = 100, 4096
+			m.SetMaterializeUpperBound(0)
+			b := &moduleapi.FlushBarrier{}
+			m.runtime.FlushBarrier = b
+			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+			observeDelete(t, m, 90)
+			b.BlockAfter(scope, 1, 100)
+			trackFlush(t, m, tracker, 100)
+			observeDelete(t, m, 110)
+			trackFlush(t, m, tracker, 120)
+			m.SetMaterializeUpperBound(math.MaxUint64)
+			require.Len(t, *tasks, 1)
+			require.NoError(t, (*tasks)[0].Execute(t.Context()))
+			require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
+			require.EqualValues(t, 100, m.MaterializedTimeTick())
+			require.Len(t, *batches, 1)
+			require.Len(t, (*batches)[0].Entries, 1)
+			require.EqualValues(t, 90, (*batches)[0].Entries[0].TimeTick)
+			require.Len(t, *tasks, 2)
+			require.ErrorIs(t, (*tasks)[1].Execute(t.Context()), nodescheduler.ErrDelay)
+			b.Release(scope, 1)
+			require.NoError(t, (*tasks)[1].Execute(t.Context()))
+			require.EqualValues(t, 120, tracker.CompletedPoint().TimeTick)
+			require.Len(t, *batches, 2)
+			require.EqualValues(t, 110, (*batches)[1].Entries[0].TimeTick)
+		})
+	}
+}
+
+func TestFencedCapacityProbeRetriesAfterRelease(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
 	b := &moduleapi.FlushBarrier{}
-	v1.runtime.FlushBarrier = b
-	v2.runtime.FlushBarrier = b
+	m.runtime.FlushBarrier = b
 	b.BlockAfter("v1", 1, 100)
-	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-	walObserve(v1, tracker, walDeleteOn("v1", 100))
-	require.NoError(t, (*tasks)[0].Execute(t.Context()))
-	walObserve(v1, tracker, walDeleteOn("v1", 110))
-	walObserve(v2, tracker, walDeleteOn("v2", 120))
-	require.ErrorIs(t, (*tasks)[1].Execute(t.Context()), nodescheduler.ErrDelay)
-	require.NoError(t, (*tasks)[2].Execute(t.Context()))
-	require.EqualValues(t, 100, v1.MaterializedTimeTick())
-	require.EqualValues(t, 120, v2.MaterializedTimeTick())
+	observeDelete(t, m, 110)
+	require.Len(t, *tasks, 1)
+	require.ErrorIs(t, (*tasks)[0].Execute(t.Context()), nodescheduler.ErrDelay)
+	require.Zero(t, m.capacityProbeThrough)
+	require.Empty(t, *batches)
 	b.Release("v1", 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.EqualValues(t, 110, m.MaterializedTimeTick())
+}
+
+func TestPressureOnlyPromotesAdmittedWork(t *testing.T) {
+	promoted := map[*moduleapi.DataTaskPriority]bool{}
+	defer mockey.Mock((*moduleapi.DataTaskPriority).Promote).To(func(p *moduleapi.DataTaskPriority) { promoted[p] = true }).Build().UnPatch()
+	m, tasks, _ := testMaterializer(t, 0)
+	m.materializeMaxBytes = 4096
+	observeDelete(t, m, 100)
+	m.PromoteThrough(100)
+	require.Empty(t, *tasks)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	trackFlush(t, m, tracker, 110)
+	first := (*tasks)[0].(*materializeTask)
+	require.Empty(t, promoted)
+	trackFlush(t, m, tracker, 120)
+	m.PromoteThrough(120)
+	require.True(t, promoted[&first.priority])
+	require.NoError(t, first.Execute(t.Context()))
+	second := (*tasks)[1].(*materializeTask)
+	require.True(t, promoted[&second.priority])
+	require.NoError(t, second.Execute(t.Context()))
+	trackFlush(t, m, tracker, 130)
+	later := (*tasks)[2].(*materializeTask)
+	require.False(t, promoted[&later.priority])
+	require.NoError(t, later.Execute(t.Context()))
+}
+
+func TestExplicitFlushSeparatesQueuedDeletesWithoutFence(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	m.materializeMaxBytes, m.materializeMaxRows = 4096, 100
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	m.SetMaterializeUpperBound(0)
+	observeDelete(t, m, 90)
+	trackFlush(t, m, tracker, 100)
+	observeDelete(t, m, 110)
+	trackFlush(t, m, tracker, 120)
+	m.SetMaterializeUpperBound(math.MaxUint64)
+	for i, tt := range []uint64{100, 120} {
+		require.NoError(t, (*tasks)[i].Execute(t.Context()))
+		require.Equal(t, tt, tracker.CompletedPoint().TimeTick)
+		require.Len(t, (*batches)[i].Entries, 1)
+		require.Equal(t, tt-10, (*batches)[i].Entries[0].GetTimeTick())
+	}
+}
+
+func TestBarrierClampsAdmittedBacklogAndResumesGoal(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	m.materializeMaxBytes, m.materializeMaxRows = 4096, 100
+	m.runtime.FlushBarrier = &moduleapi.FlushBarrier{}
+	m.runtime.FlushBarrier.BlockPChannelAfter(1, 100)
+	observeDelete(t, m, 90)
+	observeDelete(t, m, 110)
+	m.RequestBacklogThrough(110)
+	require.False(t, m.SyncMaterializeUpperBound(0, 0))
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.EqualValues(t, 100, m.MaterializedTimeTick())
+	require.EqualValues(t, 110, m.activeGoal)
+	require.Len(t, (*batches)[0].Entries, 1)
+	require.Len(t, *tasks, 2)
+	require.ErrorIs(t, (*tasks)[1].Execute(t.Context()), nodescheduler.ErrDelay)
+	m.runtime.FlushBarrier.ReleasePChannel(1)
 	require.NoError(t, (*tasks)[1].Execute(t.Context()))
-	require.EqualValues(t, 110, v1.MaterializedTimeTick())
-	b.BlockPChannelAfter(2, 130)
-	walObserve(v1, tracker, walDeleteOn("v1", 140))
-	walObserve(v2, tracker, walDeleteOn("v2", 150))
-	require.ErrorIs(t, (*tasks)[3].Execute(t.Context()), nodescheduler.ErrDelay)
-	require.ErrorIs(t, (*tasks)[4].Execute(t.Context()), nodescheduler.ErrDelay)
+	require.EqualValues(t, 110, m.MaterializedTimeTick())
+	require.Zero(t, m.activeGoal)
+}
+
+func TestBacklogContinuationHonorsLateSyncUpCut(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	m.materializeMaxRows, m.materializeMaxBytes = 2, 4096
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	for _, tt := range []uint64{70, 80, 90} {
+		observeDelete(t, m, tt)
+	}
+	// Model a backlog goal already admitted through 110 before the explicit
+	// request reaches the consumer. The first read stops at its two-row cap.
+	m.requestedThrough = 110
+	m.RequestBacklogThrough(110)
+	require.Len(t, *tasks, 1)
+	m.onMaterialized = func(through uint64) {
+		if through != 80 {
+			return
+		}
+		raw := message.NewCreateSnapshotMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).
+			MustBuildMutable().WithTimeTick(100).WithLastConfirmed(walimplstest.NewTestMessageID(99)).
+			IntoImmutableMessage(walimplstest.NewTestMessageID(100))
+		require.False(t, message.IsAckBarrier(raw))
+		owner := tracker.Track(raw)
+		defer owner.Release()
+		handle := owner.Clone()
+		defer handle.Release()
+		m.reader.(*walsummary.Manager).ObserveMessage(t.Context(), raw)
+		m.RequestFlush(handle)
+		m.ObserveMessage(raw)
+		observeDelete(t, m, 110)
+	}
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.EqualValues(t, 80, m.MaterializedTimeTick())
+	require.Equal(t, 1, tracker.Pending())
+	require.Len(t, *tasks, 2)
+	require.NoError(t, (*tasks)[1].Execute(t.Context()))
+	require.EqualValues(t, 100, m.MaterializedTimeTick())
+	require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
+	require.EqualValues(t, 110, m.activeGoal)
+	require.Len(t, *batches, 2)
+	require.Len(t, (*batches)[1].Entries, 1)
+	require.EqualValues(t, 90, (*batches)[1].Entries[0].GetTimeTick())
+	require.Len(t, *tasks, 3)
+	require.NoError(t, (*tasks)[2].Execute(t.Context()))
 	require.Len(t, *batches, 3)
-	b.ReleasePChannel(2)
-	require.NoError(t, (*tasks)[3].Execute(t.Context()))
-	require.NoError(t, (*tasks)[4].Execute(t.Context()))
-	require.EqualValues(t, 140, v1.MaterializedTimeTick())
-	require.EqualValues(t, 150, v2.MaterializedTimeTick())
+	require.Len(t, (*batches)[2].Entries, 1)
+	require.EqualValues(t, 110, (*batches)[2].Entries[0].GetTimeTick())
+	require.EqualValues(t, 110, m.MaterializedTimeTick())
+	require.Zero(t, m.activeGoal)
+	require.False(t, m.HasPendingMaterializeTask())
 }

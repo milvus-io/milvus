@@ -4221,7 +4221,7 @@ func TestSnapshotExportNativeManifestInventory(t *testing.T) {
 					require.NoError(t, err, file)
 				}
 				reader, err := packed.NewFFISegmentReader(got.Segments[0].GetManifestPath(), schema, []string{"100"}, 1024, cfg,
-					[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(moved, "files/insert_log/100/1/lobs/100")}})
+					[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(moved, "files/insert_log/100/1/lobs/100")}}, nil)
 				require.NoError(t, err)
 				read, err := reader.ReadNext()
 				require.NoError(t, err)
@@ -5133,7 +5133,7 @@ func verifyPublicSnapshotCopy(t *testing.T, cm storage.ChunkManager, cfg *indexp
 		}
 		// Read actual column and LOB data through the copied target manifest.
 		reader, err := packed.NewFFISegmentReader(publicData.Segments[0].ManifestPath, schema, []string{"100"}, 1024, cfg,
-			[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(target, "files/insert_log/100/1/lobs/100")}})
+			[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(target, "files/insert_log/100/1/lobs/100")}}, nil)
 		require.NoError(t, err)
 		record, err := reader.ReadNext()
 		require.NoError(t, err)

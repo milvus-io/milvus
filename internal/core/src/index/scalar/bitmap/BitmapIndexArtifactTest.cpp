@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "index/contracts/query/INullReader.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/bitmap/BitmapIndexLoader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 
@@ -178,6 +180,20 @@ TEST(BitmapIndexArtifactTest, CachedStorageLoadsWithRequestContext) {
     CheckCachedBitmap<int64_t>("BitmapInt64", std::move(roaring), 1);
 }
 
+TEST(BitmapIndexArtifactTest, FrozenPostingsPreserveLongStringKeys) {
+    const std::string prefix(128, 'x');
+    std::vector<std::string> keys;
+    // Keep more than 500 distinct keys after one duplicate and one null.
+    for (size_t i = 0; i < DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 3; ++i) {
+        keys.push_back(prefix + std::to_string(i));
+    }
+    keys[2] = keys[1];
+    ScalarTestData<std::string_view> data(std::move(keys));
+    data.validity.reset(data.values.size() - 1);
+    CheckCachedBitmap<std::string_view>(
+        "BitmapVarchar", std::move(data), prefix + "1");
+}
+
 TEST(BitmapIndexArtifactTest, LegacyNumericRoundTrip) {
     ScalarTestData<int64_t> data({1, 2, 2, 3});
     data.validity_present = false;
@@ -227,6 +243,52 @@ TEST(BitmapIndexArtifactTest, MissingRequiredV3MetadataIsRejected) {
 
     ExpectSegcoreError(ErrorCode::DataFormatBroken,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
+}
+
+TEST(BitmapIndexArtifactTest, V3ArrayRejectsInvalidCountsBeforeLoading) {
+    const auto& backend =
+        ScalarReaderBackends().Get<ArrayView>("BitmapInt64Array");
+    const std::vector<int64_t> keys{1, 2};
+    ScalarTestData<ArrayView> data(
+        {OwnedArrayValue::FromFixed<int64_t>(DataType::INT64, keys)});
+    const auto artifact = BuildBitmap(backend, std::move(data));
+    const auto persisted = SerializeV3(*artifact);
+    storage::LoadOptions options;
+    options.params = backend.LoadParams({.row_count = 1});
+    const auto open = [](const TestArtifactData& artifact) {
+        auto input = std::make_shared<storage::RemoteInputStream>(
+            std::make_shared<arrow::io::BufferReader>(
+                MakePackedArtifactBuffer(artifact)));
+        return PackedIndexSource{std::shared_ptr<storage::IndexEntryReader>(
+            storage::IndexEntryReader::Open(input, input->Size()))};
+    };
+
+    // Two distinct keys in one row are valid for an ordinary array.
+    const auto valid = open(persisted);
+    ASSERT_NO_THROW(
+        BitmapIndexLoader::EstimatePackedResource(valid, options, false));
+    ASSERT_NO_THROW(
+        folly::coro::blockingWait(BitmapIndexLoader::Create(valid, options)));
+
+    for (const auto* key : {BITMAP_INDEX_LENGTH, BITMAP_INDEX_NUM_ROWS}) {
+        for (const auto& invalid : {Config(-1), Config(1.5), Config(true)}) {
+            SCOPED_TRACE(::testing::Message() << key << "=" << invalid.dump());
+            auto corrupt = persisted;
+            corrupt.metadata[key] = invalid;
+            const auto source = open(corrupt);
+            for (const bool async : {false, true}) {
+                SCOPED_TRACE(async);
+                ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+                    BitmapIndexLoader::EstimatePackedResource(
+                        source, options, async);
+                });
+            }
+            ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+                folly::coro::blockingWait(
+                    BitmapIndexLoader::Create(source, options));
+            });
+        }
+    }
 }
 
 TEST(BitmapIndexArtifactTest, MissingRequiredV3EntryIsRejected) {

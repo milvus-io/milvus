@@ -32,7 +32,7 @@
 #include "common/FieldMeta.h"
 #include "common/IndexMeta.h"
 #include "common/Schema.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/ReaderCaps.h"
 #include "index/growing/GrowingBuildOptions.h"

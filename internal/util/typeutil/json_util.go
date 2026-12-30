@@ -25,6 +25,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// IsSubscriptFieldExpr reports whether expr has the shape of a subscripted
+// field identifier (e.g. payload["a"] or $meta[0]), guarding callers before
+// invoking planparserv2.ParseIdentifier which unwraps parenthesized expressions.
+func IsSubscriptFieldExpr(expr string) bool {
+	if len(expr) < 3 || !strings.HasSuffix(expr, "]") || !strings.Contains(expr, "[") {
+		return false
+	}
+	c := expr[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
 // EscapeJSONPointerToken escapes a single JSON Pointer reference token per RFC 6901.
 func EscapeJSONPointerToken(token string) string {
 	s := strings.ReplaceAll(token, "~", "~0")

@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -71,6 +72,29 @@ var (
 		"cohere", "siliconflow", "tei", "zilliz", "gemini", "huggingface", "yc",
 	)
 )
+
+// Recognized metric types: every value the create-index path accepts on a
+// vector field. A vector index gets its metric_type checked against these
+// lists when it is created, but a scalar index does not: the key is stored
+// with whatever value the request carried. The report therefore names only
+// these values and folds anything else into OtherValue.
+// TestVectorMetricsAreKnownFeatureMetricTypes in internal/util/indexparamcheck
+// keeps this set in step with the lists the create-index path checks.
+var metricTypes = set(
+	metric.L2, metric.IP, metric.COSINE,
+	metric.HAMMING, metric.JACCARD, metric.MHJACCARD, metric.SUBSTRUCTURE, metric.SUPERSTRUCTURE,
+	metric.BM25,
+	metric.MaxSim, metric.MaxSimCosine, metric.MaxSimL2, metric.MaxSimIP, metric.MaxSimHamming, metric.MaxSimJaccard,
+)
+
+// MetricTypeEntryName returns the name a metric_type value is reported under:
+// the value itself when it is a recognized metric type, OtherValue otherwise.
+func MetricTypeEntryName(metricType string) string {
+	if _, ok := metricTypes[metricType]; ok {
+		return metricType
+	}
+	return OtherValue
+}
 
 // serverManagedKeys are collection properties the server writes on every
 // collection without the user asking; reporting them would count every

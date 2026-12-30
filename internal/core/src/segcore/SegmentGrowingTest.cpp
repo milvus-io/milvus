@@ -48,6 +48,7 @@
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "expr/ITypeExpr.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
 #include "knowhere/comp/index_param.h"

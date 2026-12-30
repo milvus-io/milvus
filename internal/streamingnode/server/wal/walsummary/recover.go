@@ -116,6 +116,14 @@ type QuerySnapshot struct {
 	chunks      []*streamingpb.PChannelSummaryChunkIndexEntry
 }
 
+// CoverageEndTimeTick is the inclusive end of durable summary coverage.
+func (s *QuerySnapshot) CoverageEndTimeTick() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.coverage.GetEndTimeTick()
+}
+
 // QuerySnapshots projects a validated read-only snapshot in one pass. Keep
 // whole immutable index entries for footer validation, even for mixed chunks.
 func (s *Snapshot) QuerySnapshots(store *Store, vchannels []string) map[string]*QuerySnapshot {
@@ -261,7 +269,7 @@ func (m *Manager) Manifest() *streamingpb.PChannelSummaryManifest {
 	return proto.Clone(m.manifest).(*streamingpb.PChannelSummaryManifest)
 }
 
-// RestoreTransformGCTimeTicks restores materialization backlog accounting.
+// RestoreTransformGCTimeTicks restores the durable L0 pin and backlog accounting.
 // VChannel recovery initializes DataView retention separately from its origin.
 func (m *Manager) RestoreTransformGCTimeTicks(vchannels map[string]*streamingpb.VChannelMeta) {
 	m.mu.Lock()
@@ -269,7 +277,7 @@ func (m *Manager) RestoreTransformGCTimeTicks(vchannels map[string]*streamingpb.
 	for vchannel, meta := range vchannels {
 		frontier := meta.GetTransformMaterializedTimeTick()
 		// Dropped/tombstoned metadata can precede L0 completion. Only its
-		// persisted M counts as completed work; final cleanup reports infinity.
+		// persisted M counts as completed work; final cleanup removes the pin.
 		if frontier > m.gcFrontiers[vchannel] {
 			m.gcFrontiers[vchannel] = frontier
 			m.materializedFrontiers[vchannel] = max(m.materializedFrontiers[vchannel], frontier)

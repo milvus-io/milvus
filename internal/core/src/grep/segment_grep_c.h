@@ -33,14 +33,18 @@ typedef struct {
     uint64_t before_context, after_context;
     uint32_t result_mode;  // 0: details, 1: count matching lines, 2: existence
 } CGrepScanOptions;
-// Borrowed only for ScanGrep. Go callers pin the pattern and length buffers
-// while this request (which contains pointers to them) is passed through cgo.
+// Borrowed only for ScanGrep. Go callers pin patterns, lengths and
+// json_pointer for the duration of the synchronous cgo call.
 typedef struct {
     CGrepScanOptions options;
     const uint8_t* patterns;
     uint64_t pattern_bytes;
     const uint64_t* lengths;
     uint32_t pattern_count;
+    // Empty selects ordinary VARCHAR/TEXT or the whole JSON document.
+    // A nonempty RFC 6901 pointer selects a path on a JSON field only.
+    const uint8_t* json_pointer;
+    uint64_t json_pointer_bytes;
 } CGrepScanRequest;
 // Input is a RecordBatch with $seg_offset:Int64; other columns are retained
 // for this synchronous call and ignored unless consumed by the operator.

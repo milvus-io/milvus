@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/ConjunctExpr.h"
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
@@ -36,6 +37,8 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/segment_c.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/index_test_utils.h"
 #include "test_utils/GenExprProto.h"

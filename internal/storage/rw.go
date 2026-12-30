@@ -450,19 +450,17 @@ func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSch
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
-	// WithResolveTextLob selects milvus-storage SegmentReader, whose current C
-	// API cannot receive the source backup's key-retriever context. Reject the
-	// explicit source key here even when cluster encryption is disabled; letting
-	// it fall through would silently discard the key before opening the backup.
-	// CMEK sources without TEXT/LOB use PackedReader and remain supported.
-	if rwOptions.resolveTextLob && rwOptions.pluginContext != nil {
-		return nil, merr.WrapErrOperationNotSupportedMsg(
-			"CMEK-protected StorageV3 import does not support TEXT/LOB fields",
-		)
-	}
 
+	// WithResolveTextLob is used by backup/snapshot import where neededSchema
+	// describes the destination collection. Never derive a source key from the
+	// destination schema; only an explicit WithPluginContext (including nil for
+	// plaintext sources) supplies the source decryption context.
 	var pluginContext *indexcgopb.StoragePluginContext
-	if !rwOptions.resolveTextLob {
+	if rwOptions.resolveTextLob {
+		if rwOptions.pluginContextSet {
+			pluginContext = rwOptions.pluginContext
+		}
+	} else {
 		pluginContext, err = packedReaderPluginContext(neededSchema, rwOptions)
 		if err != nil {
 			return nil, err
@@ -513,9 +511,12 @@ func NewTextDecodedManifestRecordReader(
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
+	pluginContext, err := packedReaderPluginContext(neededSchema, rwOptions)
+	if err != nil {
+		return nil, err
+	}
 	present := rwOptions.presentFields
 	if present == nil {
-		var err error
 		present, err = packed.GetManifestFieldIDs(manifestPath, rwOptions.storageConfig)
 		if err != nil {
 			return nil, err
@@ -531,6 +532,7 @@ func NewTextDecodedManifestRecordReader(
 		rwOptions.bufferSize,
 		rwOptions.storageConfig,
 		textColumnConfigs,
+		pluginContext,
 	)
 	if err != nil {
 		return nil, err

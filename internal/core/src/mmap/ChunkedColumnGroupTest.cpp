@@ -29,6 +29,7 @@
 #include "common/GroupChunk.h"
 #include "common/FieldMeta.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "index/skipindex_stats/SkipIndexStats.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "test_utils/cachinglayer_test_utils.h"

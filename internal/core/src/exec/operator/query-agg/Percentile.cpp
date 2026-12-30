@@ -9,6 +9,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "Percentile.h"
+#include "pb/plan.pb.h"
 
 #include <algorithm>
 #include <climits>

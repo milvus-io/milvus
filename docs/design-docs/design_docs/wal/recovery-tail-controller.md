@@ -9,10 +9,6 @@ The Recovery Tail Controller keeps the replayable WAL suffix within a target
 size. It does not decide how SegmentView or L0Materializer batches data and it
 does not solve object fragmentation.
 
-**Current runtime:** [WAL L0 Materializer](l0_materializer.md) retains Delete
-handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
-is retained for future QueryView wiring; the two implementations are not run together.
-
 WAB cache occupancy is a separate pressure source, including unconsumed records
 and the retained consumed cache. Its live slowdownRatio (minimum 1) scales the
 WAB instance capacity; rate and rejection-ratio settings are configured under `streaming.walRateLimit.writeAheadBuffer`, with a rate determined
@@ -120,9 +116,9 @@ Components implement idempotency:
 - Summary is not a recipient of Tracker stall requests. It seals its own
   PChannel staging buffer on size or independent tail-pressure checks, so
   summary-only backlog cannot be hidden by completed Ack;
-- the currently wired [WAL L0 materializer](l0_materializer.md) handles the
-  same RequestPersistThrough contract as SegmentView and holds source Delete
-  handles until output/registration and dirty metadata installation;
+- [L0Materializer](l0_materializer.md) promotes admitted work and pending explicit
+  requests under pressure. A tracker stall never forces an ordinary Delete
+  batch. Summary controls backlog age and retention requests independently.
 - non-persistence blockers such as BroadcastAck rely on their own retry paths.
   Explicit blocker classification is not implemented; a VChannel persist
   request may still be issued without resolving an Ack or poisoned-message stall.
@@ -165,7 +161,7 @@ disables the size-and-idle trigger. The periodic Tracker and Summary workers
 check the predicate once per second, even without new WAL messages or incomplete
 ACKs. Summary has no separate idle/count policy. Requests enqueue asynchronous
 work; they neither close every growing Segment nor establish a full-tail drain
-barrier. Existing age-based Segment/L0 persistence remains independent.
+barrier. Segment policy and Summary backlog checks remain independent.
 
 `ShouldFlush` is a read-only predicate. Reaching a persistence threshold does
 not enter slowdown, arm a rejection timer, or change the limiter's recovery

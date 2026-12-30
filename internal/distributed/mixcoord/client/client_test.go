@@ -23,6 +23,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/mock"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -54,6 +56,34 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestClientCloseBothConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		main := mocks.NewMockGrpcClient[MixCoordClient](t)
+		alloc := mocks.NewMockGrpcClient[MixCoordClient](t)
+		client := &Client{grpcClient: main, allocatorClient: alloc}
+		release := make(chan struct{})
+		main.EXPECT().Close().RunAndReturn(func() error {
+			<-release
+			return context.Canceled
+		}).Once()
+		alloc.EXPECT().Close().RunAndReturn(func() error {
+			<-release
+			return context.DeadlineExceeded
+		}).Once()
+
+		done := make(chan error, 1)
+		go func() { done <- client.Close() }()
+		synctest.Wait()
+		// Both closes must start even when neither connection can drain.
+		main.AssertCalled(t, "Close")
+		alloc.AssertCalled(t, "Close")
+		close(release)
+		err := <-done
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
 func Test_NewClient(t *testing.T) {
 	resourceFetch := mockey.Mock((*mock.GrpcRootCoordClient).FetchFileResources).To(
 		func(c *mock.GrpcRootCoordClient, _ context.Context, _ *rootcoordpb.FetchFileResourcesRequest, _ ...grpc.CallOption) (*rootcoordpb.FetchFileResourcesResponse, error) {
@@ -63,7 +93,7 @@ func Test_NewClient(t *testing.T) {
 
 	ctx := context.Background()
 
-	client, err := NewClient(ctx)
+	client, err := newClient(ctx, &sessionutil.Session{})
 	assert.NoError(t, err)
 	assert.NotNil(t, client)
 
@@ -421,6 +451,7 @@ func Test_NewClient(t *testing.T) {
 		}
 	}
 	client.(*Client).grpcClient.SetNewGrpcClientFunc(newFunc1)
+	client.(*Client).allocatorClient = client.(*Client).grpcClient
 
 	checkFunc(false)
 
@@ -441,6 +472,7 @@ func Test_NewClient(t *testing.T) {
 	}
 
 	client.(*Client).grpcClient.SetNewGrpcClientFunc(newFunc2)
+	client.(*Client).allocatorClient = client.(*Client).grpcClient
 
 	checkFunc(false)
 
@@ -460,6 +492,7 @@ func Test_NewClient(t *testing.T) {
 		}
 	}
 	client.(*Client).grpcClient.SetNewGrpcClientFunc(newFunc3)
+	client.(*Client).allocatorClient = client.(*Client).grpcClient
 
 	checkFunc(true)
 
@@ -679,7 +712,7 @@ func TestFlushRetryKeepsRequestIdentity(t *testing.T) {
 	// Exercise the real ReCall loop with local discovery and no etcd session.
 	base := grpcclient.NewClientBase[MixCoordClient](&Params.RootCoordGrpcClientCfg, "milvus.proto.rootcoord.RootCoord")
 	client := &Client{grpcClient: base, ctx: t.Context()}
-	defer client.Close()
+	defer base.Close()
 	base.SetRole(typeutil.MixCoordRole)
 	base.SetGetAddrFunc(func() (string, error) { return listener.Addr().String(), nil })
 	base.SetNewGrpcClientFunc(client.newGrpcClient)

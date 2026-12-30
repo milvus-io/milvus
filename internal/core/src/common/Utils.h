@@ -33,12 +33,11 @@
 #include "common/FieldMeta.h"
 #include "common/LoadInfo.h"
 #include "common/Schema.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/EasyAssert.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
 #include "knowhere/sparse_utils.h"
-#include "simdjson.h"
 
 namespace milvus {
 #define FIELD_DATA(data_array, type) \

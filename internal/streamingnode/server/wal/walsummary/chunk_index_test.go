@@ -162,6 +162,7 @@ func TestChunkCacheRetirementDuringLoad(t *testing.T) {
 	var original func(*Store, context.Context, *streamingpb.PChannelSummaryChunkIndexEntry, *chunkValidation) (*chunkPayload, error)
 	patch := mockey.Mock((*Store).readChunkPayload).Origin(&original).To(func(s *Store, ctx context.Context, index *streamingpb.PChannelSummaryChunkIndexEntry, verified *chunkValidation) (*chunkPayload, error) {
 		copied := proto.Clone(index).(*streamingpb.PChannelSummaryChunkIndexEntry)
+		m.AdvanceGCTimeTick("a", 10)
 		m.SetDataViewRetention("a", 10)
 		m.cfg.MaxRetentionBytes = 0
 		require.NoError(t, m.GCOnce(ctx))
@@ -238,6 +239,7 @@ func TestChunkCacheOutOfOrderWritesAndRetirement(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, batch.Entries, 2)
 	require.Zero(t, calls.Load(), "both upload completions seed cache")
+	m.AdvanceGCTimeTick("a", 20)
 	m.SetDataViewRetention("a", 20)
 	m.cfg.MaxRetentionBytes = 0
 	require.NoError(t, m.GCOnce(ctx))

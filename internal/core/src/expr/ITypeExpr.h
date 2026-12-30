@@ -30,7 +30,8 @@
 #include "common/Exception.h"
 #include "common/Json.h"
 #include "common/Schema.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "pb/plan.pb.h"
 

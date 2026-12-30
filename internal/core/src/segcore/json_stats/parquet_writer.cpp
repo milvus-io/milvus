@@ -26,6 +26,7 @@
 #include "arrow/array/builder_base.h"
 #include "milvus-storage/packed/writer.h"
 #include "storage/StatusToErrorCode.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 

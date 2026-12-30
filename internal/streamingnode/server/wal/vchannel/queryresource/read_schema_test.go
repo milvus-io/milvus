@@ -3,6 +3,7 @@ package queryresource
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,4 +422,103 @@ func TestNativeHandleRetainsReadSchemaAfterLastView(t *testing.T) {
 		_, err := read.AcquireGrowingSegmentHandles(t.Context(), qviews.DataVersion{}, nil)
 		require.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+func TestReadSchemaReadyFastPath(t *testing.T) {
+	paramtable.Init()
+	pool := &readSchemaPool{resources: make(map[collectionSchemaKey]*readSchema)}
+	module := &readSchemas{pool: pool}
+	schema := mock_segcore.GenTestCollectionSchema("ready-schema", schemapb.DataType_Int64, false)
+	schema.Version = 3
+	meta := &viewpb.QueryViewMeta{CollectionId: 73191, SchemaVersion: 3, LoadInfoVersion: 8}
+	captures := 0
+	require.NoError(t, module.Prepare(t.Context(), walview.VChannelWALView{
+		CaptureReadSchema: func(_ context.Context, _ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+			captures++
+			install(walview.VChannelWALView{CollectionID: meta.CollectionId, Schema: schema})
+			return true
+		},
+	}))
+	provider := fakeLoadInfoProvider{}
+	loads := mockey.Mock(fakeLoadInfoProvider.QueryViewLoadInfo).Return(QueryViewLoadInfo{RequiredFields: loadFields(100)}, nil).Build()
+	defer loads.UnPatch()
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	runners := mockey.Mock(mockey.GetMethod(function.GetManager(), "RunWithRunner")).To(func(context.Context, int64, string, int64, func(function.FunctionRunner) error) (bool, error) {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-unblock
+			return false, context.Canceled
+		}
+		return true, nil
+	}).Build()
+	defer runners.UnPatch()
+	resume := sync.OnceFunc(func() { close(unblock) })
+	defer resume()
+	done := make(chan error, 1)
+	go func() { done <- module.BindView(meta).Prepare(t.Context(), provider) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("unexpected early completion %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start")
+	}
+	bind := func(m *viewpb.QueryViewMeta) *readSchemaBinding {
+		b := module.BindView(m).(*readSchemaBinding)
+		require.NoError(t, b.Prepare(t.Context(), provider))
+		return b
+	}
+	owner := bind(meta)
+	resume()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Equal(t, 2, runners.Times(), "unready entry must not bypass runner validation")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, module.BindView(meta).Prepare(ctx, provider), context.Canceled)
+	hit := bind(meta)
+	require.Same(t, owner.schema, hit.schema)
+	require.Equal(t, 2, owner.schema.owners)
+	require.Equal(t, 2, captures)
+	require.Equal(t, 2, loads.Times())
+	require.Equal(t, 2, runners.Times())
+	legacy := proto.CloneOf(meta)
+	legacy.CollectionId = 0
+	bind(legacy).Release()
+	legacy = proto.CloneOf(meta)
+	legacy.LoadInfoVersion = 0
+	a, b := bind(legacy), bind(legacy)
+	a.Release()
+	b.Release()
+	owner.Release()
+	hit.Release()
+	require.Empty(t, pool.resources)
+	reload := bind(meta)
+	require.NotSame(t, owner.schema, reload.schema)
+	reload.Release()
+	require.Equal(t, 6, captures)
+	require.Equal(t, 6, loads.Times())
+	require.Equal(t, 6, runners.Times())
+}
+
+func TestReadSchemaCanceledDuringRunner(t *testing.T) {
+	paramtable.Init()
+	schema := mock_segcore.GenTestCollectionSchema("canceled-schema", schemapb.DataType_Int64, false)
+	module := &readSchemas{pool: &readSchemaPool{resources: make(map[collectionSchemaKey]*readSchema)}}
+	module.capture = func(meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+		install(walview.VChannelWALView{CollectionID: meta.CollectionId, Schema: schema})
+		return true
+	}
+	meta := &viewpb.QueryViewMeta{CollectionId: 73192, SchemaVersion: schema.Version, LoadInfoVersion: 9}
+	b := module.BindView(meta).(*readSchemaBinding)
+	require.ErrorIs(t, b.Prepare(t.Context(), fakeLoadInfoProvider{err: nodescheduler.ErrDelay}), nodescheduler.ErrDelay)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer mockey.Mock(mockey.GetMethod(function.GetManager(), "RunWithRunner")).To(func(_ context.Context, _ int64, _ string, _ int64, run func(function.FunctionRunner) error) (bool, error) {
+		cancel()
+		return true, run(nil)
+	}).Build().UnPatch()
+	require.ErrorIs(t, b.Prepare(ctx, fakeLoadInfoProvider{loadInfo: QueryViewLoadInfo{RequiredFields: loadFields(100)}}), context.Canceled)
+	require.Nil(t, b.schema)
+	require.Empty(t, module.pool.resources)
 }

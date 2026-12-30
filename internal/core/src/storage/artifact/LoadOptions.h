@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "nlohmann/json.hpp"
@@ -61,6 +63,9 @@ struct LoadOptions {
     // not widen the contract. Forward-declared rather than included so this
     // header stays free of folly/tracer includes.
     milvus::OpContext* op_ctx{nullptr};
+
+    // Keep the frozen bitmap writer within the reservation across cache reloads.
+    std::optional<size_t> bitmap_writer_buffer_size;
 };
 
 }  // namespace milvus::storage

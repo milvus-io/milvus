@@ -145,12 +145,18 @@ inserts update growing stats and the aggregate and do not invalidate S3 work.
 A failed or cancelled read discards its unpublished delta and retries; the last
 complete aggregate remains available.
 
-A growing-to-sealed handoff waits for the segment's ordered flush observation and
-final-commit sealed DataVersion. Unresolved flushes delay publication, including
-when compaction has already replaced the segment in the target. No growing
-contribution can be counted alongside its sealed replacement. Empty growing
-segments retire on flush without waiting for a sealed DataVersion, which the
-coordinator does not assign to empty segments. Growing BM25 stats
+A replica snapshot covers its shard's `RequiredStreamingVersion`. Each successful
+assignment sync queues `SealedVersionCovered` after all first-seal events through
+that version and before the readiness barrier. Eager refresh and lazy materialization
+wait for applied coverage of the target, including when compaction has replaced
+a growing segment with a different sealed ID. A directly listed growing segment
+still needs its own seal. Other flushed segments without a seal remain growing
+until a later handoff, so another shard can advance independently. Release carries
+the remaining minimum DataVersion and its shard requirement into field preparation.
+Without assignment sync, every unresolved flush still delays publication.
+
+Empty growing segments retire on flush without waiting for a sealed DataVersion,
+which the coordinator does not assign to empty segments. Growing BM25 stats
 can then be freed even if old QueryViews retain the physical search segment.
 
 The oldest QueryView watermark still controls GrowingRuntime resource GC. It no

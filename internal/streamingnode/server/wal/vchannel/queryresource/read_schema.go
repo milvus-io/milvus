@@ -78,6 +78,20 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 	if b.schema != nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.meta.GetCollectionId() > 0 && b.meta.GetLoadInfoVersion() > 0 {
+		key := collectionSchemaKey{
+			collectionID:    b.meta.GetCollectionId(),
+			schemaVersion:   b.meta.GetSchemaVersion(),
+			loadInfoVersion: b.meta.GetLoadInfoVersion(),
+		}
+		if schema := b.module.pool.tryAcquireReady(key); schema != nil {
+			b.schema = schema
+			return nil
+		}
+	}
 	var view walview.VChannelWALView
 	base := walview.VChannelWALView{CaptureQueryView: b.module.capture, CaptureQueryViewWithContext: b.module.captureWithContext}
 	if !base.Capture(ctx, b.meta, func(v walview.VChannelWALView) { view = v }) {
@@ -111,6 +125,7 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		b.module.pool.release(schema)
 		return err
 	}
+	b.module.pool.markReady(schema)
 	b.schema = schema
 	return nil
 }
@@ -126,11 +141,28 @@ type readSchema struct {
 	mu              sync.Mutex
 	collection      *segcore.CCollection
 	functionKey     string
-	refs            int // pool base reference plus native execution handles
-	owners          int // View guards, protected by pool.mu
+	refs            int  // pool base reference plus native execution handles
+	owners          int  // View guards, protected by pool.mu
+	ready           bool // all required runners initialized, protected by pool.mu
 	key             collectionSchemaKey
 	fieldIndexOnce  sync.Once
 	fieldIndexTypes map[int64]*viewpb.FieldIndexTypes
+}
+
+func (p *readSchemaPool) tryAcquireReady(key collectionSchemaKey) *readSchema {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing := p.resources[key]; existing != nil && existing.ready {
+		existing.owners++
+		return existing
+	}
+	return nil
+}
+
+func (p *readSchemaPool) markReady(s *readSchema) {
+	p.mu.Lock()
+	s.ready = true
+	p.mu.Unlock()
 }
 
 func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALView, version uint64) (*readSchema, error) {

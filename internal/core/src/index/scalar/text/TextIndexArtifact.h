@@ -23,7 +23,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "storage/artifact/Artifact.h"
 #include "storage/artifact/FileSink.h"
 

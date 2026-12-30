@@ -19,7 +19,7 @@
 #include <fmt/core.h>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/OpContext.h"
 #include "common/Vector.h"
 #include "exec/expression/Expr.h"

@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/Families.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
@@ -227,10 +227,17 @@ ReaderMatches(const ExprIndexRequirement& req,
         !SupportsWholeArrayPredicate(entry.family, caps)) {
         return false;
     }
+    // Containment and NGRAM need projection validity even under compound NOT;
+    // EXISTS uses independent path metadata.
+    const bool incompatible =
+        req.is_json_field && entry.incompatible_json_projection_validity;
     switch (req.reader) {
         case RequiredReader::Predicate:
-            return caps.predicate;
+            return caps.predicate && !(req.json_array_cast && incompatible);
         case RequiredReader::PatternMatch:
+            if (caps.ngram_candidates && incompatible) {
+                return false;
+            }
             return SupportsPatternOp(
                 entry.family,
                 caps,

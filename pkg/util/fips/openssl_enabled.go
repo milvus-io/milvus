@@ -206,8 +206,10 @@ import "C"
 import (
 	"context"
 	"crypto/fips140"
+	"os"
 	"runtime/debug"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -218,6 +220,7 @@ import (
 const Enabled = true
 
 const (
+	opensslConfigEnv        = "OPENSSL_CONF"
 	opensslConfigPath       = C.MILVUS_OPENSSL_CONFIG
 	requiredProviderVersion = C.MILVUS_REQUIRED_PROVIDER_VERSION
 	opensslConfigError      = C.MILVUS_FIPS_CONFIG_ERROR
@@ -264,6 +267,25 @@ var opensslFIPSVersion = sync.OnceValue(func() string {
 	}
 	return ""
 })
+
+// ReexecWithConfig restarts the process with OPENSSL_CONF set to the Milvus FIPS
+// config. The Azure SDK calls curl_global_init from a static constructor, where
+// libcurl loads that config and, since 8.23.0, draws random bytes. OpenSSL then
+// keeps those random generators, so a config loaded from Go comes too late.
+// System OpenSSL needs no restart: its own config already enables FIPS there.
+func ReexecWithConfig() error {
+	if requiredProviderVersion == "" || os.Getenv(opensslConfigEnv) == opensslConfigPath {
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return merr.WrapErrServiceInternalErr(err, "locate the Milvus executable")
+	}
+	if err := os.Setenv(opensslConfigEnv, opensslConfigPath); err != nil {
+		return merr.WrapErrServiceInternalErr(err, "set "+opensslConfigEnv)
+	}
+	return merr.WrapErrServiceInternalErr(syscall.Exec(exe, os.Args, os.Environ()), "restart Milvus with its OpenSSL FIPS config") // #nosec G204 G702 -- Re-exec this binary.
+}
 
 // MaybeEnableOpenSSLFIPS loads OpenSSL's FIPS configuration once for the
 // process and reports whether the FIPS provider is in use.

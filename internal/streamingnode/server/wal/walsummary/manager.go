@@ -145,16 +145,26 @@ func NewManager(config ManagerConfig) *Manager {
 // asynchronous writes.
 // DDL messages preserve the history of previously committed requests.
 func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessage) {
+	_ = m.observeMessage(ctx, msg, m.reportTerminalError)
+}
+
+// ObserveForRecovery propagates projection failures to the ordered dispatcher
+// so it can poison the WAL handle and stop before advertising new coverage.
+func (m *Manager) ObserveForRecovery(ctx context.Context, msg message.ImmutableMessage) error {
+	return m.observeMessage(ctx, msg, nil)
+}
+
+func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessage, onFailure func(context.Context, error)) error {
 	if msg == nil {
-		return
+		return nil
 	}
 
 	// Inspect coverage before decrypting anything. Persistence may advance the
 	// frontiers while decoding, so recheck under the lock before consuming errors.
 	m.mu.Lock()
-	if m.terminalErr != nil {
+	if err := m.terminalErr; err != nil {
 		m.mu.Unlock()
-		return
+		return err
 	}
 	stage := m.needsStagingLocked(msg)
 	dispatch := msg.TimeTick() > m.readableThrough
@@ -172,9 +182,9 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	}
 
 	m.mu.Lock()
-	if m.terminalErr != nil {
+	if err := m.terminalErr; err != nil {
 		m.mu.Unlock()
-		return
+		return err
 	}
 	stage = m.needsStagingLocked(msg)
 	dispatch = msg.TimeTick() > m.readableThrough
@@ -186,12 +196,16 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		payloadErr = entryErr
 	}
 	if payloadErr != nil {
-		failed := m.setTerminalErrorLocked(payloadErr)
-		m.mu.Unlock()
-		if failed {
-			m.reportTerminalError(ctx, payloadErr)
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return err
 		}
-		return
+		m.setTerminalErrorLocked(payloadErr)
+		m.mu.Unlock()
+		if onFailure != nil {
+			onFailure(ctx, payloadErr)
+		}
+		return payloadErr
 	}
 	m.lastObserved = max(m.lastObserved, msg.TimeTick())
 	if stage && (idempotency != nil || entry != nil) {
@@ -224,6 +238,7 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	} else if overThreshold {
 		m.requestSeal()
 	}
+	return nil
 }
 
 func (m *Manager) needsStagingLocked(msg message.ImmutableMessage) bool {
@@ -798,18 +813,17 @@ func (m *Manager) ReadTransformEntries(ctx context.Context, vchannel string, fro
 	return batch.Entries, err
 }
 
-// AdvanceGCTimeTick reports durable materialization for backlog accounting,
-// and removes query barriers and retention after durable VChannelMeta deletion.
-// Despite the historical name, it does not authorize Summary GC; the retention
-// pin must already have been released before final VChannel cleanup.
+// AdvanceGCTimeTick releases the durable L0 pin through a persisted snapshot.
+// Final catalog deletion follows retirement of all Transform history.
 func (m *Manager) AdvanceGCTimeTick(vchannel string, timetick uint64) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if timetick == DroppedVChannelTimeTick {
 		delete(m.queryBarriers, vchannel)
 		delete(m.dataViewRetention, vchannel)
+		delete(m.gcFrontiers, vchannel)
+		delete(m.materializedFrontiers, vchannel)
+		return
 	}
-	if timetick > m.gcFrontiers[vchannel] {
-		m.gcFrontiers[vchannel] = timetick
-	}
-	m.mu.Unlock()
+	m.gcFrontiers[vchannel] = max(m.gcFrontiers[vchannel], timetick)
 }

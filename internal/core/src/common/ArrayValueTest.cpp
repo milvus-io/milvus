@@ -58,6 +58,7 @@
 #include "storage/Util.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/ManifestTestUtil.h"
+#include "common/TypesArrow.h"
 
 namespace milvus {
 namespace {

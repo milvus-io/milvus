@@ -12,19 +12,14 @@ The existing object-key encoding is retained; §8 describes forward
 generation-prefix discovery and its recovery cost.
 The cross-owner GC protocol is not yet designed; see the TODO in §9.
 The shared bounded-read contract (§5.4) is used by local SN TransformLog
-bootstrap subscriptions (§5.5). The Summary-based L0 consumer remains unwired,
-including range-statistics admission and Summary-owned materialization-backlog
-requests described in [L0Materializer §5](l0_materializer.md#5-read-and-materialize).
+bootstrap subscriptions (§5.5). The [L0 consumer](summary_l0_materializer.md) uses bounded
+reads, range statistics and Summary backlog requests.
 The qv branch wires remote/QN subscriptions through the same Summary reader.
 
 The protocol added by this feature is still under development. Intermediate
 branch versions are not compatibility targets: removed draft messages and
 fields are deleted without reservations, and Transform indexes must provide
 the current section boundaries and statistics.
-
-**Current runtime:** [WAL L0 Materializer](l0_materializer.md) retains Delete
-handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
-is retained for future QueryView wiring; the two implementations are not run together.
 
 ## 1. Core Purpose
 
@@ -213,7 +208,7 @@ writers to share an assignment term; the fresh-term rule in §2.3 still applies.
 ## 3. Lifecycle And Persistence
 
 ```text
-ObserveMessage(immutable), in WAL TimeTick order
+ObserveForRecovery(ctx, immutable), in WAL TimeTick order
   -> copy all committed insert facts and delete transform records
   -> seal ordered spans and assign chunk sequences before upload
   -> upload chunks concurrently; completion may be out of order
@@ -269,7 +264,7 @@ requested window. This ordering does not wait for upload or publication.
 The caller owns the scheduler lifetime. The existing convention that a zero
 `FlushMaxBytes` disables size-triggered sealing is unchanged.
 
-For the future Summary consumer, Summary also governs **materialization backlog**: Deletes not yet consumed into L0, whether pending, sealed or already
+Summary also governs **materialization backlog**: Deletes not yet consumed into L0, whether pending, sealed or already
 persisted. An upload does not discharge this work. Backlog governance may issue
 a coalesced, bounded progress request to the VChannel owner even with an empty
 pending buffer and no new WAL traffic. It must account for recovered retained
@@ -285,7 +280,7 @@ consumer does not wire this callback or age budget. Retention pressure requests
 only the oldest blocking chunk.
 `ReportMaterialized` suppresses redundant consumption before metadata is saved;
 only `AdvanceGCTimeTick` from durable metadata authorizes release.
-See [L0Materializer §5](l0_materializer.md#5-read-and-materialize).
+See [L0Materializer §5](summary_l0_materializer.md#5-read-and-materialize).
 
 Chunk sequence order follows the ordered input stream, not upload completion
 order. An upload completing at sequence N makes N eligible for the manifest
@@ -454,9 +449,7 @@ reduce the durable protection requirement. Default 24h Summary retention already
 covers the default 1h idempotency TTL; independent protection also handles longer
 idempotency TTL settings. Serialized capacity is not live cache memory usage.
 Transform records required by retained DataViews cannot be discarded to meet a
-budget. The active L0 materializer consumes retained WAL handles, so it does not
-need Summary objects until materialization completes. Its output/metadata and
-WAL checkpoint ordering remain independent safety requirements.
+budget. Transform records beyond the durable L0 cursor are protected too.
 New VChannel tombstones are published only after L0 completes through Drop.
 A cleaned-up VChannel retains its tombstone until the authoritative Summary
 manifest no longer retains its Delete history. `CanCleanupVChannel` also requires
@@ -502,12 +495,12 @@ that boundary, so an old object awaiting deletion cannot re-enter the index.
 An existing empty manifest is authoritative and must not cause fallback to an
 older manifest that still references retired objects.
 
-The active WAL L0 materializer holds Delete handles until output registration
-and completion metadata are installed. Failed materialization retains the WAL
-prefix for retry/replay, independently of Summary. Its durable materialization
-frontier M is therefore not a Summary GC gate. The retained-message consumer's
-checkpoint/metadata ordering is unchanged. Reconnecting the inactive
-Summary-reader materializer would require a separate retention dependency.
+Each Transform section must end at or before the minimum of its VChannel's
+`dataViewRetention` and `gcFrontiers`. Zero or missing progress pins the
+section. Only a successful catalog write or restored metadata supplies durable
+M. `ReportMaterialized` suppresses redundant backlog requests without releasing
+this pin. Final catalog deletion clears both frontiers, runtime progress and
+query barriers for that VChannel lifetime.
 
 WALSummary is a continuous PChannel log summary. Retention is evaluated per
 VChannel, but GC only removes a continuous prefix of whole PChannel chunks.
@@ -638,7 +631,7 @@ Summary coverage. It adds per-write metadata staging/persistence and recovery
 work; header results add their existing per-row cost. A full primary-key history
 and its retention contract are not introduced by this change.
 
-### 5.2 Summary L0 Consumer (Future Runtime Wiring)
+### 5.2 Summary L0 Consumer
 
 [L0Materializer](l0_materializer.md) consumes the transform section directly.
 It observes WAL messages only to merge a requested materialization boundary;
@@ -912,7 +905,7 @@ contract and [delivery conditions](transform_log.md#4-catch-up-and-live-delivery
 The qv branch wires remote transport and QN continuous subscriptions through
 independently owned Summary streams. The advancing view retention frontier
 remains deferred; see [Transform subscriptions](../qviews/pure_transform_subscription.md).
-The current WAL L0 materializer remains independent of all TransformLog subscriptions. See the [WAL-view handoff](streamingnode_vchannel_wal_view.md)
+The L0 materializer remains independent of all TransformLog subscriptions. See the [WAL-view handoff](streamingnode_vchannel_wal_view.md)
 for local snapshot, live-event and retention ownership.
 
 ## 6. Recovery And Term Takeover
@@ -942,7 +935,7 @@ establishes assignment ownership and checkpoint fencing beforehand.
    directly to NodeScheduler (§3.3). The greatest discovered TimeTick beyond a
    gap is not a safe continuation position.
 4. **Resume observation.** Feed WAL messages logically after the reconstructed
-   summary TimeTick through `ObserveMessage`. The caller must start the physical
+   summary TimeTick through `ObserveForRecovery`. The caller must start the physical
    WAL read at a safe MessageID/LastConfirmedMessageID, preserve transaction
    assembly, and filter by TimeTick. Other recovery modules may require earlier
    replay; the summary frontier does not replace their replay positions.
@@ -1066,17 +1059,12 @@ Local read pins protect the captured objects against physical GC.
 `ReadTransformEntries` remains an uncapped convenience wrapper; production L0
 consumption uses bounded reads exclusively.
 
-RecoveryStorage observes Summary before VChannel modules. The current WAL L0
-consumer holds Delete handles and rebuilds its buffer from WAL replay. It
-reports in-memory and durable materialization for backlog accounting;
-both full and base-only VChannel snapshot commits use their captured frontier.
-The manifest persists transform fast-forward TimeTicks, even after the last
-chunk is removed.
-
-The retained Summary consumer implements capacity/API/backlog admission, bounded
-reads, and L1-final-commit safety as described in its separate design. The
-current RecoveryStorage does not wire Summary's materialization-request callback;
-Summary persistence, confirmation and GC still run independently.
+RecoveryStorage observes Summary before VChannel modules. The L0 consumer
+rebuilds explicit requests from WAL replay and reads ordinary Deletes from
+Summary. Both full and base-only VChannel snapshot commits report their
+captured cursor. Manifest fast-forward positions survive retirement of the
+last chunk. RecoveryStorage routes Summary backlog requests to the owning
+VChannel and uses the configured retention duration for age checks.
 
 `TransformStats(vchannel, after, through)` returns lower/upper logical-byte
 bounds from section totals spanning hot, sealed and durable records. The

@@ -19,10 +19,13 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string_view>
 #include <vector>
 
+#include "common/Consts.h"
+#include "folly/ScopeGuard.h"
 #include "index/Families.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/LoadResource.h"
@@ -31,10 +34,13 @@
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "index/test_utils/ArtifactTestUtils.h"
+#include "index/test_utils/BitmapLoadTestHooks.h"
 #include "nlohmann/json.hpp"
 #include "segcore/Types.h"
 #include "segcore/indexing/SealedIndexLoader.h"
+#include "storage/FileWriter.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/Util.h"
 #include "storage/artifact/Artifact.h"
@@ -349,6 +355,159 @@ TEST_F(SealedIndexLoaderTest, MarisaCreatesIndexBeforeLoadingRequestStorage) {
         EXPECT_EQ(hits.count(), 2);
         EXPECT_TRUE(hits[1]);
         EXPECT_TRUE(hits[2]);
+    }
+}
+
+// Only a persisted integer version of 1 proves compatibility, regardless of request parameters.
+TEST(JsonProjectionValidityTest, OnlyVersionOneIsCompatible) {
+    using namespace index::families;
+    struct Case {
+        std::string_view requested;
+        std::string_view resolved;
+    };
+    for (const auto& [requested, resolved] : {Case{kInverted, kInverted},
+                                              Case{kSort, kSort},
+                                              Case{kHybrid, kInverted},
+                                              Case{kHybrid, kSort},
+                                              Case{kHybrid, kBitmap},
+                                              Case{kNgram, kNgram}}) {
+        SCOPED_TRACE(::testing::Message() << requested << "/" << resolved);
+        const Config params{
+            {"field_type", DataType::JSON},
+            {JSON_CAST_TYPE, requested == kNgram ? "VARCHAR" : "ARRAY_DOUBLE"},
+            {index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+        auto is_incompatible = [&](const nlohmann::json* metadata) {
+            return index::HasIncompatibleJsonProjectionValidity(
+                requested, resolved, params, metadata, resolved == kBitmap);
+        };
+        EXPECT_TRUE(is_incompatible(nullptr));
+        auto metadata = nlohmann::json::object();
+        EXPECT_TRUE(is_incompatible(&metadata));
+        auto& version = metadata[index::JSON_PROJECTION_VALIDITY_VERSION];
+        version = 1;
+        EXPECT_FALSE(is_incompatible(&metadata));
+        version = 1u;
+        EXPECT_FALSE(is_incompatible(&metadata));
+        version = 2;
+        EXPECT_TRUE(is_incompatible(&metadata));
+        version = std::numeric_limits<uint64_t>::max();
+        EXPECT_TRUE(is_incompatible(&metadata));
+        for (const auto& invalid :
+             nlohmann::json::array({nullptr, true, "1", 1.0, 0, 0u, -1})) {
+            version = invalid;
+            EXPECT_THROW(is_incompatible(&metadata), SegcoreError);
+        }
+    }
+}
+
+// A missing BITMAP validity entry disqualifies even V1 and must not hide malformed metadata.
+TEST(JsonProjectionValidityTest, ArrayBitmapRequiresExplicitValidity) {
+    using namespace index::families;
+    const Config params{{"field_type", DataType::JSON},
+                        {JSON_CAST_TYPE, "ARRAY_DOUBLE"}};
+    nlohmann::json metadata{{index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+    EXPECT_TRUE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, &metadata, false));
+    metadata[index::JSON_PROJECTION_VALIDITY_VERSION] = "1";
+    EXPECT_THROW(index::HasIncompatibleJsonProjectionValidity(
+                     kHybrid, kBitmap, params, &metadata, false),
+                 SegcoreError);
+}
+
+// Scalar JSON predicates and native fields do not require the array lookup marker.
+TEST(JsonProjectionValidityTest, UnaffectedProjectionsRemainEligible) {
+    using namespace index::families;
+    Config params{{"field_type", DataType::JSON}, {JSON_CAST_TYPE, "DOUBLE"}};
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kInverted, kInverted, params, nullptr, false));
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kSort, kSort, params, nullptr, false));
+    params[JSON_CAST_TYPE] = "VARCHAR";
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, nullptr, false));
+    params["field_type"] = DataType::ARRAY;
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, nullptr, false));
+    params["field_type"] = DataType::VARCHAR;
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kNgram, kNgram, params, nullptr, false));
+}
+
+TEST_F(SealedIndexLoaderTest, BitmapWriterKeepsReservationAcrossEviction) {
+    using index::test::last_bitmap_slot;
+    using index::test::last_frozen_writer_capacity;
+    using storage::FileWriter;
+    const auto mode = FileWriter::GetMode();
+    const auto original = FileWriter::GetBufferSize();
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(mode, original);
+        last_bitmap_slot.reset();
+        last_frozen_writer_capacity = 0;
+    });
+    std::vector<int64_t> values(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1);
+    std::iota(values.begin(), values.end(), 0);
+    const index::ScalarBuildBatch<int64_t> batch{values, {}};
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(index::families::kBitmap, Config::object());
+    auto artifact = std::move(*builder).Build({std::span(&batch, 1)});
+
+    for (const bool packed : {false, true}) {
+        auto info = Info();
+        info.field_type = DataType::INT64;
+        info.element_type = DataType::NONE;
+        info.num_rows = values.size();
+        info.enable_mmap = true;
+        info.mmap_dir_path = root_->Path();
+        info.index_params = {
+            {index::INDEX_TYPE, index::BITMAP_INDEX_TYPE},
+            {index::SCALAR_INDEX_ENGINE_VERSION, packed ? "3" : "2"}};
+        if (packed) {
+            storage::MemFileManagerImpl manager(context_);
+            const auto name = index::PackedScalarIndexFileName(
+                index::ScalarIndexType::BITMAP);
+            auto writer = manager.CreateIndexEntryWriterUnified(name);
+            artifact->Serialize(*writer);
+            writer->Finish();
+            info.index_files = {manager.GetRemoteIndexObjectPrefix() + "/" +
+                                name};
+            info.index_size = writer->GetTotalBytesWritten();
+        } else {
+            storage::V1DiskSink sink(context_);
+            artifact->Serialize(sink);
+            const auto stats = sink.Finish();
+            for (const auto& file : stats.Files()) {
+                info.index_files.push_back(file.file_name);
+                info.index_size += file.file_size;
+            }
+        }
+        for (const bool async : {true, false}) {
+            if (!packed && !async)
+                continue;
+            SCOPED_TRACE(::testing::Message()
+                         << "packed=" << packed << " async=" << async);
+            context_.use_async_load = async;
+            constexpr size_t reserved = 8192;
+            FileWriter::Configure(mode, reserved);
+            SealedIndexLoader loader(&info,
+                                     tracer::TraceContext{},
+                                     context_,
+                                     Config(info.index_params));
+            FileWriter::Configure(mode, 16384);
+            last_frozen_writer_capacity = 0;
+            auto owner = loader.CreateIndex(nullptr);
+            auto slot = last_bitmap_slot.lock();
+            ASSERT_NE(slot, nullptr);
+            ASSERT_FALSE(slot->IsCached(0));
+            EXPECT_EQ(last_frozen_writer_capacity.load(), 0);
+
+            owner->CreateReader(nullptr)->Prefetch();
+            EXPECT_EQ(last_frozen_writer_capacity.exchange(0), reserved);
+            ASSERT_TRUE(slot->ManualEvictAll());
+            FileWriter::Configure(mode, 32768);
+            owner->CreateReader(nullptr)->Prefetch();
+            EXPECT_EQ(last_frozen_writer_capacity.load(), reserved);
+        }
     }
 }
 

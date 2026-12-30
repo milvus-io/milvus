@@ -538,8 +538,9 @@ func BenchmarkIndexTaskCounts(b *testing.B) {
 func TestIndexTaskCountsManifestInstallAvoidsDDLLock(t *testing.T) {
 	metrics.DataCoordStoredIndexFilesSize.Reset()
 	ctx := context.Background()
-	m, err := NewIndexMeta(ctx, &taskCountsCatalog{}, nil)
-	require.NoError(t, err)
+	// NewIndexMeta starts a background publisher that can flush the size
+	// recorded by Install before this test calls observe.
+	m := NewSegmentIndexMeta(&taskCountsCatalog{})
 	require.NoError(t, m.CreateIndex(ctx, &model.Index{CollectionID: 1, IndexID: 10}))
 	require.NoError(t, m.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 1, IndexID: 10, SegmentID: 20, BuildID: 30}))
 	m.KeyLock.Lock(30)
