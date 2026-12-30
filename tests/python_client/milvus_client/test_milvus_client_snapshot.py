@@ -3411,10 +3411,8 @@ class TestMilvusClientSnapshotDataOperationsExtended(TestMilvusClientSnapshotBas
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
 
-        # Trigger clustering compaction if the server accepts it.
-        compact_res, is_succ = self.compact(
-            client, collection_name, is_clustering=True, check_task=CheckTasks.check_nothing
-        )
+        # Trigger manual compaction on the clustering-key collection before snapshot.
+        compact_res, is_succ = self.compact(client, collection_name, check_task=CheckTasks.check_nothing)
         if is_succ:
             log.info(f"Clustering compaction triggered: {compact_res}")
             time.sleep(15)  # Wait for compaction

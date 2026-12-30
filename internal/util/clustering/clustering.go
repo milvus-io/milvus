@@ -7,7 +7,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -53,36 +52,37 @@ func SerializeFloatVector(fv []float32) []byte {
 }
 
 func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
-	var clusteringKeyField *schemapb.FieldSchema
-	var partitionKeyField *schemapb.FieldSchema
-	vectorFields := make([]*schemapb.FieldSchema, 0)
-	for _, field := range collectionSchema.GetFields() {
-		if field.IsClusteringKey {
-			clusteringKeyField = field
-		}
-		if field.IsPartitionKey {
-			partitionKeyField = field
-		}
-		// todo support other vector type
-		// if typeutil.IsVectorType(field.GetDataType()) {
-		if field.DataType == schemapb.DataType_FloatVector {
-			vectorFields = append(vectorFields, field)
-		}
+	if collectionSchema == nil {
+		return nil
 	}
-	// in some server mode, we regard partition key field or vector field as clustering key by default.
-	// here is the priority: clusteringKey > partitionKey > vector field(only single vector)
-	if clusteringKeyField != nil {
-		if typeutil.IsVectorType(clusteringKeyField.GetDataType()) &&
-			!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
-			return nil
+	for _, field := range collectionSchema.GetFields() {
+		if field.GetIsClusteringKey() {
+			if !typeutil.IsClusteringKeyType(field.GetDataType()) {
+				return nil
+			}
+			return field
 		}
-		return clusteringKeyField
-	} else if paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.GetAsBool() && partitionKeyField != nil {
-		return partitionKeyField
-	} else if paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() &&
-		paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() &&
-		len(vectorFields) == 1 {
-		return vectorFields[0]
 	}
 	return nil
+}
+
+// ResolveExistingClusteringKeyField resolves the explicit clustering key field from schema.
+func ResolveExistingClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
+	return GetClusteringKeyField(collectionSchema)
+}
+
+// ResolveExistingClusteringKeyFieldByID resolves an existing clustering key binding from a
+// persisted field ID (e.g. ClusterScope.field_id or MCLV FieldID) when positive, falling back
+// to deterministic schema resolution otherwise.
+func ResolveExistingClusteringKeyFieldByID(collectionSchema *schemapb.CollectionSchema, persistedFieldID int64) *schemapb.FieldSchema {
+	if collectionSchema == nil {
+		return nil
+	}
+	if persistedFieldID > 0 {
+		if f := typeutil.GetField(collectionSchema, persistedFieldID); f != nil && typeutil.IsClusteringKeyType(f.GetDataType()) {
+			return f
+		}
+		return nil
+	}
+	return GetClusteringKeyField(collectionSchema)
 }

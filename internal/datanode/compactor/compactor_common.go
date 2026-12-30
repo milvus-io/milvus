@@ -22,6 +22,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
@@ -33,12 +35,15 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -228,6 +233,119 @@ func newCompactionSegmentRecordReader(ctx context.Context, segment *datapb.Compa
 	return newCompactionSegmentRecordReaderWithFields(ctx, segment, schema, storageConfig, existingFields, opts...)
 }
 
+func resolveSegmentClusterFieldIDWithHint(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs, planFieldID int64) int64 {
+	if len(segment.GetVectorClusterLogs()) > 0 && segment.GetVectorClusterLogs()[0].GetFieldID() > 0 {
+		return segment.GetVectorClusterLogs()[0].GetFieldID()
+	}
+	if f := clustering.ResolveExistingClusteringKeyFieldByID(schema, planFieldID); f != nil {
+		return f.GetFieldID()
+	}
+	return 0
+}
+
+type (
+	specialClusterGroupCtxKey struct{}
+	clusterKeyFieldHintCtxKey struct{}
+)
+
+func withSpecialClusterGroupID(ctx context.Context, specialGroupID int64) context.Context {
+	if specialGroupID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, specialClusterGroupCtxKey{}, specialGroupID)
+}
+
+func withClusterKeyFieldHint(ctx context.Context, fieldID int64) context.Context {
+	if fieldID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, clusterKeyFieldHintCtxKey{}, fieldID)
+}
+
+func specialClusterGroupIDFromCtx(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(specialClusterGroupCtxKey{}).(int64); ok {
+		return v
+	}
+	return 0
+}
+
+func clusterKeyFieldHintFromCtx(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(clusterKeyFieldHintCtxKey{}).(int64); ok {
+		return v
+	}
+	return 0
+}
+
+func hasVectorClusterOwnershipWithHint(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs, planFieldID int64) bool {
+	if !clusterutil.HasClusterOwnership(segment) {
+		return false
+	}
+	fieldID := resolveSegmentClusterFieldIDWithHint(schema, segment, planFieldID)
+	field := typeutil.GetField(schema, fieldID)
+	if field == nil {
+		return len(segment.GetVectorClusterLogs()) > 0
+	}
+	return clusterutil.IsVectorClusterDataType(field.GetDataType())
+}
+
+func hasNormalVectorClusterOwnershipWithHint(schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs, specialGroupID, planFieldID int64) bool {
+	if segment == nil {
+		return false
+	}
+	if specialGroupID > 0 && segment.GetClusterGroupId() == specialGroupID {
+		return false
+	}
+	return hasVectorClusterOwnershipWithHint(schema, segment, planFieldID)
+}
+
+func attachCompactionClusterRows(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema, reader storage.RecordReader, openErr error, opts []storage.RwOption) (storage.RecordReader, error) {
+	if openErr != nil {
+		return nil, openErr
+	}
+	hintFieldID := clusterKeyFieldHintFromCtx(ctx)
+	if !hasNormalVectorClusterOwnershipWithHint(schema, segment, specialClusterGroupIDFromCtx(ctx), hintFieldID) {
+		return reader, nil
+	}
+	clusterFieldID := resolveSegmentClusterFieldIDWithHint(schema, segment, hintFieldID)
+	if clusterFieldID <= 0 || segment.GetClusterGroupId() <= 0 {
+		reader.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("incomplete cluster ownership on compaction segment %d", segment.GetSegmentID())
+	}
+	cfg := storage.GetStorageConfig(opts...)
+	root := cfg.GetRootPath()
+	base := ""
+	if manifest := segment.GetManifest(); manifest != "" {
+		var err error
+		base, _, err = packed.UnmarshalManifestPath(manifest)
+		if err != nil {
+			reader.Close()
+			return nil, err
+		}
+	}
+	paths, rows, err := packed.NewStatsResolver(segment.GetManifest(), cfg).
+		WithVectorClusterLogs(segment.GetVectorClusterLogs()).
+		VectorClusterLogs(clusterFieldID, root, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID())
+	if err != nil {
+		reader.Close()
+		return nil, err
+	}
+	if !metautil.MatchesVectorClusterLogPaths(root, base, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), clusterFieldID, paths) {
+		reader.Close()
+		return nil, merr.WrapErrDataIntegrityMsg("foreign row statistics for segment %d", segment.GetSegmentID())
+	}
+	wrapped, err := storage.WithVectorClusterLogReader(ctx, reader, clusterFieldID, segment.GetClusterGroupId(), paths, rows, opts...)
+	if err != nil {
+		reader.Close()
+	}
+	return wrapped, err
+}
+
 func newTextDecodedCompactionSegmentRecordReader(
 	ctx context.Context,
 	segment *datapb.CompactionSegmentBinlogs,
@@ -251,6 +369,7 @@ func newTextDecodedCompactionSegmentRecordReader(
 		textColumnConfigs,
 		append(opts, storage.WithPresentFields(existingFields))...,
 	)
+	reader, err = attachCompactionClusterRows(ctx, segment, schema, reader, err, opts)
 	return reader, existingFields, err
 }
 
@@ -319,14 +438,6 @@ func droppedSchemaFieldIDs(schema *schemapb.CollectionSchema, existingFields map
 	return dropped
 }
 
-func segmentDroppedFieldIDs(ctx context.Context, schema *schemapb.CollectionSchema, segment *datapb.CompactionSegmentBinlogs, storageConfig *indexpb.StorageConfig) ([]int64, error) {
-	existingFields, err := compactionSegmentStorageFields(ctx, segment, schema, storageConfig)
-	if err != nil {
-		return nil, err
-	}
-	return droppedSchemaFieldIDs(schema, existingFields), nil
-}
-
 func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema, storageConfig *indexpb.StorageConfig, existingFields map[int64]struct{}, opts ...storage.RwOption) (storage.RecordReader, map[int64]struct{}, error) {
 	readSchema := compactionReadSchema(schema, existingFields)
 
@@ -336,6 +447,7 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 		// manifest); hand it over so the reader does not re-open the manifest.
 		reader, err := storage.NewManifestRecordReader(ctx, segment.GetManifest(), readSchema,
 			append(opts, storage.WithPresentFields(existingFields))...)
+		reader, err = attachCompactionClusterRows(ctx, segment, schema, reader, err, opts)
 		return reader, existingFields, err
 	}
 
@@ -362,6 +474,7 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 	// struct sub-fields that were dropped since the segment was written.
 	opts = append(opts, storage.WithPresentFields(existingFields))
 	reader, err := storage.NewBinlogRecordReader(ctx, fieldBinlogs, readSchema, opts...)
+	reader, err = attachCompactionClusterRows(ctx, segment, schema, reader, err, opts)
 	return reader, existingFields, err
 }
 
@@ -590,4 +703,38 @@ func getTTLFieldID(schema *schemapb.CollectionSchema) int64 {
 		}
 	}
 	return -1
+}
+
+// readCompactionScalarValue extracts a single row value from an Arrow scalar column,
+// preserving null and default-value semantics for PK, TTL, and scalar clustering keys.
+func readCompactionScalarValue(column arrow.Array, field *schemapb.FieldSchema, row int) (any, error) {
+	if column == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing required column for field %d in compaction", field.GetFieldID())
+	}
+	if column.IsNull(row) {
+		if !field.GetNullable() && field.GetDefaultValue() != nil {
+			return storage.GetDefaultValue(field), nil
+		}
+		return nil, nil
+	}
+	switch column := column.(type) {
+	case *array.Boolean:
+		return column.Value(row), nil
+	case *array.Int8:
+		return column.Value(row), nil
+	case *array.Int16:
+		return column.Value(row), nil
+	case *array.Int32:
+		return column.Value(row), nil
+	case *array.Int64:
+		return column.Value(row), nil
+	case *array.Float32:
+		return column.Value(row), nil
+	case *array.Float64:
+		return column.Value(row), nil
+	case *array.String:
+		return column.Value(row), nil
+	default:
+		return nil, merr.WrapErrServiceInternalMsg("unsupported compaction scalar column %T", column)
+	}
 }

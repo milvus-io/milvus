@@ -44,6 +44,8 @@ const (
 	StatsBinlog
 	// BM25 BinlogType for bm25 stats data
 	BM25Binlog
+	// ClusterStatsBinlog BinlogType for row-aligned cluster stats data
+	ClusterStatsBinlog
 )
 
 const (
@@ -65,6 +67,8 @@ func (b BinlogType) String() string {
 		return "StatsBinlog"
 	case BM25Binlog:
 		return "BM25"
+	case ClusterStatsBinlog:
+		return "ClusterStatsBinlog"
 	}
 	return "BinlogType"
 }

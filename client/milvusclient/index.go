@@ -126,6 +126,11 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 
 func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, callOptions ...grpc.CallOption) (*CreateIndexTask, error) {
 	req := option.Request()
+	for _, kv := range req.GetExtraParams() {
+		if kv.GetKey() == index.ClusteringKey {
+			return nil, merr.WrapErrServiceUnimplemented("independent clustering projection via materialized view is not yet enabled")
+		}
+	}
 	var task *CreateIndexTask
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {

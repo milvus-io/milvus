@@ -52,6 +52,45 @@ Explore is a separate layout: local temporary manifests live under
   sparse filesystem unlinks its pathname on release; retained readers and
   buffers keep the open descriptor/mapping alive until their own release.
 
+## Cluster index artifacts
+
+All Cluster Index object-storage keys are built and parsed through
+`pkg/util/metautil/cluster_stats.go` (see
+[Cluster Index design](../../design-docs/design_docs/20261213-cluster-index-design.md)).
+
+- **Immutable scope snapshots** use the 7-level prefix
+  `<root>/cluster_snapshot/<collection>/<partition>/<vchannel>/<field>/<analyze_version>/<version>-<attemptUUID>/`,
+  containing `snapshot` (protobuf `ClusterStatsSnapshot`), plus vector artifacts
+  `centroids.parquet`, `head/<file>` and an optional `scalar_sample.binpb.zst` from
+  vector Init or Refresh. The sample key must be the exact sibling of `snapshot`.
+  `VectorClusterSpec` stores its full key, compressed byte length and live row
+  count together. Snapshot GC protects the sample through that descriptor.
+  `<analyze_version>` is minted from the
+  originating `AnalyzeTask` ID so re-initializations after `TruncateCollection`
+  never collide with historical versions. DataView pins the snapshot reference.
+  The descriptor contains the complete vector artifact keys.
+- **Compaction delta files** (emitted only by normal vector groups during
+  `ClusterShuffleCompaction` and L2 deletions/filters) use
+  `<root>/cluster_delta/<collection>/<partition>/<vchannel>/<field>/<deltaLogID>.parquet`
+  with mandatory Parquet `PageHeader.crc` checksums. Scalar scopes and pure-NULL
+  `is_null_group` segments emit zero object-storage delta files; their row
+  deltas live inline in Etcd.
+- **Per-segment vector row-stats (`MCLV`)** store exactly one Parquet file per
+  normal vector L2 segment (`cluster_group_id > 0` and non-special group):
+  - StorageV1 / V2: `<root>/vector_cluster_log/<collection>/<partition>/<segment>/<field>/<logID>.parquet`,
+    recorded in `SegmentInfo.vector_cluster_logs`.
+  - StorageV3: `<manifest base>/_stats/vector_cluster.<field>/<logID>.parquet`,
+    resolved from the segment manifest via `packed.StatsResolver`.
+- **Durable delta ledgers** live in Etcd under
+  `datacoord-meta/cluster-delta-ledger/<collection>/<partition>/<vchannel>/<field>`
+  (`ClusterDeltaLedgerProto` inline double-buffer `open_batch` / `sealed_batch`).
+- **GC ownership**: snapshot GC retains every version referenced by active or
+  leased `DataView`s plus `snapshotGCRetainVersions` historical versions per
+  scope and fails closed on unparsed paths. Orphan delta GC walks
+  `cluster_delta/` **before** reading active `CompactionTasks`, non-terminal
+  `SegmentChangeGroups`, and `ClusterDeltaLedger` in producer-before-consumer
+  order so newly staged deltas cannot be deleted by TOCTOU races.
+
 ## Ordinary import source overrides
 
 Ordinary imports with `storage.*` options use an independent S3-compatible

@@ -536,6 +536,11 @@ VectorIndexReader::Metric() const {
     return engine.Metric();
 }
 
+bool
+VectorIndexReader::MatchesClusterExpectedRows(int64_t rows) const {
+    return rows > 0 && Count() == rows;
+}
+
 IndexType
 VectorIndexReader::KnowhereIndexType() const {
     if (const auto* cached =

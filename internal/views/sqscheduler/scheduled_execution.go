@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -12,11 +13,17 @@ import (
 
 type scheduledSearch struct {
 	nqMembership
-	reads       *PinnedSegments
-	state       *searchState
-	deferRefine bool
-	req         *querypb.SearchRequest
-	compat      *nqSignature
+	reads        *PinnedSegments
+	state        *searchState
+	deferRefine  bool
+	req          *querypb.SearchRequest
+	compat       *nqSignature
+	clusterHints *execution.SearchClusterHintMeta
+
+	// Incremental per-segment batch state used only while holding SQScheduler.mu.
+	batchTask    *stageTask
+	batchApplied int
+	batchState   execution.SegmentClusterBatchState
 }
 
 func newStageRequest(ctx context.Context, op string, count int) *stageRequest {
@@ -56,7 +63,15 @@ func (s *scheduledSearch) prepare() {
 	}
 	if s.pendingReads > 0 {
 		s.compat = makeNQSignature(req, s.reads.Collection.Schema())
+		s.clusterHints = execution.ParseSearchClusterHintMeta(req)
 	}
+}
+
+func (s *scheduledSearch) ensureClusterHints() *execution.SearchClusterHintMeta {
+	if s.clusterHints == nil {
+		s.clusterHints = execution.ParseSearchClusterHintMeta(s.req)
+	}
+	return s.clusterHints
 }
 
 func canBatch(members []*stageTask, next *stageRequest, totalNQ, minNQ, topK int64) bool {
@@ -83,5 +98,20 @@ func canBatch(members []*stageTask, next *stageRequest, totalNQ, minNQ, topK int
 			return false
 		}
 	}
-	return true
+	head := members[0]
+	hs := head.request.search
+	segID := hs.reads.Segments[head.index].Segment.ID()
+	if hs.batchTask != head || len(members) == 1 || hs.batchApplied > len(members) {
+		hs.batchTask = head
+		hs.batchState = execution.NewSegmentClusterBatchState(segID, hs.req, hs.ensureClusterHints())
+		hs.batchApplied = 1
+	}
+	for i := hs.batchApplied; i < len(members); i++ {
+		ms := members[i].request.search
+		if !hs.batchState.Add(segID, ms.req, ms.ensureClusterHints()) {
+			return false
+		}
+	}
+	hs.batchApplied = len(members)
+	return hs.batchState.CanAdd(segID, next.search.req, next.search.ensureClusterHints())
 }

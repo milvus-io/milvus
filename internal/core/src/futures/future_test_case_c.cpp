@@ -29,7 +29,7 @@
 #include "futures/future_c_types.h"
 
 extern "C" CFuture*
-future_create_test_case(int interval, int loop_cnt, int case_no) {
+future_create_test_case(int interval, int loop_cnt, int case_no) try {
     auto future = milvus::futures::Future<int>::async(
         milvus::futures::getGlobalCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
@@ -58,4 +58,6 @@ future_create_test_case(int interval, int loop_cnt, int case_no) {
         });
     return static_cast<CFuture*>(static_cast<void*>(
         static_cast<milvus::futures::IFuture*>(future.release())));
+} catch (...) {
+    return nullptr;
 }

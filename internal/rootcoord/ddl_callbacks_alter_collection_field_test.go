@@ -475,6 +475,71 @@ func TestDDLCallbacksAlterCollectionFieldAnalyzerValidation(t *testing.T) {
 	assertFieldPropertiesNotFound(t, ctx, core, dbName, collectionName, fieldName, common.AnalyzerParamKey)
 }
 
+func TestDDLCallbacksAlterCollectionFieldEnableClusteringKey(t *testing.T) {
+	core := initStreamingSystemAndCore(t)
+	ctx := context.Background()
+	dbName := "testDB" + funcutil.RandomString(10)
+	collectionName := "testCollection" + funcutil.RandomString(10)
+
+	resp, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	schemaBytes, err := proto.Marshal(&schemapb.CollectionSchema{
+		Name: collectionName,
+		Fields: []*schemapb.FieldSchema{
+			{Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{Name: "category", DataType: schemapb.DataType_Int64},
+			{
+				Name:       "vec",
+				DataType:   schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
+		},
+	})
+	require.NoError(t, err)
+	resp, err = core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+		DbName:         dbName,
+		CollectionName: collectionName,
+		Schema:         schemaBytes,
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+
+	alter := func(fieldName string, props []*commonpb.KeyValuePair, deleteKeys ...string) error {
+		resp, err := core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+			DbName:         dbName,
+			CollectionName: collectionName,
+			FieldName:      fieldName,
+			Properties:     props,
+			DeleteKeys:     deleteKeys,
+		})
+		return merr.CheckRPCCall(resp, err)
+	}
+
+	// Reject primary key and false before any clustering key is set.
+	require.ErrorIs(t, alter("id", []*commonpb.KeyValuePair{{Key: common.IsClusteringKey, Value: "true"}}), merr.ErrParameterInvalid)
+	require.ErrorIs(t, alter("vec", []*commonpb.KeyValuePair{{Key: common.IsClusteringKey, Value: "false"}}), merr.ErrParameterInvalid)
+
+	// Enable is_clustering_key=true on vec.
+	require.NoError(t, alter("vec", []*commonpb.KeyValuePair{{Key: common.IsClusteringKey, Value: "True"}}))
+	coll, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	vecField := getAlterCollectionField(coll.ToCollectionSchemaPB(), "vec")
+	require.NotNil(t, vecField)
+	require.True(t, vecField.GetIsClusteringKey())
+	assertFieldPropertiesNotFound(t, ctx, core, dbName, collectionName, "vec", common.IsClusteringKey)
+	prevVersion := coll.SchemaVersion
+
+	// Re-applying is_clustering_key=true on the same field is idempotent.
+	require.NoError(t, alter("vec", []*commonpb.KeyValuePair{{Key: common.FieldIsClusteringKey, Value: "true"}}))
+	collAfterNoop, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	require.Equal(t, prevVersion, collAfterNoop.SchemaVersion)
+
+	// Cannot disable, delete, or bind another field as clustering key.
+	require.ErrorIs(t, alter("vec", []*commonpb.KeyValuePair{{Key: common.IsClusteringKey, Value: "false"}}), merr.ErrParameterInvalid)
+	require.ErrorIs(t, alter("vec", nil, common.IsClusteringKey), merr.ErrParameterInvalid)
+	require.ErrorIs(t, alter("category", []*commonpb.KeyValuePair{{Key: common.IsClusteringKey, Value: "true"}}), merr.ErrParameterInvalid)
+}
+
 func assertFieldPropertiesNotFound(t *testing.T, ctx context.Context, core *Core, dbName string, collectionName string, fieldName string, key string) {
 	coll, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)

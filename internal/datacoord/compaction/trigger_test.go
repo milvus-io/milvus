@@ -3986,3 +3986,244 @@ func TestHasTooManyDeletions(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactionTriggerGetCandidatesSeparatesL1AndL2ClusterGroups(t *testing.T) {
+	paramtable.Init()
+	catalog := mocks.NewGenericCatalog(t)
+	metaStore := metacache.NewMetaStore(catalog)
+	m := &meta.Meta{
+		Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+			1: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 1, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 100,
+			}),
+			2: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 2, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+				ClusterGroupId: 201, ClusterSnapshotVersion: 2,
+			}),
+			3: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 3, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+				ClusterGroupId: 201, ClusterSnapshotVersion: 3,
+			}),
+			4: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 4, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+				ClusterGroupId: 202, ClusterSnapshotVersion: 3,
+			}),
+		}),
+		MetaStore: metaStore,
+	}
+	tr := &compactionTrigger{meta: m}
+	buckets, err := tr.getCandidates(NewCompactionSignal().WithCollectionID(50).WithPartitionID(60).WithChannel("ch-1").WithIsForce(true))
+	require.NoError(t, err)
+	require.Len(t, buckets, 3, "must separate L1, L2 group 201, and L2 group 202 without sub-splitting group 201 by snapshot version")
+
+	countsByGroupKey := make(map[policy.MixGroupKey]int, len(buckets))
+	for _, b := range buckets {
+		require.NotEmpty(t, b.Segments)
+		countsByGroupKey[policy.SegmentMixGroup(b.Segments[0])] = len(b.Segments)
+	}
+	require.Equal(t, 1, countsByGroupKey[policy.SegmentMixGroup(m.Segments.GetSegment(1))])
+	require.Equal(t, 2, countsByGroupKey[policy.SegmentMixGroup(m.Segments.GetSegment(2))])
+	require.Equal(t, 1, countsByGroupKey[policy.SegmentMixGroup(m.Segments.GetSegment(4))])
+}
+
+func TestCompactionTriggerClusterL2GroupTwoTierOptimization(t *testing.T) {
+	paramtable.Init()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
+
+	const (
+		collectionID = int64(2)
+		partitionID  = int64(1)
+		vecFieldID   = int64(201)
+		indexID      = int64(1001)
+		expectedSize = int64(2048)
+	)
+
+	makeClusterSeg := func(id, size, groupID int64, level datapb.SegmentLevel, readyAt time.Time) *meta.SegmentInfo {
+		var lastExpire uint64
+		if !readyAt.IsZero() {
+			lastExpire = tsoutil.ComposeTSByTime(readyAt)
+		}
+		return &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:                     id,
+				CollectionID:           collectionID,
+				PartitionID:            partitionID,
+				NumOfRows:              size,
+				InsertChannel:          "ch1",
+				State:                  commonpb.SegmentState_Flushed,
+				Level:                  level,
+				ClusterGroupId:         groupID,
+				ClusterSnapshotVersion: 1,
+				LastExpireTime:         lastExpire,
+				Binlogs: []*datapb.FieldBinlog{
+					{Binlogs: []*datapb.Binlog{{EntriesNum: 5, LogID: id, MemorySize: size}}},
+				},
+				IsSorted: true,
+			},
+		}
+	}
+
+	buildTrigger := func(segs ...*meta.SegmentInfo) *compactionTrigger {
+		ms := metacache.NewMetaStore(nil)
+		segmentsInfo := meta.NewSegmentsInfo(ms)
+		sIdxMap := typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]]()
+		for _, s := range segs {
+			segmentsInfo.SetSegment(s.GetID(), s)
+			si := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()
+			si.Insert(indexID, &model.SegmentIndex{
+				SegmentID: s.GetID(), CollectionID: collectionID, PartitionID: partitionID,
+				IndexID: indexID, BuildID: s.GetID(), IndexVersion: 1,
+				IndexState: commonpb.IndexState_Finished,
+			})
+			sIdxMap.Insert(s.GetID(), si)
+		}
+		m := &meta.Meta{
+			Catalog:   catalog,
+			Segments:  segmentsInfo,
+			MetaStore: ms,
+		}
+		im := &index.IndexMeta{
+			SegmentIndexes: sIdxMap,
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				collectionID: {indexID: {
+					CollectionID: collectionID, FieldID: vecFieldID, IndexID: indexID,
+					IndexName: "_default_idx", IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: "HNSW"},
+					},
+				}},
+			},
+		}
+		return &compactionTrigger{
+			meta:        m,
+			indexMeta:   im,
+			handler:     meta.NewMockHandlerWithMeta(m),
+			closeCh:     lifetime.NewSafeChan(),
+			testingOnly: true,
+		}
+	}
+
+	bucketIDs := func(b *compactionBucket) []int64 {
+		ids := lo.Map(b.segments, func(s *meta.SegmentInfo, _ int) int64 { return s.GetID() })
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		return ids
+	}
+
+	now := time.Unix(1_700_000_000, 0)
+	activeCT := &view.CompactTime{StartTime: tsoutil.ComposeTSByTime(now)}
+	sig := &CompactionSignal{CollectionID: collectionID, partitionID: partitionID, channel: "ch1"}
+
+	t.Run("cluster L2 bucket forces TwoTier when global twoTierCompaction is false while L1 stays untouched", func(t *testing.T) {
+		prevTwoTier := Params.DataCoordCfg.TwoTierCompaction.SwapTempValue("false")
+		defer Params.DataCoordCfg.TwoTierCompaction.SwapTempValue(prevTwoTier)
+
+		// 2 fragments (<= clusterIndex.maxFragmentsPerGroup=2) recently produced -> 0 plans under TwoTier.
+		segs2 := []*meta.SegmentInfo{
+			makeClusterSeg(1, 150, 101, datapb.SegmentLevel_L2, now.Add(-5*time.Minute)),
+			makeClusterSeg(2, 150, 101, datapb.SegmentLevel_L2, now.Add(-3*time.Minute)),
+		}
+		tr2 := buildTrigger(segs2...)
+		require.Empty(t, tr2.generatePlans(segs2, sig, activeCT, expectedSize, 0))
+
+		// 3 fragments (> 2) -> triggers TwoTier fragment-tier towards middleSize = 0.5 * 2048 = 1024.
+		segs3 := []*meta.SegmentInfo{
+			makeClusterSeg(1, 150, 101, datapb.SegmentLevel_L2, now.Add(-5*time.Minute)),
+			makeClusterSeg(2, 150, 101, datapb.SegmentLevel_L2, now.Add(-3*time.Minute)),
+			makeClusterSeg(3, 150, 101, datapb.SegmentLevel_L2, now.Add(-1*time.Minute)),
+		}
+		tr3 := buildTrigger(segs3...)
+		gotCluster := tr3.generatePlans(segs3, sig, activeCT, expectedSize, 0)
+		require.Len(t, gotCluster, 1)
+		assert.Equal(t, []int64{1, 2, 3}, bucketIDs(gotCluster[0]))
+		assert.Equal(t, int64(1024), gotCluster[0].maxSize)
+
+		// Unclustered L1 bucket under TwoTier=true still honors global maxFragmentsPerGroup=8 and middleSize=S/4=512.
+		Params.DataCoordCfg.TwoTierCompaction.SwapTempValue("true")
+		l1Segs := []*meta.SegmentInfo{
+			makeClusterSeg(11, 150, 0, datapb.SegmentLevel_L1, now.Add(-5*time.Minute)),
+			makeClusterSeg(12, 150, 0, datapb.SegmentLevel_L1, now.Add(-4*time.Minute)),
+			makeClusterSeg(13, 150, 0, datapb.SegmentLevel_L1, now.Add(-3*time.Minute)),
+			makeClusterSeg(14, 150, 0, datapb.SegmentLevel_L1, now.Add(-2*time.Minute)),
+		}
+		trL1 := buildTrigger(l1Segs...)
+		require.Empty(t, trL1.generatePlans(l1Segs, sig, activeCT, expectedSize, 0))
+	})
+
+	t.Run("PackSliding skips blocking head fragment and middleRatio=0.5 eliminates (256, 435) dead zone", func(t *testing.T) {
+		// Under middleRatio=0.25 (middleSize=512, fragmentThreshold=435), [400, 150, 150] previously stalled
+		// because non-sliding Pack picked 400 first (left=112 < 150). PackSliding slides past 400 and packs [150, 150].
+		prevRatio := Params.DataCoordCfg.ClusterIndexCompactionMiddleSizeRatio.SwapTempValue("0.25")
+		segsSliding := []*meta.SegmentInfo{
+			makeClusterSeg(1, 400, 202, datapb.SegmentLevel_L2, now.Add(-5*time.Minute)),
+			makeClusterSeg(2, 150, 202, datapb.SegmentLevel_L2, now.Add(-4*time.Minute)),
+			makeClusterSeg(3, 150, 202, datapb.SegmentLevel_L2, now.Add(-3*time.Minute)),
+		}
+		trSliding := buildTrigger(segsSliding...)
+		gotSliding := trSliding.generatePlans(segsSliding, sig, activeCT, expectedSize, 0)
+		Params.DataCoordCfg.ClusterIndexCompactionMiddleSizeRatio.SwapTempValue(prevRatio)
+
+		require.Len(t, gotSliding, 1)
+		assert.Equal(t, []int64{2, 3}, bucketIDs(gotSliding[0]))
+		assert.Equal(t, int64(512), gotSliding[0].maxSize)
+
+		// Under default middleRatio=0.5 (middleSize=1024, fragmentThreshold=870):
+		// (a) [300, 300, 300] (formerly dead-zoned under middleSize=512 because 300+300 > 512 and 900 < 1740)
+		//     now merges cleanly into one 900-sized middle segment.
+		segsDeadZone := []*meta.SegmentInfo{
+			makeClusterSeg(10, 300, 202, datapb.SegmentLevel_L2, now.Add(-5*time.Minute)),
+			makeClusterSeg(11, 300, 202, datapb.SegmentLevel_L2, now.Add(-4*time.Minute)),
+			makeClusterSeg(12, 300, 202, datapb.SegmentLevel_L2, now.Add(-3*time.Minute)),
+		}
+		trDeadZone := buildTrigger(segsDeadZone...)
+		gotDeadZone := trDeadZone.generatePlans(segsDeadZone, sig, activeCT, expectedSize, 0)
+		require.Len(t, gotDeadZone, 1)
+		assert.Equal(t, []int64{10, 11, 12}, bucketIDs(gotDeadZone[0]))
+		assert.Equal(t, int64(1024), gotDeadZone[0].maxSize)
+
+		// (b) [800, 300, 300] (< 870 fragments where 800+300 > 1024) slides past 800 to merge [300, 300].
+		segsSlideHalf := []*meta.SegmentInfo{
+			makeClusterSeg(20, 800, 202, datapb.SegmentLevel_L2, now.Add(-5*time.Minute)),
+			makeClusterSeg(21, 300, 202, datapb.SegmentLevel_L2, now.Add(-4*time.Minute)),
+			makeClusterSeg(22, 300, 202, datapb.SegmentLevel_L2, now.Add(-3*time.Minute)),
+		}
+		trSlideHalf := buildTrigger(segsSlideHalf...)
+		gotSlideHalf := trSlideHalf.generatePlans(segsSlideHalf, sig, activeCT, expectedSize, 0)
+		require.Len(t, gotSlideHalf, 1)
+		assert.Equal(t, []int64{21, 22}, bucketIDs(gotSlideHalf[0]))
+		assert.Equal(t, int64(1024), gotSlideHalf[0].maxSize)
+	})
+
+	t.Run("bounded steady-state non-full segments without quiet-merge write amplification and two middle segments graduate to full", func(t *testing.T) {
+		// 1 Full (1800 >= 1740) + 1 Middle (900 >= 870) + 2 Fragments (200, 200):
+		// Even after hours of low-frequency writes, the 900-sized middle segment is NOT repeatedly
+		// merged with small fragments (preserving <= 2x TwoTier write amplification).
+		steadySegs := []*meta.SegmentInfo{
+			makeClusterSeg(1, 1800, 303, datapb.SegmentLevel_L2, now.Add(-3*time.Hour)),
+			makeClusterSeg(2, 900, 303, datapb.SegmentLevel_L2, now.Add(-2*time.Hour)),
+			makeClusterSeg(3, 200, 303, datapb.SegmentLevel_L2, now.Add(-90*time.Minute)),
+			makeClusterSeg(4, 200, 303, datapb.SegmentLevel_L2, now.Add(-60*time.Minute)),
+		}
+		trSteady := buildTrigger(steadySegs...)
+		require.Empty(t, trSteady.generatePlans(steadySegs, sig, activeCT, expectedSize, 0))
+
+		// Once a second middle segment (900) forms, Full-tier greedy packing merges [900, 900, 200] = 2000
+		// in [1740, 2048] directly into a Full segment (absorbing segment 4 in one hop) while leaving the
+		// remaining single fragment (segment 5) untouched below maxFragments=2.
+		gradSegs := []*meta.SegmentInfo{
+			makeClusterSeg(1, 1800, 303, datapb.SegmentLevel_L2, now.Add(-3*time.Hour)),
+			makeClusterSeg(2, 900, 303, datapb.SegmentLevel_L2, now.Add(-2*time.Hour)),
+			makeClusterSeg(3, 900, 303, datapb.SegmentLevel_L2, now.Add(-1*time.Hour)),
+			makeClusterSeg(4, 200, 303, datapb.SegmentLevel_L2, now.Add(-40*time.Minute)),
+			makeClusterSeg(5, 200, 303, datapb.SegmentLevel_L2, now.Add(-30*time.Minute)),
+		}
+		trGrad := buildTrigger(gradSegs...)
+		gotGrad := trGrad.generatePlans(gradSegs, sig, activeCT, expectedSize, 0)
+		require.Len(t, gotGrad, 1)
+		assert.Equal(t, []int64{2, 3, 4}, bucketIDs(gotGrad[0]))
+		assert.Equal(t, expectedSize, gotGrad[0].maxSize)
+	})
+}

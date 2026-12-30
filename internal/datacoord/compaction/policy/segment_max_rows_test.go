@@ -99,27 +99,25 @@ func TestFragmentRowBudgetPrecision(t *testing.T) {
 	}
 }
 
-// Clustering derives its row limits from the expected size and the measured
+// Cluster index shuffle derives its row limits from the expected size and the measured
 // row size of the inputs; the row cap bounds them.
-func TestCalculateClusteringCompactionConfigRowCap(t *testing.T) {
+func TestCalculateClusterIndexCompactionConfigRowCap(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
-	require.NoError(t, params.Save(params.DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.Key, "1.0"))
-	require.NoError(t, params.Save(params.DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "0.5"))
+	require.NoError(t, params.Save(params.DataCoordCfg.ClusterIndexPreferSegmentSizeRatio.Key, "0.5"))
 	t.Cleanup(func() {
-		params.Reset(params.DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.Key)
-		params.Reset(params.DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key)
+		params.Reset(params.DataCoordCfg.ClusterIndexPreferSegmentSizeRatio.Key)
 	})
 	const gb = int64(1024 * 1024 * 1024)
 	// 10 M rows of 12 B: 1 GB would be 89 M rows per segment
-	cv := &ClusteringSegmentsView{Segments: []*view.SegmentView{{ID: 1, NumOfRows: 10_000_000, Size: 120e6}}}
+	cv := &ClusterShuffleSegmentsView{Segments: []*view.SegmentView{{ID: 1, NumOfRows: 10_000_000, Size: 120e6}}}
 
-	_, maxSegmentRows, preferSegmentRows, err := CalculateClusteringCompactionConfig(nil, cv, gb, 0)
+	_, maxSegmentRows, preferSegmentRows, err := CalculateClusterIndexCompactionConfig(nil, cv, gb, 0)
 	require.NoError(t, err)
 	require.Greater(t, maxSegmentRows, int64(80_000_000))
 	require.Greater(t, preferSegmentRows, int64(40_000_000))
 
-	totalRows, maxSegmentRows, preferSegmentRows, err := CalculateClusteringCompactionConfig(nil, cv, gb, 4_000_000)
+	totalRows, maxSegmentRows, preferSegmentRows, err := CalculateClusterIndexCompactionConfig(nil, cv, gb, 4_000_000)
 	require.NoError(t, err)
 	require.Equal(t, int64(10_000_000), totalRows)
 	require.Equal(t, int64(4_000_000), maxSegmentRows)

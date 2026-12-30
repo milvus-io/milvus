@@ -127,6 +127,7 @@ type packedBinlogRecordWriterBase struct {
 	bm25StatsLog  map[FieldID]*datapb.FieldBinlog
 	manifest      string
 	statsBlobSize int64
+	extraV3Stats  []packed.StatEntry
 
 	ttlFieldID     int64
 	ttlFieldValues []int64
@@ -634,6 +635,10 @@ func (pw *PackedManifestRecordWriter) Close() error {
 // pw.bm25StatsLog nil — stats are embedded in the manifest, not in
 // statslog FieldBinlogs. The cumulative blob memory is tracked on
 // pw.statsBlobSize so callers can ship a correct SegmentInfo.Stats.
+func (pw *packedBinlogRecordWriterBase) addExtraV3Stats(entry packed.StatEntry) {
+	pw.extraV3Stats = append(pw.extraV3Stats, entry)
+}
+
 func (pw *packedBinlogRecordWriterBase) appendV3Stats(updates *packed.ManifestUpdates) error {
 	statsBlob, pkFieldID, err := pw.pkCollector.SerializeBlob(pw.rowNum)
 	if err != nil {
@@ -676,6 +681,9 @@ func (pw *packedBinlogRecordWriterBase) appendV3Stats(updates *packed.ManifestUp
 			Files:    []string{fullPath},
 			Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", blob.MemorySize)},
 		})
+	}
+	if len(pw.extraV3Stats) > 0 {
+		updates.Stats = append(updates.Stats, pw.extraV3Stats...)
 	}
 	return nil
 }

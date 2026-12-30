@@ -366,44 +366,56 @@ AsyncComputeScorerScoresOnOffsetChunks(CSegmentInterface c_segment,
 
         return static_cast<CFuture*>(static_cast<void*>(
             static_cast<milvus::futures::IFuture*>(future.release())));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
     } catch (std::exception& e) {
-        // Keep the ORIGINAL error code (a typed SegcoreError from preflight
-        // must not collapse into UnexpectedError) while still prefixing the
-        // preflight context the caller-side diagnostics rely on.
-        auto code = milvus::UnexpectedError;
-        if (auto* se = dynamic_cast<const milvus::SegcoreError*>(&e)) {
-            code = se->get_error_code();
+        try {
+            // Keep the ORIGINAL error code (a typed SegcoreError from preflight
+            // must not collapse into UnexpectedError) while still prefixing the
+            // preflight context the caller-side diagnostics rely on.
+            auto code = milvus::UnexpectedError;
+            if (auto* se = dynamic_cast<const milvus::SegcoreError*>(&e)) {
+                code = se->get_error_code();
+            }
+            std::string error_msg = e.what();
+            auto future = milvus::futures::Future<bool>::async(
+                milvus::futures::getSearchCPUExecutor(),
+                milvus::futures::ExecutePriority::HIGH,
+                [code, error_msg = std::move(error_msg)](
+                    folly::CancellationToken cancel_token) -> bool* {
+                    (void)cancel_token;
+                    ThrowInfo(
+                        code,
+                        "AsyncComputeScorerScoresOnOffsetChunks preflight "
+                        "failed: {}",
+                        error_msg);
+                    return nullptr;
+                });
+            return static_cast<CFuture*>(static_cast<void*>(
+                static_cast<milvus::futures::IFuture*>(future.release())));
+        } catch (...) {
+            return nullptr;
         }
-        std::string error_msg = e.what();
-        auto future = milvus::futures::Future<bool>::async(
-            milvus::futures::getSearchCPUExecutor(),
-            milvus::futures::ExecutePriority::HIGH,
-            [code, error_msg = std::move(error_msg)](
-                folly::CancellationToken cancel_token) -> bool* {
-                (void)cancel_token;
-                ThrowInfo(code,
-                          "AsyncComputeScorerScoresOnOffsetChunks preflight "
-                          "failed: {}",
-                          error_msg);
-                return nullptr;
-            });
-        return static_cast<CFuture*>(static_cast<void*>(
-            static_cast<milvus::futures::IFuture*>(future.release())));
     } catch (...) {
-        // A non-std exception (folly's own) would otherwise escape this
-        // extern-C entry and terminate the process; mirror the error-future
-        // construction above so the caller still gets a destroyable future.
-        auto future = milvus::futures::Future<bool>::async(
-            milvus::futures::getSearchCPUExecutor(),
-            milvus::futures::ExecutePriority::HIGH,
-            [](folly::CancellationToken cancel_token) -> bool* {
-                (void)cancel_token;
-                ThrowInfo(milvus::UnexpectedError,
-                          "AsyncComputeScorerScoresOnOffsetChunks preflight "
-                          "failed: unknown exception");
-                return nullptr;
-            });
-        return static_cast<CFuture*>(static_cast<void*>(
-            static_cast<milvus::futures::IFuture*>(future.release())));
+        try {
+            // A non-std exception (folly's own) would otherwise escape this
+            // extern-C entry and terminate the process; mirror the error-future
+            // construction above so the caller still gets a destroyable future.
+            auto future = milvus::futures::Future<bool>::async(
+                milvus::futures::getSearchCPUExecutor(),
+                milvus::futures::ExecutePriority::HIGH,
+                [](folly::CancellationToken cancel_token) -> bool* {
+                    (void)cancel_token;
+                    ThrowInfo(
+                        milvus::UnexpectedError,
+                        "AsyncComputeScorerScoresOnOffsetChunks preflight "
+                        "failed: unknown exception");
+                    return nullptr;
+                });
+            return static_cast<CFuture*>(static_cast<void*>(
+                static_cast<milvus::futures::IFuture*>(future.release())));
+        } catch (...) {
+            return nullptr;
+        }
     }
 }

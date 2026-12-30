@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -390,7 +391,7 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 	policy := NewForceMergeCompactionPolicy(mt, dm.IndexMeta, s.mockAlloc, s.mockHandler)
 	policy.SetTopologyQuerier(s.mockQuerier)
 
-	newSegment := func(id int64, level datapb.SegmentLevel, sorted bool, compacting bool) *meta.SegmentInfo {
+	newSegment := func(id int64, level datapb.SegmentLevel, sorted, compacting bool) *meta.SegmentInfo {
 		return &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
 				ID:            id,
@@ -441,4 +442,84 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 		gotSegmentIDs = append(gotSegmentIDs, segment.ID)
 	}
 	s.ElementsMatch([]int64{10, 11}, gotSegmentIDs)
+}
+
+func (s *ForceMergeCompactionPolicySuite) TestSeparateClusterGroupOwnership() {
+	segL1 := GenTestSegmentInfo(s.testLabel, 201, datapb.SegmentLevel_L1, commonpb.SegmentState_Flushed)
+	segG1A := GenTestSegmentInfo(s.testLabel, 202, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+	segG1A.ClusterGroupId = 10
+	segG1A.ClusterSnapshotVersion = 1
+	segG1B := GenTestSegmentInfo(s.testLabel, 203, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+	segG1B.ClusterGroupId = 10
+	segG1B.ClusterSnapshotVersion = 3
+	segG2 := GenTestSegmentInfo(s.testLabel, 204, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+	segG2.ClusterGroupId = 20
+	segG2.ClusterSnapshotVersion = 2
+
+	s.True(IsNormalManualCompactionSegment(segG1A))
+	s.True(IsNormalManualCompactionSegment(segG2))
+
+	grouped := groupByPartitionChannel([]*meta.SegmentInfo{segL1, segG1A, segG1B, segG2})
+	s.Require().Len(grouped, 3, "must bucket strictly by (collection, partition, channel, MixLevel, cluster_group_id) without watermark sub-splitting")
+
+	var buckets [][]int64
+	for _, segs := range grouped {
+		ids := make([]int64, 0, len(segs))
+		for _, seg := range segs {
+			ids = append(ids, seg.GetID())
+		}
+		buckets = append(buckets, ids)
+	}
+	s.ElementsMatch([][]int64{{201}, {202, 203}, {204}}, buckets)
+}
+
+func (s *ForceMergeCompactionPolicySuite) TestForceMergeGroupsStrictlyByClusterGroupIDWithoutVersionSubSplitting() {
+	ctx := context.Background()
+	collectionID := s.testLabel.CollectionID
+	mt, dm, err := index.NewMemoryMetaWithIndex(s.T())
+	s.Require().NoError(err)
+
+	makeL2 := func(id, groupID, snapVer int64) *meta.SegmentInfo {
+		seg := GenTestSegmentInfo(s.testLabel, id, datapb.SegmentLevel_L2, commonpb.SegmentState_Flushed)
+		seg.IsSorted = true
+		seg.ClusterGroupId = groupID
+		seg.ClusterSnapshotVersion = snapVer
+		seg.Binlogs = GenTestBinlogs(1, 10*meta.MB)
+		mt.Segments.SetSegment(id, seg)
+		return seg
+	}
+	makeL2(301, 10, 1)
+	makeL2(302, 10, 3)
+	makeL2(303, 10, 3)
+	makeL2(304, 20, 1)
+	makeL2(305, 20, 3)
+
+	// ForceMerge groups strictly by static SegmentMixGroup (ClusterGroupID) with zero S3 / DataView dependencies.
+	mt.ChunkManager = nil
+	mt.DataViewManager = nil
+
+	pol := NewForceMergeCompactionPolicy(mt, dm.IndexMeta, s.mockAlloc, s.mockHandler)
+	pol.SetTopologyQuerier(s.mockQuerier)
+	coll := &meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema()}
+	topo := &view.CollectionTopology{CollectionID: collectionID, NumReplicas: 1}
+	s.mockHandler.EXPECT().GetCollection(mock.Anything, collectionID).Return(coll, nil)
+	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(500), nil)
+	s.mockQuerier.EXPECT().GetCollectionTopology(mock.Anything, collectionID).Return(topo, nil)
+
+	extractBuckets := func(views []view.CompactionView) [][]int64 {
+		out := make([][]int64, 0, len(views))
+		for _, cv := range views {
+			ids := make([]int64, 0, len(cv.GetSegmentsView()))
+			for _, sv := range cv.GetSegmentsView() {
+				ids = append(ids, sv.ID)
+			}
+			slices.Sort(ids)
+			out = append(out, ids)
+		}
+		return out
+	}
+
+	views, _, err := pol.TriggerOneCollection(ctx, collectionID, 2048)
+	s.Require().NoError(err)
+	s.ElementsMatch([][]int64{{301, 302, 303}, {304, 305}}, extractBuckets(views))
 }

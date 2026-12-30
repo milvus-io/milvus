@@ -1037,15 +1037,15 @@ class TestMilvusClientForceMergeValid(TestMilvusClientV2Base):
         ]
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
-        # 3. compact with is_clustering=True and target_size
+        # 3. compact with target_size on clustering-key collection
         target_size = 2048
-        compact_id = self.compact(client, collection_name, is_clustering=True, target_size=target_size)[0]
+        compact_id = self.compact(client, collection_name, target_size=target_size)[0]
         # 4. wait for compaction to complete
         cost = 180
         start = time.time()
         while True:
             time.sleep(1)
-            res = self.get_compaction_state(client, compact_id, is_clustering=True)[0]
+            res = self.get_compaction_state(client, compact_id)[0]
             log.info(f"Compaction state: {res}")
             if res == "Completed":
                 break

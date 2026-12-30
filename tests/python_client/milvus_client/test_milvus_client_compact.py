@@ -131,6 +131,31 @@ class TestMilvusClientCompactInvalid(TestMilvusClientV2Base):
 
         assert state == "UndefiedState"
 
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_milvus_client_compact_clustering_not_supported(self):
+        """
+        target: verify manual compact(is_clustering=True) is rejected after index-based cluster trigger migration
+        method: create collection with clustering key and call compact(is_clustering=True)
+        expected: fail with ErrClusteringCompactionClusterNotSupport (2303)
+        """
+        client = self._client()
+        collection_name = cf.gen_unique_str(prefix)
+        schema = self.create_schema(client, enable_dynamic_field=False)[0]
+        schema.add_field(default_primary_key_field_name, DataType.INT64, is_primary=True, auto_id=False)
+        schema.add_field(default_vector_field_name, DataType.FLOAT_VECTOR, dim=default_dim)
+        schema.add_field(default_string_field_name, DataType.VARCHAR, max_length=64, is_clustering_key=True)
+        index_params = self.prepare_index_params(client)[0]
+        index_params.add_index(default_vector_field_name, metric_type="COSINE")
+        self.create_collection(client, collection_name, dimension=default_dim, schema=schema, index_params=index_params)
+        self.compact(
+            client,
+            collection_name,
+            is_clustering=True,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 2303, "err_msg": "not support clustering compaction"},
+        )
+        self.drop_collection(client, collection_name)
+
 
 _json_path_index_params = [
     ("INVERTED", "BOOL"),
@@ -336,12 +361,12 @@ class TestMilvusClientCompactValid(TestMilvusClientV2Base):
             self.insert(client, collection_name, rows_new)
         self.flush(client, collection_name)
         # 3. compact
-        compact_id = self.compact(client, collection_name, is_clustering=is_clustering)[0]
+        compact_id = self.compact(client, collection_name)[0]
         cost = 180
         start = time.time()
         while True:
             time.sleep(1)
-            res = self.get_compaction_state(client, compact_id, is_clustering=is_clustering)[0]
+            res = self.get_compaction_state(client, compact_id)[0]
             if res == "Completed":
                 break
             if time.time() - start > cost:
@@ -370,12 +395,11 @@ class TestMilvusClientCompactValid(TestMilvusClientV2Base):
         self.create_collection(client, collection_name, dimension=dim, schema=schema, index_params=index_params)
         # 2. compact. Plain manual compaction must return the explicit no-op
         # handle; querying a hard-coded -1 alone would not verify this path.
-        compact_id = self.compact(client, collection_name, is_clustering=is_clustering)[0]
-        if not is_clustering:
-            assert compact_id == -1
-            assert len(client.get_compaction_plans(compact_id).plans) == 0
-            assert self.get_compaction_state(client, compact_id)[0] == "Completed"
-            assert self.wait_for_compaction_ready(client, compact_id, timeout=30)
+        compact_id = self.compact(client, collection_name)[0]
+        assert compact_id == -1
+        assert len(client.get_compaction_plans(compact_id).plans) == 0
+        assert self.get_compaction_state(client, compact_id)[0] == "Completed"
+        assert self.wait_for_compaction_ready(client, compact_id, timeout=30)
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -431,12 +455,12 @@ class TestMilvusClientCompactValid(TestMilvusClientV2Base):
         self.insert(client, collection_name, rows)
         self.flush(client, collection_name)
         # 3. compact
-        compact_id = self.compact(client, collection_name, is_clustering=is_clustering)[0]
+        compact_id = self.compact(client, collection_name)[0]
         cost = 180
         start = time.time()
         while True:
             time.sleep(1)
-            res = self.get_compaction_state(client, compact_id, is_clustering=is_clustering)[0]
+            res = self.get_compaction_state(client, compact_id)[0]
             if res == "Completed":
                 break
             if time.time() - start > cost:

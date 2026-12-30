@@ -139,6 +139,7 @@ message BuildIndexInfo {
   int64 read_batch_bytes = 37;
   // Initial capacity in bytes for nullable dense and vector-array input.
   int64 field_size = 38;
+  repeated string vector_cluster_log_files = 39;
 }
 
 message StoragePluginContext {

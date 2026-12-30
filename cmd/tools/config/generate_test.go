@@ -48,9 +48,21 @@ func TestYamlFile(t *testing.T) {
 				BrokerEndpoints any `yaml:"credentialBrokerAllowedEndpoints"`
 			} `yaml:"security"`
 		} `yaml:"common"`
+		DataCoord struct {
+			ClusterIndex struct {
+				Vector struct {
+					IndexParams          any `yaml:"indexParams"`
+					AnalyzeParams        any `yaml:"analyzeParams"`
+					CompactionPlanParams any `yaml:"compactionPlanParams"`
+				} `yaml:"vector"`
+			} `yaml:"clusterIndex"`
+		} `yaml:"dataCoord"`
 	}
 	require.NoError(t, yaml.Unmarshal(w.Bytes(), &generated))
 	require.Equal(t, "[]", generated.Common.Security.BrokerEndpoints)
+	require.Equal(t, "{}", generated.DataCoord.ClusterIndex.Vector.IndexParams)
+	require.Equal(t, "{}", generated.DataCoord.ClusterIndex.Vector.AnalyzeParams)
+	require.Equal(t, "{}", generated.DataCoord.ClusterIndex.Vector.CompactionPlanParams)
 
 	base := paramtable.NewBaseTable()
 	f, err := os.Open(fmt.Sprintf("%s/%s", base.GetConfigDir(), "milvus.yaml"))

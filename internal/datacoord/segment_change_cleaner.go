@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
@@ -38,11 +39,13 @@ import (
 // GC's snapshot, load and checkpoint protections; it is a conservative
 // retirement condition for the group's parent metadata.
 type segmentChangeCleaner struct {
-	mt             *meta.Meta
-	importMeta     bulkimport.ImportMeta
-	copyMeta       copysegment.CopySegmentMeta
-	refreshMeta    *externalrefresh.ExternalCollectionRefreshMeta
-	compactionMeta *ctask.CompactionTaskMeta
+	mt                   *meta.Meta
+	importMeta           bulkimport.ImportMeta
+	copyMeta             copysegment.CopySegmentMeta
+	refreshMeta          *externalrefresh.ExternalCollectionRefreshMeta
+	compactionMeta       *ctask.CompactionTaskMeta
+	analyzeMeta          *analyze.AnalyzeMeta
+	hasActiveRefreshTask func(int64) bool
 }
 
 func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.SegmentChangeGroup) {
@@ -56,7 +59,8 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 		}
 		switch g.Source {
 		case model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction,
-			model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge,
+			model.SegmentChangeSourceClustering, model.SegmentChangeSourceClusterShuffle,
+			model.SegmentChangeSourceForceMerge,
 			model.SegmentChangeSourceStorageVersion, model.SegmentChangeSourceBumpSchema:
 			needsCompactionTasks = true
 		}
@@ -114,7 +118,8 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 func (c *segmentChangeCleaner) producerFinished(ctx context.Context, g *model.SegmentChangeGroup, tasks map[int64]*datapb.CompactionTask) bool {
 	switch g.Source {
 	case model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction,
-		model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge,
+		model.SegmentChangeSourceClustering, model.SegmentChangeSourceClusterShuffle,
+		model.SegmentChangeSourceForceMerge,
 		model.SegmentChangeSourceStorageVersion, model.SegmentChangeSourceBumpSchema:
 		if c.compactionMeta == nil || !compactionTaskFinished(tasks[g.SourceJobID]) {
 			return false
@@ -156,6 +161,17 @@ func (c *segmentChangeCleaner) producerFinished(ctx context.Context, g *model.Se
 		}
 		job := c.refreshMeta.GetJob(g.SourceJobID)
 		return job == nil || job.GetState() == indexpb.JobState_JobStateFinished || job.GetState() == indexpb.JobState_JobStateFailed
+	case model.SegmentChangeSourceClusterStatsInit:
+		if c.analyzeMeta == nil {
+			return true
+		}
+		t := c.analyzeMeta.GetTask(g.SourceJobID)
+		return t == nil || t.GetReconciled() || t.GetState() == indexpb.JobState_JobStateFailed
+	case model.SegmentChangeSourceClusterStatsRefresh:
+		if c.hasActiveRefreshTask == nil {
+			return true
+		}
+		return !c.hasActiveRefreshTask(g.SourceJobID)
 	default:
 		return false
 	}

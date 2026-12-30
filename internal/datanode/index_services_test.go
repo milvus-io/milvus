@@ -255,15 +255,14 @@ func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 		}).Build()
 	defer parseMock.UnPatch()
 
-	var captured *indexcgopb.StoragePluginContext
 	analyzeMock := mockey.Mock(analyzecgowrapper.Analyze).To(
-		func(_ context.Context, _ *clusteringpb.AnalyzeInfo, pluginContext *indexcgopb.StoragePluginContext) (analyzecgowrapper.CodecAnalyze, error) {
-			captured = pluginContext
+		func(_ context.Context, _ *clusteringpb.AnalyzeInfo, _ *indexcgopb.StoragePluginContext) (analyzecgowrapper.CodecAnalyze, error) {
+			t.Fatal("Analyze CGO must not run when CMEK pluginContext is propagated")
 			return nil, nil
 		}).Build()
 	defer analyzeMock.UnPatch()
 
-	status, err := node.createAnalyzeTask(ctx, &workerpb.AnalyzeRequest{
+	req := &workerpb.AnalyzeRequest{
 		ClusterID:     "cluster",
 		TaskID:        100,
 		CollectionID:  expected.GetCollectionId(),
@@ -272,16 +271,30 @@ func TestCreateAnalyzeTaskPropagatesPluginContext(t *testing.T) {
 		FieldName:     "vector",
 		FieldType:     schemapb.DataType_FloatVector,
 		Dim:           8,
+		NumClusters:   1,
 		PluginContext: requestContext,
 		StorageConfig: &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"},
-	}, taskcommon.Resource{})
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{
+			Scope: &clusteringpb.ClusterScope{
+				CollectionId: expected.GetCollectionId(),
+				PartitionId:  2,
+				Channel:      "ch1",
+				FieldId:      101,
+			},
+			Version: 1,
+			Path:    "cluster_snapshot/1/2/ch1/101/100/1-uuid/snapshot",
+		},
+	}
+	status, err := node.createAnalyzeTask(ctx, req, taskcommon.Resource{})
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
+	// Clear req.PluginContext so Execute relies strictly on the propagated at.pluginContext.
+	req.PluginContext = nil
 	task := node.taskScheduler.TaskQueue.PopUnissuedTask(true)
 	require.NotNil(t, task)
-	require.NoError(t, task.Execute(ctx))
-	require.Equal(t, expected, captured)
+	err = task.Execute(ctx)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
 }
 
 func TestCreateAnalyzeTaskPluginContextErrorDoesNotRegisterTask(t *testing.T) {
@@ -796,6 +809,8 @@ func (s *IndexServiceSuite) Test_CreateAnalyzeTask() {
 			FieldID:      s.fieldID,
 			FieldName:    "floatVector",
 			FieldType:    schemapb.DataType_FloatVector,
+			MetricType:   "L2",
+			ClusterType:  "KMEANS",
 			SegmentStats: map[int64]*indexpb.SegmentStats{
 				s.segID: {
 					ID:      s.segID,
@@ -811,6 +826,18 @@ func (s *IndexServiceSuite) Test_CreateAnalyzeTask() {
 			MinClusterSizeRatio: 0.01,
 			MaxClusterSizeRatio: 10,
 			MaxClusterSize:      5 * 1024 * 1024 * 1024,
+			MaxSegmentRows:      1000,
+			ClusterGroupIdBegin: 1000,
+			CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{
+				Scope: &clusteringpb.ClusterScope{
+					CollectionId: s.collID,
+					PartitionId:  s.partID,
+					Channel:      "ch1",
+					FieldId:      s.fieldID,
+				},
+				Version: 1,
+				Path:    fmt.Sprintf("%s/cluster_snapshot/%d/%d/ch1/%d/%d/1-test/snapshot", s.storageConfig.GetRootPath(), s.collID, s.partID, s.fieldID, taskID),
+			},
 		}
 
 		status, err := s.node.createAnalyzeTask(ctx, req, taskcommon.Resource{})
@@ -826,16 +853,15 @@ func (s *IndexServiceSuite) Test_CreateAnalyzeTask() {
 			s.NoError(err)
 			err = merr.Error(resp.GetStatus())
 			s.NoError(err)
-			s.Equal(1, len(resp.GetAnalyzeJobResults().GetResults()))
+			s.Require().Len(resp.GetAnalyzeJobResults().GetResults(), 1)
 			result := resp.GetAnalyzeJobResults().GetResults()[0]
 			if result.GetState() == indexpb.JobState_JobStateFinished {
-				centroidsFile := result.GetCentroidsFile()
-				s.NotEmpty(centroidsFile)
-				s.Contains(centroidsFile, "/"+common.Centroids)
+				s.NotEmpty(result.GetCentroidsFile())
+				s.NotNil(result.GetPublishedSnapshot())
 				break
 			}
-			s.Equal(indexpb.JobState_JobStateInProgress, result.GetState())
-			time.Sleep(time.Second)
+			s.Require().Equal(indexpb.JobState_JobStateInProgress, result.GetState(), "fail reason: %s", result.GetFailReason())
+			time.Sleep(100 * time.Millisecond)
 		}
 
 		status, err = s.node.DropJobsV2(ctx, &workerpb.DropJobsV2Request{

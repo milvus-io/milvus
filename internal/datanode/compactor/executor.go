@@ -97,9 +97,7 @@ func getTaskSlotUsage(task Compactor) int64 {
 	// compatible for old datacoord or unexpected request
 	if taskSlotUsage <= 0 {
 		switch task.GetCompactionType() {
-		case datapb.CompactionType_ClusteringCompaction:
-			taskSlotUsage = paramtable.Get().DataCoordCfg.ClusteringCompactionSlotUsage.GetAsInt64()
-		case datapb.CompactionType_MixCompaction:
+		case datapb.CompactionType_MixCompaction, datapb.CompactionType_ClusterShuffleCompaction:
 			taskSlotUsage = paramtable.Get().DataCoordCfg.MixCompactionSlotUsage.GetAsInt64()
 		case datapb.CompactionType_Level0DeleteCompaction:
 			taskSlotUsage = paramtable.Get().DataCoordCfg.L0DeleteCompactionSlotUsage.GetAsInt64()

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -263,10 +264,6 @@ func (t *CreateCollectionTask) validateClusteringKey(ctx context.Context) error 
 			if !typeutil.IsClusteringKeyType(field.GetDataType()) {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
 					fmt.Sprintf("clustering key field %s has unsupported data type %s", field.Name, field.GetDataType().String()))
-			}
-			if typeutil.IsVectorType(field.GetDataType()) &&
-				!paramtable.Get().CommonCfg.EnableVectorClusteringKey.GetAsBool() {
-				return merr.WrapErrCollectionVectorClusteringKeyNotAllowed(t.CollectionName)
 			}
 			if idx != -1 {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
@@ -1347,8 +1344,11 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 		return merr.WrapErrParameterInvalidMsg("cannot drop partition key field: %s", fieldName)
 	}
 
-	// Check: cannot drop clustering key field
+	// Check: cannot drop clustering key field (explicit or implicit)
 	if targetField.GetIsClusteringKey() {
+		return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field: %s", fieldName)
+	}
+	if ck := clustering.GetClusteringKeyField(schema); ck != nil && ck.GetName() == fieldName {
 		return merr.WrapErrParameterInvalidMsg("cannot drop clustering key field: %s", fieldName)
 	}
 
@@ -2537,6 +2537,7 @@ var allowedAlterProps = []string{
 	common.MmapEnabledKey,
 	common.MaxCapacityKey,
 	common.FieldDescriptionKey,
+	common.IsClusteringKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
 	common.MultiAnalyzerParamKey,
@@ -2579,9 +2580,12 @@ func IsKeyAllowDrop(key string) bool {
 
 func updateKey(key string) string {
 	var updatedKey string
-	if key == MmapEnabledKey {
+	switch key {
+	case MmapEnabledKey:
 		updatedKey = common.MmapEnabledKey
-	} else {
+	case common.FieldIsClusteringKey:
+		updatedKey = common.IsClusteringKey
+	default:
 		updatedKey = key
 	}
 	return updatedKey
@@ -2752,6 +2756,11 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 			maxArrayCapacity := paramtable.Get().ProxyCfg.MaxArrayCapacity.GetAsInt64()
 			if maxCapacityPerRow > maxArrayCapacity || maxCapacityPerRow <= 0 {
 				return merr.WrapErrParameterInvalidMsg("the maximum capacity specified for a Array should be in (0, %d]", maxArrayCapacity)
+			}
+
+		case common.IsClusteringKey:
+			if _, err := schemautil.ValidateEnableClusteringKey(collSchema.CollectionSchema, t.FieldName, prop.Value); err != nil {
+				return err
 			}
 		}
 	}

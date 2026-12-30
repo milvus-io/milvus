@@ -10,8 +10,35 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// MixGroupKey isolates routine Mix and ForceMerge compactions by
+// (collection, partition, channel, MixLevel, cluster_group_id).
+type MixGroupKey struct {
+	view.CompactionGroupLabel
+	Level   datapb.SegmentLevel
+	GroupID int64
+}
+
+func SegmentMixGroup(s *meta.SegmentInfo) MixGroupKey {
+	level := clusterutil.MixLevel(s.GetLevel())
+	var gid int64
+	if level == datapb.SegmentLevel_L2 {
+		gid = s.GetClusterGroupId()
+	}
+	return MixGroupKey{
+		CompactionGroupLabel: view.CompactionGroupLabel{
+			CollectionID: s.GetCollectionID(),
+			PartitionID:  s.GetPartitionID(),
+			Channel:      s.GetInsertChannel(),
+		},
+		Level:   level,
+		GroupID: gid,
+	}
+}
 
 type ForceMergeCompactionPolicy struct {
 	meta            *meta.Meta
@@ -115,19 +142,15 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 }
 
 func groupByPartitionChannel(segments []*meta.SegmentInfo) map[*view.CompactionGroupLabel][]*meta.SegmentInfo {
-	groups := make(map[view.CompactionGroupLabel][]*meta.SegmentInfo)
+	groups := make(map[MixGroupKey][]*meta.SegmentInfo)
 	for _, seg := range segments {
-		label := view.CompactionGroupLabel{
-			CollectionID: seg.GetCollectionID(),
-			PartitionID:  seg.GetPartitionID(),
-			Channel:      seg.GetInsertChannel(),
-		}
-		groups[label] = append(groups[label], seg)
+		key := SegmentMixGroup(seg)
+		groups[key] = append(groups[key], seg)
 	}
 
 	result := make(map[*view.CompactionGroupLabel][]*meta.SegmentInfo, len(groups))
-	for label, group := range groups {
-		label := label
+	for key, group := range groups {
+		label := key.CompactionGroupLabel
 		result[&label] = group
 	}
 

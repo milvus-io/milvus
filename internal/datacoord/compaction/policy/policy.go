@@ -30,12 +30,12 @@ const (
 	TriggerTypeLevelZeroViewIDLE
 	TriggerTypeLevelZeroViewManual
 	TriggerTypeSegmentSizeViewChange
-	TriggerTypeClustering
 	TriggerTypeSingle
 	TriggerTypeSort
 	TriggerTypeForceMerge
 	TriggerTypeStorageVersionUpgrade
 	TriggerTypeBumpSchemaVersion
+	TriggerTypeClusterShuffle
 )
 
 func (t CompactionTriggerType) GetCompactionType() datapb.CompactionType {
@@ -44,14 +44,14 @@ func (t CompactionTriggerType) GetCompactionType() datapb.CompactionType {
 		return datapb.CompactionType_Level0DeleteCompaction
 	case TriggerTypeSegmentSizeViewChange, TriggerTypeSingle, TriggerTypeForceMerge:
 		return datapb.CompactionType_MixCompaction
-	case TriggerTypeClustering:
-		return datapb.CompactionType_ClusteringCompaction
 	case TriggerTypeSort:
 		return datapb.CompactionType_SortCompaction
 	case TriggerTypeStorageVersionUpgrade:
 		return datapb.CompactionType_MixCompaction
 	case TriggerTypeBumpSchemaVersion:
 		return datapb.CompactionType_BumpSchemaVersionCompaction
+	case TriggerTypeClusterShuffle:
+		return datapb.CompactionType_ClusterShuffleCompaction
 	default:
 		return datapb.CompactionType_MixCompaction
 	}
@@ -67,8 +67,6 @@ func (t CompactionTriggerType) String() string {
 		return "LevelZeroViewManual"
 	case TriggerTypeSegmentSizeViewChange:
 		return "SegmentSizeViewChange"
-	case TriggerTypeClustering:
-		return "Clustering"
 	case TriggerTypeSingle:
 		return "Single"
 	case TriggerTypeSort:
@@ -79,6 +77,8 @@ func (t CompactionTriggerType) String() string {
 		return "StorageVersionUpgrade"
 	case TriggerTypeBumpSchemaVersion:
 		return "BumpSchemaVersion"
+	case TriggerTypeClusterShuffle:
+		return "ClusterShuffle"
 	default:
 		return ""
 	}

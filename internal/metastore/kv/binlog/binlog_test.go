@@ -288,3 +288,53 @@ func TestBinlog_Compress(t *testing.T) {
 	err = DecompressBinLog(invaildType, 1, 1, 1, segmentInfo.Binlogs)
 	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
+
+func TestVectorClusterLogsCompressDecompressRoundTrip(t *testing.T) {
+	paramtable.Init()
+	const (
+		collID    = int64(21)
+		partID    = int64(31)
+		segID     = int64(41)
+		vecField  = int64(102)
+		mclvLogID = int64(9001)
+	)
+	root := paramtable.Get().MinioCfg.RootPath.GetValue()
+	fullMCLVPath := metautil.BuildVectorClusterLogPath(root, collID, partID, segID, vecField, mclvLogID)
+
+	seg := &datapb.SegmentInfo{
+		ID:           segID,
+		CollectionID: collID,
+		PartitionID:  partID,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: vecField,
+			Binlogs: []*datapb.Binlog{{EntriesNum: 128, LogPath: fullMCLVPath}},
+		}},
+	}
+	err := CompressSaveBinlogPaths(&datapb.SaveBinlogPathsRequest{
+		CollectionID: collID,
+		SegmentID:    segID,
+	})
+	assert.NoError(t, err)
+	err = CompressFieldBinlogs(seg.GetVectorClusterLogs())
+	assert.NoError(t, err)
+	assert.Empty(t, seg.GetVectorClusterLogs()[0].GetBinlogs()[0].GetLogPath())
+	assert.Equal(t, mclvLogID, seg.GetVectorClusterLogs()[0].GetBinlogs()[0].GetLogID())
+
+	err = DecompressBinLog(storage.ClusterStatsBinlog, collID, partID, segID, seg.GetVectorClusterLogs())
+	assert.NoError(t, err)
+	assert.Equal(t, fullMCLVPath, seg.GetVectorClusterLogs()[0].GetBinlogs()[0].GetLogPath())
+
+	compSeg := &datapb.CompactionSegmentBinlogs{
+		CollectionID: collID,
+		PartitionID:  partID,
+		SegmentID:    segID,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: vecField,
+			Binlogs: []*datapb.Binlog{{EntriesNum: 128, LogID: mclvLogID}},
+		}},
+	}
+	err = DecompressCompactionBinlogsWithRootPath("custom_root", []*datapb.CompactionSegmentBinlogs{compSeg})
+	assert.NoError(t, err)
+	assert.Equal(t, metautil.BuildVectorClusterLogPath("custom_root", collID, partID, segID, vecField, mclvLogID),
+		compSeg.GetVectorClusterLogs()[0].GetBinlogs()[0].GetLogPath())
+}
