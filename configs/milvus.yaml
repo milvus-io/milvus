@@ -332,8 +332,14 @@ pulsar:
   port: 6650 # Port of Pulsar service.
   webport: 80 # Web port of of Pulsar service. If you connect direcly without proxy, should use 8080.
   maxMessageSize: 2097152 # Proxy packing threshold in bytes. The Pulsar broker and any Pulsar proxy must allow at least this message size.
-  # Total headroom in bytes for metadata and compression when Proxy packs DML for a compressed Pulsar WAL.
-  # Proxy reserves the larger of this value and 8192 bytes plus worst-case compression expansion.
+  # Proxy subtracts this many bytes from maxMessageSize when packing DML for a compressed Pulsar WAL.
+  # Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+  # ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+  # 2 MiB limit  | LZ4 16432 | ZSTD 16384
+  # 5 MiB limit  | LZ4 28768 | ZSTD 28672
+  # 8 MiB limit  | LZ4 41104 | ZSTD 40960
+  # 20 MiB limit | LZ4 90449 | ZSTD 90112
+  # The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
   # Values below 8192 or above maxMessageSize minus 16384 fall back to 65536. Proxy preserves at least 16384 bytes for payloads and leaves smaller limits unchanged.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
@@ -361,8 +367,8 @@ pulsar:
   # Restart proxies and streaming nodes after changing the compression type. A level change only requires restarting streaming nodes.
   producerCompressionType: zstd
   # ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
-  # Omitted or invalid values use default. Ignored for lz4 and none.
-  producerCompressionLevel: default
+  # Omitted or invalid values use faster. Set default explicitly for level 5. Ignored for lz4 and none.
+  producerCompressionLevel: faster
   # The max time that a streaming node retries creating the pulsar producer when it opens a wal, 1m by default.
   # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
   # When it is exceeded, the wal open fails and the streaming coord retries the assignment later. 0 disables the limit.

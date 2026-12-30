@@ -77,7 +77,7 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 }
 
 // producerCompressionFromConfig returns the SDK options and the effective setting for logging.
-// Only ZSTD uses a level. The CGO client maps pulsar.Default to ZSTD level 5.
+// Only ZSTD uses a level. The explicit "default" preset selects level 5 in the CGO client.
 func producerCompressionFromConfig(ctx context.Context, config *paramtable.PulsarConfig, logger *mlog.Logger) (pulsar.CompressionType, pulsar.CompressionLevel, string) {
 	switch codec := config.ProducerCompressionType.GetValue(); codec {
 	case "none":
@@ -90,15 +90,15 @@ func producerCompressionFromConfig(ctx context.Context, config *paramtable.Pulsa
 	}
 
 	switch level := config.ProducerCompressionLevel.GetValue(); level {
-	case "faster":
-		return pulsar.ZSTD, pulsar.Faster, "zstd/faster"
+	case "default":
+		return pulsar.ZSTD, pulsar.Default, "zstd/default"
 	case "better":
 		return pulsar.ZSTD, pulsar.Better, "zstd/better"
-	case "default":
+	case "faster":
 	default:
-		logger.Warn(ctx, "unknown pulsar producer compression level, using default", mlog.String("producerCompressionLevel", level))
+		logger.Warn(ctx, "unknown pulsar producer compression level, using faster", mlog.String("producerCompressionLevel", level))
 	}
-	return pulsar.ZSTD, pulsar.Default, "zstd/default"
+	return pulsar.ZSTD, pulsar.Faster, "zstd/faster"
 }
 
 // Send sends msg, and marks the error walimpls.ErrFenced if the producer can never write again.

@@ -20,8 +20,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/pierrec/lz4/v4"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -40,39 +38,21 @@ func GetActiveWALName() message.WALName {
 }
 
 // GetDMLMessageSizeLimit returns the packing threshold and whether it includes
-// Pulsar compression headroom. Other WALs share the legacy packing threshold.
+// the configured reserve for compressed Pulsar writes.
 func GetDMLMessageSizeLimit(walName message.WALName) (int, bool) {
 	const (
-		minPayload  = 16 << 10
-		minMetadata = 8 << 10
+		minPayload = 16 << 10
+		minReserve = 8 << 10
 	)
 	cfg := &paramtable.Get().PulsarCfg
 	limit := cfg.MaxMessageSize.GetAsInt()
-	if walName != message.WALNamePulsar || limit <= minPayload {
+	if walName != message.WALNamePulsar || limit <= minPayload || cfg.ProducerCompressionType.GetValue() == "none" {
 		return limit, false
 	}
-
-	// Match the producer's fallback to ZSTD for an unknown codec. Bound the
-	// whole record because Pulsar compresses per-message metadata too.
-	var expansion int
-	switch cfg.ProducerCompressionType.GetValue() {
-	case "none":
-		return limit, false
-	case "lz4":
-		expansion = lz4.CompressBlockBound(limit) - limit
-	default:
-		// ZSTD_compressBound includes a small margin below 128 KiB.
-		expansion = limit/256 + max(0, (128<<10)-limit)/2048
-	}
-
 	reserve := cfg.MessageReserveSize.GetAsInt()
-	if reserve < minMetadata || reserve > limit-minPayload {
+	if reserve < minReserve || reserve > limit-minPayload {
 		reserve = paramtable.DefaultPulsarMessageReserveSize
 	}
-	// StreamingNode adds the term, TimeTick, last-confirmed ID, segment
-	// assignment and optional transaction context. Pulsar also copies the
-	// first record's properties into the outer batch metadata.
-	reserve = max(reserve, minMetadata+expansion)
 	return max(minPayload, limit-reserve), true
 }
 

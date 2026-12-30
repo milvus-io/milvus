@@ -13,8 +13,9 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 
 StreamingNode reads `pulsar.producerCompressionType` and `pulsar.producerCompressionLevel`
 when it creates a Pulsar WAL producer. Omitting both keys enables `zstd` with the
-`default` preset (level 5 in the pinned CGO client), including on upgrade. ZSTD
-also accepts `faster` and `better`. The `lz4` and `none` types ignore the level.
+`faster` preset (level 1 in the pinned CGO client), including on upgrade.
+Explicit `default` selects level 5 and `better` selects level 9. The `lz4`
+and `none` types ignore the level.
 Set the type to `none` to keep new writes uncompressed. Keep the type consistent
 on Proxy and StreamingNode and restart both after changing it. A level change
 only requires restarting StreamingNode. When the limit is close to the broker
@@ -22,10 +23,11 @@ limit, upgrade Proxy first when enabling compression. Disable compression on
 StreamingNode before removing the Proxy allowance.
 
 In 3.0, Proxy repacks DML before StreamingNode appends it. For compressed
-Pulsar writes, Proxy subtracts the larger of `pulsar.messageReserveSize`
-(64 KiB by default) and 8 KiB plus the codec's worst-case expansion at
-`pulsar.maxMessageSize`. The 8 KiB allowance is for metadata added by
-StreamingNode and the Pulsar client. The client includes per-record metadata
+Pulsar writes, Proxy subtracts `pulsar.messageReserveSize` (64 KiB by
+default) from `pulsar.maxMessageSize`. This fixed allowance covers metadata
+added by StreamingNode and Pulsar and must also leave room for compression
+expansion. See `configs/milvus.yaml` for examples at different limits.
+The client includes per-record metadata
 in the compressed batch and copies the first record's properties to the
 outer metadata. Proxy also checks the serialized insert after packing rows.
 Delete packing uses a per-key estimate. Other WALs and `none` keep their
