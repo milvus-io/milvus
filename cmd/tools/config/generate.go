@@ -68,28 +68,22 @@ func collectRecursive(params *paramtable.ComponentParam, data *[]DocContent, val
 	mlog.Debug(context.TODO(), "enter", mlog.Any("variable", val.String()))
 	for j := 0; j < val.NumField(); j++ {
 		subVal := val.Field(j)
-		field := val.Type().Field(j)
-		refreshable := field.Tag.Get("refreshable")
-		// Tagged fields publish only declared defaults. Dynamic groups have no default entries.
-		docDefault := field.Tag.Get("docDefault") == "true"
-		switch field.Type.String() {
+		tag := val.Type().Field(j).Tag
+		t := val.Type().Field(j).Type.String()
+		switch t {
 		case "paramtable.ParamItem":
 			item := subVal.Interface().(paramtable.ParamItem) //nolint:govet
-			defaultValue := item.DefaultValue
-			if !docDefault {
-				defaultValue = params.GetWithDefault(item.Key, defaultValue)
-			}
+			refreshable := tag.Get("refreshable")
+			defaultValue := params.GetWithDefault(item.Key, item.DefaultValue)
 			if strings.HasPrefix(item.DefaultValue, "\"") && strings.HasSuffix(item.DefaultValue, "\"") {
 				defaultValue = fmt.Sprintf("\"%s\"", defaultValue)
 			}
-			mlog.Debug(context.TODO(), "got key", mlog.String("key", item.Key), mlog.Any("value", defaultValue), mlog.String("variable", field.Name))
+			mlog.Debug(context.TODO(), "got key", mlog.String("key", item.Key), mlog.Any("value", defaultValue), mlog.String("variable", val.Type().Field(j).Name))
 			*data = append(*data, DocContent{item.Key, defaultValue, item.Version, refreshable, item.Export, item.Doc})
 		case "paramtable.ParamGroup":
-			if docDefault {
-				continue
-			}
 			item := subVal.Interface().(paramtable.ParamGroup)
-			mlog.Debug(context.TODO(), "got key", mlog.String("key", item.KeyPrefix), mlog.String("variable", field.Name))
+			mlog.Debug(context.TODO(), "got key", mlog.String("key", item.KeyPrefix), mlog.String("variable", val.Type().Field(j).Name))
+			refreshable := tag.Get("refreshable")
 
 			// Sort group items to stablize the output order
 			m := item.GetValue()

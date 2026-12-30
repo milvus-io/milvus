@@ -124,46 +124,6 @@ func TestGenerateReleaseConfigWithoutLocalStorage(t *testing.T) {
 	assert.NoDirExists(t, releasePath)
 }
 
-func TestGenerateOmitsAnalyzerMirrors(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("MILVUSCONF", dir)
-	const input = `function:
-  textEmbedding:
-    providers:
-      example:
-        enable: true
-  analyzer:
-    dictionary_versions:
-      - kind: kiwi
-        version: "0.2.10"
-        filename: model.tgz
-        size: 100
-        sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-        urls: [https://mirror.test/model.tgz]
-    sudachi:
-      download_urls: https://mirror.test/core.whl
-    kiwi:
-      download_urls: https://mirror.test/base.tgz
-    lindera:
-      download_urls:
-        ipadic: https://mirror.test/ipadic.tar.gz
-`
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "milvus.yaml"), []byte(input), 0o600))
-	definitions, err := collect()
-	require.NoError(t, err)
-	var out bytes.Buffer
-	WriteYaml(&out, definitions)
-	require.Contains(t, out.String(), `dictionary_versions: "[]"`)
-	require.NotContains(t, out.String(), "mirror.test")
-	out.Reset()
-	WriteCsv(&out, definitions)
-	require.NotContains(t, out.String(), "mirror.test")
-	require.NotContains(t, out.String(), "function.analyzer.lindera.download_urls.")
-	require.Contains(t, out.String(), "function.analyzer.kiwi.download_urls,,")
-	require.Contains(t, out.String(), "function.analyzer.sudachi.download_urls,,")
-	require.Contains(t, out.String(), "function.textEmbedding.providers.example.enable,true,")
-}
-
 func TestBrokerAllowlistYamlRoundTrip(t *testing.T) {
 	for _, endpoints := range [][]string{
 		{},

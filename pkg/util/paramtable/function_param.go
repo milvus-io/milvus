@@ -43,10 +43,10 @@ type functionConfig struct {
 	LocalResourcePath             ParamItem  `refreshable:"false"`
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	AnalyzerOnError               ParamItem  `refreshable:"true"`
-	DictionaryVersions            ParamItem  `refreshable:"true" docDefault:"true"`
-	LinderaDownloadUrls           ParamGroup `refreshable:"true" docDefault:"true"`
-	SudachiDownloadURLs           ParamItem  `refreshable:"true" docDefault:"true"`
-	KiwiDownloadURLs              ParamItem  `refreshable:"true" docDefault:"true"`
+	DictionaryVersions            ParamItem  `refreshable:"true"`
+	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
+	SudachiDownloadURLs           ParamItem  `refreshable:"true"`
+	KiwiDownloadURLs              ParamItem  `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
 	AnalyzerRunnerConcurrency     ParamItem  `refreshable:"true"`
