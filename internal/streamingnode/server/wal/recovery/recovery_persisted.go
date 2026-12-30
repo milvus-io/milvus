@@ -42,6 +42,9 @@ func (r *recoveryStorageImpl) recoverRecoveryInfoFromMeta(ctx context.Context, c
 	if r.checkpoint == nil {
 		return merr.WrapErrDataIntegrityMsg("missing recovery checkpoint")
 	}
+	if err := r.checkpoint.CheckLegacyAlterWAL(); err != nil {
+		return err
+	}
 	if r.ackTracker == nil {
 		r.installCheckpoint(r.checkpoint)
 	}
@@ -85,6 +88,9 @@ func MigrateReplicaCheckpoint(ctx context.Context, channel types.PChannelInfo, c
 	}
 	if cp.Magic != utility.RecoveryMagicStreamingInitialized {
 		return nil, merr.WrapErrDataIntegrityMsg("unsupported recovery checkpoint magic %d", cp.Magic)
+	}
+	if err := cp.CheckLegacyAlterWAL(); err != nil {
+		return nil, err
 	}
 	vchannels, segments, err := readRecoveryMeta(ctx, channel.Name)
 	if err != nil {

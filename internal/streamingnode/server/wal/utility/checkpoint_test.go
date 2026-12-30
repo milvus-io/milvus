@@ -14,6 +14,7 @@ import (
 
 func TestNewWALCheckpointFromProto(t *testing.T) {
 	assert.Nil(t, NewWALCheckpointFromProto(nil))
+	assert.Nil(t, NewWALCheckpointFromProto(nil).Clone())
 	assert.Nil(t, NewWALCheckpointFromProto(nil).IntoProto())
 
 	messageID := rmq.NewRmqID(1)

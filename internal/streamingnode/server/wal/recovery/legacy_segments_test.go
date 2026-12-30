@@ -422,6 +422,38 @@ func TestMigrationHandoffStagesOnlyCommittedFormat(t *testing.T) {
 	require.EqualValues(t, 101, s.staged.ackTracker.CompletedPoint().TimeTick)
 }
 
+func TestLegacyAlterWALMigrationGate(t *testing.T) {
+	resource.InitForTest(t)
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	// Only an idle switch may reach the component metadata read.
+	defer mockey.Mock(readRecoveryMeta).Return(nil, nil, context.DeadlineExceeded).Build().UnPatch()
+	channel := types.PChannelInfo{Name: t.Name(), Term: 2}
+	for _, tc := range []struct {
+		stage streamingpb.AlterWALStage
+		want  error
+	}{
+		{streamingpb.AlterWALStage_NONE, context.DeadlineExceeded},
+		{streamingpb.AlterWALStage_FLUSHING, merr.ErrDataIntegrity},
+		{streamingpb.AlterWALStage_ADVANCE_CHECKPOINT, merr.ErrDataIntegrity},
+	} {
+		t.Run(tc.stage.String(), func(t *testing.T) {
+			cp := utility.NewWALCheckpointFromProto(&streamingpb.WALCheckpoint{
+				MessageId:     walimplstest.NewTestMessageID(10).IntoProto(),
+				RecoveryMagic: utility.RecoveryMagicStreamingInitialized,
+				AlterWalState: &streamingpb.AlterWALState{Stage: tc.stage},
+			})
+			catalog := &legacyMigrationCatalog{}
+			migrated, err := MigrateReplicaCheckpoint(t.Context(), channel, cp, catalog)
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, migrated)
+
+			rs := newRecoveryStorage(channel, cp, WithWriterCatalog(catalog))
+			defer rs.closeRecoveryResources()
+			require.ErrorIs(t, rs.recoverRecoveryInfoFromMeta(t.Context(), channel), tc.want)
+		})
+	}
+}
+
 func TestMigrationFailsBeforeReplicaScannerCanOpen(t *testing.T) {
 	ctx := t.Context()
 	channel := types.PChannelInfo{Name: t.Name(), Term: 5}

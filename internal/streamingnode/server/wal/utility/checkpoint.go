@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 const (
@@ -26,6 +27,7 @@ func NewWALCheckpointFromProto(cp *streamingpb.WALCheckpoint) *WALCheckpoint {
 		ControlCheckpointTimeTick: cp.ControlCheckpointTimeTick,
 		ReplicateConfig:           cp.ReplicateConfig,
 		ReplicateCheckpoint:       cp.ReplicateCheckpoint,
+		legacyAlterWALStage:       cp.GetAlterWalState().GetStage(),
 	}
 }
 
@@ -42,6 +44,16 @@ type WALCheckpoint struct {
 	// Latest pchannel-scoped control state, persisted with its applied frontier.
 	ReplicateConfig     *commonpb.ReplicateConfiguration
 	ReplicateCheckpoint *commonpb.ReplicateCheckpoint
+	// Only used to reject interrupted v1 switches. Never publish it in v2.
+	legacyAlterWALStage streamingpb.AlterWALStage
+}
+
+// CheckLegacyAlterWAL prevents reopening the old backend during an unfinished switch.
+func (c *WALCheckpoint) CheckLegacyAlterWAL() error {
+	if c.Magic == RecoveryMagicStreamingInitialized && c.legacyAlterWALStage != streamingpb.AlterWALStage_NONE {
+		return merr.WrapErrDataIntegrityMsg("unfinished legacy AlterWAL at stage %s", c.legacyAlterWALStage)
+	}
+	return nil
 }
 
 // IntoProto converts the WALCheckpoint to a protobuf message.
@@ -73,6 +85,7 @@ func (c *WALCheckpoint) Clone() *WALCheckpoint {
 		ControlCheckpointTimeTick: c.ControlCheckpointTimeTick,
 		ReplicateConfig:           proto.Clone(c.ReplicateConfig).(*commonpb.ReplicateConfiguration),
 		ReplicateCheckpoint:       proto.Clone(c.ReplicateCheckpoint).(*commonpb.ReplicateCheckpoint),
+		legacyAlterWALStage:       c.legacyAlterWALStage,
 	}
 }
 

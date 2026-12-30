@@ -177,6 +177,9 @@ func (o *openerAdaptorImpl) determineWALName(ctx context.Context, opt *wal.OpenO
 	}
 	if cpProto != nil {
 		checkpoint := utility.NewWALCheckpointFromProto(cpProto)
+		if err := checkpoint.CheckLegacyAlterWAL(); err != nil {
+			return message.WALNameUnknown, err
+		}
 		fields := []mlog.Field{
 			mlog.String("channel", opt.Channel.Name),
 			mlog.Stringer("checkpoint", checkpoint.MessageID),
