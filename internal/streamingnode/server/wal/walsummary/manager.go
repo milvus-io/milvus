@@ -95,6 +95,7 @@ type Manager struct {
 	terminalErr           error
 	gcFrontiers           map[string]uint64
 	durableFrontiers      map[string]uint64
+	durableTransforms     map[string][]*streamingpb.VChannelSummaryTransformIndex // immutable manifest sections in chunk order
 	pendingTransforms     map[string]*streamingpb.VChannelSummaryTransformIndex
 	materializedFrontiers map[string]uint64
 }
@@ -132,6 +133,7 @@ func NewManager(config ManagerConfig) *Manager {
 	return &Manager{
 		chunkIndex:            newChunkIndex(config.CacheMaxBytes),
 		gcFrontiers:           make(map[string]uint64),
+		durableTransforms:     make(map[string][]*streamingpb.VChannelSummaryTransformIndex),
 		pendingTransforms:     make(map[string]*streamingpb.VChannelSummaryTransformIndex),
 		materializedFrontiers: make(map[string]uint64),
 		cfg:                   config,
@@ -512,6 +514,7 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 		head := m.pendingSealed[0]
 		recordChunk(m.manifest, head.index.PChannelSummaryChunkIndexEntry)
 		m.chunkIndex.chunks = append(m.chunkIndex.chunks, head.index)
+		m.indexChunkTransformsLocked(head.index.PChannelSummaryChunkIndexEntry)
 		for vchannel, records := range head.RecordsByVChannel {
 			for _, record := range records {
 				m.durableFrontiers[vchannel] = max(m.durableFrontiers[vchannel], record.timeTick)
