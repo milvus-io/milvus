@@ -63,9 +63,9 @@ func (f *addFloatFunction) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 
-func (f *addFloatFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	left := inputs[0]
-	right := inputs[1]
+func (f *addFloatFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	left := inputs[0].Column()
+	right := inputs[1].Column()
 	chunks := make([]arrow.Array, len(left.Chunks()))
 	for i := 0; i < len(left.Chunks()); i++ {
 		leftChunk := left.Chunk(i).(*array.Float32)

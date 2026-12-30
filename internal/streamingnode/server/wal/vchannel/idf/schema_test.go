@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
@@ -368,4 +369,139 @@ func TestFieldPreparationCancellationDuringCatchup(t *testing.T) {
 	require.True(t, staged.closed)
 	require.Nil(t, binding.fields[0].oracle)
 	require.Nil(t, r.refresh)
+}
+
+func TestActiveBindingFastPath(t *testing.T) {
+	for _, bm25 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("bm25=%t", bm25), func(t *testing.T) {
+			r := &Runtime{provider: &Provider{}}
+			defer r.Close()
+			build := mockey.Mock((*Provider).buildOracle).To(func(p *Provider, ctx context.Context, v walview.VChannelWALView, _ bool) (*oracleRuntime, error) {
+				return newOracleRuntime(ctx, p, v, nil, true)
+			}).Build()
+			defer build.UnPatch()
+			info := queryresource.NewFutureLoadInfoProvider(syncutil.NewFuture[types.MixCoordClient]())
+			load := mockey.Mock(mockey.GetMethod(info, "QueryViewLoadInfo")).Return(queryresource.QueryViewLoadInfo{RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}}}, nil).Build()
+			defer load.UnPatch()
+			captures, barriers := 0, 0
+			view := walview.VChannelWALView{CollectionID: 72191, VChannel: "v"}
+			view.SegmentSnapshot.DataVersion = qviews.DataVersion{StreamingVersion: 10}
+			view.CaptureQueryMetadata = func(_ context.Context, meta *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool {
+				captures++
+				snapshot := view
+				snapshot.Schema = fieldTestSchema(meta.SchemaVersion)
+				if bm25 {
+					snapshot.Schema = fieldTestSchema(meta.SchemaVersion, 102)
+				}
+				snapshot.SegmentSnapshot.DataVersion = qviews.FromProtoDataVersion(meta.Version.DataVersion)
+				install(snapshot)
+				return true
+			}
+			view.ResourceEventBarrier = func(context.Context) error {
+				barriers++
+				if barriers == 1 {
+					return nodescheduler.ErrDelay
+				}
+				return nil
+			}
+			require.NoError(t, r.Prepare(t.Context(), view))
+			bind := func(schema int32, load uint64, version int64) *viewBinding {
+				return r.BindView(&viewpb.QueryViewMeta{
+					SchemaVersion: schema, LoadInfoVersion: load,
+					Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: version}},
+				}).(*viewBinding)
+			}
+			first := bind(1, 7, 1)
+			require.ErrorIs(t, first.Prepare(t.Context(), info), nodescheduler.ErrDelay)
+			require.Empty(t, r.bindings)
+			require.NoError(t, first.Prepare(t.Context(), info))
+			require.Equal(t, 2, barriers)
+			require.NotNil(t, first.fields)
+			key := first.boundKey
+			require.Equal(t, 1, r.bindings[key].refs)
+			next := bind(1, 7, 12)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, next.Prepare(ctx, info), context.Canceled)
+			require.Nil(t, next.fields)
+			if bm25 {
+				field := first.fields[0]
+				require.EqualValues(t, 10, field.oracle.currentVersion.StreamingVersion)
+				field.oracle.advanceMu.Lock()
+				err := next.Prepare(t.Context(), info)
+				field.oracle.advanceMu.Unlock()
+				require.ErrorIs(t, err, nodescheduler.ErrDelay)
+				require.False(t, next.resolved)
+				require.Equal(t, 2, r.bindings[key].refs)
+				require.Equal(t, 2, field.refs)
+				first.Release()
+				require.Equal(t, 1, field.refs)
+			}
+			require.NoError(t, next.Prepare(t.Context(), info))
+			require.NoError(t, next.Prepare(t.Context(), info))
+			require.NotNil(t, next.fields)
+			if bm25 {
+				require.EqualValues(t, 12, next.fields[0].oracle.currentVersion.StreamingVersion)
+				require.Equal(t, 1, next.fields[0].refs)
+			} else {
+				require.Empty(t, next.fields)
+				first.Release()
+			}
+			require.Equal(t, 1, r.bindings[key].refs)
+			require.Equal(t, 1, captures)
+			require.Equal(t, 1, load.Times())
+			require.Equal(t, 2, barriers)
+			for _, other := range []*viewBinding{bind(2, 7, 12), bind(1, 8, 12), bind(1, 0, 12), bind(1, 0, 12)} {
+				require.NoError(t, other.Prepare(t.Context(), info))
+				other.Release()
+			}
+			require.Equal(t, 5, captures)
+			require.Equal(t, 5, load.Times())
+			next.Release()
+			require.Empty(t, r.fields)
+			require.Empty(t, r.bindings)
+			reloaded := bind(1, 7, 12)
+			require.NoError(t, reloaded.Prepare(t.Context(), info))
+			require.Equal(t, 6, captures)
+			r.Close()
+			require.Empty(t, r.bindings)
+			require.ErrorIs(t, reloaded.Prepare(t.Context(), info), context.Canceled)
+			reloaded.Release()
+		})
+	}
+}
+
+func TestBindingRetryBeforeOraclePublication(t *testing.T) {
+	r := &Runtime{provider: &Provider{}}
+	defer r.Close()
+	attempts := 0
+	defer mockey.Mock((*Provider).buildOracle).To(func(p *Provider, ctx context.Context, v walview.VChannelWALView, _ bool) (*oracleRuntime, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, nodescheduler.ErrDelay
+		}
+		return newOracleRuntime(ctx, p, v, nil, true)
+	}).Build().UnPatch()
+	view := walview.VChannelWALView{CollectionID: 72192, VChannel: "v", Schema: fieldTestSchema(1, 102), LoadInfoVersion: 7}
+	view.SegmentSnapshot.DataVersion = qviews.DataVersion{StreamingVersion: 10}
+	b, err := prepareTestView(t, r, view)
+	require.ErrorIs(t, err, nodescheduler.ErrDelay)
+	require.Empty(t, r.bindings)
+	require.Nil(t, b.fields[0].oracle)
+	require.NoError(t, b.Prepare(t.Context(), nil))
+	field := b.fields[0]
+	require.Equal(t, 1, field.refs)
+	require.Equal(t, 2, attempts)
+	// Retiring a delayed fast-path hit without another Prepare drops both pins.
+	other := r.BindView(b.meta).(*viewBinding)
+	field.oracle.advanceMu.Lock()
+	err = other.Prepare(t.Context(), nil)
+	field.oracle.advanceMu.Unlock()
+	require.ErrorIs(t, err, nodescheduler.ErrDelay)
+	other.Release()
+	require.Equal(t, 1, r.bindings[b.boundKey].refs)
+	require.Equal(t, 1, field.refs)
+	b.Release()
+	require.Empty(t, r.bindings)
+	require.True(t, field.oracle.closed)
 }

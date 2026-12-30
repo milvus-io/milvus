@@ -76,9 +76,10 @@ func (s *Service) CommitFlush(ctx context.Context, req *pkindexpb.CommitFlushReq
 const maxRecoveryTargets = 10000
 
 // GetRecoveryManifests returns the manifest pointer of each vchannel; the
-// caller reads the body from object storage. It reads the pointers from the
-// meta kv, not from the cache. Each entry has its own status, and the failure
-// of one target does not fail the others.
+// caller reads the body from object storage. When allow_cache is false it reads
+// strongly from the meta kv; when true it may serve from the in-memory pointer
+// cache. Each entry has its own status, and the failure of one target does not
+// fail the others.
 func (s *Service) GetRecoveryManifests(ctx context.Context, req *pkindexpb.GetRecoveryManifestsRequest) (*pkindexpb.GetRecoveryManifestsResponse, error) {
 	targets, err := validateRecoveryTargets(req.GetTargets())
 	if err != nil {
@@ -88,7 +89,12 @@ func (s *Service) GetRecoveryManifests(ctx context.Context, req *pkindexpb.GetRe
 	if err != nil {
 		return &pkindexpb.GetRecoveryManifestsResponse{Status: merr.Status(err)}, nil
 	}
-	results := m.LoadPointers(ctx, targets)
+	var results []manifest.PointerResult
+	if req.GetAllowCache() {
+		results = m.LoadPointersCached(ctx, targets)
+	} else {
+		results = m.LoadPointers(ctx, targets)
+	}
 	entries := make([]*pkindexpb.ManifestPointerEntry, 0, len(results))
 	for i, r := range results {
 		if r.Err != nil {

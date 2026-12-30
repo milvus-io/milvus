@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "exec/expression/ExprCache.h"
+#include "log/Log.h"
 
 #include <folly/ScopeGuard.h>
 #include <unistd.h>

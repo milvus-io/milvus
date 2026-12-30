@@ -24,7 +24,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/scalar/ngram/JsonProjectedString.h"

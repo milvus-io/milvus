@@ -18,6 +18,7 @@
 
 #include "common/Tracer.h"
 #include "exec/expression/Utils.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace exec {

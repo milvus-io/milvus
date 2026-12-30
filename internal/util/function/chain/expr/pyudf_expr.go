@@ -103,7 +103,7 @@ func (e *PyUDFExpr) OutputDataTypes() []arrow.DataType {
 	return nil
 }
 
-func (e *PyUDFExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *PyUDFExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if ctx == nil {
 		return nil, merr.WrapErrServiceInternalMsg("py_udf: function context is nil")
 	}
@@ -113,7 +113,11 @@ func (e *PyUDFExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]
 	if err := pyudf.CheckEnabled(); err != nil {
 		return nil, err
 	}
-	chunkSizes, err := validatePyUDFInputs(inputs)
+	cols, err := types.RequireColumns("py_udf", inputs)
+	if err != nil {
+		return nil, err
+	}
+	chunkSizes, err := validatePyUDFInputs(cols)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +140,7 @@ func (e *PyUDFExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]
 		}
 	}
 	outputs, err := client.Execute(ctx.Context(), pyudf.ExecuteRequest{
-		ResourceName: e.resourceName, UDFPath: path, Stage: ctx.Stage(), Params: e.udfParams, Inputs: inputs,
+		ResourceName: e.resourceName, UDFPath: path, Stage: ctx.Stage(), Params: e.udfParams, Inputs: cols,
 	})
 	if err != nil {
 		if merr.IsMilvusError(err) || merr.IsCanceledOrTimeout(err) {

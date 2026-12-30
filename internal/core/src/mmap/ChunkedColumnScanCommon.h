@@ -31,6 +31,7 @@
 #include "common/EasyAssert.h"
 #include "common/Json.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/ValidityView.h"
 #include "pb/plan.pb.h"
 

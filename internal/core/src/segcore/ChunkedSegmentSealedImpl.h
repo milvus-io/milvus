@@ -57,6 +57,7 @@
 #include "common/SystemProperty.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/VectorArray.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
@@ -310,7 +311,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                       const IndexKey& key) const override;
 
     index::GrowingIndexSnapshotPin
-    PinGrowingIndex(milvus::OpContext*, FieldId) const override {
+    PinGrowingIndex(milvus::OpContext*, FieldId, int64_t = 0) const override {
         return {};
     }
 

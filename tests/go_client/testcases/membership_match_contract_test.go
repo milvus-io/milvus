@@ -46,6 +46,7 @@ func TestMembershipMatchUnifiedContract(t *testing.T) {
 	require.NoError(t, err)
 	roaringBlob, err := client.NewRoaringBitmapBlob([]int64{0, 1, 2, 42})
 	require.NoError(t, err)
+	valueSet := valueSetBlob(t, []int64{0, 1, 2, 42})
 
 	t.Run("auto dispatch matches explicit type", func(t *testing.T) {
 		bloomAuto := queryMembershipIDs(t, ctx, mc, collectionName,
@@ -65,6 +66,10 @@ func TestMembershipMatchUnifiedContract(t *testing.T) {
 		roaringPinned := queryMembershipIDs(t, ctx, mc, collectionName,
 			fmt.Sprintf("membership_match(%s, {rb}, type=roaring)", membershipCreatorField), "rb", roaringBlob)
 		require.ElementsMatch(t, roaringPinned, roaringAuto)
+
+		valueSetAuto := queryMembershipIDs(t, ctx, mc, collectionName,
+			fmt.Sprintf("membership_match(%s, {ids})", membershipCreatorField), "ids", valueSet)
+		require.ElementsMatch(t, roaringPinned, valueSetAuto, "both exact kinds select the same rows")
 	})
 
 	queryErr := func(expr, key string, blob any) error {

@@ -1023,7 +1023,7 @@ func TestExecuteValidatesFunctionChainsBeforeANN(t *testing.T) {
 		},
 		{"missing inputs", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName), "requires inputs"},
 		{"output count", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Outputs: []string{chaintypes.ScoreFieldName, "extra"}, Expr: &schemapb.FunctionChainExpr{
-			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
+			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName), intLiteralArgForTest(1)},
 		}}, "does not match function output count"},
 		{"unknown function", mapOpForTest(chaintypes.ScoreFieldName, "unknown_function", executiontest.ColumnArg(chaintypes.ScoreFieldName)), "unknown function"},
 		{"missing field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("missing_field")), "field missing_field not exist"},

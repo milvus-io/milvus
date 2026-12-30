@@ -44,6 +44,7 @@
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "milvus-storage/packed/writer.h"
+#include "common/TypesArrow.h"
 
 // Test fixtures export their offsets through the same RecordBatch ABI.
 static CStatus

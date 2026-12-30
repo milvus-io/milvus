@@ -19,7 +19,7 @@
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "segcore/SegmentGrowingImpl.h"
 
 namespace milvus::query {

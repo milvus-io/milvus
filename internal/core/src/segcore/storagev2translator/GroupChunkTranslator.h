@@ -26,7 +26,7 @@
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "mmap/Types.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/GroupChunk.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"

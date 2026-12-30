@@ -19,7 +19,7 @@
 #include "common/QueryResult.h"
 #include "common/Tracer.h"
 #include "common/TypeTraits.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "knowhere/dataset.h"
 #include "query/PlanImpl.h"
 

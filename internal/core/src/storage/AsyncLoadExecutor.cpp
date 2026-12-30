@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/AsyncLoadExecutor.h"
+#include "log/Log.h"
 
 #include <algorithm>
 #include <exception>

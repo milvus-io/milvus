@@ -62,6 +62,9 @@ type Params struct {
 	// StallTimeout is how long, by observed time, the index may hold the WAL
 	// checkpoint back before the driver hands over the oldest dirty Index.
 	StallTimeout time.Duration
+	// ManifestRefreshInterval is how often the streaming node checks DataCoord
+	// for newer (compacted) manifests of ready vchannels. Zero or negative disables it.
+	ManifestRefreshInterval time.Duration
 }
 
 // ParamsFromConfig reads the params from paramtable. ReuploadAfter is half
@@ -72,14 +75,15 @@ func ParamsFromConfig() Params {
 	cfg := &paramtable.Get().StreamingCfg
 	grace := paramtable.Get().DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second)
 	return Params{
-		MemTableSize:  nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
-		ReuploadAfter: grace / 2,
-		ActiveBytes:   nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
-		TailBytes:     nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
-		SoftWatermark: nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
-		BackoffBase:   defaultBackoffBase,
-		MaxBackoff:    cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
-		StallTimeout:  paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
+		MemTableSize:            nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
+		ReuploadAfter:           grace / 2,
+		ActiveBytes:             nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
+		TailBytes:               nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
+		SoftWatermark:           nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
+		BackoffBase:             defaultBackoffBase,
+		MaxBackoff:              cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
+		StallTimeout:            paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
+		ManifestRefreshInterval: cfg.PKIndexManifestRefreshInterval.GetAsDurationByParse(),
 	}
 }
 

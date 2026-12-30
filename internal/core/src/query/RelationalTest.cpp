@@ -14,6 +14,7 @@
 #include <string>
 
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "gtest/gtest.h"
 #include "query/Relational.h"

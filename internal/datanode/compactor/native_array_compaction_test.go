@@ -562,12 +562,8 @@ func (s *MixCompactionTaskStorageV3Suite) TestPartialStructMaterializationLogica
 	s.Require().Len(result.GetSegments(), 1)
 	segment := result.GetSegments()[0]
 	s.Equal(source.GetSegmentID(), segment.GetSegmentID())
-	s.ElementsMatch([]int64{w6bCompactionVector, w6bCompactionStruct}, segment.GetFieldLogicalSizeUpdateIds())
-	sizes := segment.GetStats().GetFieldLogicalSizes()
-	s.EqualValues(4, sizes.GetRowCount())
-	s.Equal(map[int64]*datapb.FieldLogicalSize{
-		w6bCompactionVector: {ValidityBits: 4}, w6bCompactionStruct: {ValidityBits: 4},
-	}, sizes.GetFields())
+	s.Empty(segment.GetFieldLogicalSizeUpdateIds())  //nolint:staticcheck
+	s.Nil(segment.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 	w6bAssertBackfilledVector(s.T(), cfg, targetSchema, result.GetSegments())
 }
 

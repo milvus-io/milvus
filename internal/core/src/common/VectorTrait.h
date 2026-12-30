@@ -16,17 +16,22 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <type_traits>
 
-#include "Array.h"
-#include "Types.h"
+#include "common/Types_fwd.h"
 #include "common/type_c.h"
-#include "pb/common.pb.h"
-#include "pb/plan.pb.h"
-#include "pb/schema.pb.h"
 
 namespace milvus {
+
+namespace proto::common {
+enum PlaceholderType : int;
+}  // namespace proto::common
+
+namespace proto::plan {
+enum VectorType : int;
+}  // namespace proto::plan
 
 #define GET_ELEM_TYPE_FOR_VECTOR_TRAIT                                        \
     using elem_type = std::conditional_t<                                     \
@@ -89,10 +94,10 @@ class FloatVector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_FLOAT;
     static constexpr auto c_data_type = CDataType::FloatVector;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::FloatVector;
-    static constexpr auto vector_type = proto::plan::VectorType::FloatVector;
+        static_cast<proto::schema::DataType>(101);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(1);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::FloatVector;
+        static_cast<proto::common::PlaceholderType>(101);
 };
 
 class BinaryVector : public VectorTrait {
@@ -102,10 +107,10 @@ class BinaryVector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_BINARY;
     static constexpr auto c_data_type = CDataType::BinaryVector;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::BinaryVector;
-    static constexpr auto vector_type = proto::plan::VectorType::BinaryVector;
+        static_cast<proto::schema::DataType>(100);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(0);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::BinaryVector;
+        static_cast<proto::common::PlaceholderType>(100);
 };
 
 class Float16Vector : public VectorTrait {
@@ -115,10 +120,10 @@ class Float16Vector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_FLOAT16;
     static constexpr auto c_data_type = CDataType::Float16Vector;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::Float16Vector;
-    static constexpr auto vector_type = proto::plan::VectorType::Float16Vector;
+        static_cast<proto::schema::DataType>(102);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(2);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::Float16Vector;
+        static_cast<proto::common::PlaceholderType>(102);
 };
 
 class BFloat16Vector : public VectorTrait {
@@ -128,10 +133,10 @@ class BFloat16Vector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_BFLOAT16;
     static constexpr auto c_data_type = CDataType::BFloat16Vector;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::BFloat16Vector;
-    static constexpr auto vector_type = proto::plan::VectorType::BFloat16Vector;
+        static_cast<proto::schema::DataType>(103);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(3);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::BFloat16Vector;
+        static_cast<proto::common::PlaceholderType>(103);
 };
 
 class SparseFloatVector : public VectorTrait {
@@ -141,11 +146,10 @@ class SparseFloatVector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_SPARSE_U32_F32;
     static constexpr auto c_data_type = CDataType::SparseFloatVector;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::SparseFloatVector;
-    static constexpr auto vector_type =
-        proto::plan::VectorType::SparseFloatVector;
+        static_cast<proto::schema::DataType>(104);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(4);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::SparseFloatVector;
+        static_cast<proto::common::PlaceholderType>(104);
 };
 
 class Int8Vector : public VectorTrait {
@@ -155,10 +159,10 @@ class Int8Vector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_INT8;
     static constexpr auto c_data_type = CDataType::Int8Vector;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::Int8Vector;
-    static constexpr auto vector_type = proto::plan::VectorType::Int8Vector;
+        static_cast<proto::schema::DataType>(105);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(5);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::Int8Vector;
+        static_cast<proto::common::PlaceholderType>(105);
 };
 
 class EmbListFloatVector : public VectorTrait {
@@ -168,11 +172,10 @@ class EmbListFloatVector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_ARRAY;
     static constexpr auto c_data_type = CDataType::VectorArray;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::ArrayOfVector;
-    static constexpr auto vector_type =
-        proto::plan::VectorType::EmbListFloatVector;
+        static_cast<proto::schema::DataType>(106);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(6);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::EmbListFloatVector;
+        static_cast<proto::common::PlaceholderType>(301);
 
     static constexpr bool
     is_embedding_list() {
@@ -187,11 +190,11 @@ class EmbListBinaryVector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_ARRAY;
     static constexpr auto c_data_type = CDataType::VectorArray;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::ArrayOfVector;
+        static_cast<proto::schema::DataType>(106);
     static constexpr auto vector_type =
-        proto::plan::VectorType::EmbListBinaryVector;
+        static_cast<proto::plan::VectorType>(10);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::EmbListBinaryVector;
+        static_cast<proto::common::PlaceholderType>(300);
 
     static constexpr bool
     is_embedding_list() {
@@ -206,11 +209,10 @@ class EmbListFloat16Vector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_ARRAY;
     static constexpr auto c_data_type = CDataType::VectorArray;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::ArrayOfVector;
-    static constexpr auto vector_type =
-        proto::plan::VectorType::EmbListFloat16Vector;
+        static_cast<proto::schema::DataType>(106);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(7);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::EmbListFloat16Vector;
+        static_cast<proto::common::PlaceholderType>(302);
 
     static constexpr bool
     is_embedding_list() {
@@ -225,11 +227,10 @@ class EmbListBFloat16Vector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_ARRAY;
     static constexpr auto c_data_type = CDataType::VectorArray;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::ArrayOfVector;
-    static constexpr auto vector_type =
-        proto::plan::VectorType::EmbListBFloat16Vector;
+        static_cast<proto::schema::DataType>(106);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(8);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::EmbListBFloat16Vector;
+        static_cast<proto::common::PlaceholderType>(303);
 
     static constexpr bool
     is_embedding_list() {
@@ -244,11 +245,10 @@ class EmbListInt8Vector : public VectorTrait {
     static constexpr auto data_type = DataType::VECTOR_ARRAY;
     static constexpr auto c_data_type = CDataType::VectorArray;
     static constexpr auto schema_data_type =
-        proto::schema::DataType::ArrayOfVector;
-    static constexpr auto vector_type =
-        proto::plan::VectorType::EmbListInt8Vector;
+        static_cast<proto::schema::DataType>(106);
+    static constexpr auto vector_type = static_cast<proto::plan::VectorType>(9);
     static constexpr auto placeholder_type =
-        proto::common::PlaceholderType::EmbListInt8Vector;
+        static_cast<proto::common::PlaceholderType>(305);
 
     static constexpr bool
     is_embedding_list() {

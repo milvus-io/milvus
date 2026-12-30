@@ -22,6 +22,8 @@
 #include "common/SystemProperty.h"
 #include "common/Utils.h"
 #include "common/Types.h"
+#include "common/TypesSchemaPb.h"
+#include "common/TypesArrow.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
 #include "pb/common.pb.h"

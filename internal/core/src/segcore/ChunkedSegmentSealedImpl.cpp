@@ -51,6 +51,8 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesArrow.h"
 #include "Utils.h"
 #include "arrow/array.h"
 #include "arrow/result.h"
@@ -9814,6 +9816,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             const auto can_skip = [&](FieldId field) {
                 if (SystemProperty::Instance().IsSystem(field) ||
                     (pk && field == *pk)) {
+                    return false;
+                }
+                // Index reads cannot refresh a resident column used by scans.
+                if (replace && !diff.field_data_to_drop.contains(field) &&
+                    (existing.stored_fields.contains(field) ||
+                     existing.raw_ready_fields.contains(field))) {
                     return false;
                 }
                 // An interim index cannot supply a replacement for its own column.

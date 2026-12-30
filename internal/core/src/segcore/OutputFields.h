@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "futures/Executor.h"
 #include "futures/Future.h"
 #include "segcore/Utils.h"

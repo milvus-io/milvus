@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "cachinglayer/Translator.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "pb/index_cgo_msg.pb.h"

@@ -81,6 +81,7 @@
 #include "storage/loon_ffi/property_singleton.h"
 #include "test_utils/AsyncLoadTestUtils.h"
 #include "test_utils/Constants.h"
+#include "common/FieldDataJson.h"
 
 using namespace milvus::index;
 using namespace milvus;

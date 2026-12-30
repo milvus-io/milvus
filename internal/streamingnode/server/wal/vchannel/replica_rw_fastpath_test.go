@@ -94,7 +94,7 @@ func (events writerReplayEvents) Close()                                   { clo
 
 func TestReplicaWriterSteadyCapture(t *testing.T) {
 	checkReads := mockReplicaCatalog(t, restoreSchemaTestMeta())
-	window := mockey.Mock((*replica.RecoveryCursor).TryWindowRangeL1).Return(nil, false, io.ErrUnexpectedEOF).Build()
+	window := mockey.Mock((*replica.RecoveryCursor).TryWindowRangeL1WithFilter).Return(nil, false, io.ErrUnexpectedEOF).Build()
 	defer window.UnPatch()
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(40), 40)
 	defer q.Close()

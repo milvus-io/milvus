@@ -92,6 +92,15 @@ func (c *manifestServiceCommitter) CommitFlush(ctx context.Context, args FlushAr
 
 // GetRecoveryManifests implements ManifestReader.
 func (c *manifestServiceCommitter) GetRecoveryManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error) {
+	return c.getManifests(ctx, refs, false)
+}
+
+// GetCachedManifests implements ManifestReader.
+func (c *manifestServiceCommitter) GetCachedManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error) {
+	return c.getManifests(ctx, refs, true)
+}
+
+func (c *manifestServiceCommitter) getManifests(ctx context.Context, refs []VChannelRef, allowCache bool) ([]RecoveryManifest, error) {
 	targets := make([]*pkindexpb.ManifestTarget, len(refs))
 	for i, ref := range refs {
 		targets[i] = &pkindexpb.ManifestTarget{
@@ -100,7 +109,10 @@ func (c *manifestServiceCommitter) GetRecoveryManifests(ctx context.Context, ref
 			Vchannel:     ref.VChannel,
 		}
 	}
-	entries, err := c.svc.GetRecoveryManifests(ctx, &pkindexpb.GetRecoveryManifestsRequest{Targets: targets})
+	entries, err := c.svc.GetRecoveryManifests(ctx, &pkindexpb.GetRecoveryManifestsRequest{
+		Targets:    targets,
+		AllowCache: allowCache,
+	})
 	if err != nil {
 		return nil, fromServiceErr(err)
 	}

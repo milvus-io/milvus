@@ -66,6 +66,9 @@ type L0Materializer struct {
 	backlogThrough        uint64
 	activeGoal            uint64
 	capacityProbeThrough  uint64
+	capacityCheckedSafe   uint64 // safe prefix already checked below capacity
+	lastDeleteTimeTick    uint64 // includes recovered Deletes ahead of replay
+	summaryTailChecked    bool
 	materializeUpperBound uint64
 	upperBoundSeq         uint64
 	pressureThrough       uint64
@@ -108,11 +111,16 @@ func (m *L0Materializer) ObserveMessage(msg message.ImmutableMessage) {
 	if msg.VChannel() != m.vchannel && msg.VChannel() != "" && !msg.IsPChannelLevel() {
 		return
 	}
-	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindNone {
+	kind := messageutil.ClassifyTransformLogMessage(msg)
+	if kind == messageutil.TransformLogKindNone {
 		return
 	}
 	m.mu.Lock()
-	m.requestedThrough = max(m.requestedThrough, msg.TimeTick())
+	tt := msg.TimeTick()
+	m.requestedThrough = max(m.requestedThrough, tt)
+	if kind == messageutil.TransformLogKindDelete {
+		m.lastDeleteTimeTick = max(m.lastDeleteTimeTick, tt)
+	}
 	task := m.scheduleLocked()
 	m.mu.Unlock()
 	m.submit(task)
@@ -250,11 +258,25 @@ func (m *L0Materializer) scheduleLocked() *materializeTask {
 		target = min(m.backlogThrough, safe)
 		m.activeGoal = target
 	default:
-		if m.reader == nil {
+		if m.reader == nil || safe <= m.capacityCheckedSafe {
+			return nil
+		}
+		// Ordered observation closes the checked prefix. Advancing W or L
+		// without any further Delete cannot increase its logical bytes.
+		if m.summaryTailChecked && m.lastDeleteTimeTick <= m.capacityCheckedSafe {
+			m.capacityCheckedSafe = safe
 			return nil
 		}
 		stats := m.reader.TransformStats(m.vchannel, m.materializedTimeTick, safe)
 		if stats.UpperBytes < m.materializeMaxBytes || stats.LastTimeTick <= m.capacityProbeThrough {
+			m.capacityCheckedSafe = safe
+			// Replay can skip pre-checkpoint Deletes still blocked by L.
+			// Discover them once before relying on live Delete observation.
+			if !m.summaryTailChecked {
+				tail := m.reader.TransformStats(m.vchannel, safe, math.MaxUint64)
+				m.lastDeleteTimeTick = max(m.lastDeleteTimeTick, tail.LastTimeTick)
+				m.summaryTailChecked = true
+			}
 			return nil
 		}
 		capacity = true
@@ -345,6 +367,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 			}
 			m.mu.Lock()
 			m.capacityProbeThrough = max(m.capacityProbeThrough, target)
+			m.capacityCheckedSafe = max(m.capacityCheckedSafe, target)
 			m.mu.Unlock()
 			return nil
 		}
@@ -378,6 +401,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	m.mu.Lock()
 	m.materializedTimeTick = batch.CoveredThrough
 	m.capacityProbeThrough = 0
+	m.capacityCheckedSafe = m.materializedTimeTick
 	if m.materializedTimeTick >= m.activeGoal {
 		m.activeGoal = 0
 	}

@@ -83,3 +83,8 @@ func (t *SyncTask) WithFailureCallback(callback func(error)) *SyncTask {
 	t.failureCallback = callback
 	return t
 }
+
+func (t *SyncTask) WithCollectLogicalWriteBytes(enable bool) *SyncTask {
+	t.collectLogicalWriteBytes = enable
+	return t
+}

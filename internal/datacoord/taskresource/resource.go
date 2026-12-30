@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -509,49 +508,27 @@ func StatsInputSizes(segment *meta.SegmentInfo, schema *schemapb.CollectionSchem
 		size := EstimateSegmentSize(segment, schema)
 		return size, size
 	}
-
-	type fieldBytes struct{ input, read int64 }
-	remaining := make(map[int64]fieldBytes, len(fields))
+	remaining := make(map[int64]struct{}, len(fields))
 	for _, id := range fields {
-		remaining[id] = fieldBytes{}
+		remaining[id] = struct{}{}
 	}
-	known := meta.SegmentFieldLogicalSizes(segment.SegmentInfo)
-	var measured []*datapb.FieldLogicalSize
-	for id := range remaining {
-		if field, ok := known.GetFields()[id]; ok {
-			measured = append(measured, field)
-			delete(remaining, id)
-			continue
-		}
-		size := EstimateFieldSize(segment, schema, id)
-		if typeutil.GetFieldByID(schema, id).GetDataType() == schemapb.DataType_Text {
-			// Include unmeasured LOB bodies in admission. Size the read
-			// from the encoded group, just as IndexFieldSizes does.
-			input = meta.SaturatingAdd(input, size)
-			remaining[id] = fieldBytes{read: segment.GetFieldBinlogSize(id)}
-		} else {
-			remaining[id] = fieldBytes{input: size, read: size}
-		}
-	}
-	readBasis = logicalSizeBytes(measured...)
-	input = meta.SaturatingAdd(input, readBasis)
-
-	// Count a shared group once, even when both binlogs and persistent
-	// statistics describe it. Known logical totals are independent of this cap.
+	var size int64
+	// StatsInputSizes counts distinct input bytes, not peak RSS. Text and JSON
+	// workers build fields concurrently, and V2 may decode the same group in
+	// several readers. Stats' expansion factor budgets that extra work; this
+	// deduplicated input is not a hard bound on those allocations.
 	chargeGroup := func(groupID int64, members []int64, groupSize int64) {
 		if groupSize <= 0 {
 			return
 		}
-		var group fieldBytes
-		for id, size := range remaining {
+		var requestedSize int64
+		for id := range remaining {
 			if id == groupID || slices.Contains(members, id) {
-				group.input = meta.SaturatingAdd(group.input, size.input)
-				group.read = meta.SaturatingAdd(group.read, size.read)
+				requestedSize = meta.SaturatingAdd(requestedSize, EstimateFieldSize(segment, schema, id))
 				delete(remaining, id)
 			}
 		}
-		input = meta.SaturatingAdd(input, min(group.input, groupSize))
-		readBasis = meta.SaturatingAdd(readBasis, min(group.read, groupSize))
+		size = meta.SaturatingAdd(size, min(requestedSize, groupSize))
 	}
 	for _, group := range segment.GetBinlogs() {
 		var groupSize int64
@@ -564,11 +541,10 @@ func StatsInputSizes(segment *meta.SegmentInfo, schema *schemapb.CollectionSchem
 	for _, group := range segment.EnsureStats().GetLoadResource().GetColumnGroups() {
 		chargeGroup(group.GetGroupId(), group.GetFieldIds(), group.GetMemorySize())
 	}
-	for _, size := range remaining {
-		input = meta.SaturatingAdd(input, size.input)
-		readBasis = meta.SaturatingAdd(readBasis, size.read)
+	for id := range remaining {
+		size = meta.SaturatingAdd(size, EstimateFieldSize(segment, schema, id))
 	}
-	return input, readBasis
+	return size, size
 }
 
 // StatsTargetFields lists the field IDs a stats sub job reads, or nil when
@@ -635,50 +611,18 @@ func decodesWholeColumnGroup(segment *meta.SegmentInfo) bool {
 	return segment.GetStorageVersion() == storage.StorageV2 && segment.GetManifestPath() == ""
 }
 
-// logicalSizeBytes combines validated field totals before rounding validity
-// bits. Counters are uint64 on the wire; task budgets saturate at MaxInt64.
-func logicalSizeBytes(fields ...*datapb.FieldLogicalSize) int64 {
-	var size, remainingBits int64
-	for _, field := range fields {
-		size = meta.SaturatingAdd(size,
-			int64(min(field.PayloadBytes, uint64(math.MaxInt64))), int64(field.ValidityBits/8))
-		remainingBits += int64(field.ValidityBits % 8)
-	}
-	return meta.SaturatingAdd(size, meta.CeilDiv(remainingBits, 8))
-}
-
 // IndexFieldSizes returns the recorded field size and the worker's read basis.
-// Without logical TEXT statistics the reader scans the encoded column group.
-// The assumed LOB payload per row is only used for admission.
 func IndexFieldSizes(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) (fieldSize, readBasis int64) {
 	id := field.GetFieldID()
-	fieldSize = segment.GetFieldBinlogSize(id)
-	if field.GetDataType() == schemapb.DataType_Text {
-		if size, ok := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[id]; ok {
-			return fieldSize, logicalSizeBytes(size)
-		}
-		return fieldSize, fieldSize
-	}
-	return fieldSize, EstimateFieldSize(segment, schema, id)
+	return segment.GetFieldBinlogSize(id), EstimateFieldSize(segment, schema, id)
 }
-
-// unknownTextBytesPerRow is a conservative average-width assumption, not a
-// schema limit. Exact logical totals and larger recorded sizes take precedence.
-const unknownTextBytesPerRow = 64 * 1024
 
 // EstimateFieldSize estimates field input bytes for index and stats task
 // memory. Legacy scalar slots use the inspectors' estimates based on
 // meta.EstimateFieldsReadSize and meta.SupportsFieldProjection instead. Those
 // paths share fixed-width helpers, but not the full estimation policy.
 //
-//  1. A validated V3 logical-size entry, including a known zero. It covers the
-//     current manifest and row count, and includes TEXT bodies stored in LOBs.
-//     Logical bytes are not capped by encoded column-group or segment sizes.
-//  2. Unknown TEXT uses the larger of its recorded size and rows times
-//     64 KiB. This is an assumed average
-//     width, not a schema limit; TEXT writes do not enforce max_length.
-//     Encoded group and segment sizes do not cap this estimate either.
-//  3. Otherwise the size meta recorded for the field (recordedFieldSize: its own
+//  1. The size meta recorded for the field (recordedFieldSize: its own
 //     FieldBinlog in storage v1, its column group in v2, and the column group
 //     in Stats.LoadResource for a v3 manifest segment). VarChar is capped at
 //     its schema upper bound so a shared group's other fields do not inflate
@@ -686,13 +630,14 @@ const unknownTextBytesPerRow = 64 * 1024
 //     when the reader projects them; StorageV2 file reads retain the whole-group
 //     size for those fields. The VarChar cap estimates field input, not peak
 //     memory while a V2 file reader decodes the whole group.
-//  4. Otherwise the schema's upper bound (fieldsize.EstimateFieldSize). This is
+//  2. Otherwise the schema's upper bound (fieldsize.EstimateFieldSize). This is
 //     the storage v3 case after a DataCoord restart, whose per-field binlogs are
 //     not persisted in meta.
-//  5. Otherwise -- no schema, a field the schema does not know, or another type
-//     the write path does not bound (geometry) -- the whole segment.
+//  3. Otherwise -- no schema, a field the schema does not know, or a type the
+//     write path does not bound (text, geometry) -- the whole segment.
 //
-// Steps 4 and 5 retain the segment cap as a fallback heuristic. A schema bound is
+// Steps 2 and 3 are both capped at the segment: one field can never hold more
+// than the segment it is part of. The cap is not decoration. A schema bound is
 // rows x the per-row limit, and for a varchar(65535) or a JSON field (64KB per
 // value) that is orders of magnitude above the real data; a task priced there
 // exceeds every worker, is dispatched as oversized, and the worker then books
@@ -700,22 +645,13 @@ const unknownTextBytesPerRow = 64 * 1024
 // tasks take every worker out of memory-aware placement at once.
 // If the segment has no recorded size, the cap is itself a heuristic; see
 // EstimateSegmentSize for that fallback's accepted estimation trade-off.
-// The TEXT fallback can still under-price a field whose actual average width
-// exceeds the 64 KiB assumption. Resolving sizes performs no storage I/O.
 //
 // The rule does not look at whether the collection is external. External
 // segments differ only in what meta holds for them, and that is exactly what
-// these steps key on.
+// the three steps key on.
 func EstimateFieldSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, fieldID int64) int64 {
-	if size, ok := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; ok {
-		return logicalSizeBytes(size)
-	}
 	field := typeutil.GetFieldByID(schema, fieldID)
-	recorded := segment.RecordedFieldSize(fieldID)
-	if field.GetDataType() == schemapb.DataType_Text {
-		return max(recorded, meta.SaturatingMul(segment.GetNumOfRows(), unknownTextBytesPerRow))
-	}
-	if recorded > 0 {
+	if recorded := segment.RecordedFieldSize(fieldID); recorded > 0 {
 		if bound, exact, ok := fieldsize.SchemaFieldSize(field, segment.GetNumOfRows()); ok && bound > 0 {
 			if field.GetDataType() == schemapb.DataType_VarChar || (exact && !decodesWholeColumnGroup(segment)) {
 				return min(recorded, bound)
