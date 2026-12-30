@@ -140,13 +140,16 @@ A cold process can recover a durable Up while a Down command is pending. It inhe
 ## 4. Confirming Up and Down
 
 `queryView.replicaSyncTimeout` (default `10s`, refreshable) bounds the RW's
-wait for RO reports per QueryView command. Reports from all current members of a confirmed topology
+wait for RO reports per QueryView command; when Preparing or Up replaces an
+existing Up view across schema, load info, or `minimum_handoff_data_version`
+changes, `queryView.nonEquivalentReplicaSyncTimeout` (default `30s`,
+refreshable) is used instead. Reports from all current members of a confirmed topology
 finish the wait early. On timeout the RW logs lagging replica IDs, the view
-key and the target state, then proceeds. A nonpositive value skips waiting
+key and the target state, then proceeds. Nonpositive values skip waiting
 for RO reports. A superseding command cancels the current wait.
 
 1. On Preparing, each replica pins its suffix and subscription, loads the durable baseline and verifies schema, ownership and catch-up. Once locally Ready, the RW waits for Ready reports before reporting Ready to Coord. Up also satisfies Ready.
-2. On Up, the RW sets one deadline after local preparation and assignment publication complete. Unless Up is already durable, the RW waits for Ready reports before committing Up. It publishes Up and applies it locally, then waits for Up reports before reporting Up to Coord. Both waits share the deadline, including time spent retrying the commit. This gives healthy ROs time to switch to a new version even when the schema is unchanged, as with Truncate. An RO still on the previous version at expiry may lag behind Coord; if that lagging RO is warm-promoted before the older view retires, availability takes precedence while the newer view finishes loading and converges asynchronously.
+2. On Up, the RW sets one deadline after local preparation and assignment publication complete. Unless Up is already durable, the RW waits for Ready reports before committing Up. It publishes Up and applies it locally, then waits for Up reports before reporting Up to Coord. Both waits share the deadline, including time spent retrying the commit. This gives healthy ROs time to switch to a new version even when the schema is unchanged, as with Truncate. If a lagging RO is warm-promoted before the older view retires, `seed()` fences all durable Up views in `readViews` so planning preserves the same `MinimumHandoffDataVersion` and `LoadInfoVersion` isolation as cold recovery.
 3. On Down, the RW forwards the drain target. Each participant honors its own leases and references. After local drain the RW waits for Down or Dropped reports, deletes durable Up and reports Down. Expiry permits deletion while an RO is still draining. A query holding an RO plan beyond `replicaSyncTimeout` may need to retry if a remote QueryNode retires the view. A restarted writer receives outstanding targets from ViewSync.
 4. The RO sends the logical view key and local state in WALQueryViewReport. The RW takes WALReplicaID and writer term from the current watch and tracks each view per replica. Only reports valid for the current transition advance confirmation. A repeated Ready counts once. Once the target is Down, a late Ready cannot confirm drain. An RO accepts an asynchronous preparation result only if it still belongs to the current resource reference. [Report matching](../../../../internal/views/coord/coordview/syncer/pending_sync_query_views.go) · [Preparation checks](../../../../internal/streamingnode/server/wal/vchannel/queryresource/manager.go)
 

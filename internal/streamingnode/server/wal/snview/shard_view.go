@@ -266,6 +266,7 @@ func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snView
 	if failed != nil {
 		// Keep its DataVersion pinned even if a newer version is already ready.
 		entry.preparing = failed.preparing
+		entry.recovered = failed.recovered
 		s.notifyRecoveryChangedLocked()
 	}
 	s.views[key.QueryViewVersion] = entry
@@ -503,6 +504,46 @@ type planningWait struct {
 	recovering bool
 }
 
+func (e *snViewEntry) isRecoveringUp() bool {
+	state := e.sm.State()
+	return e.sm.IsRecovering() || (e.recovered && (state == qviews.QueryViewStatePreparing || state == qviews.QueryViewStateReady))
+}
+
+func (s *snShardView) fenceCommittedUp(version qviews.QueryViewVersion) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, ok := s.views[version]; ok && !entry.recovered {
+		entry.recovered = true
+		s.notifyRecoveryChangedLocked()
+	}
+}
+
+func (s *snShardView) isNonEquivalentReplacement(candidate *viewpb.QueryViewOfShard) bool {
+	meta := candidate.GetMeta()
+	if meta == nil || meta.GetVersion() == nil {
+		return false
+	}
+	candVer := qviews.FromProtoQueryViewVersion(meta.GetVersion())
+	minDV := qviews.EffectiveHandoffMinimum(candVer.DataVersion, qviews.FromProtoDataVersion(meta.GetMinimumHandoffDataVersion()))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ver, entry := range s.views {
+		if ver == candVer || !candVer.GT(ver) {
+			continue
+		}
+		if entry.servingView == nil && !entry.isRecoveringUp() {
+			continue
+		}
+		old := planningMeta(entry)
+		if old.GetSchemaVersion() != meta.GetSchemaVersion() ||
+			old.GetLoadInfoVersion() != meta.GetLoadInfoVersion() ||
+			minDV.GT(ver.DataVersion) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, *planningWait, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -526,7 +567,8 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		state := entry.sm.State()
 		wasUp := entry.servingView != nil ||
 			(entry.leaseDisabled && state == qviews.QueryViewStateUp) ||
-			(entry.recovered && (entry.sm.IsRecovering() || state == qviews.QueryViewStateUnrecoverable))
+			entry.isRecoveringUp() ||
+			(entry.recovered && state == qviews.QueryViewStateUnrecoverable)
 		if !wasUp {
 			continue
 		}
@@ -545,7 +587,7 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		if generation == nil || !version.DataVersion.GTE(minDV) || planningMeta(entry).GetSchemaVersion() != planningMeta(generation).GetSchemaVersion() || planningMeta(entry).GetLoadInfoVersion() != planningMeta(generation).GetLoadInfoVersion() {
 			continue
 		}
-		if entry.sm.IsRecovering() {
+		if entry.isRecoveringUp() {
 			recovering = true
 		}
 		if entry.servingView == nil || entry.leaseDisabled {

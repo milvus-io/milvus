@@ -43,6 +43,7 @@ type queryViewConfig struct {
 	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
 	ReplicaSyncTimeout                     ParamItem `refreshable:"true"`
+	NonEquivalentReplicaSyncTimeout        ParamItem `refreshable:"true"`
 	ReadWaitTimeTickMultiplier             ParamItem `refreshable:"true"`
 	LogicalSizeSource                      ParamItem `refreshable:"false"`
 	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
@@ -158,6 +159,16 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.ReplicaSyncTimeout.Init(base.mgr)
+
+	p.NonEquivalentReplicaSyncTimeout = ParamItem{
+		Key:          "queryView.nonEquivalentReplicaSyncTimeout",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Version:      "3.1.0",
+		DefaultValue: "30s",
+		Doc:          "RW wait budget for RO reports on Preparing and Up when replacing an existing Up view across schema, load info, or minimum_handoff_data_version changes. Non-positive values skip report waits.",
+		Export:       true,
+	}
+	p.NonEquivalentReplicaSyncTimeout.Init(base.mgr)
 
 	p.ReadWaitTimeTickMultiplier = ParamItem{
 		Key:          "queryView.readWaitTimeTickMultiplier",

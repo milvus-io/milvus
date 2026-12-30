@@ -88,10 +88,13 @@ On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Prep
 
 The RW matches reports by active watch, ShardID and QueryViewVersion.
 `queryView.replicaSyncTimeout` (default `10s`) bounds RO report waits per
-command. A nonpositive value skips these waits.
+command; for Preparing and Up that replace an existing Up view across schema,
+load info, or `minimum_handoff_data_version` changes (such as Truncate, Import,
+or DropPartition), `queryView.nonEquivalentReplicaSyncTimeout` (default `30s`)
+provides an independent longer wait budget. Nonpositive values skip these waits.
 
 - Preparing waits for RO Ready reports after local preparation, then the RW reports Ready to Coord.
-- Up starts one deadline after local preparation and assignment publication complete, shared by the Ready reports before committing Up and the Up reports after publication and local activation. The RW reports Up to Coord when current ROs acknowledge Up or the remaining budget expires. Healthy ROs can switch versions before Coord observes a same-schema change such as Truncate. On warm promotion of a lagging RO whose newer view is not yet Up, keeping an existing Up view servable intentionally favors availability while views converge asynchronously (MVCC remains the hard visibility barrier).
+- Up starts one deadline after local preparation and assignment publication complete, shared by the Ready reports before committing Up and the Up reports after publication and local activation. The RW reports Up to Coord when current ROs acknowledge Up or the remaining budget expires. Healthy ROs can switch versions before Coord observes a same-schema change such as Truncate. On warm promotion of a lagging RO, `seed()` fences durable Up records in `readViews` so planning enforces the same `MinimumHandoffDataVersion` and `LoadInfoVersion` isolation as cold recovery (equivalent Flush views remain servable while non-equivalent views wait for the newer committed Up).
 - Down drains local leases and references, then waits for RO Down or Dropped reports before deleting durable Up. On timeout the RW may proceed while an RO still drains. A query holding an RO plan longer than `replicaSyncTimeout` may need to retry if a remote QueryNode retires the view.
 
 `Publisher.WithReports` always captures a confirmed topology under its

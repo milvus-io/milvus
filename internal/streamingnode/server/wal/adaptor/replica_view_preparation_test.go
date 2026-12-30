@@ -879,6 +879,8 @@ func TestReplicaSyncTimeoutAdvancesWriter(t *testing.T) {
 		t.Run(timeout, func(t *testing.T) {
 			cfg := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
 			defer cfg.SwapTempValue(cfg.SwapTempValue(timeout))
+			nonEqCfg := &paramtable.Get().QueryViewCfg.NonEquivalentReplicaSyncTimeout
+			defer nonEqCfg.SwapTempValue(nonEqCfg.SwapTempValue(timeout))
 			f := newReplicaPreparationTest(t)
 			// One member never connects. The other's report disappears on disconnect.
 			sub, _, err := f.control.publisher.Subscribe(2)
@@ -968,4 +970,202 @@ func TestWriterUpReportBudgetStartsAfterLocalPreparation(t *testing.T) {
 		f.expectReport(qviews.QueryViewStateUp)
 		require.Equal(t, 800*time.Millisecond, time.Since(readyAt))
 	})
+}
+
+func TestWriterNonEquivalentReplicaSyncTimeout(t *testing.T) {
+	eqCfg := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+	defer eqCfg.SwapTempValue(eqCfg.SwapTempValue("1s"))
+	nonEqCfg := &paramtable.Get().QueryViewCfg.NonEquivalentReplicaSyncTimeout
+	defer nonEqCfg.SwapTempValue(nonEqCfg.SwapTempValue("4s"))
+
+	cases := []struct {
+		name      string
+		configure func(*viewpb.QueryViewMeta)
+		want      time.Duration
+	}{
+		{
+			name: "equivalent_flush",
+			configure: func(meta *viewpb.QueryViewMeta) {
+				meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+			},
+			want: time.Second,
+		},
+		{
+			name: "non_equivalent_truncate",
+			configure: func(meta *viewpb.QueryViewMeta) {
+				meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 2}
+			},
+			want: 4 * time.Second,
+		},
+		{
+			name: "non_equivalent_schema",
+			configure: func(meta *viewpb.QueryViewMeta) {
+				meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+				meta.SchemaVersion = 2
+			},
+			want: 4 * time.Second,
+		},
+		{
+			name: "non_equivalent_load_info",
+			configure: func(meta *viewpb.QueryViewMeta) {
+				meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+				meta.LoadInfoVersion = 2
+			},
+			want: 4 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				p := replica.NewPublisher(nil)
+				defer p.Close()
+				p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+				catalog := streamingnode.NewCataLog(nil)
+				defer mockey.Mock(mockey.GetMethod(catalog, "CommitReplicaQueryView")).Return(nil).Build().UnPatch()
+				res := newQueryShutdownTestResMgr(nil)
+
+				// Seed an existing Up V1 on this shard.
+				v1 := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+				views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, []*viewpb.QueryViewOfShard{v1})
+				defer views.CloseForHandoff()
+				v1Acq, ok := res.getAcquired(viewKey(v1))
+				require.True(t, ok)
+				v1Acq.OnReady()
+				synctest.Wait()
+
+				local := &roWALAdaptorImpl{readViews: views, follower: newFollower("p", views, []*viewpb.QueryViewOfShard{v1})}
+				h := newWriterViewControl(ctx, local, p, []*viewpb.QueryViewOfShard{v1}, catalog)
+				defer h.Stop()
+
+				v2 := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStatePreparing)
+				v2.Meta.Version.QueryVersion = 2
+				v2.Meta.Version.DataVersion.StreamingVersion = 2
+				tc.configure(v2.Meta)
+				f := &replicaPreparationTest{t: t, ctx: ctx, control: h, template: v2, key: viewKey(v2)}
+				f.subscribe(2)
+
+				// Preparing wait honors equivalent vs non-equivalent timeout.
+				f.reports = f.push(qviews.QueryViewStatePreparing)
+				load, ok := res.getAcquired(f.key)
+				require.True(t, ok)
+				prepStart := time.Now()
+				load.OnReady()
+				f.expectReport(qviews.QueryViewStateReady)
+				require.Equal(t, tc.want, time.Since(prepStart))
+
+				// Up wait also honors equivalent vs non-equivalent timeout.
+				upStart := time.Now()
+				f.reports = f.push(qviews.QueryViewStateUp)
+				f.expectReport(qviews.QueryViewStateUp)
+				require.Equal(t, tc.want, time.Since(upStart))
+			})
+		})
+	}
+}
+
+func TestWarmPromotionFencesCommittedNonEquivalentView(t *testing.T) {
+	eqCfg := &paramtable.Get().QueryViewCfg.ReplicaSyncTimeout
+	defer eqCfg.SwapTempValue(eqCfg.SwapTempValue("20ms"))
+	nonEqCfg := &paramtable.Get().QueryViewCfg.NonEquivalentReplicaSyncTimeout
+	defer nonEqCfg.SwapTempValue(nonEqCfg.SwapTempValue("20ms"))
+
+	for _, tc := range []struct {
+		name     string
+		minDV    int64
+		failV2   bool
+		allowOld bool
+	}{
+		{name: "truncate_waits_for_v2", minDV: 2, failV2: false, allowOld: false},
+		{name: "truncate_unrecoverable_fences_v1", minDV: 2, failV2: true, allowOld: false},
+		{name: "flush_keeps_serving_v1", minDV: 1, failV2: false, allowOld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReplicaPreparationTest(t)
+			f.template.Meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: tc.minDV}
+
+			// Start an RO that has V1 Up but lags behind on V2.
+			roRes := newQueryShutdownTestResMgr(nil)
+			roViews := snview.RecoverPChannelSNQueryViewHandler(f.ctx, "p", nil, roRes, nil)
+			defer roViews.CloseForHandoff()
+			roFollower := newFollower("p", roViews, nil)
+
+			v1Proto := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+			require.NoError(t, roFollower.apply(f.ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v1Proto}}, true))
+			roV1Acq, ok := roRes.getAcquired(f.v1)
+			require.True(t, ok)
+			roV1Acq.OnReady()
+			for _, want := range []viewpb.QueryViewState{viewpb.QueryViewState_QueryViewStateReady, viewpb.QueryViewState_QueryViewStateUp} {
+				rep, err := roFollower.next(f.ctx)
+				require.NoError(t, err)
+				require.Equal(t, want, rep.LocalState)
+			}
+
+			// Old RW times out waiting for the lagging RO and commits V2 Up to etcd while V1 is still durable.
+			sub, _, err := f.control.publisher.Subscribe(2)
+			require.NoError(t, err)
+			sub.Close()
+			f.local.OnReady()
+			f.expectReport(qviews.QueryViewStateReady)
+			f.reports = f.push(qviews.QueryViewStateUp)
+			f.expectReport(qviews.QueryViewStateUp)
+			f.checkDurableViews(f.v1, f.key)
+
+			// Warm-promote the lagging RO before V1 is retired from etcd.
+			durable, err := f.catalog.ListQueryViews(f.ctx, "p")
+			require.NoError(t, err)
+			promotedReadSide := &roWALAdaptorImpl{readViews: roViews, follower: roFollower}
+			promotedPub := replica.NewPublisher(nil)
+			defer promotedPub.Close()
+			promotedCtrl := newWriterViewControl(f.ctx, promotedReadSide, promotedPub, durable, f.catalog)
+			defer promotedCtrl.Stop()
+			promotedCtrl.seed("p", durable)
+
+			roV2Acq, ok := roRes.getAcquired(f.key)
+			require.True(t, ok)
+
+			schema := v1Proto.Meta.GetSchemaVersion()
+			planCh := make(chan struct {
+				lease *snview.QueryViewLease
+				err   error
+			}, 1)
+			go func() {
+				lease, err := roViews.AcquireUpViewForPlanning(f.ctx, time.Now().Add(20*time.Millisecond), time.Time{}, f.v1.ShardID, &schema, snview.PlanningOptions{WaitForReady: true})
+				planCh <- struct {
+					lease *snview.QueryViewLease
+					err   error
+				}{lease: lease, err: err}
+			}()
+
+			if tc.allowOld {
+				res := <-planCh
+				require.NoError(t, res.err)
+				require.Equal(t, f.v1.QueryViewVersion, res.lease.Version)
+				res.lease.Release()
+				return
+			}
+
+			// Strong planning on the promoted RW must not return retired V1.
+			select {
+			case res := <-planCh:
+				t.Fatalf("unexpected early plan result: lease=%v err=%v", res.lease, res.err)
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			if tc.failV2 {
+				roV2Acq.OnUnrecoverable()
+				res := <-planCh
+				require.Nil(t, res.lease)
+				require.Error(t, res.err)
+				return
+			}
+
+			roV2Acq.OnReady()
+			res := <-planCh
+			require.NoError(t, res.err)
+			require.Equal(t, f.key.QueryViewVersion, res.lease.Version)
+			res.lease.Release()
+		})
+	}
 }

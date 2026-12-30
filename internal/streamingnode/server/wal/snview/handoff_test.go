@@ -1,6 +1,7 @@
 package snview
 
 import (
+	"context"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -543,6 +545,85 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 			lease.Release()
 		})
 	}
+}
+
+func TestFenceCommittedUpViewsAndNonEquivalentReplacement(t *testing.T) {
+	ctx := t.Context()
+	resources := newMockResourceManager()
+	h := recoverSNQueryViewHandler(ctx, testPChannel, newMockCatalog(), resources, nil)
+
+	// Empty and invalid inputs are no-ops.
+	h.FenceCommittedUpViews(nil)
+	h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{{}})
+	require.False(t, h.IsNonEquivalentReplacement(nil))
+	require.False(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{}))
+
+	v1Meta := buildHandlerTestMeta(1)
+	v1Meta.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 7}
+	v1Meta.State = viewpb.QueryViewState_QueryViewStatePreparing
+	v1View := &viewpb.QueryViewOfShard{Meta: v1Meta, StreamingNode: &viewpb.QueryViewOfStreamingNode{}}
+	// First load with no existing Up view is not a non-equivalent replacement.
+	require.False(t, h.IsNonEquivalentReplacement(v1View))
+
+	v1Key := qviews.NewQueryViewAtWorkNodeFromProto(v1View).QueryViewKey()
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1View)}})
+	acq1, ok := resources.getAcquired(v1Key)
+	require.True(t, ok)
+	acq1.OnReady()
+	v1Up := proto.CloneOf(v1View)
+	v1Up.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1Up)}})
+
+	// Equivalent Flush replacement vs non-equivalent changes (minDV, schema, loadInfo).
+	flushMeta := buildHandlerTestMeta(2)
+	flushMeta.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	flushMeta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 7}
+	require.False(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: flushMeta}))
+
+	truncMeta := buildHandlerTestMeta(2)
+	truncMeta.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	truncMeta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	require.True(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: truncMeta}))
+
+	schemaMeta := proto.CloneOf(flushMeta)
+	schemaMeta.SchemaVersion++
+	require.True(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: schemaMeta}))
+
+	loadMeta := proto.CloneOf(flushMeta)
+	loadMeta.LoadInfoVersion++
+	require.True(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: loadMeta}))
+
+	// Replayed same/older version is not a replacement.
+	require.False(t, h.IsNonEquivalentReplacement(v1Up))
+
+	// Warm promotion: V2 enters Preparing and is fenced as durably Up.
+	truncMeta.State = viewpb.QueryViewState_QueryViewStatePreparing
+	v2View := &viewpb.QueryViewOfShard{Meta: truncMeta, StreamingNode: &viewpb.QueryViewOfStreamingNode{}}
+	v2Key := qviews.NewQueryViewAtWorkNodeFromProto(v2View).QueryViewKey()
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v2View)}})
+	h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{v1Up, v2View, {}})
+
+	shard := h.shards[v1Key.ShardID]
+	lease, wait, err := shard.tryAcquireUpViewForSchema(ctx, nil, PlanningOptions{})
+	require.NoError(t, err)
+	require.Nil(t, lease)
+	require.NotNil(t, wait)
+	require.True(t, wait.recovering)
+
+	// Exact-version snapshot acquisition on a fenced Preparing view also waits.
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	_, err = h.AcquireUpView(waitCtx, v2Key.ShardID, v2Key.QueryViewVersion)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// If V2 becomes Unrecoverable, V1 stays fenced out rather than serving stale data.
+	acq2, ok := resources.getAcquired(v2Key)
+	require.True(t, ok)
+	acq2.OnUnrecoverable()
+	lease, wait, err = shard.tryAcquireUpViewForSchema(ctx, nil, PlanningOptions{})
+	require.Nil(t, lease)
+	require.Nil(t, wait)
+	require.Error(t, err)
 }
 
 func TestMirroringLinearRoundRobin(t *testing.T) {

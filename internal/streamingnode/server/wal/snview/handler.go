@@ -260,6 +260,57 @@ func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardVi
 	}
 }
 
+// FenceCommittedUpViews marks already-durable Up views as recovered during
+// warm promotion so planning applies the same MinimumHandoffDataVersion and
+// LoadInfoVersion fence as cold recovery while newer views are still loading.
+func (h *SNQueryViewHandler) FenceCommittedUpViews(views []*viewpb.QueryViewOfShard) {
+	if len(views) == 0 {
+		return
+	}
+	h.mu.Lock()
+	shards := make(map[qviews.ShardID]*snShardView, len(views))
+	for _, view := range views {
+		meta := view.GetMeta()
+		if meta == nil || meta.GetVersion() == nil {
+			continue
+		}
+		shardID := qviews.NewShardIDFromQVMeta(meta)
+		if shard := h.shards[shardID]; shard != nil {
+			shards[shardID] = shard
+		}
+	}
+	h.mu.Unlock()
+	for _, view := range views {
+		meta := view.GetMeta()
+		if meta == nil || meta.GetVersion() == nil {
+			continue
+		}
+		shard := shards[qviews.NewShardIDFromQVMeta(meta)]
+		if shard == nil {
+			continue
+		}
+		shard.fenceCommittedUp(qviews.FromProtoQueryViewVersion(meta.GetVersion()))
+	}
+}
+
+// IsNonEquivalentReplacement reports whether candidate replaces an older Up or
+// recovering committed Up view on the same shard across schema, load info, or
+// minimum_handoff_data_version boundaries.
+func (h *SNQueryViewHandler) IsNonEquivalentReplacement(candidate *viewpb.QueryViewOfShard) bool {
+	meta := candidate.GetMeta()
+	if meta == nil || meta.GetVersion() == nil {
+		return false
+	}
+	shardID := qviews.NewShardIDFromQVMeta(meta)
+	h.mu.Lock()
+	shard := h.shards[shardID]
+	h.mu.Unlock()
+	if shard == nil {
+		return false
+	}
+	return shard.isNonEquivalentReplacement(candidate)
+}
+
 type QueryViewLease struct {
 	Mirror  *QueryViewLease
 	Version qviews.QueryViewVersion

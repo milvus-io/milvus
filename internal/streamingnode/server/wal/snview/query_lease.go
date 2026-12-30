@@ -82,7 +82,8 @@ func (s *snShardView) acquireView(ctx context.Context, waitDeadline time.Time, v
 			return nil, viewerror.NewViewNotFound("query view %s is not found", version.String())
 		}
 		s.advancePendingDownLocked(version, entry)
-		if entry.sm.IsRecovering() {
+		ready := purpose == executionLease && entry.sm.State() == qviews.QueryViewStateReady
+		if !ready && entry.isRecoveringUp() {
 			changed := s.recoveryChangedLocked()
 			s.mu.Unlock()
 			if err := waitForRecovery(ctx, waitDeadline, changed); err != nil {
@@ -90,7 +91,6 @@ func (s *snShardView) acquireView(ctx context.Context, waitDeadline time.Time, v
 			}
 			continue
 		}
-		ready := purpose == executionLease && entry.sm.State() == qviews.QueryViewStateReady
 		if entry.leaseDisabled || (!ready && entry.servingView == nil) {
 			s.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())

@@ -25,9 +25,8 @@ func viewKey(v *viewpb.QueryViewOfShard) qviews.QueryViewKey {
 
 // Restore this channel's committed views and retire any uncommitted reader
 // preparations. Coord replays outstanding commands when ViewSync reconnects.
-// Warm promotion intentionally favors availability over fencing an already-Up
-// older view behind an unready newer view after a best-effort sync timeout;
-// MVCC remains the hard visibility barrier while views converge asynchronously.
+// Durable Up records are fenced in readViews so warm promotion enforces the
+// same MinimumHandoffDataVersion and LoadInfoVersion isolation as cold recovery.
 func (h *writerViewControl) seed(pchannel string, durable []*viewpb.QueryViewOfShard) {
 	var commands []handler.ApplyView
 	known := make(map[qviews.QueryViewKey]bool, len(durable))
@@ -49,6 +48,7 @@ func (h *writerViewControl) seed(pchannel string, durable []*viewpb.QueryViewOfS
 	f.mu.Unlock()
 	sort.SliceStable(commands, func(i, j int) bool { return commands[j].View.Version().GT(commands[i].View.Version()) })
 	h.ApplyViews(commands)
+	h.readSide.readViews.FenceCommittedUpViews(durable)
 }
 
 type viewOperation struct {
@@ -241,7 +241,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		}
 		switch {
 		case target == qviews.QueryViewStateUp && !appliedUp && (state == qviews.QueryViewStateReady || state == qviews.QueryViewStateUp):
-			upDeadline = replicaSyncDeadline()
+			upDeadline = h.syncDeadline(op.command.View.IntoProto())
 			if !committed && !h.confirm(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, upDeadline, op.command.View.IntoProto()) {
 				return
 			}
@@ -260,7 +260,7 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 				return
 			}
 		case target == qviews.QueryViewStatePreparing && state == qviews.QueryViewStateReady:
-			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, replicaSyncDeadline()) != nil {
+			if h.publisher.WaitReports(op.ctx, key, viewpb.QueryViewState_QueryViewStateReady, h.syncDeadline(op.command.View.IntoProto())) != nil {
 				return
 			}
 		case state == qviews.QueryViewStateUnrecoverable && (target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp):
@@ -314,6 +314,15 @@ func (h *writerViewControl) publishDownLocked(op *viewOperation) {
 
 func replicaSyncDeadline() time.Time {
 	return time.Now().Add(paramtable.Get().QueryViewCfg.ReplicaSyncTimeout.GetAsDurationByParse())
+}
+
+func (h *writerViewControl) syncDeadline(view *viewpb.QueryViewOfShard) time.Time {
+	cfg := &paramtable.Get().QueryViewCfg
+	timeout := cfg.ReplicaSyncTimeout.GetAsDurationByParse()
+	if h.readSide != nil && h.readSide.readViews != nil && h.readSide.readViews.IsNonEquivalentReplacement(view) {
+		timeout = cfg.NonEquivalentReplicaSyncTimeout.GetAsDurationByParse()
+	}
+	return time.Now().Add(timeout)
 }
 
 func (h *writerViewControl) confirm(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, deadline time.Time, v *viewpb.QueryViewOfShard) bool {
