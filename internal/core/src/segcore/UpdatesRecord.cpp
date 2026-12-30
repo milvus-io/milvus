@@ -72,8 +72,7 @@ struct FieldUpdates {
     size_t version_count = 0, failures = 0;
     unsigned consecutive_failures = 0;
     bool sorting = false;
-    std::optional<Timestamp> earliest_update_ts, latest_update_ts,
-        collected_through;
+    std::optional<Timestamp> earliest_update_ts, latest_update_ts;
     bool nullable = false, sorted_enabled = false, ordered = true;
 
     static UpdateValue
@@ -208,8 +207,7 @@ struct FieldUpdates {
                     continue;
                 }
             }
-            if (!collected_through || ts > *collected_through)
-                add.push_back(row);
+            add.push_back(row);
         }
         if (add.empty())
             return []() noexcept {};
@@ -484,10 +482,6 @@ Decode(const FieldMeta& meta, const proto::schema::UpdateLiteral& literal) {
 }  // namespace
 
 struct UpdatesRecord::Impl : std::enable_shared_from_this<Impl> {
-    std::mutex gc_mutex;
-    // Protected by gc_mutex. Repacking may widen timestamp deltas. Retry a
-    // losing candidate only when more of its versions have been superseded.
-    std::map<std::weak_ptr<const void>, size_t, std::owner_less<>> no_savings;
     Options options;
     std::shared_mutex mutex;
     std::atomic<size_t> scanned_entries{0};
@@ -497,7 +491,6 @@ struct UpdatesRecord::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<uint64_t> sorted_candidates{0}, raw_entries{0},
         corrected_queries{0};
     size_t row_count = 0;
-    std::optional<Timestamp> collected_through;
     struct Deferred {
         Timestamp timestamp;
         std::shared_ptr<const std::vector<int64_t>> offsets;
@@ -656,144 +649,9 @@ UpdatesRecord::UpdatesRecord(Options options)
     AssertInfo(options.sorted_batch_size > 0 &&
                    options.sorted_batch_size <= UINT32_MAX,
                "invalid sorted update part size");
-    AssertInfo(options.gc_min_redundancy_percent < 100,
-               "invalid update GC redundancy threshold");
     impl_->options = std::move(options);
 }
 UpdatesRecord::~UpdatesRecord() = default;
-
-void
-UpdatesRecord::GC(Timestamp safe_ts) {
-    std::lock_guard gc(impl_->gc_mutex);
-    // Only immutable parts are pinned. Appends and sort completions may keep
-    // extending the suffix while this snapshot is being examined.
-    decltype(impl_->fields) snapshot;
-    size_t rows;
-    {
-        std::unique_lock lock(impl_->mutex);
-        if (impl_->collected_through && safe_ts < *impl_->collected_through)
-            return;
-        rows = impl_->row_count;
-        impl_->collected_through = safe_ts;
-        for (auto& [id, log] : impl_->fields) {
-            const auto field = id;
-            std::visit(
-                [&](auto& typed) {
-                    typed.collected_through = safe_ts;
-                    if (!typed.ordered || typed.parts.empty())
-                        return;
-                    using Field = std::decay_t<decltype(typed)>;
-                    auto& copy = std::get<Field>(
-                        snapshot.try_emplace(field, std::in_place_type<Field>)
-                            .first->second);
-                    copy.sorted_enabled = typed.sorted_enabled;
-                    for (auto& part : typed.parts) {
-                        if (part->max_ts > safe_ts)
-                            break;
-                        copy.parts.push_back(part);
-                    }
-                },
-                log);
-        }
-    }
-
-    // One dense scratch mask per pass. Avoid unbounded allocation for
-    // extremely sparse segments with a large physical offset domain.
-    constexpr size_t max_scratch_bytes = 64 * 1024 * 1024;
-    if (snapshot.empty() || rows > max_scratch_bytes * 8)
-        return;
-    std::erase_if(impl_->no_savings,
-                  [](const auto& item) { return item.first.expired(); });
-    TargetBitmap seen(rows, false);
-    struct Candidate {
-        int64_t field;
-        size_t slot, kept;
-        double bytes, fraction;
-    };
-    std::optional<Candidate> best;
-    for (const auto& [id, log] : snapshot) {
-        const auto field = id;
-        seen.reset();
-        std::visit(
-            [&](const auto& typed) {
-                for (size_t i = typed.parts.size(); i-- > 0;) {
-                    const auto& p = *typed.parts[i];
-                    const size_t kept = p.coverage.AddToAndCountNew(seen);
-                    const size_t dropped = p.count - kept;
-                    if (100ULL * dropped <=
-                        impl_->options.gc_min_redundancy_percent *
-                            uint64_t(p.count))
-                        continue;
-                    if (auto failed = impl_->no_savings.find(typed.parts[i]);
-                        failed != impl_->no_savings.end() &&
-                        failed->second == kept)
-                        continue;
-                    const double fraction = double(dropped) / p.count;
-                    const double bytes = fraction * p.StructuralBytes();
-                    if (!best || bytes > best->bytes ||
-                        (bytes == best->bytes && fraction > best->fraction) ||
-                        (bytes == best->bytes && fraction == best->fraction &&
-                         field == best->field)) {
-                        best = Candidate{field, i, kept, bytes, fraction};
-                    }
-                }
-            },
-            log);
-    }
-    if (!best)
-        return;
-
-    std::visit(
-        [&](const auto& typed) {
-            using Field = std::decay_t<decltype(typed)>;
-            const size_t slot = best->slot;
-            const auto& old = typed.parts[slot];
-            typename Field::Result replacement;
-            if (best->kept) {
-                seen.reset();
-                for (size_t i = slot + 1; i < typed.parts.size(); ++i)
-                    typed.parts[i]->coverage.AddToAndCountNew(seen);
-                typename Field::Tail survivors;
-                survivors.row_count = rows;
-                survivors.cells.reserve(best->kept);
-                for (size_t i = 0; i < old->count; ++i) {
-                    const auto row = old->Offset(i);
-                    if ((i + 1 == old->count || old->Offset(i + 1) != row) &&
-                        !seen[row])
-                        survivors.Append(old->Read(i));
-                }
-                if (survivors.cells.size() != best->kept)
-                    return;
-                replacement = Field::Part::Build(
-                    survivors, typed.sorted_enabled, impl_->options.map_part);
-                if (!replacement)
-                    return;
-                if (replacement->StructuralBytes() >= old->StructuralBytes()) {
-                    impl_->no_savings[old] = best->kept;
-                    return;
-                }
-            }
-            std::unique_lock lock(impl_->mutex);
-            auto it = impl_->fields.find(best->field);
-            if (it == impl_->fields.end())
-                return;
-            auto* live = std::get_if<Field>(&it->second);
-            if (!live || !live->ordered ||
-                live->parts.size() < typed.parts.size() ||
-                !std::equal(typed.parts.begin() + slot,
-                            typed.parts.end(),
-                            live->parts.begin() + slot))
-                return;
-            // The snapshot owns the retired image until after unlock.
-            if (replacement)
-                live->parts[slot].swap(replacement);
-            else
-                live->parts.erase(live->parts.begin() + slot);
-            live->version_count -= old->count - best->kept;
-            live->earliest_update_ts = live->parts.front()->min_ts;
-        },
-        snapshot.at(best->field));
-}
 
 void
 UpdatesRecord::Grow(size_t rows) {

@@ -118,22 +118,6 @@ struct PartCoverage {
         return row >= first && row - first < bitmap.size() &&
                bitmap[row - first];
     }
-    // Count winners against newer parts, including NULL assignments.
-    size_t
-    AddToAndCountNew(TargetBitmap& seen) const {
-        if (!bitmap.empty()) {
-            auto span = seen.view(first, bitmap.size());
-            const auto before = span.count();
-            span |= bitmap.view();
-            return span.count() - before;
-        }
-        size_t added = 0;
-        for (auto row : offsets) {
-            added += !seen[row];
-            seen[row] = true;
-        }
-        return added;
-    }
     void
     Cover(TargetBitmap& hits,
           TargetBitmap& valid,
@@ -189,12 +173,6 @@ struct UpdatePart {
     std::shared_ptr<const uint8_t> mapped;
     std::vector<T> owners;
     PartCoverage coverage;
-
-    size_t
-    StructuralBytes() const {
-        return bytes + coverage.Bytes() + blocks.capacity() * sizeof(Block) +
-               owners.capacity() * sizeof(T);
-    }
     uint64_t sort_ns = 0, build_ns = 0;
 
     const uint8_t*

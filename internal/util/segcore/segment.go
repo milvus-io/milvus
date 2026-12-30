@@ -165,10 +165,9 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 
 // cSegmentImpl is a wrapper for cSegmentImplInterface.
 type cSegmentImpl struct {
-	// Release takes both guards. GC rebuilds may overlap Apply.
+	// Serialize ApplyUpdates with Release to protect the native pointer.
 	// Other operations still require the caller to pin the segment.
 	applyMu          sync.Mutex
-	gcMu             sync.Mutex
 	nextUpdateReport atomic.Int64
 	id               int64
 	ptr              C.CSegmentInterface
@@ -611,29 +610,10 @@ func (s *cSegmentImpl) reportUpdateStats(ctx context.Context, applied uint64) {
 		mlog.Uint64("updatedFields", uint64(stats.fields)), mlog.Uint64("versions", uint64(stats.versions)), mlog.Uint64("distinctFieldOffsets", uint64(stats.distinct_field_offsets)), mlog.Uint64("entryAndMembershipBytes", uint64(stats.entry_and_membership_bytes)), mlog.Uint64("reverseScans", uint64(stats.reverse_scans)), mlog.Uint64("reverseSelected", uint64(stats.reverse_selected)), mlog.Uint64("overlayBatches", uint64(stats.overlay_batches)), mlog.Uint64("dictionaryProbes", uint64(stats.dictionary_probes)))
 }
 
-// GCUpdates completes synchronously once it enters native code.
-func (s *cSegmentImpl) GCUpdates(ctx context.Context, safeTS uint64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.gcMu.Lock()
-	defer s.gcMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.ptr == nil {
-		return merr.WrapErrSegmentNotLoaded(s.id)
-	}
-	status := C.GCUpdates(s.ptr, C.uint64_t(safeTS))
-	return ConsumeCStatusIntoError(&status)
-}
-
 // Release releases the segment.
 func (s *cSegmentImpl) Release() {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	s.gcMu.Lock()
-	defer s.gcMu.Unlock()
 	if s.ptr != nil {
 		C.DeleteSegment(s.ptr)
 		s.ptr = nil

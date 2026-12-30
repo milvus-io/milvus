@@ -174,9 +174,6 @@ typedef struct CUpdateStoreStats {
 CStatus
 GetUpdateStoreStats(CSegmentInterface segment, CUpdateStoreStats* stats);
 
-CStatus
-GCUpdates(CSegmentInterface segment, uint64_t safe_ts);
-
 // Apply one routed mutation body to a pinned segment. The ID blob is schema.IDs;
 // each field ID has one serialized schema.UpdateLiteral. Input buffers are borrowed.
 CStatus

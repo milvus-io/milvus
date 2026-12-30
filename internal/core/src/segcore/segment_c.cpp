@@ -1990,18 +1990,6 @@ GetUpdateStoreStats(CSegmentInterface segment, CUpdateStoreStats* stats) {
 }
 
 CStatus
-GCUpdates(CSegmentInterface segment, uint64_t safe_ts) {
-    SCOPE_CGO_CALL_METRIC();
-    try {
-        AssertInfo(segment != nullptr, "GC requires a physical segment");
-        static_cast<milvus::segcore::SegmentInterface*>(segment)->GCUpdates(
-            safe_ts);
-        return milvus::SuccessCStatus();
-    }
-    CGO_CATCH_AND_RETURN_CSTATUS
-}
-
-CStatus
 ApplySegmentUpdates(CSegmentInterface segment,
                     uint64_t timestamp,
                     CProto ids_blob,

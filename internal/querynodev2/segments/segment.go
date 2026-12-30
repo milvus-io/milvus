@@ -1235,14 +1235,3 @@ func (s *LocalSegment) ApplyUpdates(ctx context.Context, ts uint64, body *messag
 	s.memSize.Store(-1)
 	return nil
 }
-func (s *LocalSegment) GCUpdates(ctx context.Context, ts uint64) error {
-	if err := s.PinIfNotReleased(); err != nil {
-		return err
-	}
-	defer s.Unpin()
-	if err := s.csegment.GCUpdates(ctx, ts); err != nil {
-		return err
-	}
-	s.memSize.Store(-1)
-	return nil
-}

@@ -119,10 +119,6 @@ func (s fakeCSegment) ApplyUpdates(_ context.Context, ts uint64, body *messagesp
 	return nil
 }
 
-func (fakeCSegment) GCUpdates(context.Context, uint64) error {
-	return nil
-}
-
 func (fakeCSegment) Load(context.Context) error {
 	return nil
 }

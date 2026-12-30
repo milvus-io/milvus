@@ -63,7 +63,6 @@ class UpdatesRecord {
         using MapPart = std::function<std::shared_ptr<const uint8_t>(
             const uint8_t*, size_t)>;
         MapPart map_part = {};
-        uint32_t gc_min_redundancy_percent = 40;
         // Optional clock injection for retry tests. The callback must be deferred.
         std::function<void(std::chrono::seconds, std::function<void()>)>
             defer_retry = {};
@@ -76,10 +75,6 @@ class UpdatesRecord {
     operator=(const UpdatesRecord&) = delete;
     void
     Grow(size_t rows);
-    // The caller protects reads and has completely applied the affected
-    // fields through safe_ts. Never advances the read admission floor itself.
-    void
-    GC(Timestamp safe_ts);
     // Register the complete sealed read schema and replay deferred fields.
     void
     ApplyPending(std::shared_ptr<const Schema> schema);
