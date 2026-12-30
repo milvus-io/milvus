@@ -350,7 +350,7 @@ TEST_P(GroupChunkTranslatorTest,
                   std::future_status::ready);
         const auto prefix = priority == LoadSchedulingPriority::Urgent &&
                                     storage::LoadCPUQoSEnabled()
-                                ? "SEGC_QREAD_"
+                                ? "SEGC_QSLOAD_"
                             : priority != LoadSchedulingPriority::Low
                                 ? "HIGH_SEGC_POOL"
                                 : "LOW_SEGC_POOL";

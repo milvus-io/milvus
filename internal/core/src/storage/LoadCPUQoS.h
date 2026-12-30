@@ -62,24 +62,15 @@ class ScopedPoolInitialization {
 bool
 LoadCPUQoSEnabled() noexcept;
 
-enum class LoadWorker { Shared, Background, Foreground };
+enum class LoadWorker { Background, Foreground };
 
 // Explicitly place new workers, including those spawned by a background task.
 std::shared_ptr<folly::ThreadFactory>
 WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role);
 
-// Shared pools wait and dequeue in the parent. Only the body of a
-// background task runs in the child, after Folly installs RequestContext.
-class ScopedLoadTask {
- public:
-    ScopedLoadTask();
-    ~ScopedLoadTask();
-    ScopedLoadTask(const ScopedLoadTask&) = delete;
-    ScopedLoadTask&
-    operator=(const ScopedLoadTask&) = delete;
-
- private:
-    bool restore_ = false;
-};
+// Idempotent on the worker. Also handles workers created before activation
+// and retries a failed initial placement on their next dequeue.
+void
+EnsureLoadWorkerPlacement(LoadWorker role) noexcept;
 
 }  // namespace milvus::storage

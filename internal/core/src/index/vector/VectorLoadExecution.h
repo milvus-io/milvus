@@ -79,7 +79,7 @@ CreateVectorSlot(LegacyIndexSource source,
                 // A priority queue cannot preempt a running background
                 // deserialization. Keep query reloads off a saturated MIDDLE.
                 executor = storage::ResolveLoadExecutor(
-                    storage::GetQueryEngineExecutor(), ctx);
+                    storage::GetQuerySyncExecutor(), ctx);
             } else {
                 executor = ThreadPools::GetMiddleLoadExecutor(ctx);
             }

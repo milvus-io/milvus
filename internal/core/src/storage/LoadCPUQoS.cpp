@@ -41,7 +41,6 @@
 #include <folly/Indestructible.h>
 #include <folly/executors/thread_factory/InitThreadFactory.h>
 #include "log/Log.h"
-#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #endif
 
@@ -61,8 +60,6 @@ struct Groups {
 std::atomic<const Groups*> active{nullptr};
 enum class Placement { Unknown, Parent, Child };
 thread_local Placement current = Placement::Unknown;
-thread_local LoadWorker worker = LoadWorker::Foreground;
-thread_local bool managed = false;
 
 std::optional<bool>
 ReadToken(const fs::path& path, std::string_view value) {
@@ -421,14 +418,8 @@ LoadCPUQoSEnabled() noexcept {
 std::shared_ptr<folly::ThreadFactory>
 WithLoadCPUQoS(std::shared_ptr<folly::ThreadFactory> factory, LoadWorker role) {
 #ifdef __linux__
-    // A colocated component may start storage workers before QueryNode.
-    // Remember the role at creation and check activation again per task.
     return std::make_shared<folly::InitThreadFactory>(
-        std::move(factory), [role] {
-            worker = role;
-            managed = true;
-            Place(role == LoadWorker::Background);
-        });
+        std::move(factory), [role] { EnsureLoadWorkerPlacement(role); });
 #else
     return factory;
 #endif
@@ -455,29 +446,12 @@ detail::ScopedPoolInitialization::~ScopedPoolInitialization() {
 #endif
 }
 
-ScopedLoadTask::ScopedLoadTask() {
+void
+EnsureLoadWorkerPlacement(LoadWorker role) noexcept {
 #ifdef __linux__
-    if (!LoadCPUQoSEnabled()) {
-        return;
-    }
-    if (!managed) {
-        return;
-    }
-    // Retry placement on the next task after any transient failure.
-    if (worker == LoadWorker::Shared) {
-        restore_ = !CurrentLoadIsUrgent();
-        Place(restore_);
-    } else {
-        Place(worker == LoadWorker::Background);
-    }
-#endif
-}
-
-ScopedLoadTask::~ScopedLoadTask() {
-#ifdef __linux__
-    if (restore_) {
-        Place(false);
-    }
+    Place(role == LoadWorker::Background);
+#else
+    (void)role;
 #endif
 }
 

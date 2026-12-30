@@ -39,6 +39,7 @@
 #include "storage/EntryStreamUtils.h"
 #include <future>
 #include <folly/coro/BlockingWait.h>
+#include <folly/coro/Task.h>
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
@@ -48,13 +49,11 @@ namespace milvus::storage {
 namespace {
 TEST(LoadCPUQoSTest, DisabledPreservesWorkerNames) {
     auto factory = std::make_shared<folly::NamedThreadFactory>("qos");
-    for (auto role : {LoadWorker::Shared, LoadWorker::Foreground}) {
+    for (auto role : {LoadWorker::Background, LoadWorker::Foreground}) {
         auto wrapped = WithLoadCPUQoS(factory, role);
         EXPECT_EQ(wrapped->getNamePrefix(), factory->getNamePrefix());
-        auto thread = wrapped->newThread([] {
-            ScopedLoadTask task;
-            EXPECT_FALSE(LoadCPUQoSEnabled());
-        });
+        auto thread =
+            wrapped->newThread([] { EXPECT_FALSE(LoadCPUQoSEnabled()); });
         thread.join();
     }
 }
@@ -190,6 +189,26 @@ TEST(LoadCPUQoSTest, Placement) {
         EXPECT_EQ(Membership(), parent);
         return;
     }
+    if (std::string_view(mode) == "single-worker") {
+        milvus::InitCpuNum(1);
+        ASSERT_TRUE(InitLoadCPUQoS("cpu.weight=10"));
+        ASSERT_EQ(GetQueryReadWorkerLimit(), 1);
+        auto run = []() -> folly::coro::Task<void> {
+            auto caller = std::this_thread::get_id();
+            auto read = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent);
+            auto engine = ResolveLoadExecutor(GetQuerySyncExecutor(),
+                                              LoadSchedulingPriority::Urgent);
+            auto worker = [] { return std::this_thread::get_id(); };
+            auto reader = co_await folly::via(read.get(), worker).semi();
+            auto loader = co_await folly::via(engine.get(), worker).semi();
+            EXPECT_NE(caller, reader);
+            EXPECT_EQ(reader, loader);
+            EXPECT_EQ(caller, worker());
+        };
+        folly::coro::blockingWait(folly::coro::co_withExecutor(
+            ResolveLoadExecutor({}, LoadSchedulingPriority::Urgent), run()));
+        return;
+    }
     const std::string requested(mode);
     const auto sep = requested.find('=');
     ASSERT_NE(sep, std::string::npos);
@@ -219,10 +238,7 @@ TEST(LoadCPUQoSTest, Placement) {
 
     // This opt-in test runs in an isolated process. Fail one migration
     // with EMFILE and check the same worker retries after recovery.
-    auto factory =
-        WithLoadCPUQoS(std::make_shared<folly::NamedThreadFactory>("qos_retry"),
-                       LoadWorker::Shared);
-    auto worker = factory->newThread([&] {
+    std::thread worker([&] {
         struct rlimit limit {};
         ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
         auto restore_limit = folly::makeGuard(
@@ -231,12 +247,12 @@ TEST(LoadCPUQoSTest, Placement) {
         exhausted.rlim_cur = 0;
         ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &exhausted), 0);
         {
-            ScopedLoadTask failed;
+            EnsureLoadWorkerPlacement(LoadWorker::Background);
             ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limit), 0);
             EXPECT_EQ(Membership(), parent);
         }
         {
-            ScopedLoadTask retry;
+            EnsureLoadWorkerPlacement(LoadWorker::Background);
             EXPECT_EQ(Membership(), child);
             std::thread inherited([&] {
                 EXPECT_EQ(Membership(), child);
@@ -256,7 +272,8 @@ TEST(LoadCPUQoSTest, Placement) {
             }
             EXPECT_EQ(Membership(), child);
         }
-        EXPECT_EQ(Membership(), parent);
+        EnsureLoadWorkerPlacement(LoadWorker::Background);
+        EXPECT_EQ(Membership(), child);
     });
     worker.join();
 
@@ -358,10 +375,10 @@ TEST(LoadCPUQoSTest, Placement) {
         std::getline(comm, name);
         return name;
     };
-    // Saturating every native engine worker must leave both the field
-    // continuation and its leaf read runnable in the parent.
+    // A saturated QSLOAD queues subsequent reads, but must not hold
+    // QALOAD continuations. One worker can then service both task types.
     {
-        auto engine = ResolveLoadExecutor(GetQueryEngineExecutor(),
+        auto engine = ResolveLoadExecutor(GetQuerySyncExecutor(),
                                           LoadSchedulingPriority::Urgent);
         std::promise<void> release, release_one;
         auto first_released = release_one.get_future().share();
@@ -379,7 +396,7 @@ TEST(LoadCPUQoSTest, Placement) {
         for (auto& ready : started) {
             blocked.push_back(folly::via(engine.get(), [&, signal = &ready] {
                 EXPECT_EQ(Membership(), parent);
-                EXPECT_TRUE(worker_name().starts_with("SEGC_QENGINE_"));
+                EXPECT_TRUE(worker_name().starts_with("SEGC_QSLOAD_"));
                 signal->set_value();
                 (signal == &started.front() ? first_released : released).wait();
             }));
@@ -388,17 +405,14 @@ TEST(LoadCPUQoSTest, Placement) {
             ASSERT_EQ(ready.get_future().wait_for(std::chrono::seconds(3)),
                       std::future_status::ready);
         }
-        auto field = folly::via(urgent.get(), [] {
-            auto reader = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent);
-            return folly::via(reader.get(), &Membership);
-        });
+        auto field = folly::via(urgent.get(), &Membership);
         ASSERT_TRUE(field.wait(std::chrono::seconds(3)).isReady());
         EXPECT_EQ(std::move(field).get(), parent);
 
         // Free one worker only, so completion order reflects dequeue order.
         auto order = std::make_shared<std::atomic<int>>(0);
         auto submit = [&](uint64_t sequence) {
-            auto exec = ResolveLoadExecutor(GetQueryEngineExecutor(),
+            auto exec = ResolveLoadExecutor(GetQuerySyncExecutor(),
                                             LoadSchedulingPriority::Urgent,
                                             sequence);
             return folly::via(exec.get(),
@@ -406,8 +420,13 @@ TEST(LoadCPUQoSTest, Placement) {
         };
         auto newer = submit(20);
         auto older = submit(10);
+        auto reader = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent);
+        auto read = folly::via(reader.get(), &Membership);
+        EXPECT_FALSE(read.isReady());
         release_one.set_value();
         first_done = true;
+        ASSERT_TRUE(read.wait(std::chrono::seconds(3)).isReady());
+        EXPECT_EQ(std::move(read).get(), parent);
         ASSERT_TRUE(older.wait(std::chrono::seconds(3)).isReady());
         ASSERT_TRUE(newer.wait(std::chrono::seconds(3)).isReady());
         EXPECT_EQ(std::move(older).get(), 0);
@@ -426,16 +445,40 @@ TEST(LoadCPUQoSTest, Placement) {
         EXPECT_EQ(folly::via(bound.get(), &Membership).get(), parent);
         EXPECT_TRUE(folly::via(bound.get(), worker_name)
                         .get()
-                        .starts_with("SEGC_QREAD_"));
+                        .starts_with("SEGC_QSLOAD_"));
         EXPECT_EQ(
             folly::via(bound.get(), [] { return getpriority(PRIO_PROCESS, 0); })
                 .get(),
             nice);
-        auto shared = ResolveLoadExecutor(folly::getKeepAliveToken(&pool),
+        auto routed = ResolveLoadExecutor(folly::getKeepAliveToken(&pool),
                                           LoadSchedulingPriority::Urgent);
-        EXPECT_EQ(folly::via(shared.get(), &Membership).get(), parent);
+        EXPECT_TRUE(folly::via(routed.get(), worker_name)
+                        .get()
+                        .starts_with("SEGC_QSLOAD_"));
         EXPECT_EQ(folly::via(&pool, &Membership).get(), child);
     }
+    // Check the worker after the callable returns, when per-task placement
+    // would have moved it back to the parent.
+    struct AfterTask final : folly::ThreadPoolExecutor::TaskObserver {
+        std::promise<std::string> group;
+        std::atomic_flag observed{};
+        void
+        taskProcessed(
+            const folly::ThreadPoolExecutor::ProcessedTaskInfo&) noexcept
+            override {
+            if (!observed.test_and_set()) {
+                group.set_value(Membership());
+            }
+        }
+    };
+    auto observer = std::make_unique<AfterTask>();
+    auto observed = observer->group.get_future();
+    auto& background = ThreadPools::GetExecutor(LOW);
+    background.addTaskObserver(std::move(observer));
+    folly::via(&background, [] {}).get();
+    ASSERT_EQ(observed.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    EXPECT_EQ(observed.get(), child);
     auto& io = LocalFileIOPool::GetInstance();
     folly::via(high.get(), [&] { io.Configure(1); }).get();
     EXPECT_EQ(folly::via(io.GetExecutor(), &Membership).get(), parent);

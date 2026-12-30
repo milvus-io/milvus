@@ -36,12 +36,10 @@ SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
 bool
 InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit);
 
+// Blocking foreground reads and native index loads share this pool.
+// Do not synchronously wait for another task on the same pool.
 folly::Executor::KeepAlive<>
-GetQueryReadExecutor();
-
-// Blocking Knowhere work must not occupy query continuations or leaf I/O.
-folly::Executor::KeepAlive<>
-GetQueryEngineExecutor();
+GetQuerySyncExecutor();
 
 // Count query reads with synchronous workers, even in async V2 loads.
 size_t

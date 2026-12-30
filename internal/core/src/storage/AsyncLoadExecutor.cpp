@@ -54,11 +54,8 @@ struct DefaultExecutorState {
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
     // Published together with the pools by LoadCPUQoSEnabled's release/acquire.
     size_t query_threads = 0;
-    size_t read_threads = 0;
-    std::unique_ptr<folly::CPUThreadPoolExecutor> query_read;
-    // Match the bounded foreground I/O width, independently of the
-    // callback and slice counts used for stream scratch estimates.
-    std::unique_ptr<folly::CPUThreadPoolExecutor> query_engine;
+    size_t sync_threads = 0;
+    std::unique_ptr<folly::CPUThreadPoolExecutor> query_sync;
     // Pools are never replaced. Rebinding does not need the resize lock.
     std::atomic<folly::Executor*> background_id{nullptr};
     std::optional<std::array<size_t, 3>> latest_weights;
@@ -124,17 +121,15 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
     // A colocated component can touch the background state before InitCpuNum.
     const auto query_threads =
         static_cast<size_t>(std::max(1, milvus::CPU_NUM));
-    const auto read_threads = std::min<size_t>(query_threads, 4);
+    const auto sync_threads = std::min<size_t>(query_threads, 4);
     auto query = MakeLoadPriorityExecutor(
         {query_threads, query_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"));
-    auto reads = std::make_unique<folly::CPUThreadPoolExecutor>(
-        std::pair{read_threads, read_threads},
-        std::make_shared<folly::NamedThreadFactory>("SEGC_QREAD_"));
-    // Preserve MIDDLE's sequence ordering, and FIFO when disabled.
-    auto engines = MakeLoadPriorityExecutor(
-        {read_threads, read_threads},
-        std::make_shared<folly::NamedThreadFactory>("SEGC_QENGINE_"),
+    // The same workers run synchronous reads and Knowhere operations.
+    // Preserve sequence ordering for queued reloads, and FIFO when disabled.
+    auto sync = MakeLoadPriorityExecutor(
+        {sync_threads, sync_threads},
+        std::make_shared<folly::NamedThreadFactory>("SEGC_QSLOAD_"),
         1);
     // Construction and destruction can block. Synchronize only the
     // final weight update and publication with background pool changes.
@@ -146,27 +141,20 @@ InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit) {
         return false;
     }
     state.query_threads = query_threads;
-    state.read_threads = read_threads;
-    state.query_engine = std::move(engines);
-    state.query_read = std::move(reads);
+    state.sync_threads = sync_threads;
+    state.query_sync = std::move(sync);
     state.query_load = std::move(query);
     return true;
 }
 
 folly::Executor::KeepAlive<>
-GetQueryReadExecutor() {
-    return folly::getKeepAliveToken(GetDefaultExecutorState().query_read.get());
-}
-
-folly::Executor::KeepAlive<>
-GetQueryEngineExecutor() {
-    return folly::getKeepAliveToken(
-        GetDefaultExecutorState().query_engine.get());
+GetQuerySyncExecutor() {
+    return folly::getKeepAliveToken(GetDefaultExecutorState().query_sync.get());
 }
 
 size_t
 GetQueryReadWorkerLimit() {
-    return LoadCPUQoSEnabled() ? GetDefaultExecutorState().read_threads : 0;
+    return LoadCPUQoSEnabled() ? GetDefaultExecutorState().sync_threads : 0;
 }
 
 size_t

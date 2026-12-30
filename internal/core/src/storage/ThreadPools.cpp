@@ -253,7 +253,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     ExecutorPtr pool(
         priority == MIDDLE
             ? storage::MakeLoadPriorityExecutor(
-                  threads, factory, 1, storage::LoadWorker::Shared)
+                  threads, factory, 1, storage::LoadWorker::Background)
                   .release()
             : storage::MakeLoadFIFOExecutor(threads, factory).release(),
         ExecutorDeleter{});
@@ -283,7 +283,13 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
         std::chrono::seconds(2));
     sampler->start();
     pool.get_deleter().metrics_sampler = std::move(sampler);
-    return *thread_pool_map.emplace(priority, std::move(pool)).first->second;
+    auto& created =
+        *thread_pool_map.emplace(priority, std::move(pool)).first->second;
+    LOG_WARN(
+        "Storage thread pool {} ({}) will be deprecated in a future release",
+        name,
+        priority);
+    return created;
 }
 
 folly::Executor::KeepAlive<>

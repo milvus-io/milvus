@@ -51,11 +51,8 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
 MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
                      std::shared_ptr<folly::ThreadFactory> thread_factory);
 
-bool
-CurrentLoadIsUrgent();
-
-// Preserve the runtime priority on direct HIGH/LOW submissions. Leave
-// the raw queue and its submission behavior unchanged when QoS is off.
+// Route urgent reads to QSLOAD before submission. Other reads use the
+// requested storage pool without any per-task cgroup transitions.
 [[nodiscard]] folly::Executor::KeepAlive<>
 BindLoadWorker(ThreadPoolPriority fallback,
                LoadSchedulingPriority priority,

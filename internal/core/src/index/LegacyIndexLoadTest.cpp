@@ -490,7 +490,7 @@ TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
         Size(const std::string&) override {
             ++calls;
             EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "SEGC_QREAD_"));
+                "SEGC_QSLOAD_"));
             throw std::bad_alloc();
         }
         std::atomic<size_t> calls{0};
@@ -571,7 +571,7 @@ TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
     manager->whole_reads = 0;
     manager->after_read = [parent, membership](const auto&) {
         EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "SEGC_QREAD_"));
+            "SEGC_QSLOAD_"));
         EXPECT_EQ(membership(), parent);
     };
     auto reader = index->CreateReader(&query);
@@ -1997,7 +1997,7 @@ TEST(VectorLoadExecutionTest, UrgentReloadBypassesBusyMiddle) {
                      [&] { slot->PinAllCells(&query).get(); });
     ASSERT_EQ(pin.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_THROW(pin.get(), std::runtime_error);
-    EXPECT_TRUE(name.starts_with("SEGC_QENGINE_")) << name;
+    EXPECT_TRUE(name.starts_with("SEGC_QSLOAD_")) << name;
 }
 
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
