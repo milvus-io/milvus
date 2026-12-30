@@ -75,7 +75,7 @@ def continuous(values, p, timestamp):
     return math.floor(value + Fraction(1, 2)) if timestamp else float(value)
 
 
-def check_estimate(values, actual, p, buckets):
+def check_estimate(values, actual, p, buckets, segment_counts=None):
     """Check the distance from the target rank to the estimate's full run of duplicates."""
     n = len(values)
     k = max(1, math.ceil(p * n))
@@ -84,10 +84,14 @@ def check_estimate(values, actual, p, buckets):
     if p in (0, 1):
         assert actual == values[k - 1]
         return
-    # Each bucket maximum accounts for one known sample. Across any layout the
-    # underestimate is strictly less than n / buckets ranks. Compare as integers.
+    # Each nonempty segment contributes ceil(size / buckets) - 1 ranks.
+    # Treating an unknown layout as one segment gives the general error < n / buckets.
+    if segment_counts is None:
+        segment_counts = [n]
+    assert sum(segment_counts) == n, (segment_counts, n)
+    delta = sum((size - 1) // buckets for size in segment_counts)
     error = max(0, k - hi)
-    assert lo <= k and error * buckets < n, (actual, n, k, (lo, hi), error, buckets)
+    assert lo <= k and error <= delta, (actual, n, k, (lo, hi), error, delta, buckets, segment_counts)
 
 
 def check_groups(
@@ -99,6 +103,7 @@ def check_groups(
     ordered_keys=None,
     timezone="UTC",
     default_buckets=1024,
+    segment_by_pk=None,
 ):
     """Build the expected population from the fixture, before removing column-specific NULLs."""
 
@@ -147,7 +152,10 @@ def check_groups(
                 expected = None
             elif fn == "approx_percentile":
                 assert v is not None, (group, expr)
-                check_estimate(values, v, float(params[0]), overrides.get(field, default_buckets))
+                counts = None
+                if segment_by_pk is not None:
+                    counts = Counter(segment_by_pk[r["id"]] for r in members if r[field] is not None).values()
+                check_estimate(values, v, float(params[0]), overrides.get(field, default_buckets), counts)
                 continue
             elif fn == "percentile_disc":
                 expected = values[max(1, math.ceil(float(params[0]) * len(values))) - 1]
@@ -274,6 +282,7 @@ class _PercentileBase(TestMilvusClientV2Base):
         where="",
         ordered_keys=None,
         default_buckets=1024,
+        segment_by_pk=None,
         **kwargs,
     ):
         result = self.query(
@@ -293,6 +302,7 @@ class _PercentileBase(TestMilvusClientV2Base):
             ordered_keys=ordered_keys,
             timezone=kwargs.get("timezone", "UTC"),
             default_buckets=default_buckets,
+            segment_by_pk=segment_by_pk,
         )
         return result
 
@@ -410,6 +420,10 @@ class TestPercentileQuery(_PercentileBase):
                 assert index["index_type"] == "INVERTED" and index["indexed_rows"] == len(rows), index
             self._raw(client, name, selected, where=where)
             self._check(client, name, selected, [*COUNTS, *percentiles(ps=("0", ".5", "1"))], where=where)
+            # All 1024 valid samples fit in the default summary. Force a filtered rescan for the exact medians.
+            coarse = "approx_percentile(x,.5,1)"
+            result = self._check(client, name, selected, [*COUNTS, *P50[:2], coarse], where=where)[0]
+            assert result[coarse] == 5
 
     @pytest.mark.tags(CaseLabel.L1)
     @STATES
@@ -518,13 +532,13 @@ class TestPercentileQuery(_PercentileBase):
 
 
 class TestPercentileLifecycle(_PercentileBase):
-    def _checkpoint(self, client, name, live):
+    def _checkpoint(self, client, name, live, *, segment_by_pk=None):
         rows = list(live.values())
         self._raw(client, name, rows)
+        selected = [r for r in rows if r["x"] is not None and r["x"] >= 30]
         for groups in ([], ["service"]):
-            self._check(client, name, rows, STATS, groups)
-            selected = [r for r in rows if r["x"] is not None and r["x"] >= 30]
-            self._check(client, name, selected, STATS, groups, where="x >= 30")
+            self._check(client, name, rows, STATS, groups, segment_by_pk=segment_by_pk)
+            self._check(client, name, selected, STATS, groups, where="x >= 30", segment_by_pk=segment_by_pk)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_mutations(self):
@@ -565,21 +579,26 @@ class TestPercentileLifecycle(_PercentileBase):
     def test_compaction(self):
         """11. Catch stale versions on a warm read and after loading the verified merge output."""
         client, name = self._create()
-        live = {}
+        batches = []
         for start in range(0, 9600, 3200):
             rows = [row(i, i, "AB"[i % 2]) for i in range(start, start + 3200)]
             self.insert(client, name, rows)
             self.flush(client, name)
-            live.update({r["id"]: r for r in rows})
+            batches.append(rows)
         updates = [row(4799, -1, "A"), row(4800, 10000, "B")]
         self.upsert(client, name, updates)
-        live.update({r["id"]: r for r in updates})
+        batches.append(updates)
+        # Each flush produces one segment. An upsert moves the live PK to the last batch.
+        live = {r["id"]: r for rows in batches for r in rows}
+        segment_by_pk = {r["id"]: i for i, rows in enumerate(batches) for r in rows}
+        sizes = [len(rows) for rows in batches]
         removed = [0, 1, 3199, 3200, 4801]
         client.delete(name, ids=removed)
         for pk in removed:
             del live[pk]
         self._seal(client, name)
-        self._checkpoint(client, name, live)
+        self._layout(client, name, sizes)
+        self._checkpoint(client, name, live, segment_by_pk=segment_by_pk)
 
         # Auto-compaction is disabled. Distribute the flushed upsert and delete
         # tombstones before waiting for a stable set of eligible L1 merge inputs.
@@ -589,7 +608,8 @@ class TestPercentileLifecycle(_PercentileBase):
             client, name, minimum_segment_count=3, timeout=180, index_name="vector"
         )
         sources = {s.segment_id for s in before}
-        self._checkpoint(client, name, live)
+        self._layout(client, name, sizes)
+        self._checkpoint(client, name, live, segment_by_pk=segment_by_pk)
         compaction_id = self.compact(client, name)[0]
         self._checkpoint(client, name, live)
         self.wait_for_compaction_ready(client, compaction_id, timeout=180)
@@ -753,6 +773,15 @@ class TestPercentileBoundaries(_PercentileBase):
                 assert sequence == sorted(sequence)
             for field in fields:
                 assert self._check(client, name, rows, [field])[0][field] == combined[field]
+
+            # P49–P51 share [41, 61], P25 touches it at 41 and P95 needs a separate [81, 101].
+            exact = [f"{fn}(x,{p})" for p in (".25", ".49", ".5", ".51", ".95") for fn in FUNCTIONS[:2]]
+            coarse = "approx_percentile(x,.5,5)"
+            rescan = [*exact, coarse]
+            for projection in (rescan, rescan[::-1]):
+                result = self._check(client, name, rows, projection)[0]
+                assert result[coarse] == 41
+                assert [result[f] for f in exact] == [combined[f] for f in exact]
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_binary64_positions(self):
@@ -1255,11 +1284,14 @@ class TestPercentileConfiguration(_PercentileBase):
         self._raw(client, name, rows if sealed else [], chunk_size=chunk_size, ignore_growing=True)
         coarse = "approx_percentile(x,.5,1)"
         fine = "approx_percentile(x,.5,65536)"
-        self._check(client, name, rows, [coarse])
-        self._check(client, name, rows[:16], [*P50[:2], coarse], where="id <= 16")
+        estimate = self._check(client, name, rows, [coarse])[0][coarse]
+        assert estimate == 1
+        assert self._check(client, name, rows[:16], [*P50[:2], coarse], where="id <= 16")[0][coarse] == estimate
         for fields, candidates in [([fine], False), ([*P50[:2], coarse], True)]:
             if not small_limit:
-                self._check(client, name, rows, fields)
+                result = self._check(client, name, rows, fields)[0]
+                if candidates:
+                    assert result[coarse] == estimate
                 continue
             with pytest.raises(MilvusException) as exc:
                 client.query(name, filter="", output_fields=fields, consistency_level="Strong")
