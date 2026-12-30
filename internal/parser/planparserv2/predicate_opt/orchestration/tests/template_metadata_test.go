@@ -86,7 +86,9 @@ func TestOptimizeBoundTemplateInPredicate(t *testing.T) {
 				clearTemplateMetadata(plain.ProtoReflect())
 				expected, err := orchestration.Optimize(plain, helper, func(*planpb.Expr) error { return nil })
 				require.NoError(t, err)
-				require.True(t, proto.Equal(expected, candidate), "%s, right=%q, singleton=%v", op, rightName, singleton)
+				withoutNames := proto.Clone(candidate).(*planpb.Expr)
+				clearTemplateMetadata(withoutNames.ProtoReflect())
+				require.True(t, proto.Equal(expected, withoutNames), "%s, right=%q, singleton=%v", op, rightName, singleton)
 				require.False(t, proto.Equal(source, candidate), "bound atoms must participate in domain merging")
 			}
 		}

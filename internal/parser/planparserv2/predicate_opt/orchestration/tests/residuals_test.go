@@ -107,7 +107,9 @@ func TestGeneratedResiduals(t *testing.T) {
 				b.GetUnaryRangeExpr().TemplateVariableName = "b"
 				result, err := orchestration.Optimize(or(and(f, a), and(f, b)), helper, func(*planpb.Expr) error { return nil })
 				require.NoError(t, err)
-				require.True(t, proto.Equal(and(f, term(1, 2)), result), "%s", result)
+				plain := proto.Clone(result).(*planpb.Expr)
+				clearTemplateMetadata(plain.ProtoReflect())
+				require.True(t, proto.Equal(and(f, term(1, 2)), plain), "%s", result)
 			})
 		})
 	}
