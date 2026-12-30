@@ -2158,6 +2158,7 @@ TEST_F(IndexEntryEncryptedV3Test, ForegroundPositionedReadWindow) {
         GTEST_SKIP();
     }
     milvus::InitCpuNum(2);
+    milvus::SetHighPriorityThreadCoreCoefficient(1.0f);
     InitializeQueryLoadExecutors();
     ASSERT_EQ(GetQueryReadWorkerLimit(), 2);
     IndexEntryStreamConfigGuard restore;

@@ -130,6 +130,10 @@ class ThreadPools {
     static void
     ResizeThreadPool(ThreadPoolPriority priority, float ratio);
 
+    // Match an existing HIGH pool or its configured size before first use.
+    static size_t
+    GetHighWorkerLimit();
+
     static int64_t
     GetLoadExecutorWorkers();
 

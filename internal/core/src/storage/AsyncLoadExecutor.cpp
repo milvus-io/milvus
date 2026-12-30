@@ -55,7 +55,6 @@ struct DefaultExecutorState {
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_load;
     // Immutable once the query pools are published.
     size_t query_threads = 0;
-    size_t sync_threads = 0;
     std::unique_ptr<folly::CPUThreadPoolExecutor> query_sync;
     // Pools are never replaced. Rebinding does not need the resize lock.
     std::atomic<folly::Executor*> background_id{nullptr};
@@ -134,7 +133,9 @@ InitializeQueryLoadExecutors() {
     // A colocated component can touch the background state before InitCpuNum.
     const auto query_threads =
         static_cast<size_t>(std::max(1, milvus::CPU_NUM));
-    const auto sync_threads = std::min<size_t>(query_threads, 4);
+    // Urgent leaf reads used HIGH before the split. The separate pool
+    // keeps that concurrency, independent of the MIDDLE coordinators.
+    const auto sync_threads = ThreadPools::GetHighWorkerLimit();
     auto query = MakeLoadPriorityExecutor(
         {query_threads, query_threads},
         std::make_shared<folly::NamedThreadFactory>("SEGC_QALOAD_"));
@@ -153,7 +154,6 @@ InitializeQueryLoadExecutors() {
         return;
     }
     state.query_threads = query_threads;
-    state.sync_threads = sync_threads;
     state.query_sync = std::move(sync);
     state.query_load = std::move(query);
     query_pools_ready.store(true, std::memory_order_release);
@@ -166,8 +166,16 @@ GetQuerySyncExecutor() {
 
 size_t
 GetQueryReadWorkerLimit() {
-    return QueryLoadExecutorsEnabled() ? GetDefaultExecutorState().sync_threads
-                                       : 0;
+    return QueryLoadExecutorsEnabled()
+               ? GetDefaultExecutorState().query_sync->numThreads()
+               : 0;
+}
+
+void
+ResizeQueryReadWorkers(size_t threads) {
+    // ThreadPools serializes this with HIGH resizes. Do not hold the
+    // executor state mutex while waiting for a worker to finish.
+    ResizeFixedLoadExecutor(*GetDefaultExecutorState().query_sync, threads);
 }
 
 size_t
