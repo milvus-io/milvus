@@ -365,6 +365,9 @@ then registers its Milvus storage path. The operator settings
 `function.analyzer.sudachi.download_urls` and `function.analyzer.kiwi.download_urls`
 select HTTPS mirrors for the shipped versions. Operators can add a compatible
 [version in milvus.yaml](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md#add-a-compatible-dictionary-version).
+Set `function.analyzer.enable_dictionary_download` to `false` to disable
+HTTP(S) downloads during registration and native Lindera initialization.
+Pre-staged archives and reads from Milvus storage remain available.
 Preserve each version's unique filename and digest while its schemas exist.
 An administrator can also register that filename from the FileResource
 source root. RunAnalyzer and BM25 use the existing FileResource bindings

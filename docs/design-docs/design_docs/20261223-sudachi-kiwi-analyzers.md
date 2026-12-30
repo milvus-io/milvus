@@ -502,6 +502,21 @@ settings with the registration service. Set each dictionary's list separately.
 
 ### Offline and custom installations
 
+To disable automatic dictionary downloads, set this on all Milvus nodes.
+
+```yaml
+function:
+  analyzer:
+    enable_dictionary_download: false
+```
+
+The default is `true`. With downloads disabled, RootCoord can still register
+a pre-staged release or a server-side file. If the archive is missing,
+registration fails before contacting a mirror. Lindera can still use a
+local, embedded or registered dictionary. Nodes continue to read registered
+resources from Milvus storage. Changing this setting does not cancel a
+download already in progress.
+
 For an air-gapped cluster, put the exact archive under the permitted
 FileResource source directory and register that path using the normal
 `add_file_resource` API. Keep the filename shown above. Alternatively,

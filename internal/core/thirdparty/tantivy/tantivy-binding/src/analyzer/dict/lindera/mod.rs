@@ -63,6 +63,30 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "analyzer-remote-tls")]
+    #[test]
+    #[ignore = "changes the process-wide download policy, run separately"]
+    fn disabled_download_allows_preinstalled_dictionary() {
+        use crate::analyzer::options::set_options;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = Dictionaries::new();
+        let load = || {
+            cache.load_from_kind(
+                &DictionaryKind::IPADIC,
+                root.path().to_str().unwrap().into(),
+                vec!["https://mirror.invalid/ipadic".into()],
+            )
+        };
+        set_options(&r#"{"enable_dictionary_download":false}"#.to_string()).unwrap();
+        let _restore = scopeguard::guard((), |_| {
+            set_options(&r#"{"enable_dictionary_download":true}"#.to_string()).unwrap();
+        });
+        assert!(matches!(load(), Err(e) if e.to_string().contains("download disabled")));
+        fixture(root.path());
+        assert!(load().is_ok());
+    }
+
     #[test]
     fn test_dictionary_cache_concurrent_and_identity() {
         let cache = Arc::new(Dictionaries::new());

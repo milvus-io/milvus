@@ -378,9 +378,12 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	defer params.Reset(aliasKey)
 	previousPolicy := params.FunctionCfg.AnalyzerOnError.SwapTempValue("empty")
 	defer params.FunctionCfg.AnalyzerOnError.SwapTempValue(previousPolicy)
+	previousDownload := params.FunctionCfg.EnableDictionaryDownload.SwapTempValue("false")
+	defer params.FunctionCfg.EnableDictionaryDownload.SwapTempValue(previousDownload)
 
 	options, err := BuildRuntimeOptions()
 	require.NoError(t, err)
+	require.Equal(t, false, options["enable_dictionary_download"])
 	require.Empty(t, options["dictionary_versions"])
 	assert.Equal(t, "empty", options["on_error"])
 	assert.Equal(t, params.TLSAllowedPath.GetValue(), options["tls_allowed_path"])

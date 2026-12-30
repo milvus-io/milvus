@@ -87,13 +87,14 @@ func BuildRuntimeOptions() (map[string]any, error) {
 		archives[version.Filename] = version.Metadata
 	}
 	return map[string]any{
-		"dictionary_versions": archives,
-		LinderaDictURLKey:     dictconfig.LinderaDownloadURLs(cfg),
-		DefaultDictPathKey:    cfg.FunctionCfg.LocalResourcePath.GetValue(),
-		"tls_allowed_path":    cfg.TLSAllowedPath.GetValue(),
-		"max_dict_size":       cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
-		"on_error":            cfg.FunctionCfg.AnalyzerOnError.GetValue(),
-		ResourcePathKey:       pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
+		"enable_dictionary_download": cfg.FunctionCfg.EnableDictionaryDownload.GetAsBool(),
+		"dictionary_versions":        archives,
+		LinderaDictURLKey:            dictconfig.LinderaDownloadURLs(cfg),
+		DefaultDictPathKey:           cfg.FunctionCfg.LocalResourcePath.GetValue(),
+		"tls_allowed_path":           cfg.TLSAllowedPath.GetValue(),
+		"max_dict_size":              cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
+		"on_error":                   cfg.FunctionCfg.AnalyzerOnError.GetValue(),
+		ResourcePathKey:              pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
 	}, nil
 }
 

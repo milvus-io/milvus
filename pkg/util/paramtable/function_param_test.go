@@ -201,6 +201,11 @@ func TestAnalyzerDownloadURLs(t *testing.T) {
 	t.Cleanup(base.Manager().Close)
 	var cfg functionConfig
 	cfg.init(base, defaultLocalStoragePath)
+	require.True(t, cfg.EnableDictionaryDownload.GetAsBool())
+	require.NoError(t, base.Save(cfg.EnableDictionaryDownload.Key, "false"))
+	require.False(t, cfg.EnableDictionaryDownload.GetAsBool())
+	require.NoError(t, base.Reset(cfg.EnableDictionaryDownload.Key))
+	require.True(t, cfg.EnableDictionaryDownload.GetAsBool())
 	require.Equal(t, []string{"https://a.test/core.zip", "https://b.test/core.zip"}, cfg.SudachiDownloadURLs.GetAsStrings())
 	kiwiDefault := []string{cfg.KiwiDownloadURLs.DefaultValue}
 	require.NotEmpty(t, cfg.KiwiDownloadURLs.DefaultValue)

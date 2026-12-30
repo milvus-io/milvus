@@ -43,6 +43,7 @@ type functionConfig struct {
 	LocalResourcePath             ParamItem  `refreshable:"false"`
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	AnalyzerOnError               ParamItem  `refreshable:"true"`
+	EnableDictionaryDownload      ParamItem  `refreshable:"true"`
 	DictionaryVersions            ParamItem  `refreshable:"true"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	SudachiDownloadURLs           ParamItem  `refreshable:"true"`
@@ -369,6 +370,15 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		Export:       true,
 	}
 	p.AnalyzerOnError.Init(base.mgr)
+
+	p.EnableDictionaryDownload = ParamItem{
+		Key:          "function.analyzer.enable_dictionary_download",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "Allow HTTP(S) dictionary downloads during FileResource registration and Lindera initialization. Disable to use only pre-staged archives and local dictionaries.",
+		Export:       true,
+	}
+	p.EnableDictionaryDownload.Init(base.mgr)
 
 	p.DictionaryVersions = ParamItem{
 		Key:          "function.analyzer.dictionary_versions",

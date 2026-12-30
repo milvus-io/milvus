@@ -145,12 +145,27 @@ func TestConfiguredDictionaryRegistration(t *testing.T) {
 	}))
 	require.ErrorContains(t, err, "checksum mismatch")
 	require.NoFileExists(t, path)
-	require.NoError(t, source.prepare(t.Context(), 4, builtinTransport(func(req *http.Request) (*http.Response, error) {
+	var calls atomic.Int32
+	transport := builtinTransport(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
 		if req.URL.String() != "http://mirror.test/model.tgz" {
 			return nil, fmt.Errorf("unexpected mirror")
 		}
 		return builtinResponse("data"), nil
-	})))
+	})
+	downloadKey := cfg.FunctionCfg.EnableDictionaryDownload.Key
+	defer cfg.Reset(downloadKey)
+	require.NoError(t, cfg.Save(downloadKey, "false"))
+	require.ErrorContains(t, source.prepare(t.Context(), 4, transport), "disabled")
+	require.NoFileExists(t, path)
+	require.NoError(t, os.WriteFile(path, []byte("data"), 0o600))
+	require.NoError(t, source.prepare(t.Context(), 4, transport))
+	require.Zero(t, calls.Load())
+
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, cfg.Save(downloadKey, "true"))
+	require.NoError(t, source.prepare(t.Context(), 4, transport))
+	require.EqualValues(t, 1, calls.Load())
 	require.FileExists(t, path)
 }
 

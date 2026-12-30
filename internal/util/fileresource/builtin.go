@@ -157,6 +157,9 @@ func (b *BuiltinSource) install(ctx context.Context, transport http.RoundTripper
 	if ok, err := b.checkStored(ctx); err != nil || ok {
 		return err
 	}
+	if !paramtable.Get().FunctionCfg.EnableDictionaryDownload.GetAsBool() {
+		return merr.WrapErrParameterInvalidMsg("dictionary downloads are disabled by function.analyzer.enable_dictionary_download, pre-stage %s under the built-in file resource directory", b.archive.Filename)
+	}
 	if len(b.archive.URLs) == 0 {
 		return merr.WrapErrParameterInvalidMsg("pre-stage %s under the built-in file resource directory or configure its URL", b.archive.Filename)
 	}
@@ -258,7 +261,7 @@ func (a builtinArchive) download(ctx context.Context, transport http.RoundTrippe
 	// mirrors, including a sentinel byte to detect overlong chunked responses.
 	var buf []byte
 	readMirror := func(req *http.Request) error {
-		resp, err := client.Do(req)
+		resp, err := client.Do(req) // #nosec G704 -- Clients select a release. URLs come from the server catalog or operator config and redirects are restricted by builtinRedirect.
 		if err != nil {
 			return builtinTransportError(err, "request failed")
 		}
