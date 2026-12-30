@@ -19,6 +19,7 @@ package gc
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math/rand"
 	"os"
@@ -6817,7 +6818,7 @@ func TestDroppedSegmentGCSingleManifestReadAndConcurrentPrep(t *testing.T) {
 		io := packed.NewManifestIOContext(2)
 		defer io.Close()
 		stats := gc.recycleDroppedSegmentsInBatches(ctx, nil, io, drops, map[int64]*meta.SegmentInfo{},
-			typeutil.NewUniqueSet(), map[string]uint64{"dml_0": 1000}, typeutil.NewSet[int64](), nil)
+			typeutil.NewUniqueSet(), map[string]uint64{"dml_0": 1000}, typeutil.NewSet[int64](), retainedSegments{})
 		assert.Equal(t, 1, stats.recycled)
 		assert.Nil(t, m.GetSegment(ctx, 9002))
 		assert.Equal(t, 1, readCounts[m2], "recycleDroppedSegmentsInBatches must read manifest at most once (zero Pass 2 reads)")
@@ -6884,7 +6885,7 @@ func TestDroppedSegmentGCSingleManifestReadAndConcurrentPrep(t *testing.T) {
 			io := packed.NewManifestIOContext(4)
 			defer io.Close()
 			done <- gc.recycleDroppedSegmentsInBatches(ctx, nil, io, drops, map[int64]*meta.SegmentInfo{},
-				typeutil.NewUniqueSet(), map[string]uint64{"dml_0": 1000}, typeutil.NewSet[int64](), nil)
+				typeutil.NewUniqueSet(), map[string]uint64{"dml_0": 1000}, typeutil.NewSet[int64](), retainedSegments{})
 		}()
 
 		for range 2 {
@@ -7442,4 +7443,263 @@ func TestRestoreCollectionGCBeforeSegmentRegistration(t *testing.T) {
 		_, ok = persisted[channel]
 		require.Equal(t, keep, ok, state.String())
 	}
+}
+
+func TestDroppedSegmentGCRemotePrefixNotFoundPreservesMeta(t *testing.T) {
+	const base = "root/insert_log/100/10/9601"
+	cases := []struct {
+		name      string
+		prefixErr error
+	}{
+		{
+			name:      "remote prefix ErrIoKeyNotFound retains metadata",
+			prefixErr: merr.WrapErrIoKeyNotFound(base + "/"),
+		},
+		{
+			name:      "combined ErrIoKeyNotFound and delete error retains metadata",
+			prefixErr: merr.Combine(merr.WrapErrIoKeyNotFound(base+"/"), merr.WrapErrIoPermissionDenied(base+"/data", errors.New("denied"))),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+				ID:             9601,
+				CollectionID:   100,
+				PartitionID:    10,
+				InsertChannel:  "ch1",
+				State:          commonpb.SegmentState_Dropped,
+				DroppedAt:      uint64(time.Now().Add(-time.Hour).UnixNano()),
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   packed.MarshalManifestPath(base, 1),
+			}}
+			cm := &batchRemoveChunkManager{
+				rootPath: "root",
+				removePrefix: func(_ context.Context, prefixes []string) []storage.RemovePrefixResult {
+					return []storage.RemovePrefixResult{{Prefix: prefixes[0], Err: tc.prefixErr}}
+				},
+			}
+			gc := newDroppedV3GC(t, cm, segment)
+			gc.Option.StreamingNodeCatalog = MockCheckpointCatalog(t, 1000)
+			gc.Option.DropTolerance = 0
+
+			var dropCalls atomic.Int32
+			var dropOrigin func(*meta.Meta, context.Context, []*meta.SegmentInfo) (int, error)
+			dropPatch := mockey.Mock((*meta.Meta).DropSegments).Origin(&dropOrigin).To(
+				func(m *meta.Meta, ctx context.Context, segs []*meta.SegmentInfo) (int, error) {
+					dropCalls.Inc()
+					return dropOrigin(m, ctx, segs)
+				}).Build()
+			defer dropPatch.UnPatch()
+
+			gc.RecycleDroppedSegments(ctx, nil)
+			assert.Equal(t, [][]string{{base + "/"}}, cm.prefixCalls)
+			assert.Zero(t, dropCalls.Load(), "DropSegments must not be called when remote prefix deletion returns an error")
+			assert.NotNil(t, gc.Meta.GetSegment(ctx, segment.ID), "segment metadata must be retained for retry")
+		})
+	}
+
+	t.Run("local absent directory still succeeds and drops segment", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		cli := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		localBase := path.Join(root, "insert_log/100/10/9602")
+		segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID:             9602,
+			CollectionID:   100,
+			PartitionID:    10,
+			InsertChannel:  "ch1",
+			State:          commonpb.SegmentState_Dropped,
+			DroppedAt:      uint64(time.Now().Add(-time.Hour).UnixNano()),
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(localBase, 1),
+		}}
+		gc := newDroppedV3GC(t, cli, segment)
+		gc.Option.StreamingNodeCatalog = MockCheckpointCatalog(t, 1000)
+		gc.Option.DropTolerance = 0
+		require.NoDirExists(t, localBase)
+
+		gc.RecycleDroppedSegments(ctx, nil)
+		assert.Nil(t, gc.Meta.GetSegment(ctx, segment.ID))
+	})
+}
+
+func TestDroppedSegmentGCAzureRetainsV2IndexExactFiles(t *testing.T) {
+	ctx := t.Context()
+	const base = "root/insert_log/100/10/9610"
+	v2IdxFile := path.Join(base, "_index", "8610", "1", "empty.idx")
+	v0IdxFile := path.Join("root", "index_files", "8611", "1", "10", "9610", "vec.idx")
+
+	manifestInfos := []packed.ManifestIndexInfo{
+		{
+			IndexID: 10, BuildID: 8610, FieldID: 101, IndexName: "pk", IndexType: "STL_SORT", IndexVersion: 1,
+			Path:                  path.Join(base, "_index", "8610", "1"),
+			IndexFileKeys:         []string{"empty.idx"},
+			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		},
+		{
+			IndexID: 11, BuildID: 8611, FieldID: 102, IndexName: "vec", IndexType: "HNSW", IndexVersion: 1,
+			Path:                  path.Join("root", "index_files", "8611", "1", "10", "9610"),
+			IndexFileKeys:         []string{"vec.idx"},
+			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+		},
+	}
+
+	readPatch := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return(manifestInfos, nil).Build()
+	defer readPatch.UnPatch()
+
+	t.Run("real AzureObjectStorage RemoteChunkManager retains v2 _index/ files in exactFiles", func(t *testing.T) {
+		azureCM, err := storage.NewRemoteChunkManager(ctx, &objectstorage.Config{
+			CloudProvider:               objectstorage.CloudProviderAzure,
+			BucketName:                  "bucket",
+			RootPath:                    "root",
+			AccessKeyID:                 "devstoreaccount1",
+			SecretAccessKeyID:           base64.StdEncoding.EncodeToString([]byte("test-azure-placeholder-key-00001")),
+			Address:                     "core.windows.net",
+			IgnoreAzureConnectionString: true,
+			SkipBucketCheck:             true,
+		})
+		require.NoError(t, err)
+		require.IsType(t, &storage.AzureObjectStorage{}, azureCM.UnderlyingObjectStorage())
+
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9610, CollectionID: 100, PartitionID: 10,
+			State:            commonpb.SegmentState_Dropped,
+			StorageVersion:   storage.StorageV3,
+			ManifestPath:     packed.MarshalManifestPath(base, 1),
+			ManifestHasIndex: true,
+		})
+		require.NoError(t, m.AddSegment(ctx, seg))
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: azureCM}))
+		defer gc.Close()
+
+		cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, NewGCManifestReadIO(t), 9610, nil)
+		require.NoError(t, err)
+		require.NotNil(t, cand)
+		assert.ElementsMatch(t, []string{v2IdxFile, v0IdxFile}, cand.exactFiles,
+			"Azure must retain v2 _index/ paths in exactFiles so 0-byte index blobs are explicitly deleted")
+		assert.Equal(t, base+"/", cand.prefix)
+
+		// Verify explicit deletion runs before prefix removal.
+		var stages []string
+		exactPatch := mockey.Mock((*GarbageCollector).removeObjectFilesWithResult).To(
+			func(_ *GarbageCollector, _ context.Context, files []string) []storage.RemoveResult {
+				stages = append(stages, "exact")
+				assert.ElementsMatch(t, []string{v2IdxFile, v0IdxFile}, files)
+				return successfulRemoveResults(files)
+			}).Build()
+		defer exactPatch.UnPatch()
+
+		prefixPatch := mockey.Mock((*GarbageCollector).removePrefixesWithResult).To(
+			func(_ *GarbageCollector, _ context.Context, prefixes []string) []storage.RemoveResult {
+				stages = append(stages, "prefix")
+				assert.Equal(t, []string{base + "/"}, prefixes)
+				return successfulRemoveResults(prefixes)
+			}).Build()
+		defer prefixPatch.UnPatch()
+
+		recycled, failed := gc.recycleDroppedSegmentBatch(ctx, []*droppedSegmentGCBatchCandidate{cand})
+		assert.Equal(t, 1, recycled)
+		assert.Zero(t, failed)
+		assert.Equal(t, []string{"exact", "prefix"}, stages)
+		assert.Nil(t, m.GetSegment(ctx, 9610))
+	})
+
+	t.Run("S3 and GCP backends still omit v2 _index/ files from exactFiles", func(t *testing.T) {
+		for _, backend := range []storage.ObjectStorage{&storage.MinioObjectStorage{}, &storage.GcpNativeObjectStorage{}} {
+			t.Run(fmt.Sprintf("%T", backend), func(t *testing.T) {
+				m, dm, err := newMemoryMetaWithSnapshot(t)
+				require.NoError(t, err)
+				seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: 9610, CollectionID: 100, PartitionID: 10,
+					State:            commonpb.SegmentState_Dropped,
+					StorageVersion:   storage.StorageV3,
+					ManifestPath:     packed.MarshalManifestPath(base, 1),
+					ManifestHasIndex: true,
+				})
+				require.NoError(t, m.AddSegment(ctx, seg))
+
+				cm := &gcRemoteChunkManager{
+					batchRemoveChunkManager: &batchRemoveChunkManager{rootPath: "root"},
+					backend:                 backend,
+				}
+				gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cm}))
+				defer gc.Close()
+
+				cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, NewGCManifestReadIO(t), 9610, nil)
+				require.NoError(t, err)
+				require.NotNil(t, cand)
+				assert.Equal(t, []string{v0IdxFile}, cand.exactFiles,
+					"non-Azure backends must still omit v2 _index/ paths from exactFiles")
+				assert.Equal(t, base+"/", cand.prefix)
+			})
+		}
+	})
+}
+
+func TestDroppedSegmentFilePlanAvoidsV3CloneAndPreservesLegacyOriginal(t *testing.T) {
+	t.Run("StorageV3 planning avoids SegmentInfo.Clone and does not mutate original", func(t *testing.T) {
+		ctx := t.Context()
+		const base = "root/insert_log/100/10/9620"
+		m, dm, err := newMemoryMetaWithSnapshot(t)
+		require.NoError(t, err)
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             9620,
+			CollectionID:   100,
+			PartitionID:    10,
+			State:          commonpb.SegmentState_Dropped,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(base, 1),
+		})
+		require.NoError(t, m.AddSegment(ctx, seg))
+
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
+			Cli: &batchRemoveChunkManager{rootPath: "root"},
+		}))
+		defer gc.Close()
+
+		var cloneCalls atomic.Int32
+		var cloneOrigin func(*meta.SegmentInfo, ...meta.SegmentInfoOption) *meta.SegmentInfo
+		clonePatch := mockey.Mock((*meta.SegmentInfo).Clone).Origin(&cloneOrigin).To(
+			func(s *meta.SegmentInfo, opts ...meta.SegmentInfoOption) *meta.SegmentInfo {
+				cloneCalls.Inc()
+				return cloneOrigin(s, opts...)
+			}).Build()
+		defer clonePatch.UnPatch()
+
+		cand, err := gc.prepareDroppedSegmentGCBatchCandidate(ctx, NewGCManifestReadIO(t), 9620, nil)
+		require.NoError(t, err)
+		require.NotNil(t, cand)
+		assert.Zero(t, cloneCalls.Load(), "StorageV3 planning must not deep-clone SegmentInfo")
+		assert.Equal(t, base+"/", cand.prefix)
+		assert.Equal(t, packed.MarshalManifestPath(base, 1), seg.GetManifestPath())
+	})
+
+	t.Run("legacy planning clones before decompressing binlogs without mutating original", func(t *testing.T) {
+		gc := &GarbageCollector{Option: GcOption{Cli: &batchRemoveChunkManager{rootPath: "root"}}}
+		seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             9621,
+			CollectionID:   100,
+			PartitionID:    10,
+			State:          commonpb.SegmentState_Dropped,
+			StorageVersion: storage.StorageV2,
+			Binlogs: []*datapb.FieldBinlog{{
+				FieldID: 101,
+				Binlogs: []*datapb.Binlog{{LogID: 7, LogPath: ""}},
+			}},
+		})
+
+		plan, err := gc.buildDroppedSegmentFilePlan(seg, nil)
+		require.NoError(t, err)
+		assert.Empty(t, plan.prefix)
+		expectedLogPath, err := binlog.BuildLogPath(storage.InsertBinlog, 100, 10, 9621, 101, 7)
+		require.NoError(t, err)
+		assert.Contains(t, plan.exactFiles, expectedLogPath)
+		assert.Empty(t, seg.GetBinlogs()[0].GetBinlogs()[0].GetLogPath(),
+			"original compressed SegmentInfo must not be mutated during legacy planning")
+	})
 }

@@ -3257,7 +3257,7 @@ func TestDataCoordGCBatchDeleteParams(t *testing.T) {
 	assert.Equal(t, 0.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat())
 	require.NoError(t, params.Save(cfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "500"))
 	assert.Equal(t, 500.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat())
-	for _, bad := range []string{"-1", "invalid"} {
+	for _, bad := range []string{"-1", "invalid", "NaN", "+Inf", "-Inf", "Inf"} {
 		require.NoError(t, params.Save(cfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, bad))
 		assert.Equal(t, 2000.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat(), "rate=%s", bad)
 	}

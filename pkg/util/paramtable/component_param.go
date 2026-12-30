@@ -8431,7 +8431,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "2000",
 		Formatter: func(value string) string {
 			num, err := strconv.ParseFloat(value, 64)
-			if err != nil || num < 0 {
+			if err != nil || math.IsNaN(num) || math.IsInf(num, 0) || num < 0 {
 				return "2000"
 			}
 			return value

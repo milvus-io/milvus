@@ -234,6 +234,13 @@ func (AzureObjectStorage *AzureObjectStorage) StatObject(ctx context.Context, bu
 	return *info.ContentLength, nil
 }
 
+// PrefixWalkSkipsZeroByteObjects reports that recursive prefix walks skip
+// 0-byte blobs (directory placeholders on Azure), so callers deleting a prefix
+// must retain explicit exact-key deletion for paths that may be 0-byte objects.
+func (*AzureObjectStorage) PrefixWalkSkipsZeroByteObjects() bool {
+	return true
+}
+
 func (AzureObjectStorage *AzureObjectStorage) WalkWithObjects(ctx context.Context, bucketName string, prefix string, recursive bool, walkFunc ChunkObjectWalkFunc) error {
 	if recursive {
 		pager := AzureObjectStorage.Client.NewContainerClient(bucketName).NewListBlobsFlatPager(&azblob.ListBlobsFlatOptions{

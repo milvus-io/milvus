@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
@@ -96,11 +95,13 @@ func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
 	require.NoError(t, params.Save(params.DataCoordCfg.GCLOBSafetyWindow.Key, "0"))
 	t.Cleanup(func() { require.NoError(t, params.Save(params.DataCoordCfg.GCLOBSafetyWindow.Key, safetyWindow)) })
 	lobGC := newLOBGCContext(gc)
-	orphans := lobGC.scanOrphanLOBFiles(t.Context(), typeutil.NewSet[string]())
+	usedFiles, err := lobGC.collectUsedLOBFiles(t.Context())
+	require.NoError(t, err)
+	orphans := lobGC.scanOrphanLOBFiles(t.Context(), usedFiles)
 	require.Len(t, orphans, 1, "the canonical orphan LOB is offered to the deletion callback")
 	require.True(t, strings.HasPrefix(orphans[0].FilePath, filepath.Join(f.Root, "insert_log/1/2/lobs")+"/"))
 	lobGC.removeOrphanLOBFiles(t.Context(), orphans)
-	require.Empty(t, lobGC.scanOrphanLOBFiles(t.Context(), typeutil.NewSet[string]()))
+	require.Empty(t, lobGC.scanOrphanLOBFiles(t.Context(), usedFiles))
 	// A fresh startup never treats completed renames as sources. GC must not be
 	// undone by restoring old immutable manifests, stats, data or LOB files.
 	for range 2 {

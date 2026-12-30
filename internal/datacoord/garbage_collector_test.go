@@ -270,7 +270,7 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 
 	// Execute
 	gcx.RecycleUnusedSegIndexes(ctx, nil)
-	assert.ElementsMatch(t, []int64{401, 402, 402}, checkedBuildIDs, "check both builds and recheck the deletion candidate")
+	assert.ElementsMatch(t, []int64{401, 402}, checkedBuildIDs, "check both builds under guardIndexGC before deleting unblocked candidates")
 
 	// Verify
 	// Only segIdx2 should have its files removed (segIdx1 is protected by snapshot)

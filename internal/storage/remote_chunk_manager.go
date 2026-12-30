@@ -69,9 +69,27 @@ type BulkObjectStorage interface {
 	RemoveObjects(ctx context.Context, bucketName string, objectNames []string) []RemoveResult
 }
 
-const maxBulkRemoveKeys = 1000
+const (
+	maxBulkRemoveKeys          = 1000
+	defaultMaxDeleteKeysPerSec = 2000.0
+)
 
 var fallbackDeleteRateLimiter GCDeleteRateLimiter
+
+func currentDeleteKeysPerSec() float64 {
+	limit := paramtable.Get().DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat()
+	if math.IsNaN(limit) || math.IsInf(limit, 0) || limit < 0 {
+		return defaultMaxDeleteKeysPerSec
+	}
+	return limit
+}
+
+func deleteRateBurst(limit float64) int {
+	if limit >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return max(1, int(math.Ceil(limit)))
+}
 
 // GCDeleteRateLimiter enforces dataCoord.gc.batchDelete.maxDeleteKeysPerSec
 // across remote GC delete operations, resizing dynamically on config refresh
@@ -91,7 +109,7 @@ func NewGCDeleteRateLimiter() *GCDeleteRateLimiter {
 func (l *GCDeleteRateLimiter) getLimiter(limit float64) (*rate.Limiter, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	burst := max(1, int(math.Ceil(limit)))
+	burst := deleteRateBurst(limit)
 	if l.limiter == nil || l.limit != limit || l.burst != burst {
 		l.limiter = rate.NewLimiter(rate.Limit(limit), burst)
 		l.limit = limit
@@ -110,7 +128,7 @@ func (l *GCDeleteRateLimiter) Wait(ctx context.Context, n int) error {
 	}
 	remaining := n
 	for remaining > 0 {
-		limit := paramtable.Get().DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat()
+		limit := currentDeleteKeysPerSec()
 		if limit <= 0 {
 			return ctx.Err()
 		}
@@ -429,15 +447,19 @@ func (mcm *RemoteChunkManager) MultiRemoveWithResult(ctx context.Context, keys [
 	}
 
 	results := make([]RemoveResult, 0, len(keys))
-	for start := 0; start < len(keys); start += maxBulkRemoveKeys {
-		end := min(start+maxBulkRemoveKeys, len(keys))
-		chunk := keys[start:end]
+	for start := 0; start < len(keys); {
+		sliceSize := min(len(keys)-start, maxBulkRemoveKeys)
+		if limit := currentDeleteKeysPerSec(); limit > 0 {
+			sliceSize = min(sliceSize, deleteRateBurst(limit))
+		}
+		chunk := keys[start : start+sliceSize]
 		if err := mcm.deleteLimiter.Wait(ctx, len(chunk)); err != nil {
 			for i := start; i < len(keys); i++ {
 				results = append(results, RemoveResult{Path: keys[i], Err: err})
 			}
 			return results
 		}
+		start += len(chunk)
 
 		tr := timerecord.NewTimeRecorder("removeObjects")
 		chunkResults := bulkClient.RemoveObjects(ctx, mcm.bucketName, chunk)
@@ -627,11 +649,18 @@ func (mcm *RemoteChunkManager) MultiRemoveWithPrefix(ctx context.Context, prefix
 					}
 					if err != nil {
 						metrics.PersistentDataOpCounter.WithLabelValues(metrics.DataWalkLabel, metrics.FailLabel).Inc()
-						listErrors[index] = merr.Wrapf(
-							objectstorage.ToMilvusIoError(prefix, err),
-							"failed to list object prefix %s",
-							prefix,
-						)
+						mappedErr := objectstorage.ToMilvusIoError(prefix, err)
+						if errors.Is(mappedErr, merr.ErrIoKeyNotFound) {
+							// Break the ErrIoKeyNotFound chain so no caller can mistake a
+							// remote prefix LIST 404/NoSuchKey for an absent individual object.
+							listErrors[index] = merr.WrapErrIoFailedMsg("failed to list object prefix %s: %v", prefix, mappedErr)
+						} else {
+							listErrors[index] = merr.Wrapf(
+								mappedErr,
+								"failed to list object prefix %s",
+								prefix,
+							)
+						}
 						return
 					}
 					metrics.PersistentDataRequestLatency.WithLabelValues(metrics.DataWalkLabel).

@@ -210,6 +210,7 @@ func TestCatalogDropSegmentsNoWritesForInvalidLimitOrCanceledContext(t *testing.
 		}
 	}
 	catalog, store, _, _ := newSegmentDeleteFixture(t, 2)
+	require.NoError(t, metastore.DropSegment(context.Background(), catalog, nil))
 	require.NoError(t, metastore.DropSegments(context.Background(), catalog, nil))
 	require.NoError(t, metastore.DropSegments(context.Background(), catalog, []*datapb.SegmentInfo{nil}))
 	require.Zero(t, store.prefixCalls)

@@ -303,6 +303,60 @@ func TestRemoteChunkManagerMultiRemoveWithPrefix(t *testing.T) {
 		assert.ErrorIs(t, results[0].Err, merr.ErrIoFailed)
 		assert.Empty(t, client.removeBatches)
 	})
+
+	t.Run("remote LIST NoSuchKey or 404 is not misclassified as ErrIoKeyNotFound", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			walkErr error
+		}{
+			{
+				name:    "S3 NoSuchKey",
+				walkErr: minio.ErrorResponse{Code: "NoSuchKey", StatusCode: http.StatusNotFound, Message: "The specified key does not exist."},
+			},
+			{
+				name:    "GCS HTTP 404",
+				walkErr: &googleapi.Error{Code: http.StatusNotFound, Message: "Not Found"},
+			},
+			{
+				name:    "pre-mapped ErrIoKeyNotFound",
+				walkErr: merr.WrapErrIoKeyNotFound("prefix-a/"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &prefixBatchObjectStorageTarget{
+					walkErrors: map[string]error{"prefix-a/": tc.walkErr},
+				}
+				mcm := &RemoteChunkManager{client: client, bucketName: "bucket"}
+
+				results := mcm.MultiRemoveWithPrefix(context.Background(), []string{"prefix-a/"})
+				require.Len(t, results, 1)
+				require.Error(t, results[0].Err)
+				assert.ErrorIs(t, results[0].Err, merr.ErrIoFailed)
+				assert.NotErrorIs(t, results[0].Err, merr.ErrIoKeyNotFound)
+			})
+		}
+	})
+
+	t.Run("later LIST NoSuchKey combined with DELETE failure preserves both without ErrIoKeyNotFound", func(t *testing.T) {
+		listErr := minio.ErrorResponse{Code: "NoSuchKey", StatusCode: http.StatusNotFound, Message: "missing page"}
+		deleteErr := merr.WrapErrIoPermissionDenied("prefix-a/1", errors.New("delete denied"))
+		client := &prefixBatchObjectStorageTarget{
+			objects:      map[string][]string{"prefix-a/": {"prefix-a/1", "prefix-a/2"}},
+			walkErrors:   map[string]error{"prefix-a/": listErr},
+			removeErrors: map[string]error{"prefix-a/1": deleteErr},
+		}
+		mcm := &RemoteChunkManager{client: client, bucketName: "bucket"}
+
+		results := mcm.MultiRemoveWithPrefix(context.Background(), []string{"prefix-a/"})
+		require.Len(t, results, 1)
+		require.Error(t, results[0].Err)
+		assert.NotErrorIs(t, results[0].Err, merr.ErrIoKeyNotFound)
+		assert.ErrorIs(t, results[0].Err, merr.ErrIoFailed)
+		assert.ErrorIs(t, results[0].Err, merr.ErrIoPermissionDenied)
+		assert.Equal(t, 2, results[0].Listed)
+		assert.Equal(t, 1, results[0].Removed)
+	})
 }
 
 func newTestMinioRemoteChunkManager(t *testing.T, handler http.Handler) *RemoteChunkManager {
@@ -934,6 +988,78 @@ func TestRemoteChunkManagerDeleteRateLimitAndSlowdown(t *testing.T) {
 		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, oldEnableBulk))
 		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, oldRateLimit))
 		require.NoError(t, params.Save(params.DataCoordCfg.GCRemoveConcurrent.Key, oldConcurrency))
+	})
+
+	t.Run("bulk POST slice size is capped to limiter burst and honors rate timing", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "10"))
+		client := &prefixBatchObjectStorageTarget{}
+		mcm := &RemoteChunkManager{
+			client:        client,
+			bucketName:    "bucket",
+			deleteLimiter: NewGCDeleteRateLimiter(),
+		}
+
+		keys := make([]string, 25)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("burst-%d", i)
+		}
+		start := time.Now()
+		results := mcm.MultiRemoveWithResult(context.Background(), keys)
+		elapsed := time.Since(start)
+		require.Len(t, results, 25)
+		for _, r := range results {
+			assert.NoError(t, r.Err)
+		}
+		require.Len(t, client.removeBatches, 3, "25 keys at 10 keys/s must split into 10, 10, 5 slices")
+		assert.Equal(t, []int{10, 10, 5}, []int{
+			len(client.removeBatches[0]),
+			len(client.removeBatches[1]),
+			len(client.removeBatches[2]),
+		})
+		// Initial burst covers the first 10 keys; the next 10 + 5 keys require ~1.5s.
+		assert.GreaterOrEqual(t, elapsed, 1200*time.Millisecond)
+	})
+
+	t.Run("unlimited and default rate limits still batch up to 1000 keys per POST", func(t *testing.T) {
+		require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+		keys := make([]string, 1050)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("bulk-%d", i)
+		}
+		for _, rateVal := range []string{"0", "2000"} {
+			t.Run("rate="+rateVal, func(t *testing.T) {
+				require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, rateVal))
+				client := &prefixBatchObjectStorageTarget{}
+				mcm := &RemoteChunkManager{
+					client:        client,
+					bucketName:    "bucket",
+					deleteLimiter: NewGCDeleteRateLimiter(),
+				}
+				results := mcm.MultiRemoveWithResult(context.Background(), keys)
+				require.Len(t, results, len(keys))
+				for _, r := range results {
+					assert.NoError(t, r.Err)
+				}
+				require.Len(t, client.removeBatches, 2)
+				assert.Equal(t, []int{1000, 50}, []int{len(client.removeBatches[0]), len(client.removeBatches[1])})
+			})
+		}
+	})
+
+	t.Run("NaN and Inf rate limit values are safely defaulted", func(t *testing.T) {
+		for _, bad := range []string{"NaN", "+Inf", "-Inf", "Inf", "-1"} {
+			require.NoError(t, params.Save(params.DataCoordCfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, bad))
+			assert.Equal(t, defaultMaxDeleteKeysPerSec, currentDeleteKeysPerSec(), "rate=%s", bad)
+		}
+		limiter := NewGCDeleteRateLimiter()
+		l1, b1 := limiter.getLimiter(currentDeleteKeysPerSec())
+		l2, b2 := limiter.getLimiter(currentDeleteKeysPerSec())
+		assert.Same(t, l1, l2, "defaulted rate limit must not trigger repeated limiter rebuilds")
+		assert.Equal(t, 2000, b1)
+		assert.Equal(t, b1, b2)
+		assert.Equal(t, 1, deleteRateBurst(0.25))
+		assert.Greater(t, deleteRateBurst(1e30), 0)
 	})
 
 	t.Run("rate limit handles batch larger than burst without error", func(t *testing.T) {

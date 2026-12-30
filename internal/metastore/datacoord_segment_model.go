@@ -327,18 +327,10 @@ func canSkipBinlogSubtreeDrop(seg *datapb.SegmentInfo) bool {
 // DropSegment removes the record and the binlogs of seg: the binlogs
 // first, so a crash between the two leaves the record for GC to retry.
 func DropSegment(ctx context.Context, c GenericCatalog, seg *datapb.SegmentInfo) error {
-	if !canSkipBinlogSubtreeDrop(seg) {
-		subtrees := make([]UpdateAction, 0, len(binlogKinds))
-		for _, kind := range binlogKinds {
-			subtrees = append(subtrees, dropSubtree(kind.t, segmentPrefix(seg)...))
-		}
-		if err := c.Update(ctx, subtrees...); err != nil {
-			return err
-		}
+	if seg == nil {
+		return nil
 	}
-	return c.Update(ctx, drop(&datapb.SegmentInfo{
-		ID: seg.GetID(), CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(),
-	}))
+	return DropSegments(ctx, c, []*datapb.SegmentInfo{seg})
 }
 
 // DropSegments removes the binlogs and records of segments in two phases:

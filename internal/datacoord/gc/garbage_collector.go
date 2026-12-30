@@ -1547,7 +1547,7 @@ func (gc *GarbageCollector) prepareDroppedSegmentGCBatchCandidate(ctx context.Co
 		return nil, nil
 	}
 
-	plan, err := gc.buildDroppedSegmentFilePlan(segment.Clone(), indexes.files)
+	plan, err := gc.buildDroppedSegmentFilePlan(segment, indexes.files)
 	if err != nil {
 		return nil, err
 	}
@@ -1672,7 +1672,7 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 	var outcomes map[string]removeOutcome
 	var batchErr error
 	if len(filePaths) > 0 {
-		outcomes, batchErr = collectBatchRemoveOutcomes(filePaths, gc.removeObjectFilesWithResult(ctx, filePaths))
+		outcomes, batchErr = collectBatchRemoveOutcomes(filePaths, gc.removeObjectFilesWithResult(ctx, filePaths), true)
 	}
 	filesRemoved := make([]*droppedSegmentGCBatchCandidate, 0, len(marked))
 	prefixes := make([]string, 0, len(marked))
@@ -1697,7 +1697,7 @@ func (gc *GarbageCollector) recycleDroppedSegmentBatch(ctx context.Context, batc
 	var prefixOutcomes map[string]removeOutcome
 	var prefixErr error
 	if len(prefixes) > 0 {
-		prefixOutcomes, prefixErr = collectBatchRemoveOutcomes(prefixes, gc.removePrefixesWithResult(ctx, prefixes))
+		prefixOutcomes, prefixErr = collectBatchRemoveOutcomes(prefixes, gc.removePrefixesWithResult(ctx, prefixes), false)
 	}
 	// All summary retirements and object-storage deletions for this batch have
 	// completed; release snapshot index-GC guards before catalog drops.
@@ -1860,7 +1860,10 @@ type removeOutcome struct {
 
 // collectBatchRemoveOutcomes indexes per-path removal results. An error that
 // names no path, or a path that was not requested, applies to the whole batch.
-func collectBatchRemoveOutcomes(expectedPaths []string, results []storage.RemoveResult) (map[string]removeOutcome, error) {
+// allowNotFound may be true only for exact-key object deletes; prefix deletes
+// must never ignore ErrIoKeyNotFound (absent local directories are handled
+// explicitly via copysegment.IsAbsentLocalPrefix in removePrefixesWithResult).
+func collectBatchRemoveOutcomes(expectedPaths []string, results []storage.RemoveResult, allowNotFound bool) (map[string]removeOutcome, error) {
 	expected := make(map[string]struct{}, len(expectedPaths))
 	for _, filePath := range expectedPaths {
 		expected[filePath] = struct{}{}
@@ -1876,7 +1879,7 @@ func collectBatchRemoveOutcomes(expectedPaths []string, results []storage.Remove
 		}
 		outcome := outcomes[result.Path]
 		outcome.seen = true
-		if result.Err != nil && !errors.Is(result.Err, merr.ErrIoKeyNotFound) {
+		if result.Err != nil && (!allowNotFound || !errors.Is(result.Err, merr.ErrIoKeyNotFound)) {
 			outcome.err = merr.Combine(outcome.err, result.Err)
 		}
 		outcomes[result.Path] = outcome
@@ -2105,11 +2108,27 @@ func (gc *GarbageCollector) manifestExists(ctx context.Context, segment *meta.Se
 // revision can.
 var errManifestIndexEntryInvalid = errors.New("manifest carries an invalid index entry")
 
+func (gc *GarbageCollector) prefixWalkSkipsZeroByteObjects() bool {
+	if gc == nil || gc.Option.Cli == nil {
+		return false
+	}
+	if provider, ok := gc.Option.Cli.(interface{ UnderlyingObjectStorage() storage.ObjectStorage }); ok {
+		if checker, ok := provider.UnderlyingObjectStorage().(interface{ PrefixWalkSkipsZeroByteObjects() bool }); ok {
+			return checker.PrefixWalkSkipsZeroByteObjects()
+		}
+	}
+	if checker, ok := gc.Option.Cli.(interface{ PrefixWalkSkipsZeroByteObjects() bool }); ok {
+		return checker.PrefixWalkSkipsZeroByteObjects()
+	}
+	return false
+}
+
 // getManifestIndexFiles returns the external object-storage paths and all
 // referenced BuildIDs of every completed index artifact a StorageV3 segment's
-// manifest still references. Segment-rooted (v2) paths strictly under the
-// segment's validated V3 prefix are still validated and snapshot-checked (and
-// their BuildIDs recorded) but are omitted from exactFiles so
+// manifest still references. On backends whose recursive prefix walk lists all
+// objects (including 0-byte objects), segment-rooted (v2) paths strictly under
+// the segment's validated V3 prefix are still validated and snapshot-checked
+// (and their BuildIDs recorded) but are omitted from exactFiles so
 // MultiRemoveWithPrefix removes the entire segment directory in one pass.
 // Any read or validation failure is returned so callers can fail closed; a
 // validation rejection wraps errManifestIndexEntryInvalid so callers can tell
@@ -2128,6 +2147,7 @@ func (gc *GarbageCollector) getManifestIndexFiles(ctx context.Context, io *packe
 			v3Prefix = prefix
 		}
 	}
+	canSkipInPrefix := v3Prefix != "" && !gc.prefixWalkSkipsZeroByteObjects()
 	buildIDs := make([]int64, 0, len(manifestIndexes))
 	files := make(map[string]struct{})
 	for _, manifestIndex := range manifestIndexes {
@@ -2141,7 +2161,7 @@ func (gc *GarbageCollector) getManifestIndexFiles(ctx context.Context, io *packe
 			return nil, nil, false, errors.Wrapf(errManifestIndexEntryInvalid,
 				"segment %d index %d build %d", segment.GetID(), manifestIndex.IndexID, manifestIndex.BuildID)
 		}
-		skipInPrefix := v3Prefix != "" && metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion)
+		skipInPrefix := canSkipInPrefix && metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion)
 		for _, file := range info.GetIndexFilePaths() {
 			if skipInPrefix && strings.HasPrefix(file, v3Prefix) {
 				continue
@@ -2215,32 +2235,35 @@ type droppedSegmentFilePlan struct {
 	exactFiles map[string]struct{}
 }
 
-func (gc *GarbageCollector) buildDroppedSegmentFilePlan(cloned *meta.SegmentInfo, indexFiles map[string]struct{}) (droppedSegmentFilePlan, error) {
+func (gc *GarbageCollector) buildDroppedSegmentFilePlan(segment *meta.SegmentInfo, indexFiles map[string]struct{}) (droppedSegmentFilePlan, error) {
 	// V3 segment data lives under the manifest base path. Segment index files
 	// still live under index file prefixes outside it.
-	if cloned.GetStorageVersion() == storage.StorageV3 {
+	if segment.GetStorageVersion() == storage.StorageV3 {
 		// An empty ManifestPath means the segment was allocated but never
 		// accepted (import retry, failure, or cleanup), so there are no data
 		// files to remove; still delete any recorded index files, then proceed
 		// to the meta drop instead of erroring.
-		if cloned.GetManifestPath() == "" {
+		if segment.GetManifestPath() == "" {
 			return droppedSegmentFilePlan{exactFiles: indexFiles}, nil
 		}
-		basePath, _, err := packed.UnmarshalManifestPath(cloned.GetManifestPath())
+		basePath, _, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
 		if err != nil {
-			return droppedSegmentFilePlan{}, merr.Wrapf(err, "failed to parse manifest path of GC V3 segment %d", cloned.GetID())
+			return droppedSegmentFilePlan{}, merr.Wrapf(err, "failed to parse manifest path of GC V3 segment %d", segment.GetID())
 		}
-		prefix, err := gc.v3SegmentGCPrefix(basePath, cloned)
+		prefix, err := gc.v3SegmentGCPrefix(basePath, segment)
 		if err != nil {
 			return droppedSegmentFilePlan{}, err
 		}
 		// Skip segment-rooted (_index/) paths strictly under the validated V3
-		// segment prefix so MultiRemoveWithPrefix removes data, manifest, and
-		// _index/ in a single pass; external v0/v1 index paths remain in
+		// segment prefix on backends whose recursive walk lists 0-byte objects,
+		// so MultiRemoveWithPrefix removes data, manifest, and _index/ in a
+		// single pass. External v0/v1 index paths (and v2 paths on backends
+		// like Azure whose recursive walk skips 0-byte blobs) remain in
 		// exactFiles and are deleted before the prefix.
+		skipInPrefix := !gc.prefixWalkSkipsZeroByteObjects()
 		var exactFiles map[string]struct{}
 		for file := range indexFiles {
-			if strings.HasPrefix(file, prefix) {
+			if skipInPrefix && strings.HasPrefix(file, prefix) {
 				continue
 			}
 			if exactFiles == nil {
@@ -2251,6 +2274,7 @@ func (gc *GarbageCollector) buildDroppedSegmentFilePlan(cloned *meta.SegmentInfo
 		return droppedSegmentFilePlan{prefix: prefix, exactFiles: exactFiles}, nil
 	}
 
+	cloned := segment.Clone()
 	binlog.DecompressBinLogs(cloned.SegmentInfo)
 	logs := getLogs(cloned)
 	for key := range getTextLogs(cloned) {
@@ -2881,7 +2905,7 @@ func (gc *GarbageCollector) recycleRecordOnlySegmentIndexes(ctx context.Context,
 	var outcomes map[string]removeOutcome
 	var batchErr error
 	if len(filePaths) > 0 {
-		outcomes, batchErr = collectBatchRemoveOutcomes(filePaths, gc.removeObjectFilesWithResult(ctx, filePaths))
+		outcomes, batchErr = collectBatchRemoveOutcomes(filePaths, gc.removeObjectFilesWithResult(ctx, filePaths), true)
 	}
 	releaseGuards()
 	ready := make([]*model.SegmentIndex, 0, len(active))
