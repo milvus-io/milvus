@@ -26,7 +26,7 @@ For Pulsar the effective reserve is `max(configured reserve, 8192 + expansion)` 
 
 The shard interceptor writes the receiver's segment assignments into the message header after successful assignment. Flush and schema DDLs write complete local segment lists. A persisted MVCCBarrier carries every pending scope in one logical message. Each header can span physical records with its body. Volatile confirmations bypass physical append. See [WAL message header body framing](wal/message_header_body_framing.md).
 
-Ordinary backend retries retain the same TimeTick and chunk bytes. A Pulsar message size rejection ends the append immediately. The writer becomes unavailable and recovery reconciles any durable prefix. The streaming client receives an unrecoverable error for that append.
+The backend retry loop retains the same TimeTick and chunk bytes until success or writer shutdown/fencing. It does not shrink an already-retrying record after a live configuration change. A misconfigured external cap can therefore still cause retries. No new retry policy is part of chunking.
 
 ## Reading, retries and barriers
 

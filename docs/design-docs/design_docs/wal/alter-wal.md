@@ -142,10 +142,9 @@ unit tests inject failures at the mocked physical backend after recording the
 message. `autowalimpls` owns backoff, retry metrics, failure logs and
 writer-switch logs, and receives raw physical implementations with no observation
 wrapper. A physical backend's lost acknowledgement is retried on that same
-backend. Fencing, cancellation of the WAL-owned context or a deterministic
-record size rejection stops retries. An individual attempt timeout is retriable.
-Recovery probes use the same auto append path. Completing recovery does not
-reopen or transfer writers.
+backend. Only fencing or cancellation of the WAL-owned context ends the retry
+loop; an individual backend attempt timeout is retriable. Recovery probes use
+the same auto append path; completing recovery does not reopen or transfer writers.
 
 The old AlterWAL keeps its old native MessageID and LastConfirmed. Subsequent
 messages have target-native IDs and target-native LastConfirmed. No Ack heap or

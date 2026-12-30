@@ -103,21 +103,11 @@ func producerCompressionFromConfig(ctx context.Context, config *paramtable.Pulsa
 	return pulsar.ZSTD, pulsar.Default, "zstd/default"
 }
 
-// Send distinguishes a rejected record from a producer that can never write again.
+// Send sends msg, and marks the error walimpls.ErrFenced if the producer can never write again.
 func (p *walProducer) Send(ctx context.Context, msg *pulsar.ProducerMessage) (pulsar.MessageID, error) {
 	id, err := p.producer.Send(ctx, msg)
-	if err == nil {
-		return id, nil
-	}
-	if isProducerUnusable(err) {
+	if err != nil && isProducerUnusable(err) {
 		return nil, errors.Mark(err, walimpls.ErrFenced)
-	}
-	// Batch flush wraps internal.ErrExceedMaxMessageSize after compression.
-	// The pinned client only logs ErrMessageTooLarge on that path, so match
-	// the exact private sentinel at the root, never the surrounding text.
-	if errors.IsAny(err, pulsar.ErrMessageTooLarge, pulsar.ErrMetaTooLarge) ||
-		errors.UnwrapAll(err).Error() == "encryptedPayload exceeds MaxMessageSize" {
-		return nil, errors.Mark(err, walimpls.ErrMessageTooLarge)
 	}
 	return id, err
 }

@@ -12,11 +12,6 @@ import (
 
 var (
 	ErrFenced = errors.New("fenced")
-
-	// ErrMessageTooLarge means the backend rejected this record before sending it.
-	// Retrying the same record cannot make it fit.
-	ErrMessageTooLarge = errors.New("WAL record exceeds the message size limit")
-
 	// ErrReplayStartTruncated is returned when a verified replay scan observes a
 	// first physical record past its requested start position without exact
 	// inclusive truncation at that start position.

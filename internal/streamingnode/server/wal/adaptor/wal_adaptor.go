@@ -329,10 +329,6 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			w.markFenced(ctx, err)
 			return nil, status.NewChannelFenced(w.Channel().String())
 		}
-		if errors.Is(err, walimpls.ErrMessageTooLarge) {
-			// The writer is already unavailable. Earlier chunks may be durable.
-			return nil, status.NewUnrecoverableError("WAL record exceeds the backend message size limit")
-		}
 		return nil, err
 	}
 	w.appendRateCounter.Add(int64(appendMetrics.Message().EstimateSize()))
