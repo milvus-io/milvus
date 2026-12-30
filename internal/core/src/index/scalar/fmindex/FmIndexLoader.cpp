@@ -352,9 +352,9 @@ FmIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     if (opts.enable_mmap) {
         state->directory =
             std::make_shared<FmStagingDirectory>(opts.mmap_dir_path);
-        const auto path =
-            (std::filesystem::path(state->directory->Path()) / kFmLoaderBlobEntry)
-                .string();
+        const auto path = (std::filesystem::path(state->directory->Path()) /
+                           kFmLoaderBlobEntry)
+                              .string();
         state->file = std::make_shared<storage::IndexFileTarget>(
             path, state->blob_bytes + kMmapPadding, true);
         plan.entries.push_back(

@@ -112,7 +112,8 @@ ParseNgramRuntimeParams(const Config& params) {
         if (!path.has_value()) {
             ThrowInfo(DataTypeInvalid, "JSON NGRAM requires json_path");
         }
-        if (Upper(ngram_params::ParseString(params, JSON_CAST_TYPE)) != "VARCHAR") {
+        if (Upper(ngram_params::ParseString(params, JSON_CAST_TYPE)) !=
+            "VARCHAR") {
             ThrowInfo(DataTypeInvalid,
                       "JSON NGRAM requires VARCHAR json_cast_type");
         }
@@ -163,7 +164,8 @@ ResolveNgramLoadOptions(const storage::LoadOptions& opts) {
     result.directory_parent = opts.mmap_dir_path;
     if (result.directory_parent.empty() && opts.params.is_object() &&
         opts.params.contains(MMAP_FILE_PATH)) {
-        result.directory_parent = ngram_params::ParseString(opts.params, MMAP_FILE_PATH);
+        result.directory_parent =
+            ngram_params::ParseString(opts.params, MMAP_FILE_PATH);
     }
     if (result.directory_parent.find('\0') != std::string::npos) {
         ThrowInfo(DataTypeInvalid,
@@ -218,11 +220,11 @@ using storage::FileDescriptorGuard;
 // offset vector.
 folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
 ReadNgramNullOffsets(bool use_async,
-                const storage::LoadOptions& opts,
-                storage::FileSource& source,
-                bool has_null,
-                const std::string& staging_parent,
-                size_t count) {
+                     const storage::LoadOptions& opts,
+                     storage::FileSource& source,
+                     bool has_null,
+                     const std::string& staging_parent,
+                     size_t count) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto run_io =
         [&]() -> folly::coro::Task<std::shared_ptr<const std::vector<size_t>>> {
@@ -308,7 +310,7 @@ ReadAvgRowSize(bool use_async, storage::FileSource& source, bool has_avg) {
 // sizes.
 size_t
 NgramMaterializedBytes(const std::vector<std::string>& paths,
-                  bool ram_payload_only) {
+                       bool ram_payload_only) {
     size_t total = 0;
     for (const auto& path : paths) {
         // Tantivy's in-RAM open copies every regular file except *.lock.
@@ -348,9 +350,9 @@ struct NgramLoadState {
 // reader creation.
 folly::coro::Task<NgramLoadState>
 LoadNgramState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts,
-          NgramRuntimeParams params) {
+               storage::FileSource& source,
+               const storage::LoadOptions& opts,
+               NgramRuntimeParams params) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto effective = ResolveNgramLoadOptions(opts);
     const auto entries = ReadNgramPersistedEntries(source);
@@ -419,11 +421,11 @@ LoadNgramState(bool use_async,
 
     auto null_offsets =
         (co_await ReadNgramNullOffsets(use_async,
-                                  opts,
-                                  source,
-                                  entries.has_null,
-                                  effective.directory_parent,
-                                  static_cast<size_t>(engine->count())));
+                                       opts,
+                                       source,
+                                       entries.has_null,
+                                       effective.directory_parent,
+                                       static_cast<size_t>(engine->count())));
 
     NgramLoadState result;
     result.directory = directory;
@@ -439,7 +441,8 @@ LoadNgramState(bool use_async,
 // Share initialized state with the reader; retain the directory only for
 // file-backed use.
 std::unique_ptr<NgramIndexStorage>
-MakeNgramStorage(const NgramLoadState& state, const storage::LoadOptions& opts) {
+MakeNgramStorage(const NgramLoadState& state,
+                 const storage::LoadOptions& opts) {
     AssertInfo(state.directory != nullptr,
                "NGRAM load state requires a directory owner");
     AssertInfo(state.engine != nullptr, "NGRAM load state requires an engine");
@@ -550,8 +553,10 @@ NgramIndexLoader::LoadStorage(OpenedIndexSource& source,
             auto projection =
                 PrepareJsonProjectedOpen(families::kNgram, files, opts);
             auto storage = MakeNgramStorage(
-                co_await LoadNgramState(
-                    use_async, files, opts, ParseNgramRuntimeParams(opts.params)),
+                co_await LoadNgramState(use_async,
+                                        files,
+                                        opts,
+                                        ParseNgramRuntimeParams(opts.params)),
                 opts);
             storage->json_exists = co_await LoadJsonExists(
                 use_async, std::move(projection), files, storage->count_);
@@ -583,7 +588,9 @@ NgramIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     state->targets.directory =
         CreateNgramIndexDirectory(state->effective.directory_parent);
     const std::array<std::string_view, 3> reserved{
-        INDEX_TYPE, INDEX_NON_EXIST_OFFSET_FILE_NAME, kNgramLoaderAvgRowSizeEntry};
+        INDEX_TYPE,
+        INDEX_NON_EXIST_OFFSET_FILE_NAME,
+        kNgramLoaderAvgRowSizeEntry};
     PlanPackedDirectory(directory,
                         metadata,
                         reserved,
@@ -592,7 +599,8 @@ NgramIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
                         state->targets,
                         plan);
     if (!directory.HasEntry(kNgramLoaderAvgRowSizeEntry) ||
-        directory.At(kNgramLoaderAvgRowSizeEntry).plaintext_size != sizeof(size_t)) {
+        directory.At(kNgramLoaderAvgRowSizeEntry).plaintext_size !=
+            sizeof(size_t)) {
         ThrowInfo(DataFormatBroken,
                   "invalid or missing NGRAM average-row-size entry");
     }
@@ -625,8 +633,8 @@ NgramIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
         engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
             directory->Path().c_str(), state->effective.mmap, SetBitsetSealed);
 
-        materialized_bytes =
-            NgramMaterializedBytes(state->targets.paths, !state->effective.mmap);
+        materialized_bytes = NgramMaterializedBytes(state->targets.paths,
+                                                    !state->effective.mmap);
     };
     if (use_async) {
         co_await storage::RunLocalFileIOAsync(local_io, priority);

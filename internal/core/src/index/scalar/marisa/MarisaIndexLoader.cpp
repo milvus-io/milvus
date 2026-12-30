@@ -61,7 +61,8 @@ namespace milvus::index {
 namespace {
 
 constexpr uint32_t kMarisaLoaderCsrFormatVersion = 1;
-constexpr std::string_view kMarisaLoaderCsrFormatVersionMeta = "marisa_csr_format_version";
+constexpr std::string_view kMarisaLoaderCsrFormatVersionMeta =
+    "marisa_csr_format_version";
 constexpr std::string_view kMarisaLoaderCsrNumKeysMeta = "csr_num_keys";
 
 /** @brief Resolved local storage preferences for this load. */
@@ -240,10 +241,10 @@ OpenTrie(const std::string& path, bool mmap_enabled) {
 // Reconstruct key-to-row CSR from legacy row-to-key IDs, excluding null rows.
 void
 BuildMarisaLoaderCsr(const int64_t* str_ids,
-         size_t count,
-         size_t num_keys,
-         std::shared_ptr<std::vector<uint32_t>>& csr_index,
-         std::shared_ptr<std::vector<uint32_t>>& csr_offsets) {
+                     size_t count,
+                     size_t num_keys,
+                     std::shared_ptr<std::vector<uint32_t>>& csr_index,
+                     std::shared_ptr<std::vector<uint32_t>>& csr_offsets) {
     AssertInfo(num_keys < std::numeric_limits<uint32_t>::max(),
                "marisa key count {} exceeds uint32_t CSR capacity",
                num_keys);
@@ -303,8 +304,8 @@ AddObservedBytes(size_t& total, size_t value) {
 // mmap readers.
 folly::coro::Task<std::unique_ptr<MarisaIndexStorage>>
 LoadMarisaState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts) {
+                storage::FileSource& source,
+                const storage::LoadOptions& opts) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     if (marisa_params::ParseNested(opts.params)) {
         ThrowInfo(DataTypeInvalid,
@@ -661,15 +662,17 @@ MarisaIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     }
     const bool has_index = directory.HasEntry(MARISA_CSR_INDEX);
     const bool has_offsets = directory.HasEntry(MARISA_CSR_OFFSETS);
-    const bool has_version = metadata.contains(kMarisaLoaderCsrFormatVersionMeta);
+    const bool has_version =
+        metadata.contains(kMarisaLoaderCsrFormatVersionMeta);
     const bool has_keys = metadata.contains(kMarisaLoaderCsrNumKeysMeta);
     if (has_index || has_offsets || has_version || has_keys) {
         if (!(has_index && has_offsets && has_version && has_keys)) {
             ThrowInfo(DataFormatBroken, "incomplete marisa V3 CSR side data");
         }
-        const auto version =
-            ReadPackedMarisaInteger(metadata, kMarisaLoaderCsrFormatVersionMeta);
-        const auto keys = ReadPackedMarisaInteger(metadata, kMarisaLoaderCsrNumKeysMeta);
+        const auto version = ReadPackedMarisaInteger(
+            metadata, kMarisaLoaderCsrFormatVersionMeta);
+        const auto keys =
+            ReadPackedMarisaInteger(metadata, kMarisaLoaderCsrNumKeysMeta);
         if (version != kMarisaLoaderCsrFormatVersion) {
             ThrowInfo(
                 Unsupported, "unsupported marisa CSR version {}", version);
@@ -831,7 +834,8 @@ MarisaIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     } else {
         std::shared_ptr<std::vector<uint32_t>> csr_index;
         std::shared_ptr<std::vector<uint32_t>> csr_offsets;
-        BuildMarisaLoaderCsr(result->str_ids, rows, keys, csr_index, csr_offsets);
+        BuildMarisaLoaderCsr(
+            result->str_ids, rows, keys, csr_index, csr_offsets);
         result->csr_index_owner = std::move(csr_index);
         result->csr_offsets_owner = std::move(csr_offsets);
         result->csr_index = result->csr_index_owner->data();

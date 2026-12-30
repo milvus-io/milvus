@@ -154,7 +154,8 @@ BitmapIndexArtifact<T>::SerializeImpl(Output& sink) const {
                      nlohmann::json(postings.size()));
         sink.PutMeta(std::string(BITMAP_INDEX_NUM_ROWS),
                      nlohmann::json(state_.total_num_rows));
-        sink.PutMeta(std::string(kBitmapV3NestedKey), nlohmann::json(state_.nested));
+        sink.PutMeta(std::string(kBitmapV3NestedKey),
+                     nlohmann::json(state_.nested));
     }
 
     sink.WriteEntry(std::string(BITMAP_INDEX_DATA), data.data(), data.size());

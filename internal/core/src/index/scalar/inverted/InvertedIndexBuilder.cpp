@@ -65,9 +65,9 @@ ParseInvertedNested(const Config& params, bool fallback = false) {
 
 int64_t
 ParseInvertedIntegral(const Config& params,
-              std::string_view key,
-              int64_t fallback,
-              bool required) {
+                      std::string_view key,
+                      int64_t fallback,
+                      bool required) {
     if (!params.is_object() || !params.contains(key)) {
         if (required) {
             ThrowInfo(
@@ -125,15 +125,15 @@ ParseInvertedIntegral(const Config& params,
 
 std::string
 ParseInvertedString(const Config& params,
-            std::string_view key,
-            std::string fallback = {}) {
+                    std::string_view key,
+                    std::string fallback = {}) {
     return ReadStringParam(params, key, std::move(fallback), "inverted");
 }
 
 InvertedBuildParams
 ParseInvertedBuildParams(const Config& params,
-                 DataType default_type,
-                 bool array_builder) {
+                         DataType default_type,
+                         bool array_builder) {
     InvertedBuildParams result;
     result.field_name =
         std::to_string(ParseInvertedIntegral(params, FIELD_ID, 0, true));

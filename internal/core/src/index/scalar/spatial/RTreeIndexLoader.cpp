@@ -192,7 +192,8 @@ std::string
 FindBasePath(const std::vector<std::string>& local_paths) {
     for (const auto& path : local_paths) {
         if (path.ends_with(kRTreeLoaderArchiveSuffix)) {
-            return path.substr(0, path.size() - kRTreeLoaderArchiveSuffix.size());
+            return path.substr(0,
+                               path.size() - kRTreeLoaderArchiveSuffix.size());
         }
     }
     ThrowInfo(DataFormatBroken,
@@ -207,11 +208,11 @@ using storage::FileDescriptorGuard;
 // offset vector.
 folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
 ReadRTreeNullOffsets(bool use_async,
-                const storage::LoadOptions& opts,
-                storage::FileSource& source,
-                bool has_null,
-                int64_t total_num_rows,
-                const std::string& staging_parent) {
+                     const storage::LoadOptions& opts,
+                     storage::FileSource& source,
+                     bool has_null,
+                     int64_t total_num_rows,
+                     const std::string& staging_parent) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto run_io =
         [&]() -> folly::coro::Task<std::shared_ptr<const std::vector<size_t>>> {
@@ -284,8 +285,8 @@ ReadRTreeNullOffsets(bool use_async,
 // runtime row count.
 folly::coro::Task<std::unique_ptr<RTreeIndexState>>
 LoadRTreeState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts) {
+               storage::FileSource& source,
+               const storage::LoadOptions& opts) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     ValidateGeometryParams(opts.params);
     const auto total_num_rows = ReadRequiredRowCount(opts.params);
@@ -337,11 +338,11 @@ LoadRTreeState(bool use_async,
         }
     }
     auto null_offsets = (co_await ReadRTreeNullOffsets(use_async,
-                                                  opts,
-                                                  source,
-                                                  entries.has_null,
-                                                  total_num_rows,
-                                                  opts.mmap_dir_path));
+                                                       opts,
+                                                       source,
+                                                       entries.has_null,
+                                                       total_num_rows,
+                                                       opts.mmap_dir_path));
     co_return RTreeIndexState::Create(
         std::move(engine), std::move(null_offsets), total_num_rows);
 }

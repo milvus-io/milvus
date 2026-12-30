@@ -46,7 +46,8 @@ MarisaIndexStorage::Validate() const {
 namespace {
 
 size_t
-LookupMarisaReaderKeyId(const MarisaIndexStorage& storage, std::string_view value) {
+LookupMarisaReaderKeyId(const MarisaIndexStorage& storage,
+                        std::string_view value) {
     marisa::Agent agent;
     agent.set_query(value.data(), value.size());
     if (!storage.trie->lookup(agent)) {
@@ -299,10 +300,12 @@ MarisaIndexStorage::CellByteSize() const {
         AddMarisaUsageBytes(bytes, str_ids_owner->capacity() * sizeof(int64_t));
     }
     if (csr_index_owner) {
-        AddMarisaUsageBytes(bytes, csr_index_owner->capacity() * sizeof(uint32_t));
+        AddMarisaUsageBytes(bytes,
+                            csr_index_owner->capacity() * sizeof(uint32_t));
     }
     if (csr_offsets_owner) {
-        AddMarisaUsageBytes(bytes, csr_offsets_owner->capacity() * sizeof(uint32_t));
+        AddMarisaUsageBytes(bytes,
+                            csr_offsets_owner->capacity() * sizeof(uint32_t));
     }
     return {ToMarisaUsageBytes(bytes), ToMarisaUsageBytes(file_backed_bytes)};
 }

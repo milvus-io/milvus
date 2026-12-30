@@ -37,24 +37,28 @@ class SearchFanoutTaskMetrics final
  public:
     void
     taskEnqueued(const folly::ThreadPoolExecutor::TaskInfo&) noexcept override {
-        milvus::monitor::internal_storage_pool_task_submitted_total_search_fanout
-            .Increment();
+        milvus::monitor::
+            internal_storage_pool_task_submitted_total_search_fanout
+                .Increment();
     }
 
     void
     taskDequeued(const folly::ThreadPoolExecutor::DequeuedTaskInfo&
                      task) noexcept override {
-        milvus::monitor::internal_storage_pool_queue_duration_seconds_search_fanout
-            .Observe(std::chrono::duration<double>(task.waitTime).count());
+        milvus::monitor::
+            internal_storage_pool_queue_duration_seconds_search_fanout.Observe(
+                std::chrono::duration<double>(task.waitTime).count());
     }
 
     void
     taskProcessed(const folly::ThreadPoolExecutor::ProcessedTaskInfo&
                       task) noexcept override {
-        milvus::monitor::internal_storage_pool_execute_duration_seconds_search_fanout
-            .Observe(std::chrono::duration<double>(task.runTime).count());
-        milvus::monitor::internal_storage_pool_task_completed_total_search_fanout
-            .Increment();
+        milvus::monitor::
+            internal_storage_pool_execute_duration_seconds_search_fanout
+                .Observe(std::chrono::duration<double>(task.runTime).count());
+        milvus::monitor::
+            internal_storage_pool_task_completed_total_search_fanout
+                .Increment();
     }
 };
 
@@ -94,9 +98,8 @@ getSearchFanoutCPUExecutor() {
                 milvus::monitor::
                     internal_storage_pool_idle_threads_search_fanout.Set(
                         stats.idleThreadCount);
-                milvus::monitor::
-                    internal_storage_pool_queue_depth_search_fanout.Set(
-                        stats.pendingTaskCount);
+                milvus::monitor::internal_storage_pool_queue_depth_search_fanout
+                    .Set(stats.pendingTaskCount);
             },
             std::chrono::seconds(2),
             "search_fanout_metrics",

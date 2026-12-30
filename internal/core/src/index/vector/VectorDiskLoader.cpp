@@ -146,7 +146,8 @@ struct VectorDiskEntryPlan {
 // Classify engine and sidecar inventory, including all-null and empty
 // embedding-list artifacts.
 VectorDiskEntryPlan
-PlanVectorDiskEntries(storage::FileSource& source, const VectorDiskRuntimeParams& params) {
+PlanVectorDiskEntries(storage::FileSource& source,
+                      const VectorDiskRuntimeParams& params) {
     VectorDiskEntryPlan plan;
     std::unordered_set<std::string> unique;
     for (const auto& name : source.EntryNames()) {
@@ -207,11 +208,11 @@ DecodeValidityBytes(const std::vector<uint8_t>& bytes) {
 // Read the sidecar without publishing it before the engine load.
 folly::coro::Task<knowhere::LoadOptions>
 ReadVectorDiskValidity(bool use_async,
-             storage::FileSource& source,
-             const VectorDiskEntryPlan& plan,
-             const VectorDiskRuntimeParams& params,
-             const std::string& local_prefix,
-             std::vector<uint8_t>& owned_bytes) {
+                       storage::FileSource& source,
+                       const VectorDiskEntryPlan& plan,
+                       const VectorDiskRuntimeParams& params,
+                       const std::string& local_prefix,
+                       std::vector<uint8_t>& owned_bytes) {
     if (!plan.has_validity) {
         co_return {};
     }
@@ -257,7 +258,8 @@ DecodeEmptyEmbeddingListBytes(const std::vector<uint8_t>& bytes) {
 }
 
 folly::coro::Task<EmptyEmbeddingListState>
-DecodeVectorDiskEmptyEmbeddingList(bool use_async, storage::FileSource& source) {
+DecodeVectorDiskEmptyEmbeddingList(bool use_async,
+                                   storage::FileSource& source) {
     co_return DecodeEmptyEmbeddingListBytes(
         co_await source.ReadEntryAsync(EMPTY_EMB_LIST_OFFSETS_KEY, use_async));
 }
@@ -392,7 +394,8 @@ OpenEngine(bool use_async,
         }
     };
     if (plan.state == ArtifactState::EmptyEmbeddingList) {
-        auto empty = co_await DecodeVectorDiskEmptyEmbeddingList(use_async, source);
+        auto empty =
+            co_await DecodeVectorDiskEmptyEmbeddingList(use_async, source);
         engine.SetDim(empty.dim);
         engine.SetEmptyEmbListOffsets(std::move(empty.offsets));
         co_await import_validity(input);

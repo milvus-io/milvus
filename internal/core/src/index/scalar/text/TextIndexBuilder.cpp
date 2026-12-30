@@ -45,9 +45,9 @@ ValidateTextRowDomain(const Config& params) {
 
 int64_t
 ParseTextIntegral(const Config& params,
-              std::string_view key,
-              int64_t fallback,
-              bool required) {
+                  std::string_view key,
+                  int64_t fallback,
+                  bool required) {
     if (!params.is_object() || !params.contains(key)) {
         if (required) {
             ThrowInfo(
@@ -369,7 +369,8 @@ namespace {
 const bool kTextBuilderRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kText, [](const BuildParams& params) {
-            return std::make_unique<TextIndexBuilder>(ParseTextBuildParams(params));
+            return std::make_unique<TextIndexBuilder>(
+                ParseTextBuildParams(params));
         });
     return true;
 }();

@@ -253,8 +253,8 @@ DeclaredEntries(uint32_t slice_count) {
 
 void
 ValidateBsiEntries(const storage::IndexEntryDirectory& directory,
-                const std::vector<std::string>& declared,
-                uint64_t bitmap_bytes) {
+                   const std::vector<std::string>& declared,
+                   uint64_t bitmap_bytes) {
     for (const auto& entry : directory.Entries()) {
         const std::string_view name = entry.name;
         if (name.starts_with(bsi_format::kEntryPrefix) &&
@@ -365,8 +365,8 @@ size_t
 ValidateBitSlicedIndexSource(const PackedIndexSource& source) {
     const auto shape = DecodeMetadata<T>(source.Metadata());
     ValidateBsiEntries(source.Directory(),
-                    DeclaredEntries(shape.slice_count),
-                    WordsFor(shape.num_rows) * kWordBytes);
+                       DeclaredEntries(shape.slice_count),
+                       WordsFor(shape.num_rows) * kWordBytes);
     return shape.num_rows;
 }
 

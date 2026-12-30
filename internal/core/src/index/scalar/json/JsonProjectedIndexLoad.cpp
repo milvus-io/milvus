@@ -271,8 +271,9 @@ ParseProjectedParams(std::string_view family, const Config& params) {
     }
     const auto json_path =
         has_json_path ? ParseJsonLoadString(params, JSON_PATH) : std::string{};
-    const auto nested_path =
-        has_nested_path ? ParseJsonLoadString(params, "nested_path") : std::string{};
+    const auto nested_path = has_nested_path
+                                 ? ParseJsonLoadString(params, "nested_path")
+                                 : std::string{};
     if (has_json_path && has_nested_path && json_path != nested_path) {
         ThrowInfo(DataTypeInvalid,
                   "typed JSON json_path and nested_path disagree");

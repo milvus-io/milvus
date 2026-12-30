@@ -43,8 +43,8 @@ ParseSortedNested(const Config& params) {
 
 SortedBuildParams
 ParseSortedBuildParams(const Config& params,
-                 DataType default_type,
-                 bool array_builder) {
+                       DataType default_type,
+                       bool array_builder) {
     SortedBuildParams result;
     result.nested = ParseSortedNested(params);
     result.field_type =
@@ -667,7 +667,8 @@ RegisterSortedBuilder() {
     BuilderRegistry<ScalarBuildInput<T>>::Instance().Register(
         families::kSort, [](const BuildParams& params) {
             return MakeSortedBuilder<T, SortedIndexBuilder<T>>(
-                params, ParseSortedBuildParams(params, CppDataType<T>(), false));
+                params,
+                ParseSortedBuildParams(params, CppDataType<T>(), false));
         });
     return true;
 }
@@ -683,7 +684,8 @@ const bool kStringRegistered = [] {
         families::kSort, [](const BuildParams& params) {
             return MakeSortedBuilder<std::string_view,
                                      SortedStringIndexBuilder>(
-                params, ParseSortedBuildParams(params, DataType::VARCHAR, false));
+                params,
+                ParseSortedBuildParams(params, DataType::VARCHAR, false));
         });
     return true;
 }();

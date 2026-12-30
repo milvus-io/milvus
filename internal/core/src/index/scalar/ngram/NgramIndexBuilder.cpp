@@ -82,7 +82,8 @@ ParseNgramBuildParams(const Config& params) {
         if (!nested_path.has_value()) {
             ThrowInfo(DataTypeInvalid, "JSON NGRAM requires json_path");
         }
-        const auto cast = Upper(ngram_params::ParseString(params, JSON_CAST_TYPE));
+        const auto cast =
+            Upper(ngram_params::ParseString(params, JSON_CAST_TYPE));
         if (cast != "VARCHAR") {
             ThrowInfo(DataTypeInvalid,
                       "JSON NGRAM requires VARCHAR json_cast_type");

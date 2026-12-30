@@ -66,8 +66,8 @@ MakeFileBackedSparsePath(const VortexColumnGroup::Options& options,
 
 [[noreturn]] void
 ThrowVortexGroupStatus(const arrow::Status& status,
-                  ErrorCode fallback_code,
-                  std::string_view action) {
+                       ErrorCode fallback_code,
+                       std::string_view action) {
     auto code = fallback_code;
     // TODO(local-format): Preserve structured milvus-storage errors after the
     // storage translator stops stringifying Cell-load failures. This requires
@@ -212,11 +212,12 @@ VortexColumnGroup::VortexColumnGroup(
         auto fs_result = milvus_storage::FilesystemCache::getInstance().get(
             properties, file.path);
         if (!fs_result.ok()) {
-            ThrowVortexGroupStatus(fs_result.status(),
-                              ErrorCode::FileOpenFailed,
-                              fmt::format("failed to get filesystem for vortex "
-                                          "file {}",
-                                          file.path));
+            ThrowVortexGroupStatus(
+                fs_result.status(),
+                ErrorCode::FileOpenFailed,
+                fmt::format("failed to get filesystem for vortex "
+                            "file {}",
+                            file.path));
         }
         auto uri_result = milvus_storage::StorageUri::Parse(file.path);
         if (!uri_result.ok()) {
@@ -304,12 +305,13 @@ VortexColumnGroup::VortexColumnGroup(
                 milvus_storage::vortex::BuildVortexCellMetas(
                     state.footer_reader, field_name);
             if (!field_cell_metas_result.ok()) {
-                ThrowVortexGroupStatus(field_cell_metas_result.status(),
-                                  ErrorCode::DataFormatBroken,
-                                  fmt::format("failed to build vortex cell "
-                                              "metas for field {} file {}",
-                                              field_name,
-                                              file.path));
+                ThrowVortexGroupStatus(
+                    field_cell_metas_result.status(),
+                    ErrorCode::DataFormatBroken,
+                    fmt::format("failed to build vortex cell "
+                                "metas for field {} file {}",
+                                field_name,
+                                file.path));
             }
             auto field_planner_result =
                 milvus_storage::vortex::VortexPlanner::Make(

@@ -92,7 +92,8 @@ InvertedIndexArtifact::SerializeImpl(Output& sink) const {
         sink.PutMeta(std::string(FILE_NAMES), nlohmann::json(file_names));
         sink.PutMeta(std::string(HAS_NULL),
                      nlohmann::json(!null_offsets_.empty()));
-        sink.PutMeta(std::string(kInvertedV3NestedKey), nlohmann::json(nested_));
+        sink.PutMeta(std::string(kInvertedV3NestedKey),
+                     nlohmann::json(nested_));
     }
 
     storage::WriteEntriesFromLocalFiles(sink, files);

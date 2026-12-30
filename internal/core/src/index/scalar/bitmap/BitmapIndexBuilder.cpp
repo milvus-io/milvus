@@ -34,12 +34,14 @@ namespace {
 
 bool
 CompatibleArrayType(DataType actual, DataType expected) {
-    return actual == expected ||
-           (bitmap_params::IsStringType(actual) && bitmap_params::IsStringType(expected));
+    return actual == expected || (bitmap_params::IsStringType(actual) &&
+                                  bitmap_params::IsStringType(expected));
 }
 
 BitmapBuildParams
-ParseBitmapBuildParams(const Config& params, DataType default_type, bool array) {
+ParseBitmapBuildParams(const Config& params,
+                       DataType default_type,
+                       bool array) {
     BitmapBuildParams parsed;
     parsed.nested = ReadNestedConfigParam(params, "bitmap").value_or(false);
     parsed.nullable = parsed.nested ? GetValueFromConfigOrFallback<bool>(
@@ -205,7 +207,8 @@ MakeBitmapArrayImpl(DataType element_type) {
 }  // namespace
 
 BitmapArrayIndexBuilder::BitmapArrayIndexBuilder(BitmapBuildParams params)
-    : params_(std::move(params)), impl_(MakeBitmapArrayImpl(params_.value_type)) {
+    : params_(std::move(params)),
+      impl_(MakeBitmapArrayImpl(params_.value_type)) {
     AssertInfo(!params_.nested,
                "nested ARRAY bitmap input must be flattened into typed "
                "elements");

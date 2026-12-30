@@ -89,7 +89,8 @@ struct VectorMemEntryPlan {
 // Validate sidecar combinations and distinguish normal, all-null and
 // empty-list payloads.
 VectorMemEntryPlan
-PlanVectorMemEntries(storage::FileSource& source, const VectorMemRuntimeParams& params) {
+PlanVectorMemEntries(storage::FileSource& source,
+                     const VectorMemRuntimeParams& params) {
     VectorMemEntryPlan plan;
     plan.all_names = source.EntryNames();
     std::unordered_set<std::string> unique;
@@ -235,11 +236,11 @@ ThrowVectorMemDeserializeError(knowhere::Status status) {
 // ImportValidity consumes the borrowed validity view.
 folly::coro::Task<knowhere::LoadOptions>
 ReadVectorMemValidity(bool use_async,
-             storage::FileSource& source,
-             const VectorMemEntryPlan& plan,
-             const VectorMemRuntimeParams& params,
-             const std::string& mmap_path_prefix,
-             knowhere::BinarySet& entries) {
+                      storage::FileSource& source,
+                      const VectorMemEntryPlan& plan,
+                      const VectorMemRuntimeParams& params,
+                      const std::string& mmap_path_prefix,
+                      knowhere::BinarySet& entries) {
     if (!plan.has_validity) {
         co_return {};
     }
@@ -479,8 +480,9 @@ VectorMemLoader::Create(OpenedIndexSource source,
     }
     auto loader = std::unique_ptr<VectorMemLoader>(new VectorMemLoader(
         std::get<LegacyIndexSource>(std::move(source)), std::move(options)));
-    (void)PlanVectorMemEntries(*loader->source_->source,
-                      ParseVectorMemRuntimeParams(loader->options_.params));
+    (void)PlanVectorMemEntries(
+        *loader->source_->source,
+        ParseVectorMemRuntimeParams(loader->options_.params));
     co_return loader;
 }
 

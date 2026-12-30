@@ -264,7 +264,8 @@ MarisaIndexArtifact::SerializeImpl(Output& sink) const {
     sink.WriteEntry(
         std::string(MARISA_STR_IDS),
         storage_->str_ids,
-        CheckedMarisaBytes(storage_->str_ids_size, sizeof(int64_t), MARISA_STR_IDS));
+        CheckedMarisaBytes(
+            storage_->str_ids_size, sizeof(int64_t), MARISA_STR_IDS));
 
     // V1/V2 is exactly the historical two-entry BinarySet. CSR was introduced
     // only in the existing V3 entry format and must be rebuilt by legacy loads.
@@ -281,7 +282,8 @@ MarisaIndexArtifact::SerializeImpl(Output& sink) const {
         sink.WriteEntry(
             std::string(MARISA_CSR_INDEX),
             storage_->csr_index,
-            CheckedMarisaBytes(csr_index_count, sizeof(uint32_t), MARISA_CSR_INDEX));
+            CheckedMarisaBytes(
+                csr_index_count, sizeof(uint32_t), MARISA_CSR_INDEX));
         sink.WriteEntry(
             std::string(MARISA_CSR_OFFSETS),
             storage_->csr_offsets,

@@ -49,9 +49,9 @@ LookupMarisaKeyId(const marisa::Trie& trie, std::string_view value) {
 
 void
 BuildMarisaCsr(const marisa::Trie& trie,
-         const std::vector<int64_t>& str_ids,
-         std::vector<uint32_t>& csr_index,
-         std::vector<uint32_t>& csr_offsets) {
+               const std::vector<int64_t>& str_ids,
+               std::vector<uint32_t>& csr_index,
+               std::vector<uint32_t>& csr_offsets) {
     const auto num_keys = trie.num_keys();
     AssertInfo(str_ids.size() <= std::numeric_limits<uint32_t>::max(),
                "segment row count {} exceeds uint32_t capacity for marisa CSR",

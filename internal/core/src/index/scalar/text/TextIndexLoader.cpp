@@ -172,7 +172,8 @@ using storage::FileDescriptorGuard;
 // Require strictly increasing, unique null row IDs within the engine row
 // count.
 void
-ValidateTextLoaderNullOffsets(const std::vector<size_t>& offsets, size_t count) {
+ValidateTextLoaderNullOffsets(const std::vector<size_t>& offsets,
+                              size_t count) {
     size_t previous = 0;
     bool first = true;
     for (const auto offset : offsets) {
@@ -191,11 +192,11 @@ ValidateTextLoaderNullOffsets(const std::vector<size_t>& offsets, size_t count) 
 // offset vector.
 folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
 ReadTextNullOffsets(bool use_async,
-                const storage::LoadOptions& opts,
-                storage::FileSource& source,
-                bool has_null,
-                const std::string& staging_parent,
-                size_t count) {
+                    const storage::LoadOptions& opts,
+                    storage::FileSource& source,
+                    bool has_null,
+                    const std::string& staging_parent,
+                    size_t count) {
     if (!has_null) {
         co_return std::make_shared<const std::vector<size_t>>();
     }
@@ -307,10 +308,10 @@ struct TextLoadState {
 // before reader creation.
 folly::coro::Task<void>
 LoadTextState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts,
-          TextRuntimeParams params,
-          TextLoadState& result) {
+              storage::FileSource& source,
+              const storage::LoadOptions& opts,
+              TextRuntimeParams params,
+              TextLoadState& result) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto effective = ResolveTextLoadOptions(opts);
     const auto entries = ReadTextPersistedEntries(source);
@@ -370,12 +371,13 @@ LoadTextState(bool use_async,
     engine->register_tokenizer(params.analyzer_name.c_str(),
                                params.analyzer_params.c_str());
     const auto count = static_cast<int64_t>(engine->count());
-    auto null_offsets = (co_await ReadTextNullOffsets(use_async,
-                                                  opts,
-                                                  source,
-                                                  entries.has_null,
-                                                  effective.directory_parent,
-                                                  static_cast<size_t>(count)));
+    auto null_offsets =
+        (co_await ReadTextNullOffsets(use_async,
+                                      opts,
+                                      source,
+                                      entries.has_null,
+                                      effective.directory_parent,
+                                      static_cast<size_t>(count)));
     size_t payload_bytes = 0;
     {
         auto local_io = [&] {
@@ -514,8 +516,11 @@ TextIndexLoader::LoadLegacyStorage(storage::FileSource& source,
                                    bool use_async) {
     TextLoadState state;
     auto load = [&]() -> folly::coro::Task<std::unique_ptr<TextIndexStorage>> {
-        co_await LoadTextState(
-            use_async, source, opts, ParseTextRuntimeParams(opts.params), state);
+        co_await LoadTextState(use_async,
+                               source,
+                               opts,
+                               ParseTextRuntimeParams(opts.params),
+                               state);
         co_return MakeTextStorage(state, opts);
     };
     auto result = co_await folly::coro::co_awaitTry(load());
