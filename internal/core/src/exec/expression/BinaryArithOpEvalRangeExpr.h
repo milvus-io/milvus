@@ -824,10 +824,12 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                SegmentExpr::CanExecuteAllAtOnce();
     }
 
-    // No path of this expression reads the mask.
+    // Eval never reads the mask, but it can throw on a row's value
+    // (INT64_MIN / -1). The caller must keep the mask so that it still skips
+    // a batch in which an earlier clause left no row.
     bool
     ConsumesBitmapInput() const override {
-        return false;
+        return true;
     }
 
  private:
