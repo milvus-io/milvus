@@ -82,6 +82,9 @@ AsyncFileIO::Open(const char* path, int flags) const {
         co_return result.res;
     }
 #endif
+    const auto& token = co_await folly::coro::co_current_cancellation_token;
+    if (token.isCancellationRequested())
+        co_return -ECANCELED;
     co_return co_await OnFileWorker(order_,
                                     [=] { return ::open(path, flags, mode); });
 }
@@ -102,6 +105,9 @@ AsyncFileIO::WriteAt(int fd,
         co_return result.res;
     }
 #endif
+    const auto& token = co_await folly::coro::co_current_cancellation_token;
+    if (token.isCancellationRequested())
+        co_return -ECANCELED;
     co_return co_await OnFileWorker(order_, [=] {
         return ::pwrite(
             fd, data.data(), data.size(), static_cast<off_t>(offset));

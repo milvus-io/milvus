@@ -173,6 +173,35 @@ TEST_F(AsyncFileIOTest, CloseUsesOneWorkerTaskEvenAfterCancellation) {
     }
 }
 
+TEST_F(AsyncFileIOTest, CancelledPoolOperationsSkipBusyWorker) {
+    const AsyncFileIO io(Backend::Pool, {});
+    int fd = ::open(path, O_RDWR);
+    ASSERT_GE(fd, 0);
+    auto cleanup = folly::makeGuard([&] { ::close(fd); });
+    auto release = BlockWorker();
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    folly::ManualExecutor caller;
+    const auto token = cancel.getToken();
+    const std::byte data{};
+    auto open = co_withExecutor(
+                    &caller,
+                    co_withCancellation(token, io.Open(path, O_TRUNC | O_RDWR)))
+                    .start();
+    auto write =
+        co_withExecutor(
+            &caller, co_withCancellation(token, io.WriteAt(fd, 0, {&data, 1})))
+            .start();
+    caller.drain();
+    EXPECT_TRUE(open.isReady());
+    EXPECT_TRUE(write.isReady());
+    release.set_value();
+    caller.waitFor(open);
+    caller.waitFor(write);
+    EXPECT_EQ(std::move(open).get(), -ECANCELED);
+    EXPECT_EQ(std::move(write).get(), -ECANCELED);
+}
+
 TEST_F(AsyncFileIOTest, NativeDataOperationsBypassBusyFileWorker) {
     const AsyncFileIO io(Backend::IoUring, {LoadSchedulingPriority::Urgent, 7});
     if (!io.UsingIoUring())
