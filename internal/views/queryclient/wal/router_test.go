@@ -251,6 +251,57 @@ func TestSNRetryBudgetFailover(t *testing.T) {
 	}
 }
 
+func TestPlanViewInvalidated(t *testing.T) {
+	invalid := viewerror.NewViewInvalidated("retired")
+	busy := merr.ErrServiceTooManyRequests
+	for _, tc := range []struct {
+		name            string
+		order, want     []int64
+		second, wantErr error
+	}{
+		{"RO then writer", []int64{2, 1}, []int64{2, 1}, nil, nil},
+		{"RO then overloaded writer", []int64{2, 1}, []int64{2, 1}, busy, invalid},
+		{"RO then overloaded RO then writer", []int64{2, 3, 1}, []int64{2, 3, 1}, busy, nil},
+		{"writer terminal", []int64{1, 2}, []int64{1}, nil, invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			watch := mockey.Mock(waitChange).Return(context.Canceled).Build()
+			defer watch.UnPatch()
+			report := mockey.Mock((*snFixture).ReportAssignmentError).Return(nil).Build()
+			defer report.UnPatch()
+			var attempts []int64
+			owner := newSNFixture(&snPlanFixture{getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				id, _ := contextutil.GetPickServerID(ctx)
+				attempts = append(attempts, id)
+				switch len(attempts) {
+				case 1:
+					return nil, invalid
+				case 2:
+					if tc.second != nil {
+						return nil, tc.second
+					}
+				}
+				return &viewpb.GetQueryPlanResponse{}, nil
+			}}, nil)
+			owner.watcher = snRoutes{}
+			for _, id := range tc.order {
+				owner.watcher.replicas = append(owner.watcher.replicas, queryTestRoutes()[id-1])
+			}
+			client := NewRouter(owner, nil)
+			req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 1}}
+			_, source, err := client.GetQueryPlan(t.Context(), "p0_1v0", req, PlanOptions{})
+			require.ErrorIs(t, err, tc.wantErr)
+			require.False(t, IsGroupOverload(err))
+			require.Equal(t, tc.want, attempts)
+			if err == nil {
+				require.Equal(t, types.AccessModeRW, source.Channel.AccessMode)
+			}
+			require.Zero(t, watch.Times())
+			require.Zero(t, report.Times())
+		})
+	}
+}
+
 func TestSNWriterChangeAndExcludedSibling(t *testing.T) {
 	routes := queryTestRoutes()
 	writerCalls := 0

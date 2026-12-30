@@ -2741,7 +2741,12 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 			return err
 		}
 		// search for ground truth and compute recall
-		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) && beginDQLRetry(ctx) {
+		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) {
+			if !beginDQLRetry(ctx) {
+				mlog.Warn(ctx, "skip recall evaluation: retry budget exhausted",
+					mlog.FieldDbName(request.GetDbName()), mlog.FieldCollectionName(request.GetCollectionName()))
+				return nil
+			}
 			var rspGT *milvuspb.SearchResults
 			rspGT, _, _, _, err = node.search(ctx, request, reporting, false, true, false)
 			metrics.ProxyRecallSearchCount.WithLabelValues(

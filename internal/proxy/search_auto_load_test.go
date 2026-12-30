@@ -1347,18 +1347,37 @@ func TestDQLRecallAfterTopKFallbackUsesRemainingBudget(t *testing.T) {
 	old := Params.AutoIndexConfig.EnableResultLimitCheck.GetValue()
 	require.NoError(t, Params.Save(key, "true"))
 	t.Cleanup(func() { require.NoError(t, Params.Save(key, old)) })
-	r := queryclient.NewQueryRetryContext()
-	ctx := queryclient.WithQueryRetryContext(t.Context(), r)
-	require.True(t, r.TryBeginWholeRetry(0, nil))
-	var calls [][2]bool
-	search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized, recall, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
-		calls = append(calls, [2]bool{optimized, recall})
-		return &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{NumQueries: 1}}, optimized, optimized, !optimized, nil
-	}).Build()
-	defer search.UnPatch()
-	resp, err := (&Proxy{}).Search(ctx, &milvuspb.SearchRequest{})
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.Equal(t, [][2]bool{{true, false}, {false, false}, {false, true}}, calls)
-	require.False(t, r.CanRetryWhole(nil))
+	for _, tc := range []struct {
+		name    string
+		retries int
+		want    [][2]bool
+	}{
+		{"available", 1, [][2]bool{{true, false}, {false, false}, {false, true}}},
+		{"exhausted", 2, [][2]bool{{true, false}, {false, false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := queryclient.NewQueryRetryContext()
+			ctx := queryclient.WithQueryRetryContext(t.Context(), r)
+			for range tc.retries {
+				require.True(t, r.TryBeginWholeRetry(0, nil))
+			}
+			var calls [][2]bool
+			var fallback *milvuspb.SearchResults
+			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized, recall, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+				calls = append(calls, [2]bool{optimized, recall})
+				rsp := &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{NumQueries: 1}}
+				if !optimized && !recall {
+					fallback = rsp
+				}
+				return rsp, optimized, optimized, !optimized, nil
+			}).Build()
+			defer search.UnPatch()
+			resp, err := (&Proxy{}).Search(ctx, &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection"})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			require.Same(t, fallback, resp)
+			require.Equal(t, tc.want, calls)
+			require.False(t, r.CanRetryWhole(nil))
+		})
+	}
 }

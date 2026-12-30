@@ -111,6 +111,7 @@ func TestPlanHedgeFailureOrder(t *testing.T) {
 		{"writer missing", lag, down, lag, 3, 2, 0},
 		{"ro excluded", overload, viewerror.NewAllCandidatesExcluded(), overload, 2, 2, 0},
 		{"continue", down, lag, nil, 3, 3, 0},
+		{"ro invalidated", down, viewerror.NewViewInvalidated("retired"), nil, 3, 3, 0},
 		{"watch", down, down, context.Canceled, 2, 2, 0},
 	} {
 		for _, first := range []int64{1, 2} {

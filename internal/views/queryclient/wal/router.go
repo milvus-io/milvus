@@ -342,7 +342,7 @@ func (r *planRoundState) fold(ctx context.Context, c *Router, route types.PChann
 	if busy, _ := r.record(err, ve); busy {
 		return nil, true
 	}
-	if route.Channel.AccessMode == types.AccessModeRO && (ve.IsViewNotFound() || ve.IsAllCandidatesExcluded()) {
+	if route.Channel.AccessMode == types.AccessModeRO && (ve.IsViewNotFound() || ve.IsViewInvalidated() || ve.IsAllCandidatesExcluded()) {
 		if ve.IsAllCandidatesExcluded() {
 			r.excludedErr = err
 		}
