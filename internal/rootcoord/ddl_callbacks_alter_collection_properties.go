@@ -158,15 +158,11 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	ttlDurationOld, durationOldExists := oldProperties[common.CollectionTTLConfigKey]
 	ttlDurationNew, durationNewExists := newProperties[common.CollectionTTLConfigKey]
 	needTTLDurationSchemaRefresh := durationOldExists != durationNewExists || ttlDurationOld != ttlDurationNew
-	oldTTLSecs, oldTTLField := common.EffectiveCollectionTTL(coll.Properties)
-	newTTLSecs, newTTLField := common.EffectiveCollectionTTL(newPropsKeyValuePairs)
-	effectiveTTLChanged := oldTTLSecs != newTTLSecs || oldTTLField != newTTLField
-	if needTTLFieldSchemaRefresh || needTTLDurationSchemaRefresh || effectiveTTLChanged {
-		// Validate ttl_field exists in schema and is Timestamptz whenever it is set,
-		// changed, or its effective value changes due to deduplicating legacy properties.
-		// Avoiding validation when ttl_field is completely untouched keeps unrelated TTL
-		// cleanup (e.g. deleting collection.ttl.seconds) working on legacy collections.
-		if (needTTLFieldSchemaRefresh || oldTTLField != newTTLField) && okNew {
+	if needTTLFieldSchemaRefresh || needTTLDurationSchemaRefresh {
+		// Validate ttl_field exists in schema and is Timestamptz whenever it is set or changed.
+		// Checking needTTLFieldSchemaRefresh avoids blocking unrelated TTL cleanup (e.g. deleting
+		// collection.ttl.seconds) on a legacy collection with a pre-existing broken ttl_field.
+		if needTTLFieldSchemaRefresh && okNew {
 			found := false
 			for _, f := range coll.Fields {
 				if f.Name == ttlNew {
@@ -185,6 +181,9 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		// Reject enabling both collection.ttl.seconds (> 0) and ttl_field simultaneously
 		// under the ExclusiveCollectionName broadcast lock. EffectiveCollectionTTL treats
 		// 0 / -1 / unset as disabled so disabling one while setting the other is allowed.
+		// Compare old/new on the same map basis so they never diverge from Equal().
+		oldTTLSecs, oldTTLField := common.EffectiveCollectionTTL(common.NewKeyValuePairs(oldProperties))
+		newTTLSecs, newTTLField := common.EffectiveCollectionTTL(newPropsKeyValuePairs)
 		if newTTLSecs > 0 && newTTLField != "" {
 			return merr.WrapErrParameterInvalidMsg("collection TTL and ttl field cannot be set at the same time")
 		}
@@ -192,7 +191,7 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 		// Reject any effective TTL mutation (enable, modify, disable, switch,
 		// or delete) while a live KV(unique=true) primary key index exists
 		// under the ExclusiveCollectionName broadcast lock.
-		if effectiveTTLChanged {
+		if oldTTLSecs != newTTLSecs || oldTTLField != newTTLField {
 			if c.mixCoord == nil {
 				return merr.WrapErrServiceNotReadyMsg("mixcoord client is not ready")
 			}

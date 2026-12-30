@@ -197,4 +197,25 @@ func TestAlterCollectionTask_PKIndexTTLImmutability(t *testing.T) {
 		task2 := newAlterTask(t, mcNonUnique, nil, []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}, nil)
 		require.NoError(t, task2.PreExecute(ctx))
 	})
+
+	t.Run("unrelated alters skip TTL check and never call DescribeIndex", func(t *testing.T) {
+		// Even if a legacy collection has duplicate TTL entries in metadata, unrelated
+		// alters (description, consistency_level, timezone, delete non-TTL) must not
+		// enter the TTL guard or call DescribeIndex.
+		legacyProps := []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLConfigKey, Value: "60"},
+			{Key: common.CollectionTTLConfigKey, Value: "120"},
+		}
+		mcNoCall := mocks.NewMockMixCoordClient(t)
+		require.NoError(t, newAlterTask(t, mcNoCall, legacyProps, []*commonpb.KeyValuePair{
+			{Key: common.CollectionDescription, Value: "updated"},
+		}, nil).PreExecute(ctx))
+		require.NoError(t, newAlterTask(t, mcNoCall, legacyProps, []*commonpb.KeyValuePair{
+			{Key: common.ConsistencyLevel, Value: "Eventually"},
+		}, nil).PreExecute(ctx))
+		require.NoError(t, newAlterTask(t, mcNoCall, legacyProps, []*commonpb.KeyValuePair{
+			{Key: common.TimezoneKey, Value: "Asia/Shanghai"},
+		}, nil).PreExecute(ctx))
+		require.NoError(t, newAlterTask(t, mcNoCall, legacyProps, nil, []string{common.CollectionDescription}).PreExecute(ctx))
+	})
 }

@@ -493,14 +493,15 @@ func TestPKIndexChainTTLField(t *testing.T) {
 
 	now := time.Now().UTC()
 	futureUs := now.Add(1500 * time.Millisecond).UnixMicro()
-	farFutureUs := now.Add(60 * time.Second).UnixMicro()
+	farFutureUs := now.Add(1 * time.Hour).UnixMicro()
 	pastUs := now.Add(-10 * time.Second).UnixMicro()
 
-	// Insert pk=1 (future 1.5s), pk=2 (NULL), pk=3 (past), pk=4 (0), pk=5 (-1000).
+	// Insert pk=1 (future 1.5s, strictly for post-expiry re-insert check),
+	// pk=2 (NULL), pk=3 (past), pk=4 (0), pk=5 (-1000), pk=6 (farFuture +1h).
 	_, err = w.Append(ctx, pkChainInsertV2WithTTL(vchannel, colID, partID,
-		[]int64{1, 2, 3, 4, 5}, []int64{1, 2, 3, 4, 5}, ttlFieldID,
-		[]int64{futureUs, 0, pastUs, 0, -1000},
-		[]bool{true, false, true, true, true}))
+		[]int64{1, 2, 3, 4, 5, 6}, []int64{1, 2, 3, 4, 5, 6}, ttlFieldID,
+		[]int64{futureUs, 0, pastUs, 0, -1000, farFutureUs},
+		[]bool{true, false, true, true, true, true}))
 	require.NoError(t, err)
 
 	// Already-expired PKs (3, 4, 5) can be re-inserted immediately.
@@ -510,8 +511,8 @@ func TestPKIndexChainTTLField(t *testing.T) {
 		[]bool{true, true, true}))
 	require.NoError(t, err)
 
-	// pk=1 (future) and pk=2 (NULL) reject duplicate Insert before expiry.
-	for _, livePK := range []int64{1, 2} {
+	// Unexpired PKs (2=NULL, 6=+1h) reject duplicate Insert without short wall-clock sensitivity.
+	for _, livePK := range []int64{2, 6} {
 		_, err = w.Append(ctx, pkChainInsertV2WithTTL(vchannel, colID, partID,
 			[]int64{livePK}, []int64{99}, ttlFieldID, []int64{farFutureUs}, []bool{true}))
 		require.Error(t, err)

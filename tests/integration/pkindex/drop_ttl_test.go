@@ -18,6 +18,7 @@ package pkindex
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -245,18 +246,20 @@ func (s *WriteDedupSuite) TestTTLFieldExpiryAndPartialUpdate() {
 
 	now := time.Now().UTC()
 	future2s := now.Add(2 * time.Second).Format(time.RFC3339Nano)
-	farFuture := now.Add(10 * time.Minute).Format(time.RFC3339Nano)
+	farFutureTime := now.Add(1 * time.Hour).Truncate(time.Microsecond)
+	farFuture := farFutureTime.Format(time.RFC3339Nano)
+	farFutureUs := farFutureTime.UnixMicro()
 	past := now.Add(-30 * time.Second).Format(time.RFC3339Nano)
 	epochZero := "1970-01-01T00:00:00Z"
 	beforeEpoch := "1969-12-31T23:59:59Z"
 
 	// Insert:
-	//   pk=1: future2s (expires in 2s)
+	//   pk=1: future2s (strictly for post-expiry re-insert check)
 	//   pk=2: NULL (never expires)
 	//   pk=3: past (already expired)
 	//   pk=4: epoch 0 (already expired)
 	//   pk=5: negative timestamp (already expired)
-	//   pk=6: farFuture (for partial-update Upsert test)
+	//   pk=6: farFuture (+1h, for unexpired duplicate check and partial-update Upsert test)
 	resp, err := s.rawInsertTTLField(ctx, collectionName,
 		[]int64{1, 2, 3, 4, 5, 6},
 		[]int64{1, 2, 3, 4, 5, 6},
@@ -274,8 +277,8 @@ func (s *WriteDedupSuite) TestTTLFieldExpiryAndPartialUpdate() {
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
 
-	// Live PKs (1, 2, 6) reject duplicate Insert.
-	for _, livePK := range []int64{1, 2, 6} {
+	// Unexpired PKs (2=NULL, 6=+1h) reject duplicate Insert without short wall-clock sensitivity.
+	for _, livePK := range []int64{2, 6} {
 		dupResp, err := s.rawInsertTTLField(ctx, collectionName,
 			[]int64{livePK}, []int64{99}, []string{farFuture}, []bool{true})
 		s.Require().NoError(err)
@@ -302,6 +305,9 @@ func (s *WriteDedupSuite) TestTTLFieldExpiryAndPartialUpdate() {
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(partialResp.GetStatus()), partialResp.GetStatus().GetReason())
 	s.Equal(map[int64]int64{6: 60}, s.queryTags(ctx, collectionName, []int64{6}))
+	gotExpireAt, validExpireAt := s.queryExpireAt(ctx, collectionName, 6)
+	s.Require().True(validExpireAt, "partial-update Upsert must not clear pk=6 expire_at to NULL")
+	s.Equal(farFutureUs, gotExpireAt, "partial-update Upsert must preserve pk=6 expire_at")
 
 	// Wait on an IDLE channel until pk=1 expires and re-insert succeeds.
 	s.Require().Eventually(func() bool {
@@ -340,6 +346,41 @@ func (s *WriteDedupSuite) TestTTLFieldExpiryAndPartialUpdate() {
 	}
 	s.Equal(map[int64]int64{1: 10, 2: 21, 3: 30, 4: 40, 5: 50, 6: 60},
 		s.queryTags(ctx, collectionName, []int64{1, 2, 3, 4, 5, 6}))
+	gotExpireAtAfter, validExpireAtAfter := s.queryExpireAt(ctx, collectionName, 6)
+	s.Require().True(validExpireAtAfter, "pk=6 expire_at must remain non-NULL after restart")
+	s.Equal(farFutureUs, gotExpireAtAfter, "pk=6 expire_at must remain preserved after restart")
+}
+
+func (s *WriteDedupSuite) queryExpireAt(ctx context.Context, collectionName string, pk int64) (int64, bool) {
+	queryResp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+		CollectionName:   collectionName,
+		Expr:             fmt.Sprintf("%s == %d", dedupPKField, pk),
+		OutputFields:     []string{dedupPKField, dedupTTLField},
+		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(queryResp.GetStatus()), queryResp.GetStatus().GetReason())
+
+	for _, field := range queryResp.GetFieldsData() {
+		if field.GetFieldName() != dedupTTLField {
+			continue
+		}
+		valid := field.GetValidData()
+		if len(valid) > 0 && !valid[0] {
+			return 0, false
+		}
+		if strs := field.GetScalars().GetStringData().GetData(); len(strs) > 0 {
+			s.Require().Len(strs, 1, "expected 1 expire_at string for pk=%d", pk)
+			parsed, err := time.Parse(time.RFC3339Nano, strs[0])
+			s.Require().NoError(err, "failed to parse expire_at=%q", strs[0])
+			return parsed.UnixMicro(), true
+		}
+		data := field.GetScalars().GetTimestamptzData().GetData()
+		s.Require().Len(data, 1, "expected 1 expire_at value for pk=%d", pk)
+		return data[0], true
+	}
+	s.Require().Failf("missing expire_at field", "query response missing %s for pk=%d", dedupTTLField, pk)
+	return 0, false
 }
 
 func (s *WriteDedupSuite) createTTLFieldCollection(ctx context.Context, collectionName string, load bool) {

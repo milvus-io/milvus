@@ -1184,60 +1184,26 @@ func TestDDLCallbacksAlterCollectionProperties_TTLValidation(t *testing.T) {
 		require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
 	})
 
-	t.Run("legacy persisted duplicate TTL keys trigger schema refresh, KV-index guard, and ttl_field type validation", func(t *testing.T) {
-		t.Run("non-indexed deduplication publishes schema refresh", func(t *testing.T) {
-			core := initStreamingSystemAndCore(t)
-			dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
-			appendLegacyProperty(t, core, dbName, collName, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "120"})
-			assertSchemaVersion(t, ctx, core, dbName, collName, 0)
+	t.Run("unrelated alters skip TTL check and never call DescribeIndex", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
+		// Zero DescribeIndex expectations: any unexpected call fails the test.
+		core.mixCoord = imocks.NewMixCoord(t)
 
-			resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-				DbName:         dbName,
-				CollectionName: collName,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
-			})
-			require.NoError(t, merr.CheckRPCCall(resp, err))
-			assertSchemaVersion(t, ctx, core, dbName, collName, 1)
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
 		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
 
-		t.Run("KV(unique=true)-indexed deduplication rejected", func(t *testing.T) {
-			coreIdx := initStreamingSystemAndCore(t)
-			dbName2, collName2 := setupCollection(t, coreIdx, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "60"})
-			appendLegacyProperty(t, coreIdx, dbName2, collName2, &commonpb.KeyValuePair{Key: common.CollectionTTLConfigKey, Value: "120"})
-			mixc := imocks.NewMixCoord(t)
-			mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
-				Status: merr.Success(),
-				IndexInfos: []*indexpb.IndexInfo{{
-					IndexName: "pk_idx",
-					State:     commonpb.IndexState_Finished,
-					IndexParams: []*commonpb.KeyValuePair{
-						{Key: common.IndexTypeKey, Value: common.KVIndexType},
-						{Key: common.IndexUniqueKey, Value: "true"},
-					},
-				}},
-			}, nil).Maybe()
-			coreIdx.mixCoord = mixc
-
-			resp, err := coreIdx.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-				DbName:         dbName2,
-				CollectionName: collName2,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
-			})
-			require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+		resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "updated"}},
 		})
-
-		t.Run("duplicate ttl_field deduplicating to non-timestamptz rejected", func(t *testing.T) {
-			coreField := initStreamingSystemAndCore(t)
-			dbName3, collName3 := setupCollection(t, coreField, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "ttl"})
-			appendLegacyProperty(t, coreField, dbName3, collName3, &commonpb.KeyValuePair{Key: common.CollectionTTLFieldKey, Value: "pk"})
-
-			resp, err := coreField.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
-				DbName:         dbName3,
-				CollectionName: collName3,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
-			})
-			require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
-		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assertSchemaVersion(t, ctx, core, dbName, collName, 0)
 	})
 }
 
