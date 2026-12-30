@@ -33,6 +33,10 @@ import (
 // writeSortedColumns shares one row permutation across columns. The table
 // owns the complete result before any record is handed to the writer.
 func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, indices []rowIndex, batchSize uint64, rw RecordWriter, releaseInput func(), onReady func(arrow.Table, map[FieldID]int)) error {
+	sortedClusterData, err := gatherSortedClusterData(records, indices)
+	if err != nil {
+		return err
+	}
 	rb := NewRecordBuilder(schema)
 	defer rb.Release()
 	if err := rb.prepareAppendDefaults(); err != nil {
@@ -97,6 +101,9 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 			totalBytes += calculateActualDataSize(chunk)
 		}
 	}
+	if sortedClusterData != nil {
+		totalBytes += uint64(len(sortedClusterData.Stats.ClusterIDs)) * 4
+	}
 	if onReady != nil {
 		onReady(table, field2Col)
 	}
@@ -105,8 +112,22 @@ func writeSortedColumns(schema *schemapb.CollectionSchema, records []Record, ind
 	rowsPerBatch := max(1, min(uint64(len(indices)), batchSize/max(1, totalBytes/uint64(len(indices)))))
 	reader := array.NewTableReader(table, int64(rowsPerBatch))
 	defer reader.Release()
+	var emitted int
 	for reader.Next() {
-		record := NewSimpleArrowRecord(reader.Record(), field2Col)
+		var record Record = NewSimpleArrowRecord(reader.Record(), field2Col)
+		n := record.Len()
+		if sortedClusterData != nil {
+			var err error
+			record, err = WithRecordVectorClusterData(record, &VectorClusterRecordData{
+				FieldID: sortedClusterData.FieldID,
+				GroupID: sortedClusterData.GroupID,
+				Stats:   VectorClusterStats{ClusterIDs: sortedClusterData.Stats.ClusterIDs[emitted : emitted+n]},
+			})
+			if err != nil {
+				return err
+			}
+		}
+		emitted += n
 		if err := rw.Write(record); err != nil {
 			return err
 		}

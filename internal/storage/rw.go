@@ -58,6 +58,7 @@ const (
 )
 
 type rwOptions struct {
+	clusterRows          bool
 	version              int64
 	op                   rwOp
 	bufferSize           int64
@@ -733,13 +734,18 @@ func binlogFieldIDSet(binlogs []*datapb.FieldBinlog) (map[FieldID]struct{}, bool
 func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segmentID UniqueID,
 	schema *schemapb.CollectionSchema, allocator allocator.Interface, chunkSize uint64, maxRowNum int64,
 	option ...RwOption,
-) (BinlogRecordWriter, error) {
+) (result BinlogRecordWriter, resultErr error) {
 	rwOptions := DefaultWriterOptions()
 	option = append(option, WithCollectionID(collectionID))
 	for _, opt := range option {
 		opt(rwOptions)
 	}
 
+	defer func() {
+		if resultErr == nil && rwOptions.clusterRows {
+			result = &clusterStatsWriter{BinlogRecordWriter: result, ctx: ctx, options: rwOptions, allocator: allocator, collection: collectionID, partition: partitionID, segment: segmentID}
+		}
+	}()
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
@@ -759,7 +765,12 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 
 	opts := []StreamWriterOption{}
 	pluginContext := rwOptions.pluginContext
-	if ez := hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID); ez != nil {
+	ez := hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
+	if rwOptions.clusterRows && (ez != nil || (pluginContext != nil && pluginContext.GetEncryptionKey() != "")) {
+		// TODO: support CMEK encryption for Cluster Index MCLV sidecar files.
+		return nil, merr.Wrap(merr.ErrServiceUnimplemented, "Cluster Index MCLV sidecar writer does not support CMEK")
+	}
+	if ez != nil {
 		if rwOptions.version == StorageV1 {
 			cipher := hookutil.GetCipher()
 			if cipher == nil {
