@@ -111,7 +111,7 @@ func (c *Controller) ReloadIfStale(ctx context.Context) error {
 // Plan persists changes one PChannel at a time. An uncertain write invalidates the cached catalog.
 // Pinned channels keep their explicit transfer destination for this round.
 func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned map[string]bool,
-	eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse,
+	eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, legacy map[int64]bool, reports map[int64]*streamingpb.SyncWALReplicasResponse,
 ) error {
 	if err := c.ReloadIfStale(ctx); err != nil {
 		return err
@@ -129,6 +129,13 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 			current = &streamingpb.WALReplicaTopology{Pchannel: name}
 		}
 		writerNode := writers[name]
+		currentNode := writerNodeID(current)
+		if writerNode != 0 && eligible[writerNode] == nil {
+			continue
+		}
+		if legacy[currentNode] && live[currentNode] != nil && writerNode == 0 {
+			continue
+		}
 		// A persisted empty topology is an explicit close. Reopening waits for
 		// the complete inventories, including nodes outside the new placement.
 		if writerNode != 0 && current.Revision != 0 && len(current.Members) == 0 &&
@@ -139,7 +146,6 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		writerResult := result.GetState()
 		writerEnded := writerResult == streamingpb.LocalWALReplica_CLOSED || writerResult == streamingpb.LocalWALReplica_RO
 		writerReady := writerResult == streamingpb.LocalWALReplica_RW && result.GetWriterTerm() == current.WriterTerm
-		currentNode := writerNodeID(current)
 		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !writerReady {
 			continue
 		}
@@ -151,6 +157,11 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		// A live successor must finish its grant before normal placement resumes.
 		if !pinned[name] && writerNode != 0 && currentNode != 0 && live[currentNode] == nil {
 			writerNode = observed.failoverWriter(current, writerNode, eligible, load)
+		}
+		// A legacy writer cannot participate in Seal. Persist a close first
+		// so every live peer must acknowledge the drain before reopening.
+		if legacy[currentNode] && live[currentNode] != nil && writerNode != currentNode {
+			writerNode = 0
 		}
 		next, err := Next(ctx, current, writerNode, eligible, live, load, observed.members, c.allocate)
 		if err != nil {

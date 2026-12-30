@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/service/discover"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	coretypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
@@ -62,6 +63,7 @@ type balanceNodes struct {
 	confirmed    atomic.Int64
 	once         sync.Once
 	notify       chan struct{}
+	onSync       func(int64, *streamingpb.SyncWALReplicasRequest)
 }
 
 func (n *balanceNodes) WatchNodeChanged(context.Context) (<-chan struct{}, error) {
@@ -100,7 +102,7 @@ func (n *balanceNodes) sessions() map[string]*sessionutil.Session {
 	defer n.mu.Unlock()
 	out := map[string]*sessionutil.Session{}
 	for id, group := range n.groups {
-		out[fmt.Sprint(id)] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: id, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: group}}}
+		out[fmt.Sprint(id)] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{Version: "3.1.0-beta", ServerID: id, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: group}}}
 		if id == 1 && n.firstWriter != nil {
 			out[fmt.Sprint(id)].WALReplicas = []*streamingpb.WALAdvertisement{n.firstWriter}
 		}
@@ -117,6 +119,9 @@ type balanceStream struct {
 }
 
 func (s *balanceStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
+	if s.nodes.onSync != nil {
+		s.nodes.onSync(s.id, req)
+	}
 	response := &streamingpb.SyncWALReplicasResponse{}
 	for _, t := range req.Topologies {
 		response.ObservedRevision = max(response.ObservedRevision, t.Revision)
@@ -335,4 +340,226 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		require.Greater(t, wait("p", 3).WriterTerm, third.WriterTerm)
 		close(provider.ch)
 	})
+}
+
+type switchPrimaryKey struct{}
+
+type upgradeNodes struct {
+	*balanceNodes
+	removeStarted          chan types.PChannelInfoAssigned
+	release                chan struct{}
+	drained                atomic.Bool
+	unsafeOpen, legacySync atomic.Bool
+}
+
+func (n *upgradeNodes) GetAllStreamingNodes(ctx context.Context) (map[int64]*types.StreamingNodeInfoWithResourceGroup, error) {
+	// Switch inside the serialized request, before automatic balance can act.
+	if ctx.Value(switchPrimaryKey{}) != nil {
+		paramtable.Get().StreamingCfg.PrimaryResourceGroup.SwapTempValue("green")
+	}
+	return n.balanceNodes.GetAllStreamingNodes(ctx)
+}
+
+func (n *upgradeNodes) Remove(ctx context.Context, route types.PChannelInfoAssigned) error {
+	select {
+	case n.removeStarted <- route:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-n.release:
+		n.drained.Store(true)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type assignmentCapture struct {
+	streamingpb.StreamingCoordAssignmentService_AssignmentDiscoverServer
+	ctx  context.Context
+	full *streamingpb.FullStreamingNodeAssignmentWithVersion
+}
+
+func (s *assignmentCapture) Context() context.Context { return s.ctx }
+func (s *assignmentCapture) Recv() (*streamingpb.AssignmentDiscoverRequest, error) {
+	<-s.ctx.Done()
+	return nil, s.ctx.Err()
+}
+
+func (s *assignmentCapture) Send(response *streamingpb.AssignmentDiscoverResponse) error {
+	s.full = response.GetFullAssignment()
+	return context.Canceled
+}
+
+func TestMixedVersionWALHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		manual, leave bool
+		want          int64
+	}{
+		{name: "primary switch", want: 2},
+		{name: "manual target survives drain", manual: true, want: 3},
+		{name: "manual target disappears", manual: true, leave: true, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("legacy owner remains until a green target is selected", t, func() {
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				b, nodes, topologies := setupMixedVersionBalancer(t, ctx)
+				defer b.Close()
+				waitWriter := func(id, term int64) {
+					t.Helper()
+					require.Eventually(t, func() bool {
+						if b.Trigger(ctx) != nil {
+							return false
+						}
+						state, err := b.GetLatestChannelAssignment()
+						return err == nil && len(state.Relations) == 1 && state.Relations[0].Node.ServerID == id && state.Relations[0].Channel.Term == term
+					}, 5*time.Second, 10*time.Millisecond)
+				}
+				waitWriter(1, 7)
+				require.NoError(t, b.ConfirmPrimaryResourceGroupReady(ctx))
+				streamCtx, stopStream := context.WithCancel(ctx)
+				capture := &assignmentCapture{ctx: streamCtx}
+				require.ErrorIs(t, discover.NewAssignmentDiscoverServer(b, capture).Execute(), context.Canceled)
+				stopStream()
+				require.Len(t, capture.full.GetAssignments(), 1)
+				blue := capture.full.Assignments[0]
+				require.EqualValues(t, 1, blue.Node.ServerId)
+				require.Len(t, blue.Channels, 1)
+				require.Equal(t, "p", blue.Channels[0].Name)
+				require.EqualValues(t, 7, blue.Channels[0].Term)
+				require.Equal(t, streamingpb.PChannelAccessMode_PCHANNEL_ACCESS_READWRITE, blue.Channels[0].AccessMode)
+				nodes.mu.Lock()
+				nodes.groups[2], nodes.groups[3] = "green", "green"
+				nodes.mu.Unlock()
+				require.NoError(t, b.Trigger(ctx))
+				select {
+				case <-nodes.firstSync:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				waitWriter(1, 7)
+				require.ErrorContains(t, b.TransferChannels(ctx, balancer.TransferChannelsRequest{SourceNodeID: 2, TargetNodeID: 1}), "3.1.0-beta")
+				req := balancer.TransferChannelsRequest{SourceNodeID: 1, TargetNodeID: 3, ChannelName: "p"}
+				require.ErrorContains(t, b.TransferChannels(ctx, req), "no eligible destination")
+				require.Empty(t, nodes.removeStarted)
+				before, err := topologies.Get(ctx, "p")
+				require.NoError(t, err)
+				require.EqualValues(t, 1, before.Revision)
+				require.Len(t, before.Members, 1)
+				result := make(chan error, 1)
+				transferCtx, stopTransfer := context.WithCancel(context.WithValue(ctx, switchPrimaryKey{}, true))
+				defer stopTransfer()
+				if tc.manual {
+					go func() { result <- b.TransferChannels(transferCtx, req) }()
+				} else {
+					paramtable.Get().StreamingCfg.PrimaryResourceGroup.SwapTempValue("green")
+					require.NoError(t, b.Trigger(ctx))
+				}
+				select {
+				case a := <-nodes.removeStarted:
+					require.EqualValues(t, 1, a.Node.ServerID)
+					require.Greater(t, a.Channel.Term, before.WriterTerm)
+				case err := <-result:
+					t.Fatalf("transfer returned before drain: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				view, err := b.GetLatestChannelAssignment()
+				require.NoError(t, err)
+				require.Empty(t, view.Relations)
+				require.ErrorContains(t, b.ConfirmPrimaryResourceGroupReady(ctx), "no confirmed writer")
+				empty, err := topologies.Get(ctx, "p")
+				require.NoError(t, err)
+				require.Empty(t, empty.Members)
+				require.Zero(t, empty.WriterReplicaId)
+				require.EqualValues(t, 7, empty.WriterTerm)
+				if tc.leave {
+					nodes.mu.Lock()
+					delete(nodes.groups, 3)
+					nodes.mu.Unlock()
+					require.NoError(t, b.Trigger(ctx))
+					require.NoError(t, b.Trigger(ctx))
+				}
+				close(nodes.release)
+				waitWriter(tc.want, 8)
+				if tc.manual {
+					if tc.leave {
+						stopTransfer()
+						require.ErrorIs(t, <-result, context.Canceled)
+					} else {
+						require.NoError(t, <-result)
+					}
+				}
+				require.NoError(t, b.ConfirmPrimaryResourceGroupReady(ctx))
+				opened, err := topologies.Get(ctx, "p")
+				require.NoError(t, err)
+				require.Len(t, opened.Members, 1)
+				require.Equal(t, tc.want, opened.Members[0].NodeId)
+				require.NotEqual(t, before.WriterReplicaId, opened.WriterReplicaId)
+				require.EqualValues(t, 8, opened.WriterTerm)
+				require.False(t, nodes.unsafeOpen.Load())
+				require.False(t, nodes.legacySync.Load())
+			})
+		})
+	}
+}
+
+func setupMixedVersionBalancer(t *testing.T, ctx context.Context) (balancer.Balancer, *upgradeNodes, *catalogkv.ReplicaTopologyCatalog) {
+	t.Helper()
+	client := setupBalancerConfigSource(t)
+	cfg := &paramtable.Get().StreamingCfg
+	cfg.PrimaryResourceGroup.SwapTempValue("blue")
+	cfg.WALBalancerPolicyAllowRebalance.SwapTempValue("false")
+	channel.ResetStaticPChannelStatsManager()
+	channel.RecoverPChannelStatsManager(nil)
+	meta := etcdkv.NewEtcdKV(client, path.Join("test-wal-upgrade", fmt.Sprint(time.Now().UnixNano())))
+	t.Cleanup(func() { require.NoError(t, meta.RemoveWithPrefix(context.Background(), catalogkv.MetaPrefix)) })
+	stop := cchannel.Register(ctx, meta)
+	t.Cleanup(stop)
+	catalog := catalogkv.NewCataLog(meta)
+	require.NoError(t, catalog.SaveVersion(ctx, &streamingpb.StreamingVersion{Version: channel.StreamingVersion300}))
+	require.NoError(t, catalog.SavePChannels(ctx, []*streamingpb.PChannelMeta{{
+		Channel: &streamingpb.PChannelInfo{Name: "p", Term: 7}, State: streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+		Node: &streamingpb.StreamingNodeInfo{ServerId: 1},
+	}}))
+	topologies := catalogkv.NewReplicaTopologyCatalog(meta)
+	ids := &balanceIDs{}
+	ids.next.Store(100)
+	require.NoError(t, topologies.MigrateLegacyPChannels(ctx, ids.Allocate))
+	nodes := &upgradeNodes{
+		balanceNodes:  &balanceNodes{groups: map[int64]string{1: "blue"}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})},
+		removeStarted: make(chan types.PChannelInfoAssigned, 1), release: make(chan struct{}),
+	}
+	close(nodes.allowReports)
+	nodes.onSync = func(id int64, req *streamingpb.SyncWALReplicasRequest) {
+		for _, top := range req.Topologies {
+			for _, m := range top.Members {
+				if m.NodeId == id && !nodes.drained.Load() {
+					nodes.unsafeOpen.Store(true)
+				}
+			}
+		}
+	}
+	sessions := func() map[string]*sessionutil.Session {
+		result := nodes.sessions()
+		result["1"].SessionRaw.Version = "3.0.9"
+		return result
+	}
+	mockey.Mock(idalloc.NewIDAllocator).Return(ids).Build()
+	mockey.Mock((*manager.WALReplicaClient).Sync).To(func(_ *manager.WALReplicaClient, ctx context.Context, id int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error) {
+		if id == 1 {
+			nodes.legacySync.Store(true)
+			return nil, context.Canceled
+		}
+		return &balanceStream{ctx: ctx, id: id, nodes: nodes.balanceNodes, report: make(chan *streamingpb.SyncWALReplicasResponse, 1)}, nil
+	}).Build()
+	resource.InitForTest(resource.OptETCD(client), resource.OptSession(&registeredSession{&balanceTestSession{list: sessions}}),
+		resource.OptStreamingCatalog(catalog), resource.OptTopologyCatalog(topologies), resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()), resource.OptStreamingManagerClient(nodes))
+	b, err := balancer.RecoverBalancer(ctx, newStaticChannelProvider("p"))
+	require.NoError(t, err)
+
+	return b, nodes, topologies
 }

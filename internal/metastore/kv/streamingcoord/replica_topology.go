@@ -24,10 +24,9 @@ func NewReplicaTopologyCatalog(meta kv.MetaKv) *ReplicaTopologyCatalog {
 	return &ReplicaTopologyCatalog{kv: meta}
 }
 
-// MigrateLegacyPChannels converts old assignments during an offline upgrade.
-// Stop or upgrade all legacy StreamingNodes before opening v2 topologies.
-// Empty membership requires a fresh inventory before granting a writer above the last allocated term.
-func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) error {
+// MigrateLegacyPChannels preserves only a confirmed owner of the latest term.
+// All other channels must drain before a fresh writer can be granted.
+func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context, allocate func(context.Context) (uint64, error)) error {
 	keys, values, err := c.kv.LoadWithPrefix(ctx, PChannelMetaPrefix)
 	if err != nil {
 		return err
@@ -52,7 +51,20 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 		if term < 0 {
 			return merr.WrapErrDataIntegrityMsg("negative writer term %d at %s", term, keys[i])
 		}
-		value, err := proto.Marshal(&streamingpb.WALReplicaTopology{Pchannel: name, Revision: 1, WriterTerm: term})
+		topology := &streamingpb.WALReplicaTopology{Pchannel: name, Revision: 1, WriterTerm: term}
+		if node := legacy.GetNode().GetServerId(); node > 0 && legacy.GetState() == streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED &&
+			term > 0 && legacy.Channel.Term == term {
+			id, err := allocate(ctx)
+			if err != nil {
+				return merr.Wrapf(err, "allocate migrated WAL replica for %s", name)
+			}
+			if int64(id) <= 0 {
+				return merr.WrapErrServiceInternalMsg("invalid WAL replica ID %d for %s", id, name)
+			}
+			topology.WriterReplicaId = int64(id)
+			topology.Members = []*streamingpb.WALReplicaPlacement{{NodeId: node, WalReplicaId: int64(id)}}
+		}
+		value, err := proto.Marshal(topology)
 		if err != nil {
 			return err
 		}

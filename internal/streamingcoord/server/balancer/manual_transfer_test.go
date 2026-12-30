@@ -9,6 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -159,6 +162,7 @@ func TestTransferChannelsValidation(t *testing.T) {
 			mockey.PatchConvey("reject before any assignment write", t, func() {
 				b := &balancerImpl{channelMetaManager: &channel.ChannelManager{}}
 				mockey.Mock((*balancerImpl).GetAllStreamingNodes).Return(tc.nodes, tc.listErr).Build()
+				mockey.Mock((*balancerImpl).placementNodes).Return(&placementNodes{}, nil).Build()
 				mockey.Mock((*balancerImpl).fetchStreamingNodeStatus).Return(nil, tc.statusErr).Build()
 				mockey.Mock((*channel.ChannelManager).CurrentPChannelsView).Return(&channel.PChannelView{}).Build()
 				_, err := b.requestChannelTransfer(t.Context(), tc.req)
@@ -173,4 +177,63 @@ func TestTransferChannelsValidation(t *testing.T) {
 	b := &balancerImpl{lifetime: typeutil.NewLifetime()}
 	b.lifetime.SetState(typeutil.LifetimeStateStopped)
 	require.ErrorContains(t, b.TransferChannels(t.Context(), TransferChannelsRequest{}), "balancer is closing")
+}
+
+func TestPlacementSessionEligibility(t *testing.T) {
+	mockey.PatchConvey("all registrations participate in drain, only active V2 can receive replicas", t, func() {
+		b := &balancerImpl{freezeNodes: typeutil.NewConcurrentSet[int64]()}
+		b.freezeNodes.Insert(4)
+		resource.InitForTest(resource.OptSession(&sessionutil.Session{}))
+		sessions := map[string]*sessionutil.Session{
+			"old":      {SessionRaw: sessionutil.SessionRaw{ServerID: 1, Version: "3.0.1"}},
+			"new":      {SessionRaw: sessionutil.SessionRaw{ServerID: 2, Version: "3.1.0-beta"}},
+			"stopping": {SessionRaw: sessionutil.SessionRaw{ServerID: 3, Version: "3.1.0", Stopping: true}},
+			"frozen":   {SessionRaw: sessionutil.SessionRaw{ServerID: 4, Version: "3.1.1"}},
+			"unknown":  {SessionRaw: sessionutil.SessionRaw{ServerID: 5}},
+		}
+		list := mockey.Mock((*sessionutil.Session).GetSessions).Return(sessions, int64(1), nil).Build()
+		nodes, err := b.placementNodes(t.Context())
+		require.NoError(t, err)
+		require.Len(t, nodes.live, 5)
+		require.Equal(t, map[int64]bool{1: true, 5: true}, nodes.legacy)
+		require.Len(t, nodes.eligible, 1)
+		require.Equal(t, common.DefaultResourceGroupName, nodes.eligible[2].ResourceGroup)
+		list.Return(nil, int64(0), context.DeadlineExceeded)
+		mockey.Mock((*balancerImpl).GetAllStreamingNodes).Return(nodes.live, nil).Build()
+		_, err = b.requestChannelTransfer(t.Context(), TransferChannelsRequest{SourceNodeID: 1, TargetNodeID: 2})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func TestPrimaryResourceGroupReadiness(t *testing.T) {
+	paramtable.Init()
+	mockey.PatchConvey("readiness checks a single channel snapshot", t, func() {
+		cfg := &paramtable.Get().StreamingCfg.PrimaryResourceGroup
+		old := cfg.SwapTempValue("")
+		defer cfg.SwapTempValue(old)
+		b := &balancerImpl{lifetime: typeutil.NewLifetime(), channelMetaManager: &channel.ChannelManager{}}
+		ctx := t.Context()
+		require.NoError(t, b.ConfirmPrimaryResourceGroupReady(ctx))
+		cfg.SwapTempValue("green")
+		list := mockey.Mock((*balancerImpl).GetAllStreamingNodes).Return(nil, context.DeadlineExceeded).Build()
+		require.ErrorIs(t, b.ConfirmPrimaryResourceGroupReady(ctx), context.DeadlineExceeded)
+		nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{}
+		list.Return(nodes, nil)
+		snapshot := mockey.Mock((*channel.ChannelManager).GetLatestChannelAssignment).Return(nil, context.Canceled).Build()
+		require.ErrorIs(t, b.ConfirmPrimaryResourceGroupReady(ctx), context.Canceled)
+		view := &channel.PChannelView{Channels: map[types.ChannelID]*channel.PChannelMeta{}}
+		snapshot.Return(&channel.WatchChannelAssignmentsCallbackParam{PChannelView: view}, nil)
+		reader := channel.NewPChannelMeta("reader", types.AccessModeRO)
+		view.Channels[reader.ChannelID()] = reader
+		require.NoError(t, b.ConfirmPrimaryResourceGroupReady(ctx))
+		writer := assignedTransferChannel("writer", 1)
+		view.Channels[writer.ChannelID()] = writer
+		require.ErrorContains(t, b.ConfirmPrimaryResourceGroupReady(ctx), "not found")
+		nodes[1] = &types.StreamingNodeInfoWithResourceGroup{ResourceGroup: "blue"}
+		require.ErrorContains(t, b.ConfirmPrimaryResourceGroupReady(ctx), "still on rg=blue")
+		nodes[1].ResourceGroup = "green"
+		require.NoError(t, b.ConfirmPrimaryResourceGroupReady(ctx))
+		b.lifetime.SetState(typeutil.LifetimeStateStopped)
+		require.Error(t, b.ConfirmPrimaryResourceGroupReady(ctx))
+	})
 }

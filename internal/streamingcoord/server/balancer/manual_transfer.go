@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -86,7 +85,14 @@ func (b *balancerImpl) requestChannelTransfer(ctx context.Context, req TransferC
 	if _, ok := allNodes[req.SourceNodeID]; !ok {
 		return nil, merr.WrapErrNodeNotFound(req.SourceNodeID, "source StreamingNode not found")
 	}
-	nodes, err := b.fetchStreamingNodeStatus(ctx, paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue())
+	placement, err := b.placementNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if placement.legacy[req.TargetNodeID] {
+		return nil, merr.WrapErrServiceUnavailableMsg("WAL transfer destination StreamingNode %d requires version 3.1.0-beta or later", req.TargetNodeID)
+	}
+	nodes, err := b.writerCandidates(ctx, placement)
 	if err != nil {
 		return nil, err
 	}

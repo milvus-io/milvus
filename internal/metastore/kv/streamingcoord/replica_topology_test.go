@@ -52,7 +52,7 @@ func TestMigrateLegacyPChannels(t *testing.T) {
 				{Channel: &streamingpb.PChannelInfo{Name: "c"}, State: streamingpb.PChannelMetaState_PCHANNEL_META_STATE_UNINITIALIZED},
 			}
 			require.NoError(t, NewCataLog(store).SavePChannels(ctx, metas))
-			require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+			require.NoError(t, catalog.MigrateLegacyPChannels(ctx, nil))
 
 			var revisions []int64
 			for i, term := range []int64{9, 7, 0} {
@@ -90,7 +90,7 @@ func TestMigrateLegacyPChannels(t *testing.T) {
 			defer scan.UnPatch()
 			write := mockey.Mock(mockey.GetMethod(store, "MultiSaveAndRemove")).Return(context.DeadlineExceeded).Build()
 			defer write.UnPatch()
-			require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+			require.NoError(t, catalog.MigrateLegacyPChannels(ctx, nil))
 			require.Equal(t, 1, scan.Times())
 			require.Zero(t, write.Times())
 		})
@@ -125,7 +125,7 @@ func TestMigrationResumesAfterCASConflict(t *testing.T) {
 	func() {
 		scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).Return(keys, values, nil).Build()
 		defer scan.UnPatch()
-		err := catalog.MigrateLegacyPChannels(ctx)
+		err := catalog.MigrateLegacyPChannels(ctx, nil)
 		require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
 		require.Equal(t, 1, scan.Times())
 	}()
@@ -154,7 +154,7 @@ func TestMigrationResumesAfterCASConflict(t *testing.T) {
 			before[key] = revision(key)
 		}
 	}
-	require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx, nil))
 	for key, modRevision := range before {
 		require.Equal(t, modRevision, revision(key), key)
 	}
@@ -175,7 +175,7 @@ func TestMigrationPreservesExistingTopology(t *testing.T) {
 	before, err := client.Get(ctx, store.GetPath(MetaPrefix), clientv3.WithPrefix())
 	require.NoError(t, err)
 	require.Len(t, before.Kvs, 3)
-	err = catalog.MigrateLegacyPChannels(ctx)
+	err = catalog.MigrateLegacyPChannels(ctx, nil)
 	require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
 	after, err := client.Get(ctx, store.GetPath(MetaPrefix), clientv3.WithPrefix())
 	require.NoError(t, err)
@@ -207,7 +207,7 @@ func TestMigrationRejectsInvalidRecords(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.NoError(t, store.Save(t.Context(), key, string(raw)))
-			require.ErrorIs(t, NewReplicaTopologyCatalog(store).MigrateLegacyPChannels(t.Context()), merr.ErrDataIntegrity)
+			require.ErrorIs(t, NewReplicaTopologyCatalog(store).MigrateLegacyPChannels(t.Context(), nil), merr.ErrDataIntegrity)
 			stored, err := store.Load(t.Context(), key)
 			require.NoError(t, err)
 			require.Equal(t, string(raw), stored)
@@ -253,5 +253,62 @@ func TestReplicaTopologyCatalogKeys(t *testing.T) {
 	defer scan.UnPatch()
 	_, err = catalog.List(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.ErrorIs(t, catalog.MigrateLegacyPChannels(ctx), context.DeadlineExceeded)
+	require.ErrorIs(t, catalog.MigrateLegacyPChannels(ctx, nil), context.DeadlineExceeded)
+}
+
+func TestMigrationPreservesLatestAssignedOwner(t *testing.T) {
+	ctx := t.Context()
+	store, _ := migrationStore(t)
+	catalog := NewReplicaTopologyCatalog(store)
+	owner := &streamingpb.PChannelMeta{
+		Channel:   &streamingpb.PChannelInfo{Name: "p", Term: 7},
+		State:     streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+		Node:      &streamingpb.StreamingNodeInfo{ServerId: 12},
+		Histories: []*streamingpb.PChannelAssignmentLog{{Term: 7}},
+	}
+	unavailable := proto.Clone(owner).(*streamingpb.PChannelMeta)
+	unavailable.Channel.Name = "q"
+	unavailable.State = streamingpb.PChannelMetaState_PCHANNEL_META_STATE_UNAVAILABLE
+	missing := proto.Clone(owner).(*streamingpb.PChannelMeta)
+	missing.Channel.Name = "r"
+	missing.Node = nil
+	zero := proto.Clone(owner).(*streamingpb.PChannelMeta)
+	zero.Channel = &streamingpb.PChannelInfo{Name: "s"}
+	zero.Histories = nil
+	require.NoError(t, NewCataLog(store).SavePChannels(ctx, []*streamingpb.PChannelMeta{owner, unavailable, missing, zero}))
+	require.ErrorIs(t, catalog.MigrateLegacyPChannels(ctx, func(context.Context) (uint64, error) { return 0, context.DeadlineExceeded }), context.DeadlineExceeded)
+	for _, id := range []uint64{0, 1 << 63} {
+		require.Error(t, catalog.MigrateLegacyPChannels(ctx, func(context.Context) (uint64, error) { return id, nil }))
+	}
+	listed, err := catalog.List(ctx)
+	require.NoError(t, err)
+	require.Empty(t, listed)
+	calls := 0
+	allocate := func(context.Context) (uint64, error) { calls++; return 42, nil }
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx, allocate))
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx, allocate))
+	require.Equal(t, 1, calls)
+	listed, err = catalog.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, listed, 4)
+	for name, topology := range listed {
+		got, err := catalog.Get(ctx, name)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(topology, got))
+		term, guard, err := LoadAssignedWriterTerm(ctx, name, func(ctx context.Context, key string) (string, bool, error) {
+			value, err := store.Load(ctx, key)
+			return value, true, err
+		})
+		require.NoError(t, err)
+		if name == "p" {
+			require.EqualValues(t, 7, term)
+			require.NotNil(t, guard)
+			require.True(t, proto.Equal(&streamingpb.WALReplicaTopology{Pchannel: "p", Revision: 1, WriterTerm: 7, WriterReplicaId: 42, Members: []*streamingpb.WALReplicaPlacement{{NodeId: 12, WalReplicaId: 42}}}, got))
+		} else {
+			require.Zero(t, term)
+			require.Nil(t, guard)
+			require.Empty(t, got.Members)
+			require.Zero(t, got.WriterReplicaId)
+		}
+	}
 }

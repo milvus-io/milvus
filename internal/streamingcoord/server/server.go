@@ -46,7 +46,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 
 // initBasicComponent initialize all underlying dependency for streamingcoord.
 func (s *Server) initBasicComponent(ctx context.Context) (err error) {
-	if err := resource.Resource().TopologyCatalog().MigrateLegacyPChannels(ctx); err != nil {
+	if err := resource.Resource().TopologyCatalog().MigrateLegacyPChannels(ctx, resource.Resource().IDAllocator().Allocate); err != nil {
 		s.logger.Warn(ctx, "migrate legacy PChannels failed", mlog.Err(err))
 		return err
 	}

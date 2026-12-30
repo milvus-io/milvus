@@ -900,6 +900,13 @@ func TestCollectAllStatusAndRemoveRealGRPC(t *testing.T) {
 	require.Less(t, elapsed, 2*time.Second)
 	require.GreaterOrEqual(t, rg2Svc.collectCalls.Load(), int64(1))
 
+	// A Remove retry must return to the peer for a fresh term. Other methods
+	// still use the service-level retry policy.
+	cc, err := conn.GetConn(collectDeadCtx)
+	require.NoError(t, err)
+	require.Nil(t, cc.GetMethodConfig(streamingpb.StreamingNodeManagerService_Remove_FullMethodName).RetryPolicy)
+	require.NotNil(t, cc.GetMethodConfig(streamingpb.StreamingNodeManagerService_CollectStatus_FullMethodName).RetryPolicy)
+
 	// 2. Stale primary RG1 registration whose pod IP now serves a restarted StreamingNode (serverID=10):
 	// CollectStatus hits ErrNodeNotMatch and must immediately fall back to RG2.
 	restartedRG1Addr, restartedRG1Svc := startTestSNManagerServer(t, 10)
@@ -945,4 +952,14 @@ func TestCollectAllStatusAndRemoveRealGRPC(t *testing.T) {
 	})
 	require.ErrorIs(t, err, types.ErrNotAlive)
 	require.Less(t, time.Since(removeStart), 200*time.Millisecond)
+}
+
+func TestManagerDialRejectsMissingTLSCA(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().InternalTLSCfg
+	oldEnabled := cfg.InternalTLSEnabled.SwapTempValue("true")
+	defer cfg.InternalTLSEnabled.SwapTempValue(oldEnabled)
+	oldCA := cfg.InternalTLSCaPemPath.SwapTempValue(t.TempDir() + "/missing.pem")
+	defer cfg.InternalTLSCaPemPath.SwapTempValue(oldCA)
+	require.Panics(t, func() { getDialOptions(&testManagerResolverBuilder{}) })
 }
