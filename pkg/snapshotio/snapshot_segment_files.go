@@ -65,7 +65,7 @@ func EnumerateSegmentFiles(ctx context.Context, segment *datapb.SegmentDescripti
 	if files.ManifestFile == "" && segment.GetNumOfRows() > 0 {
 		return nil, merr.WrapErrDataIntegrityMsg("nonempty segment has no physical manifest")
 	}
-	for _, paths := range [][]string{files.ColumnFiles, files.DeltaFiles, files.StatsFiles} {
+	for _, paths := range [][]string{files.ColumnFiles, files.DeltaFiles, files.StatsFiles, files.FooterBundleFiles} {
 		for _, file := range paths {
 			collector.Add(SnapshotFileRef{Path: file, Type: SnapshotFileTypeStorageV3ManifestObject, SegmentID: segment.GetSegmentId()})
 		}

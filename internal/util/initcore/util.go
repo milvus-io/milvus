@@ -233,6 +233,13 @@ func InitStorageRuntime() error {
 		forceFlat := cfg.AzureForceFlatNamespace.GetAsBool()
 		status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
 		initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
+		if initStorageRuntimeErr != nil {
+			return
+		}
+		common := &paramtable.Get().CommonCfg
+		status = C.InitFooterBundleConfig(C.bool(common.FooterBundleWriteEnabled.GetAsBool()),
+			C.bool(common.FooterBundleReadEnabled.GetAsBool()))
+		initStorageRuntimeErr = HandleCStatus(&status, "configure Parquet footer bundles failed")
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))

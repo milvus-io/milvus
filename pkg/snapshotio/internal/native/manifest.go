@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	storageffi "github.com/milvus-io/milvus/pkg/v3/storagev2/ffi"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -126,6 +127,7 @@ func decodeManifest(data []byte, basePath string, includeStats bool) (*ManifestF
 		directory string
 	}{
 		{files.ColumnFiles, "_data"}, {files.DeltaFiles, "_delta"}, {files.StatsFiles, "_stats"},
+		{files.FooterBundleFiles, storagev2.ManifestDir},
 	} {
 		for i, value := range group.paths {
 			group.paths[i] = resolve(value, group.directory)
@@ -274,6 +276,19 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 	for _, group := range unsafe.Slice(groups.column_group_array, int(groups.num_of_column_groups)) {
 		if group.num_of_files > 0 && group.files == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column files")
+		}
+		if group.num_of_footer_bundles > 0 && group.footer_bundles == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("manifest has missing footer bundles")
+		}
+		for _, bundle := range unsafe.Slice(group.footer_bundles, int(group.num_of_footer_bundles)) {
+			// Raw serde bypasses Manifest::ToAbsolutePaths. Match its filtering
+			// of unusable descriptors before resolving relative bundle names.
+			name := C.GoString(bundle.path)
+			minPath, maxPath := C.GoString(bundle.min_path), C.GoString(bundle.max_path)
+			if name == "" || bundle.file_size <= 0 || minPath == "" || maxPath == "" || minPath > maxPath {
+				continue
+			}
+			files.FooterBundleFiles = append(files.FooterBundleFiles, name)
 		}
 		cgInfo := format.NativeColumnGroupInfo{}
 		if group.format != nil {

@@ -43,6 +43,9 @@ GetS3CrtQueueSizes();
 CStatus
 InitAzureForceFlatNamespace(bool enabled);
 
+CStatus
+InitFooterBundleConfig(bool write_enabled, bool read_enabled);
+
 void
 SetMmapWriteback(bool enabled);
 

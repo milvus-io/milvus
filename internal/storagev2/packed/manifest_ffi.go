@@ -56,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -315,6 +316,12 @@ func CreateManifestForSegment(
 func createManifestForSegment(ctx context.Context, basePath string, columns []string, format string, fragments []Fragment,
 	storageConfig *indexpb.StorageConfig, structBindings map[string]string,
 ) (string, error) {
+	return createManifestForSegmentWithExtfs(ctx, basePath, columns, format, fragments, storageConfig, ExternalSpecContext{StructBindings: structBindings})
+}
+
+func createManifestForSegmentWithExtfs(ctx context.Context, basePath string, columns []string, format string, fragments []Fragment,
+	storageConfig *indexpb.StorageConfig, extfs ExternalSpecContext,
+) (manifestPath string, err error) {
 	if len(fragments) == 0 {
 		return "", merr.WrapErrServiceInternalMsg("fragments cannot be empty")
 	}
@@ -344,19 +351,45 @@ func createManifestForSegment(ctx context.Context, basePath string, columns []st
 	}
 	defer C.loon_transaction_destroy(transactionHandle)
 
+	if format == specutil.FormatParquet && extfs.Source != "" &&
+		loonPropertyString(cProperties, PropertySegmentFooterBundleEnable) == "true" {
+		if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
+			return "", merr.Wrap(err, "prepare external Parquet footer bundle")
+		}
+		built, err := buildFooterBundle(ctx, basePath, columnGroups, cProperties)
+		if err != nil {
+			return "", err
+		}
+		defer C.loon_column_groups_destroy(built)
+		defer func() {
+			if manifestPath == "" {
+				cleanupFooterBundles(ctx, basePath, built, cProperties)
+			}
+		}()
+		// The builder returns a deep copy with per-file size hints and bundle
+		// descriptors. Commit that copy intact, including repeated file ranges.
+		columnGroups = built
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+
 	// Append files to transaction
 	result := C.loon_transaction_append_files(transactionHandle, columnGroups)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return "", merr.WrapErrStorage(err, "loon_transaction_append_files failed")
 	}
 
-	if len(structBindings) > 0 {
-		if err := UpdateTransactionStat(transactionHandle, ExternalStructBindingsStatKey, nil, structBindings); err != nil {
+	if len(extfs.StructBindings) > 0 {
+		if err := UpdateTransactionStat(transactionHandle, ExternalStructBindingsStatKey, nil, extfs.StructBindings); err != nil {
 			return "", merr.WrapErrStorage(err, "write external Struct bindings")
 		}
 	}
-	manifestPath, err := commitTransaction(transactionHandle, basePath, storageConfig)
+	manifestPath, err = commitTransactionWithContext(ctx, transactionHandle, basePath, storageConfig)
 	if err != nil {
+		if merr.IsCanceledOrTimeout(err) {
+			return "", err
+		}
 		return "", merr.WrapErrStorage(err, "loon_transaction_commit failed")
 	}
 	return manifestPath, nil

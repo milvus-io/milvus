@@ -37,15 +37,16 @@ type NativeColumnGroupInfo struct {
 }
 
 type NativeManifestFiles struct {
-	ManifestFile   string
-	ColumnFiles    []string
-	DeltaFiles     []string
-	StatsFiles     []string
-	LobFiles       []LobFileInfo
-	Indexes        []storagev2.ManifestIndexInfo
-	ColumnGroups   []NativeColumnGroupInfo
-	DeltaNumRows   int64
-	StatsBlobSize  int64
-	TextIndexStats map[int64]*datapb.TextIndexStats
-	JSONKeyStats   map[int64]*datapb.JsonKeyStats
+	ManifestFile      string
+	ColumnFiles       []string
+	FooterBundleFiles []string // segment metadata, excluded from column counts and sizes
+	DeltaFiles        []string
+	StatsFiles        []string
+	LobFiles          []LobFileInfo
+	Indexes           []storagev2.ManifestIndexInfo
+	ColumnGroups      []NativeColumnGroupInfo
+	DeltaNumRows      int64
+	StatsBlobSize     int64
+	TextIndexStats    map[int64]*datapb.TextIndexStats
+	JSONKeyStats      map[int64]*datapb.JsonKeyStats
 }

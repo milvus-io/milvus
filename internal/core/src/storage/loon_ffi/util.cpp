@@ -547,6 +547,8 @@ MakeStorageProperties(CStorageConfig config) {
         std::to_string(config.talon_enable_for_external_table ? data_mode : 0);
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyArrowReaderConfig(*properties);
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .ApplyFooterBundleConfig(*properties);
     return properties;
 }
 

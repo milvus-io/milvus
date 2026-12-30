@@ -1495,6 +1495,9 @@ common:
       coordinator:  # Talon coordinator address (host:port), required when Talon mode is 1 or 2. Requires a restart.
       blockSize: 268435456 # Talon block size in bytes; must be greater than 0. Requires a restart.
       maxIdlePerAddr: 256 # Maximum idle TCP connections per peer in each Talon pool. Must be greater than 0; does not limit active connections. Requires a restart.
+    footerBundle:
+      writeEnabled: false # Build footer bundles for new external Parquet segments during refresh. Enable only for immutable source files. Requires a restart.
+      readEnabled: true # Read Parquet metadata from footer bundles when available. Disable to read footers directly from source files. Requires a restart.
     externalVector:
       # Policy for parent-valid external dense-vector rows containing a mix of valid and null child elements.
       # Options: error, null. error rejects the row as malformed input; null promotes the whole row to a row-level null when the field is nullable.

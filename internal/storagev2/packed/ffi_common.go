@@ -92,6 +92,9 @@ var (
 
 	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 
+	PropertySegmentFooterBundleEnable = C.GoString(C.loon_properties_segment_footer_bundle_enable)
+	PropertyReaderFooterBundleEnable  = C.GoString(C.loon_properties_reader_footer_bundle_enable)
+
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
@@ -281,6 +284,12 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
+
+	cfg := &paramtable.Get().CommonCfg
+	keys = append(keys, PropertySegmentFooterBundleEnable, PropertyReaderFooterBundleEnable)
+	values = append(values,
+		strconv.FormatBool(cfg.FooterBundleWriteEnabled.GetAsBool()),
+		strconv.FormatBool(cfg.FooterBundleReadEnabled.GetAsBool()))
 
 	// Store the External Table mode in the same properties map; it is consumed
 	// by InjectExternalSpecProperties once the collection is known.
@@ -587,11 +596,20 @@ func openManifest(ctx context.Context, manifest ManifestJSON, cProperties *C.Loo
 // commitTransaction commits handle and returns the manifest path of the
 // revision it wrote on basePath, recording the size of the manifest object.
 func commitTransaction(handle C.LoonTransactionHandle, basePath string, storageConfig *indexpb.StorageConfig) (string, error) {
+	return commitTransactionWithContext(context.Background(), handle, basePath, storageConfig)
+}
+
+func commitTransactionWithContext(ctx context.Context, handle C.LoonTransactionHandle, basePath string, storageConfig *indexpb.StorageConfig) (string, error) {
 	var version, size C.int64_t
 	// The commit writes the manifest revision and blocks the calling
 	// goroutine's OS thread; bound it process-wide like openTransaction.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return "", err
+	}
 	defer releaseManifestFFI()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	result := C.loon_transaction_commit(handle, &version, &size)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return "", markLoonCommitRetryable(int32(result.err_code), err)
