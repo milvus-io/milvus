@@ -95,7 +95,7 @@ func TestPKLookupClusterL2WritePolicy(t *testing.T) {
 	require.True(t, policy.Builds(visibleClusterL2))
 
 	// Under sorted mode: non-clustering collections keep physical sort (Builds == false),
-	// whereas Cluster Index collections (ClusterIndexEnable == true && IsClusteringKey) still build STL_SORT
+	// whereas Cluster Index collections (IsClusteringKey == true) still build STL_SORT
 	// so unsorted Shuffle outputs never stall waiting for disabled SortCompaction.
 	require.NoError(t, Params.Save(key.Key, "sorted"))
 	sortedPolicy := NewPKLookupPolicy(coll)
@@ -105,10 +105,6 @@ func TestPKLookupClusterL2WritePolicy(t *testing.T) {
 	}}
 	require.False(t, sortedPolicy.Builds(stagedL1))
 
-	clusterEnableKey := &Params.DataCoordCfg.ClusterIndexEnable
-	oldClusterEnable := clusterEnableKey.GetValue()
-	t.Cleanup(func() { require.NoError(t, Params.Save(clusterEnableKey.Key, oldClusterEnable)) })
-	require.NoError(t, Params.Save(clusterEnableKey.Key, "true"))
 	clusterColl := &CollectionInfo{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		pk,
 		{FieldID: 101, IsClusteringKey: true, DataType: schemapb.DataType_Int64},

@@ -340,7 +340,7 @@ func (s *StructSubFieldSuite) flush(ctx context.Context, name string) {
 func (s *StructSubFieldSuite) compact(ctx context.Context, name string) {
 	id := s.describe(ctx, name).GetCollectionID()
 	resp, err := s.Cluster.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{
-		CollectionID: id, MajorCompaction: true,
+		CollectionID: id,
 	})
 	s.Require().NoError(merr.CheckRPCCall(resp.GetStatus(), err))
 	s.Require().Eventually(func() bool {

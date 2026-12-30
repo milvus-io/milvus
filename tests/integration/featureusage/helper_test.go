@@ -56,9 +56,10 @@ func (s *Suite) SetupSuite() {
 	// dataset: clustering compaction emits more than one segment, which is what
 	// segment pruning needs, and the level-zero and sort triggers fire quickly.
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.SegmentMaxSize.Key, "4")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "0.5")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusteringCompactionEnable.Key, "true")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.GlobalCompactionInterval.Key, "5")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexPreferSegmentSizeRatio.Key, "0.5")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key, "1")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexRefreshPatrolInterval.Key, "0.5")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.GlobalCompactionInterval.Key, "2")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerDeltalogMinNum.Key, "1")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.LevelZeroCompactionTriggerMinSize.Key, "1")
 	// Execution features that only exist behind a switch: the interim index on

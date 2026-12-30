@@ -655,7 +655,7 @@ func (s *ElementNullableSuite) TestGrowingSealedSearchAndExpressions() {
 	describe, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: name})
 	s.Require().NoError(merr.CheckRPCCall(describe.GetStatus(), err))
 	compact, err := s.Cluster.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{
-		CollectionID: describe.GetCollectionID(), MajorCompaction: true,
+		CollectionID: describe.GetCollectionID(),
 	})
 	s.Require().NoError(merr.CheckRPCCall(compact.GetStatus(), err))
 	s.Require().Eventually(func() bool {

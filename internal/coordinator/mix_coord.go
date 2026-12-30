@@ -1739,3 +1739,10 @@ func (s *mixCoordImpl) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnaps
 func (s *mixCoordImpl) GetDataViewRetention(ctx context.Context, req *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
 	return s.datacoordServer.GetDataViewRetention(ctx, req)
 }
+
+func (s *mixCoordImpl) ValidateEnableClusteringKey(ctx context.Context, collectionID, fieldID int64) error {
+	if s == nil || s.datacoordServer == nil {
+		return nil
+	}
+	return s.datacoordServer.ValidateEnableClusteringKey(ctx, collectionID, fieldID)
+}

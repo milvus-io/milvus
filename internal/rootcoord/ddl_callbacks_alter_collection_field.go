@@ -155,22 +155,36 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 	}
 	oldFieldPropertiesMap := common.CloneKeyValuePairs(oldFieldProperties).ToMap()
 	var desc *commonpb.KeyValuePair = nil
+	enableClusteringKey := false
 	for _, prop := range req.GetProperties() {
 		// field.description is a special property to change field's description, skip it here, apply it later.
 		if prop.GetKey() == common.FieldDescriptionKey {
 			desc = prop
 			continue
 		}
+		if prop.GetKey() == common.IsClusteringKey || prop.GetKey() == common.FieldIsClusteringKey {
+			alreadySet, err := schemautil.ValidateEnableClusteringKey(schema, req.GetFieldName(), prop.GetValue())
+			if err != nil {
+				return nil, err
+			}
+			if !alreadySet {
+				enableClusteringKey = true
+			}
+			continue
+		}
 		oldFieldPropertiesMap[prop.GetKey()] = prop.GetValue()
 	}
 
 	for _, deleteKey := range req.GetDeleteKeys() {
+		if deleteKey == common.IsClusteringKey || deleteKey == common.FieldIsClusteringKey {
+			return nil, merr.WrapErrParameterInvalidMsg("%s is not allowed to drop in collection field param", deleteKey)
+		}
 		delete(oldFieldPropertiesMap, deleteKey)
 	}
 
 	newFieldProperties := common.NewKeyValuePairs(oldFieldPropertiesMap)
 	propertiesChanged := !newFieldProperties.Equal(oldFieldProperties)
-	if !propertiesChanged && desc == nil {
+	if !propertiesChanged && desc == nil && !enableClusteringKey {
 		// if there's no change, return nil directly to promise idempotent.
 		return nil, errIgnoredAlterCollection
 	}
@@ -204,6 +218,9 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			}
 			if desc != nil {
 				field.Description = desc.GetValue()
+			}
+			if enableClusteringKey {
+				field.IsClusteringKey = true
 			}
 			break
 		}
@@ -239,6 +256,17 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 	schema, err := buildAlterCollectionFieldSchema(coll, req)
 	if err != nil {
 		return err
+	}
+	if oldCK := getAlterCollectionField(coll.ToCollectionSchemaPB(), req.GetFieldName()); oldCK != nil && !oldCK.GetIsClusteringKey() {
+		if newCK := getAlterCollectionField(schema, req.GetFieldName()); newCK != nil && newCK.GetIsClusteringKey() {
+			if validator, ok := c.mixCoord.(interface {
+				ValidateEnableClusteringKey(context.Context, int64, int64) error
+			}); ok {
+				if vErr := validator.ValidateEnableClusteringKey(ctx, coll.CollectionID, newCK.GetFieldID()); vErr != nil {
+					return vErr
+				}
+			}
+		}
 	}
 	cacheExpirations, err := c.getCacheExpireForCollection(ctx, req.GetDbName(), req.GetCollectionName())
 	if err != nil {

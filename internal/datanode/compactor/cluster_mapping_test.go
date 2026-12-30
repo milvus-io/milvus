@@ -923,31 +923,7 @@ func TestCompactorMissingMetricLegacyBoolGuardAndMergeSortDeltalogFailure(t *tes
 	require.NotNil(t, tr)
 	require.Nil(t, tr.deltaAcc)
 
-	// 2. PR-1 F3 defense-in-depth: Legacy ClusteringCompaction on a Bool clustering key must reject with ErrIllegalCompactionPlan instead of panicking.
-	boolSchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
-			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "flag", DataType: schemapb.DataType_Bool, IsClusteringKey: true},
-		},
-	}
-	legacyBoolPlan := &datapb.CompactionPlan{
-		PlanID:             903,
-		Type:               datapb.CompactionType_ClusteringCompaction,
-		Channel:            "ch",
-		ClusteringKeyField: 101,
-		Schema:             boolSchema,
-		SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-			{CollectionID: 1, PartitionID: 2, SegmentID: 12},
-		},
-	}
-	require.NotPanics(t, func() {
-		_, cErr := NewClusteringCompactionTask(ctx, binlogio.NewBinlogIO(cm), legacyBoolPlan, params).Compact()
-		require.ErrorIs(t, cErr, merr.ErrIllegalCompactionPlan)
-	})
-
-	// 3. F11: mergeSortMultipleSegments closes opened segment readers cleanly when ComposeDeleteFromDeltalogs fails.
+	// 2. F11: mergeSortMultipleSegments closes opened segment readers cleanly when ComposeDeleteFromDeltalogs fails.
 	writeSortedSeg := func(segID int64, keys []int64) *datapb.CompactionSegmentBinlogs {
 		w, wErr := storage.NewBinlogRecordWriter(
 			ctx, 1, 2, segID, vecSchema, allocator.NewLocalAllocator(segID*100, segID*100+99), 1<<20, 10,
@@ -1010,7 +986,6 @@ func TestCompactorGen2Regressions(t *testing.T) {
 	params.StorageVersion = storage.StorageV2
 	params.StorageConfig = cfg
 
-	// 1. F2: Legacy ClusteringCompaction carrying an owned Int64 L2 segment must fail closed.
 	int64Schema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
@@ -1019,20 +994,8 @@ func TestCompactorGen2Regressions(t *testing.T) {
 			{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true, Nullable: true},
 		},
 	}
-	legacyOwnedScalarPlan := &datapb.CompactionPlan{
-		PlanID:             1101,
-		Type:               datapb.CompactionType_ClusteringCompaction,
-		Channel:            "ch",
-		ClusteringKeyField: 101,
-		Schema:             int64Schema,
-		SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-			{CollectionID: 1, PartitionID: 2, SegmentID: 55, ClusterGroupId: 500, ClusterSnapshotVersion: 1},
-		},
-	}
-	_, err := NewClusteringCompactionTask(ctx, bio, legacyOwnedScalarPlan, params).Compact()
-	require.ErrorIs(t, err, merr.ErrIllegalCompactionPlan)
 
-	// 2. F1: CMEK fail-closed on ClusterShuffleCompaction and L2 delete delta tracker.
+	// 1. F1: CMEK fail-closed on ClusterShuffleCompaction and L2 delete delta tracker.
 	cmekKV := []*commonpb.KeyValuePair{{Key: "ez_id", Value: "1"}}
 	cmekShufflePlan := &datapb.CompactionPlan{
 		PlanID:             1102,
@@ -1045,7 +1008,7 @@ func TestCompactorGen2Regressions(t *testing.T) {
 			{CollectionID: 1, PartitionID: 2, SegmentID: 56},
 		},
 	}
-	_, err = NewClusterShuffleCompactionTask(ctx, bio, cmekShufflePlan, params).Compact()
+	_, err := NewClusterShuffleCompactionTask(ctx, bio, cmekShufflePlan, params).Compact()
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 
 	cmekMixL2Plan := &datapb.CompactionPlan{

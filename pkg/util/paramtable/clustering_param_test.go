@@ -54,9 +54,10 @@ func TestClusteringParamDefaults(t *testing.T) {
 	require.Equal(t, 256, params.StreamingCfg.ClusterHeadCacheCapacity.GetAsInt())
 	require.Equal(t, 512, params.StreamingCfg.ClusterHeadMaxMemoryMB.GetAsInt())
 
-	// DataCoord Cluster Index defaults
-	require.False(t, params.DataCoordCfg.ClusterIndexEnable.GetAsBool())
-	require.False(t, params.DataCoordCfg.ClusterIndexAutoEnable.GetAsBool())
+	// DataCoord Cluster Index defaults (redundant enable/autoEnable switches removed)
+	require.Empty(t, base.Get("dataCoord.clusterIndex.enable"))
+	require.Empty(t, base.Get("dataCoord.clusterIndex.autoEnable"))
+	require.Empty(t, base.Get("dataCoord.clusterIndex.analyzeMaxMemoryRatio"))
 	require.InDelta(t, 10.0, params.DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.GetAsFloat(), 1e-9)
 	require.Equal(t, int64(4096), params.DataCoordCfg.ClusterIndexClusterTrainSizeLimit.GetAsInt64())
 	require.Equal(t, int64(4096), yamlParams.DataCoordCfg.ClusterIndexClusterTrainSizeLimit.GetAsInt64())

@@ -372,7 +372,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	l0ChannelExcludes := typeutil.NewSet[string]()
 	mixChannelExcludes := typeutil.NewSet[string]()
 	clusterChannelExcludes := typeutil.NewSet[string]()
-	mixLabelExcludes := typeutil.NewSet[string]()
+	bumpLabelExcludes := typeutil.NewSet[string]()
 	clusterLabelExcludes := typeutil.NewSet[string]()
 
 	c.executingGuard.RLock()
@@ -380,14 +380,14 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-			mixLabelExcludes.Insert(t.GetLabel())
-		case datapb.CompactionType_ClusteringCompaction:
-			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-			clusterLabelExcludes.Insert(t.GetLabel())
+		case datapb.CompactionType_BumpSchemaVersionCompaction:
+			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			bumpLabelExcludes.Insert(t.GetLabel())
 		case datapb.CompactionType_ClusterShuffleCompaction:
 			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			clusterLabelExcludes.Insert(t.GetLabel())
 		}
 	}
 	c.executingGuard.RUnlock()
@@ -405,30 +405,27 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				}
 				l0ChannelExcludes.Insert(ch)
 				return true
-			case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
-				// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
-				// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
-				// - Label-level exclusion registered for Clustering awareness
+			case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 				if l0ChannelExcludes.Contain(ch) {
 					return false
 				}
 				mixChannelExcludes.Insert(ch)
-				mixLabelExcludes.Insert(t.GetLabel())
 				return true
-			case datapb.CompactionType_ClusteringCompaction:
-				if l0ChannelExcludes.Contain(ch) ||
-					mixLabelExcludes.Contain(t.GetLabel()) ||
-					clusterLabelExcludes.Contain(t.GetLabel()) {
+			case datapb.CompactionType_BumpSchemaVersionCompaction:
+				// BumpSchemaVersionCompaction is mutually exclusive with L0 on the channel
+				// and with ClusterShuffleCompaction on the same (partition, channel) label.
+				if l0ChannelExcludes.Contain(ch) || clusterLabelExcludes.Contain(t.GetLabel()) {
+					return false
+				}
+				mixChannelExcludes.Insert(ch)
+				bumpLabelExcludes.Insert(t.GetLabel())
+				return true
+			case datapb.CompactionType_ClusterShuffleCompaction:
+				if l0ChannelExcludes.Contain(ch) || bumpLabelExcludes.Contain(t.GetLabel()) {
 					return false
 				}
 				clusterChannelExcludes.Insert(ch)
 				clusterLabelExcludes.Insert(t.GetLabel())
-				return true
-			case datapb.CompactionType_ClusterShuffleCompaction:
-				if l0ChannelExcludes.Contain(ch) {
-					return false
-				}
-				clusterChannelExcludes.Insert(ch)
 				return true
 			default:
 				return true
@@ -847,7 +844,7 @@ func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task 
 	// A truncate or snapshot may have started since the policy selected the inputs.
 	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
 	switch task.GetType() {
-	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
+	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusterShuffleCompaction:
 		if policy.HasPendingTruncateOrSnapshot(task.GetCollectionID()) {
 			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate or snapshot")
 		}
@@ -949,8 +946,6 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
 		l0.LookupRestoreJob = c.LookupRestoreJob
 		task = l0
-	case datapb.CompactionType_ClusteringCompaction:
-		task = ctask.NewClusteringCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.indexMeta, c.analyzeMeta, c.partitionStatsMeta, c.partitionStatsCleaner, c.handler, c.analyzeScheduler, c.ievm)
 	case datapb.CompactionType_ClusterShuffleCompaction:
 		task = ctask.NewClusterShuffleTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.handler, c.ievm)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:

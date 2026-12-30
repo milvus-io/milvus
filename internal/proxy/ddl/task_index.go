@@ -161,9 +161,16 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if _, hasClustering := indexParamsMap["clustering"]; hasClustering {
+		return merr.Wrap(merr.ErrServiceUnimplemented, "independent clustering projection via materialized view is not yet enabled")
+	}
 	// Whether the metric came from the USER (before any autoindex config merge)
 	// — a config-injected metric is not a user choice.
-	_, userMetricSpecified := indexParamsMap[common.MetricTypeKey]
+	userMetric, userMetricSpecified := indexParamsMap[common.MetricTypeKey]
+	if isVecIndex && cit.fieldSchema.GetIsClusteringKey() &&
+		(!userMetricSpecified || strings.TrimSpace(userMetric) == "") {
+		return merr.WrapErrParameterInvalid("valid index params", "invalid index params", "metric type not set for vector index")
+	}
 
 	if jsonCastType, exist := indexParamsMap[common.JSONCastTypeKey]; exist {
 		indexParamsMap[common.JSONCastTypeKey] = strings.ToUpper(strings.TrimSpace(jsonCastType))
@@ -359,6 +366,12 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 			handle := func(numberParams int, autoIndexConfig map[string]string) error {
 				// empty case.
 				if len(indexParamsMap) == numberParams {
+					if cit.fieldSchema.GetIsClusteringKey() {
+						return merr.WrapErrParameterInvalidMsg(
+							"metric_type must be explicitly specified when creating AUTOINDEX on vector clustering key field %s",
+							cit.fieldSchema.GetName(),
+						)
+					}
 					// though we already know there must be metric type, how to make this safer to avoid crash?
 					metricType := autoIndexConfig[common.MetricTypeKey]
 					cit.newExtraParams = indexparamcheck.WrapUserIndexParams(metricType)
@@ -561,7 +574,6 @@ func (cit *CreateIndexTask) getIndexedFieldAndFunction(ctx context.Context) erro
 		mlog.Error(ctx, "failed to get collection schema", mlog.Err(err))
 		return merr.Wrap(err, "failed to get collection schema")
 	}
-
 	field, err := schema.SchemaHelper.GetFieldFromNameDefaultJSON(cit.req.GetFieldName())
 	if err != nil {
 		mlog.Error(ctx, "create index on non-exist field", mlog.Err(err))

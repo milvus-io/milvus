@@ -47,10 +47,11 @@ type ClusteringCompactionSuite struct {
 func (s *ClusteringCompactionSuite) SetupSuite() {
 	// 2000 rows for each segment, about 1MB.
 	s.WithMilvusConfig(paramtable.Get().PulsarCfg.MaxMessageSize.Key, strconv.Itoa(500*1024))
-	s.WithMilvusConfig(paramtable.Get().DataNodeCfg.ClusteringCompactionWorkerPoolSize.Key, strconv.Itoa(8))
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.EnableAutoCompaction.Key, "false")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.Key, "1.0")
-	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "1.0")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.EnableAutoCompaction.Key, "true")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexInitDataSizeMultiplierLimit.Key, "1")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexRefreshPatrolInterval.Key, "0.5")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ClusterIndexPreferSegmentSizeRatio.Key, "1.0")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.GlobalCompactionInterval.Key, "1")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.TaskCheckInterval.Key, "1")
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.TaskScheduleInterval.Key, "100")
 	s.MiniClusterSuite.SetupSuite()
@@ -163,26 +164,39 @@ func (s *ClusteringCompactionSuite) TestClusteringCompaction() {
 	s.Equal(commonpb.ErrorCode_Success, loadStatus.GetErrorCode())
 	s.WaitForLoad(ctx, collectionName)
 
+	// Retired manual clustering compaction must be rejected as an input error.
 	compactReq := &milvuspb.ManualCompactionRequest{
 		CollectionID:    showCollectionsResp.CollectionIds[0],
 		MajorCompaction: true,
 	}
 	compactResp, err := c.MilvusClient.ManualCompaction(ctx, compactReq)
 	s.NoError(err)
-	mlog.Info(context.TODO(), "compact", mlog.Any("compactResp", compactResp))
+	s.ErrorIs(merr.Error(compactResp.GetStatus()), merr.ErrClusteringCompactionClusterNotSupport)
 
-	compacted := func() bool {
-		resp, err := c.MilvusClient.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{
-			CompactionID: compactResp.GetCompactionID(),
+	// Wait for automatic ClusterStatsInit -> ClusterShuffleCompaction to converge all segments into clustered L2.
+	s.Require().Eventually(func() bool {
+		flushedResp, fErr := c.MixCoordClient.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{
+			CollectionID: showCollectionsResp.CollectionIds[0],
+			PartitionID:  -1,
 		})
-		if err != nil {
+		if fErr != nil || flushedResp.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success || len(flushedResp.GetSegments()) == 0 {
 			return false
 		}
-		return resp.GetState() == commonpb.CompactionState_Completed
-	}
-	for !compacted() {
-		time.Sleep(3 * time.Second)
-	}
+		infoResp, iErr := c.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
+			SegmentIDs: flushedResp.GetSegments(),
+		})
+		if iErr != nil || infoResp.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success || len(infoResp.GetInfos()) == 0 {
+			return false
+		}
+		var rows int64
+		for _, info := range infoResp.GetInfos() {
+			if info.GetClusterGroupId() <= 0 || info.GetClusterSnapshotVersion() <= 0 {
+				return false
+			}
+			rows += info.GetNumOfRows()
+		}
+		return rows == int64(rowNum)
+	}, 2*time.Minute, time.Second)
 	desCollResp, err := c.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
 		CollectionName: collectionName,
 		CollectionID:   0,

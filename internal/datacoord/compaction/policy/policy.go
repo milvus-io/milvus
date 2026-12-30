@@ -30,7 +30,6 @@ const (
 	TriggerTypeLevelZeroViewIDLE
 	TriggerTypeLevelZeroViewManual
 	TriggerTypeSegmentSizeViewChange
-	TriggerTypeClustering
 	TriggerTypeSingle
 	TriggerTypeSort
 	TriggerTypeForceMerge
@@ -45,8 +44,6 @@ func (t CompactionTriggerType) GetCompactionType() datapb.CompactionType {
 		return datapb.CompactionType_Level0DeleteCompaction
 	case TriggerTypeSegmentSizeViewChange, TriggerTypeSingle, TriggerTypeForceMerge:
 		return datapb.CompactionType_MixCompaction
-	case TriggerTypeClustering:
-		return datapb.CompactionType_ClusteringCompaction
 	case TriggerTypeSort:
 		return datapb.CompactionType_SortCompaction
 	case TriggerTypeStorageVersionUpgrade:
@@ -70,8 +67,6 @@ func (t CompactionTriggerType) String() string {
 		return "LevelZeroViewManual"
 	case TriggerTypeSegmentSizeViewChange:
 		return "SegmentSizeViewChange"
-	case TriggerTypeClustering:
-		return "Clustering"
 	case TriggerTypeSingle:
 		return "Single"
 	case TriggerTypeSort:
