@@ -120,7 +120,7 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 }
 
 func TestQueryViewRPCDoesNotWaitForViewOrRequestErrors(t *testing.T) {
-	require.False(t, queryViewRPCNeedsWaitForReady(nil))
+	require.False(t, viewerror.NeedsWaitForReady(nil))
 	for _, failure := range []error{
 		viewerror.NewGRPCStatusFromViewError(viewerror.NewViewInvalidated("retired")).Err(),
 		viewerror.NewGRPCStatusFromViewError(viewerror.NewViewNotFound("missing")).Err(),

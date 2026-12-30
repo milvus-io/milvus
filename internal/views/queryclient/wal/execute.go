@@ -110,7 +110,7 @@ func (e *walReplicaExecutor) retry(route types.PChannelInfoAssigned, err error) 
 		return false, false
 	}
 	busy, lagged := e.record(err, ve)
-	if !busy && !lagged && !ve.IsAllCandidatesExcluded() && !queryViewRPCNeedsWaitForReady(err) {
+	if !busy && !lagged && !ve.IsAllCandidatesExcluded() && !viewerror.NeedsWaitForReady(err) {
 		return false, false
 	}
 	if isSource {

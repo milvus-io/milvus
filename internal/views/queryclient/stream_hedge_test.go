@@ -376,7 +376,7 @@ func TestStreamHedgeGate(t *testing.T) {
 		r := NewQueryRetryContext()
 		b := NewCircuitBreaker(CircuitBreakerConfig{})
 		key := logicalShard{100, "p_100v0"}
-		a := &routingAttempt{collectionID: 100, hasDifferentReplica: true}
+		a := &dispatchObservation{collectionID: 100, hasDifferentReplica: true}
 		ctx := WithQueryRetryContext(t.Context(), r)
 		failure := &workNodeFailure{node: qviews.NewQueryNode(11), nodeID: 11, shardID: qviews.ShardID{VChannel: key.vchannel, ReplicaID: 1}, err: merr.ErrServiceUnavailable}
 		gate.record(ctx, a, failure, b)
@@ -398,7 +398,8 @@ func TestStreamHedgeGate(t *testing.T) {
 			gate.record(ctx, a, failure, b)
 			require.Len(t, r.shards[key].transient.avoid, 1)
 		}
-		require.Contains(t, a.failedWorkers, int64(11))
+		require.Contains(t, a.takeFailedWorkers(), int64(11))
+		require.Nil(t, a.takeFailedWorkers())
 		require.Empty(t, gate.buffered)
 	}
 }

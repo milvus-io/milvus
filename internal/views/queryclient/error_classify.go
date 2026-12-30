@@ -25,7 +25,6 @@ type workNodeFailure struct {
 	nodeID       int64
 	shardID      qviews.ShardID
 	version      qviews.QueryViewVersion
-	changed      <-chan struct{}
 	started      time.Time
 	err          error
 }

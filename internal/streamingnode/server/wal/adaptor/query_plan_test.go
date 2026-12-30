@@ -41,10 +41,9 @@ func TestQueryMVCCShutdownPreservesViewError(t *testing.T) {
 
 func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 	for _, req := range []*viewpb.GetQueryPlanRequest{
-		{PartitionIds: []int64{20}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7}}},
-		{PartitionIds: []int64{10}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7, PartitionIDs: []int64{20}}}},
-		{PartitionIds: []int64{10}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{SchemaVersion: 7, PartitionIDs: []int64{20}}}},
-		{Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{PartitionIds: []int64{20}}}},
+		{Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7}}},
+		{Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{SchemaVersion: 7}}},
+		{Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}},
 	} {
 		for _, bypass := range []bool{false, true} {
 			req.Vchannel = "p_1v0"
@@ -52,7 +51,6 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 			unavailable := viewerror.NewViewNotFound("not ready")
 			patch := mockey.Mock(candidate.Scan).To(func(_ context.Context, _ candidate.CandidateStore, route candidate.RouteRequest, _ bool) (*candidate.Snapshot, error) {
 				require.Equal(t, req.GetVchannel(), route.VChannel)
-				require.Equal(t, []int64{20}, route.PartitionIDs)
 				require.Equal(t, req.GetPrimaryOnly(), route.PrimaryOnly)
 				require.Equal(t, req.GetStatisticsRequest() != nil, route.TargetOnly)
 				if req.GetStatisticsRequest() != nil {
@@ -285,6 +283,14 @@ func TestQueryPlanRejectsUnloadedPartitionBeforePruning(t *testing.T) {
 		_, err := w.GetQueryPlan(t.Context(), req)
 		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
 		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{IgnoreGrowing: true}}
+		_, err = w.GetQueryPlan(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+		// A request-specific partition scope takes precedence over the outer fallback.
+		req.PartitionIds = []int64{10}
+		req.GetLegacySearchRequest().PartitionIDs = []int64{20}
+		_, err = w.GetQueryPlan(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+		req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{20}}}
 		_, err = w.GetQueryPlan(t.Context(), req)
 		require.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
 		req.PartitionIds = nil
@@ -1029,7 +1035,7 @@ func TestQueryPlanSearchTuningInputs(t *testing.T) {
 
 func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 	paramtable.Init()
-	for _, scenario := range []string{"backfill", "overflow", "primary", "promote", "all_excluded", "shutdown"} {
+	for _, scenario := range []string{"backfill", "overflow", "primary", "tie", "promote", "all_excluded", "shutdown"} {
 		t.Run(scenario, func(t *testing.T) {
 			patchQueryReadRuntime(t)
 			defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build().UnPatch()
@@ -1044,6 +1050,12 @@ func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 					}
 					cand.HandoffSource = &qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: old}, QueryVersion: id*10 + old}
 					cand.AdvanceMirror = func() bool { ordinals[id]++; return true }
+				}
+				// With two admitted targets and one source each, older targets
+				// cannot introduce new replicas into either group.
+				if scenario == "tie" && id > 2 {
+					cand.HandoffSource = nil
+					cand.Target.DataVersion.StreamingVersion = 2
 				}
 				snapshot.Replicas = append(snapshot.Replicas, cand)
 			}
@@ -1073,7 +1085,7 @@ func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 				}
 			}
 			req := &viewpb.GetQueryPlanRequest{Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}}}
-			route := candidate.RouteRequest{VChannel: req.Vchannel, PrimaryOnly: scenario == "primary", Exclusions: qviews.NewQueryRoutingExclusions(req.Vchannel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: excluded})}
+			route := candidate.RouteRequest{VChannel: req.Vchannel, PrimaryOnly: scenario == "primary" || scenario == "tie", Exclusions: qviews.NewQueryRoutingExclusions(req.Vchannel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: excluded})}
 			resp, err := planner.buildCandidates(t.Context(), t.Context(), req, route, snapshot)
 			require.Equal(t, pins, releases)
 			feedback := h.TakeViewFeedback().Shards
@@ -1111,6 +1123,11 @@ func TestCandidateBackfillOverflowAndLeaseOwnership(t *testing.T) {
 			case "backfill":
 				require.Equal(t, map[int64]int{23: 1, 33: 1, 43: 1, 53: 1}, emitted)
 				require.Len(t, pins, 5)
+			case "tie":
+				require.Len(t, resp.Groups, 2)
+				require.EqualValues(t, 2, resp.Groups[1].DataVersion.StreamingVersion)
+				require.Equal(t, map[int64]int{13: 1, 23: 1, 12: 1}, emitted)
+				require.Equal(t, map[int64]int{13: 1, 23: 1, 12: 1, 21: 1}, pins)
 			case "promote":
 				require.EqualValues(t, 2, resp.Groups[0].DataVersion.StreamingVersion)
 				require.Equal(t, map[int64]int{12: 1, 21: 1, 31: 1}, emitted)

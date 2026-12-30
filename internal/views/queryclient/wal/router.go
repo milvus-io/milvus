@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
-	"google.golang.org/grpc/codes"
-	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,14 +30,6 @@ func (qvc *Router) HasAlternativeReplica(_ context.Context, vchannel string) boo
 	routes, _ := qvc.transport.WALReplicas(funcutil.ToPhysicalChannel(vchannel))
 	ready, _ := qvc.readyRoutes(routes, false)
 	return len(ready) >= 2
-}
-
-func queryViewRPCNeedsWaitForReady(err error) bool {
-	if err == nil {
-		return false
-	}
-	viewErr := viewerror.AsViewError(err)
-	return viewErr.IsOnShutdown() || viewErr.IsNotPrimary() || grpcstatus.Code(err) == codes.Unavailable
 }
 
 // Router owns per-proxy WAL policy. Neither its stats nor its retry tokens
@@ -114,7 +104,7 @@ func onWriter[T any](ctx context.Context, c *Router, channel string, failFast bo
 			}
 			if assignmentFailure(err) {
 				c.reportWriter(ctx, route.Channel, err)
-			} else if !queryViewRPCNeedsWaitForReady(err) {
+			} else if !viewerror.NeedsWaitForReady(err) {
 				return zero, nil, err
 			}
 			if failFast {
@@ -355,7 +345,7 @@ func (r *planRoundState) fold(ctx context.Context, c *Router, route types.PChann
 		}
 		return nil, false
 	}
-	if !queryViewRPCNeedsWaitForReady(err) {
+	if !viewerror.NeedsWaitForReady(err) {
 		return err, false
 	}
 	return nil, false

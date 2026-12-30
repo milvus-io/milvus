@@ -97,7 +97,7 @@ func runMirror[T any](ctx context.Context, s *shardExecutor, primary *plannedSha
 		return err
 	})
 	for _, failure := range failures.take() {
-		failure.observe(ctx, primary.opts.routing, s.breaker)
+		failure.observe(ctx, primary.opts.observation, s.breaker)
 	}
 	if result.err != nil && ctx.Err() == nil {
 		// Both branches have joined. A mixed failure must not unlock the

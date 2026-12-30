@@ -11,8 +11,11 @@ winning assignment binds the plan. A forced Hybrid overload switch uses
 fail-fast planning from the first pass, suppressing waits and hedges and
 preserving the original overload if planning fails.
 
-The planner tries the remaining candidates after an RO exclusion. If none
-succeeds and there is no overload, `ALL_CANDIDATES_EXCLUDED` takes precedence
+An RO can report `ViewNotFound`, `ViewInvalidated` or
+`ALL_CANDIDATES_EXCLUDED` during Phase 1. The planner tries the remaining
+WAL replicas in the same round. The same errors from the writer are terminal
+for that round. If no replica succeeds and there is no overload,
+`ALL_CANDIDATES_EXCLUDED` takes precedence
 over a sibling's request to wait. Proxy refreshes routing constraints before
 another round. Writer discovery waits for an assignment change, cancellation
 or the backoff timer. Replica planning also wakes when the node availability
@@ -33,11 +36,10 @@ matches the legacy request. Version zero is an exact schema identity too.
 It never substitutes the latest schema. The planning request supplies a vchannel.
 SN stages candidate Views and checks exact exclusions against projected workers
 before inline statistics or timed lease renewal.
-Matching UpRecovering state waits for local recovery. Missing or unusable views
-return the existing View errors. On an RO, `lb.Snapshot.Wait` bounds the
-recovery wait by the [Phase 1 readiness deadline](#ro-readiness-budget) across
-candidate changes and admission retries. RW recovery waits remain bounded by
-the caller and WAL lifetime.
+An eligible Up wins immediately. When no Up is eligible,
+`candidate.Snapshot.Wait` prioritizes matching UpRecovering over Ready.
+The [readiness budget](#ro-readiness-budget) bounds the Ready-to-Up wait
+on both roles and the recovery wait on RO.
 
 Waiting is local to SN; the Coord-facing `UpRecovering` to `Up` projection is
 unchanged. WAL shutdown stops query acquisition before draining its in-flight
@@ -104,9 +106,10 @@ idle confirmations advanced.
 
 ### RO execution frontiers
 
-The replica scanner feeds confirmed, transaction-assembled batches to
-`QueryMVCCManager` before publishing the buffer prefix P. It uses the writer's
-classification. Inserts, insert-only transactions and Upserts without deletes
+The replica scanner updates the buffer's query frontiers from confirmed,
+transaction-assembled batches before publishing the buffer prefix P.
+It shares the writer's `querymvcc.Advance` classification. Inserts,
+insert-only transactions and Upserts without deletes
 advance G alone. Deletes, mixed transactions and transforming Upserts advance
 both frontiers. Transform barriers advance T at their VChannel or PChannel scope.
 A persisted MVCCBarrier advances both for its named VChannels. Ordinary TimeTicks
@@ -126,45 +129,37 @@ are zero. All active QN Transform subscriptions receive coverage through R,
 including when the last data record shares R. ReplicaQueries also delivers
 physical progress to every active local read runtime.
 
+The [replica watch](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
+delivers `WALReplicaTimeTick` updates. `WriterClock` tracks the writer's
+persisted and confirmed ticks for this connection. A disconnect or fresh
+snapshot clears both values and preserves the scanner prefix P.
+`WriterClock.WaitCovered` waits for either source of progress to establish
+logical coverage.
+
+```text
+covered(target) = P >= target || (confirmed >= target && P >= persisted)
+```
+
+Physical progress alone suffices during a watch outage. An idle writer
+can confirm a target beyond P once the reader has scanned the writer's
+persisted prefix. This confirmation leaves P, G and T unchanged.
+
 | Request | RO snapshot selection |
 | --- | --- |
 | Strong | Return `NotPrimary`. |
-| Bounded | Check the writer probe sample and scanner lag, then take the latest local pair. Ignore the legacy guarantee timestamp. |
-| Eventually | Take the latest local pair immediately, independently of the writer probe sample and legacy guarantee. |
-| Session | Require physical coverage of the largest legacy Search or Retrieve guarantee, then take the latest pair. |
-| BarrierMVCC | Require physical coverage of B and clip both frontiers to B. Only RW can request scoped progress for a lagging barrier. |
-| Explicit QueryPlanMVCC | Require physical coverage of max(G,T) and return the original pair unchanged. A zero pair needs no progress. |
+| Bounded | Use the nonzero Search or Retrieve guarantee first. Otherwise use the current time minus positive `common.gracefulTime`, or return `NotPrimary` if grace is disabled. Wait for `covered(target)` and take the latest local pair. |
+| Session | Wait for `covered(guarantee)` using the Search or Retrieve timestamp and take the latest local pair. Zero requires no coverage wait. |
+| Eventually or Customized with zero guarantee | Take the latest local pair without a coverage wait. |
+| Scalar `BarrierMVCC=B` | Require logical `covered(B)`. Clip the snapshot at `min(P, B)`. Only RW can request scoped progress. |
+| Explicit `QueryPlanMVCC=(G,T)` | Require physical `WaitThrough(max(G,T))` and preserve both frontiers. A zero pair needs no progress. |
 
-The [watch](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
-returns the writer's confirmed persisted TimeTick W, the RO's `probe_seq`,
-and `has_unconfirmed_writes`. The writer compares its latest completed
-query-relevant append across the PChannel with W. Transaction bodies count
-only at commit. A query-prefix publication alone cannot clear this condition.
+After all groups pass validation, the planner records one [shard access](../view_feedback.md)
+against a uniformly sampled distinct ReplicaID in the final response.
+RO sends nonempty `WALReplicaShardAccessReport` frames separately from clock
+updates. RW merges counts into its own feedback window using its local clock.
 
-The RO retains at most eight outstanding local send times and discards
-matched and earlier sequences on reply. It ignores unmatched replies and
-other terms. A Bounded read requires positive P, positive `common.gracefulTime`
-and a current watch sample whose age from **send** fits within that grace.
-This includes network delay without comparing writer and reader wall clocks.
-If `P >= W` and no completed write remains unconfirmed, the idle prefix
-suffices. Otherwise `time.Since(physical(P))` must also fit within grace.
-Failure immediately returns `NotPrimary`. A probe never advances P, G or T.
-
-Before candidate discovery, RO checks `canServeBounded` for Bounded reads
-and compares any physical floor above P (`through`) with the last observed W.
-If the Bounded check fails or `floor > P && floor > W`, RO immediately returns
-`NotPrimary` without waiting for View recovery, pinning a View or calling
-`WaitThrough`. MVCC resolution repeats these checks because the sample
-can expire during selection. A floor at or below P needs no scanner wait.
-For `P < floor <= W`, `WaitThrough` uses the remaining Phase 1 readiness budget.
-
-Each successful plan records one shard access. RO drains its feedback into
-`shard_access` on the next probe, keyed by ReplicaID and VChannel. The RW
-adds counts to its own feedback window and stamps `LastAccessUnixNanos` on
-its local clock. A failed send may lose that batch. Promotion drains the
-retained handler's previous window before writer reporting begins.
-
-The RW waits for every current RO to report Up before reporting Up to Coord.
+RW waits for the current RO Up reports within `queryView.replicaSyncTimeout`
+before reporting Up to Coord.
 Ready alone allows preparing resources but cannot make a new partition
 selectable by an immediate Phase 1 request. On QN, `OpenScope` returns
 `NewSchemaMismatch` if the request schema differs from the acquired View.
@@ -175,19 +170,23 @@ via `WaitMVCCVisible`.
 
 ### RO readiness budget
 
-Each RO RPC samples refreshable `queryView.roWaitTimeTickMultiplier` (default
-`4`) and multiplies it by `proxy.timeTickInterval` (default `200 ms`, the WAL
-TimeTickSync interval). With a caller deadline, the budget is the smaller of
-that product and half the remaining caller time. Without one, the default is
-`800 ms`. A non-positive multiplier or interval disables waiting. Already
-caught-up replicas can still serve the request.
+Both roles compute the Phase 1 deadline at RPC entry. The budget is
+`queryView.readWaitTimeTickMultiplier` (default 4) times
+`proxy.timeTickInterval` (default 200 ms), capped at half the remaining
+caller time when a deadline exists. A nonpositive multiplier or interval
+disables waiting at bounded stages. Immediately ready reads still proceed.
 
-Phase 1 fixes one absolute deadline at `GetQueryPlan` entry for View recovery,
-physical coverage and runtime visibility, including retries and mirror work.
-Expiry with a live caller returns `NotPrimary` when progress is needed.
-Caller cancellation, caller deadlines and WAL shutdown retain their errors.
-Partition resolution, optimization, worker selection and all RW waits keep
-the original caller context.
+The shared planner receives two contexts in `planWait`. A rescan never
+restarts the deadline.
+
+| Role | `ready` for Ready to Up | `progress` for recovery and runtime visibility | Local timeout with a live caller |
+| --- | --- | --- | --- |
+| RW | Bounded deadline | Caller context subject to WAL lifetime | `ViewNotFound` |
+| RO | Bounded deadline | Same bounded deadline, also used for logical or physical coverage | `NotPrimary` |
+
+RW resolves MVCC under the caller and WAL lifetime. Partition resolution,
+optimization and worker selection retain the request context on both roles.
+Caller cancellation and WAL shutdown retain their own errors.
 
 ### RO Phase 2 execution (`OpenScope`) for Strong and non-Strong plans
 
@@ -205,10 +204,8 @@ the RW under `Strong` consistency:
    publication is in flight. Its call reference protects resources through
    pinning without extending timed retention. Up retains normal lease renewal.
    Only Up participates in Phase 1 planning, routing and handoff.
-2. **No probe gate**: Phase 2 on RO does **not** compare
-   `max(G, T)` against the latest `writerPersistedTimeTick` sample (which
-   may trail a just-committed Strong write
-   even when the RO scanner has already read or is milliseconds behind the WAL).
+2. RO uses physical scanner progress directly. A just-committed Strong
+   write may be ahead of the last writer clock update.
 3. **Data equivalence invariants**: RO Phase 2 requires exact match on
    `(VChannel, ReplicaID, QueryViewVersion, SchemaVersion)` plus that View's
    `LoadInfo`, partition scope, `DataVersion`, prepared `ReadRuntime`, and

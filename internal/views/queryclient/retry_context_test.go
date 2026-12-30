@@ -102,7 +102,7 @@ func TestTierTwoInvalidatesConcurrentPlanUntilPickerChange(t *testing.T) {
 			first := beginRoutingAttempt(ctx, b, "a", nil, revision)
 			other := beginRoutingAttempt(ctx, b, "b", nil, revision)
 			require.False(t, other.stale())
-			observeWorkerFailure(ctx, b, first, qviews.NewQueryNode(11), breakerTestKey("a", 1, 1, 1), time.Now(), err)
+			observeWorkerFailure(ctx, b, first.newObservation(0, false), qviews.NewQueryNode(11), breakerTestKey("a", 1, 1, 1), time.Now(), err)
 			require.True(t, other.stale())
 			require.True(t, r.WorkerAttributedFailure())
 			require.Empty(t, b.Snapshot("").GoneNodes)
@@ -113,12 +113,12 @@ func TestTierTwoInvalidatesConcurrentPlanUntilPickerChange(t *testing.T) {
 			require.False(t, r.WorkerAttributedFailure())
 			next := beginRoutingAttempt(ctx, b, "b", nil, revision)
 			require.Equal(t, []int64{11}, next.constraints.GetExcludedQueryNodeIds())
-			observeWorkerFailure(ctx, b, first, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), err)
+			observeWorkerFailure(ctx, b, first.newObservation(0, false), qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), err)
 			require.False(t, next.stale(), "duplicate failures cannot invalidate an identical plan")
 			close(revision)
 			fresh := beginRoutingAttempt(ctx, b, "b", nil, nil)
 			require.Empty(t, fresh.constraints.GetExcludedQueryNodeIds())
-			observeWorkerFailure(ctx, b, first, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), err)
+			observeWorkerFailure(ctx, b, first.newObservation(0, false), qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), err)
 			require.Empty(t, r.failedNodes, "a late observation carries the old revision")
 		})
 	}
@@ -132,22 +132,22 @@ func TestGoneSessionReappearanceInvalidatesLateFailures(t *testing.T) {
 		removed, reappear := context.WithCancel(t.Context())
 		failure := &viewerror.NodeSessionUnavailable{NodeID: 11, Cause: picker.ErrSubConnNotExist, Gone: true, Removal: removed}
 		started := time.Now()
-		observeWorkerFailure(ctx, b, a, node, qviews.QueryViewKey{}, started, failure)
-		observeWorkerFailure(ctx, b, a, node, qviews.QueryViewKey{}, started, &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotReady})
+		observeWorkerFailure(ctx, b, a.newObservation(0, false), node, qviews.QueryViewKey{}, started, failure)
+		observeWorkerFailure(ctx, b, a.newObservation(0, false), node, qviews.QueryViewKey{}, started, &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotReady})
 		_, next := beginBreakerTest(t, b, "b")
 		require.Equal(t, []int64{11}, next.constraints.GetExcludedQueryNodeIds())
 		time.Sleep(time.Second)
 		reappear()
 		synctest.Wait()
 		require.Empty(t, b.Snapshot("").GoneNodes)
-		observeWorkerFailure(ctx, b, a, node, qviews.QueryViewKey{}, started, failure)
+		observeWorkerFailure(ctx, b, a.newObservation(0, false), node, qviews.QueryViewKey{}, started, failure)
 		fresh := beginRoutingAttempt(ctx, b, "b", nil, nil)
 		require.Empty(t, fresh.constraints.GetExcludedQueryNodeIds())
 		require.Empty(t, b.Snapshot("").GoneNodes)
 		removedAgain, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		observeWorkerFailure(ctx, b, a, node, qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Gone: true, Removal: removedAgain})
-		observeWorkerFailure(ctx, b, a, node, qviews.QueryViewKey{}, started, failure)
+		observeWorkerFailure(ctx, b, a.newObservation(0, false), node, qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Gone: true, Removal: removedAgain})
+		observeWorkerFailure(ctx, b, a.newObservation(0, false), node, qviews.QueryViewKey{}, started, failure)
 		latest := beginRoutingAttempt(ctx, b, "a", nil, nil)
 		require.Equal(t, []int64{11}, latest.constraints.GetExcludedQueryNodeIds())
 	})
@@ -156,7 +156,7 @@ func TestGoneSessionReappearanceInvalidatesLateFailures(t *testing.T) {
 func TestFanOutIndependentEvidenceSurvivesCancellation(t *testing.T) {
 	b := NewCircuitBreaker(CircuitBreakerConfig{})
 	ctx, a := beginBreakerTest(t, b, "a")
-	client := (&shardExecutor{breaker: b}).dispatch(dispatchOptions{routing: a})
+	client := (&shardExecutor{breaker: b}).dispatch(dispatchOptions{observation: a.newObservation(0, false)})
 	key := breakerTestKey("a", 3, 5, 8)
 	q1 := merr.WrapErrParameterInvalidMsg("bad dimension")
 	err := fanOut(ctx, 4, func(child context.Context, i int) error {
@@ -262,4 +262,48 @@ func TestConfiguredRetryContextAndBoundedFallback(t *testing.T) {
 	require.Contains(t, r.failedNodes, int64(11))
 	require.Contains(t, r.failedViews, view)
 	require.True(t, r.shards[key].overloadSwitched)
+}
+
+func TestRetryExclusionSnapshotOwnership(t *testing.T) {
+	r := NewQueryRetryContext()
+	now := time.Now()
+	revision := make(chan struct{})
+	r.excludeNode(11, routing.LocalNodeExclusion{Changed: revision})
+	key := breakerTestKey("a", 1, 1, 1)
+	r.rememberView(key, now.Add(time.Second))
+	r.rememberView(breakerTestKey("b", 2, 1, 1), now.Add(time.Minute))
+
+	first := r.snapshotExclusions("a", now)
+	require.Equal(t, now.Add(time.Second), first.nextExpiry)
+	require.Len(t, first.views, 1)
+	require.Contains(t, first.views, key)
+	require.Contains(t, first.nodes, int64(11))
+	delete(first.nodes, 11)
+	delete(first.views, key)
+	next := r.snapshotExclusions("a", now)
+	require.Contains(t, next.nodes, int64(11))
+	require.Contains(t, next.views, key)
+	require.False(t, r.changedSince(first.version))
+
+	close(revision)
+	expired := r.snapshotExclusions("a", now.Add(time.Second))
+	require.Empty(t, expired.nodes)
+	require.Empty(t, expired.views)
+	require.True(t, r.changedSince(first.version))
+	require.Len(t, r.snapshotExclusions("b", now.Add(time.Second)).views, 1)
+}
+
+func TestDispatchObservationDetachesFailedWorkers(t *testing.T) {
+	observation := &dispatchObservation{}
+	var wg sync.WaitGroup
+	for id := range int64(16) {
+		wg.Go(func() { observation.record(id) })
+	}
+	wg.Wait()
+	failed := observation.takeFailedWorkers()
+	require.Len(t, failed, 16)
+	require.Nil(t, observation.takeFailedWorkers())
+	// A late callback cannot mutate the map now owned by the selector.
+	observation.record(42)
+	require.NotContains(t, failed, int64(42))
 }

@@ -507,17 +507,6 @@ func (s *snShardView) startReleaseLocked(version qviews.QueryViewVersion, entry 
 	return entry.releaseDone
 }
 
-<<<<<<< HEAD
-func (s *snShardView) acquireLatestUpView(ctx context.Context) (*QueryViewLease, error) {
-	return s.acquireUpViewForSchema(ctx, nil)
-}
-
-// Capture the notification with its predicate under the shard mutex.
-type planningWait struct {
-	changed    <-chan struct{}
-	recovering bool
-}
-
 func (e *snViewEntry) isRecoveringUp() bool {
 	state := e.sm.State()
 	return e.sm.IsRecovering() || (e.recovered && (state == qviews.QueryViewStatePreparing || state == qviews.QueryViewStateReady))
@@ -682,18 +671,10 @@ func (h *SNQueryViewHandler) InspectCandidate(ctx context.Context, id qviews.Sha
 		return c, nil
 	}
 	c.Target = &selectedVersion
-	c.SchemaVersion = planningMeta(selected).GetSchemaVersion()
-	c.LoadInfoVersion = planningMeta(selected).GetLoadInfoVersion()
 	if !req.TargetOnly && (selected.handoff == nil || !minDV.GT(selected.handoff.source.DataVersion)) {
 		c.HandoffSource, c.TargetWeight, c.AdvanceMirror = s.activeHandoffLocked(ctx, selectedVersion, selected)
 	}
 	return c, nil
-}
-
-func (s *snShardView) watchRecovery() <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.recoveryChangedLocked()
 }
 
 // Caller holds the shard mutex. Notifications carry no references to resources.

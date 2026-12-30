@@ -362,7 +362,7 @@ func TestSNUninstrumentedSingleRoute(t *testing.T) {
 	})
 	require.EqualValues(t, 1, result)
 	require.NoError(t, err)
-	require.False(t, queryViewRPCNeedsWaitForReady(err))
+	require.False(t, viewerror.NeedsWaitForReady(err))
 }
 
 type fakeSearchStream struct {

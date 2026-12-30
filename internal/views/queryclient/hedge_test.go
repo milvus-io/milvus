@@ -89,8 +89,8 @@ func TestHedgeDispatchOptions(t *testing.T) {
 				assert.Equal(t, shard == primary, opts.pending != nil)
 				assert.True(t, opts.clonePayload)
 				assert.True(t, opts.failures.deferred)
-				assert.EqualValues(t, 1, opts.routing.collectionID)
-				assert.True(t, opts.routing.hasDifferentReplica)
+				assert.EqualValues(t, 1, opts.observation.collectionID)
+				assert.True(t, opts.observation.hasDifferentReplica)
 				assert.Equal(t, qnScope{1, params.selection.Decay}, opts.scope)
 				if shard == primary {
 					close(started)
@@ -98,7 +98,7 @@ func TestHedgeDispatchOptions(t *testing.T) {
 					return branch.Err()
 				}
 				<-started
-				assert.NotSame(t, primary.opts.routing, opts.routing)
+				assert.NotSame(t, primary.opts.observation, opts.observation)
 				return nil
 			})
 			return res.plan, res.err

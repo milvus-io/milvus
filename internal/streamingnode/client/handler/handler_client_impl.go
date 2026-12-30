@@ -283,7 +283,7 @@ func (hc *handlerClientImpl) createHandlerAfterStreamingNodeReady(ctx context.Co
 			// View services have their own protocol. Only ownership/readiness and
 			// transport-unavailable errors belong in this assignment retry loop.
 			var viewStatus *viewerror.ViewClientStatus
-			if errors.As(err, &viewStatus) && !queryViewRPCNeedsWaitForReady(err) {
+			if errors.As(err, &viewStatus) && !viewerror.NeedsWaitForReady(err) {
 				return nil, err
 			}
 

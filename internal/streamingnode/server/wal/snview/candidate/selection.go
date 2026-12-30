@@ -24,8 +24,6 @@ type CandidateStore interface {
 type Candidate struct {
 	ShardID         qviews.ShardID
 	Target          *qviews.QueryViewVersion
-	SchemaVersion   int32
-	LoadInfoVersion uint64
 	HandoffSource   *qviews.QueryViewVersion
 	TargetWeight    float64
 	AdvanceMirror   func() bool

@@ -35,7 +35,7 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 					shard := newTestShard(1, nil, &fakeViewQueryServiceClient{})
 					defer shard.Close()
 					shard.breaker = b
-					client := shard.dispatch(dispatchOptions{routing: attempt})
+					client := shard.dispatch(dispatchOptions{observation: attempt.newObservation(0, false)})
 					target := wal.WrapNode(node, nil)
 					var err error
 					switch method {

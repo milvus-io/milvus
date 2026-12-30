@@ -204,11 +204,12 @@ In Layer 1-A Phase 1 planning, an unavailable connection, shutdown, overload
 to the next physical WAL in the snapshot. Only permanent writer failures can
 trigger an assignment error report. An RO that exceeds its bounded wait for
 View recovery, WAL coverage or runtime visibility returns `NotPrimary`, and
-`wal.Router` immediately tries the next route, ending with the RW. An RO
-can lag the writer and have fewer serving Views: if it reports `ViewNotFound` or
-`ALL_CANDIDATES_EXCLUDED`, `wal.Router` continues through the remaining
-routes, including the RW, with the same exclusions. The writer returns either error
-immediately. If an RO reported `ALL_CANDIDATES_EXCLUDED` and no candidate
+`wal.Router` immediately tries the next available route. An RO
+can lag the writer and have fewer serving Views. If it reports
+`ViewNotFound`, `ViewInvalidated` or `ALL_CANDIDATES_EXCLUDED`,
+`wal.Router` continues through the remaining
+routes, including the RW, with the same exclusions. The writer returns any of these
+errors immediately. If an RO reported `ALL_CANDIDATES_EXCLUDED` and no candidate
 succeeded or overloaded, the planner returns that exclusion as soon as the
 round ends, even when another route requested a wait. The shard client can
 refresh QN constraints before trying the next snapshot.
@@ -232,13 +233,18 @@ through Layer 1-A `wal.Router`:
   **directly to `sourceWAL`** after at most one RO readiness wait.
   Only if `sourceWAL` itself is absent, unavailable, or overloaded does it try
   remaining healthy WAL replicas under a shared fallback deadline.
-- RO Phase 1 and Phase 2 each use a [per-RPC readiness budget](query_plan.md#ro-readiness-budget)
-  of `queryView.roWaitTimeTickMultiplier × proxy.timeTickInterval` (default
-  `4 × 200 ms`), capped at half the remaining caller time when a deadline exists.
-  Phase 1 shares it across recovery, physical coverage and visibility. Phase 2
-  `OpenScope` shares it across `WaitThrough(max(G,T))`, View recovery and
-  `WaitMVCCVisible(G,T)` without a periodic heartbeat gate. With zero budget,
-  only fully caught-up replicas can serve. RW delegation, `Pin` and native execution use the caller context.
+- Both roles bound the Phase 1 Ready-to-Up wait by
+  [the RPC readiness budget](query_plan.md#ro-readiness-budget) of
+  `queryView.readWaitTimeTickMultiplier × proxy.timeTickInterval` (default
+  `4 × 200 ms`), capped at half the remaining caller time. RW uses this
+  deadline for `planWait.ready` and the caller context for `planWait.progress`
+  under the WAL lifetime. Ready timeout returns `ViewNotFound` on RW.
+  RO uses one deadline for both contexts, including View recovery,
+  logical or physical WAL coverage and runtime visibility. Local timeout
+  returns `NotPrimary` on RO. A zero budget still admits immediate reads.
+- RO Phase 2 `OpenScope` computes a fresh deadline for physical
+  `WaitThrough(max(G,T))`, View recovery and `WaitMVCCVisible(G,T)`.
+  RW delegation, `Pin` and native execution use the caller context.
   The exact View may be Ready (call reference only) or Up (renewable lease).
   A missing or unusable View or an expired wait with a live caller returns
   `VIEW_CODE_NOT_PRIMARY` — never `VIEW_CODE_VIEW_INVALIDATED` — so

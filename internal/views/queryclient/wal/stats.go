@@ -43,7 +43,7 @@ func (s *snStatsStore) RecordRPC(ctx context.Context, channel string, route type
 				lat.RecordOverload(now, 2*time.Second, decay)
 			})
 			return
-		case !queryViewRPCNeedsWaitForReady(err) && !assignmentFailure(err) && !errors.Is(err, io.EOF):
+		case !viewerror.NeedsWaitForReady(err) && !assignmentFailure(err) && !errors.Is(err, io.EOF):
 			return
 		}
 	} else {

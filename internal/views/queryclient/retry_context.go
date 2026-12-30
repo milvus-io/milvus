@@ -104,6 +104,7 @@ func EnsureQueryRetryContext(ctx context.Context) context.Context {
 func (s *shardExecutor) withRetryContext(ctx context.Context) context.Context {
 	ctx = EnsureQueryRetryContext(ctx)
 	r := QueryRetryContextFromContext(ctx)
+	maxRoutingWait := s.breaker.Config().MaxRoutingWait
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.configured {
@@ -112,7 +113,7 @@ func (s *shardExecutor) withRetryContext(ctx context.Context) context.Context {
 			r.maxShardAttempts = s.maxRetries
 		}
 		if !r.routingWaitExhausted {
-			r.routingWaitBudget = s.breaker.Config().MaxRoutingWait
+			r.routingWaitBudget = maxRoutingWait
 		}
 	}
 	return ctx
@@ -292,17 +293,6 @@ func (r *QueryRetryContext) admitShard(key logicalShard, switchReplica bool, buc
 	return true, nil
 }
 
-func (r *QueryRetryContext) recordTransientLocked(key logicalShard, nodeID int64, a *routingAttempt) {
-	budget := r.shards[key]
-	if budget.transient == nil {
-		budget.transient = &transientRetry{changed: a.pickerChanged}
-	}
-	if a.hasDifferentReplica {
-		budget.transient.avoid = append(budget.transient.avoid, nodeID)
-	}
-	r.shards[key] = budget
-}
-
 func (r *QueryRetryContext) takeTransient(key logicalShard) *transientRetry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -387,6 +377,8 @@ func (r *QueryRetryContext) markOverloadSwitched(key logicalShard) {
 	r.shards[key] = b
 }
 
+// A local switch reuses the tried replica set. A Hybrid retry carries the
+// failed replica across rounds because it starts with a fresh plan.
 type overloadRetry struct {
 	err       error
 	replicaID int64
@@ -402,28 +394,6 @@ func (r *QueryRetryContext) takeOverload(key logicalShard) *overloadRetry {
 		r.shards[key] = b
 	}
 	return pending
-}
-
-// A round belongs to a single Hybrid result. A final reducer can surface
-// only one error, so capture independent failures below that reducer.
-type hybridReceiveRound struct {
-	mu       sync.Mutex
-	failures []shardReceiveFailure
-}
-
-type shardReceiveFailure struct {
-	key               logicalShard
-	err               error
-	replicaID         int64
-	hasAlternative    bool
-	hedgeSent         bool
-	wasOverloadSwitch bool
-}
-
-func (round *hybridReceiveRound) record(f shardReceiveFailure) {
-	round.mu.Lock()
-	defer round.mu.Unlock()
-	round.failures = append(round.failures, f)
 }
 
 // AdmitStreamReceiveRetry runs after Close has joined every receiver. Only

@@ -86,7 +86,7 @@ func TestLocallyFilteredROPlanReplansWriterFirst(t *testing.T) {
 	}})
 	defer client.Close()
 	attempt := beginRoutingAttempt(ctx, client.breaker, "p_1v0", nil, nil)
-	observeWorkerFailure(ctx, client.breaker, attempt, qviews.NewQueryNode(11), breakerTestKey("p_1v0", 1, 0, 1), time.Now(), viewerror.NewViewInvalidated("retired"))
+	observeWorkerFailure(ctx, client.breaker, attempt.newObservation(0, false), qviews.NewQueryNode(11), breakerTestKey("p_1v0", 1, 0, 1), time.Now(), viewerror.NewViewInvalidated("retired"))
 	plan, err := client.Search(ctx, retrySearchRequest())
 	require.NoError(t, err)
 	require.Same(t, rw, plan.walReplica)

@@ -20,9 +20,9 @@ type RouteFilter struct {
 }
 
 type SelectionResult struct {
-	Primary, Mirror                          *CandidateRoute
-	WarmupTimeoutMs                          int64
-	HasDifferentReplica, HasLocalAlternative bool
+	Primary, Mirror     *CandidateRoute
+	WarmupTimeoutMs     int64
+	HasDifferentReplica bool
 }
 
 type Selector interface {
@@ -141,7 +141,6 @@ func (s LatencyWeightedSelector) Select(ctx context.Context, plan *ResolvedPlan,
 			result.WarmupTimeoutMs = r.Dispatch.WarmupTimeoutMs
 		}
 	}
-	result.HasLocalAlternative = len(pool.live) > 1 || len(routes) > 1 && result.Mirror == nil
 	return result, true
 }
 

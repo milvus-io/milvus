@@ -70,7 +70,7 @@ func (s *locationStream) Recv() (*internalpb.SearchResults, error) {
 	return r, err
 }
 
-func (s *searchHitRoutes) recorder(attempt *routingAttempt, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) func(*internalpb.SearchResults) error {
+func (s *searchHitRoutes) recorder(attempt *dispatchObservation, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) func(*internalpb.SearchResults) error {
 	source := sync.OnceValue(func() uint32 {
 		worker := node
 		if target, ok := node.(*wal.Target); ok {
@@ -208,10 +208,10 @@ func (s *searchHitRoutes) Read(ctx context.Context, loc *internalpb.SearchHitLoc
 		req.OutputFieldIds = fields
 		req.DynamicFields = dynamic
 		req.Segments = b.groups
-		routing := &routingAttempt{
+		observation := &dispatchObservation{
 			pickerChanged: changed, collectionID: req.GetCollectionId(), hasDifferentReplica: b.owner.hasDifferentReplica,
 		}
-		response, err := s.client.dispatch(dispatchOptions{routing: routing}).ReadHitsOnView(readCtx, wal.WrapNode(b.owner.node, b.owner.walReplica), req)
+		response, err := s.client.dispatch(dispatchOptions{observation: observation}).ReadHitsOnView(readCtx, wal.WrapNode(b.owner.node, b.owner.walReplica), req)
 		if err != nil {
 			return err
 		}

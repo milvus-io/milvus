@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/redact"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -142,4 +143,13 @@ func AsViewError(err error) *ViewError {
 		Code:  viewpb.ViewCode_VIEW_CODE_UNKNOWN,
 		Cause: err.Error(),
 	}
+}
+
+// NeedsWaitForReady reports whether a view RPC can recover on a new assignment or connection.
+func NeedsWaitForReady(err error) bool {
+	if err == nil {
+		return false
+	}
+	viewErr := AsViewError(err)
+	return viewErr.IsOnShutdown() || viewErr.IsNotPrimary() || status.Code(err) == codes.Unavailable
 }

@@ -170,7 +170,7 @@ func runHedge[T any](ctx context.Context, s *shardExecutor, r *shardRetryState, 
 	defer func() {
 		for i := range failures {
 			for _, failure := range failures[i].take() {
-				failure.observe(ctx, primary.opts.routing, s.breaker)
+				failure.observe(ctx, primary.opts.observation, s.breaker)
 			}
 		}
 	}()

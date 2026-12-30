@@ -618,13 +618,13 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		ann := make(chan time.Time, 1)
 		client := &shardExecutor{}
 		primary := mirrorTestShard(resp)
-		primary.opts = dispatchOptions{routing: &routingAttempt{collectionID: 1}, scope: qnScope{1, time.Second}}
+		primary.opts = dispatchOptions{observation: &dispatchObservation{collectionID: 1}, scope: qnScope{1, time.Second}}
 		result := raceMirror(ctx, nil, primary, func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
 			if !branch.opts.clonePayload || branch.opts.scope != primary.opts.scope {
 				t.Error("both branches must clone payloads and retain the QN scope")
 			}
 			if branch.plan.Version.QueryVersion == 2 {
-				if branch.opts.routing != nil || branch.opts.mirrorDeadline == nil || branch.opts.mirrorDeadline.Load() == nil {
+				if branch.opts.observation != nil || branch.opts.mirrorDeadline == nil || branch.opts.mirrorDeadline.Load() == nil {
 					t.Error("mirror must inherit the foreground deadline without the routing attempt")
 				}
 				close(filterStarted)
@@ -656,8 +656,8 @@ func TestMirrorSharedMissingWorkerBlocksMaximum(t *testing.T) {
 	client := newTestShard(1, nil, &legacyServiceClient{})
 	request := WithQueryRetryContext(t.Context(), NewQueryRetryContext())
 	a := beginRoutingAttempt(request, client.breaker, "channel", nil, changed)
-	observeWorkerFailure(request, client.breaker, a, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed})
-	observeWorkerFailure(request, client.breaker, a, qviews.NewQueryNode(12), qviews.QueryViewKey{}, time.Now(), status.Error(codes.Unavailable, "transient"))
+	observeWorkerFailure(request, client.breaker, a.newObservation(0, false), qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Changed: changed})
+	observeWorkerFailure(request, client.breaker, a.newObservation(0, false), qviews.NewQueryNode(12), qviews.QueryViewKey{}, time.Now(), status.Error(codes.Unavailable, "transient"))
 	retry := beginRoutingAttempt(request, client.breaker, "channel", nil, nil)
 	require.Equal(t, (<-chan struct{})(changed), retry.pickerChanged)
 	require.ElementsMatch(t, []int64{11, 12}, retry.constraints.ExcludedQueryNodeIds)

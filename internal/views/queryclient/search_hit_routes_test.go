@@ -87,7 +87,7 @@ func TestSearchHitRoutesReadLocationsInOrder(t *testing.T) {
 	req := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "s"}, Version: &viewpb.QueryViewVersion{}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 99}, LegacyReq: &internalpb.SearchRequest{CollectionID: 3}}
 	loc := func(segments, offsets []int64, node int64) *internalpb.SearchHitLocations {
 		l := &internalpb.SearchHitLocations{SegmentIds: segments, SegmentOffsets: offsets}
-		require.NoError(t, s.recorder(&routingAttempt{hasDifferentReplica: true}, qviews.QueryNode{ID: node}, req)(&internalpb.SearchResults{HitLocations: l}))
+		require.NoError(t, s.recorder(&dispatchObservation{hasDifferentReplica: true}, qviews.QueryNode{ID: node}, req)(&internalpb.SearchResults{HitLocations: l}))
 		return l
 	}
 	a := loc([]int64{1, 2, 1}, []int64{7, 7, 8}, 1)
@@ -372,7 +372,7 @@ func TestPinnedReadAvoidsTransientWorkerWithoutPickerRevision(t *testing.T) {
 	routes := testHitRoutes(t, &fakeReadHitsViewService{err: merr.ErrServiceUnavailable})
 	loc := &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{8}}
 	req := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "v0"}, LegacyReq: &internalpb.SearchRequest{CollectionID: 3}}
-	record := routes.recorder(&routingAttempt{hasDifferentReplica: true}, qviews.QueryNode{ID: 11}, req)
+	record := routes.recorder(&dispatchObservation{hasDifferentReplica: true}, qviews.QueryNode{ID: 11}, req)
 	require.NoError(t, record(&internalpb.SearchResults{HitLocations: loc}))
 	r := NewQueryRetryContext()
 	_, err := routes.Read(WithQueryRetryContext(t.Context(), r), loc, []int64{101}, nil)

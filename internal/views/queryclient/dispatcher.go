@@ -12,6 +12,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
 	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -21,10 +22,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// fanOutToWorkNodes dispatches Phase 2 to all work nodes concurrently.
+// QN connection failures return promptly for replica reselection. SN failover stays local to the WAL group.
+func (s workerDispatcher) fanOutToWorkNodes(
+	ctx context.Context,
+	workNodes []qviews.WorkNode,
+	plan *executionPlan,
+	shardID qviews.ShardID,
+	dispatchNode func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shardID qviews.ShardID) error,
+) error {
+	if foreground := s.opts.mirrorDeadline; foreground != nil {
+		if deadline := foreground.Load(); deadline != nil {
+			ctx = contextutil.WithQueryQueueDeadline(ctx, *deadline)
+		}
+	}
+	return fanOut(ctx, len(workNodes), func(ctx context.Context, i int) error {
+		nodeTimer := clientDispatch.Begin()
+		err := dispatchNode(ctx, workNodes[i], plan, shardID)
+		nodeTimer.End(err)
+		return err
+	})
+}
+
 // Each branch owns its options. A stream reducer replaces only failures,
 // sharing the branch gate with FilterOnly and sibling sub-searches.
 type dispatchOptions struct {
-	routing        *routingAttempt
+	observation    *dispatchObservation
 	scope          qnScope
 	failures       *workerFailures
 	gate           *breakerGate
@@ -51,9 +74,9 @@ const (
 )
 
 type gatedFailure struct {
-	ctx     context.Context
-	routing *routingAttempt
-	failure *workNodeFailure
+	ctx         context.Context
+	observation *dispatchObservation
+	failure     *workNodeFailure
 }
 
 type breakerGate struct {
@@ -62,15 +85,15 @@ type breakerGate struct {
 	buffered []gatedFailure
 }
 
-func (g *breakerGate) record(ctx context.Context, routing *routingAttempt, failure *workNodeFailure, breaker *CircuitBreaker) {
+func (g *breakerGate) record(ctx context.Context, observation *dispatchObservation, failure *workNodeFailure, breaker *CircuitBreaker) {
 	g.mu.Lock()
 	state := g.state
 	if state == gateDeferred {
-		g.buffered = append(g.buffered, gatedFailure{ctx, routing, failure})
+		g.buffered = append(g.buffered, gatedFailure{ctx, observation, failure})
 	}
 	g.mu.Unlock()
 	if state == gateLive {
-		failure.observe(ctx, routing, breaker)
+		failure.observe(ctx, observation, breaker)
 	}
 }
 
@@ -89,7 +112,7 @@ func (g *breakerGate) replay(state gateState, b *CircuitBreaker) {
 	g.buffered = nil
 	g.mu.Unlock()
 	for _, f := range buffered {
-		f.failure.observe(f.ctx, f.routing, b)
+		f.failure.observe(f.ctx, f.observation, b)
 	}
 }
 
@@ -110,8 +133,8 @@ func (f *workerFailures) take() []*workNodeFailure {
 	return failures
 }
 
-func (e *workNodeFailure) observe(ctx context.Context, routing *routingAttempt, b *CircuitBreaker) {
-	observeWorkerFailure(ctx, b, routing, e.node, qviews.QueryViewKey{ShardID: e.shardID, QueryViewVersion: e.version}, e.started, e)
+func (e *workNodeFailure) observe(ctx context.Context, observation *dispatchObservation, b *CircuitBreaker) {
+	observeWorkerFailure(ctx, b, observation, e.node, qviews.QueryViewKey{ShardID: e.shardID, QueryViewVersion: e.version}, e.started, e)
 }
 
 func (c workerDispatcher) workerError(ctx context.Context, node qviews.WorkNode, collectionID int64, shard *viewpb.ShardID, version *viewpb.QueryViewVersion, started time.Time, err error) error {
@@ -128,15 +151,8 @@ func (c workerDispatcher) workerError(ctx context.Context, node qviews.WorkNode,
 	}
 	if qn, ok := node.(qviews.QueryNode); ok {
 		failure.nodeID = qn.ID
-		var session *viewerror.NodeSessionUnavailable
-		if errors.As(err, &session) {
-			failure.changed = session.Changed
-		}
-		if a := c.opts.routing; a != nil {
+		if a := c.opts.observation; a != nil {
 			failure.collectionID = a.collectionID
-			if failure.changed == nil {
-				failure.changed = a.pickerChanged
-			}
 		}
 	} else {
 		info := viewerror.RPCContextFromDetails(status.Convert(err).Details())
@@ -154,9 +170,9 @@ func (c workerDispatcher) workerError(ctx context.Context, node qviews.WorkNode,
 		}
 	}
 	if gate := c.opts.gate; gate != nil {
-		gate.record(ctx, c.opts.routing, failure, c.owner.breaker)
+		gate.record(ctx, c.opts.observation, failure, c.owner.breaker)
 	} else {
-		failure.observe(ctx, c.opts.routing, c.owner.breaker)
+		failure.observe(ctx, c.opts.observation, c.owner.breaker)
 	}
 	return failure
 }
@@ -245,7 +261,7 @@ func (c workerDispatcher) SearchOnView(ctx context.Context, node qviews.WorkNode
 		}
 	})
 	if err == nil && routes != nil {
-		err = routes.recorder(c.opts.routing, node, req)(result.GetLegacyResults())
+		err = routes.recorder(c.opts.observation, node, req)(result.GetLegacyResults())
 	}
 	return result, err
 }
@@ -408,7 +424,7 @@ func (c workerDispatcher) SearchOnViewStream(ctx context.Context, node qviews.Wo
 		}
 	})
 	if err == nil && routes != nil {
-		stream = &locationStream{ReduceStream: stream, record: routes.recorder(c.opts.routing, node, req)}
+		stream = &locationStream{ReduceStream: stream, record: routes.recorder(c.opts.observation, node, req)}
 	}
 	return stream, err
 }

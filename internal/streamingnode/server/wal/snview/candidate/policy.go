@@ -13,9 +13,8 @@ type RouteRequest struct {
 	VChannel      string
 	ShardID       *qviews.ShardID
 	SchemaVersion *int32 // nil for physical statistics
-	PartitionIDs  []int64
-	BypassHandoff bool // Prefer the target without sampling. The source remains a fallback.
-	TargetOnly    bool // Statistics and sealed-only reads cannot use the source, even on retry.
+	BypassHandoff bool   // Prefer the target without sampling. The source remains a fallback.
+	TargetOnly    bool   // Statistics and sealed-only reads cannot use the source, even on retry.
 	PrimaryOnly   bool
 	Exclusions    *qviews.QueryRoutingExclusions
 }
