@@ -67,17 +67,7 @@ func (b *pendingBroadcastTask) Execute(ctx context.Context) error {
 				return err
 			}
 		} else {
-			resps := streaming.WAL().AppendMessages(ctx, b.pendingMessages...)
-			newPendings := make([]message.MutableMessage, 0)
-			for idx, resp := range resps.Responses {
-				if resp.Error != nil {
-					b.Logger().Warn(ctx, "broadcast task append message failed", mlog.FieldMessage(b.BroadcastMessage()), mlog.Int("idx", idx), mlog.Err(resp.Error))
-					newPendings = append(newPendings, b.pendingMessages[idx])
-					continue
-				}
-				b.appendResult[b.pendingMessages[idx].VChannel()] = resp.AppendResult
-			}
-			b.pendingMessages = newPendings
+			b.pendingMessages = b.appendBatch(ctx, b.pendingMessages, "broadcast task append message failed")
 			b.Logger().Info(ctx, "broadcast task make a new broadcast done", mlog.FieldMessage(b.BroadcastMessage()), mlog.Int("backoffRetryMessages", len(b.pendingMessages)))
 		}
 	}
@@ -162,25 +152,29 @@ func (b *pendingBroadcastTask) executeOrderedSwitchShardSplit(ctx context.Contex
 		h := m.Header()
 		h.SwitchTimeTick = switchTimeTick
 		m.OverwriteHeader(h)
-		if msg.BarrierTimeTick() == 0 {
-			msg.WithBarrierTimeTick(switchTimeTick)
+		if msg.BarrierTimeTick() < switchTimeTick {
+			msg.OverwriteBarrierTimeTick(switchTimeTick)
 		}
 	}
-	resps := streaming.WAL().AppendMessages(ctx, stage2...)
-	newPendings := make([]message.MutableMessage, 0)
-	for idx, resp := range resps.Responses {
-		if resp.Error != nil {
-			b.Logger().Warn(ctx, "ordered SwitchShardSplit Stage 2 append failed", mlog.FieldMessage(b.BroadcastMessage()), mlog.String("vchannel", stage2[idx].VChannel()), mlog.Err(resp.Error))
-			newPendings = append(newPendings, stage2[idx])
-			continue
-		}
-		b.appendResult[stage2[idx].VChannel()] = resp.AppendResult
-	}
-	b.pendingMessages = newPendings
-	if len(newPendings) > 0 {
+	b.pendingMessages = b.appendBatch(ctx, stage2, "ordered SwitchShardSplit Stage 2 append failed")
+	if len(b.pendingMessages) > 0 {
 		return errBroadcastTaskIsNotDone
 	}
 	return nil
+}
+
+func (b *pendingBroadcastTask) appendBatch(ctx context.Context, msgs []message.MutableMessage, failMsg string) []message.MutableMessage {
+	resps := streaming.WAL().AppendMessages(ctx, msgs...)
+	newPendings := make([]message.MutableMessage, 0)
+	for idx, resp := range resps.Responses {
+		if resp.Error != nil {
+			b.Logger().Warn(ctx, failMsg, mlog.FieldMessage(b.BroadcastMessage()), mlog.String("vchannel", msgs[idx].VChannel()), mlog.Int("idx", idx), mlog.Err(resp.Error))
+			newPendings = append(newPendings, msgs[idx])
+			continue
+		}
+		b.appendResult[msgs[idx].VChannel()] = resp.AppendResult
+	}
+	return newPendings
 }
 
 // pendingBroadcastTaskArray is a heap of pendingBroadcastTask.

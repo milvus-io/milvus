@@ -10,17 +10,52 @@ import (
 )
 
 func drainDeleteReplay(ctx context.Context, view walview.VChannelWALView) ([]*streamingpb.TransformLogEntry, error) {
-	if view.BaseTransformTimeTick == 0 {
-		return nil, nil
+	var parentEntries []*streamingpb.TransformLogEntry
+	if p := view.ParentTransformReplay; p != nil {
+		if p.Stream != nil {
+			defer func() { _ = p.Stream.Close() }()
+		}
+		if p.Stream != nil && p.EndTimeTick > p.StartAfterTimeTick {
+			var err error
+			parentEntries, err = drainTransformRange(ctx, p.Stream, p.VChannel, p.StartAfterTimeTick, p.EndTimeTick)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
-	if view.TransformLogStream == nil {
+	if view.SkipTargetTransformReplay ||
+		view.BaseTransformTimeTick == 0 ||
+		(view.SplitSwitchTimeTick > 0 && view.BaseTransformTimeTick <= view.SplitSwitchTimeTick) {
+		return parentEntries, nil
+	}
+	targetStart := max(view.DeleteReplayStartAfterTimeTick, view.SplitSwitchTimeTick)
+	if view.SplitSwitchTimeTick > 0 && targetStart > view.BaseTransformTimeTick {
+		return parentEntries, nil
+	}
+	targetEntries, err := drainTransformRange(ctx, view.TransformLogStream, view.VChannel, targetStart, view.BaseTransformTimeTick)
+	if err != nil {
+		return nil, err
+	}
+	if len(parentEntries) == 0 {
+		return targetEntries, nil
+	}
+	return append(parentEntries, targetEntries...), nil
+}
+
+func drainTransformRange(
+	ctx context.Context,
+	stream wal.TransformLogStream,
+	vchannel string,
+	startAfter, endTick uint64,
+) ([]*streamingpb.TransformLogEntry, error) {
+	if stream == nil {
 		return nil, wal.ErrTransformLogVChannelUnavailable
 	}
 	handler := newDeleteReplayHandler()
-	subscription, err := view.TransformLogStream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
-		VChannel:           view.VChannel,
-		StartAfterTimeTick: view.DeleteReplayStartAfterTimeTick,
-		EndTimeTick:        view.BaseTransformTimeTick,
+	subscription, err := stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{
+		VChannel:           vchannel,
+		StartAfterTimeTick: startAfter,
+		EndTimeTick:        endTick,
 		Handler:            handler,
 	})
 	if err != nil {
@@ -39,9 +74,9 @@ func drainDeleteReplay(ctx context.Context, view walview.VChannelWALView) ([]*st
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				return entries, view.TransformLogStream.Error()
+				return entries, stream.Error()
 			}
-			if event.Entry != nil {
+			if event.Entry != nil && (endTick == 0 || event.Entry.GetTimeTick() <= endTick) {
 				entries = append(entries, event.Entry)
 			}
 			if event.SyncUp != nil {

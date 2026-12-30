@@ -206,7 +206,7 @@ func (r *Runtime) dispatchMessageWithSource(ctx context.Context, msg message.Imm
 
 func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmentAssignment) bool {
 	if assignment == nil || assignment.GetSegmentAssignment() == nil {
-		// Preserve the nil-assignment error check inside applyInsertMessage.
+		// Preserve the nil-assignment error check inside applyInsertMessageWithSource.
 		return true
 	}
 	segmentID := assignment.GetSegmentAssignment().GetSegmentId()
@@ -219,10 +219,6 @@ func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmen
 		return false
 	}
 	return r.segments[segmentID] != nil || r.partitionLoaded(assignment.GetPartitionId())
-}
-
-func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableMessage) error {
-	return r.applyInsertMessageWithSource(ctx, raw, false)
 }
 
 func (r *Runtime) applyInsertMessageWithSource(ctx context.Context, raw message.ImmutableMessage, fromSplitSource bool) error {
@@ -303,10 +299,6 @@ func (r *Runtime) deleteFromSegments(ctx context.Context, partitionID int64, pri
 		}
 	}
 	return nil
-}
-
-func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion) {
-	r.markSegmentSealedWithMeta(segmentID, sealedAt, 0, false)
 }
 
 func (r *Runtime) markSegmentSealedWithMeta(segmentID int64, sealedAt qviews.DataVersion, flushTimeTick uint64, fromSplitSource bool) {

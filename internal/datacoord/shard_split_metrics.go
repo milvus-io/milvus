@@ -34,7 +34,6 @@ const (
 )
 
 var activeShardSplitStates = []datapb.ShardSplitTaskState{
-	datapb.ShardSplitTaskState_ShardSplitPlanning,
 	datapb.ShardSplitTaskState_ShardSplitPreparing,
 	datapb.ShardSplitTaskState_ShardSplitCompacting,
 	datapb.ShardSplitTaskState_ShardSplitPrewarming,
@@ -45,8 +44,6 @@ var activeShardSplitStates = []datapb.ShardSplitTaskState{
 
 func shardSplitStateLabel(state datapb.ShardSplitTaskState) string {
 	switch state {
-	case datapb.ShardSplitTaskState_ShardSplitPlanning:
-		return "planning"
 	case datapb.ShardSplitTaskState_ShardSplitPreparing:
 		return "preparing"
 	case datapb.ShardSplitTaskState_ShardSplitCompacting:

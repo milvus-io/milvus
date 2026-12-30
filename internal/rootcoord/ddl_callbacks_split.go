@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
@@ -27,7 +26,7 @@ const (
 )
 
 type SplitCoordinator interface {
-	ObserveShardSplitAck(context.Context, message.BasicMessage, uint64) error
+	ObserveShardSplitAck(ctx context.Context, msg message.BasicMessage, switchTick, tick uint64) error
 	ResolveShardSplitSwitchTimeTick(ctx context.Context, taskID int64, sourceVChannel string) (uint64, error)
 	CheckShardSplitOperation(context.Context, int64, string) error
 	BeginDroppedShardSplit(context.Context, int64) error
@@ -158,26 +157,40 @@ func (mt *MetaTable) ApplySplitRouting(
 		mt.generalCnt += coll.GetPartitionNum(true) * delta
 	}
 	stats := channel.StaticPChannelStatsManager.MustGet()
-	if op == shardSplitRoutingRetire {
+	switch op {
+	case shardSplitRoutingPrepare:
+		for _, name := range targets {
+			stats.AddVChannel(name)
+		}
+	case shardSplitRoutingRetire:
 		stats.RemoveVChannel(source)
-	} else {
-		beforeChannels := typeutil.NewSet(coll.VirtualChannelNames...)
-		afterChannels := typeutil.NewSet(next.VirtualChannelNames...)
-		for name := range beforeChannels {
-			if !afterChannels.Contain(name) {
-				stats.RemoveVChannel(name)
-			}
-		}
-		for name := range afterChannels {
-			if !beforeChannels.Contain(name) {
-				stats.AddVChannel(name)
-			}
-		}
 	}
 	oldView, _ = mt.collViews.Get(collectionID)
 	mt.setCollectionLocked(next)
 	newView, _ = mt.collViews.Get(collectionID)
 	return newView, nil
+}
+
+func (c *DDLCallback) applySplitRoutingAndExpire(
+	ctx context.Context,
+	id int64,
+	op datapb.ShardSplitTaskState,
+	source string,
+	targets []string,
+	ts uint64,
+) (*metacache.CollectionInfo, error) {
+	coll, err := c.meta.ApplySplitRouting(ctx, id, op, source, targets, ts)
+	if err != nil || coll == nil {
+		return nil, err
+	}
+	expirations, err := c.getCacheExpireForCollection(ctx, coll.DatabaseName, coll.Schema.GetName())
+	if err != nil {
+		return nil, err
+	}
+	if err = c.expireCaches(ctx, expirations, max(ts, coll.UpdateTimestamp)); err != nil {
+		return nil, err
+	}
+	return coll, nil
 }
 
 // applySplitAck commits the collection routing transition and invalidates proxy
@@ -195,20 +208,13 @@ func (c *DDLCallback) applySplitAck(
 	op datapb.ShardSplitTaskState,
 	source string,
 	targets []string,
-	ts, ackTick uint64,
+	ts, switchTick, ackTick uint64,
 ) error {
-	coll, err := c.meta.ApplySplitRouting(ctx, id, op, source, targets, ts)
+	coll, err := c.applySplitRoutingAndExpire(ctx, id, op, source, targets, ts)
 	if err != nil || coll == nil {
 		return err
 	}
-	expirations, err := c.getCacheExpireForCollection(ctx, coll.DatabaseName, coll.Schema.GetName())
-	if err != nil {
-		return err
-	}
-	if err = c.expireCaches(ctx, expirations, ts); err != nil {
-		return err
-	}
-	return c.splitCoordinator.ObserveShardSplitAck(ctx, msg, ackTick)
+	return c.splitCoordinator.ObserveShardSplitAck(ctx, msg, switchTick, ackTick)
 }
 
 func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultPrepareShardSplitMessageV2) error {
@@ -216,13 +222,11 @@ func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r mess
 	if len(h.TargetVchannels) != 2 || r.Results[h.SourceVchannel] == nil {
 		return merr.WrapErrDataIntegrityMsg("incomplete PrepareShardSplit ACK for collection %d", h.CollectionId)
 	}
-	if c.meta != nil {
-		if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
-			return err
-		}
+	if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
+		return err
 	}
 	tick := r.Results[h.SourceVchannel].TimeTick
-	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
+	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), 0, tick)
 }
 
 func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultSwitchShardSplitMessageV2) error {
@@ -232,40 +236,6 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 	if len(h.TargetVchannels) != 2 || h.TargetVchannels[0] == h.TargetVchannels[1] || r.GetControlChannelResult() == nil || r.Results[h.SourceVchannel] == nil {
 		return merr.WrapErrDataIntegrityMsg("incomplete SwitchShardSplit ACK for collection %d", h.CollectionId)
 	}
-	if c.meta != nil {
-		if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
-			return err
-		}
-		if _, err := c.meta.GetCollectionByIDWithMaxTs(ctx, h.CollectionId); err != nil {
-			if errors.Is(err, merr.ErrCollectionNotFound) {
-				return nil
-			}
-			return err
-		}
-	}
-	// Consume-side AckedCheckpoints never carry produce-side AppendResult.Extra,
-	// so after a source Stage 1 redelivery r.Results[h.SourceVchannel].TimeTick
-	// holds the later redelivery tick while targets only exceed the durable
-	// T_switch persisted in source VChannelBase. Resolve the persisted switch
-	// tick first (matching pending_broadcast_task.go and DataCoord).
-	var switchTick uint64
-	if c.splitCoordinator != nil {
-		var err error
-		switchTick, err = c.splitCoordinator.ResolveShardSplitSwitchTimeTick(ctx, h.GetSplitTaskId(), h.SourceVchannel)
-		if err != nil {
-			return err
-		}
-	}
-	if switchTick == 0 {
-		if r.Message.ReplicateHeader() == nil {
-			switchTick = h.GetSwitchTimeTick()
-			if switchTick == 0 {
-				switchTick = r.Results[h.SourceVchannel].TimeTick
-			}
-		} else if c.splitCoordinator != nil {
-			return merr.WrapErrServiceNotReadyMsg("local switch timetick unavailable for replicated split %d on collection %d", h.GetSplitTaskId(), h.CollectionId)
-		}
-	}
 	tick := r.GetMaxTimeTick()
 	for _, ch := range h.TargetVchannels {
 		ack := r.Results[ch]
@@ -274,10 +244,37 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 		}
 		tick = min(tick, ack.TimeTick)
 	}
+	if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
+		return err
+	}
+	if _, err := c.meta.GetCollectionByIDWithMaxTs(ctx, h.CollectionId); err != nil {
+		if errors.Is(err, merr.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	// Consume-side AckedCheckpoints never carry produce-side AppendResult.Extra,
+	// so after a source Stage 1 redelivery r.Results[h.SourceVchannel].TimeTick
+	// holds the later redelivery tick while targets only exceed the durable
+	// T_switch persisted in source VChannelBase. Resolve the persisted switch
+	// tick once here and pass it into ObserveShardSplitAck.
+	switchTick, err := c.splitCoordinator.ResolveShardSplitSwitchTimeTick(ctx, h.GetSplitTaskId(), h.SourceVchannel)
+	if err != nil {
+		return err
+	}
+	if switchTick == 0 {
+		if r.Message.ReplicateHeader() != nil {
+			return merr.WrapErrServiceNotReadyMsg("local switch timetick unavailable for replicated split %d on collection %d", h.GetSplitTaskId(), h.CollectionId)
+		}
+		switchTick = h.GetSwitchTimeTick()
+		if switchTick == 0 {
+			switchTick = r.Results[h.SourceVchannel].TimeTick
+		}
+	}
 	if switchTick == 0 || tick <= switchTick {
 		return merr.WrapErrDataIntegrityMsg("SwitchShardSplit target tick %d does not follow source switch tick %d", tick, switchTick)
 	}
-	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingSwitch, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
+	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingSwitch, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), switchTick, tick)
 }
 
 // DataCoord calls this only after the local source WAL persists its terminal
@@ -287,13 +284,6 @@ func (c *Core) PublishRetiredSplitShard(ctx context.Context, t *datapb.ShardSpli
 	if err != nil {
 		return err
 	}
-	coll, err := c.meta.ApplySplitRouting(ctx, t.CollectionId, shardSplitRoutingRetire, t.SourceVchannel, nil, ts)
-	if err != nil || coll == nil {
-		return err
-	}
-	expirations, err := c.getCacheExpireForCollection(ctx, coll.DatabaseName, coll.Schema.GetName())
-	if err != nil {
-		return err
-	}
-	return (&DDLCallback{Core: c}).expireCaches(ctx, expirations, coll.UpdateTimestamp)
+	_, err = (&DDLCallback{Core: c}).applySplitRoutingAndExpire(ctx, t.CollectionId, shardSplitRoutingRetire, t.SourceVchannel, nil, ts)
+	return err
 }

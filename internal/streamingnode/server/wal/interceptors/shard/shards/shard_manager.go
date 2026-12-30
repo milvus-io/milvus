@@ -194,7 +194,6 @@ func newCollectionInfosFromWritePathRecovery(
 		partitionIDs[common.AllPartitionsID] = struct{}{}
 		collectionInfo := &CollectionInfo{
 			VChannel:     vchannel,
-			Split:        splitstate.State{VChannelState: state.State, Split: state.Split},
 			PartitionIDs: partitionIDs,
 		}
 		if state.Schema != nil {
@@ -227,7 +226,6 @@ type CollectionInfo struct {
 	VChannel     string
 	PartitionIDs map[int64]struct{}
 	Schema       *streamingpb.CollectionSchemaOfVChannel
-	Split        splitstate.State
 	primaryKey   *PrimaryKeyDescriptor
 }
 

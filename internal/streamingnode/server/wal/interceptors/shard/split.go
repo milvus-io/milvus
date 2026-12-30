@@ -4,8 +4,11 @@ import (
 	"context"
 	"slices"
 
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -23,15 +26,21 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		return nil, err
 	}
 	if next == current {
+		var sw uint64
 		if msg.MessageType() == message.MessageTypeSwitchShardSplit &&
 			msg.VChannel() == control.GetSourceVchannel() &&
 			current.Split.GetSwitchTimeTick() != 0 {
+			sw = current.Split.GetSwitchTimeTick()
 			m := message.MustAsMutableSwitchShardSplitMessageV2(msg)
 			h := m.Header()
-			h.SwitchTimeTick = current.Split.GetSwitchTimeTick()
+			h.SwitchTimeTick = sw
 			m.OverwriteHeader(h)
 		}
-		return appendOp(ctx, msg)
+		id, err := appendOp(ctx, msg)
+		if err == nil {
+			setSwitchTickExtra(ctx, sw)
+		}
+		return id, err
 	}
 	isSource := msg.VChannel() == control.GetSourceVchannel()
 	creating := msg.MessageType() == message.MessageTypePrepareShardSplit && !isSource
@@ -81,32 +90,33 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 		impl.allocFunctionRunners(control.GetCollectionId(), msg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(control.GetCollectionId()))
 	}
 	impl.shardManager.SetSplitState(control.GetCollectionId(), next)
+	if isSource && msg.MessageType() == message.MessageTypeSwitchShardSplit {
+		setSwitchTickExtra(ctx, next.Split.GetSwitchTimeTick())
+	}
 	if next.VChannelState == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 		function.GetManager().Release(control.GetCollectionId(), WALFunctionRunnerKey(msg.VChannel()))
 	}
 	return id, nil
 }
 
-func (impl *shardInterceptor) resolveReplicatedSplitTarget(msg message.MutableMessage) (*message.SplitTarget, error) {
+func setSwitchTickExtra(ctx context.Context, sw uint64) {
+	if sw != 0 && utility.GetExtraAppendResult(ctx) != nil {
+		utility.ModifyAppendResultExtra(ctx, func(_ *wrapperspb.UInt64Value) *wrapperspb.UInt64Value {
+			return wrapperspb.UInt64(sw)
+		})
+	}
+}
+
+func (impl *shardInterceptor) rewriteReplicatedSplitTarget(msg message.MutableMessage) (*message.SplitTarget, error) {
 	st := message.SplitTargetOf(msg)
 	if msg.ReplicateHeader() == nil || st == nil {
 		return st, nil
 	}
-	return impl.resolveSplitTarget(msg)
-}
-
-func (impl *shardInterceptor) resolveSplitTarget(msg message.MutableMessage) (*message.SplitTarget, error) {
-	st := message.SplitTargetOf(msg)
-	target, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), st, msg.ReplicateHeader() != nil)
+	local, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), st, true)
 	if err != nil {
 		return nil, err
 	}
-	if st == nil {
-		return nil, nil
-	}
-	if msg.ReplicateHeader() != nil {
-		st = &message.SplitTarget{Ordinal: st.Ordinal, Vchannel: target}
-		message.OverwriteSplitTarget(msg, st)
-	}
+	st = &message.SplitTarget{Ordinal: st.Ordinal, Vchannel: local}
+	message.OverwriteSplitTarget(msg, st)
 	return st, nil
 }

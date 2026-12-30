@@ -145,7 +145,7 @@ func TestSplitSourceDrainedTighteningPendingSealsPruningAndBaseTimeTick(t *testi
 	dv51 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 1}
 	dv52 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 2}
 	dv53 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 3}
-	r.markSegmentSealed(999, dv51)
+	r.markSegmentSealedWithMeta(999, dv51, 0, false)
 	require.Contains(t, r.pendingSeals, int64(999))
 	r.Truncate(dv51)
 	require.Contains(t, r.pendingSeals, int64(999), "must wait for split-source drain watermark before pruning pendingSeals")
@@ -208,7 +208,7 @@ func TestSplitSourceDrainedTighteningPendingSealsPruningAndBaseTimeTick(t *testi
 	// Truncating to dv52 releases 202 & 204 while keeping local 301, and any subsequent <= dv52 seal for an unloaded segment is dropped immediately.
 	r.Truncate(dv52)
 	require.Equal(t, []int64{301}, r.SegmentIDs())
-	r.markSegmentSealed(1000, dv52)
+	r.markSegmentSealedWithMeta(1000, dv52, 0, false)
 	require.Empty(t, r.pendingSeals)
 }
 

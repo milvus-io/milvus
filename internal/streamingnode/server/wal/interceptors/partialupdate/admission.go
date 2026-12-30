@@ -19,16 +19,15 @@ import (
 type partialUpdateState struct {
 	channel types.PChannelInfo
 	// Immutable lower bound for proofs backed by this WAL lifecycle's state.
-	historyStartTs     uint64
-	targetHistoryStart *vchannelFenceIndex
-	pkVersions         *pkVersionIndex
-	fences             *collectionFenceIndex
-	// incompleteTxnFences records replicated commits whose write set is not
-	// fully known in this WAL lifecycle.
-	incompleteTxnFences *vchannelFenceIndex
-	rowLocks            *rowLockManager
-	txnMu               sync.RWMutex
-	txns                map[message.TxnID]*pendingTxn
+	historyStartTs uint64
+	pkVersions     *pkVersionIndex
+	fences         *collectionFenceIndex
+	// vchannelFences records per-vchannel CAS invalidation floors (e.g.,
+	// replicated commits with incomplete write sets or newly switched split targets).
+	vchannelFences *vchannelFenceIndex
+	rowLocks       *rowLockManager
+	txnMu          sync.RWMutex
+	txns           map[message.TxnID]*pendingTxn
 }
 
 func newPartialUpdateState(versionIndexTTL time.Duration, maxVersionIndexBytes int64) *partialUpdateState {
@@ -43,21 +42,19 @@ func newPartialUpdateStateWithBudget(
 	versionIndexBudget *versionByteBudget,
 ) *partialUpdateState {
 	return &partialUpdateState{
-		targetHistoryStart:  newVChannelFenceIndex(),
-		pkVersions:          newPKVersionIndexWithBudget(versionIndexTTL, versionIndexBudget),
-		fences:              newCollectionFenceIndex(),
-		incompleteTxnFences: newVChannelFenceIndex(),
-		rowLocks:            globalRowLockManager,
-		txns:                make(map[message.TxnID]*pendingTxn),
+		pkVersions:     newPKVersionIndexWithBudget(versionIndexTTL, versionIndexBudget),
+		fences:         newCollectionFenceIndex(),
+		vchannelFences: newVChannelFenceIndex(),
+		rowLocks:       globalRowLockManager,
+		txns:           make(map[message.TxnID]*pendingTxn),
 	}
 }
 
 // removeDroppedVChannel releases all proof state after DropCollection is
 // durably appended under the vchannel exclusive lock.
 func (s *partialUpdateState) removeDroppedVChannel(vchannel string, collectionID int64) {
-	s.targetHistoryStart.Remove(vchannel)
 	s.pkVersions.Remove(vchannel)
-	s.incompleteTxnFences.Remove(vchannel)
+	s.vchannelFences.Remove(vchannel)
 	s.fences.Remove(vchannel, collectionID)
 }
 
@@ -251,10 +248,7 @@ func (s *partialUpdateState) validateLocalCAS(msg message.MutableMessage, collec
 			meta.GetReadTs(), s.historyStartTs, msg.VChannel(),
 		)
 	}
-	if err := s.targetHistoryStart.Verify(msg.VChannel(), meta.GetReadTs()); err != nil {
-		return err
-	}
-	if err := s.incompleteTxnFences.Verify(msg.VChannel(), meta.GetReadTs()); err != nil {
+	if err := s.vchannelFences.Verify(msg.VChannel(), meta.GetReadTs()); err != nil {
 		return err
 	}
 	if err := s.pkVersions.VerifyTyped(msg.VChannel(), pks, meta.GetReadTs(), msg.TimeTick()); err != nil {
@@ -268,7 +262,7 @@ func (s *partialUpdateState) publishCommit(msg message.MutableMessage, txnState 
 		// A replicated commit whose write set is not fully known: invalidate
 		// every earlier local CAS read on its vchannel.
 		s.pkVersions.Advance(msg.TimeTick())
-		s.incompleteTxnFences.Update(msg.VChannel(), msg.TimeTick())
+		s.vchannelFences.Update(msg.VChannel(), msg.TimeTick())
 		return
 	}
 	if txnState.pks.Len() > 0 {

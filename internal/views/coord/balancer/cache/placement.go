@@ -35,24 +35,6 @@ func (n *PlacementNode) HasResource(key coordview.ResourceKey) bool {
 	return ok
 }
 
-func (n *PlacementNode) HasCompatibleResource(partitionID, segmentID int64, loadInfoVersion uint64) bool {
-	if n == nil || n.resources.tree == nil {
-		return false
-	}
-	var prefix [16]byte
-	binary.BigEndian.PutUint64(prefix[:8], uint64(partitionID))
-	binary.BigEndian.PutUint64(prefix[8:16], uint64(segmentID))
-	found := false
-	n.resources.tree.Root().WalkPrefix(prefix[:], func(_ []byte, value interface{}) bool {
-		if value.(resourceReference).key.LoadInfoVersion == loadInfoVersion {
-			found = true
-			return true
-		}
-		return false
-	})
-	return found
-}
-
 func (n *PlacementNode) RangeResources(fn func(coordview.ResourceKey) bool) {
 	n.resources.each(func(r resourceReference) bool { return fn(r.key) })
 }

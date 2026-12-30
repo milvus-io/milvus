@@ -188,6 +188,42 @@ func Target(state State, vc string, target *message.SplitTarget, replicated bool
 	}
 }
 
+// ValidateAdmission enforces the shard split write-admission gate for msg.
+// Ordinary collection ManualFlush remains admissible across split states so
+// broadcast flushes never block on preparing targets or fenced/retired sources.
+func ValidateAdmission(msg message.MutableMessage, state State) error {
+	switch msg.MessageType() {
+	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
+		_, err := Target(state, msg.VChannel(), message.SplitTargetOf(msg), msg.ReplicateHeader() != nil)
+		return err
+	case message.MessageTypeUpdate:
+		effective := state.EffectiveState()
+		switch effective {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
+			if message.SplitTargetOf(msg) != nil {
+				return status.NewRoutingStale("unexpected split target for shard %s", msg.VChannel())
+			}
+			return nil
+		case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+			return status.NewRoutingStale("update is not supported while shard %s is %s", msg.VChannel(), effective)
+		default:
+			return status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
+		}
+	case message.MessageTypeManualFlush:
+		return nil
+	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn:
+		effective := state.EffectiveState()
+		switch effective {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+			return nil
+		default:
+			return status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
+		}
+	default:
+		return nil
+	}
+}
+
 func TargetGenesis(msg message.ImmutableMessage) message.ImmutableCreateCollectionMessageV1 {
 	prepare := message.MustAsImmutablePrepareShardSplitMessageV2(msg)
 	h, body := prepare.Header(), prepare.MustBody()

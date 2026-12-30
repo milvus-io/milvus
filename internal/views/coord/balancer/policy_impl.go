@@ -27,10 +27,9 @@ func NewDefaultBalancePolicy(options ...PolicyOption) *DefaultBalancePolicy {
 }
 
 type balanceCandidate struct {
-	shardID    qviews.ShardID
-	size       int64
-	optional   bool
-	splitChild bool
+	shardID  qviews.ShardID
+	size     int64
+	optional bool
 }
 
 // Plan classifies dirty shards and allocates eligible placements against one
@@ -81,18 +80,13 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 				continue
 			}
 			candidate := balanceCandidate{shardID: shardID, optional: optional}
-			if shard := snap.DataViewForShard(shardID); shard != nil && shard.SplitSource.GetParentVchannel() != "" {
-				candidate.splitChild = true
-			}
 			if !snap.boundedBatch {
 				candidate.size = shardTotalLoad(snap, shardID)
 			}
 			candidates = append(candidates, candidate)
 		}
 	}
-	if snap.boundedBatch {
-		candidates = orderParentBeforeSplitChildren(snap, candidates)
-	} else {
+	if !snap.boundedBatch {
 		sortCandidates(candidates)
 	}
 
@@ -114,7 +108,6 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 			continue
 		}
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
-		snap.plannedAssignments[candidate.shardID] = result.assignments
 		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
 		addRows(projectedRows, result.rowsByNode)
 	}
@@ -179,98 +172,11 @@ func sortCandidates(candidates []balanceCandidate) {
 		if candidates[i].optional != candidates[j].optional {
 			return !candidates[i].optional
 		}
-		if candidates[i].splitChild != candidates[j].splitChild {
-			return !candidates[i].splitChild
-		}
 		if candidates[i].size != candidates[j].size {
 			return candidates[i].size > candidates[j].size
 		}
 		return shardLess(candidates[i].shardID, candidates[j].shardID)
 	})
-}
-
-func orderParentBeforeSplitChildren(snap *planningContext, candidates []balanceCandidate) []balanceCandidate {
-	hasSplitChild := false
-	for _, c := range candidates {
-		if c.splitChild {
-			hasSplitChild = true
-			break
-		}
-	}
-	if !hasSplitChild {
-		return candidates
-	}
-	indexByID := make(map[qviews.ShardID]int, len(candidates))
-	for i, c := range candidates {
-		indexByID[c.shardID] = i
-	}
-	emitted := make([]bool, len(candidates))
-	visiting := make([]bool, len(candidates))
-	ordered := make([]balanceCandidate, 0, len(candidates))
-	var visit func(int)
-	visit = func(i int) {
-		if emitted[i] || visiting[i] {
-			return
-		}
-		visiting[i] = true
-		if candidates[i].splitChild {
-			if shard := snap.DataViewForShard(candidates[i].shardID); shard != nil {
-				if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" {
-					if pIdx, ok := indexByID[qviews.ShardID{ReplicaID: candidates[i].shardID.ReplicaID, VChannel: parentVC}]; ok {
-						visit(pIdx)
-					}
-				}
-			}
-		}
-		visiting[i] = false
-		emitted[i] = true
-		ordered = append(ordered, candidates[i])
-	}
-	for i := range candidates {
-		visit(i)
-	}
-	return ordered
-}
-
-func orderShardsParentFirst(reader *planningContext, shards []qviews.ShardID) []qviews.ShardID {
-	hasSplitChild := false
-	for _, id := range shards {
-		if shard := reader.DataViewForShard(id); shard != nil && shard.SplitSource.GetParentVchannel() != "" {
-			hasSplitChild = true
-			break
-		}
-	}
-	if !hasSplitChild {
-		return shards
-	}
-	indexByID := make(map[qviews.ShardID]int, len(shards))
-	for i, id := range shards {
-		indexByID[id] = i
-	}
-	emitted := make([]bool, len(shards))
-	visiting := make([]bool, len(shards))
-	ordered := make([]qviews.ShardID, 0, len(shards))
-	var visit func(int)
-	visit = func(i int) {
-		if emitted[i] || visiting[i] {
-			return
-		}
-		visiting[i] = true
-		if shard := reader.DataViewForShard(shards[i]); shard != nil {
-			if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" {
-				if pIdx, ok := indexByID[qviews.ShardID{ReplicaID: shards[i].ReplicaID, VChannel: parentVC}]; ok {
-					visit(pIdx)
-				}
-			}
-		}
-		visiting[i] = false
-		emitted[i] = true
-		ordered = append(ordered, shards[i])
-	}
-	for i := range shards {
-		visit(i)
-	}
-	return ordered
 }
 
 func shardLess(a, b qviews.ShardID) bool {

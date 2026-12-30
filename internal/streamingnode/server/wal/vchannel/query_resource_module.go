@@ -174,7 +174,7 @@ func deleteReplayStartAfter(snapshot walview.VisibleSegmentSnapshot) uint64 {
 		if segment.FromSplitSource {
 			// Inherited split-source segments carry P_source creation timestamps
 			// and may require every post-switch P_target delete; clamp to 0 here
-			// so chainedTransformLogStream starts P_target replay at switchTick
+			// so drainDeleteReplay starts P_target replay at SplitSwitchTimeTick
 			// (or meta.TransformStartAfterTimetick when newer).
 			return 0
 		}

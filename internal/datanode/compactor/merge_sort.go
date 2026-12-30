@@ -56,102 +56,8 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		return nil, err
 	}
 
-	ttlFieldID := getTTLFieldID(plan.GetSchema())
-	hasTTLField := ttlFieldID >= common.StartOfUserFieldID
-
-	segmentReaders := make([]storage.RecordReader, len(binlogs))
-	defer func() {
-		for _, r := range segmentReaders {
-			if r != nil {
-				r.Close()
-			}
-		}
-	}()
-
 	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
 	mergeBudget := budget.ReadBatchBytes(len(binlogs))
-	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
-	loadSegment := func(i int, s *datapb.CompactionSegmentBinlogs) error {
-		textDecodeConfigs, err := lobContext.GetSourceTextColumnConfigs(s.GetManifest())
-		if err != nil {
-			return err
-		}
-		reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, s, plan.GetSchema(), compactionParams.StorageConfig, textDecodeConfigs,
-			storage.WithCollectionID(collectionID),
-			storage.WithDownloader(t.binlogIO.Download),
-			storage.WithVersion(s.StorageVersion),
-			storage.WithBufferSize(mergeBudget),
-			storage.WithStorageConfig(compactionParams.StorageConfig),
-		)
-		if err != nil {
-			return err
-		}
-		materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)
-		if err != nil {
-			reader.Close()
-			return err
-		}
-		reader = newMaterializedRecordReader(reader, materializer)
-		if lineage != nil {
-			lineage.sources[i].present = existingFields
-		}
-		reader = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
-		segmentReaders[i] = reader
-		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
-			storage.WithBufferSize(mergeBudget),
-			storage.WithDownloader(t.binlogIO.Download),
-			storage.WithStorageConfig(compactionParams.StorageConfig))
-		if err != nil {
-			return err
-		}
-		segmentFilters[i] = compaction.NewEntityFilter(delta, plan.GetCollectionTtl(), t.currentTime, s.GetCommitTimestamp())
-		return nil
-	}
-	var loads errgroup.Group
-	loads.SetLimit(runtime.GOMAXPROCS(0))
-	for i, segment := range binlogs {
-		loads.Go(func() error {
-			return loadSegment(i, segment)
-		})
-	}
-	if err := loads.Wait(); err != nil {
-		return nil, err
-	}
-
-	var predicate func(r storage.Record, ri, i int) bool
-	switch pkField.DataType {
-	case schemapb.DataType_Int64:
-		predicate = func(r storage.Record, ri, i int) bool {
-			lineage.recordRead(ri, 1)
-			pk := r.Column(pkField.FieldID).(*array.Int64).Value(i)
-			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
-			expireTs := int64(-1)
-			if hasTTLField {
-				col := r.Column(ttlFieldID).(*array.Int64)
-				if col.IsValid(i) {
-					expireTs = col.Value(i)
-				}
-			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
-		}
-	case schemapb.DataType_VarChar:
-		predicate = func(r storage.Record, ri, i int) bool {
-			lineage.recordRead(ri, 1)
-			pk := r.Column(pkField.FieldID).(*array.String).Value(i)
-			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
-			expireTs := int64(-1)
-			if hasTTLField {
-				col := r.Column(ttlFieldID).(*array.Int64)
-				if col.IsValid(i) {
-					expireTs = col.Value(i)
-				}
-			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
-		}
-	default:
-		log.Warn(ctx, "compaction only support int64 and varchar pk field")
-	}
-
 	var output storage.RecordWriter = writer
 	if lineage != nil {
 		output = &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
@@ -161,7 +67,8 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		defer indexes.columns.Release()
 		writer.textIndexes = indexes
 	}
-	if _, err = storage.MergeSort(writer.batchBytes, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
+	segmentFilters, err := t.runMergeSort(ctx, binlogs, pkField, writerSchema, writer.batchBytes, mergeBudget, output, lineage)
+	if err != nil {
 		// segmentReaders[i] is built from binlogs[i], so the reader index the
 		// error names, when it names one, indexes into this list.
 		segmentIDs := make([]int64, len(binlogs))
@@ -191,17 +98,15 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	lineage.finish(res)
 
 	var (
-		deletedRowCount            int
-		expiredRowCount            int
-		missingDeleteCount         int
-		deltalogDeleteEntriesCount int
+		deletedRowCount    int
+		expiredRowCount    int
+		missingDeleteCount int
 	)
 
 	for _, filter := range segmentFilters {
 		deletedRowCount += filter.GetDeletedCount()
 		expiredRowCount += filter.GetExpiredCount()
 		missingDeleteCount += filter.GetMissingDeleteCount()
-		deltalogDeleteEntriesCount += filter.GetDeltalogDeleteCount()
 	}
 
 	totalElapse := t.tr.RecordSpan()
@@ -211,8 +116,99 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		mlog.Int("missing deletes", missingDeleteCount),
 		mlog.Duration("total elapse", totalElapse))
 
-	metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(collectionID)).Add(float64(deltalogDeleteEntriesCount))
-	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(collectionID)).Add(float64(missingDeleteCount))
-
 	return res, nil
+}
+
+// runMergeSort streams K sorted input segments through storage.MergeSort into
+// output, applying per-segment deletes, TTL, schema materialization, and commit
+// timestamp normalization. Shared by MixCompaction and HashSplitCompaction.
+func (t *mixCompactionTask) runMergeSort(
+	ctx context.Context,
+	inputs []*datapb.CompactionSegmentBinlogs,
+	pkField *schemapb.FieldSchema,
+	writerSchema *schemapb.CollectionSchema,
+	writeBudget uint64,
+	mergeBudget int64,
+	output storage.RecordWriter,
+	lineage *textSizeLineage,
+) ([]compaction.EntityFilter, error) {
+	sortByFields := t.sortByFieldIDs
+	if len(sortByFields) == 0 {
+		sortByFields = []int64{pkField.GetFieldID()}
+	}
+	ttlFieldID := getTTLFieldID(writerSchema)
+	hasTTLField := ttlFieldID >= common.StartOfUserFieldID
+
+	segmentReaders := make([]storage.RecordReader, len(inputs))
+	defer func() {
+		for _, r := range segmentReaders {
+			if r != nil {
+				_ = r.Close()
+			}
+		}
+	}()
+	segmentFilters := make([]compaction.EntityFilter, len(inputs))
+	var loads errgroup.Group
+	loads.SetLimit(runtime.GOMAXPROCS(0))
+	for i, seg := range inputs {
+		loads.Go(func() error {
+			in, err := t.prepareMixSegment(ctx, seg, pkField, mergeBudget)
+			if err != nil {
+				return err
+			}
+			materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), in.existingFields)
+			if err != nil {
+				in.close()
+				return err
+			}
+			if lineage != nil {
+				lineage.sources[i].present = in.existingFields
+			}
+			reader := newMaterializedRecordReader(in.reader, materializer)
+			segmentReaders[i] = wrapReaderWithTimestampOverwrite(reader, seg.GetCommitTimestamp())
+			segmentFilters[i] = compaction.NewEntityFilter(in.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
+			return nil
+		})
+	}
+	if err := loads.Wait(); err != nil {
+		return nil, err
+	}
+
+	rowKeep := func(pkVal any, r storage.Record, ri, row int) bool {
+		lineage.recordRead(ri, 1)
+		ts := r.Column(common.TimeStampField).(*array.Int64).Value(row)
+		expireTs := int64(-1)
+		if hasTTLField {
+			if col := r.Column(ttlFieldID).(*array.Int64); col.IsValid(row) {
+				expireTs = col.Value(row)
+			}
+		}
+		return !segmentFilters[ri].Filtered(pkVal, uint64(ts), expireTs)
+	}
+	var predicate func(r storage.Record, ri, row int) bool
+	switch pkField.DataType {
+	case schemapb.DataType_Int64:
+		predicate = func(r storage.Record, ri, row int) bool {
+			return rowKeep(r.Column(pkField.FieldID).(*array.Int64).Value(row), r, ri, row)
+		}
+	case schemapb.DataType_VarChar:
+		predicate = func(r storage.Record, ri, row int) bool {
+			return rowKeep(r.Column(pkField.FieldID).(*array.String).Value(row), r, ri, row)
+		}
+	default:
+		mlog.Warn(ctx, "compaction only support int64 and varchar pk field", mlog.Int64("planID", t.plan.GetPlanID()))
+	}
+
+	if _, err := storage.MergeSort(writeBudget, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
+		return nil, err
+	}
+	var deltalogEntries, missingDeletes int
+	for _, filter := range segmentFilters {
+		deltalogEntries += filter.GetDeltalogDeleteCount()
+		missingDeletes += filter.GetMissingDeleteCount()
+	}
+	collLabel := fmt.Sprint(t.collectionID)
+	metrics.DataNodeCompactionDeleteCount.WithLabelValues(collLabel).Add(float64(deltalogEntries))
+	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(collLabel).Add(float64(missingDeletes))
+	return segmentFilters, nil
 }

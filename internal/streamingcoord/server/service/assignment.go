@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
@@ -128,14 +127,12 @@ func (s *assignmentServiceImpl) UpdateReplicateConfiguration(ctx context.Context
 		return nil, err
 	}
 	if addsNewReplicationMember(currentConfig, config) {
-		if r := resource.Resource(); r != nil && r.MetaKV() != nil {
-			hasActive, err := r.MetaKV().HasPrefix(ctx, metautil.ShardSplitActivePrefix)
-			if err != nil {
-				return nil, err
-			}
-			if hasActive {
-				return nil, merr.WrapErrServiceNotReadyMsg("cannot add new replication target cluster while a shard split is active")
-			}
+		hasActive, err := resource.Resource().StreamingCatalog().HasActiveShardSplit(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if hasActive {
+			return nil, merr.WrapErrServiceNotReadyMsg("cannot add new replication target cluster while a shard split is active")
 		}
 	}
 	_, err = broadcaster.Broadcast(ctx, msg)

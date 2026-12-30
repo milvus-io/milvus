@@ -562,7 +562,6 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 			Field2StatslogPaths: segInfo.GetStatslogs(),
 			Deltalogs:           segInfo.GetDeltalogs(),
 			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
 			StorageVersion:      segInfo.GetStorageVersion(),
 			Manifest:            segInfo.GetManifestPath(),
 			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
@@ -618,8 +617,7 @@ func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.Compact
 		}
 		segments = append(segments, segment)
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			IsSorted:            segment.GetIsSorted(),
-			IsSortedByNamespace: segment.GetIsSortedByNamespace(),
+			IsSorted: segment.GetIsSorted(),
 		})
 		resident := meta.SaturatingAdd(taskresource.CompactionReaderMemory(segment, schema),
 			taskresource.DeleteMapBytes(segment, pk.GetDataType()))

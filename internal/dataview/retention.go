@@ -43,9 +43,7 @@ func populateVersionIndexes(entry *versionEntry) {
 				if i < len(versions) {
 					version = versions[i]
 				}
-				if prev, exists := entry.manifestVersions[id]; !exists || version < prev {
-					entry.manifestVersions[id] = version
-				}
+				entry.manifestVersions[id] = version
 			}
 		}
 	}

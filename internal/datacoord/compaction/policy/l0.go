@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -145,15 +144,8 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 }
 
 func (policy *L0CompactionPolicy) isSplitL0Blocked(collectionID UniqueID, channel string) bool {
-	if active, err := policy.Meta.ActiveShardSplit(context.Background(), collectionID); err == nil && active != nil {
-		if active.GetSourceVchannel() == channel && active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching {
-			return true
-		}
-		if slices.Contains(active.GetTargetVchannels(), channel) &&
-			active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching &&
-			active.GetState() < datapb.ShardSplitTaskState_ShardSplitRetiringSource {
-			return true
-		}
+	if active, err := policy.Meta.ActiveShardSplit(context.Background(), collectionID); err == nil && meta.IsSplitOrdinaryL0Blocked(active, channel) {
+		return true
 	}
 	coll := policy.Meta.GetCollection(collectionID)
 	if coll == nil || len(coll.ShardInfos) == 0 {

@@ -363,12 +363,14 @@ func TestPrepareSplitQueryViewEmitsSealedVersionCoveredAfterSplitSourceSync(t *t
 
 	target := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 1}
 	require.NoError(t, runtime.PrepareSplitQueryView(t.Context(), target, 3))
-	require.Len(t, events, 4)
+	require.Len(t, events, 5)
 	require.EqualValues(t, 505, events[0].SegmentSealed.SegmentID)
 	require.True(t, events[0].FromSplitSource)
-	require.EqualValues(t, 603, events[1].SegmentSealed.SegmentID)
-	require.EqualValues(t, 3, events[2].SealedVersionCovered.StreamingVersion)
-	require.NotNil(t, events[3].Barrier)
+	require.NotNil(t, events[1].SplitSourceCovered)
+	require.Equal(t, target, events[1].SplitSourceCovered.DataVersion)
+	require.EqualValues(t, 603, events[2].SegmentSealed.SegmentID)
+	require.EqualValues(t, 3, events[3].SealedVersionCovered.StreamingVersion)
+	require.NotNil(t, events[4].Barrier)
 
 	require.ErrorIs(t, runtime.PrepareSplitQueryView(t.Context(), qviews.DataVersion{StreamingVersion: 99}, 3), context.DeadlineExceeded)
 	require.ErrorIs(t, runtime.PrepareSplitQueryView(t.Context(), target, 88), context.DeadlineExceeded)

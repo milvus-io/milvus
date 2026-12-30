@@ -90,7 +90,9 @@ func TestShardSplitLargeDrainRestart(t *testing.T) {
 	activating := proto.CloneOf(task)
 	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
 	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
-	require.NoError(t, m.SwitchShardSplitView(ctx, activating, 60, 65))
+	switched, err := m.TrySwitchShardSplitView(ctx, activating, 60, 65)
+	require.NoError(t, err)
+	require.True(t, switched)
 
 	draining, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
@@ -112,15 +114,16 @@ func TestShardSplitLargeDrainRestart(t *testing.T) {
 	targetView.Deref()
 	require.Equal(t, owners, published)
 
-	// Interrupt FinishShardSplitDrain partway through chunked etcd segment ownership rewrites,
-	// while verifying FinishShardSplitDrain batches all segment updates into a single Catalog.Update.
+	// Interrupt TryFinishShardSplitDrain partway through chunked etcd segment ownership rewrites,
+	// while verifying TryFinishShardSplitDrain batches all segment updates into a single Catalog.Update.
 	partialCat := catalogkv.NewCatalog(&interruptSplitMetaKv{MetaKv: catalog.MetaKv, remaining: 1}, "")
 	counted := &updateCountCatalog{GenericCatalog: partialCat, ShardSplitCatalog: partialCat}
 	m.Catalog = counted
-	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), context.Canceled)
+	_, err = m.TryFinishShardSplitDrain(ctx, draining)
+	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, counted.updateCalls)
 
-	// Restart recovers remaining source rows and completes FinishShardSplitDrain idempotently in 1 Update call.
+	// Restart recovers remaining source rows and completes TryFinishShardSplitDrain idempotently in 1 Update call.
 	restarted := BootMetaWithLoader(t, catalog, 19, withoutDomainMetas)
 	restarted.DataViewManager, err = dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
@@ -130,7 +133,9 @@ func TestShardSplitLargeDrainRestart(t *testing.T) {
 	liveTask, err := restarted.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, liveTask.State)
-	require.NoError(t, restarted.FinishShardSplitDrain(ctx, liveTask))
+	drained, err := restarted.TryFinishShardSplitDrain(ctx, liveTask)
+	require.NoError(t, err)
+	require.True(t, drained)
 	require.Equal(t, 1, restartedCount.updateCalls)
 
 	retiring, err := restarted.ActiveShardSplit(ctx, 19)

@@ -46,7 +46,6 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/http"
-	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
@@ -4487,27 +4486,13 @@ func (node *Proxy) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsReque
 	)
 	if metricType == metricsinfo.ShardSplitPrecondition {
 		inRole, roleErr := metricsinfo.ParseMetricProcessInRole(ret)
-		if roleErr == nil && inRole != "" && inRole != typeutil.DataCoordRole {
+		if roleErr != nil || inRole != typeutil.DataCoordRole {
 			return &milvuspb.GetMetricsResponse{
 				Status: merr.Status(merr.WrapErrParameterInvalidMsg("invalid %s %q for %s, expected %s",
 					metricsinfo.MetricRequestProcessInRoleKey, inRole, metricsinfo.ShardSplitPrecondition, typeutil.DataCoordRole)),
 			}, nil
 		}
-		dcReq := req
-		if inRole == "" {
-			var payload map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(req.GetRequest()), &payload); err != nil || payload == nil {
-				return &milvuspb.GetMetricsResponse{
-					Status: merr.Status(merr.WrapErrParameterInvalidMsg("invalid metrics request json for %s", metricsinfo.ShardSplitPrecondition)),
-				}, nil
-			}
-			roleJSON, _ := json.Marshal(typeutil.DataCoordRole)
-			payload[metricsinfo.MetricRequestProcessInRoleKey] = roleJSON
-			encoded, _ := json.Marshal(payload)
-			dcReq = proto.Clone(req).(*milvuspb.GetMetricsRequest)
-			dcReq.Request = string(encoded)
-		}
-		resp, err := node.mixCoord.GetMetrics(ctx, dcReq)
+		resp, err := node.mixCoord.GetMetrics(ctx, req)
 		if err != nil {
 			return &milvuspb.GetMetricsResponse{
 				Status: merr.Status(err),

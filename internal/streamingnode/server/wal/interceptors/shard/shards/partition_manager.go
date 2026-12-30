@@ -188,9 +188,10 @@ func (m *partitionManager) prepareAssignment(req *AssignSegmentRequest) (*segmen
 	if req.TimeTick <= m.fencedAssignTimeTick {
 		return nil, ErrFencedAssign
 	}
+	target := req.SplitTarget.GetVchannel()
 	var lastErr error
 	for _, segment := range m.segments {
-		if segment.inner.SplitTargetVchannel != req.SplitTargetVchannel {
+		if segment.inner.SplitTargetVchannel != target {
 			continue
 		}
 		// Preserve the legacy single-assignment TimeTick precedence, including

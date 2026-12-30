@@ -580,34 +580,21 @@ func TestSegmentResourceSplitPrewarmAndCatchup(t *testing.T) {
 					require.NoError(t, err)
 					defer handles[0].Release()
 				}
-				// Standby prewarm (SwitchTimeTick == 0) loads the segment AND subscribes
-				// to TransformLog catch-up (routed to source S by transformlogbuffer),
-				// while rejecting query serving until cutover.
-				warm := request(2, "target", &viewpb.SplitSource{ParentVchannel: "source", GrowingStartAfterTimetick: 50}, 50)
-				f.manager.Acquire(warm)
-				warmGot := <-registered
-				require.Equal(t, "target", warmGot.channel)
-				require.EqualValues(t, 50, warmGot.cursor)
-				warmGot.reg.appliedTimeTick.Store(50)
-				close(warmGot.reg.waitCh)
+				// Cutover (SwitchTimeTick == 60) loads the target segment (zero-copy sharing
+				// columns/indexes on sameNode) and registers TransformLog catch-up on target.
+				next := request(2, "target", &viewpb.SplitSource{ParentVchannel: "source", GrowingStartAfterTimetick: 50, SwitchTimetick: 60}, 50)
+				f.manager.Acquire(next)
+				nextGot := <-registered
+				require.Equal(t, "target", nextGot.channel)
+				require.EqualValues(t, 50, nextGot.cursor)
+				nextGot.reg.appliedTimeTick.Store(60)
+				close(nextGot.reg.waitCh)
 				f.await(t, 1)
-				_, err := f.manager.AcquireSealedSegmentHandles(t.Context(), warm.Key, warm.View, 50)
-				require.Error(t, err)
-				require.Error(t, f.manager.WaitTransformVisible(t.Context(), warm.Key, 50))
 				if sameNode {
 					require.EqualValues(t, 1, loader.shared.Load())
 				} else {
 					require.Zero(t, loader.shared.Load())
 				}
-				require.EqualValues(t, 1, f.loads.Load())
-
-				// Cutover (SwitchTimeTick == 60) reuses the prewarmed target base and
-				// its active TransformLog registration with zero reload or re-registration.
-				warmGot.reg.appliedTimeTick.Store(60)
-				next := request(3, "target", &viewpb.SplitSource{ParentVchannel: "source", GrowingStartAfterTimetick: 50, SwitchTimetick: 60}, 50)
-				f.manager.Acquire(next)
-				f.await(t, 1)
-				require.Empty(t, registered)
 				target, err := f.manager.AcquireSealedSegmentHandles(t.Context(), next.Key, next.View, 60)
 				require.NoError(t, err)
 				require.Equal(t, "target", target[0].Segment().VChannel())
@@ -617,12 +604,12 @@ func TestSegmentResourceSplitPrewarmAndCatchup(t *testing.T) {
 				// Post-drain view (SplitSource == nil, frontier == 100) waits until the
 				// existing target registration or certified cursor covers frontier 100,
 				// reusing the same target base without reloading or re-registering.
-				drained := request(4, "target", nil, 100)
+				drained := request(3, "target", nil, 100)
 				f.manager.Acquire(drained)
 				require.Never(t, func() bool { return len(f.ready) != 0 }, 30*time.Millisecond, time.Millisecond)
 				_, err = f.manager.AcquireSealedSegmentHandles(t.Context(), drained.Key, drained.View, 0)
 				require.Error(t, err)
-				warmGot.reg.appliedTimeTick.Store(100)
+				nextGot.reg.appliedTimeTick.Store(100)
 				f.await(t, 1)
 				require.Empty(t, registered)
 				target, err = f.manager.AcquireSealedSegmentHandles(t.Context(), drained.Key, drained.View, 100)
@@ -631,7 +618,6 @@ func TestSegmentResourceSplitPrewarmAndCatchup(t *testing.T) {
 				target[0].Release()
 				require.EqualValues(t, 1, f.loads.Load())
 				f.drop(t, next)
-				f.drop(t, warm)
 				if sameNode {
 					dropped := f.beginDrop(old)
 					requireDropPending(t, dropped)
@@ -640,9 +626,9 @@ func TestSegmentResourceSplitPrewarmAndCatchup(t *testing.T) {
 					awaitShutdown(t, dropped)
 					require.Eventually(t, func() bool { return oldReg.unregistered.Load() }, 5*time.Second, time.Millisecond)
 				}
-				require.False(t, warmGot.reg.unregistered.Load())
+				require.False(t, nextGot.reg.unregistered.Load())
 				f.drop(t, drained)
-				require.True(t, warmGot.reg.unregistered.Load())
+				require.True(t, nextGot.reg.unregistered.Load())
 			})
 		})
 	}

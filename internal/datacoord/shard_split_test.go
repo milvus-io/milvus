@@ -119,7 +119,7 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTest
 	t.Helper()
 	ctx := t.Context()
 	c := &meta.CollectionInfo{ID: 31, Schema: readinessVectorSchema(), Partitions: []int64{12}, VChannelNames: []string{"p0_31v0", "p1_31v1"}, PChannelNames: []string{"p0", "p1"}}
-	task, err := newSplitTask(9, 31, c.VChannelNames[0], []string{"p2_31v2", "p3_31v3"}, splitBaseImage(c))
+	task, err := newSplitTask(9, 31, c.VChannelNames[0], []string{"p2_31v2", "p3_31v3"}, c)
 	require.NoError(t, err)
 	catalog := newTestTxnCatalog(t)
 	m, dm, err := newMemoryMetaWithDomainMetas(t)
@@ -158,26 +158,31 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 			{Residues: []uint32{1}, LastTruncateTimeTick: 333},
 		},
 	}
-	base := splitBaseImage(c)
-	first, err := nextSplitChannelIndex(base)
+	first, err := nextSplitChannelIndex(c.VChannelNames)
 	require.NoError(t, err)
 	require.EqualValues(t, 9, first)
-	task, err := newSplitTask(10, 1, "q_1v4", []string{"r_1v9", "s_1v10"}, base)
+	task, err := newSplitTask(10, 1, "q_1v4", []string{"r_1v9", "s_1v10"}, c)
 	require.NoError(t, err)
+	pair := [2]string{"r_1v9", "s_1v10"}
 	for _, state := range []datapb.ShardSplitTaskState{datapb.ShardSplitTaskState_ShardSplitPreparing, datapb.ShardSplitTaskState_ShardSplitSwitching} {
-		im, err := splitRoutingImage(base, task, state)
+		require.NoError(t, validateSplitRouting(c, task, state))
+		vcs, pcs, infos, mod, _, err := routing.ApplyPrepare(c.VChannelNames, c.PChannelNames, c.ShardInfos, c.ShardModulus, task.SourceVchannel, pair)
 		require.NoError(t, err)
-		nextIdx, err := nextSplitChannelIndex(im)
+		if state == datapb.ShardSplitTaskState_ShardSplitSwitching {
+			infos, _, err = routing.ApplySwitch(vcs, infos, mod, task.SourceVchannel, pair)
+			require.NoError(t, err)
+		}
+		_ = pcs
+		nextIdx, err := nextSplitChannelIndex(vcs)
 		require.NoError(t, err)
 		require.EqualValues(t, 11, nextIdx)
-		require.True(t, proto.Equal(base, splitBaseImage(c)))
-		rt, err := routing.Compile(im.VirtualChannelNames, im.ShardInfos, im.ShardModulus)
+		rt, err := routing.Compile(vcs, infos, mod)
 		require.NoError(t, err)
-		require.Len(t, im.ShardInfos, 4)
-		require.EqualValues(t, 777, im.ShardInfos[0].GetLastTruncateTimeTick())
-		require.EqualValues(t, 333, im.ShardInfos[1].GetLastTruncateTimeTick())
-		require.EqualValues(t, 777, im.ShardInfos[2].GetLastTruncateTimeTick())
-		require.EqualValues(t, 777, im.ShardInfos[3].GetLastTruncateTimeTick())
+		require.Len(t, infos, 4)
+		require.EqualValues(t, 777, infos[0].GetLastTruncateTimeTick())
+		require.EqualValues(t, 333, infos[1].GetLastTruncateTimeTick())
+		require.EqualValues(t, 777, infos[2].GetLastTruncateTimeTick())
+		require.EqualValues(t, 777, infos[3].GetLastTruncateTimeTick())
 		for hash := uint32(0); hash < 16; hash++ {
 			to := rt.LocateByHash(hash)
 			if hash%2 == 1 {
@@ -188,21 +193,21 @@ func TestShardSplitRoutingLifecycle(t *testing.T) {
 			case datapb.ShardSplitTaskState_ShardSplitPreparing:
 				require.True(t, to.Preparing())
 				require.Equal(t, "q_1v4", to.PhysicalWriteVChannel)
-				require.Equal(t, c.VChannelNames, routing.PublishedReadVChannels(im.VirtualChannelNames, im.ShardInfos))
+				require.Equal(t, c.VChannelNames, routing.PublishedReadVChannels(vcs, infos))
 			case datapb.ShardSplitTaskState_ShardSplitSwitching:
 				require.False(t, to.Preparing())
 				require.Contains(t, task.TargetVchannels, to.LogicalVChannel)
-				require.Equal(t, []string{"p_1v8", "r_1v9", "s_1v10"}, routing.PublishedReadVChannels(im.VirtualChannelNames, im.ShardInfos))
+				require.Equal(t, []string{"p_1v8", "r_1v9", "s_1v10"}, routing.PublishedReadVChannels(vcs, infos))
 			}
 		}
 	}
-	_, err = newSplitTask(10, 1, "q_1v4", []string{"r_1v9", "r_1v10"}, base)
+	_, err = newSplitTask(10, 1, "q_1v4", []string{"r_1v9", "r_1v10"}, c)
 	require.Error(t, err)
-	_, err = newSplitTask(10, 1, "missing", []string{"r_1v9", "s_1v10"}, base)
+	_, err = newSplitTask(10, 1, "missing", []string{"r_1v9", "s_1v10"}, c)
 	require.Error(t, err)
-	_, err = nextSplitChannelIndex(&etcdpb.ShardRoutingImage{VirtualChannelNames: []string{"bad"}})
+	_, err = nextSplitChannelIndex([]string{"bad"})
 	require.Error(t, err)
-	_, err = nextSplitChannelIndex(&etcdpb.ShardRoutingImage{VirtualChannelNames: []string{"p_1v4294967294"}})
+	_, err = nextSplitChannelIndex([]string{"p_1v4294967294"})
 	require.Error(t, err)
 }
 
@@ -219,8 +224,8 @@ func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 			WithBody(&message.PrepareShardSplitMessageBody{}).
 			WithBroadcast(append([]string{src}, targets...)).MustBuildBroadcast(),
 	)
-	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 15))
-	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 16))
+	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 0, 15))
+	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 0, 16))
 	active, err := s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, active.GetState())
@@ -250,9 +255,12 @@ func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 			WithBody(&message.SwitchShardSplitMessageBody{}).
 			WithBroadcast(append([]string{src}, targets...)).MustBuildBroadcast(),
 	)
-	require.Error(t, s.ObserveShardSplitAck(ctx, act, 20)) // tick <= local switchTick 20 rejected
-	require.NoError(t, s.ObserveShardSplitAck(ctx, act, 25))
-	require.NoError(t, s.ObserveShardSplitAck(ctx, act, 25))
+	switchTick, err := s.ResolveShardSplitSwitchTimeTick(ctx, 9, src)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, switchTick)
+	require.Error(t, s.ObserveShardSplitAck(ctx, act, switchTick, 20)) // tick <= local switchTick 20 rejected
+	require.NoError(t, s.ObserveShardSplitAck(ctx, act, switchTick, 25))
+	require.NoError(t, s.ObserveShardSplitAck(ctx, act, switchTick, 25))
 	active, err = s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, active.State)
@@ -281,7 +289,7 @@ func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, active)
 	// Replayed PrepareShardSplit after Done is ignored.
-	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 30))
+	require.NoError(t, s.ObserveShardSplitAck(ctx, prepare, 0, 30))
 	active, err = s.meta.ActiveShardSplit(ctx, 31)
 	require.NoError(t, err)
 	require.Nil(t, active)
@@ -370,7 +378,9 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	for _, id := range []int64{2, 4, 6} {
 		require.EqualValues(t, 10, s.meta.GetSegment(ctx, id).GetTransformStartAfterTimetick())
 	}
-	require.NoError(t, s.meta.FinishShardSplitDrain(ctx, task))
+	drained, err := s.meta.TryFinishShardSplitDrain(ctx, task)
+	require.NoError(t, err)
+	require.True(t, drained)
 	for _, id := range []int64{2, 4, 6} {
 		require.EqualValues(t, 20, s.meta.GetSegment(ctx, id).GetTransformStartAfterTimetick())
 	}

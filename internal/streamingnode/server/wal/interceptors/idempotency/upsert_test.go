@@ -285,38 +285,52 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 		WithSplitTarget(splitTarget).
 		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1}).
 		WithBody(&message.InsertMessageBody{}).MustBuildMutable()
-	require.True(t, status.AsStreamingError(validateSplitAdmission(insertV2Untagged, preparingSource)).IsRoutingStale())
-	require.NoError(t, validateSplitAdmission(insertV2Tagged, preparingSource))
-	require.True(t, status.AsStreamingError(validateSplitAdmission(insertV2Tagged, fencedSource)).IsShardFenced())
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(insertV2Untagged, preparingSource)).IsRoutingStale())
+	require.NoError(t, splitstate.ValidateAdmission(insertV2Tagged, preparingSource))
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(insertV2Tagged, fencedSource)).IsShardFenced())
 
 	upsertUntagged := upsertForTest(src)
 	upsertTagged := message.NewUpsertMessageBuilderV2().WithVChannel(src).
 		WithSplitTarget(splitTarget).
 		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
 		WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
-	require.True(t, status.AsStreamingError(validateSplitAdmission(upsertUntagged, preparingSource)).IsRoutingStale())
-	require.NoError(t, validateSplitAdmission(upsertTagged, preparingSource))
-	require.True(t, status.AsStreamingError(validateSplitAdmission(upsertTagged, preparingTarget)).IsShardFenced())
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(upsertUntagged, preparingSource)).IsRoutingStale())
+	require.NoError(t, splitstate.ValidateAdmission(upsertTagged, preparingSource))
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(upsertTagged, preparingTarget)).IsShardFenced())
 
-	// Interceptor DoAppend must apply split admission to keyed and unkeyed UpsertMessageV2.
+	// Interceptor DoAppend must apply Layer 0 split admission to keyed UpsertMessageV2
+	// before consulting the idempotency window, while letting unkeyed non-txn Upsert
+	// pass through to Layer 4 (timetick).
 	shardMgr := mock_shards.NewMockShardManager(t)
-	shardMgr.EXPECT().SplitState(src).Return(preparingSource)
+	shardMgr.EXPECT().SplitState(src).Return(preparingSource).Once()
 	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{MaxSize: 1 << 20}, &interceptors.InterceptorBuildParam{
 		ShardManager: shardMgr,
 	})
 	defer interceptor.Close()
-	_, err := interceptor.DoAppend(t.Context(), upsertUntagged, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("stale untagged upsert must be rejected before append")
+	upsertKeyedUntagged := message.NewUpsertMessageBuilderV2().WithVChannel(src).
+		WithIdempotencyKey("k-upsert").
+		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
+		WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
+	_, err := interceptor.DoAppend(t.Context(), upsertKeyedUntagged, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("stale keyed untagged upsert must be rejected before window")
 		return nil, nil
 	})
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
+
+	forwarded := false
+	_, err = interceptor.DoAppend(t.Context(), upsertUntagged, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		forwarded = true
+		return newTestMessageID(42), nil
+	})
+	require.NoError(t, err)
+	require.True(t, forwarded)
 
 	// Ordinary ManualFlush is admitted across all split states.
 	normalFlush := message.NewManualFlushMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
 		WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
 	for _, st := range []splitstate.State{preparingSource, preparingTarget, fencedSource, retiredSource} {
-		require.NoError(t, validateSplitAdmission(normalFlush, st), st.VChannelState.String())
+		require.NoError(t, splitstate.ValidateAdmission(normalFlush, st), st.VChannelState.String())
 	}
 
 	insertV1Untagged := message.NewInsertMessageBuilderV1().WithVChannel(src).
@@ -328,8 +342,8 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	beginTxn := message.NewBeginTxnMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.BeginTxnMessageHeader{}).
 		WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable()
-	require.True(t, status.AsStreamingError(validateSplitAdmission(insertV1Untagged, preparingSource)).IsRoutingStale())
-	require.True(t, status.AsStreamingError(validateSplitAdmission(deleteUntagged, preparingSource)).IsRoutingStale())
-	require.NoError(t, validateSplitAdmission(beginTxn, preparingSource))
-	require.True(t, status.AsStreamingError(validateSplitAdmission(beginTxn, fencedSource)).IsShardFenced())
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(insertV1Untagged, preparingSource)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(deleteUntagged, preparingSource)).IsRoutingStale())
+	require.NoError(t, splitstate.ValidateAdmission(beginTxn, preparingSource))
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(beginTxn, fencedSource)).IsShardFenced())
 }

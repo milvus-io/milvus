@@ -20,7 +20,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
@@ -57,8 +56,6 @@ func (impl *shardInterceptor) initOpTable() {
 		message.MessageTypeUpsert:             impl.handleInsertOrUpsert,
 		message.MessageTypeDelete:             impl.handleDeleteMessage,
 		message.MessageTypeUpdate:             impl.handleUpdateMessage,
-		message.MessageTypeBeginTxn:           impl.handleTxnSplitAdmission,
-		message.MessageTypeCommitTxn:          impl.handleTxnSplitAdmission,
 		message.MessageTypeManualFlush:        impl.handleManualFlushMessage,
 		message.MessageTypeCreateSnapshot:     impl.handleCreateSnapshotMessage,
 		message.MessageTypeSchemaChange:       impl.handleSchemaChange,
@@ -241,7 +238,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
 	header := insertMsg.Header()
-	splitTarget, err := impl.resolveReplicatedSplitTarget(msg)
+	splitTarget, err := impl.rewriteReplicatedSplitTarget(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -249,9 +246,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	schemaVersion := header.GetSchemaVersion()
 	correctSchemaVersion, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(header)
 	if err != nil {
-		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
-			return nil, err
-		}
 		if errors.Is(err, shards.ErrCollectionNotFound) {
 			return nil, status.NewUnrecoverableError("collection %d not found", collectionID)
 		}
@@ -312,10 +306,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	}
 	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
-			CollectionID:        header.GetCollectionId(),
-			PartitionID:         partition.GetPartitionId(),
-			SplitTargetVchannel: splitTarget.GetVchannel(),
-			SplitTarget:         splitTarget,
+			CollectionID: header.GetCollectionId(),
+			PartitionID:  partition.GetPartitionId(),
+			SplitTarget:  splitTarget,
 			ModifiedMetrics: stats.ModifiedMetrics{
 				Rows:       partition.GetRows(),
 				BinarySize: partition.GetBinarySize(),
@@ -367,7 +360,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	if _, err := impl.resolveSplitTarget(msg); err != nil {
+	if _, err := impl.rewriteReplicatedSplitTarget(msg); err != nil {
 		return nil, err
 	}
 
@@ -388,31 +381,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	return appendOp(ctx, msg)
 }
 
-func (impl *shardInterceptor) handleTxnSplitAdmission(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	if !funcutil.IsControlChannel(msg.VChannel()) && impl.shardManager != nil {
-		effective := impl.shardManager.SplitState(msg.VChannel()).EffectiveState()
-		if effective != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL &&
-			effective != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING {
-			return nil, status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
-		}
-	}
-	return appendOp(ctx, msg)
-}
-
 func (impl *shardInterceptor) handleUpdateMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	if impl.shardManager != nil {
-		effective := impl.shardManager.SplitState(msg.VChannel()).EffectiveState()
-		switch effective {
-		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
-			if message.SplitTargetOf(msg) != nil {
-				return nil, status.NewRoutingStale("unexpected split target for shard %s", msg.VChannel())
-			}
-		case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
-			return nil, status.NewRoutingStale("update is not supported while shard %s is %s", msg.VChannel(), effective)
-		default:
-			return nil, status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
-		}
-	}
 	update, err := message.AsMutableUpdateMessageV2(msg)
 	if err != nil {
 		return nil, status.NewInvalidArgument("invalid UPDATE message: %s", err)
@@ -720,7 +689,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	header := mutable.header
 	collectionID := header.GetCollectionId()
-	splitTarget, err := impl.resolveReplicatedSplitTarget(msg)
+	splitTarget, err := impl.rewriteReplicatedSplitTarget(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -853,12 +822,11 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	for index, partition := range header.GetPartitions() {
 		partition.BinarySize = sizes[index]
 		requests[index] = &shards.AssignSegmentRequest{
-			CollectionID:        collectionID,
-			PartitionID:         partition.GetPartitionId(),
-			SplitTargetVchannel: mutable.splitTarget.GetVchannel(),
-			SplitTarget:         mutable.splitTarget,
-			ModifiedMetrics:     stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()},
-			TimeTick:            msg.TimeTick(),
+			CollectionID:    collectionID,
+			PartitionID:     partition.GetPartitionId(),
+			SplitTarget:     mutable.splitTarget,
+			ModifiedMetrics: stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()},
+			TimeTick:        msg.TimeTick(),
 		}
 		if session != nil {
 			requests[index].TxnSession = session

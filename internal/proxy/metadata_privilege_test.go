@@ -465,7 +465,8 @@ func TestProxyGetMetricsShardSplitPreconditionPrivilege(t *testing.T) {
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 
 	splitReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
-		metricsinfo.MetricTypeKey: metricsinfo.ShardSplitPrecondition,
+		metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
+		metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
 	})
 	require.NoError(t, err)
 	sysReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
@@ -521,19 +522,16 @@ func TestProxyGetMetricsShardSplitPreconditionPrivilege(t *testing.T) {
 	require.Equal(t, 2, coord.metricsCalls)
 	require.Equal(t, typeutil.DataCoordRole, gjson.Get(coord.lastMetricsReq.GetRequest(), metricsinfo.MetricRequestProcessInRoleKey).String())
 
-	// 5. Large 64-bit Snowflake collection_id is preserved lossless when ProcessRole is injected.
-	snowflakeReq := &milvuspb.GetMetricsRequest{
-		Request: `{"metric_type":"shard_split_precondition","collection_id":454123456789012345}`,
-	}
-	resp, callErr = node.GetMetrics(replCtx, snowflakeReq)
+	// 5. Missing ProcessRole or non-DataCoord ProcessRole is rejected with ErrParameterInvalid before mixCoord RPC.
+	missingRoleReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+		metricsinfo.MetricTypeKey: metricsinfo.ShardSplitPrecondition,
+	})
+	require.NoError(t, err)
+	resp, callErr = node.GetMetrics(replCtx, missingRoleReq)
 	require.NoError(t, callErr)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.Equal(t, 3, coord.metricsCalls)
-	parsed := gjson.Parse(coord.lastMetricsReq.GetRequest())
-	require.Equal(t, typeutil.DataCoordRole, parsed.Get(metricsinfo.MetricRequestProcessInRoleKey).String())
-	require.Equal(t, int64(454123456789012345), parsed.Get("collection_id").Int())
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+	require.Equal(t, 2, coord.metricsCalls)
 
-	// 6. Explicit non-DataCoord ProcessRole is rejected with ErrParameterInvalid before mixCoord RPC.
 	badRoleReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
 		metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
 		metricsinfo.MetricRequestProcessInRoleKey: typeutil.QueryCoordRole,
@@ -542,26 +540,12 @@ func TestProxyGetMetricsShardSplitPreconditionPrivilege(t *testing.T) {
 	resp, callErr = node.GetMetrics(replCtx, badRoleReq)
 	require.NoError(t, callErr)
 	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
-	require.Equal(t, 3, coord.metricsCalls)
+	require.Equal(t, 2, coord.metricsCalls)
 
-	// 7. Explicit DataCoordRole succeeds, and mixCoord RPC error is wrapped into resp.Status.
-	dcRoleReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
-		metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
-		metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
-	})
-	require.NoError(t, err)
+	// 6. Explicit DataCoordRole succeeds, and mixCoord RPC error is wrapped into resp.Status.
 	coord.metricsErr = merr.WrapErrServiceUnavailableMsg("datacoord unreachable")
-	resp, callErr = node.GetMetrics(replCtx, dcRoleReq)
+	resp, callErr = node.GetMetrics(replCtx, splitReq)
 	require.NoError(t, callErr)
 	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
-	require.Equal(t, 4, coord.metricsCalls)
-
-	// 8. Malformed JSON accepted by lenient gjson but rejected by strict json.Unmarshal returns ErrParameterInvalid.
-	trailingBadJSONReq := &milvuspb.GetMetricsRequest{
-		Request: `{"metric_type":"shard_split_precondition", trailing}`,
-	}
-	resp, callErr = node.GetMetrics(replCtx, trailingBadJSONReq)
-	require.NoError(t, callErr)
-	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
-	require.Equal(t, 4, coord.metricsCalls)
+	require.Equal(t, 3, coord.metricsCalls)
 }

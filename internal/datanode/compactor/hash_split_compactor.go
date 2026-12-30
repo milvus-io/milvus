@@ -18,11 +18,8 @@ package compactor
 
 import (
 	"context"
-	"fmt"
-	"runtime"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -30,8 +27,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/routing"
-	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -127,7 +122,7 @@ func (t *mixCompactionTask) hashSplit(ctx context.Context) ([]*datapb.Compaction
 	inputs := t.plan.GetSegmentBinlogs()
 	mergeSorted := len(inputs) > 1 && compaction.CanMergeSort(t.plan, t.compactionParams)
 	if mergeSorted {
-		if err := t.hashSplitMergeSort(ctx, inputs, pk, schema, writeBudget, budget.ReadBatchBytes(len(inputs)), write); err != nil {
+		if _, err := t.runMergeSort(ctx, inputs, pk, schema, uint64(writeBudget), budget.ReadBatchBytes(len(inputs)), hashSplitRecordWriter{write: write}, nil); err != nil {
 			return nil, err
 		}
 	} else {
@@ -155,7 +150,6 @@ func (t *mixCompactionTask) hashSplit(ctx context.Context) ([]*datapb.Compaction
 				output.IsSorted = true
 			} else if len(inputs) == 1 {
 				output.IsSorted = inputs[0].GetIsSorted()
-				output.IsSortedByNamespace = inputs[0].GetIsSortedByNamespace()
 			}
 			outputs = append(outputs, output)
 		}
@@ -170,88 +164,6 @@ type hashSplitRecordWriter struct {
 func (w hashSplitRecordWriter) Write(r storage.Record) error { return w.write(r) }
 func (hashSplitRecordWriter) GetWrittenUncompressed() uint64 { return 0 }
 func (hashSplitRecordWriter) Close() error                   { return nil }
-
-func (t *mixCompactionTask) hashSplitMergeSort(
-	ctx context.Context,
-	inputs []*datapb.CompactionSegmentBinlogs,
-	pk *schemapb.FieldSchema,
-	schema *schemapb.CollectionSchema,
-	writeBudget, mergeReadBudget int64,
-	write func(storage.Record) error,
-) error {
-	sortByFields := t.sortByFieldIDs
-	if len(sortByFields) == 0 {
-		sortByFields = []int64{pk.GetFieldID()}
-	}
-	ttlFieldID := getTTLFieldID(schema)
-	hasTTLField := ttlFieldID >= common.StartOfUserFieldID
-
-	segmentReaders := make([]storage.RecordReader, len(inputs))
-	defer func() {
-		for _, r := range segmentReaders {
-			if r != nil {
-				_ = r.Close()
-			}
-		}
-	}()
-	segmentFilters := make([]compaction.EntityFilter, len(inputs))
-	var loads errgroup.Group
-	loads.SetLimit(runtime.GOMAXPROCS(0))
-	for i, seg := range inputs {
-		loads.Go(func() error {
-			in, err := t.prepareMixSegment(ctx, seg, pk, mergeReadBudget)
-			if err != nil {
-				return err
-			}
-			materializer, err := NewRecordMaterializer(schema, schema.GetFunctions(), in.existingFields)
-			if err != nil {
-				in.close()
-				return err
-			}
-			reader := newMaterializedRecordReader(in.reader, materializer)
-			segmentReaders[i] = wrapReaderWithTimestampOverwrite(reader, seg.GetCommitTimestamp())
-			segmentFilters[i] = compaction.NewEntityFilter(in.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
-			return nil
-		})
-	}
-	if err := loads.Wait(); err != nil {
-		return err
-	}
-
-	rowKeep := func(pkVal any, r storage.Record, ri, row int) bool {
-		ts := r.Column(common.TimeStampField).(*array.Int64).Value(row)
-		expireTs := int64(-1)
-		if hasTTLField {
-			if col := r.Column(ttlFieldID).(*array.Int64); col.IsValid(row) {
-				expireTs = col.Value(row)
-			}
-		}
-		return !segmentFilters[ri].Filtered(pkVal, uint64(ts), expireTs)
-	}
-	var predicate func(r storage.Record, ri, row int) bool
-	if pk.GetDataType() == schemapb.DataType_Int64 {
-		predicate = func(r storage.Record, ri, row int) bool {
-			return rowKeep(r.Column(pk.GetFieldID()).(*array.Int64).Value(row), r, ri, row)
-		}
-	} else {
-		predicate = func(r storage.Record, ri, row int) bool {
-			return rowKeep(r.Column(pk.GetFieldID()).(*array.String).Value(row), r, ri, row)
-		}
-	}
-
-	if _, err := storage.MergeSort(uint64(writeBudget), schema, segmentReaders, hashSplitRecordWriter{write: write}, predicate, sortByFields); err != nil {
-		return err
-	}
-	var deltalogEntries, missingDeletes int
-	for _, filter := range segmentFilters {
-		deltalogEntries += filter.GetDeltalogDeleteCount()
-		missingDeletes += filter.GetMissingDeleteCount()
-	}
-	collLabel := fmt.Sprint(t.collectionID)
-	metrics.DataNodeCompactionDeleteCount.WithLabelValues(collLabel).Add(float64(deltalogEntries))
-	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(collLabel).Add(float64(missingDeletes))
-	return nil
-}
 
 // Group contiguous runs from a columnar batch, writing at most once per target.
 // Empty halves do not open a storage writer or produce a placeholder segment.

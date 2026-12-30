@@ -1232,10 +1232,6 @@ func (m *SegmentResourceManager) WaitTransformVisible(ctx context.Context, key q
 		m.mu.Unlock()
 		return viewerror.NewViewNotFound("query view %s is not found", key.String())
 	}
-	if v.failed || qviews.IsStandbySplitViewMeta(v.req.Meta) {
-		m.mu.Unlock()
-		return viewerror.NewViewInvalidated("query view %s is unavailable for queries", key.String())
-	}
 	if v.buffer == nil {
 		m.mu.Unlock()
 		return viewerror.NewViewInvalidated("query view %s is not ready", key.String())

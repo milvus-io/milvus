@@ -339,6 +339,10 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 			return false, nil
 		}
 
+		if t.isPoisoned() {
+			return false, nil
+		}
+
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.msg
 		if isSourceSwitchShardSplit(msg) && !t.prepared {
@@ -349,6 +353,9 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 				return true, err
 			}
 			t.prepared = true
+		}
+		if t.isPoisoned() {
+			return false, nil
 		}
 		var err error
 		if msg.BroadcastHeader() != nil {

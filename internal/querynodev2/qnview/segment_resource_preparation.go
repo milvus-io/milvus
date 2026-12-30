@@ -297,11 +297,7 @@ func (a *segmentPreparation) completeOnce(err error) {
 			// TODO: Drop this wrapper once the loader contract guarantees the certified transform cursor.
 			segment := &transformStartSegment{TransformSegment: a.result.Base, startAfter: a.target.snapshot.LoadInfo.GetTransformStartAfterTimetick()}
 			ctx, cancel := context.WithCancel(r.ctx) // #nosec G118 -- The base owns cancellation until retirement or resource shutdown.
-			group := a.sharedStorageGroup
-			if group == 0 {
-				group = nextStorageGroupID.Add(1)
-			}
-			catchup = &segmentBase{vchannel: a.target.vchannel, segment: segment, snapshot: *a.target.snapshot, storageGroup: group, ctx: ctx, cancel: cancel, catchupRunning: true}
+			catchup = &segmentBase{vchannel: a.target.vchannel, segment: segment, snapshot: *a.target.snapshot, storageGroup: a.sharedStorageGroup, ctx: ctx, cancel: cancel, catchupRunning: true}
 			r.bases = append(r.bases, catchup)
 			r.operations.Add(1)
 			a.result.Base = nil

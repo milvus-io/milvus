@@ -59,7 +59,8 @@ func classifyShard(snap *planningContext, shardID qviews.ShardID) actionKind {
 		return actionNone
 	}
 	// A removed source remains a published read obligation until explicit release.
-	if coll := snap.GetCollection(desired.CollectionID); stats != nil && stats.PublishedSchema != nil && coll.DataView() != nil && coll.DataView().Shard(shardID.VChannel) == nil {
+	coll := snap.GetCollection(desired.CollectionID)
+	if stats != nil && stats.PublishedSchema != nil && coll.DataView() != nil && coll.DataView().Shard(shardID.VChannel) == nil {
 		return actionNone
 	}
 	hasUpView := stats != nil && stats.UpVersion != nil
@@ -123,6 +124,12 @@ func classifyShard(snap *planningContext, shardID qviews.ShardID) actionKind {
 	}
 
 	// 7. Steady-state — candidate for balance optimization.
+	if shard := snap.DataViewForShard(shardID); shard != nil {
+		if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" &&
+			coll.GetShard(qviews.ShardID{ReplicaID: shardID.ReplicaID, VChannel: parentVC}) != nil {
+			return actionNone
+		}
+	}
 	return actionMayOptimize
 }
 

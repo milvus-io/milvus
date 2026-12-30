@@ -57,4 +57,7 @@ type StreamingCoordCataLog interface {
 
 	// GetReplicateConfiguration gets the replicate configuration from metastore.
 	GetReplicateConfiguration(ctx context.Context) (*streamingpb.ReplicateConfigurationMeta, error)
+
+	// HasActiveShardSplit reports whether any active shard split task exists in metastore.
+	HasActiveShardSplit(ctx context.Context) (bool, error)
 }

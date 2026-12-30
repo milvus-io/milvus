@@ -29,6 +29,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/bytedance/mockey"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -37,10 +38,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -423,4 +429,207 @@ func TestHashSplitWorkerRejectsInvalidInputBeforeIO(t *testing.T) {
 	plan.Schema.Fields = []*schemapb.FieldSchema{{Name: "pk", FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Float}}
 	_, err = suite.task.hashSplit(t.Context())
 	require.ErrorContains(t, err, "unsupported")
+}
+
+// TestHashSplitMergeSortCMEKAndTextLOBPropagation verifies [M6]: multi-input
+// K-way merge-sort hashSplit on a StorageV3 collection with CMEK and a TEXT LOB
+// column decodes source LOBs through NewFFISegmentReader and writes rewritten
+// LOBs through NewFFISegmentWriter with the collection's CMEK StoragePluginContext.
+func TestHashSplitMergeSortCMEKAndTextLOBPropagation(t *testing.T) {
+	suite := newMixCompactionStorageV1SuiteForDirectTest(t)
+	plan := suite.task.plan
+	suite.task.compactionParams.StorageVersion = storage.StorageV3
+	suite.task.compactionParams.StorageConfig = &indexpb.StorageConfig{
+		RootPath:    "/tmp/cmek-text-split",
+		BucketName:  "test-bucket",
+		StorageType: "local",
+	}
+	plan.Type = datapb.CompactionType_HashSplitCompaction
+	plan.Channel = "source"
+	plan.SplitRouting = hashSplitTaskInfo()
+	plan.MaxSegmentRows = 50
+	suite.task.maxRows = 50
+	plan.PreAllocatedSegmentIDs = &datapb.IDRange{Begin: 500, End: 520}
+	plan.PreAllocatedLogIDs = &datapb.IDRange{Begin: 600, End: 700}
+
+	const pkFieldID = int64(100)
+	const textFieldID = int64(101)
+	schema := &schemapb.CollectionSchema{
+		Name: "cmek_text_split",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: textFieldID, Name: "body", DataType: schemapb.DataType_Text},
+		},
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.EncryptionEzIDKey, Value: "42"},
+		},
+	}
+	plan.Schema = schema
+	suite.task.sortByFieldIDs = nil
+
+	wantPluginCtx := &indexcgopb.StoragePluginContext{
+		CollectionId:     CollectionID,
+		EncryptionZoneId: 42,
+		EncryptionKey:    "cmek-test-key",
+	}
+	pluginPatch := mockey.Mock(hookutil.GetCollectionPluginContext).Return(wantPluginCtx, nil).Build()
+	defer pluginPatch.UnPatch()
+
+	presentFields := map[int64]struct{}{
+		common.RowIDField:     {},
+		common.TimeStampField: {},
+		pkFieldID:             {},
+		textFieldID:           {},
+	}
+	manifestFieldsPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(presentFields, nil).Build()
+	defer manifestFieldsPatch.UnPatch()
+
+	deltaPatch := mockey.Mock(compaction.ComposeDeleteFromDeltalogs).Return(map[any]typeutil.Timestamp{}, nil).Build()
+	defer deltaPatch.UnPatch()
+
+	m0 := packed.MarshalManifestPath("/tmp/cmek-text-split/insert_log/1/2/1001", 1)
+	m1 := packed.MarshalManifestPath("/tmp/cmek-text-split/insert_log/1/2/1002", 1)
+	plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
+		{
+			CollectionID: CollectionID, PartitionID: PartitionID, SegmentID: 1001,
+			InsertChannel: "source", Level: datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3, Manifest: m0, IsSorted: true,
+		},
+		{
+			CollectionID: CollectionID, PartitionID: PartitionID, SegmentID: 1002,
+			InsertChannel: "source", Level: datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3, Manifest: m1, IsSorted: true,
+		},
+	}
+
+	buildRecord := func(arrowSchema *arrow.Schema, pks []int64, bodies []string) arrow.Record {
+		rowIDs := array.NewInt64Builder(memory.DefaultAllocator)
+		defer rowIDs.Release()
+		tsB := array.NewInt64Builder(memory.DefaultAllocator)
+		defer tsB.Release()
+		pkB := array.NewInt64Builder(memory.DefaultAllocator)
+		defer pkB.Release()
+		txtB := array.NewStringBuilder(memory.DefaultAllocator)
+		defer txtB.Release()
+		rowTs := int64(tsoutil.ComposeTSByTime(getMilvusBirthday()))
+		for i, pk := range pks {
+			rowIDs.Append(pk)
+			tsB.Append(rowTs)
+			pkB.Append(pk)
+			txtB.Append(bodies[i])
+		}
+		cols := []arrow.Array{rowIDs.NewArray(), tsB.NewArray(), pkB.NewArray(), txtB.NewArray()}
+		defer func() {
+			for _, c := range cols {
+				c.Release()
+			}
+		}()
+		return array.NewRecord(arrowSchema, cols, int64(len(pks)))
+	}
+
+	var mu sync.Mutex
+	readerData := map[*packed.FFISegmentReader]arrow.Record{}
+	var readerPlugins []*indexcgopb.StoragePluginContext
+	var readerTextCfgs [][]packed.TextColumnConfig
+	newReaderPatch := mockey.Mock(packed.NewFFISegmentReader).To(func(
+		manifest string,
+		arrowSchema *arrow.Schema,
+		_ []string,
+		_ int64,
+		_ *indexpb.StorageConfig,
+		textColumns []packed.TextColumnConfig,
+		pluginCtx *indexcgopb.StoragePluginContext,
+	) (*packed.FFISegmentReader, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		readerPlugins = append(readerPlugins, pluginCtx)
+		readerTextCfgs = append(readerTextCfgs, textColumns)
+		r := &packed.FFISegmentReader{}
+		if manifest == m0 {
+			readerData[r] = buildRecord(arrowSchema, []int64{1, 3, 5}, []string{"t1", "t3", "t5"})
+		} else {
+			readerData[r] = buildRecord(arrowSchema, []int64{2, 4, 6}, []string{"t2", "t4", "t6"})
+		}
+		return r, nil
+	}).Build()
+	defer newReaderPatch.UnPatch()
+
+	readNextPatch := mockey.Mock((*packed.FFISegmentReader).ReadNext).To(func(r *packed.FFISegmentReader) (arrow.Record, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		rec, ok := readerData[r]
+		if !ok || rec == nil {
+			return nil, io.EOF
+		}
+		delete(readerData, r)
+		return rec, nil
+	}).Build()
+	defer readNextPatch.UnPatch()
+
+	closeReaderPatch := mockey.Mock((*packed.FFISegmentReader).Close).Return(nil).Build()
+	defer closeReaderPatch.UnPatch()
+
+	var writerPlugins []*indexcgopb.StoragePluginContext
+	var writerTextCfgs [][]packed.TextColumnConfig
+	writtenByWriter := map[*packed.FFISegmentWriter][]int64{}
+	newWriterPatch := mockey.Mock(packed.NewFFISegmentWriter).To(func(
+		_ *arrow.Schema,
+		cfg *packed.SegmentWriterConfig,
+		_ *indexpb.StorageConfig,
+		pluginCtx *indexcgopb.StoragePluginContext,
+	) (*packed.FFISegmentWriter, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		writerPlugins = append(writerPlugins, pluginCtx)
+		writerTextCfgs = append(writerTextCfgs, cfg.TextColumns)
+		return &packed.FFISegmentWriter{}, nil
+	}).Build()
+	defer newWriterPatch.UnPatch()
+
+	writePatch := mockey.Mock((*packed.FFISegmentWriter).Write).To(func(w *packed.FFISegmentWriter, rec arrow.Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		pkCol := rec.Column(2).(*array.Int64)
+		for i := range int(rec.NumRows()) {
+			writtenByWriter[w] = append(writtenByWriter[w], pkCol.Value(i))
+		}
+		return nil
+	}).Build()
+	defer writePatch.UnPatch()
+
+	closeWriterPatch := mockey.Mock((*packed.FFISegmentWriter).Close).Return(packed.WriterOutput(nil), nil).Build()
+	defer closeWriterPatch.UnPatch()
+
+	suite.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	outputs, err := suite.task.hashSplit(t.Context())
+	require.NoError(t, err)
+	require.Len(t, outputs, 2)
+	for _, out := range outputs {
+		require.True(t, out.GetIsSorted(), "merge-sorted CMEK TEXT LOB hashSplit must preserve IsSorted")
+	}
+
+	require.Len(t, readerPlugins, 2)
+	for i := range 2 {
+		require.True(t, proto.Equal(wantPluginCtx, readerPlugins[i]), "reader %d must receive CMEK StoragePluginContext", i)
+		require.Len(t, readerTextCfgs[i], 1)
+		require.Equal(t, textFieldID, readerTextCfgs[i][0].FieldID)
+	}
+	require.Len(t, writerPlugins, 2)
+	for i := range 2 {
+		require.True(t, proto.Equal(wantPluginCtx, writerPlugins[i]), "writer %d must receive CMEK StoragePluginContext", i)
+		require.Len(t, writerTextCfgs[i], 1)
+		require.Equal(t, textFieldID, writerTextCfgs[i][0].FieldID)
+	}
+	var allPKs []int64
+	for _, pks := range writtenByWriter {
+		require.NotEmpty(t, pks)
+		for i := 1; i < len(pks); i++ {
+			require.Greater(t, pks[i], pks[i-1], "merge-sorted PKs written to target must be strictly ascending")
+		}
+		allPKs = append(allPKs, pks...)
+	}
+	require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6}, allPKs)
 }

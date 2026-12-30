@@ -44,7 +44,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -53,18 +52,6 @@ import (
 
 func WrapTaskNotFoundError(taskID int64) error {
 	return merr.WrapErrImportSysFailedMsg("cannot find import task with id %d", taskID)
-}
-
-func physicalImportChannel(route *internalpb.ImportShardRouting, logical string) string {
-	if route == nil {
-		return logical
-	}
-	for i, ch := range route.GetLogicalVchannels() {
-		if ch == logical && i < len(route.GetPhysicalVchannels()) {
-			return route.GetPhysicalVchannels()[i]
-		}
-	}
-	return logical
 }
 
 func NewSyncTask(allocator allocator.Interface,
@@ -794,7 +781,11 @@ func NewMetaCache(req *datapb.ImportRequest, storageVersion int64, useLoonFFI bo
 	}
 	// Files may share an output segment. Publish its initial state once, before any file can sync.
 	for _, output := range req.GetRequestSegments() {
-		physical := physicalImportChannel(req.GetShardRouting(), output.GetVchannel())
+		route, err := routing.ImportSegmentRoute(req.GetShardRouting(), output.GetVchannel())
+		if err != nil {
+			continue
+		}
+		physical := route.PhysicalWriteVChannel
 		cache := metaCaches[physical]
 		if cache == nil {
 			continue

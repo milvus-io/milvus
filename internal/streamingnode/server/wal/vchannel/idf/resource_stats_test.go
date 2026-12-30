@@ -134,10 +134,10 @@ func TestFailedOracleInitializationRejectsPartialResources(t *testing.T) {
 	good := &datapb.StreamingNodeBM25Resource{SegmentId: 20, StorageVersion: storage.StorageV2, Bm25Binlogs: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: path}}}}}
 	bad := &datapb.StreamingNodeBM25Resource{SegmentId: 21, StorageVersion: storage.StorageV3}
 	provider := NewProvider(nil, WithChunkManager(cm))
-	_, err = newOracleRuntime(ctx, provider, walview.VChannelWALView{Schema: &schemapb.CollectionSchema{}}, []*datapb.StreamingNodeBM25Resource{good, bad}, false)
+	_, err = newOracleRuntimeWithSplitState(ctx, provider, walview.VChannelWALView{Schema: &schemapb.CollectionSchema{}}, []*datapb.StreamingNodeBM25Resource{good, bad}, false, oracleInitialSplitState{})
 	require.Error(t, err)
 	missing := walview.VisibleSegment{SegmentID: 22, Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Binlogs: []*streamingpb.L1SegmentBinLogs{{Bm25Binlog: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: path + "-missing"}}}}}}}}}
-	_, err = newOracleRuntime(ctx, provider, walview.VChannelWALView{RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}}, Schema: &schemapb.CollectionSchema{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}}}}, SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{missing}}}, []*datapb.StreamingNodeBM25Resource{good}, false)
+	_, err = newOracleRuntimeWithSplitState(ctx, provider, walview.VChannelWALView{RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}}, Schema: &schemapb.CollectionSchema{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}}}}, SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{missing}}}, []*datapb.StreamingNodeBM25Resource{good}, false, oracleInitialSplitState{})
 	require.Error(t, err)
 	require.NoError(t, cm.Write(ctx, path, []byte("invalid statistics")))
 	_, err = loadSealedSegmentStats(ctx, cm, good)

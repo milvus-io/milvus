@@ -91,30 +91,8 @@ type queryChannel struct {
 	// A non-nil request is waiting for an admissible DataVersion.
 	refs map[qviews.QueryViewKey]*snview.AcquireResource
 
-	// SplitSource cross-PChannel shadow growing state (guarded by splitMu;
-	// leaf lock never held across follower Close() or manager locks).
-	splitMu                 sync.Mutex
-	splitRefs               map[qviews.QueryViewKey]struct{}
-	splitSource             *viewpb.SplitSource
-	lastParentVC            string
-	latestSwitchTick        uint64
-	switchReached           bool
-	hasPostDrain            bool
-	postDrainVersion        qviews.DataVersion
-	hasDrainedEmit          bool
-	minDrainedEmitVersion   qviews.DataVersion
-	splitThrough            uint64
-	splitTaps               map[*splitSourceTap]struct{}
-	splitFollower           *splitSourceFollower
-	preDrainSealedAt        map[int64]qviews.DataVersion
-	splitTrackedSegments    map[int64]struct{}
-	splitStartFrom          message.MessageID
-	splitStartFromTick      uint64
-	splitStartFromIsPrepare bool
-	knownParentFrontier     uint64
-	splitHistory            []message.ImmutableMessage
-	splitHistoryStart       uint64
-	hasSplitHistory         bool
+	// SplitSource cross-PChannel shadow growing state.
+	split splitChannelState
 }
 
 func NewReplicaQueries(ctx context.Context, channel string, b *replica.Buffer, through uint64) *ReplicaQueries {
@@ -157,28 +135,48 @@ func (q *ReplicaQueries) OldestDataVersion(vchannel string) (qviews.DataVersion,
 	return qviews.DataVersion{}, false
 }
 
+type splitPostActions struct {
+	callbacks []func()
+	followers []*splitSourceFollower
+}
+
+func (a *splitPostActions) addCallback(fn func()) {
+	if fn != nil {
+		a.callbacks = append(a.callbacks, fn)
+	}
+}
+
+func (a *splitPostActions) addFollower(f *splitSourceFollower) {
+	if f != nil {
+		a.followers = append(a.followers, f)
+	}
+}
+
+func (a *splitPostActions) run() {
+	for _, f := range a.followers {
+		f.Close()
+	}
+	for _, fn := range a.callbacks {
+		fn()
+	}
+}
+
 // SetWriter changes failure ownership without interrupting a running build.
 func (q *ReplicaQueries) SetWriter(writer bool) {
+	var actions splitPostActions
+	defer actions.run()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.writer.Store(writer)
 	q.active.Range(func(_ string, ch *queryChannel) bool {
-		q.retryAdmissionLocked(ch)
+		q.retryAdmissionLocked(ch, &actions)
 		return true
 	})
 }
 
 func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
-	var postUnlock func()
-	var closeDrained *splitSourceFollower
-	defer func() {
-		if closeDrained != nil {
-			closeDrained.Close()
-		}
-		if postUnlock != nil {
-			postUnlock()
-		}
-	}()
+	var actions splitPostActions
+	defer actions.run()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	vc := req.Key.ShardID.VChannel
@@ -210,37 +208,29 @@ func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
 		}
 		q.active.Insert(vc, ch)
 	}
-	admittedOrQueued := q.admitWithHookLocked(ch, &req, func() {
-		postUnlock = q.updateSplitSourceDeferred(ch, &req)
+	q.admitLocked(ch, &req, &actions)
+	actions.addFollower(q.takeDrainedSplitFollowerLocked(ch))
+}
+
+func (q *ReplicaQueries) admitLocked(ch *queryChannel, req *snview.AcquireResource, actions *splitPostActions) bool {
+	onAdmit := func() {
+		actions.addCallback(q.updateSplitSourceDeferred(ch, req))
+		ch.split.mu.Lock()
 		if req.Meta.GetSplitSource() != nil {
-			ch.splitMu.Lock()
-			if ch.splitRefs == nil {
-				ch.splitRefs = make(map[qviews.QueryViewKey]struct{})
+			if ch.split.refs == nil {
+				ch.split.refs = make(map[qviews.QueryViewKey]struct{})
 			}
-			ch.splitRefs[req.Key] = struct{}{}
-			ch.splitMu.Unlock()
+			ch.split.refs[req.Key] = struct{}{}
+		} else {
+			delete(ch.split.refs, req.Key)
 		}
-	})
-	_ = admittedOrQueued
-	closeDrained = q.takeDrainedSplitFollowerLocked(ch)
-}
-
-func (q *ReplicaQueries) admitLocked(ch *queryChannel, req *snview.AcquireResource) bool {
-	return q.admitWithHookLocked(ch, req, nil)
-}
-
-func (q *ReplicaQueries) admitWithHookLocked(ch *queryChannel, req *snview.AcquireResource, onAdmit func()) bool {
+		ch.split.mu.Unlock()
+	}
 	if !q.tryAcquireWithHookLocked(ch, req, onAdmit) {
 		if !q.writer.Load() {
 			ch.refs[req.Key] = req
-			if onAdmit != nil {
-				onAdmit()
-			}
 			return true
 		}
-		ch.splitMu.Lock()
-		delete(ch.splitRefs, req.Key)
-		ch.splitMu.Unlock()
 		ch.resources.Reject(*req)
 		ch.refs[req.Key] = nil
 		return false
@@ -251,10 +241,6 @@ func (q *ReplicaQueries) admitWithHookLocked(ch *queryChannel, req *snview.Acqui
 
 // Both a new reference and a cleanup decision are made under module.mu. The
 // writer checks the in-memory floor, including a pending catalog write.
-func (q *ReplicaQueries) tryAcquireLocked(ch *queryChannel, req *snview.AcquireResource) bool {
-	return q.tryAcquireWithHookLocked(ch, req, nil)
-}
-
 func (q *ReplicaQueries) tryAcquireWithHookLocked(ch *queryChannel, req *snview.AcquireResource, onAdmit func()) bool {
 	if q.recovery != nil {
 		module := q.recovery.Module(req.Key.ShardID.VChannel)
@@ -270,7 +256,7 @@ func (q *ReplicaQueries) tryAcquireWithHookLocked(ch *queryChannel, req *snview.
 	return ch.resources.TryAcquireWithHookLocked(*req, nil, onAdmit)
 }
 
-func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel) {
+func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel, actions *splitPostActions) {
 	var pending []*snview.AcquireResource
 	for _, req := range ch.refs {
 		if req != nil {
@@ -283,11 +269,13 @@ func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel) {
 		return pending[j].Key.QueryViewVersion.GT(pending[i].Key.QueryViewVersion)
 	})
 	for _, req := range pending {
-		q.admitLocked(ch, req)
+		q.admitLocked(ch, req, actions)
 	}
+	actions.addFollower(q.takeDrainedSplitFollowerLocked(ch))
 }
 
 func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
+	var actions splitPostActions
 	q.mu.Lock()
 	ch, _ := q.active.Get(req.Key.ShardID.VChannel)
 	if ch == nil {
@@ -298,20 +286,20 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 		return
 	}
 	delete(ch.refs, req.Key)
-	ch.splitMu.Lock()
-	delete(ch.splitRefs, req.Key)
-	ch.splitMu.Unlock()
-	closeDrained := q.takeDrainedSplitFollowerLocked(ch)
+	ch.split.mu.Lock()
+	delete(ch.split.refs, req.Key)
+	ch.split.mu.Unlock()
+	actions.addFollower(q.takeDrainedSplitFollowerLocked(ch))
 	onDropped := req.OnDropped
 	req.OnDropped = func() {
 		var closeFollower *splitSourceFollower
 		q.mu.Lock()
 		if current, _ := q.active.Get(req.Key.ShardID.VChannel); current == ch && len(ch.refs) == 0 {
-			ch.splitMu.Lock()
-			closeFollower = ch.splitFollower
-			ch.splitFollower = nil
-			ch.clearSplitHistoryLocked()
-			ch.splitMu.Unlock()
+			ch.split.mu.Lock()
+			closeFollower = ch.split.follower
+			ch.split.follower = nil
+			ch.split.clearHistoryLocked()
+			ch.split.mu.Unlock()
 			q.active.Remove(req.Key.ShardID.VChannel)
 		}
 		q.mu.Unlock()
@@ -326,11 +314,9 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 	// and the callback outside the manager lock.
 	ch.resources.Release(req)
 	q.notifySegmentCleanupLocked(req.Key.ShardID.VChannel)
-	q.retryAdmissionLocked(ch)
+	q.retryAdmissionLocked(ch, &actions)
 	q.mu.Unlock()
-	if closeDrained != nil {
-		closeDrained.Close()
-	}
+	actions.run()
 }
 
 func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
@@ -354,11 +340,11 @@ func (q *ReplicaQueries) Close() {
 	})
 	q.mu.Unlock()
 	for _, ch := range active {
-		ch.splitMu.Lock()
-		closeFollower := ch.splitFollower
-		ch.splitFollower = nil
-		ch.clearSplitHistoryLocked()
-		ch.splitMu.Unlock()
+		ch.split.mu.Lock()
+		closeFollower := ch.split.follower
+		ch.split.follower = nil
+		ch.split.clearHistoryLocked()
+		ch.split.mu.Unlock()
 		if closeFollower != nil {
 			closeFollower.Close()
 		}
@@ -427,10 +413,6 @@ func (q *ReplicaQueries) captureReadSchema(ctx context.Context, meta *viewpb.Que
 	ctx, cancel := contextutil.MergeContext(ctx, q.ctx)
 	defer cancel()
 	return q.captureViewWithMode(ctx, meta, captureSchema, false, install)
-}
-
-func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) error {
-	return q.captureViewWithMode(ctx, meta, scope, scope == captureGrowing, install)
 }
 
 func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, install func(walview.VChannelWALView)) error {
@@ -599,6 +581,13 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 			if splitParentSummary != nil && splitParentSummary.switchTick > switchTick {
 				switchTick = splitParentSummary.switchTick
 			}
+			if scope == captureGrowing {
+				if switchTick == 0 {
+					view.SkipTargetTransformReplay = true
+				} else {
+					view.SplitSwitchTimeTick = switchTick
+				}
+			}
 			if !startFollower && scope == captureGrowing &&
 				((splitParentSummary != nil && splitParentSummary.needLiveParentTail) || (liveSplitThrough > 0 && liveSplitThrough <= switchTick)) {
 				view.BaseSplitSourceTimeTick = liveSplitThrough
@@ -614,7 +603,8 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 		}
 	}
 	if scope == captureGrowing {
-		view.TransformLogStream = splitParentSummary.wrapStream(ctx, base.summary.NewStream(ctx, tail, q.through))
+		view.ParentTransformReplay = splitParentSummary.parentTransformReplay(ctx)
+		view.TransformLogStream = base.summary.NewStream(ctx, tail, q.through)
 	}
 	return q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, parentTailThrough, splitParentSummary, install)
 }
@@ -733,14 +723,6 @@ func (q *ReplicaQueries) catchUpDeltaLocked(
 	return tail, nil
 }
 
-func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, install func(walview.VChannelWALView)) error {
-	return q.installReplicaViewWithModeLocked(ctx, meta, scope, scope == captureGrowing, view, 0, install)
-}
-
-func (q *ReplicaQueries) installReplicaViewWithModeLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, view walview.VChannelWALView, parentTailThrough uint64, install func(walview.VChannelWALView)) error {
-	return q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, parentTailThrough, nil, install)
-}
-
 func (q *ReplicaQueries) installReplicaViewWithSplitParentLocked(
 	ctx context.Context,
 	meta *viewpb.QueryViewMeta,
@@ -772,13 +754,13 @@ func (q *ReplicaQueries) installReplicaViewWithSplitParentLocked(
 	parentVC := meta.GetSplitSource().GetParentVchannel()
 	if parentVC == "" {
 		if ch, ok := q.active.Get(vchannel); ok {
-			ch.splitMu.Lock()
-			if p := ch.splitSource.GetParentVchannel(); p != "" {
+			ch.split.mu.Lock()
+			if p := ch.split.source.GetParentVchannel(); p != "" {
 				parentVC = p
 			} else {
-				parentVC = ch.lastParentVC
+				parentVC = ch.split.lastParentVC
 			}
-			ch.splitMu.Unlock()
+			ch.split.mu.Unlock()
 		}
 	}
 	if parentVC != "" {
@@ -821,7 +803,7 @@ func (q *ReplicaQueries) installReplicaViewWithSplitParentLocked(
 			seededHistoryStart = splitParentSummary.dataStartAfter
 			hasSeededStart = true
 		}
-		q.startSplitSourceFollowerWithHistoryLocked(meta, parentTailThrough, collectSplitSourceSegmentsFromView(view), seededHistory, seededHistoryStart, hasSeededStart)
+		q.startSplitSourceFollowerInternal(meta, parentTailThrough, collectSplitSourceSegmentsFromView(view), seededHistory, seededHistoryStart, hasSeededStart, true)
 	}
 	return nil
 }

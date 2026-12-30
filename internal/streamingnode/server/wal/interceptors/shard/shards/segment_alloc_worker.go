@@ -18,7 +18,8 @@ import (
 
 // asyncAllocSegment allocates a new growing segment asynchronously.
 func (m *partitionManager) asyncAllocSegment(req *AssignSegmentRequest) {
-	if m.onAllocating[req.SplitTargetVchannel] != nil {
+	target := req.SplitTarget.GetVchannel()
+	if m.onAllocating[target] != nil {
 		m.Logger().Debug(m.ctx, "segment alloc worker is already on allocating",
 			mlog.FieldVChannel(m.vchannel),
 			mlog.FieldCollectionID(m.collectionID),
@@ -27,13 +28,12 @@ func (m *partitionManager) asyncAllocSegment(req *AssignSegmentRequest) {
 		return
 	}
 	// Create a notifier to notify the waiter when the allocation is done.
-	m.onAllocating[req.SplitTargetVchannel] = make(chan struct{})
+	m.onAllocating[target] = make(chan struct{})
 	w := &segmentAllocWorker{
 		ctx:          m.ctx,
 		collectionID: m.collectionID,
 		partitionID:  m.partitionID,
 		vchannel:     m.vchannel,
-		splitTarget:  req.SplitTargetVchannel,
 		splitHeader:  req.SplitTarget,
 		wal:          m.wal.Get(),
 	}
@@ -53,7 +53,6 @@ type segmentAllocWorker struct {
 	collectionID int64
 	partitionID  int64
 	vchannel     string
-	splitTarget  string
 	splitHeader  *message.SplitTarget
 	wal          wal.WAL
 	// The following fields are preserved across retries to ensure the same segment

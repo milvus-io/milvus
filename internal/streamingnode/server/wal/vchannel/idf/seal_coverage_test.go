@@ -43,7 +43,7 @@ func TestOracleShardSealCoverage(t *testing.T) {
 				SegmentSnapshot:          walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: max(1, tc.required)}},
 				RequiredStreamingVersion: tc.required,
 			}
-			r, err := newOracleRuntime(ctx, base.provider, view, nil, tc.lazy)
+			r, err := newOracleRuntimeWithSplitState(ctx, base.provider, view, nil, tc.lazy, oracleInitialSplitState{})
 			require.NoError(t, err)
 			defer r.Close()
 			require.NoError(t, r.ApplyLiveEvent(ctx, coveredThrough(tc.required)))
@@ -140,10 +140,10 @@ func TestLazyMaterializationRetriesHigherShardRequirement(t *testing.T) {
 	target := qviews.DataVersion{StreamingVersion: 3, CompactVersion: 1}
 	resources := []*datapb.StreamingNodeBM25Resource{resource(30, 2)}
 	mockViewResources(t, base, &target, &resources)
-	r, err := newOracleRuntime(ctx, base.provider, walview.VChannelWALView{
+	r, err := newOracleRuntimeWithSplitState(ctx, base.provider, walview.VChannelWALView{
 		CollectionID: 1, VChannel: "v1", Schema: base.schema, RequiredFields: testRequiredFields(base.schema),
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 2}},
-	}, nil, true)
+	}, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer r.Close()
 	r.applySealedVersionCovered(0)
@@ -172,7 +172,7 @@ func TestLazyMaterializationRetriesHigherShardRequirement(t *testing.T) {
 	require.ErrorIs(t, <-done, merr.ErrServiceNotReady)
 	require.EqualValues(t, 2, calls.Load())
 	require.Nil(t, r.currentStats)
-	r.applySegmentSealed(20, qviews.DataVersion{StreamingVersion: 3})
+	r.applySegmentSealedEvent(walview.SegmentSealedEvent{SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 3}}, false)
 	r.applySealedVersionCovered(3)
 	_, avg, err := r.BuildIDF(ctx, target, 102, nil)
 	require.NoError(t, err)
@@ -230,7 +230,7 @@ func TestShardCoverageCannotReplaceDirectSeal(t *testing.T) {
 		} else {
 			require.ErrorIs(t, err, nodescheduler.ErrDelay)
 		}
-		r.applySegmentSealed(20, target)
+		r.applySegmentSealedEvent(walview.SegmentSealedEvent{SegmentID: 20, SealedAtDataVersion: target}, false)
 		require.NoError(t, r.prepareDataVersion(ctx, target, 11))
 		require.NoError(t, r.ensureMaterialized(ctx))
 		require.EqualValues(t, 1, r.currentStats[102].NumRow())
@@ -349,4 +349,47 @@ func TestFieldCaptureDoesNotBlockSealDispatcher(t *testing.T) {
 	require.NoError(t, err)
 	binding.Release()
 	require.Nil(t, module.refresh)
+}
+
+func TestSplitSourceCoveredUnblocksFlushedFutureSealSegment(t *testing.T) {
+	ctx := t.Context()
+	base, _ := newTestOracle(t)
+	v2 := qviews.DataVersion{StreamingVersion: 2}
+	r, err := newOracleRuntimeWithSplitState(ctx, base.provider, walview.VChannelWALView{
+		Schema:         base.schema,
+		RequiredFields: testRequiredFields(base.schema),
+		CollectionID:   1,
+		VChannel:       "p1_1v1",
+		SegmentSnapshot: walview.VisibleSegmentSnapshot{
+			DataVersion: qviews.DataVersion{StreamingVersion: 1},
+			Segments: []walview.VisibleSegment{{
+				SegmentID:       501,
+				PartitionID:     10,
+				Schema:          base.schema,
+				FromSplitSource: true,
+				Flushed:         true,
+				FlushTimeTick:   40,
+				Data: walview.SegmentSnapshotData{
+					InsertMessages: []message.ImmutableMessage{bm25Insert(t, 501, 2)},
+				},
+			}},
+		},
+	}, nil, false, oracleInitialSplitState{})
+	require.NoError(t, err)
+	defer r.Close()
+	var resources []*datapb.StreamingNodeBM25Resource
+	mockViewResources(t, r, &v2, &resources)
+
+	// Without SplitSourceCoveredEvent at v2, a flushed fromSplitSource segment
+	// with sealedAt == nil blocks commitDiff/materialize (H3 pre-coverage guard).
+	err = r.prepareDataVersion(ctx, v2, 0)
+	require.Error(t, err)
+
+	// Once SplitSourceCoveredEvent(v2) proves all seals <= v2 were emitted,
+	// segment 501 (whose seal commits at a future v3 > v2) no longer livelocks v2.
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{
+		SplitSourceCovered: &walview.SplitSourceCoveredEvent{DataVersion: v2},
+		FromSplitSource:    true,
+	}))
+	require.NoError(t, r.prepareDataVersion(ctx, v2, 0))
 }

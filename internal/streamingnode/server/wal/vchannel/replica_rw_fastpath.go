@@ -75,14 +75,10 @@ func (m *VChannelRecoveryModule) snapshotForReplica(prefix, floor uint64, includ
 	return snap
 }
 
-func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) (bool, error) {
-	return q.tryCaptureFromWriterWithMode(ctx, meta, scope, scope == captureGrowing, install)
-}
-
 func (q *ReplicaQueries) tryCaptureFromWriterWithMode(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, install func(walview.VChannelWALView)) (bool, error) {
 	// While a split target still anchors a parent SplitSource, growing/metadata
-	// capture must merge parent segments and chain parent->target TransformLog
-	// streams via the catalog path instead of reading only the local writer.
+	// capture must merge parent segments and parent TransformLog ranges via the
+	// catalog path instead of reading only the local writer.
 	if meta.GetSplitSource() != nil && scope != captureSchema {
 		return false, nil
 	}
@@ -137,7 +133,7 @@ func (q *ReplicaQueries) tryCaptureFromWriterWithMode(ctx context.Context, meta 
 		view.BaseSplitSourceTimeTick = math.MaxUint64 - 1
 	}
 	view.TransformLogStream = stream
-	return true, q.installReplicaViewWithModeLocked(ctx, meta, scope, startFollower, view, 0, install)
+	return true, q.installReplicaViewWithSplitParentLocked(ctx, meta, scope, startFollower, view, 0, nil, install)
 }
 
 func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) (bool, error) {

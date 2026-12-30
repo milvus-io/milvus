@@ -86,20 +86,28 @@ func (s *Server) hasSplitCompactions(t *datapb.ShardSplitTaskInfo) bool {
 	return false
 }
 
-func (s *Server) LocalShardSplitPrecondition(ctx context.Context, t *datapb.ShardSplitTaskInfo) (int64, bool, error) {
+func (s *Server) countMixedSourceSegments(ctx context.Context, t *datapb.ShardSplitTaskInfo) int64 {
 	var mixed int64
 	for _, seg := range s.sourceSegments(ctx, t) {
 		if seg.GetLevel() != datapb.SegmentLevel_L0 && seg.GetSplitTargetVchannel() == "" {
 			mixed++
 		}
 	}
-	if mixed > 0 {
+	return mixed
+}
+
+func (s *Server) hasMixedSourceSegments(ctx context.Context, t *datapb.ShardSplitTaskInfo) bool {
+	return s.countMixedSourceSegments(ctx, t) > 0
+}
+
+func (s *Server) LocalShardSplitPrecondition(ctx context.Context, t *datapb.ShardSplitTaskInfo) (int64, bool, error) {
+	if mixed := s.countMixedSourceSegments(ctx, t); mixed > 0 {
 		return mixed, false, nil
 	}
 	if s.hasSplitImports(ctx, t) {
 		return 0, false, nil
 	}
-	ready, err := s.splitTargetsReady(ctx, t)
+	ready, err := s.ensureSplitPrewarm(ctx, t, false)
 	if err != nil {
 		return 0, false, err
 	}
@@ -176,9 +184,8 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 	const maxUnsortedSegs = 128
 
 	type bucketKey struct {
-		partition         int64
-		sorted            bool
-		sortedByNamespace bool
+		partition int64
+		sorted    bool
 	}
 	var batches []splitBatch
 	byBucket := make(map[bucketKey]*splitBatch)
@@ -192,14 +199,11 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 	}
 	for _, seg := range eligible {
 		k := bucketKey{
-			partition:         seg.GetPartitionID(),
-			sorted:            seg.GetIsSorted(),
-			sortedByNamespace: seg.GetIsSortedByNamespace(),
+			partition: seg.GetPartitionID(),
+			sorted:    seg.GetIsSorted(),
 		}
 		capSegs := maxUnsortedSegs
-		if k.sortedByNamespace {
-			capSegs = 1
-		} else if k.sorted {
+		if k.sorted {
 			capSegs = maxSortedSegs
 		}
 		segBytes := seg.GetSegmentSize()
@@ -315,22 +319,7 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 	if len(l0) == 0 {
 		return true, nil
 	}
-	for _, tasks := range s.compactionTaskMeta.GetCompactionTasksByCollection(t.GetCollectionId()) {
-		for _, job := range tasks {
-			if job.GetSplitRouting().GetTaskId() != t.GetTaskId() || job.GetType() != datapb.CompactionType_Level0DeleteCompaction || job.GetPos().GetTimestamp() != tick {
-				continue
-			}
-			switch job.GetState() {
-			case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing, datapb.CompactionTaskState_meta_saved:
-				return false, nil
-			}
-		}
-	}
 	c, err := s.meta.GetCollectionOrNotFound(t.GetCollectionId())
-	if err != nil {
-		return false, err
-	}
-	splitRouting, err := hashSplitRouting(c, t)
 	if err != nil {
 		return false, err
 	}
@@ -349,7 +338,7 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 		Type:                datapb.CompactionType_Level0DeleteCompaction,
 		Pos:                 &msgpb.MsgPosition{ChannelName: src, Timestamp: tick},
 		InputSegments:       l0,
-		SplitRouting:        splitRouting,
+		SplitRouting:        &datapb.HashSplitRouting{TaskId: t.GetTaskId(), SourceVchannel: src},
 		SplitTargetVchannel: target,
 		SplitSwitchTimeTick: tick,
 	})

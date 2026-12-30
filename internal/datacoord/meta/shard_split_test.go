@@ -74,22 +74,41 @@ func TestShardSplitPrewarmSwitchDrainAndRetention(t *testing.T) {
 	require.Equal(t, v, same)
 	ref, err := m.DataViewManager.Latest(ctx, 19)
 	require.NoError(t, err)
-	var warmed []int64
+	var prewarmTargets []string
+	var sourceSegs []int64
 	for _, s := range ref.DataView().GetShards() {
+		if s.GetVchannel() == "s" {
+			sourceSegs = append(sourceSegs, s.GetPartitions()[0].GetSegmentIds()...)
+		}
 		if ss := s.GetSplitSource(); ss != nil && ss.GetSwitchTimetick() == 0 {
 			require.Equal(t, "s", ss.GetParentVchannel())
 			require.EqualValues(t, 50, ss.GetGrowingStartAfterTimetick())
-			warmed = append(warmed, s.GetPartitions()[0].GetSegmentIds()...)
+			require.Empty(t, s.GetPartitions(), "growing-only prewarm standby target must carry 0 sealed segments")
+			prewarmTargets = append(prewarmTargets, s.GetVchannel())
 		}
 	}
 	ref.Deref()
-	require.ElementsMatch(t, []int64{31, 32}, warmed)
+	require.ElementsMatch(t, []string{"a", "b"}, prewarmTargets)
+	require.ElementsMatch(t, []int64{31, 32}, sourceSegs)
 
-	// Switch view: removes S, promotes T1/T2 with SplitSource.SwitchTimetick = 60.
+	// Switch view: removes S, promotes T1/T2 with SplitSource.SwitchTimetick = 60 and projected segments [31, 32].
 	activating := proto.CloneOf(task)
 	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
 	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
-	require.NoError(t, m.SwitchShardSplitView(ctx, activating, 60, 65))
+	switched, err := m.TrySwitchShardSplitView(ctx, activating, 60, 65)
+	require.NoError(t, err)
+	require.True(t, switched)
+	switchedRef, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	var switchedSegs []int64
+	for _, s := range switchedRef.DataView().GetShards() {
+		require.NotEqual(t, "s", s.GetVchannel())
+		if s.GetVchannel() == "a" || s.GetVchannel() == "b" {
+			switchedSegs = append(switchedSegs, s.GetPartitions()[0].GetSegmentIds()...)
+		}
+	}
+	switchedRef.Deref()
+	require.ElementsMatch(t, []int64{31, 32}, switchedSegs)
 	draining, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, draining.State)
@@ -158,9 +177,11 @@ func TestShardSplitPrewarmSwitchDrainAndRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready, "dropped channel checkpoint must reject readiness")
 
-	// FinishShardSplitDrain rewrites InsertChannel, advances TransformStartAfterTimetick to 60,
+	// TryFinishShardSplitDrain rewrites InsertChannel, advances TransformStartAfterTimetick to 60,
 	// clears SplitSource, and advances to RetiringSource.
-	require.NoError(t, m.FinishShardSplitDrain(ctx, draining))
+	drained, err := m.TryFinishShardSplitDrain(ctx, draining)
+	require.NoError(t, err)
+	require.True(t, drained)
 	for _, id := range []int64{31, 32, 33} {
 		require.EqualValues(t, 60, m.Segments.GetSegment(id).GetTransformStartAfterTimetick())
 	}
@@ -198,11 +219,12 @@ func TestShardSplitMembershipRejectsInvalidInputs(t *testing.T) {
 	lookup := func(m map[int64]*SegmentInfo) func(int64) *SegmentInfo {
 		return func(id int64) *SegmentInfo { return m[id] }
 	}
-	require.Error(t, prepareSplitMembership(view, task, nil, 0, 0))
-	require.Error(t, prepareSplitMembership(view, task, lookup(source), 0, 0))
+	require.Error(t, prepareSplitMembership(proto.CloneOf(view), task, nil, 30, 35))
+	require.Error(t, prepareSplitMembership(proto.CloneOf(view), task, lookup(source), 30, 35))
 	require.Error(t, prepareSplitMembership(&viewpb.DataViewOfCollection{}, task, nil, 30, 35))
 	view.Shards = append(view.Shards, &viewpb.DataViewOfShard{Vchannel: "a"})
-	require.Error(t, prepareSplitMembership(view, task, nil, 0, 0))
+	require.Error(t, prepareSplitMembership(proto.CloneOf(view), task, nil, 0, 0))
+	require.Error(t, prepareSplitMembership(proto.CloneOf(view), task, nil, 30, 35))
 }
 
 func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
@@ -231,32 +253,49 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(s31.SegmentInfo)))
 	m.Segments.PublishSegments([]*SegmentInfo{s31})
 
-	// Malformed ManifestPath, negative manifest version, and regressing manifest version (v1 < stored v2) must fail cleanly.
+	// Growing-only prewarm adds empty-partition T1/T2 without copying sealed segments or PartitionStatsVersion.
+	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	require.NoError(t, err)
+	ref, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	for _, sh := range ref.DataView().GetShards() {
+		if sh.GetVchannel() == "a" || sh.GetVchannel() == "b" {
+			require.Empty(t, sh.GetPartitions())
+		}
+	}
+	ref.Deref()
+
+	// Switch to Draining: malformed ManifestPath, negative manifest version, and regressing manifest version (v1 < stored v2) must fail cleanly.
+	activating := proto.CloneOf(task)
+	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
+	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
+
 	s32Corrupt := m.Segments.GetSegment(32).Clone()
 	s32Corrupt.ManifestPath = "not-a-valid-manifest-json"
 	m.Segments.PublishSegments([]*SegmentInfo{s32Corrupt})
-	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	_, err = m.TrySwitchShardSplitView(ctx, activating, 60, 65)
 	require.ErrorIs(t, err, merr.ErrStorage)
 
 	s32Neg := m.Segments.GetSegment(32).Clone()
 	s32Neg.ManifestPath = mp(32, -1)
 	m.Segments.PublishSegments([]*SegmentInfo{s32Neg})
-	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	_, err = m.TrySwitchShardSplitView(ctx, activating, 60, 65)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 
 	s32Bad := m.Segments.GetSegment(32).Clone()
 	s32Bad.ManifestPath = mp(32, 1)
 	m.Segments.PublishSegments([]*SegmentInfo{s32Bad})
-	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	_, err = m.TrySwitchShardSplitView(ctx, activating, 60, 65)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	// Restore s32 with empty ManifestPath (keeps stored version 2).
 	s32 := s32Bad.Clone()
 	s32.ManifestPath = ""
 	m.Segments.PublishSegments([]*SegmentInfo{s32})
 
-	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	switched, err := m.TrySwitchShardSplitView(ctx, activating, 60, 65)
 	require.NoError(t, err)
-	ref, err := m.DataViewManager.Latest(ctx, 19)
+	require.True(t, switched)
+	ref, err = m.DataViewManager.Latest(ctx, 19)
 	require.NoError(t, err)
 	for _, sh := range ref.DataView().GetShards() {
 		if sh.GetVchannel() == "a" {
@@ -271,13 +310,9 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	}
 	ref.Deref()
 
-	// Switch to Draining, then simulate L0 delete compaction bumping Segment 31's manifest to v9
-	// in SegmentMeta before async RecomputeDataView drains, and verify FinishShardSplitDrain
+	// Then simulate L0 delete compaction bumping Segment 31's manifest to v9
+	// in SegmentMeta before async RecomputeDataView drains, and verify TryFinishShardSplitDrain
 	// publishes v9 immediately alongside SplitSource=nil!
-	activating := proto.CloneOf(task)
-	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
-	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
-	require.NoError(t, m.SwitchShardSplitView(ctx, activating, 60, 65))
 	draining, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 
@@ -298,11 +333,12 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	}
 
 	// Unhealthy/dropped published target segment, invalid SplitTargetVchannel on draining segment,
-	// or corrupt ManifestPath on published target segment block FinishShardSplitDrain cleanly.
+	// or corrupt ManifestPath on published target segment block TryFinishShardSplitDrain cleanly.
 	s31BadTarget := m.Segments.GetSegment(31).Clone()
 	s31BadTarget.SplitTargetVchannel = "not-a-target"
 	m.Segments.PublishSegments([]*SegmentInfo{s31BadTarget})
-	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), merr.ErrDataIntegrity)
+	_, err = m.TryFinishShardSplitDrain(ctx, draining)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	s31FixTarget := s31BadTarget.Clone()
 	s31FixTarget.SplitTargetVchannel = "a"
 	m.Segments.PublishSegments([]*SegmentInfo{s31FixTarget})
@@ -310,11 +346,13 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	s32Dropped := m.Segments.GetSegment(32).Clone()
 	s32Dropped.State = commonpb.SegmentState_Dropped
 	m.Segments.PublishSegments([]*SegmentInfo{s32Dropped})
-	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), merr.ErrServiceNotReady)
+	_, err = m.TryFinishShardSplitDrain(ctx, draining)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	s32CorruptDrain := s32.Clone()
 	s32CorruptDrain.ManifestPath = "corrupt-manifest"
 	m.Segments.PublishSegments([]*SegmentInfo{s32CorruptDrain})
-	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), merr.ErrStorage)
+	_, err = m.TryFinishShardSplitDrain(ctx, draining)
+	require.ErrorIs(t, err, merr.ErrStorage)
 	m.Segments.PublishSegments([]*SegmentInfo{s32})
 
 	s31v9 := m.Segments.GetSegment(31).Clone()
@@ -422,11 +460,13 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 func TestShardSplitIncomingTargetAfterDropAndStateFallback(t *testing.T) {
 	ctx := t.Context()
 	m, task := splitFixture(t)
-	require.NoError(t, m.CompleteDroppedShardSplit(ctx, task.CollectionId))
+	droppedID, err := m.CompleteDroppedShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, task.TaskId, droppedID)
 	require.Empty(t, m.ActiveShardSplits())
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropPartition"))
 
-	_, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
+	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	for _, tc := range []struct {
 		state   etcdpb.ShardState
@@ -480,12 +520,13 @@ func TestAmbiguousSwitchAndDrainReconcileAgainstConcurrentFlush(t *testing.T) {
 	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
 	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
 
-	// 1. Ambiguous SwitchShardSplitView: commits in etcd, loses RPC + follow-up ActiveShardSplit read.
+	// 1. Ambiguous TrySwitchShardSplitView: commits in etcd, loses RPC + follow-up ActiveShardSplit read.
 	wrapped.failSaveOnce = true
 	wrapped.failActiveOnce = true
-	require.ErrorIs(t, m.SwitchShardSplitView(ctx, activating, 60, 65), context.DeadlineExceeded)
+	_, err := m.TrySwitchShardSplitView(ctx, activating, 60, 65)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	// 2. Concurrent PrepareFlush runs BEFORE SwitchShardSplitView retries: quarantine must sync
+	// 2. Concurrent PrepareFlush runs BEFORE TrySwitchShardSplitView retries: quarantine must sync
 	// the committed post-switch DataView from catalog and remap tail segment 33 onto "a".
 	tail := &datapb.SegmentInfo{ID: 33, CollectionID: 19, PartitionID: 7, InsertChannel: "s", SplitTargetVchannel: "a", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, DataVersion: 1, TransformStartAfterTimetick: 55}
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(tail)))
@@ -499,9 +540,10 @@ func TestAmbiguousSwitchAndDrainReconcileAgainstConcurrentFlush(t *testing.T) {
 	commitFlush()
 	abortFlush()
 
-	// 3. Retry of SwitchShardSplitView with stale `activating` reconciles activeShardSplits
+	// 3. Retry of TrySwitchShardSplitView with stale `activating` reconciles activeShardSplits
 	// to Draining without overwriting the newer flushed DataView.
-	require.NoError(t, m.SwitchShardSplitView(ctx, activating, 60, 65))
+	_, err = m.TrySwitchShardSplitView(ctx, activating, 60, 65)
+	require.NoError(t, err)
 	draining, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, draining.GetState())
@@ -509,11 +551,13 @@ func TestAmbiguousSwitchAndDrainReconcileAgainstConcurrentFlush(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, switched)
 
-	// 4. Ambiguous FinishShardSplitDrain followed by retry also converges cleanly.
+	// 4. Ambiguous TryFinishShardSplitDrain followed by retry also converges cleanly.
 	wrapped.failSaveOnce = true
 	wrapped.failActiveOnce = true
-	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), context.DeadlineExceeded)
-	require.NoError(t, m.FinishShardSplitDrain(ctx, draining))
+	_, err = m.TryFinishShardSplitDrain(ctx, draining)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	_, err = m.TryFinishShardSplitDrain(ctx, draining)
+	require.NoError(t, err)
 	retiring, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitRetiringSource, retiring.GetState())
@@ -543,8 +587,50 @@ func TestAmbiguousSwitchAndDrainReconcileAgainstConcurrentFlush(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, terminal)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDone, terminal.GetState())
-	require.NoError(t, m.CompleteDroppedShardSplit(ctx, 19))
+	droppedID, err := m.CompleteDroppedShardSplit(ctx, 19)
+	require.NoError(t, err)
+	require.Zero(t, droppedID)
 	swept, err := m.GetShardSplitTask(ctx, 19, task.GetTaskId())
 	require.NoError(t, err)
 	require.Nil(t, swept)
+}
+
+func TestHasActiveOrHistoricalShardSplitAndOrdinaryL0Block(t *testing.T) {
+	m := NewEmptyTestMeta()
+	require.False(t, m.HasActiveOrHistoricalShardSplit(10))
+
+	m.activeShardSplits.Store(int64(10), &datapb.ShardSplitTaskInfo{CollectionId: 10, TaskId: 1})
+	require.True(t, m.HasActiveOrHistoricalShardSplit(10))
+	m.activeShardSplits.Delete(int64(10))
+
+	m.quarantinedShardSplits.Store(int64(10), struct{}{})
+	require.True(t, m.HasActiveOrHistoricalShardSplit(10))
+	m.quarantinedShardSplits.Delete(int64(10))
+
+	m.MetaStore.PutCollection(&CollectionInfo{ID: 10, ShardModulus: 2})
+	require.True(t, m.HasActiveOrHistoricalShardSplit(10))
+
+	require.False(t, IsSplitOrdinaryL0Blocked(nil, "s"))
+	task := &datapb.ShardSplitTaskInfo{
+		SourceVchannel:  "s",
+		TargetVchannels: []string{"t1", "t2"},
+		State:           datapb.ShardSplitTaskState_ShardSplitPrewarming,
+	}
+	require.False(t, IsSplitOrdinaryL0Blocked(task, "s"))
+	require.False(t, IsSplitOrdinaryL0Blocked(task, "t1"))
+
+	for _, st := range []datapb.ShardSplitTaskState{
+		datapb.ShardSplitTaskState_ShardSplitSwitching,
+		datapb.ShardSplitTaskState_ShardSplitDraining,
+	} {
+		task.State = st
+		require.True(t, IsSplitOrdinaryL0Blocked(task, "s"))
+		require.True(t, IsSplitOrdinaryL0Blocked(task, "t1"))
+		require.True(t, IsSplitOrdinaryL0Blocked(task, "t2"))
+		require.False(t, IsSplitOrdinaryL0Blocked(task, "other"))
+	}
+
+	task.State = datapb.ShardSplitTaskState_ShardSplitRetiringSource
+	require.True(t, IsSplitOrdinaryL0Blocked(task, "s"))
+	require.False(t, IsSplitOrdinaryL0Blocked(task, "t1"))
 }

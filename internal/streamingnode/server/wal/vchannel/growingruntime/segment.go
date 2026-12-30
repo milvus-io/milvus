@@ -54,10 +54,6 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 	return segment
 }
 
-func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
-	return newGrowingSegmentFromVisibleWithSplitBase(ctx, collection, visible, 0)
-}
-
 func newGrowingSegmentFromVisibleWithSplitBase(
 	ctx context.Context,
 	collection *segcore.CCollection,
@@ -85,8 +81,11 @@ func newGrowingSegmentFromVisibleWithSplitBase(
 	if visible.FromSplitSource && baseSplitSourceTimeTick > segment.replaySkipThrough && baseSplitSourceTimeTick < math.MaxUint64-1 {
 		segment.replaySkipThrough = baseSplitSourceTimeTick
 	}
+	if visible.Flushed || visible.FlushTimeTick > 0 {
+		segment.markFlushed(visible.FlushTimeTick)
+	}
 	if visible.SealedAtDataVersion != nil {
-		segment.markFlushed(visible.Assignment.GetCheckpointTimeTick())
+		segment.markFlushed(max(visible.Assignment.GetCheckpointTimeTick(), visible.FlushTimeTick))
 		segment.markSealed(qviews.FromProtoDataVersion(visible.SealedAtDataVersion))
 	}
 	return segment, nil

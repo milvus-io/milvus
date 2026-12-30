@@ -94,7 +94,7 @@ func (i *appendInterceptor) DoAppend(
 	case message.MessageTypeSwitchShardSplit:
 		id, err := appendOp(ctx, msg)
 		if err == nil && slices.Contains(message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().GetTargetVchannels(), msg.VChannel()) {
-			i.state.targetHistoryStart.Update(msg.VChannel(), msg.TimeTick())
+			i.state.vchannelFences.Update(msg.VChannel(), msg.TimeTick())
 		}
 		return id, err
 	case message.MessageTypeCommitTxn:

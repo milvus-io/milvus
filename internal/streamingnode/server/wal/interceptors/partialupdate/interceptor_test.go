@@ -563,8 +563,8 @@ func TestPartialUpdateInterceptorRecoveredReplicatedCASUsesVChannelFence(t *test
 		WithReplicateHeader(newChainTestReplicateHeader(2, 130))
 	_, err = interceptor.DoAppend(context.Background(), commit, appendOK)
 	require.NoError(t, err)
-	requirePartialUpdateRetryable(t, interceptor.state.incompleteTxnFences.Verify("v1", 129))
-	require.NoError(t, interceptor.state.incompleteTxnFences.Verify("v1", 130))
+	requirePartialUpdateRetryable(t, interceptor.state.vchannelFences.Verify("v1", 129))
+	require.NoError(t, interceptor.state.vchannelFences.Verify("v1", 130))
 }
 
 // A BeginTxn that reuses a TxnID with a new session, as when CDC replays a
@@ -731,8 +731,8 @@ func TestPartialUpdateInterceptorCollectionFences(t *testing.T) {
 		interceptor := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
 		interceptor.state.pkVersions.UpdateAll("v1", []any{int64(10)}, 110)
 		interceptor.state.pkVersions.UpdateAll("v2", []any{int64(20)}, 110)
-		interceptor.state.incompleteTxnFences.Update("v1", 110)
-		interceptor.state.incompleteTxnFences.Update("v2", 110)
+		interceptor.state.vchannelFences.Update("v1", 110)
+		interceptor.state.vchannelFences.Update("v2", 110)
 		interceptor.state.fences.Update("v1", 10, 110)
 		interceptor.state.fences.Update("v2", 20, 110)
 		_, err := interceptor.DoAppend(context.Background(), newDropCollectionMessage(10).WithTimeTick(120), appendOK)
@@ -744,8 +744,8 @@ func TestPartialUpdateInterceptorCollectionFences(t *testing.T) {
 		require.True(t, loaded)
 		require.Equal(t, versionIndexBudgetForEntries(1), interceptor.state.pkVersions.budget.used.Load())
 		requirePartialUpdateRetryable(t, interceptor.state.pkVersions.VerifyTyped("v2", primarykey.Keys{Kind: primarykey.KindInt64, Int64Values: []int64{20}}, 109, 121))
-		require.NoError(t, interceptor.state.incompleteTxnFences.Verify("v1", 109))
-		requirePartialUpdateRetryable(t, interceptor.state.incompleteTxnFences.Verify("v2", 109))
+		require.NoError(t, interceptor.state.vchannelFences.Verify("v1", 109))
+		requirePartialUpdateRetryable(t, interceptor.state.vchannelFences.Verify("v2", 109))
 		require.NoError(t, interceptor.state.fences.Verify("v1", 10, 109))
 		requirePartialUpdateRetryable(t, interceptor.state.fences.Verify("v2", 20, 109))
 	})
@@ -754,7 +754,7 @@ func TestPartialUpdateInterceptorCollectionFences(t *testing.T) {
 func TestPartialUpdateInterceptorKeepsStateWhenDropCollectionAppendFails(t *testing.T) {
 	interceptor := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
 	interceptor.state.pkVersions.UpdateAll("v1", []any{int64(10)}, 110)
-	interceptor.state.incompleteTxnFences.Update("v1", 110)
+	interceptor.state.vchannelFences.Update("v1", 110)
 	interceptor.state.fences.Update("v1", 10, 110)
 	expectedErr := errors.New("append failed")
 
@@ -767,7 +767,7 @@ func TestPartialUpdateInterceptorKeepsStateWhenDropCollectionAppendFails(t *test
 	require.True(t, loaded)
 	require.Equal(t, versionIndexBudgetForEntries(1), interceptor.state.pkVersions.budget.used.Load())
 	requirePartialUpdateRetryable(t, interceptor.state.pkVersions.VerifyTyped("v1", primarykey.Keys{Kind: primarykey.KindInt64, Int64Values: []int64{10}}, 109, 121))
-	requirePartialUpdateRetryable(t, interceptor.state.incompleteTxnFences.Verify("v1", 109))
+	requirePartialUpdateRetryable(t, interceptor.state.vchannelFences.Verify("v1", 109))
 	requirePartialUpdateRetryable(t, interceptor.state.fences.Verify("v1", 10, 109))
 }
 
@@ -1512,18 +1512,18 @@ func TestSwitchShardSplitRecordsTargetHistoryStartOnlyForTargets(t *testing.T) {
 		return walimplstest.NewTestMessageID(1), nil
 	}
 
-	// SourceVchannel and CChannel must NOT record targetHistoryStart.
+	// SourceVchannel and CChannel must NOT record vchannelFences.
 	_, err := interceptor.DoAppend(t.Context(), buildSwitch(src, 100), appendOK)
 	require.NoError(t, err)
-	require.NoError(t, interceptor.state.targetHistoryStart.Verify(src, 50))
+	require.NoError(t, interceptor.state.vchannelFences.Verify(src, 50))
 
 	_, err = interceptor.DoAppend(t.Context(), buildSwitch(cchan, 105), appendOK)
 	require.NoError(t, err)
-	require.NoError(t, interceptor.state.targetHistoryStart.Verify(cchan, 50))
+	require.NoError(t, interceptor.state.vchannelFences.Verify(cchan, 50))
 
-	// TargetVchannel MUST record targetHistoryStart at msg.TimeTick() (110).
+	// TargetVchannel MUST record vchannelFences at msg.TimeTick() (110).
 	_, err = interceptor.DoAppend(t.Context(), buildSwitch(t1, 110), appendOK)
 	require.NoError(t, err)
-	require.Error(t, interceptor.state.targetHistoryStart.Verify(t1, 109))
-	require.NoError(t, interceptor.state.targetHistoryStart.Verify(t1, 110))
+	require.Error(t, interceptor.state.vchannelFences.Verify(t1, 109))
+	require.NoError(t, interceptor.state.vchannelFences.Verify(t1, 110))
 }

@@ -209,18 +209,13 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg):
 		admission = impl.replicatedMu.RLocker()
 	default:
-		if !funcutil.IsControlChannel(msg.VChannel()) {
-			if err := validateSplitAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
-				return nil, err
-			}
-		}
 		return impl.appendMessage(ctx, msg, append)
 	}
 	admission.Lock()
 	defer admission.Unlock()
 	for {
-		if !funcutil.IsControlChannel(msg.VChannel()) {
-			if err := validateSplitAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
+		if !replicated && !funcutil.IsControlChannel(msg.VChannel()) && !impl.shouldLetReplicateGateHandle(msg) {
+			if err := splitstate.ValidateAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
 				return nil, err
 			}
 		}

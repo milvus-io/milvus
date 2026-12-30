@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -61,13 +60,6 @@ func OptStreamingNodeCatalog(catalog metastore.StreamingNodeCataLog) optResource
 	}
 }
 
-// OptMetaKV provides the meta kv store to the resource.
-func OptMetaKV(metaKV kv.MetaKv) optResourceInit {
-	return func(r *resourceImpl) {
-		r.metaKV = metaKV
-	}
-}
-
 // OptSession provides the session to the resource.
 func OptSession(session sessionutil.SessionInterface) optResourceInit {
 	return func(r *resourceImpl) {
@@ -87,7 +79,6 @@ func Init(opts ...optResourceInit) {
 	assertNotNil(newR.IDAllocator())
 	assertNotNil(newR.MixCoordClient())
 	assertNotNil(newR.ETCD())
-	assertNotNil(newR.MetaKV())
 	assertNotNil(newR.StreamingCatalog())
 	assertNotNil(newR.StreamingNodeCatalog())
 	newR.replicaClient = manager.NewWALReplicaClient(newR.etcdClient)
@@ -118,7 +109,6 @@ type resourceImpl struct {
 	mixCoordClient             *syncutil.Future[types.MixCoordClient]
 	session                    sessionutil.SessionInterface
 	etcdClient                 *clientv3.Client
-	metaKV                     kv.MetaKv
 	streamingCatalog           metastore.StreamingCoordCataLog
 	streamingNodeCatalog       metastore.StreamingNodeCataLog
 	streamingNodeManagerClient manager.ManagerClient
@@ -148,11 +138,6 @@ func (r *resourceImpl) StreamingNodeCatalog() metastore.StreamingNodeCataLog {
 // ETCD returns the etcd client.
 func (r *resourceImpl) ETCD() *clientv3.Client {
 	return r.etcdClient
-}
-
-// MetaKV returns the meta kv store.
-func (r *resourceImpl) MetaKV() kv.MetaKv {
-	return r.metaKV
 }
 
 func (r *resourceImpl) Session() sessionutil.SessionInterface {

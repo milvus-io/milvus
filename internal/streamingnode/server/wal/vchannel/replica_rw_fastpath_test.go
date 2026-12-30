@@ -773,7 +773,7 @@ func TestReplicaWriterCaptureScopes(t *testing.T) {
 
 	meta := replicaTestMeta(1)
 	var base walview.VChannelWALView
-	require.NoError(t, q.captureView(ctx, meta, captureMetadata, func(v walview.VChannelWALView) { base = v }))
+	require.NoError(t, q.captureViewWithMode(ctx, meta, captureMetadata, false, func(v walview.VChannelWALView) { base = v }))
 	require.Nil(t, base.TransformLogStream)
 	require.Len(t, base.SegmentSnapshot.Segments, 1)
 	require.NotNil(t, base.SyncShardAssignments)
@@ -831,7 +831,7 @@ func TestReplicaWriterCanceledBeforeInstall(t *testing.T) {
 		return walview.VChannelWALView{}, nil
 	}).Build().UnPatch()
 	install := func(walview.VChannelWALView) { t.Fatal("installed a canceled capture") }
-	require.ErrorIs(t, q.captureView(ctx, replicaTestMeta(1), captureSchema, install), context.Canceled)
+	require.ErrorIs(t, q.captureViewWithMode(ctx, replicaTestMeta(1), captureSchema, false, install), context.Canceled)
 	stop = q.cancel
-	require.ErrorIs(t, q.captureView(t.Context(), replicaTestMeta(1), captureMetadata, install), context.Canceled)
+	require.ErrorIs(t, q.captureViewWithMode(t.Context(), replicaTestMeta(1), captureMetadata, false, install), context.Canceled)
 }

@@ -61,6 +61,12 @@ type boundedFakeTransformStream struct {
 	mu       sync.Mutex
 }
 
+type testNoopTransformSub struct{ vc string }
+
+func (s testNoopTransformSub) ID() int64        { return 0 }
+func (s testNoopTransformSub) VChannel() string { return s.vc }
+func (s testNoopTransformSub) Close() error     { return nil }
+
 func (s *boundedFakeTransformStream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
 	s.mu.Lock()
 	s.lastOpt = opt
@@ -74,66 +80,119 @@ func (s *boundedFakeTransformStream) Subscribe(ctx context.Context, opt wal.Tran
 		}
 		opt.Handler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: s.syncTick}})
 	}()
-	return noopTransformLogSubscription{vc: opt.VChannel}, nil
+	return testNoopTransformSub{vc: opt.VChannel}, nil
 }
 
 func (s *boundedFakeTransformStream) Done() <-chan struct{} { return s.done }
 func (s *boundedFakeTransformStream) Error() error          { return nil }
 func (s *boundedFakeTransformStream) Close() error          { return nil }
 
-type blockingChanHandler struct {
-	ch chan wal.TransformLogStreamEvent
+func TestSplitSourceC4FollowerNotClearedBeforeTerminalBarrierAndH4NoDeadlock(t *testing.T) {
+	ctx := t.Context()
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
+	defer q.Close()
+	t1 := "p1_99v1"
+	srcVC := "p0_99v0"
+
+	// [C4] Gate clearing ch.split.follower on doneCh closed so concurrent V3 cannot
+	// drop the terminal QueryBarrier while f.observe is still running.
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+	enteredObserve := make(chan struct{})
+	releaseObserve := make(chan struct{})
+	var barrierSeen atomic.Uint64
+	f := newSplitSourceFollowerInactive(
+		ctx, srcVC, t1, 50, 50,
+		func(_ context.Context, ev walview.VChannelResourceEvent, _ bool) {
+			close(enteredObserve)
+			<-releaseObserve
+			if ev.QueryBarrier != nil {
+				q.recordSplitFollowerEventLocked(ctx, ch, nil, func(_ context.Context, got walview.VChannelResourceEvent) bool {
+					if got.QueryBarrier != nil {
+						barrierSeen.Store(got.QueryBarrier.TimeTick)
+					}
+					return true
+				}, ev)
+			}
+		},
+		nil,
+		splitSourceFollowerConfig{dataStartAfter: 50, hasDataFilter: true},
+	)
+	ch.split.mu.Lock()
+	ch.split.follower = f
+	ch.split.lastParentVC = srcVC
+	ch.split.latestSwitchTick = 50
+	ch.split.mu.Unlock()
+
+	go f.start(false)
+	<-enteredObserve
+
+	// f.done and f.reachedSwitch are already true, but f.doneCh is still open
+	// while f.observe is executing. A concurrent post-drain V3 update must NOT
+	// clear ch.split.follower yet.
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 3}}},
+		Meta: &viewpb.QueryViewMeta{Vchannel: t1},
+	})
+	ch.split.mu.Lock()
+	require.Same(t, f, ch.split.follower, "follower must remain installed until doneCh closes after observe")
+	ch.split.mu.Unlock()
+
+	close(releaseObserve)
+	require.NoError(t, f.WaitSwitch(ctx))
+	require.EqualValues(t, 51, barrierSeen.Load())
+
+	// Once doneCh is closed, post-drain update cleanly clears ch.split.follower.
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: qviews.DataVersion{StreamingVersion: 4}}},
+		Meta: &viewpb.QueryViewMeta{Vchannel: t1},
+	})
+	ch.split.mu.Lock()
+	require.Nil(t, ch.split.follower)
+	require.True(t, ch.split.switchReached)
+	ch.split.mu.Unlock()
+
+	// [H4] Concurrent SetSwitchTimeTick between follower publication (switchTick=0)
+	// and start(eventsHeld=true) must NOT self-deadlock on q.events.
+	q.events.Lock()
+	var h4Barrier atomic.Uint64
+	fH4 := q.newManagedSplitFollowerLocked(
+		ch, srcVC, t1, nil, 60, 60, 0, nil,
+		func(_ context.Context, ev walview.VChannelResourceEvent) bool {
+			if ev.QueryBarrier != nil {
+				h4Barrier.Store(ev.QueryBarrier.TimeTick)
+			}
+			return true
+		},
+	)
+	ch.split.mu.Lock()
+	ch.split.follower = fH4
+	ch.split.mu.Unlock()
+	// Simulate concurrent Acquire raising SwitchTimetick to 60 before start(true).
+	fH4.SetSwitchTimeTick(60)
+	fH4.start(true)
+	q.events.Unlock()
+	require.NoError(t, fH4.WaitSwitch(ctx))
+	require.EqualValues(t, 61, h4Barrier.Load())
 }
 
-func (h *blockingChanHandler) Handle(ev wal.TransformLogStreamEvent) { h.ch <- ev }
-func (h *blockingChanHandler) Close()                                {}
-
-func TestChainedTransformLogStreamNonBlockingAndNoRewind(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	// Emit 40 parent entries into a small 16-slot handler channel: Subscribe MUST NOT deadlock.
-	parentEntries := make([]uint64, 40)
-	for i := range parentEntries {
-		parentEntries[i] = uint64(11 + i)
+func TestSplitParentCaptureForwardsFlushToVisibleSegment(t *testing.T) {
+	ctx := t.Context()
+	id := rmq.NewRmqID(1)
+	flushMsg := message.NewFlushMessageBuilderV2().
+		WithVChannel("p0_1v0").
+		WithHeader(&message.FlushMessageHeader{CollectionId: 1, PartitionId: 2, SegmentId: 901}).
+		WithBody(&message.FlushMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(42).IntoImmutableMessage(id)
+	cap := &splitParentCapture{parentTail: []message.ImmutableMessage{flushMsg}}
+	view := walview.VChannelWALView{
+		SegmentSnapshot: walview.VisibleSegmentSnapshot{
+			Segments: []walview.VisibleSegment{{SegmentID: 901, FromSplitSource: true}},
+		},
 	}
-	parent := &boundedFakeTransformStream{entries: parentEntries, syncTick: 60, done: make(chan struct{})}
-	target := &boundedFakeTransformStream{entries: []uint64{110, 120}, syncTick: 130, done: make(chan struct{})}
-
-	chained := newChainedTransformLogStream("p0_1v0", 10, 60, 60, parent, target)
-	defer chained.Close()
-
-	evCh := make(chan wal.TransformLogStreamEvent, 16)
-	sub, err := chained.Subscribe(ctx, wal.TransformLogSubscriptionOption{
-		VChannel:           "p1_1v1",
-		StartAfterTimeTick: 100, // > switchTick=60: Stage 2 must NOT rewind below 100
-		EndTimeTick:        130,
-		Handler:            &blockingChanHandler{ch: evCh},
-	})
-	require.NoError(t, err)
-	defer sub.Close()
-
-	var got []uint64
-	for {
-		select {
-		case ev := <-evCh:
-			if ev.Entry != nil {
-				got = append(got, ev.Entry.GetTimeTick())
-			}
-			if ev.SyncUp != nil && ev.SyncUp.TimeTick >= 130 {
-				goto done
-			}
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for chained transform log stream")
-		}
-	}
-done:
-	require.Len(t, got, 42)
-	require.Equal(t, uint64(11), got[0])
-	require.Equal(t, uint64(120), got[len(got)-1])
-	target.mu.Lock()
-	require.Equal(t, uint64(100), target.lastOpt.StartAfterTimeTick)
-	target.mu.Unlock()
+	require.NoError(t, cap.applyParentTailToView(ctx, &view))
+	require.True(t, view.SegmentSnapshot.Segments[0].Flushed)
+	require.EqualValues(t, 42, view.SegmentSnapshot.Segments[0].FlushTimeTick)
 }
 
 func TestSplitSourceFollowerTerminalBarrierUsesUncanceledContextAndRetriesOnError(t *testing.T) {
@@ -154,7 +213,7 @@ func TestSplitSourceFollowerTerminalBarrierUsesUncanceledContextAndRetriesOnErro
 
 	var handleFn func(message.ImmutableMessage) bool
 	started := make(chan struct{})
-	f := newSplitSourceFollower(ctx, "p0_1v0", "p1_1v1", 10, 0, observe, func(_ context.Context, _, _ string, _ uint64, h func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+	f := testNewSplitSourceFollower(ctx, "p0_1v0", "p1_1v1", 10, 0, observe, func(_ context.Context, _, _ string, _ uint64, h func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 		handleFn = h
 		close(started)
 		return &fakeSplitCloser{}, nil
@@ -173,7 +232,7 @@ func TestSplitSourceFollowerTerminalBarrierUsesUncanceledContextAndRetriesOnErro
 	barrierTick.Store(0)
 	started2 := make(chan struct{})
 	var handleFn2 func(message.ImmutableMessage) bool
-	f2 := newSplitSourceFollower(ctx, "p0_1v0", "p1_1v1", 10, 50, observe, func(_ context.Context, _, _ string, _ uint64, h func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+	f2 := testNewSplitSourceFollower(ctx, "p0_1v0", "p1_1v1", 10, 50, observe, func(_ context.Context, _, _ string, _ uint64, h func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 		handleFn2 = h
 		close(started2)
 		return &fakeSplitCloser{}, nil
@@ -186,7 +245,7 @@ func TestSplitSourceFollowerTerminalBarrierUsesUncanceledContextAndRetriesOnErro
 	require.EqualValues(t, 50, barrierTick.Load())
 
 	// Scanner startup error surfaces via WaitSwitch.
-	fErr := newSplitSourceFollower(ctx, "p0_1v0", "p1_1v1", 10, 50, observe, func(context.Context, string, string, uint64, func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+	fErr := testNewSplitSourceFollower(ctx, "p0_1v0", "p1_1v1", 10, 50, observe, func(context.Context, string, string, uint64, func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 		return nil, errors.New("scanner dial failed")
 	})
 	require.ErrorContains(t, fErr.WaitSwitch(ctx), "scanner dial failed")
@@ -231,7 +290,7 @@ func TestReadSplitParentTailMaterializesBoundedInserts(t *testing.T) {
 		},
 	}
 
-	tail, err := q.readSplitParentTail(ctx, "p0", "p0_1v0", "p1_1v1", 10, 50)
+	tail, err := testReadSplitParentTail(q, ctx, "p0", "p0_1v0", "p1_1v1", 10, 50)
 	require.NoError(t, err)
 	require.Len(t, tail, 2)
 
@@ -308,7 +367,7 @@ func TestH6CheckpointFloorTransformStartAfterIsolationAndSkipParentSummary(t *te
 		SplitSource:                 &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
 	}
 	segs := map[int64]*streamingpb.SegmentAssignmentMeta{}
-	cap1, err := q.captureSplitParent(ctx, meta, captureGrowing, segs)
+	cap1, err := testCaptureSplitParent(q, ctx, meta, captureGrowing, segs)
 	require.NoError(t, err)
 	require.NotNil(t, cap1)
 	require.EqualValues(t, 99, observedScanStart, "CheckpointTimeTick==0 must floor at CreateSegmentTimeTick(120) so tailStart uses gs-1(99), never 0")
@@ -343,7 +402,7 @@ func TestH6CheckpointFloorTransformStartAfterIsolationAndSkipParentSummary(t *te
 	// Corrupt P_source summary manifest on disk to prove captureSplitParent skips ReadSnapshot when !hasUnsealedParent!
 	require.NoError(t, cm.Write(ctx, parentStore.ManifestKey(), []byte("corrupt-manifest")))
 	segs2 := map[int64]*streamingpb.SegmentAssignmentMeta{}
-	cap2, err := q.captureSplitParent(ctx, meta, captureGrowing, segs2)
+	cap2, err := testCaptureSplitParent(q, ctx, meta, captureGrowing, segs2)
 	require.NoError(t, err)
 	require.NotNil(t, cap2, "must still return Stage-2 gate when parentTailThrough > 0")
 	require.Nil(t, cap2.summary, "must skip P_source WALSummary read when !hasUnsealedParent")
@@ -359,7 +418,7 @@ func TestH6PreSeededTrackedSegmentsGsMinusOneScanAndImmediateSwitchBarrier(t *te
 	// [H6-3c]: Direct newSplitSourceFollower with switchTick > 0 && startAfter >= switchTick
 	// emits QueryBarrierEvent{TimeTick: switchTick + 1, FromSplitSource: true} when observe != nil.
 	var syncBarrier uint64
-	fDone := newSplitSourceFollower(ctx, srcVC, t1, 50, 50, func(_ context.Context, ev walview.VChannelResourceEvent) {
+	fDone := testNewSplitSourceFollower(ctx, srcVC, t1, 50, 50, func(_ context.Context, ev walview.VChannelResourceEvent) {
 		if ev.QueryBarrier != nil && ev.FromSplitSource {
 			syncBarrier = ev.QueryBarrier.TimeTick
 		}
@@ -433,7 +492,7 @@ func TestH6PreSeededTrackedSegmentsGsMinusOneScanAndImmediateSwitchBarrier(t *te
 		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
 	}
 	segs := map[int64]*streamingpb.SegmentAssignmentMeta{}
-	capDrain, err := q.captureSplitParent(ctx, drainingMeta, captureMetadata, segs)
+	capDrain, err := testCaptureSplitParent(q, ctx, drainingMeta, captureMetadata, segs)
 	require.NoError(t, err)
 	require.NotNil(t, capDrain)
 	require.EqualValues(t, 99, tailScanStart)
@@ -462,7 +521,7 @@ func TestH6PreSeededTrackedSegmentsGsMinusOneScanAndImmediateSwitchBarrier(t *te
 			}
 			q.events.Lock()
 			defer q.events.Unlock()
-			return q.installReplicaViewWithModeLocked(cctx, m, captureGrowing, true, v, 0, install)
+			return q.installReplicaViewWithSplitParentLocked(cctx, m, captureGrowing, true, v, 0, nil, install)
 		},
 		Builders: []queryresource.QueryRuntimeModuleBuilder{
 			splitTestRuntimeBuilder{build: func() queryresource.QueryRuntimeModule {
@@ -513,13 +572,13 @@ func TestH6PreSeededTrackedSegmentsGsMinusOneScanAndImmediateSwitchBarrier(t *te
 		Meta:    prewarmOnlyMeta,
 		OnReady: func() { close(ready) },
 	}
-	q.updateSplitSource(ch, &req)
+	testUpdateSplitSource(q, ch, &req)
 	require.True(t, mgr.TryAcquireLocked(req, nil))
 	<-ready
 	require.EqualValues(t, 2, followerAttempt.Load(), "Prewarming readiness must detect attempt 1 failure and rebuild attempt 2 before Ready")
 
 	// Cutover arrives (SwitchTimetick = 150); rebuilt attempt 2 already opened from gs-1 (99) and reaches 150 cleanly.
-	q.updateSplitSource(ch, &snview.AcquireResource{
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{
 		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 2}},
 		Meta: drainingMeta,
 	})
@@ -684,7 +743,7 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
 		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 0},
 	}
-	q.updateSplitSource(ch, &snview.AcquireResource{
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{
 		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
 		Meta: prewarmMeta,
 	})
@@ -704,9 +763,9 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	}
 
 	followerHandle := <-followerHandleCh
-	ch.splitMu.Lock()
-	origFollower := ch.splitFollower
-	ch.splitMu.Unlock()
+	ch.split.mu.Lock()
+	origFollower := ch.split.follower
+	ch.split.mu.Unlock()
 	require.NotNil(t, origFollower)
 
 	// Follower delivers segment 701 (partition 2) at ticks 110..120 before secondary recapture.
@@ -742,11 +801,11 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	if recapturedGrowing.TransformLogStream != nil {
 		defer recapturedGrowing.TransformLogStream.Close()
 	}
-	require.False(t, followerCloser.closed.Load(), "secondary recapture must NEVER close ch.splitFollower")
-	ch.splitMu.Lock()
-	require.Same(t, origFollower, ch.splitFollower, "secondary recapture must preserve the original splitSourceFollower")
-	ch.splitMu.Unlock()
-	require.EqualValues(t, 1, scanCalls.Load(), "secondary growing recapture must reuse ch.splitHistory + splitTap without opening a second WAL scanner")
+	require.False(t, followerCloser.closed.Load(), "secondary recapture must NEVER close ch.split.follower")
+	ch.split.mu.Lock()
+	require.Same(t, origFollower, ch.split.follower, "secondary recapture must preserve the original splitSourceFollower")
+	ch.split.mu.Unlock()
+	require.EqualValues(t, 1, scanCalls.Load(), "secondary growing recapture must reuse ch.split.history + splitTap without opening a second WAL scanner")
 	require.EqualValues(t, 135, recapturedGrowing.BaseSplitSourceTimeTick)
 	require.Len(t, recapturedGrowing.SegmentSnapshot.Segments, 2, "must materialize both splitHistory (701) and atomic tap (702)")
 
@@ -756,7 +815,7 @@ func TestH5SecondaryRecapturesPreserveFollowerAndMaterializeAtomicLiveParentTail
 	require.True(t, initialView.CaptureQueryMetadata(ctx, prewarmMeta, func(v walview.VChannelWALView) {
 		recapturedMeta = v
 	}))
-	require.EqualValues(t, 1, scanCalls.Load(), "secondary metadata recapture during prewarm must reuse ch.splitHistory without opening a second WAL scanner")
+	require.EqualValues(t, 1, scanCalls.Load(), "secondary metadata recapture during prewarm must reuse ch.split.history without opening a second WAL scanner")
 	require.EqualValues(t, 135, recapturedMeta.BaseSplitSourceTimeTick)
 	require.Len(t, recapturedMeta.SegmentSnapshot.Segments, 2)
 
@@ -848,7 +907,7 @@ func TestC3OutOfOrderPostDrainTighteningAndRefGatedSplitStateCleanup(t *testing.
 		OnReady:          func() { close(ready1) },
 	})
 	<-ready1
-	q.startSplitSourceFollower(&viewpb.QueryViewMeta{CollectionId: 40, Vchannel: t1, SplitSource: &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 50, SwitchTimetick: 50}})
+	testStartSplitSourceFollower(q, &viewpb.QueryViewMeta{CollectionId: 40, Vchannel: t1, SplitSource: &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 50, SwitchTimetick: 50}})
 	require.NoError(t, q.waitSplitSourceSwitch(ctx, t1))
 
 	// Replica 2 acquires post-drain dv53 first!
@@ -875,15 +934,15 @@ func TestC3OutOfOrderPostDrainTighteningAndRefGatedSplitStateCleanup(t *testing.
 	require.Equal(t, []qviews.DataVersion{dv53}, drained)
 
 	// Because Replica 1's pre-drain ref key1 is still active, splitSource/lastParentVC/preDrainSealedAt MUST remain intact.
-	ch.splitMu.Lock()
-	require.NotNil(t, ch.splitSource)
-	require.Equal(t, srcVC, ch.lastParentVC)
-	require.Contains(t, ch.preDrainSealedAt, int64(801))
-	ch.splitMu.Unlock()
+	ch.split.mu.Lock()
+	require.NotNil(t, ch.split.source)
+	require.Equal(t, srcVC, ch.split.lastParentVC)
+	require.Contains(t, ch.split.preDrainSealedAt, int64(801))
+	ch.split.mu.Unlock()
 
 	// Replica 3 acquires an EARLIER post-drain view dv52 (< dv53): syncSplitSource MUST emit a tightened SplitSourceDrainedEvent(dv52)!
 	key3 := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 3}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv52, QueryVersion: 1}}
-	q.updateSplitSource(ch, &snview.AcquireResource{
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{
 		Key:  key3,
 		Meta: &viewpb.QueryViewMeta{CollectionId: 40, Vchannel: t1, Version: key3.QueryViewVersion.IntoProto()},
 	})
@@ -898,13 +957,13 @@ func TestC3OutOfOrderPostDrainTighteningAndRefGatedSplitStateCleanup(t *testing.
 	dropped1 := make(chan struct{})
 	q.Release(snview.ReleaseResource{Key: key1, OnDropped: func() { close(dropped1) }})
 	<-dropped1
-	ch.splitMu.Lock()
-	require.Nil(t, ch.splitFollower)
-	require.Nil(t, ch.splitSource)
-	require.Empty(t, ch.lastParentVC)
-	require.Empty(t, ch.preDrainSealedAt)
-	require.Empty(t, ch.splitTrackedSegments)
-	ch.splitMu.Unlock()
+	ch.split.mu.Lock()
+	require.Nil(t, ch.split.follower)
+	require.Nil(t, ch.split.source)
+	require.Empty(t, ch.split.lastParentVC)
+	require.Empty(t, ch.split.preDrainSealedAt)
+	require.Empty(t, ch.split.trackedSegments)
+	ch.split.mu.Unlock()
 }
 
 func TestNewH2AcquireMutatesSplitStateOnlyOnAdmissionAndPreservesPostDrainEpoch(t *testing.T) {
@@ -965,13 +1024,13 @@ func TestNewH2AcquireMutatesSplitStateOnlyOnAdmissionAndPreservesPostDrainEpoch(
 		OnUnrecoverable:  func() { close(rejected) },
 	})
 	<-rejected
-	chW.splitMu.Lock()
-	require.Nil(t, chW.splitSource, "rejected Acquire on writer must not install splitSource")
-	require.Empty(t, chW.lastParentVC)
-	require.Zero(t, chW.latestSwitchTick)
-	require.Empty(t, chW.preDrainSealedAt)
-	require.Empty(t, chW.splitRefs)
-	chW.splitMu.Unlock()
+	chW.split.mu.Lock()
+	require.Nil(t, chW.split.source, "rejected Acquire on writer must not install splitSource")
+	require.Empty(t, chW.split.lastParentVC)
+	require.Zero(t, chW.split.latestSwitchTick)
+	require.Empty(t, chW.split.preDrainSealedAt)
+	require.Empty(t, chW.split.refs)
+	chW.split.mu.Unlock()
 
 	// Part 2: On RO ReplicaQueries (where older dv is queued), a delayed pre-drain view dv <= postDrainVersion
 	// after takeDrainedSplitFollowerLocked cleared lastParentVC MUST NOT reset post-drain state,
@@ -1012,7 +1071,7 @@ func TestNewH2AcquireMutatesSplitStateOnlyOnAdmissionAndPreservesPostDrainEpoch(
 		OnReady: func() { close(r51) },
 	})
 	<-r51
-	qRO.startSplitSourceFollower(&viewpb.QueryViewMeta{CollectionId: 50, Vchannel: t1, SplitSource: &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 50, SwitchTimetick: 50}})
+	testStartSplitSourceFollower(qRO, &viewpb.QueryViewMeta{CollectionId: 50, Vchannel: t1, SplitSource: &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 50, SwitchTimetick: 50}})
 	require.NoError(t, qRO.waitSplitSourceSwitch(ctx, t1))
 
 	k53 := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv53, QueryVersion: 1}}
@@ -1030,12 +1089,12 @@ func TestNewH2AcquireMutatesSplitStateOnlyOnAdmissionAndPreservesPostDrainEpoch(
 	drop51 := make(chan struct{})
 	qRO.Release(snview.ReleaseResource{Key: k51, OnDropped: func() { close(drop51) }})
 	<-drop51
-	chRO.splitMu.Lock()
-	require.Empty(t, chRO.lastParentVC)
-	require.True(t, chRO.hasPostDrain)
-	require.True(t, chRO.switchReached)
-	require.True(t, chRO.hasDrainedEmit)
-	chRO.splitMu.Unlock()
+	chRO.split.mu.Lock()
+	require.Empty(t, chRO.split.lastParentVC)
+	require.True(t, (chRO.split.phase == splitPhasePostDrain))
+	require.True(t, chRO.split.switchReached)
+	require.True(t, chRO.split.hasDrainedEmit)
+	chRO.split.mu.Unlock()
 
 	// Delayed stale pre-drain Acquire at dv50 (<= dv53) is queued on RO: MUST NOT wipe hasPostDrain/switchReached/hasDrainedEmit!
 	k50 := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 3}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv50, QueryVersion: 1}}
@@ -1043,13 +1102,13 @@ func TestNewH2AcquireMutatesSplitStateOnlyOnAdmissionAndPreservesPostDrainEpoch(
 		Key:  k50,
 		Meta: &viewpb.QueryViewMeta{CollectionId: 50, Vchannel: t1, Version: k50.QueryViewVersion.IntoProto(), SplitSource: &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 0}},
 	})
-	chRO.splitMu.Lock()
-	require.True(t, chRO.hasPostDrain)
-	require.Equal(t, dv53, chRO.postDrainVersion)
-	require.True(t, chRO.switchReached)
-	require.True(t, chRO.hasDrainedEmit)
-	require.EqualValues(t, 50, chRO.latestSwitchTick)
-	chRO.splitMu.Unlock()
+	chRO.split.mu.Lock()
+	require.True(t, (chRO.split.phase == splitPhasePostDrain))
+	require.Equal(t, dv53, chRO.split.postDrainVersion)
+	require.True(t, chRO.split.switchReached)
+	require.True(t, chRO.split.hasDrainedEmit)
+	require.EqualValues(t, 50, chRO.split.latestSwitchTick)
+	chRO.split.mu.Unlock()
 
 	// Post-drain dv54 sync remains an alreadyCovered O(1) no-op.
 	var extraEvents []walview.VChannelResourceEvent
@@ -1061,16 +1120,16 @@ func TestNewH2AcquireMutatesSplitStateOnlyOnAdmissionAndPreservesPostDrainEpoch(
 
 	// Genuine future split epoch at dv60 (> dv53) with new parent DOES reset post-drain state cleanly.
 	k60 := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 4}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv60, QueryVersion: 1}}
-	qRO.updateSplitSource(chRO, &snview.AcquireResource{
+	testUpdateSplitSource(qRO, chRO, &snview.AcquireResource{
 		Key:  k60,
 		Meta: &viewpb.QueryViewMeta{CollectionId: 50, Vchannel: t1, Version: k60.QueryViewVersion.IntoProto(), SplitSource: &viewpb.SplitSource{ParentVchannel: "p2_50v2", GrowingStartAfterTimetick: 200}},
 	})
-	chRO.splitMu.Lock()
-	require.False(t, chRO.hasPostDrain)
-	require.False(t, chRO.switchReached)
-	require.False(t, chRO.hasDrainedEmit)
-	require.Equal(t, "p2_50v2", chRO.lastParentVC)
-	chRO.splitMu.Unlock()
+	chRO.split.mu.Lock()
+	require.False(t, (chRO.split.phase == splitPhasePostDrain))
+	require.False(t, chRO.split.switchReached)
+	require.False(t, chRO.split.hasDrainedEmit)
+	require.Equal(t, "p2_50v2", chRO.split.lastParentVC)
+	chRO.split.mu.Unlock()
 }
 
 func TestNewH3SplitSourceFollowerStartSynchronization(t *testing.T) {
@@ -1083,7 +1142,7 @@ func TestNewH3SplitSourceFollowerStartSynchronization(t *testing.T) {
 		var opened atomic.Int32
 		f := newSplitSourceFollowerInactive(
 			ctx, "p0_1v0", "p1_1v1", 60, switchTick,
-			func(context.Context, walview.VChannelResourceEvent) { observed.Add(1) },
+			func(context.Context, walview.VChannelResourceEvent, bool) { observed.Add(1) },
 			func(context.Context, string, string, uint64, func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 				opened.Add(1)
 				return &fakeSplitCloser{}, nil
@@ -1091,7 +1150,7 @@ func TestNewH3SplitSourceFollowerStartSynchronization(t *testing.T) {
 			splitSourceFollowerConfig{dataStartAfter: 60, hasDataFilter: true},
 		)
 		f.Close()
-		f.start()
+		f.start(false)
 		require.Zero(t, observed.Load())
 		require.Zero(t, opened.Load())
 		require.ErrorIs(t, f.WaitSwitch(ctx), merr.ErrServiceUnavailable)
@@ -1102,7 +1161,7 @@ func TestNewH3SplitSourceFollowerStartSynchronization(t *testing.T) {
 		var barrierCount atomic.Int32
 		f := newSplitSourceFollowerInactive(
 			ctx, "p0_1v0", "p1_1v1", 60, 0,
-			func(evCtx context.Context, ev walview.VChannelResourceEvent) {
+			func(evCtx context.Context, ev walview.VChannelResourceEvent, _ bool) {
 				if ev.QueryBarrier != nil && evCtx.Err() == nil {
 					barrierCount.Add(1)
 				}
@@ -1114,7 +1173,7 @@ func TestNewH3SplitSourceFollowerStartSynchronization(t *testing.T) {
 		)
 		var wg sync.WaitGroup
 		wg.Add(3)
-		go func() { defer wg.Done(); f.start() }()
+		go func() { defer wg.Done(); f.start(false) }()
 		go func() { defer wg.Done(); f.SetSwitchTimeTick(50) }()
 		go func() { defer wg.Done(); f.Close() }()
 		wg.Wait()
@@ -1168,12 +1227,12 @@ func TestNewC1C2L34ReplicaSplitTapOrderingSealFlushTickAndSplitRefsLocking(t *te
 
 	q := NewReplicaQueries(ctx, "p1", buf, 50)
 	defer q.Close()
-	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource), lastParentVC: srcVC}
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource), split: splitChannelState{lastParentVC: srcVC}}
 	q.active.Insert(t1, ch)
 
 	// 1. [NEW-C2]: syncSplitSourceSeals populates FlushTimeTick = CheckpointTimeTick(88) and FromSplitSource = true.
 	var sealedEv *walview.SegmentSealedEvent
-	require.NoError(t, q.syncSplitSourceSeals(ctx, t1, dv2, func(ev walview.VChannelResourceEvent) bool {
+	require.NoError(t, testSyncSplitSourceSeals(q, ctx, t1, dv2, func(ev walview.VChannelResourceEvent) bool {
 		if ev.SegmentSealed != nil {
 			require.True(t, ev.FromSplitSource)
 			sealedEv = ev.SegmentSealed
@@ -1185,23 +1244,23 @@ func TestNewC1C2L34ReplicaSplitTapOrderingSealFlushTickAndSplitRefsLocking(t *te
 	require.EqualValues(t, 88, sealedEv.FlushTimeTick)
 	require.True(t, sealedEv.FromSplitSource)
 
-	// 2. [NEW-C1]: recordSplitFollowerEventLocked MUST NOT advance ch.splitThrough or append to splitTaps when rawObserve returns false!
-	_, tap := q.installSplitTapLocked(ch)
+	// 2. [NEW-C1]: recordSplitFollowerEventLocked MUST NOT advance ch.split.through or append to splitTaps when rawObserve returns false!
+	_, tap := testInstallSplitTapLocked(q, ch)
 	barrier95 := walview.VChannelResourceEvent{QueryBarrier: &walview.QueryBarrierEvent{TimeTick: 95}, FromSplitSource: true}
 	q.recordSplitFollowerEventLocked(ctx, ch, nil, func(context.Context, walview.VChannelResourceEvent) bool { return false }, barrier95)
-	require.Zero(t, q.currentSplitThroughLocked(ch), "dropped observe event must never advance ch.splitThrough")
+	require.Zero(t, q.currentSplitThroughLocked(ch), "dropped observe event must never advance ch.split.through")
 	q.recordSplitFollowerEventLocked(ctx, ch, nil, func(context.Context, walview.VChannelResourceEvent) bool { return true }, barrier95)
 	_, splitThrough := q.drainSplitTapLocked(t1, tap)
 	require.EqualValues(t, 95, splitThrough)
 
 	// 3. [NEW-C1]: Secondary captureGrowing recapture during Draining (SwitchTimetick=150) while follower ended at
 	// splitThrough == 150 (via SetSwitchTimeTick/handleMessage) sets BaseSplitSourceTimeTick == 150 (NOT 151!).
-	ch.splitMu.Lock()
-	ch.lastParentVC = srcVC
-	ch.latestSwitchTick = 150
-	ch.splitThrough = 150
-	ch.switchReached = true
-	ch.splitMu.Unlock()
+	ch.split.mu.Lock()
+	ch.split.lastParentVC = srcVC
+	ch.split.latestSwitchTick = 150
+	ch.split.through = 150
+	ch.split.switchReached = true
+	ch.split.mu.Unlock()
 	q.splitSourceScanner = func(_ context.Context, _, _ string, _ uint64, h func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 		go func() {
 			tt := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
@@ -1226,23 +1285,23 @@ func TestNewC1C2L34ReplicaSplitTapOrderingSealFlushTickAndSplitRefsLocking(t *te
 	}
 	require.EqualValues(t, 150, recaptured.BaseSplitSourceTimeTick, "BaseSplitSourceTimeTick must never exceed liveSplitThrough(150) passed to rawObserve")
 
-	// 4. [NEW-L3.4]: Concurrent ch.splitRefs mutation under ch.splitMu vs takeDrainedSplitFollowerLocked under q.mu is race-free.
-	ch.splitMu.Lock()
-	ch.hasPostDrain = true
-	ch.switchReached = true
-	ch.splitRefs = make(map[qviews.QueryViewKey]struct{})
+	// 4. [NEW-L3.4]: Concurrent ch.split.refs mutation under ch.split.mu vs takeDrainedSplitFollowerLocked under q.mu is race-free.
+	ch.split.mu.Lock()
+	ch.split.phase = splitPhasePostDrain
+	ch.split.switchReached = true
+	ch.split.refs = make(map[qviews.QueryViewKey]struct{})
 	k := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv2, QueryVersion: 1}}
-	ch.splitRefs[k] = struct{}{}
-	ch.splitMu.Unlock()
+	ch.split.refs[k] = struct{}{}
+	ch.split.mu.Unlock()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 64; i++ {
-			ch.splitMu.Lock()
-			ch.splitRefs[k] = struct{}{}
-			ch.splitMu.Unlock()
+			ch.split.mu.Lock()
+			ch.split.refs[k] = struct{}{}
+			ch.split.mu.Unlock()
 		}
 	}()
 	go func() {
@@ -1414,7 +1473,7 @@ func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) 
 		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
 	}
 	segsA := map[int64]*streamingpb.SegmentAssignmentMeta{}
-	capA, err := q.captureSplitParent(ctx, drainingMetaA, captureGrowing, segsA)
+	capA, err := testCaptureSplitParent(q, ctx, drainingMetaA, captureGrowing, segsA)
 	require.NoError(t, err)
 	require.NotNil(t, capA)
 
@@ -1435,11 +1494,11 @@ func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) 
 	// Also verify catalog read errors propagate from resolveParentSplitAnchor, and follower selectStartFromLocked uses prepare80ID.
 	catErr := merr.WrapErrServiceUnavailableMsg("catalog unavailable")
 	cpErrPtr.Store(&catErr)
-	_, err = q.captureSplitParent(ctx, drainingMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	_, err = testCaptureSplitParent(q, ctx, drainingMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	cpErrPtr.Store(nil)
 	baseErrPtr.Store(&catErr)
-	_, err = q.captureSplitParent(ctx, drainingMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	_, err = testCaptureSplitParent(q, ctx, drainingMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	baseErrPtr.Store(nil)
 
@@ -1452,13 +1511,13 @@ func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) 
 		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
 		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 0},
 	}
-	q.updateSplitSource(chPrep, &snview.AcquireResource{
+	testUpdateSplitSource(q, chPrep, &snview.AcquireResource{
 		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
 		Meta: prewarmMetaA,
 	})
-	_, err = q.captureSplitParent(ctx, prewarmMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	_, err = testCaptureSplitParent(q, ctx, prewarmMetaA, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
 	require.NoError(t, err)
-	q.startSplitSourceFollower(prewarmMetaA)
+	testStartSplitSourceFollower(q, prewarmMetaA)
 	require.Eventually(t, func() bool {
 		readOptsMu.Lock()
 		defer readOptsMu.Unlock()
@@ -1468,7 +1527,7 @@ func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) 
 	require.Equal(t, prep80ID.IntoProto().GetId(), readOpts[0].DeliverPolicy.GetStartFrom().GetId())
 	readOpts = nil
 	readOptsMu.Unlock()
-	chPrep.splitFollower.Close()
+	chPrep.split.follower.Close()
 	q.active.Remove(t1)
 
 	// Case B: ConsumeCheckpoint on p0 has advanced to tick 140 (>= PrepareTimeTick 80, >= gs 100) while an idle
@@ -1504,7 +1563,7 @@ func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) 
 		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
 		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 0},
 	}
-	q.updateSplitSource(ch, &snview.AcquireResource{
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{
 		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
 		Meta: prewarmMetaB,
 	})
@@ -1584,7 +1643,7 @@ func TestSplitSourcePhysicalMessageIDSeekAndCheckpointAdvancement(t *testing.T) 
 		Version:       &viewpb.QueryViewVersion{DataVersion: dv1.IntoProto(), QueryVersion: 1},
 		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
 	}
-	q.updateSplitSource(t2Ch, &snview.AcquireResource{
+	testUpdateSplitSource(q, t2Ch, &snview.AcquireResource{
 		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv1, QueryVersion: 1}},
 		Meta: drainingMetaC,
 	})
@@ -1751,7 +1810,7 @@ func TestPrewarmingReadinessGatedOnFollowerCatchUpAndZeroDuplicateCutoverScans(t
 	require.EqualValues(t, 2, scanAttempts.Load())
 
 	// Cutover at SwitchTimetick = 200: follower reaches 200, and BOTH growing & metadata Draining recaptures
-	// materialize segment 801 directly from ch.splitHistory with ZERO additional scanner opens!
+	// materialize segment 801 directly from ch.split.history with ZERO additional scanner opens!
 	dv2 := qviews.DataVersion{StreamingVersion: 1, CompactVersion: 1}
 	drainingKey := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv2, QueryVersion: 1}}
 	drainingMeta := &viewpb.QueryViewMeta{
@@ -1761,7 +1820,7 @@ func TestPrewarmingReadinessGatedOnFollowerCatchUpAndZeroDuplicateCutoverScans(t
 		Version:       drainingKey.QueryViewVersion.IntoProto(),
 		SplitSource:   &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 200},
 	}
-	q.updateSplitSource(ch, &snview.AcquireResource{Key: drainingKey, Meta: drainingMeta})
+	testUpdateSplitSource(q, ch, &snview.AcquireResource{Key: drainingKey, Meta: drainingMeta})
 	tt200 := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
 		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
 		MustBuildMutable().WithTimeTick(200).WithLastConfirmed(id).IntoImmutableMessage(id)

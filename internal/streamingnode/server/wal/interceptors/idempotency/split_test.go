@@ -8,38 +8,25 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
-func TestActivateSplitSourceRedeliveryPreservesAuthoritativeSwitchTick(t *testing.T) {
+func TestActivateSplitSourceDelegatesToInnerChain(t *testing.T) {
 	const (
 		src = "p0_10v0"
 		t1  = "p1_10v1"
 		t2  = "p2_10v2"
 	)
-	shardMgr := mock_shards.NewMockShardManager(t)
-	shardMgr.EXPECT().SplitState(src).Return(splitstate.State{
-		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
-		Split: &streamingpb.VChannelSplitState{
-			SplitTaskId:     42,
-			SourceVchannel:  src,
-			TargetVchannels: []string{t1, t2},
-			SwitchTimeTick:  500,
-		},
-	})
-	impl := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
-		ShardManager: shardMgr,
-	})
+	impl := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{})
 	defer impl.Close()
 
 	msg := message.NewSwitchShardSplitMessageBuilderV2().
@@ -53,16 +40,11 @@ func TestActivateSplitSourceRedeliveryPreservesAuthoritativeSwitchTick(t *testin
 		WithBody(&message.SwitchShardSplitMessageBody{}).
 		MustBuildMutable()
 
-	extra := &utility.ExtraAppendResult{TimeTick: 520}
-	ctx := utility.WithExtraAppendResult(t.Context(), extra)
-	id, err := impl.DoAppend(ctx, msg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
+	id, err := impl.DoAppend(t.Context(), msg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
 		return newTestMessageID(2), nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, newTestMessageID(2), id)
-	got, ok := extra.Extra.(*wrapperspb.UInt64Value)
-	require.True(t, ok)
-	require.EqualValues(t, 500, got.GetValue())
 }
 
 func TestActivateSplitTargetCDCDeliveryAndRedelivery(t *testing.T) {
@@ -447,32 +429,97 @@ func TestSplitAdmissionUpdateAndFlushMessages(t *testing.T) {
 	}
 	tag := &message.SplitTarget{Ordinal: 0, Vchannel: t1}
 
-	require.NoError(t, validateSplitAdmission(buildUpdate(nil), normalState))
-	require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(tag), normalState)).IsRoutingStale())
-	require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(nil), preparingSource)).IsRoutingStale())
-	require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(tag), preparingSource)).IsRoutingStale())
+	require.NoError(t, splitstate.ValidateAdmission(buildUpdate(nil), normalState))
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(buildUpdate(tag), normalState)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(buildUpdate(nil), preparingSource)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(buildUpdate(tag), preparingSource)).IsRoutingStale())
 	for _, fenced := range []splitstate.State{preparingTarget, fencedSource, retiredSource} {
-		require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(nil), fenced)).IsShardFenced(), fenced.VChannelState.String())
-		require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(tag), fenced)).IsShardFenced(), fenced.VChannelState.String())
+		require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(buildUpdate(nil), fenced)).IsShardFenced(), fenced.VChannelState.String())
+		require.True(t, status.AsStreamingError(splitstate.ValidateAdmission(buildUpdate(tag), fenced)).IsShardFenced(), fenced.VChannelState.String())
 	}
 
-	// Verify DoAppend enforces Update split admission even on an unsplit NORMAL shard when _st != nil,
-	// and admits WAL-internal Flush with _st in SPLIT_SOURCE_PREPARING and SPLIT_FENCED.
-	currentState := normalState
+	// Verify Layer 0 idempotency pre-check:
+	// 1) Native primary keyed/txn writes are rejected before consulting the window.
+	// 2) Replicated writes and native writes on a Secondary WAL bypass Layer 0 so
+	//    Layer 3 (replicate) handles checkpoint dedup / ReplicateViolation first (A-H1).
+	// 3) Unkeyed non-txn native writes bypass Layer 0 (enforced authoritatively in timetick).
+	currentState := preparingSource
+	role := replicateutil.RolePrimary
 	shardMgr := mock_shards.NewMockShardManager(t)
 	shardMgr.EXPECT().SplitState(src).RunAndReturn(func(string) splitstate.State {
 		return currentState
-	})
+	}).Maybe()
 	impl := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
 		ShardManager: shardMgr,
 	})
+	impl.replicateRole = func() replicateutil.Role { return role }
 	defer impl.Close()
 
-	_, err := impl.DoAppend(t.Context(), buildUpdate(tag), func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("tagged Update on NORMAL shard must be rejected")
+	// Primary keyed insert without split target -> rejected at Layer 0 before window.
+	keyedInsert := message.NewInsertMessageBuilderV2().
+		WithVChannel(src).
+		WithIdempotencyKey("key-1").
+		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10}).
+		WithBody(&message.InsertMessageBody{}).
+		MustBuildMutable()
+	_, err := impl.DoAppend(t.Context(), keyedInsert, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("stale keyed insert on primary must be rejected before window")
 		return nil, nil
 	})
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
+
+	// Primary BeginTxn on fenced shard -> rejected at Layer 0.
+	currentState = fencedSource
+	beginTxn := message.NewBeginTxnMessageBuilderV2().
+		WithVChannel(src).
+		WithHeader(&message.BeginTxnMessageHeader{}).
+		WithBody(&message.BeginTxnMessageBody{}).
+		MustBuildMutable()
+	_, err = impl.DoAppend(t.Context(), beginTxn, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("BeginTxn on fenced primary shard must be rejected at Layer 0")
+		return nil, nil
+	})
+	require.True(t, status.AsStreamingError(err).IsShardFenced())
+
+	// Replicated replay on SPLIT_FENCED / SPLITTED / SPLIT_SOURCE_PREPARING must pass
+	// through Layer 0 to reach Layer 3 replicate dedup (A-H1).
+	for _, st := range []splitstate.State{preparingSource, fencedSource, retiredSource} {
+		currentState = st
+		replInsert := message.NewInsertMessageBuilderV2().
+			WithVChannel(src).
+			WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10}).
+			WithBody(&message.InsertMessageBody{}).
+			MustBuildMutable().
+			WithReplicateHeader(&message.ReplicateHeader{
+				ClusterID:              "primary",
+				MessageID:              newTestMessageID(1),
+				LastConfirmedMessageID: newTestMessageID(1),
+				TimeTick:               10,
+				VChannel:               "remote_10v0",
+			})
+		forwarded := false
+		_, err := impl.DoAppend(t.Context(), replInsert, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			forwarded = true
+			return newTestMessageID(20), nil
+		})
+		require.NoError(t, err, st.VChannelState.String())
+		require.True(t, forwarded, st.VChannelState.String())
+	}
+
+	// Native keyed write and BeginTxn on RoleSecondary must bypass Layer 0 split check
+	// so Layer 3 replicate returns ReplicateViolation instead of ShardFenced/RoutingStale (A-H1).
+	role = replicateutil.RoleSecondary
+	currentState = fencedSource
+	for _, m := range []message.MutableMessage{keyedInsert, beginTxn} {
+		forwarded := false
+		_, err := impl.DoAppend(t.Context(), m, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			forwarded = true
+			return newTestMessageID(21), nil
+		})
+		require.NoError(t, err)
+		require.True(t, forwarded)
+	}
+	role = replicateutil.RolePrimary
 
 	for _, st := range []splitstate.State{preparingSource, fencedSource} {
 		currentState = st

@@ -117,6 +117,8 @@ type Runtime struct {
 	minRequiredStreamingVersion int64
 	sealCoverageKnown           bool
 	appliedSealedVersion        int64
+	splitSealCoverageKnown      bool
+	appliedSplitSealedVersion   qviews.DataVersion
 	view                        walview.VChannelWALView
 	hasSplitSourceDrained       bool
 	splitSourceDrainedVersion   qviews.DataVersion
@@ -149,6 +151,8 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 	r.minRequiredStreamingVersion = view.RequiredStreamingVersion
 	r.sealCoverageKnown = view.SyncShardAssignments != nil
 	r.appliedSealedVersion = view.RequiredStreamingVersion
+	r.splitSealCoverageKnown = false
+	r.appliedSplitSealedVersion = qviews.DataVersion{}
 	r.hasSplitSourceDrained = false
 	r.splitSourceDrainedVersion = qviews.DataVersion{}
 	r.splitSourceGrowingTimeTick = view.BaseSplitSourceTimeTick
@@ -176,14 +180,6 @@ func (r *Runtime) resolveProvider(ctx context.Context) (*Provider, error) {
 		chunkManager:           r.future.chunkManager,
 		sealedStatsLoadLimiter: r.future.sealedStatsLoadLimiter,
 	}, nil
-}
-
-func (p *Provider) buildOracle(
-	ctx context.Context,
-	walView walview.VChannelWALView,
-	lazyLoadSealedStats bool,
-) (*oracleRuntime, error) {
-	return p.buildOracleWithSplitState(ctx, walView, lazyLoadSealedStats, oracleInitialSplitState{})
 }
 
 func (p *Provider) buildOracleWithSplitState(
@@ -273,6 +269,12 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 	if covered := event.SealedVersionCovered; covered != nil {
 		r.sealCoverageKnown = true
 		r.appliedSealedVersion = max(r.appliedSealedVersion, covered.StreamingVersion)
+	}
+	if sc := event.SplitSourceCovered; sc != nil {
+		if !r.splitSealCoverageKnown || sc.DataVersion.GT(r.appliedSplitSealedVersion) {
+			r.splitSealCoverageKnown = true
+			r.appliedSplitSealedVersion = sc.DataVersion
+		}
 	}
 	if event.SplitSourceDrained != nil {
 		drainedAt := event.SplitSourceDrained.DataVersion

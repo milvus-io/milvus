@@ -20,28 +20,15 @@ import (
 	"math"
 	"slices"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
-func splitBaseImage(c *metacache.CollectionInfo) *etcdpb.ShardRoutingImage {
-	return proto.Clone(&etcdpb.ShardRoutingImage{
-		ShardModulus:         c.ShardModulus,
-		VirtualChannelNames:  c.VChannelNames,
-		PhysicalChannelNames: c.PChannelNames,
-		ShardInfos:           c.ShardInfos,
-	}).(*etcdpb.ShardRoutingImage)
-}
-
-func nextSplitChannelIndex(c *etcdpb.ShardRoutingImage) (uint32, error) {
-	first, err := routing.NextVChannelIndex(c.GetVirtualChannelNames())
+func nextSplitChannelIndex(vchannels []string) (uint32, error) {
+	first, err := routing.NextVChannelIndex(vchannels)
 	if err != nil {
 		return 0, err
 	}
@@ -51,14 +38,14 @@ func nextSplitChannelIndex(c *etcdpb.ShardRoutingImage) (uint32, error) {
 	return first, nil
 }
 
-func newSplitTask(id, collection int64, source string, targets []string, base *etcdpb.ShardRoutingImage) (*datapb.ShardSplitTaskInfo, error) {
-	if len(targets) != 2 || len(base.GetVirtualChannelNames()) != len(base.GetPhysicalChannelNames()) {
+func newSplitTask(id, collection int64, source string, targets []string, c *metacache.CollectionInfo) (*datapb.ShardSplitTaskInfo, error) {
+	if len(targets) != 2 || len(c.VChannelNames) != len(c.PChannelNames) {
 		return nil, merr.WrapErrDataIntegrityMsg("split %d has inconsistent physical channels", id)
 	}
 	if funcutil.ToPhysicalChannel(targets[0]) == funcutil.ToPhysicalChannel(targets[1]) {
 		return nil, merr.WrapErrServiceNotReadyMsg("split requires distinct ready target pchannels")
 	}
-	rt, err := routing.Compile(base.GetVirtualChannelNames(), base.GetShardInfos(), base.GetShardModulus())
+	rt, err := routing.Compile(c.VChannelNames, c.ShardInfos, c.ShardModulus)
 	if err != nil {
 		return nil, err
 	}
@@ -70,43 +57,56 @@ func newSplitTask(id, collection int64, source string, targets []string, base *e
 		CollectionId:    collection,
 		SourceVchannel:  source,
 		TargetVchannels: slices.Clone(targets),
+		State:           datapb.ShardSplitTaskState_ShardSplitPreparing,
 	}, nil
 }
 
-func splitRoutingImage(base *etcdpb.ShardRoutingImage, t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTaskState) (*etcdpb.ShardRoutingImage, error) {
+func validateSplitRouting(c *metacache.CollectionInfo, t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTaskState) error {
 	targets := t.GetTargetVchannels()
 	if len(targets) != 2 {
-		return nil, merr.WrapErrDataIntegrityMsg("split %d has no target pair", t.GetTaskId())
+		return merr.WrapErrDataIntegrityMsg("split %d has no target pair", t.GetTaskId())
 	}
 	pair := [2]string{targets[0], targets[1]}
-	vcs, pcs, infos, mod := base.GetVirtualChannelNames(), base.GetPhysicalChannelNames(), base.GetShardInfos(), base.GetShardModulus()
+	vcs, pcs, infos, mod := c.VChannelNames, c.PChannelNames, c.ShardInfos, c.ShardModulus
 	var err error
 	if !slices.Contains(vcs, targets[0]) && !slices.Contains(vcs, targets[1]) {
-		if _, err := nextSplitChannelIndex(base); err != nil {
-			return nil, err
+		if _, err := nextSplitChannelIndex(vcs); err != nil {
+			return err
 		}
 		vcs, pcs, infos, mod, _, err = routing.ApplyPrepare(vcs, pcs, infos, mod, t.GetSourceVchannel(), pair)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	} else if state != datapb.ShardSplitTaskState_ShardSplitSwitching {
 		vcs, pcs, infos, mod, _, err = routing.ApplyPrepare(vcs, pcs, infos, mod, t.GetSourceVchannel(), pair)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if state == datapb.ShardSplitTaskState_ShardSplitSwitching {
-		infos, _, err = routing.ApplySwitch(vcs, infos, mod, t.GetSourceVchannel(), pair)
+		_, _, err = routing.ApplySwitch(vcs, infos, mod, t.GetSourceVchannel(), pair)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return &etcdpb.ShardRoutingImage{
-		ShardModulus:         mod,
-		VirtualChannelNames:  vcs,
-		PhysicalChannelNames: pcs,
-		ShardInfos:           infos,
-	}, nil
+	_ = pcs
+	return nil
+}
+
+func buildHashSplitRouting(taskID int64, source string, targets []string, modulus uint32, owners map[string][]uint32) *datapb.HashSplitRouting {
+	entries := make([]*datapb.ShardResidues, len(targets))
+	for i, target := range targets {
+		entries[i] = &datapb.ShardResidues{
+			Vchannel: target,
+			Residues: slices.Clone(owners[target]),
+		}
+	}
+	return &datapb.HashSplitRouting{
+		TaskId:          taskID,
+		SourceVchannel:  source,
+		NewShardModulus: modulus,
+		Targets:         entries,
+	}
 }
 
 func hashSplitRouting(c *metacache.CollectionInfo, t *datapb.ShardSplitTaskInfo) (*datapb.HashSplitRouting, error) {
@@ -122,7 +122,7 @@ func hashSplitRouting(c *metacache.CollectionInfo, t *datapb.ShardSplitTaskInfo)
 		if _, err := routing.CompileSplitTargets(c.ShardModulus, r0, r1); err != nil {
 			return nil, err
 		}
-		return metautil.BuildHashSplitRouting(t.GetTaskId(), t.GetSourceVchannel(), targets, c.ShardModulus, map[string][]uint32{
+		return buildHashSplitRouting(t.GetTaskId(), t.GetSourceVchannel(), targets, c.ShardModulus, map[string][]uint32{
 			targets[0]: r0,
 			targets[1]: r1,
 		}), nil
@@ -135,5 +135,5 @@ func hashSplitRouting(c *metacache.CollectionInfo, t *datapb.ShardSplitTaskInfo)
 	if err != nil {
 		return nil, err
 	}
-	return metautil.BuildHashSplitRouting(t.GetTaskId(), t.GetSourceVchannel(), targets, modulus, owners), nil
+	return buildHashSplitRouting(t.GetTaskId(), t.GetSourceVchannel(), targets, modulus, owners), nil
 }

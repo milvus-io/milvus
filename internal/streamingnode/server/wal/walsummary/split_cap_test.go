@@ -17,6 +17,7 @@
 package walsummary
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -212,4 +213,82 @@ func TestRestoreTransformGCTimeTicksRestoresSplitSwitchCap(t *testing.T) {
 	m.mu.Unlock()
 	require.False(t, hasCompactCap, "compact split tombstone must not restore splitSwitchCap")
 	require.False(t, hasTargetCap, "split target must not restore splitSwitchCap")
+}
+
+type toctouSplitCapReader struct {
+	TransformReader
+	preCap uint64
+	batch  TransformBatch
+}
+
+func (r *toctouSplitCapReader) SplitSwitchCap(string) uint64 { return r.preCap }
+
+func (r *toctouSplitCapReader) ReadTransform(context.Context, string, uint64, uint64, ReadLimits) (TransformBatch, error) {
+	return r.batch, nil
+}
+
+func TestSplitSwitchCapAtomicBatchAndStartAfterCap(t *testing.T) {
+	// [M1] When SwitchShardSplit(T_switch=100) lands between pre-read SplitSwitchCap()
+	// (returning 0) and ReadTransform() (returning atomic batch.SplitSwitchCap=100),
+	// Stream must filter entries > 100 and clamp SyncUp to 100.
+	t.Run("toctou_atomic_batch_cap", func(t *testing.T) {
+		reader := &toctouSplitCapReader{
+			preCap: 0,
+			batch: TransformBatch{
+				Entries: []*streamingpb.TransformLogEntry{
+					{TimeTick: 90},
+					{TimeTick: 120},
+				},
+				CoveredThrough:      150,
+				ReadableThrough:     200,
+				FastForwardTimeTick: 150,
+				SplitSwitchCap:      100,
+			},
+		}
+		stream := NewStream(reader)
+		defer stream.Close()
+		h := &capTestHandler{events: make(chan wal.TransformLogStreamEvent, 8)}
+		sub, err := stream.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
+			VChannel:           "p0_1v0",
+			StartAfterTimeTick: 50,
+			Handler:            h,
+		})
+		require.NoError(t, err)
+		defer sub.Close()
+
+		ev1 := <-h.events
+		require.NotNil(t, ev1.Entry)
+		require.EqualValues(t, 90, ev1.Entry.GetTimeTick())
+
+		ev2 := <-h.events
+		require.Nil(t, ev2.Entry)
+		require.NotNil(t, ev2.SyncUp)
+		require.EqualValues(t, 100, ev2.SyncUp.TimeTick)
+	})
+
+	// [M1] StartAfterTimeTick > capTick > 0 must clamp SyncUp to capTick instead of overshooting.
+	t.Run("start_after_exceeds_cap", func(t *testing.T) {
+		reader := &toctouSplitCapReader{
+			preCap: 100,
+			batch: TransformBatch{
+				CoveredThrough:  150,
+				ReadableThrough: 200,
+				SplitSwitchCap:  100,
+			},
+		}
+		stream := NewStream(reader)
+		defer stream.Close()
+		h := &capTestHandler{events: make(chan wal.TransformLogStreamEvent, 8)}
+		sub, err := stream.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
+			VChannel:           "p0_1v0",
+			StartAfterTimeTick: 150,
+			Handler:            h,
+		})
+		require.NoError(t, err)
+		defer sub.Close()
+
+		ev := <-h.events
+		require.NotNil(t, ev.SyncUp)
+		require.EqualValues(t, 100, ev.SyncUp.TimeTick)
+	})
 }

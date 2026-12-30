@@ -64,12 +64,18 @@ func (m *fakeStreamManager) stream(pchannel string) *fakeStream {
 	return m.streams[pchannel]
 }
 
+type fakeSubRecord struct {
+	opt    wal.TransformLogSubscriptionOption
+	closed bool
+}
+
 type fakeStream struct {
 	mu            sync.Mutex
 	done          chan struct{}
 	err           error
 	closeOnce     sync.Once
 	subscriptions []wal.TransformLogSubscriptionOption
+	activeSubs    []*fakeSubRecord
 
 	subscribeStarted chan struct{}
 	subscribeRelease chan struct{}
@@ -117,7 +123,17 @@ func (s *fakeStream) Subscribe(_ context.Context, opt wal.TransformLogSubscripti
 	default:
 	}
 	s.subscriptions = append(s.subscriptions, opt)
-	return fakeSubscription{id: int64(len(s.subscriptions)), vchannel: opt.VChannel}, nil
+	rec := &fakeSubRecord{opt: opt}
+	s.activeSubs = append(s.activeSubs, rec)
+	return fakeSubscription{
+		id:       int64(len(s.subscriptions)),
+		vchannel: opt.VChannel,
+		onClose: func() {
+			s.mu.Lock()
+			rec.closed = true
+			s.mu.Unlock()
+		},
+	}, nil
 }
 
 func (s *fakeStream) Done() <-chan struct{} {
@@ -139,24 +155,31 @@ func (s *fakeStream) failStream(err error) {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.err = err
-		subscriptions := append([]wal.TransformLogSubscriptionOption(nil), s.subscriptions...)
+		var handlers []wal.TransformLogEventHandler
+		for _, rec := range s.activeSubs {
+			if !rec.closed {
+				handlers = append(handlers, rec.opt.Handler)
+			}
+		}
 		close(s.done)
 		s.mu.Unlock()
-		for _, sub := range subscriptions {
-			sub.Handler.Close()
+		for _, h := range handlers {
+			h.Close()
 		}
 	})
 }
 
 func (s *fakeStream) emit(event wal.TransformLogStreamEvent) {
 	s.mu.Lock()
-	subscriptions := append([]wal.TransformLogSubscriptionOption(nil), s.subscriptions...)
-	s.mu.Unlock()
-	for _, sub := range subscriptions {
-		if sub.VChannel == event.VChannel {
-			sub.Handler.Handle(event)
-			return
+	var handlers []wal.TransformLogEventHandler
+	for _, rec := range s.activeSubs {
+		if !rec.closed && rec.opt.VChannel == event.VChannel {
+			handlers = append(handlers, rec.opt.Handler)
 		}
+	}
+	s.mu.Unlock()
+	for _, h := range handlers {
+		h.Handle(event)
 	}
 }
 
@@ -188,6 +211,7 @@ func stringSetEqual(left []string, right []string) bool {
 type fakeSubscription struct {
 	id       int64
 	vchannel string
+	onClose  func()
 }
 
 func (s fakeSubscription) ID() int64 {
@@ -199,6 +223,9 @@ func (s fakeSubscription) VChannel() string {
 }
 
 func (s fakeSubscription) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
 	return nil
 }
 

@@ -31,7 +31,7 @@ func newTestOracle(t *testing.T) (*oracleRuntime, func(int64, ...float32) *datap
 	cm := storage.NewLocalChunkManager()
 	provider := NewProvider(nil, WithChunkManager(cm))
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar}, {FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector}}, Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102}}}}
-	r, err := newOracleRuntime(context.Background(), provider, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema), CollectionID: 1, VChannel: "v1", SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}, nil, false)
+	r, err := newOracleRuntimeWithSplitState(context.Background(), provider, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema), CollectionID: 1, VChannel: "v1", SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}, nil, false, oracleInitialSplitState{})
 	require.NoError(t, err)
 	t.Cleanup(r.Close)
 	return r, func(id int64, values ...float32) *datapb.StreamingNodeBM25Resource {
@@ -191,7 +191,7 @@ func TestOracleOnlyLoadsRequestedBM25Fields(t *testing.T) {
 	view.Schema.Functions = append(view.Schema.Functions, &schemapb.FunctionSchema{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{103}})
 	res := resource(20, 2)
 	res.Bm25Binlogs = append(res.Bm25Binlogs, &datapb.FieldBinlog{FieldID: 103, Binlogs: []*datapb.Binlog{{LogPath: "must-not-read"}}})
-	oracle, err := newOracleRuntime(context.Background(), r.provider, view, []*datapb.StreamingNodeBM25Resource{res}, false)
+	oracle, err := newOracleRuntimeWithSplitState(context.Background(), r.provider, view, []*datapb.StreamingNodeBM25Resource{res}, false, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer oracle.Close()
 	require.Len(t, oracle.currentStats, 1)
@@ -279,7 +279,7 @@ func TestOraclePreservesResolvedEmptyPartitionScope(t *testing.T) {
 	excluded := resource(20, 2)
 	excluded.PartitionId = 10
 	for _, partitions := range [][]int64{{}, {10}, {30}} {
-		r, err := newOracleRuntime(context.Background(), base.provider, walview.VChannelWALView{Schema: base.schema, RequiredFields: testRequiredFields(base.schema), CollectionID: 1, VChannel: "v1", PartitionIDs: partitions, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}, []*datapb.StreamingNodeBM25Resource{excluded}, false)
+		r, err := newOracleRuntimeWithSplitState(context.Background(), base.provider, walview.VChannelWALView{Schema: base.schema, RequiredFields: testRequiredFields(base.schema), CollectionID: 1, VChannel: "v1", PartitionIDs: partitions, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}, []*datapb.StreamingNodeBM25Resource{excluded}, false, oracleInitialSplitState{})
 		require.NoError(t, err)
 		expected := int64(0)
 		if r.includesPartition(10) {
@@ -303,10 +303,10 @@ func TestLazyOracleWaitsForCompactedGrowingFinalCommit(t *testing.T) {
 	base, resource := newTestOracle(t)
 	ctx := context.Background()
 	version := qviews.DataVersion{StreamingVersion: 11, CompactVersion: 1}
-	r, err := newOracleRuntime(ctx, base.provider, walview.VChannelWALView{
+	r, err := newOracleRuntimeWithSplitState(ctx, base.provider, walview.VChannelWALView{
 		Schema: base.schema, RequiredFields: testRequiredFields(base.schema), CollectionID: 1, VChannel: "v1",
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: version},
-	}, nil, true)
+	}, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer r.Close()
 	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)}))

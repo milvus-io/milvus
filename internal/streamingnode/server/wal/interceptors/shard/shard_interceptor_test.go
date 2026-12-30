@@ -14,6 +14,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -487,7 +488,6 @@ func TestShardInterceptorDeleteAppliesBeforeAppend(t *testing.T) {
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
-	shardManager.EXPECT().SplitState("vchannel").Return(splitstate.State{})
 	shardManager.EXPECT().RecordDelete("vchannel", uint64(1), uint64(10), uint64(msg.EstimateSize())).Once()
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -892,7 +892,6 @@ func TestShardInterceptor(t *testing.T) {
 
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Unset()
 	shardManager.EXPECT().CheckIfCollectionExists(mock.Anything).Return(nil)
-	shardManager.EXPECT().SplitState(vchannel).Return(splitstate.State{})
 	shardManager.EXPECT().RecordDelete(vchannel, uint64(1), uint64(0), uint64(msg.EstimateSize())).Once()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
@@ -1238,25 +1237,35 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 		t.Fatal("WAL append called for stale split route")
 		return nil, nil
 	}
-	// A proxy using the read topology from before Prepare cannot write to the untagged source.
+	// Stale native writes are rejected by splitstate.ValidateAdmission (enforced in timetick).
 	for _, m := range []message.MutableMessage{insert(nil), del(nil)} {
-		_, err := interceptor.DoAppend(ctx, m, rejectAppend)
+		err := splitstate.ValidateAdmission(m, manager.SplitState(source))
 		require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	}
-	// SwitchShardSplit on source immediately fences writes on the source shard.
+	// SwitchShardSplit on source immediately fences writes on the source shard
+	// and attaches the authoritative SwitchTimeTick in ExtraAppendResult under lock.
 	activate := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(source).
 		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
 		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().WithTimeTick(16)
-	_, err = interceptor.DoAppend(ctx, activate, appendOK)
+	activateExtra := &utility.ExtraAppendResult{}
+	_, err = interceptor.DoAppend(utility.WithExtraAppendResult(ctx, activateExtra), activate, appendOK)
 	require.NoError(t, err)
 	require.EqualValues(t, 16, message.MustAsMutableSwitchShardSplitMessageV2(activate).Header().SwitchTimeTick)
-	// Redelivered SwitchShardSplit on already-fenced source preserves the original SwitchTimeTick (16).
+	gotInitial, ok := activateExtra.Extra.(*wrapperspb.UInt64Value)
+	require.True(t, ok)
+	require.EqualValues(t, 16, gotInitial.GetValue())
+	// Redelivered SwitchShardSplit on already-fenced source preserves the original SwitchTimeTick (16)
+	// in both the header and ExtraAppendResult.
 	redelivered := message.NewSwitchShardSplitMessageBuilderV2().WithVChannel(source).
 		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: []string{"p1_71v1", target}}).
 		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildMutable().WithTimeTick(20)
-	_, err = interceptor.DoAppend(ctx, redelivered, appendOK)
+	redeliverExtra := &utility.ExtraAppendResult{}
+	_, err = interceptor.DoAppend(utility.WithExtraAppendResult(ctx, redeliverExtra), redelivered, appendOK)
 	require.NoError(t, err)
 	require.EqualValues(t, 16, message.MustAsMutableSwitchShardSplitMessageV2(redelivered).Header().SwitchTimeTick)
+	gotRedeliver, ok := redeliverExtra.Extra.(*wrapperspb.UInt64Value)
+	require.True(t, ok)
+	require.EqualValues(t, 16, gotRedeliver.GetValue())
 	for _, m := range []message.MutableMessage{insert(remoteTarget), del(remoteTarget)} {
 		_, err := interceptor.DoAppend(ctx, m.WithReplicateHeader(replica), rejectAppend)
 		require.True(t, status.AsStreamingError(err).IsShardFenced())
@@ -1321,7 +1330,7 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	require.True(t, proto.Equal(retired, got.Split))
 }
 
-func TestShardBeginAndCommitTxnSplitAdmissionAndFlushSplitTarget(t *testing.T) {
+func TestShardFlushSplitTargetAdmittedInPreparingAndFenced(t *testing.T) {
 	paramtable.Init()
 	resource.InitForTest(t)
 
@@ -1330,56 +1339,6 @@ func TestShardBeginAndCommitTxnSplitAdmissionAndFlushSplitTarget(t *testing.T) {
 		t1     = "p1_81v1"
 		t2     = "p2_81v2"
 	)
-
-	var currentState splitstate.State
-	mockMgr := mock_shards.NewMockShardManager(t)
-	mockMgr.EXPECT().SplitState(source).RunAndReturn(func(string) splitstate.State {
-		return currentState
-	})
-	impl := &shardInterceptor{shardManager: mockMgr}
-	impl.initOpTable()
-
-	beginMsg := message.NewBeginTxnMessageBuilderV2().
-		WithVChannel(source).
-		WithHeader(&message.BeginTxnMessageHeader{}).
-		WithBody(&message.BeginTxnMessageBody{}).
-		MustBuildMutable()
-	commitMsg := message.NewCommitTxnMessageBuilderV2().
-		WithVChannel(source).
-		WithHeader(&message.CommitTxnMessageHeader{}).
-		WithBody(&message.CommitTxnMessageBody{}).
-		MustBuildMutable()
-
-	for _, allowed := range []streamingpb.VChannelState{
-		streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
-		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
-	} {
-		currentState = splitstate.State{VChannelState: allowed}
-		for _, m := range []message.MutableMessage{beginMsg, commitMsg} {
-			appended := false
-			_, err := impl.DoAppend(t.Context(), m, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-				appended = true
-				return rmq.NewRmqID(1), nil
-			})
-			require.NoError(t, err, allowed.String())
-			require.True(t, appended)
-		}
-	}
-
-	for _, fenced := range []streamingpb.VChannelState{
-		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
-		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
-		streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
-	} {
-		currentState = splitstate.State{VChannelState: fenced}
-		for _, m := range []message.MutableMessage{beginMsg, commitMsg} {
-			_, err := impl.DoAppend(t.Context(), m, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-				t.Fatal("txn message must not pass shard fence")
-				return nil, nil
-			})
-			require.True(t, status.AsStreamingError(err).IsShardFenced(), fenced.String())
-		}
-	}
 
 	// Verify shardInterceptor admits WAL-internal Flush carrying _st in both SPLIT_SOURCE_PREPARING and SPLIT_FENCED.
 	for _, state := range []streamingpb.VChannelState{

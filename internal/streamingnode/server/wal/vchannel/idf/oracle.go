@@ -249,6 +249,7 @@ func (s *growingStatsStore) cleanup(
 	currentDataVersion qviews.DataVersion,
 	currentGrowing map[int64]struct{},
 	splitSourceGrowingTimeTick uint64,
+	hasSplitSourceDrained bool,
 ) {
 	for segmentID, segment := range s.segments {
 		if _, ok := currentGrowing[segmentID]; ok {
@@ -256,9 +257,9 @@ func (s *growingStatsStore) cleanup(
 		}
 		if segment.sealedAt != nil && !segment.sealedAt.GT(currentDataVersion) {
 			if segment.fromSplitSource &&
-				segment.flushTimeTick > 0 &&
+				!hasSplitSourceDrained &&
 				splitSourceGrowingTimeTick < math.MaxUint64-1 &&
-				splitSourceGrowingTimeTick <= segment.flushTimeTick {
+				(segment.flushTimeTick == 0 || splitSourceGrowingTimeTick <= segment.flushTimeTick) {
 				continue
 			}
 			delete(s.segments, segmentID)
@@ -306,6 +307,8 @@ type oracleRuntime struct {
 	// Only replica snapshots can distinguish future flushes from missing seals.
 	sealCoverageKnown          bool
 	appliedSealedVersion       int64
+	splitSealCoverageKnown     bool
+	appliedSplitSealedVersion  qviews.DataVersion
 	currentStats               bm25Stats
 	currentSealed              map[int64]*datapb.StreamingNodeBM25Resource
 	currentGrowing             map[int64]struct{}
@@ -323,16 +326,6 @@ type oracleInitialSplitState struct {
 	hasDrained     bool
 	drainedVersion qviews.DataVersion
 	growingTick    uint64
-}
-
-func newOracleRuntime(
-	ctx context.Context,
-	provider *Provider,
-	walView walview.VChannelWALView,
-	initialResources []*datapb.StreamingNodeBM25Resource,
-	lazy bool,
-) (*oracleRuntime, error) {
-	return newOracleRuntimeWithSplitState(ctx, provider, walView, initialResources, lazy, oracleInitialSplitState{})
 }
 
 func newOracleRuntimeWithSplitState(
@@ -431,7 +424,7 @@ func newOracleRuntimeWithSplitState(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick)
+	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 	keep = true
 	return r, nil
 }
@@ -476,11 +469,13 @@ func (r *oracleRuntime) loadInitialGrowing(ctx context.Context, walView walview.
 		if segment.SealedAtDataVersion != nil {
 			if segStats != nil {
 				segStats.flushed = true
-				if ckpt := segment.Assignment.GetCheckpointTimeTick(); ckpt > segStats.flushTimeTick {
+				if ckpt := max(segment.Assignment.GetCheckpointTimeTick(), segment.FlushTimeTick); ckpt > segStats.flushTimeTick {
 					segStats.flushTimeTick = ckpt
 				}
 			}
 			r.growingStore.markSealed(segment.SegmentID, qviews.FromProtoDataVersion(segment.SealedAtDataVersion))
+		} else if segment.Flushed || segment.FlushTimeTick > 0 {
+			r.growingStore.markFlushedAt(segment.SegmentID, segment.FlushTimeTick)
 		}
 	}
 	for _, flushed := range walView.SegmentSnapshot.FlushedSegments {
@@ -588,7 +583,7 @@ func (r *oracleRuntime) prepareDataVersion(ctx context.Context, target qviews.Da
 		requiredStreamingVersion = max(r.currentRequiredStreamingVersion, requiredStreamingVersion)
 		r.currentRequiredStreamingVersion = requiredStreamingVersion
 		r.currentGrowing = nil
-		r.growingStore.cleanup(target, nil, r.splitSourceGrowingTimeTick)
+		r.growingStore.cleanup(target, nil, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 		r.mu.Unlock()
 		if call != nil && (!call.target.EQ(target) || call.requiredStreamingVersion < requiredStreamingVersion) {
 			call.cancel()
@@ -714,9 +709,10 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	if r.sealCoverageKnown && r.appliedSealedVersion < call.requiredStreamingVersion {
 		return merr.WrapErrServiceNotReadyMsg("BM25 shard seal sync is pending for streaming version %d", call.requiredStreamingVersion)
 	}
+	splitCovered := r.splitSealCoveredAtLocked(call.target)
 	for id, segment := range r.growingStore.segments {
 		_, sealedHere := sealed[id]
-		if segment.sealedAt == nil && (sealedHere || ((segment.fromSplitSource || !r.sealCoverageKnown) && segment.flushed)) {
+		if segment.sealedAt == nil && (sealedHere || (segment.flushed && ((segment.fromSplitSource && !splitCovered) || (!segment.fromSplitSource && !r.sealCoverageKnown)))) {
 			return merr.WrapErrServiceNotReadyMsg("BM25 segment %d final commit is pending", id)
 		}
 	}
@@ -730,8 +726,13 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	r.currentStats = stats
 	r.currentSealed = sealed
 	r.currentGrowing = growing
-	r.growingStore.cleanup(call.target, growing, r.splitSourceGrowingTimeTick)
+	r.growingStore.cleanup(call.target, growing, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 	return nil
+}
+
+func (r *oracleRuntime) splitSealCoveredAtLocked(target qviews.DataVersion) bool {
+	return (r.hasSplitSourceDrained && target.GTE(r.splitSourceDrainedVersion)) ||
+		(r.splitSealCoverageKnown && r.appliedSplitSealedVersion.GTE(target))
 }
 
 func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
@@ -767,6 +768,9 @@ func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChann
 	if event.SealedVersionCovered != nil {
 		r.applySealedVersionCovered(event.SealedVersionCovered.StreamingVersion)
 	}
+	if event.SplitSourceCovered != nil {
+		r.applySplitSourceCovered(event.SplitSourceCovered.DataVersion)
+	}
 	return nil
 }
 
@@ -774,6 +778,15 @@ func (r *oracleRuntime) applySealedVersionCovered(version int64) {
 	r.mu.Lock()
 	r.sealCoverageKnown = true
 	r.appliedSealedVersion = max(r.appliedSealedVersion, version)
+	r.mu.Unlock()
+}
+
+func (r *oracleRuntime) applySplitSourceCovered(version qviews.DataVersion) {
+	r.mu.Lock()
+	if !r.splitSealCoverageKnown || version.GT(r.appliedSplitSealedVersion) {
+		r.splitSealCoverageKnown = true
+		r.appliedSplitSealedVersion = version
+	}
 	r.mu.Unlock()
 }
 
@@ -932,13 +945,6 @@ func (r *oracleRuntime) applyLiveMessageWithSource(ctx context.Context, msg mess
 	return nil
 }
 
-func (r *oracleRuntime) applySegmentSealed(segmentID int64, sealedAt qviews.DataVersion) {
-	r.applySegmentSealedEvent(walview.SegmentSealedEvent{
-		SegmentID:           segmentID,
-		SealedAtDataVersion: sealedAt,
-	}, false)
-}
-
 func (r *oracleRuntime) applySegmentSealedEvent(ev walview.SegmentSealedEvent, eventFromSplitSource bool) {
 	if ev.SegmentID == 0 {
 		return
@@ -966,7 +972,7 @@ func (r *oracleRuntime) applySegmentSealedEvent(ev walview.SegmentSealedEvent, e
 		seg.replaySkipThrough = ev.FlushTimeTick
 	}
 	r.growingStore.markSealed(ev.SegmentID, ev.SealedAtDataVersion)
-	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick)
+	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 	r.mu.Unlock()
 }
 
@@ -977,7 +983,7 @@ func (r *oracleRuntime) advanceSplitSourceTimeTick(tick uint64) {
 	r.mu.Lock()
 	if tick > r.splitSourceGrowingTimeTick {
 		r.splitSourceGrowingTimeTick = tick
-		r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick)
+		r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 	}
 	r.mu.Unlock()
 }
@@ -1010,7 +1016,7 @@ func (r *oracleRuntime) applySplitSourceDrained(drainedAt qviews.DataVersion) {
 			}
 		}
 	}
-	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick)
+	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 	r.mu.Unlock()
 }
 
@@ -1113,9 +1119,10 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 	if r.sealCoverageKnown && r.appliedSealedVersion < diff.requiredStreamingVersion {
 		return nodescheduler.ErrDelay
 	}
+	splitCovered := r.splitSealCoveredAtLocked(diff.target)
 	for id, segment := range r.growingStore.segments {
 		_, sealed := diff.nextSealed[id]
-		if segment.sealedAt == nil && (sealed || ((segment.fromSplitSource || !r.sealCoverageKnown) && segment.flushed)) {
+		if segment.sealedAt == nil && (sealed || (segment.flushed && ((segment.fromSplitSource && !splitCovered) || (!segment.fromSplitSource && !r.sealCoverageKnown)))) {
 			return nodescheduler.ErrDelay
 		}
 	}
@@ -1141,7 +1148,7 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 	}
 	r.currentVersion, r.currentSealed, r.currentGrowing = diff.target, diff.nextSealed, nextGrowing
 	r.currentRequiredStreamingVersion = max(r.currentRequiredStreamingVersion, diff.requiredStreamingVersion)
-	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick)
+	r.growingStore.cleanup(r.currentVersion, r.currentGrowing, r.splitSourceGrowingTimeTick, r.hasSplitSourceDrained)
 	return nil
 }
 

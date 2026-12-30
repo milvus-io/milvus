@@ -51,10 +51,10 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 		{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102}},
 		{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{103}, OutputFieldIds: []int64{104}},
 	}}
-	r, err := newOracleRuntime(t.Context(), nil, walview.VChannelWALView{
+	r, err := newOracleRuntimeWithSplitState(t.Context(), nil, walview.VChannelWALView{
 		Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: schema,
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 1}},
-	}, nil, true)
+	}, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer r.Close()
 	insert := func(segmentID int64, tick uint64, both bool) message.ImmutableMessage {
@@ -90,13 +90,13 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 	require.Zero(t, r.growingStore.segments[21].stats[102].NumRow(), "removed function cannot consume new writes")
 	require.EqualValues(t, 1, r.growingStore.segments[21].stats[104].NumRow(), "unchanged function continues consuming")
 	require.True(t, proto.Equal(before, message.MustAsImmutableInsertMessageV1(raw).MustBody()))
-	recovered, err := newOracleRuntime(t.Context(), &Provider{}, walview.VChannelWALView{
+	recovered, err := newOracleRuntimeWithSplitState(t.Context(), &Provider{}, walview.VChannelWALView{
 		Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: next,
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{
 			{SegmentID: 20, PartitionID: 10, Schema: schema, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{insert(20, 10, true)}}},
 			{SegmentID: 21, PartitionID: 10, Schema: next, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{raw}}},
 		}},
-	}, nil, true)
+	}, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer recovered.Close()
 	require.EqualValues(t, 1, recovered.growingStore.segments[20].stats[102].NumRow())
@@ -125,7 +125,7 @@ func TestIDFOracleSplitSourceDrainedReplaySkipAndSchemaRefreshFilter(t *testing.
 
 	schema := fieldTestSchema(1, 102)
 	// Snapshot segment 501 has CheckpointTimeTick=25, plus an already-checkpointed tail insert at 20 (skipped) and uncheckpointed 30 (applied).
-	r, err := newOracleRuntime(ctx, &Provider{}, walview.VChannelWALView{
+	r, err := newOracleRuntimeWithSplitState(ctx, &Provider{}, walview.VChannelWALView{
 		CollectionID:   1,
 		VChannel:       "p1_1v1",
 		Schema:         schema,
@@ -152,7 +152,7 @@ func TestIDFOracleSplitSourceDrainedReplaySkipAndSchemaRefreshFilter(t *testing.
 				},
 			}},
 		},
-	}, nil, true)
+	}, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer r.Close()
 
@@ -242,7 +242,7 @@ func TestGrowingStatsMaterializesOnlyRequiredBM25(t *testing.T) {
 	}}
 	stats := bm25Stats{}
 	stats.getOrCreate(102)
-	r, err := newOracleRuntime(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema)}, nil, true)
+	r, err := newOracleRuntimeWithSplitState(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema)}, nil, true, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer r.Close()
 	require.Same(t, schema, r.schema, "oracle borrows the immutable schema")
@@ -280,7 +280,7 @@ func TestNewC3IDFOracleSplitSourceTombstonesEarlySealsAndCleanupRetention(t *tes
 	// - VisibleSegment 501 (FromSplitSource, CheckpointTimeTick=20): snapshot inserts at ts=15 (skipped) & ts=30 (applied), then replaySkipThrough raised to 35!
 	// - VisibleSegment 502 (FromSplitSource, CheckpointTimeTick=40, SealedAtDataVersion=dv3): pre-sealed visible segment.
 	// - FlushedSegments 503 (FromSplitSource, FlushTimeTick=60, SealedAtDataVersion=dv2) + unloaded partition 999.
-	r, err := newOracleRuntime(ctx, provider, walview.VChannelWALView{
+	r, err := newOracleRuntimeWithSplitState(ctx, provider, walview.VChannelWALView{
 		CollectionID:            1,
 		VChannel:                "p1_1v1",
 		PartitionIDs:            []int64{10},
@@ -328,7 +328,7 @@ func TestNewC3IDFOracleSplitSourceTombstonesEarlySealsAndCleanupRetention(t *tes
 				{SegmentID: 999, PartitionID: 99, FlushTimeTick: 60, SealedAtDataVersion: dv2, FromSplitSource: true},
 			},
 		},
-	}, []*datapb.StreamingNodeBM25Resource{mkSealedRes(503, 6)}, false)
+	}, []*datapb.StreamingNodeBM25Resource{mkSealedRes(503, 6)}, false, oracleInitialSplitState{})
 	require.NoError(t, err)
 	defer r.Close()
 

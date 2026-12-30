@@ -13,6 +13,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
@@ -24,13 +25,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/mocks/mock_kv"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
@@ -38,7 +37,9 @@ import (
 func TestAssignmentService(t *testing.T) {
 	useTestClusterPrefix(t)
 
-	resource.InitForTest()
+	catalog := mock_metastore.NewMockStreamingCoordCataLog(t)
+	catalog.EXPECT().HasActiveShardSplit(mock.Anything).Return(false, nil).Maybe()
+	resource.InitForTest(resource.OptStreamingCatalog(catalog))
 
 	broadcast.ResetBroadcaster()
 	// Set up the balancer
@@ -744,7 +745,9 @@ func TestUpdateReplicateConfigNonPrimaryBroadcastError(t *testing.T) {
 
 func TestUpdateReplicateConfigBroadcastError(t *testing.T) {
 	useTestClusterPrefix(t)
-	resource.InitForTest()
+	catalog := mock_metastore.NewMockStreamingCoordCataLog(t)
+	catalog.EXPECT().HasActiveShardSplit(mock.Anything).Return(false, nil).Maybe()
+	resource.InitForTest(resource.OptStreamingCatalog(catalog))
 
 	broadcast.ResetBroadcaster()
 	snmanager.ResetStreamingNodeManager()
@@ -1477,15 +1480,15 @@ func TestUpdateReplicateConfigurationRejectsAddMemberDuringActiveShardSplit(t *t
 	runCase := func(
 		t *testing.T,
 		currentCfg, incomingCfg *commonpb.ReplicateConfiguration,
-		setupKV func(*mock_kv.MockMetaKv),
+		setupCatalog func(*mock_metastore.MockStreamingCoordCataLog),
 		expectBroadcast bool,
 	) error {
 		t.Helper()
-		metaKV := mock_kv.NewMockMetaKv(t)
-		if setupKV != nil {
-			setupKV(metaKV)
+		catalog := mock_metastore.NewMockStreamingCoordCataLog(t)
+		if setupCatalog != nil {
+			setupCatalog(catalog)
 		}
-		resource.InitForTest(resource.OptMetaKV(metaKV))
+		resource.InitForTest(resource.OptStreamingCatalog(catalog))
 		t.Cleanup(func() { resource.InitForTest() })
 
 		broadcast.ResetBroadcaster()
@@ -1524,32 +1527,32 @@ func TestUpdateReplicateConfigurationRejectsAddMemberDuringActiveShardSplit(t *t
 	}
 
 	t.Run("standalone_to_replicated_blocked_when_split_active", func(t *testing.T) {
-		err := runCase(t, nil, twoClusterCfg, func(kv *mock_kv.MockMetaKv) {
-			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(true, nil).Once()
+		err := runCase(t, nil, twoClusterCfg, func(cat *mock_metastore.MockStreamingCoordCataLog) {
+			cat.EXPECT().HasActiveShardSplit(mock.Anything).Return(true, nil).Once()
 		}, false)
 		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 		assert.ErrorContains(t, err, "cannot add new replication target cluster while a shard split is active")
 	})
 
 	t.Run("add_new_member_blocked_when_split_active", func(t *testing.T) {
-		err := runCase(t, twoClusterCfg, threeClusterCfg, func(kv *mock_kv.MockMetaKv) {
-			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(true, nil).Once()
+		err := runCase(t, twoClusterCfg, threeClusterCfg, func(cat *mock_metastore.MockStreamingCoordCataLog) {
+			cat.EXPECT().HasActiveShardSplit(mock.Anything).Return(true, nil).Once()
 		}, false)
 		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 		assert.ErrorContains(t, err, "cannot add new replication target cluster while a shard split is active")
 	})
 
-	t.Run("add_new_member_propagates_metakv_error", func(t *testing.T) {
+	t.Run("add_new_member_propagates_catalog_error", func(t *testing.T) {
 		kvErr := errors.New("etcd unavailable")
-		err := runCase(t, twoClusterCfg, threeClusterCfg, func(kv *mock_kv.MockMetaKv) {
-			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(false, kvErr).Once()
+		err := runCase(t, twoClusterCfg, threeClusterCfg, func(cat *mock_metastore.MockStreamingCoordCataLog) {
+			cat.EXPECT().HasActiveShardSplit(mock.Anything).Return(false, kvErr).Once()
 		}, false)
 		assert.ErrorIs(t, err, kvErr)
 	})
 
 	t.Run("add_new_member_allowed_when_no_split_active", func(t *testing.T) {
-		err := runCase(t, twoClusterCfg, threeClusterCfg, func(kv *mock_kv.MockMetaKv) {
-			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(false, nil).Once()
+		err := runCase(t, twoClusterCfg, threeClusterCfg, func(cat *mock_metastore.MockStreamingCoordCataLog) {
+			cat.EXPECT().HasActiveShardSplit(mock.Anything).Return(false, nil).Once()
 		}, true)
 		assert.NoError(t, err)
 	})

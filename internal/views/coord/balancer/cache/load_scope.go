@@ -58,9 +58,7 @@ func (c *CollectionEntry) refreshLoadRows() {
 			}
 		}
 		c.loadedShardRows[shard.VChannel] = rows
-		if !c.data.IsStandbyShadowShard(shard) {
-			c.loadedRows += rows
-		}
+		c.loadedRows += rows
 	}
 }
 

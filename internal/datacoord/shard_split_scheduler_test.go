@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -131,11 +132,15 @@ func TestShardSplitDiscoveryCandidates(t *testing.T) {
 	put(5, first, commonpb.SegmentState_Growing, datapb.SegmentLevel_L1, 4, 2)
 	put(6, second, commonpb.SegmentState_Flushed, datapb.SegmentLevel_L1, 1, 1)
 	require.Equal(t, first, s.hotShard(t.Context(), c))
-	image, err := splitRoutingImage(splitBaseImage(c), task, datapb.ShardSplitTaskState_ShardSplitSwitching)
+	pair := [2]string{task.TargetVchannels[0], task.TargetVchannels[1]}
+	vcs, _, infos, mod, _, err := routing.ApplyPrepare(c.VChannelNames, c.PChannelNames, c.ShardInfos, c.ShardModulus, task.SourceVchannel, pair)
+	require.NoError(t, err)
+	infos, _, err = routing.ApplySwitch(vcs, infos, mod, task.SourceVchannel, pair)
 	require.NoError(t, err)
 	activated := *c
-	activated.VChannelNames = image.VirtualChannelNames
-	activated.ShardInfos = image.ShardInfos
+	activated.VChannelNames = vcs
+	activated.ShardInfos = infos
+	activated.ShardModulus = mod
 	require.Equal(t, second, s.hotShard(t.Context(), &activated))
 }
 
@@ -229,7 +234,7 @@ func TestShardSplitAutomaticScheduling(t *testing.T) {
 	s.meta.Segments.SetSegment(50, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 50, CollectionID: task.CollectionId, InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 10, NumOfRows: 10}))
 	dropping := &meta.CollectionInfo{ID: 32, Schema: readinessVectorSchema(), State: etcdpb.CollectionState_CollectionDropping, VChannelNames: []string{"p4_32v0"}, PChannelNames: []string{"p4"}}
 	s.meta.AddCollection(dropping)
-	other, err := newSplitTask(22, dropping.ID, dropping.VChannelNames[0], []string{"p5_32v1", "p6_32v2"}, splitBaseImage(dropping))
+	other, err := newSplitTask(22, dropping.ID, dropping.VChannelNames[0], []string{"p5_32v1", "p6_32v2"}, dropping)
 	require.NoError(t, err)
 	other.CollectionDropping = true
 	require.NoError(t, s.meta.SaveShardSplitTask(t.Context(), nil, other))
@@ -298,7 +303,7 @@ func TestShardSplitAutomaticScheduling(t *testing.T) {
 	require.Never(t, func() bool { return broadcasts.Load() > 2 }, 1100*time.Millisecond, 50*time.Millisecond)
 	require.Zero(t, standbyAdmissions.Load())
 	require.EqualValues(t, 2, placementCalls.Load())
-	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPlanning, activeSplitTask(t, s, dropping.ID).GetState())
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPreparing, activeSplitTask(t, s, dropping.ID).GetState())
 }
 
 func TestShardSplitPrewarmingChecksPeersAndImportsBeforeSwitching(t *testing.T) {
@@ -413,7 +418,7 @@ func TestShardSplitActivationAndDrainRetries(t *testing.T) {
 	guard := splitBroadcastFunc(func(ctx context.Context, msg message.BroadcastMutableMessage) (*streamtypes.BroadcastAppendResult, error) {
 		activate := message.MustAsBroadcastSwitchShardSplitMessageV2(msg)
 		activateCalls++
-		return nil, s.ObserveShardSplitAck(ctx, activate, 11)
+		return nil, s.ObserveShardSplitAck(ctx, activate, 10, 11)
 	})
 	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(guard, nil).Build()
 	defer lock.UnPatch()

@@ -93,25 +93,30 @@ func (m *dataViewManager) syncQuarantinedStateLocked(ctx context.Context, state 
 	if state.latest != nil {
 		stats = state.latest.stats
 	}
+	if stats == nil {
+		stats = make(map[int64]SegmentStats)
+	}
 	sort.Slice(views, func(i, j int) bool {
 		return compareDataVersion(views[i].GetDataVersion(), views[j].GetDataVersion()) < 0
 	})
+	advanced := false
 	for _, v := range views {
-		key := protoVersionToStruct(v.GetDataVersion())
+		persisted := canonicalDataViewClone(v)
+		key := protoVersionToStruct(persisted.GetDataVersion())
 		if state.versions[key] != nil {
 			continue
 		}
-		if err := m.persistMemoryLockedWithStats(state, v, stats); err != nil {
-			return err
+		entry := newVersionEntry(persisted)
+		entry.stats = stats
+		state.putVersionLocked(entry)
+		if state.latest == nil || compareDataVersion(entry.view.GetDataVersion(), state.latest.view.GetDataVersion()) > 0 {
+			state.latest = entry
+			advanced = true
 		}
 	}
-	if len(views) > 0 {
-		highest := protoVersionToStruct(views[len(views)-1].GetDataVersion())
-		if entry := state.versions[highest]; entry != nil && (state.latest == nil || compareDataVersion(entry.view.GetDataVersion(), state.latest.view.GetDataVersion()) > 0) {
-			state.latest = entry
-			m.publishDataViewLocked(state)
-			state.changed.NotifyAll()
-		}
+	if advanced {
+		m.publishDataViewLocked(state)
+		state.changed.NotifyAll()
 	}
 	state.needCatalogSync = false
 	return nil

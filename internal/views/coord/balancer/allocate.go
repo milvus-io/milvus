@@ -68,9 +68,7 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	var parentOriginal map[int64]int64
 	if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" {
 		parentID := qviews.ShardID{ReplicaID: shardID.ReplicaID, VChannel: parentVC}
-		if planned := p.plannedAssignments[parentID]; planned != nil {
-			parentOriginal = planned
-		} else if current := currentSegmentNodes(p, parentID); current != nil {
+		if current := currentSegmentNodes(p, parentID); current != nil {
 			parentOriginal = current
 		} else if stats := p.GetShardStats(parentID); stats != nil && stats.UpPlacement != nil {
 			parentOriginal = stats.UpPlacement.Assignments
@@ -114,7 +112,7 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 						best = i
 					}
 				}
-				node := ctx.mustDestination(segment, gains, best, desired.CollectionID, shardID.ReplicaID, vchannelHash)
+				node := ctx.mustDestination(gains, best, desired.CollectionID, shardID.ReplicaID, vchannelHash)
 				ctx.assign([]*SegmentDataView{segment}, node)
 				continue
 			}
@@ -151,64 +149,38 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 		ctx.optimize(entries)
 		after := ctx.score()
 		if after.global > before.global+scoreEpsilon || before.energy(ctx.config)-after.energy(ctx.config)-ctx.migrationCost(baseline) <= ctx.config.MinScoreGain {
-			clear(ctx.assignments)
+			ctx.assignments = baseline
 			clear(ctx.rows)
-			clear(ctx.sharedRows)
 			clear(ctx.counts)
 			ctx.opened = 0
-			for i, segment := range entries {
-				ctx.assign(entries[i:i+1], baseline[segment.SegmentID])
+			for _, segment := range entries {
+				node := baseline[segment.SegmentID]
+				ctx.rows[node] += segment.LogicalSize
+				if ctx.counts[node] == 0 {
+					ctx.opened++
+				}
+				ctx.counts[node]++
 			}
 		}
 	}
-	physRows := ctx.rows
-	if len(ctx.sharedRows) > 0 {
-		physRows = make(map[int64]int64, len(ctx.rows))
-		for node, count := range ctx.rows {
-			if net := count - ctx.sharedRows[node]; net > 0 {
-				physRows[node] = net
-			}
-		}
-	}
-	return &allocationResult{collectionID: desired.CollectionID, shard: shard, entries: entries, assignments: ctx.assignments, rowsByNode: physRows}
-}
-
-func (ctx *allocationContext) marginalPhysicalSize(segment *SegmentDataView, node int64) int64 {
-	if segment == nil || ctx.sharedOnNode[segment.SegmentID][node] {
-		return 0
-	}
-	return segment.LogicalSize
+	return &allocationResult{collectionID: desired.CollectionID, shard: shard, entries: entries, assignments: ctx.assignments, rowsByNode: ctx.rows}
 }
 
 // Keep the band anchored at the true maximum even if a lower gain wins a tie.
-func (ctx *allocationContext) mustDestination(segment *SegmentDataView, gains []float64, maxIndex int, collectionID, replicaID int64, vchannelHash uint64) int64 {
+func (ctx *allocationContext) mustDestination(gains []float64, maxIndex int, collectionID, replicaID int64, vchannelHash uint64) int64 {
 	best := ctx.nodes[maxIndex]
 	for i, node := range ctx.nodes {
 		if i == maxIndex || gains[maxIndex]-gains[i] > scoreEpsilon {
 			continue
 		}
 		if ctx.config.ResourceGroupWeight > 0 {
-			marginal := ctx.marginalPhysicalSize(segment, node)
-			bestMarginal := ctx.marginalPhysicalSize(segment, best)
-			load := ctx.base[node] + ctx.rows[node] - ctx.sharedRows[node] + marginal
-			bestLoad := ctx.base[best] + ctx.rows[best] - ctx.sharedRows[best] + bestMarginal
+			load, bestLoad := ctx.base[node]+ctx.rows[node], ctx.base[best]+ctx.rows[best]
 			if load != bestLoad {
 				if load < bestLoad {
 					best = node
 				}
 				continue
 			}
-			if marginal != bestMarginal {
-				if marginal < bestMarginal {
-					best = node
-				}
-				continue
-			}
-		} else if segment != nil && ctx.sharedOnNode[segment.SegmentID][node] != ctx.sharedOnNode[segment.SegmentID][best] {
-			if ctx.sharedOnNode[segment.SegmentID][node] {
-				best = node
-			}
-			continue
 		}
 		tie := allocTie(collectionID, replicaID, vchannelHash, node)
 		bestTie := allocTie(collectionID, replicaID, vchannelHash, best)

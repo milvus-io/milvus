@@ -130,7 +130,7 @@ func TestRetainedMVCCRetireSplitSourceFreesVChannelEntry(t *testing.T) {
 	cm := NewMVCCManager(100)
 	cm.ApplyRecoveryBarrier("src", 100)
 	cm.UpdateMVCC(createQueryTestMessage(t, 140, "src", message.MessageTypeInsert, false, true))
-	require.EqualValues(t, 140, cm.LastVChannelWrite("src"))
+	require.EqualValues(t, 140, cm.GetMVCCOfVChannel("src").Timetick)
 
 	sw := message.NewSwitchShardSplitMessageBuilderV2().
 		WithVChannel("src").

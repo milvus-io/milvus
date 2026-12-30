@@ -901,6 +901,12 @@ func TestSwitchShardSplitRequiresAllAcknowledgments(t *testing.T) {
 	control := funcutil.GetControlChannel("test")
 	channels := []string{"s", "a", "b", control}
 	msg := message.MustAsBroadcastSwitchShardSplitMessageV2(message.NewSwitchShardSplitMessageBuilderV2().WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SwitchTimeTick: 10, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}).WithBody(&message.SwitchShardSplitMessageBody{}).WithBroadcast(channels).MustBuildBroadcast())
+	mt := &MetaTable{
+		collID2Meta: map[int64]*model.Collection{
+			1: {CollectionID: 1, DBID: 1, Name: "c1", State: pb.CollectionState_CollectionCreated},
+		},
+	}
+	callback := &DDLCallback{Core: &Core{meta: mt, splitCoordinator: &switchAckRecorder{}}}
 	for _, missing := range channels {
 		acks := map[string]*message.AppendResult{}
 		for _, ch := range channels {
@@ -908,12 +914,10 @@ func TestSwitchShardSplitRequiresAllAcknowledgments(t *testing.T) {
 				acks[ch] = &message.AppendResult{TimeTick: 20}
 			}
 		}
-		callback := &DDLCallback{Core: &Core{}}
 		err := callback.switchShardSplitV2AckCallback(t.Context(), message.BroadcastResultSwitchShardSplitMessageV2{Message: msg, Results: acks})
 		require.ErrorContains(t, err, "ACK")
 	}
 	// Target tick <= source switch tick must be rejected.
-	callback := &DDLCallback{Core: &Core{}}
 	err := callback.switchShardSplitV2AckCallback(t.Context(), message.BroadcastResultSwitchShardSplitMessageV2{
 		Message: msg,
 		Results: map[string]*message.AppendResult{

@@ -21,9 +21,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestDataViewSplitSourceRetentionAndDrainingFlush(t *testing.T) {
@@ -164,8 +166,26 @@ func TestDataViewQuarantineSyncsCommittedViewBeforeConcurrentFlush(t *testing.T)
 	require.NoError(t, catalog.Update(ctx, metastore.SaveDataView(next)))
 	quarantine()
 
-	// Concurrent PrepareFlush must reload the post-switch view from catalog before mutating,
-	// remapping draining source segment 88 onto target "a" instead of resurrecting "s".
+	// Subscribe to state.changed before quarantine sync triggers; A-H3 ensures
+	// syncQuarantinedStateLocked fires NotifyAll once after inserting missing
+	// catalog versions so waiters are never stranded.
+	state := m.states[7]
+	state.mu.Lock()
+	beforeChanged := state.changed.Listen(syncutil.VersionedListenAtLatest)
+	state.mu.Unlock()
+
+	latestRef, err := m.Latest(ctx, 7)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(next.GetDataVersion(), latestRef.Version()))
+	latestRef.Deref()
+	select {
+	case <-beforeChanged.WaitChan():
+	default:
+		t.Fatal("expected state.changed notification after quarantine catalog sync")
+	}
+
+	// Concurrent PrepareFlush sees the synced post-switch view and remaps draining
+	// source segment 88 onto target "a" instead of resurrecting "s".
 	flushed, commitFlush, abortFlush, err := m.PrepareFlush(ctx, FlushDataViewEvent{
 		CollectionID:           7,
 		GrowingTransformStarts: map[string]uint64{"s": 35},

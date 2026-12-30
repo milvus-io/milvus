@@ -61,8 +61,30 @@ type VChannelWALView struct {
 	WriteSchema *schemapb.CollectionSchema
 
 	SegmentSnapshot                VisibleSegmentSnapshot
+	ParentTransformReplay          *ParentTransformReplay
 	TransformLogStream             wal.TransformLogStream
 	DeleteReplayStartAfterTimeTick uint64
+	SplitSwitchTimeTick            uint64
+	SkipTargetTransformReplay      bool
+}
+
+// ParentTransformReplay describes a bounded pre-switch TransformLog range on a
+// split-source parent VChannel to drain before target VChannel delete replay.
+type ParentTransformReplay struct {
+	Stream             wal.TransformLogStream
+	VChannel           string
+	StartAfterTimeTick uint64
+	EndTimeTick        uint64
+}
+
+// CloseTransformStreams closes any attached parent and target TransformLog streams.
+func (v VChannelWALView) CloseTransformStreams() {
+	if v.ParentTransformReplay != nil && v.ParentTransformReplay.Stream != nil {
+		_ = v.ParentTransformReplay.Stream.Close()
+	}
+	if v.TransformLogStream != nil {
+		_ = v.TransformLogStream.Close()
+	}
 }
 
 // Capture registers a consumer against the requested snapshot, if available.
@@ -93,6 +115,8 @@ type VisibleSegment struct {
 	Assignment          *streamingpb.SegmentAssignmentMeta
 	SealedAtDataVersion *viewpb.DataVersion
 	FromSplitSource     bool
+	Flushed             bool
+	FlushTimeTick       uint64
 
 	Data SegmentSnapshotData
 }
@@ -121,9 +145,17 @@ type VChannelResourceEvent struct {
 	Message              message.ImmutableMessage
 	SegmentSealed        *SegmentSealedEvent
 	SealedVersionCovered *SealedVersionCoveredEvent
+	SplitSourceCovered   *SplitSourceCoveredEvent
 	QueryBarrier         *QueryBarrierEvent
 	SplitSourceDrained   *SplitSourceDrainedEvent
 	FromSplitSource      bool
+}
+
+// SplitSourceCoveredEvent proves that all catalog-confirmed split-source
+// SegmentSealed events for this shard through DataVersion have been enqueued
+// before it.
+type SplitSourceCoveredEvent struct {
+	DataVersion qviews.DataVersion
 }
 
 // SplitSourceDrainedEvent reports a post-drain DataVersion at or before which

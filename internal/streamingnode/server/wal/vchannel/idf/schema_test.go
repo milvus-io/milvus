@@ -376,8 +376,8 @@ func TestActiveBindingFastPath(t *testing.T) {
 		t.Run(fmt.Sprintf("bm25=%t", bm25), func(t *testing.T) {
 			r := &Runtime{provider: &Provider{}}
 			defer r.Close()
-			build := mockey.Mock((*Provider).buildOracle).To(func(p *Provider, ctx context.Context, v walview.VChannelWALView, _ bool) (*oracleRuntime, error) {
-				return newOracleRuntime(ctx, p, v, nil, true)
+			build := mockey.Mock((*Provider).buildOracleWithSplitState).To(func(p *Provider, ctx context.Context, v walview.VChannelWALView, _ bool, _ oracleInitialSplitState) (*oracleRuntime, error) {
+				return newOracleRuntimeWithSplitState(ctx, p, v, nil, true, oracleInitialSplitState{})
 			}).Build()
 			defer build.UnPatch()
 			info := queryresource.NewFutureLoadInfoProvider(syncutil.NewFuture[types.MixCoordClient]())
@@ -475,12 +475,12 @@ func TestBindingRetryBeforeOraclePublication(t *testing.T) {
 	r := &Runtime{provider: &Provider{}}
 	defer r.Close()
 	attempts := 0
-	defer mockey.Mock((*Provider).buildOracle).To(func(p *Provider, ctx context.Context, v walview.VChannelWALView, _ bool) (*oracleRuntime, error) {
+	defer mockey.Mock((*Provider).buildOracleWithSplitState).To(func(p *Provider, ctx context.Context, v walview.VChannelWALView, _ bool, _ oracleInitialSplitState) (*oracleRuntime, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, nodescheduler.ErrDelay
 		}
-		return newOracleRuntime(ctx, p, v, nil, true)
+		return newOracleRuntimeWithSplitState(ctx, p, v, nil, true, oracleInitialSplitState{})
 	}).Build().UnPatch()
 	view := walview.VChannelWALView{CollectionID: 72192, VChannel: "v", Schema: fieldTestSchema(1, 102), LoadInfoVersion: 7}
 	view.SegmentSnapshot.DataVersion = qviews.DataVersion{StreamingVersion: 10}

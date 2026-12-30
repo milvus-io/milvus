@@ -19,7 +19,6 @@ package compaction
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -732,11 +731,8 @@ func checkSplitCompactionAdmission(m *meta.Meta, active *datapb.ShardSplitTaskIn
 	if tag != nil && (active.GetTaskId() != tag.GetTaskId() || active.GetCollectionDropping() || t.GetChannel() != tag.GetSourceVchannel()) {
 		return merr.WrapErrCompactionPlanConflict("shard split has ended or changed")
 	}
-	if active != nil && t.GetType() == datapb.CompactionType_Level0DeleteCompaction && tag == nil &&
-		slices.Contains(active.GetTargetVchannels(), t.GetChannel()) &&
-		active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching &&
-		active.GetState() < datapb.ShardSplitTaskState_ShardSplitRetiringSource {
-		return merr.WrapErrCompactionPlanConflict("split target is draining inherited source segments; ordinary L0 compaction is deferred")
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && tag == nil && meta.IsSplitOrdinaryL0Blocked(active, t.GetChannel()) {
+		return merr.WrapErrCompactionPlanConflict("shard %s is blocked for ordinary L0 compaction during shard split", t.GetChannel())
 	}
 	if active == nil || active.GetSourceVchannel() != t.GetChannel() {
 		return nil
@@ -757,10 +753,7 @@ func checkSplitCompactionAdmission(m *meta.Meta, active *datapb.ShardSplitTaskIn
 			}
 			return merr.WrapErrCompactionPlanConflict("obsolete shard split L0 round")
 		}
-		if active.GetState() < datapb.ShardSplitTaskState_ShardSplitSwitching {
-			return nil
-		}
-		return merr.WrapErrCompactionPlanConflict("split source is fenced for ordinary L0 compaction")
+		return nil
 	}
 	// Across the entire split lifecycle (Preparing..RetiringSource), disable
 	// automatic ordinary compaction on source S except initial SortCompaction

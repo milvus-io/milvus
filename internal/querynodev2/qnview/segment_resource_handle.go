@@ -69,13 +69,13 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 		m.mu.Unlock()
 		return nil, viewerror.NewViewNotFound("query view %s is not found", key.String())
 	}
-	if v.failed || qviews.IsStandbySplitViewMeta(v.req.Meta) {
+	if v.failed {
 		m.mu.Unlock()
-		return nil, viewerror.NewViewInvalidated("query view %s is unavailable for queries", key.String())
+		return nil, viewerror.NewViewInvalidated("query view %s resource preparation failed", key.String())
 	}
 	ids := segmentPartitionMap(view)
 	for id := range ids {
-		if b := v.bindings[id]; b == nil || !b.reported {
+		if b := v.bindings[id]; b == nil || b.prepared == nil {
 			m.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s segment %d is not ready", key.String(), id)
 		}

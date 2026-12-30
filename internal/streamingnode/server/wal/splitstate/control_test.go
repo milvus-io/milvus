@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -146,4 +147,125 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 	require.EqualValues(t, 4, genesis.Header().GetCollectionId())
 	require.Equal(t, []int64{100}, genesis.Header().GetPartitionIds())
 	require.Equal(t, "c", genesis.MustBody().GetCollectionSchema().GetName())
+}
+
+func TestValidateAdmission(t *testing.T) {
+	const (
+		src = "p0_10v0"
+		t1  = "p1_10v1"
+		t2  = "p2_10v2"
+	)
+	splitMeta := &streamingpb.VChannelSplitState{
+		SplitTaskId:     42,
+		SourceVchannel:  src,
+		TargetVchannels: []string{t1, t2},
+	}
+	normal := State{}
+	preparingSrc := State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: splitMeta}
+	preparingTgt := State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: splitMeta}
+	fencedSrc := State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED, Split: splitMeta}
+	retiredSrc := State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, Split: splitMeta}
+	fencedStates := []State{preparingTgt, fencedSrc, retiredSrc}
+
+	localTag := &message.SplitTarget{Ordinal: 0, Vchannel: t1}
+	remoteTag := &message.SplitTarget{Ordinal: 0, Vchannel: "remote_10v1"}
+	replHdr := &message.ReplicateHeader{
+		ClusterID:              "primary",
+		MessageID:              walimplstest.NewTestMessageID(1),
+		LastConfirmedMessageID: walimplstest.NewTestMessageID(1),
+		TimeTick:               10,
+		VChannel:               "remote_10v0",
+	}
+
+	buildDML := func(st *message.SplitTarget, replicated bool) []message.MutableMessage {
+		insV1 := message.NewInsertMessageBuilderV1().WithVChannel(src).
+			WithHeader(&message.InsertMessageHeader{CollectionId: 10}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 10})
+		insV2 := message.NewInsertMessageBuilderV2().WithVChannel(src).
+			WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10}).
+			WithBody(&message.InsertMessageBody{})
+		upsert := message.NewUpsertMessageBuilderV2().WithVChannel(src).
+			WithHeader(&message.UpsertMessageHeader{CollectionId: 10}).
+			WithBody(&message.UpsertMessageBody{})
+		del := message.NewDeleteMessageBuilderV1().WithVChannel(src).
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 10}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 10})
+		if st != nil {
+			insV1 = insV1.WithSplitTarget(st)
+			insV2 = insV2.WithSplitTarget(st)
+			upsert = upsert.WithSplitTarget(st)
+			del = del.WithSplitTarget(st)
+		}
+		msgs := []message.MutableMessage{insV1.MustBuildMutable(), insV2.MustBuildMutable(), upsert.MustBuildMutable(), del.MustBuildMutable()}
+		if replicated {
+			for i := range msgs {
+				msgs[i] = msgs[i].WithReplicateHeader(replHdr)
+			}
+		}
+		return msgs
+	}
+
+	for _, m := range buildDML(nil, false) {
+		require.NoError(t, ValidateAdmission(m, normal))
+		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingSrc)).IsRoutingStale())
+		for _, f := range fencedStates {
+			require.True(t, status.AsStreamingError(ValidateAdmission(m, f)).IsShardFenced())
+		}
+	}
+	for _, m := range buildDML(localTag, false) {
+		require.True(t, status.AsStreamingError(ValidateAdmission(m, normal)).IsRoutingStale())
+		require.NoError(t, ValidateAdmission(m, preparingSrc))
+		for _, f := range fencedStates {
+			require.True(t, status.AsStreamingError(ValidateAdmission(m, f)).IsShardFenced())
+		}
+	}
+	for _, m := range buildDML(remoteTag, false) {
+		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingSrc)).IsRoutingStale())
+	}
+	for _, m := range buildDML(remoteTag, true) {
+		require.NoError(t, ValidateAdmission(m, preparingSrc))
+		require.True(t, status.AsStreamingError(ValidateAdmission(m, fencedSrc)).IsShardFenced())
+	}
+
+	buildUpdate := func(st *message.SplitTarget) message.MutableMessage {
+		b := message.NewUpdateMessageBuilderV2().WithVChannel(src).
+			WithHeader(&message.UpdateMessageHeader{CollectionId: 10}).
+			WithBody(&message.UpdateMessageBody{})
+		if st != nil {
+			b = b.WithSplitTarget(st)
+		}
+		return b.MustBuildMutable()
+	}
+	require.NoError(t, ValidateAdmission(buildUpdate(nil), normal))
+	require.True(t, status.AsStreamingError(ValidateAdmission(buildUpdate(localTag), normal)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(ValidateAdmission(buildUpdate(nil), preparingSrc)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(ValidateAdmission(buildUpdate(localTag), preparingSrc)).IsRoutingStale())
+	for _, f := range fencedStates {
+		require.True(t, status.AsStreamingError(ValidateAdmission(buildUpdate(nil), f)).IsShardFenced())
+		require.True(t, status.AsStreamingError(ValidateAdmission(buildUpdate(localTag), f)).IsShardFenced())
+	}
+
+	txnAndCreate := []message.MutableMessage{
+		message.NewCreateSegmentMessageBuilderV2().WithVChannel(src).WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 10}).WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable(),
+		message.NewBeginTxnMessageBuilderV2().WithVChannel(src).WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable(),
+		message.NewCommitTxnMessageBuilderV2().WithVChannel(src).WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable(),
+	}
+	for _, m := range txnAndCreate {
+		require.NoError(t, ValidateAdmission(m, normal))
+		require.NoError(t, ValidateAdmission(m, preparingSrc))
+		for _, f := range fencedStates {
+			require.True(t, status.AsStreamingError(ValidateAdmission(m, f)).IsShardFenced())
+		}
+	}
+
+	// ManualFlush and WAL-internal Flush remain admissible in all split states.
+	alwaysAdmitted := []message.MutableMessage{
+		message.NewManualFlushMessageBuilderV2().WithVChannel(src).WithHeader(&message.ManualFlushMessageHeader{CollectionId: 10}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable(),
+		message.NewFlushMessageBuilderV2().WithVChannel(src).WithSplitTarget(localTag).WithHeader(&message.FlushMessageHeader{CollectionId: 10}).WithBody(&message.FlushMessageBody{}).MustBuildMutable(),
+	}
+	for _, m := range alwaysAdmitted {
+		for _, st := range []State{normal, preparingSrc, preparingTgt, fencedSrc, retiredSrc} {
+			require.NoError(t, ValidateAdmission(m, st), st.VChannelState.String())
+		}
+	}
 }

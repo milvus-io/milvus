@@ -84,7 +84,7 @@ func TestSealedCutoverPreservesAlreadyAcquiredHandles(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, held, 1)
 	segment.markFlushed(50)
-	runtime.markSegmentSealed(10, current)
+	runtime.markSegmentSealedWithMeta(10, current, 0, false)
 	require.False(t, runtime.MayHaveVisibleGrowingSegments(current, 50, 50, nil))
 	handles, err := runtime.AcquireGrowingSegmentHandles(context.Background(), current, nil)
 	require.NoError(t, err)
@@ -114,7 +114,7 @@ func TestPendingSealBufferedAcrossPartitionScopedLoad(t *testing.T) {
 
 	sealedAt := qviews.DataVersion{StreamingVersion: 3}
 	// Early seal notification arrives before CreateSegment(segID=77, partID=100).
-	runtime.markSegmentSealed(77, sealedAt)
+	runtime.markSegmentSealedWithMeta(77, sealedAt, 0, false)
 	require.Empty(t, runtime.SegmentIDs(), "must not fabricate placeholder segment with partitionID 0")
 
 	// When CreateSegment(77, 100) arrives, the buffered seal must be applied immediately.

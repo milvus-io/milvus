@@ -112,9 +112,10 @@ func (c *CollectionInfo) DDLChannels() []string {
 	}
 	live := make([]string, 0, len(c.VChannelNames))
 	for i, ch := range c.VChannelNames {
-		if c.ShardInfos[i].GetState() != etcdpb.ShardState_ShardRetired {
-			live = append(live, ch)
+		if i < len(c.ShardInfos) && c.ShardInfos[i].GetState() == etcdpb.ShardState_ShardRetired {
+			continue
 		}
+		live = append(live, ch)
 	}
 	return live
 }

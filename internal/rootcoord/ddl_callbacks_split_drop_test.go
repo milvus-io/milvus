@@ -149,6 +149,7 @@ type switchAckRecorder struct {
 	SplitCoordinator
 	persistedSwitchTick uint64
 	resolveErr          error
+	observedSwitchTick  uint64
 	observedTick        uint64
 }
 
@@ -156,7 +157,8 @@ func (r *switchAckRecorder) ResolveShardSplitSwitchTimeTick(_ context.Context, _
 	return r.persistedSwitchTick, r.resolveErr
 }
 
-func (r *switchAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage, tick uint64) error {
+func (r *switchAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage, switchTick, tick uint64) error {
+	r.observedSwitchTick = switchTick
 	r.observedTick = tick
 	return nil
 }
@@ -220,6 +222,7 @@ func TestSwitchShardSplitAckResolvesPersistedSwitchTimeTickWithoutExtra(t *testi
 	rec.resolveErr = nil
 
 	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, ackRes))
+	require.EqualValues(t, 500, rec.observedSwitchTick)
 	require.EqualValues(t, 510, rec.observedTick)
 
 	updated, err := core.meta.GetCollectionByIDWithMaxTs(ctx, viewTestCollID)
@@ -306,6 +309,8 @@ func TestSplitRoutingGeneralCntGetPChannelInfoAndSwitchAckEdgeCases(t *testing.T
 		Results: replRes.Results,
 	}
 	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, primaryRes))
+	require.EqualValues(t, 500, rec.observedSwitchTick)
+	require.EqualValues(t, 510, rec.observedTick)
 	require.Equal(t, partCount*2, mt.GetGeneralCount(ctx))
 	// Idempotent Switch replay with zero header SwitchTimeTick falls back to Results[src].TimeTick on primary
 	// without double-incrementing generalCnt.
@@ -329,6 +334,8 @@ func TestSplitRoutingGeneralCntGetPChannelInfoAndSwitchAckEdgeCases(t *testing.T
 			ctrl: {TimeTick: 525},
 		},
 	}))
+	require.EqualValues(t, 505, rec.observedSwitchTick)
+	require.EqualValues(t, 510, rec.observedTick)
 	require.Equal(t, partCount*2, mt.GetGeneralCount(ctx))
 
 	// Retire sets src to ShardRetired: generalCnt stays partCount*2, and GetPChannelInfo("p0") skips retired src!

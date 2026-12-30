@@ -24,7 +24,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,7 +143,6 @@ func TestSplitPreconditionRequiresEachStandbyAndTheExactTask(t *testing.T) {
 	get := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) { return current, nil }).Build()
 	defer get.UnPatch()
 	s := &Server{}
-	t.Cleanup(s.closeSplitPeerClients)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
 	ready, err := s.CheckShardSplitSecondaries(t.Context(), task)
 	require.NoError(t, err)
@@ -221,7 +219,6 @@ func TestSplitPreconditionContinuesAcrossMidSplitSwitchOverAndSecondaryDetach(t 
 		CrossClusterTopology: []*commonpb.CrossClusterTopology{{SourceClusterId: "peerA", TargetClusterId: local}},
 	}
 	s := &Server{}
-	t.Cleanup(s.closeSplitPeerClients)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0", State: datapb.ShardSplitTaskState_ShardSplitPrewarming}
 	ready, err := s.CheckShardSplitSecondaries(ctx, task)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
@@ -371,7 +368,6 @@ func TestSplitPeerProbeRequiresAnAuthenticatedSuccessfulMetricsRPC(t *testing.T)
 	config := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
 	defer config.UnPatch()
 	s := &Server{}
-	t.Cleanup(s.closeSplitPeerClients)
 	v, err := s.ShardSplitTopology(t.Context())
 	require.NoError(t, err)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p_31v0"}
@@ -625,12 +621,12 @@ func TestStandbySplitReadinessGuardsCompactionHooksAndImports(t *testing.T) {
 	require.True(t, proof.PrewarmReady)
 }
 
-func TestSplitPeerClientPoolReuseEvictionAndCausePreservation(t *testing.T) {
+func TestSplitPeerShortLivedProbePreservesCauseAndClosesClient(t *testing.T) {
 	ctx := t.Context()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	var ready atomic.Bool
-	var failRPC atomic.Bool
+	var failDial atomic.Bool
 	var authStatusFail atomic.Bool
 	srv := grpc.NewServer()
 	milvuspb.RegisterMilvusServiceServer(srv, &splitPeerEndpoint{
@@ -669,42 +665,38 @@ func TestSplitPeerClientPoolReuseEvictionAndCausePreservation(t *testing.T) {
 	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
 	defer topoPatch.UnPatch()
 
-	var dialCount atomic.Int32
+	var opened []*milvusclient.Client
 	var origNewPeer func(context.Context, *commonpb.MilvusCluster) (*milvusclient.Client, error)
 	dialPatch := mockey.Mock(cluster.NewPeerClient).Origin(&origNewPeer).To(func(c context.Context, m *commonpb.MilvusCluster) (*milvusclient.Client, error) {
-		dialCount.Add(1)
-		if failRPC.Load() {
+		if failDial.Load() {
 			return nil, merr.ErrPrivilegeNotPermitted
 		}
-		return origNewPeer(c, m)
+		cli, err := origNewPeer(c, m)
+		if err == nil {
+			opened = append(opened, cli)
+		}
+		return cli, err
 	}).Build()
 	defer dialPatch.UnPatch()
 
 	s := &Server{}
-	t.Cleanup(s.closeSplitPeerClients)
 	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
 	v, err := shardSplitTopologyVersion(cfg)
 	require.NoError(t, err)
 
-	// Repeated polls while standby is still prewarming or returns application Status ErrServiceNotReady
-	// reuse the single cached client without evicting or redialing.
+	// Standby not ready returns ErrServiceNotReady and closes the short-lived peer client.
 	ok, err := s.CheckShardSplitSecondaries(ctx, task)
 	require.False(t, ok)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	ready.Store(true)
-	ok, err = s.CheckShardSplitSecondaries(ctx, task)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, int32(1), dialCount.Load())
 
-	// Rotating token replaces the cached client cleanly.
+	// Once ready, probe succeeds and rotates cleanly with updated token.
+	ready.Store(true)
 	conn.Token = "tok-2"
 	ok, err = s.CheckShardSplitSecondaries(ctx, task)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, int32(2), dialCount.Load())
 
-	// Application-level auth status (rpcErr == nil, ErrPrivilegeNotAuthenticated) evicts cached client and redials.
+	// Application-level auth status preserves ErrPrivilegeNotAuthenticated across both probes.
 	authStatusFail.Store(true)
 	ok, err = s.CheckShardSplitSecondaries(ctx, task)
 	require.False(t, ok)
@@ -712,236 +704,17 @@ func TestSplitPeerClientPoolReuseEvictionAndCausePreservation(t *testing.T) {
 	err = s.CheckShardSplitPeersReachable(ctx, v)
 	require.ErrorIs(t, err, merr.ErrPrivilegeNotAuthenticated)
 	authStatusFail.Store(false)
-	ok, err = s.CheckShardSplitSecondaries(ctx, task)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.GreaterOrEqual(t, dialCount.Load(), int32(4))
 
-	// Rotating token again when dial fails preserves the underlying auth error cause.
-	conn.Token = "tok-3"
-	failRPC.Store(true)
+	// Dial failure preserves underlying ErrPrivilegeNotPermitted cause.
+	failDial.Store(true)
 	err = s.CheckShardSplitPeersReachable(ctx, v)
 	require.ErrorIs(t, err, merr.ErrPrivilegeNotPermitted)
 	require.Equal(t, "permission_denied", classifySplitDeferredReason(err))
-	failRPC.Store(false)
+	failDial.Store(false)
 
-	// Detaching peer from topology prunes its cached client from splitPeerClients.
-	cfg.Clusters = cfg.Clusters[:1]
-	cfg.CrossClusterTopology = nil
-	require.NoError(t, s.CheckShardSplitPeersReachable(ctx, 0))
-	s.splitPeerClientsMu.Lock()
-	require.Empty(t, s.splitPeerClients)
-	s.splitPeerClientsMu.Unlock()
-
-	// Closing cached clients sets splitPeerClientsClosed, rejects subsequent dials,
-	// and immediately closes an in-flight dial instead of re-initializing splitPeerClients.
-	dialEntered := make(chan struct{})
-	releaseDial := make(chan struct{})
-	dialPatch.UnPatch()
-	inFlightPatch := mockey.Mock(cluster.NewPeerClient).To(func(c context.Context, m *commonpb.MilvusCluster) (*milvusclient.Client, error) {
-		cli, err := origNewPeer(c, m)
-		close(dialEntered)
-		<-releaseDial
-		return cli, err
-	}).Build()
-	defer inFlightPatch.UnPatch()
-
-	inFlightErr := make(chan error, 1)
-	member := &commonpb.MilvusCluster{ClusterId: "peer", Pchannels: []string{"peer"}, ConnectionParam: &commonpb.ConnectionParam{Uri: lis.Addr().String(), Token: "tok-4"}}
-	go func() {
-		_, release, err := s.acquireSplitPeerClient(ctx, member)
-		if release != nil {
-			release()
-		}
-		inFlightErr <- err
-	}()
-	<-dialEntered
-	s.closeSplitPeerClients()
-	close(releaseDial)
-	require.ErrorIs(t, <-inFlightErr, merr.ErrServiceNotReady)
-	s.splitPeerClientsMu.Lock()
-	require.True(t, s.splitPeerClientsClosed)
-	require.Nil(t, s.splitPeerClients)
-	s.splitPeerClientsMu.Unlock()
-	_, _, err = s.acquireSplitPeerClient(ctx, member)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-}
-
-func TestSplitPeerClientRefcountedLeaseWaitsForInFlightGetMetrics(t *testing.T) {
-	ctx := t.Context()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	var gateConnect atomic.Bool
-	var connectArrived atomic.Int32
-	connectGate := make(chan struct{})
-
-	var blockMetrics atomic.Bool
-	metricsEntered := make(chan struct{}, 8)
-	releaseMetrics := make(chan struct{})
-	srv := grpc.NewServer()
-	milvuspb.RegisterMilvusServiceServer(srv, &splitPeerEndpoint{
-		connectFn: func() {
-			if gateConnect.Load() && connectArrived.Add(1) <= 2 {
-				<-connectGate
-			}
-		},
-		rpcErrFn: func() error {
-			if blockMetrics.Load() {
-				metricsEntered <- struct{}{}
-				<-releaseMetrics
-			}
-			return nil
-		},
-		query: func(q gjson.Result) shardSplitPeerProof {
-			return shardSplitPeerProof{
-				Cluster:      "peer",
-				Topology:     q.Get("topology").Uint(),
-				Collection:   31,
-				Task:         9,
-				Source:       "peer_31v0",
-				PrewarmReady: true,
-				Ready:        true,
-			}
-		},
-	})
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
-
-	local := Params.CommonCfg.ClusterPrefix.GetValue()
-	makeCfg := func(token string) *commonpb.ReplicateConfiguration {
-		return &commonpb.ReplicateConfiguration{
-			Clusters: []*commonpb.MilvusCluster{
-				{ClusterId: local, Pchannels: []string{"p0"}},
-				{ClusterId: "peer", Pchannels: []string{"peer"}, ConnectionParam: &commonpb.ConnectionParam{Uri: lis.Addr().String(), Token: token}},
-			},
-			CrossClusterTopology: []*commonpb.CrossClusterTopology{
-				{SourceClusterId: local, TargetClusterId: "peer"},
-			},
-		}
+	// Every short-lived client opened by probes was closed before returning.
+	require.Len(t, opened, 4)
+	for _, cli := range opened {
+		require.Nil(t, cli.GetService())
 	}
-	var currentCfg atomic.Pointer[commonpb.ReplicateConfiguration]
-	currentCfg.Store(makeCfg("tok-1"))
-	topoPatch := mockey.Mock(ddl.GetReplicationTopology).To(func(context.Context) (*commonpb.ReplicateConfiguration, error) {
-		return currentCfg.Load(), nil
-	}).Build()
-	defer topoPatch.UnPatch()
-
-	s := &Server{}
-	t.Cleanup(s.closeSplitPeerClients)
-
-	// 1. Concurrent initial dial race for the same key deduplicates onto one pooled entry
-	// with refs==2, immediately closing the losing duplicate client without racing.
-	member1 := currentCfg.Load().Clusters[1]
-	gateConnect.Store(true)
-	var raceWg sync.WaitGroup
-	entries := make([]*splitPeerClientEntry, 2)
-	releases := make([]func(), 2)
-	for i := range 2 {
-		raceWg.Add(1)
-		go func(idx int) {
-			defer raceWg.Done()
-			e, rel, acqErr := s.acquireSplitPeerClient(ctx, member1)
-			require.NoError(t, acqErr)
-			entries[idx] = e
-			releases[idx] = rel
-		}(i)
-	}
-	require.Eventually(t, func() bool { return connectArrived.Load() == 2 }, 3*time.Second, 5*time.Millisecond)
-	gateConnect.Store(false)
-	close(connectGate)
-	raceWg.Wait()
-	require.Same(t, entries[0], entries[1])
-	s.splitPeerClientsMu.Lock()
-	require.Equal(t, 2, entries[0].refs)
-	s.splitPeerClientsMu.Unlock()
-	// Calling release() multiple times is idempotent via sync.Once.
-	releases[0]()
-	releases[0]()
-	releases[1]()
-	s.splitPeerClientsMu.Lock()
-	require.Equal(t, 0, entries[0].refs)
-	s.splitPeerClientsMu.Unlock()
-
-	// 2. Evicting an entry while an in-flight GetMetrics RPC holds a lease removes the
-	// entry from the pool immediately, keeps Close() deferred until release() runs, and
-	// closes the underlying client once the in-flight RPC finishes.
-	pooledCli := entries[0].cli
-	blockMetrics.Store(true)
-	task := &datapb.ShardSplitTaskInfo{TaskId: 9, CollectionId: 31, SourceVchannel: "p0_31v0"}
-
-	rpc1Err := make(chan error, 1)
-	go func() {
-		_, checkErr := s.CheckShardSplitSecondaries(ctx, task)
-		rpc1Err <- checkErr
-	}()
-	<-metricsEntered
-
-	// Evict while CheckShardSplitSecondaries is mid-GetMetrics.
-	s.evictSplitPeerClient(entries[0])
-	// Second eviction on already-retired entry is a safe no-op.
-	s.evictSplitPeerClient(entries[0])
-	s.splitPeerClientsMu.Lock()
-	require.Empty(t, s.splitPeerClients)
-	require.True(t, entries[0].retired)
-	require.Equal(t, 1, entries[0].refs)
-	s.splitPeerClientsMu.Unlock()
-	// Because Close() waits for the in-flight lease, GetService() remains non-nil and race-free!
-	require.NotNil(t, pooledCli.GetService(), "Close must wait for in-flight GetMetrics lease to release")
-
-	// Release in-flight GetMetrics -> RPC succeeds and deferred release() closes retired client (setting c.service = nil).
-	blockMetrics.Store(false)
-	close(releaseMetrics)
-	require.NoError(t, <-rpc1Err)
-	require.Nil(t, pooledCli.GetService(), "retired client must be closed as soon as last lease releases")
-
-	// 3. Concurrent credential rotation, pruneSplitPeerClients, and closeSplitPeerClients
-	// while two in-flight GetMetrics RPCs hold leases on tok-A and tok-B: neither client
-	// is closed until its own in-flight GetMetrics completes.
-	releaseMetrics = make(chan struct{})
-	blockMetrics.Store(true)
-
-	currentCfg.Store(makeCfg("tok-A"))
-	memberA := currentCfg.Load().Clusters[1]
-	entryA, relA, err := s.acquireSplitPeerClient(ctx, memberA)
-	require.NoError(t, err)
-	relA()
-	cliA := entryA.cli
-
-	rpcAErr := make(chan error, 1)
-	go func() {
-		_, checkErr := s.CheckShardSplitSecondaries(ctx, task)
-		rpcAErr <- checkErr
-	}()
-	<-metricsEntered
-
-	// Rotate token to tok-B while tok-A RPC is in-flight -> retires entryA without closing cliA!
-	currentCfg.Store(makeCfg("tok-B"))
-	memberB := currentCfg.Load().Clusters[1]
-	entryB, relB, err := s.acquireSplitPeerClient(ctx, memberB)
-	require.NoError(t, err)
-	cliB := entryB.cli
-	require.NotSame(t, cliA, cliB)
-	require.NotNil(t, cliA.GetService(), "credential rotation must not close in-flight old client")
-	relB()
-
-	rpcBErr := make(chan error, 1)
-	go func() {
-		_, checkErr := s.CheckShardSplitSecondaries(ctx, task)
-		rpcBErr <- checkErr
-	}()
-	<-metricsEntered
-
-	// Prune and close pool while BOTH cliA and cliB are mid-GetMetrics!
-	s.pruneSplitPeerClients(nil, local)
-	s.closeSplitPeerClients()
-	require.NotNil(t, cliA.GetService())
-	require.NotNil(t, cliB.GetService())
-
-	blockMetrics.Store(false)
-	close(releaseMetrics)
-	require.NoError(t, <-rpcAErr)
-	require.NoError(t, <-rpcBErr)
-	require.Nil(t, cliA.GetService())
-	require.Nil(t, cliB.GetService())
 }

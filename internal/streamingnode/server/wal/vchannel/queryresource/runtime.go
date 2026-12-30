@@ -117,6 +117,12 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 			if err := syncSplitSource(ctx, target, observe); err != nil {
 				return err
 			}
+			if !observe(walview.VChannelResourceEvent{
+				SplitSourceCovered: &walview.SplitSourceCoveredEvent{DataVersion: target},
+				FromSplitSource:    true,
+			}) {
+				return context.Canceled
+			}
 		}
 		if syncAssignments != nil {
 			if err := syncAssignments(ctx, required, observe); err != nil {

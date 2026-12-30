@@ -1405,9 +1405,6 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 	known := make(map[int64]int64)
 	knownStarts := make(map[int64]uint64)
 	for _, shard := range view.GetShards() {
-		if isStandbySplitShard(shard) {
-			continue
-		}
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				known[segmentID] = partition.GetSegmentManifestVersions()[idx]
@@ -1416,9 +1413,6 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 		}
 	}
 	for _, shard := range view.GetShards() {
-		if isStandbySplitShard(shard) {
-			continue
-		}
 		shard.Partitions = nil
 	}
 	for i := range segments {
@@ -1501,9 +1495,6 @@ type segmentSlot struct {
 func dataViewSegmentSlots(view *viewpb.DataViewOfCollection) map[int64]segmentSlot {
 	slots := make(map[int64]segmentSlot)
 	for _, shard := range view.GetShards() {
-		if isStandbySplitShard(shard) {
-			continue
-		}
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				slots[segmentID] = segmentSlot{

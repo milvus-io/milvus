@@ -41,16 +41,15 @@ type planningContext struct {
 	priorityNow         time.Time
 	recovery            *publishedRecoveryBase
 	balancercache.Reader
-	schemaVersions     map[int64]int32
-	collections        map[int64]*balancercache.CollectionEntry
-	nodeEntries        map[int64]*balancercache.NodeEntry
-	nodes              map[int64]*BalanceNode
-	groups             map[string][]int64
-	groupEntries       map[string]*balancercache.ResourceGroupEntry
-	config             *BalanceConfig
-	targets            map[int64][]int64
-	replicaDelta       map[int64]map[int64]int64
-	plannedAssignments map[qviews.ShardID]map[int64]int64
+	schemaVersions map[int64]int32
+	collections    map[int64]*balancercache.CollectionEntry
+	nodeEntries    map[int64]*balancercache.NodeEntry
+	nodes          map[int64]*BalanceNode
+	groups         map[string][]int64
+	groupEntries   map[string]*balancercache.ResourceGroupEntry
+	config         *BalanceConfig
+	targets        map[int64][]int64
+	replicaDelta   map[int64]map[int64]int64
 }
 
 func newPlanningContext(reader balancercache.Reader) *planningContext {
@@ -61,7 +60,6 @@ func newPlanningContext(reader balancercache.Reader) *planningContext {
 	p.targets = make(map[int64][]int64)
 	p.groupEntries = make(map[string]*balancercache.ResourceGroupEntry)
 	p.replicaDelta = make(map[int64]map[int64]int64)
-	p.plannedAssignments = make(map[qviews.ShardID]map[int64]int64)
 	if p.config == nil {
 		p.config = DefaultBalanceConfig()
 	}
@@ -208,60 +206,6 @@ func (p *planningContext) CandidateNodes(name string) []int64 {
 	return nodes
 }
 
-func (p *planningContext) sharedTargetOverlapFor(c *balancercache.CollectionEntry, id qviews.ShardID) map[int64]int64 {
-	if c == nil {
-		return nil
-	}
-	entry := c.GetShard(id)
-	if entry == nil {
-		return nil
-	}
-	segs := entry.TargetSegments()
-	if len(segs) == 0 {
-		return nil
-	}
-	var shared map[int64]int64
-	for segID, ts := range segs {
-		var maxOther int64
-		for otherID := range c.RangeReplicaShards(id.ReplicaID) {
-			if otherID == id {
-				continue
-			}
-			if planned, ok := p.plannedAssignments[otherID]; ok {
-				if node, exists := planned[segID]; exists && node == ts.Node {
-					maxOther = ts.Size
-					break
-				}
-				continue
-			}
-			if otherTS, ok := c.GetShard(otherID).TargetSegments()[segID]; ok && otherTS.Node == ts.Node && otherTS.Size > maxOther {
-				maxOther = otherTS.Size
-				if maxOther >= ts.Size {
-					break
-				}
-			}
-		}
-		if maxOther < ts.Size {
-			for otherID, planned := range p.plannedAssignments {
-				if otherID == id || otherID.ReplicaID != id.ReplicaID {
-					continue
-				}
-				if node, exists := planned[segID]; exists && node == ts.Node {
-					maxOther = ts.Size
-					break
-				}
-			}
-		}
-		if overlap := min(ts.Size, maxOther); overlap > 0 {
-			if shared == nil {
-				shared = make(map[int64]int64)
-			}
-			shared[ts.Node] += overlap
-		}
-	}
-	return shared
-}
-
 func (p *planningContext) CurrentSize(id qviews.ShardID) map[int64]int64 {
 	rows := make(map[int64]int64)
 	for nodeID, node := range p.nodeEntries {
@@ -269,40 +213,7 @@ func (p *planningContext) CurrentSize(id qviews.ShardID) map[int64]int64 {
 			rows[nodeID] = total
 		}
 	}
-	if len(rows) > 0 {
-		for nodeID, overlap := range p.sharedTargetOverlapFor(p.collectionForShard(id), id) {
-			if cur, ok := rows[nodeID]; ok {
-				if cur <= overlap {
-					delete(rows, nodeID)
-				} else {
-					rows[nodeID] = cur - overlap
-				}
-			}
-		}
-	}
 	return rows
-}
-
-func (p *planningContext) collectionCurrentSizeFor(c *balancercache.CollectionEntry, id qviews.ShardID) map[int64]int64 {
-	entry := c.GetShard(id)
-	if entry == nil {
-		return nil
-	}
-	raw := entry.TargetSize()
-	if len(raw) == 0 {
-		return nil
-	}
-	overlap := p.sharedTargetOverlapFor(c, id)
-	if len(overlap) == 0 {
-		return raw
-	}
-	out := make(map[int64]int64, len(raw))
-	for nodeID, count := range raw {
-		if rem := count - overlap[nodeID]; rem > 0 {
-			out[nodeID] = rem
-		}
-	}
-	return out
 }
 
 // Refresh after publishing layout selectors, before accepting any candidate.
@@ -332,8 +243,8 @@ func (p *planningContext) acceptRows(id qviews.ShardID, rows map[int64]int64) {
 		delta = make(map[int64]int64)
 		p.replicaDelta[id.ReplicaID] = delta
 	}
-	if c := p.collectionForShard(id); c != nil {
-		for node, count := range p.collectionCurrentSizeFor(c, id) {
+	if entry := p.ShardEntry(id); entry != nil {
+		for node, count := range entry.TargetSize() {
 			delta[node] -= count
 		}
 	}

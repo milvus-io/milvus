@@ -353,7 +353,6 @@ func (m *shardManagerImpl) SetSplitState(collectionID int64, state splitstate.St
 	defer m.mu.Unlock()
 	info := m.collections[collectionID]
 	m.splits[info.VChannel] = state
-	info.Split = state
 	if state.VChannelState == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
 		m.removeCollectionLocked(collectionID, m.Logger())
 		return

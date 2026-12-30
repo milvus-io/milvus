@@ -438,18 +438,24 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 		return nil, viewerror.NewUnknownError("query barrier timestamp is zero")
 	}
 	manager := w.param.MVCCManager.QueryMVCC()
-	current, ready := manager.SnapshotAt(vchannel, barrier)
-	if ready {
+	trySnapshot := func() (*viewpb.QueryPlanMVCC, bool, error) {
+		current, ready := manager.SnapshotAt(vchannel, barrier)
+		if !ready {
+			return nil, false, nil
+		}
 		if manager.ReadsFenced(vchannel) {
-			return nil, viewerror.NewSplitReadFenced(vchannel)
+			return nil, true, viewerror.NewSplitReadFenced(vchannel)
 		}
 		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
-			return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
+			return nil, true, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
 		}
 		return &viewpb.QueryPlanMVCC{
 			GrowingTimetick:      current.GrowingTimetick,
 			TransformingTimetick: current.TransformingTimetick,
-		}, nil
+		}, true, nil
+	}
+	if plan, ok, err := trySnapshot(); ok {
+		return plan, err
 	}
 	// Wait for the allocator before registering shared sync work. An
 	// unallocated future timestamp must only hold this request, not the
@@ -464,17 +470,11 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 		}
 		return nil, err
 	}
+	if plan, ok, err := trySnapshot(); ok {
+		return plan, err
+	}
 	if manager.ReadsFenced(vchannel) {
 		return nil, viewerror.NewSplitReadFenced(vchannel)
-	}
-	if current, ready := manager.SnapshotAt(vchannel, barrier); ready {
-		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
-			return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
-		}
-		return &viewpb.QueryPlanMVCC{
-			GrowingTimetick:      current.GrowingTimetick,
-			TransformingTimetick: current.TransformingTimetick,
-		}, nil
 	}
 	return &viewpb.QueryPlanMVCC{GrowingTimetick: barrier, TransformingTimetick: barrier}, nil
 }

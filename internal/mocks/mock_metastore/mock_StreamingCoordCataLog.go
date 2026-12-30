@@ -196,6 +196,62 @@ func (_c *MockStreamingCoordCataLog_GetVersion_Call) RunAndReturn(run func(conte
 	return _c
 }
 
+// HasActiveShardSplit provides a mock function with given fields: ctx
+func (_m *MockStreamingCoordCataLog) HasActiveShardSplit(ctx context.Context) (bool, error) {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for HasActiveShardSplit")
+	}
+
+	var r0 bool
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context) (bool, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) bool); ok {
+		r0 = rf(ctx)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = rf(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockStreamingCoordCataLog_HasActiveShardSplit_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasActiveShardSplit'
+type MockStreamingCoordCataLog_HasActiveShardSplit_Call struct {
+	*mock.Call
+}
+
+// HasActiveShardSplit is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *MockStreamingCoordCataLog_Expecter) HasActiveShardSplit(ctx interface{}) *MockStreamingCoordCataLog_HasActiveShardSplit_Call {
+	return &MockStreamingCoordCataLog_HasActiveShardSplit_Call{Call: _e.mock.On("HasActiveShardSplit", ctx)}
+}
+
+func (_c *MockStreamingCoordCataLog_HasActiveShardSplit_Call) Run(run func(ctx context.Context)) *MockStreamingCoordCataLog_HasActiveShardSplit_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context))
+	})
+	return _c
+}
+
+func (_c *MockStreamingCoordCataLog_HasActiveShardSplit_Call) Return(_a0 bool, _a1 error) *MockStreamingCoordCataLog_HasActiveShardSplit_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockStreamingCoordCataLog_HasActiveShardSplit_Call) RunAndReturn(run func(context.Context) (bool, error)) *MockStreamingCoordCataLog_HasActiveShardSplit_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListBroadcastTask provides a mock function with given fields: ctx
 func (_m *MockStreamingCoordCataLog) ListBroadcastTask(ctx context.Context) ([]*streamingpb.BroadcastTask, error) {
 	ret := _m.Called(ctx)

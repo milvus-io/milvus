@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -270,5 +271,9 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, outputs *import
 
 func (t *L0ImportTask) deleteTask(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
 	pack := new(syncmgr.SyncPack).WithLevel(datapb.SegmentLevel_L0).WithDeleteBatch(batch)
-	return NewSyncTaskForChannel(t.allocator, t.metaCaches, segment, physicalImportChannel(t.req.GetShardRouting(), segment.GetVchannel()), t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	route, err := routing.ImportSegmentRoute(t.req.GetShardRouting(), segment.GetVchannel())
+	if err != nil {
+		return nil, err
+	}
+	return NewSyncTaskForChannel(t.allocator, t.metaCaches, segment, route.PhysicalWriteVChannel, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

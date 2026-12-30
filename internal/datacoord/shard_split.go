@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -142,17 +143,17 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 	s.serverLoopWg.Add(2)
 	go func() {
 		defer s.serverLoopWg.Done()
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(splitWaitPollInterval)
 		defer ticker.Stop()
 		var running sync.Map
-		var backoffMu sync.Mutex
-		type retryState struct {
+		var scheduleMu sync.Mutex
+		type splitSchedule struct {
 			nextAttempt time.Time
-			delay       time.Duration
+			retryDelay  time.Duration
 		}
-		retryBackoff := make(map[int64]retryState)
-		waitUntil := make(map[int64]time.Time)
+		schedule := make(map[int64]splitSchedule)
 		var wakeEpoch uint64
+		var hadActive bool
 		var workers sync.WaitGroup
 		defer workers.Wait()
 		for {
@@ -161,13 +162,20 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 				return
 			case <-ticker.C:
 			case <-wakeCh:
-				backoffMu.Lock()
+				scheduleMu.Lock()
 				wakeEpoch++
-				clear(waitUntil)
-				backoffMu.Unlock()
+				for collID, st := range schedule {
+					if st.retryDelay == 0 {
+						delete(schedule, collID)
+					}
+				}
+				scheduleMu.Unlock()
 			}
 			active := s.meta.ActiveShardSplits()
-			s.updateShardSplitActiveMetrics()
+			if len(active) > 0 || hadActive {
+				s.updateShardSplitActiveMetrics()
+				hadActive = len(active) > 0
+			}
 			activeSet := make(map[int64]struct{}, len(active))
 			now := time.Now()
 			for _, t := range active {
@@ -176,20 +184,25 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 				if t.GetCollectionDropping() {
 					continue
 				}
-				backoffMu.Lock()
-				rs, hasBackoff := retryBackoff[collID]
-				waitDeadline, hasWait := waitUntil[collID]
+				scheduleMu.Lock()
+				st, hasSched := schedule[collID]
 				startEpoch := wakeEpoch
-				backoffMu.Unlock()
-				if (hasBackoff && now.Before(rs.nextAttempt)) || (hasWait && now.Before(waitDeadline)) {
+				scheduleMu.Unlock()
+				if hasSched && now.Before(st.nextAttempt) {
 					continue
 				}
 				if _, already := running.LoadOrStore(collID, struct{}{}); already {
 					continue
 				}
 				workers.Add(1)
-				go func(task *datapb.ShardSplitTaskInfo, epoch uint64) {
+				go func(task *datapb.ShardSplitTaskInfo, startEpoch uint64) {
 					defer workers.Done()
+					wakeAfter := false
+					defer func() {
+						if wakeAfter {
+							s.wakeSplitLoop()
+						}
+					}()
 					defer running.Delete(collID)
 					role, repl, err := ddl.GetReplicationRole(ctx)
 					if err == nil {
@@ -199,55 +212,36 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 						if ctx.Err() == nil {
 							mlog.Warn(ctx, "retry shard split", mlog.Int64("taskID", task.GetTaskId()), mlog.String("state", task.GetState().String()), mlog.Err(err))
 						}
-						backoffMu.Lock()
-						delete(waitUntil, collID)
-						delay := retryBackoff[collID].delay * 2
-						if delay < 250*time.Millisecond {
-							delay = 250 * time.Millisecond
-						}
-						if delay > 2*time.Second {
-							delay = 2 * time.Second
-						}
-						retryBackoff[collID] = retryState{nextAttempt: time.Now().Add(delay), delay: delay}
-						backoffMu.Unlock()
+						scheduleMu.Lock()
+						delay := min(max(schedule[collID].retryDelay*2, 250*time.Millisecond), 2*time.Second)
+						schedule[collID] = splitSchedule{nextAttempt: time.Now().Add(delay), retryDelay: delay}
+						scheduleMu.Unlock()
 						return
 					}
 					next, curErr := s.meta.ActiveShardSplit(ctx, collID)
-					backoffMu.Lock()
-					delete(retryBackoff, collID)
+					scheduleMu.Lock()
 					if curErr == nil && next != nil && !splitTerminal(next.GetState()) {
-						if next.GetState() != task.GetState() {
-							delete(waitUntil, collID)
-							backoffMu.Unlock()
-							s.wakeSplitLoop()
+						if next.GetState() != task.GetState() || wakeEpoch != startEpoch {
+							delete(schedule, collID)
+							scheduleMu.Unlock()
+							wakeAfter = true
 							return
 						}
-						if wakeEpoch == epoch {
-							waitUntil[collID] = time.Now().Add(splitWaitPollInterval)
-							backoffMu.Unlock()
-							return
-						}
-						delete(waitUntil, collID)
-						backoffMu.Unlock()
-						s.wakeSplitLoop()
+						schedule[collID] = splitSchedule{nextAttempt: time.Now().Add(splitWaitPollInterval)}
+						scheduleMu.Unlock()
 						return
 					}
-					delete(waitUntil, collID)
-					backoffMu.Unlock()
+					delete(schedule, collID)
+					scheduleMu.Unlock()
 				}(t, startEpoch)
 			}
-			backoffMu.Lock()
-			for collID := range retryBackoff {
+			scheduleMu.Lock()
+			for collID := range schedule {
 				if _, ok := activeSet[collID]; !ok {
-					delete(retryBackoff, collID)
+					delete(schedule, collID)
 				}
 			}
-			for collID := range waitUntil {
-				if _, ok := activeSet[collID]; !ok {
-					delete(waitUntil, collID)
-				}
-			}
-			backoffMu.Unlock()
+			scheduleMu.Unlock()
 		}
 	}()
 	go func() {
@@ -496,8 +490,7 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 			return nil, err
 		}
 	}
-	base := splitBaseImage(c)
-	first, err := nextSplitChannelIndex(base)
+	first, err := nextSplitChannelIndex(c.VChannelNames)
 	if err != nil {
 		return nil, err
 	}
@@ -509,7 +502,7 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if err != nil {
 		return nil, err
 	}
-	t, err := newSplitTask(id, collection, source, targets, base)
+	t, err := newSplitTask(id, collection, source, targets, c)
 	if err != nil {
 		return nil, err
 	}
@@ -539,37 +532,12 @@ func (s *Server) splitTopology(ctx context.Context, repl bool) (uint64, error) {
 	return v, err
 }
 
-func (s *Server) getSplitPrewarmVersion(taskID int64) (qviews.DataVersion, bool) {
-	s.splitPrewarmVersionsMu.Lock()
-	defer s.splitPrewarmVersionsMu.Unlock()
-	ver, ok := s.splitPrewarmVersions[taskID]
-	return ver, ok
-}
-
-func (s *Server) setSplitPrewarmVersion(taskID int64, ver qviews.DataVersion) {
-	s.splitPrewarmVersionsMu.Lock()
-	if s.splitPrewarmVersions == nil {
-		s.splitPrewarmVersions = make(map[int64]qviews.DataVersion)
-	}
-	s.splitPrewarmVersions[taskID] = ver
-	s.splitPrewarmVersionsMu.Unlock()
-}
-
-func (s *Server) clearSplitPrewarmVersion(taskID int64) {
-	s.splitPrewarmVersionsMu.Lock()
-	delete(s.splitPrewarmVersions, taskID)
-	s.splitPrewarmVersionsMu.Unlock()
-}
-
 func (s *Server) saveSplitState(ctx context.Context, t *datapb.ShardSplitTaskInfo, state datapb.ShardSplitTaskState) error {
 	n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
 	n.State = state
 	changed, err := s.meta.TrySaveShardSplitTask(ctx, t, n)
 	if err != nil {
 		return err
-	}
-	if state != datapb.ShardSplitTaskState_ShardSplitPrewarming && state != datapb.ShardSplitTaskState_ShardSplitSwitching {
-		s.clearSplitPrewarmVersion(t.GetTaskId())
 	}
 	if changed {
 		s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), state)
@@ -587,69 +555,58 @@ func (s *Server) BeginDroppedShardSplit(ctx context.Context, collection int64) e
 }
 
 func (s *Server) CompleteDroppedShardSplit(ctx context.Context, collection int64) error {
-	active, _ := s.meta.ActiveShardSplit(ctx, collection)
 	s.clearSplitDeferredLog(collection)
-	if err := s.meta.CompleteDroppedShardSplit(ctx, collection); err != nil {
+	droppedTaskID, err := s.meta.CompleteDroppedShardSplit(ctx, collection)
+	if err != nil {
 		return err
 	}
-	if active != nil {
-		s.clearSplitPrewarmVersion(active.GetTaskId())
-		s.splitMetrics.recordTaskDropped(active.GetTaskId())
+	if droppedTaskID != 0 {
+		s.clearSplitWALAppend(droppedTaskID)
+		s.splitMetrics.recordTaskDropped(droppedTaskID)
 	}
 	s.updateShardSplitActiveMetrics()
 	return nil
 }
 
-// stepShardSplit drives the forward-only 8-state shard split lifecycle:
-// Planning -> Preparing -> Compacting -> Prewarming -> Switching ->
+// stepShardSplit drives the forward-only 7-state shard split lifecycle:
+// Preparing -> Compacting -> Prewarming -> Switching ->
 // Draining -> RetiringSource -> Done.
 func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo, primary, repl bool) error {
 	switch t.GetState() {
-	case datapb.ShardSplitTaskState_ShardSplitPlanning:
-		if !primary {
-			dropped, err := s.meta.TryDropUnbroadcastShardSplit(ctx, t)
-			if err != nil {
-				return err
-			}
-			s.clearSplitPrewarmVersion(t.GetTaskId())
-			if dropped {
-				s.splitMetrics.recordTaskDropped(t.GetTaskId())
-			}
-			s.updateShardSplitActiveMetrics()
-			return nil
-		}
-		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitPreparing)
 	case datapb.ShardSplitTaskState_ShardSplitPreparing:
 		if !primary {
-			dropped, err := s.meta.TryDropUnbroadcastShardSplit(ctx, t)
-			if err != nil {
-				return err
-			}
-			s.clearSplitPrewarmVersion(t.GetTaskId())
-			if dropped {
-				s.splitMetrics.recordTaskDropped(t.GetTaskId())
-			}
-			s.updateShardSplitActiveMetrics()
-			return nil
+			return s.dropUnbroadcastPreparingTask(ctx, t, "", nil)
 		}
 		return s.broadcastShardSplit(ctx, t)
 	case datapb.ShardSplitTaskState_ShardSplitCompacting:
-		s.clearSplitPrewarmVersion(t.GetTaskId())
 		done, err := s.compactMixedSourceSegments(ctx, t)
 		if err != nil || !done {
 			return err
+		}
+		// Stage 1: wait for source S to load all target-pure sealed segments
+		// (DV_pure) across every replica before publishing growing-only prewarm
+		// views on T1/T2. This ensures 100% of A ∪ B sealed columns/indexes
+		// are resident on S's QN nodes for zero-copy adoption at SwitchShardSplit.
+		// In-flight imports remain gated in ShardSplitPrewarming (and bounce back
+		// here if a pre-Prepare import publishes a mixed segment).
+		if s.splitQueryViews != nil && s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
+			dvPure, ready, err := s.sourceDataViewPure(ctx, t)
+			if err != nil || !ready {
+				return err
+			}
+			if !s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), []string{t.GetSourceVchannel()}, dvPure, false) {
+				return nil
+			}
 		}
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitPrewarming)
 	case datapb.ShardSplitTaskState_ShardSplitPrewarming:
 		// An import admitted before Prepare may publish mixed segments while
 		// Prewarming is active. Rewrite those before cutover.
-		for _, seg := range s.sourceSegments(ctx, t) {
-			if seg.GetLevel() != datapb.SegmentLevel_L0 && seg.GetSplitTargetVchannel() == "" {
-				return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitCompacting)
-			}
+		if s.hasMixedSourceSegments(ctx, t) {
+			return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitCompacting)
 		}
 		if s.splitQueryViews != nil && s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
-			ready, err := s.ensureSplitPrewarm(ctx, t)
+			ready, err := s.ensureSplitPrewarm(ctx, t, true)
 			if err != nil || !ready {
 				return err
 			}
@@ -687,13 +644,11 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		if s.hasSplitImports(ctx, current) {
 			return nil
 		}
-		for _, seg := range s.sourceSegments(ctx, current) {
-			if seg.GetLevel() != datapb.SegmentLevel_L0 && seg.GetSplitTargetVchannel() == "" {
-				return s.saveSplitState(ctx, current, datapb.ShardSplitTaskState_ShardSplitCompacting)
-			}
+		if s.hasMixedSourceSegments(ctx, current) {
+			return s.saveSplitState(ctx, current, datapb.ShardSplitTaskState_ShardSplitCompacting)
 		}
 		if s.splitQueryViews != nil && s.splitQueryViews.SplitCollectionLoaded(current.GetCollectionId()) {
-			ready, err := s.ensureSplitPrewarm(ctx, current)
+			ready, err := s.ensureSplitPrewarm(ctx, current, true)
 			if err != nil || !ready {
 				return err
 			}
@@ -708,21 +663,22 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		// committed on the WAL), so shardSplitPeerReadiness can verify readiness for
 		// the newly promoted primary without breaking forward-only state progression.
 		if s.splitQueryViews != nil && s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
-			_, err := s.ensureSplitPrewarm(ctx, t)
+			_, err := s.ensureSplitPrewarm(ctx, t, true)
 			return err
 		}
 		return nil
 	case datapb.ShardSplitTaskState_ShardSplitDraining:
-		s.clearSplitPrewarmVersion(t.GetTaskId())
 		if s.splitQueryViews == nil {
 			return merr.WrapErrServiceNotReadyMsg("shard split query views are not initialized")
 		}
-		if err := s.splitQueryViews.ReleaseSplitShard(ctx, t.GetCollectionId(), t.GetSourceVchannel()); err != nil {
-			return err
-		}
+		// Wait for T1/T2 to become Up (zero-copy adopting S's sealed columns and
+		// indexes on QN) BEFORE releasing S so S is never evicted ahead of adoption.
 		if s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) &&
 			!s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), qviews.DataVersion{}, false) {
 			return nil
+		}
+		if err := s.splitQueryViews.ReleaseSplitShard(ctx, t.GetCollectionId(), t.GetSourceVchannel()); err != nil {
+			return err
 		}
 		ready, err := s.drainSplitSource(ctx, t)
 		if err != nil || !ready {
@@ -738,7 +694,6 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		s.updateShardSplitActiveMetrics()
 		return nil
 	case datapb.ShardSplitTaskState_ShardSplitRetiringSource:
-		s.clearSplitPrewarmVersion(t.GetTaskId())
 		if s.splitRetirePublisher == nil {
 			return merr.WrapErrServiceNotReadyMsg("shard split retire publisher is not initialized")
 		}
@@ -747,38 +702,39 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 	return nil
 }
 
-func (s *Server) splitTargetsReady(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
+func (s *Server) sourceDataViewPure(ctx context.Context, t *datapb.ShardSplitTaskInfo) (qviews.DataVersion, bool, error) {
+	ref, err := s.meta.DataViewManager.Latest(ctx, t.GetCollectionId())
+	if err != nil || ref == nil {
+		return qviews.DataVersion{}, false, err
+	}
+	defer ref.Deref()
+	var src *viewpb.DataViewOfShard
+	for _, sh := range ref.DataView().GetShards() {
+		if sh.GetVchannel() == t.GetSourceVchannel() {
+			src = sh
+			break
+		}
+	}
+	if src == nil {
+		return qviews.DataVersion{}, false, nil
+	}
+	for _, p := range src.GetPartitions() {
+		for _, id := range p.GetSegmentIds() {
+			seg := s.meta.Segments.GetSegment(id)
+			if !meta.IsSegmentHealthy(seg) || seg.GetSplitTargetVchannel() == "" {
+				return qviews.DataVersion{}, false, nil
+			}
+		}
+	}
+	return qviews.FromProtoDataVersion(ref.Version()), true, nil
+}
+
+func (s *Server) ensureSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTaskInfo, publish bool) (bool, error) {
 	if s.splitQueryViews == nil {
 		return false, merr.WrapErrServiceNotReadyMsg("shard split query views are not initialized")
 	}
 	if !s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
 		return true, nil
-	}
-	pinnedVer, hasPinned := s.getSplitPrewarmVersion(t.GetTaskId())
-	if !hasPinned {
-		return false, nil
-	}
-	ref, err := s.meta.DataViewManager.Latest(ctx, t.GetCollectionId())
-	if err != nil || ref == nil {
-		return false, err
-	}
-	defer ref.Deref()
-	view := ref.DataView()
-	found := 0
-	for _, sh := range view.GetShards() {
-		if slices.Contains(t.GetTargetVchannels(), sh.GetVchannel()) {
-			found++
-		}
-	}
-	if found != len(t.GetTargetVchannels()) {
-		return false, nil
-	}
-	return s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), pinnedVer, true), nil
-}
-
-func (s *Server) ensureSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
-	if s.splitQueryViews == nil {
-		return false, merr.WrapErrServiceNotReadyMsg("shard split query views are not initialized")
 	}
 	ref, err := s.meta.DataViewManager.Latest(ctx, t.GetCollectionId())
 	if err != nil {
@@ -795,13 +751,13 @@ func (s *Server) ensureSplitPrewarm(ctx context.Context, t *datapb.ShardSplitTas
 		ref.Deref()
 		hasAllTargets = len(t.GetTargetVchannels()) > 0 && found == len(t.GetTargetVchannels())
 	}
-	pinnedVer, hasPinned := s.getSplitPrewarmVersion(t.GetTaskId())
-	if !hasPinned || !hasAllTargets {
-		pinnedVer, err = s.meta.PublishShardSplitPrewarm(ctx, t)
-		if err != nil {
+	if !hasAllTargets {
+		if !publish {
+			return false, nil
+		}
+		if _, err := s.meta.PublishShardSplitPrewarm(ctx, t); err != nil {
 			return false, err
 		}
-		s.setSplitPrewarmVersion(t.GetTaskId(), pinnedVer)
 	}
-	return s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), pinnedVer, true), nil
+	return s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), qviews.DataVersion{}, true), nil
 }
