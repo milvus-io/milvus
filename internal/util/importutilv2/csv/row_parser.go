@@ -321,7 +321,7 @@ func (r *rowParser) combineDynamicRow(dynamicValues map[string]string, row Row) 
 	if str, ok := dynamicValues[MetaName]; ok {
 		// parse $meta field to json object
 		var mp map[string]interface{}
-		err := json.Unmarshal([]byte(str), &mp)
+		err := json.UnmarshalPreserveIntegers([]byte(str), &mp)
 		if err != nil {
 			return merr.WrapErrImportFailed("illegal value for dynamic field, not a JSON format string")
 		}

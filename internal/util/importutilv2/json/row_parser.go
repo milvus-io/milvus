@@ -310,7 +310,7 @@ func (r *rowParser) combineDynamicRow(dynamicValues map[string]any, row Row) err
 		switch value := obj.(type) {
 		case string:
 			// case 1, 3
-			err := json.Unmarshal([]byte(value), &mp)
+			err := json.UnmarshalPreserveIntegers([]byte(value), &mp)
 			if err != nil {
 				return merr.WrapErrImportFailed("illegal value for dynamic field, not a JSON format string")
 			}
