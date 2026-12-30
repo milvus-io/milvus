@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -638,4 +640,67 @@ func TestReadSurfacesReaderErrorInsteadOfEOF(t *testing.T) {
 	require.False(t, errors.Is(err, io.EOF), "a broken tail must not look like a clean end: %v", err)
 	require.Equal(t, merr.Code(merr.ErrImportFailed), merr.Code(err),
 		"a truncated file must fail the job: %v", err)
+}
+
+func (suite *ReaderSuite) TestReadDynamicIntegerPrecision() {
+	schema := &schemapb.CollectionSchema{
+		EnableDynamicField: true,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2"}}},
+			{FieldID: 102, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
+		},
+	}
+
+	document := `{"event_id":9007199254740993,"details":{"ids":[-9007199254740993,9223372036854775807,-9223372036854775808,18446744073709551615]},"count":42,"price":12.5,"whole_decimal":1.0,"scientific":1e2,"active":true,"missing":null,"label":"9007199254740993"}`
+	objectRow := `{"pk":1,"vec":[1,2],"extra":43,"$meta":` + document + "}"
+	stringRow := `{"pk":1,"vec":[1,2],"extra":43,"$meta":` + strconv.Quote(document) + "}"
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		lines   bool
+	}{
+		{name: "object", content: "[" + objectRow + "]"},
+		{name: "string", content: "[" + stringRow + "]"},
+		{name: "object JSONL", content: objectRow + "\n", lines: true},
+		{name: "string JSONL", content: stringRow + "\n", lines: true},
+	} {
+		suite.Run(tc.name, func() {
+			cm := mocks.NewChunkManager(suite.T())
+			cm.EXPECT().Reader(mock.Anything, "events").Return(importcommon.NewMockReader(tc.content), nil)
+
+			var r *reader
+			var err error
+			if tc.lines {
+				r, err = NewLinesReader(context.Background(), cm, schema, "events", 64*1024*1024)
+			} else {
+				r, err = NewReader(context.Background(), cm, schema, "events", 64*1024*1024)
+			}
+			suite.Require().NoError(err)
+			defer r.Close()
+
+			data, err := r.Read()
+			suite.Require().NoError(err)
+			suite.Require().Equal(1, data.GetRowNum())
+			row := data.Data[102].(*storage.JSONFieldData).Data[0]
+
+			var expected, actual map[string]any
+			dec := json.NewDecoder(strings.NewReader(document))
+			dec.UseNumber()
+			suite.Require().NoError(dec.Decode(&expected))
+			expected["extra"] = json.Number("43")
+			// The existing object-form parser preserves floating-point literals.
+			// Only the encoded string form normalizes them.
+			if strings.HasPrefix(tc.name, "string") {
+				expected["whole_decimal"] = json.Number("1")
+				expected["scientific"] = json.Number("100")
+			}
+
+			dec = json.NewDecoder(strings.NewReader(string(row)))
+			dec.UseNumber()
+			suite.Require().NoError(dec.Decode(&actual))
+			suite.Equal(expected, actual)
+		})
+	}
 }
