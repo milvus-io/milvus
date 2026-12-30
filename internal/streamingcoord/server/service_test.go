@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bytedance/mockey"
 	"github.com/google/uuid"
@@ -79,6 +80,23 @@ func TestServer(t *testing.T) {
 		require.ErrorIs(t, newServer.Start(ctx), context.DeadlineExceeded)
 		require.NoError(t, balancerRead)
 		require.NoError(t, <-broadcastRead)
+	})
+	t.Run("canceled startup joins both recovery tasks", func(t *testing.T) {
+		defer mockey.Mock((*streamingcoord.ReplicaTopologyCatalog).MigrateLegacyPChannels).Return(nil).Build().UnPatch()
+		defer mockey.Mock(balancer.RecoverBalancer).Return(nil, context.Canceled).Build().UnPatch()
+		synctest.Test(t, func(t *testing.T) {
+			recovering := make(chan struct{})
+			defer mockey.Mock(broadcaster.RecoverBroadcaster).To(func(context.Context) (broadcaster.Broadcaster, error) {
+				<-recovering
+				return nil, context.Canceled
+			}).Build().UnPatch()
+			done := make(chan error, 1)
+			go func() { done <- newServer.Start(t.Context()) }()
+			synctest.Wait()
+			assert.Empty(t, done, "Start returned while the broadcaster was still recovering")
+			close(recovering)
+			require.ErrorIs(t, <-done, context.Canceled)
+		})
 	})
 	require.NoError(t, newServer.Start(ctx))
 	defer newServer.Stop()

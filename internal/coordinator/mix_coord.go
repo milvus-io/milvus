@@ -65,8 +65,13 @@ type mixCoordImpl struct {
 	datacoordServer  *datacoord.Server
 	streamingCoord   *streamingcoord.Server
 
-	ctx     context.Context
-	cancel  context.CancelFunc
+	// The session owns the ACTIVE lease. Startup can be canceled independently
+	// without revoking that lease while sub-coordinators are shutting down.
+	ctx           context.Context
+	cancel        context.CancelFunc
+	runtimeCtx    context.Context
+	runtimeCancel context.CancelFunc
+
 	etcdCli *clientv3.Client
 	tikvCli *txnkv.Client
 	address string
@@ -121,21 +126,43 @@ type mixCoordImpl struct {
 }
 
 func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoordImpl, error) {
-	ctx, cancel := context.WithCancel(c) //nolint:gosec // cancel is stored below and called in Stop
-	rootCoordServer, _ := rootcoord.NewCore(ctx)
-	queryCoordServer, _ := querycoordv2.NewQueryCoord(c)
+	ctx, cancel := context.WithCancel(c)                 //nolint:gosec // cancel is stored below and called in Stop
+	runtimeCtx, runtimeCancel := context.WithCancel(ctx) //nolint:gosec // runtimeCancel is stored below and called in Stop
+	rootCoordServer, _ := rootcoord.NewCore(runtimeCtx)
+	queryCoordServer, _ := querycoordv2.NewQueryCoord(runtimeCtx)
 
 	recoveryBarrier := newRecoveryBarrier()
 
 	return &mixCoordImpl{
 		ctx:              ctx,
 		cancel:           cancel,
+		runtimeCtx:       runtimeCtx,
+		runtimeCancel:    runtimeCancel,
 		rootcoordServer:  rootCoordServer,
 		queryCoordServer: queryCoordServer,
 		factory:          factory,
 		recoveryBarrier:  recoveryBarrier,
 		pkindexService:   pkindexservice.New(),
 	}, nil
+}
+
+func (s *mixCoordImpl) activationCtx() context.Context {
+	if s.runtimeCtx != nil {
+		return s.runtimeCtx
+	}
+	return s.ctx
+}
+
+func (s *mixCoordImpl) cancelRuntime() {
+	if s.runtimeCancel != nil {
+		s.runtimeCancel()
+	}
+}
+
+func (s *mixCoordImpl) isActivated() bool {
+	s.onActiveMu.Lock()
+	defer s.onActiveMu.Unlock()
+	return s.activated
 }
 
 // Register register mixcoord at etcd
@@ -200,6 +227,7 @@ func (s *mixCoordImpl) activateFunc() error {
 }
 
 func (s *mixCoordImpl) initInternal() error {
+	actCtx := s.activationCtx()
 	// Create catalog and MetaStore — MetaStore owns the catalog.
 	metaKV := s.metaKVCreator()
 	var metaRootPath string
@@ -215,7 +243,7 @@ func (s *mixCoordImpl) initInternal() error {
 		metacache.WithChunkManagerRootPath(storage.PersistentStorageRootPath(Params)))
 
 	// Create DC server with MetaStore injected via constructor option.
-	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
+	s.datacoordServer = datacoord.CreateServer(actCtx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
 		datacoord.WithPKIndexService(s.pkindexService), datacoord.WithImportLoadDemandRecorder(s.queryCoordServer.GetImportLoadDemandRecorder))
 	s.datacoordServer.SetRestoreCollectionManager(s.rootcoordServer)
 	s.datacoordServer.SetDataViewCollectionRecoveryValidator(s.rootcoordServer.ValidateDataViewCollectionForRecovery)
@@ -231,9 +259,9 @@ func (s *mixCoordImpl) initInternal() error {
 	s.datacoordServer.SetMixCoord(s)
 	s.queryCoordServer.SetMixCoord(s)
 	s.queryCoordServer.SetMetaView(s.metaStore)
-	s.fileResourceObserver = NewFileResourceObserver(s.ctx)
+	s.fileResourceObserver = NewFileResourceObserver(actCtx)
 
-	if err := s.streamingCoord.Start(s.ctx); err != nil {
+	if err := s.streamingCoord.Start(actCtx); err != nil {
 		mlog.Error(s.ctx, "streamCoord start failed", mlog.Err(err))
 		return err
 	}
@@ -462,7 +490,7 @@ func (s *mixCoordImpl) checkExpiredPOSIXDIR() {
 
 func (s *mixCoordImpl) startPosixCleanupTask() {
 	s.posixCleanupStartOnce.Do(func() {
-		ctx, cancel := context.WithCancel(s.ctx) //nolint:gosec // cancel is stored and called in stopPosixCleanupTask
+		ctx, cancel := context.WithCancel(s.activationCtx()) //nolint:gosec // cancel is stored and called in stopPosixCleanupTask
 		s.posixCleanupCancel = cancel
 
 		s.posixCleanupWg.Add(1)
@@ -488,7 +516,7 @@ func (s *mixCoordImpl) startTiKVGCWorker() {
 	if Params.MetaStoreCfg.MetaStoreType.GetValue() != util.MetaStoreTypeTiKV || s.tikvCli == nil {
 		return
 	}
-	s.stopTiKVGC = tikv.StartGCWorker(s.ctx, s.tikvCli)
+	s.stopTiKVGC = tikv.StartGCWorker(s.activationCtx(), s.tikvCli)
 }
 
 func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
@@ -554,6 +582,7 @@ func (s *mixCoordImpl) Stop() error {
 
 	// Canceling s.ctx revokes the session's ACTIVE lease. Keep it until all
 	// sub-coordinators have stopped, then unblock any standby registration.
+	s.cancelRuntime()
 	s.cancel()
 
 	// All coordinators have stopped. Now stop the session.
@@ -626,6 +655,11 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 func (s *mixCoordImpl) GracefulStop() {
 	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	s.stopping.Store(true)
+	// Startup can be retrying until its context is canceled while holding
+	// activateMu. An active server still needs its runtime to drain gRPC.
+	if !s.isActivated() {
+		s.cancelRuntime()
+	}
 	s.activateMu.Lock()
 	defer s.activateMu.Unlock()
 	if s.streamingCoord != nil {
@@ -1704,6 +1738,7 @@ func (s *mixCoordImpl) GetQueryViewSegmentLoadInfo(ctx context.Context, req *que
 }
 
 func (s *mixCoordImpl) initDataAndQueryCoord() error {
+	actCtx := s.activationCtx()
 	// Recover DataViews before QueryViews acquire their exact-version references.
 	// Neither coordinator starts background GC/balancing until both have recovered.
 	// QueryCoord's metadata reads need nothing DataCoord recovers: start them
@@ -1713,14 +1748,14 @@ func (s *mixCoordImpl) initDataAndQueryCoord() error {
 	if err := s.datacoordServer.Init(); err != nil {
 		return err
 	}
-	if err := broadcast.AttachDataViews(s.ctx, s.datacoordServer.BroadcastDataViews()); err != nil {
+	if err := broadcast.AttachDataViews(actCtx, s.datacoordServer.BroadcastDataViews()); err != nil {
 		return err
 	}
 	s.queryCoordServer.SetFileResourceObserver(s.fileResourceObserver)
 	if err := s.queryCoordServer.Init(); err != nil {
 		return err
 	}
-	g, _ := errgroup.WithContext(s.ctx)
+	g, _ := errgroup.WithContext(actCtx)
 
 	g.Go(func() error {
 		if err := s.datacoordServer.Start(); err != nil {

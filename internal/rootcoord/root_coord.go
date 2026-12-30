@@ -722,12 +722,20 @@ func (c *Core) restore(ctx context.Context) error {
 
 func (c *Core) startInternal() error {
 	if err := c.proxyWatcher.WatchProxy(c.ctx); err != nil {
+		if c.ctx.Err() != nil {
+			mlog.Info(c.ctx, "rootcoord startup canceled while watching proxies", mlog.Err(err))
+			return err
+		}
 		mlog.Fatal(context.TODO(), "rootcoord failed to watch proxy", mlog.Err(err))
 		// you can not just stuck here,
 		panic(err)
 	}
 
 	if err := c.restore(c.ctx); err != nil {
+		if c.ctx.Err() != nil {
+			mlog.Info(c.ctx, "rootcoord startup canceled during restore", mlog.Err(err))
+			return err
+		}
 		panic(err)
 	}
 

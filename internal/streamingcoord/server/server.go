@@ -79,7 +79,9 @@ func (s *Server) initBasicComponent(ctx context.Context) (err error) {
 		s.logger.Info(ctx, "recover broadcaster done")
 		return struct{}{}, nil
 	}))
-	return conc.AwaitAll(futures...)
+	// A canceled recovery can fail before its sibling registers the singleton
+	// that Stop must release. Join both before returning to MixCoord.
+	return conc.BlockOnAll(futures...)
 }
 
 // RegisterGRPCService register all grpc service to grpc server.

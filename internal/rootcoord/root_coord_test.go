@@ -93,6 +93,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestCoreInitWithEtcd(t *testing.T) {
+	channel.ResetStaticPChannelStatsManager()
 	// This fresh metadata store has no schema broadcasts to recover.
 	pending := mockey.Mock(broadcast.GetPendingSchemaFileResources).Return(nil).Build()
 	defer pending.UnPatch()
@@ -104,13 +105,71 @@ func TestCoreInitWithEtcd(t *testing.T) {
 
 	core, err := NewCore(t.Context())
 	require.NoError(t, err)
-	defer core.cancel()
+	defer func() { assert.NoError(t, core.Stop()) }()
 	core.SetEtcdClient(client)
+	require.NoError(t, core.SetSession(&sessionutil.Session{}))
 	require.NoError(t, core.Init())
 	require.NotNil(t, core.scheduler)
 	require.NotNil(t, core.storage)
 	_, err = core.CollectionSource()
 	require.NoError(t, err)
+
+	// Stop must also interrupt the startup refresh if it is still in flight.
+	refreshing := make(chan struct{})
+	refreshed := make(chan error, 1)
+	defer mockey.Mock((*proxyutil.ProxyClientManager).RefreshPolicyInfoCache).To(
+		func(ctx context.Context, _ *proxypb.RefreshPolicyInfoCacheRequest) error {
+			close(refreshing)
+			<-ctx.Done()
+			refreshed <- ctx.Err()
+			return ctx.Err()
+		}).Build().UnPatch()
+	require.NoError(t, core.Start())
+	require.Equal(t, commonpb.StateCode_Healthy, core.GetStateCode())
+	select {
+	case <-refreshing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("startup refresh did not start")
+	}
+	core.cancel()
+	select {
+	case err := <-refreshed:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("startup refresh did not exit")
+	}
+}
+
+func TestCoreStartInternalCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		step       string
+		watchErr   error
+		wantErr    error
+		fatalCalls int
+	}{
+		{"WatchProxy", merr.ErrServiceUnavailable, merr.ErrServiceUnavailable, 1},
+		{"restore", nil, merr.ErrDataIntegrity, 0},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			core, err := NewCore(t.Context())
+			require.NoError(t, err)
+			core.proxyWatcher = proxyutil.NewProxyWatcher(nil)
+			defer func() { assert.NoError(t, core.Stop()) }()
+
+			// Intercept Fatal so a regression fails this test without exiting the binary.
+			fatal := mockey.Mock(mlog.Fatal).Return().Build()
+			defer fatal.UnPatch()
+			defer mockey.Mock((*proxyutil.ProxyWatcher).WatchProxy).Return(tc.watchErr).Build().UnPatch()
+			defer mockey.Mock((*Core).restore).Return(merr.ErrDataIntegrity).Build().UnPatch()
+
+			// A real startup failure remains fatal while the context is live.
+			require.PanicsWithValue(t, tc.wantErr, func() { _ = core.startInternal() })
+			require.Equal(t, tc.fatalCalls, fatal.Times())
+			core.cancel()
+			require.ErrorIs(t, core.startInternal(), tc.wantErr)
+			assert.Equal(t, tc.fatalCalls, fatal.Times())
+		})
+	}
 }
 
 func TestAllocatorsDuringMetadataRecovery(t *testing.T) {

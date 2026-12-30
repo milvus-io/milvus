@@ -21,7 +21,6 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
@@ -168,76 +168,103 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+
+	// The distributed server drains gRPC between GracefulStop and Stop.
+	require.NoError(t, core.WaitForRecovery(t.Context()))
+	core.GracefulStop()
+	assert.NoError(t, core.runtimeCtx.Err())
+	assert.NoError(t, core.ctx.Err())
 }
 
 func TestMixcoord_StopDuringActivation(t *testing.T) {
-	core := newStandbyMixCoord(t)
-	var activated atomic.Bool
-	core.OnActive(func() { activated.Store(true) })
+	for _, step := range []string{"StreamingCoord", "RootCoordInit", "WatchProxy", "AttachDataViews"} {
+		t.Run(step, func(t *testing.T) {
+			core := newStandbyMixCoord(t)
+			var activated atomic.Bool
+			core.OnActive(func() { activated.Store(true) })
 
-	// Pause after DataCoord recovery, before the broadcaster takes its references.
-	entered := make(chan struct{})
-	resume := make(chan struct{})
-	var attached atomic.Bool
-	var attach func(context.Context, broadcaster.DataViewSource) error
-	patch := mockey.Mock(broadcast.AttachDataViews).To(func(ctx context.Context, source broadcaster.DataViewSource) error {
-		close(entered)
-		<-resume
-		err := attach(ctx, source)
-		attached.Store(err == nil)
-		return err
-	}).Origin(&attach).Build()
-	defer patch.UnPatch()
+			entered := make(chan struct{})
+			var canceled atomic.Bool
+			waitForShutdown := func(ctx context.Context) error {
+				close(entered)
+				<-ctx.Done()
+				canceled.Store(ctx.Err() == context.Canceled)
+				return ctx.Err()
+			}
+			switch step {
+			case "StreamingCoord":
+				defer mockey.Mock((*streamingcoord.Server).Start).To(waitForShutdown).Build().UnPatch()
+			case "RootCoordInit":
+				defer mockey.Mock((*rootcoord.Core).Init).To(func() error {
+					return waitForShutdown(core.runtimeCtx)
+				}).Build().UnPatch()
+			case "WatchProxy":
+				defer mockey.Mock((*proxyutil.ProxyWatcher).WatchProxy).To(waitForShutdown).Build().UnPatch()
+				var start func(*rootcoord.Core) error
+				defer mockey.Mock((*rootcoord.Core).Start).To(func(c *rootcoord.Core) error {
+					err := start(c)
+					assert.ErrorIs(t, err, context.Canceled)
+					return err
+				}).Origin(&start).Build().UnPatch()
+			case "AttachDataViews":
+				defer mockey.Mock(broadcast.AttachDataViews).To(func(ctx context.Context, _ broadcaster.DataViewSource) error {
+					return waitForShutdown(ctx)
+				}).Build().UnPatch()
+			}
 
-	standbyDone := make(chan struct{})
-	var runStandby func(*mixCoordImpl)
-	standby := mockey.Mock((*mixCoordImpl).runStandby).To(func(s *mixCoordImpl) {
-		runStandby(s)
-		close(standbyDone)
-	}).Origin(&runStandby).Build()
-	defer standby.UnPatch()
+			standbyDone := make(chan struct{})
+			var runStandby func(*mixCoordImpl)
+			defer mockey.Mock((*mixCoordImpl).runStandby).To(func(s *mixCoordImpl) {
+				runStandby(s)
+				close(standbyDone)
+			}).Origin(&runStandby).Build().UnPatch()
 
-	// Keep the session live until Register has handled the activation result.
-	// This exercises the shutdown path even when core.ctx is still valid.
-	var release func()
-	releasePatch := mockey.Mock(broadcast.Release).To(func() {
-		assert.True(t, attached.Load(), "broadcaster released before AttachDataViews succeeded")
-		release()
-		select {
-		case <-standbyDone:
-			assert.NoError(t, core.ctx.Err())
-		case <-time.After(30 * time.Second):
-			t.Error("standby goroutine did not exit")
-		}
-	}).Origin(&release).Build()
-	defer releasePatch.UnPatch()
+			// The activation must unwind before the broadcaster closes. Keep the
+			// session live while Register handles the cancellation.
+			var release func()
+			releasePatch := mockey.Mock(broadcast.Release).To(func() {
+				assert.True(t, canceled.Load())
+				release()
+				select {
+				case <-standbyDone:
+					assert.NoError(t, core.ctx.Err())
+				case <-time.After(10 * time.Second):
+					t.Error("standby goroutine did not exit")
+				}
+			}).Origin(&release).Build()
+			defer releasePatch.UnPatch()
 
-	stop := sync.OnceValue(core.Stop)
-	defer func() { assert.NoError(t, stop()) }()
-	unblock := sync.OnceFunc(func() { close(resume) })
-	defer unblock()
-	require.NoError(t, core.Register())
-	select {
-	case <-entered:
-	case <-time.After(30 * time.Second):
-		t.Fatal("activation did not reach AttachDataViews")
-	}
+			require.NoError(t, core.Register())
+			select {
+			case <-entered:
+			case <-time.After(30 * time.Second):
+				core.cancel()
+				t.Fatal("activation did not reach", step)
+			}
+			assert.NoError(t, core.runtimeCtx.Err())
+			stopped := make(chan error, 1)
+			go func() { stopped <- core.Stop() }()
+			select {
+			case err := <-stopped:
+				require.NoError(t, err)
+			case <-time.After(15 * time.Second):
+				core.cancel()
+				t.Fatal("Stop failed to interrupt", step)
+			}
 
-	stopped := make(chan error, 1)
-	go func() { stopped <- stop() }()
-	require.Eventually(t, core.stopping.Load, 10*time.Second, time.Millisecond)
-	assert.NoError(t, core.ctx.Err())
-	assert.Empty(t, stopped)
-	unblock()
-	require.NoError(t, <-stopped)
-	assert.Equal(t, 1, releasePatch.Times())
-	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
-	assert.False(t, activated.Load())
-	assert.Nil(t, core.posixCleanupCancel)
-	select {
-	case <-core.recoveryBarrier.ready:
-		t.Fatal("activation opened the recovery barrier during shutdown")
-	default:
+			assert.Equal(t, 1, releasePatch.Times())
+			assert.ErrorIs(t, core.runtimeCtx.Err(), context.Canceled)
+			assert.ErrorIs(t, core.ctx.Err(), context.Canceled)
+			assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+			assert.False(t, core.isActivated())
+			assert.False(t, activated.Load())
+			assert.Nil(t, core.posixCleanupCancel)
+			select {
+			case <-core.RecoveryDone():
+				t.Fatal("activation opened the recovery barrier during shutdown")
+			default:
+			}
+		})
 	}
 }
 
@@ -249,7 +276,28 @@ func TestMixcoord_ActivateAfterGracefulStop(t *testing.T) {
 	require.True(t, core.stopping.Load())
 	require.NoError(t, core.ctx.Err())
 	require.ErrorIs(t, core.activateFunc(), context.Canceled)
-	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
+	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+}
+
+func TestMixcoord_StopBeforePublishingHealthy(t *testing.T) {
+	core := newStandbyMixCoord(t)
+	defer func() { assert.NoError(t, core.Stop()) }()
+	// Recovery may succeed even after cancellation was requested.
+	defer mockey.Mock((*mixCoordImpl).initInternal).To(func() error {
+		core.stopping.Store(true)
+		return nil
+	}).Build().UnPatch()
+	require.ErrorIs(t, core.activateFunc(), context.Canceled)
+	assert.False(t, core.isActivated())
+}
+
+func TestMixcoord_TiKVGCWorker(t *testing.T) {
+	core := newStandbyMixCoord(t)
+	defer func() { assert.NoError(t, core.Stop()) }()
+	old := Params.MetaStoreCfg.MetaStoreType.SwapTempValue("tikv")
+	defer Params.MetaStoreCfg.MetaStoreType.SwapTempValue(old)
+	core.startTiKVGCWorker()
+	require.NotNil(t, core.stopTiKVGC)
 }
 
 func TestMixcoord_RegistrationFailures(t *testing.T) {
@@ -586,6 +634,16 @@ func TestMixCoordDataViewRecoveryFailure(t *testing.T) {
 		require.Zero(t, queryInit.Times())
 		require.Zero(t, start.Times())
 	})
+}
+
+func TestMixCoordStartCanceledAfterRecovery(t *testing.T) {
+	core := &mixCoordImpl{ctx: t.Context(), datacoordServer: &datacoord.Server{}, queryCoordServer: &querycoordv2.Server{}}
+	defer mockey.Mock((*datacoord.Server).Init).Return(nil).Build().UnPatch()
+	defer mockey.Mock(broadcast.AttachDataViews).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*querycoordv2.Server).Init).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*datacoord.Server).Start).Return(context.Canceled).Build().UnPatch()
+	defer mockey.Mock((*querycoordv2.Server).Start).Return(context.Canceled).Build().UnPatch()
+	require.ErrorIs(t, core.initDataAndQueryCoord(), context.Canceled)
 }
 
 func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {

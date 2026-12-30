@@ -940,6 +940,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}
 		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
 			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
+		// Snapshot recovery starts its own loader. Another parallel read can
+		// fail after it starts, leaving this attempt with no owner.
+		if err != nil && dm.snapshotMeta != nil {
+			dm.snapshotMeta.Close()
+		}
 		recoveredDomainMetas = dm
 		if err == nil {
 			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
@@ -953,6 +958,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	recoveredMeta.PartitionStats = recoveredDomainMetas.partitionStatsMeta
 	defer func() {
 		if s.meta != recoveredMeta {
+			recoveredDomainMetas.snapshotMeta.Close()
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
@@ -1532,6 +1538,23 @@ func (s *Server) Stop() error {
 		}
 		if s.snapshotExportManager != nil {
 			s.snapshotExportManager.Close()
+		}
+		if s.GetStateCode() != commonpb.StateCode_Initializing {
+			return nil
+		}
+		// MixCoord can cancel recovery after Init but before Start. The
+		// snapshot loader and session watchers already run at this point.
+		if s.snapshotMeta != nil {
+			s.snapshotMeta.Close()
+		}
+		if s.dnSessionWatcher != nil {
+			s.dnSessionWatcher.Stop()
+		}
+		if s.qnSessionWatcher != nil {
+			s.qnSessionWatcher.Stop()
+		}
+		if s.meta != nil {
+			s.meta.CloseManifestCommitExecutor()
 		}
 		return nil
 	}
