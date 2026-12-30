@@ -272,19 +272,27 @@ function(milvus_select_linker)
         return()
     endif()
 
+    # CMake generates dependency flags for the detected linker before this probe.
+    foreach(lang C CXX)
+        if (CMAKE_${lang}_LINK_DEPENDS_USE_LINKER OR
+            (CMAKE_${lang}_COMPILER_LINKER_ID AND NOT CMAKE_${lang}_COMPILER_LINKER_ID STREQUAL "GNU"))
+            return()
+        endif()
+    endforeach()
+
     # Inherited interface libraries can also carry linker and LTO requirements.
     get_directory_property(inherited_libraries LINK_LIBRARIES)
     get_directory_property(link_options LINK_OPTIONS)
     get_directory_property(compile_options COMPILE_OPTIONS)
     string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
     if (NOT LINUX OR BUILD_SERVER_COVERAGE OR CMAKE_LINKER_TYPE OR CMAKE_CONFIGURATION_TYPES OR
-        inherited_libraries OR link_options OR compile_options MATCHES "-flto|-fuse-ld=|--ld-path=" OR
+        inherited_libraries OR link_options OR compile_options MATCHES "-flto|-fuse-ld=|--ld-path=|-B" OR
         CMAKE_INTERPROCEDURAL_OPTIMIZATION OR CMAKE_INTERPROCEDURAL_OPTIMIZATION_${config} OR
         CMAKE_C_COMPILER_ARG1 OR CMAKE_CXX_COMPILER_ARG1)
         return()
     endif()
     foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
-        if ("${${flags}} ${${flags}_${config}}" MATCHES "-fuse-ld=|--ld-path=|-flto|-Wl,|-Xlinker")
+        if ("${${flags}} ${${flags}_${config}}" MATCHES "-fuse-ld=|--ld-path=|-flto|-Wl,|-Xlinker|-B")
             return()
         endif()
     endforeach()
