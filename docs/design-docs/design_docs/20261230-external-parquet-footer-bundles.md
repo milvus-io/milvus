@@ -39,15 +39,14 @@ footers are skipped. A shard write failure leaves the group readable through
 the original files. Hard FFI errors and transaction failures fail the attempt.
 
 At most 64 builds can run per process. Each takes one shared manifest FFI
-slot after acquiring a build slot. Open, build, commit and cleanup release
-their slots before the next blocking operation. Cancellation interrupts
-admission and is checked again after a build. An in-flight native call must
-return before Go can release its inputs.
+slot after acquiring a build slot. Open, build and commit release their slots
+before the next blocking operation. Cancellation interrupts admission and is
+checked again after a build. An in-flight native call must return before Go can
+release its inputs.
 
-On failure after a build, DataNode attempts to remove only shards returned
-for this attempt. A lost commit acknowledgement can hide a successful write.
-Cleanup checks publication first and skips deletion when it cannot verify
-ownership. A crash or cleanup failure can leave a shard until segment GC.
+A failure or crash after a build leaves any uncommitted shard under the unused
+segment directory until DataCoord's V3 orphan GC reclaims it, matching existing
+packed-file and stats writes.
 
 ## Reads and lifecycle
 

@@ -1499,6 +1499,7 @@ The default value is 1, which is enough for most cases.`,
 
 	p.FooterBundleWriteEnabled = ParamItem{
 		Key:          "common.storage.footerBundle.writeEnabled",
+		Forbidden:    true,
 		Version:      "3.1.0",
 		DefaultValue: "false",
 		Doc:          "Build footer bundles for new external Parquet segments during refresh. Enable only for immutable source files. Requires a restart.",
@@ -1508,6 +1509,7 @@ The default value is 1, which is enough for most cases.`,
 
 	p.FooterBundleReadEnabled = ParamItem{
 		Key:          "common.storage.footerBundle.readEnabled",
+		Forbidden:    true,
 		Version:      "3.1.0",
 		DefaultValue: "true",
 		Doc:          "Read Parquet metadata from footer bundles when available. Disable to read footers directly from source files. Requires a restart.",

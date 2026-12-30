@@ -285,11 +285,8 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
 
-	cfg := &paramtable.Get().CommonCfg
-	keys = append(keys, PropertySegmentFooterBundleEnable, PropertyReaderFooterBundleEnable)
-	values = append(values,
-		strconv.FormatBool(cfg.FooterBundleWriteEnabled.GetAsBool()),
-		strconv.FormatBool(cfg.FooterBundleReadEnabled.GetAsBool()))
+	keys = append(keys, PropertyReaderFooterBundleEnable)
+	values = append(values, strconv.FormatBool(paramtable.Get().CommonCfg.FooterBundleReadEnabled.GetAsBool()))
 
 	// Store the External Table mode in the same properties map; it is consumed
 	// by InjectExternalSpecProperties once the collection is known.

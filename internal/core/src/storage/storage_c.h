@@ -44,7 +44,7 @@ CStatus
 InitAzureForceFlatNamespace(bool enabled);
 
 CStatus
-InitFooterBundleConfig(bool write_enabled, bool read_enabled);
+InitFooterBundleConfig(bool read_enabled);
 
 void
 SetMmapWriteback(bool enabled);

@@ -25,13 +25,13 @@ typedef char loon_manifest_stats_abi_check[(offsetof(LoonStatsLog, memory_sizes)
 import "C"
 
 import (
-	"io/fs"
 	"math"
 	"net/url"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -274,7 +274,10 @@ func footerBundlePrefix(base string) string {
 func inventory(manifestPath string, manifest *C.LoonManifest, raw bool) (*ManifestFiles, error) {
 	files := &ManifestFiles{}
 	var err error
-	var bundlePrefix string
+	var rawBundlePrefix, resolvedBundlePrefix string
+	if raw {
+		rawBundlePrefix = footerBundlePrefix(manifestPath)
+	}
 	groups := manifest.column_groups
 	if groups.num_of_column_groups > 0 && groups.column_group_array == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column groups")
@@ -294,21 +297,29 @@ func inventory(manifestPath string, manifest *C.LoonManifest, raw bool) (*Manife
 			if name == "" || bundle.file_size <= 0 || minPath == "" || maxPath == "" || minPath > maxPath {
 				continue
 			}
-			// Raw names have no prefix yet. A borrowed handle must already
-			// resolve each shard under the pinned segment's metadata directory.
-			if !raw && bundlePrefix == "" {
-				base, _, err := storagev2.UnmarshalManifestPath(manifestPath)
-				if err != nil || base == "" || format.HasURITransportScheme(base) {
-					return nil, merr.WrapErrDataIntegrityMsg("invalid manifest base for footer bundles")
+			shard := name
+			if !raw {
+				// A borrowed handle must already resolve each shard under the
+				// pinned segment's metadata directory.
+				if resolvedBundlePrefix == "" {
+					base, _, err := storagev2.UnmarshalManifestPath(manifestPath)
+					if err != nil || base == "" || format.HasURITransportScheme(base) {
+						return nil, merr.WrapErrDataIntegrityMsg("invalid manifest base for footer bundles")
+					}
+					resolvedBundlePrefix = footerBundlePrefix(base)
 				}
-				bundlePrefix = footerBundlePrefix(base)
+				var owned bool
+				shard, owned = strings.CutPrefix(name, resolvedBundlePrefix)
+				if !owned {
+					return nil, merr.WrapErrDataIntegrityMsg("footer bundle must be a footers-*.vortex file directly under the segment's _metadata directory")
+				}
 			}
-			shard, owned := strings.CutPrefix(name, bundlePrefix)
-			if !owned || shard == "." || !fs.ValidPath(shard) || strings.ContainsAny(shard, `/\:`) {
-				return nil, merr.WrapErrDataIntegrityMsg("footer bundle must be a file directly under the segment's _metadata directory")
+			if !utf8.ValidString(shard) || strings.ContainsAny(shard, `/\:`) ||
+				!strings.HasPrefix(shard, "footers-") || !strings.HasSuffix(shard, ".vortex") || len(shard) <= len("footers-.vortex") {
+				return nil, merr.WrapErrDataIntegrityMsg("footer bundle must be a footers-*.vortex file directly under the segment's _metadata directory")
 			}
 			if raw {
-				name = footerBundlePrefix(manifestPath) + name
+				name = rawBundlePrefix + shard
 			}
 			files.FooterBundleFiles = append(files.FooterBundleFiles, name)
 		}

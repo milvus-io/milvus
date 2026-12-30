@@ -58,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const (
@@ -321,7 +322,7 @@ func createManifestForSegment(ctx context.Context, basePath string, columns []st
 
 func createManifestForSegmentWithExtfs(ctx context.Context, basePath string, columns []string, format string, fragments []Fragment,
 	storageConfig *indexpb.StorageConfig, extfs ExternalSpecContext,
-) (manifestPath string, err error) {
+) (string, error) {
 	if len(fragments) == 0 {
 		return "", merr.WrapErrServiceInternalMsg("fragments cannot be empty")
 	}
@@ -333,8 +334,15 @@ func createManifestForSegmentWithExtfs(ctx context.Context, basePath string, col
 	}
 	defer C.loon_column_groups_destroy(columnGroups)
 
+	buildBundle := format == specutil.FormatParquet && extfs.Source != "" &&
+		paramtable.Get().CommonCfg.FooterBundleWriteEnabled.GetAsBool()
+	var extraProps map[string]string
+	if buildBundle {
+		extraProps = map[string]string{PropertySegmentFooterBundleEnable: "true"}
+	}
+
 	// Create properties from storage config
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, extraProps)
 	if err != nil {
 		return "", merr.Wrap(err, "failed to create properties")
 	}
@@ -351,8 +359,7 @@ func createManifestForSegmentWithExtfs(ctx context.Context, basePath string, col
 	}
 	defer C.loon_transaction_destroy(transactionHandle)
 
-	if format == specutil.FormatParquet && extfs.Source != "" &&
-		loonPropertyString(cProperties, PropertySegmentFooterBundleEnable) == "true" {
+	if buildBundle {
 		if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 			return "", merr.Wrap(err, "prepare external Parquet footer bundle")
 		}
@@ -361,11 +368,6 @@ func createManifestForSegmentWithExtfs(ctx context.Context, basePath string, col
 			return "", err
 		}
 		defer C.loon_column_groups_destroy(built)
-		defer func() {
-			if manifestPath == "" {
-				cleanupFooterBundles(ctx, basePath, built, cProperties)
-			}
-		}()
 		// The builder returns a deep copy with per-file size hints and bundle
 		// descriptors. Commit that copy intact, including repeated file ranges.
 		columnGroups = built
@@ -385,7 +387,7 @@ func createManifestForSegmentWithExtfs(ctx context.Context, basePath string, col
 			return "", merr.WrapErrStorage(err, "write external Struct bindings")
 		}
 	}
-	manifestPath, err = commitTransactionWithContext(ctx, transactionHandle, basePath, storageConfig)
+	manifestPath, err := commitTransactionWithContext(ctx, transactionHandle, basePath, storageConfig)
 	if err != nil {
 		if merr.IsCanceledOrTimeout(err) {
 			return "", err

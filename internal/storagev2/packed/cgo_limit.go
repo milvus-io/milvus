@@ -58,8 +58,7 @@ import (
 //   - readFileWithExternalSpec (C.loon_filesystem_read_file_all)  ffi_filesystem.go
 //   - WriteFile               (C.loon_filesystem_create_dir /
 //                              C.loon_filesystem_write_file)      ffi_filesystem.go
-//   - buildFooterBundle       (C.loon_exttable_build_footer_bundle)
-//   - cleanupFooterBundles    (C.loon_filesystem_delete_file)     footer_bundle.go
+//   - buildFooterBundle       (C.loon_exttable_build_footer_bundle) footer_bundle.go
 //
 // Blocking external-source explore I/O (wrapped):
 //   - GetFileInfoFromExternalSource

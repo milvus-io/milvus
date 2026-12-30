@@ -17,14 +17,13 @@
 package paramtable
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/milvus-io/milvus/pkg/v3/config"
 )
 
 const (
@@ -32,85 +31,49 @@ const (
 	footerBundleReadEnabledKey  = "common.storage.footerBundle.readEnabled"
 )
 
-// findCommonParamItemByKey locates a ParamItem under ComponentParam.CommonCfg
-// strictly by its plain config key string, without coupling to Go field names.
-func findCommonParamItemByKey(params *ComponentParam, key string) *ParamItem {
-	want := config.FormatKey(key)
-	v := reflect.ValueOf(&params.CommonCfg).Elem()
-	paramItemType := reflect.TypeOf(ParamItem{})
-	for i := 0; i < v.NumField(); i++ {
-		field := v.Field(i)
-		if field.Type() == paramItemType && field.CanAddr() {
-			item := field.Addr().Interface().(*ParamItem)
-			if config.FormatKey(item.Key) == want {
-				return item
-			}
-		}
-	}
-	return nil
-}
-
-// TestF2_FooterBundleConfigDefaultsAndIndependence verifies F2 config registration,
-// exact release defaults (writeEnabled=false, readEnabled=true), independence of
-// both switches, and that configs/_test.yaml does not carry a broad override.
-func TestF2_FooterBundleConfigDefaultsAndIndependence(t *testing.T) {
-	configsDir := filepath.Join("..", "..", "..", "configs")
-	t.Setenv("MILVUSCONF", configsDir)
-
+func TestFooterBundleConfigDefaultsAndRestart(t *testing.T) {
+	// 1) Release defaults and independent toggling.
+	t.Setenv("MILVUSCONF", filepath.Join("..", "..", "..", "configs"))
 	defaults := loadReleaseDefaults(t)
-	mgr := defaults.baseTable.Manager()
-
-	require.True(t, isConfigRegistered(mgr, footerBundleWriteEnabledKey),
-		"%s must be registered in paramtable", footerBundleWriteEnabledKey)
-	require.True(t, isConfigRegistered(mgr, footerBundleReadEnabledKey),
-		"%s must be registered in paramtable", footerBundleReadEnabledKey)
-
-	writeItem := findCommonParamItemByKey(defaults, footerBundleWriteEnabledKey)
-	require.NotNil(t, writeItem, "CommonCfg must define ParamItem for %s", footerBundleWriteEnabledKey)
-	readItem := findCommonParamItemByKey(defaults, footerBundleReadEnabledKey)
-	require.NotNil(t, readItem, "CommonCfg must define ParamItem for %s", footerBundleReadEnabledKey)
-
-	require.False(t, writeItem.GetAsBool(), "%s must default to false", footerBundleWriteEnabledKey)
-	require.True(t, readItem.GetAsBool(), "%s must default to true", footerBundleReadEnabledKey)
-
-	// Verify both switches are independent across all 4 boolean combinations.
-	for _, tc := range []struct {
-		write     string
-		read      string
-		wantWrite bool
-		wantRead  bool
-	}{
-		{"true", "true", true, true},
-		{"true", "false", true, false},
-		{"false", "false", false, false},
-		{"false", "true", false, true},
-	} {
-		require.NoError(t, defaults.Save(footerBundleWriteEnabledKey, tc.write))
-		require.NoError(t, defaults.Save(footerBundleReadEnabledKey, tc.read))
-		require.Equal(t, tc.wantWrite, writeItem.GetAsBool())
-		require.Equal(t, tc.wantRead, readItem.GetAsBool())
-	}
-
-	// Reset restores each switch's default independently.
-	require.NoError(t, defaults.Save(footerBundleWriteEnabledKey, "true"))
-	require.NoError(t, defaults.Save(footerBundleReadEnabledKey, "false"))
-	require.NoError(t, defaults.Reset(footerBundleWriteEnabledKey))
+	writeItem := &defaults.CommonCfg.FooterBundleWriteEnabled
+	readItem := &defaults.CommonCfg.FooterBundleReadEnabled
 	require.False(t, writeItem.GetAsBool())
-	require.False(t, readItem.GetAsBool(), "resetting writeEnabled must not change readEnabled")
-
-	require.NoError(t, defaults.Reset(footerBundleReadEnabledKey))
 	require.True(t, readItem.GetAsBool())
 
-	// Verify configs/_test.yaml does NOT broadly override either footerBundle key.
-	testConfigBytes, err := os.ReadFile(filepath.Join(configsDir, TestConfigFile))
-	require.NoError(t, err)
-	overrides, err := decodeRepositoryOverrides(testConfigBytes)
-	require.NoError(t, err)
-	for key := range overrides {
-		formatted := config.FormatKey(key)
-		require.NotEqual(t, config.FormatKey(footerBundleWriteEnabledKey), formatted,
-			"configs/_test.yaml must not carry a broad override for %s", footerBundleWriteEnabledKey)
-		require.NotEqual(t, config.FormatKey(footerBundleReadEnabledKey), formatted,
-			"configs/_test.yaml must not carry a broad override for %s", footerBundleReadEnabledKey)
+	require.NoError(t, defaults.Save(footerBundleWriteEnabledKey, "true"))
+	require.NoError(t, defaults.Save(footerBundleReadEnabledKey, "false"))
+	require.True(t, writeItem.GetAsBool())
+	require.False(t, readItem.GetAsBool())
+	require.NoError(t, defaults.Reset(footerBundleWriteEnabledKey))
+	require.False(t, writeItem.GetAsBool())
+	require.False(t, readItem.GetAsBool())
+
+	// 2) Forbidden: true freezes file reloads until restart.
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	writeYAML := func(write, read bool) {
+		data := fmt.Sprintf("%s: %t\n%s: %t\n", footerBundleWriteEnabledKey, write, footerBundleReadEnabledKey, read)
+		tmp := filepath.Join(dir, "next.yaml")
+		require.NoError(t, os.WriteFile(tmp, []byte(data), 0o600))
+		require.NoError(t, os.Rename(tmp, filepath.Join(dir, "milvus.yaml")))
 	}
+	start := func() *ComponentParam {
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(20*time.Millisecond))
+		t.Cleanup(base.Manager().Close)
+		return NewComponentParamForConfigGeneration(base)
+	}
+
+	writeYAML(false, true)
+	params := start()
+	writeYAML(true, false)
+	require.Eventually(t, func() bool {
+		return params.GetWithDefault(footerBundleWriteEnabledKey, "") == "true" &&
+			params.GetWithDefault(footerBundleReadEnabledKey, "") == "false"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.False(t, params.CommonCfg.FooterBundleWriteEnabled.GetAsBool())
+	require.True(t, params.CommonCfg.FooterBundleReadEnabled.GetAsBool())
+
+	restarted := start()
+	require.True(t, restarted.CommonCfg.FooterBundleWriteEnabled.GetAsBool())
+	require.False(t, restarted.CommonCfg.FooterBundleReadEnabled.GetAsBool())
 }

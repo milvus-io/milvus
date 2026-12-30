@@ -203,10 +203,8 @@ LoonFFIPropertiesSingleton::GetAzureForceFlatNamespace() const {
 }
 
 void
-LoonFFIPropertiesSingleton::SetFooterBundleConfig(bool write_enabled,
-                                                  bool read_enabled) {
+LoonFFIPropertiesSingleton::SetFooterBundleConfig(bool read_enabled) {
     std::unique_lock cfg_lck(config_mutex_);
-    footer_bundle_write_enabled_ = write_enabled;
     footer_bundle_read_enabled_ = read_enabled;
 }
 
@@ -214,8 +212,6 @@ void
 LoonFFIPropertiesSingleton::ApplyFooterBundleConfig(
     milvus_storage::api::Properties& properties) const {
     std::shared_lock cfg_lck(config_mutex_);
-    properties[PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE] =
-        footer_bundle_write_enabled_;
     properties[PROPERTY_READER_FOOTER_BUNDLE_ENABLE] =
         footer_bundle_read_enabled_;
 }
