@@ -32,6 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -173,6 +175,42 @@ func TestL0DeltalogPackedReaderSelection(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// A Float64 timestamp has the same buffer layout as an Int64 timestamp.
+// A projected schema alone cannot tell those two files apart.
+func TestL0DeltalogPackedTimestampType(t *testing.T) {
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	cm := NewLocalChunkManager(objectstorage.RootPath(cfg.RootPath))
+	path := filepath.Join(cfg.RootPath, "bad-ts")
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 1, DataType: schemapb.DataType_Double},
+	}}
+	physical, err := ConvertToArrowSchema(schema, true)
+	require.NoError(t, err)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, physical)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).Append(42)
+	b.Field(1).(*array.Float64Builder).Append(100)
+	batch := NewSimpleArrowRecord(b.NewRecord(), map[int64]int{0: 0, 1: 1})
+	defer batch.Release()
+	writer, err := NewPackedRecordWriterWithFieldIDNames("", []string{path}, schema,
+		packed.DefaultWriteBufferSize, packed.DefaultMultiPartUploadSize,
+		[]storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}, Fields: []int64{0, 1}}}, cfg, nil)
+	require.NoError(t, err)
+	require.NoError(t, writer.Write(batch))
+	require.NoError(t, writer.Close())
+	for _, entries := range []int64{0, 1} {
+		reader, err := NewL0DeltalogReader(t.Context(), schemapb.DataType_Int64, path,
+			WithDeltalogReadAt(cm.ReadAt), WithStorageConfig(cfg), WithDeltalogEntries(entries))
+		if err == nil {
+			_, err = reader.Next()
+			require.NoError(t, reader.Close())
+		}
+		require.Error(t, err, "EntriesNum=%d", entries)
+		require.NotErrorIs(t, err, io.EOF)
 	}
 }
 

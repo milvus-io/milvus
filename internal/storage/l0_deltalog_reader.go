@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -44,8 +45,9 @@ func WithDeltalogReadAt(readAt func(context.Context, string, int64, int64) ([]by
 	return func(o *rwOptions) { o.deltalogReadAt = readAt }
 }
 
-// WithDeltalogEntries checks a known row count from an explicit binlog.
-// Older metadata and path-only consumers can omit it.
+// WithDeltalogEntries supplies the exact number of records in this file.
+// A positive count bounds the FFI fragment. EOF cannot detect an undercount.
+// Path-only consumers can omit it. Historical explicit L0s use zero for unknown.
 func WithDeltalogEntries(entries int64) RwOption {
 	return func(o *rwOptions) { o.deltalogEntries = entries }
 }
@@ -68,8 +70,16 @@ func NewL0DeltalogReader(ctx context.Context, pkType schemapb.DataType, path str
 
 	r := &l0DeltalogReader{ctx: ctx, pkType: pkType, format: format, expected: o.deltalogEntries}
 	if err == nil && format == l0Packed {
-		o.version = StorageV2
-		r.reader, err = newDeltalogReader(ctx, pkType, []string{path}, o, packed.WithDeltalogValidation())
+		if r.expected > 0 {
+			// A path reader still opens V2 with WithVersion(StorageV3).
+			// Each explicit file is an independent [0, EntriesNum) fragment.
+			o.version = StorageV3
+			file := &datapb.Binlog{LogPath: path, EntriesNum: r.expected}
+			r.reader, err = newDeltalogReaderFromBinlogs(ctx, pkType, []*datapb.Binlog{file}, o)
+		} else {
+			o.version = StorageV2
+			r.reader, err = newDeltalogReader(ctx, pkType, []string{path}, o, packed.WithDeltalogValidation())
+		}
 	} else if err == nil {
 		if blob == nil {
 			blob, err = downloadL0Deltalog(ctx, path, o)
@@ -113,6 +123,9 @@ func downloadL0Deltalog(ctx context.Context, path string, o *rwOptions) ([]byte,
 func probeL0Deltalog(ctx context.Context, path string, o *rwOptions) (string, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return l0Unknown, nil, err
+	}
+	if path == "" || o.deltalogEntries < 0 {
+		return l0Unknown, nil, merr.WrapErrDataIntegrityMsg("invalid explicit L0 path or entry count")
 	}
 	const size = 4
 	var header, blob []byte

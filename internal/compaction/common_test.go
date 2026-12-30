@@ -612,7 +612,41 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 		}
 	})
 
-	s.Run("skips zero-entry files without opening them", func() {
+	s.Run("a zero count in an explicit list still reads the file", func() {
+		first := filepath.Join(cfg.RootPath, "delta_log/1/2/8/201")
+		second := filepath.Join(cfg.RootPath, "delta_log/1/2/8/202")
+		s.writeV2DeltaLog(ctx, pkType, []int64{42, 42}, []int64{100, 120}, first, cfg)
+		s.writeV2DeltaLog(ctx, pkType, []int64{43}, []int64{140}, second, cfg)
+		field := &datapb.FieldBinlog{Binlogs: []*datapb.Binlog{
+			{LogPath: first, EntriesNum: 2}, {LogPath: second},
+		}}
+		input := []*datapb.CompactionSegmentBinlogs{{Deltalogs: []*datapb.FieldBinlog{field}}}
+		cm := storage.NewLocalChunkManager()
+		var opened []string
+		readAt := storage.WithDeltalogReadAt(func(ctx context.Context, name string, off, size int64) ([]byte, error) {
+			opened = append(opened, name)
+			return cm.ReadAt(ctx, name, off, size)
+		})
+		data, err := collect(ctx, input, config, readAt)
+		s.Require().NoError(err)
+		s.Equal([]uint64{100, 120, 140}, data.Tss)
+		s.Equal([]string{first, second}, opened)
+
+		opened = nil
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		calls := 0
+		err = VisitDeleteBatches(cancelCtx, pkType, input, func(*storage.DeleteBatch) error {
+			calls++
+			cancel()
+			return nil
+		}, config, readAt)
+		s.ErrorIs(err, context.Canceled)
+		s.Equal(1, calls)
+		s.Equal([]string{first}, opened)
+	})
+
+	s.Run("skips zero-entry manifest files without opening them", func() {
 		data, err := collect(ctx, []*datapb.CompactionSegmentBinlogs{empty, {}}, config, download)
 		s.Require().NoError(err)
 		s.Zero(data.RowCount)

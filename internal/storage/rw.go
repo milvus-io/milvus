@@ -948,6 +948,10 @@ func NewDeltalogReaderFromBinlogs(
 	for _, opt := range option {
 		opt(rwOptions)
 	}
+	return newDeltalogReaderFromBinlogs(ctx, pkType, binlogs, rwOptions)
+}
+
+func newDeltalogReaderFromBinlogs(ctx context.Context, pkType schemapb.DataType, binlogs []*datapb.Binlog, rwOptions *rwOptions) (RecordReader, error) {
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
