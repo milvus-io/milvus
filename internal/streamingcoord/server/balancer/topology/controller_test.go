@@ -41,7 +41,7 @@ func TestRecoverMigratedPChannel(t *testing.T) {
 	}
 	require.NoError(t, streamingcoord.NewCataLog(store).SavePChannels(ctx, []*streamingpb.PChannelMeta{legacy}))
 	catalog := streamingcoord.NewReplicaTopologyCatalog(store)
-	require.NoError(t, catalog.MigrateLegacyPChannels(ctx, nil))
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
 	c, err := Recover(ctx, catalog, func(context.Context) (uint64, error) { return 1, nil })
 	require.NoError(t, err)
 	nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{10: {ResourceGroup: "primary"}}
@@ -535,4 +535,57 @@ func TestPlanMigratedWriter(t *testing.T) {
 			require.EqualValues(t, 3, got.Members[1].NodeId)
 		})
 	}
+}
+
+func TestPlanDrainsOneLegacyWriterAtATime(t *testing.T) {
+	ctx := t.Context()
+	catalog := streamingcoord.NewReplicaTopologyCatalog(setupTopologyKV(t))
+	targets := map[string]int64{"p0": 2, "p1": 2, "p2": 2}
+	for i, name := range []string{"p0", "p1", "p2"} {
+		top := legacyGrant(name, 1, 1)
+		top.WriterReplicaId = int64(i + 1)
+		top.Members[0].WalReplicaId = top.WriterReplicaId
+		require.NoError(t, catalog.Save(ctx, nil, top))
+	}
+	seq := uint64(100)
+	c, err := Recover(ctx, catalog, func(context.Context) (uint64, error) { seq++; return seq, nil })
+	require.NoError(t, err)
+	eligible := map[int64]*types.StreamingNodeInfoWithResourceGroup{2: {ResourceGroup: "green"}}
+	live := maps.Clone(eligible)
+	live[1] = &types.StreamingNodeInfoWithResourceGroup{ResourceGroup: "blue"}
+	legacy := map[int64]bool{1: true}
+	reports := map[int64]*streamingpb.SyncWALReplicasResponse{}
+	plan := func() {
+		t.Helper()
+		require.NoError(t, c.Plan(ctx, targets, nil, eligible, live, legacy, reports))
+	}
+	ackLegacy := func() {
+		report := &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
+		for name, top := range c.desired {
+			if writerNodeID(top) == 1 {
+				report.Replicas = append(report.Replicas, &streamingpb.LocalWALReplica{
+					Pchannel: name, WalReplicaId: top.WriterReplicaId, State: streamingpb.LocalWALReplica_RW, WriterTerm: proto.Int64(top.WriterTerm),
+				})
+			}
+		}
+		reports[1] = report
+	}
+
+	ackLegacy()
+	plan()
+	require.Empty(t, c.desired["p0"].Members)
+	require.Equal(t, map[string]int64{"p1": 1, "p2": 1}, c.DesiredWriters())
+	// A current legacy report makes p1 and p2 eligible to move, but the
+	// green registration has not yet acknowledged the empty topology.
+	ackLegacy()
+	plan()
+	require.Equal(t, map[string]int64{"p1": 1, "p2": 1}, c.DesiredWriters())
+	_, serving := c.Writers(live, reports)
+	require.Len(t, serving, 2)
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
+	plan()
+	require.Equal(t, map[string]int64{"p0": 2, "p2": 1}, c.DesiredWriters())
+	require.EqualValues(t, 8, c.desired["p0"].WriterTerm)
+	require.Empty(t, c.desired["p1"].Members)
+	require.EqualValues(t, 1, c.desired["p2"].Revision)
 }

@@ -406,7 +406,7 @@ func TestMixedVersionWALHandoff(t *testing.T) {
 			mockey.PatchConvey("legacy owner remains until a green target is selected", t, func() {
 				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 				defer cancel()
-				b, nodes, topologies := setupMixedVersionBalancer(t, ctx)
+				b, nodes, topologies := setupMixedVersionBalancer(t, ctx, "p")
 				defer b.Close()
 				waitWriter := func(id, term int64) {
 					t.Helper()
@@ -507,7 +507,7 @@ func TestMixedVersionWALHandoff(t *testing.T) {
 	}
 }
 
-func setupMixedVersionBalancer(t *testing.T, ctx context.Context) (balancer.Balancer, *upgradeNodes, *catalogkv.ReplicaTopologyCatalog) {
+func setupMixedVersionBalancer(t *testing.T, ctx context.Context, names ...string) (balancer.Balancer, *upgradeNodes, *catalogkv.ReplicaTopologyCatalog) {
 	t.Helper()
 	client := setupBalancerConfigSource(t)
 	cfg := &paramtable.Get().StreamingCfg
@@ -521,14 +521,18 @@ func setupMixedVersionBalancer(t *testing.T, ctx context.Context) (balancer.Bala
 	t.Cleanup(stop)
 	catalog := catalogkv.NewCataLog(meta)
 	require.NoError(t, catalog.SaveVersion(ctx, &streamingpb.StreamingVersion{Version: channel.StreamingVersion300}))
-	require.NoError(t, catalog.SavePChannels(ctx, []*streamingpb.PChannelMeta{{
-		Channel: &streamingpb.PChannelInfo{Name: "p", Term: 7}, State: streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
-		Node: &streamingpb.StreamingNodeInfo{ServerId: 1},
-	}}))
+	var metas []*streamingpb.PChannelMeta
+	for _, name := range names {
+		metas = append(metas, &streamingpb.PChannelMeta{
+			Channel: &streamingpb.PChannelInfo{Name: name, Term: 7}, State: streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+			Node: &streamingpb.StreamingNodeInfo{ServerId: 1},
+		})
+	}
+	require.NoError(t, catalog.SavePChannels(ctx, metas))
 	topologies := catalogkv.NewReplicaTopologyCatalog(meta)
 	ids := &balanceIDs{}
 	ids.next.Store(100)
-	require.NoError(t, topologies.MigrateLegacyPChannels(ctx, ids.Allocate))
+	require.NoError(t, topologies.MigrateLegacyPChannels(ctx))
 	nodes := &upgradeNodes{
 		balanceNodes:  &balanceNodes{groups: map[int64]string{1: "blue"}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})},
 		removeStarted: make(chan types.PChannelInfoAssigned, 1), release: make(chan struct{}),
@@ -558,8 +562,76 @@ func setupMixedVersionBalancer(t *testing.T, ctx context.Context) (balancer.Bala
 	}).Build()
 	resource.InitForTest(resource.OptETCD(client), resource.OptSession(&registeredSession{&balanceTestSession{list: sessions}}),
 		resource.OptStreamingCatalog(catalog), resource.OptTopologyCatalog(topologies), resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()), resource.OptStreamingManagerClient(nodes))
-	b, err := balancer.RecoverBalancer(ctx, newStaticChannelProvider("p"))
+	b, err := balancer.RecoverBalancer(ctx, newStaticChannelProvider(names...))
 	require.NoError(t, err)
 
 	return b, nodes, topologies
+}
+
+func TestManualTransferAllLegacyChannels(t *testing.T) {
+	mockey.PatchConvey("queued and draining writers retain their explicit target", t, func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		names := []string{"p0", "p1", "p2"}
+		b, nodes, catalog := setupMixedVersionBalancer(t, ctx, names...)
+		defer b.Close()
+		nodes.mu.Lock()
+		nodes.groups[2], nodes.groups[3] = "green", "green"
+		nodes.mu.Unlock()
+		require.Eventually(t, func() bool {
+			if b.Trigger(ctx) != nil {
+				return false
+			}
+			state, err := b.GetLatestChannelAssignment()
+			return err == nil && len(state.Relations) == len(names)
+		}, 5*time.Second, 10*time.Millisecond)
+
+		result := make(chan error, 1)
+		go func() {
+			result <- b.TransferChannels(context.WithValue(ctx, switchPrimaryKey{}, true),
+				balancer.TransferChannelsRequest{SourceNodeID: 1, TargetNodeID: 3})
+		}()
+		for i, name := range names {
+			select {
+			case route := <-nodes.removeStarted:
+				require.Equal(t, name, route.Channel.Name)
+				require.EqualValues(t, 1, route.Node.ServerID)
+			case err := <-result:
+				t.Fatalf("transfer finished before draining %s: %v", name, err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.NoError(t, b.Trigger(ctx))
+			tops, err := catalog.List(ctx)
+			require.NoError(t, err)
+			for j, other := range names {
+				top := tops[other]
+				switch {
+				case j < i:
+					require.Len(t, top.Members, 1)
+					require.EqualValues(t, 3, top.Members[0].NodeId)
+					require.EqualValues(t, 8, top.WriterTerm)
+				case j == i:
+					require.Empty(t, top.Members)
+				default:
+					require.Len(t, top.Members, 1)
+					require.EqualValues(t, 1, top.Members[0].NodeId)
+					require.EqualValues(t, 1, top.Revision)
+				}
+			}
+			select {
+			case nodes.release <- struct{}{}:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		require.NoError(t, <-result)
+		state, err := b.GetLatestChannelAssignment()
+		require.NoError(t, err)
+		require.Len(t, state.Relations, len(names))
+		for _, route := range state.Relations {
+			require.EqualValues(t, 3, route.Node.ServerID)
+			require.EqualValues(t, 8, route.Channel.Term)
+		}
+	})
 }

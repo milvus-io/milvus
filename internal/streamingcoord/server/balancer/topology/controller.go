@@ -117,7 +117,11 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		return err
 	}
 	load := map[int64]int{}
+	emptyCount := 0
 	for _, t := range c.desired {
+		if t.Revision != 0 && len(t.Members) == 0 {
+			emptyCount++
+		}
 		for _, m := range t.Members {
 			load[m.NodeId]++
 		}
@@ -161,6 +165,10 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		// A legacy writer cannot participate in Seal. Persist a close first
 		// so every live peer must acknowledge the drain before reopening.
 		if legacy[currentNode] && live[currentNode] != nil && writerNode != currentNode {
+			// Keep other legacy routes serving until the last close reopens.
+			if emptyCount > 0 {
+				continue
+			}
 			writerNode = 0
 		}
 		next, err := Next(ctx, current, writerNode, eligible, live, load, observed.members, c.allocate)
@@ -180,6 +188,12 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 			c.retryAfter[name] = time.Now().Add(delay)
 		} else {
 			delete(c.retryAfter, name)
+		}
+		if current.Revision != 0 && len(current.Members) == 0 {
+			emptyCount--
+		}
+		if len(next.Members) == 0 {
+			emptyCount++
 		}
 		c.desired[name] = next
 		for _, m := range current.Members {

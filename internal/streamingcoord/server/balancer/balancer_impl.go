@@ -89,7 +89,7 @@ func RecoverBalancer(
 // balancerImpl is a implementation of Balancer.
 type balancerImpl struct {
 	controller       *topology.Controller
-	pendingTransfers map[string]int64 // serialized balance loop only, while a manual legacy transfer drains
+	pendingTransfers map[string]int64 // serialized balance loop only, while a manual legacy transfer waits or drains
 	desiredWriters   atomic.Pointer[map[string]int64]
 	peers            *topology.Peers
 	mlog.Binder
@@ -537,7 +537,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		return false, err
 	}
 	for name, target := range b.pendingTransfers {
-		if nodeStatus[target] == nil || desired[name] != 0 {
+		if nodeStatus[target] == nil || (desired[name] != 0 && !nodes.legacy[desired[name]]) {
 			delete(b.pendingTransfers, name)
 		}
 	}
@@ -584,11 +584,11 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 	if len(confirmed) != before {
 		b.channelMetaManager.ObserveWriters(confirmed)
 	}
-	// Only an empty grant needs the target carried to the next round.
+	// Keep manual destinations for both queued legacy writers and draining channels.
 	for name := range pinned {
-		if after[name] != 0 {
+		if after[name] != 0 && !nodes.legacy[after[name]] {
 			delete(b.pendingTransfers, name)
-		} else if nodes.legacy[desired[name]] {
+		} else {
 			b.pendingTransfers[name] = targets[name]
 		}
 	}

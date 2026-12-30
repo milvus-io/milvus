@@ -162,3 +162,39 @@ func TestLegacyPeerRemovedFromNonEmptyGrant(t *testing.T) {
 	require.Empty(t, l.owned)
 	require.Equal(t, []int64{7, 8}, terms)
 }
+
+func TestLegacyPeerDrainsConcurrentlyAndRetriesOnlyFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := legacySyncPeer{node: types.StreamingNodeInfo{ServerID: 1}, owned: make(map[string]int64), removedTerm: make(map[string]int64)}
+		req := &streamingpb.SyncWALReplicasRequest{Topologies: []*streamingpb.WALReplicaTopology{
+			{Pchannel: "slow", Revision: 4, WriterTerm: 7},
+			{Pchannel: "fast", Revision: 5, WriterTerm: 7},
+		}}
+		calls := make(chan types.PChannelInfo, 4)
+		retry := false
+		p := NewPeers(nil, func(ctx context.Context, a types.PChannelInfoAssigned) error {
+			calls <- a.Channel
+			if a.Channel.Name == "slow" && !retry {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}, func(context.Context) (uint64, error) { return 1, nil })
+		done := make(chan *streamingpb.SyncWALReplicasResponse, 1)
+		go func() { done <- l.reconcile(t.Context(), p, req) }()
+		synctest.Wait()
+		require.Len(t, calls, 2)
+		first, second := <-calls, <-calls
+		require.ElementsMatch(t, []string{"fast", "slow"}, []string{first.Name, second.Name})
+		require.ElementsMatch(t, []int64{7, 8}, []int64{first.Term, second.Term})
+		require.Empty(t, done)
+		time.Sleep(10 * time.Second)
+		require.Nil(t, <-done)
+		require.Equal(t, map[string]int64{"fast": 7}, l.removedTerm)
+		retry = true
+		require.EqualValues(t, 5, l.reconcile(t.Context(), p, req).ObservedRevision)
+		require.Len(t, calls, 1)
+		require.Equal(t, "slow", (<-calls).Name)
+		require.Equal(t, map[string]int64{"slow": 7, "fast": 7}, l.removedTerm)
+	})
+}
