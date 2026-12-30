@@ -1217,6 +1217,14 @@ func matchCountRule(outputs []string) bool {
 	return len(outputs) == 1 && strings.ToLower(strings.TrimSpace(outputs[0])) == "count(*)"
 }
 
+// Register the request before authorization, but let the caller preserve validation error precedence.
+func setQueryRequest(c *gin.Context, req *milvuspb.QueryRequest, consistencyLevel string) error {
+	var err error
+	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(consistencyLevel)
+	c.Set(ContextRequest, req)
+	return err
+}
+
 func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*QueryReqV2)
 	req := &milvuspb.QueryRequest{
@@ -1227,13 +1235,12 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		PartitionNames: httpReq.PartitionNames,
 		QueryParams:    []*commonpb.KeyValuePair{},
 	}
-	var err error
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	consistencyErr := setQueryRequest(c, req, httpReq.ConsistencyLevel)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
-	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(httpReq.ConsistencyLevel)
-	if err != nil {
+	if err := consistencyErr; err != nil {
 		log.Ctx(ctx).Warn("high level restful api, query with consistency_level invalid", zap.Error(err))
 		HTTPAbortReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(err),
@@ -1251,7 +1258,6 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		return nil, err
 	}
 	req.ExprTemplateValues = templateValues
-	c.Set(ContextRequest, req)
 	if httpReq.Offset > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	}
@@ -1296,12 +1302,19 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 
 func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*CollectionIDReq)
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	req := &milvuspb.QueryRequest{
+		DbName:         dbName,
+		CollectionName: httpReq.CollectionName,
+		OutputFields:   httpReq.OutputFields,
+		PartitionNames: httpReq.PartitionNames,
+	}
+	consistencyErr := setQueryRequest(c, req, httpReq.ConsistencyLevel)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
 	body, _ := c.Get(gin.BodyBytesKey)
-	filter, idTemplateValues, err := checkGetPrimaryKey(collSchema, gjson.Get(string(body.([]byte)), DefaultPrimaryFieldName))
+	req.Expr, req.ExprTemplateValues, err = checkGetPrimaryKey(collSchema, gjson.Get(string(body.([]byte)), DefaultPrimaryFieldName))
 	if err != nil {
 		HTTPReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(merr.ErrCheckPrimaryKey),
@@ -1309,16 +1322,7 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		})
 		return nil, err
 	}
-	req := &milvuspb.QueryRequest{
-		DbName:             dbName,
-		CollectionName:     httpReq.CollectionName,
-		OutputFields:       httpReq.OutputFields,
-		PartitionNames:     httpReq.PartitionNames,
-		Expr:               filter,
-		ExprTemplateValues: idTemplateValues,
-	}
-	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(httpReq.ConsistencyLevel)
-	if err != nil {
+	if err := consistencyErr; err != nil {
 		log.Ctx(ctx).Warn("high level restful api, query with consistency_level invalid", zap.Error(err))
 		HTTPAbortReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(err),
@@ -1326,7 +1330,6 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		})
 		return nil, err
 	}
-	c.Set(ContextRequest, req)
 	resp, err := wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
 	})
@@ -1365,15 +1368,16 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 
 func (h *HandlersV2) delete(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*CollectionFilterReq)
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
-	if err != nil {
-		return nil, err
-	}
 	req := &milvuspb.DeleteRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		PartitionName:  httpReq.PartitionName,
 		Expr:           httpReq.Filter,
+	}
+	c.Set(ContextRequest, req)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
+	if err != nil {
+		return nil, err
 	}
 	templateValues, err := generateExpressionTemplate(httpReq.ExprParams)
 	if err != nil {
@@ -1385,7 +1389,6 @@ func (h *HandlersV2) delete(ctx context.Context, c *gin.Context, anyReq any, dbN
 		return nil, err
 	}
 	req.ExprTemplateValues = templateValues
-	c.Set(ContextRequest, req)
 	if req.Expr == "" {
 		body, _ := c.Get(gin.BodyBytesKey)
 		filter, idTemplateValues, err := checkGetPrimaryKey(collSchema, gjson.Get(string(body.([]byte)), DefaultPrimaryFieldName))
@@ -1422,7 +1425,7 @@ func (h *HandlersV2) insert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1506,7 +1509,7 @@ func (h *HandlersV2) upsert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	req.FieldOps = fieldOps
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1702,9 +1705,8 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
-		// has already throw http in GetCollectionSchema if fails to get schema
 		return nil, err
 	}
 
@@ -1901,9 +1903,8 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
-		// has already throw http in GetCollectionSchema if fails to get schema
 		return nil, err
 	}
 	body, _ := c.Get(gin.BodyBytesKey)
@@ -3399,7 +3400,20 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 	return resp, err
 }
 
-func (h *HandlersV2) GetCollectionSchema(ctx context.Context, c *gin.Context, dbName, collectionName string) (*schemapb.CollectionSchema, error) {
+// The privilege interceptor reads the operation's protobuf annotations.
+type collectionRequest interface {
+	proto.Message
+	proxy.Request
+}
+
+// Authorize before schema lookup and recheck at dispatch in case an alias changed.
+func (h *HandlersV2) getAuthorizedCollectionSchema(ctx context.Context, c *gin.Context, req collectionRequest) (*schemapb.CollectionSchema, error) {
+	if h.checkAuth {
+		if err := checkAuthorizationV2(ctx, c, false, req); err != nil {
+			return nil, err
+		}
+	}
+	dbName, collectionName := req.GetDbName(), req.GetCollectionName()
 	collSchema, err := proxy.GetCachedCollectionSchema(ctx, dbName, collectionName)
 	if err == nil {
 		return collSchema.CollectionSchema, nil
