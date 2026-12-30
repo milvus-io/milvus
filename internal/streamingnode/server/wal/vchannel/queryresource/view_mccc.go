@@ -606,6 +606,7 @@ type clusterViewEpochKey struct {
 }
 
 type clusterEpochState struct {
+	samples         []*sampleFilter
 	key             clusterViewEpochKey
 	degraded        bool
 	pinned          *clusterquery.PinnedClusterView
@@ -660,6 +661,7 @@ type clusterViewModule struct {
 	loadPartitions         map[uint64][]int64
 	loadPartitionRefs      map[uint64]int
 	latestLoadInfoVer      uint64
+	sampleCache            map[sampleCacheKey]*sampleFilter
 	activeEpoch            *clusterEpochState
 	hasLastRPC             bool
 	lastRPCKey             clusterViewEpochKey
@@ -785,6 +787,67 @@ func (m *clusterViewModule) cacheLastRPC(
 	m.lastClusterResources = resources
 }
 
+func (m *clusterViewModule) acquireSampleFilter(
+	snapshot *clusteringpb.ClusterStatsSnapshot,
+	schema *schemapb.CollectionSchema,
+	compressed []byte,
+) *sampleFilter {
+	sampleFile := snapshot.GetVector().GetScalarSampleFile()
+	key := sampleCacheKey{
+		sampleFile:    sampleFile,
+		schemaVersion: schema.GetVersion(),
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	if sampleFile != "" && m.sampleCache != nil {
+		if existing, ok := m.sampleCache[key]; ok && existing != nil && !existing.isUnavailable() {
+			existing.refs++
+			return existing
+		}
+	}
+	sf := &sampleFilter{
+		key:        key,
+		snapshot:   snapshot,
+		schema:     schema,
+		compressed: compressed,
+		refs:       1,
+	}
+	if sampleFile != "" {
+		if m.sampleCache == nil {
+			m.sampleCache = make(map[sampleCacheKey]*sampleFilter)
+		}
+		m.sampleCache[key] = sf
+	}
+	return sf
+}
+
+func (m *clusterViewModule) releaseSampleFilters(samples []*sampleFilter) {
+	if len(samples) == 0 {
+		return
+	}
+	var toClose []*sampleFilter
+	m.mu.Lock()
+	for _, s := range samples {
+		if s == nil {
+			continue
+		}
+		s.refs--
+		if s.refs <= 0 {
+			if m.sampleCache != nil && m.sampleCache[s.key] == s {
+				delete(m.sampleCache, s.key)
+			}
+			toClose = append(toClose, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range toClose {
+		s.close()
+	}
+}
+
 func (m *clusterViewModule) releaseLoadInfoRef(ver uint64) {
 	if ver == 0 {
 		return
@@ -817,6 +880,7 @@ func (m *clusterViewModule) releaseEpoch(ep *clusterEpochState) {
 	}
 	m.mu.Unlock()
 	if last {
+		m.releaseSampleFilters(ep.samples)
 		m.mccc.Release(ep.pinnedParts, ep.pinnedSegs)
 		for _, h := range ep.pinnedHeads {
 			m.heads.Release(h)
@@ -895,6 +959,13 @@ func (m *clusterViewModule) Close() {
 	m.loadPartitions = nil
 	m.loadPartitionRefs = nil
 	m.latestLoadInfoVer = 0
+	var cachedSamples []*sampleFilter
+	for _, sf := range m.sampleCache {
+		if sf != nil {
+			cachedSamples = append(cachedSamples, sf)
+		}
+	}
+	m.sampleCache = nil
 	m.activeEpoch = nil
 	m.hasLastRPC = false
 	m.lastClusterStats = nil
@@ -902,6 +973,9 @@ func (m *clusterViewModule) Close() {
 	clear(m.activeViewFallbacks)
 	m.syncFallbackGaugeLocked(paramtable.GetStringNodeID())
 	m.mu.Unlock()
+	for _, sf := range cachedSamples {
+		sf.close()
+	}
 	m.heads.Close()
 	m.mccc.Close()
 }
@@ -1165,9 +1239,11 @@ func (b *clusterViewBinding) Prepare(ctx context.Context, _ LoadInfoProvider) er
 	}
 
 	var acquiredHeads []*HeadSnapshotBinding
+	var samples []*sampleFilter
 	var acquiredParts []int64
 	var acquiredSegs []*segMCCCEntry
 	abortCleanup := func() {
+		b.module.releaseSampleFilters(samples)
 		b.module.mccc.Release(acquiredParts, acquiredSegs)
 		for _, h := range acquiredHeads {
 			b.module.heads.Release(h)
@@ -1240,6 +1316,12 @@ func (b *clusterViewBinding) Prepare(ctx context.Context, _ LoadInfoProvider) er
 			EmptyClusterBitset: preparedMCCC.emptyBitset,
 			FallbackGroups:     preparedMCCC.fallbackGroups,
 		}
+		if len(headBinding.sample) > 0 && schema != nil && (b.meta.GetSchemaVersion() == 0 || b.meta.GetSchemaVersion() == schema.GetVersion()) {
+			if filter := b.module.acquireSampleFilter(headBinding.Snapshot, schema, headBinding.sample); filter != nil {
+				samples = append(samples, filter)
+				partBindings[partID].EstimatePassRatio = filter.estimate
+			}
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -1257,6 +1339,7 @@ func (b *clusterViewBinding) Prepare(ctx context.Context, _ LoadInfoProvider) er
 		pinned:          pinnedView,
 		viewFallbackSet: viewFallbackSet,
 		pinnedHeads:     acquiredHeads,
+		samples:         samples,
 		pinnedParts:     acquiredParts,
 		pinnedSegs:      acquiredSegs,
 		refs:            1,

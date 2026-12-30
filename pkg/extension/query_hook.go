@@ -61,6 +61,72 @@ type InFilterQueryHook interface {
 	DecideSegmentInFilter(input SegmentInFilterInput) bool
 }
 
+// Standard parameter keys passed to ClusterHeadHook and ClusterRouteHook.
+const (
+	ClusterRouteCollectionIDKey    = "collection"
+	ClusterRouteMetricTypeKey      = "metric_type"
+	ClusterRouteSearchParamsKey    = "search_param"
+	ClusterRouteGlobalTopKKey      = "topk"
+	ClusterRouteNQKey              = "nq"
+	ClusterRouteHeadTopKKey        = "head_topk" // actual probe count, segment planning only
+	ClusterRouteTotalRowsKey       = "total_rows"
+	ClusterRouteActiveCentroidsKey = "active_centroids"
+	ClusterRoutePassRatioKey       = "pass_ratio" // float64 in (0,1], scope estimate, never a client override
+)
+
+// ClusterProbedCentroid describes one unmasked centroid hit from HeadIndex
+// in non-decreasing distance (or non-increasing similarity) order.
+//
+// The three routing payloads are aliases so standalone plugins can implement
+// the optional interface without importing Milvus. Field names, order and
+// types are part of the plugin contract.
+type ClusterProbedCentroid = struct {
+	GroupID   int64
+	ClusterID int32
+	Distance  float32
+}
+
+// ClusterSegmentMCCC describes one candidate clustered segment and its non-zero
+// per-centroid row counts (SegmentMCCC) within its group.
+type ClusterSegmentMCCC = struct {
+	SegmentID  int64
+	GroupID    int64
+	NumRows    int64
+	IndexType  string
+	CountsByID map[int32]int64
+}
+
+// ClusterRoutedSegmentDecision carries the per-query routing allocation returned
+// by ClusterRouteHook.PlanClusterSegments for one surviving segment.
+// An empty ClusterIDs reuses the distance-ordered candidate matches. Once
+// any decision is accepted, omitted segments are pruned. With no valid
+// decisions the caller retains all non-zero candidates at the request topK.
+// SearchBudget == 0 leaves base index search parameters unchanged; > 0 sets the
+// per-query candidate search budget consumed by the underlying vector index.
+type ClusterRoutedSegmentDecision = struct {
+	SegmentID    int64
+	ClusterIDs   []int32
+	SegmentTopK  int32
+	SearchBudget int32
+}
+
+// ClusterHeadHook is an optional extension of ClusterRouteHook. Milvus calls it
+// once per scope after sampling and before searching the head. An error or a
+// non-positive count selects the built-in policy. Treat params as read-only.
+type ClusterHeadHook interface {
+	PlanClusterHeadTopK(params map[string]any) (int64, error)
+}
+
+// ClusterRouteHook allocates segment budgets after Milvus probes the head.
+// Probed centroids and candidate counts are borrowed for the duration of the call.
+type ClusterRouteHook interface {
+	PlanClusterSegments(
+		params map[string]any,
+		probed []ClusterProbedCentroid,
+		candidates []ClusterSegmentMCCC,
+	) ([]ClusterRoutedSegmentDecision, error)
+}
+
 // SetQueryHook installs a compiled-in query hook. The QueryNode uses it and
 // ignores queryNode.soPath, with a warning, when both are configured. Call it
 // before milvus starts; a nil hook leaves the stock behavior in place. It is
