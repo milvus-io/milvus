@@ -2152,6 +2152,7 @@ func TestHybridSnapshotStore_TransactionCeilingIncludesRootedKeys(t *testing.T) 
 			info.State = datapb.SnapshotState_SnapshotStateCommitted
 			prepared := *data
 			prepared.SnapshotInfo = info
+			prepared.GCReferences = &datapb.SnapshotGCReferences{}
 			payload, fits, err := sm.writer.PrepareSnapshotPayload(ctx, &prepared, maxMetaKVSnapshotTxnBytes)
 			require.NoError(t, err)
 			require.True(t, fits)
@@ -2508,6 +2509,21 @@ func TestHybridSnapshotSaveOversizeFallbackReusesInlineVerifyCache(t *testing.T)
 		"hybridSnapshotStore.Save must verify each eligible normalized V3 segment once across MetaKV fallback and S3 Save")
 }
 
+// Simulate a V6 snapshot created before gc_references was introduced.
+func makeLegacySnapshot(t *testing.T, cm storage.ChunkManager, info *datapb.SnapshotInfo) *datapb.SnapshotMetadata {
+	t.Helper()
+	raw, err := cm.Read(t.Context(), info.GetS3Location())
+	require.NoError(t, err)
+	metadata, err := snapshotio.ParseSnapshotMetadata(raw)
+	require.NoError(t, err)
+	require.NotNil(t, metadata.GcReferences)
+	metadata.GcReferences = nil
+	raw, err = snapshotio.MarshalSnapshotMetadata(metadata)
+	require.NoError(t, err)
+	require.NoError(t, cm.Write(t.Context(), info.GetS3Location(), raw))
+	return metadata
+}
+
 func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t *testing.T) {
 	paramtable.Init()
 	ctx := t.Context()
@@ -2535,7 +2551,6 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 				},
 			}},
 		}}
-		withDelta.GCSegmentIDs = []int64{1010, 1011, 1013}
 		require.NoError(t, sm1.SaveSnapshot(ctx, withDelta))
 
 		// Snapshot 102: zero manifests (empty segments) exercises fast path len(payload.Manifests) == 0.
@@ -2564,6 +2579,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		refData, err := sm2.getStore().loadRefMetadata(ctx, info101)
 		require.NoError(t, err)
 		require.Equal(t, []int64{1010}, refData.SegmentIDs)
+		require.Equal(t, []int64{1011, 1013}, refData.GCReferences.GetExtraSegmentIds())
 		require.ElementsMatch(t, []int64{1010, 1011, 1013}, refData.GCSegmentIDs)
 
 		// Unrecognized deltalog path in MetaKV payload fails closed and keeps collection GC-blocked.
@@ -2578,7 +2594,10 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 			}},
 		}}
 		bad.GCSegmentIDs = []int64{2010}
-		require.NoError(t, sm2.SaveSnapshot(ctx, bad))
+		require.ErrorIs(t, sm2.SaveSnapshot(ctx, bad), merr.ErrDataIntegrity)
+		// Bypass the new writer's validation to simulate a legacy payload.
+		_, _, _, err = sm2.getStore().Save(ctx, bad, nil)
+		require.NoError(t, err)
 
 		sm3, err := NewSnapshotMeta(ctx, cat, cm)
 		require.NoError(t, err)
@@ -2754,6 +2773,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		}
 		data.GCSegmentIDs = []int64{8001, 8002, 8003, 8004, 8005, 8101, 8102, 8103, 8105}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		// Simulate restart with a fresh SnapshotMeta.
 		sm2 := CreateTestSnapshotMeta(t)
@@ -2847,6 +2867,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 			{SegmentId: 8202, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2},
 		}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		sm2 := CreateTestSnapshotMeta(t)
 		sm2.catalog = cat
@@ -3004,6 +3025,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		}
 		data.GCSegmentIDs = []int64{8501, 8502, 8503, 8504, 8505, 8601, 8604}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		sm2 := CreateTestSnapshotMeta(t)
 		sm2.catalog = cat
@@ -3092,6 +3114,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 			{SegmentId: 8601, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2},
 		}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		sm2 := CreateTestSnapshotMeta(t)
 		sm2.catalog = cat
@@ -3153,6 +3176,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		}}
 		data.GCSegmentIDs = []int64{8701, 8711}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		// Pin the snapshot and retire it to DELETING while the pin is active.
 		_, _, err := sm.PinSnapshotWithID(ctx, 316, 87, "deleting_pin_gc", 60, 9001)
@@ -3389,6 +3413,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		}}
 		data.GCSegmentIDs = []int64{8901, 8911}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		info, ok := sm.SnapshotID2Info.Get(89)
 		require.True(t, ok)
@@ -3467,6 +3492,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		}}
 		data.GCSegmentIDs = []int64{8901, 8911}
 		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		makeLegacySnapshot(t, cm, data.SnapshotInfo)
 
 		info, ok := sm.SnapshotID2Info.Get(90)
 		require.True(t, ok)
@@ -3603,4 +3629,217 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 			})
 		}
 	})
+}
+
+func TestSnapshotGCReferenceInventory(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	old := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(old)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	cat := newMemSnapshotCatalog()
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	for _, tc := range []struct {
+		id    int64
+		extra []int64
+	}{
+		{1, nil},
+		{2, []int64{42, 67}},
+	} {
+		data := newTestSmallSnapshotData(100, tc.id, fmt.Sprintf("inventory-%d", tc.id))
+		// The DataView generator doesn't pre-populate GCSegmentIDs.
+		for _, id := range tc.extra {
+			data.Segments[0].Deltalogs = append(data.Segments[0].Deltalogs, &datapb.FieldBinlog{
+				Binlogs: []*datapb.Binlog{{LogID: id, LogPath: fmt.Sprintf("%s/delta_log/100/-1/%d/%d", cm.RootPath(), id, id)}},
+			})
+		}
+		require.NoError(t, sm.SaveSnapshot(ctx, data))
+		info := data.SnapshotInfo
+		metadata, err := sm.reader.ReadMetadata(ctx, info.GetS3Location())
+		require.NoError(t, err)
+		require.NotNil(t, metadata.GcReferences)
+		require.ElementsMatch(t, tc.extra, metadata.GcReferences.GetExtraSegmentIds())
+		require.Equal(t, []int64{1000 + tc.id}, metadata.SegmentIds)
+		require.Len(t, metadata.ManifestList, 1)
+		require.NoError(t, cm.Remove(ctx, metadata.ManifestList[0]))
+
+		refs, err := sm.getStore().loadRefMetadata(ctx, info)
+		require.NoError(t, err)
+		require.ElementsMatch(t, append([]int64{1000 + tc.id}, tc.extra...), refs.GCSegmentIDs)
+		_, err = sm.getStore().Load(ctx, info, true)
+		require.Error(t, err, "restore must still read and validate every manifest")
+
+		for _, invalid := range [][]int64{{0}, {-1}, {42, 42}, {1000 + tc.id}} {
+			metadata.GcReferences.ExtraSegmentIds = invalid
+			raw, err := snapshotio.MarshalSnapshotMetadata(metadata)
+			require.NoError(t, err)
+			require.NoError(t, cm.Write(ctx, info.GetS3Location(), raw))
+			_, err = sm.getStore().loadRefMetadata(ctx, info)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		}
+		// A dangling native mapping cannot turn an empty inventory into
+		// publishable LOB references.
+		metadata.SegmentIds, metadata.ManifestList = nil, nil
+		metadata.GcReferences = &datapb.SnapshotGCReferences{}
+		metadata.Storagev2ManifestList = []*datapb.StorageV2SegmentManifest{{
+			SegmentId: 9999, Manifest: cm.RootPath() + "/insert_log/100/1/9999@1",
+		}}
+		raw, err := snapshotio.MarshalSnapshotMetadata(metadata)
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, info.GetS3Location(), raw))
+		_, err = sm.getStore().loadRefMetadata(ctx, info)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
+}
+
+func TestSnapshotLegacyGCRecovery(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	old := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(old)
+	oldBatch := objectRefScanBatchSize
+	objectRefScanBatchSize = 1
+	defer func() { objectRefScanBatchSize = oldBatch }()
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	cat := newMemSnapshotCatalog()
+	// Keep the background loader off so each recovery pass is deterministic.
+	newMeta := func() *SnapshotMeta {
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog, sm.chunkManager = cat, cm
+		sm.reader, sm.writer = snapshotstorage.NewSnapshotReader(cm), snapshotstorage.NewSnapshotWriter(cm)
+		t.Cleanup(sm.Close)
+		return sm
+	}
+	writer := newMeta()
+	legacy := newTestSmallSnapshotData(100, 1, "legacy")
+	legacy.BuildIDs = []int64{501}
+	legacy.SnapshotInfo.CompactionExpireTime = uint64(time.Now().Unix() + 3600)
+	first := legacy.Segments[0]
+	first.ManifestPath = cm.RootPath() + "/insert_log/100/1/1001@1"
+	first.StorageVersion = storage.StorageV3
+	legacy.Segments = append(legacy.Segments, &datapb.SegmentDescription{
+		SegmentId: 1002, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2,
+	})
+	require.NoError(t, writer.SaveSnapshot(ctx, legacy))
+	metaPB := makeLegacySnapshot(t, cm, legacy.SnapshotInfo)
+	require.Len(t, metaPB.ManifestList, 2)
+	head, tail := metaPB.ManifestList[0], metaPB.ManifestList[1]
+	tailBytes, err := cm.Read(ctx, tail)
+	require.NoError(t, err)
+	require.NoError(t, cm.Remove(ctx, tail))
+	require.NoError(t, writer.SaveSnapshot(ctx, newTestSmallSnapshotData(200, 3, "healthy")))
+
+	sm := newMeta()
+	require.NoError(t, sm.reload(ctx))
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsBuildIDGCBlocked(-1, 599))
+	require.True(t, sm.IsSegmentGCBlocked(200, 2999))
+	var reads []string
+	var probeErr error
+	var original func(*snapshotstorage.SnapshotReader, context.Context, []string, int) ([]*datapb.SegmentDescription, error)
+	patch := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).Origin(&original).To(
+		func(r *snapshotstorage.SnapshotReader, ctx context.Context, paths []string, version int) ([]*datapb.SegmentDescription, error) {
+			require.False(t, sm.IsSegmentGCBlocked(200, 2999), "healthy collection must be released before legacy reads")
+			require.True(t, sm.IsSegmentGCBlocked(200, 1003))
+			require.True(t, sm.IsSegmentGCBlocked(100, 1999))
+			reads = append(reads, paths...)
+			if probeErr != nil {
+				return nil, probeErr
+			}
+			return original(r, ctx, paths, version)
+		}).Build()
+	defer patch.UnPatch()
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.Equal(t, []string{head, tail}, reads)
+	require.True(t, sm.IsCollectionCompactionBlocked(100))
+	require.True(t, sm.IsBuildIDGCBlocked(-1, 501))
+	require.False(t, sm.IsBuildIDGCBlocked(-1, 599))
+	paths, generation, ready := sm.RetainedManifests()
+	require.True(t, ready)
+	require.Equal(t, []string{first.ManifestPath}, paths[1001])
+	reads = nil
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.Equal(t, []string{tail}, reads, "persistent loss must not rescan the prefix")
+	require.True(t, sm.ManifestGenerationMatches(generation))
+	require.True(t, sm.IsSegmentGCBlocked(100, 1999))
+
+	// An unreadable replacement also probes just the failed batch.
+	require.NoError(t, cm.Write(ctx, tail, []byte("invalid Avro")))
+	reads = nil
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.Equal(t, []string{tail}, reads)
+	require.True(t, sm.ManifestGenerationMatches(generation))
+	require.True(t, sm.IsSegmentGCBlocked(100, 1999))
+
+	// A timeout during a probe must not cache stale top-level metadata.
+	probeErr = context.DeadlineExceeded
+	require.True(t, sm.loadUnloadedRefIndexes())
+	probeErr = nil
+	// A damaged top-level inventory must revoke even the partial publication.
+	location := legacy.SnapshotInfo.GetS3Location()
+	raw, err := cm.Read(ctx, location)
+	require.NoError(t, err)
+	require.NoError(t, cm.Write(ctx, location, []byte("{}")))
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.False(t, sm.ManifestGenerationMatches(generation))
+	require.True(t, sm.IsBuildIDGCBlocked(-1, 599))
+	_, _, ready = sm.RetainedManifests()
+	require.False(t, ready)
+	require.NoError(t, cm.Write(ctx, location, raw))
+	require.True(t, sm.loadUnloadedRefIndexes())
+	_, generation, ready = sm.RetainedManifests()
+	require.True(t, ready)
+
+	// Repair both objects. Old prefix owners must not be trusted after a permanent error.
+	first.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: cm.RootPath() + "/delta_log/100/1/1099/1"}}}}
+	headBytes, err := snapshotio.MarshalSegmentManifest(first)
+	require.NoError(t, err)
+	require.NoError(t, cm.Write(ctx, head, headBytes))
+	require.NoError(t, cm.Write(ctx, tail, tailBytes))
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.True(t, sm.IsSegmentGCBlocked(100, 1099))
+	require.False(t, sm.IsSegmentGCBlocked(100, 1999))
+	require.False(t, sm.IsCollectionCompactionBlocked(100))
+	require.True(t, sm.ManifestGenerationMatches(generation))
+}
+
+func TestSnapshotLegacyGCRecovery_DuplicateInLastBatch(t *testing.T) {
+	oldBatch := objectRefScanBatchSize
+	objectRefScanBatchSize = 2
+	defer func() { objectRefScanBatchSize = oldBatch }()
+	sm := CreateTestSnapshotMeta(t)
+	defer sm.Close()
+	info := &datapb.SnapshotInfo{Id: 5, CollectionId: 100, S3Location: "root/metadata/5.json"}
+	paths := []string{"1.avro", "2.avro", "3.avro", "4.avro"}
+	data := &snapshotstorage.SnapshotData{
+		SnapshotInfo: info, SegmentIDs: []int64{1, 2, 3, 4}, ManifestPaths: paths,
+		Layout: datapb.SnapshotLayout_SnapshotLayoutReferenced,
+	}
+	defer mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(data, nil).Build().UnPatch()
+	var reads []string
+	finalID := int64(3)
+	defer mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(
+		func(_ *snapshotstorage.SnapshotReader, _ context.Context, batch []string, _ int) ([]*datapb.SegmentDescription, error) {
+			reads = append(reads, batch...)
+			if batch[0] == paths[0] {
+				return []*datapb.SegmentDescription{{SegmentId: 1}, {SegmentId: 2}}, nil
+			}
+			return []*datapb.SegmentDescription{{SegmentId: 3}, {SegmentId: finalID}}, nil
+		}).Build().UnPatch()
+	store := sm.getStore()
+	_, err := store.loadRefMetadata(t.Context(), info)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Equal(t, paths, reads)
+	reads = nil
+	_, err = store.loadRefMetadata(t.Context(), info)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Equal(t, paths[2:], reads)
+	finalID = 4
+	refs, err := store.loadRefMetadata(t.Context(), info)
+	require.NoError(t, err)
+	require.ElementsMatch(t, data.SegmentIDs, refs.GCSegmentIDs)
 }

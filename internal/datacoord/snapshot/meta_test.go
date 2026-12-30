@@ -2269,7 +2269,7 @@ func TestSnapshotMeta_LoadUnloadedRefIndexes_HungReadIsBoundedByTimeout(t *testi
 				return nil, ctx.Err()
 			}
 			return &snapshotstorage.SnapshotData{
-				SnapshotInfo:  &datapb.SnapshotInfo{Id: 2},
+				SnapshotInfo:  &datapb.SnapshotInfo{Id: 2, CollectionId: 200},
 				ManifestPaths: []string{"s3://bucket/fast/2001.avro"},
 				SegmentIDs:    []int64{2001},
 				BuildIDs:      []int64{3001},
@@ -5901,6 +5901,7 @@ func TestSnapshotMeta_LoadDeltalogOwnerReferences(t *testing.T) {
 						}}
 					}
 					return &snapshotstorage.SnapshotData{
+						SnapshotInfo:     &datapb.SnapshotInfo{Id: 1, CollectionId: 100},
 						SegmentIDs:       []int64{1000},
 						BuildIDs:         []int64{5000},
 						ManifestPaths:    []string{"s3://bucket/manifests/1000.avro"},

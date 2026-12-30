@@ -965,6 +965,8 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 
 			if segment != nil {
 				collectionID = segment.GetCollectionID()
+			} else {
+				collectionID = orphanCollectionID(rootPath, chunkInfo.FilePath, collectionID, segmentID)
 			}
 			ownerID, ownerSegmentID = collectionID, segmentID
 			if gc.blocksSegment(collectionID, segmentID) {
@@ -1774,6 +1776,51 @@ func (gc *GarbageCollector) recycleDroppedChannelFlags(ctx context.Context) {
 func (gc *GarbageCollector) isExpire(dropts Timestamp) bool {
 	droptime := time.Unix(0, int64(dropts))
 	return time.Since(droptime) > gc.Option.DropTolerance
+}
+
+// Orphan objects have no catalog row. Narrow the global GC guard only
+// when the canonical path agrees with both IDs from the owner parser.
+func orphanCollectionID(root, file string, collectionID, segmentID int64) int64 {
+	file, ok := stripGCRootPrefix(root, file)
+	if !ok || collectionID <= 0 || segmentID <= 0 || path.Clean(file) != file {
+		return -1
+	}
+	parts := strings.Split(file, "/")
+	offset, minParts := 1, 6
+	switch parts[0] {
+	case common.SegmentInsertLogPath:
+		minParts = 5 // V3 paths can contain nested directories.
+	case common.SegmentStatslogPath, common.SegmentBm25LogPath:
+		if len(parts) != 6 {
+			return -1
+		}
+	case common.SegmentDeltaLogPath:
+		if len(parts) != 5 {
+			return -1
+		}
+		minParts = 5
+	case common.TextIndexPath, common.JSONIndexPath:
+		offset, minParts = 3, 8
+	case common.JSONStatsPath:
+		offset, minParts = 4, 9
+	default:
+		return -1
+	}
+	if len(parts) < minParts || parts[offset] != strconv.FormatInt(collectionID, 10) ||
+		parts[offset+2] != strconv.FormatInt(segmentID, 10) {
+		return -1
+	}
+	for i := 1; i <= offset+1; i++ {
+		if i == offset {
+			continue
+		}
+		id, err := strconv.ParseInt(parts[i], 10, 64)
+		if err != nil || strconv.FormatInt(id, 10) != parts[i] ||
+			(id <= 0 && (i != offset+1 || id != common.AllPartitionsID)) {
+			return -1
+		}
+	}
+	return collectionID
 }
 
 func stripGCRootPrefix(rootPath, filePath string) (string, bool) {
@@ -3071,6 +3118,7 @@ func (gc *GarbageCollector) removeStatsPrefix(ctx context.Context, prefix string
 			}
 			seg = gc.Meta.GetSegment(ctx, orphanID)
 			if seg == nil {
+				collectionID = orphanCollectionID(root, file, collectionID, orphanID)
 				if gc.blocksSegment(collectionID, orphanID) {
 					return true
 				}

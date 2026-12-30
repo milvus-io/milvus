@@ -89,6 +89,7 @@ func (w *SnapshotWriter) PrepareSnapshotPayload(
 		Collection:             snapshot.Collection,
 		Indexes:                snapshot.Indexes,
 		SegmentIds:             segmentIDs,
+		GcReferences:           snapshot.GCReferences,
 		BuildIds:               buildIDs,
 		Layout:                 layout,
 		IndexFilesFromManifest: snapshot.IndexFilesFromManifest,
