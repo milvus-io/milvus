@@ -354,6 +354,7 @@ func (s *hybridSnapshotStore) commit(ctx context.Context, pending, committed *da
 // commit won. An ambiguous error requires protection until the next retry.
 // The caller holds opLocks through publication of the committed references.
 func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.SnapshotData, replacement *snapshotReplacement) (committed *datapb.SnapshotInfo, ambiguous bool, err error) {
+	ctx = snapshotstorage.WithInlineV3VerifyCache(ctx)
 	cfg := &paramtable.Get().DataCoordCfg
 	if s.payloadCatalog != nil && cfg.SnapshotEnableSmallSnapshotOptimize.GetAsBool() {
 		maxBytes := cfg.SnapshotSmallSnapshotMaxBytes.GetAsInt64()

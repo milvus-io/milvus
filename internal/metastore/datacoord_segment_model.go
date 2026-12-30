@@ -19,7 +19,6 @@ package metastore
 import (
 	"context"
 	"reflect"
-	"strings"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -142,27 +141,12 @@ func hasJSONKeyStatsFiles(logs map[int64]*datapb.JsonKeyStats) bool {
 	return false
 }
 
-func bareTextStatsEntries(logs map[int64]*datapb.TextIndexStats) map[int64]*datapb.TextIndexStats {
-	var bare map[int64]*datapb.TextIndexStats
-	for fieldID, stats := range logs {
-		for _, f := range stats.GetFiles() {
-			if f != "" && !strings.ContainsRune(f, '/') {
-				if bare == nil {
-					bare = make(map[int64]*datapb.TextIndexStats)
-				}
-				bare[fieldID] = stats
-				break
-			}
-		}
-	}
-	return bare
-}
-
 // clearV3ManifestOwnedStatsFiles drops unused file-path slices from V3
 // TextStatsLogs and JsonKeyStats entries whose paths are manifest-owned (under
-// <basePath>/_stats/ or clean V3-relative names), while preserving legacy
-// external non-manifest paths so snapshot writers fall back to Avro instead of
-// dropping external references.
+// <basePath>/_stats/, clean bare text filenames from older v3.0.x KV records,
+// or clean V3-relative JSON names), while preserving explicit external
+// non-manifest paths so snapshot writers fall back to Avro instead of dropping
+// external references.
 func clearV3ManifestOwnedStatsFiles(segment *datapb.SegmentInfo, basePath string) {
 	for fieldID, stats := range segment.GetTextStatsLogs() {
 		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, stats.GetFiles()) {
@@ -453,18 +437,11 @@ func ListSegments(ctx context.Context, c GenericCatalog, collectionID int64, roo
 				return nil, err
 			}
 		}
-		if hasTextStatsFiles(segment.GetTextStatsLogs()) {
-			if !isV3ManifestSegment(segment) {
-				// Restore full paths for text index logs (compatible with old
-				// versions).
-				metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-					segment.GetTextStatsLogs())
-			} else if bareOnly := bareTextStatsEntries(segment.GetTextStatsLogs()); len(bareOnly) > 0 {
-				// Expand legacy baseline-encoded bare basenames preserved by
-				// Unmarshal back to their full text_log/... paths so
-				// normalizeWith and CanInlineV3Segment preserve Avro fallback.
-				metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), bareOnly)
-			}
+		if hasTextStatsFiles(segment.GetTextStatsLogs()) && !isV3ManifestSegment(segment) {
+			// Restore full paths for text index logs (compatible with old
+			// versions).
+			metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
+				segment.GetTextStatsLogs())
 		}
 	}
 	return segments, nil

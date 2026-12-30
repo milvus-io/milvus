@@ -506,48 +506,69 @@ func TestSegmentModelTypes_V3LegacyExternalStatsFilesPreserved(t *testing.T) {
 	}))
 }
 
-func TestSegmentModelTypes_V3BaselineLegacyBareTextBasenameReloadPreservesAvroFallback(t *testing.T) {
+func TestSegmentModelTypes_V3UpgradedBareTextAndRelativeJSONRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	kv := newCatalogCompactionTargetMemoryKV()
 	catalog := NewCatalog(kv, "")
 
 	const base = "files/insert_log/2/1/88"
 	committedManifest := storagev2.MarshalManifestPath(base, 3)
-	expectedExpanded := metautil.BuildTextIndexPrefix("files", 10, 2, 2, 1, 88, 100) + "/index.bin"
 
-	// Baseline 964fae3506 persisted external files/text_log/.../index.bin via
-	// ExtractTextLogFilenames as bare basename "index.bin" in KV bytes.
-	baselineKVRecord := &datapb.SegmentInfo{
+	// Pre-upgrade v3.0.x coordinators wrote V3 text stats under base/_stats/text_index.<fid>/
+	// but ExtractTextLogFilenames stripped them to a bare filename ("index.v3") in etcd,
+	// alongside relative JSON key stats filenames.
+	preUpgradeRecord := &datapb.SegmentInfo{
 		ID: 88, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
 		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
-			100: {FieldID: 100, BuildID: 10, Version: 2, Files: []string{"index.bin"}},
+			100: {
+				FieldID: 100, BuildID: 10, Version: 2, LogSize: 111, MemorySize: 222, CurrentScalarIndexVersion: 4,
+				Files: []string{"index.v3"},
+			},
 		},
 		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
-			101: {FieldID: 101, BuildID: 20, Version: 2, JsonKeyStatsDataFormat: 3, Files: []string{"shared_key_index/0"}},
+			101: {
+				FieldID: 101, BuildID: 20, Version: 3, LogSize: 333, MemorySize: 444, JsonKeyStatsDataFormat: 3,
+				Files: []string{"meta.json", "shared_key_index/0", "shredding_data/0"},
+			},
 		},
 	}
-	raw, err := proto.Marshal(baselineKVRecord)
+	beforeRaw, err := proto.Marshal(preUpgradeRecord)
 	require.NoError(t, err)
-	require.NoError(t, kv.Save(ctx, "datacoord-meta/s/2/1/88", string(raw)))
+	beforeSize := len(beforeRaw)
+	require.NoError(t, kv.Save(ctx, "datacoord-meta/s/2/1/88", string(beforeRaw)))
 
-	// Unmarshal must NOT clear bare "index.bin", and ListSegments must expand it
-	// back to files/text_log/10/2/2/1/88/100/index.bin while V3-relative JSON
-	// stats still clear to nil.
+	// Load (Unmarshal + ListSegments) must clear both bare text filename and relative JSON files
+	// to nil, preserve all scalar metadata, never fabricate files/text_log/... paths, and allow
+	// V3 snapshot inlining.
 	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
 	require.NoError(t, err)
 	require.Len(t, loaded, 1)
-	assert.Equal(t, []string{expectedExpanded}, loaded[0].GetTextStatsLogs()[100].GetFiles())
-	assert.Empty(t, loaded[0].GetJsonKeyStats()[101].GetFiles())
+	textStats := loaded[0].GetTextStatsLogs()[100]
+	require.NotNil(t, textStats)
+	assert.Nil(t, textStats.Files)
+	assert.EqualValues(t, 10, textStats.GetBuildID())
+	assert.EqualValues(t, 2, textStats.GetVersion())
+	assert.EqualValues(t, 111, textStats.GetLogSize())
+	assert.EqualValues(t, 222, textStats.GetMemorySize())
+	assert.EqualValues(t, 4, textStats.GetCurrentScalarIndexVersion())
 
-	// Passing through real metacache normalization keeps the expanded external
-	// text path intact, so CanInlineV3Segment rejects inline and falls back to Avro.
+	jsonStats := loaded[0].GetJsonKeyStats()[101]
+	require.NotNil(t, jsonStats)
+	assert.Nil(t, jsonStats.Files)
+	assert.EqualValues(t, 20, jsonStats.GetBuildID())
+	assert.EqualValues(t, 3, jsonStats.GetVersion())
+	assert.EqualValues(t, 333, jsonStats.GetLogSize())
+	assert.EqualValues(t, 444, jsonStats.GetMemorySize())
+	assert.EqualValues(t, 3, jsonStats.GetJsonKeyStatsDataFormat())
+
 	ms := metacache.NewMetaStore(nil)
 	ms.PutSegment(loaded[0])
 	cached, ok := ms.GetSegment(88)
 	require.True(t, ok)
-	assert.Equal(t, []string{expectedExpanded}, cached.GetTextStatsLogs()[100].GetFiles())
-	assert.False(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
+	assert.Nil(t, cached.GetTextStatsLogs()[100].Files)
+	assert.Nil(t, cached.GetJsonKeyStats()[101].Files)
+	assert.True(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
 		SegmentId:         88,
 		StorageVersion:    storage.StorageV3,
 		SegmentLevel:      datapb.SegmentLevel_L1,
@@ -557,34 +578,114 @@ func TestSegmentModelTypes_V3BaselineLegacyBareTextBasenameReloadPreservesAvroFa
 		JsonKeyIndexFiles: cached.GetJsonKeyStats(),
 	}))
 
-	// Contrast: native V3 manifest-owned path with the same basename clears on
-	// Marshal/reload and inlines cleanly in CanInlineV3Segment.
-	nativeBase := "files/insert_log/2/1/89"
-	nativeManifest := storagev2.MarshalManifestPath(nativeBase, 3)
-	nativeSeg := &datapb.SegmentInfo{
-		ID: 89, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
-		StorageVersion: storage.StorageV3, ManifestPath: nativeManifest,
-		TextStatsLogs: map[int64]*datapb.TextIndexStats{
-			100: {FieldID: 100, BuildID: 11, Version: 2, Files: []string{nativeBase + "/_stats/text_index.100/index.bin"}},
-		},
-	}
-	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(nativeSeg)))
+	// Save back through Marshal: persisted KV bytes must strictly shrink (no 105B text_log bloat)
+	// and persist nil Files slices directly in the stored protobuf record.
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(loaded[0])))
+	afterRaw, err := kv.Load(ctx, "datacoord-meta/s/2/1/88")
+	require.NoError(t, err)
+	assert.Less(t, len(afterRaw), beforeSize, "rewriting upgraded V3 record must shrink KV bytes instead of inflating to fake text_log paths")
+	storedRecord := &datapb.SegmentInfo{}
+	require.NoError(t, proto.Unmarshal([]byte(afterRaw), storedRecord))
+	assert.Nil(t, storedRecord.GetTextStatsLogs()[100].GetFiles())
+	assert.Nil(t, storedRecord.GetJsonKeyStats()[101].GetFiles())
+
 	reloaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
 	require.NoError(t, err)
-	var gotNative *datapb.SegmentInfo
-	for _, s := range reloaded {
-		if s.GetID() == 89 {
-			gotNative = s
-		}
+	require.Len(t, reloaded, 1)
+	assert.Nil(t, reloaded[0].GetTextStatsLogs()[100].Files)
+	assert.Nil(t, reloaded[0].GetJsonKeyStats()[101].Files)
+	assert.EqualValues(t, 10, reloaded[0].GetTextStatsLogs()[100].GetBuildID())
+	assert.EqualValues(t, 20, reloaded[0].GetJsonKeyStats()[101].GetBuildID())
+}
+
+func TestSegmentModelTypes_V3UpgradedBareTextOnlyRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "")
+
+	const base = "files/insert_log/2/1/880"
+	committedManifest := storagev2.MarshalManifestPath(base, 3)
+
+	// Pure TEXT-only pre-upgrade V3 record (no JsonKeyStats) ensures the strict
+	// byte shrinkage comes solely from dropping the bare TEXT filename rather
+	// than being masked by JSON stats savings.
+	preUpgradeRecord := &datapb.SegmentInfo{
+		ID: 880, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {
+				FieldID: 100, BuildID: 10, Version: 2, LogSize: 111, MemorySize: 222, CurrentScalarIndexVersion: 4,
+				Files: []string{"index.v3"},
+			},
+		},
 	}
-	require.NotNil(t, gotNative)
-	assert.Empty(t, gotNative.GetTextStatsLogs()[100].GetFiles())
-	assert.True(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
+	beforeRaw, err := proto.Marshal(preUpgradeRecord)
+	require.NoError(t, err)
+	require.NoError(t, kv.Save(ctx, "datacoord-meta/s/2/1/880", string(beforeRaw)))
+
+	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	assert.Nil(t, loaded[0].GetTextStatsLogs()[100].Files)
+	assert.EqualValues(t, 10, loaded[0].GetTextStatsLogs()[100].GetBuildID())
+
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(loaded[0])))
+	afterRaw, err := kv.Load(ctx, "datacoord-meta/s/2/1/880")
+	require.NoError(t, err)
+	assert.Less(t, len(afterRaw), len(beforeRaw), "pure TEXT bare-filename V3 record must strictly shrink on Load -> Save")
+
+	storedRecord := &datapb.SegmentInfo{}
+	require.NoError(t, proto.Unmarshal([]byte(afterRaw), storedRecord))
+	assert.Nil(t, storedRecord.GetTextStatsLogs()[100].GetFiles())
+	assert.EqualValues(t, 10, storedRecord.GetTextStatsLogs()[100].GetBuildID())
+}
+
+func TestSegmentModelTypes_V3ExplicitExternalTextPathRoundTripPreserved(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "")
+
+	const base = "files/insert_log/2/1/89"
+	committedManifest := storagev2.MarshalManifestPath(base, 3)
+	externalTextPath := metautil.BuildTextIndexPrefix("files", 11, 2, 2, 1, 89, 100) + "/index.bin"
+
+	externalSeg := &datapb.SegmentInfo{
+		ID: 89, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 11, Version: 2, Files: []string{externalTextPath}},
+		},
+	}
+	raw, err := proto.Marshal(externalSeg)
+	require.NoError(t, err)
+	require.NoError(t, kv.Save(ctx, "datacoord-meta/s/2/1/89", string(raw)))
+
+	// Unmarshal -> ListSegments -> Marshal -> Unmarshal must preserve explicit external
+	// files/text_log/... paths verbatim (never clear, never strip to bare filename) and
+	// keep CanInlineV3Segment returning false.
+	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	assert.Equal(t, []string{externalTextPath}, loaded[0].GetTextStatsLogs()[100].GetFiles())
+
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(loaded[0])))
+	stored, err := kv.Load(ctx, "datacoord-meta/s/2/1/89")
+	require.NoError(t, err)
+	rawRecord := &datapb.SegmentInfo{}
+	require.NoError(t, proto.Unmarshal([]byte(stored), rawRecord))
+	assert.Equal(t, []string{externalTextPath}, rawRecord.GetTextStatsLogs()[100].GetFiles(),
+		"explicit external text_log path on committed V3 must not be stripped to a bare filename")
+
+	reloaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, reloaded, 1)
+	assert.Equal(t, []string{externalTextPath}, reloaded[0].GetTextStatsLogs()[100].GetFiles())
+	assert.False(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
 		SegmentId:        89,
 		StorageVersion:   storage.StorageV3,
 		SegmentLevel:     datapb.SegmentLevel_L1,
-		ManifestPath:     nativeManifest,
+		ManifestPath:     committedManifest,
 		ManifestHasIndex: proto.Bool(true),
-		TextIndexFiles:   gotNative.GetTextStatsLogs(),
+		TextIndexFiles:   reloaded[0].GetTextStatsLogs(),
 	}))
 }

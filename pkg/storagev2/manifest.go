@@ -116,11 +116,11 @@ func HasCommittedManifestPath(descriptor string) bool {
 // resolves under `<basePath>/_stats/json_stats.<fieldID>/` for manifest-backed
 // segments) are also manifest-owned.
 //
-// For text index stats (`TextIndexStatPrefix`), bare basenames without `/` are
-// NOT treated as manifest-owned because legacy KV records written by
-// metautil.ExtractTextLogFilenames compress external `text_log/...` paths to
-// bare basenames that ListSegments must expand back via BuildTextLogPaths.
-// Live/new V3 text stats carry full paths under `<basePath>/_stats/text_index.<fieldID>/`.
+// For text index stats (`TextIndexStatPrefix`), clean single-segment bare
+// filenames (such as `index.v3` persisted by older v3.0.x coordinators via
+// ExtractTextLogFilenames after writing under `<basePath>/_stats/text_index.<fieldID>/`)
+// are also manifest-owned. Explicit external paths containing `/` (such as
+// `files/text_log/...`) or multi-segment relative paths are rejected.
 func IsManifestOwnedStatsFiles(basePath, statPrefix string, fieldID int64, files []string) bool {
 	if len(files) == 0 || strings.TrimSpace(basePath) == "" {
 		return false
@@ -128,6 +128,7 @@ func IsManifestOwnedStatsFiles(basePath, statPrefix string, fieldID int64, files
 	trimmedBase := strings.TrimRight(basePath, "/")
 	dir := trimmedBase + "/_stats/" + statPrefix + strconv.FormatInt(fieldID, 10) + "/"
 	allowRelative := statPrefix == JSONKeyStatPrefix
+	allowBareFilename := statPrefix == TextIndexStatPrefix
 	baseFirstSeg := firstPathSegment(trimmedBase)
 
 	for _, file := range files {
@@ -141,9 +142,25 @@ func IsManifestOwnedStatsFiles(basePath, statPrefix string, fieldID int64, files
 			}
 			continue
 		}
+		if allowBareFilename && isCleanBareFilename(file) {
+			continue
+		}
 		if !allowRelative || !isV3RelativeStatsFile(file, baseFirstSeg) {
 			return false
 		}
+	}
+	return true
+}
+
+func isCleanBareFilename(file string) bool {
+	if file == "" || file == "." || file == ".." {
+		return false
+	}
+	if strings.TrimSpace(file) != file {
+		return false
+	}
+	if strings.ContainsAny(file, "/\\") || strings.Contains(file, "://") {
+		return false
 	}
 	return true
 }

@@ -934,9 +934,9 @@ func TestNormalizeWith_V3PreservesLegacyExternalStatsFiles(t *testing.T) {
 			}
 			normalizeWith(seg, nil, nil, false, copyOnWrite)
 
-			// Legacy external and bare-basename text entries keep Files intact; manifest-owned entries clear Files to nil.
+			// Explicit legacy external entries keep Files intact; manifest-owned and bare-filename V3 entries clear Files to nil.
 			assert.Equal(t, legacyText, seg.GetTextStatsLogs()[100].GetFiles())
-			assert.Equal(t, bareText, seg.GetTextStatsLogs()[104].GetFiles())
+			assert.Nil(t, seg.GetTextStatsLogs()[104].GetFiles())
 			assert.Nil(t, seg.GetTextStatsLogs()[102].GetFiles())
 			assert.Equal(t, legacyJSON, seg.GetJsonKeyStats()[101].GetFiles())
 			assert.Nil(t, seg.GetJsonKeyStats()[103].GetFiles())
@@ -952,14 +952,17 @@ func TestNormalizeWith_V3PreservesLegacyExternalStatsFiles(t *testing.T) {
 				JsonKeyIndexFiles: seg.GetJsonKeyStats(),
 			}))
 
-			// Removing only the legacy entries leaves manifest-owned cleared entries eligible for inlining.
+			// Removing only the explicit legacy external entries leaves manifest-owned and cleared bare-filename entries eligible for inlining.
 			assert.True(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
-				SegmentId:         42,
-				StorageVersion:    storage.StorageV3,
-				SegmentLevel:      datapb.SegmentLevel_L1,
-				ManifestPath:      manifest,
-				ManifestHasIndex:  proto.Bool(true),
-				TextIndexFiles:    map[int64]*datapb.TextIndexStats{102: seg.GetTextStatsLogs()[102]},
+				SegmentId:        42,
+				StorageVersion:   storage.StorageV3,
+				SegmentLevel:     datapb.SegmentLevel_L1,
+				ManifestPath:     manifest,
+				ManifestHasIndex: proto.Bool(true),
+				TextIndexFiles: map[int64]*datapb.TextIndexStats{
+					102: seg.GetTextStatsLogs()[102],
+					104: seg.GetTextStatsLogs()[104],
+				},
 				JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{103: seg.GetJsonKeyStats()[103]},
 			}))
 		})
