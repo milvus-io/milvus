@@ -65,7 +65,9 @@ type searchIteratorV2 struct {
 	db     string
 
 	// callOptions are applied to every Search RPC issued by the iterator,
-	// including the V2 compatibility probe and each page request.
+	// including the V2 compatibility probe and each page request. They are
+	// cloned at construction so later caller-side mutations cannot change the
+	// options of the following pages.
 	callOptions []grpc.CallOption
 
 	// sessionTs is the snapshot timestamp returned by the server on the
@@ -216,7 +218,7 @@ func newSearchIteratorV2(ctx context.Context, client *Client, option SearchItera
 		option:      search.cloneForIterator(search.annRequest.topK),
 		limit:       option.Limit(),
 		db:          client.getCurrentDB(),
-		callOptions: callOptions,
+		callOptions: slices.Clone(callOptions),
 	}
 	if err := iter.setupCollectionID(ctx); err != nil {
 		return nil, err
@@ -245,7 +247,11 @@ func newSearchIteratorV1(_ *Client) (*searchIteratorV1, error) {
 // SearchIterator creates a search iterator from a collection.
 //
 // The supplied call options are applied to every Search request the iterator
-// issues, including the compatibility probe performed at creation time.
+// issues, including the compatibility probe performed at creation time. Options
+// that collect per-call state are shared by those requests: the metadata
+// targets of grpc.Header and grpc.Trailer are overwritten on every request and
+// only keep the values of the last one, and grpc.OnFinish is invoked once for
+// the probe plus once per fetched page.
 //
 // If the server supports search iterator V2, it creates a search iterator V2.
 //
@@ -285,7 +291,9 @@ type queryIterator struct {
 	db     string
 
 	// callOptions are applied to every Query RPC issued by the iterator,
-	// including the initial batch fetched at construction.
+	// including the initial batch fetched at construction. They are cloned at
+	// construction so later caller-side mutations cannot change the options of
+	// the following pages.
 	callOptions []grpc.CallOption
 
 	// pagination state
@@ -493,7 +501,7 @@ func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorO
 		option:       option,
 		schema:       collection.Schema,
 		db:           db,
-		callOptions:  callOptions,
+		callOptions:  slices.Clone(callOptions),
 		expr:         req.GetExpr(),
 		outputFields: outputFields,
 		pkField:      pkField,
@@ -514,7 +522,10 @@ func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorO
 // QueryIterator creates a query iterator from a collection.
 //
 // The supplied call options are applied to every Query request the iterator
-// issues, including the first batch fetched at creation time.
+// issues, including the first batch fetched at creation time. The metadata
+// targets of grpc.Header and grpc.Trailer are overwritten on every request and
+// only keep the values of the last one, and grpc.OnFinish is invoked once per
+// fetched batch.
 //
 // Note: the iterator pins the server-returned session timestamp
 // (QueryResults.session_ts) as the guarantee_timestamp for all subsequent
