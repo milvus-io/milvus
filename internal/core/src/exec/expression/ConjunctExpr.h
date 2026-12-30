@@ -149,8 +149,9 @@ class PhyConjunctFilterExpr : public Expr {
     }
 
     // The conjunction takes the inherited mask only to narrow it for its
-    // inputs and to stop early once no row is left; with no input reading
-    // the mask, neither is worth a caller building it.
+    // inputs and to stop early once no row is left. Both matter only to an
+    // input that reads the mask or can fail on a row's value, and such an
+    // input reports true itself.
     bool
     ConsumesBitmapInput() const override {
         return AnyInputConsumesBitmapInput();

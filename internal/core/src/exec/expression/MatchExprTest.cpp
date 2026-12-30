@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -3324,6 +3325,123 @@ TEST(MatchExprNullableStruct,
         EXPECT_TRUE(bool(val[2]) && bool(valid[2]));
         EXPECT_EQ(RetrieveOffsets(segment.get(), schema, expr_str), expected);
     }
+}
+
+namespace {
+
+// A sealed segment over struct_array{tag INT32, v INT64} with ids 0..n-1. Row
+// i holds the elements zip(tags[i], values[i]).
+SegmentSealedUPtr
+BuildTagValueStructSegment(
+    const std::shared_ptr<Schema>& schema,
+    FieldId id_fid,
+    FieldId tag_fid,
+    FieldId v_fid,
+    const std::vector<boost::container::vector<int32_t>>& tags,
+    const std::vector<std::vector<int64_t>>& values) {
+    const int64_t row_count = tags.size();
+    auto insert_data = std::make_unique<InsertRecordProto>();
+
+    std::vector<int64_t> ids(row_count);
+    std::iota(ids.begin(), ids.end(), 0);
+    auto id_array = CreateDataArrayFrom(
+        ids.data(), nullptr, row_count, schema->operator[](id_fid));
+    insert_data->mutable_fields_data()->AddAllocated(id_array.release());
+
+    std::vector<proto::schema::ScalarField> tag_rows(row_count);
+    std::vector<proto::schema::ScalarField> value_rows(row_count);
+    for (int64_t i = 0; i < row_count; ++i) {
+        auto* row_tags = tag_rows[i].mutable_int_data();
+        for (const auto tag : tags[i]) {
+            row_tags->add_data(tag);
+        }
+        auto* row_values = value_rows[i].mutable_long_data();
+        for (const auto value : values[i]) {
+            row_values->add_data(value);
+        }
+    }
+    auto tag_array = CreateDataArrayFrom(
+        tag_rows.data(), nullptr, row_count, schema->operator[](tag_fid));
+    insert_data->mutable_fields_data()->AddAllocated(tag_array.release());
+    auto value_array = CreateDataArrayFrom(
+        value_rows.data(), nullptr, row_count, schema->operator[](v_fid));
+    insert_data->mutable_fields_data()->AddAllocated(value_array.release());
+    insert_data->set_num_rows(row_count);
+
+    GeneratedData generated;
+    generated.schema_ = schema;
+    generated.raw_ = insert_data.release();
+    for (int64_t i = 0; i < row_count; ++i) {
+        generated.row_ids_.push_back(i);
+        generated.timestamps_.push_back(i);
+    }
+    return CreateSealedWithFieldDataLoaded(schema, generated);
+}
+
+}  // namespace
+
+// The division below throws on INT64_MIN. The arithmetic expression never
+// reads the candidate mask, but the mask is what lets PhyMatchFilterExpr and
+// an inner AND skip a batch in which the earlier clause left no element. A row
+// that clause excluded must not fail the query.
+TEST(MatchExprThrowingPredicate, ExcludedRowDoesNotReachRawArithmetic) {
+    auto schema = std::make_shared<Schema>();
+    const auto id_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(id_fid);
+    const auto tag_fid =
+        schema->AddDebugArrayField("struct_array[tag]", DataType::INT32, false);
+    const auto v_fid =
+        schema->AddDebugArrayField("struct_array[v]", DataType::INT64, false);
+
+    // Row 0 has no element. Row 1 holds the value that overflows.
+    const std::vector<boost::container::vector<int32_t>> tags = {{}, {1}};
+    const std::vector<std::vector<int64_t>> values = {
+        {}, {std::numeric_limits<int64_t>::min()}};
+    auto segment = BuildTagValueStructSegment(
+        schema, id_fid, tag_fid, v_fid, tags, values);
+
+    const std::string match = "match_all(struct_array, $[v] / -1 == 0)";
+    EXPECT_ANY_THROW(RetrieveOffsets(segment.get(), schema, match));
+    EXPECT_EQ(RetrieveOffsets(segment.get(), schema, "id == 0 && " + match),
+              (std::set<int64_t>{0}));
+}
+
+TEST(MatchExprThrowingPredicate,
+     ExcludedRowDoesNotReachArithmeticBehindIndexedTerm) {
+    auto schema = std::make_shared<Schema>();
+    const auto id_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(id_fid);
+    const auto tag_fid =
+        schema->AddDebugArrayField("struct_array[tag]", DataType::INT32, false);
+    const auto v_fid =
+        schema->AddDebugArrayField("struct_array[v]", DataType::INT64, false);
+
+    // Only the element of row 1 passes the indexed tag term, and it holds the
+    // value that overflows. With row 1 excluded, the inner AND has no element
+    // left for the division.
+    const std::vector<boost::container::vector<int32_t>> tags = {{2}, {1}};
+    const std::vector<std::vector<int64_t>> values = {
+        {0}, {std::numeric_limits<int64_t>::min()}};
+    auto segment = BuildTagValueStructSegment(
+        schema, id_fid, tag_fid, v_fid, tags, values);
+    {
+        auto index = std::make_unique<index::InvertedIndexTantivy<int32_t>>();
+        Config cfg;
+        cfg["is_array"] = true;
+        cfg["is_nested_index"] = true;
+        index->BuildWithRawDataForUT(tags.size(), tags.data(), cfg);
+        LoadIndexInfo info{};
+        info.field_id = tag_fid.get();
+        info.index_params = GenIndexParams(index.get());
+        info.cache_index = CreateTestCacheIndex("tag", std::move(index));
+        segment->LoadIndex(info);
+    }
+
+    const std::string match =
+        "match_any(struct_array, $[tag] == 1 && $[v] / -1 == 0)";
+    EXPECT_ANY_THROW(RetrieveOffsets(segment.get(), schema, match));
+    EXPECT_TRUE(
+        RetrieveOffsets(segment.get(), schema, "id == 0 && " + match).empty());
 }
 
 TEST(StructElementOffsetsReopen, ConcurrentReadersAreSynchronized) {
