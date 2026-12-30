@@ -98,7 +98,7 @@ type selectionMaskExpr struct {
 func (*selectionMaskExpr) Name() string                      { return "selection_mask" }
 func (*selectionMaskExpr) OutputDataTypes() []arrow.DataType { return nil }
 func (*selectionMaskExpr) IsRunnable(string) bool            { return true }
-func (e *selectionMaskExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *selectionMaskExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if e.cancel != nil {
 		e.cancel()
 	}

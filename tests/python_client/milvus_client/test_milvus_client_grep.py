@@ -1251,6 +1251,7 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
         for pk, value in enumerate([123, None, True, [], {}, ""], start=8):
             rows.append(row(pk, {"message": value}, message=value))
         rows.extend([row(14, {"a": "hit"}), row(15, {'a"b': "hit"})])
+        rows.append(row(16, {"message": "前\né hit hit\nhit\nend"}, source="dynamic hit"))
         self.insert(client, name, rows)
         sealed = phase == "sealed"
         if sealed:
@@ -1293,6 +1294,44 @@ class TestMilvusClientGrep(TestMilvusClientV2Base):
         check("payload['a\"b']", [{"id": 15, "matches": {"items": _literal_details("hit", "hit")}}], "-F -e hit")
         check('payload["events"][0]["msg"]', [hit(4, "事件 error")])
         check('payload["a/b"]["~events"][0]["msg"]', [hit(5, "escaped error")])
+
+        # Stored JSON escapes each LF. Path matches use the decoded UTF-8 byte offsets.
+        path = 'payload["message"]'
+        for field, positions in [("payload", [(1, 20), (1, 24), (1, 29)]), (path, [(2, 7), (2, 11), (3, 15)])]:
+            items = [detail("hit", line, offset, [(0, 3)]) for line, offset in positions]
+            check(
+                field,
+                [{"id": 16, "source": "dynamic hit", "matches": {"items": items}}],
+                "-o -M3 -e hit",
+                filter="id == 16",
+                output_fields=["id", "source"],
+            )
+            omitted = [detail("", line, offset, []) for line, offset in positions]
+            check(field, [{"id": 16, "matches": {"items": omitted}}], "-oM2 -e hit", filter="id == 16")
+
+        # Dynamic keys can be projected alongside matches, but cannot be Grep inputs.
+        with pytest.raises(MilvusException) as error:
+            chain = _grep_chain("-oM3 -e hit", field='$meta["source"]')
+            client.query(name, filter="id == 16", limit=1, function_chains=[chain])
+        self._assert_input_error(error.value, 1100)
+
+        check("payload", [{"id": 16, "matches": {"items": [detail("", 1, 0, [])]}}], "-M3 -e hit", filter="id == 16")
+        context = [
+            context_line("前\n", 1, 0),
+            detail("hit", 2, 7, [(0, 3)]),
+            detail("hit", 2, 11, [(0, 3)]),
+            detail("hit", 3, 15, [(0, 3)]),
+            context_line("end", 4, 19),
+        ]
+        check(path, [{"id": 16, "matches": {"items": context}}], "-o -C 1 -e hit", filter="id == 16")
+        for flags, summary in [
+            ("-c", {"count": 2}),
+            ("-co", {"count": 3}),
+            ("-co -m 1", {"count": 2}),
+            ("-co -M 1", {"count": 3}),
+            ("-l -co", {}),
+        ]:
+            check(path, [{"id": 16, "matches": summary}], f"{flags} -e hit", filter="id == 16")
 
         check("payload", documents[2:3], filter="revision >= 4", limit=1, offset=1)
         check('payload["message"]', [{**messages[0], "payload": reference}], limit=1, output_fields=["id", "payload"])
@@ -1661,8 +1700,8 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
             ("--line-number -e error", 1100, 'unsupported grep option "--line-number"'),
             ("-S -e error", 1100, "unsupported grep option -S"),
             ("--smart-case -e error", 1100, 'unsupported grep option "--smart-case"'),
-            ("-o -e error", 1100, "unsupported grep option -o"),
-            ("--only-matching -e error", 1100, 'unsupported grep option "--only-matching"'),
+            ("-M-1 -e error", 1100, "grep max-columns must be an unsigned decimal integer"),
+            ("--only-matching=true -e error", 1100, "does not accept a value"),
             ("-c -m 1 -e '['", 2042, "invalid regex"),
             ("-l -m 1 -e '['", 2042, "invalid regex"),
             ("-P -e error", 1100, "unsupported grep option -P"),

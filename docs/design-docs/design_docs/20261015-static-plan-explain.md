@@ -64,12 +64,13 @@ pinned by `TestExplainPlan_ContractKeys`; the shape is:
   `round_decimal`, `group_by`, `iterator`; `json_path`, `hints` when present.
 - `query`: `is_count`, `limit`; `group_by`, `aggregates`, `order_by`,
   `cursor` when present.
-- Predicate node: `node` is one of the 22 `Expr` kinds (`term`, `unary`,
+- Predicate node: `node` is one of the 23 `Expr` kinds (`term`, `unary`,
   `binary`, `compare`, `unary_range`, `binary_range`, `arith_compare`,
   `arith`, `value`, `column`, `exists`, `always_true`, `json_contains`,
   `call`, `null`, `random_sample`, `gis`, `timestamptz_arith_compare`,
-  `element_filter`, `match`, `bloom_filter`, `roaring_filter`) or `unknown`;
-  every other key applies to some kinds only: `op` (proto enum name), `field`,
+  `element_filter`, `match`, `bloom_filter`, `roaring_filter`, `value_set`)
+  or `unknown`; every other key applies to some kinds only:
+  `op` (proto enum name), `field`,
   `right_field`, `value`, `values`, `extra_values`, `lower`, `upper`,
   `operand`, `arith_op`, `left`, `right`, `child`, `children`, `element`,
   `function`, `struct_name`, `in_field`, `elements_same_type`, `template`,

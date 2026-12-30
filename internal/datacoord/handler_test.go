@@ -2384,20 +2384,7 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	assert.Equal(t, int64(2001), snapshotData.Segments[0].GetSegmentId())
 	assert.NotEmpty(t, snapshotData.Segments[0].GetManifestPath())
 	assert.EqualValues(t, 700, snapshotData.Segments[0].GetCommitTimestamp())
-	counts := snapshotData.Segments[0].GetFieldLogicalSizes()
-	require.Equal(t, sizes.RowCount, counts.GetRowCount())
-	require.NotNil(t, counts.GetFields()[fieldID])
-
-	manifestSeg.FieldLogicalSizesManifest = packed.MarshalManifestPath("/data/segments/2001", 2)
-	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
-	require.NoError(t, err)
-	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
-
-	manifestSeg.FieldLogicalSizesManifest = manifestSeg.ManifestPath
-	schema.Fields[0].ExternalField = "source_column"
-	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
-	require.NoError(t, err)
-	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
+	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes()) //nolint:staticcheck
 	staged.UnPatch()
 
 	candidates = []*meta.SegmentInfo{meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -2653,8 +2640,8 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 	assert.Equal(t, uint64(95), got3001.GetDeltaTimestampTo())
 	assert.Equal(t, []string{"parquet"}, got3001.GetFormats())
 	assert.Len(t, got3001.GetLoadResource().GetColumnGroups(), 1)
-	assert.Nil(t, got3001.GetFieldLogicalSizes())
-	assert.NotNil(t, snap.Segments[0].GetFieldLogicalSizes())
+	assert.Nil(t, got3001.GetFieldLogicalSizes())          //nolint:staticcheck
+	assert.Nil(t, snap.Segments[0].GetFieldLogicalSizes()) //nolint:staticcheck
 
 	// 3002: nonempty non-L0 V3 with all-zero stats emits nil Stats.
 	assert.Nil(t, snap.Segments[1].GetStats())

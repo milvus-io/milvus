@@ -21,11 +21,14 @@ package chain
 import (
 	"cmp"
 	"math"
+	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -163,8 +166,9 @@ func dispatchPickByIndices(pool memory.Allocator, data arrow.Array, indices []in
 
 // BaseOp is the base operator with common fields.
 type BaseOp struct {
-	inputs  []string
-	outputs []string
+	inputs   []string
+	outputs  []string
+	exprArgs []*schemapb.FunctionChainExprArg
 }
 
 func (o *BaseOp) Inputs() []string  { return o.inputs }
@@ -182,6 +186,85 @@ func (o *BaseOp) ReadInputColumns(opName string, df *DataFrame) ([]*arrow.Chunke
 		cols[i] = col
 	}
 	return cols, nil
+}
+
+// bindExprInputs appends runtime columns without modifying the public inputs.
+// Mixed expressions also need these columns after the user-supplied arguments.
+func bindExprInputs(fn types.FunctionExpr, public []string) (inputs, internalInputs []string) {
+	inputs = append([]string(nil), public...)
+	if provider, ok := fn.(types.FunctionInternalInputs); ok {
+		internalInputs = provider.InternalInputs()
+		inputs = append(inputs, internalInputs...)
+	}
+	return inputs, internalInputs
+}
+
+func (o *BaseOp) setExprArgs(args []*schemapb.FunctionChainExprArg, internalInputs []string) {
+	hasLiteral := false
+	for _, arg := range args {
+		if _, ok := arg.GetArg().(*schemapb.FunctionChainExprArg_Literal); ok {
+			hasLiteral = true
+			break
+		}
+	}
+	if !hasLiteral {
+		o.exprArgs = nil
+		return
+	}
+	exprArgs := make([]*schemapb.FunctionChainExprArg, 0, len(args)+len(internalInputs))
+	exprArgs = append(exprArgs, args...)
+	for _, name := range internalInputs {
+		exprArgs = append(exprArgs, &schemapb.FunctionChainExprArg{
+			Arg: &schemapb.FunctionChainExprArg_Column{Column: &schemapb.FunctionChainColumnArg{Name: name}},
+		})
+	}
+	o.exprArgs = exprArgs
+}
+
+func (o *BaseOp) ReadExprInputs(opName string, df *DataFrame) ([]types.ExprInput, error) {
+	if len(o.exprArgs) == 0 {
+		inputs := make([]types.ExprInput, len(o.inputs))
+		for i, name := range o.inputs {
+			col := df.Column(name)
+			if col == nil {
+				return nil, merr.WrapErrServiceInternalMsg("%s: column %q not found", opName, name)
+			}
+			inputs[i] = types.ColumnInput(col)
+		}
+		return inputs, nil
+	}
+	inputs := make([]types.ExprInput, 0, len(o.exprArgs))
+	for i, arg := range o.exprArgs {
+		switch v := arg.GetArg().(type) {
+		case *schemapb.FunctionChainExprArg_Column:
+			name := strings.TrimSpace(v.Column.GetName())
+			col := df.Column(name)
+			if col == nil {
+				return nil, merr.WrapErrServiceInternalMsg("%s: column %q not found", opName, name)
+			}
+			inputs = append(inputs, types.ColumnInput(col))
+		case *schemapb.FunctionChainExprArg_Literal:
+			switch v.Literal.GetValue().(type) {
+			case *schemapb.FunctionParamValue_Int64Value,
+				*schemapb.FunctionParamValue_DoubleValue,
+				*schemapb.FunctionParamValue_StringValue:
+				inputs = append(inputs, types.ScalarInput(v.Literal))
+			default:
+				return nil, merr.WrapErrParameterInvalidMsg("%s: arg[%d]: unsupported literal arg type %T", opName, i, v.Literal.GetValue())
+			}
+		default:
+			return nil, merr.WrapErrParameterInvalidMsg("%s: expr arg[%d] is unset", opName, i)
+		}
+	}
+	return inputs, nil
+}
+
+func releaseChunkedColumns(cols []*arrow.Chunked) {
+	for _, col := range cols {
+		if col != nil {
+			col.Release()
+		}
+	}
 }
 
 // sliceArray slices an array from start to end using zero-copy.

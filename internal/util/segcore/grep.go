@@ -84,8 +84,12 @@ func (s *grepSegment) ScanGrep(ctx context.Context, input arrow.Record, req nati
 		pattern_kind: C.uint32_t(req.Spec.PatternKind()), case_mode: C.uint32_t(req.Spec.CaseMode()), boundary: C.uint32_t(req.Spec.Boundary()),
 		max_regex_bytes: C.uint64_t(c.MaxRegexBytes), max_dfa_cache_bytes: C.uint64_t(c.MaxDFACacheBytes),
 		max_result_bytes: C.uint64_t(e.MaxResultBytes),
+		max_columns:      C.uint64_t(req.Spec.MaxColumns()),
 		max_scan_rows:    C.int64_t(e.MaxScanRows),
 		before_context:   C.uint64_t(req.Spec.BeforeContext()), after_context: C.uint64_t(req.Spec.AfterContext()),
+	}
+	if req.Spec.OnlyMatching() {
+		options.only_matching = 1
 	}
 	if count, present := req.Spec.MaxCount(); present {
 		options.has_max_count = 1

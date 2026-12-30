@@ -439,30 +439,42 @@ Parameters:
 
 #### `num_combine`
 
-Combines two or more numeric inputs.
+Combines numeric arguments in order and returns one Float32 column. Arguments
+can mix numeric columns with Int64 or finite Double literals. Each literal has
+the same value for every row. At least one argument must be a column. Supply
+at least two arguments unless `min_value` or `max_value` is set.
 
-Modes:
+| Mode | Result after applying the NULL policy |
+|---|---|
+| `multiply` | Product of the values. The server uses this mode when the request omits `mode`. |
+| `sum` | Sum of the values. The Go `NumCombine` helper sets this mode by default. |
+| `min`, `max` | Smallest or largest value. |
+| `avg` | Arithmetic mean. |
+| `first` | First remaining value in argument order. |
+| `weighted` | Sum of each value multiplied by its weight. |
+| `weighted_avg` | Weighted sum divided by the sum of the remaining weights. Returns NULL if no positive weight remains. |
 
-- `multiply`
-- `sum`
-- `max`
-- `min`
-- `avg`
-- `weighted`
+Only `weighted` and `weighted_avg` accept `weights`. Both require one finite
+weight per argument, including literals. `weighted_avg` requires non-negative
+weights. For example, with `null_policy="skip"` and weights `[0, 1]`, the row
+`[3, NULL]` yields NULL, while `[3, 0]` yields a valid zero.
 
-`weighted` mode requires one numeric weight per input.
-
-The server accepts an optional string parameter `null_policy`:
+The optional `null_policy` defaults to `skip` for `first` and `propagate` for
+all other modes. An explicit policy overrides the default.
 
 | Value | Behavior |
 |---|---|
-| `propagate` (default when omitted) | Return null if any input is null. |
-| `as_zero` | Treat each null input as zero before applying the selected mode. |
-| `skip` | Ignore null inputs and their weights; return null if all inputs are null. |
+| `propagate` | Return NULL if any argument is NULL, even after a non-NULL first argument. |
+| `as_zero` | Replace each NULL with zero and retain its weight. |
+| `skip` | Ignore NULL arguments and their weights. Return NULL if all arguments are NULL. |
 
 An explicitly empty, unknown, unset, or non-string `null_policy` is invalid.
-This is server-side parameter support; SDK helper support is separate. `skip`
-does not guarantee a non-null final score when all inputs are null.
+A final `$score` cannot be NULL. To supply a fallback, use `first` with the
+nullable result column followed by a numeric literal.
+
+Optional finite bounds `min_value` and `max_value` clamp the combined result
+before conversion to Float32. Either bound can be set independently. If both
+are set, `min_value` must be less than or equal to `max_value`. NULL remains NULL.
 
 #### `round_decimal`
 

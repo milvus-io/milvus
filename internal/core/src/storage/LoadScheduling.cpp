@@ -583,6 +583,13 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
 
 }  // namespace
 
+std::array<size_t, 3>
+GetLoadSchedulingWeights() {
+    auto& state = GetSchedulingState();
+    std::lock_guard lock(state.snapshot_mutex);
+    return state.weights;
+}
+
 void
 SetLoadSequenceQueueEnabled(bool enabled) {
     auto& state = GetSchedulingState();

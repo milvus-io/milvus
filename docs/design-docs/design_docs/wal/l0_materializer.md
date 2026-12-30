@@ -58,6 +58,20 @@ global checkpoint. Successful full and base-only snapshot commits report
 their captured M. Summary retires a Transform section only when both that
 durable cursor and the DataView retention frontier cover its end.
 
+### Proposed shared consumption after registration
+
+[Non-exclusive compaction](../20261223-nonexclusive-compaction.md#planning-a-complete-interval)
+uses the persisted `transform_materialized_time_tick` as M. DataCoord reads
+M before selecting registered files. A dirty in-memory update or the largest
+registered delete alone cannot certify a complete interval. The L1 gate and
+the handle-release sequence above stay unchanged.
+
+L0 compaction and Mix compaction can independently pin and read the same
+immutable output.
+Releasing a WAL handle, finishing a worker or observing M alone cannot retire
+an L0. DataCoord checks the whole L0 against the Delta watermark and active
+readers. Summary retention continues to protect TransformLog separately.
+
 ### Registration errors and WAL ownership
 
 DataCoord distinguishes lifecycle retirement from a missing assignment. A
