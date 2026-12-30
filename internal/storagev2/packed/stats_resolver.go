@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
@@ -46,6 +47,7 @@ type StatsResolver struct {
 	// Legacy (V2)
 	statslogs     []*datapb.FieldBinlog
 	bm25Logs      []*datapb.FieldBinlog
+	clusterLogs   []*datapb.FieldBinlog
 	textStatsLogs map[int64]*datapb.TextIndexStats
 	jsonKeyStats  map[int64]*datapb.JsonKeyStats
 
@@ -103,9 +105,15 @@ func NewStatsResolverFromSegmentInfo(info *datapb.SegmentInfo) *StatsResolver {
 		storageConfig: CreateStorageConfig(),
 		statslogs:     info.GetStatslogs(),
 		bm25Logs:      info.GetBm25Statslogs(),
+		clusterLogs:   info.GetVectorClusterLogs(),
 		textStatsLogs: info.GetTextStatsLogs(),
 		jsonKeyStats:  info.GetJsonKeyStats(),
 	}
+}
+
+func (r *StatsResolver) WithVectorClusterLogs(c []*datapb.FieldBinlog) *StatsResolver {
+	r.clusterLogs = c
+	return r
 }
 
 func (r *StatsResolver) WithStatslogs(s []*datapb.FieldBinlog) *StatsResolver {
@@ -504,6 +512,78 @@ func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
 		result[fieldBinlog.FieldID] = logpaths
 	}
 	return result
+}
+
+// VectorClusterLogs resolves the segment's single-file Parquet MCLV (<log_id>.parquet) path and row count
+// from either a StorageV3 LOON manifest (_stats/cluster.<fieldID>) or V1/V2 FieldBinlogs.
+func (r *StatsResolver) VectorClusterLogs(fieldID int64, rootPath string, collectionID, partitionID, segmentID int64) ([]string, []int64, error) {
+	paths, rows, _, err := r.VectorClusterLogsWithSizes(fieldID, rootPath, collectionID, partitionID, segmentID)
+	return paths, rows, err
+}
+
+// VectorClusterLogsWithSizes resolves MCLV file path(s), physical row count(s), and byte size(s) (0 HEAD RPCs).
+func (r *StatsResolver) VectorClusterLogsWithSizes(fieldID int64, rootPath string, collectionID, partitionID, segmentID int64) ([]string, []int64, []int64, error) {
+	return r.VectorClusterLogsWithSizesCtx(context.Background(), fieldID, rootPath, collectionID, partitionID, segmentID)
+}
+
+// VectorClusterLogsWithSizesCtx resolves MCLV file path(s), physical row count(s), and byte size(s)
+// while propagating ctx to cold StorageV3 manifest loads.
+func (r *StatsResolver) VectorClusterLogsWithSizesCtx(ctx context.Context, fieldID int64, rootPath string, collectionID, partitionID, segmentID int64) ([]string, []int64, []int64, error) {
+	if fieldID <= 0 {
+		return nil, nil, nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !r.isManifest() {
+		for _, fb := range r.clusterLogs {
+			if fb.GetFieldID() != fieldID {
+				continue
+			}
+			paths := make([]string, 0, len(fb.GetBinlogs()))
+			rows := make([]int64, 0, len(fb.GetBinlogs()))
+			sizes := make([]int64, 0, len(fb.GetBinlogs()))
+			for _, b := range fb.GetBinlogs() {
+				p := b.GetLogPath()
+				if p == "" && b.GetLogID() > 0 {
+					p = metautil.BuildVectorClusterLogPath(rootPath, collectionID, partitionID, segmentID, fieldID, b.GetLogID())
+				}
+				paths = append(paths, p)
+				rows = append(rows, b.GetEntriesNum())
+				sizes = append(sizes, b.GetLogSize())
+			}
+			return paths, rows, sizes, nil
+		}
+		return nil, nil, nil, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := r.loadManifest(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	stat, ok := r.manifestStats[fmt.Sprintf("cluster.%d", fieldID)]
+	if !ok || len(stat.Paths) == 0 {
+		return nil, nil, nil, nil
+	}
+	resolved := r.resolveStatPaths(stat.Paths)
+	if len(resolved) != 1 {
+		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("manifest cluster.%d must contain exactly 1 MCLV file, got %d", fieldID, len(resolved))
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(stat.Metadata["rows"]), 10, 64)
+	if err != nil || n <= 0 {
+		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("invalid manifest cluster.%d row count %q", fieldID, stat.Metadata["rows"])
+	}
+	var sz int64
+	if rawSizes := strings.TrimSpace(stat.Metadata["file_size"]); rawSizes != "" {
+		var sErr error
+		sz, sErr = strconv.ParseInt(rawSizes, 10, 64)
+		if sErr != nil || sz < 0 {
+			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("invalid manifest cluster.%d file_size %q", fieldID, rawSizes)
+		}
+	}
+	return resolved, []int64{n}, []int64{sz}, nil
 }
 
 var manifestStats = stage.New("storage", "manifest", "extract_stats_total")
