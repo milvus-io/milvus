@@ -2,6 +2,7 @@ package pulsar
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"sync"
 	"testing"
@@ -260,6 +261,31 @@ func (e *joinedError) Error() string {
 
 func (e *joinedError) Unwrap() []error {
 	return e.errs
+}
+
+func TestWALProducerSendMessageTooLarge(t *testing.T) {
+	// The pinned SDK wraps its private size sentinel when flushing a batch.
+	batchErr := fmt.Errorf("%w, size: %d, MaxMessageSize: %d",
+		errors.New("encryptedPayload exceeds MaxMessageSize"), 2097254, 2097152)
+	for _, tc := range []struct {
+		name     string
+		err      error
+		tooLarge bool
+	}{
+		{"payload", pulsar.ErrMessageTooLarge, true},
+		{"metadata", pulsar.ErrMetaTooLarge, true},
+		{"compressed batch", batchErr, true},
+		{"timeout", pulsar.ErrSendTimeout, false},
+		{"unrelated size diagnostic", errors.New("connection failed while reading MaxMessageSize"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &walProducer{producer: &failingPulsarProducer{err: tc.err}}
+			_, err := p.Send(t.Context(), &pulsar.ProducerMessage{})
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, tc.tooLarge, errors.Is(err, walimpls.ErrMessageTooLarge))
+			require.False(t, errors.Is(err, walimpls.ErrFenced))
+		})
+	}
 }
 
 func TestWALProducerSendMarksUnusableProducerAsErrFenced(t *testing.T) {

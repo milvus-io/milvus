@@ -86,6 +86,13 @@ limit. It pins the physical backend and message for the duration of each retry l
 A backend attempt can persist a record and lose its response; retry copies are
 handled by the scanner's physical TimeTick deduplication and chunk assembly.
 
+The Pulsar client can reject a payload before compression or reject a batch
+after compression and metadata serialization. Both return `ErrMessageTooLarge`.
+The WAL stops retrying this record and returns `UNRECOVERABLE` to the streaming
+client so it does not resubmit the same append. The adaptor still marks the
+writer unavailable before releasing the locks. Earlier chunks or an earlier
+attempt with a lost acknowledgement may already be durable.
+
 The caller's cancellation is removed with `context.WithoutCancel`; the append context
 is bound to the WAL's availability instead. Cancellation of that context ends the
 writer lifecycle and requires WAL recovery before writes resume. `ErrFenced` likewise

@@ -15,7 +15,7 @@ import (
 )
 
 // retry receives the WAL-owned context. Backend attempt cancellation alone does
-// not end an accepted write; fencing or cancellation of this context does.
+// not end an accepted write. A size rejection cannot succeed on retry.
 func retry(ctx context.Context, channel string, msg message.MutableMessage, attempt func() error) error {
 	b := backoff.NewExponentialBackOff()
 	b.InitialInterval = 10 * time.Millisecond
@@ -27,7 +27,7 @@ func retry(ctx context.Context, channel string, msg message.MutableMessage, atte
 			return context.Cause(ctx)
 		}
 		err := attempt()
-		if err == nil || errors.Is(err, walimpls.ErrFenced) {
+		if err == nil || errors.IsAny(err, walimpls.ErrFenced, walimpls.ErrMessageTooLarge) {
 			return err
 		}
 		if ctx.Err() != nil {

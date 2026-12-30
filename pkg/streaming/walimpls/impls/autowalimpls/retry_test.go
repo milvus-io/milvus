@@ -44,6 +44,19 @@ func TestRetryPreservesAttemptIdentity(t *testing.T) {
 	})
 }
 
+func TestRetryStopsOnMessageTooLarge(t *testing.T) {
+	attempts := 0
+	err := retry(t.Context(), "retry-test", ordinary(100, nil), func() error {
+		attempts++
+		if attempts == 1 {
+			return merr.Wrap(walimpls.ErrMessageTooLarge, "send")
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, walimpls.ErrMessageTooLarge)
+	require.Equal(t, 1, attempts)
+}
+
 func TestRetryAfterDurableAppendLosesAcknowledgement(t *testing.T) {
 	mockey.PatchConvey("a lost backend response is recovered inside the same logical append", t, func() {
 		backend, _, open := installBackends(t)

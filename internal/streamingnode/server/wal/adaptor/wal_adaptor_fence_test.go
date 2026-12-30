@@ -121,6 +121,33 @@ func TestSealHandoffCancelsStalledPhysicalAppend(t *testing.T) {
 	require.ErrorIs(t, waitFenceTestError(t, appended), context.Canceled)
 }
 
+func TestAppendStopsOnMessageTooLarge(t *testing.T) {
+	// The first chunk is durable when the producer rejects the second.
+	attempts := 0
+	inner := &chunkRetryTestWALImpls{firstTimeTickWALImpls: newFirstTimeTickWALImpls(
+		func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+			attempts++
+			if attempts == 2 {
+				require.Equal(t, 1, message.ChunkIndex(msg))
+				return nil, errors.Wrap(walimpls.ErrMessageTooLarge, "batch rejected")
+			}
+			return finishFenceTestAppend(ctx, 1), nil
+		},
+	)}
+	w := newFenceTestWAL(t, autowalimpls.New(inner, nil))
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(testMinWALMessageSize)))
+	const reserve = testMinWALMessageSize - paramtable.MinWALRecordBudget
+	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(reserve)))
+	msg := newOversizedTestInsertMessage(t, paramtable.MinWALRecordBudget).WithTimeTick(100).WithLastConfirmedUseMessageID()
+	result, err := w.Append(t.Context(), msg)
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	require.False(t, w.IsAvailable(), "a partial write must go through recovery")
+	require.Equal(t, 2, attempts)
+}
+
 func TestOversizedAppendChunksBelowInterceptorChain(t *testing.T) {
 	var persisted atomic.Int32
 	walImpls := &chunkRetryTestWALImpls{firstTimeTickWALImpls: newFirstTimeTickWALImpls(
