@@ -100,13 +100,40 @@ func TestInTemplateExport(t *testing.T) {
 	}
 }
 
-// termRedactionName prefers the whole-list binding, then any candidate's name.
+// Prefers the whole-list binding, then any candidate's name.
 func TestInTermRedactionName(t *testing.T) {
 	plain := NewLiteralExpression(semantics.NewInteger(semantics.Int64Type, 1))
 	x := NewTemplateLiteralExpression(semantics.NewInteger(semantics.Int64Type, 2), "x")
 	require.Equal(t, "", termRedactionName("", []Expression{plain, plain}))
 	require.Equal(t, "x", termRedactionName("", []Expression{plain, x}))
 	require.Equal(t, "list", termRedactionName("list", []Expression{plain}))
+}
+
+// Rebuilding a bound IN carries the whole-list redaction name forward.
+func TestBoundInRebuildPreservesBinding(t *testing.T) {
+	field := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64}, semantics.Int64Type, "age")
+	a := NewTemplateLiteralExpression(semantics.NewInteger(semantics.Int64Type, 7), "emails")
+	b := NewTemplateLiteralExpression(semantics.NewInteger(semantics.Int64Type, 9), "emails")
+	bound := NewBoundInExpression([]Expression{field, a, b}, "emails")
+
+	// Reordering the same candidates keeps the whole-list binding.
+	reordered, err := bound.WithChildren([]Expression{field, b, a})
+	require.NoError(t, err)
+	native, err := reordered.ToExpr()
+	require.NoError(t, err)
+	require.Equal(t, "emails", native.GetTermExpr().GetTemplateVariableName())
+	require.True(t, native.GetIsTemplate())
+
+	// A rebuild with plain (unnamed) values still carries the binding, so the
+	// values stay redacted even when per-candidate provenance is gone.
+	plainSeven := NewLiteralExpression(semantics.NewInteger(semantics.Int64Type, 7))
+	plainEleven := NewLiteralExpression(semantics.NewInteger(semantics.Int64Type, 11))
+	changed, err := bound.WithChildren([]Expression{field, plainSeven, plainEleven})
+	require.NoError(t, err)
+	native, err = changed.ToExpr()
+	require.NoError(t, err)
+	require.Equal(t, "emails", native.GetTermExpr().GetTemplateVariableName())
+	require.True(t, native.GetIsTemplate())
 }
 
 // Verify NULL testing accepts any semantic Type while native export distinguishes columns from paths and constants.

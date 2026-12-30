@@ -137,6 +137,11 @@ func (e *SpecialFormExpression) WithChildren(children []Expression) (Expression,
 	if unchanged {
 		return e, nil
 	}
+	// A bound IN keeps its whole-list redaction name across any rebuild; the name
+	// is only a redaction hint, so over-eliding a changed list is the safe direction.
+	if e.listTemplate != "" {
+		replacement.listTemplate = e.listTemplate
+	}
 	return replacement, nil
 }
 
@@ -282,9 +287,9 @@ func exportInTerm(column *planpb.ColumnInfo, values []*planpb.GenericValue, temp
 	}
 }
 
-// termRedactionName returns a non-empty name when the whole-list binding or any
-// candidate carries template provenance, so the exported term is elided by the
-// redactor. The name is a redaction hint, not a fill binding.
+// Returns a non-empty name when the whole-list binding or any candidate carries
+// template provenance, so the exported term is elided by the redactor. The name
+// is a redaction hint, not a fill binding.
 func termRedactionName(listTemplate string, candidates []Expression) string {
 	if listTemplate != "" {
 		return listTemplate
