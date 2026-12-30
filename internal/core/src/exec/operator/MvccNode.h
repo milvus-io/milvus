@@ -87,7 +87,8 @@ class PhyMvccNode : public Operator {
                     started - submit_time);
                 milvus::monitor::QueryStageTimer run_timer(
                     milvus::monitor::QueryStage::MvccPrefetchRun);
-                self->segment_->PrefetchTimestamps(op_context);
+                self->segment_->PrefetchTimestamps(op_context,
+                                                   self->snapshot_.get());
             }));
     }
 
@@ -104,6 +105,8 @@ class PhyMvccNode : public Operator {
 
  private:
     const segcore::SegmentInternalInterface* segment_;
+    // Keep insert timestamps pinned through async prefetch. Deletes stay live.
+    segcore::SegmentReadSnapshotPtr snapshot_;
     milvus::Timestamp query_timestamp_;
     int64_t active_count_;
     bool is_finished_{false};
