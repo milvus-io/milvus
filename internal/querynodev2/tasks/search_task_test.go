@@ -222,6 +222,19 @@ func (s *SearchTaskSuite) TestCombinePlaceHolderGroups() {
 	})
 }
 
+func TestMergeRequiresSameConsistencyLevel(t *testing.T) {
+	bounded := newGroupMember(t.Context(), 1)
+	bounded.req.Req.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
+	strong := newGroupMember(t.Context(), 1)
+	strong.req.Req.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
+
+	assert.False(t, bounded.Merge(strong))
+	assert.False(t, strong.Merge(bounded))
+	other := newGroupMember(t.Context(), 1)
+	other.req.Req.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
+	assert.True(t, bounded.Merge(other))
+}
+
 func (s *SearchTaskSuite) TestMergeFilterOnly() {
 	s.Run("same_filter_only_can_merge", func() {
 		task1 := &SearchTask{

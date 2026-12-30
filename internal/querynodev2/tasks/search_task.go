@@ -480,6 +480,8 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 		t.req.GetReq().GetDbID() != other.req.GetReq().GetDbID() ||
 		t.req.GetReq().GetCollectionID() != other.req.GetReq().GetCollectionID() ||
 		t.req.GetReq().GetMvccTimestamp() != other.req.GetReq().GetMvccTimestamp() ||
+		// A shared scan uses the owner's consistency level for growing text visibility.
+		t.req.GetReq().GetConsistencyLevel() != other.req.GetReq().GetConsistencyLevel() ||
 		t.req.GetReq().GetDslType() != other.req.GetReq().GetDslType() ||
 		t.req.GetDmlChannels()[0] != other.req.GetDmlChannels()[0] ||
 		(diffTopk && ratio > paramtable.Get().QueryNodeCfg.TopKMergeRatio.GetAsFloat()) ||
