@@ -3432,6 +3432,7 @@ func Test_createCollectionTask_prepareSchema_structSubFieldTextMatch(t *testing.
 	}
 	t.Run("preserve_field_ids leaves unmarked legacy children unmarked regardless of analyzer validity", func(t *testing.T) {
 		task := buildTask(common.EnableMatchKey, true)
+		task.Req.Base.MsgType = commonpb.MsgType_RestoreSnapshot
 		child := task.body.CollectionSchema.StructArrayFields[0].Fields[0]
 		child.TypeParams = append(child.TypeParams,
 			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
