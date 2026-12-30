@@ -15,24 +15,26 @@
 # limitations under the License.
 
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
+import pymilvus
+import pytest
 from common import milvus_sys
-from pymilvus import connections
 
 pytest_plugins = ["pytester"]
 
 
-def test_scalar_index_version_retries_failed_probe_and_reuses_success(pytester, monkeypatch):
+@pytest.mark.parametrize("failure", ["connect", "metrics"])
+def test_scalar_index_version_retries_failed_probe_and_reuses_success(pytester, monkeypatch, failure):
     # Run the real marker and session fixture in an isolated pytest session.
     pytester.makeconftest((Path(__file__).parents[1] / "conftest.py").read_text())
-    connect = Mock(side_effect=[TimeoutError("first connect timed out"), None])
-    disconnect = Mock()
-    monkeypatch.setattr(connections, "connect", connect)
-    monkeypatch.setattr(connections, "disconnect", disconnect)
-    server = Mock()
-    server.return_value.resolved_scalar_index_version = 4
-    monkeypatch.setattr(milvus_sys, "MilvusSys", server)
+    first, second = Mock(), Mock()
+    timeout = TimeoutError("first probe timed out")
+    create_client = Mock(side_effect=[timeout if failure == "connect" else first, second])
+    monkeypatch.setattr(pymilvus, "MilvusClient", create_client)
+    server = Mock(resolved_scalar_index_version=4)
+    read_metrics = Mock(side_effect=[timeout, server] if failure == "metrics" else [server])
+    monkeypatch.setattr(milvus_sys, "MilvusSys", read_metrics)
     pytester.makepyfile(
         """
         import pytest
@@ -57,5 +59,8 @@ def test_scalar_index_version_retries_failed_probe_and_reuses_success(pytester, 
     result = pytester.runpytest_inprocess("-p", "pytest_rerunfailures", "-p", "no:plugin.log_filter", "--reruns", "1")
     result.assert_outcomes(passed=1, skipped=1)
     assert result.parseoutcomes()["rerun"] == 1
-    assert connect.call_count == 2
-    disconnect.assert_called_once_with("resolved_scalar_index_version_probe")
+    assert create_client.call_count == 2
+    clients = [first, second] if failure == "metrics" else [second]
+    assert read_metrics.call_args_list == [call(client=client) for client in clients]
+    for client in clients:
+        client.close.assert_called_once_with()

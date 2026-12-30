@@ -28,7 +28,7 @@ from common.common_func import param_info
 from common.milvus_sys import MilvusSys
 from common.minio_comm import file_resource_path
 from config.log_config import log_config
-from pymilvus import connections
+from pymilvus import MilvusClient
 from pymilvus.orm.types import CONSISTENCY_STRONG
 from utils.util_log import test_log as log
 from utils.util_pymilvus import gen_binary_default_fields, gen_default_fields, gen_unique_str, get_milvus
@@ -401,7 +401,6 @@ def pytest_configure(config):
 
 @pytest.fixture(scope="session")
 def scalar_index_version_probe(request, initialize_env):
-    alias = "resolved_scalar_index_version_probe"
     uri = request.config.getoption("--uri")
     if not uri:
         host = request.config.getoption("--host")
@@ -412,16 +411,16 @@ def scalar_index_version_probe(request, initialize_env):
     # probe instead so a failed connection can be retried on the next setup.
     @functools.cache
     def probe():
-        connections.connect(
-            alias=alias,
+        client = MilvusClient(
             uri=uri,
             token=request.config.getoption("--token"),
-            secure=request.config.getoption("--secure"),
+            secure=request.config.getoption("--secure") or uri.lower().startswith("https://"),
+            dedicated=True,
         )
         try:
-            return MilvusSys(alias=alias).resolved_scalar_index_version
+            return MilvusSys(client=client).resolved_scalar_index_version
         finally:
-            connections.disconnect(alias)
+            client.close()
 
     return probe
 
