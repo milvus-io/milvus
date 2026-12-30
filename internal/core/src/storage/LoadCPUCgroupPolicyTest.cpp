@@ -233,13 +233,14 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
         auto run = []() -> folly::coro::Task<void> {
             auto caller = std::this_thread::get_id();
             auto read = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent, 1);
-            auto engine = ResolveLoadExecutor(GetQuerySyncExecutor(),
-                                              LoadSchedulingPriority::Urgent);
+            auto sync_executor = ResolveLoadExecutor(
+                GetQuerySyncExecutor(), LoadSchedulingPriority::Urgent);
             auto worker = [] { return std::this_thread::get_id(); };
             auto reader = co_await folly::via(read.get(), worker).semi();
-            auto loader = co_await folly::via(engine.get(), worker).semi();
+            auto second_reader =
+                co_await folly::via(sync_executor.get(), worker).semi();
             EXPECT_NE(caller, reader);
-            EXPECT_EQ(reader, loader);
+            EXPECT_EQ(reader, second_reader);
             EXPECT_EQ(caller, worker());
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
@@ -414,10 +415,10 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
         return name;
     };
     // A saturated QSLOAD queues subsequent reads, but must not hold
-    // QALOAD continuations. One worker can then service both task types.
+    // QALOAD continuations. A released worker can drain the pending reads.
     {
-        auto engine = ResolveLoadExecutor(GetQuerySyncExecutor(),
-                                          LoadSchedulingPriority::Urgent);
+        auto sync_executor = ResolveLoadExecutor(
+            GetQuerySyncExecutor(), LoadSchedulingPriority::Urgent);
         std::promise<void> release, release_one;
         auto first_released = release_one.get_future().share();
         bool first_done = false;
@@ -432,12 +433,14 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
             for (auto& task : blocked) task.wait();
         });
         for (auto& ready : started) {
-            blocked.push_back(folly::via(engine.get(), [&, signal = &ready] {
-                EXPECT_EQ(Membership(), parent);
-                EXPECT_TRUE(worker_name().starts_with("SEGC_QSLOAD_"));
-                signal->set_value();
-                (signal == &started.front() ? first_released : released).wait();
-            }));
+            blocked.push_back(
+                folly::via(sync_executor.get(), [&, signal = &ready] {
+                    EXPECT_EQ(Membership(), parent);
+                    EXPECT_TRUE(worker_name().starts_with("SEGC_QSLOAD_"));
+                    signal->set_value();
+                    (signal == &started.front() ? first_released : released)
+                        .wait();
+                }));
         }
         for (auto& ready : started) {
             ASSERT_EQ(ready.get_future().wait_for(std::chrono::seconds(3)),
@@ -458,7 +461,7 @@ TEST(LoadCPUCgroupPolicyTest, Placement) {
         };
         auto newer = submit(20);
         auto older = submit(10);
-        // The oldest read was submitted last. It must precede both reloads.
+        // The oldest read was submitted last. It must precede both newer reads.
         auto reader = BindLoadWorker(HIGH, LoadSchedulingPriority::Urgent, 5);
         auto read =
             folly::via(reader.get(), [order] { return order->fetch_add(1); });

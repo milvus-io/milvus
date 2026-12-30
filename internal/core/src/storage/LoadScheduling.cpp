@@ -731,7 +731,7 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
     executor = SelectAsyncLoadExecutor(
         std::move(executor), load_priority == LoadSchedulingPriority::Urgent);
     // Explicit MIDDLE callbacks may synchronously join HIGH/LOW reads.
-    // Only redirect the leaf queues. Vector reloads select QSLOAD directly.
+    // Only redirect the leaf queues.
     if (load_priority == LoadSchedulingPriority::Urgent &&
         QueryLoadExecutorsEnabled() &&
         dynamic_cast<StorageReadExecutor*>(executor.get())) {

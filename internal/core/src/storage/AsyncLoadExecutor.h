@@ -48,7 +48,7 @@ QueryLoadExecutorsEnabled() noexcept;
 LoadSchedulingPriority
 RetrieveLoadPriority() noexcept;
 
-// Blocking foreground reads and native index loads share this pool.
+// Blocking foreground reads run here. Vector engine callbacks stay on the caller.
 // Do not synchronously wait for another task on the same pool.
 folly::Executor::KeepAlive<>
 GetQuerySyncExecutor();
