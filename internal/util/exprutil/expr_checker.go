@@ -356,7 +356,8 @@ func ValidatePartitionKeyIsolation(expr *planpb.Expr) error {
 		return err
 	}
 	if !foundPartitionKey {
-		return merr.WrapErrParameterInvalidMsg("partition key not found in expr or the expr is invalid when validating partition key isolation")
+		return merr.WrapErrParameterInvalidMsg("partition key not found in expr or the expr is invalid when validating partition key isolation; " +
+			"the expr must compare the partition key with one value using == or in, and membership_match does not count")
 	}
 	return nil
 }
