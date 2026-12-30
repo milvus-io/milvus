@@ -351,7 +351,7 @@ func (s *propagationCompactionSuite) TestRewrite() {
 	s.Require().NotContains(inputIDs, outputs[0].GetID())
 	s.Require().Equal(int64(len(expected)), outputs[0].GetNumOfRows())
 	s.InspectPropagationRaw(ctx, outputs, collectionID)
-	s.inspectPropagationText(ctx, outputs[0], textID, plan.GetPlanID())
+	s.inspectPropagationText(ctx, outputs[0], textID, outputs[0].GetTextStatsLogs()[textID].GetBuildID())
 	s.fixture.AssertCppCipherOperation(s.T(), nodeID, s.EZID, collectionID, "read_keyset")
 	s.fixture.AssertNativeCipherOperation(s.T(), nodeID, s.EZID, collectionID, "write_keyset")
 	s.fixture.AssertRegistration(s.T(), nodeID, s.EZID, collectionID)
@@ -530,7 +530,6 @@ func (s *propagationSchemaSuite) TestBackfill() {
 		s.Require().NotNil(text)
 		s.Require().Contains(tasks, text.GetBuildID())
 		s.Require().Equal(tasks[text.GetBuildID()].GetVersion(), text.GetVersion())
-		s.Require().NotEqual(plan.GetPlanID(), text.GetBuildID(), "Text Stats must come from its independent task")
 		s.inspectPropagationText(ctx, outputs[0], newFieldID, text.GetBuildID())
 	}
 	s.ReloadPropagation(ctx, description, outputs)

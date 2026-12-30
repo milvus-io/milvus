@@ -191,7 +191,7 @@ func logIfParallelReadIgnored(ctx context.Context, log *mlog.Logger, segmentID i
 	log.Warn(ctx, msg, fields...)
 }
 
-func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.SortedTextColumns) (*datapb.CompactionPlanResult, error) {
+func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.SortedTextColumns, logIDAlloc allocator.Interface) (*datapb.CompactionPlanResult, error) {
 	log := mlog.With(
 		mlog.Int64("planID", t.plan.GetPlanID()),
 		mlog.FieldCollectionID(t.collectionID),
@@ -205,7 +205,6 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		return nil, err
 	}
 
-	alloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
 	targetSegmentID := t.plan.GetPreAllocatedSegmentIDs().GetBegin()
 
 	phaseStart := time.Now()
@@ -256,7 +255,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		t.partitionID,
 		targetSegmentID,
 		writerSchema,
-		alloc,
+		logIDAlloc,
 		t.compactionParams.BinLogMaxSize,
 		numRows,
 		writerOpts...,
@@ -526,7 +525,8 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	stepStart := time.Now()
 	columns := make(util.SortedTextColumns)
 	defer columns.Release()
-	res, err := t.sortSegment(ctx, columns)
+	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	res, err := t.sortSegment(ctx, columns, logIDAlloc)
 	if err != nil {
 		log.Warn(t.ctx, "failed to sort segment",
 			mlog.Err(err))
@@ -556,7 +556,7 @@ func (t *sortCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	}
 
 	stepStart = time.Now()
-	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
+	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID, logIDAlloc)
 	if err := indexes.finish(ctx, res.GetSegments()[0], columns); err != nil {
 		log.Warn(ctx, "failed to build text indexes", mlog.FieldSegmentID(targetSegmentID), mlog.Err(err))
 		return &datapb.CompactionPlanResult{PlanID: t.GetPlanID(), State: datapb.CompactionTaskState_failed}, nil

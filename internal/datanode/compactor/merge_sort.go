@@ -22,7 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, indexes *compactionTextIndexes) ([]*datapb.CompactionSegment, error) {
+func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, indexes *compactionTextIndexes, logIDAlloc allocator.Interface) ([]*datapb.CompactionSegment, error) {
 	_ = t.tr.RecordSpan()
 	plan, compactionParams, lobContext := t.plan, t.compactionParams, t.lobContext
 	binlogs := plan.GetSegmentBinlogs()
@@ -37,7 +37,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	writerSchema := plan.GetSchema()
 
 	segIDAlloc := allocator.NewLocalAllocator(plan.GetPreAllocatedSegmentIDs().GetBegin(), plan.GetPreAllocatedSegmentIDs().GetEnd())
-	logIDAlloc := allocator.NewLocalAllocator(plan.GetPreAllocatedLogIDs().GetBegin(), plan.GetPreAllocatedLogIDs().GetEnd())
 	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
 	writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, compAlloc, plan.GetMaxSize(), writerSchema, compactionParams, t.maxRows, partitionID, collectionID, plan.GetChannel(), 4096,
 		t.buildWriterOptions(ctx)...)
