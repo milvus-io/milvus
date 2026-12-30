@@ -201,7 +201,17 @@ Prepare(Groups& groups,
         return false;
     }
     auto unlock = folly::makeGuard([fd] { close(fd); });
-    if (finished.test() || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (finished.test()) {
+        return false;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK) {
+            LOG_WARN(
+                "Parent cgroup {} is already locked. Each QueryNode using the "
+                "load CPU cgroup policy needs its own delegated parent. "
+                "Restart QueryNode after assigning a separate parent.",
+                root.c_str());
+        }
         return false;
     }
     bool created = false;
