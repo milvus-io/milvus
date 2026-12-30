@@ -98,10 +98,25 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 
 | Server YAML key | Default | Notes |
 | --- | --- | --- |
-| `proxy.queryView.enableReduceStream` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enableReduceStream=false`) use unary adaptive execution. |
-| `proxy.queryView.reduceStreamChunkBytes` | `262144` | |
+| `proxy.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`) use unary adaptive execution. |
+| `proxy.reduceStream.chunkBytes` | `262144` | |
+| `proxy.reduceStream.preAllocFactor` | `1` | |
 
-Both [settings](../../../configs/milvus.yaml#L528) are refreshable: Proxy captures
+The previous keys `proxy.queryView.enableReduceStream` and
+`proxy.queryView.reduceStreamChunkBytes` remain supported via `FallbackKeys`
+(remove legacy keys when migrating, because a configured legacy key takes
+precedence if the migrated key is explicitly set to its default value). The
+allocation factor controls only Proxy output capacity, not the result limit or
+output quota: reserve `ceil(requestedRows * factor)` rows initially. The default
+reserves the full requested page. For Search, the estimate covers all NQ
+combined; for unbounded Query, use the first nonempty Chunk's row count instead
+of a limit. Bounded row-level Query and Search grow fixed-width dense vector
+buffers (`FloatVector`, `Float16Vector`, `BFloat16Vector`, `Int8Vector`, and
+`BinaryVector`) per Chunk, using only the rows they will append.
+For grouped Hybrid Search the sub-search page size is not a cap: all candidates
+remain available for fusion.
+
+All three [settings](../../../configs/milvus.yaml#L528) are refreshable: Proxy captures
 them once before retries and propagates Chunk bytes to workers. New requests use
 refreshed values without QN/SN restart; in-flight requests retain their values.
 Existing configuration-source precedence applies. SDK parameters cannot override
@@ -175,11 +190,14 @@ QN/SN processes                         Proxy process
                                                assemble unary SDK response
 ```
 
-Workers still compute a complete result and currently build the list of outgoing
-Chunks before sending it. This change does not reduce segment-search work or
-promise lower worker memory. Proxy can consume and reduce child input as it
-arrives and cancel unnecessary tails. Both reduction levels are inside Proxy;
-the boundary between them is an in-memory `Recv()`, not another RPC.
+Workers still compute a complete result and stream outgoing Chunks one by one
+via callback without materializing a prepared Chunk list first (a single-Chunk
+result is forwarded unchanged, and multi-Chunk Query output uses bounded
+zero-copy sub-slicing on the gRPC worker path). This change does not reduce
+segment-search work or promise lower worker memory. Proxy can consume and reduce
+child input as it arrives and cancel unnecessary tails. Both reduction levels
+are inside Proxy; the boundary between them is an in-memory `Recv()`, not
+another RPC.
 See [worker handlers](../../../internal/views/viewquery/server.go#L130) and
 [stream composition](../../../internal/views/queryclient/legacy_client.go#L178).
 
@@ -428,14 +446,22 @@ are omitted from this sketch only; they remain in the implementation.
 outputBuffer = retained outputBuffer from the previous call, or empty
 outputBytes = sum(unit.byteSize for unit in outputBuffer)
 
-while deduplicatePKs or outputBytes < chunkBytes:
+while deduplicatePKs or (outputBytes < chunkBytes and (not hasLimit or remaining > 0)):
     readyBuffers = getReadyBuffers()
     if readyBuffers is empty:
         break
     winner = readyBuffers[0]
+    duplicateWinnerPK = false
     for candidate in readyBuffers[1:]:
-        if compareRetrieveUnits(candidate.front(), winner.front(), orderByFields) < 0:
+        cmp = compareRetrieveUnits(candidate.front(), winner.front(), orderByFields)
+        if cmp < 0:
             winner = candidate
+            duplicateWinnerPK = false
+        else if cmp == 0:
+            if deduplicatePKs and candidate.front().timestamp() > winner.front().timestamp():
+                winner = candidate
+            else if not deduplicatePKs and seenPKs is nil:
+                duplicateWinnerPK = true
 
     selected = winner.front()
     if deduplicatePKs and outputBuffer not empty and selected.pk() == lastPK:
@@ -450,8 +476,12 @@ while deduplicatePKs or outputBytes < chunkBytes:
         break
     unit = winner.pop()
     unit.byteSize = unitBytes
-    check PK consistency; update lastPK
+    check PK consistency (including duplicateWinnerPK); update lastPK
     append unit to outputBuffer; add unit.byteSize to outputBytes
+    if hasLimit:
+        remaining -= elementCount(unit) if elementLevel else 1
+        if remaining <= 0:
+            break
 
 if trailing replacement became oversized and earlier Units exist:
     retain trailing Unit for the next Recv()
@@ -485,12 +515,23 @@ after schema-based processing. QueryScan's existing validation exclusions remain
 unchanged. Sources: [computed helpers](../../../internal/util/queryutil/computed_results.go),
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29).
 
-The PK-ordered reducer has no request row-limit stopping counter. Proxy stops pulling at its
-row/element window, or reads to EOF for valid unlimited Query. Iterator semantics
-add a separate correctness boundary: when `ShouldStopWhenDrained(reduceType)` is
-true and a drained child reported `HasMoreResult`, the reducer ends this page
-rather than skipping that child's unseen later rows. `HasMoreResult` describes
-rows outside the child's current result, not whether another Chunk is in flight.
+For Proxy plain non-ORDER BY Query (`NewReduceStream` with a positive `Limit`),
+the PK-ordered reducer enforces a `hasLimit`/`remaining` stopping counter
+(counting matched elements for `element_filter` or document rows otherwise). On
+every selected row—including the row that fills the `LIMIT` window—winner
+selection checks sibling vchannel heads (`duplicateWinnerPK`) so cross-vchannel
+duplicate PKs at or inside `LIMIT` are always rejected regardless of
+`chunkBytes`. Once `remaining <= 0`, the reducer stops pulling further rows so
+outcome does not depend on `chunkBytes`; this intentionally differs from Batch
+`ReduceByPKOperator.selectRowsByPK`, which scans all vchannel rows before
+slicing and therefore also rejects duplicate PKs beyond the requested `LIMIT`
+window. Valid unlimited Query (`Limit == Unlimited`) and per-vchannel shard
+reducers (`NewShardReduceStream`) leave `hasLimit` disabled and read to EOF.
+Iterator semantics add a separate correctness boundary: when
+`ShouldStopWhenDrained(reduceType)` is true and a drained child reported
+`HasMoreResult`, the reducer ends this page rather than skipping that child's
+unseen later rows. `HasMoreResult` describes rows outside the child's current
+result, not whether another Chunk is in flight.
 See [getReadyBuffers](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L407).
 
 Plain Query ORDER BY cannot emit worker heads immediately. Sorting by another
@@ -537,9 +578,10 @@ applies the offset once. This qualifies only bounded plain Query ORDER BY.
 Group By + ORDER BY uses the grouped path described below. ORDER BY without a limit is rejected by
 shared Query validation before Batch/Streaming selection: segment-side sorting
 can materialize all matching rows, and Proxy's output quota does not protect that
-stage. Valid unlimited plain Query without ORDER BY remains streaming-eligible.
+stage. A grouped query that orders by an aggregate is exempt, because segments do
+not sort it. Valid unlimited plain Query without ORDER BY remains streaming-eligible.
 Sources: [eligibility](../../../internal/views/queryclient/legacy_client.go#L290),
-[ORDER BY validation](../../../internal/proxy/dql/task_query.go#L905).
+[ORDER BY validation](../../../internal/proxy/dql/task_query.go#L939).
 
 ### 6. Ordered Search
 
@@ -698,17 +740,21 @@ Group By + ORDER BY uses the same UnOrderedReduceStream at both levels. Before
 its first output Chunk, the final reducer has merged every child contribution;
 the emitted group order is unspecified. QueryTask must therefore receive until
 EOF and retain every grouped row, not stop or truncate at `offset + limit`.
-Its local collection limit is unlimited; the request's original limit remains
-unchanged. The existing Proxy pipeline finalizes aggregate columns, orders by
-group keys with the completed tie-break order, slices the page, and maps output
+Its local collection limit is unlimited. When the query orders by group keys, the
+worker request keeps its original limit. When it orders by an aggregate, the Proxy
+clears the limit and the sort order in the worker request, so no worker cuts its
+groups. The Proxy orders by group keys or by finalized aggregates, with the
+completed tie-break order, slices the page, and maps output
 fields (including AVG sum/count conversion). No requery or PK/timestamp
 deduplication is added for grouped partials. Without ORDER BY, QueryTask can still
 stop after enough fully merged groups have arrived for the requested page.
 
-Shared Query validation still requires an explicit limit for ORDER BY and only
-allows group keys as ordering columns, not aggregate expressions. Sources:
-[grouped consumption](../../../internal/proxy/dql/task_query.go#L1387),
-[final ordering](../../../internal/proxy/dql/query_pipeline.go#L160).
+Shared Query validation requires an explicit limit when the ordering columns are
+all group keys. [Ordering by an aggregate](20261208-grouped-query-order-by-count.md)
+does not need one. Sources:
+[grouped consumption](../../../internal/proxy/dql/task_query.go#L1443),
+[ordering by group keys](../../../internal/proxy/dql/query_pipeline.go#L199),
+[ordering by an aggregate](../../../internal/proxy/dql/query_grouped_aggregate_order.go#L121).
 
 ### 8. Worker-to-Proxy Execution
 
@@ -904,17 +950,22 @@ Sources: [reserved messages](../../../pkg/proto/view.proto#L450),
 
 ```yaml
 proxy:
-  queryView:
-    enableReduceStream: true
-    reduceStreamChunkBytes: 262144
+  reduceStream:
+    enabled: true
+    chunkBytes: 262144
+    preAllocFactor: 1
 ```
 
-Both ParamItems are refreshable. Proxy snapshots enablement and bytes before its
-retry loop, then supplies the same values to all vchannels and Hybrid sub-searches.
-Workers receive a positive `stream_chunk_bytes` in each internal request; no QN/SN
-restart is needed to apply a newly refreshed value to a new request. Changes do
-not resize an existing stream. Existing config-source precedence and refresh
-delivery still apply. No SDK Search/Query parameter changes these controls.
+All three ParamItems (`enabled`, `chunkBytes`, and `preAllocFactor`) are
+refreshable. Proxy snapshots them once before its retry loop, then supplies the
+same values to all vchannels and Hybrid sub-searches. Workers receive a positive
+`stream_chunk_bytes` in each internal request; no QN/SN restart is needed to
+apply a newly refreshed value to a new request. Changes do not resize an
+existing stream. Existing config-source precedence and refresh delivery still
+apply; because `enabled` and `chunkBytes` retain `FallbackKeys` for the legacy
+`proxy.queryView.*` names, remove legacy keys during migration so they do not
+take precedence when a migrated key is explicitly set to its default value. No
+SDK Search/Query parameter changes these controls.
 Sources: [ParamItems](../../../pkg/util/paramtable/component_param.go#L2824),
 [defaults](../../../configs/milvus.yaml#L528),
 [refresh tests](../../../pkg/util/paramtable/component_param_test.go#L161).
@@ -930,8 +981,8 @@ whereas an invalid request is not made valid by this feature.
 | Query | Bounded element-level Query and iterator | Ordered streaming; retain complete rows and matched-element indexes. |
 | Query | Group By and grouped COUNT/SUM/AVG/MIN/MAX, without ORDER BY | Unordered grouped streaming, then Proxy finalization. |
 | Query | Bounded plain ORDER BY | Drain/version-resolve each vchannel, sort and emit Chunks; final merge drains for cross-vchannel integrity checks. |
-| Query | Group By + ORDER BY | Unordered grouped streaming; Proxy collects all merged groups, then orders and paginates. Existing validation requires a limit and ordering by group keys. |
-| Query | ORDER BY without an explicit limit | Rejected by shared Query validation in both Batch and Streaming modes. |
+| Query | Group By + ORDER BY | Unordered grouped streaming; Proxy collects all merged groups, then orders and paginates. Ordering by group keys alone requires a limit. A query with a percentile uses Batch. |
+| Query | ORDER BY without an explicit limit | Rejected by shared Query validation in both Batch and Streaming modes, unless a grouped query orders by an aggregate. |
 | Query | Global COUNT/SUM/AVG/MIN/MAX without Group By | Unordered streaming; merge one partial across all children, then finalize at Proxy. |
 | Query | Valid QueryScan function chains | Ordered streaming; preserve separately named computed columns, row alignment, validity and empty schema. |
 | Search | Ordinary ANN with/without filters; plain ANN iterator | Ordered streaming. |
@@ -984,7 +1035,8 @@ Proxy retained memory includes:
   + gRPC transport buffers
 
 Worker retained memory includes:
-  Batch segment/results state + complete reduced result + prepared Chunk list
+  Batch segment/results state + complete reduced result + one in-flight Chunk
+  (emitted via callback without building a full prepared Chunk list)
 ```
 
 Plain Query ORDER BY retains selected row references for every distinct PK in a
@@ -996,10 +1048,12 @@ for correct timestamp resolution and retains Batch's intermediate output quota.
 
 Group maps grow with distinct keys; their complete encoded output and Chunk list
 are additional materialization. Group By + ORDER BY also retains every merged
-group in QueryTask before sorting; its existing output-size guard still applies
-to that collection. Oversized Units can exceed `B`. Standard output
-quotas and gRPC message limits are independent of the Chunk threshold. Tests of
-retained input are not measurements of total RSS or Go heap.
+group in QueryTask before sorting. When the query orders by group keys, the
+existing output-size guard still applies to that collection. When it orders by an
+aggregate, only the returned page counts against the limit. Oversized Units can
+exceed `B`. Standard output quotas and gRPC message limits are independent of the
+Chunk threshold. Tests of retained input are not measurements of total RSS or Go
+heap.
 
 The current transport relies on gRPC's natural backpressure. Stopping application
 `Recv()` or calling `Close()` cannot retract Chunks already buffered or sent.

@@ -50,8 +50,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -85,7 +85,8 @@ import (
 // 5. Mark segments as Flushed for query availability
 //
 // FAILURE HANDLING:
-// - Task failure immediately marks job as failed (fail-fast)
+// - Durable Restore jobs retry transient execution and metadata failures.
+// - Permanent failures and legacy jobs retain terminal failure handling.
 // - Failed segments are dropped by inspector
 // - Metrics recorded for pending and executing duration
 
@@ -129,7 +130,19 @@ type UpdateCopySegmentTaskAction func(task CopySegmentTask)
 //   - InProgress → Completed/Failed (when DataNode reports result)
 func UpdateCopyTaskState(state datapb.CopySegmentTaskState) UpdateCopySegmentTaskAction {
 	return func(t CopySegmentTask) {
-		t.(*Task).Task.Load().State = state
+		record := t.(*Task).Task.Load()
+		record.State = state
+		admitAbandonedCopyCleanup(record)
+	}
+}
+
+// A failed job may never receive a completed worker inventory. Authorize
+// cleanup of its planned prefixes only after the worker is confirmed gone.
+// An already admitted completed result keeps its own cleanup obligation.
+func admitAbandonedCopyCleanup(record *datapb.CopySegmentTask) {
+	if record.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed &&
+		record.GetNodeId() == meta.NullNodeID && len(record.GetCleanupPrefixes()) > 0 {
+		record.CleanupRequired = true
 	}
 }
 
@@ -147,7 +160,9 @@ func UpdateCopyTaskReason(reason string) UpdateCopySegmentTaskAction {
 // Use case: Recording which DataNode is executing the task
 func UpdateCopyTaskNodeID(nodeID int64) UpdateCopySegmentTaskAction {
 	return func(t CopySegmentTask) {
-		t.(*Task).Task.Load().NodeId = nodeID
+		record := t.(*Task).Task.Load()
+		record.NodeId = nodeID
+		admitAbandonedCopyCleanup(record)
 	}
 }
 
@@ -202,6 +217,12 @@ type Task struct {
 	Task atomic.Pointer[datapb.CopySegmentTask] // Atomic pointer for concurrent access
 	// Keep a failed task in the scheduler until completed-output cleanup is durable.
 	cleanupAdmissionPending atomic.Bool
+	// Serialize scheduler dispatch, polling and teardown of this assignment.
+	attemptMu sync.Mutex
+	// Guarded by attemptMu. On recovery the current build IDs are unknown,
+	// so retain their prefixes for bounded abandoned-attempt cleanup.
+	retryNotBefore       time.Time
+	attemptIndexPrefixes map[string]bool
 
 	Ctx          context.Context
 	CopyMeta     CopySegmentMeta          // For accessing job metadata and updating task state
@@ -214,24 +235,40 @@ type Task struct {
 }
 
 type CopySegmentSnapshotCache struct {
-	mu   sync.Mutex
-	data *snapshotstorage.SnapshotData
+	mu             sync.Mutex
+	data           *snapshotstorage.SnapshotData
+	inlineSegments map[int64]*datapb.SnapshotSegmentMeta
+	foreignConfig  *indexpb.StorageConfig
+}
+
+// NewCopySegmentSnapshotCache seeds a copy job cache with an already-loaded
+// internal snapshot so the job's first task does not reread manifest metadata.
+func NewCopySegmentSnapshotCache(data *snapshotstorage.SnapshotData) *CopySegmentSnapshotCache {
+	if data == nil {
+		return &CopySegmentSnapshotCache{}
+	}
+	return &CopySegmentSnapshotCache{
+		data:           data,
+		inlineSegments: data.InlineV3Segments(),
+	}
 }
 
 func (c *CopySegmentSnapshotCache) load(
-	loader func() (*snapshotstorage.SnapshotData, error),
-) (*snapshotstorage.SnapshotData, error) {
+	loader func() (*snapshotstorage.SnapshotData, *indexpb.StorageConfig, error),
+) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.data != nil {
-		return c.data, nil
+	if c.data == nil {
+		data, config, err := loader()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		c.data, c.foreignConfig = data, config
 	}
-	data, err := loader()
-	if err != nil {
-		return nil, err
+	if c.inlineSegments == nil {
+		c.inlineSegments = c.data.InlineV3Segments()
 	}
-	c.data = data
-	return data, nil
+	return c.data, c.inlineSegments, c.foreignConfig, nil
 }
 
 // ===========================================================================================
@@ -396,8 +433,8 @@ func (t *Task) GetTaskVersion() int64 {
 //  2. Read snapshot data from S3 to get source segment binlogs
 //  3. Build source-target segment mappings from task's ID mappings
 //  4. Assemble CopySegmentRequest with full binlog information
-//  5. Send request to DataNode via cluster.CreateCopySegment
-//  6. Update task state to InProgress with assigned node ID
+//  5. Persist the cleanup plan, then the InProgress assignment and task version
+//  6. Send the fenced request to DataNode via cluster.CreateCopySegment
 //  7. Record pending duration metric
 //
 // Parameters:
@@ -406,21 +443,29 @@ func (t *Task) GetTaskVersion() int64 {
 //
 // Error handling:
 //   - Permanent snapshot assembly errors mark the task and job failed
-//   - An external task rejected as unsupported marks the task and job failed
-//   - Other transient assembly or DataNode RPC errors leave the task Pending
-//     so the scheduler can retry it on a later cycle
+//   - Legacy external tasks rejected as unsupported mark the task and job failed
+//   - Durable Restore jobs retry unsupported workers during rolling upgrades
+//   - Transient assembly errors leave the task Pending. Ambiguous dispatch
+//     errors retain the assignment for polling before another attempt.
 //
 // Why load the snapshot during dispatch:
 // - Snapshot data contains full binlog paths needed for copy
 // - The first task for a job reads it from storage to populate CopySegmentRequest
 // - Tasks in the same job share a cache to avoid redundant remote reads
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
-	if t.resumeCopyPublication() {
+	t.attemptMu.Lock()
+	defer t.attemptMu.Unlock()
+	if time.Now().Before(t.retryNotBefore) || t.resumeCopyPublication() {
 		return
 	}
 	ctx := t.Ctx
 	mlog.Info(ctx, "processing pending copy segment task...", WrapCopySegmentTaskLog(t)...)
 	job := t.CopyMeta.GetJob(ctx, t.GetJobId())
+	if job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed ||
+		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted ||
+		t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskPending || t.GetCleanupRequired() {
+		return
+	}
 	if _, ok := t.GetIndexWriteToManifest(); !ok {
 		if err := t.CopyMeta.UpdateTask(ctx, t.GetTaskId(),
 			UpdateCopyTaskIndexWriteToManifest(index.WriteSegmentIndexToManifest())); err != nil {
@@ -431,9 +476,13 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 	}
 	req, err := AssembleCopySegmentRequest(t, job)
 	if err != nil {
+		permanent := IsPermanentSnapshotError(err)
+		if job.GetExternal() {
+			err = snapshotstorage.RedactExternalError(err, job.GetExternalSpec())
+		}
 		mlog.Warn(ctx, "failed to assemble copy segment request",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
-		if IsPermanentSnapshotError(err) {
+		if permanent {
 			t.markTaskAndJobFailed(merr.Wrap(err, "failed to assemble copy segment request").Error())
 		}
 		return
@@ -442,24 +491,31 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		mlog.Warn(ctx, "failed to persist copy cleanup plan", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return
 	}
-	err = cluster.CreateCopySegment(nodeID, req, t.GetCollectionId(), job.GetExternal(), resource)
-	if err != nil {
-		mlog.Warn(ctx, "failed to create copy segment task on datanode",
-			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
-		if job.GetExternal() && errors.Is(err, merr.ErrServiceUnimplemented) {
-			t.markTaskAndJobFailed(merr.Wrap(err,
-				"datanode does not support the requested copy segment task").Error())
+	// Persist the assignment together with the fence before sending anything.
+	// A lost create response or a crash must resume by querying this worker.
+	req.TaskVersion = t.GetTaskVersion() + 1
+	if err := t.CopyMeta.UpdateTask(ctx, t.GetTaskId(), func(current CopySegmentTask) {
+		if current.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskPending || current.GetCleanupRequired() {
+			return
 		}
+		task := current.(*Task).Task.Load()
+		task.TaskVersion, task.NodeId = req.TaskVersion, nodeID
+		task.State, task.Reason = datapb.CopySegmentTaskState_CopySegmentTaskInProgress, ""
+	}); err != nil {
+		mlog.Warn(ctx, "failed to persist copy assignment", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return
 	}
-	mlog.Info(ctx, "create copy segment task on datanode done",
-		WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID))...)
-	err = t.CopyMeta.UpdateTask(ctx, t.GetTaskId(),
-		UpdateCopyTaskNodeID(nodeID),
-		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress))
-	if err != nil {
-		mlog.Warn(ctx, "failed to update copy segment task state",
+	if t.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskInProgress || t.GetTaskVersion() != req.TaskVersion {
+		return
+	}
+	if err := cluster.CreateCopySegment(nodeID, req, t.GetCollectionId(), job.GetExternal(), resource); err != nil {
+		mlog.Warn(ctx, "failed to create copy segment task on datanode",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
+		if !isForwardRetryRestore(job) && job.GetExternal() && errors.Is(err, merr.ErrServiceUnimplemented) {
+			t.markTaskAndJobFailed(merr.Wrap(err, "datanode does not support the requested copy segment task").Error())
+		} else if errors.Is(err, merr.ErrServiceUnimplemented) || errors.Is(err, merr.ErrNodeNotFound) || errors.Is(err, merr.ErrServiceNotReady) {
+			t.resetLostAttempt("", errors.Is(err, merr.ErrNodeNotFound))
+		}
 		return
 	}
 	// Record pending duration
@@ -475,21 +531,21 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 // ===========================================================================================
 
 // markTaskAndJobFailed marks both task and job as failed with the given reason.
-// This implements fail-fast design: user should know immediately if restore is failing.
+// Durable Restore callers use this only for permanent or unsafe-to-replay failures.
 func (t *Task) markTaskAndJobFailed(reason string) {
-	updateErr := t.CopyMeta.UpdateTask(context.TODO(), t.GetTaskId(),
+	updateErr := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(),
 		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 		UpdateCopyTaskReason(reason))
 	if updateErr != nil {
-		mlog.Warn(context.TODO(), "failed to update copy segment task state to failed",
+		mlog.Warn(t.Ctx, "failed to update copy segment task state to failed",
 			WrapCopySegmentTaskLog(t, mlog.Err(updateErr))...)
 		return
 	}
 
 	// Sync job state immediately (fail-fast)
-	job := t.CopyMeta.GetJob(context.TODO(), t.GetJobId())
+	job := t.CopyMeta.GetJob(t.Ctx, t.GetJobId())
 	if job != nil && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
-		updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(context.TODO(), t.GetJobId(),
+		updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(t.Ctx, t.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 			UpdateCopyJobReason(reason))
 		if updateErr != nil {
@@ -497,7 +553,7 @@ func (t *Task) markTaskAndJobFailed(reason string) {
 				mlog.FieldJobID(t.GetJobId()), mlog.Err(updateErr))
 		}
 	}
-	mlog.Warn(context.TODO(), "copy segment task failed",
+	mlog.Warn(t.Ctx, "copy segment task failed",
 		WrapCopySegmentTaskLog(t, mlog.String("reason", reason))...)
 }
 
@@ -527,7 +583,7 @@ func isCopyTaskLostOnWorker(err error) bool {
 //  1. Send QueryCopySegmentRequest to assigned DataNode
 //  2. Check response state:
 //     - In progress or other non-terminal states: keep polling later
-//     - Failed: Mark task/job as failed (fail-fast)
+//     - Failed: Retry a transient durable Restore attempt; otherwise fail task/job
 //     - Completed: Sync binlog and index metadata to segment
 //  3. Update task state accordingly
 //
@@ -538,9 +594,9 @@ func isCopyTaskLostOnWorker(err error) bool {
 //     task InProgress so the next check round simply queries again
 //   - Re-dispatch is the only way a node restart gets retried: the scheduler only
 //     re-dispatches Pending(Init) tasks, never ones left InProgress
-//   - Worker failure responses trigger immediate failure
-//   - Task failure immediately marks parent job as failed (fail-fast)
-//   - Enables quick feedback to user without waiting for timeout
+//   - Durable Restore worker failures are classified before rescheduling
+//   - Permanent errors and lost admitted results fail the job for manual handling
+//   - Legacy jobs retain their fail-fast behavior
 //
 // Success handling:
 // - Calls SyncCopySegmentTask to update segment metadata
@@ -548,19 +604,24 @@ func isCopyTaskLostOnWorker(err error) bool {
 // - Marks segments as Flushed for query availability
 // - Records executing and total duration metrics
 //
-// Why fail-fast design:
-// - User should know immediately if restore is failing
-// - No point continuing if one task fails (data integrity)
-// - Saves resources by stopping early
+// Completed results remain on the worker while transient metadata installation
+// failures are retried; they are never replaced by a fresh copy attempt.
 func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
+	t.attemptMu.Lock()
+	defer t.attemptMu.Unlock()
 	if t.resumeCopyPublication() {
 		return
 	}
 	nodeID := t.GetNodeId()
 	req := &datapb.QueryCopySegmentRequest{
-		TaskID: t.GetTaskId(),
+		TaskID: t.GetTaskId(), TaskVersion: t.GetTaskVersion(),
 	}
 	resp, err := cluster.QueryCopySegment(nodeID, req)
+	if req.GetTaskVersion() != t.GetTaskVersion() || (resp.GetTaskVersion() > 0 && resp.GetTaskVersion() != req.GetTaskVersion()) {
+		mlog.Warn(t.Ctx, "ignoring stale copy task response", mlog.FieldTaskID(t.GetTaskId()),
+			mlog.Int64("expectedVersion", req.GetTaskVersion()), mlog.Int64("workerVersion", resp.GetTaskVersion()))
+		return
+	}
 	// Handle RPC error separately to avoid nil resp dereference.
 	if err != nil {
 		if !isCopyTaskLostOnWorker(err) {
@@ -569,7 +630,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			// the task InProgress and let the next check round query again.
 			// Resetting here would re-dispatch a task that is possibly still
 			// executing on a live node, starting a concurrent duplicate copy.
-			mlog.Warn(context.TODO(), "transient error querying copy segment task on datanode, will retry",
+			mlog.Warn(t.Ctx, "transient error querying copy segment task on datanode, will retry",
 				WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 			return
 		}
@@ -592,32 +653,31 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			t.cleanupAdmissionPending.Store(false)
 			return
 		}
-		// Confirmed loss: the worker-side task no longer exists (DataNode
-		// restarted/replaced, or its in-memory task manager lost the task).
-		// Leaving the task InProgress would make the scheduler poll a dead
-		// node until the job-level timeout, since only Pending tasks are
-		// re-dispatched. Reset to Pending with NullNodeID so the scheduler
-		// re-dispatches it to a live node.
-		// Re-dispatch is idempotent: target binlog paths are deterministic
-		// transforms of the source paths (same content on overwrite), and each
-		// dispatch allocates fresh buildIDs, so index files from a partial
-		// earlier attempt are never referenced by meta and are removed by GC.
-		if resetErr := t.CopyMeta.UpdateTask(context.TODO(), t.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending),
-			UpdateCopyTaskNodeID(meta.NullNodeID)); resetErr != nil {
-			mlog.Warn(context.TODO(), "failed to reset copy segment task to pending after worker loss",
-				WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(resetErr))...)
-			return
+		// A reachable worker may still be registering a timed-out Create.
+		// Fence that version before releasing the durable assignment.
+		if errors.Is(err, merr.ErrImportSysFailed) {
+			t.dropAndReset(cluster, "")
+		} else {
+			t.resetLostAttempt("", true)
 		}
-		mlog.Info(context.TODO(), "reset copy segment task to pending due to worker loss, will re-dispatch",
-			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
 	}
 
 	// Handle task execution failure (resp is guaranteed non-nil here)
 	if resp.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 		t.cleanupAdmissionPending.Store(false)
-		t.markTaskAndJobFailed(resp.GetReason())
+		job := t.CopyMeta.GetJob(t.Ctx, t.GetJobId())
+		reason := resp.GetReason()
+		if job != nil && job.GetExternal() {
+			reason = snapshotstorage.RedactExternalErrorText(reason, job.GetExternalSpec())
+		}
+		// Older workers report only a reason string. Without a typed permanent
+		// error, keep the durable Restore obligation and retry conservatively.
+		if isForwardRetryRestore(job) && !IsPermanentSnapshotError(merr.Error(resp.GetFailureStatus())) {
+			t.retryFailedCopy(cluster, reason)
+			return
+		}
+		t.markTaskAndJobFailed(reason)
 		return
 	}
 
@@ -639,6 +699,12 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(t.Ctx, "rejected replay of installed copy result", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 			return
 		}
+		if isForwardRetryRestore(t.CopyMeta.GetJob(t.Ctx, t.GetJobId())) && !IsPermanentSnapshotError(err) {
+			// The same completed response is replayable. Keep its worker and
+			// cleanup plan until every metadata write and task completion save succeeds.
+			mlog.Warn(t.Ctx, "retrying completed copy metadata installation", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
+			return
+		}
 		if !t.GetCleanupRequired() {
 			// Admission failed before cleanup intent was durable. Retry the
 			// completed result; marking Failed here would lose its cleanup plan.
@@ -651,7 +717,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	t.cleanupAdmissionPending.Store(false)
 
-	mlog.Info(context.TODO(), "query copy segment task",
+	mlog.Info(t.Ctx, "query copy segment task",
 		WrapCopySegmentTaskLog(t, mlog.String("respState", resp.GetState().String()),
 			mlog.String("reason", resp.GetReason()))...)
 }
@@ -696,23 +762,26 @@ func (t *Task) resumeCopyPublication() bool {
 // - During garbage collection of old tasks
 //
 // Error handling:
-// - Logs warning but does not retry (task will be GC'd eventually)
-// - Non-critical operation (task already finished)
+// - Keep the assignment on transient errors so the checker can retry teardown.
 func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
+	t.attemptMu.Lock()
+	defer t.attemptMu.Unlock()
 	nodeID := t.GetNodeId()
 	if nodeID == meta.NullNodeID {
 		return
 	}
-	err := cluster.DropCopySegment(nodeID, t.GetTaskId())
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to drop copy segment task on datanode",
+	err := t.dropAttempt(cluster)
+	if err != nil && !isCopyTaskLostOnWorker(err) {
+		mlog.Warn(t.Ctx, "failed to drop copy segment task on datanode",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
 	}
 	if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskNodeID(meta.NullNodeID)); err != nil {
 		mlog.Warn(t.Ctx, "failed to clear copy worker assignment", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
+		return
 	}
-	mlog.Info(context.TODO(), "drop copy segment task on datanode done",
+	t.cleanupAdmissionPending.Store(false)
+	mlog.Info(t.Ctx, "drop copy segment task on datanode done",
 		WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID))...)
 }
 
@@ -724,6 +793,7 @@ func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
 // No worker-supplied directory is ever promoted into a deletion prefix.
 func (t *Task) PrepareCopyCleanup(ctx context.Context, req *datapb.CopySegmentRequest) error {
 	var prefixes []string
+	indexPrefixes := make(map[string]bool)
 	var operators []meta.UpdateOperator
 	for i, target := range req.GetTargets() {
 		source := req.GetSources()[i]
@@ -755,11 +825,17 @@ func (t *Task) PrepareCopyCleanup(ctx context.Context, req *datapb.CopySegmentRe
 				pathVersion = target.GetIndexStorePathVersion()
 			}
 			builder := metautil.NewIndexPathBuilder(root, pathVersion, target.GetCollectionId(), target.GetPartitionId(), target.GetSegmentId(), buildID, info.GetIndexVersion())
-			prefixes = append(prefixes, builder.BuildPrefix()+"/")
+			prefix := builder.BuildPrefix() + "/"
+			indexPrefixes[prefix] = true
+			prefixes = append(prefixes, prefix)
 		}
 	}
+	t.attemptIndexPrefixes = indexPrefixes
 	if len(prefixes) == 0 {
 		return nil
+	}
+	if err := t.pruneAbandonedIndexes(ctx, req.GetStorageConfig().GetRootPath()); err != nil {
+		return err
 	}
 	if err := t.CopyMeta.UpdateTask(ctx, t.GetTaskId(), appendCopyTaskCleanupPrefixes(prefixes)); err != nil {
 		return err
@@ -848,7 +924,7 @@ func WrapCopySegmentTaskLog(task CopySegmentTask, fields ...mlog.Field) []mlog.F
 // Process flow:
 //  1. Read complete snapshot data from S3 (contains source segment descriptions)
 //  2. Build source segment lookup map for efficient retrieval
-//  3. For each ID mapping in the task:
+//  3. For each ID mapping in the Task:
 //     a. Lookup source segment in snapshot data
 //     b. Build CopySegmentSource with full binlog paths (insert/stats/delta/index)
 //     c. Build CopySegmentTarget with only IDs (binlogs generated during copy)
@@ -884,10 +960,8 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		)
 	}
 
-	snapshotData, err := loadCopySnapshot(ctx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO)
+	snapshotData, inlineSegments, foreignConfig, err := loadCopySnapshotWithSegments(ctx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO, t.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to read snapshot data for copy segment task",
-			append(WrapCopySegmentTaskLog(task), mlog.Err(err))...)
 		return nil, err
 	}
 	storageConfig := meta.CreateStorageConfig()
@@ -895,7 +969,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 	if job.GetExternal() {
 		// DataNode uses SourceRootPath both to detect a foreign source bucket and
 		// to rebase source object keys into the target storage root.
-		sourceRootPath, err = deriveSnapshotSourceRootURI(job.GetSnapshotS3Location(), snapshotData.Layout)
+		sourceRootPath, err = DeriveSnapshotSourceRootURI(job.GetSnapshotS3Location(), snapshotData.Layout)
 		if err != nil {
 			return nil, err
 		}
@@ -938,15 +1012,19 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		identityFields = copyFieldIdentity(sourceSchema, targetCollection.Schema)
 	}
 	preparedSources := make([]*datapb.CopySegmentSource, len(idMappings))
-	manifestIndexesByMapping := make([][]packed.ManifestIndexInfo, len(idMappings))
+	manifestMeta := make([]packed.ManifestSnapshotMeta, len(idMappings))
+	readPaths := make([]string, len(idMappings))
 	manifestReadMappings := make([]int, 0, len(idMappings))
 	anyRecomputeStats := false
+	needsStats := func(segmentID int64) bool {
+		meta := inlineSegments[segmentID]
+		return len(meta.GetTextIndexBuildIds()) > 0 || len(meta.GetJsonKeyIndexBuildIds()) > 0
+	}
 	for i, mapping := range idMappings {
 		sourceSegID := mapping.GetSourceSegmentId()
 		sourceSegDesc, ok := sourceSegmentMap[sourceSegID]
 		if !ok {
-			return nil, merr.WrapErrServiceInternal(
-				fmt.Sprintf("source segment %d not found in snapshot %s", sourceSegID, job.GetSnapshotName()))
+			return nil, merr.WrapErrDataIntegrityMsg("source segment %d not found in snapshot %s", sourceSegID, job.GetSnapshotName())
 		}
 		recomputeStats := !isExternalCollection &&
 			sourceSegDesc.GetStorageVersion() >= storage.StorageV3 &&
@@ -979,31 +1057,52 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		}
 		preparedSources[i] = source
 
-		snapshotCarriesIndexFiles := len(source.GetIndexFiles()) > 0
-		manifestKnownEmpty := source.ManifestHasIndex != nil && !source.GetManifestHasIndex()
-		if !snapshotCarriesIndexFiles && !manifestKnownEmpty && !job.GetExternal() &&
-			source.GetStorageVersion() >= storage.StorageV3 && source.GetManifestPath() != "" {
+		// Legacy external exports copied only indexes explicitly listed in Avro.
+		// Inline exports also copy live index files from the pinned manifest unless
+		// IndexFilesFromManifest already resolved deferred manifest indexes by BuildIDs.
+		needIndexes := !snapshotData.IndexFilesFromManifest && len(source.IndexFiles) == 0 && (source.ManifestHasIndex == nil || source.GetManifestHasIndex()) &&
+			(!job.GetExternal() || inlineSegments[sourceSegID] != nil)
+		needStats := needsStats(sourceSegID)
+		if needStats {
+			if cached, ok := snapshotData.ResolvedManifestStats[sourceSegID]; ok {
+				manifestMeta[i] = cached
+				needStats = false
+			}
+		}
+		if (needIndexes || needStats) && source.GetStorageVersion() >= storage.StorageV3 && source.GetManifestPath() != "" {
 			manifestReadMappings = append(manifestReadMappings, i)
 		}
 	}
 
-	snapshotIndexIDs := make(map[int64]struct{}, len(snapshotData.Indexes))
-	for _, index := range snapshotData.Indexes {
-		if index != nil && !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(sourceSchema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
-			snapshotIndexIDs[index.GetIndexID()] = struct{}{}
-		}
+	manifestConfig := storageConfig
+	if job.GetExternal() {
+		manifestConfig = foreignConfig
 	}
 	if len(manifestReadMappings) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if job.GetExternal() && manifestConfig == nil {
+			return nil, merr.WrapErrServiceInternalMsg("external restore job %d has no source storage config", job.GetJobId())
+		}
 		io := packed.NewManifestIOContext(min(len(manifestReadMappings), meta.SegmentIndexManifestReadConcurrency()))
 		err := meta.RunManifestBatch(ctx, len(manifestReadMappings), func(ctx context.Context, i int, complete func(error)) error {
 			mappingIndex := manifestReadMappings[i]
 			source := preparedSources[mappingIndex]
-			return t.Meta.SubmitManifestIndexRead(ctx, io, source.GetManifestPath(), storageConfig, func(entries []packed.ManifestIndexInfo, err error) {
-				manifestIndexesByMapping[mappingIndex] = entries
-				complete(merr.Wrapf(err, "failed to load source index metadata from manifest for segment %d", source.GetSegmentId()))
+			readPath, err := snapshotstorage.SnapshotManifestReadPath(source.GetManifestPath(), foreignConfig)
+			if err != nil {
+				return err
+			}
+			readPaths[mappingIndex] = readPath
+			onRead := func(inventory packed.ManifestSnapshotMeta, err error) {
+				manifestMeta[mappingIndex] = inventory
+				complete(merr.Wrapf(err, "load snapshot manifest for segment %d", source.GetSegmentId()))
+			}
+			if needsStats(source.GetSegmentId()) {
+				return t.Meta.SubmitManifestSnapshotMetaRead(ctx, io, readPath, manifestConfig, onRead)
+			}
+			return t.Meta.SubmitManifestIndexRead(ctx, io, readPath, manifestConfig, func(entries []packed.ManifestIndexInfo, err error) {
+				onRead(packed.ManifestSnapshotMeta{Indexes: entries}, err)
 			})
 		})
 		io.Close()
@@ -1012,12 +1111,12 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		}
 	}
 
+	var liveIndexes map[int64]*indexpb.IndexInfo
 	for i, mapping := range idMappings {
 		sourceSegID := mapping.GetSourceSegmentId()
 		targetSegID := mapping.GetTargetSegmentId()
 		partitionID := mapping.GetPartitionId()
 
-		sourceSegDesc := sourceSegmentMap[sourceSegID]
 		source := preparedSources[i]
 		// WHICH INDEX FILES TO COPY: the snapshot's own index metadata wins.
 		// SegmentDescription.IndexFiles is the snapshot's capture of the etcd
@@ -1032,19 +1131,32 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		// captured marker as proof of an empty index section or enumerates and
 		// retracts inherited entries itself; DataCoord does not need to ship a
 		// second advisory list of the same IDs.
-		if !snapshotCarriesIndexFiles {
-			for _, manifestIndex := range manifestIndexesByMapping[i] {
-				if _, exists := snapshotIndexIDs[manifestIndex.IndexID]; !exists {
-					continue
+		if !snapshotData.IndexFilesFromManifest && !snapshotCarriesIndexFiles && (source.ManifestHasIndex == nil || source.GetManifestHasIndex()) {
+			if liveIndexes == nil {
+				liveIndexes = snapshotformat.LiveSnapshotIndexes(sourceSchema, snapshotData.Indexes)
+			}
+			if inlineSegments[sourceSegID] != nil {
+				files, err := snapshotformat.SelectManifestIndexFiles(manifestConfig.GetRootPath(), readPaths[i],
+					source.GetCollectionId(), sourceSegmentMap[sourceSegID], manifestMeta[i].Indexes, liveIndexes, nil)
+				if err != nil {
+					return nil, err
 				}
-				info, ok := meta.ManifestIndexFilePathInfoForSegment(storageConfig.GetRootPath(), &datapb.SegmentInfo{
-					ID: source.GetSegmentId(), CollectionID: source.GetCollectionId(), PartitionID: source.GetPartitionId(),
-					ManifestPath: source.GetManifestPath(),
-				}, manifestIndex)
-				if !ok {
-					return nil, merr.WrapErrServiceInternalMsg("invalid source index metadata in manifest for segment %d", source.GetSegmentId())
+				source.IndexFiles = files
+			} else {
+				// Legacy Avro snapshots can still reference build-rooted indexes.
+				for _, manifestIndex := range manifestMeta[i].Indexes {
+					if liveIndexes[manifestIndex.IndexID] == nil {
+						continue
+					}
+					info, ok := meta.ManifestIndexFilePathInfoForSegment(manifestConfig.GetRootPath(), &datapb.SegmentInfo{
+						ID: source.GetSegmentId(), CollectionID: source.GetCollectionId(), PartitionID: source.GetPartitionId(),
+						ManifestPath: readPaths[i],
+					}, manifestIndex)
+					if !ok {
+						return nil, merr.WrapErrDataIntegrityMsg("invalid source index metadata in manifest for segment %d", source.GetSegmentId())
+					}
+					source.IndexFiles = append(source.IndexFiles, info)
 				}
-				source.IndexFiles = append(source.IndexFiles, info)
 			}
 		}
 		// The target index definition remains live. Its inspector can build a
@@ -1053,6 +1165,11 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		source.IndexFiles = lo.Filter(source.GetIndexFiles(), func(index *indexpb.IndexFilePathInfo, _ int) bool {
 			return !hasLegacyRowDomain(index)
 		})
+		if needsStats(sourceSegID) {
+			if err := resolveSnapshotStats(source, manifestMeta[i]); err != nil {
+				return nil, err
+			}
+		}
 		sources = append(sources, source)
 
 		// Collect all unique source build IDs from index files and allocate new ones
@@ -1074,14 +1191,14 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 				return nil, err
 			}
 		}
-		for _, textIndex := range sourceSegDesc.GetTextIndexFiles() {
+		for _, textIndex := range source.GetTextIndexFiles() {
 			if textIndex.GetBuildID() != 0 {
 				if err := allocNewBuildID(textIndex.GetBuildID()); err != nil {
 					return nil, err
 				}
 			}
 		}
-		for _, jsonKeyIndex := range sourceSegDesc.GetJsonKeyIndexFiles() {
+		for _, jsonKeyIndex := range source.GetJsonKeyIndexFiles() {
 			if jsonKeyIndex.GetBuildID() != 0 {
 				if err := allocNewBuildID(jsonKeyIndex.GetBuildID()); err != nil {
 					return nil, err
@@ -1201,7 +1318,21 @@ func copySourceFieldSizes(source *datapb.SegmentDescription, identity map[int64]
 	return out
 }
 
-func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.SnapshotLayout) (string, error) {
+// The snapshot selects fields and owns their catalog build IDs. A prior restore
+// may have assigned new IDs while keeping the original native stats metadata.
+func resolveSnapshotStats(source *datapb.CopySegmentSource, inventory packed.ManifestSnapshotMeta) error {
+	segment := &datapb.SegmentDescription{
+		SegmentId: source.GetSegmentId(), TextIndexFiles: source.GetTextIndexFiles(), JsonKeyIndexFiles: source.GetJsonKeyIndexFiles(),
+	}
+	if err := snapshotformat.PopulateInlineSegmentManifestStats(segment, inventory.TextIndexStats, inventory.JSONKeyStats); err != nil {
+		return err
+	}
+	source.TextIndexFiles, source.JsonKeyIndexFiles = segment.TextIndexFiles, segment.JsonKeyIndexFiles
+	return nil
+}
+
+// DeriveSnapshotSourceRootURI resolves the file root used during preflight and dispatch.
+func DeriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.SnapshotLayout) (string, error) {
 	root, found := snapshotstorage.DeriveSnapshotRootPath(snapshotS3Location)
 	if !found {
 		return "", merr.WrapErrServiceInternalMsg("validated snapshot URI has no snapshot root")
@@ -1261,7 +1392,7 @@ func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.Snapsh
 //
 // Returns:
 //   - nil on success
-//   - error on failure (task and job will be marked as failed)
+//   - error on failure (permanent errors terminate durable Restore jobs)
 //
 // Why sync multiple index types:
 // - Vector/scalar indexes: Traditional dense/sparse vector and scalar indexes
@@ -1270,9 +1401,9 @@ func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.Snapsh
 // - All must be copied and registered for query functionality
 //
 // Error handling:
-// - Any error during sync marks both task and job as failed
-// - Ensures data integrity (no partial restore)
-// - Provides clear error messages for troubleshooting
+// - Durable Restore jobs retain completed responses across transient failures.
+// - Permanent result errors mark the task/job failed for manual intervention.
+// - Legacy restore-into-existing-target jobs retain their fail-fast behavior.
 func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb.QueryCopySegmentResponse, copyMeta CopySegmentMeta, mt *meta.Meta, indexMeta *index.IndexMeta) error {
 	staging := Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool()
 	if job := copyMeta.GetJob(ctx, task.GetJobId()); job != nil && job.(*Job).GetCreatesCollection() {
@@ -1456,11 +1587,11 @@ func validateV0CopyDestinations(task CopySegmentTask, results []*datapb.CopySegm
 			builder := metautil.NewIndexPathBuilder(root, layout, task.GetCollectionId(), partitionID, segmentID, info.GetBuildId(), info.GetVersion())
 			prefix := builder.BuildPrefix() + "/"
 			if _, reserved := planned[prefix]; !mapped || !reserved {
-				return merr.WrapErrServiceInternalMsg("copy task %d returned unplanned V0 index destination %s; retry the restore", task.GetTaskId(), prefix)
+				return merr.WrapErrDataIntegrityMsg("copy task %d returned unplanned V0 index destination %s", task.GetTaskId(), prefix)
 			}
 			for _, key := range info.GetIndexFilePaths() {
 				if !strings.HasPrefix(builder.BuildFilePath(key), prefix) {
-					return merr.WrapErrServiceInternalMsg("copy task %d returned V0 index file key %q outside %s; retry the restore", task.GetTaskId(), key, prefix)
+					return merr.WrapErrDataIntegrityMsg("copy task %d returned V0 index file key %q outside %s", task.GetTaskId(), key, prefix)
 				}
 			}
 		}
@@ -1933,7 +2064,10 @@ func copiedFieldSizesOperator(task CopySegmentTask, result *datapb.CopySegmentRe
 }
 
 func failCopySegmentSync(ctx context.Context, task CopySegmentTask, copyMeta CopySegmentMeta, err error) error {
-	// On error, mark task and job as failed
+	if isForwardRetryRestore(copyMeta.GetJob(ctx, task.GetJobId())) && !IsPermanentSnapshotError(err) {
+		return err
+	}
+	// Only permanent errors end a durable Restore; legacy jobs retain fail-fast.
 	updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
 		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 		UpdateCopyTaskReason(err.Error()))
@@ -1975,7 +2109,7 @@ func submitCopiedManifestIndexOwnership(ctx context.Context, io *packed.Manifest
 	}
 	if result.ManifestIndexRewritten != nil {
 		if !result.GetManifestIndexRewritten() {
-			return merr.WrapErrServiceInternalMsg(
+			return merr.WrapErrDataIntegrityMsg(
 				"copied manifest index rewrite was not completed for segment %d", result.GetSegmentId())
 		}
 		if len(result.GetManifestIndexBuildIds()) == 0 {
@@ -2016,7 +2150,7 @@ func verifyCopiedManifestIndexOwnership(result *datapb.CopySegmentResult, task C
 	for _, entry := range entries {
 		definition := definitions[entry.IndexID]
 		if definition == nil || definition.IndexName != entry.IndexName || definition.FieldID != entry.FieldID {
-			return nil, merr.WrapErrServiceInternalMsg(
+			return nil, merr.WrapErrDataIntegrityMsg(
 				"copied manifest of segment %d carries index %d foreign to the current target definition; retry the restore",
 				result.GetSegmentId(), entry.IndexID)
 		}
@@ -2026,7 +2160,7 @@ func verifyCopiedManifestIndexOwnership(result *datapb.CopySegmentResult, task C
 			expectedType = info.GetIndexType()
 		}
 		if entry.IndexType != expectedType {
-			return nil, merr.WrapErrServiceInternalMsg(
+			return nil, merr.WrapErrDataIntegrityMsg(
 				"copied manifest index %d has changed target index type; retry the restore", entry.IndexID)
 		}
 		if _, ok := meta.ManifestIndexFilePathInfoForSegment(rootPath, segment.SegmentInfo, entry); !ok {
@@ -2036,7 +2170,7 @@ func verifyCopiedManifestIndexOwnership(result *datapb.CopySegmentResult, task C
 		if info == nil || info.GetIndexName() != entry.IndexName || info.GetFieldId() != entry.FieldID ||
 			info.GetVersion() != entry.IndexVersion || info.GetIndexStorePathVersion() != entry.IndexStorePathVersion ||
 			!slices.Equal(slices.Sorted(slices.Values(info.GetIndexFilePaths())), slices.Sorted(slices.Values(entry.IndexFileKeys))) {
-			return nil, merr.WrapErrServiceInternalMsg(
+			return nil, merr.WrapErrDataIntegrityMsg(
 				"copied manifest of segment %d does not match copied artifact build %d", result.GetSegmentId(), entry.BuildID)
 		}
 		if _, exists := publishedBuilds[entry.BuildID]; exists {
@@ -2048,12 +2182,12 @@ func verifyCopiedManifestIndexOwnership(result *datapb.CopySegmentResult, task C
 		acknowledged := make(map[int64]struct{}, len(result.GetManifestIndexBuildIds()))
 		for _, buildID := range result.GetManifestIndexBuildIds() {
 			if _, ok := publishedBuilds[buildID]; !ok {
-				return nil, merr.WrapErrServiceInternalMsg("copied manifest is missing acknowledged build %d", buildID)
+				return nil, merr.WrapErrDataIntegrityMsg("copied manifest is missing acknowledged build %d", buildID)
 			}
 			acknowledged[buildID] = struct{}{}
 		}
 		if len(acknowledged) != len(publishedBuilds) {
-			return nil, merr.WrapErrServiceInternalMsg("copied manifest contains unacknowledged indexes")
+			return nil, merr.WrapErrDataIntegrityMsg("copied manifest contains unacknowledged indexes")
 		}
 	}
 	// A pre-upgrade copy may already have published flat artifacts. Install
@@ -2076,7 +2210,7 @@ func validateCopiedManifestIndexPlacement(result *datapb.CopySegmentResult,
 		return nil
 	}
 	if !writeToManifest && len(publishedBuilds) > 0 {
-		return merr.WrapErrServiceInternalMsg(
+		return merr.WrapErrDataIntegrityMsg(
 			"copied manifest of segment %d contains index entries while manifest publication was disabled at dispatch",
 			result.GetSegmentId())
 	}
@@ -2103,11 +2237,11 @@ func validateCopiedManifestIndexPlacement(result *datapb.CopySegmentResult,
 			continue
 		}
 		if expected, known := task.GetIndexStorePathVersion(); known && indexInfo.GetIndexStorePathVersion() != expected {
-			return merr.WrapErrServiceInternalMsg("copied index build %d returned path version %s instead of %s; upgrade the DataNode and retry the restore",
+			return merr.WrapErrDataIntegrityMsg("copied index build %d returned path version %s instead of %s; upgrade the DataNode and retry the restore",
 				indexInfo.GetBuildId(), indexInfo.GetIndexStorePathVersion(), expected)
 		}
 		if _, published := publishedBuilds[indexInfo.GetBuildId()]; !published {
-			return merr.WrapErrServiceInternalMsg(
+			return merr.WrapErrDataIntegrityMsg(
 				"copied manifest of segment %d carries no entry for index %q (buildID %d) while manifest publication was enabled at dispatch; "+
 					"the DataNode that ran the copy likely predates manifest index republication - upgrade it and retry the restore",
 				result.GetSegmentId(), indexInfo.GetIndexName(), indexInfo.GetBuildId())
@@ -2195,11 +2329,11 @@ func cloneOptionalBool(value *bool) *bool {
 //   - result: Segment copy result from DataNode
 //   - task: Copy segment task
 //   - meta: Metadata manager containing indexMeta
-//   - copyMeta: For marking task/job as failed on error
+//   - copyMeta: For classifying a permanent task/job failure
 //
 // Returns:
 //   - nil on success
-//   - error on failure (task and job will be marked as failed)
+//   - error on failure (permanent errors terminate durable Restore jobs)
 //
 // Index types handled:
 // - Vector indexes: Dense/sparse vector indexes (HNSW, IVF, etc.)
@@ -2289,10 +2423,10 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 
 		if summaries != nil {
 			if hasArtifact && !manifestResident {
-				return merr.Wrap(merr.ErrServiceUnimplemented, "copied index artifact is missing from the target manifest")
+				return merr.WrapErrDataIntegrityMsg("copied index artifact is missing from the target manifest")
 			}
 			if _, exists := seenIndexIDs[targetIndexID]; exists {
-				return merr.WrapErrServiceInternalMsg("copied indexes contain a duplicate index ID")
+				return merr.WrapErrDataIntegrityMsg("copied indexes contain a duplicate index ID")
 			}
 			seenIndexIDs[targetIndexID] = struct{}{}
 			*summaries = append(*summaries, &datapb.SegmentIndexSummary{
@@ -2344,24 +2478,7 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 					mlog.String("indexName", indexInfo.GetIndexName()),
 					mlog.FieldIndexID(targetIndexID),
 					mlog.Err(err))...)
-
-			// Mark task and job as failed
-			updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-				UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-				UpdateCopyTaskReason(err.Error()))
-			if updateErr != nil {
-				mlog.Warn(ctx, "failed to update task state to Failed",
-					mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
-			}
-
-			updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-				UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-				UpdateCopyJobReason(err.Error()))
-			if updateErr != nil {
-				mlog.Warn(ctx, "failed to update job state to Failed",
-					mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
-			}
-			return err
+			return failCopySegmentSync(ctx, task, copyMeta, err)
 		}
 
 		mlog.Info(ctx, "synced vector/scalar index",
@@ -2384,18 +2501,18 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 //
 // Process flow:
 //  1. Update segment with text index logs
-//  2. Log success or mark task/job as failed
+//  2. Log success or return a classified sync failure
 //
 // Parameters:
 //   - ctx: Context for cancellation
 //   - result: Segment copy result from DataNode
 //   - task: Copy segment task
 //   - meta: Metadata manager for updating segment
-//   - copyMeta: For marking task/job as failed on error
+//   - copyMeta: For classifying a permanent task/job failure
 //
 // Returns:
 //   - nil on success
-//   - error on failure (task and job will be marked as failed)
+//   - error on failure (permanent errors terminate durable Restore jobs)
 //
 // Text indexes:
 // - Full-text search indexes for VARCHAR fields
@@ -2415,24 +2532,7 @@ func syncTextIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 			WrapCopySegmentTaskLog(task,
 				mlog.FieldSegmentID(result.GetSegmentId()),
 				mlog.Err(err))...)
-
-		// Mark task and job as failed
-		updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-			UpdateCopyTaskReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update task state to Failed",
-				mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
-		}
-
-		updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update job state to Failed",
-				mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
-		}
-		return err
+		return failCopySegmentSync(ctx, task, copyMeta, err)
 	}
 
 	mlog.Info(ctx, "synced text indexes",
@@ -2450,18 +2550,18 @@ func syncTextIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 //
 // Process flow:
 //  1. Update segment with JSON key index logs
-//  2. Log success or mark task/job as failed
+//  2. Log success or return a classified sync failure
 //
 // Parameters:
 //   - ctx: Context for cancellation
 //   - result: Segment copy result from DataNode
 //   - task: Copy segment task
 //   - meta: Metadata manager for updating segment
-//   - copyMeta: For marking task/job as failed on error
+//   - copyMeta: For classifying a permanent task/job failure
 //
 // Returns:
 //   - nil on success
-//   - error on failure (task and job will be marked as failed)
+//   - error on failure (permanent errors terminate durable Restore jobs)
 //
 // JSON key indexes:
 // - Indexes on keys within JSON fields
@@ -2481,24 +2581,7 @@ func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 			WrapCopySegmentTaskLog(task,
 				mlog.FieldSegmentID(result.GetSegmentId()),
 				mlog.Err(err))...)
-
-		// Mark task and job as failed
-		updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-			UpdateCopyTaskReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update task state to Failed",
-				mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
-		}
-
-		updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(err.Error()))
-		if updateErr != nil {
-			mlog.Warn(ctx, "failed to update job state to Failed",
-				mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
-		}
-		return err
+		return failCopySegmentSync(ctx, task, copyMeta, err)
 	}
 
 	mlog.Info(ctx, "synced json key indexes",
@@ -2508,16 +2591,24 @@ func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 	return nil
 }
 
-func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader) (*snapshotstorage.SnapshotData, error) {
+func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource,
+	readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader,
+) (*snapshotstorage.SnapshotData, error) {
+	data, _, _, err := loadCopySnapshotWithSegments(ctx, job, snapshots, readManifestIndexes, readManifestMeta)
+	return data, err
+}
+
+func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	concreteJob, ok := job.(*Job)
 	if !ok || concreteJob.SnapshotCache == nil {
-		return nil, merr.WrapErrServiceInternalMsg(
+		return nil, nil, nil, merr.WrapErrServiceInternalMsg(
 			"copy segment job %d has no snapshot cache",
 			job.GetJobId(),
 		)
 	}
-	return concreteJob.SnapshotCache.load(func() (*snapshotstorage.SnapshotData, error) {
+	return concreteJob.SnapshotCache.load(func() (*snapshotstorage.SnapshotData, *indexpb.StorageConfig, error) {
 		var loaded *snapshotstorage.SnapshotData
+		var config *indexpb.StorageConfig
 		var err error
 		if job.GetExternal() {
 			resolved, resolveErr := snapshotstorage.ResolveForeignStorage(
@@ -2528,8 +2619,9 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 				job.GetExternalSpec(),
 			)
 			if resolveErr != nil {
-				return nil, resolveErr
+				return nil, nil, resolveErr
 			}
+			config = resolved.ForeignStorageConfig
 			loaded, err = snapshots.ReadExternalSnapshotDataWithChunkManager(
 				ctx,
 				resolved.ForeignCM,
@@ -2537,26 +2629,33 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 				true,
 			)
 			if err == nil {
-				err = snapshotstorage.ResolveSnapshotIndexFiles(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes)
+				err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes, readManifestMeta)
 			}
+		} else if job.GetSnapshotId() > 0 {
+			loaded, err = snapshots.ReadSnapshotDataByID(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true, job.GetSnapshotId())
+		} else if job.GetPinId() > 0 {
+			loaded, err = snapshots.ReadSnapshotDataByPin(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true, job.GetPinId())
 		} else {
 			loaded, err = snapshots.ReadSnapshotData(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if expected := job.GetSnapshotId(); expected > 0 && loaded.SnapshotInfo.GetId() != expected {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("restore source snapshot has ID %d, expected %d", loaded.SnapshotInfo.GetId(), expected)
 		}
 		if expected := job.GetSnapshotFingerprint(); expected != "" {
 			matched, fingerprintErr := snapshotstorage.VerifySnapshotFingerprint(loaded, expected)
 			if fingerprintErr != nil {
-				return nil, fingerprintErr
+				return nil, nil, fingerprintErr
 			}
 			if !matched {
-				return nil, merr.WrapErrDataIntegrityMsg("external snapshot changed after restore job creation")
+				return nil, nil, merr.WrapErrDataIntegrityMsg("external snapshot changed after restore job creation")
 			}
 			if snapshotstorage.IsLegacySnapshotFingerprint(expected) {
 				loaded = snapshotstorage.StripSegmentStats(loaded)
 			}
 		}
-		return loaded, nil
+		return loaded, config, nil
 	})
 }

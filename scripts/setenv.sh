@@ -40,6 +40,19 @@ unameOut="$(uname -s)"
 
 case "${unameOut}" in
     Linux*)
+      # The loader searches these directories before the system installation.
+      if [[ "${WITH_SSL:-}" == system ]]; then
+        for libdir in "$ROOT_DIR"/{lib,cmake_build/lib,internal/core/output/lib,internal/core/output/lib64}; do
+          if [[ -e "$libdir/libssl.so.3" || -e "$libdir/libcrypto.so.3" ]]; then
+            echo "Bundled OpenSSL in $libdir. Use a fresh tree for WITH_SSL=system." >&2
+            return 1
+          fi
+        done
+      # Test-only callers reuse the installed libraries without choosing a new build mode.
+      elif [[ "${1:-}" == --build && -L "$ROOT_DIR/cmake_build/conan/system-openssl" ]]; then
+        echo "Use a fresh tree to switch from system to bundled OpenSSL." >&2
+        return 1
+      fi
       # check if use asan.
       MILVUS_ENABLE_ASAN_LIB=$(ldd $ROOT_DIR/internal/core/output/lib/libmilvus_core.so | grep asan | awk '{print $3}')
       if [ -n "$MILVUS_ENABLE_ASAN_LIB" ]; then
@@ -75,7 +88,7 @@ case "${unameOut}" in
         # so a preset Apple clang or any other compiler must not bypass the
         # required toolchain silently (it would produce a broken build).
         if [[ "${CC}" != */llvm*/bin/clang || "${CXX}" != */llvm*/bin/clang++ ]]; then
-          echo "ERROR: CC/CXX are preset but not a Homebrew LLVM clang (CC=${CC:-unset}, CXX=${CXX:-unset}). The macOS build requires the Homebrew LLVM/libc++ toolchain. Run: brew install llvm@17" >&2
+          echo "ERROR: CC/CXX are preset but not a Homebrew LLVM clang (CC=${CC:-unset}, CXX=${CXX:-unset}). The macOS build requires the Homebrew LLVM/libc++ toolchain. Run: brew install llvm@19" >&2
           exit 1
         fi
         llvm_prefix="$(dirname "$(dirname "${CC}")")"
@@ -96,7 +109,7 @@ case "${unameOut}" in
           fi
         done
         if [ "${llvm_version}" = "NOT_FOUND" ] ; then
-          echo "ERROR: Valid LLVM (14-23) not installed. Run: brew install llvm@17"
+          echo "ERROR: Valid LLVM (14-23) not installed. Run: brew install llvm@19"
           exit 1
         fi
         llvm_prefix="$(brew --prefix llvm@${llvm_version})"

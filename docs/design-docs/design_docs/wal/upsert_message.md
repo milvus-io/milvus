@@ -150,7 +150,7 @@ row visibility or result PKs, and those outcomes require their own checks.
 
 Native consumers obtain an `InsertRowsReader` through `AsInsertRowsReader`. It reads selected rows into the existing storage InsertRequest representation. Partition selections are computed once and shared by all columns and receiving segments. A single partition uses an implicit all-row selection, without an array of row numbers. All-row readers own execution metadata while borrowing immutable column values and RowIDs. Multi-partition selections preserve interleaving and use one exactly sized backing array divided into partition-local slices; they do not reorder the wire rows. Consumers restore the standalone PK column and supply system fields at the execution boundary. Nullable compact vectors use logical-to-physical positions. StructArray, VectorArray, and function outputs follow existing FieldData conversion rules.
 
-`DeleteRequests` exposes only explicit effects at final visibility time. Summary builds owned transform blocks directly from validated effects, without execution requests or per-row timestamps. L0 byte accounting borrows the same validated effects and stores each handle's charge at admission; scheduling does not decode it again. Admission failure poisons and releases queued L0 clones and propagates to recovery without advancing the checkpoint. An earlier active batch retains its task ownership until completion. Native growing execution, L1 persistence, L0 materialization, Summary, and local flush replay use the same logical format. Transaction assembly supplies Commit visibility before these consumers apply the bodies.
+`DeleteRequests` exposes only explicit effects at final visibility time. Summary builds owned transform blocks directly from validated effects, without execution requests or per-row timestamps. L0 capacity counts the serialized transform records. The consumer retains no Upsert handles. Summary projection failures poison the dispatch handle and stop recovery before advancing coverage. Native growing execution, L1 persistence, L0 materialization, Summary, and local flush replay use the same logical format. Transaction assembly supplies Commit visibility before these consumers apply the bodies.
 
 Growing and Transform progress are independent. A row-only autocommit Upsert and an insert-only transaction require no new Transform work. Delete effects and explicit barriers retain their Transform semantics. Write-side QueryMVCC, TransformLog classification, and runtime publication use the same distinction.
 
@@ -161,7 +161,7 @@ TimeTick (Commit for transactions). It does not clone DeleteRequest bodies or
 build temporary request timestamps. Transaction bodies remain applied in order;
 an apply error stops subsequent effects and bodies without rollback.
 
-L1 and L0 persistence can finish at different times. Completion and checkpoint publication must account for both required effects. Recovery compares each side's snapshot independently: a completed L1 must not suppress missing L0 work, and a completed L0 must not suppress missing L1 work. Replay uses the durable assignments of the receiving cluster and the final transaction visibility.
+L1 and L0 persistence can finish at different times. Growing pack publication releases the Insert handle. Summary confirmation protects the Delete effect when checkpoint publication precedes L0 output. Recovery compares each side's snapshot independently: a completed L1 must not suppress missing L0 work, and a completed L0 must not suppress missing L1 work. Replay uses the durable assignments of the receiving cluster and the final transaction visibility.
 
 There is no whole-unit predecode or native rollback. Body decoding, decryption, materialization, conversion, and native apply errors propagate through the actual execution path. Live native apply failure stops with the existing panic before applied-frontier publication. Other consumer paths retain their error and completion handling. A later message cannot conceal a failed operation by advancing its completion or visibility frontier.
 
@@ -171,7 +171,7 @@ The borrowed Proxy view encoder writes selected columns directly into the final 
 
 Proxy no longer splits a VChannel batch to fit a physical backend record. The existing materialized Insert/Delete request limits and transport limits remain. SN chunks the final encoded, possibly encrypted payload when its backend has a configured chunk budget. Backend chunking does not decode rows or create extra transaction bodies. Keyed and CAS writes use the same physical mechanism within existing logical-request limits. Fewer logical records do not establish a throughput gain without measurement.
 
-Standalone Delete is split into logical messages within each VChannel when needed to satisfy `quotaAndLimits.limits.maxDeleteSize`. The limit applies to each materialized DeleteRequest, including PKs, timestamps, row count and fixed protobuf fields, before encryption and WAL properties. Prefix sizing includes the allocated MsgID and nested protobuf framing; a single key that cannot fit is rejected. A value of `-1` disables this logical limit. PK order, duplicate occurrences, partition scope and namespace routing are preserved. Preparation failures return before any message is sent. Multiple bodies use the existing AppendMessages transaction protocol. Each resulting logical message can still be physically chunked by SN; this does not restore Proxy splitting by backend record size or split effects out of an Upsert.
+Standalone Delete is split into logical messages within each VChannel when needed to satisfy `quotaAndLimits.limits.maxDeleteSize`. The limit applies to each materialized DeleteRequest, including PKs, timestamps, row count and fixed protobuf fields, before encryption and WAL properties. Prefix sizing includes the allocated MsgID and nested protobuf framing; a single key that cannot fit is rejected. A value of `-1` disables this logical limit. PK order, duplicate occurrences, partition scope and namespace routing are preserved. Preparation failures return before any message is sent. Split batches are sent as independent autocommit waves (at most one message per VChannel per AppendMessages call, without a WAL transaction), so single-VChannel oversized deletes do not share a CommitTxn TimeTick. Matching ordinary autocommit Delete behavior, lost-ACK resends follow standard at-least-once retry semantics without `CommitTxn` replay fencing. If a later wave (`k >= 1`) fails, earlier waves remain persisted while the call returns an error; retryable errors on wave `k >= 1` (such as `ErrServiceRateLimit`) are projected to non-retriable `ErrServiceWriteOutcomeUnknown` so SDK interceptors do not silently replay the whole Delete (which is not unconditionally idempotent for expressions such as `random_sample` or filters racing concurrent writes), leaving callers to explicitly decide whether to retry (e.g., for PK or deterministic-filter deletes). StreamingNode retains WAL transaction consumption for historical replay and 3.0 compatibility. Each resulting logical message can still be physically chunked by SN; this does not restore Proxy splitting by backend record size or split effects out of an Upsert.
 
 Upsert applies the same logical DeleteRequest limit to each delete effect. The Proxy counts the prepared delete metadata (Base, database/collection/partition names, collection and partition IDs), routed VChannel, selected PKs, row count, and per-row Proxy timestamps. It does not allocate a separate Delete MsgID or a new timestamp for sizing. Effects are split into consecutive prefixes before allInsertedKeys compaction and encryption; an individual PK that cannot fit returns ParameterTooLarge (InputError). All effects stay inside the VChannel's single Upsert message, with their original order, duplicate occurrences and partition scope. Row-only Upserts skip this check. All VChannels are packed successfully before AppendMessages is called, so quota rejection cannot append a prefix. Consumers assign every effect the same final WAL visibility timestamp.
 
@@ -217,8 +217,7 @@ Insert batch dispatch reads only assignment headers, row counts, byte counts
 and the outer TimeTick. It does not decode row selections before checking
 whether the segment is tracked. Persistence and query consumers select the
 target segment before decoding, and carry their caller context through row
-selection and materialization. L0 admission uses the observation context and
-does not mark cancellation as corruption or completed coverage.
+selection and materialization. Summary projects Delete effects with the observation context.
 
 Unfinished replicated Insert V2/Upsert bodies are retained without decrypting
 them during idempotency-interceptor construction. Only a keyed replicated
@@ -235,10 +234,8 @@ Transient cipher failures retain their existing context-bound retry behavior;
 cipher/plugin and result-contract failures use `Unrecoverable`, while malformed
 row-write protocol data uses `InvalidArgument`.
 
-L0 WAL materialization reads transform entries with the task context. Decode or
-decryption failure poisons the task and its pending handles without advancing the
-checkpoint. Caller cancellation leaves those handles with the owner for shutdown
-cleanup; it does not mark their data as poisoned.
+L0 reads bounded Summary batches with the task context. Failed or canceled
+output leaves M unchanged and retains outstanding explicit requests for retry.
 
 WAL Summary checks staging and dispatch coverage before reading payloads, and
 rechecks coverage under its lock after the reads. Already-covered messages need

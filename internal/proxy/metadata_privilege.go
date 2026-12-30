@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -49,32 +53,85 @@ func replicaPrivilegeRequestByID(ctx context.Context, cache Cache, req *milvuspb
 	if req.GetCollectionID() <= 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("collection name or a positive collection ID is required")
 	}
-	if cache == nil {
-		return nil, merr.WrapErrServiceUnavailable("collection metadata cache is not ready")
+	dbName, collectionName, err := collectionIdentityByID(ctx, cache, req, req.GetCollectionID(), replicaPrivilegeDenied)
+	if err != nil {
+		return nil, err
 	}
-	info, err := cache.GetCollectionInfo(ctx, GetCurDBNameFromRequestOrContext(ctx, req), "", req.GetCollectionID())
+	return &milvuspb.GetLoadStateRequest{DbName: dbName, CollectionName: collectionName}, nil
+}
+
+// manualCompactionPrivilegeRequestByID authorizes a ManualCompaction that names
+// its collection only by ID against the database and name that own the ID.
+// Released SDKs still send such requests, e.g. the Java SDK v1 client and
+// milvus-sdk-go.
+func manualCompactionPrivilegeRequestByID(ctx context.Context, cache Cache, req *milvuspb.ManualCompactionRequest) (*milvuspb.ManualCompactionRequest, error) {
+	dbName, collectionName, err := collectionIdentityByID(ctx, cache, req, req.GetCollectionID(), manualCompactionPrivilegeDenied)
+	if err != nil {
+		return nil, err
+	}
+	return &milvuspb.ManualCompactionRequest{DbName: dbName, CollectionName: collectionName}, nil
+}
+
+// authorizeClusterWideCompaction authorizes a ManualCompaction that names no
+// collection. For an ordinary request DataCoord then selects segments across
+// all databases, and segment, partition and channel filters do not tie them to
+// one database; major, L0, target-size and rewrite requests fail without a
+// valid collection. Allow it only to a caller holding Compaction on all
+// collections in all databases (or the built-in admin role); root without a
+// bound role never gets here.
+func authorizeClusterWideCompaction(ctx context.Context, subject rbacSubject) error {
+	objectPrivilege := commonpb.ObjectPrivilege_PrivilegeCompaction.String()
+	allowed, err := privilege.HasGlobalCollectionPrivilege(subject.roleNames, objectPrivilege)
+	if err != nil {
+		return err
+	}
+	if allowed {
+		return nil
+	}
+	username := subject.username
+	if subject.password == util.PasswordHolder {
+		username = "apikey user"
+	}
+	mlog.Info(ctx, "permission deny for a compaction that names no collection",
+		mlog.String("username", subject.username), mlog.Strings("roles", subject.roleNames))
+	return status.Error(codes.PermissionDenied,
+		fmt.Sprintf("%s: permission deny to %s in the `%s` database", objectPrivilege, username, util.AnyWord))
+}
+
+// collectionIdentityByID returns the database and name that own a collection
+// ID, for authorizing a request that names its collection only by ID. denied
+// is returned when the ID or its database does not exist.
+func collectionIdentityByID(ctx context.Context, cache Cache, req interface{}, collectionID int64, denied func() error) (string, string, error) {
+	if cache == nil {
+		return "", "", merr.WrapErrServiceUnavailable("collection metadata cache is not ready")
+	}
+	info, err := cache.GetCollectionInfo(ctx, GetCurDBNameFromRequestOrContext(ctx, req), "", collectionID)
 	if err != nil {
 		// Identity resolution runs before authorization. An absent collection or
 		// database must be indistinguishable from an existing, forbidden ID.
-		// Keep operational failures intact so callers can still retry them.
+		// Other failures are returned as they are, not relabeled as a denial.
 		if errors.Is(err, merr.ErrCollectionNotFound) || errors.Is(err, merr.ErrDatabaseNotFound) {
-			return nil, replicaPrivilegeDenied()
+			return "", "", denied()
 		}
-		return nil, err
+		return "", "", err
 	}
 	// IDs are cluster-wide: neither the connection database nor a caller-supplied
 	// DbName establishes which database owns this collection. Older coordinators
 	// can omit the real database; never authorize such an ID against a guessed DB.
-	if info == nil || info.CollID != req.GetCollectionID() || info.DBName == "" || info.Schema == nil || info.Schema.GetName() == "" {
-		return nil, merr.WrapErrServiceUnavailable("cannot resolve collection identity for authorization")
+	if info == nil || info.CollID != collectionID || info.DBName == "" || info.Schema == nil || info.Schema.GetName() == "" {
+		return "", "", merr.WrapErrServiceUnavailable("cannot resolve collection identity for authorization")
 	}
-	return &milvuspb.GetLoadStateRequest{DbName: info.DBName, CollectionName: info.Schema.GetName()}, nil
+	return info.DBName, info.Schema.GetName(), nil
 }
 
+// Do not include the resolved database, collection name, or lookup error in
+// these denials: none of that identity has been authorized for the caller to see.
 func replicaPrivilegeDenied() error {
-	// Do not include the resolved database, collection name, or lookup error:
-	// none of that identity has been authorized for the caller to see.
 	return status.Error(codes.PermissionDenied, "GetReplicas: permission deny")
+}
+
+func manualCompactionPrivilegeDenied() error {
+	return status.Error(codes.PermissionDenied, "ManualCompaction: permission deny")
 }
 
 // Guard the Proxy methods as well as gRPC dispatch: in-process HTTP handlers

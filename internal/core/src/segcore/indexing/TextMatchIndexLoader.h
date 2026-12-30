@@ -16,9 +16,10 @@
 #include <string>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/IIndex.h"
 #include "common/LoadInfo.h"
+#include "segcore/indexing/FieldIndexCapability.h"
 #include "segcore/indexing/IndexLoadUtils.h"
 #include "index/contracts/Registry.h"
 #include "index/IndexCacheConfig.h"
@@ -70,6 +71,9 @@ class TextMatchIndexLoader {
     CacheMetadata() const noexcept {
         return meta_;
     }
+
+    static std::optional<StaticIndexCapability>
+    DeriveStaticCapability(const proto::schema::FieldSchema& schema);
 
  private:
     int64_t

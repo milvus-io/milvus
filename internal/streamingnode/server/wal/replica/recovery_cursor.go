@@ -7,7 +7,9 @@ import (
 	"sort"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // RecoveryCursor joins writer recovery to the existing replica scanner.
@@ -15,38 +17,221 @@ import (
 // keep the outstanding tail pinned until the recovery reader takes it.
 type RecoveryCursor struct {
 	buffer         *Buffer
+	pinned         []*diskSegment // protected files detached on promotion
 	through        uint64
 	barrier        message.ImmutableMessage
 	txns           *utility.TxnBuffer
 	tombstones     *utility.TxnTombstones
+	writer         bool
 	captureBarrier bool
 }
 
 // Window returns the pinned interval through a query dispatch frontier.
-func (c *RecoveryCursor) Window(through uint64) ([]message.ImmutableMessage, error) {
+func (c *RecoveryCursor) Window(ctx context.Context, through uint64, vchannel string) ([]message.ImmutableMessage, error) {
 	b := c.buffer
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return c.windowLocked(c.through, through)
+	if _, ok := b.cursors[c]; !ok || through < c.through || through > b.through {
+		b.mu.Unlock()
+		return nil, io.ErrUnexpectedEOF
+	}
+	return c.readLocked(ctx, c.through, through, false, WindowFilter{VChannel: vchannel})
 }
 
 // WindowAfter copies only (after, through] within the pinned interval without
 // advancing the cursor.
-func (c *RecoveryCursor) WindowAfter(after, through uint64) ([]message.ImmutableMessage, error) {
+func (c *RecoveryCursor) WindowAfter(ctx context.Context, after, through uint64, vchannel string) ([]message.ImmutableMessage, error) {
+	return c.WindowAfterWithFilter(ctx, after, through, WindowFilter{VChannel: vchannel})
+}
+
+// WindowAfterWithFilter applies the requested channel and message classes to (after, through].
+func (c *RecoveryCursor) WindowAfterWithFilter(ctx context.Context, after, through uint64, filter WindowFilter) ([]message.ImmutableMessage, error) {
+	b := c.buffer
+	b.mu.Lock()
+	if _, ok := b.cursors[c]; !ok || after < c.through || through < after || through > b.through {
+		b.mu.Unlock()
+		return nil, io.ErrUnexpectedEOF
+	}
+	return c.readLocked(ctx, after, through, false, filter)
+}
+
+// TryWindowRangeL1 reads (after, through] strictly from in-memory L1 without
+// performing any L2 disk or L3 WAL I/O. It returns ok=false when any portion
+// of the requested range has already been spilled or evicted past l1From.
+func (c *RecoveryCursor) TryWindowRangeL1(after, through uint64, vchannel string) ([]message.ImmutableMessage, bool, error) {
+	return c.TryWindowRangeL1WithFilter(after, through, WindowFilter{VChannel: vchannel})
+}
+
+// TryWindowRangeL1WithFilter applies the requested channel and message classes to (after, through].
+func (c *RecoveryCursor) TryWindowRangeL1WithFilter(after, through uint64, filter WindowFilter) ([]message.ImmutableMessage, bool, error) {
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return c.windowLocked(after, through)
+	if _, ok := b.cursors[c]; !ok || after < c.through || through < after || through > b.through {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	if after < min(through, b.l1From) {
+		return nil, false, nil
+	}
+	return b.windowL1Locked(after, through, filter), true, nil
 }
 
-func (c *RecoveryCursor) windowLocked(after, through uint64) ([]message.ImmutableMessage, error) {
-	b := c.buffer
-	if _, ok := b.cursors[c]; !ok || after < c.through || through < after || through > b.through {
-		return nil, io.ErrUnexpectedEOF
-	}
+func (b *Buffer) windowL1Locked(after, through uint64, filter WindowFilter) []message.ImmutableMessage {
 	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
 	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
-	return slices.Clone(b.tail[start:end]), nil
+	if filter.VChannel == "" && filter.Classes == 0 {
+		return slices.Clone(b.tail[start:end])
+	}
+	return filterMessagesWithClasses(b.tail[start:end], b.tailClassRangeLocked(start, end), after, through, filter)
+}
+
+// readLocked takes an immutable snapshot of the index and L1 references.
+// File reads and durable replay run without Buffer.mu. Only a successful
+// transfer advances the writer. A query can read its window repeatedly.
+func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, advance bool, filter WindowFilter) ([]message.ImmutableMessage, error) {
+	b := c.buffer
+	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return nil, err
+	}
+	coldEnd := min(through, b.l1From)
+	hot := b.windowL1Locked(after, through, filter)
+	if after >= coldEnd {
+		if advance {
+			c.through = through
+			b.truncateLocked()
+		}
+		b.pruneAndUnlock()
+		return hot, nil
+	}
+	reads := snapshotSegments(nil, c.pinned, after, coldEnd, filter)
+	reads = snapshotSegments(reads, b.disk.segments, after, coldEnd, filter)
+	for _, batch := range b.disk.flushing {
+		if batch.through() > after && batch.after < coldEnd {
+			var confirmed message.MessageID
+			if batch.through() <= coldEnd {
+				confirmed = endConfirmedID(batch.messages)
+			}
+			reads = append(reads, diskRead{
+				blockIndex:  blockIndex{after: max(batch.after, after), through: min(batch.through(), coldEnd), endConfirmed: confirmed},
+				held:        batch.messages,
+				heldClasses: batch.classes,
+				filter:      filter,
+			})
+		}
+	}
+	b.mu.Unlock()
+	defer func() {
+		for _, r := range reads {
+			if r.seg != nil {
+				r.seg.release()
+			}
+		}
+	}()
+	result, err := b.readCold(ctx, reads, after, coldEnd, filter)
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	if _, ok := b.cursors[c]; !ok || (advance && c.through != after) {
+		b.mu.Unlock()
+		return nil, io.ErrUnexpectedEOF
+	}
+	if advance {
+		c.through = through
+		n := 0
+		for n < len(c.pinned) && c.pinned[n].through <= through {
+			n++
+		}
+		defer releasePins(c.pinned[:n])
+		c.pinned = c.pinned[n:]
+		b.truncateLocked()
+	}
+	b.pruneAndUnlock()
+	return append(result, hot...), nil
+}
+
+// readCold validates local blocks before issuing the only durable scan.
+// This lets a corrupt suffix and an earlier cache miss share one replay.
+func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint64, filter WindowFilter) ([]message.ImmutableMessage, error) {
+	// A pinned batch can be recorded while an older write is still pending.
+	sort.Slice(reads, func(i, j int) bool { return reads[i].after < reads[j].after })
+	pos, gaps := after, 0
+	for _, r := range reads {
+		if pos < r.after {
+			gaps++
+		}
+		pos = r.through
+	}
+	if pos < end {
+		gaps++
+	}
+	pos = after
+	var anchor message.MessageID
+	var prefix, suffix []message.ImmutableMessage
+	var gapEnd uint64
+	for _, r := range reads {
+		if pos < r.after && gapEnd == 0 {
+			if gaps > 1 {
+				gapEnd = end
+				break
+			}
+			gapEnd = r.after
+		}
+		msgs, err := r.read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			mlog.Warn(ctx, "replica spill read failed, retrying from durable WAL", mlog.Err(err))
+			gapEnd = end
+			suffix = nil
+			break
+		}
+		if gapEnd == 0 {
+			prefix = append(prefix, msgs...)
+			pos = r.through
+			if r.endConfirmed != nil {
+				anchor = r.endConfirmed
+			}
+		} else {
+			suffix = append(suffix, msgs...)
+		}
+	}
+	if pos == end {
+		return prefix, nil
+	}
+	if gapEnd == 0 {
+		gapEnd = end
+	}
+	replay, err := b.replay(ctx, pos, gapEnd, anchor, filter)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(prefix, replay...), suffix...), nil
+}
+
+func (b *Buffer) replay(ctx context.Context, after, through uint64, anchor message.MessageID, filter WindowFilter) ([]message.ImmutableMessage, error) {
+	b.mu.Lock()
+	checkpoint, id := b.checkpoint, b.checkpointID
+	b.mu.Unlock()
+	if after < checkpoint || id == nil || b.reader == nil {
+		return nil, merr.WrapErrServiceUnavailable("replica cache gap has no safe WAL checkpoint")
+	}
+	// Each message's LastConfirmedMessageID guarantees recovery of every record
+	// with TimeTick > its own tick. When a prefix block ended at after >= checkpoint
+	// with a newer LastConfirmedMessageID, start the physical scan there instead of
+	// rescanning from the older global checkpointID.
+	startID := id
+	if anchor != nil && anchor.WALName() == id.WALName() && id.LT(anchor) {
+		startID = anchor
+	}
+	// ReadRange verifies the physical scan starts at startID before accepting any
+	// records, so a checkpoint advancing while ReadRange runs cannot hide a gap.
+	msgs, err := b.reader.ReadRange(ctx, startID, after, through, filter.VChannel)
+	if err != nil {
+		return nil, err
+	}
+	return filterMessagesWithFilter(msgs, after, through, filter), nil
 }
 
 // Pin holds the buffered tail while a consumer reads its durable baseline.
@@ -57,7 +242,7 @@ func (b *Buffer) Pin(writer bool) (*RecoveryCursor, uint64, error) {
 	if b.closed {
 		return nil, 0, io.EOF
 	}
-	c := &RecoveryCursor{buffer: b, through: b.floor, captureBarrier: writer}
+	c := &RecoveryCursor{buffer: b, through: b.floor, writer: writer, captureBarrier: writer}
 	b.cursors[c] = struct{}{}
 	return c, b.floor, nil
 }
@@ -88,24 +273,33 @@ func (c *RecoveryCursor) TakeTransactions(barrier message.ImmutableMessage) (*ut
 	return txns, tombstones, true
 }
 
-// TakeAvailable transfers the pinned suffix to the writer after it fenced catalog publication.
-func (c *RecoveryCursor) TakeAvailable() ([]message.ImmutableMessage, error) {
+// AdvanceToCheckpoint aligns the buffer's published checkpoint with an
+// authoritative catalog snapshot and moves the cursor forward to at least
+// tick so Promote does not replay history already covered by the snapshot.
+func (c *RecoveryCursor) AdvanceToCheckpoint(tick uint64, id message.MessageID) {
 	b := c.buffer
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, ok := b.cursors[c]; !ok {
-		return nil, io.EOF
+	b.updateCheckpointLocked(tick, id)
+	if _, ok := b.cursors[c]; ok && tick > c.through {
+		c.through = tick
 	}
-	return c.takeAvailableLocked(), nil
+	b.truncateLocked()
+	b.pruneAndUnlock()
 }
 
-func (c *RecoveryCursor) takeAvailableLocked() []message.ImmutableMessage {
-	tail := c.buffer.tail
-	i := sort.Search(len(tail), func(i int) bool { return tail[i].TimeTick() > c.through })
-	batch := slices.Clone(tail[i:])
-	c.through = c.buffer.through
-	c.buffer.truncateLocked()
-	return batch
+// TakeAvailable transfers the pinned suffix to the writer after it fenced catalog publication.
+func (c *RecoveryCursor) TakeAvailable(ctx context.Context) ([]message.ImmutableMessage, error) {
+	b := c.buffer
+	b.mu.Lock()
+	if _, ok := b.cursors[c]; !ok {
+		b.mu.Unlock()
+		return nil, io.EOF
+	}
+	if b.through <= c.through {
+		b.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	return c.readLocked(ctx, c.through, b.through, true, WindowFilter{})
 }
 
 func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, error) {
@@ -117,9 +311,7 @@ func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, 
 			return nil, io.EOF
 		}
 		if b.through > c.through {
-			batch := c.takeAvailableLocked()
-			b.mu.Unlock()
-			return batch, nil
+			return c.readLocked(ctx, c.through, b.through, true, WindowFilter{})
 		}
 		changed := b.changed
 		b.mu.Unlock()
@@ -134,7 +326,9 @@ func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, 
 func (c *RecoveryCursor) Close() {
 	b := c.buffer
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	defer releasePins(c.pinned)
+	c.pinned = nil
+	defer b.pruneAndUnlock()
 	delete(b.cursors, c)
 	c.barrier, c.txns, c.tombstones = nil, nil, nil
 	b.truncateLocked()

@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"slices"
+	"sort"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -30,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -41,6 +43,7 @@ type MultiSegmentWriter struct {
 
 	writer           *storage.BinlogValueWriter
 	currentSegmentID typeutil.UniqueID
+	reusedLOBs       reusedLOBs
 
 	maxRows     int64
 	segmentSize int64
@@ -155,6 +158,24 @@ func (w *MultiSegmentWriter) SetSegmentMaxRows(maxRows int64) {
 	w.segmentMaxRows = max(maxRows, 0)
 }
 
+// bloomFilterRows is the row count the primary key bloom filter of a new
+// output segment is sized for. maxRows is the row count of the whole plan; a
+// writer that cuts on rows puts at most segmentMaxRows rows into one segment,
+// so sizing every output for the whole plan would multiply the bloom filter
+// bytes by the number of outputs. Only when the preallocated segment IDs run
+// out does the last segment grow past segmentMaxRows; its filter then has a
+// higher false positive rate, which costs lookups but not correctness.
+//
+// The count is used only when the writer options carry no primary key stats
+// config, that is with dataNode.compaction.enableDeferredBloomFilter off. With
+// it on, the filter is sized from the rows written to the segment.
+func (w *MultiSegmentWriter) bloomFilterRows() int64 {
+	if w.segmentMaxRows > 0 && w.segmentMaxRows < w.maxRows {
+		return w.segmentMaxRows
+	}
+	return w.maxRows
+}
+
 func finalizeCompactionWriter(
 	ctx context.Context,
 	writer *storage.BinlogValueWriter,
@@ -206,14 +227,32 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	if w.writer == nil {
 		return nil
 	}
+	// Detach this output's references before the next segment starts counting.
+	files, err := w.reusedLOBs.takeFiles()
+	if err != nil {
+		_ = w.Abort()
+		return err
+	}
+	storageConfig := w.params.StorageConfig
 	writer, id := w.writer, w.currentSegmentID
 	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
 	finish := func() (*datapb.CompactionSegment, error) {
 		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
 		if err != nil {
 			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
+			return nil, err
 		}
-		return result, err
+		if len(files) > 0 {
+			// GenerateJSONParams selects V3 for TEXT. Reuse requires its manifest.
+			if result.GetManifest() == "" {
+				return nil, merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", id)
+			}
+			result.Manifest, err = compaction.WriteLobFilesToManifest(result.GetManifest(), files, storageConfig)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return result, nil
 	}
 	// Replay reuses the current writer slot. Resident text indexes need
 	// the current segment's columns until the index build completes.
@@ -272,7 +311,7 @@ func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
 		storage.WithVersion(w.storageVersion),
 	)
 	rw, err := storage.NewBinlogRecordWriter(w.ctx, w.collectionID, w.partitionID, segmentID,
-		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.maxRows, options...,
+		w.schema, w.allocator.logIDAlloc, w.binLogMaxSize, w.bloomFilterRows(), options...,
 	)
 	if err != nil {
 		return err
@@ -343,10 +382,10 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 type onSegmentWrite func(segmentID int64, record storage.Record, offset int)
 
 func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) error {
-	// A record is a whole batch, which for narrow rows is hundreds of
-	// thousands of rows. Under a row cap the batch that crosses the cap is
-	// split, so that a segment ends at segmentMaxRows rows and not one batch
-	// later.
+	// A record is a whole batch: MergeSort accumulates up to BinLogMaxSize
+	// bytes, which for narrow rows is hundreds of thousands of rows. The batch
+	// that crosses the row cap or the segment size is split, so that a segment
+	// ends at its limit and not one batch later.
 	for start := 0; ; {
 		if w.textIndexes != nil {
 			if err := w.ctx.Err(); err != nil {
@@ -362,6 +401,7 @@ func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) e
 		if room := w.segmentMaxRows - w.currentRows; w.segmentMaxRows > 0 && room > 0 && int64(end-start) > room {
 			end = start + int(room)
 		}
+		end = w.cutAtSegmentSize(r, start, end)
 		if start == 0 && end == r.Len() {
 			if err := w.writeRecord(r, start, onWritten); err != nil {
 				return err
@@ -375,6 +415,32 @@ func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) e
 		}
 		start = end
 	}
+}
+
+// cutAtSegmentSize returns the end of the longest prefix of rows [start, end)
+// of r that the current segment takes: up to and including the row that
+// reaches segmentSize, or all of them when they stay below it. The row that
+// reaches the size stays in the segment, as it does on the WriteValue path,
+// where the size is checked before each row. So a segment exceeds the size by
+// less than its last row, whatever the distribution of the row sizes.
+func (w *MultiSegmentWriter) cutAtSegmentSize(r storage.Record, start, end int) int {
+	if w.segmentSize <= 0 || end-start <= 1 || w.allocator.isSegmentIDBudgetExhausted() {
+		return end
+	}
+	size, done := uint64(w.segmentSize), w.writer.GetWrittenUncompressed()
+	if done >= size {
+		return end
+	}
+	remaining := size - done
+	if storage.RecordRangeSize(w.schema, r, start, end) < remaining {
+		return end
+	}
+	// The size of a range does not decrease when the range grows. Find the
+	// smallest number of rows that reaches the remaining size.
+	rows := 1 + sort.Search(end-start-1, func(i int) bool {
+		return storage.RecordRangeSize(w.schema, r, start, start+i+1) >= remaining
+	})
+	return start + rows
 }
 
 // writeSlice writes rows [start, end) of r to the current segment.
@@ -391,6 +457,10 @@ func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int, onWrit
 
 func (w *MultiSegmentWriter) writeRecord(r storage.Record, offset int, onWritten onSegmentWrite) error {
 	if err := w.writer.Write(r); err != nil {
+		return err
+	}
+	// Count only accepted rows. Either error aborts the compaction.
+	if err := w.reusedLOBs.count(r); err != nil {
 		return err
 	}
 	if onWritten != nil {

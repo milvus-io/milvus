@@ -35,11 +35,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -52,10 +52,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/rootcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -66,11 +66,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -84,10 +81,6 @@ type restoreAllocatorTarget struct {
 
 func (*restoreAllocatorTarget) AllocN(int64) (int64, int64, error) {
 	panic("AllocN must be patched in tests")
-}
-
-type restoreWALAccesserTarget struct {
-	streaming.WALAccesser
 }
 
 // --- Test CreateSnapshot ---
@@ -115,7 +108,7 @@ func TestSnapshotManager_CreateSnapshot_Success(t *testing.T) {
 
 	// Mock snapshotMeta methods using mockey
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found") // Name doesn't exist
+		return nil, merr.WrapErrSnapshotNotFound(name) // Name doesn't exist
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -278,7 +271,7 @@ func TestSnapshotManager_CreateSnapshot_WithCompactionProtection(t *testing.T) {
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -350,7 +343,7 @@ func TestSnapshotManager_CreateSnapshot_AllocatorError(t *testing.T) {
 
 	// Mock snapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -388,7 +381,7 @@ func TestSnapshotManager_CreateSnapshot_GenSnapshotError(t *testing.T) {
 
 	// Mock snapshotMeta.GetSnapshot to return not found
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -428,7 +421,7 @@ func TestSnapshotManager_CreateSnapshot_SaveError(t *testing.T) {
 
 	// Mock snapshotMeta methods
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -470,7 +463,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnGenSnapshotError(
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(nil, expectedErr).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -508,7 +501,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnSaveError(t *test
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -561,7 +554,7 @@ func TestSnapshotManager_CreateSnapshot_PendingHeldEvenWithoutLongTermProtection
 	mockHandler.EXPECT().GenSnapshot(mock.Anything, int64(100), mock.Anything).Return(snapshotData, nil).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -604,7 +597,7 @@ func TestSnapshotManager_CreateSnapshot_ClearsSnapshotPendingOnAllocError(t *tes
 	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(0), expectedErr).Once()
 
 	mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).To(func(sm *SnapshotMeta, ctx context.Context, collectionID int64, name string) (*datapb.SnapshotInfo, error) {
-		return nil, errors.New("not found")
+		return nil, merr.WrapErrSnapshotNotFound(name)
 	}).Build()
 	defer mockGetSnapshot.UnPatch()
 
@@ -1307,6 +1300,26 @@ func TestSnapshotManager_BuildRestoreInfo(t *testing.T) {
 	assert.Equal(t, uint64(2000), result.GetTimeCost()) // 2 seconds = 2000 ms
 }
 
+// Proxy authorizes a restore job through the collection its snapshot was
+// taken from, so that collection must be reported, except for an external
+// snapshot, whose recorded collection ID belongs to another cluster.
+func TestSnapshotManager_BuildRestoreInfo_Source(t *testing.T) {
+	sm := &Manager{}
+
+	local := sm.buildRestoreInfo(&copysegment.Job{CopySegmentJob: &datapb.CopySegmentJob{
+		JobId: 1, CollectionId: 200, SourceCollectionId: 100,
+	}})
+	assert.Equal(t, int64(100), local.GetSourceCollectionId())
+	assert.False(t, local.GetExternal())
+
+	external := sm.buildRestoreInfo(&copysegment.Job{CopySegmentJob: &datapb.CopySegmentJob{
+		JobId: 2, CollectionId: 200, SourceCollectionId: 100, External: true,
+	}})
+	assert.Zero(t, external.GetSourceCollectionId())
+	assert.True(t, external.GetExternal())
+	assert.Equal(t, int64(200), external.GetCollectionId())
+}
+
 // --- Test BuildChannelMapping ---
 
 func TestSnapshotManager_BuildChannelMapping_Success(t *testing.T) {
@@ -1431,519 +1444,6 @@ func TestSnapshotManager_BuildChannelMapping_GetChannelsError(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, mapping)
 	assert.Equal(t, expectedErr, err)
-}
-
-// --- Test RestoreSnapshot ---
-
-func TestRestoreSnapshot_ValidationFailsCloseBroadcasterBeforeRollback(t *testing.T) {
-	ctx := context.Background()
-
-	// Track call order
-	var callOrder []string
-
-	// Mock snapshotMeta.GetSnapshot (Phase 0 TOCTOU re-check) to succeed.
-	mGet := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(42), 1, nil).Build()
-	defer mGet.UnPatch()
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
-	defer mUnpin.UnPatch()
-
-	// Mock ReadSnapshotData
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap1"},
-		Segments:     []*datapb.SegmentDescription{},
-		Indexes:      nil,
-	}, nil).Build()
-	defer m1.UnPatch()
-
-	// Mock validateCMEKCompatibility
-	m2 := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer m2.UnPatch()
-
-	// Mock RestoreCollection
-	m3 := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
-	defer m3.UnPatch()
-
-	// Mock RestoreIndexes
-	m4 := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer m4.UnPatch()
-
-	mockAlloc := &restoreAllocatorTarget{}
-	mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(999), nil).Build()
-	defer mAlloc.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       mockAlloc,
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-
-	// Phase 0 lock holder (no-op; only tracks acquire/release).
-	phase0Lock := &mockBroadcastAPI{closeFn: func() { callOrder = append(callOrder, "phase0_close") }}
-	startRestoreLock := func(ctx context.Context, sourceCollectionID int64, snapshotName, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error) {
-		callOrder = append(callOrder, "phase0_lock")
-		return phase0Lock, nil
-	}
-
-	// Mock broadcaster that tracks Close calls
-	closeCalled := 0
-	mockBroadcaster := &mockBroadcastAPI{
-		closeFn: func() {
-			closeCalled++
-			callOrder = append(callOrder, "close")
-		},
-	}
-
-	startBroadcaster := func(ctx context.Context, collectionID int64, snapshotName string) (broadcaster.BroadcastAPI, error) {
-		callOrder = append(callOrder, "start_broadcaster")
-		return mockBroadcaster, nil
-	}
-
-	rollbackCalled := false
-	rollback := func(ctx context.Context, dbName, collName string) error {
-		rollbackCalled = true
-		callOrder = append(callOrder, "rollback")
-		return nil
-	}
-
-	validateResources := func(ctx context.Context, collectionID int64, snapshotData *snapshotstorage.SnapshotData) error {
-		callOrder = append(callOrder, "validate")
-		return errors.New("partition missing")
-	}
-
-	// Execute
-	jobID, err := sm.RestoreSnapshot(ctx, int64(100), "snap1", "target_coll", "default",
-		startRestoreLock, startBroadcaster, rollback, validateResources)
-
-	// Verify
-	assert.Error(t, err)
-	assert.Equal(t, int64(0), jobID)
-	assert.Contains(t, err.Error(), "resource validation failed")
-	assert.True(t, rollbackCalled)
-
-	// Key assertion: Close must happen BEFORE rollback (Phase 4 broadcaster).
-	// Phase 0 lock is acquired first and released before Phase 1.
-	assert.Equal(t, []string{"phase0_lock", "phase0_close", "start_broadcaster", "validate", "close", "rollback"}, callOrder)
-
-	// Phase 4 broadcaster closed exactly once (not double-closed by defer)
-	assert.Equal(t, 1, closeCalled)
-
-	// Ref count was claimed and released on the failure path.
-}
-
-func TestRestoreSnapshot_ValidationFailsRollbackAlsoFails(t *testing.T) {
-	ctx := context.Background()
-
-	mGet := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(42), 1, nil).Build()
-	defer mGet.UnPatch()
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
-	defer mUnpin.UnPatch()
-
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap1"},
-		Segments:     []*datapb.SegmentDescription{},
-	}, nil).Build()
-	defer m1.UnPatch()
-
-	m2 := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer m2.UnPatch()
-
-	m3 := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
-	defer m3.UnPatch()
-
-	m4 := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer m4.UnPatch()
-
-	mockAlloc := &restoreAllocatorTarget{}
-	mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(999), nil).Build()
-	defer mAlloc.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       mockAlloc,
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-
-	phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-	startRestoreLock := func(ctx context.Context, sourceCollectionID int64, snapshotName, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error) {
-		return phase0Lock, nil
-	}
-
-	closeCalled := 0
-	mockBcast := &mockBroadcastAPI{closeFn: func() { closeCalled++ }}
-
-	startBroadcaster := func(ctx context.Context, collectionID int64, snapshotName string) (broadcaster.BroadcastAPI, error) {
-		return mockBcast, nil
-	}
-	rollback := func(ctx context.Context, dbName, collName string) error {
-		return errors.New("rollback failed too")
-	}
-	validateResources := func(ctx context.Context, collectionID int64, snapshotData *snapshotstorage.SnapshotData) error {
-		return errors.New("validation error")
-	}
-
-	jobID, err := sm.RestoreSnapshot(ctx, int64(100), "snap1", "target", "default",
-		startRestoreLock, startBroadcaster, rollback, validateResources)
-
-	assert.Error(t, err)
-	assert.Equal(t, int64(0), jobID)
-	assert.Contains(t, err.Error(), "resource validation failed")
-	// Phase 4 broadcaster closed once despite rollback also failing
-	assert.Equal(t, 1, closeCalled)
-	// Ref count released on failure
-}
-
-func TestRestoreSnapshot_ValidationPassesThenBroadcastSucceeds(t *testing.T) {
-	ctx := context.Background()
-
-	mGet := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(42), 1, nil).Build()
-	defer mGet.UnPatch()
-	unpinCalls := 0
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-		func(_ *SnapshotMeta, _ context.Context, _ int64) (int64, string, int, error) {
-			unpinCalls++
-			return 0, "", 0, nil
-		}).Build()
-	defer mUnpin.UnPatch()
-
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap1"},
-		Segments:     []*datapb.SegmentDescription{},
-	}, nil).Build()
-	defer m1.UnPatch()
-
-	m2 := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer m2.UnPatch()
-
-	m3 := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
-	defer m3.UnPatch()
-
-	m4 := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer m4.UnPatch()
-
-	mockAlloc := &restoreAllocatorTarget{}
-	mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(999), nil).Build()
-	defer mAlloc.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       mockAlloc,
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-
-	phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-	startRestoreLock := func(ctx context.Context, sourceCollectionID int64, snapshotName, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error) {
-		return phase0Lock, nil
-	}
-
-	closeCalled := 0
-	broadcastCalled := false
-	mockBcast := &mockBroadcastAPI{
-		closeFn:     func() { closeCalled++ },
-		broadcastFn: func() { broadcastCalled = true },
-	}
-
-	startBroadcaster := func(ctx context.Context, collectionID int64, snapshotName string) (broadcaster.BroadcastAPI, error) {
-		return mockBcast, nil
-	}
-	rollback := func(ctx context.Context, dbName, collName string) error {
-		t.Fatal("rollback should not be called on success")
-		return nil
-	}
-	validateResources := func(ctx context.Context, collectionID int64, snapshotData *snapshotstorage.SnapshotData) error {
-		return nil // validation passes
-	}
-
-	// Mock streaming.WAL().ControlChannel() since Broadcast builds a message using it
-	oldWAL := streaming.WAL()
-	mockWAL := &restoreWALAccesserTarget{}
-	mControl := mockey.Mock((*restoreWALAccesserTarget).ControlChannel).Return("control_channel").Build()
-	defer mControl.UnPatch()
-	streaming.SetWALForTest(mockWAL)
-	defer streaming.SetWALForTest(oldWAL)
-
-	jobID, err := sm.RestoreSnapshot(ctx, int64(100), "snap1", "target", "default",
-		startRestoreLock, startBroadcaster, rollback, validateResources)
-
-	assert.NoError(t, err)
-	assert.Equal(t, int64(999), jobID)
-	assert.True(t, broadcastCalled)
-	// Close called once by defer (normal cleanup)
-	assert.Equal(t, 1, closeCalled)
-	// On success path, the pin ownership is transferred to the copy-segment
-	// job; the defer must NOT unpin. The job's terminal-transition hook will
-	// release the pin via UpdateJobStateAndReleaseRef.
-	assert.Equal(t, 0, unpinCalls, "success path must not unpin — ownership transferred to job")
-}
-
-// TestRestoreSnapshot_PinTTLReadFromParamtable verifies that the restore pin TTL is
-// sourced from Params.DataCoordCfg.SnapshotRestorePinTTLSeconds, guarding against a
-// future regression where the TTL is hardcoded to 0 (which would disable the orphan-pin
-// safety net on crash-between-Pin-and-Broadcast).
-func TestRestoreSnapshot_PinTTLReadFromParamtable(t *testing.T) {
-	ctx := context.Background()
-
-	var capturedTTL int64 = -1
-	mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).To(
-		func(_ *SnapshotMeta, _ context.Context, _ int64, _ string, ttl int64) (int64, int, error) {
-			capturedTTL = ttl
-			return int64(42), 1, nil
-		}).Build()
-	defer mPin.UnPatch()
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(0), "", 0, nil).Build()
-	defer mUnpin.UnPatch()
-
-	// Fail early so we only exercise Phase 0.
-	mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(nil, errors.New("stop here")).Build()
-	defer mRead.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       &restoreAllocatorTarget{},
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-	phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-	startRestoreLock := func(ctx context.Context, _ int64, _, _, _ string) (broadcaster.BroadcastAPI, error) {
-		return phase0Lock, nil
-	}
-	startBroadcaster := func(ctx context.Context, _ int64, _ string) (broadcaster.BroadcastAPI, error) {
-		t.Fatal("not reached")
-		return nil, nil
-	}
-	rollback := func(ctx context.Context, _, _ string) error { return nil }
-	validate := func(ctx context.Context, _ int64, _ *snapshotstorage.SnapshotData) error { return nil }
-
-	_, err := sm.RestoreSnapshot(ctx, int64(100), "snap", "target", "default",
-		startRestoreLock, startBroadcaster, rollback, validate)
-	assert.Error(t, err)
-
-	expected := Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.GetAsInt64()
-	assert.Equal(t, expected, capturedTTL, "PinSnapshot must be invoked with TTL from paramtable")
-	assert.Greater(t, capturedTTL, int64(0), "default TTL must be > 0 to enable orphan-pin self-heal")
-}
-
-// TestRestoreSnapshot_FailurePathUnpinsWithCorrectPinID verifies that when restore
-// Phase 0 successfully pins the source snapshot but a later phase fails, the
-// deferred Unpin is invoked exactly once with the same pinID returned by PinSnapshot.
-// This guards the pin/unpin linkage that replaces the previous ref-count mechanism.
-func TestRestoreSnapshot_FailurePathUnpinsWithCorrectPinID(t *testing.T) {
-	ctx := context.Background()
-
-	const expectedPinID int64 = 7777
-
-	mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(expectedPinID, 1, nil).Build()
-	defer mPin.UnPatch()
-
-	var unpinCalls []int64
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(func(_ *SnapshotMeta, _ context.Context, pinID int64) (int64, string, int, error) {
-		unpinCalls = append(unpinCalls, pinID)
-		return 0, "", 0, nil
-	}).Build()
-	defer mUnpin.UnPatch()
-
-	// Fail in Phase 1 (ReadSnapshotData) so the defer executes the pin release.
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(nil, errors.New("read failed")).Build()
-	defer m1.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       &restoreAllocatorTarget{},
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-
-	phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-	startRestoreLock := func(ctx context.Context, sourceCollectionID int64, snapshotName, targetDbName, targetCollectionName string) (broadcaster.BroadcastAPI, error) {
-		return phase0Lock, nil
-	}
-	startBroadcaster := func(ctx context.Context, collectionID int64, snapshotName string) (broadcaster.BroadcastAPI, error) {
-		t.Fatal("startBroadcaster should not be reached")
-		return nil, nil
-	}
-	rollback := func(ctx context.Context, dbName, collName string) error {
-		t.Fatal("rollback should not be reached (pre-Phase 2 failure)")
-		return nil
-	}
-	validateResources := func(ctx context.Context, collectionID int64, snapshotData *snapshotstorage.SnapshotData) error {
-		return nil
-	}
-
-	jobID, err := sm.RestoreSnapshot(ctx, int64(100), "snap1", "target", "default",
-		startRestoreLock, startBroadcaster, rollback, validateResources)
-
-	assert.Error(t, err)
-	assert.Equal(t, int64(0), jobID)
-	// Defer unpinned exactly once with the exact pinID that PinSnapshot returned.
-	assert.Equal(t, []int64{expectedPinID}, unpinCalls, "failure path must unpin with the pinID from PinSnapshot")
-}
-
-// TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback drives each phase
-// past Phase 0 pin success and then fails it, asserting: (a) the deferred Unpin
-// is invoked once with the correct pinID, (b) if a target collection was created,
-// rollback is invoked. This tightens RestoreSnapshot failure-path coverage.
-func TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback(t *testing.T) {
-	cases := []struct {
-		name            string
-		setup           func() []*mockey.Mocker
-		expectRollback  bool
-		expectErrString string
-	}{
-		{
-			name: "restore_collection_fails",
-			setup: func() []*mockey.Mocker {
-				m := []*mockey.Mocker{
-					mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "s"}}, nil).Build(),
-					mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build(),
-					mockey.Mock((*Manager).RestoreCollection).Return(int64(0), errors.New("rc fail")).Build(),
-				}
-				return m
-			},
-			expectRollback:  false, // collection not yet created
-			expectErrString: "failed to restore collection",
-		},
-		{
-			name: "restore_indexes_fails",
-			setup: func() []*mockey.Mocker {
-				return []*mockey.Mocker{
-					mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "s"}}, nil).Build(),
-					mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build(),
-					mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build(),
-					mockey.Mock((*Manager).RestoreIndexes).Return(errors.New("idx fail")).Build(),
-				}
-			},
-			expectRollback:  true, // collection created, must roll back
-			expectErrString: "failed to restore indexes",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			const pinID int64 = 9000
-
-			mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(pinID, 1, nil).Build()
-			defer mPin.UnPatch()
-
-			unpinCalls := []int64{}
-			mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-				func(_ *SnapshotMeta, _ context.Context, p int64) (int64, string, int, error) {
-					unpinCalls = append(unpinCalls, p)
-					return 0, "", 0, nil
-				}).Build()
-			defer mUnpin.UnPatch()
-
-			mockers := tc.setup()
-			defer func() {
-				for _, m := range mockers {
-					m.UnPatch()
-				}
-			}()
-
-			sm := &Manager{
-				Broker:          &restoreBrokerTarget{},
-				meta:            NewRestoreAbsentTargetMeta(),
-				Allocator:       &restoreAllocatorTarget{},
-				snapshotMeta:    &SnapshotMeta{},
-				copySegmentMeta: &copysegment.Meta{},
-			}
-			phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-			startRestoreLock := func(ctx context.Context, _ int64, _, _, _ string) (broadcaster.BroadcastAPI, error) {
-				return phase0Lock, nil
-			}
-			startBroadcaster := func(ctx context.Context, _ int64, _ string) (broadcaster.BroadcastAPI, error) {
-				return &mockBroadcastAPI{closeFn: func() {}}, nil
-			}
-			rollbackCalled := 0
-			rollback := func(ctx context.Context, _, _ string) error {
-				rollbackCalled++
-				return nil
-			}
-			validate := func(ctx context.Context, _ int64, _ *snapshotstorage.SnapshotData) error { return nil }
-
-			_, err := sm.RestoreSnapshot(ctx, int64(100), "s", "target", "default",
-				startRestoreLock, startBroadcaster, rollback, validate)
-
-			assert.Error(t, err)
-			assert.Contains(t, err.Error(), tc.expectErrString)
-			assert.Equal(t, []int64{pinID}, unpinCalls, "failure path must unpin once with correct pinID")
-			if tc.expectRollback {
-				assert.Equal(t, 1, rollbackCalled, "rollback must run when target collection was already created")
-			} else {
-				assert.Equal(t, 0, rollbackCalled, "rollback must not run before collection is created")
-			}
-		})
-	}
-}
-
-// TestRestoreSnapshot_AllocIDFailureUnpinsAndRollsBack verifies that if jobID
-// allocation fails AFTER indexes are restored, the deferred Unpin fires and the
-// target collection is rolled back.
-func TestRestoreSnapshot_AllocIDFailureUnpinsAndRollsBack(t *testing.T) {
-	ctx := context.Background()
-	const pinID int64 = 1234
-
-	mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(pinID, 1, nil).Build()
-	defer mPin.UnPatch()
-	unpinCalls := []int64{}
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-		func(_ *SnapshotMeta, _ context.Context, p int64) (int64, string, int, error) {
-			unpinCalls = append(unpinCalls, p)
-			return 0, "", 0, nil
-		}).Build()
-	defer mUnpin.UnPatch()
-
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{Name: "s"},
-	}, nil).Build()
-	defer m1.UnPatch()
-	m2 := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer m2.UnPatch()
-	m3 := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
-	defer m3.UnPatch()
-	m4 := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer m4.UnPatch()
-
-	mockAlloc := &restoreAllocatorTarget{}
-	mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(0), errors.New("alloc fail")).Build()
-	defer mAlloc.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       mockAlloc,
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-	phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-	startRestoreLock := func(ctx context.Context, _ int64, _, _, _ string) (broadcaster.BroadcastAPI, error) {
-		return phase0Lock, nil
-	}
-	startBroadcaster := func(ctx context.Context, _ int64, _ string) (broadcaster.BroadcastAPI, error) {
-		t.Fatal("startBroadcaster must not be called if AllocID fails first")
-		return nil, nil
-	}
-	rollbackCalled := 0
-	rollback := func(ctx context.Context, _, _ string) error {
-		rollbackCalled++
-		return nil
-	}
-	validate := func(ctx context.Context, _ int64, _ *snapshotstorage.SnapshotData) error { return nil }
-
-	_, err := sm.RestoreSnapshot(ctx, int64(100), "s", "target", "default",
-		startRestoreLock, startBroadcaster, rollback, validate)
-
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to allocate job ID")
-	assert.Equal(t, []int64{pinID}, unpinCalls)
-	assert.Equal(t, 1, rollbackCalled)
 }
 
 // TestCreateRestoreJob_PropagatesPinID is a direct unit test for createRestoreJob
@@ -2181,173 +1681,6 @@ func TestCreateRestoreJob_AllocNFailurePropagates(t *testing.T) {
 	assert.False(t, addJobCalled, "AddJob must not be called when segment-ID allocation fails")
 }
 
-// TestRestoreSnapshot_StartBroadcasterFailureUnpinsAndRollsBack verifies
-// failure at the startBroadcaster step (Phase 4) still triggers defer-unpin
-// and rollback of the target collection.
-func TestRestoreSnapshot_StartBroadcasterFailureUnpinsAndRollsBack(t *testing.T) {
-	ctx := context.Background()
-	const pinID int64 = 555
-
-	mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(pinID, 1, nil).Build()
-	defer mPin.UnPatch()
-	unpinCalls := []int64{}
-	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-		func(_ *SnapshotMeta, _ context.Context, p int64) (int64, string, int, error) {
-			unpinCalls = append(unpinCalls, p)
-			return 0, "", 0, nil
-		}).Build()
-	defer mUnpin.UnPatch()
-
-	m1 := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{Name: "s"},
-	}, nil).Build()
-	defer m1.UnPatch()
-	m2 := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer m2.UnPatch()
-	m3 := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
-	defer m3.UnPatch()
-	m4 := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer m4.UnPatch()
-
-	mockAlloc := &restoreAllocatorTarget{}
-	mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(int64(77), nil).Build()
-	defer mAlloc.UnPatch()
-
-	sm := &Manager{
-		Broker:          &restoreBrokerTarget{},
-		meta:            NewRestoreAbsentTargetMeta(),
-		Allocator:       mockAlloc,
-		snapshotMeta:    &SnapshotMeta{},
-		copySegmentMeta: &copysegment.Meta{},
-	}
-	phase0Lock := &mockBroadcastAPI{closeFn: func() {}}
-	startRestoreLock := func(ctx context.Context, _ int64, _, _, _ string) (broadcaster.BroadcastAPI, error) {
-		return phase0Lock, nil
-	}
-	startBroadcaster := func(ctx context.Context, _ int64, _ string) (broadcaster.BroadcastAPI, error) {
-		return nil, errors.New("broadcaster init fail")
-	}
-	rollbackCalled := 0
-	rollback := func(ctx context.Context, _, _ string) error {
-		rollbackCalled++
-		return nil
-	}
-	validate := func(ctx context.Context, _ int64, _ *snapshotstorage.SnapshotData) error { return nil }
-
-	_, err := sm.RestoreSnapshot(ctx, int64(100), "s", "target", "default",
-		startRestoreLock, startBroadcaster, rollback, validate)
-
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to start broadcaster")
-	assert.Equal(t, []int64{pinID}, unpinCalls)
-	assert.Equal(t, 1, rollbackCalled)
-}
-
-func TestFinishRestoreSnapshot_BroadcastFailureRollbackBoundary(t *testing.T) {
-	oldWAL := streaming.WAL()
-	fakeWAL := &restoreWALAccesserTarget{}
-	mockControlChannel := mockey.Mock((*restoreWALAccesserTarget).ControlChannel).
-		Return("control_channel").Build()
-	defer mockControlChannel.UnPatch()
-	streaming.SetWALForTest(fakeWAL)
-	defer streaming.SetWALForTest(oldWAL)
-
-	mockRestoreCollection := mockey.Mock((*Manager).RestoreCollection).Return(int64(200), nil).Build()
-	defer mockRestoreCollection.UnPatch()
-	mockRestoreIndexes := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer mockRestoreIndexes.UnPatch()
-	alloc := &copysegment.EmbeddedAllocator{}
-	mockAlloc := mockey.Mock((*copysegment.EmbeddedAllocator).AllocID).Return(typeutil.UniqueID(999), nil).Build()
-	defer mockAlloc.UnPatch()
-
-	tests := []struct {
-		name          string
-		broadcastErr  error
-		wantJobID     int64
-		wantRollback  bool
-		wantErr       bool
-		wantErrorText string
-	}{
-		{
-			name:          "task not created rolls back",
-			broadcastErr:  errors.Mark(errors.New("broadcast rejected"), broadcaster.ErrBroadcastTaskNotCreated),
-			wantRollback:  true,
-			wantErr:       true,
-			wantErrorText: "failed to broadcast restore message",
-		},
-		{
-			name:         "registered task is accepted",
-			broadcastErr: errors.New("ack wait canceled"),
-			wantJobID:    999,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rollbackCalls := 0
-			api := &mockBroadcastAPI{broadcastErr: tt.broadcastErr}
-			sm := &Manager{Allocator: alloc}
-
-			jobID, err := sm.finishRestoreSnapshot(
-				context.Background(),
-				mlog.With(),
-				&snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Name: "snapshot"}},
-				"snapshot",
-				100,
-				"target",
-				"default",
-				0,
-				false,
-				"",
-				"",
-				nil,
-				func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) { return api, nil },
-				func(context.Context, string, string) error {
-					rollbackCalls++
-					return nil
-				},
-				func(context.Context, int64, *snapshotstorage.SnapshotData) error { return nil },
-			)
-
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantErrorText)
-			} else {
-				require.NoError(t, err)
-			}
-			assert.Equal(t, tt.wantJobID, jobID)
-			if tt.wantRollback {
-				assert.Equal(t, 1, rollbackCalls)
-			} else {
-				assert.Zero(t, rollbackCalls)
-			}
-		})
-	}
-}
-
-// mockBroadcastAPI implements broadcaster.BroadcastAPI for testing.
-type mockBroadcastAPI struct {
-	closeFn      func()
-	broadcastFn  func()
-	broadcastErr error
-}
-
-func (m *mockBroadcastAPI) Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
-	if m.broadcastFn != nil {
-		m.broadcastFn()
-	}
-	return &types.BroadcastAppendResult{}, m.broadcastErr
-}
-
-func (m *mockBroadcastAPI) Close() {
-	if m.closeFn != nil {
-		m.closeFn()
-	}
-}
-
-// Ensure mockBroadcastAPI satisfies the broadcaster.BroadcastAPI interface.
-var _ broadcaster.BroadcastAPI = (*mockBroadcastAPI)(nil)
-
 // --- Test NewSnapshotManager ---
 
 func TestNewSnapshotManager(t *testing.T) {
@@ -2559,6 +1892,40 @@ func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
 		assert.True(t, broadcasterCalled)
 		assert.NotErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.NotErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("later index preparation failure prevents broadcasting earlier indexes", func(t *testing.T) {
+		setMultiScalarIndex(t, "true")
+		mockBroker := broker.NewMockBroker(t)
+		mockAllocator := allocator.NewMockAllocator(t)
+		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(2001), nil).Once()
+		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(2002), nil).Once()
+		catalog := catalogmocks.NewGenericCatalog(t)
+		metaStore := metacache.NewMetaStore(catalog)
+		metaStore.PutCollection(&metacache.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_Int64},
+					{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				},
+			},
+		})
+		sm := NewSnapshotManager(&meta.Meta{MetaStore: metaStore}, nil, nil, mockAllocator, nil, mockBroker, nil, nil)
+		broadcasterCalled = false
+		err := sm.RestoreIndexes(ctx, &snapshotstorage.SnapshotData{
+			Indexes: []*indexpb.IndexInfo{
+				{IndexName: "scalar_inverted", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+				{IndexName: "vec_hidden", FieldID: 102, IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+					{Key: common.IndexVisibleKey, Value: "false"},
+				}},
+			},
+		}, collectionID, startBroadcaster, "snapshot")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), common.IndexVisibleKey)
+		assert.False(t, broadcasterCalled, "must not broadcast earlier index when a later index fails preparation")
 	})
 }
 
@@ -3085,190 +2452,12 @@ func TestSnapshotManager_BuildPartitionMapping_DroppingPartition(t *testing.T) {
 	assert.Nil(t, result)
 }
 
-// --- Test validateCMEKCompatibility ---
-
-func TestSnapshotManager_ValidateCMEKCompatibility_NonEncryptedSnapshot(t *testing.T) {
-	ctx := context.Background()
-
-	// Non-encrypted snapshot (no cipher.ezID in properties)
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "other_key", Value: "other_value"},
-				},
-			},
-		},
-	}
-
-	// Target database: non-encrypted database
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name:       "target_db",
-			Properties: []*commonpb.KeyValuePair{},
-		}),
-	}
-
-	// Should pass - non-encrypted snapshot to non-encrypted database
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.NoError(t, err)
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_SameEZDatabase(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// Target database: same ezID
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name: "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				{Key: "cipher.ezID", Value: "12345"},
-				{Key: "cipher.key", Value: "encrypted_root_key"},
-			},
-		}),
-	}
-
-	// Should pass - same encryption zone
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.NoError(t, err)
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_NonEncryptedDatabase(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// Target database: non-encrypted database
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name:       "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				// No cipher.enabled property or set to false
-			},
-		}),
-	}
-
-	// Should fail - cannot restore encrypted snapshot to non-encrypted database
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "non-encrypted database")
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_DifferentEZDatabase(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// Target database: different ezID (67890)
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name: "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				{Key: "cipher.enabled", Value: "true"},
-				{Key: "cipher.ezID", Value: "67890"},
-				{Key: "cipher.key", Value: "test-root-key"},
-			},
-		}),
-	}
-
-	// Should fail - different encryption zone
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "different encryption zone")
-	assert.Contains(t, err.Error(), "12345")
-	assert.Contains(t, err.Error(), "67890")
-}
-
 func TestSnapshotManager_ValidateCMEKCompatibility_DatabaseNotFound(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// The target database does not exist.
 	sm := &Manager{meta: meta.NewMetaWithDatabases()}
-
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.ErrorIs(t, err, merr.ErrDatabaseNotFound)
-	assert.Contains(t, err.Error(), "failed to describe target database")
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_NonEncryptedToEncrypted(t *testing.T) {
-	ctx := context.Background()
-
-	// Non-encrypted snapshot (no cipher.ezID in properties)
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "other_key", Value: "other_value"},
-				},
-			},
-		},
-	}
-
-	// Target database: encrypted database
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name: "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				{Key: "cipher.enabled", Value: "true"},
-				{Key: "cipher.ezID", Value: "12345"},
-				{Key: "cipher.key", Value: "test-root-key"},
-			},
-		}),
-	}
-
-	// Should fail - cannot restore non-encrypted collection to CMEK-encrypted database
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "cannot restore non-encrypted collection to CMEK-encrypted database")
+	data := &snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{}}}
+	err := sm.validateCMEKCompatibility(data, "target_db")
+	require.ErrorIs(t, err, merr.ErrDatabaseNotFound)
+	require.ErrorContains(t, err, "failed to describe target database")
 }
 
 // --- Test RestoreCollection ---
@@ -3835,12 +3024,19 @@ func TestSnapshotExportManager_SubmitDurableJob(t *testing.T) {
 		assert.False(t, unpinCalled, "must not release source pin while catalog presence of job is still uncertain")
 	})
 
-	t.Run("prepareWorkerRequest rejects missing or expired source pin", func(t *testing.T) {
+	t.Run("prepareWorkerRequest resolves only the held generation", func(t *testing.T) {
 		nowMs := time.Now().UnixMilli()
 		for _, tc := range []struct {
 			name string
 			info *datapb.SnapshotInfo
 		}{
+			{
+				name: "active pin on a retired generation",
+				info: &datapb.SnapshotInfo{
+					Id: 1, CollectionId: 100, Name: "snapshot-1", S3Location: "files/snapshots/100/metadata/1.json",
+					State: datapb.SnapshotState_SnapshotStateDeleting, PinIds: []int64{7001},
+				},
+			},
 			{
 				name: "missing pin",
 				info: &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "snapshot-1", S3Location: "files/snapshots/100/metadata/1.json"},
@@ -3858,8 +3054,15 @@ func TestSnapshotExportManager_SubmitDurableJob(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				mockGetSnapshot := mockey.Mock((*SnapshotMeta).GetSnapshot).Return(tc.info, nil).Build()
-				defer mockGetSnapshot.UnPatch()
+				sm := CreateTestSnapshotMeta(t)
+				t.Cleanup(sm.Close)
+				sm.pinMu.Lock()
+				sm.swapSnapshotInfoLocked(nil, tc.info)
+				sm.pinMu.Unlock()
+				InsertTestSnapshot(sm, &datapb.SnapshotInfo{
+					Id: 2, CollectionId: 100, Name: "snapshot-1", S3Location: "files/snapshots/100/metadata/2.json",
+					State: datapb.SnapshotState_SnapshotStateCommitted,
+				}, nil, nil)
 				job := &snapshotExportJobView{
 					record: &datapb.ExportSnapshotJob{
 						JobId:        9001,
@@ -3873,8 +3076,14 @@ func TestSnapshotExportManager_SubmitDurableJob(t *testing.T) {
 				}
 				meta, err := NewSnapshotExportMeta(context.Background(), newSnapshotExportCatalogFake(job))
 				require.NoError(t, err)
-				manager := newSnapshotExportManagerWithWorkers(t, context.Background(), meta, &Manager{snapshotMeta: &SnapshotMeta{}})
-				_, err = manager.prepareWorkerRequest(context.Background(), job)
+				manager := newSnapshotExportManagerWithWorkers(t, t.Context(), meta, &Manager{snapshotMeta: sm})
+				prepared, err := manager.prepareWorkerRequest(t.Context(), job)
+				if tc.info.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+					require.NoError(t, err)
+					require.EqualValues(t, 1, prepared.record.GetCopyRequest().GetSnapshotId())
+					require.Equal(t, tc.info.GetS3Location(), prepared.record.GetCopyRequest().GetSnapshotMetadataPath())
+					return
+				}
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "pin 7001 is no longer active")
 			})
@@ -4700,50 +3909,901 @@ func TestSnapshotExportManager_ConcurrencyAndShutdownRecovery(t *testing.T) {
 	})
 }
 
+func newPinnedSnapshotExport(t *testing.T, job *snapshotExportJobView) (*SnapshotExportManager, *snapshotExportCatalogFake, *snapshotPinTestCatalog) {
+	t.Helper()
+	ctx := context.Background()
+	source := &datapb.SnapshotInfo{
+		Id: 1, CollectionId: 100, Name: "test_snapshot", State: datapb.SnapshotState_SnapshotStateCommitted,
+	}
+	snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+	snapshots, err := NewSnapshotMeta(ctx, snapCatalog, nil)
+	require.NoError(t, err)
+	t.Cleanup(snapshots.Close)
+	pinID, _, err := snapshots.PinSnapshot(ctx, source.CollectionId, source.Name, 600)
+	require.NoError(t, err)
+	job.record.CollectionId, job.record.SnapshotName, job.record.PinId = source.CollectionId, source.Name, pinID
+	jobs := newSnapshotExportCatalogFake(job)
+	m, _ := newSnapshotExportWorkerTestManager(t, jobs)
+	m.snapshotManager = &Manager{snapshotMeta: snapshots}
+	return m, jobs, snapCatalog
+}
+
 func TestSnapshotExportManager_TerminalCleanupAndRetention(t *testing.T) {
 	key := Params.DataCoordCfg.SnapshotExportJobRetention.Key
-	Params.Save(key, "0")
+	Params.Save(key, "60")
 	defer Params.Reset(key)
+	defer mockey.Mock((*SnapshotMeta).generatePinID).Return(int64(7001), nil).Build().UnPatch()
 	job := &snapshotExportJobView{
 		record: &datapb.ExportSnapshotJob{
 			JobId:     9001,
 			State:     datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
-			StartTime: uint64(time.Now().Add(-time.Minute).UnixMilli()),
-			EndTime:   uint64(time.Now().Add(-time.Second).UnixMilli()),
-			PinId:     7001,
+			StartTime: 1000,
+			EndTime:   2000,
 		},
 	}
-	catalog := newSnapshotExportCatalogFake(job)
-	meta, err := NewSnapshotExportMeta(context.Background(), catalog)
-	require.NoError(t, err)
-	var attempts atomic.Int32
-	mockUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-		func(*SnapshotMeta, context.Context, int64) (int64, string, int, error) {
-			if attempts.Add(1) == 1 {
-				return 100, "snapshot-1", 0, errors.New("etcd unavailable")
-			}
-			return 100, "snapshot-1", 0, nil
-		}).Build()
-	defer mockUnpin.UnPatch()
-	manager := newSnapshotExportManagerWithWorkers(t,
-		context.Background(),
-		meta,
-		&Manager{snapshotMeta: &SnapshotMeta{}},
-	)
-
+	manager, _, _ := newPinnedSnapshotExport(t, job)
+	meta := manager.meta
+	failedSave := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
 	manager.checker.recycleJob(job, uint64(time.Now().UnixMilli()))
+	// Re-invoking with the stale pre-upgrade snapshot hits the already-persisted CleanupTime skip branch.
+	manager.checker.recycleJob(job, uint64(time.Now().UnixMilli()))
+	failedSave.UnPatch()
 	stillPinned, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Equal(t, int64(7001), stillPinned.record.GetPinId())
+	require.Equal(t, int64(7001), stillPinned.record.GetPinId())
+	require.True(t, manager.snapshotManager.snapshotMeta.IsPinActive(7001))
+	hidden, err := manager.GetJobInfo(9001)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing, hidden.GetState())
+	require.Equal(t, uint64(1000), hidden.GetTimeCost())
 
+	before := time.Now().Truncate(time.Millisecond)
 	manager.checker.recycleJob(stillPinned, uint64(time.Now().UnixMilli()))
 	cleaned, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Zero(t, cleaned.record.GetPinId())
+	require.Zero(t, cleaned.record.GetPinId())
+	require.Equal(t, uint64(2000), cleaned.record.GetEndTime())
+	require.WithinRange(t, time.UnixMilli(int64(cleaned.record.GetCleanupTime())), before.Add(time.Minute), time.Now().Add(time.Minute))
 
-	manager.checker.recycleJob(cleaned, uint64(time.Now().UnixMilli()))
+	manager.checker.recycleJob(cleaned, cleaned.record.GetCleanupTime()-1)
+	_, ok = meta.GetJob(job.record.GetJobId())
+	require.True(t, ok)
+	manager.checker.recycleJob(cleaned, cleaned.record.GetCleanupTime())
 	_, ok = meta.GetJob(job.record.GetJobId())
 	assert.False(t, ok)
+}
+
+func TestSnapshotExportChecker_LegacyJobWithoutEndTime(t *testing.T) {
+	job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+		JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+	}}
+	catalog := newSnapshotExportCatalogFake(job)
+	m, meta := newSnapshotExportWorkerTestManager(t, catalog)
+
+	m.checker.check()
+
+	_, exists := meta.GetJob(1)
+	require.True(t, exists)
+	require.Contains(t, catalog.jobs, int64(1))
+}
+
+func TestSnapshotExportManager_TerminalVisibilityUntilUnpin(t *testing.T) {
+	ctx := context.Background()
+	Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "600")
+	defer Params.Reset(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key)
+	Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "30")
+	defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobTimeout.Key)
+	Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+	defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+	for _, tc := range []struct {
+		name           string
+		terminal       datapb.ExportSnapshotJobState
+		hidden         datapb.ExportSnapshotJobState
+		progress       int32
+		hiddenProgress int32
+		copied         int64
+		reason         string
+	}{
+		{
+			name: "completed", terminal: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			hidden: datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing, progress: 100, hiddenProgress: 99, copied: 8,
+		},
+		{
+			name: "failed", terminal: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+			hidden: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, progress: 50, hiddenProgress: 50, copied: 4, reason: "copy failed",
+		},
+		{
+			name: "failed at 100 percent", terminal: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+			hidden: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, progress: 100, hiddenProgress: 99, copied: 8, reason: "publication failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var target storage.ChunkManager
+			var job *snapshotExportJobView
+			if tc.terminal == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+				root := path.Join(t.TempDir(), "export")
+				target = storage.NewLocalChunkManager(objectstorage.RootPath(path.Dir(root)))
+				job = preparePublishingSnapshotExportJob(t, target, root, 1)
+			} else {
+				job = &snapshotExportJobView{
+					record: &datapb.ExportSnapshotJob{
+						JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+						Progress: tc.progress, StartTime: uint64(time.Now().Add(-time.Second).UnixMilli()),
+					},
+					copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}},
+				}
+			}
+			job.record.TotalFiles, job.record.CopiedFiles, job.record.CopyCursor = 8, tc.copied, tc.copied
+			job.record.TotalBytes = 1234
+			m, catalog, _ := newPinnedSnapshotExport(t, job)
+			snapshots := m.snapshotManager.snapshotMeta
+			expireAt, present := snapshots.PinExpireAtMs(job.record.PinId)
+			require.True(t, present)
+			require.Greater(t, expireAt, int64(0))
+			if tc.terminal == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+				require.NoError(t, m.completeSnapshotExportPublication(ctx, job, target, job.record.TargetS3Path))
+			} else {
+				require.True(t, m.failJob(1, tc.reason))
+			}
+			saved := catalog.jobs[1]
+			require.Equal(t, tc.terminal, saved.GetState())
+			require.Equal(t, uint64(expireAt)+uint64(time.Minute.Milliseconds()), saved.GetCleanupTime())
+			require.True(t, snapshots.IsPinActive(job.record.PinId))
+			pinnedBeforeCleanup, err := snapshots.HasActivePins(ctx, 100, job.record.SnapshotName)
+			require.NoError(t, err)
+			require.True(t, pinnedBeforeCleanup)
+			hidden, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, tc.hidden, hidden.GetState())
+			require.Equal(t, tc.hiddenProgress, hidden.GetProgress())
+			require.Empty(t, hidden.GetSnapshotMetadataUri())
+			require.Zero(t, hidden.GetTotalBytes())
+			require.Empty(t, hidden.GetReason())
+			require.Equal(t, tc.copied, hidden.GetCopiedFiles())
+			require.EqualValues(t, 8, hidden.GetTotalFiles())
+			require.Equal(t, saved.GetEndTime()-saved.GetStartTime(), hidden.GetTimeCost())
+
+			before := time.Now().Truncate(time.Millisecond)
+			m.inspector.inspectCleanup()
+			m.checker.check()
+			require.Zero(t, catalog.jobs[1].GetPinId())
+			require.WithinRange(t, time.UnixMilli(int64(catalog.jobs[1].GetCleanupTime())), before.Add(time.Minute), time.Now().Add(time.Minute))
+			require.Less(t, catalog.jobs[1].GetCleanupTime(), saved.GetCleanupTime())
+			visible, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, tc.terminal, visible.GetState())
+			require.Equal(t, tc.progress, visible.GetProgress())
+			require.Equal(t, tc.reason, visible.GetReason())
+			require.Equal(t, tc.copied, visible.GetCopiedFiles())
+			require.EqualValues(t, 8, visible.GetTotalFiles())
+			require.Equal(t, hidden.GetTimeCost(), visible.GetTimeCost())
+			if tc.terminal == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+				require.Equal(t, job.record.SnapshotMetadataUri, visible.GetSnapshotMetadataUri())
+				require.EqualValues(t, 1234, visible.GetTotalBytes())
+			} else {
+				require.Empty(t, visible.GetSnapshotMetadataUri())
+				require.Zero(t, visible.GetTotalBytes())
+			}
+			pinned, err := snapshots.HasActivePins(ctx, 100, job.record.SnapshotName)
+			require.NoError(t, err)
+			require.False(t, pinned)
+			defer mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build().UnPatch()
+			require.NoError(t, snapshots.DropSnapshot(ctx, 100, job.record.SnapshotName))
+		})
+	}
+}
+
+func TestSnapshotExportManager_HiddenFailedPreservesShardProgress(t *testing.T) {
+	newCompletedTasks := func() []*datapb.SnapshotExportCopyTask {
+		return []*datapb.SnapshotExportCopyTask{
+			{TaskId: 2, SegmentStart: 0, SegmentEnd: 1, Result: &datapb.SnapshotExportCopyResponse{TaskId: 2, State: datapb.ImportTaskStateV2_Completed, CopiedFiles: 40, TotalFiles: 40}},
+			{TaskId: 3, SegmentStart: 1, SegmentEnd: 2, Result: &datapb.SnapshotExportCopyResponse{TaskId: 3, State: datapb.ImportTaskStateV2_Completed, CopiedFiles: 60, TotalFiles: 60}},
+		}
+	}
+	for _, tc := range []struct {
+		name           string
+		recordState    datapb.ExportSnapshotJobState
+		recordProgress int32
+		recordCopied   int64
+		recordTotal    int64
+		copyTasks      func() []*datapb.SnapshotExportCopyTask
+		hiddenProgress int32
+		hiddenCopied   int64
+		hiddenTotal    int64
+		reason         string
+	}{
+		{
+			name:           "finalization failed after shards completed",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+			recordProgress: 5,
+			copyTasks:      newCompletedTasks,
+			hiddenProgress: 95,
+			hiddenCopied:   100,
+			hiddenTotal:    100,
+			reason:         "snapshot export job timed out",
+		},
+		{
+			name:           "executing failed before shard results",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+			recordProgress: 5,
+			copyTasks: func() []*datapb.SnapshotExportCopyTask {
+				return []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}}
+			},
+			hiddenProgress: 5,
+			reason:         "copy failed",
+		},
+		{
+			name:           "publishing failed keeps finalized progress",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing,
+			recordProgress: 99,
+			recordCopied:   100,
+			recordTotal:    100,
+			copyTasks:      newCompletedTasks,
+			hiddenProgress: 99,
+			hiddenCopied:   100,
+			hiddenTotal:    100,
+			reason:         "publication timed out",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &snapshotExportJobView{
+				record: &datapb.ExportSnapshotJob{
+					JobId:       1,
+					State:       tc.recordState,
+					Progress:    tc.recordProgress,
+					CopiedFiles: tc.recordCopied,
+					TotalFiles:  tc.recordTotal,
+					CopyCursor:  tc.recordCopied,
+					StartTime:   uint64(time.Now().Add(-time.Second).UnixMilli()),
+				},
+				copyTasks: tc.copyTasks(),
+			}
+			m, _, _ := newPinnedSnapshotExport(t, job)
+			require.True(t, m.failJob(1, tc.reason))
+
+			hidden, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, hidden.GetState())
+			require.Equal(t, tc.hiddenProgress, hidden.GetProgress())
+			require.Equal(t, tc.hiddenCopied, hidden.GetCopiedFiles())
+			require.Equal(t, tc.hiddenTotal, hidden.GetTotalFiles())
+			require.Empty(t, hidden.GetReason())
+
+			m.inspector.inspectCleanup()
+			m.checker.check()
+
+			visible, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+			require.Equal(t, tc.recordProgress, visible.GetProgress())
+			require.Equal(t, tc.recordCopied, visible.GetCopiedFiles())
+			require.Equal(t, tc.recordTotal, visible.GetTotalFiles())
+			require.Equal(t, tc.reason, visible.GetReason())
+		})
+	}
+}
+
+func TestSnapshotExportManager_TimeoutWaitsForSourceRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		finalize bool
+	}{
+		{"preparing without tasks", false},
+		{"finalizing after worker drain", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, result := snapshotPreparedTaskFixture(1)
+			req.TaskId = 0
+			req.DeadlineTime = uint64(time.Now().Add(time.Minute).UnixMilli())
+			job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+				JobId: req.JobId, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+				CopyRequest: req, DeadlineTime: req.DeadlineTime, CopyPlanComplete: tc.finalize,
+			}}
+			if tc.finalize {
+				job.copyTasks = []*datapb.SnapshotExportCopyTask{{TaskId: result.TaskId, SegmentEnd: 1, Result: result}}
+			}
+			m, _, _ := newPinnedSnapshotExport(t, job)
+			snapshots := m.snapshotManager.snapshotMeta
+			defer mockey.Mock(storage.NewRemoteChunkManager).Return(&storage.RemoteChunkManager{}, nil).Build().UnPatch()
+			resolved := &snapshotstorage.ResolvedForeignStorage{
+				ForeignCM:            &struct{ storage.ChunkManager }{},
+				ForeignBucket:        "bucket",
+				ForeignStorageConfig: snapshotExportStorageConfig("bucket"),
+			}
+			defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(resolved, nil).Build().UnPatch()
+			started := make(chan context.Context, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer mockey.Mock((*storage.RemoteChunkManager).Read).To(func(ctx context.Context, key string) ([]byte, error) {
+				assert.Equal(t, req.SnapshotMetadataPath, key)
+				started <- ctx
+				<-release
+				return nil, ctx.Err()
+			}).Build().UnPatch()
+			defer m.Close()
+			defer unblock()
+
+			m.checker.check()
+			var readCtx context.Context
+			select {
+			case readCtx = <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("source metadata read did not start")
+			}
+			updateSnapshotExportJob(t, m.ctx, m.meta, req.JobId, func(latest *snapshotExportJobView) {
+				latest.record.DeadlineTime = uint64(time.Now().Add(-time.Second).UnixMilli())
+			})
+			m.checker.check()
+			failed, ok := m.meta.GetJob(req.JobId)
+			require.True(t, ok)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, failed.record.State)
+			require.ErrorIs(t, readCtx.Err(), context.Canceled)
+			require.True(t, m.isRunning(req.JobId))
+			if tc.finalize {
+				require.Len(t, failed.copyTasks, 1)
+				require.Zero(t, failed.copyTasks[0].NodeId)
+				m.inspector.inspectCleanup()
+				_, drained := m.inspector.drained.Load(req.JobId)
+				require.True(t, drained)
+				require.Len(t, m.wakeCh, 1)
+				<-m.wakeCh
+			} else {
+				require.Empty(t, failed.copyTasks)
+			}
+			m.checker.check()
+			require.True(t, snapshots.IsPinActive(job.record.PinId))
+			hidden, err := m.GetJobInfo(req.JobId)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, hidden.GetState())
+			require.Empty(t, hidden.GetReason())
+			if tc.finalize {
+				require.EqualValues(t, 95, hidden.GetProgress())
+				require.EqualValues(t, 1, hidden.GetCopiedFiles())
+				require.EqualValues(t, 1, hidden.GetTotalFiles())
+			}
+
+			unblock()
+			select {
+			case <-m.wakeCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("terminal runner did not wake the checker on exit")
+			}
+			require.False(t, m.isRunning(req.JobId))
+			m.checker.check()
+			require.False(t, snapshots.IsPinActive(job.record.PinId))
+			visible, err := m.GetJobInfo(req.JobId)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+			require.Equal(t, "snapshot export job timed out", visible.GetReason())
+		})
+	}
+}
+
+func TestSnapshotExportManager_WorkerFailureCancelsRunner(t *testing.T) {
+	req, _ := snapshotRangeTaskFixture(1)
+	job := &snapshotExportJobView{
+		record:    &datapb.ExportSnapshotJob{JobId: req.JobId, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, CopyRequest: req},
+		copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: req.TaskId, NodeId: 10, SegmentEnd: 1}},
+	}
+	m, _, _ := newPinnedSnapshotExport(t, job)
+	started := make(chan context.Context, 1)
+	defer mockey.Mock((*SnapshotExportManager).copyOnWorker).To(func(ctx context.Context, _ *snapshotExportJobView) error {
+		started <- ctx
+		<-ctx.Done()
+		return ctx.Err()
+	}).Build().UnPatch()
+	defer m.Close()
+	require.True(t, m.tryStartJob(req.JobId, 1))
+	select {
+	case ctx := <-started:
+		require.False(t, m.updateFailedJob(req.JobId, "stale failure", false, false, req.TaskId+1))
+		require.NoError(t, ctx.Err())
+		worker := &snapshotExportCopyTask{manager: m, request: req}
+		worker.fail(merr.ErrServiceUnavailable)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start")
+	}
+	m.wg.Wait()
+	failed, ok := m.meta.GetJob(req.JobId)
+	require.True(t, ok)
+	require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, failed.record.State)
+	require.True(t, m.snapshotManager.snapshotMeta.IsPinActive(job.record.PinId))
+}
+
+func TestSnapshotExportManager_StartWakesCleanupBeforeTicker(t *testing.T) {
+	ctx := context.Background()
+	source := &datapb.SnapshotInfo{
+		Id: 1, CollectionId: 100, Name: "test_snapshot", State: datapb.SnapshotState_SnapshotStateCommitted,
+	}
+	snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+	snapshots, err := NewSnapshotMeta(ctx, snapCatalog, nil)
+	require.NoError(t, err)
+	defer snapshots.Close()
+	pinID, _, err := snapshots.PinSnapshot(ctx, source.CollectionId, source.Name, 600)
+	require.NoError(t, err)
+
+	root := path.Join(t.TempDir(), "export")
+	target := storage.NewLocalChunkManager(objectstorage.RootPath(path.Dir(root)))
+	job := preparePublishingSnapshotExportJob(t, target, root, 1)
+	job.record.CollectionId, job.record.SnapshotName, job.record.PinId = source.CollectionId, source.Name, pinID
+	job.copyTasks = []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}}
+
+	jobs := newSnapshotExportCatalogFake()
+	m, _ := newSnapshotExportWorkerTestManager(t, jobs)
+	m.snapshotManager = &Manager{snapshotMeta: snapshots}
+	initialCheckDone := make(chan struct{})
+	checkOnce := sync.OnceFunc(func() { close(initialCheckDone) })
+	var origCheck func(*snapshotExportChecker)
+	defer mockey.Mock((*snapshotExportChecker).check).Origin(&origCheck).To(func(c *snapshotExportChecker) {
+		origCheck(c)
+		checkOnce()
+	}).Build().UnPatch()
+	initialCleanupDone := make(chan struct{})
+	cleanupOnce := sync.OnceFunc(func() { close(initialCleanupDone) })
+	var origCleanup func(*snapshotExportInspector)
+	defer mockey.Mock((*snapshotExportInspector).inspectCleanup).Origin(&origCleanup).To(func(i *snapshotExportInspector) {
+		origCleanup(i)
+		cleanupOnce()
+	}).Build().UnPatch()
+	start := time.Now()
+	m.Start()
+	defer m.Close()
+
+	select {
+	case <-initialCheckDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial checker scan did not finish")
+	}
+	select {
+	case <-initialCleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial cleanup scan did not finish")
+	}
+
+	require.NoError(t, m.meta.CreateJob(ctx, job))
+
+	require.NoError(t, m.completeSnapshotExportPublication(ctx, job, target, job.record.TargetS3Path))
+	require.Eventually(t, func() bool {
+		info, infoErr := m.GetJobInfo(1)
+		return infoErr == nil && info.GetState() == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted
+	}, 600*time.Millisecond, 5*time.Millisecond)
+	require.Less(t, time.Since(start), snapshotExportReconcileInterval)
+	defer mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build().UnPatch()
+	require.NoError(t, snapshots.DropSnapshot(ctx, source.CollectionId, source.Name))
+}
+
+func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
+	t.Run("pin released but job save failed", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+		}}
+		m, catalog, snapCatalog := newPinnedSnapshotExport(t, job)
+		require.True(t, m.failJob(1, "copy failed"))
+		failed, ok := m.meta.GetJob(1)
+		require.True(t, ok)
+		cutoff := failed.record.GetCleanupTime()
+		require.Greater(t, cutoff, failed.record.GetEndTime())
+		catalog.saveErr = rpctypes.ErrNoSpace
+		m.checker.recycleJob(failed, cutoff)
+		require.False(t, m.snapshotManager.snapshotMeta.IsPinActive(job.record.PinId))
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+		require.Equal(t, "copy failed", visible.GetReason())
+
+		m.Close()
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		require.False(t, reloadedSnapshots.IsPinActive(job.record.PinId))
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, job.record.PinId, stale.record.GetPinId())
+		require.Equal(t, cutoff, stale.record.GetCleanupTime())
+		restarted.checker.recycleJob(stale, cutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		restarted.checker.recycleJob(stale, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog.jobs)
+	})
+
+	t.Run("hot-reloaded lower TTL preserves real pin expiry retention", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "600")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key)
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "30")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobTimeout.Key)
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+		}}
+		m, _, _ := newPinnedSnapshotExport(t, job)
+		expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(job.record.PinId)
+		require.True(t, present)
+
+		Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "300")
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "10")
+		require.Equal(t, 310*time.Second, snapshotExportPinTTL(10*time.Second))
+		require.True(t, m.failJob(1, "copy failed"))
+		failed, ok := m.meta.GetJob(1)
+		require.True(t, ok)
+		expectedCutoff := uint64(expireAt) + uint64(time.Minute.Milliseconds())
+		require.Equal(t, expectedCutoff, failed.record.GetCleanupTime())
+		require.Greater(t, failed.record.GetCleanupTime(), failed.record.GetEndTime()+uint64((370*time.Second).Milliseconds()))
+	})
+
+	t.Run("legacy job with expired pin preserves retention after expiry", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		const (
+			endTimeMs   = uint64(1000)
+			pinExpireMs = int64(20_000)
+			retentionMs = uint64(60_000)
+			cutoff      = uint64(pinExpireMs) + retentionMs
+		)
+		source := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "legacy-expired", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: pinExpireMs},
+		}
+		catalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+		snapshots, err := NewSnapshotMeta(context.Background(), catalog, nil)
+		require.NoError(t, err)
+		defer snapshots.Close()
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, PinId: 7001, EndTime: endTimeMs,
+			SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+		}}
+		m, meta := newSnapshotExportTestManager(t, context.Background(), newSnapshotExportCatalogFake(job), &Manager{snapshotMeta: snapshots})
+		defer m.Close()
+		save := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
+		defer save.UnPatch()
+
+		m.checker.recycleJob(job, cutoff-1)
+		require.Equal(t, 1, save.Times())
+		_, ok := meta.GetJob(1)
+		require.True(t, ok)
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		m.checker.recycleJob(job, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+	})
+
+	t.Run("legacy expired pin persists cleanup deadline before unpin and survives save failure", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		const (
+			endTimeMs   = uint64(1000)
+			pinExpireMs = int64(20_000)
+			retentionMs = uint64(60_000)
+			cutoff      = uint64(pinExpireMs) + retentionMs
+		)
+		newExpiredFixture := func(t *testing.T) (*SnapshotExportManager, *snapshotExportCatalogFake, *snapshotPinTestCatalog, *snapshotExportJobView) {
+			source := &datapb.SnapshotInfo{
+				Id: 1, CollectionId: 100, Name: "legacy-expired-unpin", State: datapb.SnapshotState_SnapshotStateCommitted,
+				PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: pinExpireMs},
+			}
+			snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+			snapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { snapshots.Close() })
+			job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+				JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, PinId: 7001, EndTime: endTimeMs,
+				SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+			}}
+			jobCatalog := newSnapshotExportCatalogFake(job)
+			m, _ := newSnapshotExportTestManager(t, context.Background(), jobCatalog, &Manager{snapshotMeta: snapshots})
+			t.Cleanup(func() { m.Close() })
+			return m, jobCatalog, snapCatalog, job
+		}
+
+		// Case 1: pre-unpin save fails under NOSPACE -> skip unpin so PinExpireAtMs stays intact,
+		// retain before cutoff, and allow DELETE-only GC at cutoff.
+		m1, catalog1, _, job1 := newExpiredFixture(t)
+		catalog1.saveErr = rpctypes.ErrNoSpace
+		m1.checker.recycleJob(job1, cutoff-1)
+		expireAt, present := m1.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.True(t, present)
+		require.Equal(t, pinExpireMs, expireAt)
+		_, ok := m1.meta.GetJob(1)
+		require.True(t, ok)
+		m1.checker.recycleJob(job1, cutoff)
+		_, ok = m1.meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog1.jobs)
+
+		// Case 2: pre-unpin save succeeds, UnpinSnapshot removes PinExpireAtMs, then post-unpin
+		// save fails with NOSPACE -> after restart, persisted CleanupTime preserves retention until cutoff.
+		m2, catalog2, snapCatalog2, job2 := newExpiredFixture(t)
+		var origUnpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+		unpinHook := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&origUnpin).To(
+			func(sm *SnapshotMeta, ctx context.Context, id int64) (int64, string, int, error) {
+				collID, snapName, remaining, err := origUnpin(sm, ctx, id)
+				if err == nil && snapName != "" {
+					catalog2.saveErr = rpctypes.ErrNoSpace
+				}
+				return collID, snapName, remaining, err
+			}).Build()
+		m2.checker.recycleJob(job2, cutoff-1)
+		unpinHook.UnPatch()
+
+		_, present = m2.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.False(t, present)
+
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog2, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog2, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, int64(7001), stale.record.GetPinId())
+		require.Equal(t, cutoff, stale.record.GetCleanupTime())
+
+		restarted.checker.recycleJob(stale, cutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		visible, err := restarted.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		restarted.checker.recycleJob(stale, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog2.jobs)
+
+		// Case 3: independent snapshot GC sweeps expired pin while pre-unpin job save fails ->
+		// observed expiry survives across retries without reverting to EndTime + retention.
+		m3, catalog3, snapCatalog3, job3 := newExpiredFixture(t)
+		var origSave func(*snapshotExportCatalogFake, context.Context, *datapb.ExportSnapshotJob) error
+		saveHook := mockey.Mock((*snapshotExportCatalogFake).SaveExportSnapshotJob).Origin(&origSave).To(
+			func(f *snapshotExportCatalogFake, ctx context.Context, rec *datapb.ExportSnapshotJob) error {
+				if f == catalog3 {
+					_ = m3.snapshotManager.snapshotMeta.CleanExpiredPinsForCollection(ctx, 100)
+					return context.DeadlineExceeded
+				}
+				return origSave(f, ctx, rec)
+			}).Build()
+		m3.checker.recycleJob(job3, uint64(pinExpireMs)+5_000)
+		saveHook.UnPatch()
+
+		_, present = m3.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.False(t, present, "independent snapshot GC should have swept expired pin")
+		_, ok = m3.meta.GetJob(1)
+		require.True(t, ok, "job must not be dropped early when pin expiry was observed before sweep")
+
+		catalog3.saveErr = rpctypes.ErrNoSpace
+		m3.checker.recycleJob(job3, cutoff-1)
+		_, ok = m3.meta.GetJob(1)
+		require.True(t, ok)
+		visible3, err := m3.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible3.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible3.GetSnapshotMetadataUri())
+
+		// Restart after snapshot GC already swept the pin while legacy job still has CleanupTime==0 under NOSPACE:
+		// retention counts once from first post-restart observation without resetting on retries.
+		reloadedSnapshots3, err := NewSnapshotMeta(context.Background(), snapCatalog3, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots3.Close()
+		_, present = reloadedSnapshots3.PinExpireAtMs(7001)
+		require.False(t, present)
+		restarted3, meta3 := newSnapshotExportTestManager(t, context.Background(), catalog3, &Manager{snapshotMeta: reloadedSnapshots3})
+		defer restarted3.Close()
+		stale3, ok := meta3.GetJob(1)
+		require.True(t, ok)
+		require.Zero(t, stale3.record.GetCleanupTime())
+		beforeRestart := uint64(time.Now().UnixMilli())
+		restarted3.checker.recycleJob(stale3, beforeRestart)
+		afterRestart := uint64(time.Now().UnixMilli())
+		_, ok = meta3.GetJob(1)
+		require.True(t, ok)
+		cachedVal, cached := restarted3.checker.legacyCleanupDeadlines.Load(int64(1))
+		require.True(t, cached)
+		restartCutoff := cachedVal.(uint64)
+		require.GreaterOrEqual(t, restartCutoff, beforeRestart+retentionMs)
+		require.LessOrEqual(t, restartCutoff, afterRestart+retentionMs)
+
+		restarted3.checker.recycleJob(stale3, restartCutoff-1)
+		_, ok = meta3.GetJob(1)
+		require.True(t, ok)
+		visibleRestart3, err := restarted3.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visibleRestart3.GetState())
+
+		restarted3.checker.recycleJob(stale3, restartCutoff)
+		_, ok = meta3.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog3.jobs)
+
+		// Verify original checker also drops at cutoff and cleans its cached deadline.
+		m3.checker.recycleJob(job3, cutoff)
+		_, ok = m3.meta.GetJob(1)
+		require.False(t, ok)
+		_, stillCached := m3.checker.legacyCleanupDeadlines.Load(int64(1))
+		require.False(t, stillCached)
+
+		// Case 4: multi-job check() where an earlier job blocks past pin expiry + GC sweep ->
+		// later legacy job starts retention from its actual observation time (t+5s -> t+65s),
+		// not the stale scan-start time (t=0 -> t+60s).
+		t0 := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+		var fakeNowMs atomic.Int64
+		fakeNowMs.Store(t0.UnixMilli())
+
+		pinExpireAt := t0.Add(3 * time.Second).UnixMilli()
+		source4 := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "legacy-scan-lag", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7002}, PinExpireAtMs: map[int64]int64{7002: pinExpireAt},
+		}
+		snapCatalog4 := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source4)}
+		snapshots4, err := NewSnapshotMeta(context.Background(), snapCatalog4, nil)
+		require.NoError(t, err)
+		defer snapshots4.Close()
+		blockerJob := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime: 100, EndTime: 1000, ExternalSpec: `{"secret":"redact"}`,
+		}}
+		legacyJob := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 2, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime: 200, EndTime: 1000, PinId: 7002,
+			SnapshotMetadataUri: "s3://bucket/export/metadata2.json",
+		}}
+		catalog4 := newSnapshotExportCatalogFake(blockerJob, legacyJob)
+		m4, meta4 := newSnapshotExportTestManager(t, context.Background(), catalog4, &Manager{snapshotMeta: snapshots4})
+		defer m4.Close()
+		m4.checker.nowFn = func() time.Time {
+			return time.UnixMilli(fakeNowMs.Load())
+		}
+
+		var origSave4 func(*snapshotExportCatalogFake, context.Context, *datapb.ExportSnapshotJob) error
+		saveHook4 := mockey.Mock((*snapshotExportCatalogFake).SaveExportSnapshotJob).Origin(&origSave4).To(
+			func(f *snapshotExportCatalogFake, ctx context.Context, rec *datapb.ExportSnapshotJob) error {
+				if f == catalog4 && rec.GetJobId() == 1 {
+					// Advance clock across pin expiry (t+3s) and GC sweep (t+4s), finishing blocker at t+5s.
+					fakeNowMs.Store(t0.Add(4 * time.Second).UnixMilli())
+					_ = snapshots4.CleanExpiredPinsForCollection(ctx, 100)
+					fakeNowMs.Store(t0.Add(5 * time.Second).UnixMilli())
+					catalog4.saveErr = rpctypes.ErrNoSpace
+				}
+				return origSave4(f, ctx, rec)
+			}).Build()
+		m4.checker.check()
+		saveHook4.UnPatch()
+
+		_, present = snapshots4.PinExpireAtMs(7002)
+		require.False(t, present)
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+
+		// At t+60s (stale scan-start + retention), job 2 must still be retained and visible.
+		fakeNowMs.Store(t0.Add(60 * time.Second).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+		visible4, err := m4.GetJobInfo(2)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible4.GetState())
+		require.Equal(t, "s3://bucket/export/metadata2.json", visible4.GetSnapshotMetadataUri())
+
+		// At t+65s-1ms, still retained; at t+65s (observed t+5s + 60s retention), deleted.
+		fakeNowMs.Store(t0.Add(65*time.Second - time.Millisecond).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+
+		fakeNowMs.Store(t0.Add(65 * time.Second).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.False(t, ok)
+		_, stillCached4 := m4.checker.legacyCleanupDeadlines.Load(int64(2))
+		require.False(t, stillCached4)
+	})
+
+	t.Run("legacy active pin persists cleanup deadline before unpin and survives repeated save failure", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId:               1,
+			State:               datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime:           1000,
+			EndTime:             2000,
+			SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+		}}
+		m, catalog, snapCatalog := newPinnedSnapshotExport(t, job)
+		pinID := job.record.GetPinId()
+		expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(pinID)
+		require.True(t, present)
+		expectedCutoff := uint64(expireAt) + uint64(time.Minute.Milliseconds())
+
+		// Pre-unpin cleanup deadline persistence failure keeps the active pin intact.
+		catalog.saveErr = rpctypes.ErrNoSpace
+		m.checker.recycleJob(job, uint64(time.Now().UnixMilli()))
+		require.True(t, m.snapshotManager.snapshotMeta.IsPinActive(pinID))
+		saved, ok := m.meta.GetJob(1)
+		require.True(t, ok)
+		require.Zero(t, saved.record.GetCleanupTime())
+
+		// Persist deadline, release pin, then fail post-unpin job update with NOSPACE.
+		catalog.saveErr = nil
+		var origUnpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+		unpinHook := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&origUnpin).To(
+			func(sm *SnapshotMeta, ctx context.Context, id int64) (int64, string, int, error) {
+				collID, snapName, remaining, err := origUnpin(sm, ctx, id)
+				if err == nil && snapName != "" {
+					catalog.saveErr = rpctypes.ErrNoSpace
+				}
+				return collID, snapName, remaining, err
+			}).Build()
+		m.checker.recycleJob(saved, uint64(time.Now().UnixMilli()))
+		unpinHook.UnPatch()
+
+		require.False(t, m.snapshotManager.snapshotMeta.IsPinActive(pinID))
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		// Reload both catalogs under persistent NOSPACE; job survives until conservative cutoff.
+		m.Close()
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		require.False(t, reloadedSnapshots.IsPinActive(pinID))
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, pinID, stale.record.GetPinId())
+		require.Equal(t, expectedCutoff, stale.record.GetCleanupTime())
+
+		restarted.checker.recycleJob(stale, expectedCutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		visibleAfterRestart, err := restarted.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visibleAfterRestart.GetState())
+
+		restarted.checker.recycleJob(stale, expectedCutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog.jobs)
+	})
+
+	t.Run("expired pin cannot be removed", func(t *testing.T) {
+		source := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "expired", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: 1},
+		}
+		catalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+		snapshots, err := NewSnapshotMeta(context.Background(), catalog, nil)
+		require.NoError(t, err)
+		defer snapshots.Close()
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, PinId: 7001, EndTime: 1, CleanupTime: 1000,
+		}}
+		m, meta := newSnapshotExportTestManager(t, context.Background(), newSnapshotExportCatalogFake(job), &Manager{snapshotMeta: snapshots})
+		defer m.Close()
+		save := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
+		defer save.UnPatch()
+		m.checker.recycleJob(job, 999)
+		require.Equal(t, 1, save.Times())
+		_, ok := meta.GetJob(1)
+		require.True(t, ok)
+		m.checker.recycleJob(job, 1000)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+	})
 }
 
 func TestSnapshotExportManager_Observability(t *testing.T) {
@@ -5896,648 +5956,6 @@ func TestSnapshotManager_RestoreExternalData_DeterministicMappingErrorsCreateFai
 	}
 }
 
-func TestRestoreExternalSnapshot_RejectsUnsupportedExternalSpecBeforeBroadcast(t *testing.T) {
-	ctx := context.Background()
-	unsupportedSpec := `{"extfs":{"cloud_provider":"aws","role_arn":"arn:aws:iam::1:role/snapshot"}}`
-	snapshotURI := "s3://foreign-bucket/root/snapshots/100/metadata/1.json"
-
-	broadcastCalled := false
-	sm := &Manager{}
-	_, err := sm.RestoreExternalSnapshot(
-		ctx,
-		snapshotURI,
-		"target_collection",
-		"target_db",
-		unsupportedSpec,
-		func(context.Context, string, string) (broadcaster.BroadcastAPI, error) {
-			return meta.NewMockBroadcastAPIImpl(), nil
-		},
-		func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
-			broadcastCalled = true
-			return meta.NewMockBroadcastAPIImpl(), nil
-		},
-		func(context.Context, string, string) error {
-			return nil
-		},
-		func(context.Context, int64, *snapshotstorage.SnapshotData) error {
-			return nil
-		},
-	)
-
-	require.Error(t, err)
-	assert.False(t, broadcastCalled)
-}
-
-func TestRestoreExternalSnapshot_RejectsObjectKeyBeforeLock(t *testing.T) {
-	ctx := context.Background()
-	mockReadExternal := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).
-		Return(nil, errors.New("object key reached metadata read")).Build()
-	defer mockReadExternal.UnPatch()
-
-	lockCalled := false
-	broadcastCalled := false
-	sm := &Manager{snapshotMeta: &SnapshotMeta{}}
-
-	_, err := sm.RestoreExternalSnapshot(
-		ctx,
-		"export-root/snapshots/100/metadata/1.json",
-		"target_collection",
-		"target_db",
-		"",
-		func(context.Context, string, string) (broadcaster.BroadcastAPI, error) {
-			lockCalled = true
-			return meta.NewMockBroadcastAPIImpl(), nil
-		},
-		func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
-			broadcastCalled = true
-			return meta.NewMockBroadcastAPIImpl(), nil
-		},
-		func(context.Context, string, string) error {
-			return nil
-		},
-		func(context.Context, int64, *snapshotstorage.SnapshotData) error {
-			return nil
-		},
-	)
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "complete URI")
-	assert.False(t, lockCalled)
-	assert.False(t, broadcastCalled)
-}
-
-func TestRestoreExternalSnapshot_BroadcastCarriesExternalSpec(t *testing.T) {
-	ctx := context.Background()
-	sourceCM := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	foreignSpec := `{"extfs":{"region":"us-west-2"}}`
-	snapshotURI := "s3://foreign-bucket/root/snapshots/s1/metadata/1.json"
-	snapshotData := createTestSnapshotDataForMeta()
-	snapshotData.SnapshotInfo.Name = "snapshot-1"
-	snapshotData.SnapshotInfo.CollectionId = 100
-	foreignStorageConfig := &indexpb.StorageConfig{
-		BucketName: "foreign-bucket",
-		RootPath:   "root",
-	}
-
-	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).To(
-		func(
-			_ context.Context,
-			_ *objectstorage.Config,
-			direction snapshotstorage.Direction,
-			foreignURI string,
-			externalSpec string,
-		) (*snapshotstorage.ResolvedForeignStorage, error) {
-			assert.Equal(t, snapshotstorage.DirectionRestore, direction)
-			assert.Equal(t, snapshotURI, foreignURI)
-			assert.Equal(t, foreignSpec, externalSpec)
-			return &snapshotstorage.ResolvedForeignStorage{
-				ForeignBucket:        "foreign-bucket",
-				ForeignCM:            sourceCM,
-				ForeignStorageConfig: foreignStorageConfig,
-			}, nil
-		}).Build()
-	defer mockResolve.UnPatch()
-
-	mockReadExternal := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).To(
-		func(
-			_ *SnapshotMeta,
-			_ context.Context,
-			gotCM storage.ChunkManager,
-			gotStorageConfig *indexpb.StorageConfig,
-			gotURI string,
-			includeSegments bool,
-		) (*snapshotstorage.SnapshotData, error) {
-			assert.Same(t, sourceCM, gotCM)
-			assert.Equal(t, snapshotURI, gotURI)
-			assert.True(t, includeSegments)
-			assert.Same(t, foreignStorageConfig, gotStorageConfig)
-			return snapshotData, nil
-		}).Build()
-	defer mockReadExternal.UnPatch()
-
-	mockValidateCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer mockValidateCMEK.UnPatch()
-	phase0Lock := meta.NewMockBroadcastAPIImpl()
-	mockRestoreCollection := mockey.Mock((*Manager).RestoreCollection).To(
-		func(
-			_ *Manager,
-			_ context.Context,
-			_ *snapshotstorage.SnapshotData,
-			_, _ string,
-		) (int64, error) {
-			assert.True(t, phase0Lock.CloseCalled.Load())
-			return 200, nil
-		}).Build()
-	defer mockRestoreCollection.UnPatch()
-	mockRestoreIndexes := mockey.Mock((*Manager).RestoreIndexes).Return(nil).Build()
-	defer mockRestoreIndexes.UnPatch()
-	alloc := &restoreAllocatorTarget{}
-	mockAllocID := mockey.Mock((*restoreAllocatorTarget).AllocID).Return(typeutil.UniqueID(77), nil).Build()
-	defer mockAllocID.UnPatch()
-
-	capture := &meta.CaptureBroadcastAPI{}
-	targetBroker := &restoreBrokerTarget{}
-	sm := &Manager{
-		meta:         NewRestoreAbsentTargetMeta(),
-		snapshotMeta: &SnapshotMeta{},
-		Allocator:    alloc,
-		Broker:       targetBroker,
-	}
-	streaming.SetupNoopWALForTest()
-
-	jobID, err := sm.RestoreExternalSnapshot(
-		ctx,
-		snapshotURI,
-		"target_collection",
-		"target_db",
-		foreignSpec,
-		func(context.Context, string, string) (broadcaster.BroadcastAPI, error) {
-			return phase0Lock, nil
-		},
-		func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
-			return capture, nil
-		},
-		func(context.Context, string, string) error {
-			return nil
-		},
-		func(context.Context, int64, *snapshotstorage.SnapshotData) error {
-			return nil
-		},
-	)
-	require.NoError(t, err)
-	assert.Equal(t, int64(77), jobID)
-	assert.True(t, phase0Lock.CloseCalled.Load())
-	require.NotNil(t, capture.Captured)
-
-	restoreMsg := message.MustAsBroadcastRestoreSnapshotMessageV2(capture.Captured)
-	header := restoreMsg.Header()
-	assert.Equal(t, "snapshot-1", header.GetSnapshotName())
-	assert.Equal(t, int64(200), header.GetCollectionId())
-	assert.Equal(t, int64(77), header.GetJobId())
-	assert.Equal(t, int64(100), header.GetSourceCollectionId())
-	assert.True(t, header.GetExternal())
-	assert.Equal(t, snapshotURI, header.GetSnapshotS3Location())
-	assert.Equal(t, foreignSpec, header.GetExternalSpec())
-	expectedFingerprint, err := snapshotstorage.SnapshotFingerprint(snapshotData)
-	require.NoError(t, err)
-	assert.Equal(t, expectedFingerprint, header.GetSnapshotFingerprint())
-	formattedHeader := protojson.Format(header)
-	assert.NotContains(t, formattedHeader, "secret_access_key")
-	assert.NotContains(t, formattedHeader, "credential_json")
-	assert.NotContains(t, formattedHeader, "sas")
-	assert.NotContains(t, formattedHeader, "role_arn")
-}
-
-func TestRestoreExternalSnapshot_RejectsExistingTargetUnderNameLock(t *testing.T) {
-	ctx := context.Background()
-	snapshotURI := "s3://foreign-bucket/root/snapshots/s1/metadata/1.json"
-	phase0Lock := meta.NewMockBroadcastAPIImpl()
-
-	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(
-		&snapshotstorage.ResolvedForeignStorage{
-			ForeignCM:            storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
-			ForeignStorageConfig: &indexpb.StorageConfig{BucketName: "foreign-bucket", RootPath: "root"},
-		},
-		nil,
-	).Build()
-	defer mockResolve.UnPatch()
-
-	targetBroker := &restoreBrokerTarget{}
-	mockLookupTarget := mockey.Mock((*meta.Meta).GetCollectionByName).To(
-		func(_ *meta.Meta, dbName, collectionName string) *meta.CollectionInfo {
-			assert.Equal(t, "target_db", dbName)
-			assert.Equal(t, "target_collection", collectionName)
-			assert.False(t, phase0Lock.CloseCalled.Load())
-			return &meta.CollectionInfo{ID: 200}
-		}).Build()
-	defer mockLookupTarget.UnPatch()
-
-	readCalled := false
-	mockReadExternal := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).To(
-		func(
-			_ *SnapshotMeta,
-			_ context.Context,
-			_ storage.ChunkManager,
-			_ *indexpb.StorageConfig,
-			_ string,
-			_ bool,
-		) (*snapshotstorage.SnapshotData, error) {
-			readCalled = true
-			return nil, merr.WrapErrDataIntegrityMsg("external metadata should not be read")
-		}).Build()
-	defer mockReadExternal.UnPatch()
-
-	sm := &Manager{
-		meta:         NewRestoreAbsentTargetMeta(),
-		snapshotMeta: &SnapshotMeta{},
-		Broker:       targetBroker,
-	}
-	_, err := sm.RestoreExternalSnapshot(
-		ctx,
-		snapshotURI,
-		"target_collection",
-		"target_db",
-		"",
-		func(context.Context, string, string) (broadcaster.BroadcastAPI, error) {
-			return phase0Lock, nil
-		},
-		nil,
-		nil,
-		nil,
-	)
-
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "already exists")
-	assert.False(t, readCalled)
-	assert.True(t, phase0Lock.CloseCalled.Load())
-}
-
-func TestRestoreTargetLock_KeyScope(t *testing.T) {
-	sm := &Manager{}
-	unlock := sm.lockRestoreTarget("", "target")
-	defer unlock()
-	assert.False(t, sm.restoreTargetLock.TryLock(restoreTarget{dbName: util.DefaultDBName, collectionName: "target"}))
-	for _, key := range []restoreTarget{
-		{dbName: "other_db", collectionName: "target"},
-		{dbName: util.DefaultDBName, collectionName: "other_target"},
-	} {
-		require.True(t, sm.restoreTargetLock.TryLock(key))
-		sm.restoreTargetLock.Unlock(key)
-	}
-}
-
-func TestRestoreSnapshot_AdmissionFailureReleasesLocks(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		absent    bool
-		dbMissing bool
-		lockErr   error
-		pinErr    error
-		want      error
-	}{
-		{name: "existing target", want: merr.ErrParameterInvalid},
-		{name: "database missing", dbMissing: true, want: merr.ErrDatabaseNotFound},
-		{name: "phase zero lock failure", lockErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
-		{name: "pin failure", absent: true, pinErr: merr.ErrSnapshotNotFound, want: merr.ErrSnapshotNotFound},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			closed := 0
-			m := meta.NewMetaWithDatabases()
-			if !tc.dbMissing {
-				m = meta.NewMetaWithDatabases(&metacache.DatabaseInfo{Name: "default"})
-			}
-			mLookup := mockey.Mock((*meta.Meta).GetCollectionByName).To(
-				func(*meta.Meta, string, string) *meta.CollectionInfo {
-					assert.Zero(t, closed, "admission must hold the phase zero lock")
-					if tc.absent {
-						return nil
-					}
-					return &meta.CollectionInfo{ID: 200}
-				}).Build()
-			defer mLookup.UnPatch()
-			mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(0), 0, tc.pinErr).Build()
-			defer mPin.UnPatch()
-			sm := &Manager{Broker: &restoreBrokerTarget{}, meta: m, snapshotMeta: &SnapshotMeta{}}
-			jobID, err := sm.RestoreSnapshot(context.Background(), 100, "snap", "target", "default",
-				func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
-					if tc.lockErr != nil {
-						return nil, tc.lockErr
-					}
-					return &mockBroadcastAPI{closeFn: func() { closed++ }}, nil
-				}, nil, nil, nil)
-			require.ErrorIs(t, err, tc.want)
-			assert.Zero(t, jobID)
-			if tc.lockErr == nil {
-				assert.Equal(t, 1, closed)
-			}
-			if tc.pinErr == nil {
-				assert.Zero(t, mPin.Times())
-			}
-			key := restoreTarget{dbName: "default", collectionName: "target"}
-			require.True(t, sm.restoreTargetLock.TryLock(key), "failure must release the target lock")
-			sm.restoreTargetLock.Unlock(key)
-		})
-	}
-}
-
-// Exercise the real admission and submission path, including both entry points.
-// The first submission (or rollback) is held open while the second request runs.
-func TestRestoreSnapshot_ConcurrentTargetAdmission(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		firstExternal    bool
-		secondExternal   bool
-		secondDB         string
-		secondCollection string
-		rollback         bool
-		ackTimeout       bool
-	}{
-		{name: "internal internal"},
-		{name: "internal external", secondExternal: true},
-		{name: "external internal", firstExternal: true},
-		{name: "external external", firstExternal: true, secondExternal: true},
-		{name: "different database", secondDB: "other_db"},
-		{name: "different collection", secondCollection: "other_target"},
-		{name: "retry after rollback", rollback: true},
-		{name: "registered broadcast survives ack timeout", ackTimeout: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			var mu sync.Mutex
-			targets := make(map[restoreTarget]int64)
-			var creates, jobs, broadcasts, pins, unpins atomic.Int32
-			var phase0Calls atomic.Int32
-			snapshotData := createTestSnapshotDataForMeta()
-			firstBlocked := make(chan struct{})
-			releaseFirst := make(chan struct{})
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
-			defer release()
-			blockFirst := func() {
-				close(firstBlocked)
-				select {
-				case <-releaseFirst:
-				case <-ctx.Done():
-				}
-			}
-			mLookup := mockey.Mock((*meta.Meta).GetCollectionByName).To(
-				func(_ *meta.Meta, db, coll string) *meta.CollectionInfo {
-					mu.Lock()
-					defer mu.Unlock()
-					if id, ok := targets[restoreTarget{dbName: db, collectionName: coll}]; ok {
-						return &meta.CollectionInfo{ID: id}
-					}
-					return nil
-				}).Build()
-			defer mLookup.UnPatch()
-			mCreate := mockey.Mock((*Manager).RestoreCollection).To(
-				func(_ *Manager, _ context.Context, _ *snapshotstorage.SnapshotData, coll, db string) (int64, error) {
-					id := int64(creates.Add(1))
-					mu.Lock()
-					targets[restoreTarget{dbName: db, collectionName: coll}] = id
-					mu.Unlock()
-					return id, nil
-				}).Build()
-			defer mCreate.UnPatch()
-			mIndexes := mockey.Mock((*Manager).RestoreIndexes).To(
-				func(_ *Manager, _ context.Context, _ *snapshotstorage.SnapshotData, id int64, _ StartBroadcasterFunc, _ string) error {
-					if tc.rollback && id == 1 {
-						return merr.ErrServiceUnavailable
-					}
-					return nil
-				}).Build()
-			defer mIndexes.UnPatch()
-			mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).To(
-				func(*SnapshotMeta, context.Context, int64, string, int64) (int64, int, error) {
-					return int64(pins.Add(1)), 1, nil
-				}).Build()
-			defer mPin.UnPatch()
-			mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-				func(*SnapshotMeta, context.Context, int64) (int64, string, int, error) {
-					unpins.Add(1)
-					return 0, "", 0, nil
-				}).Build()
-			defer mUnpin.UnPatch()
-			mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(snapshotData, nil).Build()
-			defer mRead.UnPatch()
-			mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-			defer mCMEK.UnPatch()
-			mResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build()
-			defer mResolve.UnPatch()
-			mReadExternal := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).Return(snapshotData, nil).Build()
-			defer mReadExternal.UnPatch()
-			mAlloc := mockey.Mock((*restoreAllocatorTarget).AllocID).To(
-				func(*restoreAllocatorTarget, context.Context) (int64, error) { return int64(jobs.Add(1)), nil }).Build()
-			defer mAlloc.UnPatch()
-			oldWAL := streaming.WAL()
-			mControl := mockey.Mock((*restoreWALAccesserTarget).ControlChannel).Return("control_channel").Build()
-			defer mControl.UnPatch()
-			streaming.SetWALForTest(&restoreWALAccesserTarget{})
-			defer streaming.SetWALForTest(oldWAL)
-			sm := &Manager{
-				Broker: &restoreBrokerTarget{}, meta: NewRestoreAbsentTargetMeta(),
-				Allocator: &restoreAllocatorTarget{}, snapshotMeta: &SnapshotMeta{},
-			}
-			startPhase0 := func() (broadcaster.BroadcastAPI, error) {
-				phase0Calls.Add(1)
-				return &mockBroadcastAPI{closeFn: func() {}}, nil
-			}
-			startBroadcast := func(_ context.Context, id int64, _ string) (broadcaster.BroadcastAPI, error) {
-				api := &mockBroadcastAPI{closeFn: func() {}, broadcastFn: func() {
-					broadcasts.Add(1)
-					if id == 1 {
-						blockFirst()
-					}
-				}}
-				if tc.ackTimeout && id == 1 {
-					api.broadcastErr = context.DeadlineExceeded
-				}
-				return api, nil
-			}
-			rollback := func(_ context.Context, db, coll string) error {
-				blockFirst()
-				mu.Lock()
-				delete(targets, restoreTarget{dbName: db, collectionName: coll})
-				mu.Unlock()
-				return nil
-			}
-			validate := func(context.Context, int64, *snapshotstorage.SnapshotData) error { return nil }
-			type result struct {
-				id  int64
-				err error
-			}
-			call := func(external bool, db, coll string) result {
-				if external {
-					id, err := sm.RestoreExternalSnapshot(ctx, "s3://bucket/snapshot.json", coll, db, "",
-						func(context.Context, string, string) (broadcaster.BroadcastAPI, error) { return startPhase0() }, startBroadcast, rollback, validate)
-					return result{id, err}
-				}
-				id, err := sm.RestoreSnapshot(ctx, 100, "snap", coll, db,
-					func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
-						return startPhase0()
-					}, startBroadcast, rollback, validate)
-				return result{id, err}
-			}
-			await := func(ch <-chan result) result {
-				select {
-				case r := <-ch:
-					return r
-				case <-ctx.Done():
-					t.Fatal("restore did not finish")
-					return result{}
-				}
-			}
-			var workers sync.WaitGroup
-			defer func() {
-				cancel()
-				release()
-				workers.Wait()
-			}()
-			first := make(chan result, 1)
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				first <- call(tc.firstExternal, "default", "target")
-			}()
-			select {
-			case <-firstBlocked:
-			case <-ctx.Done():
-				t.Fatal("first restore did not reach submission or rollback")
-			}
-			db, coll := "default", "target"
-			if tc.secondDB != "" {
-				db = tc.secondDB
-			}
-			if tc.secondCollection != "" {
-				coll = tc.secondCollection
-			}
-			independent := db != "default" || coll != "target"
-			second := make(chan result, 1)
-			started := make(chan struct{})
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				close(started)
-				second <- call(tc.secondExternal, db, coll)
-			}()
-			<-started
-			var secondResult result
-			if independent {
-				secondResult = await(second)
-				require.NoError(t, secondResult.err, "different targets must progress while the first is blocked")
-			} else {
-				select {
-				case <-second:
-					t.Fatal("same-target restore returned before the first released its lock")
-				case <-time.After(100 * time.Millisecond):
-				}
-				assert.Equal(t, int32(1), phase0Calls.Load(), "second request must wait outside Phase 0")
-			}
-			release()
-			firstResult := await(first)
-			if !independent {
-				secondResult = await(second)
-			}
-			if tc.rollback {
-				require.ErrorIs(t, firstResult.err, merr.ErrServiceUnavailable)
-				require.NoError(t, secondResult.err)
-				assert.Equal(t, int32(1), unpins.Load())
-			} else {
-				require.NoError(t, firstResult.err)
-				assert.NotZero(t, firstResult.id)
-				assert.Zero(t, unpins.Load())
-				if !independent {
-					require.ErrorIs(t, secondResult.err, merr.ErrParameterInvalid)
-					assert.Zero(t, secondResult.id)
-				}
-			}
-			wantJobs := int32(1)
-			if independent {
-				wantJobs = 2
-			}
-			assert.Equal(t, wantJobs, jobs.Load())
-			assert.Equal(t, wantJobs, broadcasts.Load())
-			wantCreates := wantJobs
-			if tc.rollback {
-				wantCreates++
-			}
-			assert.Equal(t, wantCreates, creates.Load())
-			wantPins := int32(0)
-			if !tc.firstExternal {
-				wantPins++
-			}
-			if (independent || tc.rollback) && !tc.secondExternal {
-				wantPins++
-			}
-			assert.Equal(t, wantPins, pins.Load(), "rejected requests must not pin the source")
-		})
-	}
-}
-
-func TestRestoreExternalSnapshot_SerializesSameTarget(t *testing.T) {
-	ctx := context.Background()
-	snapshotURI := "s3://foreign-bucket/root/snapshots/s1/metadata/1.json"
-	snapshotData := createTestSnapshotDataForMeta()
-	foreignCM := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	firstResolveEntered := make(chan struct{})
-	releaseFirstResolve := make(chan struct{})
-	secondResolveEntered := make(chan struct{}, 1)
-	var resolveCalls atomic.Int32
-
-	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).To(
-		func(
-			_ context.Context,
-			_ *objectstorage.Config,
-			_ snapshotstorage.Direction,
-			_ string,
-			_ string,
-		) (*snapshotstorage.ResolvedForeignStorage, error) {
-			if resolveCalls.Add(1) == 1 {
-				close(firstResolveEntered)
-				<-releaseFirstResolve
-			} else {
-				secondResolveEntered <- struct{}{}
-			}
-			return &snapshotstorage.ResolvedForeignStorage{
-				ForeignCM:            foreignCM,
-				ForeignStorageConfig: &indexpb.StorageConfig{BucketName: "foreign-bucket", RootPath: "root"},
-			}, nil
-		}).Build()
-	defer mockResolve.UnPatch()
-
-	mockValidateTarget := mockey.Mock((*Manager).validateRestoreTargetAbsent).Return(nil).Build()
-	defer mockValidateTarget.UnPatch()
-	mockReadExternal := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).
-		Return(snapshotData, nil).Build()
-	defer mockReadExternal.UnPatch()
-	mockValidateCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer mockValidateCMEK.UnPatch()
-	mockFinishRestore := mockey.Mock((*Manager).finishRestoreSnapshot).Return(int64(77), nil).Build()
-	defer mockFinishRestore.UnPatch()
-
-	sm := &Manager{snapshotMeta: &SnapshotMeta{}}
-	callRestore := func() error {
-		_, err := sm.RestoreExternalSnapshot(
-			ctx,
-			snapshotURI,
-			"target_collection",
-			"target_db",
-			"",
-			func(context.Context, string, string) (broadcaster.BroadcastAPI, error) {
-				return meta.NewMockBroadcastAPIImpl(), nil
-			},
-			nil,
-			nil,
-			nil,
-		)
-		return err
-	}
-
-	firstResult := make(chan error, 1)
-	go func() { firstResult <- callRestore() }()
-	<-firstResolveEntered
-
-	secondResult := make(chan error, 1)
-	secondStarted := make(chan struct{})
-	go func() {
-		close(secondStarted)
-		secondResult <- callRestore()
-	}()
-	<-secondStarted
-	select {
-	case <-secondResolveEntered:
-		require.FailNow(t, "second restore reached storage resolution before the first restore completed")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	close(releaseFirstResolve)
-	require.NoError(t, <-firstResult)
-	require.NoError(t, <-secondResult)
-	assert.Equal(t, int32(2), resolveCalls.Load())
-}
-
 // --- Test getDBCollectionIDs ---
 
 func TestSnapshotManager_getDBCollectionIDs(t *testing.T) {
@@ -6652,149 +6070,106 @@ func TestSnapshotManager_UnpinSnapshotData_Error(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestRestoreSnapshot_PinOwnershipOnFailure(t *testing.T) {
+func TestRestoreSnapshot_CMEKAdmission(t *testing.T) {
+	t.Run("local", func(t *testing.T) { testRestoreSnapshotCMEKAdmission(t, true) })
+	t.Run("external", func(t *testing.T) { testRestoreSnapshotCMEKAdmission(t, false) })
+}
+
+func testRestoreSnapshotCMEKAdmission(t *testing.T, local bool) {
+	t.Helper()
+	ez := func(values ...string) []*commonpb.KeyValuePair {
+		var props []*commonpb.KeyValuePair
+		for _, value := range values {
+			props = append(props, &commonpb.KeyValuePair{Key: common.EncryptionEzIDKey, Value: value})
+		}
+		return props
+	}
+	encryptedDB := append(ez("17"), &commonpb.KeyValuePair{Key: common.EncryptionRootKeyKey, Value: "root"})
 	for _, tc := range []struct {
-		name     string
-		cmekErr  error
-		unpinErr error
-		jobID    int64
+		name                             string
+		schema, collection, db           []*commonpb.KeyValuePair
+		missingCollection, missingSchema bool
+		want                             error
 	}{
-		{name: "cleanup updates source pin gauge"},
-		{name: "cleanup error preserves original error", unpinErr: merr.ErrServiceUnavailable},
-		{name: "CMEK failure releases source pin", cmekErr: merr.ErrParameterInvalid},
-		{name: "registered job retains source pin", jobID: 77},
+		{name: "missing collection", missingCollection: true, want: merr.ErrParameterInvalid},
+		{name: "missing schema", missingSchema: true, want: merr.ErrParameterInvalid},
+		{name: "plain", collection: []*commonpb.KeyValuePair{{Key: "other", Value: "1"}}},
+		{name: "plain to encrypted", db: encryptedDB, want: merr.ErrParameterInvalid},
+		{name: "same zone", schema: ez("17"), db: encryptedDB, want: merr.ErrOperationNotSupported},
+		{name: "mirrored ID", schema: ez("17"), collection: ez("17"), db: encryptedDB, want: merr.ErrOperationNotSupported},
+		{name: "different zone", schema: ez("18"), db: encryptedDB, want: merr.ErrOperationNotSupported},
+		{name: "encrypted to plain", schema: ez("17"), want: merr.ErrOperationNotSupported},
+		{name: "collection only", collection: ez("17"), want: merr.ErrOperationNotSupported},
+		{name: "empty", schema: ez(""), want: merr.ErrParameterInvalid},
+		{name: "non-numeric", collection: ez("abc"), want: merr.ErrParameterInvalid},
+		{name: "zero", schema: ez("0"), want: merr.ErrParameterInvalid},
+		{name: "leading plus", schema: ez("+17"), want: merr.ErrParameterInvalid},
+		{name: "negative", collection: ez("-1"), want: merr.ErrParameterInvalid},
+		{name: "overflow", schema: ez("9223372036854775808"), want: merr.ErrParameterInvalid},
+		{name: "duplicate schema", schema: ez("17", "17"), want: merr.ErrParameterInvalid},
+		{name: "duplicate collection", collection: ez("17", "18"), want: merr.ErrParameterInvalid},
+		{name: "conflict", schema: ez("17"), collection: ez("18"), want: merr.ErrParameterInvalid},
+		{name: "malformed mirror", schema: ez("17"), collection: ez(""), want: merr.ErrParameterInvalid},
+		{name: "orphan key", collection: []*commonpb.KeyValuePair{{Key: common.EncryptionRootKeyKey, Value: "root"}}, want: merr.ErrParameterInvalid},
+		{name: "conflicting flag", schema: ez("17"), collection: []*commonpb.KeyValuePair{{Key: common.EncryptionEnabledKey, Value: "false"}}, want: merr.ErrParameterInvalid},
+		{name: "unexpected cipher key", schema: []*commonpb.KeyValuePair{{Key: "cipher.unknown", Value: "1"}}, want: merr.ErrParameterInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(42), 1, nil).Build()
-			defer mPin.UnPatch()
-			mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Return(int64(100), "snap", 0, tc.unpinErr).Build()
-			defer mUnpin.UnPatch()
-			mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(createTestSnapshotDataForMeta(), nil).Build()
-			defer mRead.UnPatch()
-			mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(tc.cmekErr).Build()
-			defer mCMEK.UnPatch()
-			// Exercise the orchestrator's ownership contract when its submission
-			// dependency reports a job ID alongside an error.
-			mFinish := mockey.Mock((*Manager).finishRestoreSnapshot).Return(tc.jobID, merr.ErrServiceInternal).Build()
-			defer mFinish.UnPatch()
-			sm := &Manager{Broker: &restoreBrokerTarget{}, meta: NewRestoreAbsentTargetMeta(), snapshotMeta: &SnapshotMeta{}}
-			_, err := sm.RestoreSnapshot(context.Background(), 100, "snap", "target", "default",
-				func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
-					return &mockBroadcastAPI{closeFn: func() {}}, nil
-				}, nil, nil, nil)
-			if tc.cmekErr != nil {
-				require.ErrorIs(t, err, tc.cmekErr)
-				assert.Zero(t, mFinish.Times())
-			} else {
-				require.ErrorIs(t, err, merr.ErrServiceInternal)
-			}
-			if tc.jobID != 0 {
-				assert.Zero(t, mUnpin.Times())
-			} else {
-				assert.Equal(t, 1, mUnpin.Times())
-			}
-			key := restoreTarget{dbName: "default", collectionName: "target"}
-			require.True(t, sm.restoreTargetLock.TryLock(key))
-			sm.restoreTargetLock.Unlock(key)
-		})
-	}
-}
-
-func TestRestoreExternalSnapshot_PreparationFailuresReleaseLocks(t *testing.T) {
-	for _, stage := range []string{"empty URI", "phase zero lock", "snapshot read", "CMEK", "nameless snapshot"} {
-		t.Run(stage, func(t *testing.T) {
-			uri := "s3://bucket/snapshot.json"
-			if stage == "empty URI" {
-				uri = ""
-			}
 			data := createTestSnapshotDataForMeta()
-			if stage == "nameless snapshot" {
-				data.SnapshotInfo.Name = ""
+			data.Collection.Schema.Properties = tc.schema
+			data.Collection.Properties = tc.collection
+			if tc.missingSchema {
+				data.Collection.Schema = nil
 			}
-			mResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build()
-			defer mResolve.UnPatch()
-			var readErr, cmekErr error
-			if stage == "snapshot read" {
-				readErr = merr.ErrDataIntegrity
+			if tc.missingCollection {
+				data.Collection = nil
 			}
-			if stage == "CMEK" {
-				cmekErr = merr.ErrParameterInvalid
+			restorer := &rootcoord.Core{}
+			defer mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(nil).Build().UnPatch()
+			sm := &Manager{
+				meta:                 meta.NewMetaWithDatabases(&metacache.DatabaseInfo{Name: "db", Properties: tc.db}),
+				snapshotMeta:         &SnapshotMeta{},
+				CollectionRestorer:   restorer,
+				IsReplicatingCluster: func(context.Context) (bool, error) { return false, nil },
 			}
-			mRead := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).Return(data, readErr).Build()
-			defer mRead.UnPatch()
-			mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(cmekErr).Build()
-			defer mCMEK.UnPatch()
+			broadcastRestore := mockey.Mock((*Manager).broadcastRestoreCollection).Return(int64(77), nil).Build()
+			defer broadcastRestore.UnPatch()
 			closed := 0
-			mFinish := mockey.Mock((*Manager).finishRestoreSnapshot).To(
-				func(_ *Manager, _ context.Context, _ *mlog.Logger, _ *snapshotstorage.SnapshotData,
-					name string, _ int64, _, _ string, _ int64, _ bool, _, _ string,
-					_ *indexpb.StorageConfig,
-					_ StartBroadcasterFunc, _ RollbackFunc, _ ValidateResourcesFunc,
-				) (int64, error) {
-					assert.Equal(t, uri, name)
-					assert.Equal(t, 1, closed, "DDL lock must be released before collection creation")
-					return 77, nil
-				}).Build()
-			defer mFinish.UnPatch()
-			sm := &Manager{Broker: &restoreBrokerTarget{}, meta: NewRestoreAbsentTargetMeta(), snapshotMeta: &SnapshotMeta{}}
-			id, err := sm.RestoreExternalSnapshot(context.Background(), uri, "target", "default", "",
-				func(context.Context, string, string) (broadcaster.BroadcastAPI, error) {
-					if stage == "phase zero lock" {
-						return nil, merr.ErrServiceUnavailable
-					}
-					return &mockBroadcastAPI{closeFn: func() { closed++ }}, nil
-				}, nil, nil, nil)
-			switch stage {
-			case "nameless snapshot":
-				require.NoError(t, err)
-				assert.Equal(t, int64(77), id)
-			case "empty URI", "CMEK":
-				require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			case "phase zero lock":
-				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-			case "snapshot read":
-				require.ErrorIs(t, err, merr.ErrDataIntegrity)
-			}
-			if stage != "empty URI" {
-				key := restoreTarget{dbName: "default", collectionName: "target"}
-				require.True(t, sm.restoreTargetLock.TryLock(key))
-				sm.restoreTargetLock.Unlock(key)
-			}
-			if stage != "empty URI" && stage != "phase zero lock" {
-				assert.Equal(t, 1, closed)
-			}
-		})
-	}
-}
-
-func TestSnapshotManager_ValidateRestoreTargetAbsent(t *testing.T) {
-	tests := []struct {
-		name    string
-		db      string
-		coll    string
-		wantErr error
-	}{
-		{"absent", "db1", "new", nil},
-		{"existing name", "db1", "taken", merr.ErrParameterInvalid},
-		{"database missing", "db2", "new", merr.ErrDatabaseNotFound},
-		// RootCoord accepts the name of a collection that is being dropped.
-		{"dropping collection's name", "db1", "dropping", nil},
-	}
-	m := meta.NewMetaWithDatabases(&metacache.DatabaseInfo{Name: "db1"})
-	m.AddCollection(&meta.CollectionInfo{ID: 1, DatabaseName: "db1", Schema: &schemapb.CollectionSchema{Name: "taken"}})
-	m.AddCollection(&meta.CollectionInfo{
-		ID: 2, DatabaseName: "db1", Schema: &schemapb.CollectionSchema{Name: "dropping"},
-		State: etcdpb.CollectionState_CollectionDropping,
-	})
-	sm := &Manager{meta: m}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			err := sm.validateRestoreTargetAbsent(context.Background(), tc.db, tc.coll)
-			if tc.wantErr == nil {
-				assert.NoError(t, err)
+			phase0 := &meta.CaptureBroadcastAPI{}
+			defer mockey.Mock((*meta.CaptureBroadcastAPI).Close).To(func(*meta.CaptureBroadcastAPI) {
+				closed++
+			}).Build().UnPatch()
+			ctx := context.Background()
+			var jobID int64
+			var err error
+			if local {
+				defer mockey.Mock((*SnapshotMeta).GetSnapshot).Return(cloneSnapshotInfo(data.SnapshotInfo), nil).Build().UnPatch()
+				defer mockey.Mock((*SnapshotMeta).ReadSnapshotDataByID).Return(data, nil).Build().UnPatch()
+				jobID, err = sm.RestoreSnapshot(ctx, 100, "snap", "target", "db",
+					func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
+						return phase0, nil
+					}, nil, nil, nil)
 			} else {
-				assert.ErrorIs(t, err, tc.wantErr)
+				defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build().UnPatch()
+				defer mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).Return(data, nil).Build().UnPatch()
+				jobID, err = sm.RestoreExternalSnapshot(ctx, "s3://bucket/snapshot.json", "target", "db", "",
+					func(context.Context, string, string) (broadcaster.BroadcastAPI, error) { return phase0, nil },
+					nil, nil, nil)
 			}
+			require.Equal(t, 1, closed)
+			if tc.want == nil {
+				require.NoError(t, err)
+				require.Equal(t, int64(77), jobID)
+				require.Equal(t, 1, broadcastRestore.Times())
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == merr.ErrOperationNotSupported {
+				require.ErrorContains(t, err, "bulk import")
+				require.ErrorContains(t, err, "source_type=snapshot")
+			}
+			require.Zero(t, jobID)
+			require.Zero(t, broadcastRestore.Times())
 		})
 	}
 }
@@ -8523,6 +7898,19 @@ func (s *snapshotExportTestScheduler) RemoveTask(id int64) {
 	}
 }
 
+func TestSnapshotExportInspector_WakeCleanup(t *testing.T) {
+	var inspector *snapshotExportInspector
+	inspector.WakeCleanup()
+	inspector = &snapshotExportInspector{}
+	inspector.WakeCleanup()
+
+	m, _ := newSnapshotExportWorkerTestManager(t, newSnapshotExportCatalogFake())
+	m.inspector.WakeCleanup()
+	m.inspector.WakeCleanup()
+	require.Len(t, m.inspector.cleanupWakeCh, 1)
+	require.Empty(t, m.inspector.wakeCh)
+}
+
 func TestSnapshotExportInspector_CleanupWithoutSlots(t *testing.T) {
 	req, _ := snapshotRangeTaskFixture(1)
 	job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 1, PinId: 99, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, CopyPlanComplete: true, CopyRequest: req}, copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}, {TaskId: 3, NodeId: 10, SegmentStart: 1, SegmentEnd: 2}}}
@@ -8991,4 +8379,194 @@ func TestSnapshotManager_RestoreData_LegacyFingerprintPreservedForReload(t *test
 	matched, err := snapshotstorage.VerifySnapshotFingerprint(original, capturedFingerprint)
 	require.NoError(t, err)
 	assert.True(t, matched)
+}
+
+func TestSnapshotManager_RestoreExternalData_PermanentReadErrorRedactsJobLogsAndPreservesCreatesCollection(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug", Format: "json"})
+
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	// A byte limit in the middle of a multibyte path used to make the
+	// failed job impossible to marshal in the restore callback.
+	longPath := strings.Repeat("路径/", 200)
+	rawErr := merr.WrapErrIoPermissionDenied(
+		longPath+"metadata/1.json",
+		errors.New("S3 403 InvalidAccessKeyId access_key_id="+secretKey+" access_key_value="+secretVal),
+	)
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, rawErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	var captured *datapb.CopySegmentJob
+	mockGetJob := mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build()
+	defer mockGetJob.UnPatch()
+	mockAddJob := mockey.Mock((*copysegment.Meta).AddJob).To(
+		func(_ *copysegment.Meta, _ context.Context, job copysegment.CopySegmentJob) error {
+			captured = job.(*copysegment.Job).CopySegmentJob
+			return nil
+		}).Build()
+	defer mockAddJob.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+
+	jobID, err := sm.restoreData(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		200,
+		701,
+		0,
+		true,
+		externalSpec,
+		"",
+		&restorePublication{createsCollection: true},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, int64(701), jobID)
+	require.NotNil(t, captured)
+	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, captured.GetState())
+	assert.True(t, captured.GetCreatesCollection())
+	assert.NotContains(t, captured.GetReason(), secretKey)
+	assert.NotContains(t, captured.GetReason(), secretVal)
+	assert.Contains(t, captured.GetReason(), "<redacted>")
+	require.Contains(t, captured.GetReason(), longPath)
+	_, err = proto.Marshal(captured)
+	require.NoError(t, err)
+
+	info := sm.buildRestoreInfo(&copysegment.Job{CopySegmentJob: captured})
+	assert.NotContains(t, info.GetReason(), secretKey)
+	assert.NotContains(t, info.GetReason(), secretVal)
+
+	logs := sink.String()
+	assert.Contains(t, logs, `"error":"failed to read external snapshot data`)
+	assert.NotContains(t, logs, `"reason":`)
+	assert.NotContains(t, logs, secretKey)
+	assert.NotContains(t, logs, secretVal)
+}
+
+func TestSnapshotManager_RestoreExternalData_TransientReadErrorRedactsChainAndLogs(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	transientErr := merr.WrapErrIoTooManyRequests("s3://bucket/path", errors.New("503 timeout access_key_id="+secretKey+" access_key_value="+secretVal))
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, transientErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	mockGetJob := mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build()
+	defer mockGetJob.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+
+	jobID, err := sm.RestoreExternalData(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		200,
+		702,
+		externalSpec,
+		"",
+	)
+	require.Error(t, err)
+	assert.Zero(t, jobID)
+	assert.True(t, errors.Is(err, merr.ErrIoTooManyRequests))
+	assert.Equal(t, merr.Code(merr.ErrIoTooManyRequests), merr.Code(err))
+	assert.True(t, merr.IsRetryableErr(err))
+
+	wrappedForAck := merr.Wrap(err, "ack callback failed")
+	mlog.Warn(t.Context(), "ack callback retry", mlog.Err(wrappedForAck))
+
+	status := merr.Status(wrappedForAck)
+	for _, surface := range []string{
+		err.Error(),
+		fmt.Sprintf("%+v", err),
+		errors.Cause(err).Error(),
+		wrappedForAck.Error(),
+		fmt.Sprintf("%+v", wrappedForAck),
+		status.GetReason(),
+		status.GetDetail(),
+		sink.String(),
+	} {
+		assert.NotContains(t, surface, secretKey)
+		assert.NotContains(t, surface, secretVal)
+	}
+	assert.Contains(t, err.Error(), "<redacted>")
+}
+
+func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "preflight-access-id"
+	secretVal := "preflight-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	rawErr := merr.WrapErrIoPermissionDenied("root/snapshots/100/metadata/1.json", errors.New("403 ak="+secretKey+" sk="+secretVal))
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, rawErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:         &SnapshotMeta{},
+		CollectionRestorer:   &rootcoord.Core{},
+		IsReplicatingCluster: func(context.Context) (bool, error) { return false, nil },
+	}
+	mockAbsent := mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(nil).Build()
+	defer mockAbsent.UnPatch()
+
+	_, err := sm.RestoreExternalSnapshot(
+		context.Background(),
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		"target_coll",
+		"default",
+		externalSpec,
+		func(_ context.Context, _, _ string) (broadcaster.BroadcastAPI, error) {
+			return &meta.CaptureBroadcastAPI{}, nil
+		},
+		nil,
+		nil,
+		nil,
+	)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, merr.ErrIoPermissionDenied))
+	for _, surface := range []string{
+		err.Error(),
+		fmt.Sprintf("%+v", merr.Wrap(err, "rpc failed")),
+		merr.Status(err).GetReason(),
+		sink.String(),
+	} {
+		assert.NotContains(t, surface, secretKey)
+		assert.NotContains(t, surface, secretVal)
+	}
+	assert.Contains(t, err.Error(), "<redacted>")
 }

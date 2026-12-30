@@ -189,15 +189,15 @@ synchronously:
 CommitBackfillResult
   health check
   loadBackfillResult
+  GetCollectionOrNotFound + result.checkSchemaVersion (fast-fail)
   classifyBackfillSegments
     V2       -> UpdateSegmentColumnGroupsOperator
     V3 delta -> SegmentManifestCommit{ ManifestMutationCommitUpdates, Updates: opsToManifestUpdates }
     V3 legacy-> SegmentManifestCommit{ ManifestMutationNoop,
                  ManifestPath: Marshal(base, Version),
                  ExpectedManifest: Marshal(base, SourceVersion) }
-  describe collection + checkBackfillSchemaVersion (fast-fail)
   for each batch:
-    checkBackfillSchemaVersion (re-check; narrows the DDL window)
+    recheckBackfillSchemaVersion (re-read the collection and call result.checkSchemaVersion)
     V2 batch  -> meta.UpdateSegmentsInfo(operators...)
     V3 batch  -> meta.CommitSegmentManifests(commits...)
     record per-segment status
@@ -385,8 +385,10 @@ which cluster commits first.
 ## Reporting statistics for a V3 delta
 
 A writer can set `statsContractVersion` to `1` at the result root together
-with the positive collection `schemaVersion`. Every segment in that result
-must contain `ops`, its full `rowCount`, and a `writeStats` object. For
+with the snapshot's explicit, non-negative `schemaVersion`. DataCoord checks
+it against the live schema before each commit batch, including version zero
+for a new collection. Every segment in that result must contain `ops`,
+its full `rowCount`, and a `writeStats` object. For
 example, a writer adding field 105 to a 100,000-row segment read at manifest
 revision 7 would include this object in the segment entry.
 

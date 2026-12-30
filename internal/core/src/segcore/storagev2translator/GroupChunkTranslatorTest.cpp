@@ -54,7 +54,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -174,7 +174,6 @@ class GroupChunkTranslatorTest : public ::testing::TestWithParam<bool> {
             schema_->get_field_ids().size(),
             proto::common::LoadPriority::LOW,
             "disable",
-            MmapChunkWritebackMode::Disabled,
             /* force_one_row_group_per_cell */ true);
     }
 };
@@ -316,7 +315,7 @@ TEST_P(GroupChunkTranslatorTest,
         std::vector<std::string> files;
         auto translator = MakeFooterReuseTranslator(fs, files);
         OpContext ctx;
-        ctx.runtime_load_priority = priority;
+        ctx.runtime_load_priority = ToLoadSchedulingPriority(priority);
         folly::CPUThreadPoolExecutor executor(1);
         std::promise<std::string> opened;
         auto opened_future = opened.get_future();
@@ -439,8 +438,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
             true,
             schema_->get_field_ids().size(),
             milvus::proto::common::LoadPriority::LOW,
-            /* warmup_policy */ "",
-            MmapChunkWritebackMode::Disabled);
+            /* warmup_policy */ "");
     };
     auto translator = make_translator();
     milvus::storage::SetLoadAsyncReadEnabled(true);
@@ -449,8 +447,8 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     milvus::storage::SetLoadAsyncReadEnabled(false);
 
     auto memory_group =
-        milvus::storage::LoadMemoryOverheadController::GetInstance()
-            .GetOrCreate();
+        milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+            .GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots());
     ASSERT_TRUE(translator->meta()->loading_overhead_config.has_value());
     ASSERT_TRUE(
         translator->meta()->loading_overhead_config->memory.has_value());
@@ -465,9 +463,11 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     if (use_mmap) {
         ASSERT_TRUE(
             translator->meta()->loading_overhead_config->file.has_value());
-        EXPECT_EQ(translator->meta()->loading_overhead_config->file->group,
-                  milvus::storage::LoadFileOverheadController::GetInstance()
-                      .GetOrCreate());
+        EXPECT_EQ(
+            translator->meta()->loading_overhead_config->file->group,
+            milvus::cachinglayer::LoadFileOverheadController::GetInstance()
+                .GetOrCreate(
+                    milvus::storage::InitialLoadOverheadExecutorSlots()));
         ASSERT_TRUE(
             translator->meta()
                 ->loading_overhead_config->file->max_runtime_unit.has_value());
@@ -669,7 +669,6 @@ TEST_P(GroupChunkTranslatorTest, TestMultipleFiles) {
         schema_->get_field_ids().size(),
         milvus::proto::common::LoadPriority::LOW,
         /* warmup_policy */ "",
-        MmapChunkWritebackMode::Disabled,
         /* force_one_row_group_per_cell */ false);
 
     // Test total number of cells across all files
@@ -834,7 +833,6 @@ TEST_P(GroupChunkTranslatorTest,
             schema_->get_field_ids().size(),
             milvus::proto::common::LoadPriority::LOW,
             /* warmup_policy */ "",
-            MmapChunkWritebackMode::Disabled,
             /* force_one_row_group_per_cell */ true,
             std::move(metrics_by_field));
         return std::make_pair(std::move(translator), total_row_groups);

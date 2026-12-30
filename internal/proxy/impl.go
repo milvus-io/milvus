@@ -49,6 +49,8 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -58,6 +60,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
@@ -2556,11 +2559,6 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	if err := it.WaitToFinish(); err != nil {
 		mlog.Warn(context.TODO(), "Failed to execute insert task in task scheduler",
 			mlog.Err(err))
-		// Not every error case changes the status internally
-		// change status there to handle it
-		if it.Result().GetStatus().GetErrorCode() == commonpb.ErrorCode_Success {
-			it.Result().Status = merr.Status(err)
-		}
 
 		numRows := request.NumRows
 		errIndex := make([]uint32, numRows)
@@ -2624,6 +2622,57 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	return it.Result(), nil
 }
 
+// Update accepts one literal assignment set for a list of primary keys.
+func (node *Proxy) Update(ctx context.Context, request *milvuspb.UpdateRequest) (*milvuspb.MutationResult, error) {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Update")
+	defer sp.End()
+
+	metrics.GetStats(ctx).
+		SetNodeID(paramtable.GetNodeID()).
+		SetInboundLabel(metrics.UpdateLabel).
+		SetDatabaseName(request.GetDbName()).
+		SetCollectionName(request.GetCollectionName())
+
+	if !paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool() {
+		return failedMutationResult(merr.Wrap(merr.ErrServiceUnimplemented, "PK-update admission is disabled (proxy.pkUpdate.enabled=false)")), nil
+	}
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return failedMutationResult(err), nil
+	}
+	tr := timerecord.NewTimeRecorder("Update")
+	task := dml.NewUpdateTask(ctx, node.GetMetaCache(), request)
+	reporting := node.requestUsage()
+	if reporting.collectWrite {
+		task.EnableWriteUsage()
+	}
+	if err := node.sched.DmQueue.Enqueue(task); err != nil {
+		mlog.Warn(ctx, "Failed to enqueue update task", mlog.FieldCollectionName(request.GetCollectionName()), mlog.Err(err))
+		return failedMutationResult(err), nil
+	}
+	if err := task.WaitToFinish(); err != nil {
+		mlog.Warn(ctx, "Failed to execute update task", mlog.FieldCollectionName(request.GetCollectionName()), mlog.Err(err))
+		return failedMutationResult(err), nil
+	}
+	result := task.Result()
+
+	requestSize := proto.Size(request)
+	rateCol.Add(internalpb.RateType_DMLInsert.String(), float64(requestSize))
+
+	dbName := request.GetDbName()
+	nodeID := paramtable.GetStringNodeID()
+	// Report the same submitted PK count as the successful Update response.
+	report := map[string]any{
+		hookutil.RequestDataSizeKey: requestSize,
+		hookutil.SuccessCntKey:      result.GetUpdateCnt(),
+		hookutil.FailCntKey:         len(result.GetErrIndex()),
+	}
+	reporting.reportMutation(ctx, result.GetStatus(), hookutil.OpTypeUpdate, dbName, report, mutationUsage{writeBytes: task.WriteBytes()})
+	metrics.ProxyUpdateKeys.WithLabelValues(nodeID).Add(float64(result.GetUpdateCnt()))
+	metrics.ProxyMutationLatency.WithLabelValues(nodeID, metrics.UpdateLabel, dbName, request.GetCollectionName()).
+		Observe(float64(tr.ElapseSpan().Milliseconds()))
+	return result, nil
+}
+
 func GetCollectionRateSubLabel(req any) string {
 	dbName, _ := requestutil.GetDbNameFromRequest(req)
 	if dbName == "" {
@@ -2662,7 +2711,7 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	isTopkReduce := false
 	isRecallEvaluation := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isSearchIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -2941,7 +2990,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	resultSizeInsufficient := false
 	isTopkReduce := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), false, func(ctx context.Context) (bool, error) {
 		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
@@ -3266,13 +3315,16 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 		return nil, merr.WrapErrParameterInvalidMsg("duplicate IDs found in search request")
 	}
 
+	// Reject vectorless collections regardless of whether anns_field is given,
+	// matching the collection-level error of the ordinary search path.
+	vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
+	if len(vecFields) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", request.GetCollectionName())
+	}
+
 	// Get anns_field from search params, or infer from schema if only one vector field exists
-	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
-	if err != nil || annsFieldName == "" {
-		vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
-		if len(vecFields) == 0 {
-			return nil, merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", request.GetCollectionName())
-		}
+	annsFieldName, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
+	if !ok || annsFieldName == "" {
 		if enableMultipleVectorFields && len(vecFields) > 1 {
 			return nil, merr.WrapErrParameterInvalid("valid anns_field in search_params", "missing",
 				"multiple vector fields exist, please specify anns_field in search_params")
@@ -3696,7 +3748,7 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isQueryIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
 		return false, merr.CheckRPCCall(result, err)
@@ -4035,13 +4087,6 @@ func (node *Proxy) AlterAlias(ctx context.Context, request *milvuspb.AlterAliasR
 	return aat.Result(), nil
 }
 
-// CalcDistance calculates the distances between vectors.
-func (node *Proxy) CalcDistance(ctx context.Context, request *milvuspb.CalcDistanceRequest) (*milvuspb.CalcDistanceResults, error) {
-	return &milvuspb.CalcDistanceResults{
-		Status: merr.Status(merr.WrapErrServiceUnavailable("CalcDistance deprecated")),
-	}, nil
-}
-
 // Flush notify data nodes to persist the data of collection.
 func (node *Proxy) FlushAll(ctx context.Context, request *milvuspb.FlushAllRequest) (*milvuspb.FlushAllResponse, error) {
 	resp := &milvuspb.FlushAllResponse{
@@ -4145,51 +4190,43 @@ func (node *Proxy) GetPersistentSegmentInfo(ctx context.Context, req *milvuspb.G
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
+	if status := getSegmentsByStatesResponse.GetStatus(); !merr.Ok(status) {
+		resp.Status = status
+		return resp, nil
+	}
 
-	// get Segment info
-	infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
-			commonpbutil.WithSourceID(paramtable.GetNodeID()),
-		),
-		SegmentIDs:       getSegmentsByStatesResponse.Segments,
-		IncludeUnHealthy: lo.Contains(states, commonpb.SegmentState_Dropped),
-	})
-	if err != nil {
-		mlog.Warn(ctx, "GetPersistentSegmentInfo fail",
-			mlog.Err(err))
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	err = merr.Error(infoResp.GetStatus())
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	mlog.Debug(ctx, "GetPersistentSegmentInfo",
-		mlog.Int("len(infos)", len(infoResp.Infos)),
-		mlog.Any("status", infoResp.Status))
-	persistentInfos := make([]*milvuspb.PersistentSegmentInfo, 0, len(infoResp.Infos))
-	for _, info := range infoResp.Infos {
-		// Segment state may have changed since GetSegmentsByStates selected its ID.
-		if !lo.Contains(states, info.GetState()) {
-			continue
-		}
-		persistentInfos = append(persistentInfos, &milvuspb.PersistentSegmentInfo{
-			SegmentID:      info.ID,
-			CollectionID:   info.CollectionID,
-			PartitionID:    info.PartitionID,
-			NumRows:        info.NumOfRows,
-			State:          info.State,
-			Level:          commonpb.SegmentLevel(info.Level),
-			IsSorted:       info.GetIsSorted(),
-			StorageVersion: info.GetStorageVersion(),
-			InsertChannel:  info.GetInsertChannel(),
-			CompactionFrom: info.GetCompactionFrom(),
+	resp.Infos = getSegmentsByStatesResponse.GetInfos()
+	if len(resp.Infos) == 0 && len(getSegmentsByStatesResponse.GetSegments()) > 0 {
+		// Fallback for a coordinator that returns IDs only.
+		infoResp, err := node.mixCoord.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
+			Base: commonpbutil.NewMsgBase(
+				commonpbutil.WithMsgType(commonpb.MsgType_SegmentInfo),
+				commonpbutil.WithSourceID(paramtable.GetNodeID()),
+			),
+			SegmentIDs:       getSegmentsByStatesResponse.GetSegments(),
+			IncludeUnHealthy: lo.Contains(states, commonpb.SegmentState_Dropped),
 		})
+		if err != nil {
+			mlog.Warn(ctx, "GetPersistentSegmentInfo fail",
+				mlog.Err(err))
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		err = merr.Error(infoResp.GetStatus())
+		if err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		resp.Infos = make([]*milvuspb.PersistentSegmentInfo, 0, len(infoResp.GetInfos()))
+		for _, info := range infoResp.GetInfos() {
+			// Segment state may have changed since the first lookup.
+			if lo.Contains(states, info.GetState()) {
+				resp.Infos = append(resp.Infos, segmentutil.ToPersistentSegmentInfo(info))
+			}
+		}
 	}
+	mlog.Debug(ctx, "GetPersistentSegmentInfo", mlog.Int("len(infos)", len(resp.Infos)))
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
-	resp.Infos = persistentInfos
 	return resp, nil
 }
 
@@ -4231,6 +4268,10 @@ func (node *Proxy) GetSegmentsInfo(ctx context.Context, req *internalpb.GetSegme
 	}
 	err = merr.Error(infoResp.GetStatus())
 	if err != nil {
+		resp.Status = merr.Status(err)
+		return resp, nil
+	}
+	if err := node.authorizeSegments(ctx, infoResp.GetInfos()); err != nil {
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
@@ -4717,6 +4758,19 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 			resp.Status = merr.Status(err)
 			return resp, nil
 		}
+		// Authorize the name before resolving it, with the privilege that
+		// starts a manual compaction, so that a collection the caller may not
+		// compact and one that does not exist look the same.
+		req.DbName = GetCurDBNameFromRequestOrContext(ctx, req)
+		var err error
+		ctx, err = node.authorizeCollectionMetadata(ctx, &milvuspb.ManualCompactionRequest{
+			DbName:         req.GetDbName(),
+			CollectionName: req.GetCollectionName(),
+		})
+		if err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
 		collectionID, err := node.GetMetaCache().GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
 		if err != nil {
 			resp.Status = merr.Status(err)
@@ -4729,7 +4783,16 @@ func (node *Proxy) GetCompactionStateWithPlans(ctx context.Context, req *milvusp
 	mlog.Debug(context.TODO(), "received GetCompactionStateWithPlans response",
 		mlog.Any("resp", resp),
 		mlog.Err(err))
-	return resp, err
+	if err != nil || !merr.Ok(resp.GetStatus()) {
+		return resp, err
+	}
+	// Selected by compaction ID, the tasks can belong to any collection.
+	// Selected by name, they belong to the authorized collection unless it was
+	// renamed or recreated after the name was resolved; check them either way.
+	if err := node.authorizeCompactionPlans(ctx, resp); err != nil {
+		return &milvuspb.GetCompactionPlansResponse{Status: merr.Status(err)}, nil
+	}
+	return resp, nil
 }
 
 // GetFlushState gets the flush state based on the provided segment IDs.
@@ -6435,20 +6498,21 @@ func DeregisterSubLabel(subLabel string) {
 func (node *Proxy) RegisterRestRouter(router gin.IRouter) {
 	// Routes that read coordinator metrics report cluster-wide data and can
 	// select other metrics actions through their query parameters, so all of
-	// them need the grant GetMetrics needs.
+	// them need the grant GetMetrics needs. The connected clients and slow
+	// query routes report every user's entries, so they need it as well.
 	diagnosticsAuth := ConsoleDiagnosticsAuthMiddleware()
 
 	// Cluster request that executed by proxy
 	router.GET(http.ClusterInfoPath, diagnosticsAuth, getClusterInfo(node))
 	router.GET(http.ClusterConfigsPath, getProjectedConfigs(paramtable.Get().GetConfigsView))
-	router.GET(http.ClusterClientsPath, getConnectedClients)
+	router.GET(http.ClusterClientsPath, diagnosticsAuth, getConnectedClients)
 	router.GET(http.ClusterDependenciesPath, getDependencies)
 
 	// Hook request that executed by proxy
 	router.GET(http.HookConfigsPath, getProjectedConfigs(paramtable.GetHookParams().GetAll))
 
 	// Slow query request that executed by proxy
-	router.GET(http.SlowQueryPath, getSlowQuery(node))
+	router.GET(http.SlowQueryPath, diagnosticsAuth, getSlowQuery(node))
 
 	// QueryCoord requests that are forwarded from proxy
 	router.GET(http.QCTargetPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.TargetKey))
@@ -6672,6 +6736,42 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 			Tokenize: &streamingpb.TokenizeOptions{WithDetail: req.GetWithDetail(), WithHash: req.GetWithHash()},
 		},
 	}
+	var cache Cache
+	var collectionID int64
+	var routeUpdateTS uint64
+	var candidateChannels []string
+	bindFieldAnalyzer := func(info *collectionInfo) error {
+		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
+		if !exists {
+			return merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName()))
+		}
+		candidates := info.PreferredVChannels()
+		if len(candidates) == 0 {
+			return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
+		}
+		candidateChannels = candidates
+		routeUpdateTS = info.UpdateTimestamp
+		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
+			CollectionId: collectionID, Vchannel: candidates[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
+		}}
+		return nil
+	}
+	runAnalyzerWithSiblingFailover := func() (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
+		if len(candidateChannels) == 0 {
+			return streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+		}
+		var resp *streamingpb.StreamingNodeRunAnalyzerResponse
+		var runErr error
+		for _, vc := range candidateChannels {
+			request.GetFieldAnalyzer().Vchannel = vc
+			resp, runErr = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+			if !metacache.IsSplitRefusalError(runErr) {
+				return resp, runErr
+			}
+		}
+		return nil, runErr
+	}
+
 	if req.GetCollectionName() == "" {
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{
 			InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: req.GetAnalyzerParams()},
@@ -6680,29 +6780,36 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		if err := validateRunAnalyzer(req); err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(err))}, nil
 		}
-		cache := node.GetMetaCache()
-		id, err := cache.GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
+		cache = node.GetMetaCache()
+		var err error
+		collectionID, err = cache.GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
 		if err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
 		// Resolve by ID so drop/recreate cannot redirect this request to a new collection.
-		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", id)
+		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", collectionID)
 		if err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
-		if !exists {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName())))}, nil
+		if err := bindFieldAnalyzer(info); err != nil {
+			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		if len(info.VChannels) == 0 {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel"))}, nil
-		}
-		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
-			CollectionId: id, Vchannel: info.VChannels[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
-		}}
 	}
 
-	response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+	response, err := runAnalyzerWithSiblingFailover()
+	if cache != nil && metacache.IsSplitRefusalError(err) {
+		splitRetry := metacache.NewImmediateSplitRefusalRetry(routeUpdateTS)
+		for metacache.IsSplitRefusalError(err) {
+			info, refreshErr := splitRetry.RefreshCollection(ctx, cache, req.GetDbName(), collectionID)
+			if refreshErr != nil {
+				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+			}
+			if refreshErr := bindFieldAnalyzer(info); refreshErr != nil {
+				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+			}
+			response, err = runAnalyzerWithSiblingFailover()
+		}
+	}
 	if err != nil {
 		err = analyzerTransportError(err)
 		return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
@@ -7425,6 +7532,9 @@ func (node *Proxy) ListClientCommands(ctx context.Context, req *rootcoordpb.List
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &rootcoordpb.ListClientCommandsResponse{Status: merr.Status(err)}, nil
 	}
+	if err := checkTelemetryAdmin(ctx, "ListClientCommands"); err != nil {
+		return &rootcoordpb.ListClientCommandsResponse{Status: merr.Status(err)}, nil
+	}
 
 	return node.mixCoord.ListClientCommands(ctx, req)
 }
@@ -7615,9 +7725,23 @@ func (node *Proxy) GetRefreshExternalCollectionProgress(ctx context.Context, req
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
 		mlog.Warn(context.TODO(), "failed to get refresh external collection progress", mlog.Err(err))
+		// DataCoord reports an absent job as ParameterInvalid.
+		err = hideMissingJob(ctx, err, merr.ErrParameterInvalid,
+			commonpb.ObjectPrivilege_PrivilegeRefreshExternalCollection.String(), refreshJobDenied)
 		return &milvuspb.GetRefreshExternalCollectionProgressResponse{
 			Status: merr.Status(err),
 		}, nil
+	}
+	authorizer, err := node.newRefreshJobAuthorizer(ctx)
+	if err != nil {
+		return &milvuspb.GetRefreshExternalCollectionProgressResponse{Status: merr.Status(err)}, nil
+	}
+	allowed, err := authorizer.permits(ctx, resp.GetJobInfo())
+	if err == nil && !allowed {
+		err = refreshJobDenied()
+	}
+	if err != nil {
+		return &milvuspb.GetRefreshExternalCollectionProgressResponse{Status: merr.Status(err)}, nil
 	}
 
 	mlog.Debug(ctx, rpcDone(method),
@@ -7658,8 +7782,22 @@ func (node *Proxy) ListRefreshExternalCollectionJobs(ctx context.Context, req *m
 			}, nil
 		}
 
+		// Authorize the name before resolving it, so that a collection the
+		// caller may not refresh and one that does not exist look the same.
+		dbName := GetCurDBNameFromRequestOrContext(ctx, req)
+		var err error
+		ctx, err = node.authorizeCollectionMetadata(ctx, &milvuspb.RefreshExternalCollectionRequest{
+			DbName:         dbName,
+			CollectionName: req.GetCollectionName(),
+		})
+		if err != nil {
+			return &milvuspb.ListRefreshExternalCollectionJobsResponse{
+				Status: merr.Status(err),
+			}, nil
+		}
+
 		// Get collection info from cache and validate it's an external collection
-		collectionInfo, err := node.GetMetaCache().GetCollectionInfo(ctx, req.GetDbName(), req.GetCollectionName(), 0)
+		collectionInfo, err := node.GetMetaCache().GetCollectionInfo(ctx, dbName, req.GetCollectionName(), 0)
 		if err != nil {
 			mlog.Warn(context.TODO(), "failed to get collection info", mlog.Err(err))
 			return &milvuspb.ListRefreshExternalCollectionJobsResponse{
@@ -7692,9 +7830,23 @@ func (node *Proxy) ListRefreshExternalCollectionJobs(ctx context.Context, req *m
 
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 
+	// Without a collection name DataCoord returns the jobs of every external
+	// collection in the cluster; keep the ones the caller may see.
+	authorizer, err := node.newRefreshJobAuthorizer(ctx)
+	if err != nil {
+		return &milvuspb.ListRefreshExternalCollectionJobsResponse{Status: merr.Status(err)}, nil
+	}
+
 	// Convert internal JobInfos to external JobInfos
 	externalJobs := make([]*milvuspb.RefreshExternalCollectionJobInfo, 0, len(resp.GetJobs()))
 	for _, job := range resp.GetJobs() {
+		allowed, err := authorizer.permits(ctx, job)
+		if err != nil {
+			return &milvuspb.ListRefreshExternalCollectionJobsResponse{Status: merr.Status(err)}, nil
+		}
+		if !allowed {
+			continue
+		}
 		externalJobs = append(externalJobs, convertToExternalCollectionJobInfo(job))
 	}
 

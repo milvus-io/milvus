@@ -3,6 +3,7 @@ import time
 import uuid
 
 import pytest
+from common.compaction_utils import wait_for_compaction_eligible_segments
 from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, MilvusClient, connections, utility
 
 
@@ -38,24 +39,23 @@ def management_collection(request):
 
 @pytest.mark.tags("L1")
 def test_queryview_manual_balance_keeps_queries_available(management_collection):
-    collection, alias, client = management_collection
+    collection, alias, _ = management_collection
     collection.insert([list(range(100)), [[float(i), 0.0, 0.0, 0.0] for i in range(100)]])
     collection.flush()
-    # Sort Compaction replaces flushed SegmentIDs. Establish stable inputs before
-    # testing manual migration, without disabling production compaction behavior.
-    deadline = time.monotonic() + 60
-    while True:
-        persistent = client.list_persistent_segments(collection.name, timeout=10)
-        if (
-            persistent
-            and sum(item.num_rows for item in persistent) == 100
-            and all(item.is_sorted for item in persistent)
-        ):
-            break
-        assert time.monotonic() < deadline, persistent
-        time.sleep(0.2)
+    # Establish stable PK-ready inputs (PK index or Sort Compaction replacement)
+    # before testing manual migration, without disabling production compaction.
+    handler, context = collection._get_connection()
+    persistent = wait_for_compaction_eligible_segments(
+        handler,
+        collection.name,
+        minimum_segment_count=1,
+        expected_rows=100,
+        timeout=60,
+        context=context,
+    )
     expected_segments = {item.segment_id for item in persistent}
     collection.load()
+    deadline = time.monotonic() + 60
     while True:
         info = utility.get_query_segment_info(collection.name, using=alias)
         if {item.segmentID for item in info} == expected_segments:

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -19,7 +20,17 @@
 #include "parquet/encryption/encryption.h"
 #include "parquet/properties.h"
 
+namespace milvus_storage::api {
+class Reader;
+}
+
 namespace milvus::storage {
+
+std::function<std::string(const std::string&)>
+MakeManifestKeyRetriever(bool needed);
+
+void
+SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed);
 
 class KeyRetriever : public parquet::DecryptionKeyRetriever {
  public:

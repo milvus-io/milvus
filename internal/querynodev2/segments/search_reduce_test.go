@@ -2,15 +2,22 @@ package segments
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -94,6 +101,100 @@ func (suite *SearchReduceSuite) TestReduceSearchResultsEmptyInputPreservesNQ() {
 	suite.Equal(int64(topk), decoded[0].GetTopK())
 	suite.Equal([]int64{0, 0}, decoded[0].GetTopks())
 	suite.Empty(decoded[0].GetScores())
+}
+
+func (suite *SearchReduceSuite) TestGroupByFilterWarningRateLimit() {
+	a := mock_segcore.GenSearchResultData(1, 2, []int64{1, 3}, []float32{3, 1}, []int64{2})
+	b := mock_segcore.GenSearchResultData(1, 2, []int64{2}, []float32{2}, []int64{1})
+	a.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{10, 20})}
+	b.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{10})}
+	info := reduce.NewReduceSearchResultInfo(1, 2).WithGroupSize(1).WithGroupByFieldIds([]int64{101})
+	reducer := InitSearchReducer(info)
+
+	synctest.Test(suite.T(), func(t *testing.T) {
+		const warning = "GroupBy reduce filtered too many results"
+		logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+		reduceOnce := func() {
+			result, err := reducer.ReduceSearchResultData(t.Context(), []*schemapb.SearchResultData{a, b}, info)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1, 3}, result.GetIds().GetIntId().GetData())
+		}
+
+		// Prime the shared call site and let it refill on the test clock.
+		reduceOnce()
+		time.Sleep(5 * time.Second)
+		before := strings.Count(logs.String(), warning)
+
+		reduceOnce()
+		reduceOnce()
+		time.Sleep(4 * time.Second)
+		reduceOnce()
+		require.Equal(t, before+1, strings.Count(logs.String(), warning))
+
+		time.Sleep(time.Second)
+		reduceOnce()
+		output := logs.String()
+		require.Equal(t, before+2, strings.Count(output, warning))
+		require.Contains(t, output, "filteredCount=1")
+		require.Contains(t, output, "groupBound=2")
+		require.Contains(t, output, "_suppressed=2")
+	})
+}
+
+func (suite *SearchReduceSuite) TestGroupByWinningLocations() {
+	for _, composite := range []bool{false, true} {
+		suite.Run(map[bool]string{false: "single", true: "composite"}[composite], func() {
+			// Worker B's first row loses by PK, its second by group size.
+			// Its third row must keep its original offset after both skips.
+			a := mock_segcore.GenSearchResultData(1, 3, []int64{1, 2}, []float32{9, 6}, []int64{2})
+			b := mock_segcore.GenSearchResultData(1, 3, []int64{1, 3, 4}, []float32{8, 7, 5}, []int64{3})
+			a.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{10, 20})}
+			b.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{20, 10, 30})}
+			fields := []int64{101}
+			if composite {
+				fields = []int64{102, 101}
+				a.GroupByFieldValues = append(a.GroupByFieldValues, makeInt64Field(102, "tenant", []int64{1, 1}))
+				b.GroupByFieldValues = append(b.GroupByFieldValues, makeInt64Field(102, "tenant", []int64{1, 1, 1}))
+			}
+			inputs := []*internalpb.SearchResults{
+				{ResultData: a, HitLocations: &internalpb.SearchHitLocations{
+					SegmentIds: []int64{11, 11}, SegmentOffsets: []int64{12, 19}, SourceIndices: []uint32{0, 0},
+				}},
+				{ResultData: b, HitLocations: &internalpb.SearchHitLocations{
+					SegmentIds: []int64{22, 22, 22}, SegmentOffsets: []int64{31, 32, 37}, SourceIndices: []uint32{1, 1, 1},
+				}},
+			}
+			info := reduce.NewReduceSearchResultInfo(1, 3).WithGroupSize(1).WithGroupByFieldIds(fields)
+			ctx := suite.T().Context()
+			result, err := ReduceSearchResults(ctx, inputs, info)
+			suite.Require().NoError(err)
+			data, err := DecodeSearchResults(ctx, []*internalpb.SearchResults{result})
+			suite.Require().NoError(err)
+			suite.Require().Len(data, 1)
+			suite.Equal([]int64{1, 2, 4}, data[0].Ids.GetIntId().Data)
+			suite.Equal([]float32{9, 6, 5}, data[0].Scores)
+			suite.Require().NotNil(result.HitLocations)
+			suite.Equal([]int64{11, 11, 22}, result.HitLocations.SegmentIds)
+			suite.Equal([]int64{12, 19, 37}, result.HitLocations.SegmentOffsets)
+			suite.Equal([]uint32{0, 0, 1}, result.HitLocations.SourceIndices)
+		})
+	}
+}
+
+func (suite *SearchReduceSuite) TestOnlyWinningRowsRequireLocations() {
+	loc := &internalpb.SearchHitLocations{SegmentIds: []int64{11}, SegmentOffsets: []int64{42}}
+	current := &internalpb.SearchResults{ResultData: mock_segcore.GenSearchResultData(1, 1, []int64{1}, []float32{2}, []int64{1}), HitLocations: loc}
+	legacy := &internalpb.SearchResults{ResultData: mock_segcore.GenSearchResultData(1, 1, []int64{1}, []float32{1}, []int64{1})}
+	inputs := []*internalpb.SearchResults{legacy, current}
+	info := reduce.NewReduceSearchResultInfo(1, 1)
+	result, err := ReduceSearchResults(suite.T().Context(), inputs, info)
+	suite.Require().NoError(err)
+	suite.True(proto.Equal(loc, result.HitLocations))
+
+	legacy.ResultData.Scores[0] = 3
+	result, err = ReduceSearchResults(suite.T().Context(), inputs, info)
+	suite.Require().NoError(err)
+	suite.Nil(result.HitLocations)
 }
 
 func (suite *SearchReduceSuite) TestResult_SearchGroupByResult() {
@@ -841,6 +942,74 @@ func (suite *SearchReduceSuite) TestElementIndices_InconsistentWithData() {
 	_, err := searchReduce.ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{data1, data2}, reduceInfo)
 	suite.Error(err)
 	suite.Contains(err.Error(), "inconsistent element-level flag")
+}
+
+func (suite *SearchReduceSuite) TestMaxOutputSizeEnforcement() {
+	item := &paramtable.Get().QuotaConfig.MaxOutputSize
+	old := item.GetValue()
+	paramtable.Get().Save(item.Key, strconv.FormatInt(2500, 10))
+	defer paramtable.Get().Save(item.Key, old)
+
+	makeWideResult := func(ids []int64, scores []float32) *schemapb.SearchResultData {
+		vals := make([]string, len(ids))
+		for i := range vals {
+			vals[i] = strings.Repeat("w", 1000)
+		}
+		res := mock_segcore.GenSearchResultData(1, int64(len(ids)), ids, scores, []int64{int64(len(ids))})
+		res.FieldsData = []*schemapb.FieldData{
+			{
+				FieldId: 101,
+				Type:    schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_StringData{
+							StringData: &schemapb.StringArray{Data: vals},
+						},
+					},
+				},
+			},
+		}
+		return res
+	}
+
+	suite.Run("common_reduce_stops_inside_topk_loop", func() {
+		d1 := makeWideResult([]int64{1, 2, 3}, []float32{9, 7, 5})
+		d2 := makeWideResult([]int64{4, 5, 6}, []float32{8, 6, 4})
+		selectedRows := 0
+		reducer := &SearchCommonReduce{selectRow: func(int, int64) { selectedRows++ }}
+		info := reduce.NewReduceSearchResultInfo(1, 6).WithGroupSize(1)
+		_, err := reducer.ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{d1, d2}, info)
+		suite.Require().Error(err)
+		suite.ErrorIs(err, merr.ErrParameterInvalid)
+		suite.Equal(2, selectedRows, "should fail on row 3 before processing remaining topK rows")
+	})
+
+	suite.Run("groupby_single_and_multi_field", func() {
+		for _, multi := range []bool{false, true} {
+			d1 := makeWideResult([]int64{1, 2}, []float32{9, 7})
+			d2 := makeWideResult([]int64{3, 4}, []float32{8, 6})
+			d1.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(201, "g1", []int64{10, 20})}
+			d2.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(201, "g1", []int64{30, 40})}
+			gbIDs := []int64{201}
+			if multi {
+				d1.GroupByFieldValues = append(d1.GroupByFieldValues, makeInt64Field(202, "g2", []int64{1, 1}))
+				d2.GroupByFieldValues = append(d2.GroupByFieldValues, makeInt64Field(202, "g2", []int64{1, 1}))
+				gbIDs = []int64{201, 202}
+			}
+			info := reduce.NewReduceSearchResultInfo(1, 4).WithGroupSize(1).WithGroupByFieldIds(gbIDs)
+			_, err := (&SearchGroupByReduce{}).ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{d1, d2}, info)
+			suite.Require().Error(err)
+			suite.ErrorIs(err, merr.ErrParameterInvalid)
+		}
+	})
+
+	suite.Run("single_result_shortcut_checks_result_data", func() {
+		d1 := makeWideResult([]int64{1, 2, 3}, []float32{9, 7, 5})
+		info := reduce.NewReduceSearchResultInfo(1, 3).WithGroupSize(1)
+		_, err := ReduceSearchResults(context.TODO(), []*internalpb.SearchResults{{ResultData: d1}}, info)
+		suite.Require().Error(err)
+		suite.ErrorIs(err, merr.ErrParameterInvalid)
+	})
 }
 
 func TestSearchReduce(t *testing.T) {

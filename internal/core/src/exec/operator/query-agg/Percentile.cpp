@@ -9,6 +9,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include "Percentile.h"
+#include "pb/plan.pb.h"
 
 #include <algorithm>
 #include <climits>
@@ -160,6 +161,10 @@ class PercentileAggregate final : public Aggregate {
     addSingleGroupRawInput(char* group,
                            int64_t rows,
                            const std::vector<VectorPtr>& input) override {
+        if (!isCandidateScan()) {
+            auto& samples = (*value<PercentileState*>(group))->samples;
+            samples.reserve(rows - input[0]->nullCount());
+        }
         for (int64_t row = 0; row < rows; ++row) add(group, input, row);
     }
     void

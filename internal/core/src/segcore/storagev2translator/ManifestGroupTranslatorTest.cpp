@@ -38,7 +38,7 @@
 #include "common/Types.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "gtest/gtest.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -49,7 +49,7 @@
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
 #include "test_utils/Constants.h"
@@ -369,7 +369,6 @@ class ManifestGroupTranslatorTest : public ::testing::TestWithParam<bool> {
             /*fallback_bytes_per_row=*/0,
             /*shard=*/"",
             /*column_size_estimate=*/std::nullopt,
-            /*writeback_mode=*/MmapChunkWritebackMode::Disabled,
             /*enable_async_load=*/enable_async_load);
     }
 
@@ -394,8 +393,8 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
     auto translator = MakeTranslator(/*cg_index=*/0, use_mmap);
 
     auto memory_group =
-        milvus::storage::LoadMemoryOverheadController::GetInstance()
-            .GetOrCreate();
+        milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+            .GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots());
     ASSERT_TRUE(translator->meta()->loading_overhead_config.has_value());
     ASSERT_TRUE(
         translator->meta()->loading_overhead_config->memory.has_value());
@@ -410,9 +409,11 @@ TEST_P(ManifestGroupTranslatorTest, TestScalarColumnGroup) {
     if (use_mmap) {
         ASSERT_TRUE(
             translator->meta()->loading_overhead_config->file.has_value());
-        EXPECT_EQ(translator->meta()->loading_overhead_config->file->group,
-                  milvus::storage::LoadFileOverheadController::GetInstance()
-                      .GetOrCreate());
+        EXPECT_EQ(
+            translator->meta()->loading_overhead_config->file->group,
+            milvus::cachinglayer::LoadFileOverheadController::GetInstance()
+                .GetOrCreate(
+                    milvus::storage::InitialLoadOverheadExecutorSlots()));
         ASSERT_TRUE(
             translator->meta()
                 ->loading_overhead_config->file->max_runtime_unit.has_value());
@@ -1316,14 +1317,16 @@ TEST_P(ManifestGroupTranslatorTest, TestAsyncLoadParity) {
               async_translator->meta()->loading_overhead_config->memory->group);
     EXPECT_EQ(
         async_translator->meta()->loading_overhead_config->memory->group,
-        storage::LoadMemoryOverheadController::GetInstance().GetOrCreate());
+        cachinglayer::LoadMemoryOverheadController::GetInstance().GetOrCreate(
+            milvus::storage::InitialLoadOverheadExecutorSlots()));
     if (use_mmap) {
         EXPECT_EQ(
             sync_translator->meta()->loading_overhead_config->file->group,
             async_translator->meta()->loading_overhead_config->file->group);
         EXPECT_EQ(
             async_translator->meta()->loading_overhead_config->file->group,
-            storage::LoadFileOverheadController::GetInstance().GetOrCreate());
+            cachinglayer::LoadFileOverheadController::GetInstance().GetOrCreate(
+                milvus::storage::InitialLoadOverheadExecutorSlots()));
     }
     ASSERT_EQ(sync_translator->num_cells(), async_translator->num_cells());
 
@@ -1422,10 +1425,10 @@ TEST_P(ManifestGroupTranslatorTest,
         std::make_shared<CountingChunkReader>(test_data_->CreateChunkReader(0));
     auto translator = MakeTranslator(0, GetParam(), false, reader);
     const std::vector<cachinglayer::cid_t> cids{0};
-    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, storage::LoadSchedulingPriority::High);
+    budget.Acquire({1, 1}, LoadSchedulingPriority::High);
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
     folly::CPUThreadPoolExecutor caller(1);
     folly::CancellationSource cancellation;
@@ -1869,7 +1872,6 @@ TEST_P(ManifestGroupTranslatorTest,
                     mode == 2 ? 10 : 0,
                     "",
                     std::nullopt,
-                    MmapChunkWritebackMode::Disabled,
                     async,
                     schema->GetOrdinaryStructProjections(selected));
                 auto* meta = static_cast<GroupCTMeta*>(translator.meta());
@@ -1911,7 +1913,6 @@ TEST_P(ManifestGroupTranslatorTest,
             0,
             "",
             std::nullopt,
-            MmapChunkWritebackMode::Disabled,
             false,
             std::move(projections));
     };

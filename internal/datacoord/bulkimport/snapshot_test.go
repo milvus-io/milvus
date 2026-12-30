@@ -1636,7 +1636,7 @@ func TestPrepareSnapshotImportOptions_Encryption(t *testing.T) {
 		{name: "encrypted requires key", ezID: "10", errMessage: "requires ezk"},
 		{name: "encrypted rejects malformed key", ezID: "10", ezk: "not-base64", errMessage: "invalid ezk"},
 		{name: "encrypted rejects mismatched key", ezID: "10", ezk: SnapshotImportTestEZK(11), errMessage: "source requires zone 10"},
-		{name: "encrypted text remains unsupported", ezID: "10", ezk: SnapshotImportTestEZK(10), text: true, errMessage: "TEXT/LOB"},
+		{name: "encrypted text keeps matching key", ezID: "10", ezk: SnapshotImportTestEZK(10), text: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			schema := SnapshotImportTestSchema()
@@ -1927,7 +1927,7 @@ func TestExpandSnapshotImportFiles(t *testing.T) {
 		assert.Equal(t, "not-base64", ezk, "normalization must not mutate caller-owned options")
 	})
 
-	t.Run("encrypted text source is unsupported", func(t *testing.T) {
+	t.Run("encrypted text source is accepted with matching key", func(t *testing.T) {
 		snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
 		textField := &schemapb.FieldSchema{
 			FieldID: 102, Name: "body", DataType: schemapb.DataType_Text,
@@ -1945,7 +1945,7 @@ func TestExpandSnapshotImportFiles(t *testing.T) {
 		options := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{
 			Key: importutilv2.EZK, Value: SnapshotImportTestEZK(10),
 		})
-		_, _, _, err := expandSnapshotImportFiles(
+		files, normalized, _, err := expandSnapshotImportFiles(
 			ctx,
 			nil,
 			cm,
@@ -1954,8 +1954,9 @@ func TestExpandSnapshotImportFiles(t *testing.T) {
 			options,
 			&datapb.SnapshotMetadata{},
 		)
-		assert.ErrorIs(t, err, merr.ErrOperationNotSupported)
-		assert.ErrorContains(t, err, "TEXT/LOB")
+		require.NoError(t, err)
+		require.Len(t, files, 2)
+		assert.Equal(t, options, normalized)
 	})
 
 	tests := []struct {
@@ -2746,12 +2747,17 @@ func TestExpandSnapshotV2References(t *testing.T) {
 						}
 					}
 					snapshot.ManifestPaths = []string{"root/snapshots/1/manifests/arbitrary-first.avro", "root/snapshots/1/manifests/arbitrary-second.avro"}
+					snapshot.SegmentManifestPaths = map[int64]string{
+						20: snapshot.ManifestPaths[0],
+						10: snapshot.ManifestPaths[1],
+					}
 					if withL0 {
 						snapshot.Segments = append(snapshot.Segments, &datapb.SegmentDescription{
 							SegmentId: 99, PartitionId: 10, ChannelName: "source", SegmentLevel: datapb.SegmentLevel_L0, StorageVersion: milvusstorage.StorageV2,
 							Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "root/files/delta"}}}},
 						})
 						snapshot.ManifestPaths = append(snapshot.ManifestPaths, "root/snapshots/1/manifests/l0.avro")
+						snapshot.SegmentManifestPaths[99] = "root/snapshots/1/manifests/l0.avro"
 					}
 					read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
 					defer read.UnPatch()
@@ -2792,27 +2798,29 @@ func TestExpandSnapshotV2References(t *testing.T) {
 	}
 }
 
-func TestExpandSnapshotManifestCountValidation(t *testing.T) {
+func TestExpandSnapshotInlineV3References(t *testing.T) {
 	paramtable.Init()
 	PatchSnapshotImportInstance(t)
-	for _, version := range []int64{milvusstorage.StorageV2, milvusstorage.StorageV3} {
-		for _, count := range []int{1, 3} {
-			t.Run(fmt.Sprintf("version=%d/count=%d", version, count), func(t *testing.T) {
-				snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
-				for _, segment := range snapshot.Segments {
-					segment.StorageVersion = version
-				}
-				snapshot.ManifestPaths = make([]string, count)
-				read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
-				defer read.UnPatch()
-				files, _, sources, err := expandSnapshotImportFiles(context.Background(), nil, milvusstorage.NewLocalChunkManager(),
-					SnapshotImportTestSchema(), "s3://source/root/snapshots/1/metadata/2.json", SnapshotImportTestOptions(), &datapb.SnapshotMetadata{FormatVersion: 6})
-				require.ErrorIs(t, err, merr.ErrDataIntegrity)
-				require.Contains(t, err.Error(), "manifest counts differ")
-				require.Nil(t, files)
-				require.Nil(t, sources)
-			})
-		}
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed=%t", mixed), func(t *testing.T) {
+			snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+			snapshot.ManifestPaths = nil
+			snapshot.SegmentManifestPaths = nil
+			if mixed {
+				seg := snapshot.Segments[0]
+				seg.StorageVersion, seg.ManifestPath = milvusstorage.StorageV2, ""
+				snapshot.ManifestPaths = []string{"root/snapshots/1/manifests/20.avro"}
+				snapshot.SegmentManifestPaths = map[int64]string{seg.SegmentId: snapshot.ManifestPaths[0]}
+			}
+			defer mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build().UnPatch()
+			files, _, _, err := expandSnapshotImportFiles(context.Background(), nil, milvusstorage.NewLocalChunkManager(),
+				SnapshotImportTestSchema(), "s3://source/root/snapshots/1/metadata/2.json", SnapshotImportTestOptions(), &datapb.SnapshotMetadata{FormatVersion: 6})
+			require.NoError(t, err)
+			require.Len(t, files, 2)
+			if mixed {
+				require.Equal(t, snapshot.ManifestPaths[0], files[1].GetSnapshotSource().GetV2Reference().GetSnapshotManifestPath())
+			}
+		})
 	}
 }
 
@@ -2835,8 +2843,13 @@ func TestExpandSnapshotV2ReferenceValidation(t *testing.T) {
 			snapshot.Segments[0].StorageVersion = milvusstorage.StorageV2
 			snapshot.Segments[0].ManifestPath = ""
 			snapshot.ManifestPaths = []string{"root/snapshots/1/manifests/20.avro", "root/snapshots/1/manifests/10.avro"}
+			snapshot.SegmentManifestPaths = map[int64]string{
+				20: "root/snapshots/1/manifests/20.avro",
+				10: "root/snapshots/1/manifests/10.avro",
+			}
 			if mode == "avro_count" {
 				snapshot.ManifestPaths = snapshot.ManifestPaths[:1]
+				delete(snapshot.SegmentManifestPaths, 20)
 			} else {
 				switch mode {
 				case "malformed_storage_manifest":
@@ -2858,7 +2871,7 @@ func TestExpandSnapshotV2ReferenceValidation(t *testing.T) {
 			require.Nil(t, sources)
 			if mode == "avro_count" {
 				require.ErrorIs(t, err, merr.ErrDataIntegrity)
-				require.Contains(t, err.Error(), "manifest counts differ")
+				require.Contains(t, err.Error(), "missing Avro manifest")
 			}
 		})
 	}

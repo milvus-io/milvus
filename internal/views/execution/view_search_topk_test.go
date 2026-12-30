@@ -88,12 +88,16 @@ func TestViewSearchMergedScanSplitsNQ(t *testing.T) {
 	for i, nq := range subTaskNqs {
 		req, err := mock_segcore.GenQueryRequest(ts.Collection.GetCCollection(), ts.SegmentIDs, nq, topK, executiontest.CollectionID)
 		require.NoError(t, err)
+		req.Req.IsTopkReduce = i == 0
+		req.Req.IsRecallEvaluation = i == 1
 		requests[i] = req
 	}
 	results := runMergedViewSearch(t, ctx, ts, requests...)
 	for i, nq := range subTaskNqs {
 		res := results[i]
 		mock_segcore.CheckSearchResult(t, res, nq, topK)
+		require.Equal(t, i == 0, res.GetIsTopkReduce())
+		require.Equal(t, i == 1, res.GetIsRecallEvaluation())
 
 		slice := &schemapb.SearchResultData{}
 		require.NoError(t, proto.Unmarshal(res.SlicedBlob, slice))

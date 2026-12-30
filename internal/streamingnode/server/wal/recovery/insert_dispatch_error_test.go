@@ -95,11 +95,7 @@ func TestInsertDispatchDoesNotDecodeUntrackedSegments(t *testing.T) {
 			require.Zero(t, calls, "untracked segments must not read/decrypt row selections")
 			require.NotContains(t, finalizedPoison, true)
 			require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 40, 40)))
-			if mode != "mixed-transaction" {
-				require.EqualValues(t, 40, storage.ackTracker.CompletedPoint().TimeTick)
-			}
-			// The mixed transaction's independent Delete still belongs to L0;
-			// skipping untracked inserts does not claim its materialization done.
+			require.EqualValues(t, 40, storage.ackTracker.CompletedPoint().TimeTick)
 		})
 	}
 }
@@ -143,7 +139,7 @@ func TestDispatchErrorStopsStartupAndLiveRecovery(t *testing.T) {
 	}
 }
 
-func TestL0AdmissionErrorStopsRecovery(t *testing.T) {
+func TestSummaryDeleteProjectionErrorStopsRecovery(t *testing.T) {
 	resource.InitForTest(t)
 	for _, mode := range []string{"dispatch", "startup", "live"} {
 		t.Run(mode, func(t *testing.T) {
@@ -158,7 +154,8 @@ func TestL0AdmissionErrorStopsRecovery(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(manager.Close)
 			storage.vchannelManager = manager
-			injected := merr.Wrap(merr.ErrIoPermissionDenied, "L0 admission projection")
+			storage.summaryManager = walsummary.NewManager(walsummary.ManagerConfig{})
+			injected := merr.Wrap(merr.ErrIoPermissionDenied, "Summary Delete projection")
 			patch := mockey.Mock(messageutil.RangeDeleteEffects).Return(injected).Build()
 			defer patch.UnPatch()
 			raw := newRecoveryTestDeleteMessage(t, "v1", 20)
@@ -170,7 +167,7 @@ func TestL0AdmissionErrorStopsRecovery(t *testing.T) {
 			switch mode {
 			case "dispatch":
 				require.ErrorIs(t, storage.observeMessage(t.Context(), raw), injected)
-				require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 40, 4)))
+				require.ErrorIs(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 40, 4)), injected)
 			case "startup":
 				snapshot, err := storage.runBoundedRecovery(t.Context(), &recordingRecoveryStreamBuilder{stream: stream}, barrier)
 				require.ErrorIs(t, err, injected)
@@ -191,4 +188,25 @@ func TestL0AdmissionErrorStopsRecovery(t *testing.T) {
 			require.EqualValues(t, 10, candidate.TimeTick)
 		})
 	}
+}
+
+func TestCanceledSummaryProjectionDoesNotPoisonHandle(t *testing.T) {
+	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{PChannel: "p1"})
+	require.NoError(t, err)
+	defer manager.Close()
+	rs := &recoveryStorageImpl{vchannelManager: manager, summaryManager: walsummary.NewManager(walsummary.ManagerConfig{})}
+	owner := message.NewOwnedImmutableMessage(newRecoveryTestDeleteMessage(t, "v1", 20), nil)
+	defer owner.Release()
+	handle := owner.Clone()
+	defer handle.Release()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer mockey.Mock(messageutil.RangeDeleteEffects).To(func(ctx context.Context, _ message.ImmutableMessage, _ func(int64, *schemapb.IDs)) error {
+		cancel()
+		return ctx.Err()
+	}).Build().UnPatch()
+	_, err = rs.observeModulesMessage(ctx, handle)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, handle.IsPoisoned())
+	require.False(t, owner.IsPoisoned())
 }

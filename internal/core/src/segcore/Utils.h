@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include <folly/CancellationToken.h>
+
 #include "common/FieldData.h"
 #include "common/QueryResult.h"
 #include "common/type_c.h"
@@ -181,7 +183,8 @@ LoadFieldDatasFromRemote(
     const std::vector<std::string>& remote_files,
     FieldDataChannelPtr channel,
     milvus::proto::common::LoadPriority priority,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    folly::CancellationToken cancel_token = {});
 /**
  * Returns an index pointing to the first element in the range [first, last) such that `value < element` is true
  * (i.e. that is strictly greater than value), or last if no such element is found.
@@ -219,7 +222,12 @@ CanLazyCreateSealedIndexSlot(const LoadIndexInfo& load_index_info);
 void
 PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info);
 
-IndexRegistration
+struct SealedIndexRegistration {
+    IndexRegistration registration;
+    std::optional<StaticIndexCapability> static_capability;
+};
+
+SealedIndexRegistration
 MakeSealedIndexRegistration(const LoadIndexInfo& info);
 
 IndexCapabilityEntry
@@ -312,12 +320,13 @@ GetEffectiveSearchTopk(const SearchInfo& search_info) {
 }
 
 // SortEqualScoresByPks normalizes the in-segment ordering by sorting runs of
-// exactly equal scores by PK ASC, in place. The C++ search engine returns rows
-// in score DESC order but with undefined PK order within equal-score runs; the
-// Go reduce path requires a deterministic order so PK dedup picks the same
-// row across runs. Permutes primary_keys_, seg_offsets_, and (if present)
-// element_indices_ and composite_group_by_values_ using in-place cycles.
-// distances_ remain unchanged because each run contains only equal scores.
+// exactly equal scores by PK ASC (and element_index ASC for element-level
+// results), in place. The C++ search engine returns rows in score DESC order
+// but with undefined PK order within equal-score runs; the Go reduce path
+// requires a deterministic order so PK dedup picks the same row across runs.
+// Permutes primary_keys_, seg_offsets_, and (if present) element_indices_ and
+// composite_group_by_values_ using in-place cycles. distances_ remain
+// unchanged because each run contains only equal scores.
 void
 SortEqualScoresByPks(SearchResult* search_result);
 

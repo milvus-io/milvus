@@ -58,6 +58,7 @@
 #include "storage/Util.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/ManifestTestUtil.h"
+#include "common/TypesArrow.h"
 
 namespace milvus {
 namespace {
@@ -1767,7 +1768,7 @@ TEST(ColumnarArrayChunk, StructOffsetsBuildPropagatesContextAndReadFailures) {
         });
     ProxyChunkColumn column(group, field_id, field_meta);
     OpContext ctx;
-    ctx.runtime_load_priority = 1;
+    ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto build = [&] {
         return StructElementOffsetsSealed::BuildFromColumn(
             column, field_meta, 3, &ctx);

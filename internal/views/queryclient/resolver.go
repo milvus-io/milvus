@@ -32,6 +32,7 @@ type QueryPlanClient interface {
 // with the resolver change channel captured before dispatch. This lets shard
 // orchestration retry other replicas and reconsider a racing session update.
 type ViewQueryServiceClient interface {
+	SearchHitClient[qviews.WorkNode]
 	StatisticsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
 	// SearchOnView executes a vector search on the given work node.

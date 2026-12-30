@@ -78,6 +78,20 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 	if b.schema != nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.meta.GetCollectionId() > 0 && b.meta.GetLoadInfoVersion() > 0 {
+		key := collectionSchemaKey{
+			collectionID:    b.meta.GetCollectionId(),
+			schemaVersion:   b.meta.GetSchemaVersion(),
+			loadInfoVersion: b.meta.GetLoadInfoVersion(),
+		}
+		if schema := b.module.pool.tryAcquireReady(key); schema != nil {
+			b.schema = schema
+			return nil
+		}
+	}
 	var view walview.VChannelWALView
 	base := walview.VChannelWALView{CaptureQueryView: b.module.capture, CaptureQueryViewWithContext: b.module.captureWithContext}
 	if !base.Capture(ctx, b.meta, func(v walview.VChannelWALView) { view = v }) {
@@ -91,6 +105,7 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		if err != nil {
 			return err
 		}
+		view.LoadFields = info.LoadFields
 		view.RequiredFields = info.RequiredFields
 		view.IndexInfos = info.IndexInfos
 	}
@@ -110,6 +125,7 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		b.module.pool.release(schema)
 		return err
 	}
+	b.module.pool.markReady(schema)
 	b.schema = schema
 	return nil
 }
@@ -121,22 +137,45 @@ func (b *readSchemaBinding) Release() {
 }
 
 type readSchema struct {
-	mu          sync.Mutex
-	collection  *segcore.CCollection
-	functionKey string
-	refs        int // pool base reference plus native execution handles
-	owners      int // View guards, protected by pool.mu
-	key         collectionSchemaKey
+	requiredFields  map[int64]struct{} // nil for legacy views without a load scope
+	mu              sync.Mutex
+	collection      *segcore.CCollection
+	functionKey     string
+	refs            int  // pool base reference plus native execution handles
+	owners          int  // View guards, protected by pool.mu
+	ready           bool // all required runners initialized, protected by pool.mu
+	key             collectionSchemaKey
+	fieldIndexOnce  sync.Once
+	fieldIndexTypes map[int64]*viewpb.FieldIndexTypes
+}
+
+func (p *readSchemaPool) tryAcquireReady(key collectionSchemaKey) *readSchema {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing := p.resources[key]; existing != nil && existing.ready {
+		existing.owners++
+		return existing
+	}
+	return nil
+}
+
+func (p *readSchemaPool) markReady(s *readSchema) {
+	p.mu.Lock()
+	s.ready = true
+	p.mu.Unlock()
 }
 
 func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALView, version uint64) (*readSchema, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	key := collectionSchemaKey{view.CollectionID, view.Schema.GetVersion(), version}
-	if schema := p.resources[key]; schema != nil {
-		schema.owners++
-		return schema, nil
+	p.mu.Lock()
+	if existing := p.resources[key]; existing != nil {
+		existing.owners++
+		p.mu.Unlock()
+		return existing, nil
 	}
+	p.mu.Unlock()
+
+	// Creating a collection may wait for a cipher key. Keep unrelated views moving.
 	req := &segcore.CreateCCollectionRequest{CollectionID: view.CollectionID, Schema: view.Schema, ShareSchema: true}
 	if len(view.IndexInfos) > 0 {
 		index := segcore.ComposeCollectionIndexMeta(ctx, view.IndexInfos, view.Schema)
@@ -148,13 +187,34 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	if err != nil {
 		return nil, err
 	}
-	schema := &readSchema{collection: collection, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
-	if err := function.GetManager().Alloc(view.CollectionID, schema.functionKey, view.Schema); err != nil {
+	created := &readSchema{
+		collection:  collection,
+		functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1)),
+		refs:        1,
+		owners:      1,
+		key:         key,
+	}
+	if view.RequiredFields != nil {
+		created.requiredFields = make(map[int64]struct{}, len(view.RequiredFields))
+		for _, field := range view.RequiredFields {
+			created.requiredFields[field.GetFieldId()] = struct{}{}
+		}
+	}
+	if err := function.GetManager().Alloc(view.CollectionID, created.functionKey, view.Schema); err != nil {
 		collection.Release()
 		return nil, err
 	}
-	p.resources[key] = schema
-	return schema, nil
+
+	p.mu.Lock()
+	if existing := p.resources[key]; existing != nil {
+		existing.owners++
+		p.mu.Unlock()
+		created.release()
+		return existing, nil
+	}
+	p.resources[key] = created
+	p.mu.Unlock()
+	return created, nil
 }
 
 func (p *readSchemaPool) release(s *readSchema) {
@@ -270,6 +330,14 @@ type readSchemaHandle struct {
 }
 
 func (h *readSchemaHandle) Collection() *segcore.CCollection { return h.schema.collection }
+func (h *readSchemaHandle) CanReadHitField(id int64) bool {
+	if h.schema.requiredFields == nil {
+		return true
+	}
+	_, loaded := h.schema.requiredFields[id]
+	return loaded
+}
+
 func (h *readSchemaHandle) SearchIdentity() snview.GrowingSearchIdentity {
 	return snview.GrowingSearchIdentity{Segment: h.Segment().RawPointer(), Collection: h.Collection(), Version: h.version}
 }

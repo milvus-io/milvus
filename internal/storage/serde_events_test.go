@@ -661,16 +661,24 @@ func TestManifestReaderSnapshotErrorPaths(t *testing.T) {
 		{FieldID: 100, Name: "text", DataType: schemapb.DataType_Text},
 	}}
 	cfg := &indexpb.StorageConfig{RootPath: "root"}
-	_, err := NewManifestReader("invalid", schema, 1024, cfg, &indexcgopb.StoragePluginContext{}, WithResolveTextLob())
-	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
-	_, err = NewManifestReader("invalid", schema, 1024, cfg, nil, WithResolveTextLob())
+	_, err := NewManifestReader("invalid", schema, 1024, cfg, nil, WithResolveTextLob())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "parse manifest path")
 
-	open := mockey.Mock(packed.NewFFISegmentReader).Return(nil, merr.ErrIoKeyNotFound).Build()
+	var capturedPlugin *indexcgopb.StoragePluginContext
+	open := mockey.Mock(packed.NewFFISegmentReader).To(
+		func(_ string, _ *arrow.Schema, _ []string, _ int64, _ *indexpb.StorageConfig,
+			_ []packed.TextColumnConfig, gotPlugin *indexcgopb.StoragePluginContext,
+		) (*packed.FFISegmentReader, error) {
+			capturedPlugin = gotPlugin
+			return nil, merr.ErrIoKeyNotFound
+		},
+	).Build()
 	defer open.UnPatch()
-	_, err = NewManifestReader(packed.MarshalManifestPath("root/segment", 1), schema, 1024, cfg, nil, WithResolveTextLob())
+	plugin := &indexcgopb.StoragePluginContext{EncryptionZoneId: 7, CollectionId: 1, EncryptionKey: "key"}
+	_, err = NewManifestReader(packed.MarshalManifestPath("root/segment", 1), schema, 1024, cfg, plugin, WithResolveTextLob())
 	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	require.Same(t, plugin, capturedPlugin)
 
 	// An unprojected TEXT field must not select the logical LOB reader.
 	packedOpen := mockey.Mock(packed.NewFFIPackedReader).Return(nil, merr.ErrIoKeyNotFound).Build()
@@ -785,6 +793,58 @@ func (fakeUnsafeKeyCipher) GetDecryptor(ezID, collectionID int64, safeKey []byte
 
 func (fakeUnsafeKeyCipher) GetUnsafeKey(ezID, collectionID int64) []byte {
 	return []byte("unsafe-key")
+}
+
+func TestPackedReadersRejectEmptyCollectionKey(t *testing.T) {
+	checkPackedReadersRejectUnavailableKey(t, &unavailableKeyCipher{})
+}
+
+func TestPackedReadersRejectMissingCipherPlugin(t *testing.T) {
+	checkPackedReadersRejectUnavailableKey(t, nil)
+}
+
+func checkPackedReadersRejectUnavailableKey(t *testing.T, cipher hook.Cipher) {
+	t.Helper()
+	t.Cleanup(hookutil.SetTestCipher(cipher))
+	schema := &schemapb.CollectionSchema{
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}},
+		Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "7"}},
+	}
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	check := func(err error) {
+		t.Helper()
+		if assert.ErrorIs(t, err, merr.ErrServiceUnavailable) {
+			assert.ErrorContains(t, err, "ezID=7")
+			assert.ErrorContains(t, err, "collectionID=23")
+		}
+	}
+
+	// A known field set skips the footer probe and opens the data lazily.
+	options := []RwOption{WithVersion(StorageV2), WithCollectionID(23), WithStorageConfig(cfg)}
+	binlogs := []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "backup/0/1"}}}}
+	reader, err := NewBinlogRecordReader(t.Context(), binlogs, schema,
+		append(options, WithPresentFields(map[int64]struct{}{100: {}}))...)
+	check(err)
+	assert.Nil(t, reader)
+
+	footer := mockey.Mock(packed.GetPackedFileFieldIDs).Return(nil, merr.ErrIoKeyNotFound).Build()
+	defer footer.UnPatch()
+	_, err = PackedBinlogPresentFields(t.Context(), binlogs, schema, options...)
+	check(err)
+	assert.Zero(t, footer.Times())
+
+	fields := mockey.Mock(packed.GetManifestFieldIDs).Return(nil, merr.ErrIoKeyNotFound).Build()
+	defer fields.UnPatch()
+	reader, err = NewManifestRecordReader(t.Context(), "manifest", schema,
+		WithVersion(StorageV3), WithCollectionID(23), WithStorageConfig(cfg))
+	check(err)
+	assert.Nil(t, reader)
+
+	_, err = ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+		ManifestPath: "manifest", Schema: schema, CollectionID: 23, StorageConfig: cfg, InsertFileCount: 1,
+	})
+	check(err)
+	assert.Zero(t, fields.Times())
 }
 
 // Both the field-presence probe and the data reader must use the resolved
@@ -966,6 +1026,20 @@ func TestNewManifestRecordReaderBranches(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, reader)
 	require.Nil(t, capturedPluginContext)
+
+	// When snapshot import resolves an explicit CMEK source context alongside
+	// WithResolveTextLob, that explicit source context must be forwarded.
+	capturedPluginContext = nil
+	reader, err = NewManifestRecordReader(context.Background(), "manifest-json", schemaWithEZ,
+		WithVersion(StorageV3),
+		WithStorageConfig(&indexpb.StorageConfig{RootPath: "root"}),
+		WithCollectionID(2),
+		WithResolveTextLob(),
+		WithPluginContext(pluginContext),
+	)
+	require.NoError(t, err)
+	require.NotNil(t, reader)
+	require.Same(t, pluginContext, capturedPluginContext)
 }
 
 // TestNewManifestRecordReaderPresentFieldsSkipManifestRead pins the P5 perf path:

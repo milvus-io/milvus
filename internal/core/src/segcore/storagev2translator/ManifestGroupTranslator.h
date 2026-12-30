@@ -36,7 +36,7 @@
 #include "common/Schema.h"
 #include "common/GroupChunk.h"
 #include "common/OpContext.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/protobuf_utils.h"
 #include "milvus-storage/reader.h"
 #include "pb/common.pb.h"
@@ -118,8 +118,6 @@ class ManifestGroupTranslator
         std::string shard = "",
         std::optional<ColumnSizeEstimateResult> column_size_estimate =
             std::nullopt,
-        MmapChunkWritebackMode writeback_mode =
-            MmapChunkWritebackMode::Disabled,
         bool enable_async_load = false,
         OrdinaryStructProjections struct_projections = {});
     ~ManifestGroupTranslator() = default;
@@ -269,7 +267,6 @@ class ManifestGroupTranslator
     bool mmap_populate_;
     bool has_array_field_{false};
     std::string mmap_dir_path_;
-    MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
     bool enable_async_load_{false};

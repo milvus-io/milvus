@@ -260,6 +260,8 @@ func (t *Search) encodeAndAssignReducedResult(
 	}
 
 	task := t.subTaskAt(i)
+	searchResults.IsTopkReduce = task.req.GetReq().GetIsTopkReduce()
+	searchResults.IsRecallEvaluation = task.req.GetReq().GetIsRecallEvaluation()
 	task.result = searchResults
 	return nil
 }

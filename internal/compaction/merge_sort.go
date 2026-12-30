@@ -30,8 +30,8 @@ import (
 // a physical reorder — they are insert-order (heap) and can never merge-sort;
 // the sorted-flag check below already rejects them (a pk_indexed segment has
 // IsSorted=false). A coexisting segment (DataSorted && PKIndexed) is
-// physically ordered and remains eligible: the output stays data_sorted and
-// needs no index rebuild.
+// physically ordered. DataCoord disables UseMergeSort on lookup-enabled mix
+// plans so even an all-sorted input group can switch to unsorted outputs.
 func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 	if !params.UseMergeSort {
 		return false
@@ -43,6 +43,6 @@ func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 	}
 	// Each reader holds a live record, so memory grows with the reader count. A
 	// single segment is allowed: merge sort keeps the output flagged sorted,
-	// whereas mergeSplit emits it unsorted and needs a follow-up sort compaction.
+	// whereas mergeSplit emits it unsorted for a lookup build or a later sort.
 	return len(plan.GetSegmentBinlogs()) <= params.MaxSegmentMergeSort
 }

@@ -107,8 +107,18 @@ func (i *Inspector) ManifestChanged(_ context.Context, m *pkindexpb.Manifest) {
 	i.observe(m, time.Now())
 }
 
+// ManifestDropped removes the summary, dirty mark and cooldown of a dropped
+// index on a vchannel (see manifest.Observer).
+func (i *Inspector) ManifestDropped(_ context.Context, target manifest.Target) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	delete(i.summaries, target)
+	delete(i.dirty, target)
+	delete(i.cooldown, target)
+}
+
 func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
-	target := manifest.Target{CollectionID: m.GetCollectionId(), VChannel: m.GetVchannel()}
+	target := manifest.Target{CollectionID: m.GetCollectionId(), IndexID: m.GetIndexId(), VChannel: m.GetVchannel()}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if old := i.summaries[target]; old != nil {
@@ -129,16 +139,16 @@ func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
 // its output range when the dispatch succeeds, so a node may upload for a
 // moment before its outputs are listed here; the grace window of the GC
 // covers that moment.
-func (i *Inspector) InFlightOutputs(_ context.Context, collectionID int64, vchannel string) (gc.OutputRange, error) {
-	return i.table.inFlightOutputs(manifest.Target{CollectionID: collectionID, VChannel: vchannel}), nil
+func (i *Inspector) InFlightOutputs(_ context.Context, collectionID, indexID int64, vchannel string) (gc.OutputRange, error) {
+	return i.table.inFlightOutputs(manifest.Target{CollectionID: collectionID, IndexID: indexID, VChannel: vchannel}), nil
 }
 
 // Known reports whether the inspector holds a manifest summary of the
-// vchannel. It is for tests and diagnostics.
-func (i *Inspector) Known(collectionID int64, vchannel string) bool {
+// index on the vchannel. It is for tests and diagnostics.
+func (i *Inspector) Known(collectionID, indexID int64, vchannel string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	_, ok := i.summaries[manifest.Target{CollectionID: collectionID, VChannel: vchannel}]
+	_, ok := i.summaries[manifest.Target{CollectionID: collectionID, IndexID: indexID, VChannel: vchannel}]
 	return ok
 }
 
@@ -297,10 +307,12 @@ func (i *Inspector) onTerminal(t *Task) {
 	state := t.GetTaskState()
 	i.mu.Lock()
 	i.table.remove(t.taskID)
-	if state == taskcommon.Failed {
-		i.cooldown[t.target] = time.Now().Add(failureCooldown)
+	if i.summaries[t.target] != nil {
+		if state == taskcommon.Failed {
+			i.cooldown[t.target] = time.Now().Add(failureCooldown)
+		}
+		i.dirty[t.target] = struct{}{}
 	}
-	i.dirty[t.target] = struct{}{}
 	i.mu.Unlock()
 
 	result := "finished"

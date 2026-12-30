@@ -11,10 +11,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -113,7 +115,7 @@ func TestBroadcastDataMessageCompletesAfterConsumersAndCoordinatorAck(t *testing
 	t.Cleanup(storage.broadcastAck.Close)
 	events := make(chan uint64, 1)
 	release := make(chan struct{})
-	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
 		events <- msg.TimeTick()
 		select {
 		case <-release:
@@ -533,7 +535,7 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			storage.vchannelManager = manager
 			storage.summaryManager = summary
 			acked := make(chan struct{})
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { close(acked); return nil }
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error { close(acked); return nil }
 			raw := newBroadcastAckMessageWith(t, message.NewManualFlushMessageBuilderV2().WithBroadcast([]string{"v1"}).
 				WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}), 1, 20)
 			storage.observeMessage(ctx, raw)
@@ -588,7 +590,7 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	storage.vchannelManager = manager
 	storage.summaryManager = summary
 	acked := make(chan struct{})
-	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
+	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
 		close(acked)
 		return nil
 	}
@@ -627,7 +629,7 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	}
 }
 
-func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
+func TestDurableSummaryAllowsCheckpointBeforeL0(t *testing.T) {
 	ctx := context.Background()
 	initial := &utility.WALCheckpoint{MessageID: rmq.NewRmqID(1), TimeTick: 10}
 	storage := newTestRecoveryStorage(t, initial)
@@ -661,10 +663,8 @@ func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
 	storage.observeMessage(ctx, tick)
 	require.Len(t, tasks, 1)
 	require.Error(t, tasks[0].Execute(ctx))
-	require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-	if batch := storage.consumeDirtySnapshot(); batch != nil {
-		require.Equal(t, uint64(10), batch.Checkpoint.TimeTick)
-	}
+	require.EqualValues(t, 30, storage.ackTracker.CompletedPoint().TimeTick)
+	require.EqualValues(t, 30, storage.consumeDirtySnapshot().Checkpoint.TimeTick)
 	outputErr = nil
 	require.NoError(t, tasks[0].Execute(ctx))
 	batch := storage.consumeDirtySnapshot()
@@ -779,7 +779,7 @@ func TestObservedBroadcastBarrierScopes(t *testing.T) {
 			t.Cleanup(storage.broadcastAck.Close)
 			module := &retainingRecoveryModule{}
 			installRetainingManager(t, storage, module)
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error { return nil }
 			var msg message.ImmutableMessage
 			if tc.global {
 				msg = newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
@@ -797,6 +797,73 @@ func TestObservedBroadcastBarrierScopes(t *testing.T) {
 			require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
 			require.True(t, b.Allows("p_1v0", 21))
 			require.True(t, b.Allows("p_2v0", 21))
+		})
+	}
+}
+
+func TestReplicaObservationIncludesIdleConfirmations(t *testing.T) {
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+	t.Cleanup(storage.metrics.Close)
+	require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 20, 2)))
+	require.EqualValues(t, 20, storage.vchannelManager.ObservedTimeTick())
+}
+
+func TestL0BacklogFailureNotifiesWALOwner(t *testing.T) {
+	resource.InitForTest(t, resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))))
+	defer resource.Resource().TimeTickInspector().Close()
+	for _, mode := range []string{"migration", "closing", "startup failure"} {
+		t.Run(mode, func(t *testing.T) {
+			env := snpkindex.NewFakeEnv(t, t.TempDir())
+			resource.OptPKIndexManager(env.Manager)(resource.Resource())
+			defer resource.OptPKIndexManager(nil)(resource.Resource())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			scheduler := nodescheduler.New(1)
+			defer scheduler.Close()
+			reported := make(chan error, 2)
+			rs := newRecoveryStorage(types.PChannelInfo{Name: "test-pchannel"}, &utility.WALCheckpoint{
+				MessageID: walimplstest.NewTestMessageID(1), TimeTick: 200, Magic: utility.RecoveryMagicStreamingInitialized,
+			}, WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}), WithRecoveryFatalHandler(func(err error) { reported <- err }))
+			read := mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{}, walsummary.ErrStoreCorrupted).Build()
+			defer read.UnPatch()
+			defer rs.closeRecoveryResources()
+			defer rs.backgroundTaskNotifier.Cancel()
+			summary := walsummary.NewManager(walsummary.ManagerConfig{})
+			if mode == "startup failure" {
+				env.Manager.Close()
+			}
+			err := rs.initRecoveryModules(ctx, map[string]*streamingpb.VChannelMeta{"v1": legacySchemaMigrationVChannel()}, nil, summary)
+			if mode == "startup failure" {
+				// Synchronous initialization failures must not signal an asynchronous L0 failure.
+				require.ErrorContains(t, err, "recover the primary key index")
+				require.Empty(t, reported)
+				require.Empty(t, rs.firstCheckpoint)
+				return
+			}
+			require.NoError(t, err)
+			_, exists := rs.pkindex.Manager().VChannelState("v1")
+			require.True(t, exists)
+			_, exists = rs.pkindex.Manager().VChannelState("missing")
+			require.False(t, exists)
+			require.NoError(t, rs.observeMessage(ctx, newRecoveryTestDeleteMessage(t, "v1", 300)))
+			require.Zero(t, rs.ackTracker.Pending())
+			if mode == "closing" {
+				rs.backgroundTaskNotifier.Cancel()
+			}
+			rs.vchannelManager.RequestL0BacklogThrough("v1", 300)
+			require.NoError(t, rs.taskScheduler.WaitIdle(ctx))
+			require.Equal(t, 1, read.Times())
+			if mode == "closing" {
+				require.Empty(t, reported)
+				require.Empty(t, rs.firstCheckpoint)
+				return
+			}
+			require.Len(t, reported, 1)
+			err = <-reported
+			require.ErrorContains(t, err, "L0 materialization stopped")
+			require.ErrorIs(t, err, walsummary.ErrStoreCorrupted)
+			require.Len(t, rs.firstCheckpoint, 1)
+			require.ErrorIs(t, <-rs.firstCheckpoint, walsummary.ErrStoreCorrupted)
 		})
 	}
 }

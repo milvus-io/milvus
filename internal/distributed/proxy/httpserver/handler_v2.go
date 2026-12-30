@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy"
+	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -293,7 +294,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	router.POST(CollectionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.dropCollection))))
 	router.POST(CollectionCategory+TruncateAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.truncateCollection))))
 	router.POST(CollectionCategory+RenameAction, timeoutMiddleware(wrapperPost(func() any { return &RenameCollectionReq{} }, wrapperTraceLog(h.renameCollection))))
-	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.loadCollection))))
+	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadCollectionReq{} }, wrapperTraceLog(h.loadCollection))))
 	router.POST(CollectionCategory+RefreshLoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.refreshLoadCollection))))
 	router.POST(CollectionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.releaseCollection))))
 	router.POST(CollectionCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionReqWithProperties{} }, wrapperTraceLog(h.alterCollectionProperties))))
@@ -323,10 +324,9 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	router.POST(DataBaseCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReqWithProperties{} }, wrapperTraceLog(h.alterDatabase))))
 	// Query
 	dql.POST(EntityCategory+QueryAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &QueryReqV2{
-			Limit:        max(0, paramtable.Get().HTTPCfg.QueryDefaultLimit.GetAsInt32()),
-			OutputFields: []string{DefaultOutputFields},
-		}
+		// Omission leaves the pointer to a nil slice intact. JSON null clears
+		// the pointer, and [] supplies a non-nil empty slice.
+		return &QueryReqV2{OutputFields: new([]string)}
 	}, wrapperTraceLog(h.query))), true))
 	// Get
 	dql.POST(EntityCategory+GetAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
@@ -377,7 +377,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 
 	router.POST(PartitionCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.createPartition))))
 	router.POST(PartitionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.dropPartition))))
-	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
+	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadPartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
 	router.POST(PartitionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.releasePartitions))))
 
 	router.POST(UserCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listUsers))))
@@ -830,6 +830,18 @@ func (h *HandlersV2) checkAuthorizationV2(ctx context.Context, c *gin.Context, i
 	return nil
 }
 
+// authorizeRequest keeps the caller's context when the check is skipped.
+// On success checkAuthorizationV2 puts the caller's roles on the Gin request.
+func (h *HandlersV2) authorizeRequest(ctx context.Context, c *gin.Context, req any, checkAuth, ignoreErr bool) (context.Context, error) {
+	if !checkAuth {
+		return ctx, nil
+	}
+	if err := h.checkAuthorizationV2(ctx, c, ignoreErr, req); err != nil {
+		return ctx, err
+	}
+	return c.Request.Context(), nil
+}
+
 func (h *HandlersV2) wrapperProxy(ctx context.Context, c *gin.Context, req any, checkAuth bool, ignoreErr bool, fullMethod string, handler func(reqCtx context.Context, req any) (any, error)) (interface{}, error) {
 	return h.wrapperProxyWithLimit(ctx, c, req, checkAuth, ignoreErr, fullMethod, false, nil, handler)
 }
@@ -839,20 +851,18 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 		span := trace.SpanFromContext(ctx)
 		span.AddEvent(baseGetter.GetBase().GetMsgType().String())
 	}
-	if checkAuth {
-		err := h.checkAuthorizationV2(ctx, ginCtx, ignoreErr, req)
-		if err != nil {
-			return nil, err
-		}
-		ctx = ginCtx.Request.Context()
+	ctx, err := h.authorizeRequest(ctx, ginCtx, req, checkAuth, ignoreErr)
+	if err != nil {
+		return nil, err
 	}
 	mlog.Debug(ctx, "high level restful api, try to do a grpc call")
 	var limitErr error
+	var limitRejection any
 	limitedHandler := func(reqCtx context.Context, req any) (any, error) {
 		if checkLimit {
 			rejection, err := CheckLimiter(reqCtx, req, pxy)
 			if err != nil {
-				limitErr = err
+				limitErr, limitRejection = err, rejection
 				mlog.Warn(reqCtx, "high level restful api, fail to check limiter", mlog.Err(err), mlog.String("method", fullMethod))
 				// After needs a native failure status so it can clean up
 				// resources prepared by Before. Render the REST error outside
@@ -871,7 +881,12 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 			HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
 			HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + limitErr.Error(),
 		})
-		return nil, RestRequestInterceptorErr
+		// Hand the limiter's response to the metrics wrapper, which reads the
+		// outcome from its status: a rate limit (ErrServiceRateLimit) then
+		// counts as status="retry", like on the gRPC path. With a nil response
+		// it counted as a system rejection. The HTTP response is already
+		// written; the sentinel error tells the caller to skip its own.
+		return limitRejection, RestRequestInterceptorErr
 	}
 	if response != nil {
 		ginCtx.Set(ContextResponse, response)
@@ -884,11 +899,13 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 	}
 
 	if err != nil {
-		// Expose the exact classification (incl. boundary InputError marks) to
-		// the REST access log.
-		ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
 		mlog.Warn(ctx, "high level restful api, grpc call failed", mlog.Err(err))
 		if !ignoreErr {
+			// Expose the exact classification (incl. boundary InputError marks)
+			// to the REST access log. Not for a call whose failure the handler
+			// tolerates: the request may still succeed, and its access log
+			// line must not carry the error type of that call.
+			ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
 			HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		}
 	}
@@ -1157,10 +1174,13 @@ func (h *HandlersV2) refreshLoadCollection(ctx context.Context, c *gin.Context, 
 }
 
 func (h *HandlersV2) loadCollection(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	getter, _ := anyReq.(requestutil.CollectionNameGetter)
+	httpReq := anyReq.(*LoadCollectionReq)
 	req := &milvuspb.LoadCollectionRequest{
 		DbName:         dbName,
-		CollectionName: getter.GetCollectionName(),
+		CollectionName: httpReq.CollectionName,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	return h.loadCollectionInternal(ctx, c, req, dbName)
 }
@@ -1652,11 +1672,6 @@ func (h *HandlersV2) addCollectionStructField(ctx context.Context, c *gin.Contex
 	return resp, err
 }
 
-// copy from internal/proxy/task_query.go
-func matchCountRule(outputs []string) bool {
-	return len(outputs) == 1 && strings.ToLower(strings.TrimSpace(outputs[0])) == "count(*)"
-}
-
 func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
 	if err != nil {
@@ -1664,11 +1679,19 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		return nil, err
 	}
 	httpReq := anyReq.(*QueryReqV2)
+	order := strings.Join(httpReq.OrderByFields, ",")
+	groupedAggregateOrder := len(httpReq.GroupByFields) > 0 && dql.HasAggregateOrderBy(order)
+	outputFields := lo.FromPtr(httpReq.OutputFields)
+	// Only omitted projections default to "*". Grouped aggregate ordering
+	// lets the Proxy supply the group keys instead.
+	if !groupedAggregateOrder && httpReq.OutputFields != nil && outputFields == nil {
+		outputFields = []string{DefaultOutputFields}
+	}
 	req := &milvuspb.QueryRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		Expr:           httpReq.Filter,
-		OutputFields:   httpReq.OutputFields,
+		OutputFields:   outputFields,
 		PartitionNames: httpReq.PartitionNames,
 		QueryParams:    []*commonpb.KeyValuePair{},
 	}
@@ -1699,15 +1722,16 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 	if httpReq.Offset > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	}
-	// Keep the legacy global count(*) behavior: REST never forwards its limit
-	// for a lone count(*). GroupByFields is new, so grouped counts still forward
-	// limit and offset to paginate groups.
-	isLegacyGlobalCount := len(httpReq.GroupByFields) == 0 && matchCountRule(httpReq.OutputFields)
-	if httpReq.Limit > 0 && !isLegacyGlobalCount {
-		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.LimitKey, Value: strconv.FormatInt(int64(httpReq.Limit), 10)})
+	// Preserve the REST default for omitted or null limits. For grouped
+	// aggregate ordering the Proxy must validate even a zero or negative
+	// explicit limit, since dropping it would request every group.
+	limit := lo.FromPtrOr(httpReq.Limit, paramtable.Get().HTTPCfg.QueryDefaultLimit.GetAsInt32())
+	isLegacyGlobalCount := len(httpReq.GroupByFields) == 0 && dql.MatchCountRule(outputFields)
+	if !isLegacyGlobalCount && (limit > 0 || (groupedAggregateOrder && httpReq.Limit != nil)) {
+		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.LimitKey, Value: strconv.FormatInt(int64(limit), 10)})
 	}
 	if len(httpReq.OrderByFields) > 0 {
-		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: strings.Join(httpReq.OrderByFields, ",")})
+		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: order})
 	}
 	if len(httpReq.GroupByFields) > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.GroupByFieldsKey, Value: strings.Join(httpReq.GroupByFields, ",")})
@@ -2466,6 +2490,11 @@ func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, htt
 		return nil, nil, abortRESTSearchError(c, err)
 	}
 	c.Set(ContextRequest, req)
+	// Guard schema validation, then recheck at dispatch in case an alias changed.
+	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
@@ -2664,6 +2693,10 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		}
 	}
 
+	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return nil, err
+	}
 	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
 		// has already throw http in GetCollectionSchema if fails to get schema
@@ -3557,11 +3590,14 @@ func (h *HandlersV2) dropPartition(ctx context.Context, c *gin.Context, anyReq a
 }
 
 func (h *HandlersV2) loadPartitions(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	httpReq := anyReq.(*PartitionsReq)
+	httpReq := anyReq.(*LoadPartitionsReq)
 	req := &milvuspb.LoadPartitionsRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		PartitionNames: httpReq.PartitionNames,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/LoadPartitions", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
@@ -4369,6 +4405,9 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 }
 
 func writeImportJobError(c *gin.Context, err error) {
+	// The import job handlers call the proxy with ignoreErr and end the request
+	// here, so the exact classification of the error is set here as well.
+	c.Set(ContextErrorType, merr.GetErrorType(err).String())
 	httpStatus := http.StatusOK
 	if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
 		httpStatus = http.StatusForbidden

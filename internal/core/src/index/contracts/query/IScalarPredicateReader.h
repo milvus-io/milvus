@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 
 #include "common/Types.h"
 
@@ -45,6 +46,13 @@ class IScalarPredicateReader {
     // 1 = hit; the returned bitmap has Count() bits in the reader's domain.
     virtual TargetBitmap
     In(size_t n, const T* values) const = 0;
+
+    // Optional immutable equivalent of In(1, &value). A null pointer asks
+    // the caller to use In, including for keys without a stored posting.
+    virtual std::shared_ptr<const TargetBitmap>
+    SharedPosting(const T& value) const {
+        return nullptr;
+    }
 
     virtual TargetBitmap
     NotIn(size_t n, const T* values) const = 0;

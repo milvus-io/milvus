@@ -1556,8 +1556,8 @@ func (t *DropCollectionTask) PreExecute(ctx context.Context) error {
 	_, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.GetCollectionName())
 	if err != nil {
 		if errors.Is(err, merr.ErrCollectionNotFound) || errors.Is(err, merr.ErrDatabaseNotFound) {
-			// make dropping collection idempotent.
-			mlog.Warn(ctx, "drop non-existent collection", mlog.String("collection", t.GetCollectionName()), mlog.String("database", t.GetDbName()))
+			// Restore targets are hidden from the cache. Execute must still
+			// forward the drop to MixCoord for authoritative lookup by name.
 			return nil
 		}
 		return err
@@ -2539,6 +2539,7 @@ var allowedAlterProps = []string{
 	common.FieldDescriptionKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
+	common.MultiAnalyzerParamKey,
 	common.WarmupKey,
 	common.WarmupScalarFieldKey,
 	common.WarmupScalarIndexKey,
@@ -2550,6 +2551,7 @@ var allowedDropProps = []string{
 	common.MmapEnabledKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
+	common.MultiAnalyzerParamKey,
 	common.WarmupKey,
 	common.WarmupScalarFieldKey,
 	common.WarmupScalarIndexKey,
@@ -2604,7 +2606,7 @@ func updatePropertiesKeys(oldProps []*commonpb.KeyValuePair) []*commonpb.KeyValu
 }
 
 func isAnalyzerFieldParam(key string) bool {
-	return key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey
+	return key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey || key == common.MultiAnalyzerParamKey
 }
 
 func getAlterCollectionFieldTarget(schema *schemapb.CollectionSchema, fieldName string) *schemapb.FieldSchema {
@@ -2616,7 +2618,7 @@ func getAlterCollectionFieldTarget(schema *schemapb.CollectionSchema, fieldName 
 	return nil
 }
 
-func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fieldName string) error {
+func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fieldName, key string) error {
 	field := getAlterCollectionFieldTarget(collSchema, fieldName)
 	if field == nil {
 		return merr.WrapErrParameterInvalidMsg("field not found: %s", fieldName)
@@ -2626,6 +2628,9 @@ func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fiel
 		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
 	}
 
+	if key == common.MultiAnalyzerParamKey && field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
+		return merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", key, fieldName)
+	}
 	if typeutil.IsTextMatchEnabled(field) ||
 		typeutil.IsBm25FunctionInputField(collSchema, field) ||
 		typeutil.IsMinHashFunctionInputField(collSchema, field) {
@@ -2677,8 +2682,8 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 		}
 		// Check the value type based on the key
 		switch prop.Key {
-		case common.EnableAnalyzerKey, common.AnalyzerParamKey:
-			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
+		case common.EnableAnalyzerKey, common.AnalyzerParamKey, common.MultiAnalyzerParamKey:
+			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName, prop.Key); err != nil {
 				return err
 			}
 			if prop.Key == common.EnableAnalyzerKey {
@@ -2758,7 +2763,7 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg("%s is not allowed to drop in collection field param", key)
 		}
 		if isAnalyzerFieldParam(updatedKey) {
-			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
+			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName, updatedKey); err != nil {
 				return err
 			}
 		}
@@ -3286,13 +3291,19 @@ func (t *LoadCollectionTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *LoadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
+func resolveLoadPriority(raw string) (commonpb.LoadPriority, error) {
+	priority := strings.TrimSpace(raw)
+	if priority == "" {
+		priority = paramtable.Get().ProxyCfg.DefaultLoadPriority.GetValue()
 	}
-	return loadPriority
+	switch {
+	case strings.EqualFold(priority, "low"):
+		return commonpb.LoadPriority_LOW, nil
+	case strings.EqualFold(priority, "high"):
+		return commonpb.LoadPriority_HIGH, nil
+	default:
+		return commonpb.LoadPriority_HIGH, merr.WrapErrParameterInvalidMsg("invalid load priority, expected high or low")
+	}
 }
 
 // TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.
@@ -3301,6 +3312,9 @@ func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
 	fieldIndexIDs := make(map[int64]int64)
 	for _, index := range infos {
 		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.GetIndexParams())) {
 			continue
 		}
 		fid := index.GetFieldID()
@@ -3312,6 +3326,11 @@ func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
 }
 
 func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
+	priority, err := resolveLoadPriority(t.LoadParams[LoadPriorityName])
+	if err != nil {
+		return err
+	}
+
 	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 
 	log := mlog.With(
@@ -3390,7 +3409,7 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       priority,
 	}
 	log.Info(ctx, "send LoadCollectionRequest to query coordinator",
 		mlog.FieldSchema(request.Schema),
@@ -3579,16 +3598,12 @@ func (t *LoadPartitionsTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *LoadPartitionsTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
-	}
-	return loadPriority
-}
-
 func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
+	priority, err := resolveLoadPriority(t.LoadParams[LoadPriorityName])
+	if err != nil {
+		return err
+	}
+
 	var partitionIDs []int64
 	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 	if err != nil {
@@ -3672,7 +3687,7 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       priority,
 	}
 	mlog.Info(context.TODO(), "send LoadPartitionRequest to query coordinator",
 		mlog.FieldSchema(request.Schema),

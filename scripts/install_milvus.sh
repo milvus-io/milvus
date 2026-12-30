@@ -21,7 +21,15 @@ set -e
 fips_provider_dir="$PWD/cmake_build/fips_provider/artifacts"
 fips_module_config=fipsmodule-validated.cnf
 fips_provider_config="$PWD/configs/ssl/$fips_module_config"
-if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # Never remove files from the system installation when cleaning a staging tree.
+    system_libdir=$(env -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_SYSROOT_DIR \
+        pkg-config --variable=libdir libcrypto)
+    if [[ "$LIBRARY_PATH" -ef "$system_libdir" ]]; then
+        echo "Cannot stage Milvus over the system OpenSSL installation in $system_libdir" >&2
+        exit 1
+    fi
+elif [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     if [[ ! -s "$fips_provider_dir/fips.so" || ! -s "$fips_provider_dir/$fips_module_config" ]]; then
         echo "FIPS install requires the staged OpenSSL provider and integrity configuration" >&2
         exit 1
@@ -68,7 +76,22 @@ shopt -u nullglob
 # internal/core/output/lib. Nothing at runtime loads them, so keep them out of
 # the runtime directory, including copies left there by an older installer.
 rm -f "$LIBRARY_PATH"/libmilvus-planparser*
-if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+rm -f -- "$LIBRARY_PATH/milvus-system-fips"
+if [[ "${WITH_SSL:-}" == system ]]; then
+    # A reused staging directory may still contain the Conan libraries and providers.
+    rm -f -- "$LIBRARY_PATH"/libssl.so* "$LIBRARY_PATH"/libcrypto.so* "$fips_provider_config"
+    rm -rf -- "$LIBRARY_PATH/ossl-modules"
+    if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+        # A stale lib64 copy can overwrite the prebuilt s2n selected by Conan.
+        selected_s2n="$PWD/cmake_build/lib/libs2n.so.1"
+        if [[ -f "$selected_s2n" ]] && ! cmp -s "$selected_s2n" "$LIBRARY_PATH/libs2n.so.1"; then
+            echo "Staged libs2n.so.1 differs from $selected_s2n. Rebuild in a clean tree." >&2
+            exit 1
+        fi
+        # Packaging cannot infer system FIPS mode from a bundled integrity file.
+        touch "$LIBRARY_PATH/milvus-system-fips"
+    fi
+elif [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
     install -d "$LIBRARY_PATH/ossl-modules"
     install -m 0644 "$fips_provider_dir/fips.so" "$LIBRARY_PATH/ossl-modules/fips.so"
     install -m 0644 "$fips_provider_dir/$fips_module_config" "$fips_provider_config"

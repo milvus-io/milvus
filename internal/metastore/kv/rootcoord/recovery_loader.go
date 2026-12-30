@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -139,6 +140,15 @@ func (kc *Catalog) ListCollectionsForRecovery(
 			strings.Join(descriptions, ", "),
 		))
 	}
+	if kc.reportRecoveredCollectionIDs != nil {
+		ids := make([]int64, 0, numCollections)
+		for _, collections := range collectionsByDB {
+			for _, collection := range collections {
+				ids = append(ids, collection.CollectionID)
+			}
+		}
+		kc.reportRecoveredCollectionIDs(ids)
+	}
 	if len(targets) > 0 {
 		if err := attachRecoveryChildMetadata(ctx, walker, targets, duplicates); err != nil {
 			return nil, err
@@ -163,24 +173,34 @@ func attachRecoveryChildMetadata(
 	targets map[int64]*model.Collection,
 	duplicates map[int64][]*model.Collection,
 ) error {
+	// All four child prefixes have the same collection ID suffixes.
+	var cuts []string
+	ranges := paramtable.Get().MetaStoreCfg.ParallelScanRanges.GetAsInt()
+	if _, ok := walker.(kv.RangeWalker); ok && ranges > 1 {
+		ids := make([]int64, 0, len(targets))
+		for id := range targets {
+			ids = append(ids, id)
+		}
+		cuts = kv.RangeBounds("", ids, ranges)
+	}
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, PartitionMetaPrefix+"/", targets, duplicates,
+		return scanRecoveryChildren(gCtx, walker, PartitionMetaPrefix+"/", cuts, targets, duplicates,
 			unmarshalPartition, (*model.Partition).Clone,
 			func(c *model.Collection) *[]*model.Partition { return &c.Partitions })
 	})
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, FieldMetaPrefix+"/", targets, duplicates,
+		return scanRecoveryChildren(gCtx, walker, FieldMetaPrefix+"/", cuts, targets, duplicates,
 			unmarshalField, model.CloneField,
 			func(c *model.Collection) *[]*model.Field { return &c.Fields })
 	})
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, StructArrayFieldMetaPrefix+"/", targets, duplicates,
+		return scanRecoveryChildren(gCtx, walker, StructArrayFieldMetaPrefix+"/", cuts, targets, duplicates,
 			unmarshalStructArrayField, (*model.StructArrayField).Clone,
 			func(c *model.Collection) *[]*model.StructArrayField { return &c.StructArrayFields })
 	})
 	g.Go(func() error {
-		return scanRecoveryChildren(gCtx, walker, FunctionMetaPrefix+"/", targets, duplicates,
+		return scanRecoveryChildren(gCtx, walker, FunctionMetaPrefix+"/", cuts, targets, duplicates,
 			unmarshalFunction, (*model.Function).Clone,
 			func(c *model.Collection) *[]*model.Function { return &c.Functions })
 	})
@@ -192,16 +212,25 @@ func attachRecoveryChildMetadata(
 // targets to the slot of that collection. A collection in duplicates gets a
 // clone, so collections never share child models. Entries of other collections
 // are skipped without being decoded.
+//
+// Each bound starts at a canonical "<collectionID>/" prefix. All of a
+// collection's keys for this child kind belong to one ordered range, so only
+// that range writes the corresponding slice, including each duplicate's slice.
 func scanRecoveryChildren[T any](
 	ctx context.Context,
 	walker kv.MetaKv,
 	prefix string,
+	cuts []string,
 	targets map[int64]*model.Collection,
 	duplicates map[int64][]*model.Collection,
 	decode func(value []byte) (T, error),
 	clone func(T) T,
 	slot func(*model.Collection) *[]T,
 ) error {
+	bounds := slices.Clone(cuts)
+	for i, cut := range cuts {
+		bounds[i] = prefix + cut
+	}
 	return walkRecoveryPrefixByID(ctx, walker, prefix, func(collectionID int64, value []byte) error {
 		target, ok := targets[collectionID]
 		if !ok {
@@ -216,7 +245,7 @@ func scanRecoveryChildren[T any](
 			*slot(duplicate) = append(*slot(duplicate), clone(child))
 		}
 		return nil
-	})
+	}, bounds...)
 }
 
 // walkRecoveryPrefixByID scans prefix, whose keys have the form
@@ -227,6 +256,7 @@ func walkRecoveryPrefixByID(
 	walker kv.MetaKv,
 	prefix string,
 	fn func(id int64, value []byte) error,
+	bounds ...string,
 ) error {
 	// WalkWithPrefix passes full keys, in the form GetPath returns.
 	fullPrefix := []byte(walker.GetPath(prefix))
@@ -238,29 +268,29 @@ func walkRecoveryPrefixByID(
 			return nil
 		}
 		return fn(id, value)
-	})
+	}, bounds...)
 }
 
 // walkRecoveryPrefix calls fn for every entry under prefix that is not a
-// legacy tombstone, reading metastore.paginationSize keys per request.
+// legacy tombstone. Concurrent ranges share the configured page budget.
 func walkRecoveryPrefix(
 	ctx context.Context,
 	walker kv.MetaKv,
 	prefix string,
 	fn func(key, value []byte) error,
+	bounds ...string,
 ) error {
 	pageSize := paramtable.Get().MetaStoreCfg.PaginationSize.GetAsInt()
 	start := time.Now()
-	scanned := 0
-	err := walker.WalkWithPrefix(ctx, prefix, pageSize, func(key, value []byte) error {
+	var scanned atomic.Int64
+	err := kv.WalkWithPrefixInRanges(ctx, walker, prefix, bounds, pageSize, func(_ int, key, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		scanned++
-		if scanned%recoveryScanProgressInterval == 0 {
+		if count := scanned.Add(1); count%recoveryScanProgressInterval == 0 {
 			mlog.Info(ctx, "rootcoord recovery prefix scan progress",
 				mlog.String("prefix", prefix),
-				mlog.Int("numScanned", scanned),
+				mlog.Int64("numScanned", count),
 				mlog.Duration("duration", time.Since(start)))
 		}
 		if bytes.Equal(value, SuffixSnapshotTombstone) {
@@ -273,7 +303,7 @@ func walkRecoveryPrefix(
 	}
 	mlog.Info(ctx, "rootcoord recovery prefix scan done",
 		mlog.String("prefix", prefix),
-		mlog.Int("numScanned", scanned),
+		mlog.Int64("numScanned", scanned.Load()),
 		mlog.Int("pageSize", pageSize),
 		mlog.Duration("duration", time.Since(start)))
 	return nil

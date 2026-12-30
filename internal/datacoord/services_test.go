@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/mock_storage"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/internal/rootcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -64,6 +65,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -2561,6 +2563,7 @@ func TestServer_FlushAll(t *testing.T) {
 		mb.EXPECT().Close().Return().Maybe()
 		broadcast.ResetBroadcaster()
 		broadcast.Register(mb)
+		t.Cleanup(broadcast.ResetBroadcaster)
 
 		// Register mock balancer for balance.GetWithContext in StartUnreplicableBroadcastWithResourceKeys
 		b := mock_balancer.NewMockBalancer(t)
@@ -3188,6 +3191,78 @@ func TestServer_RollbackRestoreSnapshot(t *testing.T) {
 
 // --- Test DropSnapshot ---
 
+func TestServer_DropSnapshotUsesLockedGeneration(t *testing.T) {
+	for _, scenario := range []string{"recreated", "lookup_error", "collection_error", "missing_collection", "lock_error", "broadcast_error"} {
+		t.Run(scenario, func(t *testing.T) {
+			locked := false
+			defer mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, id int64, name string) (*datapb.SnapshotInfo, error) {
+				if !locked {
+					return &datapb.SnapshotInfo{Id: 10, CollectionId: id, Name: name}, nil
+				}
+				if scenario == "lookup_error" {
+					return nil, merr.ErrServiceNotReady
+				}
+				return &datapb.SnapshotInfo{Id: 11, CollectionId: id, Name: name}, nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*embeddedHandler).GetCollection).To(func(_ *embeddedHandler, _ context.Context, id int64) (*meta.CollectionInfo, error) {
+				switch scenario {
+				case "collection_error":
+					return nil, merr.ErrServiceNotReady
+				case "missing_collection":
+					return nil, nil
+				}
+				return &meta.CollectionInfo{ID: id, DatabaseName: "db", Schema: &schemapb.CollectionSchema{Name: "books"}}, nil
+			}).Build().UnPatch()
+			defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				require.ElementsMatch(t, []message.ResourceKey{
+					message.NewSharedDBNameResourceKey("db"),
+					message.NewExclusiveCollectionNameResourceKey("db", "books"),
+					message.NewExclusiveSnapshotNameResourceKey(100, "cut"),
+				}, keys)
+				if scenario == "lock_error" {
+					return nil, merr.ErrServiceNotReady
+				}
+				locked = true
+				return &embeddedBroadcastAPI{}, nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*embeddedBroadcastAPI).Close).To(func(_ *embeddedBroadcastAPI) { locked = false }).Build().UnPatch()
+			pins := mockey.Mock((*snapshot.Manager).HasActivePins).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (bool, error) {
+				require.True(t, locked)
+				return false, nil
+			}).Build()
+			defer pins.UnPatch()
+			send := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				require.True(t, locked)
+				require.Equal(t, 1, pins.Times())
+				require.False(t, msg.IsUnreplicable())
+				header := message.MustAsBroadcastDropSnapshotMessageV2(msg).Header()
+				require.EqualValues(t, 11, header.GetSnapshotId())
+				require.EqualValues(t, 100, header.GetCollectionId())
+				require.Equal(t, "cut", header.GetName())
+				if scenario == "broadcast_error" {
+					return nil, merr.ErrServiceNotReady
+				}
+				return &types2.BroadcastAppendResult{}, nil
+			}).Build()
+			defer send.UnPatch()
+			server := &Server{handler: &embeddedHandler{}, snapshotManager: &snapshot.Manager{}}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			status, err := server.DropSnapshot(t.Context(), &datapb.DropSnapshotRequest{CollectionId: 100, Name: "cut"})
+			require.NoError(t, err)
+			require.False(t, locked)
+			require.Equal(t, scenario == "recreated" || scenario == "broadcast_error", send.Times() == 1)
+			switch scenario {
+			case "recreated":
+				require.NoError(t, merr.Error(status))
+			case "missing_collection":
+				require.ErrorIs(t, merr.Error(status), merr.ErrCollectionNotFound)
+			default:
+				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+			}
+		})
+	}
+}
+
 func TestServer_DropSnapshot(t *testing.T) {
 	t.Run("server_not_healthy", func(t *testing.T) {
 		ctx := context.Background()
@@ -3435,7 +3510,78 @@ func TestServer_DropSnapshot(t *testing.T) {
 
 // --- Test DescribeSnapshot ---
 
+func TestServerDescribeSnapshotInfoOnlyDoesNotReadPayload(t *testing.T) {
+	paramtable.Init()
+	const objectKey = "files/snapshots/100/metadata/1.json"
+	info := &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "small", S3Location: objectKey}
+	get := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(info, nil).Build()
+	defer get.UnPatch()
+	read := mockey.Mock((*snapshot.Manager).DescribeSnapshot).
+		Return(nil, merr.WrapErrServiceInternalMsg("snapshot payload read is unavailable")).Build()
+	defer read.UnPatch()
+	uri := mockey.Mock(snapshotstorage.BuildInstanceSnapshotURI).Return("https://example.test/"+objectKey, nil).Build()
+	defer uri.UnPatch()
+	server := &Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	response, err := server.DescribeSnapshot(context.Background(), &datapb.DescribeSnapshotRequest{
+		CollectionId: 100, Name: "small", IncludeCollectionInfo: false,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(response.GetStatus()))
+	require.Equal(t, int64(1), response.GetSnapshotInfo().GetId())
+	require.Nil(t, response.GetCollectionInfo())
+	require.Empty(t, response.GetIndexInfos())
+	require.Equal(t, objectKey, info.GetS3Location(), "API URI formatting must not mutate cached info")
+}
+
+func TestServerDescribeMetaKVDoesNotExposeFrozenLocation(t *testing.T) {
+	paramtable.Init()
+	flag := &paramtable.Get().DataCoordCfg.SnapshotMaterializeOnDescribe
+	require.NoError(t, paramtable.Get().Save(flag.Key, "false"))
+	t.Cleanup(func() { _ = paramtable.Get().Reset(flag.Key) })
+	for _, includeCollection := range []bool{false, true} {
+		t.Run(fmt.Sprintf("include_collection_%v", includeCollection), func(t *testing.T) {
+			info := &datapb.SnapshotInfo{
+				Id: 1, CollectionId: 100, Name: "small",
+				StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+			}
+			defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(info, nil).Build().UnPatch()
+			frozen := proto.Clone(info).(*datapb.SnapshotInfo)
+			frozen.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+			frozen.S3Location = "files/snapshots/100/metadata/1.json"
+			data := &snapshotstorage.SnapshotData{SnapshotInfo: frozen, Collection: &datapb.CollectionDescription{}}
+			defer mockey.Mock((*snapshot.Manager).DescribeSnapshot).Return(data, nil).Build().UnPatch()
+			formatCalls := 0
+			defer mockey.Mock(snapshotstorage.BuildInstanceSnapshotURI).To(func(*objectstorage.Config, string) (string, error) {
+				formatCalls++
+				return "unpublished", nil
+			}).Build().UnPatch()
+			server := &Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			response, err := server.DescribeSnapshot(t.Context(), &datapb.DescribeSnapshotRequest{
+				CollectionId: 100, Name: "small", IncludeCollectionInfo: includeCollection,
+			})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(response.GetStatus()))
+			require.Empty(t, response.GetSnapshotInfo().GetS3Location())
+			require.Zero(t, formatCalls, "an internal frozen key is not a published object URI")
+			require.Equal(t, "files/snapshots/100/metadata/1.json", frozen.GetS3Location())
+		})
+	}
+}
+
 func TestServer_DescribeSnapshot(t *testing.T) {
+	catalogInfo := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, name string) (*datapb.SnapshotInfo, error) {
+		if name == "non_existent_snapshot" {
+			return nil, merr.WrapErrSnapshotNotFound(name)
+		}
+		if name == "invalid_snapshot" {
+			return nil, nil
+		}
+		return &datapb.SnapshotInfo{Name: name, CollectionId: 100, S3Location: "files/snapshots/100/metadata/1.json"}, nil
+	}).Build()
+	defer catalogInfo.UnPatch()
+
 	t.Run("server_not_healthy", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -3443,7 +3589,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		server.stateCode.Store(commonpb.StateCode_Abnormal)
 
 		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{
-			Name: "test_snapshot",
+			Name: "test_snapshot", IncludeCollectionInfo: true,
 		})
 
 		assert.NoError(t, err)
@@ -3466,7 +3612,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{
-			Name: "non_existent_snapshot",
+			Name: "non_existent_snapshot", IncludeCollectionInfo: true,
 		})
 
 		assert.NoError(t, err)
@@ -3503,7 +3649,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
 		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{
-			Name: "test_snapshot",
+			Name: "test_snapshot", IncludeCollectionInfo: true,
 		})
 
 		assert.NoError(t, err)
@@ -3573,7 +3719,7 @@ func TestServer_DescribeSnapshot(t *testing.T) {
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
-		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{Name: "invalid_snapshot"})
+		resp, err := server.DescribeSnapshot(ctx, &datapb.DescribeSnapshotRequest{Name: "invalid_snapshot", IncludeCollectionInfo: true})
 
 		require.NoError(t, err)
 		assert.Error(t, merr.Error(resp.GetStatus()))
@@ -3731,32 +3877,19 @@ func TestServer_RestoreSnapshot(t *testing.T) {
 	t.Run("snapshot_not_found", func(t *testing.T) {
 		ctx := context.Background()
 
-		// After the Phase 0 lock refactor, the snapshot existence check is
-		// performed under the restore lock by PinSnapshot (which calls
-		// getSnapshotByName internally). We mock PinSnapshot to return
-		// ErrSnapshotNotFound.
-		mockPin := mockey.Mock((*snapshot.SnapshotMeta).PinSnapshot).Return(
-			int64(0), 0, merr.WrapErrSnapshotNotFound("non_existent_snapshot")).Build()
-		defer mockPin.UnPatch()
-
-		mockBroadCaster := &embeddedBroadcastAPI{}
-		mockClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
-		defer mockClose.UnPatch()
-
-		mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
-			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return mockBroadCaster, nil
-			}).Build()
-		defer mockBroadcast.UnPatch()
-
-		server := &Server{
-			snapshotManager: snapshot.NewSnapshotManager(snapshot.NewRestoreAbsentTargetMeta(), nil, nil, nil, nil, snapshot.NewRestoreBrokerTarget(), nil, nil),
-		}
+		m := meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "source"},
+		})
+		server := &Server{meta: m, snapshotManager: &snapshot.Manager{CollectionRestorer: &rootcoord.Core{}}}
+		defer mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(nil).Build().UnPatch()
+		defer mockey.Mock((*snapshot.SnapshotMeta).GetSnapshot).Return(nil, merr.WrapErrSnapshotNotFound("non_existent_snapshot")).Build().UnPatch()
+		defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&meta.CaptureBroadcastAPI{}, nil).Build().UnPatch()
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		server.ddl = newDDLCallbacks(server)
 
 		resp, err := server.RestoreSnapshot(ctx, &datapb.RestoreSnapshotRequest{
 			Name:                 "non_existent_snapshot",
+			SourceCollectionId:   100,
 			TargetDbName:         "default",
 			TargetCollectionName: "new_collection",
 		})
@@ -3858,7 +3991,15 @@ func TestServer_GetExportSnapshotState(t *testing.T) {
 
 // --- Test CreateSnapshot additional cases ---
 
-func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
+func snapshotTestAllocator(t *testing.T) allocator.Allocator {
+	t.Helper()
+	type snapshotAllocator struct{ allocator.Allocator }
+	alloc := mockey.Mock((*snapshotAllocator).AllocID).Return(int64(7001), nil).Build()
+	t.Cleanup(func() { alloc.UnPatch() })
+	return &snapshotAllocator{}
+}
+
+func TestServer_CreateSnapshotBarrierBroadcast(t *testing.T) {
 	ctx := context.Background()
 	patch := mockey.Mock((*snapshot.Manager).GetSnapshot).
 		Return(nil, merr.WrapErrSnapshotNotFound("snap", "not found")).Build()
@@ -3868,7 +4009,14 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		VChannelNames: []string{"p1_100v0", "p2_100v1"},
 	}, nil).Build()
 	defer patchCollection.UnPatch()
-	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&embeddedBroadcastAPI{}, nil).Build()
+	patchStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		require.ElementsMatch(t, []message.ResourceKey{
+			message.NewSharedDBNameResourceKey("default"),
+			message.NewExclusiveCollectionNameResourceKey("default", "collection"),
+			message.NewExclusiveSnapshotNameResourceKey(100, "snap"),
+		}, keys)
+		return &embeddedBroadcastAPI{}, nil
+	}).Build()
 	defer patchStart.UnPatch()
 	patchClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
 	defer patchClose.UnPatch()
@@ -3877,16 +4025,19 @@ func TestServer_CreateSnapshotFlushBroadcast(t *testing.T) {
 		func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
 			called = true
 			require.Equal(t, message.MessageTypeCreateSnapshot, msg.MessageType())
-			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
+			require.Equal(t, message.BroadcastAckModeBarrier, msg.BroadcastHeader().AckMode)
+			require.False(t, msg.IsUnreplicable())
+			require.EqualValues(t, 7001, message.MustAsBroadcastCreateSnapshotMessageV2(msg).Header().GetSnapshotId())
 			// Broadcaster adds CChannel after receiving the caller's data channels.
 			require.ElementsMatch(t, []string{"p1_100v0", "p2_100v1"}, msg.BroadcastHeader().VChannels)
 			return &types2.BroadcastAppendResult{}, nil
 		}).Build()
 	defer patchBroadcast.UnPatch()
 	server := &Server{
+		allocator:       snapshotTestAllocator(t),
 		snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 		handler:         &embeddedHandler{},
-		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "collection"}}),
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{Name: "snap", CollectionId: 100})
@@ -4061,7 +4212,7 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -4610,6 +4761,23 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Equal(t, 1, recomputeCalls, "a V2 metadata commit must notify reconciliation")
 	})
 
+	t.Run("schema_unavailable_is_retriable", func(t *testing.T) {
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default"})
+		result := `{"success":true,"collectionId":100,"schemaVersion":0,"segments":{"501":{"version":10}}}`
+		server := newServerForCommit(t, m, broker.NewMockBroker(t), []byte(result))
+
+		resp, err := server.CommitBackfillResult(context.Background(), &datapb.CommitBackfillResultRequest{
+			ResultPath: "s3a://bkt/result.json",
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+		assert.True(t, resp.GetStatus().GetRetriable())
+		assert.Zero(t, resp.GetCommittedSegments())
+		assert.Equal(t, int32(1), resp.GetFailedSegments())
+	})
+
 	// Schema-version fence: a result computed against a schema version that no
 	// longer matches the collection's current schema version must be rejected
 	// as a whole (no broadcast), with every segment reported failed.
@@ -4643,7 +4811,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			ResultPath: "s3a://bkt/result.json",
 		})
 		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp.GetStatus()))
+		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionSchemaMismatch)
+		assert.False(t, resp.GetStatus().GetRetriable())
 		assert.Equal(t, int32(1), resp.GetTotalSegments())
 		assert.Equal(t, int32(0), resp.GetCommittedSegments())
 		assert.Equal(t, int32(1), resp.GetFailedSegments())
@@ -4708,21 +4877,21 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
-          "schemaVersion": 5,
+          "schemaVersion": 0,
           "segments": {
             "504": {"version": 10, "rowCount": 1, "outputPath": "x", "manifestPaths": []}
           }
         }`
-		// First read (fast-fail) sees version 5; the second read (immediately
-		// before the batch commit) sees version 6, as if an alter/drop-function
+		// First read (fast-fail) sees version 0; the second read (immediately
+		// before the batch commit) sees version 1, as if an alter/drop-function
 		// committed between the two.
 		mockBroker := broker.NewMockBroker(t)
-		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 5}})
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 0}})
 		server := newServerForCommit(t, m, mockBroker, []byte(jsonStr))
 
 		unpatchRead := onCollectionRead(func(call int) {
 			if call == 2 {
-				m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 6}})
+				m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "c", Version: 1}})
 			}
 		})
 		defer unpatchRead()
@@ -4740,9 +4909,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "schema version")
 	})
 
-	// Schema-version fence: a result that carries no schema version (0 — legacy
-	// producer that does not stamp it) is exempt from the fence.
-	t.Run("schema_version_zero_exempt", func(t *testing.T) {
+	// A legacy producer may omit the schema version entirely.
+	t.Run("schema_version_omitted_exempt", func(t *testing.T) {
 		ctx := context.Background()
 		m, _, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
@@ -4751,8 +4919,6 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			StorageVersion: storage.StorageV3,
 			ManifestPath:   packed.MarshalManifestPath("/seg/503", 1),
 		}})
-		// No schemaVersion field in JSON -> 0, which must pass even though the
-		// collection is now at version 9.
 		jsonStr := `{
           "success": true,
           "collectionId": 100,
@@ -5295,7 +5461,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		defer patch.UnPatch()
 		m, dm, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
-		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}})
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 0, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}})
 		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 803, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 			NumOfRows: 100000, ManifestPath: manifest, Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4000000, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{101}, MemorySize: 4000000}}}},
@@ -5303,7 +5469,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 105, IndexID: 10, IndexName: "vec"}))
 		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 500, IndexState: commonpb.IndexState_Finished}))
 		dataFile := path.Join(base, "_data", "vec.parquet")
-		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":0,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
             "ops":[{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000}]}],
             "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000,"memorySize":51200000,"fields":{"105":{"nullCount":0}}}]}]}}}}`, dataFile)
 		server := newServerForCommit(t, m, nil, []byte(result))
@@ -6718,31 +6884,43 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		assert.Error(t, merr.Error(resp))
 	})
 
+	// A cluster that is not the primary fails StartBroadcast with ErrNotPrimary.
+	// That error is returned before the segments are checked.
 	t.Run("start_broadcast_failed", func(t *testing.T) {
 		ctx := context.Background()
 
-		mockBroker := broker.NewMockBroker(t)
-
 		mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
 			func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-				return nil, errors.New("failed to start broadcast")
+				return nil, broadcast.ErrNotPrimary
 			}).Build()
 		defer mockBroadcast.UnPatch()
 
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
+		m, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
+		m.AddCollection(&meta.CollectionInfo{ID: 200, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "other_collection"}})
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            2,
+			CollectionID:  200,
+			PartitionID:   1,
+			InsertChannel: "ch",
+			State:         commonpb.SegmentState_Flushed,
+		})))
+		server := &Server{ctx: ctx, meta: m}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
+		// Segment 2 is not in collection 100, so the segment check would reject it.
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
 			Items: []*datapb.BatchUpdateManifestItem{
-				{SegmentId: 1, ManifestVersion: 10},
+				{SegmentId: 2, ManifestVersion: 10},
 			},
 		})
 
 		assert.NoError(t, err)
-		assert.Error(t, merr.Error(resp))
+		require.Error(t, merr.Error(resp))
+		assert.Contains(t, resp.GetReason(), broadcast.ErrNotPrimary.Error())
+		assert.False(t, errors.Is(merr.Error(resp), merr.ErrSegmentNotFound))
 	})
 
 	t.Run("broadcast_send_failed", func(t *testing.T) {
@@ -6766,10 +6944,7 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			}).Build()
 		defer mockBroadcastPatch.UnPatch()
 
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
-		server.stateCode.Store(commonpb.StateCode_Healthy)
+		server := newBatchUpdateManifestServer(t, mockBroker, &datapb.SegmentInfo{ID: 1, CollectionID: 100})
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
@@ -6782,6 +6957,62 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		assert.Error(t, merr.Error(resp))
 	})
 
+	for _, tc := range []struct {
+		name  string
+		items []*datapb.BatchUpdateManifestItem
+	}{
+		{
+			name: "segment_of_another_collection_rejected",
+			items: []*datapb.BatchUpdateManifestItem{
+				{SegmentId: 1, ManifestVersion: 10},
+				{SegmentId: 3, ManifestVersion: 999999},
+			},
+		},
+		{
+			name: "segment_not_found_rejected",
+			items: []*datapb.BatchUpdateManifestItem{
+				{SegmentId: 1, ManifestVersion: 10},
+				{SegmentId: 4, ManifestVersion: 10},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			wal := mock_streaming.NewMockWALAccesser(t)
+			wal.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0").Maybe()
+			streaming.SetWALForTest(wal)
+
+			// No Broadcast expectation: the whole batch must be rejected
+			// before anything is broadcast.
+			bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+			bapi.EXPECT().Close().Return()
+
+			mockBroadcastPatch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+				func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+					return bapi, nil
+				}).Build()
+			defer mockBroadcastPatch.UnPatch()
+
+			// Segment 1 belongs to collection 100, segment 3 to collection
+			// 200, segment 4 does not exist.
+			server := newBatchUpdateManifestServer(t, broker.NewMockBroker(t),
+				&datapb.SegmentInfo{ID: 1, CollectionID: 100},
+				&datapb.SegmentInfo{ID: 3, CollectionID: 200},
+			)
+
+			resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
+				CollectionId: 100,
+				Items:        tc.items,
+			})
+
+			assert.NoError(t, err)
+			err = merr.Error(resp)
+			assert.ErrorIs(t, err, merr.ErrSegmentNotFound)
+			assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+		})
+	}
+
 	t.Run("success", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -6793,17 +7024,22 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		streaming.SetWALForTest(wal)
 
 		// Mock broadcaster
+		var broadcasted message.BroadcastMutableMessage
 		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
-		bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(&types2.BroadcastAppendResult{
-			BroadcastID: 1,
-			AppendResults: map[string]*types2.AppendResult{
-				"by-dev-rootcoord-dml_0": {
-					MessageID:              rmq.NewRmqID(1),
-					TimeTick:               tsoutil.ComposeTSByTime(time.Now()),
-					LastConfirmedMessageID: rmq.NewRmqID(1),
-				},
-			},
-		}, nil)
+		bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				broadcasted = msg
+				return &types2.BroadcastAppendResult{
+					BroadcastID: 1,
+					AppendResults: map[string]*types2.AppendResult{
+						"by-dev-rootcoord-dml_0": {
+							MessageID:              rmq.NewRmqID(1),
+							TimeTick:               tsoutil.ComposeTSByTime(time.Now()),
+							LastConfirmedMessageID: rmq.NewRmqID(1),
+						},
+					},
+				}, nil
+			})
 		bapi.EXPECT().Close().Return()
 
 		mockBroadcastPatch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
@@ -6812,10 +7048,10 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			}).Build()
 		defer mockBroadcastPatch.UnPatch()
 
-		server := seedCollections(&Server{
-			broker: mockBroker,
-		}, &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
-		server.stateCode.Store(commonpb.StateCode_Healthy)
+		server := newBatchUpdateManifestServer(t, mockBroker,
+			&datapb.SegmentInfo{ID: 1, CollectionID: 100},
+			&datapb.SegmentInfo{ID: 2, CollectionID: 100},
+		)
 
 		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{
 			CollectionId: 100,
@@ -6827,11 +7063,49 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 
 		assert.NoError(t, err)
 		assert.True(t, merr.Ok(resp))
+		require.NotNil(t, broadcasted)
+		msg, err := message.AsMutableBatchUpdateManifestMessageV2(broadcasted)
+		require.NoError(t, err)
+		assert.Equal(t, int64(100), msg.Header().GetCollectionId())
+		items := msg.MustBody().GetItems()
+		require.Len(t, items, 2)
+		assert.Equal(t, int64(1), items[0].GetSegmentId())
+		assert.Equal(t, int64(10), items[0].GetManifestVersion())
+		assert.Equal(t, int64(2), items[1].GetSegmentId())
+		assert.Equal(t, int64(20), items[1].GetManifestVersion())
 	})
+}
+
+// newBatchUpdateManifestServer returns a healthy server whose meta holds
+// collections 100 and 200 and the given segments.
+func newBatchUpdateManifestServer(t *testing.T, b broker.Broker, segments ...*datapb.SegmentInfo) *Server {
+	server := seedCollections(&Server{broker: b},
+		&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}},
+		&meta.CollectionInfo{ID: 200, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "other_collection"}},
+	)
+	server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
+	for _, segment := range segments {
+		segment.State = commonpb.SegmentState_Flushed
+		server.meta.Segments.SetSegment(segment.GetID(), meta.NewSegmentInfo(segment))
+	}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	return server
 }
 
 func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 	ms := metacache.NewMetaStore(nil)
+	ms.PutCollection(&meta.CollectionInfo{ID: 100})
+	// Segments 1 and 2 belong to collection 100, segment 3 to collection 200.
+	// Every subtest builds its SegmentsInfo over this store.
+	seeded := meta.NewSegmentsInfo(ms)
+	for _, segment := range []*datapb.SegmentInfo{
+		{ID: 1, CollectionID: 100, State: commonpb.SegmentState_Flushed},
+		{ID: 2, CollectionID: 100, State: commonpb.SegmentState_Flushed},
+		{ID: 3, CollectionID: 200, State: commonpb.SegmentState_Flushed},
+	} {
+		seeded.SetSegment(segment.GetID(), meta.NewSegmentInfo(segment))
+	}
+
 	t.Run("success", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -6850,7 +7124,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		recomputeManager := &recordingDataViewManager{}
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms), DataViewManager: recomputeManager},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms), DataViewManager: recomputeManager},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -6890,7 +7164,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -6928,7 +7202,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -6971,7 +7245,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -7025,7 +7299,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
@@ -7062,6 +7336,177 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		// ambiguous item is skipped, only the valid V3 item becomes an operator
 		assert.Equal(t, 1, capturedOps)
 	})
+
+	t.Run("items_outside_message_collection_are_skipped", func(t *testing.T) {
+		ctx := context.Background()
+
+		registry.ResetRegistration()
+		meta.DrainBuildIndexChForTest()
+		defer meta.DrainBuildIndexChForTest()
+
+		var capturedOps int
+		mockUpdate := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(
+			func(m *meta.Meta, ctx context.Context, operators ...meta.UpdateOperator) error {
+				capturedOps = len(operators)
+				return nil
+			}).Build()
+		defer mockUpdate.UnPatch()
+
+		server := &Server{
+			ctx:  ctx,
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
+		}
+		server.stateCode.Store(commonpb.StateCode_Healthy)
+		RegisterDDLCallbacks(server)
+
+		msg := message.NewBatchUpdateManifestMessageBuilderV2().
+			WithHeader(&message.BatchUpdateManifestMessageHeader{
+				CollectionId: 100,
+			}).
+			WithBody(&message.BatchUpdateManifestMessageBody{
+				Items: []*messagespb.BatchUpdateManifestItem{
+					{SegmentId: 3, ManifestVersion: 999999}, // collection 200
+					{SegmentId: 4, ManifestVersion: 999999}, // not in meta
+					{
+						SegmentId: 3, // collection 200, V2 payload
+						V2ColumnGroups: &messagespb.BatchUpdateManifestV2ColumnGroups{
+							ColumnGroups: map[int64]*datapb.FieldBinlog{
+								200: {FieldID: 200, Binlogs: []*datapb.Binlog{{LogID: 7}}},
+							},
+						},
+					},
+					{SegmentId: 1, ManifestVersion: 15}, // collection 100
+				},
+			}).
+			WithBroadcast([]string{"control_channel"}).
+			MustBuildBroadcast()
+
+		err := registry.CallMessageAckCallback(ctx, msg, map[string]*message.AppendResult{
+			"control_channel": {
+				MessageID:              rmq.NewRmqID(1),
+				LastConfirmedMessageID: rmq.NewRmqID(1),
+				TimeTick:               1,
+			},
+		})
+		assert.NoError(t, err)
+		// Only the item of segment 1 becomes an operator.
+		assert.Equal(t, 1, capturedOps)
+		meta.AssertBuildIndexEvents(t, 1)
+	})
+}
+
+// TestServer_BatchUpdateManifest_SegmentOwnership drives the RPC entry and the
+// ack callback against a real in-memory meta: a request may only advance the
+// manifest of segments of its own collection.
+func TestServer_BatchUpdateManifest_SegmentOwnership(t *testing.T) {
+	ctx := context.Background()
+
+	registry.ResetRegistration()
+	meta.DrainBuildIndexChForTest()
+	defer meta.DrainBuildIndexChForTest()
+
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	m.AddCollection(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "owner_collection"}})
+	m.AddCollection(&meta.CollectionInfo{ID: 200, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "other_collection"}})
+	addSegment := func(segmentID, collectionID int64) {
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             segmentID,
+			CollectionID:   collectionID,
+			PartitionID:    1,
+			InsertChannel:  "ch",
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(fmt.Sprintf("insert_log/%d/1/%d", collectionID, segmentID), 1),
+		})))
+	}
+	addSegment(1, 100)
+	addSegment(2, 200)
+	manifestVersion := func(segmentID int64) int64 {
+		_, version, err := packed.UnmarshalManifestPath(m.GetSegment(ctx, segmentID).GetManifestPath())
+		require.NoError(t, err)
+		return version
+	}
+
+	server := &Server{ctx: ctx, meta: m}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	RegisterDDLCallbacks(server)
+
+	controlChannel := "by-dev-rootcoord-dml_0"
+	wal := mock_streaming.NewMockWALAccesser(t)
+	wal.EXPECT().ControlChannel().Return(controlChannel).Maybe()
+	streaming.SetWALForTest(wal)
+
+	var broadcasted []message.BroadcastMutableMessage
+	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+			broadcasted = append(broadcasted, msg)
+			return &types2.BroadcastAppendResult{BroadcastID: uint64(len(broadcasted))}, nil
+		}).Maybe()
+	bapi.EXPECT().Close().Return().Maybe()
+	mockBroadcastPatch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			return bapi, nil
+		}).Build()
+	defer mockBroadcastPatch.UnPatch()
+
+	ack := func(msg message.BroadcastMutableMessage) {
+		require.NoError(t, registry.CallMessageAckCallback(ctx, msg, map[string]*message.AppendResult{
+			controlChannel: {
+				MessageID:              rmq.NewRmqID(1),
+				LastConfirmedMessageID: rmq.NewRmqID(1),
+				TimeTick:               1,
+			},
+		}))
+	}
+	update := func(items ...*datapb.BatchUpdateManifestItem) error {
+		resp, err := server.BatchUpdateManifest(ctx, &datapb.BatchUpdateManifestRequest{CollectionId: 100, Items: items})
+		require.NoError(t, err)
+		return merr.Error(resp)
+	}
+
+	// A segment of the request's collection is updated.
+	require.NoError(t, update(&datapb.BatchUpdateManifestItem{SegmentId: 1, ManifestVersion: 5}))
+	require.Len(t, broadcasted, 1)
+	ack(broadcasted[0])
+	assert.Equal(t, int64(5), manifestVersion(1))
+
+	// A batch naming a segment of another collection is rejected as a whole:
+	// nothing is broadcast and neither segment changes.
+	err = update(
+		&datapb.BatchUpdateManifestItem{SegmentId: 1, ManifestVersion: 6},
+		&datapb.BatchUpdateManifestItem{SegmentId: 2, ManifestVersion: 999999},
+	)
+	assert.ErrorIs(t, err, merr.ErrSegmentNotFound)
+	assert.Len(t, broadcasted, 1)
+	assert.Equal(t, int64(5), manifestVersion(1))
+	assert.Equal(t, int64(1), manifestVersion(2))
+
+	// So is a batch naming a segment that does not exist.
+	err = update(
+		&datapb.BatchUpdateManifestItem{SegmentId: 1, ManifestVersion: 6},
+		&datapb.BatchUpdateManifestItem{SegmentId: 3, ManifestVersion: 6},
+	)
+	assert.ErrorIs(t, err, merr.ErrSegmentNotFound)
+	assert.Len(t, broadcasted, 1)
+	assert.Equal(t, int64(5), manifestVersion(1))
+
+	// A message that already carries a segment of another collection (one
+	// broadcast before the entry check existed) only updates its own
+	// collection's segment when acked.
+	ack(message.NewBatchUpdateManifestMessageBuilderV2().
+		WithHeader(&message.BatchUpdateManifestMessageHeader{CollectionId: 100}).
+		WithBody(&message.BatchUpdateManifestMessageBody{
+			Items: []*messagespb.BatchUpdateManifestItem{
+				{SegmentId: 2, ManifestVersion: 999999},
+				{SegmentId: 1, ManifestVersion: 7},
+			},
+		}).
+		WithBroadcast([]string{controlChannel}).
+		MustBuildBroadcast())
+	assert.Equal(t, int64(1), manifestVersion(2))
+	assert.Equal(t, int64(7), manifestVersion(1))
 }
 
 // --- Test RefreshExternalCollection ---
@@ -8191,7 +8636,7 @@ func TestGetImportSegmentIDsByVchannel_V3OnlyAcceptedCompletedOutputs(t *testing
 }
 
 func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
-	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "duplicate_after_lock", "broadcast_error"} {
+	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "rename", "move", "duplicate_after_lock", "unsupported_base", "allocation_error", "broadcast_error"} {
 		t.Run(scenario, func(t *testing.T) {
 			calls := 0
 			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
@@ -8212,9 +8657,19 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 				return &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_100v0"}}, nil
 			}).Build()
 			defer collection.UnPatch()
+			var server *Server
 			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
 				if scenario == "lock_error" {
 					return nil, merr.ErrServiceNotReady
+				}
+				if scenario == "rename" || scenario == "move" {
+					current := &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}}
+					if scenario == "rename" {
+						current.Schema.Name = "new"
+					} else {
+						current.DatabaseName = "other"
+					}
+					server.meta.AddCollection(current)
 				}
 				return &embeddedBroadcastAPI{}, nil
 			}).Build()
@@ -8223,16 +8678,38 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			defer close.UnPatch()
 			publish := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return((*types2.BroadcastAppendResult)(nil), merr.ErrServiceNotReady).Build()
 			defer publish.UnPatch()
-			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}, broker: &meta.EmbeddedBroker{}},
-				&meta.CollectionInfo{ID: 100})
+			type testAllocator struct{ allocator.Allocator }
+			alloc := mockey.Mock((*testAllocator).AllocID).To(func(_ *testAllocator, _ context.Context) (int64, error) {
+				require.Equal(t, 1, start.Times())
+				require.Zero(t, close.Times())
+				if scenario == "allocation_error" {
+					return 0, merr.ErrServiceNotReady
+				}
+				return 7001, nil
+			}).Build()
+			defer alloc.UnPatch()
+			server = &Server{allocator: &testAllocator{}, snapshotManager: &snapshot.Manager{}, handler: &embeddedHandler{}, meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}})}
+			if scenario == "unsupported_base" {
+				seg := admissionSegment(5)
+				seg.CollectionID = 100
+				server.meta.MetaStore.PutSegment(seg.SegmentInfo)
+			}
 			server.stateCode.Store(commonpb.StateCode_Healthy)
 			status, err := server.CreateSnapshot(context.Background(), &datapb.CreateSnapshotRequest{Name: "backup", CollectionId: 100, Description: "daily"})
 			require.NoError(t, err)
+			require.Equal(t, scenario == "allocation_error" || scenario == "broadcast_error", alloc.Times() == 1)
+			require.Equal(t, scenario == "broadcast_error", publish.Times() == 1)
 			switch scenario {
+			case "rename", "move":
+				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+				require.Equal(t, 1, calls)
+				require.Equal(t, 1, close.Times())
 			case "collection_missing":
 				require.ErrorIs(t, merr.Error(status), merr.ErrCollectionNotFound)
 			case "duplicate_after_lock":
 				require.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+			case "unsupported_base":
+				require.ErrorIs(t, merr.Error(status), merr.ErrOperationNotSupported)
 			default:
 				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 			}
@@ -8302,8 +8779,8 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			}
 			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
 			defer collection.UnPatch()
-			server := seedCollections(&Server{snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
-				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState})
+			server := seedCollections(&Server{allocator: snapshotTestAllocator(t), snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
+				&meta.CollectionInfo{ID: tc.collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, State: tc.collectionState})
 			server.stateCode.Store(tc.state)
 			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
 				if tc.startBroadcastErr != nil {
@@ -8338,7 +8815,7 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 					if metaLookups >= 3 {
 						return nil
 					}
-					return &meta.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated}
+					return coll
 				}).Build()
 				defer getColl.UnPatch()
 			}
@@ -8367,6 +8844,95 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			require.EqualValues(t, 1, sample.GetHistogram().GetSampleCount())
 			require.Positive(t, sample.GetHistogram().GetSampleSum())
 			require.LessOrEqual(t, sample.GetHistogram().GetSampleSum(), elapsed)
+		})
+	}
+}
+
+func TestNotifyDropPartitionIsShardLocal(t *testing.T) {
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	server := &Server{meta: m}
+	server.UpdateStateCode(commonpb.StateCode_Healthy)
+	for id, ch := range map[int64]string{1: "v1", 2: "v2"} {
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 100, PartitionID: 7, InsertChannel: ch, State: commonpb.SegmentState_Flushed})))
+	}
+	t.Run("retirement failure leaves the shard retryable", func(t *testing.T) {
+		defer mockey.Mock((*meta.Meta).DropPartitionSegmentsInChannel).Return(merr.ErrServiceNotReady).Build().UnPatch()
+		require.ErrorIs(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}), merr.ErrServiceNotReady)
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1).GetState())
+	})
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 1).GetState())
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 2).GetState(), "AckAll notifies each shard separately")
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v2", 100, []int64{7}))
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 2).GetState())
+	server.UpdateStateCode(commonpb.StateCode_Abnormal)
+	require.Error(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+}
+
+func TestServerDescribeMaterializationBoundaries(t *testing.T) {
+	paramtable.Init()
+	flag := &paramtable.Get().DataCoordCfg.SnapshotMaterializeOnDescribe
+	old := flag.SwapTempValue("true")
+	defer flag.SwapTempValue(old)
+	for _, tc := range []struct {
+		name                                              string
+		nilInfo, include, nilData, nilIdentity, changedID bool
+		describeErr, materializeErr, formatErr, want      error
+	}{
+		{name: "materialized"},
+		{name: "with collection", include: true},
+		{name: "payload read failed", include: true, describeErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "missing info", nilInfo: true, want: merr.ErrDataIntegrity},
+		{name: "missing content", include: true, nilData: true, want: merr.ErrDataIntegrity},
+		{name: "missing content identity", include: true, nilIdentity: true, want: merr.ErrDataIntegrity},
+		{name: "name reused", include: true, changedID: true, want: merr.ErrServiceUnavailable},
+		{name: "publication failed", materializeErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "URI formatting failed", formatErr: merr.ErrServiceNotReady, want: merr.ErrServiceNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "small", StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, MetakvPayloadBytes: 128}
+			catalogInfo := info
+			if tc.nilInfo {
+				catalogInfo = nil
+			}
+			defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(catalogInfo, nil).Build().UnPatch()
+			data := &snapshotstorage.SnapshotData{SnapshotInfo: proto.Clone(info).(*datapb.SnapshotInfo), Collection: &datapb.CollectionDescription{}}
+			if tc.nilData {
+				data = nil
+			} else if tc.nilIdentity {
+				data.SnapshotInfo = nil
+			} else if tc.changedID {
+				data.SnapshotInfo.Id = 2
+			}
+			defer mockey.Mock((*snapshot.Manager).DescribeSnapshot).Return(data, tc.describeErr).Build().UnPatch()
+			defer mockey.Mock((*snapshot.Manager).MaterializeSnapshot).To(func(_ context.Context, source *datapb.SnapshotInfo) (string, error) {
+				require.Same(t, info, source)
+				return "files/snapshots/100/metadata/1.json", tc.materializeErr
+			}).Build().UnPatch()
+			defer mockey.Mock(snapshotstorage.BuildInstanceSnapshotURI).To(func(_ *objectstorage.Config, key string) (string, error) {
+				require.Equal(t, "files/snapshots/100/metadata/1.json", key)
+				return "https://example.test/published.json", tc.formatErr
+			}).Build().UnPatch()
+			manager := snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)
+			server := &Server{snapshotManager: manager}
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			response, err := server.DescribeSnapshot(t.Context(), &datapb.DescribeSnapshotRequest{CollectionId: 100, Name: "small", IncludeCollectionInfo: tc.include})
+			require.NoError(t, err)
+			if tc.want != nil {
+				require.ErrorIs(t, merr.Error(response.GetStatus()), tc.want)
+				return
+			}
+			require.NoError(t, merr.Error(response.GetStatus()))
+			require.Equal(t, "https://example.test/published.json", response.GetSnapshotInfo().GetS3Location())
+			require.True(t, response.GetSnapshotInfo().GetS3Materialized())
+			require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, response.GetSnapshotInfo().GetStorageMode())
+			require.Equal(t, int64(128), response.GetSnapshotInfo().GetMetakvPayloadBytes())
+			require.Empty(t, info.GetS3Location(), "API projection must not mutate catalog state")
+			require.False(t, info.GetS3Materialized(), "API projection must not mutate catalog state")
+			require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, info.GetStorageMode())
 		})
 	}
 }

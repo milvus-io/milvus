@@ -25,7 +25,7 @@
 
 #include "arrow/array/array_nested.h"
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "pb/schema.pb.h"
 
 namespace milvus {

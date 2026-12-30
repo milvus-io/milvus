@@ -85,6 +85,61 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 	s.ElementsMatch([]int64{200, 201}, segIDs)
 }
 
+func (s *MixCompactionTaskSuite) TestBuildCompactionRequestPKPolicy() {
+	cfg := paramtable.Get()
+	key := &cfg.DataCoordCfg.SegmentPKReadyPolicy
+	previous := key.SwapTempValue("auto")
+	s.T().Cleanup(func() { key.SwapTempValue(previous) })
+	// Distinct factors make the admission decision observable for one input.
+	factor := &cfg.DataCoordCfg.TaskResourceMergeSortMemoryFactor
+	oldFactor := factor.SwapTempValue("3")
+	s.T().Cleanup(func() { factor.SwapTempValue(oldFactor) })
+	for _, tc := range []struct {
+		policy           string
+		namespace, merge bool
+	}{
+		{"auto", false, false},
+		{"either", false, false},
+		{"pk_indexed", false, false},
+		{"sorted", false, true},
+		{"none", false, true},
+		{"pk_indexed", true, true},
+	} {
+		s.Run(tc.policy+"/namespace="+strconv.FormatBool(tc.namespace), func() {
+			key.SwapTempValue(tc.policy)
+			mt := NewMockCompactionMeta(s.T())
+			mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 200, State: commonpb.SegmentState_Flushed, IsSorted: true, StorageVersion: 2,
+				Binlogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 1)},
+				Stats:   &datapb.Statistics{InsertBinlogSize: 128 * mib},
+			})).Twice()
+			alloc := allocator.NewMockAllocator(s.T())
+			alloc.EXPECT().AllocN(mock.Anything).Return(int64(100), int64(200), nil).Once()
+			task := NewMixCompactionTask(&datapb.CompactionTask{
+				PlanID: 1, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{200},
+				Schema: &schemapb.CollectionSchema{EnableNamespace: tc.namespace, Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				}},
+			}, alloc, mt, nil, index.NewTestVersionManager())
+			resource := task.GetTaskResource()
+			wantMemory := 2 * 128 * mib
+			if tc.merge {
+				wantMemory = 3 * 128 * mib
+			}
+			s.Equal(wantMemory, resource.Memory)
+			// A config change after admission must not increase the priced reader count.
+			key.SwapTempValue("sorted")
+			plan, err := task.BuildCompactionRequest()
+			s.Require().NoError(err)
+			params, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
+			s.Require().NoError(err)
+			s.Equal(128*mib, plan.GetReadBasisBytes())
+			s.True(plan.GetSegmentBinlogs()[0].GetIsSorted())
+			s.Equal(tc.merge, compaction.CanMergeSort(plan, params))
+		})
+	}
+}
+
 func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_DeferredBloomFilter() {
 	pt := paramtable.Get()
 	key := pt.DataNodeCfg.EnableDeferredBloomFilter.Key

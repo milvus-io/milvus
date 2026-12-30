@@ -25,12 +25,6 @@ are split by responsibility:
 - [Broadcast Ack Module](broadcast_ack_module.md)
 - [StreamingNode VChannel WAL Input View](streamingnode_vchannel_wal_view.md)
 
-**Current runtime:** [WAL L0 Materializer](l0_materializer.md) retains Delete
-handles for legacy query recovery. The [Summary consumer](summary_l0_materializer.md)
-is retained as an unwired alternative; QueryView resource preparation and
-execution already use the summary-backed subscription adaptor independently of
-L0 materialization. The two L0 implementations are not run together.
-
 ## 1. Goals
 
 RecoveryStorage has three responsibilities:
@@ -75,8 +69,31 @@ not PChannel shares. QueryView release uses priority 5, build/ready the immutabl
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
 Broadcast ACKs run in independent retry goroutines. Each VChannel and the
-CChannel preserve FIFO order. A PChannel-wide task orders all lanes. BARRIER
-holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+CChannel preserve FIFO order. Ordinary PChannel-wide tasks wait for earlier
+consuming ACKs and gate later ACKs on that PChannel.
+[ForcePromote](broadcast_ack_module.md#3-wal-observation-order) instead registers
+unfinished earlier replicated copies in WAL order through the batch
+`Observe` RPC before its own consuming ACK. Each RPC retains a handle for
+every included copy to prevent checkpoint advancement. Retries resume
+at the failed batch. Poisoned predecessors and previous promotions block
+promotion. Earlier PChannel-wide gates still apply to later ordinary copies.
+The coordinator uses ACK positions and
+`observed_checkpoints` to supplement only missing copies in ascending
+BroadcastID order. All pre-promotion tasks must reach durable TOMBSTONE before
+the final promotion callback. Rolling upgrades fail closed because older
+coordinators return `Unimplemented` for `Observe` without consuming any
+copy. Upgrade coordinators first, including failover targets, to keep
+ForcePromote available. Delay coordinator downgrades until unfinished tasks
+with `observed_checkpoints` or `Ignore=true` reach durable TOMBSTONE.
+BARRIER holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+
+No production DDL registers a business AckOnce callback. CommitImport exposes
+durable business-channel ACK positions through the broadcaster until AckAll
+persists the fences in `ImportJob.TransformCommitTimeticks` and the task
+reaches durable TOMBSTONE. TruncateCollection uses SYNC_UP. Compaction queries
+the broadcaster for active truncates by collection ID. Each BroadcastID stays
+indexed until its own TOMBSTONE is durable, including after recovery and when
+truncates overlap.
 See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
 Standalone QueryView notifications use independent goroutines.
 See the
@@ -222,12 +239,12 @@ continues to retain message handles and prevents the checkpoint from passing it.
 raw WAL message M
   -> Owner O = Tracker.Track(M)
   -> dispatch Retained D = O.Clone()
-  -> WALSummary.ObserveMessage(M) installs records and readable coverage
+  -> WALSummary.ObserveForRecovery(M) installs records and readable coverage
   -> PChannelRecoveryManager.ObserveMessage(D)
        -> PChannel/VChannel metadata
        -> affected SegmentViews and L1 materialization bound
-       -> WALMaterializer.ObserveMessage retains Delete/explicit Flush handles
        -> QueryRuntime ordered immutable live event
+       -> L0Materializer retains explicit completion handles and advances W
   -> D.Release()
   -> BroadcastAck.Accept(O)
   -> all retained work and Coordinator Ack succeed without poison
@@ -263,8 +280,8 @@ AckTracker requests persistence from VChannels blocking the oldest incomplete
 prefix. These requests do not trigger Summary sealing. Summary seals on staged
 size or independent tail-pressure checks, so already released messages do not
 hide its backlog; elapsed time alone does not seal a chunk. SegmentView and
-Summary own their batching decisions; the current WALMaterializer batches retained Deletes without waiting for L1
-final flush. Its shared age check also makes progress during idle traffic. RecoveryStorage does not aggregate
+Summary own their batching decisions. L0 reads Summary subject to earlier
+L1 final publication and applicable fences. RecoveryStorage does not aggregate
 objects across segments.
 
 Background persistence gives a soft target. A strict upper bound requires WAL
@@ -282,7 +299,7 @@ feature branch receives a reader, writer, migration path, or fallback.
 1. WAL replay is the source of truth for all state after the global checkpoint.
 2. A message is dispatched once and has one Tracker Owner.
 3. Async Segment consumers own independent Retained handles; Summary copies
-   records, while WALMaterializer retains Delete/explicit Flush handles.
+   records. L0Materializer retains only explicit completion handles.
 4. Successful release requires recoverability; poisoned release frees memory but leaves checkpoint progress blocked.
 5. Tracker advancement uses only the continuous completed WAL prefix.
 6. Component `checkpoint_time_tick` fields are continuous component-local prefixes.
@@ -293,5 +310,4 @@ feature branch receives a reader, writer, migration path, or fallback.
 11. Summary confirmation independently bounds every published checkpoint.
 12. Summary installs readable records before VChannel observation; this does not
     require Summary persistence.
-13. The current L0 consumer rebuilds unfinished Delete handles from WAL replay.
-    The alternative Summary L0 consumer needs a barrier to expose pre-checkpoint Deletes.
+13. RecoveryBarrier exposes the Summary window containing pre-checkpoint Deletes.

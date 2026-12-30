@@ -30,7 +30,8 @@
 #include "common/Exception.h"
 #include "common/Json.h"
 #include "common/Schema.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "pb/plan.pb.h"
 
@@ -429,6 +430,9 @@ class ValueExpr : public ITypeExpr {
                 break;
             case proto::plan::GenericValue::ValCase::kArrayVal:
                 type_ = DataType::ARRAY;
+                break;
+            case proto::plan::GenericValue::ValCase::kBytesVal:
+                type_ = DataType::NONE;
                 break;
             case proto::plan::GenericValue::ValCase::VAL_NOT_SET:
                 type_ = DataType::NONE;

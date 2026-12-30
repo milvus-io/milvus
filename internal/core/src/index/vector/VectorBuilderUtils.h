@@ -23,7 +23,7 @@
 #include <string_view>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Utils.h"
 #include "index/Meta.h"
 #include "index/IndexTypeAdapter.h"

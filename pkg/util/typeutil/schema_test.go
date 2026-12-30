@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -419,6 +420,43 @@ func TestSchema_GetVectorFieldSchemas(t *testing.T) {
 		res := GetVectorFieldSchemas(schemaInvalid)
 		assert.Equal(t, 0, len(res))
 	})
+}
+
+func TestSchemaHelperTopLevelFields(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "flag", DataType: schemapb.DataType_Bool},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 200, Name: "items", Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "items[value]", DataType: schemapb.DataType_Int64},
+			},
+		}},
+	}
+	helper, err := CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	fields := helper.TopLevelFields()
+	require.Len(t, fields, len(schema.Fields))
+	for i, field := range fields {
+		require.Same(t, schema.Fields[i], field)
+		resolved, err := helper.GetFieldFromID(field.GetFieldID())
+		require.NoError(t, err)
+		require.Same(t, field, resolved)
+	}
+	child, err := helper.GetFieldFromID(201)
+	require.NoError(t, err)
+	require.Same(t, schema.StructArrayFields[0].Fields[0], child)
+	require.NotContains(t, fields, child)
+
+	legacy, err := CreateSchemaHelper(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{schema.Fields[0], child},
+	})
+	require.NoError(t, err)
+	require.True(t, legacy.HasStructArrayField("items"))
+	require.Len(t, legacy.TopLevelFields(), 2)
+	require.Same(t, child, legacy.TopLevelFields()[1])
+	require.True(t, IsStructSubField(child.GetName()))
 }
 
 func TestSchemaHelper_GetDynamicField(t *testing.T) {
@@ -5716,6 +5754,67 @@ func TestIsExternalCollection(t *testing.T) {
 	assert.True(t, IsExternalCollection(structOnlyNoExt))
 }
 
+func TestFindFieldSchemaByID(t *testing.T) {
+	rowID := &schemapb.FieldSchema{FieldID: 0}
+	top := &schemapb.FieldSchema{FieldID: 101}
+	sub := &schemapb.FieldSchema{FieldID: 201}
+	last := &schemapb.FieldSchema{FieldID: 301}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{nil, rowID, top, {FieldID: 101}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			nil,
+			{FieldID: 200, Fields: []*schemapb.FieldSchema{nil, {FieldID: 101}, sub}},
+			{FieldID: 300, Fields: []*schemapb.FieldSchema{{FieldID: 201}, last}},
+		},
+	}
+
+	assert.Nil(t, FindFieldSchemaByID(nil, 0))
+	assert.Nil(t, FindFieldSchemaByID(&schemapb.CollectionSchema{}, 0))
+	assert.Same(t, rowID, FindFieldSchemaByID(schema, 0))
+	assert.Same(t, top, FindFieldSchemaByID(schema, 101))
+	assert.Nil(t, FindFieldSchemaByID(schema, 200)) // Struct parents are not fields.
+	assert.Same(t, sub, FindFieldSchemaByID(schema, 201))
+	assert.Same(t, last, FindFieldSchemaByID(schema, 301))
+	assert.Nil(t, FindFieldSchemaByID(schema, 999))
+
+	var found *schemapb.FieldSchema
+	allocs := testing.AllocsPerRun(100, func() {
+		found = FindFieldSchemaByID(schema, 301)
+	})
+	assert.Same(t, last, found)
+	assert.Zero(t, allocs)
+}
+
+func BenchmarkFindFieldSchemaByID(b *testing.B) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 0}, {FieldID: 1}, {FieldID: 100}, {FieldID: 101}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{Fields: []*schemapb.FieldSchema{{FieldID: 200}, {FieldID: 201}}},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		id   int64
+	}{{"Top", 101}, {"Sub", 201}, {"Missing", 999}} {
+		b.Run(tc.name+"/FindFieldSchemaByID", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				FindFieldSchemaByID(schema, tc.id)
+			}
+		})
+		b.Run(tc.name+"/GetAllFieldSchemas", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, field := range GetAllFieldSchemas(schema) {
+					if field.GetFieldID() == tc.id {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNormalizeAndValidateExternalCollectionSchema(t *testing.T) {
 	buildSchema := func() *schemapb.CollectionSchema {
 		return &schemapb.CollectionSchema{
@@ -8335,4 +8434,110 @@ func TestHasVectorField(t *testing.T) {
 			Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "s[i]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}},
 		}},
 	}))
+}
+
+func TestAppendFieldDataReturnsPayloadByteSize(t *testing.T) {
+	const dim = 16
+	longStr := strings.Repeat("a", 4096)
+	longJSON := []byte(`{"payload":"` + strings.Repeat("j", 2048) + `"}`)
+	geomWKB := make([]byte, 512)
+	geomWKT := "LINESTRING(" + strings.Repeat("1 2,", 100) + "3 4)"
+	rawBytes := make([]byte, 300)
+	molBytes := make([]byte, 128)
+	arrElem := &schemapb.ScalarField{
+		Data: &schemapb.ScalarField_StringData{
+			StringData: &schemapb.StringArray{Data: []string{strings.Repeat("x", 1000), strings.Repeat("y", 500)}},
+		},
+	}
+	vecArrElem := &schemapb.VectorField{
+		Dim: dim,
+		Data: &schemapb.VectorField_FloatVector{
+			FloatVector: &schemapb.FloatArray{Data: make([]float32, dim*3)},
+		},
+	}
+	sparseRow := CreateSparseFloatRow([]uint32{1, 5, 10}, []float32{1.0, 2.0, 3.0})
+
+	src := []*schemapb.FieldData{
+		{FieldId: 101, Type: schemapb.DataType_Bool, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_BoolData{BoolData: &schemapb.BoolArray{Data: []bool{true}}}}}},
+		{FieldId: 102, Type: schemapb.DataType_Int32, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{42}}}}}},
+		{FieldId: 103, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{42}}}}}},
+		{FieldId: 104, Type: schemapb.DataType_Float, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1.5}}}}}},
+		{FieldId: 105, Type: schemapb.DataType_Double, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{2.5}}}}}},
+		{FieldId: 106, Type: schemapb.DataType_Timestamptz, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{12345}}}}}},
+		{FieldId: 107, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{longStr}}}}}},
+		{FieldId: 108, Type: schemapb.DataType_Array, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{Data: []*schemapb.ScalarField{arrElem}, ElementType: schemapb.DataType_VarChar}}}}},
+		{FieldId: 109, Type: schemapb.DataType_JSON, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: [][]byte{longJSON}}}}}},
+		{FieldId: 110, Type: schemapb.DataType_Geometry, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_GeometryData{GeometryData: &schemapb.GeometryArray{Data: [][]byte{geomWKB}}}}}},
+		{FieldId: 111, Type: schemapb.DataType_Geometry, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_GeometryWktData{GeometryWktData: &schemapb.GeometryWktArray{Data: []string{geomWKT}}}}}},
+		{FieldId: 112, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: [][]byte{rawBytes}}}}}},
+		{FieldId: 113, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: [][]byte{molBytes}}}}}},
+		{FieldId: 114, Type: schemapb.DataType_BinaryVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: dim, Data: &schemapb.VectorField_BinaryVector{BinaryVector: make([]byte, dim/8)}}}},
+		{FieldId: 115, Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: dim, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, dim)}}}}},
+		{FieldId: 116, Type: schemapb.DataType_Float16Vector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: dim, Data: &schemapb.VectorField_Float16Vector{Float16Vector: make([]byte, dim*2)}}}},
+		{FieldId: 117, Type: schemapb.DataType_BFloat16Vector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: dim, Data: &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: make([]byte, dim*2)}}}},
+		{FieldId: 118, Type: schemapb.DataType_Int8Vector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: dim, Data: &schemapb.VectorField_Int8Vector{Int8Vector: make([]byte, dim)}}}},
+		{FieldId: 119, Type: schemapb.DataType_SparseFloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 11, Data: &schemapb.VectorField_SparseFloatVector{SparseFloatVector: &schemapb.SparseFloatArray{Dim: 11, Contents: [][]byte{sparseRow}}}}}},
+		{FieldId: 120, Type: schemapb.DataType_ArrayOfVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: dim, Data: &schemapb.VectorField_VectorArray{VectorArray: &schemapb.VectorArray{Dim: dim, ElementType: schemapb.DataType_FloatVector, Data: []*schemapb.VectorField{vecArrElem}}}}}},
+	}
+
+	expectedPerField := []int64{
+		1, 4, 8, 4, 8, 8,
+		int64(len(longStr)),
+		int64(proto.Size(arrElem)),
+		int64(len(longJSON)),
+		int64(len(geomWKB)),
+		int64(len(geomWKT)),
+		int64(len(rawBytes)),
+		int64(len(molBytes)),
+		dim / 8,
+		dim * 4,
+		dim * 2,
+		dim * 2,
+		dim,
+		int64(len(sparseRow)),
+		int64(proto.Size(vecArrElem)),
+	}
+
+	var expectedTotal int64
+	for i, fd := range src {
+		dst := make([]*schemapb.FieldData, 1)
+		got := AppendFieldData(dst, []*schemapb.FieldData{fd}, 0)
+		assert.Equal(t, expectedPerField[i], got, "field index %d (id=%d)", i, fd.GetFieldId())
+		assert.Equal(t, expectedPerField[i], CalcFieldDataPayloadSize(fd), "CalcFieldDataPayloadSize field index %d (id=%d)", i, fd.GetFieldId())
+		expectedTotal += expectedPerField[i]
+	}
+
+	allDst := make([]*schemapb.FieldData, len(src))
+	gotAll := AppendFieldData(allDst, src, 0)
+	assert.Equal(t, expectedTotal, gotAll)
+	assert.Equal(t, expectedTotal, CalcFieldDataPayloadSize(src...))
+
+	// Null vector row contributes 0 bytes.
+	nullableVec := &schemapb.FieldData{
+		FieldId:   121,
+		Type:      schemapb.DataType_FloatVector,
+		ValidData: []bool{false, true},
+		Field: &schemapb.FieldData_Vectors{
+			Vectors: &schemapb.VectorField{
+				Dim:  dim,
+				Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, dim)}},
+			},
+		},
+	}
+	nullDst := make([]*schemapb.FieldData, 1)
+	assert.Equal(t, int64(0), AppendFieldData(nullDst, []*schemapb.FieldData{nullableVec}, 0, -1))
+	assert.Equal(t, int64(dim*4), AppendFieldData(nullDst, []*schemapb.FieldData{nullableVec}, 1, 0))
+	assert.Equal(t, int64(dim*4), CalcFieldDataPayloadSize(nullableVec))
+
+	// StructArrays sums child field payloads.
+	structField := &schemapb.FieldData{
+		FieldId: 122,
+		Type:    schemapb.DataType_ArrayOfStruct,
+		Field: &schemapb.FieldData_StructArrays{
+			StructArrays: &schemapb.StructArrayField{
+				Fields: []*schemapb.FieldData{src[6], src[14]},
+			},
+		},
+	}
+	assert.Equal(t, int64(len(longStr))+dim*4, CalcFieldDataPayloadSize(structField))
 }

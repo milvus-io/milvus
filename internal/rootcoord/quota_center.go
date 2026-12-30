@@ -170,6 +170,11 @@ type QuotaCenter struct {
 
 	collectionProps map[int64]map[string]string // collection id -> collection properties
 
+	// Entity series exported in the last round, used to remove stale ones. Nil in
+	// aggregate mode, which exports no per-collection series.
+	publishedTotals  map[collectionMetricLabels]struct{}
+	publishedIndexes map[indexedEntitiesKey]struct{}
+
 	rateLimiter *rlinternal.RateLimiterTree
 
 	tsoAllocator tso.Allocator
@@ -317,6 +322,7 @@ func (q *QuotaCenter) SetKeyManager(km *KeyManager) {
 func (q *QuotaCenter) watchQuotaAndLimit() {
 	pt := paramtable.Get()
 	metrics.QueryNodeMemoryHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.GetAsFloat())
+	metrics.QueryNodeMemoryAvgHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.GetAsFloat())
 	metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "cluster").Set(pt.QuotaConfig.DiskQuota.GetAsFloat())
 	metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "db").Set(pt.QuotaConfig.DiskQuotaPerDB.GetAsFloat())
 	metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "collection").Set(pt.QuotaConfig.DiskQuotaPerCollection.GetAsFloat())
@@ -324,6 +330,13 @@ func (q *QuotaCenter) watchQuotaAndLimit() {
 	pt.Watch(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, config.NewHandler(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, func(event *config.Event) {
 		metrics.QueryNodeMemoryHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryHighWaterLevel.GetAsFloat())
 	}))
+	// The avg high water level falls back to its default when it is below
+	// the avg low water level, so refresh it on changes of either key.
+	for _, key := range []string{pt.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key, pt.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key} {
+		pt.Watch(key, config.NewHandler(key, func(event *config.Event) {
+			metrics.QueryNodeMemoryAvgHighWaterLevel.Set(pt.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.GetAsFloat())
+		}))
+	}
 	pt.Watch(pt.QuotaConfig.DiskQuota.Key, config.NewHandler(pt.QuotaConfig.DiskQuota.Key, func(event *config.Event) {
 		metrics.DiskQuota.WithLabelValues(paramtable.GetStringNodeID(), "cluster").Set(pt.QuotaConfig.DiskQuota.GetAsFloat())
 		// cause db/collection/partition quota will use cluster quota as default, so we need to update them when cluster quota is updated
@@ -419,11 +432,80 @@ func SplitCollectionKey(key string) (dbID int64, collectionName string) {
 	return dbID, collectionName
 }
 
-// indexedEntitiesKey identifies an aggregate-mode indexed entity series.
+// indexedEntitiesKey identifies the indexed entity series of one index. In
+// aggregate mode collectionName is metrics.AllLabel.
 type indexedEntitiesKey struct {
-	dbName        string
-	indexName     string
-	isVectorIndex string
+	dbName         string
+	collectionName string
+	indexName      string
+	isVectorIndex  string
+}
+
+// collectionMetricLabels identifies the series of one collection.
+type collectionMetricLabels struct {
+	dbName         string
+	collectionName string
+}
+
+// publishEntities reports the total and indexed entities counted by DataCoord.
+// rows must hold all collections known to DataCoord. In aggregate mode it only
+// adds them to totalByDB and indexedByKey, which publishAggregateEntityMetrics
+// exports later.
+//
+// It owns the per-collection series: one that is not reported again, because the
+// collection or index was dropped, the collection was renamed or has no segments
+// left, is removed. Series are compared by label, so a collection recreated under
+// the same name keeps its series.
+func (q *QuotaCenter) publishEntities(ctx context.Context, rows map[int64]int64, indexInfo map[int64][]*metricsinfo.DataCoordIndexInfo,
+	aggregate bool, totalByDB map[string]int64, indexedByKey map[indexedEntitiesKey]int64,
+) {
+	var totals map[collectionMetricLabels]struct{}
+	var indexes map[indexedEntitiesKey]struct{}
+	if !aggregate {
+		totals = make(map[collectionMetricLabels]struct{}, len(rows))
+		indexes = make(map[indexedEntitiesKey]struct{}, len(indexInfo))
+	}
+	for collectionID, numEntities := range rows {
+		coll, err := q.quotaCollection(ctx, collectionID)
+		if err != nil {
+			// The collection has been removed from rootcoord meta.
+			continue
+		}
+		collectionName := coll.Name
+		if aggregate {
+			collectionName = metrics.AllLabel
+			totalByDB[coll.DBName] += numEntities
+		} else {
+			metrics.RootCoordNumEntities.WithLabelValues(coll.DBName, collectionName, metrics.TotalLabel).Set(float64(numEntities))
+			totals[collectionMetricLabels{dbName: coll.DBName, collectionName: collectionName}] = struct{}{}
+		}
+		for _, info := range indexInfo[collectionID] {
+			key := indexedEntitiesKey{
+				dbName:         coll.DBName,
+				collectionName: collectionName,
+				indexName:      info.IndexName,
+				isVectorIndex:  strconv.FormatBool(info.IsVectorIndex),
+			}
+			if aggregate {
+				indexedByKey[key] += info.NumEntitiesIndexed
+				continue
+			}
+			metrics.RootCoordIndexedNumEntities.WithLabelValues(
+				key.dbName, key.collectionName, key.indexName, key.isVectorIndex).Set(float64(info.NumEntitiesIndexed))
+			indexes[key] = struct{}{}
+		}
+	}
+	for labels := range q.publishedTotals {
+		if _, ok := totals[labels]; !ok {
+			metrics.RootCoordNumEntities.DeleteLabelValues(labels.dbName, labels.collectionName, metrics.TotalLabel)
+		}
+	}
+	for key := range q.publishedIndexes {
+		if _, ok := indexes[key]; !ok {
+			metrics.RootCoordIndexedNumEntities.DeleteLabelValues(key.dbName, key.collectionName, key.indexName, key.isVectorIndex)
+		}
+	}
+	q.publishedTotals, q.publishedIndexes = totals, indexes
 }
 
 // publishAggregateEntityMetrics replaces the aggregate entity gauges with the
@@ -440,7 +522,7 @@ func publishAggregateEntityMetrics(loadedByDB, totalByDB map[string]int64, index
 	for key, numEntity := range indexedByKey {
 		metrics.RootCoordIndexedNumEntities.WithLabelValues(
 			key.dbName,
-			metrics.AllLabel,
+			key.collectionName,
 			key.indexName,
 			key.isVectorIndex,
 		).Set(float64(numEntity))
@@ -540,7 +622,7 @@ func (q *QuotaCenter) collectMetrics() error {
 	// get Data cluster metrics
 	group.Go(func() error {
 		if q.localQuota != nil {
-			return q.collectLocalQuotaData(ctx, oldDataNodes, numEntitiesTotalByDB, aggregateCollectionMetrics)
+			return q.collectLocalQuotaData(ctx, oldDataNodes, aggregateCollectionMetrics, numEntitiesTotalByDB, indexedEntitiesByKey)
 		}
 		dataCoordTopology, err := getDataCoordTopology(ctx, q.mixCoord)
 		if err != nil {
@@ -588,40 +670,17 @@ func (q *QuotaCenter) collectMetrics() error {
 			collIDToPartIDs[collectionID] = append(collIDToPartIDs[collectionID],
 				lo.Map(coll.Partitions, func(part *model.Partition, _ int) int64 { return part.PartitionID })...)
 			q.collections.Insert(FormatCollectionKey(coll.DBID, coll.Name), collectionID)
-			if collectionMetrics == nil {
-				return true
-			}
-			if datacoordCollectionMetric, ok := collectionMetrics[collectionID]; ok {
-				if aggregateCollectionMetrics {
-					numEntitiesTotalByDB[coll.DBName] += datacoordCollectionMetric.NumEntitiesTotal
-				} else {
-					metrics.RootCoordNumEntities.WithLabelValues(coll.DBName, coll.Name, metrics.TotalLabel).Set(float64(datacoordCollectionMetric.NumEntitiesTotal))
-				}
-				fields := lo.KeyBy(coll.Fields, func(v *model.Field) int64 { return v.FieldID })
-				for _, indexInfo := range datacoordCollectionMetric.IndexInfo {
-					if _, ok := fields[indexInfo.FieldID]; !ok {
-						continue
-					}
-					field := fields[indexInfo.FieldID]
-					isVectorIndex := strconv.FormatBool(typeutil.IsVectorType(field.DataType))
-					if aggregateCollectionMetrics {
-						key := indexedEntitiesKey{
-							dbName:        coll.DBName,
-							indexName:     indexInfo.IndexName,
-							isVectorIndex: isVectorIndex,
-						}
-						indexedEntitiesByKey[key] += indexInfo.NumEntitiesIndexed
-					} else {
-						metrics.RootCoordIndexedNumEntities.WithLabelValues(
-							coll.DBName,
-							coll.Name,
-							indexInfo.IndexName,
-							isVectorIndex).Set(float64(indexInfo.NumEntitiesIndexed))
-					}
-				}
-			}
 			return true
 		})
+
+		// DataNodes do not report their collections, so entity metrics follow DataCoord's.
+		totalRows := make(map[int64]int64, len(collectionMetrics))
+		indexInfo := make(map[int64][]*metricsinfo.DataCoordIndexInfo, len(collectionMetrics))
+		for collectionID, collectionMetric := range collectionMetrics {
+			totalRows[collectionID] = collectionMetric.NumEntitiesTotal
+			indexInfo[collectionID] = collectionMetric.IndexInfo
+		}
+		q.publishEntities(ctx, totalRows, indexInfo, aggregateCollectionMetrics, numEntitiesTotalByDB, indexedEntitiesByKey)
 
 		for _, collectionID := range datacoordQuotaCollections {
 			if collections.Contain(collectionID) {

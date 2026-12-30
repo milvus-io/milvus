@@ -42,6 +42,7 @@ file(GLOB_RECURSE SOURCE_TEST_FILES
 # TODO: better to use ls/find pattern
 set(MILVUS_TEST_FILES
         ${SOURCE_TEST_FILES}
+        ${CMAKE_HOME_DIRECTORY}/src/index/test_utils/TestArtifactIO.cpp
         init_gtest.cpp
         test_bloom_filter_expr.cpp
         test_roaring_filter_expr.cpp
@@ -189,8 +190,41 @@ if (LINUX)
     add_link_options("LINKER:--allow-multiple-definition")
 endif()
 
+add_executable(storage_trace_test EXCLUDE_FROM_ALL
+        ${CMAKE_HOME_DIRECTORY}/src/common/StorageTrace.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/common/StorageTraceTest.cpp)
+target_link_libraries(storage_trace_test PRIVATE
+        GTest::gtest_main milvus_conan_deps milvus-storage)
+
+add_library(milvus_test_shared_utils OBJECT
+        test_utils/cachinglayer_test_utils.cpp
+        test_utils/GenExprProto.cpp
+        )
+
+target_link_libraries(milvus_test_shared_utils PRIVATE
+        milvus_core
+        milvus_conan_deps
+        knowhere
+        milvus-storage
+        )
+
+add_library(milvus_test_utils OBJECT
+        test_utils/DataGen.cpp
+        test_utils/storage_test_utils.cpp
+        )
+
+target_link_libraries(milvus_test_utils PRIVATE
+        GTest::gtest
+        milvus_core
+        milvus_conan_deps
+        knowhere
+        milvus-storage
+        )
+
 add_executable(all_tests
         ${MILVUS_TEST_FILES}
+        $<TARGET_OBJECTS:milvus_test_utils>
+        $<TARGET_OBJECTS:milvus_test_shared_utils>
         )
 
 target_link_libraries(all_tests
@@ -227,7 +261,12 @@ endif()
 
 install(TARGETS all_tests DESTINATION unittest)
 
-add_executable(index_tests init_gtest.cpp ${INDEX_TEST_FILES} ${INDEX_TEST_SUPPORT_FILES})
+add_executable(index_tests
+        init_gtest.cpp
+        ${INDEX_TEST_FILES}
+        ${INDEX_TEST_SUPPORT_FILES}
+        $<TARGET_OBJECTS:milvus_test_shared_utils>
+        )
 
 # The serialization test constructs an IndexNode subclass in Milvus.
 set_source_files_properties(

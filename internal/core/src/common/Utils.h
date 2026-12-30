@@ -33,12 +33,11 @@
 #include "common/FieldMeta.h"
 #include "common/LoadInfo.h"
 #include "common/Schema.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/EasyAssert.h"
 #include "knowhere/dataset.h"
 #include "knowhere/expected.h"
 #include "knowhere/sparse_utils.h"
-#include "simdjson.h"
 
 namespace milvus {
 #define FIELD_DATA(data_array, type) \
@@ -365,6 +364,14 @@ Join(const std::vector<T>& items, const std::string& delimiter) {
         ss << items[i];
     }
     return ss.str();
+}
+
+// True spellings accepted by Go's strconv.ParseBool. Use for parameters
+// where an unrecognized string is treated as disabled.
+constexpr bool
+IsGoBoolTrue(std::string_view value) {
+    return value == "true" || value == "True" || value == "TRUE" ||
+           value == "1" || value == "t" || value == "T";
 }
 
 inline bool

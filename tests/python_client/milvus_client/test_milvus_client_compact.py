@@ -201,9 +201,11 @@ class TestMilvusClientCompactValid(TestMilvusClientV2Base):
         index_info = self.describe_index(client, collection_name, default_vector_field_name)[0]
         assert index_info["index_type"] == "FLAT", f"Expected FLAT index, got {index_info}"
 
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(56178)
+        expected_vectors = []
         for batch in range(num_batches):
             vectors = rng.random((batch_size, default_dim), dtype=np.float32)
+            expected_vectors.extend(vectors)
             rows = [
                 {
                     default_primary_key_field_name: batch * batch_size + index,
@@ -283,13 +285,17 @@ class TestMilvusClientCompactValid(TestMilvusClientV2Base):
             client,
             collection_name,
             filter=f"{default_primary_key_field_name} >= 0",
-            output_fields=[default_primary_key_field_name],
+            output_fields=[default_primary_key_field_name, default_vector_field_name],
             consistency_level="Strong",
         )[0]
         query_ids = [row[default_primary_key_field_name] for row in query_res]
         assert len(query_ids) == total_rows
         assert len(set(query_ids)) == total_rows
         assert set(query_ids) == set(range(total_rows))
+        # Cover both the merged sources and every untouched control, regardless of plan selection.
+        for row in query_res:
+            np.testing.assert_array_equal(row[default_vector_field_name],
+                                          expected_vectors[row[default_primary_key_field_name]])
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("add_field", [True, False])

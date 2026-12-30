@@ -8,7 +8,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // errFastLockFailed is the error for fast lock failed.
@@ -132,9 +131,20 @@ func (r *resourceKeyLocker) unlockWithKey(key message.ResourceKey) {
 	r.inner.Unlock(newResourceLockKey(key))
 }
 
-// uniqueSortResourceKeys sorts the resource keys.
+// Lock identity excludes Shared. Take a mixed-mode key once, exclusively,
+// so a request cannot block on its own read lock.
 func uniqueSortResourceKeys(keys []message.ResourceKey) []message.ResourceKey {
-	keys = typeutil.NewSet(keys...).Collect()
+	modes := make(map[resourceLockKey]message.ResourceKey, len(keys))
+	for _, key := range keys {
+		id := newResourceLockKey(key)
+		if existing, ok := modes[id]; !ok || existing.Shared {
+			modes[id] = key
+		}
+	}
+	keys = make([]message.ResourceKey, 0, len(modes))
+	for _, key := range modes {
+		keys = append(keys, key)
+	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].Domain != keys[j].Domain {
 			return keys[i].Domain < keys[j].Domain

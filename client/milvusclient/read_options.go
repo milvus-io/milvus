@@ -426,12 +426,9 @@ func (r *AnnRequest) WithRoundDecimal(roundDecimal int) *AnnRequest {
 	return r
 }
 
-// WithFunctionReranker adds a scoring Function to the request. On a hybrid
-// search the score is attached to this sub-request and applied to this leg on
-// the server (server support for per-sub-request FunctionScore is in flight,
-// see https://github.com/milvus-io/milvus/issues/52956); to apply the same
-// score to every leg today, use HybridSearchOption.WithFunctionRerankers or
-// HybridSearchOption.WithFunctionScore instead.
+// WithFunctionReranker adds a scoring function to this ANN request.
+// Hybrid sub-requests accept only Boost. Other ANN requests may use their
+// own chains, and a top-level L2 chain may merge the results.
 func (r *AnnRequest) WithFunctionReranker(fr *entity.Function) *AnnRequest {
 	if r.functionScore == nil {
 		r.functionScore = entity.NewFunctionScore()
@@ -827,10 +824,9 @@ func (opt *hybridSearchOption) WithTimeFields(timeFields string) *hybridSearchOp
 	return opt
 }
 
-// WithFunctionRerankers adds a scoring Function applied to every leg of the
-// hybrid search on the server. For per-sub-request scores (server support in
-// flight, see https://github.com/milvus-io/milvus/issues/52956), attach the
-// Function to the sub-request's AnnRequest instead.
+// WithFunctionRerankers adds a function to the top-level FunctionScore.
+// A top-level Boost applies to every ANN request and conflicts with any
+// sub-request Boost. To boost one leg, use AnnRequest.WithFunctionReranker.
 func (opt *hybridSearchOption) WithFunctionRerankers(functionReranker *entity.Function) *hybridSearchOption {
 	if opt.functionScore == nil {
 		opt.functionScore = entity.NewFunctionScore()
@@ -843,6 +839,7 @@ func (opt *hybridSearchOption) WithFunctionRerankers(functionReranker *entity.Fu
 // options such as boost_mode / function_mode). It replaces any functions
 // accumulated via WithFunctionRerankers, and stores a copy so the caller's
 // FunctionScore is never mutated or shared with other options.
+// A top-level FunctionScore excludes chains at both levels of the request.
 func (opt *hybridSearchOption) WithFunctionScore(fs *entity.FunctionScore) *hybridSearchOption {
 	if fs == nil {
 		opt.functionScore = nil
@@ -1057,7 +1054,10 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 
 // WithOrderByFields sorts query results by the given scalar fields.
 // Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
-// The server requires an explicit limit when order-by fields are set.
+// A grouped query can also sort by aggregate expressions such as
+// "count(*):desc", even when they are not output fields.
+// The server requires an explicit limit unless a grouped query sorts by an
+// aggregate expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)
@@ -1182,9 +1182,7 @@ func pks2Expr(ids column.Column) string {
 		expr = fmt.Sprintf("%s in %s", pkName, strings.Join(strings.Fields(fmt.Sprint(ids.FieldData().GetScalars().GetLongData().GetData())), ","))
 	case entity.FieldTypeVarChar:
 		data := ids.FieldData().GetScalars().GetData().(*schemapb.ScalarField_StringData).StringData.GetData()
-		for i := range data {
-			data[i] = fmt.Sprintf("\"%s\"", data[i])
-		}
+		data = lo.Map(data, func(id string, _ int) string { return fmt.Sprintf("%q", id) })
 		expr = fmt.Sprintf("%s in [%s]", pkName, strings.Join(data, ","))
 	}
 	return expr

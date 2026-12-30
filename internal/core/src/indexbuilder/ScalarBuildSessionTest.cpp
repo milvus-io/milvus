@@ -20,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -29,6 +30,7 @@
 #include "common/Array.h"
 #include "common/Consts.h"
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/Json.h"
 #include "common/JsonCastType.h"
 #include "index/Families.h"
@@ -43,6 +45,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "milvus-storage/column_groups.h"
@@ -113,7 +116,9 @@ class ScalarBuildSessionTest : public ::testing::Test {
     }
 
     index::IIndexReaderBasePtr
-    BuildAndLoad(PreparedBuild prepared) const {
+    BuildAndLoad(PreparedBuild prepared,
+                 nlohmann::json* metadata = nullptr,
+                 bool* has_valid_bitset = nullptr) const {
         const auto family = prepared.request.family;
         const auto params = prepared.request.params;
         const auto context = prepared.file_manager_context;
@@ -128,6 +133,13 @@ class ScalarBuildSessionTest : public ::testing::Test {
         }
         auto source = index::InspectPackedIndexFile(
             {stats.Files()[0].file_name}, context);
+        if (metadata) {
+            *metadata = source.Metadata();
+        }
+        if (has_valid_bitset) {
+            *has_valid_bitset =
+                source.Directory().HasEntry(index::BITMAP_INDEX_VALID_BITSET);
+        }
         const auto resolved_family =
             index::ResolvePackedLoadFamily(family, source.Metadata(), params);
         // Match the sealed translator's typed JSON completeness annotation.
@@ -249,6 +261,42 @@ class ScalarBuildSessionTest : public ::testing::Test {
 
     std::shared_ptr<storage::LocalDirectory> root_;
 };
+
+TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
+    std::vector<int64_t> values(index::sort_format::kRowsPerBlock + 3);
+    std::iota(values.begin(), values.end(), int64_t{0});
+    for (int version : {5, 6, 7}) {
+        SCOPED_TRACE(version);
+        auto info = Info(DataType::INT64, index::ASCENDING_SORT);
+        info.set_current_scalar_index_version(version);
+        auto* rows = info.add_index_params();
+        rows->set_key("sort_block_rows");
+        rows->set_value("4096");
+        info.set_num_rows(values.size());
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto data = storage::CreateFieldData(
+            DataType::INT64, DataType::NONE, false, 1, values.size());
+        data->FillFieldData(values.data(), values.size());
+        info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+        nlohmann::json metadata;
+        auto reader = BuildAndLoad(
+            AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
+        ASSERT_NE(reader, nullptr);
+        if (version >= index::sort_format::kMinBlockedEngineVersion) {
+            EXPECT_EQ(metadata.at("sort_block_version"), 1);
+            EXPECT_EQ(metadata.at("sort_blocks").size(), 5);
+        } else {
+            EXPECT_FALSE(metadata.contains("sort_blocks"));
+        }
+        const auto& predicate =
+            dynamic_cast<const index::IScalarPredicateReader<int64_t>&>(
+                *reader);
+        const auto hits = predicate.In(1, &values.back());
+        ASSERT_EQ(hits.size(), values.size());
+        EXPECT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[values.size() - 1]);
+    }
+}
 
 TEST_F(ScalarBuildSessionTest, LowVersionFmPublishesPackedArtifact) {
     const std::vector<std::string> values{"alpha", "beta", ""};
@@ -638,8 +686,10 @@ TEST_F(ScalarBuildSessionTest, TypedJsonIndexOnFieldRoot) {
         data->add_json_data(documents);
         info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
         prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
-        auto reader = BuildAndLoad(std::move(prepared));
+        nlohmann::json metadata;
+        auto reader = BuildAndLoad(std::move(prepared), &metadata);
         ASSERT_NE(reader, nullptr);
+        EXPECT_FALSE(metadata.contains("json_projection_validity_version"));
         EXPECT_EQ(reader->Count(), rows);
         const auto* json =
             dynamic_cast<const index::IJsonIndexReader*>(reader.get());
@@ -672,6 +722,136 @@ TEST_F(ScalarBuildSessionTest, TypedJsonIndexOnFieldRoot) {
             EXPECT_TRUE(hits[4]);
         }
     }
+}
+
+// Every array family must certify key lookup even when all projections are valid.
+TEST_F(ScalarBuildSessionTest, JsonArrayValidityVersion) {
+    std::vector<Json> documents;
+    // Five distinct numbers exceed the fixture's HYBRID bitmap limit of four.
+    for (const std::string raw :
+         {R"({"a":[true,1,2,3,4,5,"x"]})", R"({"a":[]})"}) {
+        documents.emplace_back(simdjson::padded_string(raw));
+    }
+    using Type = index::ScalarIndexType;
+    struct Case {
+        const char* index_type;
+        const char* cast;
+        int version;
+        Type hybrid_target = Type::NONE;
+    };
+    for (const auto& [index_type, cast, version, hybrid_target] :
+         {Case{index::INVERTED_INDEX_TYPE, "ARRAY_BOOL", 3},
+          Case{index::INVERTED_INDEX_TYPE, "ARRAY_DOUBLE", 3},
+          Case{index::INVERTED_INDEX_TYPE, "ARRAY_VARCHAR", 3},
+          Case{index::ASCENDING_SORT,
+               "ARRAY_DOUBLE",
+               kArrayHybridStlSortMinVersion},
+          Case{index::HYBRID_INDEX_TYPE, "ARRAY_BOOL", 3, Type::BITMAP},
+          Case{index::HYBRID_INDEX_TYPE, "ARRAY_DOUBLE", 3, Type::INVERTED},
+          Case{index::HYBRID_INDEX_TYPE,
+               "ARRAY_DOUBLE",
+               kArrayHybridStlSortMinVersion,
+               Type::STLSORT}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << index_type << "/" << cast << "/" << version);
+        auto info = Info(DataType::JSON, index_type);
+        info.set_current_scalar_index_version(version);
+        if (version >= kArrayHybridStlSortMinVersion) {
+            auto* enable = info.add_index_params();
+            enable->set_key(index::ENABLE_ARRAY_SORT_INDEX);
+            enable->set_value("true");
+        }
+        info.set_num_rows(documents.size());
+        auto* param = info.add_index_params();
+        param->set_key(JSON_CAST_TYPE);
+        param->set_value(cast);
+        param = info.add_index_params();
+        param->set_key(JSON_PATH);
+        param->set_value("/a");
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto data = std::make_shared<FieldData<Json>>(DataType::JSON, false);
+        data->add_json_data(documents);
+        info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+        nlohmann::json metadata;
+        bool has_valid_bitset = false;
+        auto reader =
+            BuildAndLoad(AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex),
+                         &metadata,
+                         &has_valid_bitset);
+        ASSERT_NE(reader, nullptr);
+        const auto& marker = metadata.at("json_projection_validity_version");
+        EXPECT_TRUE(marker.is_number_integer());
+        EXPECT_EQ(marker, 1);
+        if (hybrid_target != Type::NONE) {
+            EXPECT_EQ(metadata.at(index::INDEX_TYPE).get<uint8_t>(),
+                      static_cast<uint8_t>(hybrid_target));
+        }
+        if (hybrid_target == Type::BITMAP) {
+            EXPECT_TRUE(has_valid_bitset);
+        }
+    }
+}
+
+// Non-nullable JSON still needs row validity when HYBRID selects BITMAP.
+TEST_F(ScalarBuildSessionTest, JsonArrayBitmapPreservesProjectionValidity) {
+    std::vector<Json> documents;
+    for (const std::string raw : {R"({"a":[2]})",
+                                  R"({"a":[]})",
+                                  R"({"a":["x"]})",
+                                  R"({"a":[null,{},[]]})",
+                                  R"({"a":[null,{},[],2]})",
+                                  R"({})",
+                                  R"({"a":null})",
+                                  R"({"a":2})",
+                                  R"({"a":{"b":2}})"}) {
+        documents.emplace_back(simdjson::padded_string(raw));
+    }
+    auto info = Info(DataType::JSON, index::HYBRID_INDEX_TYPE);
+    info.set_num_rows(documents.size());
+    ASSERT_FALSE(info.field_schema().nullable());
+    auto* param = info.add_index_params();
+    param->set_key(JSON_CAST_TYPE);
+    param->set_value("ARRAY_DOUBLE");
+    param = info.add_index_params();
+    param->set_key(JSON_PATH);
+    param->set_value("/a");
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    auto data = std::make_shared<FieldData<Json>>(DataType::JSON, false);
+    data->add_json_data(documents);
+    info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+    nlohmann::json metadata;
+    auto reader = BuildAndLoad(
+        AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(metadata.at("json_projection_validity_version"), 1);
+    ASSERT_EQ(metadata.at(index::INDEX_TYPE).get<uint8_t>(),
+              static_cast<uint8_t>(index::ScalarIndexType::BITMAP));
+    const auto* json =
+        dynamic_cast<const index::IJsonIndexReader*>(reader.get());
+    ASSERT_NE(json, nullptr);
+    const auto resolved =
+        json->Resolve("/a", JsonCastType::FromString("ARRAY_DOUBLE"));
+    ASSERT_TRUE(static_cast<bool>(resolved));
+    const auto* nulls = dynamic_cast<const index::INullReader*>(resolved.get());
+    ASSERT_NE(nulls, nullptr);
+    const auto valid = nulls->IsNotNull();
+    ASSERT_EQ(valid.size(), documents.size());
+    const auto exists = json->Exists("/a");
+    ASSERT_EQ(exists.size(), documents.size());
+    for (size_t i = 0; i < documents.size(); ++i) {
+        EXPECT_EQ(valid[i], i < 5) << i;
+        EXPECT_EQ(exists[i], documents[i].exist("/a")) << i;
+    }
+    // EXISTS scans past nested empty values; extraction must still see the full array.
+    const auto* predicate =
+        dynamic_cast<const index::IScalarPredicateReader<double>*>(
+            resolved.get());
+    ASSERT_NE(predicate, nullptr);
+    const double key = 2;
+    const auto hits = predicate->In(1, &key);
+    EXPECT_EQ(hits.count(), 2);
+    EXPECT_TRUE(hits[0]);
+    EXPECT_TRUE(hits[4]);
 }
 
 // The Go side encodes an NGRAM on the whole JSON field (json_path naming the
@@ -711,8 +891,12 @@ TEST_F(ScalarBuildSessionTest, NgramJsonIndexOnFieldRoot) {
     data->add_json_data(documents);
     info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
     prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
-    auto reader = BuildAndLoad(std::move(prepared));
+    nlohmann::json metadata;
+    auto reader = BuildAndLoad(std::move(prepared), &metadata);
     ASSERT_NE(reader, nullptr);
+    const auto& version = metadata.at("json_projection_validity_version");
+    EXPECT_TRUE(version.is_number_integer());
+    EXPECT_EQ(version, 1);
     EXPECT_EQ(reader->Count(), rows);
     const auto* json =
         dynamic_cast<const index::IJsonIndexReader*>(reader.get());
@@ -748,6 +932,8 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
             status = builder.Append("");
         } else if (row == null_row) {
             status = builder.AppendNull();
+        } else if (row == 3) {
+            status = builder.Append("[null,{},2]");
         } else if (row % 2 == 0) {
             status = builder.Append("{\"a\":" + std::to_string(row) + "}");
         } else {
@@ -765,6 +951,7 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
     };
     for (const auto& [index_type, cast, path] :
          {Case{index::INVERTED_INDEX_TYPE, "DOUBLE", "/a"},
+          Case{index::INVERTED_INDEX_TYPE, "ARRAY_DOUBLE", ""},
           Case{index::ASCENDING_SORT, "DOUBLE", "/a"},
           Case{index::NGRAM_INDEX_TYPE, "VARCHAR", ""}}) {
         SCOPED_TRACE(::testing::Message()
@@ -799,9 +986,10 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
         ASSERT_EQ(exists.size(), rows);
         EXPECT_FALSE(exists[empty_row]);
         EXPECT_FALSE(exists[null_row]);
-        if (std::string_view(path) == "/a") {
-            // Only the even object rows from 2 on carry "a".
-            EXPECT_EQ(exists.count(), rows / 2 - 1);
+        const bool root = std::string_view(path).empty();
+        // Every document exists at the root, but only even object rows carry "a".
+        EXPECT_EQ(exists.count(), root ? rows - 2 : rows / 2 - 1);
+        if (std::string_view(index_type) != index::NGRAM_INDEX_TYPE) {
             const auto resolved =
                 json->Resolve(path, JsonCastType::FromString(cast));
             ASSERT_TRUE(static_cast<bool>(resolved));
@@ -809,14 +997,11 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
                 dynamic_cast<const index::IScalarPredicateReader<double>*>(
                     resolved.get());
             ASSERT_NE(predicate, nullptr);
-            const double key = 4.0;
+            const double key = root ? 2.0 : 4.0;
             const auto hits = predicate->In(1, &key);
             ASSERT_EQ(hits.size(), rows);
             EXPECT_EQ(hits.count(), 1);
-            EXPECT_TRUE(hits[4]);
-        } else {
-            // Every non-null row except the empty one has a root document.
-            EXPECT_EQ(exists.count(), rows - 2);
+            EXPECT_TRUE(hits[root ? 3 : 4]);
         }
     }
 }

@@ -186,8 +186,12 @@ CommitImport position, constrain that channel's next W certificate to its previo
 persisted W. This freezes advancement, without blocking other committed membership
 publications or requiring a later CommitImport to acquire the same broadcast lock.
 The pending projector reads W before the manager applies the incoming Flush
-certificate. AckOnce durably installs the actual per-channel commit fence before
-the full callback; Segment commit then transfers coverage to the selected base.
+certificate. Before AckAll, the broadcaster supplies the durable CommitImport
+position from `BroadcastTask.AckedCheckpoints`. AckAll persists the business
+channel positions in `ImportJob.TransformCommitTimeticks` with Committing,
+including for legacy jobs. Both projectors use the earliest nonzero fence
+per channel across the job and its active broadcasts. Segment commit then
+transfers coverage to the selected base.
 Uncommitted IsImporting Segments are excluded from membership and covered by job
 constraints, rather than requiring their as-yet nonexistent Segment commit cursor.
 Missing legacy W and missing commit fences still mean coverage is not ready. A stale
@@ -271,9 +275,9 @@ complete readable TransformLog lower bound <= required F
 
 WAL/WALSummary must retain the suffix needed by every View still eligible for
 serving, in-flight preparation, and future reload. Merely materializing Delete
-records into L0 does not authorize dropping that suffix. The active L0 consumer
-retains WAL handles until materialization finishes, independently of Summary;
-its durable M is not an additional Summary GC gate.
+records into L0 does not authorize dropping that suffix. The durable L0
+cursor M independently protects Deletes still needed for materialization.
+Summary GC checks both M and the DataView frontier for each Transform section.
 
 RecoveryStorage initializes `dataViewRetention[vchannel]` from the collection
 creation TimeTick. Every GC round pulls `GetDataViewRetention` from Coord: each

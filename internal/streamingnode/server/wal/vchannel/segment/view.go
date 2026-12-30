@@ -89,6 +89,7 @@ func cloneSegmentMetaState(meta *streamingpb.SegmentAssignmentMeta) *streamingpb
 		CheckpointTimeTick:  meta.CheckpointTimeTick,
 		SealedAtDataVersion: proto.CloneOf(meta.SealedAtDataVersion),
 		SchemaVersion:       meta.SchemaVersion,
+		SplitTargetVchannel: meta.SplitTargetVchannel,
 	}
 	cloned.ProtoReflect().SetUnknown(slices.Clone(meta.ProtoReflect().GetUnknown()))
 	if storage := meta.PersistedStorage; storage != nil {

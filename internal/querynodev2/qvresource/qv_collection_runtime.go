@@ -3,6 +3,7 @@ package qvresource
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -15,10 +16,18 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
+
+type qvCollectionManager interface {
+	Get(collectionID int64) *segments.Collection
+	PutOrRef(collectionID int64, schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, loadMeta *querypb.LoadMetaInfo) error
+	Ref(collectionID int64, count uint32) bool
+	Unref(collectionID int64, count uint32) bool
+}
 
 type collectionRuntimeKey struct {
 	collectionID    int64
@@ -26,18 +35,26 @@ type collectionRuntimeKey struct {
 	loadInfoVersion uint64
 }
 
+// Each entry holds one collection reference for all its guards, including
+// acquisitions still refreshing the cipher keyset.
+type collectionRuntimeEntry struct {
+	collections qvCollectionManager
+	owners      int // protected by queryViewCollectionRuntimeManager.mu
+}
+
 type queryViewCollectionRuntimeManager struct {
 	meta           qnview.QueryViewLoadMetadataProvider
 	schemas        streaming.SchemaClient
 	mu             sync.Mutex
-	collections    map[collectionRuntimeKey]qvCollectionManager
+	collections    map[collectionRuntimeKey]*collectionRuntimeEntry
 	newCollections func() qvCollectionManager
 }
 
-func newQueryViewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvider, schemas streaming.SchemaClient) *queryViewCollectionRuntimeManager {
+// NewCollectionRuntimeManager shares collection runtimes across compatible QueryViews.
+func NewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvider, schemas streaming.SchemaClient) *queryViewCollectionRuntimeManager {
 	return &queryViewCollectionRuntimeManager{
 		meta: meta, schemas: schemas,
-		collections:    make(map[collectionRuntimeKey]qvCollectionManager),
+		collections:    make(map[collectionRuntimeKey]*collectionRuntimeEntry),
 		newCollections: func() qvCollectionManager { return segments.NewQueryViewCollectionManager() },
 	}
 }
@@ -71,35 +88,43 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	// LoadInfoVersion gets its own immutable index-metadata binding. Per-channel
 	// WAL ticks do not identify either resource.
 	key := collectionRuntimeKey{meta.GetCollectionId(), meta.GetSchemaVersion(), meta.GetLoadInfoVersion()}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	collections := m.collections[key]
-	if collections == nil {
+	var candidate *collectionRuntimeEntry
+	entry := m.pinOrPublish(key, nil)
+	if entry == nil {
+		// Creating a collection can block on a cipher lookup.
 		indexMeta := segments.ComposeIndexMeta(ctx, physicalIndexes, collection.CollectionSchema)
-		collections = m.newCollections()
-		if err := collections.PutOrRef(
-			meta.GetCollectionId(), collection.CollectionSchema, indexMeta,
-			&querypb.LoadMetaInfo{
-				LoadType:     querypb.LoadType_LoadCollection,
-				CollectionID: meta.GetCollectionId(),
-				DbName:       collection.GetDbName(),
-			},
-		); err != nil {
-			return nil, false, err
+		collections := m.newCollections()
+		if err := collections.PutOrRef(key.collectionID, collection.CollectionSchema, indexMeta, &querypb.LoadMetaInfo{
+			LoadType:     querypb.LoadType_LoadCollection,
+			CollectionID: key.collectionID,
+			DbName:       collection.GetDbName(),
+		}); err != nil {
+			return nil, isRetryablePutOrRefError(err), err
 		}
-		m.collections[key] = collections
-	} else {
-		collections.Ref(meta.GetCollectionId(), 1)
+		candidate = &collectionRuntimeEntry{collections: collections}
+		entry = m.pinOrPublish(key, candidate)
 	}
-	localCollection := collections.Get(meta.GetCollectionId())
+	if entry != candidate {
+		if candidate != nil {
+			// Discard the unpublished candidate directly so we do not trigger
+			// collectionManager.Unref's node-wide metric cleanup for the active winner.
+			if duplicate := candidate.collections.Get(key.collectionID); duplicate != nil {
+				segments.DeleteCollection(duplicate)
+			}
+		}
+		// Ref(0) refreshes the keyset without taking another collection reference.
+		entry.collections.Ref(key.collectionID, 0)
+	}
+	localCollection := entry.collections.Get(key.collectionID)
 	var ccollection *segcore.CCollection
 	if localCollection != nil {
 		localCollection = localCollection.WithLoadScope(loadInfo.PartitionIDs, loadInfoFieldIDs(loadInfo), loadInfoHintIDs(loadInfo))
 		ccollection = localCollection.GetCCollection()
 	}
-	return &queryViewCollectionRuntimeGuard{
+	guard := &queryViewCollectionRuntimeGuard{
 		manager:       m,
 		key:           key,
+		entry:         entry,
 		collection:    localCollection,
 		collectionID:  meta.GetCollectionId(),
 		databaseName:  collection.GetDbName(),
@@ -107,7 +132,30 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 		schemaVersion: int64(meta.GetSchemaVersion()),
 		ccollection:   ccollection,
 		indexes:       physicalIndexes,
-	}, false, nil
+	}
+	guard.refs.Store(1)
+	return guard, false, nil
+}
+
+// pinOrPublish reserves ownership before the caller does any work outside mu.
+// A nil candidate only looks up an existing binding.
+func (m *queryViewCollectionRuntimeManager) pinOrPublish(key collectionRuntimeKey, candidate *collectionRuntimeEntry) *collectionRuntimeEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry := m.collections[key]; entry != nil {
+		entry.owners++
+		return entry
+	}
+	if candidate != nil {
+		candidate.owners = 1
+		m.collections[key] = candidate
+	}
+	return candidate
+}
+
+func isRetryablePutOrRefError(err error) bool {
+	return isRetryableCollectionRuntimeError(err) &&
+		(errors.Is(err, merr.ErrServiceUnavailable) || errors.Is(err, merr.ErrServiceNotReady))
 }
 
 func isRetryableCollectionRuntimeError(err error) bool {
@@ -137,8 +185,10 @@ func (m *queryViewCollectionRuntimeManager) loadInfo(ctx context.Context, meta *
 }
 
 type queryViewCollectionRuntimeGuard struct {
+	refs          atomic.Int64
 	manager       *queryViewCollectionRuntimeManager
 	key           collectionRuntimeKey
+	entry         *collectionRuntimeEntry
 	collection    *segments.Collection
 	collectionID  int64
 	databaseName  string
@@ -172,19 +222,26 @@ func (g *queryViewCollectionRuntimeGuard) Collection() *segments.Collection {
 	return g.collection
 }
 
+func (g *queryViewCollectionRuntimeGuard) Retain() {
+	g.refs.Add(1)
+}
+
 func (g *queryViewCollectionRuntimeGuard) Release() {
-	g.manager.release(g.key)
+	if g.refs.Add(-1) == 0 {
+		g.manager.release(g.key, g.entry)
+	}
 }
 
-func (m *queryViewCollectionRuntimeManager) release(key collectionRuntimeKey) {
+func (m *queryViewCollectionRuntimeManager) release(key collectionRuntimeKey, entry *collectionRuntimeEntry) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.releaseLocked(key)
-}
-
-func (m *queryViewCollectionRuntimeManager) releaseLocked(key collectionRuntimeKey) {
-	if m.collections[key].Unref(key.collectionID, 1) {
+	entry.owners--
+	last := entry.owners == 0
+	if last && m.collections[key] == entry {
 		delete(m.collections, key)
+	}
+	m.mu.Unlock()
+	if last {
+		entry.collections.Unref(key.collectionID, 1)
 	}
 }
 

@@ -29,8 +29,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -60,6 +62,9 @@ type Params struct {
 	// StallTimeout is how long, by observed time, the index may hold the WAL
 	// checkpoint back before the driver hands over the oldest dirty Index.
 	StallTimeout time.Duration
+	// ManifestRefreshInterval is how often the streaming node checks DataCoord
+	// for newer (compacted) manifests of ready vchannels. Zero or negative disables it.
+	ManifestRefreshInterval time.Duration
 }
 
 // ParamsFromConfig reads the params from paramtable. ReuploadAfter is half
@@ -70,14 +75,15 @@ func ParamsFromConfig() Params {
 	cfg := &paramtable.Get().StreamingCfg
 	grace := paramtable.Get().DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second)
 	return Params{
-		MemTableSize:  nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
-		ReuploadAfter: grace / 2,
-		ActiveBytes:   nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
-		TailBytes:     nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
-		SoftWatermark: nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
-		BackoffBase:   defaultBackoffBase,
-		MaxBackoff:    cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
-		StallTimeout:  paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
+		MemTableSize:            nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
+		ReuploadAfter:           grace / 2,
+		ActiveBytes:             nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
+		TailBytes:               nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
+		SoftWatermark:           nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
+		BackoffBase:             defaultBackoffBase,
+		MaxBackoff:              cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
+		StallTimeout:            paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
+		ManifestRefreshInterval: cfg.PKIndexManifestRefreshInterval.GetAsDurationByParse(),
 	}
 }
 
@@ -156,6 +162,14 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 }
 
+// VChannelState is the primary key index state of a vchannel as the vchannel
+// module of the WAL recovery sees it now.
+type VChannelState struct {
+	EverWritten streamingpb.VChannelWriteHistory
+	PKIndex     *streamingpb.PKIndexOfVChannel
+	Schema      *schemapb.CollectionSchema
+}
+
 // PChannelConfig is what the WAL gives the primary key index of a pchannel.
 type PChannelConfig struct {
 	PChannel types.PChannelInfo
@@ -164,6 +178,9 @@ type PChannelConfig struct {
 	Seed uint64
 	// OnFatal marks the WAL unavailable. It must not block.
 	OnFatal func(error)
+	// VChannelState returns the primary key index state of a vchannel as the
+	// vchannel module of the WAL recovery sees it now.
+	VChannelState func(vchannel string) (VChannelState, bool)
 }
 
 // New creates the primary key index of a pchannel and registers it, so that

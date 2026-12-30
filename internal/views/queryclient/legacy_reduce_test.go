@@ -2,6 +2,8 @@ package queryclient
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -139,21 +141,49 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 			for i, ids := range [][]int64{{1, 2}, {1, 3}} {
 				data := &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{2}, Ids: shardTestIDs(ids...), Scores: []float32{1, 0.5}}
 				r := &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data, FeatureBits: uint64(1) << uint(i+1), ScannedTotalBytes: 10, IsRecallEvaluation: i == 1, CostAggregation: &internalpb.CostAggregation{ResponseTime: int64(i + 1), TotalRelatedDataSize: 10}}
+				loc := &internalpb.SearchHitLocations{SourceIndices: []uint32{uint32(i), uint32(i)}, SegmentIds: []int64{int64(i + 10), int64(i + 10)}, SegmentOffsets: []int64{0, 1}}
+				r.HitLocations = loc
 				if advanced {
+					r.HitLocations = nil
 					r.ResultData = nil
 					r.IsAdvanced = true
-					for j := int64(0); j < 2; j++ {
-						r.SubResults = append(r.SubResults, &internalpb.SubSearchResults{ReqIndex: j, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data})
+					// Reverse the request order. Worker 1 wins the duplicate PK in
+					// request 1, while worker 0 wins the tie in request 0.
+					other := &schemapb.SearchResultData{
+						NumQueries: 1, TopK: 3, Topks: []int64{2},
+						Ids: shardTestIDs(4, int64(5+i)), Scores: []float32{float32(2 + i), 1},
+					}
+					otherLoc := &internalpb.SearchHitLocations{
+						SourceIndices: []uint32{uint32(i), uint32(i)},
+						SegmentIds:    []int64{int64(i + 20), int64(i + 20)}, SegmentOffsets: []int64{7, 8},
+					}
+					r.SubResults = []*internalpb.SubSearchResults{
+						{HitLocations: otherLoc, ReqIndex: 1, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: other},
+						{HitLocations: loc, ReqIndex: 0, NumQueries: 1, TopK: 3, MetricType: "IP", ResultData: data},
 					}
 				}
 				inputs = append(inputs, r)
 			}
 			result, err := reduceLegacyShardSearch(t.Context(), req, inputs)
 			require.NoError(t, err)
+			checkLocations := func(loc *internalpb.SearchHitLocations) {
+				require.NotNil(t, loc)
+				require.Equal(t, []int64{10, 10, 11}, loc.SegmentIds)
+				require.Equal(t, []int64{0, 1, 1}, loc.SegmentOffsets)
+				require.Equal(t, []uint32{0, 0, 1}, loc.SourceIndices)
+			}
 			var data []*schemapb.SearchResultData
 			if advanced {
 				require.Len(t, result.SubResults, 2)
 				for i, sub := range result.SubResults {
+					if i == 0 {
+						checkLocations(sub.HitLocations)
+					} else {
+						require.NotNil(t, sub.HitLocations)
+						require.Equal(t, []int64{21, 20, 21}, sub.HitLocations.SegmentIds)
+						require.Equal(t, []int64{7, 8, 8}, sub.HitLocations.SegmentOffsets)
+						require.Equal(t, []uint32{1, 0, 1}, sub.HitLocations.SourceIndices)
+					}
 					require.EqualValues(t, i, sub.ReqIndex)
 					decoded := &schemapb.SearchResultData{}
 					if sub.ResultData != nil {
@@ -164,6 +194,7 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 					data = append(data, decoded)
 				}
 			} else {
+				checkLocations(result.HitLocations)
 				decoded := result.ResultData
 				if decoded == nil {
 					decoded = &schemapb.SearchResultData{}
@@ -171,8 +202,10 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 				}
 				data = append(data, decoded)
 			}
-			for _, d := range data {
-				require.Equal(t, []int64{1, 2, 3}, d.Ids.GetIntId().Data)
+			require.Equal(t, []int64{1, 2, 3}, data[0].Ids.GetIntId().Data)
+			if advanced {
+				require.Equal(t, []int64{4, 5, 6}, data[1].Ids.GetIntId().Data)
+				require.Equal(t, []float32{3, 1, 1}, data[1].Scores)
 			}
 			require.Equal(t, uint64((1<<1)|(1<<2)), result.GetFeatureBits())
 			require.EqualValues(t, 20, result.ScannedTotalBytes)
@@ -196,6 +229,131 @@ func TestLegacyShardSearchReductionPreservesEmptyWorkerFeatureBits(t *testing.T)
 	require.Equal(t, uint64((1<<1)|(1<<4)), result.GetFeatureBits())
 	require.EqualValues(t, 5, result.GetScannedRemoteBytes())
 	require.EqualValues(t, 30, result.GetScannedTotalBytes())
+}
+
+func TestLegacyShardSearchCollectorMaxOutputSizeWorkerSplitParity(t *testing.T) {
+	setupTestReplicaRouting(t)
+	paramtable.Init()
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}}
+
+	withLimit := func(t *testing.T, limit int64) {
+		t.Helper()
+		item := &paramtable.Get().QuotaConfig.MaxOutputSize
+		old := item.GetValue()
+		require.NoError(t, paramtable.Get().Save(item.Key, strconv.FormatInt(limit, 10)))
+		t.Cleanup(func() {
+			require.NoError(t, paramtable.Get().Save(item.Key, old))
+		})
+	}
+	makeSearchData := func(ids []int64, scores []float32, payloadLen int) *schemapb.SearchResultData {
+		vals := make([]string, len(ids))
+		for i := range vals {
+			vals[i] = strings.Repeat("x", payloadLen)
+		}
+		return &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       3,
+			Topks:      []int64{int64(len(ids))},
+			Ids:        shardTestIDs(ids...),
+			Scores:     scores,
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   101,
+				FieldName: "text",
+				Type:      schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+				}},
+			}},
+		}
+	}
+
+	// Simulate offset=2, limit=1 (shard TopK=3) with three 1,000-byte hits under a 2,500-byte cap.
+	// Both 1-worker and 2-worker shard layouts must enforce maxOutputSize identically.
+	for _, advanced := range []bool{false, true} {
+		mode := "plain"
+		if advanced {
+			mode = "hybrid"
+		}
+		t.Run(mode, func(t *testing.T) {
+			req := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP", IsAdvanced: advanced}
+			if advanced {
+				req.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 3, MetricType: "IP"}}
+			}
+			wrapWorker := func(data *schemapb.SearchResultData) *internalpb.SearchResults {
+				if advanced {
+					return &internalpb.SearchResults{
+						Status:     merr.Success(),
+						IsAdvanced: true,
+						SubResults: []*internalpb.SubSearchResults{{
+							ReqIndex:   0,
+							NumQueries: 1,
+							TopK:       3,
+							MetricType: "IP",
+							ResultData: data,
+						}},
+					}
+				}
+				return &internalpb.SearchResults{
+					Status:     merr.Success(),
+					NumQueries: 1,
+					TopK:       3,
+					MetricType: "IP",
+					ResultData: data,
+				}
+			}
+
+			layouts := []struct {
+				name    string
+				workers []*internalpb.SearchResults
+			}{
+				{
+					name: "1_worker",
+					workers: []*internalpb.SearchResults{
+						wrapWorker(makeSearchData([]int64{1, 2, 3}, []float32{0.9, 0.8, 0.7}, 1000)),
+					},
+				},
+				{
+					name: "2_workers",
+					workers: []*internalpb.SearchResults{
+						wrapWorker(makeSearchData([]int64{1, 2}, []float32{0.9, 0.8}, 1000)),
+						wrapWorker(makeSearchData([]int64{3}, []float32{0.7}, 1000)),
+					},
+				},
+			}
+
+			t.Run("exceeds_limit", func(t *testing.T) {
+				withLimit(t, 2500)
+				for _, tc := range layouts {
+					t.Run(tc.name, func(t *testing.T) {
+						collector := newLegacySearchCollector()
+						for _, w := range tc.workers {
+							require.NoError(t, collector.Add(id, &viewpb.SearchOnViewResponse{LegacyResults: w}))
+						}
+						_, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+						require.Error(t, err)
+						require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						require.ErrorContains(t, err, "maxOutputSize")
+					})
+				}
+			})
+
+			t.Run("within_limit", func(t *testing.T) {
+				withLimit(t, 3000)
+				for _, tc := range layouts {
+					t.Run(tc.name, func(t *testing.T) {
+						collector := newLegacySearchCollector()
+						for _, w := range tc.workers {
+							require.NoError(t, collector.Add(id, &viewpb.SearchOnViewResponse{LegacyResults: w}))
+						}
+						results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+						require.NoError(t, err)
+						require.Len(t, results, 1)
+					})
+				}
+			})
+		})
+	}
 }
 
 func TestIsEmptySuccessfulQueryResponsePreservesAccounting(t *testing.T) {

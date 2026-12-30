@@ -189,6 +189,7 @@ type Cache struct {
 	groups           map[string]*ResourceGroupEntry
 	notify           func(api.TriggerScope)
 	asyncNodeTargets bool
+	promotions       *coordview.CohortPromotionBarrier
 	config           atomic.Pointer[api.BalanceConfig]
 	readyCh          chan struct{}
 	readyOnce        sync.Once
@@ -219,6 +220,7 @@ type (
 // does not depend on this order.
 func NewFromSources(config *api.BalanceConfig, configs *loadmgr.LoadConfigStore, data api.DataViewPublisher, registry *coordview.ShardViewRegistry, nodes NodePublisher) *Cache {
 	c := New(config)
+	c.promotions = registry.PromotionBarrier()
 	c.subscriptions = append(c.subscriptions, nodes.RegisterNodeListener(c.PublishNode))
 	c.subscriptions = append(c.subscriptions, configs.RegisterLoadConfigListener(c.PublishLoadConfig))
 	c.subscriptions = append(c.subscriptions, data.RegisterDataViewListener(c.PublishDataView))
@@ -439,7 +441,7 @@ func (c *Cache) PublishLoadConfig(id int64, cfg *loadmgr.LoadConfig, version uin
 	if next.config == cfg && next.configVersion == version {
 		return
 	}
-	key := idKey(id)
+	key := groupCollectionKey(id)
 	c.mu.Lock()
 	if next.config != nil {
 		for _, replica := range next.config.Replicas {
@@ -481,6 +483,9 @@ func (c *Cache) PublishLoadConfig(id int64, cfg *loadmgr.LoadConfig, version uin
 				}
 			}
 		}
+	}
+	if c.promotions != nil && (cfg == nil || membershipChanged || previous.configVersion != version) {
+		c.promotions.PublishPlacement(id, version, nil)
 	}
 	next.config, next.configVersion = cfg, version
 	next.refreshLoadRows()
@@ -723,6 +728,9 @@ func (c *Cache) replaceNodeContribution(nodeID int64, id qviews.ShardID, rows No
 }
 
 func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
+	if c.promotions != nil {
+		c.promotions.PublishNode(id, info != nil && info.Alive && !info.Stopping)
+	}
 	slot := c.lockNode(id)
 	next := *slot.value.Load()
 	old := next.info

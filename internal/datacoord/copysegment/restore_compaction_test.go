@@ -369,7 +369,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			require.NoError(t, err)
 			job := restored.GetJob(ctx, 100)
 			require.Nil(t, job.(*Job).SnapshotCache.data)
-			got, err := loadCopySnapshot(ctx, job, source, nil)
+			got, err := loadCopySnapshot(ctx, job, source, nil, nil)
 			require.NoError(t, err)
 			require.True(t, proto.Equal(legacySegment, got.Segments[0]))
 
@@ -379,7 +379,7 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			require.NoError(t, err)
 			restored, err = NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
 			require.NoError(t, err)
-			_, err = loadCopySnapshot(ctx, restored.GetJob(ctx, 100), source, nil)
+			_, err = loadCopySnapshot(ctx, restored.GetJob(ctx, 100), source, nil, nil)
 			require.ErrorContains(t, err, "external snapshot changed after restore job creation")
 		})
 	}
@@ -993,12 +993,12 @@ func TestLoadCopySnapshotFingerprintCoversStatsAndSupportsLegacyV1(t *testing.T)
 	// Unmodified manifest passes both new v2 job and in-flight legacy v1 job.
 	copyMeta, err := NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
 	require.NoError(t, err)
-	loadedV2, err := loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 501), source, nil)
+	loadedV2, err := loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 501), source, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, loadedV2.Segments[0].GetStats())
 	assert.Equal(t, int64(5), loadedV2.Segments[0].GetStats().GetNullCounts()[101])
 
-	loadedV1, err := loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 502), source, nil)
+	loadedV1, err := loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 502), source, nil, nil)
 	require.NoError(t, err)
 	assert.Nil(t, loadedV1.Segments[0].GetStats(), "legacy v1 verification must strip unverified Stats")
 
@@ -1009,12 +1009,12 @@ func TestLoadCopySnapshotFingerprintCoversStatsAndSupportsLegacyV1(t *testing.T)
 
 	copyMeta, err = NewCopySegmentMeta(ctx, catalog, nil, nil, source, nil)
 	require.NoError(t, err)
-	_, err = loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 501), source, nil)
+	_, err = loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 501), source, nil, nil)
 	require.ErrorContains(t, err, "external snapshot changed after restore job creation")
 
 	// In-flight legacy v1 job continues to verify its persisted pre-Stats digest,
 	// and strips the unverified Stats so post-preflight mutations cannot leak into registration.
-	loadedV1Mutated, err := loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 502), source, nil)
+	loadedV1Mutated, err := loadCopySnapshot(ctx, copyMeta.GetJob(ctx, 502), source, nil, nil)
 	require.NoError(t, err)
 	assert.Nil(t, loadedV1Mutated.Segments[0].GetStats())
 }

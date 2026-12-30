@@ -171,12 +171,12 @@ func TestEmptyNonCountAggregateResults(t *testing.T) {
 			req := &LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: tc.op, FieldId: tc.fieldID}}}}
 			// Match Proxy's decomposition: execution receives sum/count, never avg.
 			if tc.op == planpb.AggregateOp_avg {
-				operators, err := agg.NewAggregate("avg", tc.fieldID, "avg(pk)", schemapb.DataType_Int64)
+				operator, err := agg.NewAggregate("avg", tc.fieldID, "avg(pk)", schemapb.DataType_Int64)
 				require.NoError(t, err)
-				req.Req.Aggregates = nil
-				for _, operator := range operators {
-					req.Req.Aggregates = append(req.Req.Aggregates, operator.ToPB())
-				}
+				operators := []agg.LogicalAggregate{operator}
+				compiled, err := agg.CompileAggregationPlan(operators)
+				require.NoError(t, err)
+				req.Req.Aggregates = compiled.Physical
 			}
 			plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}}
 			// No workers and fieldless responses must agree, including the

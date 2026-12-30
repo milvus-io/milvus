@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	taskcommon "github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
@@ -47,11 +48,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func newInspectorScheduler(t *testing.T) *task.MockGlobalScheduler {
+	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().GetPendingTaskCount(taskcommon.Index).Return(0).Maybe()
+	return scheduler
+}
+
+// Inspect both queues atomically without waking a running inspector.
+func (i *IndexInspector) popIndexSegments(withPending bool) []UniqueID {
+	i.pendingIndexMu.Lock()
+	defer i.pendingIndexMu.Unlock()
+	var ids []UniqueID
+	for len(i.ready.next) > 0 {
+		ids = append(ids, i.ready.pop())
+	}
+	if withPending {
+		ids = append(ids, i.pendingIndexSegs.Collect()...)
+		i.pendingIndexSegs = typeutil.NewUniqueSet()
+	}
+	return ids
+}
+
 func TestIndexInspector_inspect(t *testing.T) {
 	t.Run("normal test", func(t *testing.T) {
 		ctx := context.Background()
 		notifyChan := make(chan int64, 1)
-		scheduler := task.NewMockGlobalScheduler(t)
+		scheduler := newInspectorScheduler(t)
 		alloc := allocator.NewMockAllocator(t)
 		handler := meta.NewNMockHandler(t)
 		storage := mocks.NewChunkManager(t)
@@ -134,6 +156,16 @@ func TestIndexInspector_inspect(t *testing.T) {
 	})
 }
 
+type recoveryScheduler struct {
+	*task.MockGlobalScheduler
+	recovering bool
+}
+
+func (s *recoveryScheduler) BeginIndexRecovery() func() {
+	s.recovering = true
+	return func() { s.recovering = false }
+}
+
 func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	pt := paramtable.Get()
 	workerSlotKey := pt.DataNodeCfg.WorkerSlotUnit.Key
@@ -145,7 +177,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := &recoveryScheduler{MockGlobalScheduler: task.NewMockGlobalScheduler(t)}
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -204,9 +236,11 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	}
 
 	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(scheduled task.Task) {
+		assert.True(t, scheduler.recovering)
 		assert.Equal(t, int64(4), scheduled.GetTaskSlot())
 	}).Return()
 	inspector.reloadFromMeta()
+	assert.False(t, scheduler.recovering)
 }
 
 // A notification round takes only the notified segments, deduplicated; the
@@ -276,7 +310,7 @@ func TestIndexInspector_StartIndexesNotifiedSegment(t *testing.T) {
 			Binlogs:      []*datapb.FieldBinlog{{FieldID: fieldID}},
 		}}
 	}
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	catalog := mocks2.NewGenericCatalog(t)
@@ -374,7 +408,7 @@ func TestIndexInspector_ProcessIndexSegmentsRequeuesStillUnindexedSegment(t *tes
 	handler := meta.NewNMockHandler(t)
 	handler.EXPECT().GetCollection(mock.Anything, collID).
 		Return(nil, errors.New("mock rootcoord unreachable")).Once()
-	inspector := NewIndexInspector(ctx, nil, m, im, nil, nil, handler, nil, nil)
+	inspector := NewIndexInspector(ctx, nil, m, im, newInspectorScheduler(t), nil, handler, nil, nil)
 	inspector.notifyIndexSegments(segID)
 
 	inspector.processIndexSegments(ctx, false)
@@ -394,7 +428,7 @@ func TestIndexInspector_ProcessIndexSegmentsCreatesIndex(t *testing.T) {
 		buildID = UniqueID(51)
 	)
 
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -588,7 +622,7 @@ func TestIndexInspector_StartRequeuesUnindexedSegments(t *testing.T) {
 	// Should a round run anyway, it defers the build instead of creating one.
 	handler := meta.NewNMockHandler(t)
 	handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(nil, errors.New("mock schema unavailable")).Maybe()
-	inspector := NewIndexInspector(context.Background(), make(chan int64, 1), m, im, task.NewMockGlobalScheduler(t), nil, handler, nil, nil)
+	inspector := NewIndexInspector(context.Background(), make(chan int64, 1), m, im, newInspectorScheduler(t), nil, handler, nil, nil)
 	inspector.Start()
 	defer inspector.Stop()
 
@@ -627,7 +661,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 			defer pt.Reset(buildParallelKey)
 
 			ctx := context.Background()
-			scheduler := task.NewMockGlobalScheduler(t)
+			scheduler := newInspectorScheduler(t)
 			alloc := allocator.NewMockAllocator(t)
 			handler := meta.NewNMockHandler(t)
 			storage := mocks.NewChunkManager(t)
@@ -684,7 +718,9 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 				queued.Enqueue(scheduled)
 			}).Return()
 
-			assert.NoError(t, inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5))
+			admitted, err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
+			assert.NoError(t, err)
+			assert.True(t, admitted)
 			assert.Equal(t, 1, queued.GetPendingTaskCount(taskcommon.Index))
 		})
 	}
@@ -802,58 +838,6 @@ func TestIndexInspector_ReloadFromMetaNeverResolvesThroughHandler(t *testing.T) 
 	}
 }
 
-func TestIndexInspector_isExternalCollection(t *testing.T) {
-	ctx := context.Background()
-	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
-	alloc := allocator.NewMockAllocator(t)
-	handler := meta.NewNMockHandler(t)
-	storageCli := mocks.NewChunkManager(t)
-	versionManager := NewIndexEngineVersionManager()
-
-	ms := metacache.NewMetaStore(nil)
-	im := &IndexMeta{
-		KeyLock:          lock.NewKeyLock[UniqueID](),
-		SegmentBuildInfo: NewSegmentIndexBuildInfo(),
-		Indexes:          make(map[UniqueID]map[UniqueID]*model.Index),
-		SegmentIndexes:   typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
-	}
-	m := &meta.Meta{
-		Segments:  meta.NewSegmentsInfo(ms),
-		MetaStore: ms,
-	}
-
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
-
-	t.Run("collection not found", func(t *testing.T) {
-		assert.False(t, inspector.isExternalCollection(999))
-	})
-
-	t.Run("normal collection is not external", func(t *testing.T) {
-		m.AddCollection(&meta.CollectionInfo{
-			ID: 10,
-			Schema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{
-					{Name: "pk", FieldID: 100, DataType: schemapb.DataType_Int64},
-				},
-			},
-		})
-		assert.False(t, inspector.isExternalCollection(10))
-	})
-
-	t.Run("external collection is external", func(t *testing.T) {
-		m.AddCollection(&meta.CollectionInfo{
-			ID: 20,
-			Schema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{
-					{Name: "id", FieldID: 101, DataType: schemapb.DataType_Int64, ExternalField: "id"},
-				},
-			},
-		})
-		assert.True(t, inspector.isExternalCollection(20))
-	})
-}
-
 func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "true")
@@ -865,7 +849,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -967,7 +951,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -1019,7 +1003,8 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil)
 	scheduler.EXPECT().Enqueue(mock.Anything).Return()
 
-	err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
+	admitted, err := inspector.createIndexForSegment(ctx, mt.GetCollection(segment.CollectionID), segment, 5)
+	assert.True(t, admitted)
 	assert.NoError(t, err)
 
 	segIndexes := im.GetSegmentIndexTasks(segment.CollectionID, segment.ID)
@@ -1037,7 +1022,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -1489,7 +1474,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newInspectorScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := meta.NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -1573,7 +1558,8 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 		enqueuedSlot = t.GetTaskSlot()
 	}).Return()
 
-	err := inspector.createIndexForSegment(ctx, m.GetCollection(collID), segment, indexID)
+	admitted, err := inspector.createIndexForSegment(ctx, m.GetCollection(collID), segment, indexID)
+	assert.True(t, admitted)
 	assert.NoError(t, err)
 
 	// A 128 dim nullable float vector over 3000 rows is bounded by its width
@@ -1583,4 +1569,73 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 	expected := CalculateIndexTaskSlot(int64(128*4+meta.NullableFixedWidthPadPerRow)*numRows, numRows, indexParams)
 	assert.Equal(t, expected, enqueuedSlot)
 	assert.Less(t, enqueuedSlot, CalculateIndexTaskSlot(groupSize, numRows, indexParams))
+}
+
+func TestIndexInspectorPKLookupWithoutUserIndex(t *testing.T) {
+	ctx := context.Background()
+	const collID, segID, fieldID, buildID = int64(11), int64(31), int64(101), int64(51)
+	scheduler := newInspectorScheduler(t)
+	alloc := allocator.NewMockAllocator(t)
+	handler := meta.NewNMockHandler(t)
+	storageCli := mocks.NewChunkManager(t)
+	versions := NewIndexEngineVersionManager()
+	catalog := mocks2.NewGenericCatalog(t)
+	store := metacache.NewMetaStore(nil)
+	im := &IndexMeta{
+		KeyLock: lock.NewKeyLock[UniqueID](), Catalog: catalog, SegmentBuildInfo: NewSegmentIndexBuildInfo(),
+		Indexes:        make(map[int64]map[int64]*model.Index),
+		SegmentIndexes: typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *model.SegmentIndex]](),
+	}
+	mt := &meta.Meta{Ctx: ctx, Segments: meta.NewSegmentsInfo(store), MetaStore: store, IndexCatalog: im}
+	collection := &meta.CollectionInfo{ID: collID, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: fieldID, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_VarChar},
+	}}}
+	mt.AddCollection(collection)
+	im.SetCollectionSchemaGetter(func(id int64) *schemapb.CollectionSchema { return mt.GetCollection(id).Schema })
+	mt.Segments.SetSegment(segID, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: segID, CollectionID: collID, PartitionID: 21, NumOfRows: 1, State: commonpb.SegmentState_Flushed,
+		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: "files/manifest/1/1",
+	}})
+	inspector := NewIndexInspector(ctx, make(chan int64, 1), mt, im, scheduler, alloc, handler, storageCli, versions)
+	assert.Equal(t, []int64{segID}, inspector.getUnIndexTaskSegments(ctx))
+	handler.EXPECT().GetCollection(mock.Anything, collID).Return(collection, nil).Once()
+	alloc.EXPECT().AllocID(mock.Anything).Return(buildID, nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks2.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
+	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
+	inspector.notifyIndexSegments(segID)
+	inspector.processIndexSegments(ctx, false)
+	assert.Empty(t, inspector.getUnIndexTaskSegments(ctx))
+	assert.Empty(t, inspector.popIndexSegments(true))
+	assert.Empty(t, im.GetIndexesForCollection(collID, ""))
+	job := im.GetSegmentIndexTasks(collID, segID)[-fieldID]
+	if !assert.NotNil(t, job) {
+		return
+	}
+	assert.Equal(t, common.PKIndexTypeSTLSort, job.IndexType)
+	assert.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED, job.IndexStorePathVersion)
+	build := NewIndexBuildTask(job, 1, mt, im, handler, storageCli, versions)
+	assert.False(t, build.CanCompleteOnCoordinator())
+	handler.EXPECT().GetCollection(mock.Anything, collID).Return(collection, nil).Maybe()
+	assert.NotNil(t, build.prepareForWorker(ctx))
+	_, err := im.buildFinishedSegmentIndex(job, &workerpb.IndexTaskInfo{State: commonpb.IndexState_Finished})
+	assert.Error(t, err)
+	assert.False(t, im.GetPKLookupIndexReady(collID, segID, fieldID))
+}
+
+func TestIndexInspectorUnsortedWithoutLookup(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	mt := &meta.Meta{MetaStore: store}
+	im := NewSegmentIndexMeta(nil)
+	im.Indexes[1] = map[int64]*model.Index{5: {CollectionID: 1, FieldID: 100, IndexID: 5}}
+	inspector := &IndexInspector{meta: mt, indexMeta: im}
+	segments := []*meta.SegmentInfo{meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 10,
+	})}
+	assert.Empty(t, inspector.missingIndexTasks(1, segments))
+	for _, external := range []string{"", "id"} {
+		mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, ExternalField: external},
+		}}})
+		assert.Equal(t, external != "", inspector.missingIndexTasks(1, segments).Contain(3))
+	}
 }

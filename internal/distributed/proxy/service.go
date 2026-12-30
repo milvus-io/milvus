@@ -393,7 +393,8 @@ func (s *Server) startExternalGrpc(errChan chan error) {
 			// inbound only
 			WithInboundRecord(milvuspb.MilvusService_Insert_FullMethodName,
 				milvuspb.MilvusService_Delete_FullMethodName,
-				milvuspb.MilvusService_Upsert_FullMethodName)),
+				milvuspb.MilvusService_Upsert_FullMethodName,
+				milvuspb.MilvusService_Update_FullMethodName)),
 	}
 
 	if Params.TLSMode.GetAsInt() == 1 {
@@ -1003,6 +1004,15 @@ func (s *Server) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) (*
 	return s.proxy.Upsert(ctx, request)
 }
 
+func (s *Server) Update(ctx context.Context, request *milvuspb.UpdateRequest) (*milvuspb.MutationResult, error) {
+	// The gated RPC has no validated database or collection to label.
+	metrics.GetStats(ctx).SetNodeID(paramtable.GetNodeID()).SetInboundLabel(metrics.UpdateLabel)
+	// Enable public writes only after WAL consumers can apply and serve PK updates.
+	return &milvuspb.MutationResult{
+		Status: merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "PK update is unavailable until WAL consumers support it")),
+	}, nil
+}
+
 func (s *Server) Search(ctx context.Context, request *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
 	return s.proxy.Search(ctx, request)
 }
@@ -1017,10 +1027,6 @@ func (s *Server) Flush(ctx context.Context, request *milvuspb.FlushRequest) (*mi
 
 func (s *Server) Query(ctx context.Context, request *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
 	return s.proxy.Query(ctx, request)
-}
-
-func (s *Server) CalcDistance(ctx context.Context, request *milvuspb.CalcDistanceRequest) (*milvuspb.CalcDistanceResults, error) {
-	return s.proxy.CalcDistance(ctx, request)
 }
 
 func (s *Server) FlushAll(ctx context.Context, request *milvuspb.FlushAllRequest) (*milvuspb.FlushAllResponse, error) {

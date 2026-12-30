@@ -2,8 +2,12 @@ package adaptor
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
+	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -86,6 +91,8 @@ func NewOpenerAdaptor(builders []interceptors.InterceptorBuilder) wal.Opener {
 // It supports opening different WALImpls dynamically at runtime.
 type openerAdaptorImpl struct {
 	mlog.Binder
+	diskOnce   sync.Once
+	diskBudget *replica.DiskBudget
 
 	lifetime            *typeutil.Lifetime
 	mu                  sync.Mutex                               // protects openerCache
@@ -133,7 +140,7 @@ func (o *openerAdaptorImpl) Open(ctx context.Context, opt *wal.OpenOption) (wal.
 	var wal wal.WAL
 	switch opt.Channel.AccessMode {
 	case types.AccessModeRW:
-		wal, err = o.openWriter(ctx, l, opt, nil, nil, nil)
+		wal, err = o.openWriter(ctx, l, opt, nil, nil, nil, nil)
 	case types.AccessModeRO:
 		wal, err = o.openROWAL(o.replicaReadBackend(l))
 	default:
@@ -217,7 +224,7 @@ func (o *openerAdaptorImpl) getOrCreateOpenerImpl(ctx context.Context, walName m
 	return opener, nil
 }
 
-func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls, opt *wal.OpenOption, readSide *roWALAdaptorImpl, cursor *replica.RecoveryCursor, frozen *recovery.FrozenSnapshot) (opened wal.WAL, openErr error) {
+func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls, opt *wal.OpenOption, readSide *roWALAdaptorImpl, cursor *replica.RecoveryCursor, frozen *recovery.FrozenSnapshot, activate func(context.Context, message.WALName) error) (opened wal.WAL, openErr error) {
 	l = autowalimpls.New(l, o.backendOpener(opt.Channel))
 	id := o.idAllocator.Allocate()
 	roWAL := adaptImplsToROWAL(l, func() {
@@ -257,7 +264,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			}
 			// The scanner feeds bounded recovery. Its persisted views need the
 			// recovered writer and are registered at the startup barrier below.
-			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp, false)
+			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -275,7 +282,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			// The inclusive legacy seek is private to this writer until replay commits.
 			published = nil
 		}
-		roWAL.replicaPublisher = replica.NewPublisher(published)
+		roWAL.replicaPublisher = replica.NewPublisher(published, replica.WithSelfReplicaID(opt.Channel.WALReplicaID))
 	}
 
 	var firstPosition message.MessageID
@@ -303,7 +310,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	if cursor == nil {
 		firstBarrier, err = builder.appendRecoveryBarrier(ctx, firstPosition)
 	} else {
-		firstBarrier, err = prepareReplicaWriter(ctx, builder, cursor, readSide.replicaBuffer, firstPosition)
+		firstBarrier, err = prepareReplicaWriter(ctx, builder, cursor, readSide.replicaBuffer, firstPosition, activate)
 	}
 	if err != nil {
 		return nil, err
@@ -342,7 +349,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}),
 		recovery.WithPublishedCheckpoint(func(cp *utility.WALCheckpoint) {
 			if readSide != nil {
-				readSide.replicaBuffer.Truncate(cp.TimeTick)
+				readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
 				roWAL.replicaPublisher.PublishCheckpoint(cp.IntoProto())
 			}
 		}),
@@ -372,8 +379,12 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	param.InitialRecoverSnapshot = snapshot
 	var onPromote func(uint64)
 	if snapshot.PKIndex != nil {
-		param.PKIndexLookup = newPKIndexWALAdapter(snapshot.PKIndex, roWAL.markUnavailable)
-		onPromote = snapshot.PKIndex.WaitUntilAll
+		pkAdapter := newPKIndexWALAdapter(snapshot.PKIndex)
+		param.PKIndexLookup = pkAdapter
+		onPromote = func(tt uint64) {
+			pkAdapter.OnPromote(tt)
+			snapshot.PKIndex.WaitUntilAll(tt)
+		}
 	}
 	param.TxnManager = txn.NewTxnManager(param.ChannelInfo, snapshot.TxnBuffer.GetUncommittedMessageBuilder())
 	param.ShardManager = shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
@@ -414,6 +425,10 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
 		readSide.stopFollowing()
+		if cp != nil {
+			readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
+		}
+		readSide.replicaBuffer.SetCacheEnabled(false)
 		readSide.readQueries.SetWriter(true)
 		wal.queryViewHandler = readSide.readViews
 		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
@@ -488,7 +503,7 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 	if err != nil {
 		return nil, err
 	}
-	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp, true)
+	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -496,11 +511,19 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 	return r, nil
 }
 
-func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint, recoverViews bool) (*roWALAdaptorImpl, error) {
+func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint, recoverViews, cacheEnabled bool) (*roWALAdaptorImpl, error) {
 	id := o.idAllocator.Allocate()
 	r := adaptImplsToROWAL(l, func() { o.walInstances.Remove(id) })
 	r.replicaOpener = o
-	r.replicaBuffer = replica.NewBuffer(cp.TimeTick)
+	cfg := paramtable.Get()
+	stream := &cfg.StreamingCfg
+	channel := l.Channel()
+	o.diskOnce.Do(func() { o.diskBudget = replica.NewDiskBudget(stream.WALReplicaReadAheadBufferDiskCapacity.GetAsSize()) })
+	dir := filepath.Join(pathutil.GetPath(pathutil.WALReadAheadPath, paramtable.GetNodeID()), base64.RawURLEncoding.EncodeToString([]byte(channel.Name)), strconv.FormatInt(channel.WALReplicaID, 10))
+	r.replicaBuffer = replica.NewBuffer(cp.TimeTick,
+		replica.WithCheckpointID(cp.MessageID), replica.WithRangeReader(r), replica.WithCacheEnabled(cacheEnabled),
+		replica.WithL1MaxBytes(stream.WALReplicaReadAheadBufferMemoryCapacity.GetAsSize()),
+		replica.WithDiskBudget(dir, stream.WALReplicaReadAheadBufferDiskSegmentSize.GetAsSize(), o.diskBudget))
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
 	if recoverViews {
 		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)
@@ -572,7 +595,7 @@ func (o *openerAdaptorImpl) Close() {
 
 // Promote installs a writer beside the long-lived read side. The source
 // persistence fence is already in effect when seal is supplied by the caller.
-func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInfo, activate func(context.Context) error) (wal.WAL, error) {
+func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInfo, activate func(context.Context, message.WALName) error) (wal.WAL, error) {
 	cursor, floor, err := r.replicaBuffer.Pin(true)
 	if err != nil {
 		return nil, err
@@ -588,21 +611,59 @@ func (r *roWALAdaptorImpl) Promote(ctx context.Context, target types.PChannelInf
 		return nil, err
 	}
 	defer snapshot.Close()
-	if err := activate(ctx); err != nil {
-		return nil, err
-	}
-	name := message.MustUnmarshalMessageID(snapshot.Checkpoint.MessageId).WALName()
-	if _, start := r.replicaBuffer.WriterPosition(); start != nil {
-		name = start.WALName()
-	}
-	impl, err := r.replicaOpener.getOrCreateOpenerImpl(ctx, name)
+	backend, err := r.openPromotionBackend(ctx, target, snapshot, activate)
 	if err != nil {
 		return nil, err
 	}
-	backend, err := impl.Open(ctx, &walimpls.OpenOption{Channel: target})
-	if err != nil {
-		return nil, err
-	}
-	writer, err = r.replicaOpener.openWriter(ctx, backend, &wal.OpenOption{Channel: target}, r, cursor, snapshot)
+	writer, err = r.replicaOpener.openWriter(ctx, backend, &wal.OpenOption{Channel: target}, r, cursor, snapshot, activate)
 	return writer, err
+}
+
+// Keep the staged snapshot and cursor while the broker retires the old writer.
+// Once openWriter starts, the term may be consumed and must not be retried here.
+func (r *roWALAdaptorImpl) openPromotionBackend(ctx context.Context, target types.PChannelInfo, snapshot *recovery.FrozenSnapshot, activate func(context.Context, message.WALName) error) (walimpls.WALImpls, error) {
+	availableCtx := r.availableCtx
+	if availableCtx == nil {
+		availableCtx = context.Background()
+	}
+	checkpointName := message.MustUnmarshalMessageID(snapshot.Checkpoint.MessageId).WALName()
+	for delay := 200 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := availableCtx.Err(); err != nil {
+			return nil, err
+		}
+		// The scanner can observe AlterWAL between attempts. Check authority
+		// and the takeover grace for the exact backend we are about to open.
+		name := checkpointName
+		if _, start := r.replicaBuffer.WriterPosition(); start != nil {
+			name = start.WALName()
+		}
+		if err := activate(ctx, name); err != nil {
+			return nil, err
+		}
+		impl, err := r.replicaOpener.getOrCreateOpenerImpl(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		backend, err := impl.Open(ctx, &walimpls.OpenOption{Channel: target})
+		if err == nil {
+			return backend, nil
+		}
+		if ctx.Err() != nil || errors.IsAny(err, wal.ErrWriterTermConsumed, merr.ErrDataIntegrity) || status.AsStreamingError(err).IsUnrecoverable() {
+			return nil, err
+		}
+		if err := availableCtx.Err(); err != nil {
+			return nil, err
+		}
+		mlog.RatedWarn(ctx, 1, "retrying WAL backend open during promotion", mlog.String("channel", target.Name), mlog.Stringer("walName", name), mlog.Duration("delay", delay), mlog.Err(err))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-availableCtx.Done():
+			return nil, availableCtx.Err()
+		case <-time.After(delay):
+		}
+	}
 }

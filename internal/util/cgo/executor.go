@@ -8,54 +8,19 @@ package cgo
 */
 import "C"
 
-import (
-	"context"
-	"math"
+import "github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 
-	"github.com/milvus-io/milvus/pkg/v3/config"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-)
-
-// initExecutor initialize underlying cgo thread pools.
 func initExecutor() {
 	pt := paramtable.Get()
-
-	// Initialize search executor pool.
-	searchPoolSize := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-	setSearchThreadNum(searchPoolSize)
-
-	resetSearchThreadNum := func(evt *config.Event) {
-		if evt.HasUpdated {
-			pt := paramtable.Get()
-			newSize := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-			mlog.Info(context.TODO(), "reset cgo search thread num", mlog.Int("thread_num", newSize))
-			setSearchThreadNum(newSize)
-		}
-	}
-	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, config.NewHandler("cgo.search."+pt.QueryNodeCfg.MaxReadConcurrency.Key, resetSearchThreadNum))
-	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, config.NewHandler("cgo.search."+pt.QueryNodeCfg.CGOPoolSizeRatio.Key, resetSearchThreadNum))
-
-	// Initialize load executor pool.
-	loadPoolSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-	C.executor_set_load_thread_num(C.int(loadPoolSize))
-
-	resetLoadThreadNum := func(evt *config.Event) {
-		if evt.HasUpdated {
-			pt := paramtable.Get()
-			newSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-			mlog.Info(context.TODO(), "reset cgo load thread num", mlog.Int("thread_num", newSize))
-			C.executor_set_load_thread_num(C.int(newSize))
-		}
-	}
-	pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, config.NewHandler("cgo.load."+pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, resetLoadThreadNum))
-}
-
-func setSearchThreadNum(size int) {
-	if size <= 0 {
-		size = 1
-	}
-	C.executor_set_search_thread_num(C.int(size))
-	C.SegcoreSetPrefetchThreadPoolNum(C.uint32_t(size))
+	cfg := &pt.QueryNodeCfg
+	// TODO: Report the effective native size so Go can account for failed resizes.
+	pt.WatchPoolSize(&cfg.SearchPoolSize, "cgo.search", func(size int) {
+		C.executor_set_search_thread_num(C.int(size))
+	})
+	pt.WatchPoolSize(&cfg.SearchPrefetchPoolSize, "cgo.prefetch", func(size int) {
+		C.SegcoreSetPrefetchThreadPoolNum(C.uint32_t(size))
+	})
+	pt.WatchPoolSize(&cfg.LoadPoolSize, "cgo.load", func(size int) {
+		C.executor_set_load_thread_num(C.int(size))
+	})
 }

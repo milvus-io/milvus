@@ -209,6 +209,14 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 		if meta.IsEmptySegmentChangeOutput(seg) {
 			continue
 		}
+		// Only mix outputs are owned here. Import and clustering jobs have
+		// their own recovery and publication fences.
+		if g.Source == model.SegmentChangeSourceMixCompaction && !g.AwaitCommitFence {
+			if reason, failed := readiness.PKLookupFailure(seg); failed {
+				i.failGroup(ctx, g, fmt.Sprintf("member %d PK lookup failed: %s", id, reason))
+				return
+			}
+		}
 		// C23: a schema bump landing while a group is staged is UNCONVERGEABLE —
 		// the bump materialization only targets visible segments, so nothing can
 		// advance a staged member's SchemaVersion. Fail immediately instead of

@@ -31,13 +31,13 @@ client.query("products", filter="price > 0", group_by_fields=["brand"],
 
 ### State layout
 
-`NewAggregate` expands each function into 3 adjacent plan aggregates on the same field: `mean`, `count`, `m2`. `count` is the existing primitive, so count stays an exact Int64. `m2` is the sum of squared deviations from the mean. The 4 functions share this state and differ only at finalization.
+`NewAggregate` creates one logical `VarianceAggregate`. Its `PhysicalAggregates()` method declares `mean`, `count` and `m2` for one field. Count stays an exact Int64, and M2 is the sum of squared deviations from the mean. The Proxy planner shares matching physical inputs across variance and standard deviation outputs. AVG still uses sum and count and can share that count. A separate result binding preserves each logical expression and its output type.
 
-segcore keeps 1 `(count, shift, mean, m2)` accumulator per primitive, 32 bytes per group. `mean` and `m2` are the same accumulator and emit different fields, so the 2 columns always describe 1 state. `shift` is the group's first value, and the accumulator works on deviations from it, which keeps their precision under a large offset. Grouped rows fold in 1 at a time (Welford). A global aggregation computes each batch's mean and M2 in 2 passes and folds the batch in with the same Chan formula as the merge below, which avoids a division per row. Each input converts to double. A group without non-NULL values reports count 0 and NULL mean and m2.
+segcore keeps 1 `(count, shift, mean, m2)` accumulator per primitive, 32 bytes per group. `mean` and `m2` update separate accumulators on the same input and emit different fields. `shift` is the group's first value, and the accumulator works on deviations from it, which keeps their precision under a large offset. Grouped rows fold in 1 at a time (Welford). A global aggregation computes each batch's mean and M2 in 2 passes and folds the batch in with the same Chan formula as the merge below, which avoids a division per row. Each input converts to double. A group without non-NULL values reports count 0 and NULL mean and m2.
 
 ### Merge
 
-`GroupAggReducer` merges partial results in the QueryNode across segments, in the delegator, in the proxy and chunk by chunk in the Query ReduceStream. `Row.Merge` treats `[mean, count, m2]` as 1 slot group and applies Chan's formula to the whole group:
+`GroupAggReducer` merges partials across segments, shards and stream chunks. The Proxy ships ordered read and write references with each merge rule on its first written physical aggregate. The executor binds state columns by group ID and projects incoming columns through `BatchView`. When rules depend on the previous state, it finishes all rules before processing another contribution to the same group. The variance rule reads mean, count and M2 and writes mean and M2. A separate addition rule writes count once, after all readers of the previous count. The variance rule applies Chan's formula.
 
 ```
 n     = n_a + n_b
@@ -46,11 +46,11 @@ mean  = mean_a + delta * n_b / n
 m2    = m2_a + m2_b + delta^2 * n_a * n_b / n
 ```
 
-A side with count 0 is skipped or replaced, so empty partial states never divide by 0. That covers segcore's NULL state and the empty partial a QueryNode without segments encodes. Other aggregates merge column by column as before, and a failed merge now fails the query instead of being dropped. The reducer rejects a plan where `mean`, `count` and `m2` of a field are not adjacent in that order, a count that is negative or would overflow Int64, and a NULL or non-numeric mean or m2 with count > 0.
+A side with count 0 is skipped or replaced, so empty partial states never divide by 0. That covers segcore's NULL state and the empty partial a QueryNode without segments encodes. All aggregates use the same whole-state merge contract, and a failed merge fails the query. The binder checks field identity, ordered arguments and a unique writer for every physical column. Explicit references may be non-contiguous. The variance operator rejects a negative or overflowing count and a NULL or non-numeric mean or M2 with count > 0. Input projection borrows the original columns. Each rule writes only its declared state columns.
 
 ### Finalization
 
-`AggregationFieldMap.Finalize` builds every user output field, for all 3 proxy paths (`MilvusAggReducer`, the reduce and remap operators of the query pipeline). It reads the function name back from the output expression and checks it against the number of state columns: 2 for `avg`, 3 for a variance function, 1 otherwise. A variance field gets `m2 / n` (population) or `m2 / (n - 1)` (sample), then the square root for `stddev_*`.
+The proxy retains the logical operators in `AggregationFieldMap`. For ordinary multi-shard queries, `GroupAggReducer.ReduceAndFinalize` merges into typed state columns indexed by group ID. Single-shard, sorted and selected results supply grouped columns directly. Both paths use the same column finalizers as Search. Identity outputs reuse their scalar payloads. Derived outputs call each logical operator's `Finalize` with a projected `BatchView`, including validation of the full variance state. Repeated expressions reuse that column. A variance field gets `m2 / n` (population) or `m2 / (n - 1)` (sample), then the square root for `stddev_*`.
 
 - count 0 (empty or all-NULL input): NULL.
 - count 1: population functions return 0, sample functions NULL.
@@ -67,7 +67,7 @@ A side with count 0 is skipped or replaced, so empty partial states never divide
 
 ## Compatibility, Deprecation, and Migration Plan
 
-No persisted state. During a rolling upgrade a QueryNode without `mean` and `m2` rejects the plan, so the query fails until all nodes run the new version. Existing aggregates and their wire layout are unchanged.
+No persisted state. During a rolling upgrade a QueryNode without `mean` and `m2` rejects the plan, so the query fails until all nodes run the new version. Workers with variance support but without merge rules can ignore the new protobuf field. The planner preserves adjacent mean/count/M2 columns for these readers. New workers decode positional triples only when the entire request omits rules. A partially specified rule set fails validation.
 
 ## Test Plan
 
@@ -82,7 +82,6 @@ No persisted state. During a rolling upgrade a QueryNode without `mean` and `m2`
 
 - **Sum of squares state.** `sum(x^2) - sum(x)^2/n` cancels catastrophically for large offsets.
 - **A sum column instead of mean.** The merge would rebuild each mean as `sum / count`, whose rounding is larger than the difference of the means under a large offset, and an Int64 sum overflows although the variance is finite.
-- **1 aggregate owning 3 slots through the `NewState/UpdateState/Terminate` API with a state merge.** `FromPB` builds 1 aggregate per plan column and a segcore aggregate emits 1 column, so the plan still lists 3 primitives. Moving the Query reducer to slot groups is a separate change that `avg` would share.
 - **A compound column.** `FieldData` columns hold 1 scalar per row. Packing the triple into bytes would need new serialization in segcore and every reducer.
 
 ## References

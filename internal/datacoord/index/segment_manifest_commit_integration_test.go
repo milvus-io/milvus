@@ -19,16 +19,20 @@ package index
 import (
 	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -40,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -1063,4 +1068,161 @@ func TestCommitSegmentManifestClearsDroppedColumnStats(t *testing.T) {
 	require.Nil(t, updated.GetJsonKeyStats()[100])
 	// Entries for fields the commit does NOT drop are preserved.
 	require.Equal(t, int64(21), updated.GetTextStatsLogs()[101].GetBuildID())
+}
+
+// Block the actual commit boundary reached through QueryIndex. A compaction
+// enqueued after that point needs a new check round to reach its worker.
+func TestIndexPublicationDoesNotBlockCompactionQuery(t *testing.T) {
+	meta.WithSegmentIndexManifestWrites(t, true)
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
+	SeedRestartTask(t, mt, dm.IndexMeta)
+	record, ok := dm.IndexMeta.GetIndexJob(meta.RestartBuildID)
+	require.True(t, ok)
+	build := NewIndexBuildTask(record, 1, mt, dm.IndexMeta, nil, nil, nil)
+	original := mt.GetSegment(t.Context(), record.SegmentID).GetManifestPath()
+	next, err := meta.AdvanceManifest(original, 1)
+	require.NoError(t, err)
+
+	entered, queried, dropped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	blocked, release := context.WithCancel(t.Context())
+	var attempts atomic.Int32
+	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
+		func(_ context.Context, _ *packed.ManifestIOContext, base string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
+			assert.Equal(t, original, base)
+			if attempts.Add(1) == 1 {
+				close(entered)
+				<-blocked.Done()
+				return packed.ManifestUpdateResult{}, merr.ErrServiceUnavailable
+			}
+			return meta.MockManifestUpdateResult(next, updates), nil
+		}).Build()
+	defer commit.UnPatch()
+
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QueryIndex(record.NodeID, mock.Anything).Return(&workerpb.IndexJobResults{
+		Results: []*workerpb.IndexTaskInfo{{
+			BuildID: record.BuildID, State: commonpb.IndexState_Finished,
+			IndexFileKeys: []string{"0", "1"}, IndexStorePathVersion: record.IndexStorePathVersion,
+		}},
+	}, nil).Twice()
+	cluster.EXPECT().DropIndex(record.NodeID, record.BuildID).RunAndReturn(func(int64, int64) error {
+		assert.Equal(t, next, mt.GetSegment(t.Context(), record.SegmentID).GetManifestPath())
+		assert.False(t, dm.IndexMeta.HasBuildInfo(record.BuildID))
+		close(dropped)
+		return nil
+	}).Once()
+
+	const planID = int64(42)
+	cluster.EXPECT().QueryCompaction(int64(1), mock.Anything).RunAndReturn(func(_ int64, req *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
+		assert.Equal(t, planID, req.GetPlanID())
+		close(queried)
+		return &datapb.CompactionPlanResult{PlanID: planID, State: datapb.CompactionTaskState_executing}, nil
+	}).Once()
+	compaction := task.NewMockTask(t)
+	compaction.EXPECT().GetTaskID().Return(planID)
+	compaction.EXPECT().GetTaskType().Return(taskcommon.Compaction)
+	compaction.EXPECT().GetTaskState().Return(taskcommon.InProgress)
+	compaction.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+	compaction.EXPECT().QueryTaskOnWorker(cluster).Run(func(c session.Cluster) {
+		_, _ = c.QueryCompaction(1, &datapb.CompactionStateRequest{PlanID: planID})
+	}).Once()
+
+	scheduler := task.NewGlobalTaskScheduler(t.Context(), cluster)
+	scheduler.Enqueue(build)
+	scheduler.Start()
+	defer scheduler.Stop()
+	defer release()
+	await := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for scheduler progress")
+		}
+	}
+	await(entered)
+	scheduler.Enqueue(compaction)
+	await(queried)
+	scheduler.RemoveTask(planID)
+	cluster.AssertNotCalled(t, "DropIndex", mock.Anything, mock.Anything)
+	require.Equal(t, original, mt.GetSegment(t.Context(), record.SegmentID).GetManifestPath())
+	require.True(t, dm.IndexMeta.HasBuildInfo(record.BuildID))
+	release()
+	await(dropped)
+	require.EqualValues(t, 2, attempts.Load())
+}
+
+func TestPKLookupManifestPublicationRetry(t *testing.T) {
+	ctx := t.Context()
+	meta.WithSegmentIndexManifestWrites(t, true)
+	store := meta.NewFakeManifestStore(t)
+	mt, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	im := dm.IndexMeta
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/milvus"))
+	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}})
+	original := packed.MarshalManifestPath("/tmp/milvus/insert_log/1/10/210", 1)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 210, CollectionID: 1, PartitionID: 10, InsertChannel: "pk-ch", NumOfRows: 1, State: commonpb.SegmentState_Flushed,
+		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: original,
+	})))
+	// Ordinary flush is already visible before the lookup finishes.
+	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
+	require.NoError(t, err)
+	mt.DataViewManager = manager
+	loadable, err := mt.LoadableProjection(ctx, 1, nil)
+	require.NoError(t, err)
+	require.Len(t, loadable, 1)
+	_, err = manager.OnBootstrapCollection(ctx, dataview.BootstrapCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"pk-ch"}, Segments: loadable})
+	require.NoError(t, err)
+	previous, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer previous.Deref()
+	row := &model.SegmentIndex{
+		CollectionID: 1, PartitionID: 10, SegmentID: 210, NumRows: 1, IndexID: -100, IndexType: "STL_SORT",
+		BuildID: 102, IndexVersion: 1, IndexState: commonpb.IndexState_InProgress,
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	require.NoError(t, im.AddSegmentIndex(ctx, row))
+	task := NewIndexBuildTask(row, 1, mt, im, nil, nil, nil)
+	result := &workerpb.IndexTaskInfo{BuildID: 102, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"}, SerializedSize: 1024, IndexStorePathVersion: row.IndexStorePathVersion}
+	fail := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
+	defer fail.UnPatch()
+	require.ErrorIs(t, task.SetJobInfo(result), merr.ErrServiceUnavailable)
+	require.Equal(t, original, mt.GetSegment(ctx, 210).GetManifestPath())
+	require.False(t, im.GetPKLookupIndexReady(1, 210, 100))
+	require.True(t, im.HasBuildInfo(102))
+	fail.UnPatch()
+	require.NoError(t, task.SetJobInfo(result))
+	seg := mt.GetSegment(ctx, 210)
+	require.NotEqual(t, original, seg.GetManifestPath())
+	_, revision, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		next, err := manager.Latest(ctx, 1)
+		if err != nil || next == nil {
+			return false
+		}
+		defer next.Deref()
+		return next.Version().GetCompactVersion() == previous.Version().GetCompactVersion()+1 &&
+			next.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0] == revision
+	}, 5*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, previous.DataView().GetShards()[0].GetPartitions()[0].GetSegmentManifestVersions()[0])
+	entries := store.Revisions[seg.GetManifestPath()]
+	require.Len(t, entries, 1)
+	require.EqualValues(t, -100, entries[0].IndexID)
+	require.Equal(t, "STL_SORT", entries[0].IndexType)
+	require.Equal(t, "id", entries[0].ColumnName)
+	require.False(t, im.HasBuildInfo(102))
+	require.True(t, im.GetPKLookupIndexReady(1, 210, 100))
+	require.Empty(t, im.GetIndexesForCollection(1, ""))
+	records, _, err := meta.MergeSegmentIndexSummaries(seg.SegmentInfo, nil, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 102, records[-100].BuildID)
+	require.Empty(t, records[-100].IndexFileKeys)
+	inspector := &IndexInspector{meta: mt, indexMeta: im}
+	require.Empty(t, inspector.getUnIndexTaskSegments(ctx))
 }

@@ -154,10 +154,11 @@ configure_manifest_file_manager_context(
 
     auto loon_properties = MakeInternalProperties(storage_config);
     if (!build_index_info.external_source().empty()) {
-        InjectExternalSpecProperties(*loon_properties,
-                                     build_index_info.collectionid(),
-                                     build_index_info.external_source(),
-                                     build_index_info.external_spec());
+        InjectExternalSpecPropertiesForReader(
+            *loon_properties,
+            build_index_info.collectionid(),
+            build_index_info.external_source(),
+            build_index_info.external_spec());
     }
     SetReadBatchBytes(*loon_properties, build_index_info.read_batch_bytes());
     file_manager_context.set_loon_ffi_properties(loon_properties);

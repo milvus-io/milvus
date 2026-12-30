@@ -43,6 +43,11 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
                          uint8_t default_num_priorities = 2);
 
+// For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
+// Callers serialize resizes and handle disabling the pool separately.
+void
+ResizeFixedLoadExecutor(folly::CPUThreadPoolExecutor& executor, size_t count);
+
 // Requires an executor returned by MakeLoadPriorityExecutor; default queues ignore weights.
 void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
@@ -58,13 +63,17 @@ SetLoadSchedulingWeights(int urgent, int high, int low);
 [[nodiscard]] uint64_t
 GetLoadSequence(const folly::Executor* executor) noexcept;
 
-// Preserves a local Urgent binding, including on custom executors. Otherwise
-// respects the explicit wire High/Low argument, including deliberate demotion.
-// Use the LoadSchedulingPriority overload to explicitly demote a bound Urgent task.
+// Preserve an executor's Urgent binding across two-class reader calls.
+// Otherwise prefer the operation's priority to the configured fallback.
+// Use ResolveLoadExecutor's typed overload to demote a bound Urgent task.
 [[nodiscard]] LoadSchedulingPriority
-ResolveLoadSchedulingPriority(
-    const folly::Executor* executor,
-    milvus::proto::common::LoadPriority fallback) noexcept;
+ResolveLoadSchedulingPriority(const folly::Executor* executor,
+                              LoadSchedulingPriority fallback) noexcept;
+
+[[nodiscard]] LoadSchedulingPriority
+ResolveLoadSchedulingPriority(const folly::Executor* executor,
+                              milvus::proto::common::LoadPriority fallback,
+                              const OpContext* ctx = nullptr) noexcept;
 
 // Binds priority and sequence_id to every submission/resumption. The default pool
 // uses configured URGENT:HIGH:LOW task quotas (default 32:8:1), skipping empty classes.
@@ -84,10 +93,12 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
                     milvus::proto::common::LoadPriority load_priority,
                     uint64_t sequence_id = 0);
 
-// Bind the operation's sequence and preserve its local Urgent override.
+// Bind the operation's priority and sequence. An unset priority uses the
+// caller's configuration without changing the shared operation context.
 [[nodiscard]] folly::Executor::KeepAlive<>
 ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
                     const OpContext* ctx,
-                    milvus::proto::common::LoadPriority load_priority);
+                    milvus::proto::common::LoadPriority configured_priority =
+                        milvus::proto::common::LoadPriority::HIGH);
 
 }  // namespace milvus::storage

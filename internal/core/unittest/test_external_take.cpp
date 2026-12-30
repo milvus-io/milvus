@@ -45,6 +45,7 @@
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/Utils.h"
 #include "common/VirtualPK.h"
 #include "futures/Executor.h"
@@ -195,7 +196,9 @@ class MockTakeReader : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string&) const override {
+    get_record_batch_reader(const std::string&,
+                            folly::Executor::KeepAlive<>,
+                            size_t) const override {
         return arrow::Status::NotImplemented("mock");
     }
 
@@ -1136,7 +1139,9 @@ class ErrorMockTakeReader : public milvus_storage::api::Reader {
         return nullptr;
     }
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string&) const override {
+    get_record_batch_reader(const std::string&,
+                            folly::Executor::KeepAlive<>,
+                            size_t) const override {
         return arrow::Status::NotImplemented("mock");
     }
     arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>
@@ -1843,9 +1848,10 @@ TEST(ExternalTakeTest, OrderedSearchOutputOtherSegmentReadsDuringTake) {
                            FieldId field_id,
                            const int64_t* offsets,
                            int64_t count) const override {
-                EXPECT_TRUE(
-                    folly::getCurrentThreadName().value_or("").starts_with(
-                        "MILVUS_SEARCH_"));
+                const auto thread_name =
+                    folly::getCurrentThreadName().value_or("");
+                EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
+                EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
                 on_read();
                 return SegmentGrowingImpl::bulk_subscript(
                     ctx, field_id, offsets, count);
@@ -1872,8 +1878,9 @@ TEST(ExternalTakeTest, OrderedSearchOutputOtherSegmentReadsDuringTake) {
         auto* sealed = CreateExternalSegment(holder, info.schema);
         auto reader = std::make_unique<MockTakeReader>(BuildTestArrowTable());
         reader->before_take = [&] {
-            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "MILVUS_SEARCH_"));
+            const auto thread_name = folly::getCurrentThreadName().value_or("");
+            EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
+            EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
             // One segment's take must not hold up another segment's field reads.
             EXPECT_EQ(field_ready.wait_for(std::chrono::seconds(5)),
                       std::future_status::ready);
@@ -4601,6 +4608,38 @@ TEST(InjectExtfsAllowlist, TableSnapshotIDOptional) {
 
         EXPECT_EQ(props.count(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID), 0u);
     }
+}
+
+TEST(InjectExtfsAllowlist, ReaderStripsInheritedSnapshotSelector) {
+    for (
+        const std::string spec : {
+            R"({"format":"deltalake-table","snapshot_id":0})",
+            R"({"format":"deltalake-table","snapshot_id":"1"})",
+            R"({"format":"lance-table","snapshot_id":2})",
+            R"({"format":"paimon-table","snapshot_id":7,"scan_mode":"data-split"})",
+        }) {
+        SCOPED_TRACE(spec);
+        milvus_storage::api::Properties props;
+        props[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{99};
+        ::InjectExternalSpecPropertiesForReader(
+            props, 42, "s3://s3.amazonaws.com/bucket/key", spec);
+
+        EXPECT_EQ(props.count(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID), 0u);
+        EXPECT_EQ(std::get<std::string>(props.at("extfs.42.use_ssl")), "true");
+        if (spec.find("paimon-table") != std::string::npos) {
+            EXPECT_EQ(
+                std::get<std::string>(props.at(PROPERTY_PAIMON_SCAN_MODE)),
+                "data-split");
+        }
+    }
+
+    milvus_storage::api::Properties invalid_props;
+    EXPECT_THROW(::InjectExternalSpecPropertiesForReader(
+                     invalid_props,
+                     42,
+                     "s3://s3.amazonaws.com/bucket/key",
+                     R"({"format":"deltalake-table","snapshot_id":-2})"),
+                 milvus::SegcoreError);
 }
 
 TEST(InjectExtfsAllowlist, PaimonScanModeIsInjected) {

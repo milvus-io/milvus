@@ -219,3 +219,100 @@ func grepBenchmarkFrame(result *native.ScanResult) (*chain.DataFrame, error) {
 	}
 	return builder.Build(), nil
 }
+
+// BenchmarkGrepJSONInput measures native scans and Arrow import on the same
+// stored bytes. Only the path cases decode the message before matching.
+func BenchmarkGrepJSONInput(b *testing.B) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	initcore.InitLocalChunkManager(b.TempDir())
+	require.NoError(b, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(b, initcore.InitTieredStorage(paramtable.Get()))
+	ctx := context.Background()
+	const (
+		rows = 1024
+		size = 512
+		hits = 102
+	)
+	schema := &schemapb.CollectionSchema{Name: "grep_json_input", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "65535"}}},
+		{FieldID: 121, Name: "payload", DataType: schemapb.DataType_JSON},
+	}}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 901, Schema: schema})
+	require.NoError(b, err)
+	defer collection.Release()
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: collection, SegmentID: 901, SegmentType: segcore.SegmentTypeGrowing})
+	require.NoError(b, err)
+	defer segment.Release()
+	ids, timestamps := make([]int64, rows), make([]uint64, rows)
+	texts, documents := make([]string, rows), make([][]byte, rows)
+	hit := `{"message":"` + strings.Repeat("x", size-len(`{"message":" needle"}`)) + ` needle"}`
+	miss := strings.Replace(hit, "needle", "absent", 1)
+	for i := range ids {
+		ids[i], timestamps[i] = int64(i), 1
+		texts[i] = miss
+		if i%10 == 9 {
+			texts[i] = hit
+		}
+		documents[i] = []byte(texts[i])
+	}
+	jsonField := func(id int64) *schemapb.FieldData {
+		scalars := &schemapb.ScalarField{Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: documents}}}
+		return &schemapb.FieldData{FieldId: id, Type: schemapb.DataType_JSON, Field: &schemapb.FieldData_Scalars{Scalars: scalars}}
+	}
+	_, err = segment.Insert(ctx, &segcore.InsertRequest{RowIDs: ids, Timestamps: timestamps, Record: &segcorepb.InsertRecord{NumRows: rows, FieldsData: []*schemapb.FieldData{
+		{FieldId: 100, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}}}}},
+		{FieldId: 101, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: texts}}}}},
+		jsonField(121),
+	}}})
+	require.NoError(b, err)
+	builder := array.NewInt64Builder(memory.DefaultAllocator)
+	builder.AppendValues(ids, nil)
+	offsets := builder.NewInt64Array()
+	builder.Release()
+	defer offsets.Release()
+	runner := segcore.NewGrepSegment(segment)
+	for _, tc := range []struct {
+		name    string
+		field   int64
+		pointer string
+		hits    int
+	}{
+		{"varchar_scan", 101, "", hits},
+		{"json_document", 121, "", hits},
+		{"json_path", 121, "/message", hits},
+	} {
+		for _, mode := range []struct{ name, args string }{{"details", "-F -e needle"}, {"count", "-c -F -e needle"}} {
+			b.Run(tc.name+"/"+mode.name, func(b *testing.B) {
+				spec, err := grep.Parse(mode.args, 65536)
+				require.NoError(b, err)
+				request := native.ScanRequest{
+					FieldID: tc.field, JSONPointer: tc.pointer, Limit: rows, Spec: *spec,
+					CompileLimits:   native.CompileLimits{MaxRegexBytes: 1 << 20, MaxDFACacheBytes: 1 << 20},
+					ExecutionLimits: native.ExecutionLimits{BatchSize: 128, MaxResultBytes: 32 << 20},
+				}
+				probe, err := scanGrepOffsets(ctx, runner, offsets, request)
+				require.NoError(b, err)
+				require.Len(b, probe.Positions, tc.hits)
+				details := probe.Details.(*array.Binary)
+				require.Equal(b, tc.hits, details.Len())
+				jsonBytes := len(details.ValueBytes())
+				probe.Release()
+				b.ReportAllocs()
+				b.SetBytes(rows * size)
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					result, err := scanGrepOffsets(ctx, runner, offsets, request)
+					if err != nil {
+						b.Fatal(err)
+					}
+					result.Release()
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(tc.hits), "hits/op")
+				b.ReportMetric(float64(jsonBytes), "JSON-B/op")
+			})
+		}
+	}
+}

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
 #include "knowhere/comp/index_param.h"

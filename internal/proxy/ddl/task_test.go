@@ -3225,6 +3225,24 @@ func Test_dropCollectionTask_PreExecute(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestDropCollectionForwardsCacheMiss(t *testing.T) {
+	mockey.PatchConvey("unavailable restore targets are still droppable", t, func() {
+		get := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(0), merr.ErrCollectionNotFound).Build()
+		type mixCoordTarget struct{ types.MixCoordClient }
+		forward := mockey.Mock((*mixCoordTarget).DropCollection).Return(merr.Success(), nil).Build()
+		task := &DropCollectionTask{mixCoord: &mixCoordTarget{}, DropCollectionRequest: &milvuspb.DropCollectionRequest{CollectionName: "hidden"}}
+		task.MetaCache = &MetaCache{}
+		for _, err := range []error{merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound, nil} {
+			get.Return(int64(0), err)
+			require.NoError(t, task.PreExecute(t.Context()))
+			require.NoError(t, task.Execute(t.Context()))
+		}
+		get.Return(int64(0), merr.ErrServiceUnavailable)
+		require.ErrorIs(t, task.PreExecute(t.Context()), merr.ErrServiceUnavailable)
+		require.Equal(t, 3, forward.Times())
+	})
+}
+
 func Test_dropCollectionTask_Execute(t *testing.T) {
 	mockRC := mocks.NewMockMixCoordClient(t)
 	mockRC.On("DropCollection",
@@ -3371,6 +3389,43 @@ func Test_truncateCollectionTask_Execute(t *testing.T) {
 func Test_truncateCollectionTask_PostExecute(t *testing.T) {
 	tct := &TruncateCollectionTask{}
 	assert.NoError(t, tct.PostExecute(context.Background()))
+}
+
+func TestLoadCollectionDefaultPriority(t *testing.T) {
+	params := paramtable.Get()
+	key := params.ProxyCfg.DefaultLoadPriority.Key
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	require.Equal(t, "proxy.defaultLoadPriority", key)
+	require.NoError(t, params.Save(key, " low "))
+	require.Equal(t, "LOW", params.ProxyCfg.DefaultLoadPriority.GetValue())
+	require.NoError(t, params.Save(key, "LWO"))
+	require.Equal(t, "HIGH", params.ProxyCfg.DefaultLoadPriority.GetValue())
+
+	check := func(value string, want commonpb.LoadPriority) {
+		t.Helper()
+		got, err := resolveLoadPriority(value)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	check("", commonpb.LoadPriority_HIGH)
+	check("low", commonpb.LoadPriority_LOW)
+	check("LOW", commonpb.LoadPriority_LOW)
+	check(" Low ", commonpb.LoadPriority_LOW)
+
+	require.NoError(t, params.Save(key, "LOW"))
+	check("", commonpb.LoadPriority_LOW)
+	check("  ", commonpb.LoadPriority_LOW)
+	check("high", commonpb.LoadPriority_HIGH)
+	check(" HiGh ", commonpb.LoadPriority_HIGH)
+
+	invalid := strings.Repeat("x", 4096)
+	loadParams := map[string]string{LoadPriorityName: invalid}
+	collection := &LoadCollectionTask{LoadCollectionRequest: &milvuspb.LoadCollectionRequest{LoadParams: loadParams}}
+	err := collection.Execute(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.NotContains(t, err.Error(), invalid)
+	partition := &LoadPartitionsTask{LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{LoadParams: loadParams}}
+	require.ErrorIs(t, partition.Execute(context.Background()), merr.ErrParameterInvalid)
 }
 
 func Test_loadCollectionTask_Execute(t *testing.T) {
@@ -3875,6 +3930,29 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 		err := task.Execute(ctx)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.ErrorIs(t, merr.Error(task.result.GetStatus()), merr.ErrParameterInvalid)
+	})
+
+	t.Run("CreateIndexTask propagates Status.ExtraInfo index_name from MixCoord", func(t *testing.T) {
+		ctx := context.Background()
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		statusWithName := merr.Success()
+		statusWithName.ExtraInfo = map[string]string{common.IndexNameKey: "scalar_resolved_idx"}
+		mixCoord.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(statusWithName, nil).Once()
+
+		cit := &CreateIndexTask{
+			ctx:          ctx,
+			collectionID: collectionID,
+			fieldSchema:  &schemapb.FieldSchema{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64},
+			mixCoord:     mixCoord,
+			req: &milvuspb.CreateIndexRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				CollectionName: "coll",
+				FieldName:      "pk",
+			},
+		}
+		require.NoError(t, cit.Execute(ctx))
+		require.NoError(t, merr.Error(cit.result))
+		assert.Equal(t, "scalar_resolved_idx", cit.result.GetExtraInfo()[common.IndexNameKey])
 	})
 }
 
@@ -4812,6 +4890,75 @@ func TestLoadCollectionTaskPostExecuteSkipsFailedStatus(t *testing.T) {
 	}
 
 	assert.NoError(t, task.PostExecute(context.Background()))
+}
+
+func TestLoadPartitionsDefaultPriority(t *testing.T) {
+	metacache.MockPublishedSchemaForTest(t)
+	ctx := context.Background()
+	params := paramtable.Get()
+	key := params.ProxyCfg.DefaultLoadPriority.Key
+	require.NoError(t, params.Save(key, "LOW"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(ctx, "db", "items").Return(1, nil)
+	cache.EXPECT().GetPartitionID(ctx, "db", "items", "p").Return(2, nil)
+	cache.EXPECT().GetCollectionSchema(ctx, "db", "items").Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector},
+		},
+	}), nil)
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+		Status:     merr.Success(),
+		IndexInfos: []*indexpb.IndexInfo{{FieldID: 101, IndexID: 1}},
+	}, nil)
+	coord.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *querypb.LoadCollectionRequest) bool {
+		return req.GetRefresh() && req.GetPriority() == commonpb.LoadPriority_LOW
+	})).Return(merr.Success(), nil).Once()
+	refresh := &LoadCollectionTask{
+		LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+			Base:           &commonpb.MsgBase{},
+			DbName:         "db",
+			CollectionName: "items",
+			Refresh:        true,
+			ReplicaNumber:  1,
+		},
+		ctx:      ctx,
+		mixCoord: coord,
+		baseTask: baseTask{MetaCache: cache},
+	}
+	require.NoError(t, refresh.Execute(ctx))
+
+	check := func(raw string, want commonpb.LoadPriority) {
+		t.Helper()
+		task := &LoadPartitionsTask{
+			LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{
+				Base:           &commonpb.MsgBase{},
+				DbName:         "db",
+				CollectionName: "items",
+				PartitionNames: []string{"p"},
+				ReplicaNumber:  1,
+			},
+			ctx:      ctx,
+			mixCoord: coord,
+			baseTask: baseTask{MetaCache: cache},
+		}
+		if raw != "" {
+			task.LoadParams = map[string]string{LoadPriorityName: raw}
+		}
+		coord.EXPECT().LoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.LoadPartitionsRequest) bool {
+			return req.GetPriority() == want
+		})).Return(merr.Success(), nil).Once()
+		require.NoError(t, task.Execute(ctx))
+	}
+	check("", commonpb.LoadPriority_LOW)
+	check(" HIGH ", commonpb.LoadPriority_HIGH)
+
+	require.NoError(t, params.Save(key, "HIGH"))
+	check("", commonpb.LoadPriority_HIGH)
+	check(" LoW ", commonpb.LoadPriority_LOW)
 }
 
 func Test_loadPartitionTask_Execute(t *testing.T) {
@@ -6803,6 +6950,13 @@ func TestAlterCollectionField(t *testing.T) {
 				DataType:         schemapb.DataType_SparseFloatVector,
 				IsFunctionOutput: true,
 			},
+			{FieldID: 105, Name: "minhash_input_field", DataType: schemapb.DataType_VarChar},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				FieldID: 106, Name: "items",
+				Fields: []*schemapb.FieldSchema{{FieldID: 107, Name: "items[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar}},
+			},
 		},
 		Functions: []*schemapb.FunctionSchema{
 			{
@@ -6812,6 +6966,10 @@ func TestAlterCollectionField(t *testing.T) {
 				InputFieldNames:  []string{"bm25_input_field"},
 				OutputFieldIds:   []int64{104},
 				OutputFieldNames: []string{"bm25_output_field"},
+			},
+			{
+				Name: "minhash_func", Type: schemapb.FunctionType_MinHash,
+				InputFieldIds: []int64{105}, InputFieldNames: []string{"minhash_input_field"},
 			},
 		},
 	}
@@ -7111,6 +7269,60 @@ func TestAlterCollectionField(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("dormant multi analyzer corrections on a loaded collection", func(t *testing.T) {
+		ctx := context.Background()
+		id, err := cache.GetCollectionID(ctx, dbName, collectionName)
+		require.NoError(t, err)
+		qc.ShowLoadCollectionsFunc = func(context.Context, *querypb.ShowCollectionsRequest, ...grpc.CallOption) (*querypb.ShowCollectionsResponse, error) {
+			return &querypb.ShowCollectionsResponse{
+				Status: merr.Success(), CollectionIDs: []int64{id}, InMemoryPercentages: []int64{100},
+			}, nil
+		}
+		for _, tc := range []struct {
+			field string
+			want  string
+		}{
+			{field: "string_field"},
+			{field: "text_match_field", want: "after text match"},
+			{field: "bm25_input_field", want: "BM25/MinHash"},
+			{field: "minhash_input_field", want: "BM25/MinHash"},
+			{field: "array_field", want: "non-string field"},
+			{field: "items", want: "struct field"},
+			{field: "items[body]", want: "struct sub-field"},
+		} {
+			for _, key := range []string{common.MultiAnalyzerParamKey, common.EnableMatchKey} {
+				for _, drop := range []bool{false, true} {
+					action := "set"
+					if drop {
+						action = "delete"
+					}
+					t.Run(tc.field+"/"+action+"/"+key, func(t *testing.T) {
+						req := &milvuspb.AlterCollectionFieldRequest{CollectionName: collectionName, FieldName: tc.field}
+						if drop {
+							req.DeleteKeys = []string{key}
+						} else {
+							req.Properties = []*commonpb.KeyValuePair{{Key: key, Value: "{invalid"}}
+						}
+						task := &AlterCollectionFieldTask{
+							baseTask: baseTask{MetaCache: cache}, AlterCollectionFieldRequest: req, mixCoord: qc,
+						}
+						err := task.PreExecute(ctx)
+						want := tc.want
+						if key == common.EnableMatchKey {
+							want = key
+						}
+						if want == "" {
+							require.NoError(t, err)
+						} else {
+							require.ErrorIs(t, err, merr.ErrParameterInvalid)
+							require.ErrorContains(t, err, want)
+						}
+					})
+				}
+			}
+		}
+	})
 
 	t.Run("update array field max_capacity with custom limit", func(t *testing.T) {
 		err := paramtable.Get().Save(paramtable.Get().ProxyCfg.MaxArrayCapacity.Key, "5000")

@@ -28,8 +28,8 @@ func (m *shardManagerImpl) checkIfPartitionCanBeCreated(uniquePartitionKey Parti
 
 // CheckIfPartitionExists checks if a partition can be dropped.
 func (m *shardManagerImpl) CheckIfPartitionExists(uniquePartitionKey PartitionUniqueKey) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 
 	return m.checkIfPartitionExists(uniquePartitionKey)
 }
@@ -79,7 +79,7 @@ func (m *shardManagerImpl) CreatePartition(msg message.ImmutableCreatePartitionM
 		m.txnManager,
 		tiemtick,
 		m.metrics,
-	).withCollectionInfo(m.collections[collectionID])
+	)
 	m.Logger().Info(m.ctx, "partition created")
 	m.updateMetrics()
 }

@@ -510,9 +510,9 @@ func TestQueryOnViewStreamPreservesComputedResults(t *testing.T) {
 		t.Cleanup(cleanup)
 		remote, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, request)
 		require.NoError(t, err)
-		shard, err := queryreducestream.NewShardReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{remote}, 1)
+		shard, err := queryreducestream.NewShardReduceStream(t.Context(), request.LegacyReq, nil, []queryreducestream.ReduceStream{remote}, 1)
 		require.NoError(t, err)
-		stream, err := queryreducestream.NewReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{shard}, 1)
+		stream, err := queryreducestream.NewReduceStream(t.Context(), request.LegacyReq, nil, []queryreducestream.ReduceStream{shard}, 1)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, stream.Close()) })
 		var gotIDs []int64
@@ -672,10 +672,13 @@ func TestQueryOnViewStreamAcceptsGroupByQuery(t *testing.T) {
 func TestQueryOnViewStreamAcceptsGlobalAggregation(t *testing.T) {
 	for _, op := range []string{"count", "sum", "avg", "min", "max"} {
 		t.Run(op, func(t *testing.T) {
-			aggregates, err := agg.NewAggregate(op, 101, op+"(value)", schemapb.DataType_Int64)
+			operator, err := agg.NewAggregate(op, 101, op+"(value)", schemapb.DataType_Int64)
+			require.NoError(t, err)
+			aggregates := []agg.LogicalAggregate{operator}
+			compiled, err := agg.CompileAggregationPlan(aggregates)
 			require.NoError(t, err)
 			result := &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: 7}
-			for range aggregates {
+			for range compiled.Physical {
 				result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
 					Type: schemapb.DataType_Int64,
 					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
@@ -688,7 +691,7 @@ func TestQueryOnViewStreamAcceptsGlobalAggregation(t *testing.T) {
 			client, cleanup := startSearchStreamTestServer(t, server)
 			defer cleanup()
 			stream, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, &viewpb.QueryOnViewRequest{
-				LegacyReq: &internalpb.RetrieveRequest{CollectionID: 10, Limit: typeutil.Unlimited, Aggregates: agg.AggregatesToPB(aggregates)},
+				LegacyReq: &internalpb.RetrieveRequest{CollectionID: 10, Limit: typeutil.Unlimited, Aggregates: compiled.Physical},
 				ShardId:   &viewpb.ShardID{ReplicaId: 1, Vchannel: "by-dev-rootcoord-dml_0_100v0"},
 				Version: &viewpb.QueryViewVersion{
 					DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 2}, QueryVersion: 3,
@@ -866,4 +869,154 @@ func TestFrameworkStreamInitialMessage(t *testing.T) {
 			require.Equal(t, tc.want, status.Code(err))
 		})
 	}
+}
+
+type failingSearchServerStream struct {
+	grpc.ServerStream
+	ctx      context.Context
+	req      *viewpb.SearchOnViewRequest
+	received bool
+	sendErr  error
+	sent     int
+}
+
+func (s *failingSearchServerStream) Context() context.Context { return s.ctx }
+
+func (s *failingSearchServerStream) Recv() (*viewpb.SearchOnViewStreamRequest, error) {
+	if s.received {
+		return nil, io.EOF
+	}
+	s.received = true
+	return &viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_Request{Request: s.req}}, nil
+}
+
+func (s *failingSearchServerStream) Send(*viewpb.SearchOnViewStreamResponse) error {
+	s.sent++
+	return s.sendErr
+}
+
+type failingQueryServerStream struct {
+	grpc.ServerStream
+	ctx      context.Context
+	req      *viewpb.QueryOnViewRequest
+	received bool
+	sendErr  error
+	sent     int
+}
+
+func (s *failingQueryServerStream) Context() context.Context { return s.ctx }
+
+func (s *failingQueryServerStream) Recv() (*viewpb.QueryOnViewStreamRequest, error) {
+	if s.received {
+		return nil, io.EOF
+	}
+	s.received = true
+	return &viewpb.QueryOnViewStreamRequest{Payload: &viewpb.QueryOnViewStreamRequest_Request{Request: s.req}}, nil
+}
+
+func (s *failingQueryServerStream) Send(*viewpb.QueryOnViewStreamResponse) error {
+	s.sent++
+	return s.sendErr
+}
+
+func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
+	sendErr := status.Error(codes.Canceled, "client stopped reading")
+	t.Run("search_send_error", func(t *testing.T) {
+		server := (&streamWorker{result: streamTestResult()}).framework()
+		req := streamTestRequest()
+		req.StreamChunkBytes = 1
+		stream := &failingSearchServerStream{ctx: context.Background(), req: req, sendErr: sendErr}
+		err := server.SearchOnViewStream(stream)
+		require.Equal(t, codes.Canceled, status.Code(err))
+		require.Equal(t, 1, stream.sent)
+	})
+	t.Run("search_split_error", func(t *testing.T) {
+		server := (&streamWorker{result: streamTestResult()}).framework()
+		req := streamTestRequest()
+		req.StreamChunkBytes = 0
+		stream := &failingSearchServerStream{ctx: context.Background(), req: req}
+		err := server.SearchOnViewStream(stream)
+		require.Equal(t, codes.Internal, status.Code(err))
+		require.Zero(t, stream.sent)
+	})
+	t.Run("query_send_error", func(t *testing.T) {
+		result := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+			FieldsData: []*schemapb.FieldData{{
+				Type: schemapb.DataType_Int64, FieldId: 101,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20, 30}}},
+				}},
+			}},
+		}
+		server := (&streamWorker{queryResult: result}).framework()
+		req := &viewpb.QueryOnViewRequest{
+			LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+			ShardId:          streamTestRequest().GetShardId(),
+			Version:          streamTestRequest().GetVersion(),
+			Mvcc:             streamTestRequest().GetMvcc(),
+			StreamChunkBytes: 1,
+		}
+		stream := &failingQueryServerStream{ctx: context.Background(), req: req, sendErr: sendErr}
+		err := server.QueryOnViewStream(stream)
+		require.Equal(t, codes.Canceled, status.Code(err))
+		require.Equal(t, 1, stream.sent)
+	})
+	t.Run("query_split_error", func(t *testing.T) {
+		server := (&streamWorker{queryResult: &internalpb.RetrieveResults{Status: merr.Success()}}).framework()
+		req := &viewpb.QueryOnViewRequest{
+			LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+			ShardId:          streamTestRequest().GetShardId(),
+			Version:          streamTestRequest().GetVersion(),
+			Mvcc:             streamTestRequest().GetMvcc(),
+			StreamChunkBytes: 0,
+		}
+		stream := &failingQueryServerStream{ctx: context.Background(), req: req}
+		err := server.QueryOnViewStream(stream)
+		require.Equal(t, codes.Internal, status.Code(err))
+		require.Zero(t, stream.sent)
+	})
+}
+
+func TestQueryOnViewStreamDoesNotMutateSentPayloadPointers(t *testing.T) {
+	ids := []string{"pk-0", "pk-1", "pk-2"}
+	vals := []string{"val-0", "val-1", "val-2"}
+	owned := &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+		FieldsData: []*schemapb.FieldData{{
+			Type: schemapb.DataType_VarChar, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+			}},
+		}},
+	}
+	server := (&streamWorker{queryResult: owned}).framework()
+	client, cleanup := startSearchStreamTestServer(t, server)
+	defer cleanup()
+
+	stream, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, &viewpb.QueryOnViewRequest{
+		LegacyReq:        &internalpb.RetrieveRequest{CollectionID: 10, Limit: 3},
+		ShardId:          streamTestRequest().GetShardId(),
+		Version:          streamTestRequest().GetVersion(),
+		Mvcc:             streamTestRequest().GetMvcc(),
+		StreamChunkBytes: 1,
+	})
+	require.NoError(t, err)
+	var gotIDs, gotVals []string
+	for {
+		chunk, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		require.NoError(t, recvErr)
+		gotIDs = append(gotIDs, chunk.GetIds().GetStrId().GetData()...)
+		gotVals = append(gotVals, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+	}
+	require.NoError(t, stream.Close())
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
+	require.Equal(t, []string{"val-0", "val-1", "val-2"}, gotVals)
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, ids)
+	require.Equal(t, []string{"val-0", "val-1", "val-2"}, vals)
 }

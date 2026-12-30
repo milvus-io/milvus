@@ -47,11 +47,14 @@ func TestSegmentResourceRetryBackoff(t *testing.T) {
 				for i, base := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond, 3200 * time.Millisecond, 5 * time.Second, 5 * time.Second} {
 					f.wake()
 					f.runNext()
+					if stage == "physical" {
+						f.runNext() // Completion schedules the pass that arms the timer.
+					}
 					require.Equal(t, i+1, calls)
 					requireResourceRetryDelay(t, time.Until(b.retryAfter), base)
 					require.False(t, f.r.scheduled)
 					require.Empty(t, f.queue)
-					require.NotNil(t, f.r.retryTimer)
+					require.NotNil(t, f.r.retry)
 					// Repeated wakeups must not restart or bypass this binding's backoff.
 					f.wake()
 					f.runNext()
@@ -61,10 +64,11 @@ func TestSegmentResourceRetryBackoff(t *testing.T) {
 				failing = false
 				f.timers[len(f.timers)-1]()
 				f.runNext()
+				f.runNext()
 				require.True(t, b.reported)
 				require.Nil(t, b.retryBackoff)
 				require.True(t, b.retryAfter.IsZero())
-				require.Nil(t, f.r.retryTimer)
+				require.Nil(t, f.r.retry)
 				require.Empty(t, f.queue)
 			})
 		})
@@ -78,13 +82,16 @@ func TestSegmentResourceRetryBackoffIsolation(t *testing.T) {
 		for range 7 {
 			f.wake()
 			f.runNext()
+			f.runNext()
 			time.Sleep(time.Until(first.retryAfter))
 		}
 		f.wake()
 		f.runNext()
+		f.runNext()
 		deadline := first.retryAfter
 		second := f.addBinding(2)
 		f.wake()
+		f.runNext()
 		f.runNext()
 		requireResourceRetryDelay(t, time.Until(second.retryAfter), 200*time.Millisecond)
 		require.Equal(t, deadline, first.retryAfter)
@@ -95,6 +102,7 @@ func TestSegmentResourceRetryBackoffIsolation(t *testing.T) {
 			return nil
 		}
 		f.timers[len(f.timers)-1]()
+		f.runNext()
 		f.runNext()
 		require.True(t, second.reported)
 		require.False(t, first.reported)
@@ -122,14 +130,14 @@ func TestSegmentResourceRetrySatisfiedReadBypassesDelay(t *testing.T) {
 		require.Equal(t, 1, f.prepares)
 		require.Nil(t, b.retryBackoff)
 		require.True(t, b.retryAfter.IsZero())
-		require.Nil(t, f.r.retryTimer)
+		require.Nil(t, f.r.retry)
 	})
 }
 
 func newDependencyRetryTestView(ctx context.Context, version int64) *viewResources {
 	req := (&resourceTestFixture{}).request(version, 1, 1)
 	req.OnReady = nil
-	return &viewResources{req: req, ctx: ctx, dependenciesDone: make(chan struct{}), buffer: &fakeTransformLogGuard{}}
+	return &viewResources{req: req, ctx: ctx, dependenciesDone: make(chan struct{}), buffer: shareReplayRange(&fakeTransformLogGuard{})}
 }
 
 func TestSegmentResourceDependencyRetryBackoff(t *testing.T) {

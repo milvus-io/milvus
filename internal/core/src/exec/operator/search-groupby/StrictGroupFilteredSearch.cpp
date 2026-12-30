@@ -28,6 +28,7 @@
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "segcore/Utils.h"
+#include "common/GroupByTypes.h"
 
 namespace milvus::exec {
 template <typename T>
@@ -759,7 +760,11 @@ TryStrictGroupFilteredSearch(
          info.strict_group_phase1_candidate_weight_ == 0)) {
         return false;
     }
-    switch (segment.GetFieldDataType(info.group_by_field_ids_.front())) {
+    const auto field_id = info.group_by_field_ids_.front();
+    const auto data_type =
+        snapshot ? snapshot->GetFieldMeta(field_id).get_data_type()
+                 : segment.GetFieldDataType(field_id);
+    switch (data_type) {
         case DataType::BOOL:
             return TrySingleFieldStrictGroup<bool>(op_ctx,
                                                    iterators,

@@ -2048,7 +2048,7 @@ class TestMilvusClientCharFilterConsumers(TestMilvusClientV2Base):
         """
         target: render lexical hits against original UTF-8 text (C13/C22)
         method: search original characters and their expanded terms, and vary preceding fragment context
-        expected: highlights preserve the original emoji, coalesce overlapping spans and retain a zero-width tag
+        expected: highlights preserve the original emoji, coalesce overlapping spans and omit zero-width matches
         """
         client = self._client()
         params = gen_mapping_analyzer_params(["😀=>smile", "中=>x y"], mode=mode)
@@ -2056,15 +2056,16 @@ class TestMilvusClientCharFilterConsumers(TestMilvusClientV2Base):
         texts = {1: "ok 😀 end", 2: "p 中 q"}
         insert_docs(client, name, texts)
         flush_and_wait_for_sealed_segments(client, name)
-        x_fragment = "p <em></em>中 q" if mode == "boundary" else "p <em>中</em> q"
-        for query, pk, offset, fragment in [
-            ("😀", 1, 3, "ok <em>😀</em> end"),
-            ("smile", 1, 3, "ok <em>😀</em> end"),
-            ("smile", 1, 0, "<em>😀</em> end"),
-            ("x", 2, 3, x_fragment),
-            ("y", 2, 3, "p <em>中</em> q"),
-            ("中", 2, 3, "p <em>中</em> q"),
-            ("x y", 2, 3, "p <em>中</em> q"),
+        highlighted_zh = ["p <em>中</em> q"]
+        for query, pk, offset, expected_fragments in [
+            ("😀", 1, 3, ["ok <em>😀</em> end"]),
+            ("smile", 1, 3, ["ok <em>😀</em> end"]),
+            ("smile", 1, 0, ["<em>😀</em> end"]),
+            # In boundary mode x still matches the row, but its [2, 2) span has no text to highlight.
+            ("x", 2, 3, [] if mode == "boundary" else highlighted_zh),
+            ("y", 2, 3, highlighted_zh),
+            ("中", 2, 3, highlighted_zh),
+            ("x y", 2, 3, highlighted_zh),
         ]:
             highlighter = LexicalHighlighter(
                 highlight_search_text=True,
@@ -2075,7 +2076,7 @@ class TestMilvusClientCharFilterConsumers(TestMilvusClientV2Base):
                 num_of_fragments=1,
             )
             hits = assert_sparse_hits(client, name, query, {pk: texts[pk]}, limit=2, highlighter=highlighter)
-            assert hits[0]["highlight"]["text"]["fragments"] == [fragment], (mode, query, offset)
+            assert hits[0]["highlight"]["text"]["fragments"] == expected_fragments, (mode, query, offset)
         tokens = client.run_analyzer(texts[2], collection_name=name, field_name="text", with_detail=True).tokens
         assert [(t["start_offset"], t["end_offset"]) for t in tokens if t["token"] == "x"] == [
             (2, 2 if mode == "boundary" else 5)

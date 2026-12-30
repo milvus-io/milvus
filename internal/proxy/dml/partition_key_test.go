@@ -49,11 +49,7 @@ func TestPartitionKey(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetPartitions, defaultPartitions, nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionID, int64(2000), nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionInfo, &metacache.PartitionInfo{Name: "_default", PartitionID: 2000, IsDefault: true}, nil)
-	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{
-		PartitionInfos: nil,
-		Name2Info:      map[string]*metacache.PartitionInfo{},
-		Name2ID:        map[string]int64{},
-	}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{}, nil)
 
 	prefix := "TestInsertTaskWithPartitionKey"
 	collectionName := prefix + funcutil.GenRandomStr()
@@ -237,11 +233,7 @@ func TestDefaultPartition(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetPartitions, defaultPartitions, nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionID, int64(2000), nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionInfo, &metacache.PartitionInfo{Name: "_default", PartitionID: 2000, IsDefault: true}, nil)
-	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{
-		PartitionInfos: nil,
-		Name2Info:      map[string]*metacache.PartitionInfo{},
-		Name2ID:        map[string]int64{},
-	}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{}, nil)
 
 	prefix := "TestInsertTaskWithPartitionKey"
 	collectionName := prefix + funcutil.GenRandomStr()

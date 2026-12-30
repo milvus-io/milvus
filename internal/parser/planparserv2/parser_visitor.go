@@ -2513,7 +2513,11 @@ func (v *ParserVisitor) VisitPower(ctx *parser.PowerContext) interface{} {
 
 	leftValue, rightValue := getGenericValue(left), getGenericValue(right)
 	if leftValue != nil && rightValue != nil {
-		return Power(leftValue, rightValue)
+		res, err := Power(leftValue, rightValue)
+		if err != nil {
+			return err
+		}
+		return res
 	}
 
 	return merr.WrapErrParameterInvalidMsg("power can only apply on constants: %s", ctx.GetText())

@@ -41,6 +41,13 @@ operator schedules prefetch concurrently with filtering; merely creating a Reade
 the engine. The temporary prefetch Reader releases its pin at destruction, after which residency
 follows the cache policy.
 
+With async reads, `RunLegacyLoad` schedules the load on ASYNC_LOAD. The vector loaders
+send blocking file staging to LocalFileIOPool. Knowhere deserialization can synchronously
+read remote streams, so background warmup and on-demand loads run engine calls on MIDDLE.
+Foreground warmup uses the executor driven by the waiting caller, which can itself be
+a MIDDLE worker. Later reloads use MIDDLE. A native call occupies its worker until it
+returns, including time spent waiting for remote data.
+
 A native lazy-loading backend manages its own data cache. Persisted loads with cache configuration
 use a non-evictable engine slot for loading admission and resident resource accounting; the slot
 does not evict the backend or its internal cache. Sparse vectors and VECTOR_ARRAY use the same

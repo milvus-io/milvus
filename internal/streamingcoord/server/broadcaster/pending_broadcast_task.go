@@ -52,6 +52,7 @@ func (b *pendingBroadcastTask) Execute(ctx context.Context) error {
 
 	if err := b.InitializeRecovery(ctx); err != nil {
 		b.Logger().Warn(ctx, "broadcast task initialize recovery failed", mlog.FieldMessage(b.BroadcastMessage()), mlog.Err(err))
+		b.UpdateInstantWithNextBackOff()
 		return err
 	}
 
@@ -74,6 +75,7 @@ func (b *pendingBroadcastTask) Execute(ctx context.Context) error {
 		// trigger a fast ack operation when the broadcast operation is done.
 		if err := b.FastAck(ctx, b.appendResult); err != nil {
 			b.Logger().Warn(ctx, "broadcast task save task failed", mlog.FieldMessage(b.BroadcastMessage()), mlog.Err(err))
+			b.UpdateInstantWithNextBackOff()
 			return err
 		}
 		return nil

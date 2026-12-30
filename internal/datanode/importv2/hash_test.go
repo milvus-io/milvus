@@ -603,6 +603,99 @@ func TestGetRowsStats(t *testing.T) {
 	})
 }
 
+func TestGetRowsStatsAllowInsertAutoID(t *testing.T) {
+	channels := []string{"channel1", "channel2"}
+	newSchema := func(allow bool) *schemapb.CollectionSchema {
+		var props []*commonpb.KeyValuePair
+		if allow {
+			props = []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}}
+		}
+		return &schemapb.CollectionSchema{
+			Properties: props,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+				{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64, Nullable: true},
+			},
+		}
+	}
+
+	t.Run("explicit pk only preserves pk column and hashes by pk", func(t *testing.T) {
+		schema := newSchema(true)
+		task := NewPreImportTask(&datapb.PreImportRequest{
+			Schema: schema, PartitionIDs: []int64{1}, Vchannels: channels,
+		}, nil, nil, taskcommon.Resource{})
+		defer task.Cancel()
+
+		// Pick 4 PKs that all hash to channel 0 so PK hashing differs from even split.
+		hashFn := hashByVChannel(int64(len(channels)), schema.Fields[0])
+		pks := make([]int64, 0, 4)
+		for candidate := int64(1); len(pks) < 4; candidate++ {
+			if hashFn(candidate) == 0 {
+				pks = append(pks, candidate)
+			}
+		}
+
+		rows, err := storage.NewInsertData(schema)
+		require.NoError(t, err)
+		require.NoError(t, rows.Data[100].AppendRows(pks, nil))
+
+		stats, size, err := GetRowsStats(task, rows)
+		require.NoError(t, err)
+		require.Contains(t, rows.Data, int64(100))
+		require.Equal(t, len(pks), rows.GetRowNum())
+		require.Equal(t, rows.GetMemorySize(), size)
+		require.Positive(t, size)
+		require.Equal(t, int64(len(pks)), stats[channels[0]].PartitionRows[1])
+		require.Equal(t, int64(0), stats[channels[1]].PartitionRows[1])
+		require.Equal(t, int64(len(pks)*8), stats[channels[0]].PartitionDataSize[1])
+		require.Equal(t, int64(0), stats[channels[1]].PartitionDataSize[1])
+	})
+
+	t.Run("omitted pk still splits evenly across channels", func(t *testing.T) {
+		schema := newSchema(true)
+		task := NewPreImportTask(&datapb.PreImportRequest{
+			Schema: schema, PartitionIDs: []int64{1}, Vchannels: channels,
+		}, nil, nil, taskcommon.Resource{})
+		defer task.Cancel()
+
+		rows, err := storage.NewInsertData(schema)
+		require.NoError(t, err)
+		vals := []int64{1, 2, 3, 4, 5, 6}
+		valid := []bool{true, true, true, true, true, true}
+		require.NoError(t, rows.Data[101].AppendRows(vals, valid))
+
+		stats, _, err := GetRowsStats(task, rows)
+		require.NoError(t, err)
+		require.NotContains(t, rows.Data, int64(100))
+		require.Equal(t, len(vals), rows.GetRowNum())
+		require.Equal(t, int64(3), stats[channels[0]].PartitionRows[1])
+		require.Equal(t, int64(3), stats[channels[1]].PartitionRows[1])
+	})
+
+	t.Run("disabled allow_insert_auto_id still drops pk and splits evenly", func(t *testing.T) {
+		schema := newSchema(false)
+		task := NewPreImportTask(&datapb.PreImportRequest{
+			Schema: schema, PartitionIDs: []int64{1}, Vchannels: channels,
+		}, nil, nil, taskcommon.Resource{})
+		defer task.Cancel()
+
+		rows, err := storage.NewInsertData(schema)
+		require.NoError(t, err)
+		pks := []int64{10, 20, 30, 40}
+		vals := []int64{1, 2, 3, 4}
+		valid := []bool{true, true, true, true}
+		require.NoError(t, rows.Data[100].AppendRows(pks, nil))
+		require.NoError(t, rows.Data[101].AppendRows(vals, valid))
+
+		stats, _, err := GetRowsStats(task, rows)
+		require.NoError(t, err)
+		require.NotContains(t, rows.Data, int64(100))
+		require.Equal(t, len(vals), rows.GetRowNum())
+		require.Equal(t, int64(2), stats[channels[0]].PartitionRows[1])
+		require.Equal(t, int64(2), stats[channels[1]].PartitionRows[1])
+	})
+}
+
 func TestGetDeleteStats(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{

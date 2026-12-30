@@ -393,24 +393,33 @@ described above. Discovery itself does not choose or pin a query View.
 
 ## Filter-first ANN search
 
-QueryViewClient owns the optional `autoIndex.twoStageSearch` execution. For a
-non-hybrid PURE_ANN_SEARCH_WITH_FILTER request meeting the configured TopK and
-sealed-segment thresholds, SN includes compact `SearchOptimizationInfo` in
-`GetQueryPlanResponse.primary.client_optimize_info` after
-partition/segment pruning: selected sealed count, vector dimension and index
-type. Other requests carry no such metadata. The admission threshold uses the
-selected segment count; actual filtered cardinalities drive the tuning hook.
-This count intersects each worker's selection with the request's partition scope.
-Worker exclusions are encoded against full node membership, so IDs from other
-partitions must not be subtracted from the requested partitions' count. `All`
-uses partition lengths directly; partial selections count matching IDs without
-copying the View.
-The same `QueryPlanClientOptimizeInfo` groups the payload reuse markers consumed
-by client restoration. Neither belongs to the reusable worker plan. No
-per-segment row-count array or Schema is copied into the response.
+QueryViewClient tunes each executable ANN request after restoring Phase 1
+payloads. The primary and mirror each use the hints from their own
+`PlannedQuery.client_optimize_info` and keep separate filter results.
+For HybridSearch it expands the plan into independent regular
+requests and skips disabled positions. Each request uses its own field, TopK,
+partition scope and worker selections. The [plan metadata](query_plan.md)
+provides vector dimension, index type, selected sealed count and, when complete,
+the physical row counts of the selected sealed segments.
 
-Within one shard attempt, the client first sends SearchOnView with FilterOnly
-and expression caching to QNs only. It retains the same View version, Schema,
+With complete row counts the client calls `CalculateEffectiveSegmentNum` using
+the hosting process's QueryHook and the request TopK. Otherwise it uses the
+raw selected count. Missing optimization metadata defaults to zero counts,
+zero dimension and an empty index type. Only filtered pure ANN
+with selected sealed segments can enter `autoIndex.twoStageSearch`. The client
+checks the configured TopK and effective segment thresholds independently
+for each subrequest.
+
+Single-stage ANN and incomplete FilterOnly rounds call
+`OptimizeSearchParams(..., false, ...)` with the original effective count.
+This applies hook tuning, Knowhere search defaults, strict group settings and
+TopK reduction / recall evaluation flags even when two-stage search is disabled.
+Missing serialized plans and skipped subrequests bypass tuning.
+
+Within one shard attempt, eligible subrequests run their filter rounds
+concurrently. Each sends a regular SearchOnView with FilterOnly and
+expression caching to QNs with a nonempty selection. It retains the same
+View version, Schema,
 MVCC and per-worker segment selection for the subsequent ANN round. The existing
 native search executor extracts the pre-filter subtree, evaluates it and returns
 per-segment valid counts. It can reuse a cached predicate bitmap in the ANN round;
@@ -420,13 +429,23 @@ The client checks count/SegmentID correspondence, duplicate IDs, nonnegative
 counts and completeness against the planned sealed count. Missing statistics
 fall back to ordinary ANN. Invalid statistics fail the attempt. Complete counts
 feed CalculateEffectiveSegmentNum and OptimizeSearchParams with second-stage
-semantics. The hosting process supplies an initialized QueryHook through
-ViewQueryClientConfig.QueryHook. Proxy initializes the hook and owns its configuration watchers; QN propagates
-execution options to its native search adapter. Without a hook, existing non-hook parameter handling remains.
+semantics (`OptimizeSearchParams(..., true, ...)`). Proxy initializes the
+QueryHook, owns its configuration watchers and supplies it through
+`ViewQueryClientConfig.QueryHook`. QN passes execution options to its native
+search adapter. Knowhere defaults and strict group settings apply even
+without a hook.
 
-Only then does ANN fan out to every planned QN and SN. Filter results never enter
-the search reducer. Their execution feature bits are preserved, while the
-two_stage_search bit is attached only to ANN results after complete statistics
-and tuning. A retriable failure in either round cancels and joins that round,
-resets partial ANN results and starts a fresh shard attempt; no statistics cross
-attempts. Retained requery still uses the successful attempt's View and MVCC.
+Batch and adaptive dispatch write the optimized plans back in subrequest order
+and OR the active TopK reduction and recall flags on the parent. If any round
+completed, positional `SubExecutionOptions` enable expression caching only for
+those subrequests. Each worker's result includes its own filter read usage,
+scan bytes, service time and feature bits, including successful filter work
+before a single-stage fallback. Streaming dispatch keeps individual plans and
+flags, passes each child's options as `ExecutionOptions` and merges filter
+metadata once on that worker and child's first chunk.
+
+ANN fans out to every planned QN and SN after tuning. Filter results never enter
+the search reducer. The client adds the `two_stage_search` bit only after
+complete statistics and tuning. A retriable failure in either round cancels
+and joins that round, resets partial ANN results and starts a fresh shard
+attempt with its own statistics. Retained requery still uses the successful attempt's View and MVCC.

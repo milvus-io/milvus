@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	pkindexclient "github.com/milvus-io/milvus/internal/datacoord/pkindex/client"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
 	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
@@ -48,8 +49,8 @@ type Server struct {
 	replicaControl *walmanager.ReplicaControl
 	sqScheduler    *sqscheduler.SQScheduler
 
-	// pkindexManager is nil when the primary key index is off.
-	pkindexManager *snpkindex.Manager
+	pkindexManager        *snpkindex.Manager
+	pkindexManifestClient pkindexclient.Client
 }
 
 // Init initializes the streamingnode server.
@@ -89,10 +90,13 @@ func (s *Server) Stop() {
 	}
 	mlog.Info(context.TODO(), "close wal manager...")
 	s.walManager.Close()
-	// Close the index manager and shared caches after every WAL has stopped.
+	// Close the index manager, manifest client, and shared caches after every WAL has stopped.
 	if s.pkindexManager != nil {
 		mlog.Info(context.TODO(), "close primary key index...")
 		s.pkindexManager.Close()
+	}
+	if s.pkindexManifestClient != nil {
+		s.pkindexManifestClient.Close()
 	}
 	expr.CloseXGBoostModels()
 	fileresource.CloseAnalyzerResourceManager()

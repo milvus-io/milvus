@@ -78,11 +78,11 @@ executor_set_search_thread_num(int thread_num) {
 }
 
 extern "C" void
-executor_set_search_fanout_thread_core_coefficient(float coefficient) {
+executor_set_search_fanout_thread_num(int thread_num) {
     try {
-        milvus::futures::setSearchFanoutThreadCoreCoefficient(coefficient);
+        milvus::futures::setSearchFanoutThreadNum(thread_num);
     }
-    CGO_CATCH_AND_LOG("executor_set_search_fanout_thread_core_coefficient")
+    CGO_CATCH_AND_LOG("executor_set_search_fanout_thread_num")
 }
 
 extern "C" void

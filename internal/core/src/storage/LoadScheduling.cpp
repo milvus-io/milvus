@@ -38,7 +38,7 @@
 #include "folly/portability/Asm.h"
 #include "folly/synchronization/ThrottledLifoSem.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/LocalFileIOPool.h"
 
 namespace milvus::storage {
@@ -484,6 +484,22 @@ class PriorityThreadPoolExecutor final : public folly::CPUThreadPoolExecutor {
     }
 
     void
+    ResizeFixed(size_t count) {
+        if (count <= numThreads()) {
+            setNumThreads(count);
+            return;
+        }
+        // Folly setNumThreads only raises the maximum. A later submitter
+        // could then spawn a worker with its own nice value. Grow under
+        // Folly's lock and publish the new limit only after startup succeeds.
+        std::unique_lock lock(threadListLock_);
+        addThreads(count - numThreads());
+        activeThreads_.store(count);
+        minThreads_.store(count);
+        maxThreads_.store(count);
+    }
+
+    void
     SetWeights(std::array<size_t, 3> weights) {
         if (use_sequence_queue_) {
             static_cast<LoadTaskQueue*>(getTaskQueue())->SetWeights(weights);
@@ -595,6 +611,11 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
 }
 
 void
+ResizeFixedLoadExecutor(folly::CPUThreadPoolExecutor& executor, size_t count) {
+    dynamic_cast<PriorityThreadPoolExecutor&>(executor).ResizeFixed(count);
+}
+
+void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
                                std::array<size_t, 3> weights) {
     auto* pool = dynamic_cast<PriorityThreadPoolExecutor*>(&executor);
@@ -613,7 +634,7 @@ SetLoadSchedulingWeights(int urgent, int high, int low) {
                                     static_cast<size_t>(low)}
             : std::array<size_t, 3>{32, 8, 1};
     auto& state = GetSchedulingState();
-    auto& admission = LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     {
         std::lock_guard weights_lock(state.update_mutex);
         {
@@ -668,26 +689,31 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
 folly::Executor::KeepAlive<>
 ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
                     const OpContext* ctx,
-                    milvus::proto::common::LoadPriority load_priority) {
+                    milvus::proto::common::LoadPriority configured_priority) {
     const auto priority =
-        ctx && ctx->runtime_load_priority == kUrgentRuntimeLoadPriority
-            ? LoadSchedulingPriority::Urgent
-            : ResolveLoadSchedulingPriority(executor.get(), load_priority);
+        ResolveLoadSchedulingPriority(executor.get(), configured_priority, ctx);
     return ResolveLoadExecutor(
         std::move(executor), priority, ctx ? ctx->sequence_id : 0);
 }
 
 LoadSchedulingPriority
-ResolveLoadSchedulingPriority(
-    const folly::Executor* executor,
-    milvus::proto::common::LoadPriority fallback) noexcept {
+ResolveLoadSchedulingPriority(const folly::Executor* executor,
+                              milvus::proto::common::LoadPriority fallback,
+                              const OpContext* ctx) noexcept {
+    return ResolveLoadSchedulingPriority(
+        executor,
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            ctx, ToLoadSchedulingPriority(fallback)));
+}
+
+LoadSchedulingPriority
+ResolveLoadSchedulingPriority(const folly::Executor* executor,
+                              LoadSchedulingPriority fallback) noexcept {
     const auto* bound = dynamic_cast<const LoadExecutor*>(executor);
     if (bound && bound->Priority() == LoadSchedulingPriority::Urgent) {
         return LoadSchedulingPriority::Urgent;
     }
-    return fallback == milvus::proto::common::LoadPriority::LOW
-               ? LoadSchedulingPriority::Low
-               : LoadSchedulingPriority::High;
+    return fallback;
 }
 
 uint64_t

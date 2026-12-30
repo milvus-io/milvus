@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -27,11 +28,14 @@ import (
 //
 // All methods are safe for concurrent use.
 type ShardViewRegistry struct {
-	mu             sync.RWMutex
-	ctx            context.Context
-	flushScheduler *DirtyViewFlushScheduler
-	dataViewRefs   DataViewRefProvider
-	loadInfoRefs   LoadInfoRefProvider
+	mu                 sync.RWMutex
+	ctx                context.Context
+	flushScheduler     *DirtyViewFlushScheduler
+	barrier            *CohortPromotionBarrier
+	nextManagerGen     uint64
+	dataViewRefs       DataViewRefProvider
+	loadInfoRefs       LoadInfoRefProvider
+	resourceWatermarks resourcewatermark.Reader
 
 	version  uint64
 	shards   map[qviews.ShardID]*ShardViewManager
@@ -110,6 +114,7 @@ func recoverShardViewRegistry(ctx context.Context, catalog queryview.QueryViewCa
 	registry := &ShardViewRegistry{
 		ctx:              ctx,
 		flushScheduler:   flushScheduler,
+		barrier:          newCohortPromotionBarrier(flushScheduler),
 		dataViewRefs:     dataViewRefs,
 		version:          1,
 		shards:           shards,
@@ -121,6 +126,7 @@ func recoverShardViewRegistry(ctx context.Context, catalog queryview.QueryViewCa
 		registry.loadInfoRefs = loadInfoRefs[0]
 	}
 	for sid, mgr := range shards {
+		registry.bindPromotionManager(mgr)
 		stats := mgr.Stats()
 		registry.stats[sid] = stats
 		registry.addCollectionShardLocked(sid)
@@ -187,6 +193,8 @@ func (r *ShardViewRegistry) EnsureIf(shardID qviews.ShardID, current func() bool
 		mgr.publishedSchema = &version
 		stats.PublishedSchema = mgr.publishedSchema
 	}
+	r.bindPromotionManager(mgr)
+	mgr.resourceWatermarks = r.resourceWatermarks
 	r.shards[shardID] = mgr
 	r.stats[shardID] = stats
 	r.addCollectionShardLocked(shardID)
@@ -196,9 +204,18 @@ func (r *ShardViewRegistry) EnsureIf(shardID qviews.ShardID, current func() bool
 	return mgr
 }
 
+// Called before manager publication, under r.mu or during single-threaded recovery.
+func (r *ShardViewRegistry) bindPromotionManager(m *ShardViewManager) {
+	r.nextManagerGen++
+	m.managerGen, m.barrier = r.nextManagerGen, r.barrier
+}
+
 func (r *ShardViewRegistry) Close() {
 	if r == nil || r.flushScheduler == nil {
 		return
+	}
+	if r.barrier != nil {
+		r.barrier.Close()
 	}
 	r.flushScheduler.Close()
 	r.mu.RLock()
@@ -241,6 +258,7 @@ func (r *ShardViewRegistry) removeReleasedManager(shardID qviews.ShardID, manage
 	if r.shards[shardID] != manager {
 		return
 	}
+	manager.revokePromotion(true)
 	r.removeNodeShardsLocked(shardID, r.stats[shardID])
 	collectionID, ok := r.removeCollectionShardLocked(shardID)
 	delete(r.stats, shardID)
@@ -619,4 +637,21 @@ func (r *ShardViewRegistry) PublishCollectionSchemaIf(collectionID int64, versio
 	}
 	close(done)
 	r.mu.Unlock()
+}
+
+// SetResourceWatermarksReader binds the node-wide source during runtime setup.
+// It installs no subscription; reports cannot publish shard changes.
+func (r *ShardViewRegistry) SetResourceWatermarksReader(reader resourcewatermark.Reader) {
+	r.mu.Lock()
+	r.resourceWatermarks = reader
+	managers := make([]*ShardViewManager, 0, len(r.shards))
+	for _, manager := range r.shards {
+		managers = append(managers, manager)
+	}
+	r.mu.Unlock()
+	for _, manager := range managers {
+		manager.mu.Lock()
+		manager.resourceWatermarks = reader
+		manager.mu.Unlock()
+	}
 }

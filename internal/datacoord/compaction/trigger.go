@@ -489,6 +489,10 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 			return nil
 		}
 
+		// Manual signals bypass the automatic switch, but must respect truncate and snapshot cuts.
+		if signal.IsForce && policy.HasPendingTruncateOrSnapshot(group.CollectionID) {
+			continue
+		}
 		if Params.DataCoordCfg.IndexBasedCompaction.GetAsBool() {
 			group.Segments = index.FilterInIndexedSegments(ctx, t.handler, t.indexMeta, signal.IsForce, group.Segments...)
 			if err := ctx.Err(); err != nil {

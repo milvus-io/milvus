@@ -45,7 +45,7 @@ func SegmentSelector(selection *viewpb.SegmentSelection) func(int64) bool {
 }
 
 // FilterSelectedSegments borrows immutable topology and preserves parallel
-// manifest/ready arrays. It never alters the retained QueryView.
+// manifest, row count and ready arrays. It never alters the retained QueryView.
 func FilterSelectedSegments(view *viewpb.QueryViewOfQueryNode, selection *viewpb.SegmentSelection) *viewpb.QueryViewOfQueryNode {
 	if selection.GetMode() == viewpb.SegmentSelection_All {
 		return view
@@ -62,6 +62,9 @@ func FilterSelectedSegments(view *viewpb.QueryViewOfQueryNode, selection *viewpb
 				continue
 			}
 			selected.SegmentIds = append(selected.SegmentIds, id)
+			if len(part.SegmentRowCounts) == len(part.SegmentIds) {
+				selected.SegmentRowCounts = append(selected.SegmentRowCounts, part.SegmentRowCounts[i])
+			}
 			if i < len(part.GetSegmentManifestVersions()) {
 				selected.SegmentManifestVersions = append(selected.SegmentManifestVersions, part.GetSegmentManifestVersions()[i])
 			}

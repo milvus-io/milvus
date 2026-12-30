@@ -43,19 +43,20 @@ import (
 func TestDDLCallbacks_CreateSnapshotV2AckCallback_Success(t *testing.T) {
 	ctx := context.Background()
 
-	// Track if CreateSnapshot was called
+	// Track if CreateSnapshotWithID was called
 	createSnapshotCalled := false
 
-	// Mock snapshotManager.CreateSnapshot using mockey
-	mockCreateSnapshot := mockey.Mock((*snapshot.Manager).CreateSnapshot).To(func(
+	// Mock snapshotManager.CreateSnapshotWithID using mockey
+	mockCreateSnapshot := mockey.Mock((*snapshot.Manager).CreateSnapshotWithID).To(func(
 		sm *snapshot.Manager,
 		ctx context.Context,
-		collectionID int64,
+		snapshotID, collectionID int64,
 		name, description string,
 		compactionProtectionSeconds int64,
 		positions []*msgpb.MsgPosition,
 	) (int64, error) {
 		createSnapshotCalled = true
+		assert.Zero(t, snapshotID)
 		assert.Equal(t, int64(100), collectionID)
 		assert.Equal(t, "test_snapshot", name)
 		assert.Equal(t, "test description", description)
@@ -73,7 +74,7 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_Success(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result using message builder
 	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
@@ -107,20 +108,63 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_Success(t *testing.T) {
 	assert.True(t, createSnapshotCalled)
 }
 
-func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
+func TestDDLCallbacks_CreateSnapshotV2AckCallback_WithPreAllocatedSnapshotID(t *testing.T) {
 	ctx := context.Background()
 
-	expectedErr := errors.New("create snapshot error")
-
-	// Mock snapshotManager.CreateSnapshot to return error
-	mockCreateSnapshot := mockey.Mock((*snapshot.Manager).CreateSnapshot).To(func(
+	var gotSnapshotID int64
+	mockCreateWithID := mockey.Mock((*snapshot.Manager).CreateSnapshotWithID).To(func(
 		sm *snapshot.Manager,
 		ctx context.Context,
+		snapshotID int64,
 		collectionID int64,
 		name, description string,
 		compactionProtectionSeconds int64,
 		positions []*msgpb.MsgPosition,
 	) (int64, error) {
+		gotSnapshotID = snapshotID
+		assert.Equal(t, int64(100), collectionID)
+		assert.Equal(t, "test_snapshot_id", name)
+		return snapshotID, nil
+	}).Build()
+	defer mockCreateWithID.UnPatch()
+
+	server := &Server{snapshotManager: &snapshot.Manager{}}
+	callbacks := newDDLCallbacks(seedCollections(server))
+
+	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
+		WithHeader(&message.CreateSnapshotMessageHeader{
+			CollectionId: 100,
+			Name:         "test_snapshot_id",
+			SnapshotId:   4242,
+		}).
+		WithBody(&message.CreateSnapshotMessageBody{}).
+		WithBroadcast([]string{"control_channel"}, message.OptBuildBroadcastAckSyncUp()).
+		WithUnreplicable().
+		MustBuildBroadcast()
+
+	result := message.BroadcastResultCreateSnapshotMessageV2{
+		Message: message.MustAsBroadcastCreateSnapshotMessageV2(broadcastMsg),
+	}
+
+	assert.NoError(t, callbacks.CreateSnapshotV2AckCallback(ctx, result))
+	assert.Equal(t, int64(4242), gotSnapshotID)
+}
+
+func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
+	ctx := context.Background()
+
+	expectedErr := errors.New("create snapshot error")
+
+	// Mock snapshotManager.CreateSnapshotWithID to return error
+	mockCreateSnapshot := mockey.Mock((*snapshot.Manager).CreateSnapshotWithID).To(func(
+		sm *snapshot.Manager,
+		ctx context.Context,
+		snapshotID, collectionID int64,
+		name, description string,
+		compactionProtectionSeconds int64,
+		positions []*msgpb.MsgPosition,
+	) (int64, error) {
+		assert.Zero(t, snapshotID)
 		return 0, expectedErr
 	}).Build()
 	defer mockCreateSnapshot.UnPatch()
@@ -129,7 +173,7 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
@@ -180,7 +224,7 @@ func TestDDLCallbacks_DropSnapshotV2AckCallback_Success(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewDropSnapshotMessageBuilderV2().
@@ -226,7 +270,7 @@ func TestDDLCallbacks_DropSnapshotV2AckCallback_DropError(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewDropSnapshotMessageBuilderV2().
@@ -272,7 +316,7 @@ func TestDDLCallbacks_DropSnapshotsByCollectionV2AckCallback_Success(t *testing.
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewDropSnapshotsByCollectionMessageBuilderV2().
 		WithHeader(&message.DropSnapshotsByCollectionMessageHeader{
@@ -312,7 +356,7 @@ func TestDDLCallbacks_DropSnapshotsByCollectionV2AckCallback_Error(t *testing.T)
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewDropSnapshotsByCollectionMessageBuilderV2().
 		WithHeader(&message.DropSnapshotsByCollectionMessageHeader{
@@ -394,7 +438,7 @@ func TestDDLCallbacks_RestoreSnapshotV2AckCallback_Success(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result with pre-allocated jobID
 	broadcastMsg := message.NewRestoreSnapshotMessageBuilderV2().
@@ -448,7 +492,7 @@ func TestDDLCallbacks_RestoreSnapshotV2AckCallback_RestoreDataError(t *testing.T
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewRestoreSnapshotMessageBuilderV2().
@@ -509,7 +553,7 @@ func TestDDLCallbacks_RestoreSnapshotV2AckCallback_External(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewRestoreSnapshotMessageBuilderV2().
 		WithHeader(&message.RestoreSnapshotMessageHeader{

@@ -89,7 +89,7 @@ func newReshardPlanExecutor(
 		plan:          plan,
 		cm:            cm,
 		reshardPolicy: *policy,
-		manifest:      &importv3pb.ReshardManifest{},
+		manifest:      &importv3pb.ReshardManifest{RunId: req.GetRunId()},
 		metrics:       metrics,
 		progress:      progress,
 	}, nil

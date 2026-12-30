@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -240,7 +241,7 @@ func getSegmentJSON(node *QueryNode, collectionID int64) string {
 	return string(ret)
 }
 
-func getLocalStorageMetrics(loader segments.Loader) *metricsinfo.QueryNodeLocalStorageMetrics {
+func getLocalStorageMetrics(loader *segmentload.Loader) *metricsinfo.QueryNodeLocalStorageMetrics {
 	if loader == nil {
 		return nil
 	}
@@ -330,4 +331,36 @@ func getSystemInfoMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest, 
 	metricsinfo.FillDeployMetricsWithEnv(&nodeInfos.SystemInfo)
 
 	return metricsinfo.MarshalComponentInfos(nodeInfos)
+}
+
+// collectPoolStats returns current stats for all goroutine pools.
+// Called by PoolMetricsCollector at Prometheus scrape time (pull model).
+func collectPoolStats() []metrics.PoolStats {
+	type poolRef struct {
+		name string
+		pool interface {
+			Cap() int
+			Running() int
+			Waiting() int
+		}
+	}
+
+	refs := []poolRef{
+		{"SQPool", segments.GetSQPool()},
+		{"ChainPool", segments.GetChainPool()},
+		{"DynamicPool", segments.GetDynamicPool()},
+		{"LoadPool", segmentload.GetLoadPool()},
+		{"MutatePool", segments.GetMutatePool()},
+	}
+
+	stats := make([]metrics.PoolStats, 0, len(refs))
+	for _, r := range refs {
+		stats = append(stats, metrics.PoolStats{
+			Name:    r.name,
+			Cap:     r.pool.Cap(),
+			Running: r.pool.Running(),
+			Waiting: r.pool.Waiting(),
+		})
+	}
+	return stats
 }

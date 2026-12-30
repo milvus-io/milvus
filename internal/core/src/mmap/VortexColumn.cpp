@@ -52,6 +52,8 @@
 #include "milvus-storage/format/vortex/vortex_translater.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/Util.h"
+#include "common/TypesArrow.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 
@@ -78,7 +80,9 @@ ThrowVortexStatus(const arrow::Status& status,
     // audit; changing this fallback alone can misclassify decode IOError.
     // The Vortex bridge also uses IOError for decode failures, so the caller
     // owns the fallback classification instead of mapping IOError globally.
-    if (status.IsOutOfMemory()) {
+    if (milvus_storage::ExtendStatusDetail::UnwrapStatus(status)) {
+        code = storage::ArrowStatusToErrorCode(status);
+    } else if (status.IsOutOfMemory()) {
         code = ErrorCode::MemAllocateFailed;
     } else if (status.IsCancelled()) {
         code = ErrorCode::FollyCancel;
@@ -2681,7 +2685,8 @@ VortexColumn::BuildFileReader(
         group_file.reader_properties,
         std::vector<std::string>{field_name_},
         group_file.footer_reader->file_size(),
-        group_file.footer_reader->footer_size());
+        group_file.footer_reader->footer_size(),
+        column_group_->key_retriever());
     auto status = reader->open();
     if (!status.ok()) {
         ThrowVortexStatus(
@@ -3155,7 +3160,7 @@ VortexColumn::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
                "take offset count must be non-negative, got {}",
                offsets.size);
     if (offsets.size > 0) {
-        AssertInfo(offsets.data != nullptr,
+        AssertInfo(offsets.HasData(),
                    "take offsets are null with count {}",
                    offsets.size);
     }
@@ -3945,6 +3950,7 @@ VortexColumn::ReadArrayLengths(OpContext* ctx,
     const auto target =
         native ? TargetType::ArrayValueView : TargetType::ArrayView;
     std::array<int64_t, 1024> lengths;
+    int64_t out_pos = 0;
     auto emit = [&](const ValueView& values,
                     ValidityView validity,
                     int64_t count) {
@@ -3955,10 +3961,14 @@ VortexColumn::ReadArrayLengths(OpContext* ctx,
                     const auto row = start + i;
                     lengths[i] = !validity || validity[row]
                                      ? int64_t(length_at(views[row]))
-                                     : -1;
+                                     : 0;
                 }
-                consume({lengths.data(), static_cast<size_t>(n)});
+                consume({out_pos,
+                         n,
+                         lengths.data(),
+                         validity ? validity.Subview(start) : ValidityView{}});
                 start += n;
+                out_pos += n;
             }
         };
         if (native)
@@ -3988,7 +3998,7 @@ VortexColumn::ReadArrayLengths(OpContext* ctx,
         }
     } else {
         const auto offsets = std::get<OffsetView>(rows);
-        AssertInfo(offsets.size >= 0 && (!offsets.size || offsets.data),
+        AssertInfo(offsets.size >= 0 && (!offsets.size || offsets.HasData()),
                    "invalid ARRAY length offsets");
         if (!offsets.size)
             return;

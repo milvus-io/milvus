@@ -18,7 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/Chunk.h"
 
 namespace milvus {

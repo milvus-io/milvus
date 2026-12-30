@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "mmap/ColumnGetter.h"
 #include "mmap/VortexColumn.h"
 
 #include <array>
@@ -34,6 +35,8 @@
 #include "arrow/api.h"
 #include "arrow/array/concatenate.h"
 #include "arrow/filesystem/localfs.h"
+#include "arrow/util/base64.h"
+#include "folly/ScopeGuard.h"
 #include "common/ChunkWriter.h"
 #include "common/Common.h"
 #include "common/FieldMeta.h"
@@ -50,7 +53,9 @@
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
+#include "storage/KeyRetriever.h"
 #include "storage/Util.h"
+#include "common/TypesPlanPb.h"
 
 namespace milvus {
 namespace {
@@ -1207,6 +1212,40 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
 
 template <typename T>
 void
+CheckSlicedGetter(VortexColumn& column, DataType type) {
+    const int64_t physical[] = {8, 9, 10, 11, 2, 3, 4, 5};
+    ColumnGetter<T> cached(nullptr, column);
+    const auto first = cached.Get(0);
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(cached.Get(1));
+    const auto second = cached.Get(4);
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(cached.Get(7));
+
+    // Both decoded results must serve new rows without reloading the cells.
+    const int64_t offsets[] = {2, 6};
+    EXPECT_TRUE(column.CellsLoaded(offsets, 2));
+    column.ManualEvictCache();
+    for (const auto row : offsets) {
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+        const auto hit = cached.Get(row);
+        ASSERT_TRUE(hit);
+        EXPECT_EQ(std::string_view(*hit), ExpectedString(type, physical[row]));
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+    }
+    EXPECT_EQ(std::string_view(*first), ExpectedString(type, physical[0]));
+    EXPECT_EQ(std::string_view(*second), ExpectedString(type, physical[4]));
+
+    ColumnGetter<T> transient(nullptr, column, GetterPinPolicy::Transient);
+    const auto saved = transient.GetOwn(4);
+    ASSERT_TRUE(saved);
+    EXPECT_FALSE(transient.GetOwn(1));
+    column.ManualEvictCache();
+    EXPECT_EQ(std::string_view(*saved), ExpectedString(type, physical[4]));
+}
+
+template <typename T>
+void
 CheckCandidateTake(VortexColumn& column,
                    TakePinPolicy policy,
                    std::vector<int64_t> offsets) {
@@ -1438,10 +1477,11 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
         const std::vector<int64_t> offsets{15, 0, 15, 8};
         group->ManualEvictCache();
         const ColumnInterface& logical = column;
-        logical.PrefetchFrom(nullptr, 0, nullptr);
+        auto warmup = ScanOptions::ForData(0, TargetType::None);
+        warmup.prefetch = true;
+        ASSERT_NE(logical.Scan(nullptr, warmup), nullptr);
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), 1));
-        auto getter = logical.OpenGetter<int32_t>(
-            nullptr, ColumnInterface::GetterPinPolicy::Auto);
+        ColumnGetter<int32_t> getter(nullptr, logical, GetterPinPolicy::Auto);
         EXPECT_EQ(getter.GetOwn(15), 150);
         group->ManualEvictCache();
         // Another row from the same file reuses the getter's decoded values.
@@ -1780,20 +1820,19 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     std::vector<int64_t> offsets{0, 15, 16, 17, 31, 16};
 
     {
-        using Policy = ColumnInterface::GetterPinPolicy;
+        using Policy = GetterPinPolicy;
         for (const auto policy : {Policy::Cache, Policy::Transient}) {
-            EXPECT_THROW(int_column.OpenGetter<double>(nullptr, policy),
+            EXPECT_THROW(ColumnGetter<double>(nullptr, int_column, policy),
                          SegcoreError);
         }
-        auto cached = int_column.OpenGetter<int32_t>(nullptr);
+        ColumnGetter<int32_t> cached(nullptr, int_column);
         EXPECT_EQ(cached.Get(17), 170);
         EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
         int_column.ManualEvictCache();
         EXPECT_EQ(cached.GetOwn(16), 160);
         EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
         EXPECT_EQ(cached.Get(1), 10);
-        auto transient =
-            int_column.OpenGetter<int32_t>(nullptr, Policy::Transient);
+        ColumnGetter<int32_t> transient(nullptr, int_column, Policy::Transient);
         EXPECT_THROW(transient.Get(31), SegcoreError);
         EXPECT_EQ(transient.GetOwn(31), 310);
     }
@@ -2760,6 +2799,27 @@ BuildInt64NestedArray(const std::vector<Int64NestedRow>& rows) {
     return array;
 }
 
+// ARRAY lengths in input order; nullopt is a NULL row.
+using ArrayLengths = std::vector<std::optional<int64_t>>;
+
+// Reads lengths and checks that the batches cover the input once, in order.
+ArrayLengths
+CollectArrayLengths(const ColumnInterface& column,
+                    const ColumnInterface::ArrayLengthRows& rows) {
+    ArrayLengths lengths;
+    column.ReadArrayLengths(
+        nullptr, rows, [&](const ColumnInterface::ArrayLengthBatch& batch) {
+            EXPECT_EQ(batch.out_pos, static_cast<int64_t>(lengths.size()));
+            EXPECT_GT(batch.size, 0);
+            for (int64_t i = 0; i < batch.size; ++i) {
+                lengths.push_back(!batch.validity || batch.validity[i]
+                                      ? std::optional<int64_t>(batch.lengths[i])
+                                      : std::nullopt);
+            }
+        });
+    return lengths;
+}
+
 VortexColumn::FileInfo
 WriteSingleColumnVortexFile(const std::filesystem::path& path,
                             int64_t field_id,
@@ -3540,12 +3600,8 @@ TEST(VortexColumnTest, NativeListStructElementOffsets) {
         FieldId(field_id), field_meta, std::to_string(field_id), column_group);
 
     const int32_t selected[]{3, 1, 0, 2, 3};
-    std::vector<int64_t> lengths;
-    column.ReadArrayLengths(
-        nullptr, OffsetView::From(selected, 5), [&](auto batch) {
-            lengths.insert(lengths.end(), batch.begin(), batch.end());
-        });
-    EXPECT_EQ(lengths, (std::vector<int64_t>{3, -1, 2, 0, 3}));
+    EXPECT_EQ(CollectArrayLengths(column, OffsetView::From(selected, 5)),
+              (ArrayLengths{3, std::nullopt, 2, 0, 3}));
 
     auto offsets =
         StructElementOffsetsSealed::BuildFromColumn(column, field_meta, 4);
@@ -3604,6 +3660,80 @@ TEST(VortexColumnTest, ElementNullableStructElementOffsets) {
         EXPECT_EQ(range.first, expected[row].first) << row;
         EXPECT_EQ(range.second, expected[row].second) << row;
     }
+
+    std::filesystem::remove_all(dir);
+}
+
+// Ranges and offsets cross the 8192-row read bound, the 1024-row batch bound
+// and a file bound; validity and positions follow the input rows.
+TEST(VortexColumnTest, ArrayLengthsAcrossReadAndFileBounds) {
+    constexpr int64_t field_id = kNormalizedFieldIdBase + 15;
+    constexpr int64_t first_rows = 8300;
+    constexpr int64_t total = first_rows + 1100;
+    auto properties =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    auto dir =
+        MakeVortexTestDir("milvus_vortex_array_lengths_test", properties);
+    ArrayLengths expected(total);
+    std::vector<Int64ListRow> rows(total);
+    for (int64_t row = 0; row < total; ++row) {
+        if (row % 5 == 3) {
+            continue;
+        }
+        expected[row] = row * 7 % 13;
+        rows[row].emplace();
+        for (int64_t k = 0; k < *expected[row]; ++k) {
+            rows[row]->push_back(k % 3 == 1 ? std::nullopt
+                                            : std::optional<int64_t>(k));
+        }
+    }
+    auto first = WriteSingleColumnVortexFile(
+        dir / "first.vx",
+        field_id,
+        BuildInt64ListArray(
+            std::vector<Int64ListRow>(rows.begin(), rows.begin() + first_rows)),
+        *properties);
+    auto second = WriteSingleColumnVortexFile(
+        dir / "second.vx",
+        field_id,
+        BuildInt64ListArray(
+            std::vector<Int64ListRow>(rows.begin() + first_rows, rows.end())),
+        *properties);
+    auto column_group = MakeColumnGroup(
+        {first, second}, properties, {std::to_string(field_id)});
+    FieldMeta field_meta(FieldName("s[values]"),
+                         FieldId(field_id),
+                         DataType::ARRAY,
+                         DataType::INT64,
+                         true,
+                         true,
+                         std::nullopt);
+    VortexColumn column(
+        FieldId(field_id), field_meta, std::to_string(field_id), column_group);
+    ASSERT_EQ(static_cast<int64_t>(column.NumRows()), total);
+
+    for (const auto& [start, count] : std::vector<std::pair<int64_t, int64_t>>{
+             {0, total}, {100, 8200}, {8191, 2}, {8250, 100}, {total, 0}}) {
+        EXPECT_EQ(CollectArrayLengths(column,
+                                      ColumnInterface::RowRange{start, count}),
+                  ArrayLengths(expected.begin() + start,
+                               expected.begin() + start + count))
+            << "range " << start << "+" << count;
+    }
+
+    std::vector<int64_t> offsets{8299, 3, 8300, 0, total - 1, 8299};
+    for (int64_t row = 7000; row < 9000; ++row) {
+        offsets.push_back(row);
+    }
+    ArrayLengths expected_offsets;
+    for (const auto row : offsets) {
+        expected_offsets.push_back(expected[row]);
+    }
+    EXPECT_EQ(CollectArrayLengths(
+                  column,
+                  OffsetView::From(offsets.data(),
+                                   static_cast<int64_t>(offsets.size()))),
+              expected_offsets);
 
     std::filesystem::remove_all(dir);
 }
@@ -4411,6 +4541,23 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
              {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
             CheckOrderedTake(column, type, policy);
         }
+        if (type == DataType::VARCHAR || type == DataType::JSON) {
+            auto first = file_info;
+            first.start_index = 8;
+            first.end_index = 12;
+            auto second = file_info;
+            second.start_index = 2;
+            second.end_index = 6;
+            const auto name = std::to_string(field_id.get());
+            auto group = MakeColumnGroup({first, second}, properties, {name});
+            VortexColumn sliced(
+                field_id, MakeNullableFieldMeta(field_id, type), name, group);
+            if (type == DataType::VARCHAR) {
+                CheckSlicedGetter<std::string_view>(sliced, type);
+            } else {
+                CheckSlicedGetter<Json>(sliced, type);
+            }
+        }
         if (type == DataType::JSON) {
             auto pinned = column.StringViews(nullptr, 0);
             const auto& [views, validity] = pinned.get();
@@ -4476,6 +4623,258 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+TEST(VortexColumnTest, EncryptedReadWithKeyRetriever) {
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("milvus_vortex_cmek_column_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(dir); });
+
+    const std::string key_16 = "0123456789abcdef";
+    const std::string key_32 = "0123456789abcdef0123456789abcdef";
+    const std::string meta_gcm = "ez1_col1_gcm";
+    const std::string meta_ctr = "ez1_col1_ctr";
+
+    auto make_enc_props = [&](const std::string& key,
+                              const std::string& meta,
+                              const std::string& algorithm) {
+        auto props = MakeProperties();
+        props[PROPERTY_WRITER_ENC_ENABLE] = true;
+        props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key);
+        props[PROPERTY_WRITER_ENC_META] = meta;
+        props[PROPERTY_WRITER_ENC_ALGORITHM] = algorithm;
+        return props;
+    };
+
+    const auto read_props =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto gcm_file =
+        WriteVortexFile((dir / "gcm.vx").string(),
+                        MakeSchema(),
+                        make_enc_props(key_16, meta_gcm, "AES_GCM_V1"),
+                        0);
+    const auto ctr_file =
+        WriteVortexFile((dir / "ctr.vx").string(),
+                        MakeSchema(),
+                        make_enc_props(key_32, meta_ctr, "AES_GCM_CTR_V1"),
+                        16);
+    const auto plain_file = WriteVortexFile(
+        (dir / "plain.vx").string(), MakeSchema(), *read_props, 32);
+
+    auto retriever = [&](const std::string& meta) -> std::string {
+        if (meta == meta_gcm) {
+            return key_16;
+        }
+        if (meta == meta_ctr) {
+            return key_32;
+        }
+        ThrowInfo(ErrorCode::DataFormatBroken, "unexpected key meta {}", meta);
+    };
+
+    const FieldMeta int_meta(FieldName("int_field"),
+                             FieldId(kIntFieldId),
+                             DataType::INT32,
+                             false,
+                             std::nullopt);
+    const FieldMeta str_meta(FieldName("str_field"),
+                             FieldId(kStringFieldId),
+                             DataType::VARCHAR,
+                             false,
+                             std::nullopt);
+    const std::vector<std::string> field_names = {
+        std::to_string(kIntFieldId), std::to_string(kStringFieldId)};
+
+    // Exercise both Memory (AES_GCM_V1 + plaintext mix) and Mmap (AES_GCM_CTR_V1).
+    for (bool use_mmap : {false, true}) {
+        VortexColumnGroup::Options options;
+        options.segment_id = use_mmap ? 202 : 201;
+        options.key_retriever = retriever;
+        if (use_mmap) {
+            options.sparse_file_backing = SparseVortexFileBacking::Mmap;
+            options.mmap_dir_path = (dir / "mmap_cache").string();
+        }
+        const std::vector<VortexColumn::FileInfo> files =
+            use_mmap
+                ? std::vector<VortexColumn::FileInfo>{ctr_file}
+                : std::vector<VortexColumn::FileInfo>{gcm_file, plain_file};
+        auto group = std::make_shared<VortexColumnGroup>(
+            files,
+            read_props,
+            field_names,
+            field_names.size(),
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+            nullptr,
+            options);
+
+        // CanReproject must reject mismatched key_retriever presence.
+        EXPECT_TRUE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
+        auto no_key_options = options;
+        no_key_options.key_retriever = nullptr;
+        EXPECT_FALSE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, no_key_options));
+
+        VortexColumn int_col(
+            FieldId(kIntFieldId), int_meta, std::to_string(kIntFieldId), group);
+        VortexColumn str_col(FieldId(kStringFieldId),
+                             str_meta,
+                             std::to_string(kStringFieldId),
+                             group);
+
+        if (use_mmap) {
+            EXPECT_EQ(CollectIntScanValues(int_col, 0, 4),
+                      (std::vector<int32_t>{160, 170, 180, 190}));
+            EXPECT_EQ(CollectStringScanValues(str_col, 12, 4),
+                      (std::vector<std::string>{"v28", "v29", "v30", "v31"}));
+            auto filter = ColumnInterface::ScanOptions::ForUnary(
+                0, proto::plan::OpType::Equal, StringValue("v25"));
+            EXPECT_EQ(CollectFilteredRowIdPayload(str_col, filter, 16),
+                      (std::vector<int64_t>{9}));
+            const uint32_t offsets[] = {15, 0, 5};
+            auto taken =
+                str_col.Take(nullptr,
+                             ColumnInterface::TakeOptions{
+                                 OffsetView::From(offsets, 3),
+                                 ColumnInterface::TargetType::StringView});
+            ASSERT_NE(taken, nullptr);
+            const auto views = taken->Access<std::string_view>();
+            EXPECT_EQ(*views[0].value, "v31");
+            EXPECT_EQ(*views[1].value, "v16");
+            EXPECT_EQ(*views[2].value, "v21");
+        } else {
+            // Encrypted file [0..16) followed by plaintext file [32..48).
+            EXPECT_EQ(CollectIntScanValues(int_col, 14, 4),
+                      (std::vector<int32_t>{140, 150, 320, 330}));
+            EXPECT_EQ(CollectStringScanValues(str_col, 15, 3),
+                      (std::vector<std::string>{"v15", "v32", "v33"}));
+            auto pinned = str_col.StringViews(nullptr, 0);
+            ASSERT_EQ(pinned.get().first.size(), 16u);
+            EXPECT_EQ(pinned.get().first[3], "v3");
+        }
+    }
+}
+
+TEST(VortexColumnTest, EncryptedReadErrorsAndTransientPropagation) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("milvus_vortex_cmek_err_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(dir); });
+
+    const std::string key_16 = "fedcba9876543210";
+    const std::string wrong_key = "0000000000000000";
+    auto enc_props = MakeProperties();
+    enc_props[PROPERTY_WRITER_ENC_ENABLE] = true;
+    enc_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key_16);
+    enc_props[PROPERTY_WRITER_ENC_META] =
+        storage::EncodeKeyMetadata(2, 2, "edek");
+    enc_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string("AES_GCM_V1");
+
+    const auto read_props =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto enc_file =
+        WriteVortexFile((dir / "enc.vx").string(), MakeSchema(), enc_props, 0);
+    const std::vector<std::string> field_names = {std::to_string(kIntFieldId)};
+
+    // Missing key_retriever must fail.
+    EXPECT_THROW(VortexColumnGroup({enc_file},
+                                   read_props,
+                                   field_names,
+                                   1,
+                                   CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                   nullptr),
+                 SegcoreError);
+
+    // Wrong key must fail.
+    {
+        VortexColumnGroup::Options options;
+        options.key_retriever = [&](const std::string&) { return wrong_key; };
+        EXPECT_THROW(
+            VortexColumnGroup({enc_file},
+                              read_props,
+                              field_names,
+                              1,
+                              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                              nullptr,
+                              options),
+            SegcoreError);
+    }
+
+    // Non-transient KMS/plugin failure via KeyRetriever::GetKey must preserve
+    // StorageError (2044) rather than collapsing to DataFormatBroken (2024).
+    {
+        VortexColumnGroup::Options options;
+        options.key_retriever = [](const std::string& meta) -> std::string {
+            return storage::KeyRetriever().GetKey(meta);
+        };
+        try {
+            VortexColumnGroup({enc_file},
+                              read_props,
+                              field_names,
+                              1,
+                              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                              nullptr,
+                              options);
+            FAIL() << "expected StorageError";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::StorageError);
+        }
+    }
+
+    // Transient KMS failure on footer open must preserve StorageTransientError.
+    {
+        VortexColumnGroup::Options options;
+        options.key_retriever = [](const std::string&) -> std::string {
+            ThrowInfo(ErrorCode::StorageTransientError, "kms temporarily busy");
+        };
+        try {
+            VortexColumnGroup({enc_file},
+                              read_props,
+                              field_names,
+                              1,
+                              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                              nullptr,
+                              options);
+            FAIL() << "expected StorageTransientError";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::StorageTransientError);
+        }
+    }
+
+    // Transient KMS failure on data reader open must preserve
+    // StorageTransientError.
+    {
+        int calls = 0;
+        VortexColumnGroup::Options options;
+        options.key_retriever = [&](const std::string&) -> std::string {
+            if (++calls == 1) {
+                return key_16;
+            }
+            ThrowInfo(ErrorCode::StorageTransientError, "kms read timeout");
+        };
+        auto group = std::make_shared<VortexColumnGroup>(
+            std::vector<VortexColumn::FileInfo>{enc_file},
+            read_props,
+            field_names,
+            1,
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+            nullptr,
+            options);
+        const FieldMeta int_meta(FieldName("int_field"),
+                                 FieldId(kIntFieldId),
+                                 DataType::INT32,
+                                 false,
+                                 std::nullopt);
+        VortexColumn int_col(
+            FieldId(kIntFieldId), int_meta, std::to_string(kIntFieldId), group);
+        try {
+            (void)CollectIntScanValues(int_col, 0, 4);
+            FAIL() << "expected StorageTransientError";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::StorageTransientError);
+        }
+    }
 }
 
 }  // namespace milvus

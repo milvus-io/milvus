@@ -225,6 +225,11 @@ var (
 		Help: "Primary keys added to all-partitions delete effects derived by the primary key index",
 	})
 
+	StreamingNodePKIndexDeleteFilteredKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_delete_filtered_keys_total",
+		Help: "Primary keys filtered out of single-partition delete messages by the primary key index",
+	})
+
 	StreamingNodePKIndexDecideDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
 		Name:    "pkindex_decide_duration_seconds",
 		Help:    "Duration of one primary key index write path decision, lock wait included",
@@ -301,6 +306,22 @@ var (
 		Name: "pkindex_fatal_total",
 		Help: "Primary key index failures that made the WAL unavailable, by error class",
 	}, "class")
+
+	StreamingNodePKIndexManifestRefreshTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_manifest_refresh_total",
+		Help: "Periodic primary key index manifest refresh outcomes on streaming node, by result",
+	}, pkIndexProbeResultLabelName)
+
+	StreamingNodePKIndexManifestRefreshDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_manifest_refresh_duration_seconds",
+		Help:    "Duration of one periodic primary key index manifest refresh pass in seconds",
+		Buckets: handoverDurationBuckets,
+	})
+
+	StreamingNodePKIndexLocalSSTRemovedTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_local_sst_removed_total",
+		Help: "Local obsolete primary key index SST files removed after manifest installation",
+	})
 
 	// WAL WAL metrics
 	WALInfo = newWALGaugeVec(prometheus.GaugeOpts{
@@ -786,6 +807,7 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexMissedWrites)
 	registry.MustRegister(StreamingNodePKIndexProbedKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexCompanionDeleteKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexDeleteFilteredKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexDecideDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexHandoverTotal)
@@ -800,6 +822,9 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexFrozenGenerations)
 	registry.MustRegister(StreamingNodePKIndexActiveBytes)
 	registry.MustRegister(StreamingNodePKIndexFatalTotal)
+	registry.MustRegister(StreamingNodePKIndexManifestRefreshTotal)
+	registry.MustRegister(StreamingNodePKIndexManifestRefreshDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexLocalSSTRemovedTotal)
 
 	registerWAL(registry)
 	RegisterLoggingMetrics(registry)

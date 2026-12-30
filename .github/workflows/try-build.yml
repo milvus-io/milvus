@@ -78,7 +78,7 @@ jobs:
   try-build-cpp:
     name: Try build C++ (${{ github.event.inputs.runner }} / ${{ github.event.inputs.compiler }})
     runs-on: ${{ github.event.inputs.runner }}
-    timeout-minutes: 300
+    timeout-minutes: 360
     env:
       # macOS runners ship CMake 4.x, which rejects recipes declaring
       # cmake_minimum_required < 3.5 (e.g. bzip2/1.0.8). This env var makes
@@ -104,7 +104,9 @@ jobs:
             # milvus C++ needs OpenMP (milvus-common), OpenBLAS, ninja, ccache, pkg-config.
             # llvm@17 is required for the macOS runner-native dispatch: setenv.sh's
             # Darwin auto-detect needs an installed Homebrew LLVM keg to build.
-            brew install libomp ninja openblas ccache pkg-config llvm@17
+            # go is required by make get-proto-deps (`go install protoc-gen-go`);
+            # the macos-26 image does not ship it.
+            brew install libomp ninja openblas ccache pkg-config llvm@17 go
             "$RUNNER_TEMP/conan-venv/bin/python" -m pip install conan==2.33.0 "cmake<4"
           fi
           echo "$RUNNER_TEMP/conan-venv/bin" >> "$GITHUB_PATH"
@@ -174,6 +176,10 @@ jobs:
               wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
               chmod +x /tmp/llvm.sh
               sudo /tmp/llvm.sh "$COMPILER_VERSION"
+              # llvm.sh installs clang/lld/etc but NOT the version-matched OpenMP
+              # runtime. Without it milvus-common's find_package(OpenMP) fails
+              # with "Could NOT find OpenMP_C (missing: OpenMP_C_FLAGS ...)".
+              sudo apt-get install -y "libomp-$COMPILER_VERSION-dev"
               CC="/usr/bin/clang-$COMPILER_VERSION"
               CXX="/usr/bin/clang++-$COMPILER_VERSION"
               ln -sf "$CC"  "$BIN_DIR/clang"
@@ -310,6 +316,16 @@ jobs:
         run: |
           conan profile detect --force \
           && conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 --force
+          # The Jfrog remote can transiently fail authentication or downloads
+          # (e.g. "Server exception 405" from the authenticate endpoint). Bump
+          # the retry knobs beyond conan's defaults so an aborted download
+          # step retries instead of failing the whole build-cpp run.
+          mkdir -p "$(conan config home)"
+          printf '%s\n' \
+            'core.download:retry = 5' \
+            'core.download:retry_wait = 3' \
+            'core.net.http:max_retries = 5' \
+            >> "$(conan config home)/global.conf"
 
       # Install a Conan post_build hook that logs free disk after each dependency
       # builds, so a build (e.g. Debug) that exhausts the ~16 GB runner can be
@@ -342,9 +358,9 @@ jobs:
           LIBCXX: ${{ steps.toolchain.outputs.libcxx }}
         run: |
           set -euo pipefail
-          # 3rdparty_build.sh pins conan 2.25.1; the try-build installs 2.33.0
-          # (first release whose settings know gcc-16/clang-23), so tell the
-          # script to accept it instead of downgrading.
+          # 3rdparty_build.sh pins conan 2.33.0 by default (the first release
+          # whose settings know gcc-16/clang-23); keep the explicit export so
+          # the pin change here is visible alongside the workflow's usage.
           export CONAN_REQUIRED_VERSION=2.33.0
 
           # Building the whole graph (deps + milvus_core) as Debug/RelWithDebInfo

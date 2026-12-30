@@ -60,6 +60,14 @@ class FieldData : public FieldDataImpl<Type, true> {
     }
 };
 
+// Full specialization for Json is defined in common/FieldDataJson.h to avoid
+// pulling simdjson.h into every TU that includes common/FieldData.h.
+// Forward-declaring it here turns any accidental use without FieldDataJson.h
+// into an incomplete-type compile error instead of silently instantiating the
+// primary template.
+template <>
+class FieldData<Json>;
+
 template <>
 class FieldData<std::string> : public FieldDataStringImpl {
  public:
@@ -81,30 +89,6 @@ class FieldData<std::string> : public FieldDataStringImpl {
                        bool nullable,
                        FixedVector<std::string>&& inner_data)
         : FieldDataStringImpl(data_type, nullable, std::move(inner_data)) {
-    }
-};
-
-template <>
-class FieldData<Json> : public FieldDataJsonImpl {
- public:
-    static_assert(IsScalar<std::string> || std::is_same_v<std::string, PkType>);
-    explicit FieldData(DataType data_type,
-                       bool nullable,
-                       int64_t buffered_num_rows = 0)
-        : FieldDataJsonImpl(data_type, nullable, buffered_num_rows) {
-    }
-
-    explicit FieldData(DataType data_type,
-                       bool nullable,
-                       int64_t num_rows,
-                       const std::optional<DefaultValueType>& default_value)
-        : FieldDataJsonImpl(data_type, nullable, num_rows, default_value) {
-    }
-
-    explicit FieldData(DataType data_type,
-                       bool nullable,
-                       FixedVector<Json>&& inner_data)
-        : FieldDataJsonImpl(data_type, nullable, std::move(inner_data)) {
     }
 };
 
@@ -333,6 +317,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
         }
     };
 
+    // Callers hold tell_mutex_.
     void
     resize_field_data(int64_t num_rows, int64_t valid_count) {
         Assert(this->nullable_);
@@ -341,7 +326,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
             this->num_rows_ = num_rows;
             this->valid_data_.resize((num_rows + 7) / 8, 0x00);
         }
-        if (valid_count > this->valid_count_) {
+        if (valid_count > this->StoredVectorRowsLocked()) {
             this->data_.resize(valid_count * this->dim_);
         }
     }
@@ -360,6 +345,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
  public:
     using FieldDataImpl<Type, is_type_entire_row>::FieldDataImpl;
+    using FieldDataImpl<Type, is_type_entire_row>::FillFieldData;
     using FieldDataImpl<Type, is_type_entire_row>::resize_field_data;
 
     void
@@ -379,11 +365,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     DataSize() const override {
-        auto dim = this->dim_;
-        if (this->nullable_) {
-            return sizeof(Type) * this->valid_count_ * dim;
-        }
-        return sizeof(Type) * this->length_ * dim;
+        return sizeof(Type) * get_valid_rows() * this->dim_;
     }
 
     int64_t
@@ -396,10 +378,8 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     get_valid_rows() const override {
-        if (this->nullable_) {
-            return this->valid_count_;
-        }
-        return this->get_num_rows();
+        std::shared_lock lck(this->tell_mutex_);
+        return this->StoredVectorRowsLocked();
     }
 };
 
@@ -425,9 +405,10 @@ class FieldDataSparseVectorImpl
 
     int64_t
     DataSize() const override {
+        std::shared_lock lck(tell_mutex_);
+        const auto count = StoredVectorRowsLocked();
         int64_t data_size = 0;
-        size_t count = nullable_ ? valid_count_ : length_;
-        for (size_t i = 0; i < count; ++i) {
+        for (int64_t i = 0; i < count; ++i) {
             data_size += data_[i].data_byte_size();
         }
         return data_size;
@@ -437,7 +418,7 @@ class FieldDataSparseVectorImpl
     DataSize(ssize_t offset) const override {
         AssertInfo(offset < get_num_rows(),
                    "field data subscript out of range");
-        size_t count = nullable_ ? valid_count_ : length_;
+        const auto count = get_valid_rows();
         AssertInfo(
             offset < count,
             "subscript position don't has valid value offset={}, count={}",

@@ -67,19 +67,25 @@ type ManifestView struct {
 // to CheckpointTimeTick. The first flush of a vchannel creates its manifest.
 type FlushArgs struct {
 	CollectionID       int64
+	IndexID            int64
 	VChannel           string
 	PChannelTerm       int64
 	AddSSTs            []sst.Info
 	CheckpointTimeTick uint64
+	// ResetTimeTick, when non-zero, is the time tick of the latest truncate
+	// reset covered by this flush: the manifest replaces its previous table
+	// set with AddSSTs (which may be empty).
+	ResetTimeTick uint64
 }
 
 // MaxRecoveryManifests is the largest number of refs in one
 // GetRecoveryManifests call.
 const MaxRecoveryManifests = 1000
 
-// VChannelRef names a vchannel for GetRecoveryManifests.
+// VChannelRef names an indexed vchannel for GetRecoveryManifests.
 type VChannelRef struct {
 	CollectionID int64
+	IndexID      int64
 	VChannel     string
 }
 
@@ -99,9 +105,15 @@ type RecoveryManifest struct {
 // fences a flush through the pchannel meta of the streaming coordinator.
 type ManifestReader interface {
 	// GetRecoveryManifests returns the manifest pointer of every vchannel in
-	// refs, in the same order as refs. An item that fails has its own Err. The
-	// caller sends at most MaxRecoveryManifests refs in one call.
+	// refs, in the same order as refs, reading strongly from the meta store.
+	// An item that fails has its own Err. The caller sends at most
+	// MaxRecoveryManifests refs in one call.
 	GetRecoveryManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error)
+	// GetCachedManifests returns the manifest pointer of every vchannel in
+	// refs, allowing the coordinator to serve from its in-memory pointer cache.
+	// Periodic manifest refresh uses it to avoid steady-state etcd read load.
+	// The caller sends at most MaxRecoveryManifests refs in one call.
+	GetCachedManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error)
 	// ReadManifest reads the manifest body at bodyKey, the BodyKey of a
 	// RecoveryManifest. A body that does not exist or does not decode returns
 	// an error marked pkroot.ErrCorrupted.

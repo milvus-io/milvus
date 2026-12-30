@@ -90,7 +90,6 @@ func (h *Handlers) RegisterRoutesTo(router gin.IRouter) {
 	router.POST("/query", wrapHandler(h.handleQuery))
 
 	router.POST("/persist", wrapHandler(h.handleFlush))
-	router.GET("/distance", wrapHandler(h.handleCalcDistance))
 	router.GET("/persist/state", wrapHandler(h.handleGetFlushState))
 	router.GET("/persist/segment-info", wrapHandler(h.handleGetPersistentSegmentInfo))
 	router.GET("/query-segment-info", wrapHandler(h.handleGetQuerySegmentInfo))
@@ -421,22 +420,6 @@ func (h *Handlers) handleFlush(c *gin.Context) (interface{}, error) {
 		return nil, badRequestf(err, "parse body failed")
 	}
 	return h.proxy.Flush(c, &req)
-}
-
-func (h *Handlers) handleCalcDistance(c *gin.Context) (interface{}, error) {
-	wrappedReq := WrappedCalcDistanceRequest{}
-	err := shouldBind(c, &wrappedReq)
-	if err != nil {
-		return nil, badRequestf(err, "parse body failed")
-	}
-
-	req := milvuspb.CalcDistanceRequest{
-		Base:    wrappedReq.Base,
-		Params:  wrappedReq.Params,
-		OpLeft:  wrappedReq.OpLeft.AsPbVectorArray(),
-		OpRight: wrappedReq.OpRight.AsPbVectorArray(),
-	}
-	return h.proxy.CalcDistance(c, &req)
 }
 
 func (h *Handlers) handleGetFlushState(c *gin.Context) (interface{}, error) {

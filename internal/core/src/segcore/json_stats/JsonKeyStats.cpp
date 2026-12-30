@@ -95,6 +95,7 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/StatusToErrorCode.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 
@@ -103,11 +104,11 @@ JsonKeyStats::ShreddingReader::ShreddingReader(
     : column_(std::move(column)), reader_([&]() -> Readers {
           switch (type) {
               case JSONType::STRING:
-                  return column_->OpenGetter<std::string_view>(ctx);
+                  return ColumnGetter<std::string_view>(ctx, *column_);
               case JSONType::BOOL:
-                  return column_->OpenGetter<bool>(ctx);
+                  return ColumnGetter<bool>(ctx, *column_);
               case JSONType::INT64:
-                  return column_->OpenGetter<int64_t>(ctx);
+                  return ColumnGetter<int64_t>(ctx, *column_);
               default:
                   ThrowInfo(ErrorCode::UnexpectedError,
                             "unsupported JSON stats scalar reader type");
@@ -187,8 +188,10 @@ PrefetchCanceled(OpContext* ctx) {
 void
 PrefetchStatsColumn(OpContext* ctx,
                     const std::shared_ptr<ColumnInterface>& column) {
-    if (!PrefetchCanceled(ctx)) {
-        column->PrefetchFrom(ctx, 0, nullptr);
+    if (!PrefetchCanceled(ctx) && column->NumRows() != 0) {
+        auto options = ScanOptions::ForData(0, TargetType::None);
+        options.prefetch = true;
+        column->Scan(ctx, options);
     }
 }
 
@@ -387,7 +390,7 @@ ReadJsonStatsParquetMetadata(
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     storage::ThrowIfCancelled(token, "prepare JSON stats footer");
-    storage::LoadAdmissionLease metadata_lease;
+    cachinglayer::LoadAdmissionLease metadata_lease;
     if (use_async) {
         metadata_lease =
             co_await storage::AcquireMetadataLoadSlotAsync(priority, token);
@@ -1775,7 +1778,7 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
                 ctx->cancellation_token);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, ctx, priority), read()));
+            storage::ResolveLoadExecutor({}, ctx), read()));
     } else {
         content.resize(rcm_->Size(remote_path));
         rcm_->Read(remote_path, content.data(), content.size());
@@ -2049,7 +2052,7 @@ JsonKeyStats::LoadShreddingMeta(
             co_return std::move(result).value();
         };
         metadata = folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, ctx, priority), inspect()));
+            storage::ResolveLoadExecutor({}, ctx), inspect()));
     } else {
         auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         metadata.resize(files.size());
@@ -2120,8 +2123,7 @@ JsonKeyStats::LoadShreddingMeta(
         };
         if (*file_manager_context_.use_async_load) {
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, ctx, priority),
-                read_layout()));
+                storage::ResolveLoadExecutor({}, ctx), read_layout()));
         } else {
             folly::coro::blockingWait(read_layout());
         }
@@ -2215,9 +2217,6 @@ JsonKeyStats::LoadColumnGroup(
 
     const auto& mmap_config =
         storage::MmapManager::GetInstance().GetMmapConfig();
-    const auto writeback_mode = mmap_config.GetMmapWriteback()
-                                    ? MmapChunkWritebackMode::FdatasyncOnFinish
-                                    : MmapChunkWritebackMode::Disabled;
 
     auto column_group = std::make_shared<milvus_storage::api::ColumnGroup>();
     column_group->columns = column_names;
@@ -2301,7 +2300,6 @@ JsonKeyStats::LoadColumnGroup(
             /*fallback_bytes_per_row=*/0,
             shard_,
             /*column_size_estimate=*/std::nullopt,
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load);
 
         const auto chunked_column_group =
@@ -2420,7 +2418,6 @@ JsonKeyStats::LoadColumnGroup(
             /*fallback_bytes_per_row=*/0,
             shard_,
             /*column_size_estimate=*/size_estimate,
-            /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load);
 
         const auto chunked_column_group =

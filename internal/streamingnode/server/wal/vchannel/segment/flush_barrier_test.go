@@ -25,6 +25,38 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
+func TestFlushBarrierEnsureGrowingSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name, channel string
+		tick          uint64
+		delayed       bool
+	}{
+		{"before", "v1", 99, false},
+		{"at", "v1", 100, false},
+		{"after", "v1", 101, true},
+		{"other", "v2", 101, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &moduleapi.FlushBarrier{}
+			b.BlockAfter("v1", 1, 100)
+			s := newObserveTestSegment(0)
+			s.vchannel = tc.channel
+			s.runtime.FlushBarrier = b
+			s.lifecycle = &testSegmentLifecycle{}
+			task := s.newEnsureGrowingSegmentTaskLocked(tc.tick)
+			if tc.delayed {
+				require.ErrorIs(t, task.Execute(t.Context()), nodescheduler.ErrDelay)
+				require.False(t, task.Done())
+				require.Len(t, s.pendingTasks, 1)
+				b.Release("v1", 1)
+			}
+			require.NoError(t, task.Execute(t.Context()))
+			require.True(t, task.Done())
+			require.Empty(t, s.pendingTasks)
+		})
+	}
+}
+
 func TestFlushBarrierL1PackAndFinalCommit(t *testing.T) {
 	b := &moduleapi.FlushBarrier{}
 	b.BlockAfter("v1", 1, 100)

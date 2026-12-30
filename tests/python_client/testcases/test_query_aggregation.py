@@ -1575,6 +1575,8 @@ class TestQueryAggregationIndependentV2(TestMilvusClientV2Base):
         outputs = [
             "c1",
             "count(d)",
+            "sum(d)",
+            "avg(d)",
             "avg(i)",
             "var_pop(d)",
             "var_samp(d)",
@@ -1586,9 +1588,9 @@ class TestQueryAggregationIndependentV2(TestMilvusClientV2Base):
             client, collection_name, group_by_fields=["c1"], output_fields=outputs, consistency_level="Strong"
         )
         expected = {
-            "a": [3, base + 12.0, 2 / 3, 1.0, (2 / 3) ** 0.5, 1.0, 80.0],
-            "b": [1, 7.0, 0.0, None, 0.0, None, 0.0],
-            "c": [0, 9.0, None, None, None, None, 0.0],
+            "a": [3, 6.0, 2.0, base + 12.0, 2 / 3, 1.0, (2 / 3) ** 0.5, 1.0, 80.0],
+            "b": [1, 5.0, 5.0, 7.0, 0.0, None, 0.0, None, 0.0],
+            "c": [0, None, None, 9.0, None, None, None, None, 0.0],
         }
         assert sorted(r["c1"] for r in results) == sorted(expected)
         for r in results:

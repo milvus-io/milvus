@@ -42,7 +42,11 @@ func TestSplitRetrieveResult(t *testing.T) {
 	result.AllRetrieveCount = 3
 	result.HasMoreResult = true
 
-	chunks, err := SplitRetrieveResult(result, queryChunkBytes(t, result, 2))
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, queryChunkBytes(t, result, 2), func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
@@ -74,14 +78,14 @@ func TestQueryStreamComputedColumnValidation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			invalid := proto.Clone(valid).(*internalpb.RetrieveResults)
 			mutate(invalid)
-			_, err := SplitRetrieveResult(invalid, 1)
+			err := SplitRetrieveResult(invalid, 1, func(*internalpb.RetrieveResults) error { return nil })
 			require.Error(t, err)
 			// Reject malformed columns even on a row that would lose timestamp deduplication.
 			invalid.FieldsData = append(invalid.FieldsData, makeTimestampField([]int64{1}))
 			winner := proto.Clone(valid).(*internalpb.RetrieveResults)
 			winner.FieldsData = append(winner.FieldsData, makeTimestampField([]int64{10}))
 			child := &queryTestStream{recv: []queryTestRecv{{chunk: winner}, {chunk: invalid}}}
-			stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{child}, 1)
+			stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{child}, 1)
 			require.NoError(t, err)
 			_, err = stream.Recv()
 			require.Error(t, err)
@@ -105,7 +109,7 @@ func TestQueryStreamComputedColumnValidation(t *testing.T) {
 					first, second = second, first
 				}
 				second.Ids.GetIntId().Data[0] = 2
-				stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil,
+				stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil,
 					[]ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: second}}}}, 1)
 				require.NoError(t, err)
 				_, err = stream.Recv()
@@ -136,7 +140,11 @@ func TestQueryStreamPreservesNullableFields(t *testing.T) {
 			}},
 		},
 	)
-	chunks, err := SplitRetrieveResult(result, 1)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 3)
 	for i, chunk := range chunks {
@@ -147,7 +155,7 @@ func TestQueryStreamPreservesNullableFields(t *testing.T) {
 	for _, chunk := range chunks {
 		child.recv = append(child.recv, queryTestRecv{chunk: chunk})
 	}
-	stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{child}, 1<<20)
+	stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{child}, 1<<20)
 	require.NoError(t, err)
 	merged, err := stream.Recv()
 	require.NoError(t, err)
@@ -162,7 +170,11 @@ func TestSplitRetrieveResultAcceptsUnitThatCrossesThreshold(t *testing.T) {
 	result := newQueryTestChunk([]int64{1, 2, 3}, []int64{10, 20, 30})
 	chunkBytes := queryChunkBytes(t, result, 2) - 1
 
-	chunks, err := SplitRetrieveResult(result, chunkBytes)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	require.Equal(t, []int64{1, 2}, queryTestIDs(chunks[0]))
@@ -183,7 +195,11 @@ func TestSplitRetrieveResultEmitsOversizedUnitAlone(t *testing.T) {
 	chunkBytes := firstUnitBytes + 1
 	require.Greater(t, largeUnitBytes, chunkBytes)
 
-	chunks, err := SplitRetrieveResult(result, chunkBytes)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	require.Equal(t, []int64{1}, queryTestIDs(chunks[0]))
@@ -195,7 +211,11 @@ func TestSplitRetrieveResultWithGroupedUnits(t *testing.T) {
 	result.ReqID = 100
 	result.AllRetrieveCount = 6
 
-	chunks, err := SplitRetrieveResult(result, queryChunkBytes(t, result, 2))
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, queryChunkBytes(t, result, 2), func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
@@ -213,7 +233,11 @@ func TestSplitRetrieveResultOversizedUnitAfterEmptyPayload(t *testing.T) {
 	result := &internalpb.RetrieveResults{
 		Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
 	}
-	chunks, err := SplitRetrieveResult(result, 1)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	for i, chunk := range chunks {
@@ -225,7 +249,11 @@ func TestSplitRetrieveResultIncludesElementIndexBytes(t *testing.T) {
 	result := makeElementLevelResult([]int64{1, 2}, []int64{10, 20}, [][]int32{{0}, {1, 2, 3, 4, 5, 6, 7, 8}})
 	const expectedBytes = 8 + 8 + 4 // int64 PK, int64 timestamp, one int32 index.
 	require.Equal(t, expectedBytes, queryChunkBytes(t, result, 1))
-	chunks, err := SplitRetrieveResult(result, expectedBytes+1)
+	var chunks []*internalpb.RetrieveResults
+	err := SplitRetrieveResult(result, expectedBytes+1, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	for i, chunk := range chunks {
@@ -235,6 +263,150 @@ func TestSplitRetrieveResultIncludesElementIndexBytes(t *testing.T) {
 	}
 }
 
+func TestSplitRetrieveResultReusesSingleChunk(t *testing.T) {
+	for _, shape := range []string{"plain", "nullable", "grouped", "elements", "string_pk", "computed", "empty"} {
+		t.Run(shape, func(t *testing.T) {
+			var result *internalpb.RetrieveResults
+			switch shape {
+			case "plain":
+				result = newQueryTestChunk([]int64{1, 2, 3}, []int64{10, 20, 30})
+			case "nullable":
+				result = newQueryTestChunk([]int64{1, 2, 3}, []int64{10, 20, 30})
+				result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
+					Type: schemapb.DataType_FloatVector, FieldId: 200,
+					Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+						Dim: 2, ValidData: []bool{true, false, true},
+						Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}}},
+					}},
+				})
+			case "grouped":
+				result = newGroupQueryTestChunk([]int64{1, 2, 3}, []int64{10, 20, 30})
+			case "elements":
+				result = makeElementLevelResult([]int64{1, 2}, []int64{10, 20}, [][]int32{{0}, {1, 2}})
+			case "string_pk":
+				result = &internalpb.RetrieveResults{
+					Status: merr.Success(),
+					Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b"}}}},
+					FieldsData: []*schemapb.FieldData{{
+						Type: schemapb.DataType_Int64, FieldId: 101,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}},
+						}},
+					}},
+				}
+			case "computed":
+				result = newQueryTestChunk([]int64{1, 2}, []int64{10, 20})
+				comp := proto.Clone(result.FieldsData[0]).(*schemapb.FieldData)
+				comp.FieldName = "score"
+				result.ComputedResults = []*schemapb.FieldData{comp}
+			case "empty":
+				result = &internalpb.RetrieveResults{
+					Status:           merr.Success(),
+					Ids:              &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
+					AllRetrieveCount: 0,
+				}
+			}
+			result.ReqID = 42
+			result.AllRetrieveCount = 5
+			result.HasMoreResult = true
+			result.MvccTimestamp = 99
+			result.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 123}
+			before := proto.Clone(result)
+
+			var chunks []*internalpb.RetrieveResults
+			err := SplitRetrieveResult(result, 256*1024, func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Len(t, chunks, 1)
+			require.Same(t, result, chunks[0])
+			require.True(t, proto.Equal(before, result))
+		})
+	}
+}
+
+func TestSplitRetrieveResultSingleChunkThreshold(t *testing.T) {
+	result := newQueryTestChunk([]int64{1, 2, 3}, []int64{10, 20, 30})
+	firstBytes := queryChunkBytes(t, result, 1)
+	allBytes := queryChunkBytes(t, result, 3)
+	for _, tc := range []struct {
+		name       string
+		input      *internalpb.RetrieveResults
+		chunkBytes int
+		wantChunks int
+	}{
+		{"below", result, allBytes + 1, 1},
+		{"exact", result, allBytes, 1},
+		{"crossed_by_last_unit", result, allBytes - 1, 1},
+		{"multiple", result, firstBytes, 3},
+		{"oversized_unit", newQueryTestChunk([]int64{1}, []int64{10}), 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chunks []*internalpb.RetrieveResults
+			err := SplitRetrieveResult(tc.input, tc.chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Len(t, chunks, tc.wantChunks)
+			if tc.wantChunks == 1 {
+				require.Same(t, tc.input, chunks[0])
+			} else {
+				for i, chunk := range chunks {
+					require.NotSame(t, tc.input, chunk)
+					require.Equal(t, []int64{int64(i + 1)}, queryTestIDs(chunk))
+				}
+			}
+		})
+	}
+}
+
+func TestSplitRetrieveResultSingleChunkStillValidates(t *testing.T) {
+	t.Run("non_ok_status", func(t *testing.T) {
+		result := newQueryTestChunk([]int64{1}, []int64{10})
+		result.Status = merr.Status(merr.WrapErrServiceInternalMsg("failed"))
+		emitted := 0
+		err := SplitRetrieveResult(result, 256*1024, func(*internalpb.RetrieveResults) error {
+			emitted++
+			return nil
+		})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Zero(t, emitted)
+	})
+	t.Run("missing_element_indices", func(t *testing.T) {
+		result := newQueryTestChunk([]int64{1, 2}, []int64{10, 20})
+		result.ElementLevel = true
+		emitted := 0
+		err := SplitRetrieveResult(result, 256*1024, func(*internalpb.RetrieveResults) error {
+			emitted++
+			return nil
+		})
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Zero(t, emitted)
+	})
+	t.Run("nil_callback", func(t *testing.T) {
+		err := SplitRetrieveResult(newQueryTestChunk([]int64{1}, []int64{10}), 256*1024, nil)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
+}
+
+func TestSplitRetrieveResultStopsOnSendError(t *testing.T) {
+	result := newQueryTestChunk([]int64{1, 2, 3}, []int64{10, 20, 30})
+	sendErr := errors.New("stream canceled")
+	emitted := 0
+	err := SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+		emitted++
+		if emitted == 1 {
+			require.Equal(t, []int64{1}, queryTestIDs(chunk))
+			return sendErr
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, sendErr)
+	require.Equal(t, 1, emitted)
+}
+
 func TestOrderedReduceStreamElementFilter(t *testing.T) {
 	for _, chunkBytes := range []int{1, 1 << 20} {
 		left := makeElementLevelResult([]int64{1, 3}, []int64{10, 10}, [][]int32{{0, 2, 4}, {1}})
@@ -242,7 +414,11 @@ func TestOrderedReduceStreamElementFilter(t *testing.T) {
 		children := make([]ReduceStream, 0, 2)
 		for _, input := range []*internalpb.RetrieveResults{left, right} {
 			input.Status = merr.Success()
-			chunks, err := SplitRetrieveResult(input, 1)
+			var chunks []*internalpb.RetrieveResults
+			err := SplitRetrieveResult(input, 1, func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			child := &queryTestStream{}
 			for _, chunk := range chunks {
@@ -250,7 +426,7 @@ func TestOrderedReduceStreamElementFilter(t *testing.T) {
 			}
 			children = append(children, child)
 		}
-		stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 4}, nil, children, chunkBytes)
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 4}, nil, children, chunkBytes)
 		require.NoError(t, err)
 		var results []*internalpb.RetrieveResults
 		for {
@@ -267,7 +443,8 @@ func TestOrderedReduceStreamElementFilter(t *testing.T) {
 		for _, chunk := range results {
 			ids = append(ids, queryTestIDs(chunk)...)
 		}
-		require.Equal(t, []int64{1, 2, 3, 4}, ids)
+		// PK 1 (3 elements) + PK 2 (2 elements) = 5 elements satisfies Limit=4.
+		require.Equal(t, []int64{1, 2}, ids)
 		got, err := queryutil.NewSortAndCheckPKPageOperator(0, nil, 3, 1).Run(context.Background(), nil, results)
 		require.NoError(t, err)
 		batch, err := queryutil.NewSortAndCheckPKPageOperator(0, nil, 3, 1).Run(context.Background(), nil, []*internalpb.RetrieveResults{left, right})
@@ -286,7 +463,7 @@ func TestOrderedReduceStreamValidatesElementChunks(t *testing.T) {
 		} else {
 			chunk.ElementIndices = nil
 		}
-		stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 10}, nil, children, 1)
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 10}, nil, children, 1)
 		require.NoError(t, err)
 		_, err = stream.Recv()
 		require.ErrorContains(t, err, "element")
@@ -297,7 +474,7 @@ func TestOrderedReduceStreamValidatesElementChunks(t *testing.T) {
 func TestOrderedReduceStreamEmptyElementResult(t *testing.T) {
 	input := makeElementLevelResult(nil, nil, nil)
 	input.Status, input.HasMoreResult = merr.Success(), true
-	stream, err := NewReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{
+	stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{
 		&queryTestStream{recv: []queryTestRecv{{chunk: input}}},
 	}, 1)
 	require.NoError(t, err)
@@ -320,7 +497,8 @@ func TestOrderedReduceStreamMergesChildChunks(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{2, 4, 6}, []int64{20, 40, 60})},
 	}}
 	stream, err := NewReduceStream(
-		&internalpb.RetrieveRequest{IsIterator: true, Limit: 5},
+		t.Context(),
+		&internalpb.RetrieveRequest{IsIterator: true, Limit: 6},
 		nil,
 		[]ReduceStream{childA, childB},
 		queryChunkBytes(t, newQueryTestChunk([]int64{1, 2}, []int64{10, 20}), 2),
@@ -348,14 +526,14 @@ func TestOrderedReduceStreamMergesChildChunks(t *testing.T) {
 
 func TestOrderedReduceStreamUnlimitedQuery(t *testing.T) {
 	req := &internalpb.RetrieveRequest{Limit: typeutil.Unlimited}
-	stream, err := NewReduceStream(req, nil, nil, 1)
+	stream, err := NewReduceStream(t.Context(), req, nil, nil, 1)
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 	require.NoError(t, stream.Close())
 
 	req.OrderByFields = []*planpb.OrderByField{{FieldId: 101}}
-	_, err = NewReduceStream(req, nil, nil, 1)
+	_, err = NewReduceStream(t.Context(), req, nil, nil, 1)
 	require.Error(t, err)
 }
 
@@ -364,6 +542,7 @@ func TestOrderedReduceStreamAcceptsBoundedOrdinaryQuery(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{1, 2}, []int64{10, 20})},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{Limit: 2},
 		nil,
 		[]ReduceStream{child},
@@ -384,6 +563,7 @@ func TestOrderedReduceStreamMergesByOrderByField(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{3, 1}, []int64{20, 40})},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{
 			Limit: 4,
 			OrderByFields: []*planpb.OrderByField{
@@ -418,6 +598,7 @@ func TestOrderedReduceStreamDefersOversizedUnitToNextChunk(t *testing.T) {
 	require.Greater(t, largeUnitBytes, chunkBytes)
 
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{IsIterator: true, Limit: 2},
 		nil,
 		[]ReduceStream{child},
@@ -436,6 +617,7 @@ func TestOrderedReduceStreamRejectsDuplicatePK(t *testing.T) {
 	childA := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1}, []int64{10})}}}
 	childB := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1}, []int64{20})}}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{IsIterator: true, Limit: 2},
 		nil,
 		[]ReduceStream{childA, childB},
@@ -481,7 +663,7 @@ func TestUnOrderedReduceStreamGlobalPartials(t *testing.T) {
 				wantErr = merr.ErrServiceInternal
 				child.recv = append(child.recv, queryTestRecv{chunk: payload([]int64{1, 2})})
 			}
-			stream, err := NewReduceStream(request, schema, []ReduceStream{child}, 1)
+			stream, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{child}, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, stream.Close()) })
 			chunk, err := stream.Recv()
@@ -517,6 +699,7 @@ func TestUnOrderedReduceStreamMergesGroupedChunks(t *testing.T) {
 		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
 	}}
 	stream, err := NewReduceStream(
+		t.Context(),
 		&internalpb.RetrieveRequest{
 			Limit:           1, // All group contributions must be merged before Proxy applies LIMIT.
 			GroupByFieldIds: []int64{100},
@@ -574,7 +757,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 			children := make([]ReduceStream, 0, 3)
 			if test.emptyShard {
 				for range 2 {
-					shard, err := NewReduceStream(request, schema, nil, 1)
+					shard, err := NewReduceStream(t.Context(), request, schema, nil, 1)
 					require.NoError(t, err)
 					children = append(children, shard)
 				}
@@ -589,11 +772,15 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 				payload.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 101}
 				payload.HasMoreResult = true
 				payload.MvccTimestamp = 20
-				chunks, err := SplitRetrieveResult(payload, 1)
+				var chunks []*internalpb.RetrieveResults
+				err = SplitRetrieveResult(payload, 1, func(chunk *internalpb.RetrieveResults) error {
+					chunks = append(chunks, chunk)
+					return nil
+				})
 				require.NoError(t, err)
 				require.Len(t, chunks, 1)
 				worker := &queryTestStream{recv: []queryTestRecv{{chunk: chunks[0]}}}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				children = append(children, shard)
 				expectedCount, expectedBytes, expectedCost, expectedMVCC = 3, 11, 101, 20
@@ -605,7 +792,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 				payload.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 202}
 				payload.MvccTimestamp = 30
 				worker := &queryTestStream{recv: []queryTestRecv{{chunk: payload}}}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				children = append(children, shard)
 				expectedCount += 2
@@ -613,7 +800,7 @@ func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 				expectedCost += 202
 				expectedMVCC = 30
 			}
-			root, err := NewReduceStream(request, schema, children, 1)
+			root, err := NewReduceStream(t.Context(), request, schema, children, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, root.Close()) })
 			result, err := root.Recv()
@@ -683,21 +870,23 @@ func TestUnOrderedReduceStreamPartialContracts(t *testing.T) {
 			for _, chunks := range inputs {
 				worker := &queryTestStream{}
 				for _, chunk := range chunks {
-					split, err := SplitRetrieveResult(chunk, 1)
-					require.NoError(t, err)
-					for _, part := range split {
+					err := SplitRetrieveResult(chunk, 1, func(part *internalpb.RetrieveResults) error {
 						worker.recv = append(worker.recv, queryTestRecv{chunk: part})
-					}
+						return nil
+					})
+					require.NoError(t, err)
 				}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				shards = append(shards, shard)
 			}
-			root, err := NewReduceStream(request, schema, shards, 1)
+			root, err := NewReduceStream(t.Context(), request, schema, shards, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, root.Close()) })
 			seen := map[int64]bool{}
 			var count int64
+			mapping, err := agg.NewAggregationFieldMap([]string{"avg(value)"}, nil, []agg.LogicalAggregate{agg.NewAvgAggregate(101, "avg(value)")})
+			require.NoError(t, err)
 			for {
 				chunk, err := root.Recv()
 				if errors.Is(err, io.EOF) {
@@ -723,8 +912,9 @@ func TestUnOrderedReduceStreamPartialContracts(t *testing.T) {
 					require.Equal(t, []int64{want}, field.GetScalars().GetLongData().GetData())
 				}
 				if test.average {
-					average, err := agg.ComputeAvgFromSumAndCount(field, chunk.FieldsData[2])
+					fields, err := mapping.Finalize(chunk.FieldsData[1:3])
 					require.NoError(t, err)
+					average := fields[0]
 					switch group {
 					case 7:
 						require.Equal(t, []float64{18}, average.GetScalars().GetDoubleData().GetData())
@@ -774,11 +964,15 @@ func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
 	}
 	for _, groupBy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "global", true: "grouped"}[groupBy], func(t *testing.T) {
-			request := &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{
-				{Op: planpb.AggregateOp_mean, FieldId: 101},
-				{Op: planpb.AggregateOp_count, FieldId: 101},
-				{Op: planpb.AggregateOp_m2, FieldId: 101},
-			}}
+			count, err := agg.NewAggregate("count", 101, "count(value)", schemapb.DataType_Double)
+			require.NoError(t, err)
+			variance, err := agg.NewAggregate("var_pop", 101, "var_pop(value)", schemapb.DataType_Double)
+			require.NoError(t, err)
+			ops := []agg.LogicalAggregate{count, variance}
+			plan, err := agg.CompileAggregationPlan(ops)
+			require.NoError(t, err)
+			require.Len(t, plan.Physical, 3)
+			request := &internalpb.RetrieveRequest{Aggregates: plan.Physical}
 			// Values: group 7 holds 1, 2 on shard 0 and 3, 4 on shard 1, group 8
 			// holds 10, and group 9 has no values. The global query sees 1 to 4.
 			inputs := [][]*internalpb.RetrieveResults{
@@ -798,21 +992,23 @@ func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
 			for _, chunks := range inputs {
 				worker := &queryTestStream{}
 				for _, chunk := range chunks {
-					split, err := SplitRetrieveResult(chunk, 1)
-					require.NoError(t, err)
-					for _, part := range split {
+					err := SplitRetrieveResult(chunk, 1, func(part *internalpb.RetrieveResults) error {
 						worker.recv = append(worker.recv, queryTestRecv{chunk: part})
-					}
+						return nil
+					})
+					require.NoError(t, err)
 				}
-				shard, err := NewReduceStream(request, schema, []ReduceStream{worker}, 1)
+				shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
 				require.NoError(t, err)
 				shards = append(shards, shard)
 			}
-			root, err := NewReduceStream(request, schema, shards, 1)
+			root, err := NewReduceStream(t.Context(), request, schema, shards, 1)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, root.Close()) })
 			got := map[int64]float64{}
 			nulls := 0
+			mapping, err := plan.FieldMap([]string{"var_pop(value)", "count(value)"}, nil)
+			require.NoError(t, err)
 			for {
 				chunk, err := root.Recv()
 				if errors.Is(err, io.EOF) {
@@ -820,12 +1016,15 @@ func TestUnOrderedReduceStreamMergesVarianceState(t *testing.T) {
 				}
 				require.NoError(t, err)
 				cols := chunk.GetFieldsData()
-				varPop, err := agg.ComputeVarianceFromCountAndM2("var_pop", cols[len(cols)-2], cols[len(cols)-1])
+				fields, err := mapping.Finalize(cols[len(cols)-3:])
 				require.NoError(t, err)
+				varPop := fields[0]
 				group := int64(0)
 				if groupBy {
 					group = cols[0].GetScalars().GetLongData().GetData()[0]
 				}
+				wantCount := map[int64]int64{0: 4, 7: 4, 8: 1, 9: 0}
+				require.Equal(t, []int64{wantCount[group]}, fields[1].GetScalars().GetLongData().GetData())
 				if !typeutil.GetFieldDataValidData(varPop)[0] {
 					nulls++
 					continue
@@ -856,7 +1055,7 @@ func TestUnOrderedReduceStreamRejectsMalformedPartials(t *testing.T) {
 				typeutil.SetFieldDataValidData(payload.FieldsData[1], []bool{true, false})
 			}
 			child := &queryTestStream{recv: []queryTestRecv{{chunk: payload}}}
-			stream, err := NewReduceStream(request, schema, []ReduceStream{child}, 64)
+			stream, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{child}, 64)
 			require.NoError(t, err)
 			chunk, err := stream.Recv()
 			require.Nil(t, chunk)
@@ -988,4 +1187,257 @@ func (s *queryTestStream) closeCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closeCalls
+}
+
+func TestGroupedAggregationStreamCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	child := &queryTestStream{recv: []queryTestRecv{{chunk: newGroupQueryTestChunk([]int64{1}, []int64{2})}}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	req := &internalpb.RetrieveRequest{GroupByFieldIds: []int64{100}, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}}}
+	stream, err := NewShardReduceStream(ctx, req, schema, []ReduceStream{child}, 1024)
+	require.NoError(t, err)
+	cancel()
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, stream.Close())
+	require.Equal(t, 1, child.closeCount())
+}
+
+func TestSplitRetrieveResultRangeSlicesBounded(t *testing.T) {
+	ids := []string{"pk-0", "pk-1", "pk-2"}
+	strs := []string{"alpha", "beta", "gamma"}
+	jsons := [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}
+	elems := []*internalpb.ElementIndices{{Indices: []int32{0}}, {Indices: []int32{1}}, {Indices: []int32{2}}}
+	result := &internalpb.RetrieveResults{
+		Status:         merr.Success(),
+		ElementLevel:   true,
+		Ids:            &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+		ElementIndices: elems,
+		FieldsData: []*schemapb.FieldData{
+			{
+				Type: schemapb.DataType_VarChar, FieldId: 101,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: strs}},
+				}},
+			},
+			{
+				Type: schemapb.DataType_JSON, FieldId: 102,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: jsons}},
+				}},
+			},
+			{
+				// Nullable all-null field with omitted backing Data slice must not panic.
+				Type: schemapb.DataType_VarChar, FieldId: 103,
+				ValidData: []bool{false, false, false},
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{}},
+				}},
+			},
+		},
+	}
+
+	var gotIDs, gotStrs []string
+	var gotJSONs [][]byte
+	chunkIndex := 0
+	err := SplitRetrieveResult(result, 1, func(chunk *internalpb.RetrieveResults) error {
+		// Bounded 3-index sub-slice: cap equals len so chunks cannot clobber neighbors.
+		require.Equal(t, len(chunk.GetIds().GetStrId().GetData()), cap(chunk.GetIds().GetStrId().GetData()))
+		gotIDs = append(gotIDs, chunk.GetIds().GetStrId().GetData()...)
+		gotStrs = append(gotStrs, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
+		gotJSONs = append(gotJSONs, chunk.GetFieldsData()[1].GetScalars().GetJsonData().GetData()...)
+		chunkIndex++
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3, chunkIndex)
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
+	require.Equal(t, []string{"alpha", "beta", "gamma"}, gotStrs)
+	require.Equal(t, [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}, gotJSONs)
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, ids)
+	require.Equal(t, []string{"alpha", "beta", "gamma"}, strs)
+	require.Equal(t, [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}, jsons)
+	require.Len(t, elems, 3)
+}
+
+func TestOrderedReduceStreamPlainQueryLimitAndDuplicatePKInvariance(t *testing.T) {
+	// Duplicate PK=2 on the LIMIT=2 boundary must fail across both small and large chunkBytes.
+	for _, chunkBytes := range []int{1, 1 << 20} {
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{
+			&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1, 2}, []int64{10, 20})}}},
+			&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 3}, []int64{20, 30})}}},
+		}, chunkBytes)
+		require.NoError(t, err)
+		var gotErr error
+		for {
+			_, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			if recvErr != nil {
+				gotErr = recvErr
+				break
+			}
+		}
+		require.ErrorIs(t, gotErr, merr.ErrDataIntegrity, "chunkBytes=%d", chunkBytes)
+		require.NoError(t, stream.Close())
+	}
+
+	// Duplicate PK=3 beyond LIMIT=2 must succeed identically across small and large chunkBytes.
+	for _, chunkBytes := range []int{1, 1 << 20} {
+		childA := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1, 3}, []int64{10, 30})}}}
+		childB := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 3}, []int64{20, 30})}}}
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{childA, childB}, chunkBytes)
+		require.NoError(t, err)
+		var got []int64
+		for {
+			chunk, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			require.NoError(t, recvErr, "chunkBytes=%d", chunkBytes)
+			got = append(got, queryTestIDs(chunk)...)
+		}
+		require.Equal(t, []int64{1, 2}, got, "chunkBytes=%d", chunkBytes)
+		require.Equal(t, 1, childA.closeCount())
+		require.Equal(t, 1, childB.closeCount())
+	}
+
+	// Unlimited plain Query still scans past row 2 and rejects duplicate PK=3.
+	unlimited, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: typeutil.Unlimited}, nil, []ReduceStream{
+		&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1, 3}, []int64{10, 30})}}},
+		&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 3}, []int64{20, 30})}}},
+	}, 1)
+	require.NoError(t, err)
+	var unlimitedErr error
+	for {
+		_, recvErr := unlimited.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			unlimitedErr = recvErr
+			break
+		}
+	}
+	require.ErrorIs(t, unlimitedErr, merr.ErrDataIntegrity)
+	require.NoError(t, unlimited.Close())
+}
+
+func TestSplitRetrieveResultValidatesBoundsAndCompactNullableCursor(t *testing.T) {
+	t.Run("rejects_truncated_vector_before_emitting_chunk0", func(t *testing.T) {
+		buf := make([]float32, 2, 8) // len=2 (< 2 rows * dim=2), cap=8
+		buf[0], buf[1] = 1, 2
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 101,
+				Type:    schemapb.DataType_FloatVector,
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim:  2,
+					Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: buf}},
+				}},
+			}},
+		}
+		for _, chunkBytes := range []int{1, 1 << 20} {
+			emitted := 0
+			err := SplitRetrieveResult(res, chunkBytes, func(*internalpb.RetrieveResults) error {
+				emitted++
+				return nil
+			})
+			require.Error(t, err, "chunkBytes=%d", chunkBytes)
+			require.Zero(t, emitted, "chunkBytes=%d must fail before emitting chunk 0", chunkBytes)
+		}
+	})
+
+	t.Run("rejects_short_valid_data_before_emitting_chunk0", func(t *testing.T) {
+		valid := make([]bool, 1, 4)
+		valid[0] = true
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   101,
+				Type:      schemapb.DataType_Int64,
+				ValidData: valid,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}},
+				}},
+			}},
+		}
+		emitted := 0
+		err := SplitRetrieveResult(res, 1, func(*internalpb.RetrieveResults) error {
+			emitted++
+			return nil
+		})
+		require.Error(t, err)
+		require.Zero(t, emitted)
+	})
+
+	t.Run("compact_nullable_vector_sequential_chunks_match_rows", func(t *testing.T) {
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   101,
+				Type:      schemapb.DataType_FloatVector,
+				ValidData: []bool{true, false, true, false, true},
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim: 2,
+					Data: &schemapb.VectorField_FloatVector{
+						FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4, 5, 6}},
+					},
+				}},
+			}},
+		}
+		var chunks []*internalpb.RetrieveResults
+		err := SplitRetrieveResult(res, 1, func(chunk *internalpb.RetrieveResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 5)
+		wantValid := [][]bool{{true}, {false}, {true}, {false}, {true}}
+		wantData := [][]float32{{1, 2}, {}, {3, 4}, {}, {5, 6}}
+		for i, chunk := range chunks {
+			fd := chunk.GetFieldsData()[0]
+			require.Equal(t, wantValid[i], fd.GetValidData())
+			require.Equal(t, wantData[i], fd.GetVectors().GetFloatVector().GetData())
+		}
+	})
+
+	t.Run("copy_chunks_decouples_in_process_backing_arrays", func(t *testing.T) {
+		ids := []string{"pk-0", "pk-1", "pk-2"}
+		vals := []string{"alpha", "beta", "gamma"}
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+			FieldsData: []*schemapb.FieldData{{
+				Type: schemapb.DataType_VarChar, FieldId: 101,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+				}},
+			}},
+		}
+		var chunks []*internalpb.RetrieveResults
+		err := splitRetrieveResult(res, 1, true, func(chunk *internalpb.RetrieveResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 3)
+		// Mutating the source backing arrays must not affect copied chunks,
+		// proving Chunk 0..2 own independent backing slices and do not pin res.
+		ids[0], ids[1], ids[2] = "x", "y", "z"
+		vals[0], vals[1], vals[2] = "x", "y", "z"
+		require.Equal(t, []string{"pk-0"}, chunks[0].GetIds().GetStrId().GetData())
+		require.Equal(t, []string{"alpha"}, chunks[0].GetFieldsData()[0].GetScalars().GetStringData().GetData())
+		require.Equal(t, []string{"pk-2"}, chunks[2].GetIds().GetStrId().GetData())
+		require.Equal(t, []string{"gamma"}, chunks[2].GetFieldsData()[0].GetScalars().GetStringData().GetData())
+	})
 }

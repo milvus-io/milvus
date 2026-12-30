@@ -16,8 +16,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -490,9 +490,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                     continue;
                 }
                 cell.chunk = access_cell_(cell.source_cell_id);
-                AssertInfo(cell.chunk != nullptr,
-                           "raw take pinned null cell {}",
-                           cell.source_cell_id);
+                ValidateChunk(cell.source_cell_id, cell.chunk);
             }
         }
     }
@@ -591,8 +589,9 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
             output.resize(Size());
             visit_values(
                 [&](int64_t index, Chunk* chunk, size_t chunk_offset, bool) {
-                    output[index] = *static_cast<const T*>(
-                        static_cast<const void*>(chunk->ValueAt(chunk_offset)));
+                    std::memcpy(&output[index],
+                                chunk->ValueAt(chunk_offset),
+                                sizeof(T));
                 });
         };
 
@@ -867,17 +866,35 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         std::vector<int64_t> positions;
     };
 
+    // Take resolves offsets from metadata before the physical chunk is pinned.
+    void
+    ValidateChunk(const int64_t cell_id, const Chunk* chunk) const {
+        AssertInfo(chunk != nullptr, "raw take pinned null cell {}", cell_id);
+        if (target_type_ == TargetType::StringView ||
+            target_type_ == TargetType::Json) {
+            AssertInfo(dynamic_cast<const StringChunk*>(chunk),
+                       "raw take expected a string chunk");
+        }
+        const auto expected = planner_->CellRows(cell_id);
+        const auto actual = chunk->RowNums();
+        if (actual != expected) {
+            ThrowInfo(
+                ErrorCode::DataFormatBroken,
+                "raw take cell {} row count mismatch, metadata {}, chunk {}",
+                cell_id,
+                expected,
+                actual);
+        }
+    }
+
     // Keep Cell-switch setup off the per-row resolver's stack frame.
     FOLLY_NOINLINE Chunk*
     LoadCell(int64_t cell_id) const {
-        Chunk* chunk;
-        {
-            ResetBorrowedPin();
-            auto next = access_cell_(cell_id);
-            chunk = next.get();
-            current_pin_.emplace(std::move(next));
-        }
-        AssertInfo(chunk != nullptr, "raw take pinned null cell {}", cell_id);
+        ResetBorrowedPin();
+        auto next = access_cell_(cell_id);
+        auto* const chunk = next.get();
+        ValidateChunk(cell_id, chunk);
+        current_pin_.emplace(std::move(next));
         current_cell_id_ = cell_id;
         current_chunk_ = chunk;
         return chunk;
@@ -1014,7 +1031,7 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
     }
 
     void
-    ResetBorrowedPin() const {
+    ResetBorrowedPin() const noexcept override {
         current_pin_.reset();
         current_cell_id_ = -1;
         current_chunk_ = nullptr;
@@ -1061,178 +1078,33 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
 
 }  // namespace detail
 
-template <typename Factory>
-void
-ChunkStorage::DispatchGetter(OpContext* ctx,
-                             AnyGetter getter,
-                             Factory&& make) const {
-    auto locate = [this, ctx, first = int64_t{0}, end = int64_t{-1}](
-                      int64_t row) mutable {
-        if (end < 0) {
-            Prepare(ctx);
-            first = num_chunks() ? GetNumRowsUntilChunk(0) : 0;
-            end = NumRows();
-        }
-        AssertInfo(row >= first && row < end,
-                   "getter row {} is outside the column",
-                   row);
-        return GetChunkIDByOffset(row);
-    };
-    std::visit(
-        [&](auto* typed) {
-            using T = typename std::remove_pointer_t<decltype(typed)>::Value;
-            constexpr auto target = TargetTypeOf<T>();
-            const auto type = GetDefaultScanDataType();
-            AssertInfo(type && CanReadAsTargetType(*type, target),
-                       "unsupported getter target {}",
-                       static_cast<int>(target));
-            *typed = make.template operator()<T>(locate);
-        },
-        getter);
+ColumnInterface::ChunkReadMode
+ChunkStorage::GetChunkReadMode(TargetType target) const {
+    const auto type = GetDefaultScanDataType();
+    AssertInfo(type && CanReadAsTargetType(*type, target),
+               "unsupported scalar target {}",
+               static_cast<int>(target));
+    return ChunkReadMode::Block;
 }
 
-void
-ChunkStorage::InitGetter(OpContext* ctx,
-                         GetterPinPolicy policy,
-                         AnyGetter getter) const {
-    DispatchGetter(ctx, getter, [this, ctx, policy]<typename T>(auto locate) {
-        if (policy == GetterPinPolicy::Transient) {
-            return Getter<T>(std::in_place_index<1>, [this, ctx](int64_t row) {
-                auto take =
-                    Take(ctx, {OffsetView::From(&row, 1), TargetTypeOf<T>()});
-                AssertInfo(take && take->Size() == 1, "incomplete getter Take");
-                return OwnGetterValue<T>(take->template Get<T>(0).value);
-            });
-        }
-        const auto decode = [this, ctx](int64_t start, int64_t rows) {
-            std::vector<int64_t> offsets(rows);
-            std::iota(offsets.begin(), offsets.end(), start);
-            auto take = Take(
-                ctx,
-                {OffsetView::From(offsets.data(), rows), TargetTypeOf<T>()});
-            AssertInfo(take && take->Size() == rows, "incomplete getter Take");
-            return take->GetOwn();
-        };
-        const auto read = [](const OwnedTakeData& data,
-                             size_t i) -> std::optional<T> {
-            AssertInfo(i < static_cast<size_t>(data.size),
-                       "getter row outside decoded data");
-            if (data.validity && !data.validity[i]) {
-                return std::nullopt;
-            }
-            const auto& value = data.values.data_as<T>()[i];
-            if constexpr (std::is_same_v<T, Json>) {
-                // Borrow the padded bytes, don't copy an owning Json.
-                return Json(static_cast<std::string_view>(value));
-            } else {
-                return value;
-            }
-        };
-        return Getter<T>(std::in_place_index<0>,
-                         [this,
-                          locate,
-                          decode,
-                          read,
-                          chunks = std::unordered_map<size_t, OwnedTakeData>{}](
-                             int64_t row) mutable {
-                             const auto [id, local] = locate(row);
-                             auto it = chunks.find(id);
-                             if (it == chunks.end()) {
-                                 const auto start = GetNumRowsUntilChunk(id);
-                                 auto data = decode(start, chunk_row_nums(id));
-                                 it = chunks.emplace(id, std::move(data)).first;
-                             }
-                             return read(it->second, local);
-                         });
-    });
+ColumnInterface::ChunkReadMode
+RawColumnBase::GetChunkReadMode(TargetType target) const {
+    ChunkStorage::GetChunkReadMode(target);
+    return IsFixedWidthTargetType(target) ? ChunkReadMode::SingleRow
+                                          : ChunkReadMode::Block;
 }
 
-void
-RawColumnBase::InitGetter(OpContext* ctx,
-                          GetterPinPolicy policy,
-                          AnyGetter getter) const {
-    DispatchGetter(ctx, getter, [this, ctx, policy]<typename T>(auto locate) {
-        constexpr bool borrowed =
-            std::is_same_v<T, Json> || std::is_same_v<T, std::string_view>;
-        using ReadChunk =
-            std::conditional_t<borrowed, const StringChunk, Chunk>;
-        const auto pin_chunk = [this, ctx](size_t id) {
-            auto pin = GetChunk(ctx, id);
-            if constexpr (borrowed) {
-                // Keep the checked pointer and its original pin in one cache entry.
-                return std::move(pin).transform<ReadChunk*>(
-                    [](const Chunk* chunk) {
-                        const auto* strings =
-                            dynamic_cast<const StringChunk*>(chunk);
-                        AssertInfo(strings, "getter expected a string chunk");
-                        return strings;
-                    });
-            } else {
-                return pin;
-            }
-        };
-        const auto read = [](const ReadChunk* chunk,
-                             size_t i) -> std::optional<T> {
-            AssertInfo(chunk && i < static_cast<size_t>(chunk->RowNums()),
-                       "getter row outside pinned data");
-            if (!chunk->isValid(i)) {
-                return std::nullopt;
-            }
-            if constexpr (borrowed) {
-                return T((*chunk)[i]);
-            } else {
-                T value;
-                std::memcpy(&value, chunk->ValueAt(i), sizeof(value));
-                return value;
-            }
-        };
-        if (policy == GetterPinPolicy::Transient ||
-            (policy == GetterPinPolicy::Auto && !borrowed)) {
-            if constexpr (borrowed) {
-                return Getter<T>(
-                    std::in_place_index<1>,
-                    [locate, pin_chunk, read](int64_t row) mutable {
-                        const auto [id, local] = locate(row);
-                        auto pin = pin_chunk(id);
-                        return OwnGetterValue<T>(read(pin.get(), local));
-                    });
-            } else {
-                auto read_scalar =
-                    [this, ctx, locate](
-                        int64_t row) mutable -> std::optional<T> {
-                    const auto [id, local] = locate(row);
-                    auto pin = Span(ctx, id);
-                    const milvus::Span<T> span(pin.get());
-                    AssertInfo(local < static_cast<size_t>(span.row_count()),
-                               "getter row outside span");
-                    if (!span.is_valid(local)) {
-                        return std::nullopt;
-                    }
-                    return span[local];
-                };
-                // A scalar copy can outlive its temporary pin even for Get().
-                return policy == GetterPinPolicy::Transient
-                           ? Getter<T>(std::in_place_index<1>,
-                                       std::move(read_scalar))
-                           : Getter<T>(std::in_place_index<0>,
-                                       std::move(read_scalar));
-            }
-        }
-        return Getter<T>(
-            std::in_place_index<0>,
-            [locate,
-             pin_chunk,
-             read,
-             pins = std::unordered_map<size_t, PinWrapper<ReadChunk*>>{}](
-                int64_t row) mutable {
-                const auto [id, local] = locate(row);
-                auto it = pins.find(id);
-                if (it == pins.end()) {
-                    it = pins.emplace(id, pin_chunk(id)).first;
-                }
-                return read(it->second.get(), local);
-            });
-    });
+ColumnInterface::RowRange
+ChunkStorage::GetChunkRowRange(OpContext* ctx, int64_t row) const {
+    Prepare(ctx);
+    AssertInfo(
+        num_chunks() > 0 && row >= GetNumRowsUntilChunk(0) && row < NumRows(),
+        "row {} is outside the column",
+        row);
+    const auto [id, local] = GetChunkIDByOffset(row);
+    // Keep each Raw range within one Cell. Switching Cells in a CurrentCell
+    // Take releases the pin that protects previously borrowed views.
+    return {row - static_cast<int64_t>(local), chunk_row_nums(id)};
 }
 
 RawColumnBase::TakeResultPtr
@@ -1249,7 +1121,7 @@ RawColumnBase::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
     AssertInfo(options.offsets.size >= 0,
                "take offset count must be non-negative, got {}",
                options.offsets.size);
-    AssertInfo(options.offsets.size == 0 || options.offsets.data != nullptr,
+    AssertInfo(options.offsets.size == 0 || options.offsets.HasData(),
                "take offsets are null with count {}",
                options.offsets.size);
     AssertInfo(options.candidate_mask == nullptr ||

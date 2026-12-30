@@ -5,17 +5,33 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+type knowhereStageKey struct {
+	indexType string
+	stage     string
+}
+
+type knowhereParamSnapshot struct {
+	epoch   uint64
+	byStage map[knowhereStageKey]map[string]string
+}
+
 type knowhereConfig struct {
 	Enable     ParamItem  `refreshable:"true"`
 	IndexParam ParamGroup `refreshable:"true"`
+
+	cache    atomic.Pointer[knowhereParamSnapshot]
+	reloadMu sync.Mutex
 }
 
 const (
@@ -73,18 +89,89 @@ func (p *knowhereConfig) init(base *BaseTable) {
 	p.Enable.Init(base.mgr)
 }
 
-func (p *knowhereConfig) getIndexParam(indexType string, stage string) map[string]string {
-	matchedParam := make(map[string]string)
-
-	params := p.IndexParam.GetValue()
-	prefix := indexType + "." + stage + "."
-
+func buildKnowhereStageParamsMap(params map[string]string) map[knowhereStageKey]map[string]string {
+	if len(params) == 0 {
+		return nil
+	}
+	byStage := make(map[knowhereStageKey]map[string]string)
 	for k, v := range params {
-		if strings.HasPrefix(k, prefix) {
-			matchedParam[strings.TrimPrefix(k, prefix)] = v
+		idxDot := strings.IndexByte(k, '.')
+		if idxDot <= 0 || idxDot+1 >= len(k) {
+			continue
 		}
+		rest := k[idxDot+1:]
+		stageDot := strings.IndexByte(rest, '.')
+		if stageDot <= 0 || stageDot+1 >= len(rest) {
+			continue
+		}
+		sk := knowhereStageKey{
+			indexType: k[:idxDot],
+			stage:     rest[:stageDot],
+		}
+		paramKey := rest[stageDot+1:]
+		m := byStage[sk]
+		if m == nil {
+			m = make(map[string]string)
+			byStage[sk] = m
+		}
+		m[paramKey] = v
+	}
+	return byStage
+}
+
+func (p *knowhereConfig) reloadSnapshot(mgr *config.Manager) *knowhereParamSnapshot {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+
+	epoch := mgr.CacheEpoch()
+	if snap := p.cache.Load(); snap != nil && snap.epoch == epoch {
+		return snap
 	}
 
+	snap := &knowhereParamSnapshot{
+		epoch:   epoch,
+		byStage: buildKnowhereStageParamsMap(p.IndexParam.GetValue()),
+	}
+	// Only publish if no concurrent config change invalidated this read mid-flight.
+	if mgr.CacheEpoch() == epoch {
+		p.cache.Store(snap)
+	}
+	return snap
+}
+
+func (p *knowhereConfig) getIndexParamReadOnly(indexType string, stage string) map[string]string {
+	if p.IndexParam.GetFunc != nil {
+		params := p.IndexParam.GetValue()
+		prefix := indexType + "." + stage + "."
+		var matched map[string]string
+		for k, v := range params {
+			if strings.HasPrefix(k, prefix) {
+				if matched == nil {
+					matched = make(map[string]string)
+				}
+				matched[strings.TrimPrefix(k, prefix)] = v
+			}
+		}
+		return matched
+	}
+	mgr := p.IndexParam.manager
+	if mgr == nil {
+		return nil
+	}
+	epoch := mgr.CacheEpoch()
+	snap := p.cache.Load()
+	if snap == nil || snap.epoch != epoch {
+		snap = p.reloadSnapshot(mgr)
+	}
+	return snap.byStage[knowhereStageKey{indexType: indexType, stage: stage}]
+}
+
+func (p *knowhereConfig) getIndexParam(indexType string, stage string) map[string]string {
+	src := p.getIndexParamReadOnly(indexType, stage)
+	matchedParam := make(map[string]string, len(src))
+	for k, v := range src {
+		matchedParam[k] = v
+	}
 	return matchedParam
 }
 
@@ -108,7 +195,7 @@ func (p *knowhereConfig) GetRuntimeParameter(stage string) (map[string]string, e
 }
 
 func (p *knowhereConfig) UpdateIndexParams(indexType string, stage string, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
-	defaultParams := p.getIndexParam(indexType, stage)
+	defaultParams := p.getIndexParamReadOnly(indexType, stage)
 
 	for key, val := range defaultParams {
 		if GetKeyFromSlice(indexParams, key) == "" {
@@ -122,7 +209,7 @@ func (p *knowhereConfig) UpdateIndexParams(indexType string, stage string, index
 
 	overrideIndexType := GetKeyFromSlice(indexParams, OverrideIndexTypeKey)
 	if overrideIndexType != "" {
-		overrideIndexParams := p.getIndexParam(overrideIndexType, stage)
+		overrideIndexParams := p.getIndexParamReadOnly(overrideIndexType, stage)
 		mlog.Info(context.TODO(), "override index params", mlog.String("overrideIndexType", overrideIndexType), mlog.Any("overrideIndexParams", overrideIndexParams))
 		for key, val := range overrideIndexParams {
 			indexParams = append(indexParams,
@@ -145,7 +232,7 @@ func (p *knowhereConfig) UpdateIndexParams(indexType string, stage string, index
 }
 
 func (p *knowhereConfig) MergeIndexParams(indexType string, stage string, indexParam map[string]string) (map[string]string, error) {
-	defaultParams := p.getIndexParam(indexType, stage)
+	defaultParams := p.getIndexParamReadOnly(indexType, stage)
 
 	for key, val := range defaultParams {
 		_, existed := indexParam[key]
@@ -158,11 +245,11 @@ func (p *knowhereConfig) MergeIndexParams(indexType string, stage string, indexP
 }
 
 func (p *knowhereConfig) HasIndexParams(indexType, stage string) bool {
-	return len(p.getIndexParam(indexType, stage)) > 0
+	return len(p.getIndexParamReadOnly(indexType, stage)) > 0
 }
 
 func (p *knowhereConfig) MergeIndexParamsJSON(indexType, stage string, params map[string]any) error {
-	defaultParams := p.getIndexParam(indexType, stage)
+	defaultParams := p.getIndexParamReadOnly(indexType, stage)
 	if len(defaultParams) == 0 {
 		return nil
 	}

@@ -39,7 +39,7 @@ func TestRequestedFieldIDsUsesAcceptedSchema(t *testing.T) {
 			Fields: []*schemapb.FieldData{{FieldName: "value"}, {FieldName: "vector"}},
 		}}},
 	}
-	s := new(rawDataSuite)
+	s := new(RawDataSuite)
 	s.SetT(t)
 	s.bindRawDataFieldIDs(schema, data)
 	require.Equal(t, int64(105), data[0].GetFieldId())
@@ -47,6 +47,6 @@ func TestRequestedFieldIDsUsesAcceptedSchema(t *testing.T) {
 	require.Equal(t, int64(111), data[2].GetFieldId())
 	require.Equal(t, int64(113), data[2].GetStructArrays().GetFields()[0].GetFieldId())
 	require.Equal(t, int64(117), data[2].GetStructArrays().GetFields()[1].GetFieldId())
-	require.Equal(t, []int64{105, 113, 117, 109}, requestedFieldIDs(schema, []string{"pk", "items", "$meta"}))
+	require.Equal(t, []int64{105, 113, 117, 109}, RequestedFieldIDs(schema, []string{"pk", "items", "$meta"}))
 	require.True(t, proto.Equal(original, schema), "resolving load fields must not renumber the accepted schema")
 }

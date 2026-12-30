@@ -39,7 +39,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestRebaseObjectPath(t *testing.T) {
@@ -756,6 +758,39 @@ func TestRebaseSelfContainedBareS3LocationWithFullURIManifestRefs(t *testing.T) 
 	require.Equal(t, "new-root/files/insert_log/100/1/10/1", segment.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
 }
 
+func TestRebaseSelfContainedV3TextAndJSONStatPaths(t *testing.T) {
+	segment := &datapb.SegmentDescription{
+		SegmentId:      10,
+		StorageVersion: storageV3,
+		ManifestPath:   storagev2.MarshalManifestPath("old-root/files/insert_log/100/1/10", 3),
+		TextIndexFiles: map[int64]*datapb.TextIndexStats{
+			101: {FieldID: 101, Files: []string{
+				"old-root/files/insert_log/100/1/10/_stats/text_index.101/0",
+				"manifest-owned/text",
+				"bare_index.v3",
+			}},
+		},
+		JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{
+			102: {FieldID: 102, Files: []string{"inverted_index_0"}},
+		},
+	}
+	err := RebaseSelfContainedSnapshotSegments(
+		[]*datapb.SegmentDescription{segment},
+		"old-root",
+		"new-root",
+		"old-root/snapshots/100/metadata/1.json",
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"new-root/files/insert_log/100/1/10/_stats/text_index.101/0",
+		"manifest-owned/text",
+		"bare_index.v3",
+	}, segment.GetTextIndexFiles()[101].GetFiles())
+	require.Equal(t, []string{"inverted_index_0"}, segment.GetJsonKeyIndexFiles()[102].GetFiles())
+	require.Equal(t, storagev2.MarshalManifestPath("new-root/files/insert_log/100/1/10", 3), segment.GetManifestPath())
+	require.NoError(t, RewriteTextIndexPaths(nil, func(src, _ string) (string, error) { return src, nil }))
+}
+
 func TestSnapshotFileRefCollectorJSONStatsClassification(t *testing.T) {
 	c := NewSnapshotFileRefCollector(false)
 	c.AddLegacySegment(&datapb.SegmentDescription{
@@ -800,6 +835,54 @@ func TestFilterJSONFlatIndexFiles(t *testing.T) {
 	require.Len(t, filtered[0].GetIndexFiles(), 2)
 	require.Equal(t, []int64{1002, 1004}, remaining)
 	require.Equal(t, []int64{1001, 1003}, retired)
+}
+
+func TestSelectManifestIndexFiles_InlineAndSummary(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, DataType: schemapb.DataType_JSON},
+		{FieldID: 102, DataType: schemapb.DataType_FloatVector},
+	}}
+	definition := &indexpb.IndexInfo{
+		IndexID: 2, FieldID: 102, IndexName: "captured",
+		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "AUTOINDEX"}},
+		TypeParams:  []*commonpb.KeyValuePair{{Key: "dim", Value: "4"}},
+	}
+	live := LiveSnapshotIndexes(schema, []*indexpb.IndexInfo{
+		nil,
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+		{IndexID: 99, FieldID: 999, IndexName: "missing_field"},
+		definition,
+	})
+	require.Equal(t, map[int64]*indexpb.IndexInfo{2: definition}, live)
+	segment := &datapb.SegmentDescription{SegmentId: 10, PartitionId: 1}
+	manifest := storagev2.MarshalManifestPath("root/segment", 1)
+	entry := storagev2.ManifestIndexInfo{
+		IndexID: 2, FieldID: 102, BuildID: 42, IndexVersion: 1, IndexType: "FLAT", IndexName: "native",
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		Path:                  "root/segment/_index/42/1", IndexFileKeys: []string{"idx"},
+	}
+	entries := []storagev2.ManifestIndexInfo{{IndexID: 1}, {IndexID: 3, BuildID: 99}, entry}
+	files, err := SelectManifestIndexFiles("root", manifest, 100, segment, entries, live, nil)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, "captured", files[0].IndexName)
+	require.Equal(t, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}, {Key: "dim", Value: "4"}}, files[0].IndexParams)
+	require.Equal(t, "AUTOINDEX", definition.IndexParams[0].Value)
+
+	badField, badPath := entry, entry
+	badField.FieldID = 103
+	badPath.Path = "root/other/_index/42/1"
+	for _, invalid := range [][]storagev2.ManifestIndexInfo{{badField}, {entry, entry}, {badPath}} {
+		files, err := SelectManifestIndexFiles("root", manifest, 100, segment, invalid, live, nil)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Nil(t, files)
+	}
+
+	files, err = SelectManifestIndexFiles("root", manifest, 100, segment, entries, live, typeutil.NewUniqueSet())
+	require.NoError(t, err)
+	require.Empty(t, files)
+	_, err = SelectManifestIndexFiles("root", manifest, 100, segment, entries, live, typeutil.NewUniqueSet(99))
+	require.ErrorIs(t, err, merr.ErrDataIntegrity, "a selected build must have a definition")
 }
 
 func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
@@ -959,4 +1042,49 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 	wrapped := ManifestEntryToSegment(SegmentToManifestEntry(segment))
 	assert.True(t, proto.Equal(stats, wrapped.GetStats()))
 	assert.Nil(t, ManifestEntryToSegment(corruptEntry).GetStats())
+}
+
+func TestInlineV3SegmentMetaPreservesAndValidatesStats(t *testing.T) {
+	stats := &datapb.Statistics{
+		InsertBinlogSize:   1024,
+		StatsBinlogSize:    256,
+		DeltaBinlogSize:    128,
+		DeleteNumRows:      5,
+		InsertBinlogCount:  2,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{100, 200},
+		NullCounts:         map[int64]int64{101: 3},
+		Formats:            []string{"parquet"},
+	}
+	seg := &datapb.SegmentDescription{
+		SegmentId:        7101,
+		PartitionId:      10,
+		SegmentLevel:     datapb.SegmentLevel_L1,
+		ChannelName:      "ch0",
+		NumOfRows:        100,
+		StorageVersion:   3,
+		ManifestPath:     `{"base_path":"files/insert_log/100/10/7101","ver":2}`,
+		ManifestHasIndex: proto.Bool(true),
+		Stats:            stats,
+	}
+	meta := InlineV3SegmentMeta(seg, map[string]int32{"ch0": 0})
+	require.True(t, proto.Equal(stats, meta.GetStats()))
+
+	rebuilt, err := ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+		SegmentId:   7101,
+		Manifest:    seg.GetManifestPath(),
+		SegmentMeta: meta,
+	}, []string{"ch0"})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(stats, rebuilt.GetStats()))
+
+	// Reject negative counters at inline reconstruction boundary.
+	badMeta := proto.Clone(meta).(*datapb.SnapshotSegmentMeta)
+	badMeta.Stats.InsertBinlogSize = -1
+	_, err = ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+		SegmentId:   7101,
+		Manifest:    seg.GetManifestPath(),
+		SegmentMeta: badMeta,
+	}, []string{"ch0"})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

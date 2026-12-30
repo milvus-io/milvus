@@ -132,7 +132,7 @@ func observeVChannelDelete(t *testing.T, module *VChannelRecoveryModule, vchanne
 
 func TestPressureRequestRoutesToSelectedVChannel(t *testing.T) {
 	view := &segment.SegmentView{}
-	l0 := &l0materializer.WALMaterializer{}
+	l0 := &l0materializer.L0Materializer{}
 	module := &VChannelRecoveryModule{segments: map[int64]*segment.SegmentView{1: view}, l0Materializer: l0}
 	m := &PChannelRecoveryManager{modules: typeutil.NewConcurrentMap[string, *VChannelRecoveryModule]()}
 	m.modules.Insert("v1", module)
@@ -144,7 +144,7 @@ func TestPressureRequestRoutesToSelectedVChannel(t *testing.T) {
 		return true
 	}).Build()
 	defer p1.UnPatch()
-	p2 := mockey.Mock((*l0materializer.WALMaterializer).RequestPersistThroughUnderPressure).To(func(s *l0materializer.WALMaterializer, tt uint64) {
+	p2 := mockey.Mock((*l0materializer.L0Materializer).PromoteThrough).To(func(s *l0materializer.L0Materializer, tt uint64) {
 		require.Same(t, l0, s)
 		require.Equal(t, uint64(100), tt)
 		deletes++

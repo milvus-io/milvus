@@ -58,7 +58,7 @@ type workerReduceStream[T any] struct {
 	reduce.ReduceStream[T]
 	node         qviews.WorkNode
 	shardID      qviews.ShardID
-	onFirstChunk func(T) // Adds attempt-local Search filter metadata exactly once.
+	onFirstChunk func(T) error // Adds attempt-local Search metadata exactly once.
 }
 
 func (s *workerReduceStream[T]) Recv() (T, error) {
@@ -67,7 +67,7 @@ func (s *workerReduceStream[T]) Recv() (T, error) {
 		return chunk, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
 	}
 	if err == nil && s.onFirstChunk != nil {
-		s.onFirstChunk(chunk)
+		err = s.onFirstChunk(chunk)
 		s.onFirstChunk = nil
 	}
 	return chunk, err
@@ -242,31 +242,28 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 				return nil
 			}
 		}
-		var stage twoStageSearch
+		var stage searchOptimization
 		return &shardBranchAttempt{
 			beforeDispatch: func(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
-				stage = twoStageSearch{}
-				return s.prepareTwoStageSearch(ctx, response, shardID, channelCount, &stage)
+				return s.prepareSearchOptimization(ctx, response, shardID, channelCount, &stage, nil)
 			},
 			dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
 				resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-					ExecutionOptions: stage.options,
-					LegacyReq:        legacySearchRequestForNode(plan, node),
-					SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-					SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-					ShardId:          shardID.IntoProto(),
-					Version:          plan.Version,
-					Mvcc:             plan.GetMvcc(),
+					ExecutionOptions:    stage.options,
+					SubExecutionOptions: stage.subOptions,
+					LegacyReq:           legacySearchRequestForNode(plan, node),
+					SegmentSelection:    qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
+					SubSelections:       qviews.WorkNodeSelection(plan, node).GetSubSelections(),
+					ShardId:             shardID.IntoProto(),
+					Version:             plan.Version,
+					Mvcc:                plan.GetMvcc(),
 				})
 				if err != nil {
 					return err
 				}
-				if collectUsage && merr.Ok(resp.GetLegacyResults().GetStatus()) {
-					if err := stage.mergeReadUsage(node, resp.GetLegacyResults()); err != nil {
-						return err
-					}
+				if err := stage.merge(node, resp, collectUsage); err != nil {
+					return err
 				}
-				stage.mergeFeatures(node, resp)
 				return add(shardID, resp)
 			},
 			responses: buffer,
@@ -319,7 +316,7 @@ func (s *shardViewQueryClient) SearchStreams(
 		var mu sync.Mutex
 		var plannedRequests []*internalpb.SearchRequest
 		// Holds filter-stage results and ANN options for the current shard attempt.
-		var stage twoStageSearch
+		var stage searchOptimization
 		// Each sub-search owns its worker context; all its workers share it.
 		var workerContexts []context.Context
 		var workerCancels []context.CancelFunc
@@ -359,14 +356,8 @@ func (s *shardViewQueryClient) SearchStreams(
 				return nil
 			},
 			beforeDispatch: func(planCtx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
-				// Retry with fresh filter results; eligible searches prepare ANN parameters before opening streams.
-				stage = twoStageSearch{}
-				if err := s.prepareTwoStageSearch(planCtx, response, shardID, req.TotalChannelNum, &stage); err != nil {
+				if err := s.prepareSearchOptimization(planCtx, response, shardID, req.TotalChannelNum, &stage, plannedRequests); err != nil {
 					return err
-				}
-				if !req.Req.GetIsAdvanced() {
-					// Preparation may replace the plan request captured by consumeResponse.
-					plannedRequests[0] = response.GetPlan().GetLegacySearchRequest()
 				}
 				// Streams outlive plan setup but stay on the WAL replica that supplied this plan.
 				streamCtx := contextutil.WithQueryWALReplica(ctx, contextutil.QueryWALReplica(planCtx))
@@ -393,11 +384,12 @@ func (s *shardViewQueryClient) SearchStreams(
 						}
 						segmentSelection = selection.GetSubSelections()[index]
 					}
+					subStage := &stage.stages[index]
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
-						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: stage.options,
+						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
 					})
 					if err != nil {
 						return err
@@ -409,10 +401,14 @@ func (s *shardViewQueryClient) SearchStreams(
 					child := &workerReduceStream[*internalpb.SearchResults]{
 						ReduceStream: stream, node: node, shardID: shardID,
 					}
-					if stage.filters != nil {
-						// Include filter costs and feature bits once per worker, not once per Chunk.
-						child.onFirstChunk = func(chunk *internalpb.SearchResults) {
-							stage.mergeFeatures(node, &viewpb.SearchOnViewResponse{LegacyResults: chunk})
+					if subStage.filters != nil || subStage.isTopkReduce || subStage.isRecallEvaluation {
+						// Include tuning flags even when no filter round ran.
+						child.onFirstChunk = func(chunk *internalpb.SearchResults) error {
+							subStage.mergeFeatures(node, &viewpb.SearchOnViewResponse{LegacyResults: chunk})
+							if plannedRequest.GetCollectSearchReadUsage() {
+								return subStage.mergeReadUsage(node, chunk)
+							}
+							return nil
 						}
 					}
 					children[index] = append(children[index], child)
@@ -663,7 +659,7 @@ func (s *shardViewQueryClient) QueryStream(
 		})
 		var reducedStream queryreducestream.ReduceStream
 		if err == nil {
-			reducedStream, err = queryreducestream.NewShardReduceStream(req.Req, req.Schema, children, chunkBytes)
+			reducedStream, err = queryreducestream.NewShardReduceStream(ctx, req.Req, req.Schema, children, chunkBytes)
 		}
 		if err != nil {
 			cancelWorkers()
@@ -979,7 +975,7 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 		Selections:       plan.GetWorkNodes(),
 		ExecutionSummary: response.GetExecutionSummary(),
 	}
-	if request := plan.GetLegacyRetrieveRequest(); request != nil && agg.HasPercentile(request.GetAggregates()) {
+	if request := plan.GetLegacyRetrieveRequest(); request != nil && agg.RequiresSelection(request.GetAggregates()) {
 		retained.plannedRetrieve = request
 	}
 	return retained
@@ -1096,7 +1092,10 @@ func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.
 	return branchResult{responses: attempt.responses, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
 }
 
-type mirrorDeadlineKey struct{}
+type (
+	mirrorRaceKey     struct{}
+	mirrorDeadlineKey struct{}
+)
 
 func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *types.PChannelInfoAssigned, response *viewpb.GetQueryPlanResponse, deadNodes map[int64]struct{}, params *shardExecParams) (winner branchResult) {
 	timer := clientFanout.Begin()
@@ -1112,6 +1111,8 @@ func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *type
 		return s.executeBranch(executionCtx, source, response.GetPrimary(), attempt, params.cancelStreams)
 	}
 	timeout := time.Duration(mirror.GetWarmupTimeoutMs()) * time.Millisecond
+	// Both plans can borrow the same payload bytes after restoration.
+	executionCtx = context.WithValue(executionCtx, mirrorRaceKey{}, true)
 	aCtx, cancelA := context.WithCancel(executionCtx)
 	defer cancelA()
 	bCtx, cancelB := context.WithCancel(context.WithoutCancel(executionCtx))

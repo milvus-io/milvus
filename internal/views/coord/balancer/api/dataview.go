@@ -47,13 +47,14 @@ type PartitionDataView struct {
 }
 
 // SegmentDataView carries physical rows and the scheduling size frozen by the
-// DataView manager. Neither statistic enters the viewpb wire format.
+// DataView manager. Only physical rows are published in QueryViews.
 type SegmentDataView struct {
 	SegmentID                   int64
 	ManifestVersion             int64
 	TransformStartAfterTimetick uint64
 	PartitionID                 int64
 	RowNum                      int64
+	MissingRowCount             bool // Distinguish legacy metadata from a known empty segment.
 	LogicalSize                 int64
 }
 

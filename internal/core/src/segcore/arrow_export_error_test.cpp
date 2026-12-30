@@ -47,6 +47,7 @@
 #include "segcore/retrieve_result_export_c.h"
 #include "segcore/search_result_export_c.h"
 #include "storage/ThreadPools.h"
+#include "common/TypesArrow.h"
 
 namespace {
 
@@ -92,7 +93,8 @@ class FaultingSegment final : public SegmentGrowingImpl {
     }
 
     std::function<void()> fault = [] {};
-    int32_t expected_load_priority = proto::common::LoadPriority::HIGH;
+    LoadSchedulingPriority expected_load_priority =
+        LoadSchedulingPriority::High;
 
     std::unique_ptr<DataArray>
     bulk_subscript(OpContext* ctx,
@@ -159,9 +161,9 @@ class ArrowExportBoundaryTest : public testing::Test {
 
     CStatus
     Export(int entry, ArrowSchema* out_schema, ArrowArray* out_array) {
-        segment->expected_load_priority =
-            entry == 0 ? proto::common::LoadPriority::HIGH
-                       : kUrgentRuntimeLoadPriority;
+        segment->expected_load_priority = entry == 0
+                                              ? LoadSchedulingPriority::High
+                                              : LoadSchedulingPriority::Urgent;
         int32_t index = 0;
         int64_t offset = 0;
         if (entry == 0) {

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -125,9 +126,9 @@ func initStreamingSystem(t *testing.T) {
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
 	mb.EXPECT().Close().Return().Maybe()
-	broadcast.Release()
 	broadcast.ResetBroadcaster()
 	broadcast.Register(mb)
+	t.Cleanup(broadcast.ResetBroadcaster)
 
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
@@ -532,7 +533,7 @@ func TestSortParamsByKey(t *testing.T) {
 			name: "update",
 			from: []*commonpb.KeyValuePair{kv("M", "16"), kv("index_type", "HNSW"), kv("efConstruction", "200")},
 			edit: func(from []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
-				return UpdateParams(nil, from, []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true")})
+				return index.UpdateParams(from, []*commonpb.KeyValuePair{kv(common.MmapEnabledKey, "true")})
 			},
 			want: []*commonpb.KeyValuePair{kv("M", "16"), kv("efConstruction", "200"), kv("index_type", "HNSW"), kv(common.MmapEnabledKey, "true")},
 		},
@@ -3379,6 +3380,47 @@ func TestServer_CreateIndex_IdenticalReplayIsNotASecondIndex(t *testing.T) {
 	})
 }
 
+func TestServer_CreateIndex_ReturnsResolvedIndexNameInExtraInfo(t *testing.T) {
+	setMultiScalarIndex(t, "true")
+	ctx := context.Background()
+
+	t.Run("explicit index name returned in ExtraInfo", func(t *testing.T) {
+		s, _ := newMultiIndexPolicyTestServer(t)
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "custom_scalar_idx", multiIndexIndexType("INVERTED"), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "custom_scalar_idx", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+
+	t.Run("unnamed scalar index returns default field name in ExtraInfo", func(t *testing.T) {
+		s, _ := newMultiIndexPolicyTestServer(t)
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", multiIndexIndexType("STL_SORT"), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "scalar", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+
+	t.Run("unnamed json path index returns default pointer name in ExtraInfo", func(t *testing.T) {
+		s, _ := newMultiIndexPolicyTestServer(t)
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexJSONFID, "", multiIndexJSONParams(`json["a"]["b"]`), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "json/a/b", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+
+	t.Run("idempotent unnamed replay returns existing custom index name in ExtraInfo", func(t *testing.T) {
+		s, _ := newMultiIndexPolicyTestServer(t)
+		require.NoError(t, s.indexMeta.CreateIndex(ctx, storedIndex(
+			multiIndexCollID,
+			multiIndexScalarFID,
+			4001,
+			"custom_existing_inverted",
+			multiIndexIndexType("INVERTED")...,
+		)))
+
+		resp, err := s.CreateIndex(ctx, multiIndexCreateReq(multiIndexScalarFID, "", multiIndexIndexType("INVERTED"), nil))
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		assert.Equal(t, "custom_existing_inverted", resp.GetExtraInfo()[common.IndexNameKey])
+	})
+}
+
 // TestServer_DescribeIndexReturnsAscendingIndexID pins a deterministic response
 // order. The store behind DescribeIndex is a map, so before this it changed
 // between calls -- and anything deriving "the field's index" from the list (the
@@ -3614,6 +3656,84 @@ func TestServer_AlterIndex_ScalarVisiblePropertyAndEmptyIndexName(t *testing.T) 
 		DropAll:      false,
 	})
 	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrIndexDuplicate)
+
+	// Under broadcast lock, AlterIndex rejects non-visible param mutations on a loaded collection
+	// while still permitting visible toggles.
+	mockMix := mocks.NewMixCoord(t)
+	mockMix.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
+		Status:        merr.Success(),
+		CollectionIDs: []int64{multiIndexCollID},
+	}, nil).Once()
+	s.mixCoord = mockMix
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		Params:       []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+	})
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrCollectionLoaded)
+
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		Params:       []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+	})
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+	// When QueryCoord returns ErrCollectionNotLoaded in Status (err == nil),
+	// non-visible AlterIndex and DropIndex must treat the collection as unloaded and succeed.
+	mockMix.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
+		Status: merr.Status(merr.WrapErrCollectionNotLoaded(multiIndexCollID)),
+	}, nil).Twice()
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		Params:       []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+	})
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+	resp, err = s.DropIndex(ctx, &indexpb.DropIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "vec_hnsw",
+	})
+	assert.NoError(t, merr.CheckRPCCall(resp, err))
+
+	// Genuine coordinator errors (e.g. ErrServiceNotReady) must still propagate.
+	mockMix.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
+		Status: merr.Status(merr.WrapErrServiceNotReady("querycoord", 1, "initializing")),
+	}, nil).Twice()
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		Params:       []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "false"}},
+	})
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
+
+	resp, err = s.DropIndex(ctx, &indexpb.DropIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+	})
+	assert.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
+
+	// AlterIndex WAL ACK callback must publish updated index visibility to QueryView.
+	mt := meta.NewEmptyTestMeta()
+	mt.IndexCatalog = s.indexMeta
+	s.meta = mt
+	RegisterDDLCallbacks(s)
+
+	var published []int64
+	publishPatch := mockey.Mock(qvresource.PublishIndexes).To(func(_ context.Context, collID int64) error {
+		published = append(published, collID)
+		return nil
+	}).Build()
+	defer publishPatch.UnPatch()
+
+	resp, err = s.AlterIndex(ctx, &indexpb.AlterIndexRequest{
+		CollectionID: multiIndexCollID,
+		IndexName:    "title_ngram",
+		Params:       []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "true"}},
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	assert.Equal(t, []int64{multiIndexCollID}, published)
 }
 
 func TestServer_CreateIndex_Stage1EdgeCases(t *testing.T) {

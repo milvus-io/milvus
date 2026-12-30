@@ -324,6 +324,16 @@ func (s *SearchOptionSuite) TestQueryOrderByFields() {
 	s.Equal("10", queryParams[spLimit])
 }
 
+func (s *SearchOptionSuite) TestQueryOrderByPercentile() {
+	req, err := NewQueryOption("logs").
+		WithGroupByFields("service").
+		WithOrderByFields("percentile_cont(val, 0.95)", "approx_percentile(val, 0.95, 512):desc:nulls_last", "count(*):desc").
+		Request()
+	s.Require().NoError(err)
+	params := entity.KvPairsMap(req.GetQueryParams())
+	s.Equal("percentile_cont(val, 0.95),approx_percentile(val, 0.95, 512):desc:nulls_last,count(*):desc", params[spOrderByFields])
+}
+
 func (s *SearchOptionSuite) TestNewDQLParams() {
 	collName := "dql_params"
 

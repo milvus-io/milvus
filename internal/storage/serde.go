@@ -2132,6 +2132,31 @@ func calculateActualDataSize(a arrow.Array) uint64 {
 	return ActualSizeInBytes(data)
 }
 
+// RecordRangeSize returns the uncompressed size of rows [start, end) of r over
+// the fields of schema, counted the way the record writers count the bytes
+// they have written (GetWrittenUncompressed). Fields absent from r count as 0.
+// The rows are measured on slice views, no data is copied.
+func RecordRangeSize(schema *schemapb.CollectionSchema, r Record, start, end int) uint64 {
+	if start >= end {
+		return 0
+	}
+	var size uint64
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		col, ok := TryRecordColumn(r, field.GetFieldID())
+		if !ok || col == nil {
+			continue
+		}
+		if start == 0 && end == col.Len() {
+			size += calculateActualDataSize(col)
+			continue
+		}
+		slice := array.NewSlice(col, int64(start), int64(end))
+		size += calculateActualDataSize(slice)
+		slice.Release()
+	}
+	return size
+}
+
 // calculate preciese data size of sliced ArrayData
 func ActualSizeInBytes(data arrow.ArrayData) uint64 {
 	var size uint64

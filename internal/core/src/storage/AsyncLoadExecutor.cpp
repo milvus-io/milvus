@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/AsyncLoadExecutor.h"
+#include "log/Log.h"
 
 #include <algorithm>
 #include <exception>
@@ -31,8 +32,7 @@ namespace {
 // Linux nice is per-thread; other platforms may apply it process-wide.
 std::shared_ptr<folly::ThreadFactory>
 MakeAsyncLoadThreadFactory() {
-    auto factory =
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_ASYNC_LOAD_");
+    auto factory = std::make_shared<folly::NamedThreadFactory>("SEGC_ALOAD_");
 #ifdef __linux__
     return std::make_shared<folly::PriorityThreadFactory>(std::move(factory),
                                                           /* nice */ 19);
@@ -46,8 +46,7 @@ MakeAsyncLoadThreadFactory() {
 struct DefaultExecutorState {
     std::mutex configure_mutex;
     std::mutex executor_mutex;
-    int initial_threads = std::max(
-        1, std::min(milvus::CPU_NUM, DEFAULT_THREAD_POOL_MAX_THREADS_SIZE));
+    int initial_threads = 2 * std::max(1, milvus::CPU_NUM);
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
 };
 

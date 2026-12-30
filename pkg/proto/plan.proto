@@ -399,6 +399,8 @@ message Aggregate {
   int64 field_id = 2;
   schema.DataType input_type = 4;
   PercentileScan percentile = 5;
+  // Attach each rule to its first written aggregate. Legacy plans omit all rules.
+  AggregateMergeRule merge_rule = 6;
 }
 
 // OrderByField specifies a single field for ORDER BY sorting
@@ -477,6 +479,9 @@ message PlanOption {
    // interim index, ...) the request used, for the feature usage report.
    // Set by the Proxy only on requests it counts.
    bool collect_feature_bits = 2;
+   // Effective request timezone resolved by Proxy (request > collection > default).
+   // Used when workers parse function-chain filters. Empty keeps legacy UTC behavior.
+   string resolved_timezone = 3;
 };
 
 message PlanNode {
@@ -495,4 +500,19 @@ message PlanNode {
   // Query chains retain raw expression arguments and output_columns here; do
   // not duplicate their configuration in the enclosing RetrieveRequest.
   repeated schema.FunctionChain querynode_function_chains = 10;
+}
+
+// References index the physical aggregate list, excluding grouping keys.
+message AggregateMergeRule {
+  enum Function {
+    UNKNOWN = 0;
+    ADD = 1;
+    MINIMUM = 2;
+    MAXIMUM = 3;
+    VARIANCE = 4;
+    PERCENTILE = 5;
+  }
+  Function function = 1;
+  repeated uint32 read_refs = 2;
+  repeated uint32 write_refs = 3;
 }

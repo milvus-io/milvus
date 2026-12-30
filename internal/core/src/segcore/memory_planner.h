@@ -39,6 +39,15 @@ namespace milvus::segcore {
 using PreparedParquetFiles =
     std::vector<std::shared_ptr<milvus_storage::PreparedParquetFile>>;
 
+// Preserve binlog order so row groups stay aligned across columns.
+PreparedParquetFiles
+PrepareGrowingParquetFiles(const std::vector<std::string>& files,
+                           const milvus_storage::ArrowFileSystemPtr& fs,
+                           proto::common::LoadPriority priority,
+                           OpContext* ctx,
+                           int64_t segment_id,
+                           int64_t column_group_id);
+
 struct RowGroupBlock {
     int64_t offset;  // Start offset of the row group block
     int64_t count;   // Number of row groups in this block
@@ -79,6 +88,7 @@ class ParallelDegreeSplitStrategy : public RowGroupSplitStrategy {
  * @param schema: schema of the data, if not provided, storage v2 will read all columns of the files.
  * @param prepared_files: contexts from metadata discovery, in remote_files order.
  * If omitted, prepare each file once before splitting it into reader tasks.
+ * @param op_ctx: optional operation context for cooperative cancellation.
  */
 void
 LoadWithStrategy(const std::vector<std::string>& remote_files,
@@ -90,7 +100,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                  const std::shared_ptr<arrow::Schema> schema = nullptr,
                  milvus::proto::common::LoadPriority priority =
                      milvus::proto::common::LoadPriority::HIGH,
-                 const PreparedParquetFiles& prepared_files = {});
+                 const PreparedParquetFiles& prepared_files = {},
+                 milvus::OpContext* op_ctx = nullptr);
 
 // ---- Cell-batch loading ----
 

@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	mocks2 "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
@@ -2593,7 +2594,47 @@ func TestMeta_GetSegmentsJSON(t *testing.T) {
 	assert.True(t, segments[1].Compacted)
 }
 
+func TestTruncatePreservesPreStagedImport(t *testing.T) {
+	ctx := t.Context()
+	member := flushedTestSegment(1, 10)
+	member.IsImporting = true
+	m, _ := newSegmentLockTestMeta(t, member, flushedTestSegment(2, 10))
+	group, _, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID: 40, CollectionID: 100, VChannel: "ch-0", NewSegmentIDs: []int64{1},
+		Source: model.SegmentChangeSourceImportJob, AwaitCommitFence: true,
+	}, true)
+	require.NoError(t, err)
+	require.True(t, group.AwaitCommitFence)
+	require.Zero(t, group.CommitTS)
+	require.False(t, m.GetSegment(ctx, 1).GetIsImporting())
+
+	require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 100))
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1).GetState())
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 2).GetState())
+}
+
 func TestTruncateChannelByTime(t *testing.T) {
+	t.Run("truncate preserves positionless growing segments and in-flight imports", func(t *testing.T) {
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		for _, segment := range []*datapb.SegmentInfo{
+			{ID: 102, InsertChannel: "ch1", State: commonpb.SegmentState_Growing},
+			{ID: 103, InsertChannel: "ch1", State: commonpb.SegmentState_Flushed},
+			{ID: 104, InsertChannel: "ch1", State: commonpb.SegmentState_Importing},
+			{ID: 105, InsertChannel: "ch1", State: commonpb.SegmentState_Flushed, IsImporting: true},
+		} {
+			require.NoError(t, m.AddSegment(t.Context(), NewSegmentInfo(segment)))
+		}
+		require.NoError(t, m.TruncateChannelByTime(t.Context(), "ch1", 3000))
+		seg := m.GetSegment(t.Context(), 102)
+		require.Equal(t, commonpb.SegmentState_Growing, seg.GetState())
+		require.Nil(t, seg.GetDmlPosition())
+		require.Zero(t, seg.GetCommitTimestamp())
+		require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 103).GetState())
+		require.Equal(t, commonpb.SegmentState_Importing, m.GetSegment(t.Context(), 104).GetState())
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 105).GetState())
+	})
+
 	t.Run("import segment not dropped when flushTs < commit_timestamp", func(t *testing.T) {
 		meta, err := NewMemoryMeta(t)
 		assert.NoError(t, err)

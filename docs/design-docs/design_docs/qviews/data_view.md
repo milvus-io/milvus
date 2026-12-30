@@ -309,10 +309,12 @@ version.
 
 A compaction result joins DataView only after sorting has completed when sort
 compaction is enabled (external collections remain exempt), and every configured
-IndexID is Finished. Scalar indexes and multiple JSON-path indexes on one field
-all participate. Small/no-training indexes use the scheduler's explicit Finished
-state; this does not require an index file when the builder intentionally skips
-training. A collection without indexes has no index prerequisite.
+segment-level IndexID is Finished. Scalar indexes and multiple JSON-path indexes
+on one field all participate; collection-/vchannel-level indexes without
+per-segment builds (such as the `KV` primary key index) are excluded. Small/no-training
+indexes use the scheduler's explicit Finished state; this does not require an
+index file when the builder intentionally skips training. A collection without
+segment-level indexes has no index prerequisite.
 
 The producer flattens the legacy query-recovery lineage selection before
 publishing a snapshot. It selects a complete, non-overlapping frontier, retaining
@@ -418,7 +420,12 @@ and GC serialization contract is unchanged.
 
 ### View consumer interfaces
 
-The current implementation exposes two consumer contracts:
+The current implementation exposes the following consumer contracts:
+
+- [Broadcaster BARRIER ACK](../wal/broadcast_ack_module.md#coordinator-dataview-pins)
+  uses `RecomputeNowWithRef` for each business VChannel and restores the
+  checkpointed version through exact `Get` before version GC. The task owns
+  the pin until its TOMBSTONE is durable or the coordinator shuts down.
 
 - `qviews.DataViewRefProvider.Get` supplies exact-version references to
   `ShardViewRegistry` through `RecoverShardViewRegistryWithDataViews`. Each
@@ -605,8 +612,8 @@ by their recovered creation TimeTicks (or zero if unknown).
 SN merges returned entries into its per-VChannel retention map before GC. An
 omission never clears a pin. Summary remains a continuous PChannel log: each
 chunk's Transform sections are checked against their own frontiers, and the
-scan stops at the first blocked chunk. The active WAL L0 materializer consumes
-retained WAL handles; durable M is not an additional Summary retirement gate.
+scan stops at the first blocked chunk. The durable L0 cursor must also cover
+each Transform section before retirement.
 
 ## Removed responsibilities
 

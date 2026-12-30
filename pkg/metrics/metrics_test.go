@@ -709,3 +709,37 @@ func TestRegisterStreamingNodeHandoffMetrics(t *testing.T) {
 	require.Contains(t, names, "milvus_qv_handoff_plans_total")
 	require.Contains(t, names, "milvus_qv_handoff_windows_total")
 }
+
+func TestRegisterProxyMetaCacheMetrics(t *testing.T) {
+	ProxyMetaCacheEntries.WithLabelValues("1", MetaCacheTypeCollection).Set(10)
+	ProxyMetaCacheEvictionsTotal.WithLabelValues("1", MetaCacheTypeCollection, MetaCacheEvictReasonCap).Add(0)
+	t.Cleanup(func() {
+		ProxyMetaCacheEntries.Reset()
+		ProxyMetaCacheEvictionsTotal.Reset()
+	})
+
+	registry := prometheus.NewRegistry()
+	RegisterProxy(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+
+	expected := map[string][]string{
+		"milvus_proxy_metacache_entries":         {cacheTypeLabelName, nodeIDLabelName},
+		"milvus_proxy_metacache_evictions_total": {cacheTypeLabelName, nodeIDLabelName, reasonLabelName},
+	}
+	found := make(map[string]bool, len(expected))
+	for _, family := range families {
+		wantLabels, ok := expected[family.GetName()]
+		if !ok {
+			continue
+		}
+		found[family.GetName()] = true
+		require.NotEmpty(t, family.GetMetric())
+		gotLabels := make([]string, 0, len(family.GetMetric()[0].GetLabel()))
+		for _, lp := range family.GetMetric()[0].GetLabel() {
+			gotLabels = append(gotLabels, lp.GetName())
+		}
+		require.Equal(t, wantLabels, gotLabels, "unexpected labels for %s", family.GetName())
+	}
+	require.Len(t, found, len(expected))
+}

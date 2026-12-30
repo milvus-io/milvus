@@ -65,8 +65,15 @@ type FakeMetaStore struct {
 	AfterLoad func()
 	// MultiLoadErr is returned by the next MultiLoad.
 	MultiLoadErr error
+	// AfterMultiLoad is called by the next MultiLoad after it reads kv,
+	// without the store lock held.
+	AfterMultiLoad func()
+	// MultiLoadCalls counts how many times MultiLoad was invoked.
+	MultiLoadCalls int
 	// ListErr is returned by the next List.
 	ListErr error
+	// RemoveErr is returned by the next Remove.
+	RemoveErr error
 	// LastSave holds the saves of the last Save call.
 	LastSave map[string]string
 }
@@ -102,15 +109,22 @@ func (p *FakeMetaStore) MultiLoad(ctx context.Context, keys []string) ([]string,
 		return nil, nil, err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	hook := p.AfterMultiLoad
+	p.AfterMultiLoad = nil
+	p.MultiLoadCalls++
 	if err := p.MultiLoadErr; err != nil {
 		p.MultiLoadErr = nil
+		p.mu.Unlock()
 		return nil, nil, err
 	}
 	values := make([]string, len(keys))
 	found := make([]bool, len(keys))
 	for i, k := range keys {
 		values[i], found[i] = p.kv[k]
+	}
+	p.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	return values, found, nil
 }
@@ -189,6 +203,20 @@ func (p *FakeMetaStore) List(_ context.Context, prefix string) ([]string, []stri
 		}
 	}
 	return keys, vals, nil
+}
+
+// Remove deletes keys from the store. Missing keys are ignored.
+func (p *FakeMetaStore) Remove(_ context.Context, keys []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.RemoveErr; err != nil {
+		p.RemoveErr = nil
+		return err
+	}
+	for _, k := range keys {
+		delete(p.kv, k)
+	}
+	return nil
 }
 
 // FakeObjectStore is an in-memory ObjectStore for tests. Now sets the modification time

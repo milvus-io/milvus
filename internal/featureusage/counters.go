@@ -282,6 +282,13 @@ const (
 	// FeatureCalcDistance: a Query carrying the calc_distance query param,
 	// which adds a per-row distance/similarity output column.
 	FeatureCalcDistance
+	// FeatureQueryAggVariance and FeatureQueryAggStddev: var_pop or var_samp,
+	// and stddev_pop or stddev_samp.
+	FeatureQueryAggVariance
+	FeatureQueryAggStddev
+	// FeatureExecuteDQL: one ExecuteDQL batch, over gRPC or the RESTful API.
+	// Each Search operation in the batch also counts as a search.
+	FeatureExecuteDQL
 	numFeatures // must be last
 )
 
@@ -502,6 +509,9 @@ var featureNames = [numFeatures]string{
 
 	FeatureQueryFunctionChains: "query_function_chains",
 	FeatureCalcDistance:        "calc_distance",
+	FeatureQueryAggVariance:    "query_aggregation=variance",
+	FeatureQueryAggStddev:      "query_aggregation=stddev",
+	FeatureExecuteDQL:          "execute_dql",
 }
 
 // Role is the node role that owns a counter. Every role's GetFeatureUsage
@@ -725,8 +735,7 @@ func RetrievalFamily(f Feature) int {
 	}
 }
 
-// QueryAggregationFeature maps an aggregation operator name as
-// agg.MatchAggregationExpression returns it to its counter.
+// QueryAggregationFeature maps a logical aggregate name to its counter.
 func QueryAggregationFeature(op string) (f Feature, ok bool) {
 	switch op {
 	case "count":
@@ -739,6 +748,12 @@ func QueryAggregationFeature(op string) (f Feature, ok bool) {
 		return FeatureQueryAggMax, true
 	case "avg":
 		return FeatureQueryAggAvg, true
+	case "percentile":
+		return FeatureQueryAggPercentile, true
+	case "var_pop", "var_samp":
+		return FeatureQueryAggVariance, true
+	case "stddev_pop", "stddev_samp":
+		return FeatureQueryAggStddev, true
 	default:
 		return 0, false
 	}

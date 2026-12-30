@@ -141,6 +141,12 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     RefineEnabled() const override;
 
     bool
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const override;
+
+    bool
+    IsDiskIndex() const override;
+
+    bool
     HasRawData() const override;
 
     std::vector<uint8_t>

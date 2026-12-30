@@ -27,12 +27,12 @@ Explore is a separate layout: local temporary manifests live under
 - Writers use shared layout helpers: `storage.SegmentManifestBasePath`,
   `SegmentPartitionBasePath`, and the binlog/index helpers in `metautil`.
 - Primary key index objects live under
-  `minio.rootPath/pk_index/<collectionID>/<vchannel>/`: manifest bodies in
+  `minio.rootPath/pk_index/<collectionID>/<indexID>/<vchannel>/`: manifest bodies in
   `manifest/<version>-<uuid>.pb` and SSTs in `sst/<id>.sst`. All writers, the
-  manifest service and its GC build these keys with
+  manifest service, compaction, and its GC build these keys with
   `internal/pkindex/objpath.go`. `pk_index` is `common.PKIndexPath` and is
   listed in `InternalStorageRootSegments`. The manifest pointers are meta kv
-  keys under `pkindex-meta/manifest/`, built by
+  keys under `pkindex-meta/manifest/<collectionID>/<indexID>/<vchannel>`, built by
   `internal/datacoord/pkindex/manifest`. A flush also reads the streaming
   coordinator key `streamingcoord-meta/wal-topology/<pchannel>`, built by
   `TopologyKey` in `internal/metastore/kv/streamingcoord`.
@@ -156,6 +156,12 @@ catalog tasks and the pinned manifest when its index marker is set. Local
 QueryView resolves files from live catalog tasks and the manifest it already
 opened for preparation.
 
+The system PK lookup uses the same scalar index publication protocol. Its
+reserved index ID is the negative of the positive primary field ID. Its
+`STL_SORT` summary must reference a real artifact, including on tiny segments.
+File keys belong to the manifest for segment-rooted builds. Readers derive
+the PK dispatch marker from the physical identity at load time.
+
 The prepared-version form of `CommitBackfillResult` publishes the requested
 forward revision without opening either manifest. A supplied source version
 must match the current revision. The manifest producer must preserve the
@@ -197,12 +203,10 @@ The primary key index engine uses sibling `gen-N`, `staged-N`, and `retired-N`
 directories. `generationDir` creates the generation path and
 `existingGenerations` discovers it using the same `gen-` prefix. Engine `Open`
 does not migrate earlier generation directory names. The streaming-node
-primary key index stores per-vchannel local state under
-`<localStorage.path>/pk_index/_streaming/<vchannel>/{engine,sst}` (reserved
+primary key index stores per-vchannel, per-index local state under
+`<localStorage.path>/pk_index/_streaming/<vchannel>/<indexID>/{engine,sst}` (reserved
 under `common.PKIndexPath`, separate from `_compaction` and numeric collection
-directories). `pkindex.openIndex` currently removes leftover local `engine/`
-and `sst/` directories before opening an empty index; production recovery
-wiring remains follow-up work. These local names do not change the complete object keys built
+directories). These local names do not change the complete object keys built
 by `internal/pkindex/objpath.go`.
 
 The official Docker Compose and embedded standalone launchers run Milvus as the
@@ -290,6 +294,26 @@ behavior.
   pre-seal DataView can still read it as growing. The independent TEXT LOB
   sweep also retains files referenced by the manifests of these segments and
   of segments protected by retained sealed views or their compaction lineage.
+- For each VChannel, compacted L0 segments remain protected above the minimum
+  of the growing and compacted Transform starts across all retained DataViews.
+  An unknown end or a missing frontier on a live collection defers GC.
+- Index GC retracts an obsolete build by publishing a new manifest revision
+  and a deleted SegmentIndex row in one transaction. The row keeps the file
+  inventory across restarts. Physical deletion checks snapshot protection
+  and compares the minimum retained DataView revision with current SegmentMeta.
+  A retained missing or unhealthy segment blocks deletion even at the same
+  revision because a dropped segment cannot publish a retraction. Historical
+  TEXT and JSON cleanup uses the same rule. A new reader at a converged
+  revision does not block cleanup.
+- DataView checks use in-memory indexes, including temporary tombstones and
+  legacy zero revisions. Workers repeat the checks under the snapshot guard.
+  Busy collections defer affected deletions. After Copy, task and summary
+  filtering, V0 orphans without an owner require cluster-wide convergence.
+- TEXT LOB GC reads current manifests of live and retained dropped segments
+  and the manifests of published snapshots. A required read failure aborts
+  the sweep. Before deletion, workers verify the snapshot generation and
+  DataView convergence for the LOB's collection. Unknown layouts fall back
+  to the cluster-wide check. Historical DataViews require no manifest reads.
 
 - V1/V2: delete recorded files and periodically scan standard layouts for
   orphans, including independent `bm25_stats` files.
@@ -307,11 +331,13 @@ behavior.
 - Therefore an uncommitted stats file inside a live V3 segment is not guaranteed
   to be reclaimed by DataCoord's orphan scan.
 - Primary key index: only the GC in `internal/datacoord/pkindex/gc` deletes
-  under `pk_index/`. It finds a vchannel only through its manifest pointer,
-  and keeps the manifest bodies of the retention and the SSTs that they
-  reference. The other orphan scans do not enter `pk_index/`. Nothing deletes
-  a `pk_index/<collectionID>/` prefix after a collection drop, or the objects
-  of a vchannel whose first manifest commit never succeeded.
+  under `pk_index/`. Per-vchannel GC finds live vchannels through their manifest
+  pointers and keeps the manifest bodies in the retention window and the SSTs
+  they reference. Whole-index GC (`index_gc.go`) scans manifest pointers and
+  `pk_index/<collectionID>/<indexID>/` prefixes, dropping pointers (and
+  notifying compaction via `Observer.ManifestDropped`) and deleting all objects
+  of deleted/missing indexes and dropped collections after their configured GC
+  tolerances. The other orphan scans do not enter `pk_index/`.
 - Legacy `R/M/insert_log` orphan/LOB layouts and old Explore temporary paths
   have separate cleanup gaps. Do not claim this PR repairs all such leftovers.
   Startup cannot recover indexes hidden with an old container's CWD.
@@ -397,15 +423,26 @@ owns bundle layouts, credentials and relocation.
   snapshots retain original paths.
 - Ordinary V3 physical inventory comes from the pinned manifest plus nonempty
   PB delta/stats/BM25 supplements, never a segment-directory walk. Export
-  selects vector/scalar index artifacts from Avro IndexFiles alone (including an
-  empty inventory); non-external Restore retains manifest index fallback when
-  Avro IndexFiles is empty and ManifestHasIndex is not false. Missing
+  selects vector/scalar index artifacts from Avro `IndexFiles` for Avro-backed
+  segments, resolves deferred manifest indexes against `BuildIds` when
+  `IndexFilesFromManifest` is true, and selects live native manifest index
+  artifacts for inline V3 segments when `IndexFilesFromManifest` is false.
+  Non-external Restore resolves deferred manifest indexes when
+  `IndexFilesFromManifest` is true and retains manifest index fallback when
+  Avro `IndexFiles` is empty and `ManifestHasIndex` is not false. Missing
   references/read failures fail closed; they do not enable LIST fallback.
 - External Collection Restore also uses the pinned inventory. Before normalization,
   it excludes native references carrying a valid URI scheme and preserves them
   in the copied manifest. The manifest object and snapshot-selected indexes still
   copy. This is reference provenance, not a bucket-equality test; no directory walk
   supplies additional objects.
+- Small snapshots may store their self-describing payload inline in MetaKV under
+  `datacoord-meta/snapshot-payload/<collectionID>/<snapshotID>` (catalog record
+  marks `storage_mode = MetaKV`). When a reader needs an S3 location (for
+  example Export or external copy), DataCoord materializes a read-only S3 copy
+  under the standard snapshot manifest prefix and records `s3_materialized = true`;
+  `DropSnapshot` and GC own deleting both the MetaKV payload and any materialized
+  S3 directory.
 - Validate raw external URI ownership before key deduplication. Destination
   keys remain literal. Per-segment source/destination conflicts fail before that
   segment writes; there is no task/job-wide preparation barrier.

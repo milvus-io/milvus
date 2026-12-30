@@ -22,14 +22,21 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
 func (c *Callbacks) alterIndexV2AckCallback(ctx context.Context, result message.BroadcastResultAlterIndexMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	indexes := result.Message.MustBody().FieldIndexes
 	indexModels := lo.Map(indexes, func(index *indexpb.FieldIndex, _ int) *model.Index {
 		return model.UnmarshalIndexModel(index)
 	})
-	return c.IndexMeta.AlterIndex(ctx, indexModels...)
+	if err := c.IndexMeta.AlterIndex(ctx, indexModels...); err != nil {
+		return err
+	}
+	return qvresource.PublishIndexes(ctx, result.Message.Header().GetCollectionId())
 }

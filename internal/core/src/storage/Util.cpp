@@ -53,6 +53,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
+#include "common/FieldDataJson.h"
 #include "common/Geometry.h"
 #include "common/Schema.h"
 #include "common/FieldDataInterface.h"
@@ -69,6 +70,7 @@
 #include "storage/artifact/LocalFileUtils.h"
 #include "common/Common.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "common/VectorArray.h"
 #include "storage/ThreadPools.h"
 #include "storage/KeyRetriever.h"
@@ -1174,7 +1176,8 @@ GetObjectData(ChunkManager* remote_chunk_manager,
               const std::vector<std::string>& remote_files,
               milvus::ThreadPoolPriority priority,
               bool is_field_data,
-              std::optional<proto::schema::TypeSchema> array_type) {
+              std::optional<proto::schema::TypeSchema> array_type,
+              folly::CancellationToken cancel_token) {
     auto& pool = ThreadPools::GetExecutor(priority);
     std::vector<folly::SemiFuture<std::unique_ptr<DataCodec>>> futures;
     futures.reserve(remote_files.size());
@@ -1183,24 +1186,42 @@ GetObjectData(ChunkManager* remote_chunk_manager,
         [](ChunkManager* chunk_manager,
            bool is_field_data,
            std::optional<proto::schema::TypeSchema> array_type,
-           const std::string file) {
+           const std::string file,
+           folly::CancellationToken cancel_token) {
+            if (cancel_token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+            }
             // TODO remove this Size() cost
             auto fileSize = chunk_manager->Size(file);
+            if (cancel_token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+            }
             auto buf = std::shared_ptr<uint8_t[]>(new uint8_t[fileSize]);
             chunk_manager->Read(file, buf.get(), fileSize);
+            if (cancel_token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "GetObjectData cancelled");
+            }
             auto res = DeserializeFileData(
                 buf, fileSize, is_field_data, std::move(array_type));
             return res;
         };
 
     for (auto& file : remote_files) {
+        if (cancel_token.isCancellationRequested()) {
+            futures.emplace_back(
+                folly::makeSemiFuture<std::unique_ptr<DataCodec>>(
+                    folly::make_exception_wrapper<SegcoreError>(
+                        ErrorCode::FollyCancel, "GetObjectData cancelled")));
+            break;
+        }
         try {
             futures.emplace_back(folly::via(&pool,
                                             std::bind(DownloadAndDeserialize,
                                                       remote_chunk_manager,
                                                       is_field_data,
                                                       array_type,
-                                                      file))
+                                                      file,
+                                                      cancel_token))
                                      .semi());
         } catch (...) {
             // Return the error with issued reads so callers can drain their owners.
@@ -2785,6 +2806,7 @@ BuildTextSegmentReaderConfig(
     const std::string& lob_base_path) {
     milvus_storage::segment::SegmentReaderConfig config;
     config.properties = properties;
+    config.key_retriever = MakeManifestKeyRetriever(true);
 
     milvus_storage::lob_column::LobColumnConfig lob_config;
     lob_config.data_type = milvus_storage::lob_column::LobDataType::kText;
