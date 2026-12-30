@@ -1,6 +1,7 @@
 package pulsar
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
@@ -47,6 +49,68 @@ func TestRegistry(t *testing.T) {
 
 func TestPulsar(t *testing.T) {
 	walimpls.NewWALImplsTestFramework(t, 100, &builderImpl{}).Run()
+}
+
+func TestPulsarMixedProducerCompression(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	opener, err := (&builderImpl{}).Build()
+	require.NoError(t, err)
+	defer opener.Close()
+
+	channel := types.PChannelInfo{
+		Name:       fmt.Sprintf("mixed-compression-%d", time.Now().UnixNano()),
+		AccessMode: types.AccessModeRW,
+	}
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(""))
+	defer cfg.ProducerCompressionLevel.SwapTempValue(cfg.ProducerCompressionLevel.SwapTempValue(""))
+	// Simulate an upgrade, changes of codec and level, and a rollback.
+	settings := []struct{ codec, level string }{
+		{"none", "default"},
+		{"zstd", "default"},
+		{"lz4", "default"},
+		{"zstd", "faster"},
+		{"zstd", "better"},
+		{"none", "default"},
+	}
+	var ids []message.MessageID
+	for i, setting := range settings {
+		cfg.ProducerCompressionType.SwapTempValue(setting.codec)
+		cfg.ProducerCompressionLevel.SwapTempValue(setting.level)
+		channel.Term = int64(i + 1)
+		w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: channel})
+		require.NoError(t, err)
+		preset := setting.codec + "/" + setting.level
+		payload := bytes.Repeat([]byte(preset), 16384)
+		id, err := w.Append(ctx, message.NewMutableMessageBeforeAppend(payload, map[string]string{"preset": preset}))
+		w.Close()
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+
+	channel.AccessMode = types.AccessModeRO
+	w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	defer w.Close()
+	scanner, err := w.Read(ctx, walimpls.ReadOption{
+		Name:          "mixed-compression",
+		DeliverPolicy: options.DeliverPolicyAll(),
+	})
+	require.NoError(t, err)
+	defer scanner.Close()
+	for i, setting := range settings {
+		preset := setting.codec + "/" + setting.level
+		select {
+		case msg, ok := <-scanner.Chan():
+			require.True(t, ok)
+			require.True(t, ids[i].EQ(msg.MessageID()))
+			require.Equal(t, bytes.Repeat([]byte(preset), 16384), msg.Payload())
+			require.Equal(t, map[string]string{"preset": preset}, msg.Properties().ToRawMap())
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
 }
 
 func TestPulsarExclusiveProducer(t *testing.T) {

@@ -9,6 +9,20 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 - **Woodpecker**: Milvus-native log storage (zilliztech/woodpecker). Supports writer fencing via `ErrFenced`.
 - **RocksMQ (RMQ)**: In-process RocksDB-backed queue for standalone deployment. No network overhead but single-node only.
 
+## Pulsar WAL compression
+
+StreamingNode reads `pulsar.producerCompressionType` and `pulsar.producerCompressionLevel`
+when it creates a Pulsar WAL producer. Omitting both keys enables `zstd` with the
+`default` preset (level 5 in the pinned CGO client), including on upgrade. ZSTD
+also accepts `faster` and `better`. The `lz4` and `none` types ignore the level.
+Set the type to `none` to keep new writes uncompressed. Restart streaming nodes
+to apply configuration changes.
+
+Milvus splits messages before Pulsar compresses them, so the WAL size budget
+still applies to uncompressed records. The Pulsar reader decodes each entry
+using its metadata. Compressed and uncompressed entries can share a topic,
+and each cluster in a CDC topology chooses its own settings.
+
 ## WALImpls Interface
 
 Normal backend changes are composed by `autowalimpls`; see

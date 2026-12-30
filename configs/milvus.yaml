@@ -372,6 +372,13 @@ pulsar:
   # exclusive access is enforced by pulsar broker 2.8.0 or later.
   # Use the same mode on streaming coord and streaming nodes. Requires restart.
   producerAccessMode: exclusive
+  # Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+  # Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+  # Restart streaming nodes after changing the compression type or level.
+  producerCompressionType: zstd
+  # ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+  # Omitted or invalid values use default. Ignored for lz4 and none.
+  producerCompressionLevel: default
   # The deadline for creating the pulsar producer when opening a wal, 1m by default.
   # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
   # Checked before and after a single creation attempt; the SDK call may return after this deadline.

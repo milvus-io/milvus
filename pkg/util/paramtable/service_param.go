@@ -1560,7 +1560,9 @@ type PulsarConfig struct {
 
 	BacklogAutoClearBytes ParamItem `refreshable:"false"`
 
-	ProducerAccessMode ParamItem `refreshable:"false"`
+	ProducerAccessMode       ParamItem `refreshable:"false"`
+	ProducerCompressionType  ParamItem `refreshable:"false"`
+	ProducerCompressionLevel ParamItem `refreshable:"false"`
 
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
@@ -1822,6 +1824,27 @@ Use the same mode on streaming coord and streaming nodes. Requires restart.`,
 		Export: true,
 	}
 	p.ProducerAccessMode.Init(base.mgr)
+
+	p.ProducerCompressionType = ParamItem{
+		Key:          "pulsar.producerCompressionType",
+		Version:      "3.1.0",
+		DefaultValue: "zstd",
+		Doc: `Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+Restart streaming nodes after changing the compression type or level.`,
+		Export: true,
+	}
+	p.ProducerCompressionType.Init(base.mgr)
+
+	p.ProducerCompressionLevel = ParamItem{
+		Key:          "pulsar.producerCompressionLevel",
+		Version:      "3.1.0",
+		DefaultValue: "default",
+		Doc: `ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+Omitted or invalid values use default. Ignored for lz4 and none.`,
+		Export: true,
+	}
+	p.ProducerCompressionLevel.Init(base.mgr)
 
 	p.ProducerCreateTimeout = ParamItem{
 		Key:          "pulsar.producerCreateTimeout",
