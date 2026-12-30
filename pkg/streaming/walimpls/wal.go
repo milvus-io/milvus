@@ -68,12 +68,12 @@ func ChunkPayloadSize(w WALImpls) int {
 	if maxMessageSize <= 0 || reserve < 0 || reserve >= maxMessageSize {
 		return 0
 	}
-	budget := maxMessageSize - reserve
 	if sizer, ok := w.(CompressionSizer); ok {
-		// Preserve the existing payload floor for unusually large metadata reserves.
-		budget = max(paramtable.MinWALRecordBudget, budget-sizer.CompressionOverhead(maxMessageSize))
+		// The configured reserve covers both metadata and compression. Grow it
+		// only when worst-case expansion would eat into the metadata minimum.
+		reserve = max(reserve, paramtable.MinPulsarMessageReserveSize+sizer.CompressionOverhead(maxMessageSize))
 	}
-	return budget
+	return max(paramtable.MinWALRecordBudget, maxMessageSize-reserve)
 }
 
 // TruncationInspector is optionally implemented by WAL backends whose

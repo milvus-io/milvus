@@ -18,12 +18,13 @@ also accepts `faster` and `better`. The `lz4` and `none` types ignore the level.
 Set the type to `none` to keep new writes uncompressed. Restart streaming nodes
 to apply configuration changes.
 
-Milvus splits messages before Pulsar compresses them. In addition to
-`pulsar.messageReserveSize` for metadata, the chunk budget accounts for the
-active producer's worst-case compression expansion. It uses the full record
-limit because Pulsar compresses per-message metadata together with the payload.
-The configured reserve must still cover the serialized properties, chunk
-markers and Pulsar metadata.
+Milvus splits messages before Pulsar compresses them. StreamingNode reserves
+the larger of `pulsar.messageReserveSize` (64 KiB by default) and 8 KiB plus
+the active producer's worst-case compression expansion. This leaves at least
+8 KiB for properties, chunk markers and Pulsar metadata. The expansion bound
+uses the full record limit because Pulsar compresses per-message metadata
+together with the payload.
+
 The Pulsar reader uses each entry's metadata to decode mixed codecs on one
 topic. Each cluster in a CDC topology chooses its own settings.
 

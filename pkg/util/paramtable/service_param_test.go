@@ -732,12 +732,12 @@ func TestPulsarProducerCompression(t *testing.T) {
 }
 
 func TestNormalizePulsarMessageReserve(t *testing.T) {
-	require.Equal(t, 8*1024, minPulsarMessageReserveSize)
+	require.Equal(t, 8*1024, MinPulsarMessageReserveSize)
 	const maxMessageSize = 2 * 1024 * 1024
 
 	t.Run("configured reserve is honored", func(t *testing.T) {
 		assert.Equal(t, 128*1024, normalizePulsarMessageReserve(maxMessageSize, 128*1024))
-		assert.Equal(t, minPulsarMessageReserveSize, normalizePulsarMessageReserve(maxMessageSize, minPulsarMessageReserveSize))
+		assert.Equal(t, MinPulsarMessageReserveSize, normalizePulsarMessageReserve(maxMessageSize, MinPulsarMessageReserveSize))
 	})
 
 	t.Run("reserve below the envelope minimum falls back", func(t *testing.T) {
@@ -745,7 +745,7 @@ func TestNormalizePulsarMessageReserve(t *testing.T) {
 		// full-budget chunk would still be rejected by the backend and retried
 		// forever. The ParamItem formatter prevents these values in production;
 		// keep the helper defensive for direct callers.
-		for _, reserve := range []int{0, 1, minPulsarMessageReserveSize - 1, -1} {
+		for _, reserve := range []int{0, 1, MinPulsarMessageReserveSize - 1, -1} {
 			assert.Equal(t, defaultPulsarMessageReserveSize, normalizePulsarMessageReserve(maxMessageSize, reserve),
 				"reserve=%d", reserve)
 		}
@@ -753,7 +753,7 @@ func TestNormalizePulsarMessageReserve(t *testing.T) {
 
 	t.Run("reserve not fitting under the active limit falls back", func(t *testing.T) {
 		// The default no longer fits, but the minimum still does.
-		assert.Equal(t, minPulsarMessageReserveSize, normalizePulsarMessageReserve(32*1024, 32*1024))
+		assert.Equal(t, MinPulsarMessageReserveSize, normalizePulsarMessageReserve(32*1024, 32*1024))
 		// These values are below the supported WAL message-size minimum and are
 		// unreachable through normalized configuration. Keep zero as a safe
 		// defensive result for direct callers.
@@ -770,7 +770,7 @@ func TestNormalizePulsarMessageReserve(t *testing.T) {
 					// configuration cannot supply a limit this small.
 					continue
 				}
-				assert.GreaterOrEqual(t, effective, minPulsarMessageReserveSize,
+				assert.GreaterOrEqual(t, effective, MinPulsarMessageReserveSize,
 					"maxSize=%d reserve=%d", maxSize, reserve)
 				assert.Less(t, effective, maxSize, "maxSize=%d reserve=%d", maxSize, reserve)
 			}

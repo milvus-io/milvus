@@ -55,11 +55,11 @@ const (
 	// MinWALRecordBudget leaves space for the framed payload after the reserve.
 	MinWALRecordBudget = 16 * 1024
 
-	// defaultPulsarMessageReserveSize covers record metadata and broker framing.
+	// defaultPulsarMessageReserveSize covers metadata, broker framing and compression.
 	defaultPulsarMessageReserveSize = 64 * 1024
 
-	// minPulsarMessageReserveSize covers fixed properties and the broker envelope.
-	minPulsarMessageReserveSize = 8 * 1024
+	// MinPulsarMessageReserveSize is the minimum space for properties and broker framing before compression expansion.
+	MinPulsarMessageReserveSize = 8 * 1024
 
 	defaultLocalStoragePath = "/var/lib/milvus/data"
 )
@@ -1567,8 +1567,8 @@ type PulsarConfig struct {
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
 
-// GetMessageSizeLimitsFor reserves space for record properties and broker metadata
-// under the active backend limit. The writer reserves compression overhead separately.
+// GetMessageSizeLimitsFor returns the backend limit and normalized total reserve.
+// The active writer can raise this reserve to preserve the metadata minimum after compression.
 func (p *PulsarConfig) GetMessageSizeLimitsFor(maxMessageSize int) (int, int) {
 	return maxMessageSize, normalizePulsarMessageReserve(maxMessageSize, p.MessageReserveSize.GetAsInt())
 }
@@ -1577,7 +1577,7 @@ func normalizePulsarMessageReserve(maxMessageSize, messageReserveSize int) int {
 	if maxMessageSize <= 0 {
 		return 0
 	}
-	if messageReserveSize >= minPulsarMessageReserveSize && messageReserveSize <= maxMessageSize-MinWALRecordBudget {
+	if messageReserveSize >= MinPulsarMessageReserveSize && messageReserveSize <= maxMessageSize-MinWALRecordBudget {
 		return messageReserveSize
 	}
 	// Bounded WAL configuration is normalized to at least 256 KiB before it
@@ -1594,8 +1594,8 @@ func normalizePulsarMessageReserve(maxMessageSize, messageReserveSize int) int {
 	switch {
 	case defaultPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
 		fallback = defaultPulsarMessageReserveSize
-	case minPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
-		fallback = minPulsarMessageReserveSize
+	case MinPulsarMessageReserveSize <= maxMessageSize-MinWALRecordBudget:
+		fallback = MinPulsarMessageReserveSize
 	}
 	mlog.RatedWarn(context.TODO(), rate.Limit(1.0/60.0),
 		"pulsar.messageReserveSize does not fit under the active WAL message size limit, falling back",
@@ -1711,16 +1711,16 @@ Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must 
 		Key:          "pulsar.messageReserveSize",
 		Version:      "3.0.2",
 		DefaultValue: strconv.Itoa(defaultPulsarMessageReserveSize),
-		Doc: `Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit.
-For Pulsar, StreamingNode also reserves space for worst-case compression expansion based on the producer codec and message-size limit.
+		Doc: `Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression expansion under the active WAL backend's message-size limit.
+For Pulsar, StreamingNode uses the larger of this value and 8192 bytes plus the active producer's worst-case compression expansion.
 The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.`,
 		Export: true,
 		Formatter: func(value string) string {
 			reserveSize, err := strconv.ParseInt(value, 10, 32)
-			if err != nil || reserveSize < minPulsarMessageReserveSize {
+			if err != nil || reserveSize < MinPulsarMessageReserveSize {
 				mlog.Warn(context.TODO(), "pulsar.messageReserveSize must be a 32-bit integer of at least the minimum envelope headroom, using default",
 					mlog.String("configured", value),
-					mlog.Int("minimum", minPulsarMessageReserveSize),
+					mlog.Int("minimum", MinPulsarMessageReserveSize),
 					mlog.Int("default", defaultPulsarMessageReserveSize))
 				return strconv.Itoa(defaultPulsarMessageReserveSize)
 			}

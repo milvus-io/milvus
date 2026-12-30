@@ -120,17 +120,23 @@ func TestPulsarChunkBudget(t *testing.T) {
 	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(""))
 	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(""))
 	for _, tc := range []struct {
-		codec                     string
-		limit, reserve, expansion int
+		codec                       string
+		limit, reserve, wantReserve int
 	}{
-		{"none", 2 << 20, 8 << 10, 0},
-		{"zstd", 2 << 20, 8 << 10, 8192},
-		{"invalid", 2 << 20, 8 << 10, 8192}, // producer falls back to ZSTD
-		{"lz4", 2 << 20, 8 << 10, 8240},
-		{"lz4", 5 << 20, 8 << 10, 20576},
-		{"lz4", 20 << 20, 64 << 10, 82257},
+		{"none", 2 << 20, 8 << 10, 8 << 10},
+		{"zstd", 2 << 20, 8 << 10, 16 << 10},
+		{"invalid", 2 << 20, 8 << 10, 16 << 10}, // producer falls back to ZSTD
+		{"lz4", 2 << 20, 8 << 10, 8192 + 8240},
+		{"lz4", 5 << 20, 8 << 10, 8192 + 20576},
+		// A configured reserve already covers some or all of the compression bound.
+		{"zstd", 2 << 20, 12 << 10, 16 << 10},
+		{"zstd", 2 << 20, 16 << 10, 16 << 10},
+		{"zstd", 2 << 20, 64 << 10, 64 << 10},
+		{"lz4", 2 << 20, 64 << 10, 64 << 10},
+		{"lz4", 20 << 20, 64 << 10, 8192 + 82257},
+		{"lz4", 20 << 20, 128 << 10, 128 << 10},
 	} {
-		t.Run(tc.codec+"/"+strconv.Itoa(tc.limit), func(t *testing.T) {
+		t.Run(tc.codec+"/"+strconv.Itoa(tc.limit)+"/"+strconv.Itoa(tc.reserve), func(t *testing.T) {
 			defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(tc.codec))
 			p, err := newWALProducer(t.Context(), (&fakeProducerClient{}).factory(), testProducerTopic, mlog.With())
 			require.NoError(t, err)
@@ -138,7 +144,7 @@ func TestPulsarChunkBudget(t *testing.T) {
 			w := &walImpl{producer: p}
 			cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(tc.limit))
 			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.reserve))
-			require.Equal(t, tc.limit-tc.reserve-tc.expansion, walimpls.ChunkPayloadSize(w))
+			require.Equal(t, tc.limit-tc.wantReserve, walimpls.ChunkPayloadSize(w))
 
 			// Refreshing the reserve must never squeeze a chunk below the supported minimum.
 			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.limit - paramtable.MinWALRecordBudget))
