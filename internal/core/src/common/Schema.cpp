@@ -137,6 +137,7 @@ Schema::Schema(const Schema& other)
       load_fields_(other.load_fields_),
       bm25_function_output_fields_(other.bm25_function_output_fields_),
       schema_version_(other.schema_version_),
+      max_field_id_(other.max_field_id_),
       has_mmap_setting_(other.has_mmap_setting_),
       mmap_enabled_(other.mmap_enabled_),
       mmap_fields_(other.mmap_fields_),
@@ -176,6 +177,7 @@ Schema::operator=(const Schema& other) {
     std::swap(bm25_function_output_fields_,
               copied.bm25_function_output_fields_);
     std::swap(schema_version_, copied.schema_version_);
+    std::swap(max_field_id_, copied.max_field_id_);
     std::swap(has_mmap_setting_, copied.has_mmap_setting_);
     std::swap(mmap_enabled_, copied.mmap_enabled_);
     std::swap(mmap_fields_, copied.mmap_fields_);
@@ -286,6 +288,11 @@ Schema::ParseFrom(const milvus::proto::schema::CollectionSchema& schema_proto) {
     std::tie(schema->has_mmap_setting_, schema->mmap_enabled_) =
         GetBoolFromRepeatedKVs(schema_proto.properties(), MMAP_ENABLED_KEY);
 
+    if (auto value = GetStringFromRepeatedKVs(schema_proto.properties(),
+                                              "max_field_id")) {
+        if (auto id = ParseFieldIdColumnName(*value))
+            schema->max_field_id_ = id->get();
+    }
     std::optional<std::string> ttl_field_name;
     for (const auto& property : schema_proto.properties()) {
         if (property.key() == COLLECTION_TTL_FIELD_KEY) {

@@ -1240,5 +1240,9 @@ func (s *LocalSegment) GCUpdates(ctx context.Context, ts uint64) error {
 		return err
 	}
 	defer s.Unpin()
-	return s.csegment.GCUpdates(ctx, ts)
+	if err := s.csegment.GCUpdates(ctx, ts); err != nil {
+		return err
+	}
+	s.memSize.Store(-1)
+	return nil
 }

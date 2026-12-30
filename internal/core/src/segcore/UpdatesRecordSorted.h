@@ -73,11 +73,16 @@ struct UpdateTail {
     }
 };
 
-struct UpdateRange {
+struct Int64Predicate {
     int64_t lower, upper;
     bool lower_inclusive, upper_inclusive;
+    std::optional<std::span<const int64_t>> terms = std::nullopt;
+    bool negate = false;
     bool
     Contains(int64_t v) const {
+        if (terms)
+            return std::binary_search(terms->begin(), terms->end(), v) !=
+                   negate;
         return (lower_inclusive ? lower <= v : lower < v) &&
                (upper_inclusive ? v <= upper : v < upper);
     }
@@ -112,6 +117,22 @@ struct PartCoverage {
             return std::binary_search(offsets.begin(), offsets.end(), row);
         return row >= first && row - first < bitmap.size() &&
                bitmap[row - first];
+    }
+    // Count winners against newer parts, including NULL assignments.
+    size_t
+    AddToAndCountNew(TargetBitmap& seen) const {
+        if (!bitmap.empty()) {
+            auto span = seen.view(first, bitmap.size());
+            const auto before = span.count();
+            span |= bitmap.view();
+            return span.count() - before;
+        }
+        size_t added = 0;
+        for (auto row : offsets) {
+            added += !seen[row];
+            seen[row] = true;
+        }
+        return added;
     }
     void
     Cover(TargetBitmap& hits,
@@ -168,6 +189,12 @@ struct UpdatePart {
     std::shared_ptr<const uint8_t> mapped;
     std::vector<T> owners;
     PartCoverage coverage;
+
+    size_t
+    StructuralBytes() const {
+        return bytes + coverage.Bytes() + blocks.capacity() * sizeof(Block) +
+               owners.capacity() * sizeof(T);
+    }
     uint64_t sort_ns = 0, build_ns = 0;
 
     const uint8_t*
@@ -336,7 +363,7 @@ struct UpdatePart {
     // The index excludes older versions of the same row in THIS part only.
     // A later part can still revoke a hit, including by assigning NULL.
     size_t
-    Correct(const UpdateRange& r,
+    Correct(const Int64Predicate& r,
             TargetBitmap& hits,
             TargetBitmap& valid,
             TargetBitmap* touched) const {
@@ -352,18 +379,25 @@ struct UpdatePart {
             }
             return lo;
         };
-        const size_t lo = bound(r.lower, !r.lower_inclusive);
-        const size_t hi = std::max(lo, bound(r.upper, r.upper_inclusive));
-        const bool complement = hi - lo > non_null / 2;
+        const size_t lo = r.terms ? 0 : bound(r.lower, !r.lower_inclusive);
+        const size_t hi =
+            r.terms ? 0 : std::max(lo, bound(r.upper, r.upper_inclusive));
+        const bool complement = r.terms ? r.negate : hi - lo > non_null / 2;
+        size_t visited = 0;
         coverage.Cover(hits, valid, complement, touched);
         auto apply = [&](size_t first, size_t last) {
+            visited += last - first;
             for (size_t i = first; i < last; ++i) {
                 auto row = Offset(Id(i));
                 if (row < hits.size())
                     hits[row] = !complement;
             }
         };
-        if (complement) {
+        if (r.terms) {
+            // IN and NOT IN share one coverage pass per part.
+            for (int64_t term : *r.terms)
+                apply(bound(term, false), bound(term, true));
+        } else if (complement) {
             apply(0, lo);
             apply(hi, non_null);
         } else {
@@ -376,8 +410,7 @@ struct UpdatePart {
                 valid[row] = false;
             }
         }
-        return (complement ? non_null - (hi - lo) : hi - lo) + distinct -
-               non_null;
+        return visited + distinct - non_null;
     }
 };
 }  // namespace milvus::segcore::update_detail

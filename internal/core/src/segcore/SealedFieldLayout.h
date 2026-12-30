@@ -330,15 +330,11 @@ class SealedFieldLayout {
     CollectionWarmupPolicy(bool vector, bool index) const {
         return schema_->CollectionWarmupPolicy(vector, index);
     }
-    // Apply needs the collection's restricted TTL field, independently of the
-    // query TTL policy selected by each View's read schema.
-    SchemaPtr
-    MakeUpdateSchema() const {
-        auto fields = MakePhysicalSchema();
-        if (auto ttl = schema_->get_ttl_field_id(); ttl && has_field(*ttl)) {
-            fields->set_ttl_field_id(*ttl);
-        }
-        return fields;
+    // A read projection may omit a live field. Only the complete collection
+    // schema can distinguish that case from an unallocated or dropped ID.
+    const std::shared_ptr<const Schema>&
+    UpdateSchema() const {
+        return schema_;
     }
 
     // Legacy native callers without an explicit query plan need a projection.

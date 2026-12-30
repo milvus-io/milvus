@@ -165,8 +165,9 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 
 // cSegmentImpl is a wrapper for cSegmentImplInterface.
 type cSegmentImpl struct {
-	// Coordinates GC with Release. Other operations retain their existing
-	// requirement that the caller holds the physical segment alive.
+	// Release takes both guards. GC rebuilds may overlap Apply.
+	// Other operations still require the caller to pin the segment.
+	applyMu          sync.Mutex
 	gcMu             sync.Mutex
 	nextUpdateReport atomic.Int64
 	id               int64
@@ -573,8 +574,8 @@ func (s *cSegmentImpl) ApplyUpdates(ctx context.Context, timestamp uint64, updat
 			return err
 		}
 	}
-	s.gcMu.Lock()
-	defer s.gcMu.Unlock()
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	if s.ptr == nil {
 		return merr.WrapErrSegmentNotLoaded(s.id)
 	}
@@ -629,6 +630,8 @@ func (s *cSegmentImpl) GCUpdates(ctx context.Context, safeTS uint64) error {
 
 // Release releases the segment.
 func (s *cSegmentImpl) Release() {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	s.gcMu.Lock()
 	defer s.gcMu.Unlock()
 	if s.ptr != nil {

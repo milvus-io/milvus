@@ -11,9 +11,11 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -25,6 +27,10 @@ class Executor;
 }
 
 namespace milvus::segcore {
+
+namespace update_detail {
+struct Int64Predicate;
+}
 
 struct UpdateAssignment {
     FieldId field;
@@ -57,16 +63,27 @@ class UpdatesRecord {
         using MapPart = std::function<std::shared_ptr<const uint8_t>(
             const uint8_t*, size_t)>;
         MapPart map_part = {};
+        uint32_t gc_min_redundancy_percent = 40;
+        // Optional clock injection for retry tests. The callback must be deferred.
+        std::function<void(std::chrono::seconds, std::function<void()>)>
+            defer_retry = {};
     };
     UpdatesRecord();
     explicit UpdatesRecord(Options options);
     ~UpdatesRecord();
+    UpdatesRecord(const UpdatesRecord&) = delete;
+    UpdatesRecord&
+    operator=(const UpdatesRecord&) = delete;
     void
     Grow(size_t rows);
     // The caller protects reads and has completely applied the affected
     // fields through safe_ts. Never advances the read admission floor itself.
     void
     GC(Timestamp safe_ts);
+    // Register the complete sealed read schema and replay deferred fields.
+    void
+    ApplyPending(std::shared_ptr<const Schema> schema);
+    // Offsets must be distinct within a call and may arrive in any order.
     void
     Apply(const Schema& schema,
           size_t row_count,
@@ -98,6 +115,14 @@ class UpdatesRecord {
                          TargetBitmap& matches,
                          TargetBitmap& validity,
                          ReadStats* stats = nullptr) const;
+
+    bool
+    TryCorrectInt64Set(FieldId field,
+                       Timestamp timestamp,
+                       std::span<const int64_t> values,
+                       bool negate,
+                       TargetBitmap& matches,
+                       TargetBitmap& validity) const;
 
     struct SortedStats {
         uint64_t sorted_candidates{}, raw_entries{}, corrected_queries{};
@@ -166,6 +191,13 @@ class UpdatesRecord {
     Stats(FieldId field) const;
 
  private:
+    bool
+    CorrectInt64(FieldId field,
+                 Timestamp timestamp,
+                 const update_detail::Int64Predicate& predicate,
+                 TargetBitmap& matches,
+                 TargetBitmap& validity,
+                 ReadStats* stats) const;
     template <typename Offset>
     std::vector<Patch>
     ReadBatch(FieldId field,
@@ -177,7 +209,7 @@ class UpdatesRecord {
               size_t mask_start,
               ReadStats* stats) const;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace milvus::segcore

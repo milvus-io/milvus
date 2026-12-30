@@ -13,6 +13,9 @@
 #include "segcore/UpdatesRecordSorted.h"
 #include "common/ColumnarArrayChunkBuilder.h"
 #include "storage/ThreadPools.h"
+#include "log/Log.h"
+#include <folly/Function.h>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/futures/Future.h>
 #include <deque>
 #include <queue>
@@ -21,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -31,7 +35,7 @@
 
 namespace milvus::segcore {
 namespace {
-using Commit = std::function<void()>;
+using Commit = folly::Function<void() noexcept>;
 
 void
 RequireUpdate(bool condition, const char* message) {
@@ -57,69 +61,21 @@ EqualValue(const UpdateString& left, const UpdateString& right) {
 // One writer publishes complete cells for all fields under UpdatesRecord's
 // mutex. Workers can only read a frozen tail, never the mutable field.
 template <typename T>
-struct TypedLog {
+struct FieldUpdates {
     using Cell = update_detail::UpdateCell<T>;
     using Tail = update_detail::UpdateTail<T>;
     using Part = update_detail::UpdatePart<T>;
     using Result = std::shared_ptr<const Part>;
-    using Future = folly::SemiFuture<Result>;
     UpdatesRecord::Options options;
     std::vector<Result> parts;
     std::deque<std::shared_ptr<Tail>> tails;
-    Future pending{Future::makeEmpty()};
-    size_t version_count = 0, attempted_at = 0, failed_at = 0, failures = 0;
+    size_t version_count = 0, failures = 0;
+    unsigned consecutive_failures = 0;
+    bool sorting = false;
     std::optional<Timestamp> earliest_update_ts, latest_update_ts,
         collected_through;
     bool nullable = false, sorted_enabled = false, ordered = true;
 
-    void
-    Maintain(bool retry = false) noexcept {
-        if (pending.valid() && pending.isReady()) {
-            auto ready = std::move(pending);
-            pending = Future::makeEmpty();
-            try {
-                // A rejected submission may complete without a usable exception.
-                auto built = std::move(ready).getTry();
-                if (built.hasValue() && built.value()) {
-                    parts.push_back(std::move(built).value());
-                    tails.pop_front();
-                    failed_at = 0;
-                } else {
-                    failed_at = attempted_at;
-                    ++failures;
-                }
-            } catch (...) {
-                failed_at = attempted_at;
-                ++failures;
-            }
-        }
-        if (pending.valid() || tails.empty() ||
-            tails.front()->cells.size() < options.sorted_batch_size ||
-            (!retry && failed_at == version_count))
-            return;
-        // New writes since submission allow a retry even if we only observe
-        // the failure after those writes have become visible.
-        attempted_at = version_count;
-        try {
-            auto* executor =
-                options.build_executor
-                    ? options.build_executor
-                    : &ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
-            pending =
-                folly::via(executor,
-                           [input = std::weak_ptr<const Tail>(tails.front()),
-                            index = sorted_enabled,
-                            map = options.map_part]() -> Result {
-                               auto frozen = input.lock();
-                               return frozen ? Part::Build(*frozen, index, map)
-                                             : Result{};
-                           })
-                    .semi();
-        } catch (...) {
-            failed_at = attempted_at;
-            ++failures;
-        }
-    }
     static UpdateValue
     AsValue(const Cell& cell) {
         return cell.null ? UpdateValue{} : UpdateValue(cell.value);
@@ -169,7 +125,7 @@ struct TypedLog {
     // Allocate all storage before the cross-field commit. At most one tail
     // may be partially filled. A single Apply may span several exact batches.
     void
-    Reserve(size_t n, size_t rows) {
+    ReserveAdditional(size_t n, size_t rows) {
         const size_t cap = options.sorted_batch_size;
         if (!tails.empty() && tails.back()->cells.size() < cap) {
             auto& active = *tails.back();
@@ -197,7 +153,8 @@ struct TypedLog {
         while (!tails.empty() && tails.back()->cells.empty()) tails.pop_back();
     }
     void
-    Append(size_t& i, const Cell& c) {
+    Append(size_t& i, const Cell& c) noexcept {
+        static_assert(std::is_nothrow_copy_constructible_v<Cell>);
         while (tails[i]->cells.size() == options.sorted_batch_size) ++i;
         tails[i]->Append(c);
         if (latest_update_ts && c.ts < *latest_update_ts)
@@ -214,8 +171,8 @@ struct TypedLog {
             size_t capacity) {
         RequireUpdate(!nullable || ts < (Timestamp{1} << 63),
                       "nullable update timestamp exceeds packed range");
-        auto add = std::make_shared<std::vector<uint32_t>>();
-        add->reserve(rows.size());
+        std::vector<uint32_t> add;
+        add.reserve(rows.size());
         const bool replay = latest_update_ts && ts <= *latest_update_ts;
         // Check equal-TS fragments as a batch. Avoid a full raw scan per PK.
         std::unordered_map<uint32_t, const Cell*> existing;
@@ -252,20 +209,20 @@ struct TypedLog {
                 }
             }
             if (!collected_through || ts > *collected_through)
-                add->push_back(row);
+                add.push_back(row);
         }
-        if (add->empty())
-            return [] {};
+        if (add.empty())
+            return []() noexcept {};
         const auto start = tails.empty() ? 0 : tails.size() - 1;
-        Reserve(add->size(), capacity);
-        return [this, add, value, ts, is_null, start] {
-            auto i = start;
-            for (auto row : *add) Append(i, {ts, value, row, is_null});
-            Maintain();
-        };
+        ReserveAdditional(add.size(), capacity);
+        return
+            [this, add = std::move(add), value, ts, is_null, start]() noexcept {
+                auto i = start;
+                for (auto row : add) Append(i, {ts, value, row, is_null});
+            };
     }
 
-    // Merge row-ordered streams only for general visitors, GC and late data.
+    // Merge row-ordered streams only for general visitors and late data.
     // Neither an N-row dictionary nor a copy of the sealed records is needed.
     template <typename Fn>
     size_t
@@ -342,34 +299,6 @@ struct TypedLog {
             for (const auto& c : t->cells) covered[c.row] = true;
         return covered.count();
     }
-    TypedLog
-    Compact(Timestamp safe_ts, size_t rows) const {
-        TypedLog out;
-        out.options = options;
-        out.nullable = nullable;
-        out.sorted_enabled = sorted_enabled;
-        out.collected_through = safe_ts;
-        std::vector<Cell> retained;
-        std::optional<Cell> anchor;
-        ForEachSorted([&](const Cell& c, bool last) {
-            if (c.ts <= safe_ts)
-                anchor = c;
-            if (c.ts > safe_ts || last) {
-                if (anchor)
-                    retained.push_back(*anchor);
-                anchor.reset();
-                if (c.ts > safe_ts)
-                    retained.push_back(c);
-            }
-        });
-        std::sort(retained.begin(),
-                  retained.end(),
-                  [](const Cell& a, const Cell& b) { return a.ts < b.ts; });
-        out.Reserve(retained.size(), rows);
-        size_t i = 0;
-        for (const auto& c : retained) out.Append(i, c);
-        return out;
-    }
     template <typename Offset>
     void
     ReadBatch(Timestamp ts,
@@ -429,15 +358,15 @@ struct TypedLog {
     }
 };
 
-using Log = std::variant<TypedLog<bool>,
-                         TypedLog<int8_t>,
-                         TypedLog<int16_t>,
-                         TypedLog<int32_t>,
-                         TypedLog<int64_t>,
-                         TypedLog<float>,
-                         TypedLog<double>,
-                         TypedLog<UpdateString>,
-                         TypedLog<UpdateArray>>;
+using Log = std::variant<FieldUpdates<bool>,
+                         FieldUpdates<int8_t>,
+                         FieldUpdates<int16_t>,
+                         FieldUpdates<int32_t>,
+                         FieldUpdates<int64_t>,
+                         FieldUpdates<float>,
+                         FieldUpdates<double>,
+                         FieldUpdates<UpdateString>,
+                         FieldUpdates<UpdateArray>>;
 
 template <typename T>
 bool
@@ -554,7 +483,11 @@ Decode(const FieldMeta& meta, const proto::schema::UpdateLiteral& literal) {
 
 }  // namespace
 
-struct UpdatesRecord::Impl {
+struct UpdatesRecord::Impl : std::enable_shared_from_this<Impl> {
+    std::mutex gc_mutex;
+    // Protected by gc_mutex. Repacking may widen timestamp deltas. Retry a
+    // losing candidate only when more of its versions have been superseded.
+    std::map<std::weak_ptr<const void>, size_t, std::owner_less<>> no_savings;
     Options options;
     std::shared_mutex mutex;
     std::atomic<size_t> scanned_entries{0};
@@ -565,64 +498,301 @@ struct UpdatesRecord::Impl {
         corrected_queries{0};
     size_t row_count = 0;
     std::optional<Timestamp> collected_through;
-    // A lookup-only workload must also publish completed batches. Never wait
-    // for the worker or upgrade a held shared lock. Re-find after GC/swaps.
-    std::shared_lock<std::shared_mutex>
-    LockForRead(FieldId field) {
-        std::shared_lock lock(mutex);
-        auto it = fields.find(field.get());
-        if (it == fields.end() || !std::visit(
-                                      [](const auto& log) {
-                                          return log.pending.valid() &&
-                                                 log.pending.isReady();
-                                      },
-                                      it->second))
-            return lock;
-        lock.unlock();
-        {
-            std::unique_lock publish(mutex, std::try_to_lock);
-            if (publish.owns_lock()) {
-                auto current = fields.find(field.get());
-                if (current != fields.end())
-                    std::visit([](auto& log) { log.Maintain(); },
-                               current->second);
-            }
-        }
-        lock.lock();
-        return lock;
+    struct Deferred {
+        Timestamp timestamp;
+        std::shared_ptr<const std::vector<int64_t>> offsets;
+        UpdateAssignment assignment;
+    };
+    std::list<Deferred> pending;
+    // Forks may prepare out of order. Keep the allocation watermark of the
+    // original base, and remember fields introduced by any subsequent view.
+    std::shared_ptr<const Schema> initial_schema;
+    std::map<int64_t, std::shared_ptr<const Schema>> added_fields;
+    std::set<int64_t> skipped_fields;
+
+    const Schema&
+    SchemaFor(const Schema& physical, FieldId field) const {
+        if (physical.has_field(field) || !initial_schema)
+            return physical;
+        auto it = added_fields.find(field.get());
+        return it != added_fields.end() ? *it->second : *initial_schema;
     }
+
+    std::set<int64_t>
+    ApplyLocked(const Schema& physical,
+                size_t rows,
+                const std::vector<int64_t>& offsets,
+                Timestamp timestamp,
+                const std::vector<UpdateAssignment>& assignments,
+                const std::function<void()>& before_publish);
+
+    // The scheduler and callbacks protect all mutable state with mutex.
+    // Executor submission happens after unlock, including for inline executors.
+    void
+    Schedule(int64_t id, size_t retry = 0) noexcept;
+
+    template <typename T>
+    void
+    Finish(int64_t id,
+           const std::shared_ptr<update_detail::UpdateTail<T>>& tail,
+           typename FieldUpdates<T>::Result part) noexcept;
 };
+
+void
+UpdatesRecord::Impl::Schedule(int64_t id, size_t retry) noexcept {
+    std::unique_lock lock(mutex);
+    auto field = fields.find(id);
+    if (field == fields.end())
+        return;
+    std::visit(
+        [&](auto& updates) {
+            using Field = std::decay_t<decltype(updates)>;
+            if (updates.sorting || updates.tails.empty() ||
+                updates.tails.front()->cells.size() <
+                    options.sorted_batch_size ||
+                (updates.consecutive_failures ? updates.failures : 0) != retry)
+                return;
+            updates.sorting = true;
+            auto tail = updates.tails.front();
+            const bool index = updates.sorted_enabled;
+            lock.unlock();
+            try {
+                auto* executor =
+                    options.build_executor
+                        ? options.build_executor
+                        : &ThreadPools::GetExecutor(ThreadPoolPriority::LOW);
+                executor->add([weak = weak_from_this(),
+                               id,
+                               index,
+                               input = std::weak_ptr(tail),
+                               map = options.map_part] {
+                    auto frozen = input.lock();
+                    if (!frozen || weak.expired())
+                        return;
+                    typename Field::Result result;
+                    try {
+                        result = Field::Part::Build(*frozen, index, map);
+                    } catch (...) {
+                        // Keep the frozen input readable and retry off the pool.
+                    }
+                    if (auto owner = weak.lock())
+                        owner->Finish(id, frozen, std::move(result));
+                });
+            } catch (...) {
+                Finish(id, tail, {});
+            }
+        },
+        field->second);
+}
+
+template <typename T>
+void
+UpdatesRecord::Impl::Finish(
+    int64_t id,
+    const std::shared_ptr<update_detail::UpdateTail<T>>& tail,
+    typename FieldUpdates<T>::Result part) noexcept {
+    std::unique_lock lock(mutex);
+    auto it = fields.find(id);
+    if (it == fields.end())
+        return;
+    auto* field = std::get_if<FieldUpdates<T>>(&it->second);
+    if (!field || !field->sorting || field->tails.empty() ||
+        field->tails.front() != tail)
+        return;
+    field->sorting = false;
+    if (part) {
+        try {
+            field->parts.push_back(std::move(part));
+            field->tails.pop_front();
+            field->consecutive_failures = 0;
+            lock.unlock();
+            Schedule(id);
+            return;
+        } catch (...) {
+            // Allocation failed before publication. The original tail is intact.
+        }
+    }
+
+    const auto attempt = ++field->failures;
+    const auto delay = std::chrono::seconds(
+        std::min(60u, 1u << std::min(6u, field->consecutive_failures++)));
+    const auto failures = field->consecutive_failures;
+    lock.unlock();
+    if (failures == 1 || failures % 10 == 0)
+        LOG_WARN(
+            "Update part build failed for field {} ({} consecutive failures), "
+            "retrying in {}s",
+            id,
+            failures,
+            delay.count());
+    auto resume =
+        [weak = weak_from_this(), id, attempt, input = std::weak_ptr(tail)] {
+            if (auto owner = weak.lock(); owner && !input.expired())
+                owner->Schedule(id, attempt);
+        };
+    try {
+        if (options.defer_retry) {
+            options.defer_retry(delay, std::move(resume));
+        } else {
+            folly::futures::sleep(delay)
+                .via(&folly::InlineExecutor::instance())
+                .thenValue(
+                    [resume = std::move(resume)](folly::Unit) { resume(); });
+        }
+    } catch (...) {
+        // Timer service unavailable. A subsequent write can resubmit.
+        lock.lock();
+        if (field->failures == attempt)
+            field->consecutive_failures = 0;
+        lock.unlock();
+        LOG_WARN("Failed to schedule update part retry for field {}", id);
+    }
+}
 
 UpdatesRecord::UpdatesRecord() : UpdatesRecord(Options{}) {
 }
 UpdatesRecord::UpdatesRecord(Options options)
-    : impl_(std::make_unique<Impl>()) {
+    : impl_(std::make_shared<Impl>()) {
     AssertInfo(options.sorted_batch_size > 0 &&
                    options.sorted_batch_size <= UINT32_MAX,
                "invalid sorted update part size");
-    impl_->options = options;
+    AssertInfo(options.gc_min_redundancy_percent < 100,
+               "invalid update GC redundancy threshold");
+    impl_->options = std::move(options);
 }
 UpdatesRecord::~UpdatesRecord() = default;
 
 void
 UpdatesRecord::GC(Timestamp safe_ts) {
-    decltype(impl_->fields) replacement;
-    std::unique_lock lock(impl_->mutex);
-    if (impl_->collected_through && safe_ts <= *impl_->collected_through)
-        return;
-    for (const auto& [field, log] : impl_->fields) {
-        replacement.emplace(field,
-                            std::visit(
-                                [&](const auto& typed) -> Log {
-                                    return typed.Compact(safe_ts,
-                                                         impl_->row_count);
-                                },
-                                log));
+    std::lock_guard gc(impl_->gc_mutex);
+    // Only immutable parts are pinned. Appends and sort completions may keep
+    // extending the suffix while this snapshot is being examined.
+    decltype(impl_->fields) snapshot;
+    size_t rows;
+    {
+        std::unique_lock lock(impl_->mutex);
+        if (impl_->collected_through && safe_ts < *impl_->collected_through)
+            return;
+        rows = impl_->row_count;
+        impl_->collected_through = safe_ts;
+        for (auto& [id, log] : impl_->fields) {
+            const auto field = id;
+            std::visit(
+                [&](auto& typed) {
+                    typed.collected_through = safe_ts;
+                    if (!typed.ordered || typed.parts.empty())
+                        return;
+                    using Field = std::decay_t<decltype(typed)>;
+                    auto& copy = std::get<Field>(
+                        snapshot.try_emplace(field, std::in_place_type<Field>)
+                            .first->second);
+                    copy.sorted_enabled = typed.sorted_enabled;
+                    for (auto& part : typed.parts) {
+                        if (part->max_ts > safe_ts)
+                            break;
+                        copy.parts.push_back(part);
+                    }
+                },
+                log);
+        }
     }
-    impl_->fields.swap(replacement);
-    impl_->collected_through = safe_ts;
-    for (auto& [field, log] : impl_->fields)
-        std::visit([](auto& typed) { typed.Maintain(); }, log);
+
+    // One dense scratch mask per pass. Avoid unbounded allocation for
+    // extremely sparse segments with a large physical offset domain.
+    constexpr size_t max_scratch_bytes = 64 * 1024 * 1024;
+    if (snapshot.empty() || rows > max_scratch_bytes * 8)
+        return;
+    std::erase_if(impl_->no_savings,
+                  [](const auto& item) { return item.first.expired(); });
+    TargetBitmap seen(rows, false);
+    struct Candidate {
+        int64_t field;
+        size_t slot, kept;
+        double bytes, fraction;
+    };
+    std::optional<Candidate> best;
+    for (const auto& [id, log] : snapshot) {
+        const auto field = id;
+        seen.reset();
+        std::visit(
+            [&](const auto& typed) {
+                for (size_t i = typed.parts.size(); i-- > 0;) {
+                    const auto& p = *typed.parts[i];
+                    const size_t kept = p.coverage.AddToAndCountNew(seen);
+                    const size_t dropped = p.count - kept;
+                    if (100ULL * dropped <=
+                        impl_->options.gc_min_redundancy_percent *
+                            uint64_t(p.count))
+                        continue;
+                    if (auto failed = impl_->no_savings.find(typed.parts[i]);
+                        failed != impl_->no_savings.end() &&
+                        failed->second == kept)
+                        continue;
+                    const double fraction = double(dropped) / p.count;
+                    const double bytes = fraction * p.StructuralBytes();
+                    if (!best || bytes > best->bytes ||
+                        (bytes == best->bytes && fraction > best->fraction) ||
+                        (bytes == best->bytes && fraction == best->fraction &&
+                         field == best->field)) {
+                        best = Candidate{field, i, kept, bytes, fraction};
+                    }
+                }
+            },
+            log);
+    }
+    if (!best)
+        return;
+
+    std::visit(
+        [&](const auto& typed) {
+            using Field = std::decay_t<decltype(typed)>;
+            const size_t slot = best->slot;
+            const auto& old = typed.parts[slot];
+            typename Field::Result replacement;
+            if (best->kept) {
+                seen.reset();
+                for (size_t i = slot + 1; i < typed.parts.size(); ++i)
+                    typed.parts[i]->coverage.AddToAndCountNew(seen);
+                typename Field::Tail survivors;
+                survivors.row_count = rows;
+                survivors.cells.reserve(best->kept);
+                for (size_t i = 0; i < old->count; ++i) {
+                    const auto row = old->Offset(i);
+                    if ((i + 1 == old->count || old->Offset(i + 1) != row) &&
+                        !seen[row])
+                        survivors.Append(old->Read(i));
+                }
+                if (survivors.cells.size() != best->kept)
+                    return;
+                replacement = Field::Part::Build(
+                    survivors, typed.sorted_enabled, impl_->options.map_part);
+                if (!replacement)
+                    return;
+                if (replacement->StructuralBytes() >= old->StructuralBytes()) {
+                    impl_->no_savings[old] = best->kept;
+                    return;
+                }
+            }
+            std::unique_lock lock(impl_->mutex);
+            auto it = impl_->fields.find(best->field);
+            if (it == impl_->fields.end())
+                return;
+            auto* live = std::get_if<Field>(&it->second);
+            if (!live || !live->ordered ||
+                live->parts.size() < typed.parts.size() ||
+                !std::equal(typed.parts.begin() + slot,
+                            typed.parts.end(),
+                            live->parts.begin() + slot))
+                return;
+            // The snapshot owns the retired image until after unlock.
+            if (replacement)
+                live->parts[slot].swap(replacement);
+            else
+                live->parts.erase(live->parts.begin() + slot);
+            live->version_count -= old->count - best->kept;
+            live->earliest_update_ts = live->parts.front()->min_ts;
+        },
+        snapshot.at(best->field));
 }
 
 void
@@ -639,22 +809,55 @@ UpdatesRecord::Apply(const Schema& schema,
                      const std::vector<UpdateAssignment>& assignments,
                      const std::function<void()>& before_publish) {
     RequireUpdate(!assignments.empty(), "empty assignment list");
-    std::vector<int64_t> rows(offsets);
-    std::sort(rows.begin(), rows.end());
-    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
-    RequireUpdate(
-        rows.empty() || (rows.front() >= 0 &&
-                         static_cast<size_t>(rows.back()) < row_count &&
-                         static_cast<uint64_t>(rows.back()) <=
-                             std::numeric_limits<uint32_t>::max()),
-        "offset outside physical segment");
+    RequireUpdate(std::all_of(offsets.begin(),
+                              offsets.end(),
+                              [row_count](int64_t row) {
+                                  return row >= 0 && row <= UINT32_MAX &&
+                                         static_cast<size_t>(row) < row_count;
+                              }),
+                  "offset outside physical segment");
+    std::unique_lock lock(impl_->mutex);
+    auto affected = impl_->ApplyLocked(
+        schema, row_count, offsets, timestamp, assignments, before_publish);
+    lock.unlock();
+    for (auto id : affected) impl_->Schedule(id);
+}
+
+std::set<int64_t>
+UpdatesRecord::Impl::ApplyLocked(
+    const Schema& physical,
+    size_t rows,
+    const std::vector<int64_t>& offsets,
+    Timestamp timestamp,
+    const std::vector<UpdateAssignment>& assignments,
+    const std::function<void()>& before_publish) {
     std::set<int64_t> seen;
     std::map<int64_t, Log> new_fields;
     std::vector<Commit> commits;
-    std::unique_lock lock(impl_->mutex);
-    const size_t capacity = std::max(impl_->row_count, row_count);
+    std::list<Deferred> deferred;
+    std::set<int64_t> skipped;
+    std::shared_ptr<const std::vector<int64_t>> deferred_rows;
+    const size_t capacity = std::max(row_count, rows);
     try {
         for (const auto& a : assignments) {
+            const int64_t id = a.field.get();
+            RequireUpdate(seen.insert(id).second, "duplicate field assignment");
+            const auto& schema = SchemaFor(physical, a.field);
+            if (initial_schema && !schema.has_field(a.field) &&
+                id >= START_USER_FIELDID &&
+                initial_schema->get_max_field_id() >= START_USER_FIELDID) {
+                if (offsets.empty())
+                    continue;
+                if (id <= initial_schema->get_max_field_id()) {
+                    skipped.insert(id);
+                    continue;
+                }
+                if (!deferred_rows)
+                    deferred_rows =
+                        std::make_shared<const std::vector<int64_t>>(offsets);
+                deferred.push_back({timestamp, deferred_rows, a});
+                continue;
+            }
             RequireUpdate(
                 a.field.get() >= START_USER_FIELDID &&
                     schema.get_primary_field_id().value_or(FieldId(-1)).get() !=
@@ -663,35 +866,32 @@ UpdatesRecord::Apply(const Schema& schema,
                         a.field.get() &&
                     schema.has_field(a.field),
                 "unknown or restricted update field");
-            RequireUpdate(seen.insert(a.field.get()).second,
-                          "duplicate field assignment");
             RequireUpdate(
                 schema[a.field].get_data_type() != DataType::VARCHAR ||
                     !schema[a.field].enable_match(),
                 "PK-update does not support enable_match VARCHAR fields");
             auto value = Decode(schema[a.field], a.literal);
-            if (rows.empty())
+            if (offsets.empty())
                 continue;
-            auto it = impl_->fields.find(a.field.get());
+            auto it = fields.find(a.field.get());
             std::visit(
                 [&](const auto& payload) {
                     using T = std::decay_t<decltype(payload)>;
                     if constexpr (!std::is_same_v<T, std::monostate>) {
                         Log& log =
-                            it == impl_->fields.end()
+                            it == fields.end()
                                 ? new_fields
                                       .try_emplace(
                                           a.field.get(),
-                                          std::in_place_type<TypedLog<T>>)
+                                          std::in_place_type<FieldUpdates<T>>)
                                       .first->second
                                 : it->second;
-                        auto* typed = std::get_if<TypedLog<T>>(&log);
+                        auto* typed = std::get_if<FieldUpdates<T>>(&log);
                         RequireUpdate(typed != nullptr,
                                       "update field type changed");
-                        if (it == impl_->fields.end()) {
-                            typed->options = impl_->options;
+                        if (it == fields.end()) {
+                            typed->options = options;
                             typed->nullable = schema[a.field].is_nullable();
-
                             typed->sorted_enabled =
                                 schema[a.field].get_data_type() ==
                                 DataType::INT64;
@@ -700,7 +900,7 @@ UpdatesRecord::Apply(const Schema& schema,
                             typed->nullable == schema[a.field].is_nullable(),
                             "update field nullability changed");
                         commits.push_back(
-                            typed->Prepare(rows,
+                            typed->Prepare(offsets,
                                            timestamp,
                                            payload,
                                            a.literal.has_set_null(),
@@ -712,20 +912,90 @@ UpdatesRecord::Apply(const Schema& schema,
         if (before_publish)
             before_publish();
     } catch (...) {
-        for (auto& [id, log] : impl_->fields)
+        for (auto& [id, log] : fields)
             std::visit([](auto& typed) { typed.DiscardEmpty(); }, log);
         throw;
     }
     for (auto& commit : commits) commit();
-    impl_->fields.merge(new_fields);
-    impl_->row_count = capacity;
+    fields.merge(new_fields);
+    pending.splice(pending.end(), deferred);
+    skipped_fields.merge(skipped);
+    row_count = capacity;
+    // The common case has a short active tail. Avoid reacquiring the writer
+    // lock for a field that has no frozen work to submit.
+    std::erase_if(seen, [&](int64_t id) {
+        auto it = fields.find(id);
+        return it == fields.end() ||
+               std::visit(
+                   [&](const auto& field) {
+                       return field.sorting || field.tails.empty() ||
+                              field.tails.front()->cells.size() <
+                                  options.sorted_batch_size;
+                   },
+                   it->second);
+    });
+    return seen;
+}
+
+void
+UpdatesRecord::ApplyPending(std::shared_ptr<const Schema> schema) {
+    RequireUpdate(schema != nullptr, "missing prepared schema");
+    std::unique_lock lock(impl_->mutex);
+    if (!impl_->initial_schema) {
+        impl_->initial_schema = std::move(schema);
+        return;
+    }
+    if (schema == impl_->initial_schema)
+        return;
+    // Never admit an older fork if its field was already dropped at base
+    // load and an assignment for that field has been discarded.
+    decltype(impl_->added_fields) additions;
+    for (auto field : schema->get_field_ids()) {
+        if (impl_->initial_schema->has_field(field))
+            continue;
+        RequireUpdate(!impl_->skipped_fields.contains(field.get()),
+                      "prepared field requires previously dropped updates");
+        additions.emplace(field.get(), schema);
+    }
+    if (additions.empty())
+        return;
+    // Validate the entire replay in private fields. A failed decode must
+    // leave both the old read and the original pending entries intact.
+    Impl staged;
+    staged.options = impl_->options;
+    impl_->pending.sort(
+        [](const auto& a, const auto& b) { return a.timestamp < b.timestamp; });
+    for (const auto& item : impl_->pending) {
+        if (schema->has_field(item.assignment.field))
+            staged.ApplyLocked(*schema,
+                               impl_->row_count,
+                               *item.offsets,
+                               item.timestamp,
+                               {item.assignment},
+                               {});
+    }
+    std::vector<int64_t> affected;
+    for (const auto& [id, field] : staged.fields) {
+        RequireUpdate(!impl_->fields.contains(id),
+                      "pending field already active");
+        affected.push_back(id);
+    }
+    impl_->fields.merge(staged.fields);
+    impl_->pending.remove_if([&](const auto& item) {
+        return schema->has_field(item.assignment.field);
+    });
+    // Reuse one schema owner for fields present in the same view.
+    impl_->added_fields.merge(additions);
+    for (const auto& [id, _] : additions) impl_->added_fields.at(id) = schema;
+    lock.unlock();
+    for (auto id : affected) impl_->Schedule(id);
 }
 
 std::optional<UpdateValue>
 UpdatesRecord::Lookup(FieldId field,
                       int64_t offset,
                       Timestamp timestamp) const {
-    auto lock = impl_->LockForRead(field);
+    std::shared_lock lock(impl_->mutex);
     auto it = impl_->fields.find(field.get());
     if (it == impl_->fields.end())
         return std::nullopt;
@@ -744,16 +1014,51 @@ UpdatesRecord::TryCorrectInt64Range(FieldId field,
                                     TargetBitmap& matches,
                                     TargetBitmap& validity,
                                     ReadStats* stats) const {
-    auto lock = impl_->LockForRead(field);
+    return CorrectInt64(field,
+                        timestamp,
+                        {lower, upper, lower_inclusive, upper_inclusive},
+                        matches,
+                        validity,
+                        stats);
+}
+
+bool
+UpdatesRecord::TryCorrectInt64Set(FieldId field,
+                                  Timestamp timestamp,
+                                  std::span<const int64_t> values,
+                                  bool negate,
+                                  TargetBitmap& matches,
+                                  TargetBitmap& validity) const {
+    std::vector<int64_t> sorted;
+    if (values.size() > 1) {
+        sorted.assign(values.begin(), values.end());
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        values = sorted;
+    }
+    return CorrectInt64(field,
+                        timestamp,
+                        {0, 0, false, false, values, negate},
+                        matches,
+                        validity,
+                        nullptr);
+}
+
+bool
+UpdatesRecord::CorrectInt64(FieldId field,
+                            Timestamp timestamp,
+                            const update_detail::Int64Predicate& range,
+                            TargetBitmap& matches,
+                            TargetBitmap& validity,
+                            ReadStats* stats) const {
+    std::shared_lock lock(impl_->mutex);
     auto it = impl_->fields.find(field.get());
     if (it == impl_->fields.end() || matches.size() != validity.size())
         return false;
-    auto* log = std::get_if<TypedLog<int64_t>>(&it->second);
+    auto* log = std::get_if<FieldUpdates<int64_t>>(&it->second);
     if (!log || !log->sorted_enabled || !log->version_count)
         return false;
 
-    const update_detail::UpdateRange range{
-        lower, upper, lower_inclusive, upper_inclusive};
     size_t indexed = 0, scanned = 0;
     // Only diagnostics request the number of final (non-overwritten) hits.
     std::optional<TargetBitmap> touched;
@@ -811,14 +1116,13 @@ UpdatesRecord::TryCorrectInt64Range(FieldId field,
 UpdatesRecord::SortedStats
 UpdatesRecord::SortedStatistics() const {
     SortedStats stats;
-    std::unique_lock lock(impl_->mutex);
+    std::shared_lock lock(impl_->mutex);
     stats.sorted_candidates = impl_->sorted_candidates.load();
     stats.raw_entries = impl_->raw_entries.load();
     stats.corrected_queries = impl_->corrected_queries.load();
     for (auto& [field, log] : impl_->fields) {
         std::visit(
             [&](auto& typed) {
-                typed.Maintain(true);
                 if (!typed.sorted_enabled)
                     return;
                 for (const auto& p : typed.parts) {
@@ -838,7 +1142,7 @@ UpdatesRecord::SortedStatistics() const {
                 }
                 for (const auto& t : typed.tails)
                     stats.tail_entries += t->cells.size();
-                stats.pending_builds += typed.pending.valid();
+                stats.pending_builds += typed.sorting;
                 stats.build_failures += typed.failures;
             },
             log);
@@ -862,7 +1166,7 @@ UpdatesRecord::VisitUpdates(
     Timestamp timestamp,
     const std::function<void(int64_t, const UpdateValue&)>& visit) const {
     ReadStats stats;
-    auto lock = impl_->LockForRead(field);
+    std::shared_lock lock(impl_->mutex);
     auto it = impl_->fields.find(field.get());
     if (it == impl_->fields.end())
         return stats;
@@ -924,7 +1228,7 @@ UpdatesRecord::ReadBatch(FieldId field,
         "invalid update batch range");
     std::vector<Patch> patches;
     ReadStats local;
-    auto lock = impl_->LockForRead(field);
+    std::shared_lock lock(impl_->mutex);
     auto it = impl_->fields.find(field.get());
     if (it != impl_->fields.end()) {
         std::visit(
@@ -980,7 +1284,7 @@ UpdatesRecord::StoreStatistics() const {
 
 bool
 UpdatesRecord::HasUpdates(FieldId field) const {
-    auto lock = impl_->LockForRead(field);
+    std::shared_lock lock(impl_->mutex);
     auto it = impl_->fields.find(field.get());
     return it != impl_->fields.end() &&
            std::visit([](const auto& log) { return log.version_count != 0; },
@@ -989,7 +1293,7 @@ UpdatesRecord::HasUpdates(FieldId field) const {
 
 UpdatesRecord::FieldStats
 UpdatesRecord::Stats(FieldId field) const {
-    auto lock = impl_->LockForRead(field);
+    std::shared_lock lock(impl_->mutex);
     auto it = impl_->fields.find(field.get());
     if (it == impl_->fields.end())
         return {};

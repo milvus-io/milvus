@@ -5395,7 +5395,7 @@ ChunkedSegmentSealedImpl::ApplyUpdates(
     std::lock_guard guard(reopen_mutex_);
     AssertInfo(!read_state_fork_, "cannot apply an update through a read fork");
     auto layout = CaptureFieldLayout();
-    ApplyUpdatesWithSchema(*layout->MakeUpdateSchema(),
+    ApplyUpdatesWithSchema(*layout->UpdateSchema(),
                            layout->get_primary_field_type(),
                            keys,
                            timestamp,
@@ -11185,6 +11185,9 @@ ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
         return false;
     }
     ApplyLoadDiff(op_ctx, plan.load_info, plan.diff, plan.fields, &timing);
+    // Read forks share the physical update store. Drain before this read
+    // can be published, even when the base adopts its layout much later.
+    updates_record_->ApplyPending(plan.fields->UpdateSchema());
     return true;
 }
 

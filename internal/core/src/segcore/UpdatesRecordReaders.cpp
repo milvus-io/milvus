@@ -16,6 +16,7 @@
 
 #include "segcore/UpdatesRecordReaders.h"
 
+#include <limits>
 #include <unordered_set>
 
 #include "common/EasyAssert.h"
@@ -141,40 +142,63 @@ class CorrectedIndexReader final
             std::move(original_validity));
     }
     TargetBitmap
-    CorrectEquality(TargetBitmap bitmap, const T& wanted, bool equal) const {
+    CorrectSet(TargetBitmap bitmap,
+               size_t n,
+               const T* values,
+               bool negate) const {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            if (binding_.type == DataType::INT64) {
+                auto validity = OriginalValidity();
+                if (binding_.records.TryCorrectInt64Set(binding_.field,
+                                                        binding_.timestamp,
+                                                        {values, n},
+                                                        negate,
+                                                        bitmap,
+                                                        validity)) {
+                    validity_.emplace(std::move(validity));
+                    return bitmap;
+                }
+            }
+        }
+        if (n == 1)
+            return CorrectValues(std::move(bitmap), [&](const T& v) {
+                return (v == values[0]) != negate;
+            });
+        std::unordered_set<T> wanted;
+        for (size_t i = 0; i < n; ++i) wanted.insert(values[i]);
         return CorrectValues(std::move(bitmap), [&](const T& v) {
-            return (v == wanted) == equal;
+            return (wanted.count(v) != 0) != negate;
         });
     }
     TargetBitmap
     In(size_t n, const T* values) const override {
         AssertInfo(n == 0 || values != nullptr, "Missing predicate values");
-
-        if (n == 1) {
-            return CorrectEquality(predicate_->In(n, values), values[0], true);
-        }
-        std::unordered_set<T> wanted;
-        for (size_t i = 0; i < n; ++i) wanted.insert(values[i]);
-        return CorrectValues(predicate_->In(n, values), [&](const T& value) {
-            return wanted.count(value) != 0;
-        });
+        return CorrectSet(predicate_->In(n, values), n, values, false);
     }
     TargetBitmap
     NotIn(size_t n, const T* values) const override {
         AssertInfo(n == 0 || values != nullptr, "Missing predicate values");
-
-        if (n == 1) {
-            return CorrectEquality(
-                predicate_->NotIn(n, values), values[0], false);
-        }
-        std::unordered_set<T> wanted;
-        for (size_t i = 0; i < n; ++i) wanted.insert(values[i]);
-        return CorrectValues(predicate_->NotIn(n, values), [&](const T& value) {
-            return wanted.count(value) == 0;
-        });
+        return CorrectSet(predicate_->NotIn(n, values), n, values, true);
     }
     TargetBitmap
     Range(const T& value, index::CompareOp op) const override {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            if (binding_.type == DataType::INT64) {
+                using Op = index::CompareOp;
+                auto bitmap = predicate_->Range(value, op);
+                if (op == Op::Equal || op == Op::NotEqual)
+                    return CorrectSet(
+                        std::move(bitmap), 1, &value, op == Op::NotEqual);
+                const bool lower =
+                    op == Op::GreaterThan || op == Op::GreaterEqual;
+                return CorrectRange(
+                    std::move(bitmap),
+                    lower ? value : std::numeric_limits<T>::min(),
+                    op != Op::GreaterThan,
+                    lower ? std::numeric_limits<T>::max() : value,
+                    op != Op::LessThan);
+            }
+        }
         return CorrectValues(predicate_->Range(value, op), [&](const T& v) {
             switch (op) {
                 case index::CompareOp::Equal:
@@ -195,7 +219,15 @@ class CorrectedIndexReader final
     }
     TargetBitmap
     Range(const T& lo, bool li, const T& hi, bool hi_i) const override {
-        auto bitmap = predicate_->Range(lo, li, hi, hi_i);
+        return CorrectRange(
+            predicate_->Range(lo, li, hi, hi_i), lo, li, hi, hi_i);
+    }
+    TargetBitmap
+    CorrectRange(TargetBitmap bitmap,
+                 const T& lo,
+                 bool li,
+                 const T& hi,
+                 bool hi_i) const {
         std::optional<TargetBitmap> validity;
         if constexpr (std::is_same_v<T, int64_t>) {
             if (binding_.type == DataType::INT64) {

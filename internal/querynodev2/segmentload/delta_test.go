@@ -692,4 +692,17 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaData_HistoricalUpdates() {
 	check(399, 45, 45, 3)
 	check(400, 51, 51, 3)
 	require.EqualValues(t, 500, local.LastDeltaTimestamp())
+
+	// Both physical readers must fail before replay if the decoder lacks
+	// field metadata. Only a typed assignment can enter the native pending queue.
+	future := row(600, 64)
+	const futureID = 999999
+	future.Assignments[0].FieldId = futureID
+	layout.Fields[0].ID = futureID
+	child = write("future", future)
+	require.ErrorIs(t, suite.loader.loadTestDeltalogs(ctx, local, info), merr.ErrCollectionSchemaVersionNotReady)
+	info.ManifestPath, info.ChildManifestPaths = "", nil
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{child}}}
+	require.ErrorIs(t, suite.loader.loadTestDeltalogs(ctx, local, info), merr.ErrCollectionSchemaVersionNotReady)
+	check(600, 51, 51, 3)
 }

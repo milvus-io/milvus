@@ -360,6 +360,12 @@ class Schema {
         this->dynamic_field_id_opt_ = field_id;
     }
 
+    // Allocation watermark from the complete collection schema. Zero is unknown.
+    int64_t
+    get_max_field_id() const {
+        return max_field_id_;
+    }
+
     void
     set_schema_version(uint64_t version) {
         this->schema_version_ = version;
@@ -765,6 +771,7 @@ class Schema {
 
     // schema_version_, currently marked with update timestamp
     uint64_t schema_version_;
+    int64_t max_field_id_ = 0;
 
     // mmap settings
     bool has_mmap_setting_ = false;

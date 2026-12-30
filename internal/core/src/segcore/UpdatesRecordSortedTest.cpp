@@ -80,6 +80,190 @@ class UpdatesRecordSortedTest : public ::testing::Test {
         return result;
     }
 };
+TEST_F(UpdatesRecordSortedTest, GCSameFloorAndWorkerPublication) {
+    folly::ManualExecutor executor;
+    UpdatesRecord::Options options{5, &executor};
+    size_t images = 0;
+    options.map_part = [&](const uint8_t* data, size_t size) {
+        ++images;
+        auto owner = std::make_shared<std::vector<uint8_t>>(data, data + size);
+        return std::shared_ptr<const uint8_t>(owner, owner->data());
+    };
+    UpdatesRecord subject(options);
+    UpdateAssignment a{age, {}};
+    for (int64_t ts = 1; ts <= 3; ++ts) {
+        a.literal.mutable_scalar_value()->set_long_data(ts);
+        subject.Apply(schema, 12, {0, 1, 2, 3, 4}, ts, {a});
+    }
+    executor.drain();
+    // No intervening query, statistics call or write may be needed.
+    ASSERT_EQ(images, 3);
+    for (size_t expected : {2, 1, 1}) {
+        subject.GC(3);
+        EXPECT_EQ(subject.SortedStatistics().parts, expected);
+        EXPECT_EQ(subject.Stats(age).entries, expected * 5);
+        EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 0, 3)), 3);
+    }
+    EXPECT_EQ(images, 3);
+}
+
+TEST_F(UpdatesRecordSortedTest, GCStrictPartThreshold) {
+    for (int overlap : {2, 3}) {
+        folly::ManualExecutor executor;
+        UpdatesRecord subject({5, &executor});
+        UpdateAssignment a{age, {}};
+        a.literal.mutable_scalar_value()->set_long_data(8);
+        subject.Apply(schema, 12, {0, 1, 2, 3, 4}, 10, {a});
+        a.literal.set_set_null(true);
+        subject.Apply(schema, 12, {0, 1, overlap == 3 ? 2 : 5, 6, 7}, 20, {a});
+        executor.drain();
+        subject.GC(19);
+        EXPECT_EQ(subject.Stats(age).entries, 10);
+        subject.GC(20);
+        EXPECT_EQ(subject.Stats(age).entries, overlap == 3 ? 7 : 10);
+        EXPECT_EQ(subject.SortedStatistics().parts, 2);
+        EXPECT_EQ(subject.SortedStatistics().tail_entries, 0);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(
+            *subject.Lookup(age, 0, 20)));
+        EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 4, 20)), 8);
+    }
+}
+
+TEST_F(UpdatesRecordSortedTest, GCPublishAndRetire) {
+    folly::ManualExecutor executor;
+    UpdatesRecord::Options options{5, &executor};
+    std::weak_ptr<const uint8_t> first;
+    std::promise<void> rebuilding, resume;
+    int images = 0;
+    options.map_part = [&](const uint8_t* data, size_t size) {
+        auto owner = std::make_shared<std::vector<uint8_t>>(data, data + size);
+        auto image = std::shared_ptr<const uint8_t>(owner, owner->data());
+        if (++images == 1)
+            first = image;
+        if (images == 3)
+            return std::shared_ptr<const uint8_t>{};  // Failed compaction.
+        if (images == 4) {
+            rebuilding.set_value();
+            resume.get_future().wait();
+        }
+        return image;
+    };
+    UpdatesRecord subject(options);
+    UpdateAssignment a{age, {}};
+    a.literal.mutable_scalar_value()->set_long_data(10);
+    subject.Apply(schema, 10001, {0, 1, 10000}, 1, {a});
+    subject.Apply(schema, 10001, {0, 1}, 2, {a});
+    a.literal.set_set_null(true);
+    subject.Apply(schema, 10001, {0, 1, 2, 3, 4}, 3, {a});
+    executor.drain();
+    auto pin = first.lock();
+    ASSERT_TRUE(pin);
+    const auto before = subject.SortedStatistics().mapped_bytes;
+    subject.GC(3);
+    EXPECT_EQ(subject.Stats(age).entries, 10);
+    auto worker = std::async(std::launch::async, [&] { subject.GC(3); });
+    if (rebuilding.get_future().wait_for(std::chrono::seconds(5)) !=
+        std::future_status::ready) {
+        resume.set_value();
+        FAIL() << "GC never started the replacement";
+    }
+    auto access = std::async(std::launch::async, [&] {
+        EXPECT_EQ(subject.Stats(age).entries, 10);
+        EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 10000, 3)), 10);
+        subject.Apply(schema, 10001, {10000}, 4, {a});
+    });
+    EXPECT_EQ(access.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    resume.set_value();
+    worker.get();
+    access.get();
+    EXPECT_EQ(subject.Stats(age).entries, 7);
+    EXPECT_LT(subject.SortedStatistics().mapped_bytes, before);
+    EXPECT_FALSE(first.expired());
+    pin.reset();
+    EXPECT_TRUE(first.expired());
+    EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 10000, 3)), 10);
+    EXPECT_TRUE(
+        std::holds_alternative<std::monostate>(*subject.Lookup(age, 10000, 4)));
+    TargetBitmap hits(10001, true), valid(10001, true);
+    ASSERT_TRUE(
+        subject.TryCorrectInt64Range(age, 3, 10, true, 10, true, hits, valid));
+    EXPECT_FALSE(hits[0]);
+    EXPECT_FALSE(valid[1]);
+    EXPECT_TRUE(hits[10000]);
+}
+
+TEST_F(UpdatesRecordSortedTest, GCSkipsLargerRepackedImage) {
+    folly::ManualExecutor executor;
+    UpdatesRecord subject({8192, &executor});
+    const auto field = schema.AddDebugField("small", DataType::INT8);
+    UpdateAssignment a{field, {}};
+    a.literal.mutable_scalar_value()->set_int_data(8);
+    std::vector<int64_t> rows(4096);
+    std::iota(rows.begin(), rows.end(), 0);
+    subject.Apply(schema, 13025, rows, 1, {a});
+    std::iota(rows.begin(), rows.end(), 4096);
+    constexpr Timestamp later = (Timestamp{1} << 48) + 1;
+    subject.Apply(schema, 13025, rows, later, {a});
+    rows.resize(8192);
+    std::iota(rows.begin(), rows.begin() + 3359, 0);
+    std::iota(rows.begin() + 3359, rows.end(), 8192);
+    subject.Apply(schema, 13025, rows, later + 1, {a});
+    executor.drain();
+    const auto before = subject.StoreStatistics().entry_and_membership_bytes;
+    // Removing 41% would mix two previously narrow timestamp blocks.
+    subject.GC(later + 1);
+    EXPECT_EQ(subject.Stats(field).entries, 16384);
+    EXPECT_EQ(subject.StoreStatistics().entry_and_membership_bytes, before);
+}
+
+TEST_F(UpdatesRecordSortedTest, Int64SetsWithHistoryAndTail) {
+    folly::ManualExecutor executor;
+    UpdatesRecord subject({3, &executor});
+    auto put = [&](int row, Timestamp ts, std::optional<int64_t> value) {
+        UpdateAssignment a{age, {}};
+        if (value)
+            a.literal.mutable_scalar_value()->set_long_data(*value);
+        else
+            a.literal.set_set_null(true);
+        subject.Apply(schema, 4, {row}, ts, {a});
+    };
+    put(0, 1, 10);
+    put(1, 2, INT64_MIN);
+    put(0, 3, 20);
+    put(1, 4, std::nullopt);
+    put(2, 5, INT64_MAX);
+    put(3, 6, 10);
+    put(3, 7, 20);
+    executor.drain();
+    ASSERT_EQ(subject.SortedStatistics().parts, 2);
+    for (Timestamp ts = 1; ts <= 7; ++ts) {
+        for (bool negate : {true, false}) {
+            for (const auto& terms :
+                 {std::vector<int64_t>{},
+                  std::vector<int64_t>{INT64_MAX, 10, INT64_MIN, 10}}) {
+                TargetBitmap hits(4, false), valid(4, true);
+                ASSERT_TRUE(subject.TryCorrectInt64Set(
+                    age, ts, terms, negate, hits, valid));
+                for (int row = 0; row < 4; ++row) {
+                    auto v = subject.Lookup(age, row, ts);
+                    if (!v) {
+                        EXPECT_FALSE(hits[row]);
+                        continue;
+                    }
+                    const auto* number = std::get_if<int64_t>(&*v);
+                    EXPECT_EQ(valid[row], number != nullptr);
+                    EXPECT_EQ(
+                        hits[row],
+                        number &&
+                            ((std::find(terms.begin(), terms.end(), *number) !=
+                              terms.end()) != negate));
+                }
+            }
+        }
+    }
+}
+
 TEST_F(UpdatesRecordSortedTest, SetNullClearsArithmeticOperand) {
     Put({0}, 100, std::nullopt);
     const int64_t offsets[]{0, 1};
@@ -144,13 +328,13 @@ TEST_F(UpdatesRecordSortedTest, RejectMalformedArrayBeforePublishing) {
 }
 
 TEST_F(UpdatesRecordSortedTest, CanonicalVersionsReplayAndGC) {
-    Put({0, 1}, 100, 5);
+    Put({1, 0}, 100, 5);
     Put({0}, 200, 20);
     Put({1}, 200, std::nullopt);
     Put({2}, 190, 5);
     Put({2}, 200, 5);
     Put({3}, 150, 7);     // An older unseen fragment.
-    Put({0, 1}, 100, 5);  // Exact replay.
+    Put({0, 1}, 100, 5);  // Replay the same cells in a different order.
     EXPECT_EQ(record.Stats(age).entries, 7);
     EXPECT_ANY_THROW(Put({0}, 100, 6));
     EXPECT_TRUE(Visible(99).empty());
@@ -168,7 +352,7 @@ TEST_F(UpdatesRecordSortedTest, CanonicalVersionsReplayAndGC) {
             EXPECT_TRUE(std::holds_alternative<std::monostate>(*found));
     }
     record.GC(200);
-    EXPECT_EQ(record.Stats(age).entries, 4);
+    EXPECT_EQ(record.Stats(age).entries, 7);  // Raw tails stay intact.
     EXPECT_EQ(Visible(200), expected);
     Put({3}, 120, 100);  // Cannot resurrect collected identities.
     EXPECT_EQ(Visible(200), expected);
@@ -191,6 +375,66 @@ TEST_F(UpdatesRecordSortedTest,
               (std::map<int64_t, std::optional<int64_t>>{{0, 5}}));
     EXPECT_EQ(record.Stats(age).entries, 1);
 }
+TEST(UpdatesRecordSchemaTest, PrepareNewFieldBeforeAdoption) {
+    auto make_schema = [](int max_id, bool added) {
+        proto::schema::CollectionSchema proto;
+        auto* property = proto.add_properties();
+        property->set_key("max_field_id");
+        property->set_value(std::to_string(max_id));
+        for (int id : {100, 101, 103}) {
+            if (id == 103 && !added)
+                continue;
+            auto* field = proto.add_fields();
+            field->set_fieldid(id);
+            field->set_name("field" + std::to_string(id));
+            field->set_data_type(milvus::proto::schema::Int64);
+            field->set_is_primary_key(id == 100);
+        }
+        auto schema = Schema::ParseFrom(proto);
+        schema->set_schema_version(max_id);
+        return schema;
+    };
+    auto old = make_schema(102, false);
+    auto next = make_schema(103, true);
+    UpdatesRecord subject;
+    subject.ApplyPending(old);
+    UpdateAssignment known{FieldId(101), {}}, dropped{FieldId(102), {}},
+        future{FieldId(103), {}};
+    known.literal.mutable_scalar_value()->set_long_data(1);
+    future.literal.mutable_scalar_value()->set_long_data(3);
+    subject.Apply(*old, 2, {0}, 30, {known, dropped, future});
+    EXPECT_EQ(std::get<int64_t>(*subject.Lookup(known.field, 0, 30)), 1);
+    EXPECT_FALSE(subject.Lookup(future.field, 0, 30));
+    future.literal.mutable_scalar_value()->set_long_data(2);
+    subject.Apply(*old, 2, {0}, 20, {future});
+    UpdateAssignment invalid{FieldId(103), {}};
+    invalid.literal.set_set_null(true);
+    UpdatesRecord rejected;
+    rejected.ApplyPending(old);
+    rejected.Apply(*old, 2, {0}, 20, {future});
+    rejected.Apply(*old, 2, {1}, 30, {invalid});
+    EXPECT_ANY_THROW(rejected.ApplyPending(next));
+    EXPECT_FALSE(rejected.HasUpdates(future.field));
+    EXPECT_ANY_THROW(rejected.ApplyPending(next));
+    // A newer view without the field may finish preparing before the
+    // intermediate view that still needs it.
+    auto after_drop = make_schema(104, false);
+    subject.ApplyPending(after_drop);
+    subject.Apply(*after_drop, 2, {1}, 35, {future});
+    subject.ApplyPending(next);
+    ASSERT_TRUE(subject.Lookup(future.field, 0, 20));
+    EXPECT_EQ(std::get<int64_t>(*subject.Lookup(future.field, 1, 35)), 2);
+    EXPECT_EQ(std::get<int64_t>(*subject.Lookup(future.field, 0, 20)), 2);
+    EXPECT_EQ(std::get<int64_t>(*subject.Lookup(future.field, 0, 30)), 3);
+    // A stale prepare and a live mutation can both see the old physical schema.
+    subject.ApplyPending(old);
+    subject.Apply(*old, 2, {1}, 40, {future});
+    EXPECT_EQ(std::get<int64_t>(*subject.Lookup(future.field, 1, 40)), 2);
+    EXPECT_FALSE(subject.Lookup(dropped.field, 0, 40));
+    subject.ApplyPending(next);
+    EXPECT_EQ(subject.Stats(future.field).entries, 4);
+}
+
 TEST_F(UpdatesRecordSortedTest, RealSortedReaderLatestAndHistoricalValidity) {
     const std::array<int64_t, 8> values{5, 1, 5, 7, 1, 5, 10, 11};
     auto original = BuildTestScalarIndex<int64_t>(
@@ -209,6 +453,15 @@ TEST_F(UpdatesRecordSortedTest, RealSortedReaderLatestAndHistoricalValidity) {
         ASSERT_NE(pred, nullptr);
         const auto before = record.Diagnostics();
         auto hits = pred->Range(5, true, 6, false);
+        const int64_t terms[] = {5, 20, 5};
+        auto included = pred->In(3, terms);
+        auto excluded = pred->NotIn(3, terms);
+        auto equal = pred->Range(5, index::CompareOp::Equal);
+        auto different = pred->Range(5, index::CompareOp::NotEqual);
+        auto lessEq = pred->Range(5, index::CompareOp::LessEqual);
+        auto greaterThan = pred->Range(5, index::CompareOp::GreaterThan);
+        auto less = pred->Range(5, index::CompareOp::LessThan);
+        auto greater = pred->Range(5, index::CompareOp::GreaterEqual);
         auto validity = nulls->IsNotNull();
         for (size_t row = 0; row < values.size(); ++row) {
             const bool updated = ts >= 100 && row < 3;
@@ -217,6 +470,15 @@ TEST_F(UpdatesRecordSortedTest, RealSortedReaderLatestAndHistoricalValidity) {
             if (ts >= 200 && row == 3)
                 expected = 20;
             EXPECT_EQ(validity[row], valid);
+            EXPECT_EQ(included[row],
+                      valid && (expected == 5 || expected == 20));
+            EXPECT_EQ(excluded[row], valid && expected != 5 && expected != 20);
+            EXPECT_EQ(equal[row], valid && expected == 5);
+            EXPECT_EQ(different[row], valid && expected != 5);
+            EXPECT_EQ(lessEq[row], valid && expected <= 5);
+            EXPECT_EQ(greaterThan[row], valid && expected > 5);
+            EXPECT_EQ(less[row], valid && expected < 5);
+            EXPECT_EQ(greater[row], valid && expected >= 5);
             EXPECT_EQ(hits[row], valid && expected >= 5 && expected < 6);
         }
         // This is the RED assertion for the new fast path, with a real base index.
@@ -741,23 +1003,23 @@ TEST_F(UpdatesRecordSortedTest,
     subject.Apply(schema, 8, {0}, 120, {a});
     a.literal.mutable_scalar_value()->set_long_data(40);
     subject.Apply(schema, 8, {0}, 200, {a});
-    subject.GC(150);  // Collects row 0's first version.
-    ASSERT_EQ(subject.Stats(age).entries, 5);
+    subject.GC(150);  // No published parts yet.
+    ASSERT_EQ(subject.Stats(age).entries, 6);
     EXPECT_EQ(subject.SortedStatistics().prefix_entries, 0);
     subject.GC(180);
     EXPECT_EQ(subject.SortedStatistics().prefix_entries, 0);
     a.literal.mutable_scalar_value()->set_long_data(7);
-    subject.Apply(schema, 8, {4}, 190, {a});  // Rebuilds the generation.
+    subject.Apply(schema, 8, {4}, 190, {a});  // Older unseen fragment.
     EXPECT_EQ(subject.SortedStatistics().prefix_entries, 0);
-    subject.GC(210);  // Collects row 0's second version as well.
-    ASSERT_EQ(subject.Stats(age).entries, 5);
+    subject.GC(210);  // Preserve unordered history.
+    ASSERT_EQ(subject.Stats(age).entries, 7);
     EXPECT_EQ(subject.SortedStatistics().prefix_entries, 0);
     EXPECT_EQ(subject.SortedStatistics().pending_builds, 1);
     executor.drain();
     const auto stats = subject.SortedStatistics();
     ASSERT_EQ(stats.pending_builds, 0);
     ASSERT_EQ(stats.prefix_entries, 4);
-    ASSERT_EQ(stats.tail_entries, 1);
+    ASSERT_EQ(stats.tail_entries, 3);
     EXPECT_EQ(stats.parts, 1);
     TargetBitmap matches(8, false), validity(8, true);
     ASSERT_TRUE(subject.TryCorrectInt64Range(
@@ -804,10 +1066,15 @@ class RejectOnceExecutor : public folly::Executor {
     }
 };
 
-TEST_F(UpdatesRecordSortedTest,
-       FailedSubmissionUsesRawAndExplicitMaintenanceRetries) {
+TEST_F(UpdatesRecordSortedTest, FailedSubmissionUsesRawAndRetriesWhileIdle) {
     RejectOnceExecutor executor;
-    UpdatesRecord subject({2, &executor});
+    std::function<void()> retry;
+    UpdatesRecord::Options options{2, &executor};
+    options.defer_retry = [&](auto delay, auto callback) {
+        EXPECT_EQ(delay, std::chrono::seconds(1));
+        retry = std::move(callback);
+    };
+    UpdatesRecord subject(options);
     UpdateAssignment a{age, {}};
     a.literal.mutable_scalar_value()->set_long_data(5);
     subject.Apply(schema, 4, {0, 1}, 100, {a});
@@ -820,6 +1087,10 @@ TEST_F(UpdatesRecordSortedTest,
     }
     auto stats = subject.SortedStatistics();
     EXPECT_EQ(stats.build_failures, 1);
+    EXPECT_EQ(executor.attempts, 1);
+    ASSERT_TRUE(retry);
+    retry();
+    retry();  // Stale delivery cannot submit the same tail twice.
     EXPECT_EQ(executor.attempts, 2);
     executor.queue.drain();
     stats = subject.SortedStatistics();
@@ -938,7 +1209,7 @@ TEST_F(UpdatesRecordSortedTest, MultiplePartsLocalVersionsAndRawTail) {
     check(true);
 }
 
-TEST_F(UpdatesRecordSortedTest, LookupAlonePublishesMappedParts) {
+TEST_F(UpdatesRecordSortedTest, WorkerPublishesMappedPartsWhileIdle) {
     auto dir = storage::LocalDirectory::CreateOwned(
         std::filesystem::temp_directory_path().string(),
         "update-parts-XXXXXX",
@@ -963,9 +1234,8 @@ TEST_F(UpdatesRecordSortedTest, LookupAlonePublishesMappedParts) {
         a.literal.mutable_scalar_value()->set_long_data(5);
         subject.Apply(schema, 8, {1, 2, 3, 4}, 10, {a});
         executor.drain();
-        ASSERT_EQ(images, 1);
+        ASSERT_EQ(images, 2);
         EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 1, 10)), 5);
-        executor.drain();
         ASSERT_EQ(images, 2);
         EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 4, 10)), 5);
         TargetBitmap hits(8, false), valid(8, true);
@@ -981,6 +1251,10 @@ TEST_F(UpdatesRecordSortedTest, FailedImageKeepsFrozenInputReadable) {
     folly::ManualExecutor executor;
     UpdatesRecord::Options options{2, &executor};
     bool fail = true;
+    std::function<void()> retry;
+    options.defer_retry = [&](auto, auto callback) {
+        retry = std::move(callback);
+    };
     options.map_part = [&](const uint8_t* data,
                            size_t size) -> std::shared_ptr<const uint8_t> {
         if (fail)
@@ -998,6 +1272,8 @@ TEST_F(UpdatesRecordSortedTest, FailedImageKeepsFrozenInputReadable) {
     ASSERT_EQ(state.tail_entries, 2);
     EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 1, 10)), 3);
     fail = false;
+    ASSERT_TRUE(retry);
+    retry();
     executor.drain();
     EXPECT_GT(subject.SortedStatistics().mapped_bytes, 0);
     EXPECT_EQ(std::get<int64_t>(*subject.Lookup(age, 2, 10)), 3);
@@ -1016,8 +1292,10 @@ TEST(UpdatesRecordCompactTest, NarrowOffsetsAndAtomicFields) {
     UpdateAssignment x{a, {}}, y{b, {}};
     x.literal.mutable_scalar_value()->set_long_data(10);
     y.literal.mutable_scalar_value()->set_long_data(20);
-    EXPECT_ANY_THROW(
-        record.Apply(schema, uint64_t(1) << 33, {int64_t(1) << 32}, 100, {x}));
+    EXPECT_ANY_THROW(record.Apply(schema, 1024, {2, -1, 0}, 100, {x}));
+    EXPECT_ANY_THROW(record.Apply(schema, 1024, {2, 1024, 0}, 100, {x}));
+    EXPECT_ANY_THROW(record.Apply(
+        schema, uint64_t(1) << 33, {2, int64_t(1) << 32, 0}, 100, {x}));
     EXPECT_EQ(record.StoreStatistics().versions, 0);
     record.Apply(schema, 1024, {0}, 100, {x, y});
     std::vector<int64_t> rows(1024);
@@ -1041,11 +1319,18 @@ TEST(UpdatesRecordCompactTest, RetryingFrozenDoesNotAbsorbActive) {
     schema.set_primary_field_id(pk);
     auto age = schema.AddDebugField("age", DataType::INT64);
     RejectOnceExecutor executor;
-    UpdatesRecord record({2, &executor});
+    std::function<void()> retry;
+    UpdatesRecord::Options options{2, &executor};
+    options.defer_retry = [&](auto, auto callback) {
+        retry = std::move(callback);
+    };
+    UpdatesRecord record(options);
     UpdateAssignment a{age, {}};
     a.literal.mutable_scalar_value()->set_long_data(5);
     record.Apply(schema, 4, {0, 1}, 100, {a});
     record.Apply(schema, 4, {2}, 200, {a});
+    ASSERT_TRUE(retry);
+    retry();
     executor.queue.drain();
     auto state = record.SortedStatistics();
     EXPECT_EQ(state.prefix_entries, 2);
@@ -1146,7 +1431,14 @@ TEST(UpdatesRecordCompactTest,
     schema.set_primary_field_id(pk);
     auto age = schema.AddDebugField("age", DataType::INT64);
     AlwaysRejectExecutor executor;
-    UpdatesRecord record({2, &executor});
+    std::vector<int64_t> delays;
+    std::function<void()> retry;
+    UpdatesRecord::Options options{2, &executor};
+    options.defer_retry = [&](auto delay, auto callback) {
+        delays.push_back(delay.count());
+        retry = std::move(callback);
+    };
+    UpdatesRecord record(options);
     UpdateAssignment a{age, {}};
     a.literal.mutable_scalar_value()->set_long_data(5);
     record.Apply(schema, 4, {0, 1}, 100, {a});
@@ -1162,7 +1454,13 @@ TEST(UpdatesRecordCompactTest,
     for (int i = 0; i < 20; ++i) query();
     EXPECT_EQ(executor.attempts, attempts);
     record.SortedStatistics();
-    EXPECT_EQ(executor.attempts, attempts + 1);
+    EXPECT_EQ(executor.attempts, attempts);
+    for (int i = 0; i < 7; ++i) {
+        ASSERT_TRUE(retry);
+        auto attempt = std::move(retry);
+        attempt();
+    }
+    EXPECT_EQ(delays, (std::vector<int64_t>{1, 2, 4, 8, 16, 32, 60, 60}));
 }
 TEST(UpdatesRecordCompactTest, NewFieldDoesNotInheritAnotherFieldsGCFloor) {
     Schema schema;
@@ -1225,7 +1523,7 @@ TEST(UpdatesRecordPackedTest, NullableTimestampTagPreservesHistoryAndGC) {
         field, MAX_TIMESTAMP, 40, true, 50, false, hits, valid));
     EXPECT_TRUE(hits[0]);
     record.GC(high - 1);
-    EXPECT_EQ(record.Stats(field).entries, 2);
+    EXPECT_EQ(record.Stats(field).entries, 3);  // Out of order.
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, 0, high - 1)), 7);
     EXPECT_EQ(std::get<int64_t>(*record.Lookup(field, 0, MAX_TIMESTAMP)), 42);
 }
