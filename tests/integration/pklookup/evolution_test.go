@@ -36,14 +36,25 @@ import (
 )
 
 func (s *readSuite) TestPinnedRead() {
-	s.runCase(dispatchCase{rows: 3, read: &readCase{pk: schemapb.DataType_Int64, rows: 3}, pin: true})
+	for _, pk := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		s.Run(pk.String(), func() {
+			s.runCase(dispatchCase{rows: 3, read: &readCase{pk: pk, rows: 3}, pin: true})
+		})
+	}
 }
 
-func (s *dispatchSuite) startPinned(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo) func() {
+func (s *dispatchSuite) startPinned(ctx context.Context, name string, r *readCase, seg *datapb.SegmentInfo, parents ...observation.Read) func() {
+	return s.startPinnedFor(ctx, 90*time.Second, name, r, seg, parents...)
+}
+
+func (s *dispatchSuite) startPinnedFor(ctx context.Context, timeout time.Duration, name string, r *readCase, seg *datapb.SegmentInfo, parents ...observation.Read) func() {
+	// The live expectation changes when a concurrent delete becomes visible.
+	snapshot := *r
+	r = &snapshot
 	dir, err := os.MkdirTemp(s.root, "reader-")
 	s.Require().NoError(err)
 	trace := strings.ReplaceAll(uuid.NewString(), "-", "")
-	req, cancel := context.WithTimeout(ctx, 90*time.Second)
+	req, cancel := context.WithTimeout(ctx, timeout)
 	deadline, _ := req.Deadline()
 	pin := pklookupfixture.Pin{Dir: dir, Trace: trace, Segment: seg.GetID(), Manifest: manifestVersion(seg), Deadline: deadline}
 	path := filepath.Join(s.root, "pin.json")
@@ -92,7 +103,10 @@ func (s *dispatchSuite) startPinned(ctx context.Context, name string, r *readCas
 		}
 		s.Require().NoError(merr.CheckRPCCall(res, queryErr))
 		s.assertRows(res, r, fullReadLimit, trace)
-		s.Require().NoError(s.reads.AwaitPinned(req, trace, observation.Read{Node: node.GetNodeID(), Segment: pin.Segment, Manifest: pin.Manifest, Path: "pk2offset", Returned: int64(r.rows)}))
+		if len(parents) == 0 {
+			parents = []observation.Read{{Node: node.GetNodeID(), Segment: pin.Segment, Manifest: pin.Manifest, Path: "pk2offset", Returned: int64(r.rows)}}
+		}
+		s.Require().NoError(s.reads.AwaitPinned(req, trace, parents...))
 	}
 }
 

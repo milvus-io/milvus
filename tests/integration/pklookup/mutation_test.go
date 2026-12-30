@@ -168,9 +168,11 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 	fields := r.updatedFields()
 	var times map[any]uint64
 	if r.replay {
-		removed, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: fmt.Sprintf("pk in [%#v, %#v]", r.key(10), r.key(20))})
+		// Keep both live keys in the same request as the missing one.
+		expr := fmt.Sprintf("pk in [%#v, %#v, %#v]", r.key(10), r.key(10010), r.key(20))
+		removed, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: expr})
 		s.Require().NoError(merr.CheckRPCCall(removed, err))
-		s.Require().EqualValues(2, removed.GetDeleteCnt())
+		s.Require().EqualValues(3, removed.GetDeleteCnt())
 		s.Require().Positive(removed.GetTimestamp())
 		empty, err := c.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong, Expr: r.predicate(10), OutputFields: []string{"token"}})
 		s.Require().NoError(merr.CheckRPCCall(empty, err))
@@ -184,7 +186,7 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 		r.stage = deleted
 		s.queryRows(ctx, name, r, fullReadLimit)
 		s.checkFilters(ctx, name, r)
-		times = map[any]uint64{r.key(10): removed.GetTimestamp(), r.key(20): removed.GetTimestamp()}
+		times = map[any]uint64{r.key(10): removed.GetTimestamp(), r.key(20): removed.GetTimestamp(), r.key(10010): removed.GetTimestamp()}
 	} else {
 		up, err := c.Upsert(ctx, &milvuspb.UpsertRequest{CollectionName: name, FieldsData: fields, NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
 		s.Require().NoError(merr.CheckRPCCall(up, err))
@@ -412,4 +414,76 @@ func (s *dispatchSuite) verifyReassignedChannel(ctx context.Context, name string
 	}, remaining(ctx, time.Minute), 200*time.Millisecond, "missing lookup after SN restart for %d", seg.GetID())
 	s.verifyL1(ctx, r, r.pkField, published, []int64{20}, nil)
 	s.verifyRead(ctx, name, r, old, "ReplaySealed", "system_reader", next, published)
+}
+
+// Track the same L1 through Growing, sealed fallback and system lookup.
+// A missing key outside the fixture range accompanies each live key.
+func (s *basicSuite) TestMixedDeleteAcrossReaders() {
+	for _, pk := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		s.Run(pk.String(), func() {
+			s.runCase(dispatchCase{rows: 3, read: &readCase{pk: pk, rows: 3}, mixedDelete: true})
+		})
+	}
+}
+
+func (s *dispatchSuite) deleteMixed(ctx context.Context, name string, r *readCase, key int64) uint64 {
+	s.T().Helper()
+	expr := fmt.Sprintf("pk in [%#v, %#v]", r.key(10000+key), r.key(key))
+	res, err := s.Cluster.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: expr})
+	s.Require().NoError(merr.CheckRPCCall(res, err))
+	s.Require().EqualValues(2, res.GetDeleteCnt())
+	s.Require().Positive(res.GetTimestamp())
+	s.checkCount(ctx, name, expr, 0)
+	return res.GetTimestamp()
+}
+
+func (s *dispatchSuite) exerciseMixedDelete(ctx, held context.Context, name string, r *readCase, before *datapb.SegmentInfo, target pklookupfixture.Target, hit pklookupfixture.Receipt, growingDelete uint64) {
+	pk := r.pkField
+	initial := s.verifyL1(held, r, pk, before, r.orderedIDs(), &hit)
+	fallbackDelete := s.deleteMixed(held, name, r, 20)
+	s.Require().Greater(fallbackDelete, growingDelete)
+	r.visibleIDs = []int64{30}
+	s.verifyRead(held, name, r, before, "F", "pk2offset")
+	s.Require().Nil(summary(s.segment(name, before.GetID()), -pk))
+	s.Require().NoError(held.Err())
+	s.Require().NoError(target.Release())
+	var published *datapb.SegmentInfo
+	s.Require().Eventually(func() bool {
+		published = s.segment(name, before.GetID())
+		return summary(published, -pk).GetHasArtifact()
+	}, remaining(ctx, time.Minute), 200*time.Millisecond)
+	s.verifyPipelineDispatch(published, -pk, hit)
+	s.verifyRead(ctx, name, r, published, "I", "system_reader")
+	indexedDelete := s.deleteMixed(ctx, name, r, 30)
+	s.Require().Greater(indexedDelete, fallbackDelete)
+	s.checkCount(ctx, name, "", 0)
+
+	c := s.Cluster.MilvusClient
+	inserted, err := c.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name, FieldsData: r.updatedFields(), NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
+	s.Require().NoError(merr.CheckRPCCall(inserted, err))
+	s.Require().EqualValues(1, inserted.GetInsertCnt())
+	s.Require().Greater(inserted.GetTimestamp(), indexedDelete)
+	r.stage, r.visibleIDs = updated, []int64{10}
+	check := func() {
+		s.checkCount(ctx, name, "", 1)
+		s.queryRows(ctx, name, r, fullReadLimit)
+		s.checkFilteredSearch(ctx, name, r, 10, "blue", r.predicate(10), 1)
+	}
+	check()
+	flushed, err := c.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
+	s.Require().NoError(merr.CheckRPCCall(flushed, err))
+	s.WaitForFlush(ctx, flushed.GetFlushCollSegIDs()[name].GetData(), flushed.GetCollFlushTs()[name], "", name)
+	next := s.waitLookup(ctx, name, r, before.GetID())
+	// Simple PK deletes log tombstones even for keys that do not exist.
+	times := make(map[any]uint64)
+	for key, ts := range map[int64]uint64{10: growingDelete, 20: fallbackDelete, 30: indexedDelete} {
+		times[r.key(key)], times[r.key(10000+key)] = ts, ts
+	}
+	snapshot := s.verifyMutationStorage(ctx, name, r, pk, published, next, times)
+	s.verifyPublication(initial, snapshot.original, -pk)
+	status, err := c.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})
+	s.Require().NoError(merr.CheckRPCCall(status, err))
+	s.load(ctx, name)
+	check()
+	s.Require().Equal(snapshot, s.verifyMutationStorage(ctx, name, r, pk, published, next, times))
 }

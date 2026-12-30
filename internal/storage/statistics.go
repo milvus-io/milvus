@@ -55,20 +55,22 @@ type quantileEntry struct {
 //
 // Not safe for concurrent use — the metacache SegmentStats wrapper guards it.
 type StatisticsCollector struct {
-	numRows            int64
-	unmeasuredPrefix   bool // A recovered nonempty segment had no Statistics to seed its collector.
-	fieldLogicalSizes  *datapb.FieldLogicalSizes
-	insertBinlogSize   int64
-	insertBinlogCount  int64
-	statsBinlogSize    int64
-	deltaBinlogSize    int64
-	deltaBinlogCount   int64
-	deleteNumRows      int64
-	deltaTimestampFrom uint64
-	deltaTimestampTo   uint64
-	timestampFrom      uint64
-	timestampTo        uint64
-	nullCounts         map[int64]int64
+	numRows              int64
+	logicalWriteBytes    int64
+	hasLogicalWriteBytes bool
+	logicalWriteInvalid  bool
+	insertBinlogSize     int64
+	insertBinlogCount    int64
+	statsBinlogSize      int64
+	deltaBinlogSize      int64
+	deltaBinlogCount     int64
+	deleteNumRows        int64
+	updateNumRows        int64
+	deltaTimestampFrom   uint64
+	deltaTimestampTo     uint64
+	timestampFrom        uint64
+	timestampTo          uint64
+	nullCounts           map[int64]int64
 	// validElementCounts holds the VectorArray fields whose every binlog so
 	// far carried a valid element count; validElementUnknown the fields that
 	// lost it (see digestValidElementCounts).
@@ -96,18 +98,16 @@ func NewStatisticsCollector() *StatisticsCollector {
 // and existing statistics such as quantiles still start with the first new batch.
 func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *StatisticsCollector {
 	if stats == nil {
-		return &StatisticsCollector{unmeasuredPrefix: numRows > 0}
+		return &StatisticsCollector{logicalWriteInvalid: numRows > 0}
 	}
-	c := &StatisticsCollector{numRows: numRows}
-	if sizes := stats.GetFieldLogicalSizes(); FieldLogicalSizesCover(sizes, numRows) {
-		c.fieldLogicalSizes = cloneFieldLogicalSizes(sizes)
-	}
+	c := &StatisticsCollector{numRows: numRows, logicalWriteInvalid: numRows > 0}
 	c.insertBinlogSize = stats.GetInsertBinlogSize()
 	c.insertBinlogCount = stats.GetInsertBinlogCount()
 	c.statsBinlogSize = stats.GetStatsBinlogSize()
 	c.deltaBinlogSize = stats.GetDeltaBinlogSize()
 	c.deltaBinlogCount = stats.GetDeltaBinlogCount()
 	c.deleteNumRows = stats.GetDeleteNumRows()
+	c.updateNumRows = stats.GetUpdateNumRows()
 	c.deltaTimestampFrom = stats.GetDeltaTimestampFrom()
 	c.deltaTimestampTo = stats.GetDeltaTimestampTo()
 	c.timestampFrom = stats.GetTimestampFrom()
@@ -249,17 +249,33 @@ func (c *StatisticsCollector) Digest(
 	statsBlobSize, rows int64,
 	tsFrom, tsTo uint64,
 ) {
-	c.DigestWithFieldSizes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, nil)
+	c.DigestWithLogicalWriteBytes(inserts, delta, statsBlobSize, rows, tsFrom, tsTo, nil)
 }
 
-// DigestWithFieldSizes records one sync. sizes describes the inserted rows of
-// this sync, before they become part of the segment's committed prefix.
-func (c *StatisticsCollector) DigestWithFieldSizes(
+// DigestWithLogicalWriteBytes records one sync. logicalWriteBytes, when
+// non-nil, carries the scalar logical user payload bytes measured for this
+// sync's inserted rows (used only by bulk-import V2 writers; never published
+// onto SegmentInfo.Stats).
+func (c *StatisticsCollector) DigestWithLogicalWriteBytes(
 	inserts map[int64]*datapb.FieldBinlog, delta *datapb.FieldBinlog,
-	statsBlobSize, rows int64, tsFrom, tsTo uint64, sizes *datapb.FieldLogicalSizes,
+	statsBlobSize, rows int64, tsFrom, tsTo uint64,
+	logicalWriteBytes *int64,
 ) {
-	if !c.unmeasuredPrefix && (rows != 0 || c.fieldLogicalSizes == nil) {
-		c.fieldLogicalSizes = AppendFieldLogicalSizes(c.fieldLogicalSizes, c.numRows, sizes, rows)
+	if rows > 0 {
+		if logicalWriteBytes == nil || *logicalWriteBytes < 0 {
+			c.logicalWriteInvalid = true
+			c.hasLogicalWriteBytes = false
+			c.logicalWriteBytes = 0
+		} else if !c.logicalWriteInvalid {
+			if *logicalWriteBytes > math.MaxInt64-c.logicalWriteBytes {
+				c.logicalWriteBytes = math.MaxInt64
+			} else {
+				c.logicalWriteBytes += *logicalWriteBytes
+			}
+			c.hasLogicalWriteBytes = true
+		}
+	} else if logicalWriteBytes != nil && *logicalWriteBytes == 0 && !c.logicalWriteInvalid && !c.hasLogicalWriteBytes {
+		c.hasLogicalWriteBytes = true
 	}
 	c.numRows += rows
 	c.digestValidElementCounts(inserts)
@@ -301,7 +317,8 @@ func (c *StatisticsCollector) DigestWithFieldSizes(
 		for _, l := range delta.GetBinlogs() {
 			c.deltaBinlogSize += l.GetMemorySize()
 			c.deltaBinlogCount++
-			c.deleteNumRows += l.GetEntriesNum()
+			c.deleteNumRows += DeleteKeyCount(l)
+			c.updateNumRows += l.GetUpdateKeys()
 			if f := l.GetTimestampFrom(); f > 0 && (c.deltaTimestampFrom == 0 || f < c.deltaTimestampFrom) {
 				c.deltaTimestampFrom = f
 			}
@@ -374,11 +391,21 @@ func (c *StatisticsCollector) digestValidElementCounts(inserts map[int64]*datapb
 	}
 }
 
+// LogicalWriteBytes returns the cumulative scalar logical write bytes measured
+// across all digested batches, or (0, false) if any non-empty batch lacked a
+// valid measurement or no batch was measured.
+func (c *StatisticsCollector) LogicalWriteBytes() (int64, bool) {
+	if c.logicalWriteInvalid || !c.hasLogicalWriteBytes {
+		return 0, false
+	}
+	return c.logicalWriteBytes, true
+}
+
 // Publish returns the cumulative Statistics digested so far, or nil if nothing
 // has been digested. No scaling — the value reflects exactly what the collector
 // has seen.
 func (c *StatisticsCollector) Publish() *datapb.Statistics {
-	if c.numRows == 0 && c.fieldLogicalSizes == nil && c.deltaBinlogCount == 0 && c.statsBinlogSize == 0 && c.insertBinlogCount == 0 && c.columnGroups == nil {
+	if c.numRows == 0 && c.deltaBinlogCount == 0 && c.statsBinlogSize == 0 && c.insertBinlogCount == 0 && c.columnGroups == nil {
 		return nil
 	}
 	var nullCounts map[int64]int64
@@ -410,13 +437,13 @@ func (c *StatisticsCollector) Publish() *datapb.Statistics {
 		DeltaBinlogSize:    c.deltaBinlogSize,
 		DeltaBinlogCount:   c.deltaBinlogCount,
 		DeleteNumRows:      c.deleteNumRows,
+		UpdateNumRows:      c.updateNumRows,
 		DeltaTimestampFrom: c.deltaTimestampFrom,
 		DeltaTimestampTo:   c.deltaTimestampTo,
 		TimestampFrom:      c.timestampFrom,
 		TimestampTo:        c.timestampTo,
 		NullCounts:         nullCounts,
 		ValidElementCounts: validElementCounts,
-		FieldLogicalSizes:  cloneFieldLogicalSizes(c.fieldLogicalSizes),
 		TimestampQuantiles: c.quantiles(),
 		Formats:            formats,
 	}
@@ -463,7 +490,6 @@ func (c *StatisticsCollector) quantiles() []int64 {
 // SegmentStats wrapper to share the accumulator by pointer across Clone().
 func (c *StatisticsCollector) Clone() *StatisticsCollector {
 	cp := *c
-	cp.fieldLogicalSizes = cloneFieldLogicalSizes(c.fieldLogicalSizes)
 	if c.nullCounts != nil {
 		cp.nullCounts = make(map[int64]int64, len(c.nullCounts))
 		for f, n := range c.nullCounts {
@@ -585,25 +611,7 @@ func BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs []*datap
 			s.StatsBinlogSize += l.GetMemorySize()
 		}
 	}
-	var deltaFrom uint64 = math.MaxUint64
-	var deltaTo uint64
-	for _, fb := range deltalogs {
-		for _, l := range fb.GetBinlogs() {
-			s.DeltaBinlogSize += l.GetMemorySize()
-			s.DeleteNumRows += l.GetEntriesNum()
-			s.DeltaBinlogCount++
-			if from := l.GetTimestampFrom(); from > 0 && from < deltaFrom {
-				deltaFrom = from
-			}
-			if to := l.GetTimestampTo(); to > deltaTo {
-				deltaTo = to
-			}
-		}
-	}
-	if deltaFrom != math.MaxUint64 {
-		s.DeltaTimestampFrom = deltaFrom
-	}
-	s.DeltaTimestampTo = deltaTo
+	AccumulateDeltaStatistics(s, deltalogs)
 	if len(binlogs) > 0 {
 		s.LoadResource = BuildLoadResourceStatistics(binlogs)
 	}
@@ -772,4 +780,29 @@ func buildValidElementCounts(binlogs []*datapb.FieldBinlog) map[int64]int64 {
 		return nil
 	}
 	return counts
+}
+
+// DeleteKeyCount returns the logical delete count for legacy and typed delta files.
+func DeleteKeyCount(binlog *datapb.Binlog) int64 {
+	if binlog.GetUpdateKeys() > 0 {
+		return 0
+	}
+	return binlog.GetEntriesNum()
+}
+
+// AccumulateDeltaStatistics adds physical file size/count and logical DELETE/UPDATE counts
+// for the supplied deltalogs, preserving previously observed timestamp bounds.
+func AccumulateDeltaStatistics(s *datapb.Statistics, deltalogs []*datapb.FieldBinlog) {
+	for _, fb := range deltalogs {
+		for _, file := range fb.GetBinlogs() {
+			s.DeltaBinlogSize += file.GetMemorySize()
+			s.DeleteNumRows += DeleteKeyCount(file)
+			s.UpdateNumRows += file.GetUpdateKeys()
+			s.DeltaBinlogCount++
+			if ts := file.GetTimestampFrom(); ts > 0 && (s.DeltaTimestampFrom == 0 || ts < s.DeltaTimestampFrom) {
+				s.DeltaTimestampFrom = ts
+			}
+			s.DeltaTimestampTo = max(s.DeltaTimestampTo, file.GetTimestampTo())
+		}
+	}
 }

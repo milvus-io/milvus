@@ -37,6 +37,8 @@ pub enum ResultMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MatchOptions {
     pub result_mode: ResultMode,
+    pub only_matching: bool,
+    pub max_columns: u64,
     pub pattern_kind: PatternKind,
     pub case_mode: CaseMode,
     pub boundary: Boundary,
@@ -60,6 +62,8 @@ pub struct Plan(Arc<PlanData>);
 #[derive(Debug)]
 struct PlanData {
     result_mode: ResultMode,
+    only_matching: bool,
+    max_columns: u64,
     matcher: RegexMatcher,
     max_count: Option<u64>,
     before_context: u64,
@@ -134,6 +138,8 @@ impl Plan {
         let condition_payload = crate::condition_proto::encode(&condition)?;
         Ok(Self(Arc::new(PlanData {
             result_mode: options.result_mode,
+            only_matching: options.only_matching,
+            max_columns: options.max_columns,
             matcher,
             max_count: options.max_count,
             before_context: options.before_context,
@@ -166,6 +172,14 @@ impl Plan {
 
     pub(crate) fn result_mode(&self) -> ResultMode {
         self.0.result_mode
+    }
+
+    pub(crate) fn only_matching(&self) -> bool {
+        self.0.only_matching
+    }
+
+    pub(crate) fn max_columns(&self) -> u64 {
+        self.0.max_columns
     }
 
     pub(crate) fn max_count(&self) -> Option<u64> {

@@ -585,8 +585,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     get_real_count() const override;
 
     Timestamp
-    get_max_timestamp() const override {
-        auto runtime = CaptureRuntimeResourceState();
+    get_max_timestamp(
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override {
+        auto runtime = read_snapshot ? StateForRead(read_snapshot)->runtime
+                                     : CaptureRuntimeResourceState();
         return runtime != nullptr && runtime->timestamp_index != nullptr
                    ? runtime->timestamp_index->get_max_timestamp()
                    : 0;
@@ -882,7 +884,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     void
-    PrefetchTimestamps(milvus::OpContext* op_ctx) const override;
+    PrefetchTimestamps(
+        milvus::OpContext* op_ctx,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
     prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const override;
@@ -1661,9 +1665,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     void
-    mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                         Timestamp timestamp,
-                         Timestamp collection_ttl) const override;
+    mask_with_timestamps(
+        BitsetTypeView& bitset_chunk,
+        Timestamp timestamp,
+        Timestamp collection_ttl,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
     vector_search(SearchInfo& search_info,
@@ -1779,7 +1785,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const RuntimeResourceState>& runtime) const;
 
     void
-    prefetch_chunks_locked(milvus::OpContext* op_ctx, FieldId field_id) const;
+    prefetch_chunks_locked(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const;
 
     void
     fill_empty_field(const FieldMeta& field_meta,
@@ -2031,7 +2040,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx,
         const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
             info_proto,
-        const std::string& shard);
+        const std::string& shard,
+        bool is_external_collection);
 
     void
     LoadBatchJsonKeyIndexes(

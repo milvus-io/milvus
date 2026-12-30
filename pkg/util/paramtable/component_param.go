@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -452,6 +453,7 @@ type commonConfig struct {
 	AllowExternalTableServerIdentity    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
+	StorageParquetReaderBackend         ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
@@ -561,6 +563,20 @@ func (pi *ParamItem) watchEstimateLength(set func(int)) {
 	}
 	pi.manager.Dispatcher.Register(pi.Key, config.NewHandler(pi.Key+".estimate", func(*config.Event) { publish() }))
 	pi.manager.OnStartupSnapshot(publish)
+}
+
+// ParquetReaderBackends validates the startup reader setting and resolves it
+// into concrete internal and external backends ("cpp" or "rust").
+func (p *commonConfig) ParquetReaderBackends() (internal, external string, err error) {
+	switch v := strings.ToLower(strings.TrimSpace(p.StorageParquetReaderBackend.GetValue())); v {
+	case "cpp", "rust":
+		return v, v, nil
+	case "auto":
+		return "cpp", "rust", nil
+	default:
+		return "", "", merr.WrapErrParameterInvalidMsg("%s must be one of [cpp, rust, auto], got %q",
+			p.StorageParquetReaderBackend.Key, v)
+	}
 }
 
 func (p *commonConfig) init(base *BaseTable) {
@@ -1494,6 +1510,16 @@ The default value is 1, which is enough for most cases.`,
 		Export:       false,
 	}
 	p.StorageReadRetryAttempts.Init(base.mgr)
+
+	p.StorageParquetReaderBackend = ParamItem{
+		Key:          "common.storage.parquetReaderBackend",
+		Version:      "3.1.0",
+		DefaultValue: "cpp",
+		Forbidden:    true,
+		Doc:          "V3 Parquet reader backend in milvus-storage format dispatch paths (excludes legacy V2 packed files such as _delta). Options: [cpp, rust, auto]. auto uses rust for external collections and cpp for internal collections. Rust supports 16/32-byte AES_GCM_V1 CMEK keys only (not 24-byte AES-192). Requires a restart.",
+		Export:       true,
+	}
+	p.StorageParquetReaderBackend.Init(base.mgr)
 
 	p.ExternalVectorPartialNullPolicy = ParamItem{
 		Key:          "common.storage.externalVector.partialNullPolicy",
@@ -2799,7 +2825,7 @@ type proxyConfig struct {
 	MaxFieldNum                    ParamItem `refreshable:"true"`
 	MaxVectorFieldNum              ParamItem `refreshable:"true"`
 	MaxShardNum                    ParamItem `refreshable:"true"`
-	// Shared by the Bloom and Roaring membership_match kinds. There are no Bloom-named Go
+	// Shared by all membership_match kinds. There are no Bloom-named Go
 	// fields: the old `proxy.maxBloomFilterSize` / `proxy.maxBloomFilterPlanSize`
 	// YAML keys stay accepted through FallbackKeys in init(), which is where
 	// deployment compatibility actually matters.
@@ -3103,8 +3129,8 @@ func (p *proxyConfig) init(base *BaseTable) {
 			"proxy.maxBloomFilterSize",
 			"proxy.maxRoaringFilterSize",
 		},
-		// 64 MiB. Budgets one membership-filter body; the fixed 32-byte MBF1 or
-		// MRB1 header is allowed on top. Bloom SBBF bodies are powers of two, so
+		// 64 MiB. Budgets one membership-filter body; the fixed 32-byte header is
+		// allowed on top. Bloom SBBF bodies are powers of two, so
 		// any value in [64 MiB, 128 MiB) admits the same Bloom filters; 64 MiB is
 		// chosen as the smallest of those values.
 		//
@@ -3118,14 +3144,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		DefaultValue: "67108864",
 		Version:      "3.0.0",
 		Doc: "The maximum byte size of one client pre-built membership_match filter body accepted " +
-			"by the proxy (the fixed 32-byte MBF1/MRB1 header is allowed " +
+			"by the proxy (the fixed 32-byte header is allowed " +
 			"on top). The blob is embedded into the query plan and fanned out to every QueryNode, " +
 			"so this bounds per-membership-filter memory/network amplification. Must not exceed the format " +
 			"cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies " +
 			"up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. " +
 			"Raising the member count past a tier boundary requires raising the fpr too, not " +
 			"only this limit. Roaring filters remain independently limited to 262144 high " +
-			"containers and a 64 MiB decoded-memory estimate per filter. Keep " +
+			"containers and a 64 MiB decoded-memory estimate per filter. A value set of 64 MiB " +
+			"holds 8.4M integers or about 1.7M strings of 36 bytes. Keep " +
 			"proxy.grpc.serverMaxRecvSize above this plus the rest of the request.",
 		Export: true,
 	}
@@ -3140,7 +3167,8 @@ func (p *proxyConfig) init(base *BaseTable) {
 			"serialized size of membership-filter-bearing plans, " +
 			"and the aggregate estimated decoded size of Roaring filters. The proxy " +
 			"checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer " +
-			"filters share the applicable totals. Must be positive; invalid values fall back to 128 MiB.",
+			"filters share the applicable totals. It does not cover the memory that segcore needs for a value set, " +
+			"which can be up to ten times the size of the set. Must be positive; invalid values fall back to 128 MiB.",
 		Export:       true,
 		PanicIfEmpty: true,
 		Formatter: func(v string) string {

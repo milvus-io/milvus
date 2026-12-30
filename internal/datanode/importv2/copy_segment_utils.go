@@ -526,12 +526,6 @@ func completeSegmentCopy(ctx context.Context, targetStorageConfig *indexpb.Stora
 		result.ManifestPath = targetManifestPath
 		result.ManifestIndexRewritten = proto.Bool(true)
 		result.ManifestIndexBuildIds = manifestIndexBuildIDs
-		// This path copied the complete immutable insert files without row
-		// filtering or column projection. Only index entries were republished.
-		if sizes := source.GetFieldLogicalSizes(); !source.GetIsExternalCollection() && source.GetStorageVersion() == storage.StorageV3 &&
-			storage.FieldLogicalSizesCover(sizes, source.GetNumOfRows()) && result.GetImportedRows() == source.GetNumOfRows() {
-			result.FieldLogicalSizes = proto.Clone(sizes).(*datapb.FieldLogicalSizes)
-		}
 		if !source.GetIsExternalCollection() && plan.manifest != nil {
 			stats, err := resolveCopiedV3SegmentStats(ctx, targetStorageConfig, source, target, targetManifestPath, plan)
 			if err != nil {
@@ -1741,13 +1735,7 @@ func foldDisjointPBDeltaStats(stats *datapb.Statistics, source *datapb.CopySegme
 	}
 
 	inc := storage.BuildStatsFromFieldBinlogs(nil, nil, nil, disjoint)
-	if incRows := inc.GetDeleteNumRows(); incRows > 0 {
-		if incRows > math.MaxInt64-stats.DeleteNumRows {
-			stats.DeleteNumRows = math.MaxInt64
-		} else {
-			stats.DeleteNumRows += incRows
-		}
-	}
+	snapshotstorage.AddDisjointDeltaRows(stats, inc)
 	if incCount := inc.GetDeltaBinlogCount(); incCount > 0 {
 		if incCount > math.MaxInt64-stats.DeltaBinlogCount {
 			stats.DeltaBinlogCount = math.MaxInt64

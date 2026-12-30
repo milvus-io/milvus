@@ -686,3 +686,111 @@ func TestUnwrapStreamingDeleteError(t *testing.T) {
 		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 }
+
+// Exercise the production splitter with one logical Delete on one channel.
+// Compare each failed attempt to the successful packing of the same keys, so
+// skipping, replaying or reordering a key cannot hide behind a row count.
+func TestDeleteSingleChannelPKWaves(t *testing.T) {
+	paramtable.Init()
+	const ts = 470000000000000000
+	const channel = "vchan-0"
+	limit := &paramtable.Get().QuotaConfig.MaxDeleteSize
+	oldWAL := streaming.WAL()
+	t.Cleanup(func() {
+		streaming.SetWALForTest(oldWAL)
+	})
+	// Each row adds an 8-byte INT64 or a 1027-byte encoded string plus a
+	// 9-byte timestamp. With 64 rows, the 256 B and 4096 B limits force
+	// multiple waves even before accounting for the fixed request fields.
+	var ints []int64
+	var longKeys []string
+	for i := range 64 {
+		ints = append(ints, (1<<50)+int64(i))
+		longKeys = append(longKeys, fmt.Sprintf("%01024d", i))
+	}
+	for _, tc := range []struct {
+		name string
+		keys *schemapb.IDs
+		size int
+	}{
+		{"int64", &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ints}}}, 256},
+		{"varchar", &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: longKeys}}}, 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := limit.SwapTempValue(strconv.Itoa(tc.size))
+			t.Cleanup(func() { limit.SwapTempValue(previous) })
+			execute := func(t *testing.T, failAt int) ([][]any, error) {
+				t.Helper()
+				wal := mock_streaming.NewMockWALAccesser(t)
+				streaming.SetWALForTest(wal)
+				var waves [][]any
+				next := 0
+				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(
+					func(ctx context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+						require.Len(t, msgs, 1)
+						require.Equal(t, channel, msgs[0].VChannel())
+						msg := message.MustAsMutableDeleteMessageV1(msgs[0])
+						body, err := msg.Body(ctx)
+						require.NoError(t, err)
+						require.LessOrEqual(t, proto.Size(body), tc.size)
+						n := typeutil.GetSizeOfIDs(body.PrimaryKeys)
+						require.Positive(t, n)
+						require.EqualValues(t, n, msg.Header().Rows)
+						require.Len(t, body.Timestamps, n)
+						// Every non-final wave must be the largest prefix that fits.
+						next += n
+						if next < typeutil.GetSizeOfIDs(tc.keys) {
+							extended := proto.Clone(body).(*msgpb.DeleteRequest)
+							typeutil.AppendPKs(extended.PrimaryKeys, typeutil.GetPK(tc.keys, int64(next)))
+							extended.NumRows++
+							extended.Timestamps = append(extended.Timestamps, ts)
+							require.Greater(t, proto.Size(extended), tc.size, "wave %d could fit key %d", len(waves)+1, next)
+						}
+						keys := make([]any, n)
+						for i := range keys {
+							require.EqualValues(t, ts, body.Timestamps[i])
+							keys[i] = typeutil.GetPK(body.PrimaryKeys, int64(i))
+						}
+						waves = append(waves, keys)
+						r := streaming.AppendResponse{AppendResult: &types.AppendResult{TimeTick: ts + uint64(len(waves))}}
+						if len(waves)-1 == failAt {
+							r = streaming.AppendResponse{Error: merr.WrapErrServiceRateLimit(0, "injected rate limit")}
+						}
+						return streaming.AppendResponses{Responses: []streaming.AppendResponse{r}}
+					})
+				task := newTestDeleteTaskForWaves([]string{channel}, tc.keys, ts)
+				err := task.Execute(t.Context())
+				if err != nil {
+					require.Zero(t, task.count)
+					require.Zero(t, task.sessionTS)
+				} else {
+					require.EqualValues(t, typeutil.GetSizeOfIDs(tc.keys), task.count)
+					require.Equal(t, ts+uint64(len(waves)), task.sessionTS)
+				}
+				return waves, err
+			}
+			complete, err := execute(t, -1)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len(complete), 3)
+			var all []any
+			for _, wave := range complete {
+				all = append(all, wave...)
+			}
+			require.Len(t, all, typeutil.GetSizeOfIDs(tc.keys))
+			for i, key := range all {
+				require.Equal(t, typeutil.GetPK(tc.keys, int64(i)), key)
+			}
+			t.Run("first append rejected", func(t *testing.T) {
+				waves, err := execute(t, 0)
+				require.ErrorIs(t, err, merr.ErrServiceRateLimit)
+				require.Equal(t, complete[:1], waves)
+			})
+			t.Run("second append rejected", func(t *testing.T) {
+				waves, err := execute(t, 1)
+				require.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+				require.False(t, merr.IsRetryableErr(err))
+				require.Equal(t, complete[:2], waves)
+			})
+		})
+	}
+}

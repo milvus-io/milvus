@@ -59,6 +59,8 @@ type Spec struct {
 	patternKind   PatternKind
 	caseMode      CaseMode
 	boundary      Boundary
+	onlyMatching  bool
+	maxColumns    uint64
 	maxCount      *uint64
 	beforeContext uint64
 	afterContext  uint64
@@ -76,6 +78,8 @@ func (s Spec) CaseMode() CaseMode       { return s.caseMode }
 func (s Spec) ResultMode() ResultMode   { return s.resultMode }
 func (s Spec) Boundary() Boundary       { return s.boundary }
 
+func (s Spec) OnlyMatching() bool    { return s.onlyMatching }
+func (s Spec) MaxColumns() uint64    { return s.maxColumns }
 func (s Spec) BeforeContext() uint64 { return s.beforeContext }
 func (s Spec) AfterContext() uint64  { return s.afterContext }
 

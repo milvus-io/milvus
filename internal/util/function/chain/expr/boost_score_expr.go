@@ -47,7 +47,7 @@ func (*BoostScoreExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 
-func (e *BoostScoreExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *BoostScoreExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if len(inputs) != 1 {
 		return nil, merr.WrapErrServiceInternal(fmt.Sprintf("boost_score: expected 1 input column, got %d", len(inputs)))
 	}
@@ -55,10 +55,11 @@ func (e *BoostScoreExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked
 		return nil, merr.WrapErrServiceInternal("boost_score: segment binding is nil")
 	}
 
-	offsets := inputs[0]
-	if offsets == nil {
-		return nil, merr.WrapErrServiceInternal("boost_score: offset column is nil")
+	cols, err := types.RequireColumns("boost_score", inputs)
+	if err != nil {
+		return nil, err
 	}
+	offsets := cols[0]
 	if offsets.DataType().ID() != arrow.INT64 {
 		return nil, merr.WrapErrServiceInternal(fmt.Sprintf("boost_score: offset column must be Int64, got %s", offsets.DataType()))
 	}

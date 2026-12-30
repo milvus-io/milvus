@@ -32,6 +32,7 @@ func HasNonEmptySegmentStats(stats *datapb.Statistics) bool {
 		stats.GetStatsBinlogSize() > 0 ||
 		stats.GetDeltaBinlogSize() > 0 ||
 		stats.GetDeleteNumRows() > 0 ||
+		stats.GetUpdateNumRows() > 0 ||
 		stats.GetInsertBinlogCount() > 0 ||
 		stats.GetDeltaBinlogCount() > 0 ||
 		stats.GetTimestampFrom() > 0 ||
@@ -45,9 +46,9 @@ func HasNonEmptySegmentStats(stats *datapb.Statistics) bool {
 		len(stats.GetLoadResource().GetColumnGroups()) > 0
 }
 
-// HasDeltaSegmentStats reports whether stats carries any non-zero delete counter.
+// HasDeltaSegmentStats reports whether stats carries any non-zero delta counter.
 func HasDeltaSegmentStats(stats *datapb.Statistics) bool {
-	return stats.GetDeltaBinlogSize() > 0 || stats.GetDeleteNumRows() > 0 || stats.GetDeltaBinlogCount() > 0
+	return stats.GetDeltaBinlogSize() > 0 || stats.GetDeleteNumRows() > 0 || stats.GetUpdateNumRows() > 0 || stats.GetDeltaBinlogCount() > 0
 }
 
 // CapSegmentStatsSize bounds value so value + max(0, otherA) + max(0, otherB)

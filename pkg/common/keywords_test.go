@@ -54,7 +54,7 @@ func TestIsFieldNameKeywordExistingPolicy(t *testing.T) {
 	// policy. Soft option names and names merely containing a keyword stay valid.
 	for _, name := range []string{
 		"Exists", "Text_Match", "Phrase_Match", "Random_Sample", "Array_Length", "Json_Contains",
-		"max_edit_distance", "membership_match", "type", "bloom", "roaring",
+		"max_edit_distance", "membership_match", "type", "bloom", "roaring", "value_set",
 		"null_value", "NOTES", "like_count", "in_stock",
 	} {
 		assert.False(t, IsFieldNameKeyword(name), name)

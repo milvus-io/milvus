@@ -18,6 +18,7 @@ package l0materializer
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -70,10 +71,9 @@ func testMaterializer(t *testing.T, initial uint64, writeErrors ...*error) (*L0M
 	return m, &tasks, &batches
 }
 
-func observeDelete(t *testing.T, log *L0Materializer, timetick uint64) {
-	t.Helper()
+func deleteMessage(vc string, timetick uint64) message.ImmutableMessage {
 	mutableMsg := message.NewDeleteMessageBuilderV1().
-		WithVChannel(log.vchannel).
+		WithVChannel(vc).
 		WithHeader(&message.DeleteMessageHeader{
 			CollectionId: 1,
 			Rows:         1,
@@ -86,9 +86,14 @@ func observeDelete(t *testing.T, log *L0Materializer, timetick uint64) {
 			Timestamps:   []uint64{timetick},
 		}).
 		MustBuildMutable()
-	msg := mutableMsg.WithTimeTick(timetick).
+	return mutableMsg.WithTimeTick(timetick).
 		WithLastConfirmed(walimplstest.NewTestMessageID(int64(timetick))).
 		IntoImmutableMessage(walimplstest.NewTestMessageID(int64(timetick + 1)))
+}
+
+func observeDelete(t *testing.T, log *L0Materializer, timetick uint64) {
+	t.Helper()
+	msg := deleteMessage(log.vchannel, timetick)
 	owner := message.NewOwnedImmutableMessage(msg, nil)
 	log.reader.(*walsummary.Manager).ObserveMessage(context.Background(), msg)
 	log.ObserveMessage(msg)
@@ -148,10 +153,15 @@ func TestL1BoundAndCompletionWakeup(t *testing.T) {
 	require.False(t, m.HasPendingMaterializeTask())
 }
 
-func TestRecoveryRequestsBacklogOnlyAfterBarrier(t *testing.T) {
+func recoveryBarrier(tt uint64) message.ImmutableMessage {
+	return message.NewRecoveryBarrierMessageBuilderV2().WithVChannel("").
+		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).MustBuildMutable().
+		WithTimeTick(tt).WithLastConfirmed(walimplstest.NewTestMessageID(int64(tt - 1))).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+}
+
+func recoveredMaterializer(t *testing.T) (*L0Materializer, *[]nodescheduler.Task, *[]MaterializeRequest) {
+	t.Helper()
 	m, tasks, batches := testMaterializer(t, 50)
-	m.materializeMaxRows = 10
-	m.materializeMaxBytes = 1 << 20
 	// Summary can contain Delete@100 before checkpoint@200. Recovery restores
 	// M only: replaying a RecoveryBarrier must discover that older Delete.
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
@@ -169,9 +179,14 @@ func TestRecoveryRequestsBacklogOnlyAfterBarrier(t *testing.T) {
 	m.reader = restored
 	*tasks = nil
 	require.Equal(t, uint64(50), m.requestedThrough)
-	mutable := message.NewRecoveryBarrierMessageBuilderV2().WithVChannel("").
-		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).MustBuildMutable()
-	msg := mutable.WithTimeTick(250).WithLastConfirmed(walimplstest.NewTestMessageID(249)).IntoImmutableMessage(walimplstest.NewTestMessageID(250))
+	return m, tasks, batches
+}
+
+func TestRecoveryRequestsBacklogOnlyAfterBarrier(t *testing.T) {
+	m, tasks, batches := recoveredMaterializer(t)
+	m.materializeMaxRows = 10
+	m.materializeMaxBytes = 1 << 20
+	msg := recoveryBarrier(250)
 	m.reader.(*walsummary.Manager).ObserveMessage(context.Background(), msg)
 	m.ObserveMessage(msg)
 	require.Empty(t, *tasks, "recovery barrier alone does not force a small batch")
@@ -288,10 +303,15 @@ func TestCapacityLeavesSmallTailAndIgnoresBarriers(t *testing.T) {
 	require.NoError(t, (*tasks)[1].Execute(context.Background()))
 	require.Len(t, *batches, 1, "the small tail does not produce L0 output")
 	require.False(t, m.HasPendingMaterializeTask())
+	require.Equal(t, uint64(400), m.capacityCheckedSafe)
+	stats := mockey.Mock((*walsummary.Manager).TransformStats).Build()
+	defer stats.UnPatch()
 	observeBarrier(t, m, 450)
 	m.SetMaterializeUpperBound(500)
+	require.Zero(t, stats.Times(), "a negative probe closes the checked prefix")
 	require.Len(t, *tasks, 2, "barriers do not repeat an unsuccessful probe")
 	observeDelete(t, m, 500)
+	require.Equal(t, 1, stats.Times())
 	require.Len(t, *tasks, 3)
 	require.NoError(t, (*tasks)[2].Execute(context.Background()))
 	require.Equal(t, uint64(500), m.MaterializedTimeTick())
@@ -731,4 +751,135 @@ func TestOutputUnexpectedEOFRetries(t *testing.T) {
 	require.NoError(t, (*tasks)[0].Execute(t.Context()))
 	require.Len(t, *batches, 2)
 	require.EqualValues(t, 120, tracker.CompletedPoint().TimeTick)
+}
+
+func TestCapacitySkipsUnchangedSafePrefix(t *testing.T) {
+	m, tasks, _ := testMaterializer(t, 0)
+	stats := mockey.Mock((*walsummary.Manager).TransformStats).Build()
+	defer stats.UnPatch()
+	m.SetMaterializeUpperBound(80)
+	observeBarrier(t, m, 100)
+	require.Equal(t, 2, stats.Times())
+	for tt := uint64(110); tt <= 200; tt += 10 {
+		observeDelete(t, m, tt)
+		observeBarrier(t, m, tt+1)
+	}
+	require.Equal(t, 2, stats.Times())
+	require.Empty(t, *tasks)
+	require.True(t, m.SetMaterializeUpperBound(200))
+	require.Equal(t, 3, stats.Times())
+	require.Len(t, *tasks, 1)
+}
+
+func TestCapacitySkipsBarrierOnlyAdvances(t *testing.T) {
+	m, tasks, _ := testMaterializer(t, 0)
+	stats := mockey.Mock((*walsummary.Manager).TransformStats).Build()
+	defer stats.UnPatch()
+	observeBarrier(t, m, 50)
+	require.Equal(t, 2, stats.Times())
+	m.SetMaterializeUpperBound(100)
+	observeBarrier(t, m, 150)
+	m.SetMaterializeUpperBound(125)
+	m.SetMaterializeUpperBound(math.MaxUint64)
+	observeBarrier(t, m, 200)
+	require.Equal(t, 2, stats.Times())
+	require.Equal(t, uint64(200), m.capacityCheckedSafe)
+	require.Empty(t, *tasks)
+	observeDelete(t, m, 210)
+	require.Equal(t, 3, stats.Times())
+	require.Len(t, *tasks, 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Equal(t, uint64(210), m.capacityCheckedSafe)
+}
+
+func TestCapacityFindsRecoveredDeleteBeyondBound(t *testing.T) {
+	m, tasks, batches := recoveredMaterializer(t)
+	stats := mockey.Mock((*walsummary.Manager).TransformStats).Build()
+	defer stats.UnPatch()
+	m.SetMaterializeUpperBound(80)
+	msg := recoveryBarrier(250)
+	m.reader.(*walsummary.Manager).ObserveMessage(t.Context(), msg)
+	m.ObserveMessage(msg)
+	require.Equal(t, 2, stats.Times())
+	require.Equal(t, uint64(100), m.lastMutationTimeTick)
+	observeBarrier(t, m, 300)
+	require.Equal(t, 2, stats.Times())
+	require.Empty(t, *tasks)
+	require.True(t, m.SetMaterializeUpperBound(250))
+	require.Equal(t, 3, stats.Times())
+	require.Len(t, *tasks, 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Len(t, *batches, 1)
+	require.Equal(t, uint64(100), (*batches)[0].Entries[0].GetTimeTick())
+}
+
+func TestCapacityTailAtMaxTimeTick(t *testing.T) {
+	m, tasks, _ := testMaterializer(t, 0)
+	msg := recoveryBarrier(math.MaxUint64)
+	m.reader.(*walsummary.Manager).ObserveMessage(t.Context(), msg)
+	m.ObserveMessage(msg)
+	require.True(t, m.summaryTailChecked)
+	require.Equal(t, uint64(math.MaxUint64), m.capacityCheckedSafe)
+	require.Zero(t, m.lastMutationTimeTick)
+	require.Empty(t, *tasks)
+}
+
+func BenchmarkL0MaterializerObserveMessage(b *testing.B) {
+	const width, chunks = 64, 128
+	scheduler := nodescheduler.New(1)
+	b.Cleanup(scheduler.Close)
+	runtime := moduleapi.Runtime{Scheduler: scheduler}
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(b.TempDir()))
+	summary := walsummary.NewManager(walsummary.ManagerConfig{
+		PChannel: "p1", Term: 1, Store: walsummary.NewStore(cm, "p1", 1), Runtime: runtime,
+	})
+	// Replay immutable messages against already readable Summary history.
+	// Exclude message construction, upload and scheduler setup from the timer.
+	var deletes, barriers []message.ImmutableMessage
+	for range chunks {
+		for i := range width {
+			msg := deleteMessage(fmt.Sprintf("v%d", i), uint64(len(deletes)+1))
+			summary.ObserveMessage(b.Context(), msg)
+			deletes = append(deletes, msg)
+		}
+		summary.RequestFlushThrough(uint64(len(deletes)))
+		barriers = append(barriers, recoveryBarrier(uint64(width*chunks+len(barriers)+1)))
+	}
+	require.Eventually(b, func() bool { return !summary.HasPendingWork() }, time.Minute, time.Millisecond)
+	require.Len(b, summary.Manifest().GetChunks(), chunks)
+	summary.ObserveMessage(b.Context(), barriers[len(barriers)-1])
+	for _, tc := range []struct {
+		name     string
+		messages []message.ImmutableMessage
+	}{
+		{"barrier_fanout", barriers},
+		{"subthreshold_delete", deletes},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var consumers [width]*L0Materializer
+			pos := len(tc.messages)
+			for b.Loop() {
+				if pos == len(tc.messages) {
+					b.StopTimer()
+					for i := range consumers {
+						consumers[i] = New(Config{VChannel: fmt.Sprintf("v%d", i), Reader: summary, Runtime: runtime, MaterializeMaxBytes: math.MaxUint64})
+						if tc.name == "barrier_fanout" {
+							consumers[i].ObserveMessage(deletes[len(deletes)-width+i])
+						}
+					}
+					pos = 0
+					b.StartTimer()
+				}
+				msg := tc.messages[pos]
+				if msg.VChannel() == "" {
+					for _, m := range consumers {
+						m.ObserveMessage(msg)
+					}
+				} else {
+					consumers[pos%width].ObserveMessage(msg)
+				}
+				pos++
+			}
+		})
+	}
 }

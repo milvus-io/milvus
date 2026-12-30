@@ -4418,6 +4418,7 @@ func TestResolveCopiedV3SegmentStats_FoldsDisjointCompactToPBDeltaLogs(t *testin
 			InsertBinlogSize:   4096,
 			InsertBinlogCount:  1,
 			DeleteNumRows:      100,
+			UpdateNumRows:      7,
 			DeltaBinlogCount:   1,
 			DeltaBinlogSize:    1024,
 			DeltaTimestampFrom: 500,
@@ -4438,6 +4439,9 @@ func TestResolveCopiedV3SegmentStats_FoldsDisjointCompactToPBDeltaLogs(t *testin
 				{LogID: 1, LogPath: srcManifestDelta, EntriesNum: 100, MemorySize: 1024, TimestampFrom: 500, TimestampTo: 600},
 				// Disjoint compactTo delta file (must be summed).
 				{LogID: 2, LogPath: srcCompactToDelta, EntriesNum: 20, MemorySize: 512, TimestampFrom: 300, TimestampTo: 900},
+				// The same disjoint UPDATE file appears twice.
+				{LogID: 4, LogPath: "files/delta_log/1/10/99/4", EntriesNum: 2, UpdateKeys: 100, MemorySize: 256},
+				{LogID: 4, LogPath: "files/delta_log/1/10/99/4", EntriesNum: 2, UpdateKeys: 100, MemorySize: 256},
 				// Pathless placeholder (cannot be proven disjoint, must not double count).
 				{LogID: 3, LogPath: "", EntriesNum: 50, MemorySize: 256, TimestampFrom: 100, TimestampTo: 1000},
 			},
@@ -4465,8 +4469,9 @@ func TestResolveCopiedV3SegmentStats_FoldsDisjointCompactToPBDeltaLogs(t *testin
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, int64(120), got.GetDeleteNumRows())
-	assert.Equal(t, int64(2), got.GetDeltaBinlogCount())
-	assert.Equal(t, int64(1536), got.GetDeltaBinlogSize())
+	assert.Equal(t, int64(107), got.GetUpdateNumRows())
+	assert.Equal(t, int64(3), got.GetDeltaBinlogCount())
+	assert.Equal(t, int64(1792), got.GetDeltaBinlogSize())
 	assert.Equal(t, uint64(300), got.GetDeltaTimestampFrom())
 	assert.Equal(t, uint64(900), got.GetDeltaTimestampTo())
 }

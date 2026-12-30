@@ -42,10 +42,18 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 	spec := &Spec{}
 	var before, after *uint64
 	var contextLines uint64
-	setContext := func(flag byte, value string) error {
+	setCount := func(flag byte, value string) error {
+		// rg accepts one optional leading plus sign.
 		count, err := strconv.ParseUint(strings.TrimPrefix(value, "+"), 10, 64)
 		if err != nil {
-			return merr.WrapErrParameterInvalidMsg("grep context count must be an unsigned decimal integer in [0, 18446744073709551615], got %q", value)
+			name := "context count"
+			switch flag {
+			case 'm':
+				name = "max-count"
+			case 'M':
+				name = "max-columns"
+			}
+			return merr.WrapErrParameterInvalidMsg("grep %s must be an unsigned decimal integer in [0, 18446744073709551615], got %q", name, value)
 		}
 		switch flag {
 		case 'A':
@@ -54,16 +62,11 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 			before = &count
 		case 'C':
 			contextLines = count
+		case 'm':
+			spec.maxCount = &count
+		case 'M':
+			spec.maxColumns = count
 		}
-		return nil
-	}
-	setMaxCount := func(value string) error {
-		// rg accepts one optional leading plus sign for its unsigned count.
-		count, err := strconv.ParseUint(strings.TrimPrefix(value, "+"), 10, 64)
-		if err != nil {
-			return merr.WrapErrParameterInvalidMsg("grep max-count must be an unsigned decimal integer in [0, 18446744073709551615], got %q", value)
-		}
-		spec.maxCount = &count
 		return nil
 	}
 	for i := 0; i < len(tokens); i++ {
@@ -86,27 +89,20 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 		if strings.HasPrefix(value, "--") {
 			// Value-taking flags consume the next token even if it resembles an option.
 			name, attached, hasValue := strings.Cut(value, "=")
-			if name == "--after-context" || name == "--before-context" || name == "--context" {
-				if !hasValue {
-					if i+1 >= len(tokens) {
-						return nil, merr.WrapErrParameterMissingMsg("grep option %s requires a count", name)
-					}
-					i++
-					attached = tokens[i].value
-				}
-				flag := byte('C')
-				switch name {
-				case "--after-context":
-					flag = 'A'
-				case "--before-context":
-					flag = 'B'
-				}
-				if err := setContext(flag, attached); err != nil {
-					return nil, err
-				}
-				continue
+			var flag byte
+			switch name {
+			case "--after-context":
+				flag = 'A'
+			case "--before-context":
+				flag = 'B'
+			case "--context":
+				flag = 'C'
+			case "--max-count":
+				flag = 'm'
+			case "--max-columns":
+				flag = 'M'
 			}
-			if name == "--max-count" {
+			if flag != 0 {
 				if !hasValue {
 					if i+1 >= len(tokens) {
 						return nil, merr.WrapErrParameterMissingMsg("grep option %s requires a count", name)
@@ -114,7 +110,7 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 					i++
 					attached = tokens[i].value
 				}
-				if err := setMaxCount(attached); err != nil {
+				if err := setCount(flag, attached); err != nil {
 					return nil, err
 				}
 				continue
@@ -131,7 +127,7 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 				continue
 			}
 			switch name {
-			case "--fixed-strings", "--ignore-case", "--case-sensitive", "--word-regexp", "--line-regexp", "--count", "--files-with-matches":
+			case "--fixed-strings", "--ignore-case", "--case-sensitive", "--word-regexp", "--line-regexp", "--count", "--files-with-matches", "--only-matching":
 				if hasValue {
 					return nil, merr.WrapErrParameterInvalidMsg("grep option %s does not accept a value", name)
 				}
@@ -139,6 +135,8 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 				return nil, merr.WrapErrParameterInvalidMsg("unsupported grep option %q at token starting byte %d", name, t.start)
 			}
 			switch name {
+			case "--only-matching":
+				spec.onlyMatching = true
 			case "--count":
 				if spec.resultMode != ResultExists {
 					spec.resultMode = ResultCount
@@ -163,7 +161,7 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 		}
 		for j := 1; j < len(value); j++ {
 			switch value[j] {
-			case 'A', 'B', 'C':
+			case 'A', 'B', 'C', 'm', 'M':
 				count := value[j+1:]
 				if count == "" {
 					if i+1 >= len(tokens) {
@@ -174,8 +172,10 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 				} else {
 					count = strings.TrimPrefix(count, "=")
 				}
-				err = setContext(value[j], count)
+				err = setCount(value[j], count)
 				j = len(value)
+			case 'o':
+				spec.onlyMatching = true
 			case 'c':
 				if spec.resultMode != ResultExists {
 					spec.resultMode = ResultCount
@@ -199,19 +199,6 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 					err = consumePattern()
 				}
 				j = len(value) // -e consumes the remainder, not more flags.
-			case 'm':
-				count := value[j+1:]
-				if count == "" {
-					if i+1 >= len(tokens) {
-						return nil, merr.WrapErrParameterMissingMsg("grep option -m requires a count")
-					}
-					i++
-					count = tokens[i].value
-				} else {
-					count = strings.TrimPrefix(count, "=")
-				}
-				err = setMaxCount(count)
-				j = len(value)
 			default:
 				flag, _ := utf8.DecodeRuneInString(value[j:])
 				return nil, merr.WrapErrParameterInvalidMsg("unsupported grep option -%c at token starting byte %d", flag, t.start)

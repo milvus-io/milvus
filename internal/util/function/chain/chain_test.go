@@ -154,8 +154,8 @@ func (f *MockFilterFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *MockFilterFunction) IsRunnable(stage string) bool { return true }
 
-func (f *MockFilterFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	col := inputs[0]
+func (f *MockFilterFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	col := inputs[0].Column()
 
 	chunks := make([]arrow.Array, len(col.Chunks()))
 	for i, chunk := range col.Chunks() {
@@ -369,9 +369,9 @@ func (f *MockAddColumnFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *MockAddColumnFunction) IsRunnable(stage string) bool { return true }
 
-func (f *MockAddColumnFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (f *MockAddColumnFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	// Use input column to determine chunk sizes
-	idCol := inputs[0]
+	idCol := inputs[0].Column()
 
 	chunks := make([]arrow.Array, len(idCol.Chunks()))
 	for i, chunk := range idCol.Chunks() {
@@ -524,7 +524,7 @@ func (f *MockErrorFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *MockErrorFunction) IsRunnable(stage string) bool { return true }
 
-func (f *MockErrorFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (f *MockErrorFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	return nil, fmt.Errorf("%s", f.errorMsg)
 }
 
@@ -542,8 +542,8 @@ func (f *MockPartialSuccessFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *MockPartialSuccessFunction) IsRunnable(stage string) bool { return true }
 
-func (f *MockPartialSuccessFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	idCol := inputs[0]
+func (f *MockPartialSuccessFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	idCol := inputs[0].Column()
 
 	chunks := make([]arrow.Array, len(idCol.Chunks()))
 	for i, chunk := range idCol.Chunks() {
@@ -711,7 +711,7 @@ func (f *MockErrorFilterFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *MockErrorFilterFunction) IsRunnable(stage string) bool { return true }
 
-func (f *MockErrorFilterFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (f *MockErrorFilterFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	return nil, fmt.Errorf("%s", f.errorMsg)
 }
 
@@ -727,8 +727,8 @@ func (f *MockNilOutputFunction) OutputDataTypes() []arrow.DataType {
 
 func (f *MockNilOutputFunction) IsRunnable(stage string) bool { return true }
 
-func (f *MockNilOutputFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	idCol := inputs[0]
+func (f *MockNilOutputFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	idCol := inputs[0].Column()
 
 	// Create first output (valid)
 	chunks := make([]arrow.Array, len(idCol.Chunks()))
@@ -970,8 +970,8 @@ func (f *MockStagedFunction) IsRunnable(stage string) bool {
 	return false
 }
 
-func (f *MockStagedFunction) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	idCol := inputs[0]
+func (f *MockStagedFunction) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	idCol := inputs[0].Column()
 	chunks := make([]arrow.Array, len(idCol.Chunks()))
 	for i, chunk := range idCol.Chunks() {
 		builder := array.NewInt64Builder(ctx.Pool())

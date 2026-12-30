@@ -177,6 +177,10 @@ func TestMarshalPlanWithMembershipFilterSizeLimit(t *testing.T) {
 		for name, filter := range map[string]*planpb.Expr{
 			"bloom":   bloomPlanSizeTestLeaf(blob),
 			"roaring": roaringPlanSizeTestLeaf(blob),
+			"value_set": {Expr: &planpb.Expr_ValueSetExpr{ValueSetExpr: &planpb.ValueSetExpr{
+				ColumnInfo: &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64},
+				ValueBlob:  blob,
+			}}},
 		} {
 			t.Run(name, func(t *testing.T) {
 				plan := &planpb.PlanNode{

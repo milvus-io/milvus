@@ -7,7 +7,7 @@
 int main() {
     const uint8_t pattern[] = {'a'};
     MgGrepBytes p{pattern, 1};
-    MgGrepSpecView spec{&p, 1, {MG_GREP_PATTERN_LITERAL, MG_GREP_CASE_SENSITIVE, MG_GREP_BOUNDARY_NONE, 0, 0, 0, 0, MG_GREP_RESULT_DETAILS}};
+    MgGrepSpecView spec{&p, 1, {MG_GREP_PATTERN_LITERAL, MG_GREP_CASE_SENSITIVE, MG_GREP_BOUNDARY_NONE, 0, 0, 0, 0, MG_GREP_RESULT_DETAILS, 1, 1}};
     MgGrepCompileLimits limits{1048576, 1048576};
     MgGrepPlan* raw = nullptr;
     assert(mg_grep_compile(&spec, &limits, &raw, nullptr) == MG_GREP_OK);
@@ -18,14 +18,18 @@ int main() {
     plan.reset();
     uint64_t execution{4096};
     MgGrepResult* result_raw = nullptr;
-    assert(mg_grep_execute_batch(session.get(), &p, 1, execution, &result_raw, nullptr) == MG_GREP_OK);
+    const uint8_t text[] = {'a', 'b', 'a'};
+    MgGrepBytes input{text, sizeof(text)};
+    assert(mg_grep_execute_batch(session.get(), &input, 1, execution, &result_raw, nullptr) == MG_GREP_OK);
     std::unique_ptr<MgGrepResult, decltype(&mg_grep_result_free)> result(result_raw, mg_grep_result_free);
     session.reset();
-    assert(mg_grep_result_view(result.get())->texts[0].lines[0].spans[0].end == 1);
+    const auto& details = mg_grep_result_view(result.get())->texts[0];
+    assert(details.line_count == 2 && details.lines[0].spans[0].end == 1);
+    assert(details.lines[1].line_start_offset == 2 && details.lines[1].content.len == 1);
 
     const std::string binary_pattern = R"(a\x00b)";
     MgGrepBytes binary{reinterpret_cast<const uint8_t*>(binary_pattern.data()), binary_pattern.size()};
-    MgGrepSpecView binary_spec{&binary, 1, {MG_GREP_PATTERN_REGEX, MG_GREP_CASE_SENSITIVE, MG_GREP_BOUNDARY_NONE, 0, 0, 0, 0, MG_GREP_RESULT_DETAILS}};
+    MgGrepSpecView binary_spec{&binary, 1, {MG_GREP_PATTERN_REGEX, MG_GREP_CASE_SENSITIVE, MG_GREP_BOUNDARY_NONE, 0, 0, 0, 0, MG_GREP_RESULT_DETAILS, 0, 0}};
     assert(mg_grep_compile(&binary_spec, &limits, &raw, nullptr) == MG_GREP_OK);
     plan.reset(raw);
     MgGrepBytes view;

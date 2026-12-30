@@ -74,7 +74,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	inserts map[int64]*datapb.FieldBinlog,
 	deltas *datapb.FieldBinlog,
 	statsBlobSize int64,
-	fieldSizes *datapb.FieldLogicalSizes,
+	logicalWriteBytes *int64,
 ) (*datapb.Statistics, error) {
 	seg, ok := bw.metaCache.GetSegmentByID(pack.segmentID)
 	if !ok {
@@ -82,7 +82,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	}
 	clone := seg.Statistics().Clone()
 	if digested {
-		clone.DigestWithFieldSizes(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo, fieldSizes)
+		clone.DigestWithLogicalWriteBytes(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo, logicalWriteBytes)
 	}
 	bw.preparedStats = clone
 	return clone.Publish(), nil
@@ -117,6 +117,9 @@ func (bw *BulkPackWriterV2) Write(ctx context.Context, pack *SyncPack) (
 	segmentStats *datapb.Statistics,
 	err error,
 ) {
+	if err = pack.validateMutationDelta(storage.StorageV2); err != nil {
+		return
+	}
 	if inserts, manifest, err = bw.writeInserts(ctx, pack); err != nil {
 		mlog.Error(ctx, "failed to write insert data", mlog.Err(err))
 		return
@@ -125,7 +128,12 @@ func (bw *BulkPackWriterV2) Write(ctx context.Context, pack *SyncPack) (
 		mlog.Error(ctx, "failed to process stats blob", mlog.Err(err))
 		return
 	}
-	if deltas, err = bw.writeDelta(ctx, pack); err != nil {
+	if pack.mutationDelta != nil {
+		deltas, err = bw.writeMutationDelta(ctx, pack)
+	} else {
+		deltas, err = bw.writeDelta(ctx, pack)
+	}
+	if err != nil {
 		mlog.Error(ctx, "failed to process delta blob", mlog.Err(err))
 		return
 	}
@@ -389,4 +397,40 @@ func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (
 		field2Col[field.FieldID] = c
 	}
 	return insertRecords{storage.NewSimpleArrowRecord(rec, field2Col)}, nil
+}
+
+func (bw *BulkPackWriterV2) writeMutationDelta(ctx context.Context, pack *SyncPack) (*datapb.FieldBinlog, error) {
+	var (
+		key    string
+		plugin *indexcgopb.StoragePluginContext
+		log    *datapb.Binlog
+	)
+	if err := retry.Do(ctx, func() error {
+		var err error
+		if key == "" {
+			plugin, err = bw.getPluginContext(pack)
+			if err != nil {
+				if !merr.IsRetryableErr(err) && !merr.IsCanceledOrTimeout(err) {
+					return retry.Unrecoverable(err)
+				}
+				return err
+			}
+			// As with inserts, retry storage writes at the same path.
+			id, err := bw.allocator.AllocOne()
+			if err != nil {
+				return retry.Unrecoverable(err)
+			}
+			key = metautil.BuildDeltaLogPath(bw.getRootPath(), pack.collectionID, pack.partitionID, pack.segmentID, id)
+		}
+		log, err = storage.WriteMutationDeltaBinlog(ctx, key, *pack.mutationDelta, bw.storageConfig, plugin)
+		if errors.Is(err, merr.ErrDataIntegrity) || merr.IsNonRetryableErr(err) {
+			return retry.Unrecoverable(err)
+		}
+		return err
+	}, bw.writeRetryOpts...); err != nil {
+		return nil, err
+	}
+	bw.sizeWritten += log.LogSize
+	log.TimestampFrom, log.TimestampTo = pack.tsFrom, pack.tsTo
+	return &datapb.FieldBinlog{FieldID: 0, Binlogs: []*datapb.Binlog{log}}, nil
 }

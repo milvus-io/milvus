@@ -296,7 +296,7 @@ func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstor
 		if err := binlog.DecompressBinLogs(info); err != nil {
 			return err
 		}
-		data.Segments = append(data.Segments, h.snapshotDescription(info, nil, false))
+		data.Segments = append(data.Segments, h.snapshotDescription(info, nil))
 		data.SegmentIDs = append(data.SegmentIDs, info.ID)
 	}
 	return nil
@@ -341,7 +341,7 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 	if err = binlog.DecompressBinLogs(info); err != nil {
 		return err
 	}
-	data.Segments = append(data.Segments, h.snapshotDescription(info, files, h.s.meta.GetCollection(info.GetCollectionID()).IsExternal()))
+	data.Segments = append(data.Segments, h.snapshotDescription(info, files))
 	data.BuildIDs = append(data.BuildIDs, historical...)
 	data.BuildIDs = append(data.BuildIDs, builds...)
 	data.SegmentIDs = append(data.SegmentIDs, id)
@@ -351,7 +351,7 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 // Rewind only detached SegmentMeta and task slots. The pinned manifest owns
 // every build it lists, even if a newer catalog build exists for the same ID.
 func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.SegmentInfo, pinned string, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex) ([]int64, error) {
-	current, sizes := info.ManifestPath, meta.SegmentFieldLogicalSizes(info)
+	current := info.ManifestPath
 	info.ManifestPath = pinned
 	info.IndexSummaries = nil
 	cfg := meta.CreateStorageConfig()
@@ -391,7 +391,6 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 				return old[key] == nil || !reflect.DeepEqual(old[key], latest[key])
 			}
 			maps.DeleteFunc(tasks, func(id int64, _ *model.SegmentIndex) bool { return changed(definitions[id].GetFieldID()) })
-			maps.DeleteFunc(sizes.GetFields(), func(id int64, _ *datapb.FieldLogicalSize) bool { return changed(id) })
 			if stats != nil {
 				// Backfill changes file totals. Recover them from the copied
 				// revision, retaining row statistics only for unchanged fields.
@@ -402,15 +401,13 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 				maps.DeleteFunc(stats.ValidElementCounts, remove)
 			}
 		}
-		if len(sizes.GetFields()) > 0 {
-			info.FieldLogicalSizesManifest = pinned
-		}
 	}
 	info.TextStatsLogs, info.JsonKeyStats, err = packed.ReadManifestStatsPlaceholders(ctx, info.ManifestPath, cfg)
 	// V3 readers resolve the old revision's columns and deltas from its manifest.
-	// Copy restores delete counts and bytes from the files it actually copied.
+	// Copy restores delta counts and bytes from the files it actually copied.
 	if stats != nil {
-		stats.DeleteNumRows, stats.DeltaBinlogCount, stats.DeltaBinlogSize = 0, 0, 0
+		stats.DeleteNumRows, stats.UpdateNumRows = 0, 0
+		stats.DeltaBinlogCount, stats.DeltaBinlogSize = 0, 0
 		stats.DeltaTimestampFrom, stats.DeltaTimestampTo = 0, 0
 	}
 	info.Binlogs = nil

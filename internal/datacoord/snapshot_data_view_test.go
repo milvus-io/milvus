@@ -244,6 +244,20 @@ func TestSnapshotRestoreExcludesImplicitPKLookup(t *testing.T) {
 	require.Empty(t, builds)
 }
 
+func TestRewindSnapshotClearsLiveDeltaCounts(t *testing.T) {
+	h, _ := anchorFixture(t)
+	defer mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return(nil, nil).Build().UnPatch()
+	defer mockey.Mock(packed.ReadManifestColumnGroups).Return(nil, nil).Build().UnPatch()
+	defer mockey.Mock(packed.ReadManifestStatsPlaceholders).Return(nil, nil, nil).Build().UnPatch()
+
+	info := &datapb.SegmentInfo{ManifestPath: "latest", Stats: &datapb.Statistics{
+		InsertBinlogCount: 1, DeleteNumRows: 3, UpdateNumRows: 40, DeltaBinlogCount: 2,
+	}}
+	_, err := h.rewindSnapshotBase(t.Context(), info, "older", nil, nil)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(&datapb.Statistics{InsertBinlogCount: 1}, info.GetStats()))
+}
+
 func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	h, c := anchorFixture(t)
 	m := h.s.meta
@@ -281,9 +295,9 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	updated := p.Clone()
 	updated.ManifestPath = current
 	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 2000, Fields: map[int64]*datapb.FieldLogicalSize{3: {PayloadBytes: 8000}}}
-	updated.FieldLogicalSizesManifest = current
+	updated.FieldLogicalSizesManifest = current //nolint:staticcheck
 	updated.Stats = &datapb.Statistics{
-		InsertBinlogSize: 8192, InsertBinlogCount: 1, StatsBinlogSize: 100, TimestampTo: 50, FieldLogicalSizes: sizes,
+		InsertBinlogSize: 8192, InsertBinlogCount: 1, StatsBinlogSize: 100, TimestampTo: 50, FieldLogicalSizes: sizes, //nolint:staticcheck
 		NullCounts: map[int64]int64{3: 1, 5: 0}, ValidElementCounts: map[int64]int64{3: 30, 5: 20},
 		DeleteNumRows: 1, DeltaBinlogCount: 1, DeltaBinlogSize: 300, DeltaTimestampFrom: 150, DeltaTimestampTo: 160,
 	}
@@ -324,9 +338,9 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 			InsertBinlogSize: 8192, InsertBinlogCount: 1, StatsBinlogSize: 100, TimestampTo: 50,
 			NullCounts: map[int64]int64{3: 1, 5: 0}, ValidElementCounts: map[int64]int64{3: 30, 5: 20},
 		}, result.Segments[0].Stats))
-		require.True(t, proto.Equal(sizes, result.Segments[0].FieldLogicalSizes))
+		require.Nil(t, result.Segments[0].GetFieldLogicalSizes()) //nolint:staticcheck
 		require.EqualValues(t, 300, updated.Stats.DeltaBinlogSize)
-		require.NotNil(t, updated.Stats.FieldLogicalSizes)
+		require.NotNil(t, updated.Stats.FieldLogicalSizes) //nolint:staticcheck
 	})
 	t.Run("historical manifest wins alongside catalog files", func(t *testing.T) {
 		files := result.Segments[0].IndexFiles
@@ -358,7 +372,8 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	})
 	require.NoError(t, err)
 	newer := updated.Clone()
-	newer.ManifestPath, newer.FieldLogicalSizesManifest = replaced, replaced
+	newer.ManifestPath = replaced
+	newer.FieldLogicalSizesManifest = replaced //nolint:staticcheck
 	newer.Stats.DeleteNumRows = 3
 	newer.Stats.InsertBinlogSize, newer.Stats.InsertBinlogCount, newer.Stats.StatsBinlogSize = 12000, 2, 200
 	newer.Stats.NullCounts[4], newer.Stats.ValidElementCounts[4] = 2, 40
@@ -371,7 +386,7 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	catalog, _ := tasks.Get(11)
 	require.NoError(t, h.appendSnapshotBase(t.Context(), earlier, newer.SegmentInfo, revision, snapshotIndexDefinitions(indexes), map[int64]*model.SegmentIndex{11: catalog}))
 	require.Empty(t, earlier.Segments[0].IndexFiles)
-	require.Nil(t, earlier.Segments[0].FieldLogicalSizes)
+	require.Nil(t, earlier.Segments[0].GetFieldLogicalSizes()) //nolint:staticcheck
 	require.False(t, snapshotstorage.HasDeltaSegmentStats(earlier.Segments[0].Stats))
 	deltas, err = packed.GetDeltaLogPathsFromManifest(earlier.Segments[0].ManifestPath, cfg)
 	require.NoError(t, err)
