@@ -122,6 +122,14 @@ using SetBitsetFn = void(*)(void*, const uint32_t*, uintptr_t);
 
 using RegexMatchFn = bool(*)(void*, const uint8_t*, uintptr_t);
 
+/// Borrowed output. bit_len is the logical length, word_count the allocation
+/// in u64s. Existing bits and padding are preserved.
+struct TextBitmap {
+  uint64_t *words;
+  uintptr_t word_count;
+  uintptr_t bit_len;
+};
+
 struct TantivyToken {
   /// Borrowed until the token stream advances or is freed.
   const char *token;
@@ -326,17 +334,36 @@ RustResult tantivy_ngram_term_posting_list(void *ptr,
                                            uintptr_t term_len,
                                            void *bitset);
 
-RustResult tantivy_match_query(void *ptr,
-                               const char *query,
-                               uintptr_t query_len,
-                               uintptr_t min_should_match,
-                               void *bitset);
-
-RustResult tantivy_phrase_match_query(void *ptr,
+/// Tokenize once and retain the same index snapshot for ranges and full output.
+/// The parameter is the phrase slop or the minimum number of matching terms.
+///
+/// # Safety
+/// The reader must be live and query readable for len bytes. Free the returned
+/// handle with tantivy_free_text_match after its last use.
+RustResult tantivy_prepare_text_match(void *reader,
                                       const char *query,
-                                      uintptr_t query_len,
-                                      uint32_t slop,
-                                      void *bitset);
+                                      uintptr_t len,
+                                      bool phrase,
+                                      uint32_t parameter);
+
+/// OR matching rows into the first output.bit_len bits, preserving padding.
+/// A null want requests the full snapshot. It requires start == 0 and enough
+/// output bits for all rows. Otherwise bit i in both bitmaps is row start + i.
+/// Returns U32(1) on completion or U32(0) with unchanged output when a mask
+/// requires a row mapping the index lacks. Discard output on error.
+///
+/// # Safety
+/// The handle must be live and exclusive. Output must be exclusively writable.
+/// Each bitmap must contain one initialized u64 per 64 bits, rounded up.
+/// A non-null want must not alias the output.
+RustResult tantivy_text_match(void *prepared,
+                              uint32_t start,
+                              const uint64_t *want,
+                              TextBitmap output);
+
+/// # Safety
+/// The handle must be null or a live, exclusively owned prepared match.
+void tantivy_free_text_match(void *prepared);
 
 RustResult tantivy_fuzzy_match_query(void *ptr,
                                      const char *query,

@@ -94,6 +94,9 @@ DECLARE_PROMETHEUS_HISTOGRAM(internal_core_strict_group_phase2_search_latency);
 // expression result cache metrics
 DECLARE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total);
 
+// candidate lookups of text and phrase matches
+DECLARE_PROMETHEUS_COUNTER(internal_text_match_lookup_docs_total);
+
 // growing interim index async first-build metrics
 DECLARE_PROMETHEUS_HISTOGRAM_FAMILY(internal_core_growing_index_latency);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_core_growing_index_build_latency);

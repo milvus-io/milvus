@@ -107,6 +107,9 @@ class ExprCacheHelper {
         TargetBitmap valid;
         std::optional<BitmapValidity> validity{};
         std::shared_ptr<const TargetBitmap> posting{};
+        // Time this evaluation took before `compute`. It counts for the latency
+        // gate as well.
+        int64_t spent_us{0};
 
         CachedBitmaps
         BorrowColumn() && {
@@ -215,7 +218,8 @@ class ExprCacheHelper {
         // Miss: run compute with timing for latency admission.
         auto t0 = std::chrono::steady_clock::now();
         ComputeResult out = compute();
-        auto eval_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        auto eval_us = out.spent_us +
+                       std::chrono::duration_cast<std::chrono::microseconds>(
                            std::chrono::steady_clock::now() - t0)
                            .count();
 
@@ -379,6 +383,7 @@ class ExprCacheHelper {
         // Deliberately outside best-effort handling: preserve compute errors.
         auto out = compute();
         const auto eval_us =
+            out.spent_us +
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - start)
                 .count();

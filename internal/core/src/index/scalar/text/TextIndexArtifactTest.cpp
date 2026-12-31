@@ -30,12 +30,14 @@
 
 #include "index/Meta.h"
 #include "index/SingleCellIndexStorageTranslator.h"
+#include "index/growing/TantivyGrowingTextIndex.h"
 #include "index/scalar/text/TextIndexReader.h"
 #include "index/scalar/text/TextIndexBuilder.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "index/scalar/text/TextIndexLoader.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 #include "tantivy-wrapper.h"
@@ -147,9 +149,14 @@ CheckCachedText() {
                     const auto* text =
                         dynamic_cast<const ITextMatchReader*>(reader.get());
                     ASSERT_NE(text, nullptr);
-                    EXPECT_EQ(text->MatchQuery("banana", 1).count(), 2);
-                    EXPECT_EQ(text->PhraseMatchQuery("banana", 0).count(), 2);
-                    EXPECT_EQ(text->FuzzyMatchQuery("banan", 1).count(), 2);
+                    EXPECT_EQ(TextHits(*text, "banana").count(), 2);
+                    EXPECT_EQ(
+                        TextHits(*text, "banana", TextQueryKind::Phrase, 0)
+                            .count(),
+                        2);
+                    EXPECT_EQ(TextHits(*text, "banan", TextQueryKind::Fuzzy, 1)
+                                  .count(),
+                              2);
                 }
             }
         }
@@ -287,10 +294,10 @@ TEST(TextIndexCacheTest, FreshSlotUsesEachReadersContext) {
     EXPECT_TRUE(priorities.empty());
     const auto* text = dynamic_cast<const ITextMatchReader*>(first.get());
     ASSERT_NE(text, nullptr);
-    EXPECT_EQ(text->MatchQuery("apple", 1).count(), 1);
+    EXPECT_EQ(TextHits(*text, "apple").count(), 1);
     const auto scanned = first_ctx.storage_usage.scanned_total_bytes.load();
     ASSERT_GT(scanned, 0);
-    EXPECT_EQ(text->MatchQuery("banana", 1).count(), 1);
+    EXPECT_EQ(TextHits(*text, "banana").count(), 1);
     auto validity =
         dynamic_cast<const TextIndexReader*>(first.get())->Validity();
     EXPECT_EQ(validity->Count(), 2);
@@ -357,7 +364,7 @@ TEST(TextIndexArtifactTest, PackedStorageAccountsNullableHeapAndMmap) {
         auto reader = index->CreateReader(nullptr);
         const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
         ASSERT_NE(text, nullptr);
-        EXPECT_EQ(text->MatchQuery("alpha", 1).count(), 2);
+        EXPECT_EQ(TextHits(*text, "alpha").count(), 2);
     }
 }
 
@@ -376,10 +383,188 @@ TEST(TextIndexArtifactTest, WhitespaceDistinguishesNulFromPrefixAndEscape) {
     const auto reader = index.create_snapshot_reader(SetBitsetSealed);
     for (size_t i = 0; i < docs.size(); ++i) {
         TargetBitmap hits(docs.size());
-        reader->match_query(docs[i], 1, &hits);
+        reader->text_match(docs[i], false, 1).match_into(hits);
         ASSERT_EQ(hits.count(), 1);
         EXPECT_TRUE(hits[i]);
     }
+}
+
+TEST(TextIndexArtifactTest, SealedTextWritesAcrossWordAndPostingBoundaries) {
+    milvus::tantivy::TantivyIndexWrapper writer(
+        "text",
+        true,
+        "",
+        TANTIVY_INDEX_LATEST_VERSION,
+        "milvus_tokenizer",
+        R"({"tokenizer":"whitespace"})");
+    std::vector<std::string> docs(129, "alpha");
+    for (const auto id : {0, 63, 64, 127, 128}) {
+        docs[id] = "alpha beta";
+    }
+    docs[65] = "alpha extra beta";
+    writer.add_data(docs.data(), docs.size(), 0);
+    writer.commit();
+    auto engine = writer.create_snapshot_reader(SetBitsetSealed);
+    TextIndexReader reader(nullptr,
+                           engine,
+                           std::make_shared<const std::vector<size_t>>(),
+                           docs.size(),
+                           DataType::VARCHAR,
+                           false,
+                           0);
+    const auto any = TextHits(reader, "alpha beta");
+    const auto both = TextHits(reader, "alpha beta", TextQueryKind::Match, 2);
+    const auto phrase =
+        TextHits(reader, "alpha beta", TextQueryKind::Phrase, 0);
+    ASSERT_EQ(any.size(), 129);
+    EXPECT_EQ(any.count(), 129);
+    EXPECT_EQ(both.count(), 6);
+    EXPECT_EQ(phrase.count(), 5);
+    for (const auto id : {0, 63, 64, 127, 128}) {
+        EXPECT_TRUE(both[id]);
+        EXPECT_TRUE(phrase[id]);
+    }
+    EXPECT_TRUE(both[65]);
+    EXPECT_FALSE(phrase[65]);
+    EXPECT_TRUE(TextHits(reader, "alpha beta", TextQueryKind::Phrase, 1)[65]);
+    EXPECT_EQ(TextHits(reader, "missing").count(), 0);
+    EXPECT_EQ(any.data()[2], uint64_t{1});
+}
+
+TEST(TextIndexArtifactTest, FullTextBitmapMustCoverReaderSnapshot) {
+    milvus::tantivy::TantivyIndexWrapper writer(
+        "text", true, "", TANTIVY_INDEX_LATEST_VERSION);
+    std::vector<std::string> docs(129, "alpha beta");
+    writer.add_data(docs.data(), docs.size(), 0);
+    writer.commit();
+
+    milvus::tantivy::TantivyIndexWrapper snapshot;
+    for (auto callback : {SetBitsetSealed, SetBitsetGrowing}) {
+        auto source = writer.create_snapshot_reader(callback);
+        milvus::tantivy::TantivyIndexWrapper moved(std::move(*source));
+        snapshot = std::move(moved);
+        auto term = snapshot.text_match("alpha", false, 1);
+        auto missing = snapshot.text_match("other term", true, 0);
+        TargetBitmap partial(128);
+        ExpectSegcoreError(ErrorCode::UnexpectedError,
+                           [&] { term.match_into(partial); });
+        ExpectSegcoreError(ErrorCode::UnexpectedError,
+                           [&] { missing.match_into(partial); });
+        EXPECT_EQ(partial.count(), 0);
+        TargetBitmap full(docs.size());
+        term = snapshot.text_match("alpha", false, 1);
+        term.match_into(full);
+        EXPECT_EQ(full.count(), docs.size());
+    }
+}
+
+TEST(TextIndexArtifactTest, TextMatchKeepsSnapshotAcrossReload) {
+    milvus::tantivy::TantivyIndexWrapper writer(
+        "text", true, "", TANTIVY_INDEX_LATEST_VERSION);
+    std::vector<std::string> docs(129, "alpha beta");
+    writer.add_data(docs.data(), docs.size(), 0);
+    writer.commit();
+    auto reader = writer.create_snapshot_reader(SetBitsetGrowing);
+    auto before = reader->text_match("alpha beta", true, 0);
+
+    const std::string extra = "alpha beta";
+    writer.add_data(&extra, 1, docs.size());
+    writer.commit();
+    ASSERT_EQ(reader->count(), docs.size());
+    reader->reload();
+    ASSERT_EQ(reader->count(), docs.size() + 1);
+    auto after = reader->text_match("alpha beta", true, 0);
+
+    // The old query first executes after reload. It can still use a 129-bit
+    // destination. The new query needs one more bit in the same final word.
+    TargetBitmap previous(docs.size());
+    before.match_into(previous);
+    EXPECT_EQ(previous.count(), docs.size());
+    ExpectSegcoreError(ErrorCode::UnexpectedError,
+                       [&] { after.match_into(previous); });
+    EXPECT_EQ(previous.data()[2], uint64_t{1});
+
+    // The new snapshot includes the appended row, even after reader release.
+    auto current = reader->text_match("alpha beta", true, 0);
+    auto pinned = std::move(current);
+    reader.reset();
+    // Bit 0 is row 64. The last two rows are wanted and bit 63 was set before.
+    TargetBitmap want(66);
+    want.set(64);
+    want.set(65);
+    TargetBitmap range(66);
+    range.set(63);
+    EXPECT_ANY_THROW(pinned.match_into(range, 64, range.view()));
+    ASSERT_TRUE(pinned.match_into(range, 64, want.view()));
+    EXPECT_EQ(range.data()[0], uint64_t{1} << 63);
+    EXPECT_EQ(range.data()[1], uint64_t{3});
+    TargetBitmap full(docs.size() + 1);
+    pinned.match_into(full);
+    EXPECT_EQ(full.count(), docs.size() + 1);
+}
+
+TEST(TextIndexArtifactTest, GrowingTextMatchesStayWithinPinnedGeneration) {
+    TantivyGrowingTextIndex index("growing-text",
+                                  "milvus_tokenizer",
+                                  R"({"tokenizer":"whitespace"})",
+                                  DataType::VARCHAR,
+                                  1000000);
+    std::vector<std::string_view> docs(129, "other");
+    docs[63] = "alpha";
+    docs[64] = "alpha beta";
+    docs[65] = "beta";
+    docs[127] = "beta alpha";
+    docs[128] = "alpha beta";
+    index.Append(0, TextBatch{65, docs.data(), nullptr});
+    index.Flush();
+    const auto first = index.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(first));
+    index.Append(65, TextBatch{64, docs.data() + 65, nullptr});
+    index.Flush();
+    const auto latest = index.PinSnapshot();
+    ASSERT_TRUE(static_cast<bool>(latest));
+
+    // Read both generations after publication. The second commit adds hits
+    // inside the first snapshot's padding and in a completely new word.
+    const auto& before = dynamic_cast<const TextIndexReader&>(first.Reader());
+    const auto& after = dynamic_cast<const TextIndexReader&>(latest.Reader());
+    const auto check = [](const TextIndexReader& reader, bool newer) {
+        const auto any = TextHits(reader, "alpha beta");
+        const auto both =
+            TextHits(reader, "alpha beta", TextQueryKind::Match, 2);
+        const auto phrase =
+            TextHits(reader, "alpha beta", TextQueryKind::Phrase, 0);
+        constexpr auto high = uint64_t{1} << 63;
+        for (const auto* bits : {&any, &both, &phrase}) {
+            ASSERT_EQ(bits->size(), newer ? 129u : 65u);
+            if (newer) {
+                EXPECT_EQ(bits->data()[2], uint64_t{1});
+            }
+        }
+        EXPECT_EQ(any.data()[0], high);
+        EXPECT_EQ(any.data()[1], newer ? (high | 3) : 1);
+        EXPECT_EQ(both.data()[0], 0);
+        EXPECT_EQ(both.data()[1], newer ? (high | 1) : 1);
+        EXPECT_EQ(phrase.data()[0], 0);
+        EXPECT_EQ(phrase.data()[1], 1);
+    };
+    check(before, false);
+    check(after, true);
+}
+
+TEST(TextIndexArtifactTest, TextMatchReadsLegacyRowOffsets) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("TextVarcharV5Heap");
+    auto artifact = BuildText(backend, true);
+    auto storage = OpenV3Storage<TextIndexLoader>(
+        backend, SerializeV3(*artifact), {.row_count = 3});
+    auto query = storage->engine_->text_match("alpha", false, 1);
+    TargetBitmap hits(3);
+    const TargetBitmap wanted(3, true);
+    EXPECT_FALSE(query.match_into(hits, 0, wanted.view()));
+    EXPECT_EQ(hits.count(), 0);
+    query.match_into(hits);
+    EXPECT_EQ(hits.data()[0], uint64_t{5});
 }
 
 TEST(TextIndexArtifactTest, LegacyV5DirectoryAndValidityRoundTrip) {
@@ -393,7 +578,7 @@ TEST(TextIndexArtifactTest, LegacyV5DirectoryAndValidityRoundTrip) {
 
     const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
     ASSERT_NE(text, nullptr);
-    const auto alpha = text->MatchQuery("alpha", 1);
+    const auto alpha = TextHits(*text, "alpha");
     ASSERT_EQ(alpha.size(), 3);
     EXPECT_TRUE(alpha[0]);
     EXPECT_FALSE(alpha[1]);
@@ -435,7 +620,7 @@ TEST(TextIndexArtifactTest, LocalBuildStorageOutlivesArtifactAndInput) {
     index.reset();
     const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
     ASSERT_NE(text, nullptr);
-    const auto matches = text->MatchQuery("alpha", 1);
+    const auto matches = TextHits(*text, "alpha");
     ASSERT_EQ(matches.size(), 3);
     EXPECT_TRUE(matches[0]);
     EXPECT_FALSE(matches[1]);
@@ -473,7 +658,7 @@ TEST(TextIndexArtifactTest, IncrementalBuildConsumesBorrowedBatchImmediately) {
     auto reader = index->CreateReader(nullptr);
     const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
     ASSERT_NE(text, nullptr);
-    const auto matches = text->MatchQuery("alpha", 1);
+    const auto matches = TextHits(*text, "alpha");
     ASSERT_EQ(matches.size(), 3);
     EXPECT_TRUE(matches[0]);
     EXPECT_FALSE(matches[1]);
@@ -592,7 +777,7 @@ TEST(TextIndexArtifactTest, PackedTargetsRetainMmapFilesAfterPlanRelease) {
         ASSERT_NE(reader, nullptr);
         const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
         ASSERT_NE(text, nullptr);
-        const auto matches = text->MatchQuery("alpha", 1);
+        const auto matches = TextHits(*text, "alpha");
         ASSERT_EQ(matches.size(), 3);
         EXPECT_TRUE(matches[0]);
         EXPECT_FALSE(matches[1]);

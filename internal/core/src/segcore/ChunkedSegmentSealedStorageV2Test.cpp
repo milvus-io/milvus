@@ -98,6 +98,7 @@
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "index/test_utils/TextMatch.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
@@ -8495,7 +8496,7 @@ TEST(LazyManifest, EncryptedTextLobReadsAndIndexBuild) {
     const auto* text_reader =
         dynamic_cast<const index::ITextMatchReader*>(reader_pin.get());
     ASSERT_NE(text_reader, nullptr);
-    auto hits = text_reader->MatchQuery(unique_token, 1);
+    auto hits = index::test::TextHits(*text_reader, unique_token);
     ASSERT_EQ(hits.size(), expected_texts.size());
     EXPECT_FALSE(hits[0]);
     EXPECT_TRUE(hits[1]);

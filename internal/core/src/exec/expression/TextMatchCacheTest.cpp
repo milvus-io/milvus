@@ -12,15 +12,14 @@
 #include "test_utils/ExprCacheTestUtils.h"
 #include <gtest/gtest.h>
 
-#include <cstdlib>
 #include <thread>
 #include <chrono>
-#include <functional>
 #include <string>
 #include "exec/expression/ExprCache.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
+#include "index/test_utils/TextMatch.h"
 #include "folly/ScopeGuard.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/segment_c.h"
@@ -31,28 +30,6 @@ using namespace milvus;
 using namespace milvus::query;
 using namespace milvus::segcore;
 using namespace milvus::segcore::text_test;
-
-namespace {
-
-void
-RunWithIsolatedExpressionCache(const std::function<void()>& test_case) {
-    // The manager has no configuration snapshot API or public constructor.
-    // Re-execution isolates its singleton, configuration, entries and metrics
-    // from the parent test process, including fatal assertion exits.
-    const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
-    auto restore_style = folly::makeGuard(
-        [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(
-        {
-            test_case();
-            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
-}
-
-}  // namespace
 
 TEST(TextMatchCacheTest, ExprResCacheSealed) {
     RunWithIsolatedExpressionCache([] {
@@ -341,8 +318,9 @@ TEST(TextMatchCacheTest, ExprResCacheGrowingTextBypassesReadAndWrite) {
                     raw_data.owner);
         auto pin = seg->PinGrowingIndex(nullptr, FieldId(101));
         ASSERT_TRUE(pin);
-        ASSERT_EQ(TextReader(pin.Reader()).MatchQuery("football", 1).count(),
-                  N);
+        ASSERT_EQ(
+            index::test::TextHits(TextReader(pin.Reader()), "football").count(),
+            N);
 
         for (auto op :
              {OpType::TextMatch, OpType::PhraseMatch, OpType::TextMatchFuzzy}) {

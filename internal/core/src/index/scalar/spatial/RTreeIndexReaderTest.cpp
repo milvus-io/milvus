@@ -191,6 +191,33 @@ TEST(SharedValidityBitmapTest, FrozenTailSurvivesAppendAndGrowth) {
     EXPECT_FALSE(latest[128]);
 }
 
+TEST(SharedValidityBitmapTest, AddsTheValidRowsOfARange) {
+    constexpr size_t kRows = 200;
+    SharedValidityBitmap all_valid;
+    all_valid.FinishAppend(kRows);
+    SharedValidityBitmap with_nulls(kRows);
+    with_nulls.PrepareAppend(kRows, true);
+    for (const size_t row : {0, 63, 64, 130, 199}) {
+        with_nulls.AppendNull(row);
+    }
+    with_nulls.FinishAppend(kRows);
+    for (const auto& rows : {all_valid.Freeze(), with_nulls.Freeze()}) {
+        for (size_t start = 0; start <= kRows; ++start) {
+            for (size_t size = 0; start + size <= kRows; ++size) {
+                // The bits next to the range must not change.
+                TargetBitmap out(size + 2);
+                rows.AddTo(out.view(1, size), start);
+                ASSERT_FALSE(out[0] || out[size + 1]);
+                for (size_t i = 0; i < size; ++i) {
+                    ASSERT_EQ(bool(out[i + 1]), rows.IsValid(start + i))
+                        << "start " << start << " size " << size << " row "
+                        << i;
+                }
+            }
+        }
+    }
+}
+
 TEST(RTreeGrowingSpatialIndexTest, PublicationsShareValidityAndFreezeTail) {
     RTreeGrowingSpatialIndex owner(65);
     const std::vector<std::string_view> values(65);

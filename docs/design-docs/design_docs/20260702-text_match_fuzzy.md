@@ -52,15 +52,15 @@ New grammar rule `text_match_fuzzy(Identifier, expr, max_edit_distance = Integer
 
 ### 3. C++ executor (`internal/core/src/exec/expression/`)
 
-`ExecTextMatch` dispatches `TextMatchFuzzy` to `FuzzyMatchQuery`, reading and re-validating `K` from `extra_values`. A single `IsTextIndexOpType()` predicate replaces the hand-expanded op lists at the three routing sites (`ExecRangeVisitorImpl`, `DetermineExecPath`, `SupportOffsetInput`).
+`ExecTextMatch` validates `K` from `extra_values` and prepares an `ITextMatchQuery` with `TextQueryKind::Fuzzy`. Fuzzy queries use the full-result path. A cache miss calls `Match` with the indexed coverage and visible length.
 
-### 4. C++ index (`internal/core/src/index/TextMatchIndex.*`)
+### 4. C++ index (`internal/core/src/index/scalar/text/TextIndexReader.cpp`)
 
-`FuzzyMatchQuery` mirrors `MatchQuery`; the growing-segment refresh (`Commit`/`Reload`) and bitset allocation shared by all three text-index queries live in one `PrepareBitset()` helper.
+`Match` returns hit and validity bitmaps from the same reader snapshot. At `K = 0`, the reader uses exact token matching with a minimum of one matching token. At `K = 1` or `K = 2`, it calls `tantivy_fuzzy_match_query`.
 
 ### 5. Rust / tantivy binding (`internal/core/thirdparty/tantivy/...`)
 
-`fuzzy_match_query` tokenizes the query and ORs one `FuzzyTermQuery` (distance `K`, `transposition_cost_one = true`) per token via `BooleanQuery::union`, reusing the shared `tokenize_terms` helper. It is exposed over FFI as `tantivy_fuzzy_match_query`. As `K = 0` is exactly a term match, it short-circuits to the cheaper `match_query` (multiterms) path instead of building a Levenshtein automaton per token.
+For a positive edit distance, `fuzzy_match_query` tokenizes the query and ORs one `FuzzyTermQuery` (distance `K`, `transposition_cost_one = true`) per token via `BooleanQuery::union`. Direct binding calls with distance zero use an exact multi-term query.
 
 ---
 

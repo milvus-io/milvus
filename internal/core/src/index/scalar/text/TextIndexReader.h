@@ -190,16 +190,10 @@ class TextIndexReader final : public IIndexReaderBase,
 
     // ---- ITextMatchReader ----------------------------------------
 
-    TargetBitmap
-    MatchQuery(std::string_view query,
-               uint32_t min_should_match) const override;
-
-    TargetBitmap
-    PhraseMatchQuery(std::string_view query, uint32_t slop) const override;
-
-    TargetBitmap
-    FuzzyMatchQuery(std::string_view query,
-                    uint32_t max_edit_distance) const override;
+    std::unique_ptr<ITextMatchQuery>
+    Prepare(TextQueryKind kind,
+            std::string_view text,
+            uint32_t parameter) const override;
 
     // ---- INullReader ---------------------------------------------
 

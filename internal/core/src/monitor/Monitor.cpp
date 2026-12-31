@@ -309,6 +309,14 @@ DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total,
                           internal_expr_cache_hit_total,
                           {});
 
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_text_match_lookup_docs_total,
+    "[cpp]documents (rows or struct elements) that text and phrase matches "
+    "evaluated without a segment-wide query");
+DEFINE_PROMETHEUS_COUNTER(internal_text_match_lookup_docs_total,
+                          internal_text_match_lookup_docs_total,
+                          {});
+
 // growing interim index async first-build metrics
 std::map<std::string, std::string> growingIndexBuildLabels{
     {"type", "first_build"}};

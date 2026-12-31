@@ -34,6 +34,7 @@
 #include "index/contracts/Registry.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "knowhere/index/index_factory.h"
@@ -455,12 +456,12 @@ TEST_F(BuildSessionTest, TextFieldUsesTextFamilyAndSchemaAnalyzer) {
         const auto* text =
             dynamic_cast<const index::ITextMatchReader*>(reader.get());
         ASSERT_NE(text, nullptr);
-        const auto alpha = text->MatchQuery("alpha", 1);
+        const auto alpha = index::test::TextHits(*text, "alpha");
         ASSERT_EQ(alpha.size(), texts.size());
         EXPECT_EQ(alpha[0], std::string(tokenizer) == "standard");
         EXPECT_TRUE(alpha[1]);
         EXPECT_FALSE(alpha[2]);
-        const auto compound = text->MatchQuery("alpha-beta", 1);
+        const auto compound = index::test::TextHits(*text, "alpha-beta");
         ASSERT_EQ(compound.size(), texts.size());
         EXPECT_TRUE(compound[0]);
         EXPECT_EQ(compound[1], std::string(tokenizer) == "standard");
@@ -537,8 +538,8 @@ TEST_F(BuildSessionTest, SortedStringsAreConsumedBeforeBuildAdmission) {
         ASSERT_EQ(reader->Count(), 3);
         const auto& text =
             dynamic_cast<const index::ITextMatchReader&>(*reader);
-        const auto alpha = text.MatchQuery("alpha", 1);
-        const auto beta = text.MatchQuery("beta", 1);
+        const auto alpha = index::test::TextHits(text, "alpha");
+        const auto beta = index::test::TextHits(text, "beta");
         const auto nulls =
             dynamic_cast<const index::INullReader&>(*reader).IsNull();
         ASSERT_EQ(alpha.size(), 3);
@@ -608,7 +609,8 @@ TEST_F(BuildSessionTest, StructTextRoundTripsElementDocuments) {
     EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
     EXPECT_TRUE(reader->Caps().nested);
     const auto& text = dynamic_cast<const index::ITextMatchReader&>(*reader);
-    const auto hits = text.PhraseMatchQuery("new york", 50);
+    const auto hits = index::test::TextHits(
+        text, "new york", index::TextQueryKind::Phrase, 50);
     ASSERT_EQ(hits.size(), 5);
     EXPECT_EQ(hits.count(), 2);
     EXPECT_TRUE(hits[2]);
@@ -734,7 +736,7 @@ TEST_F(BuildSessionTest, MissingStructTextBuildsOrdinaryIndexFromShape) {
             EXPECT_EQ(reader->CoordDomain(), index::Domain::Element);
             const auto& text =
                 dynamic_cast<const index::ITextMatchReader&>(*reader);
-            EXPECT_TRUE(text.MatchQuery("missing", 1).none());
+            EXPECT_TRUE(index::test::TextHits(text, "missing").none());
             const auto& nulls =
                 dynamic_cast<const index::INullReader&>(*reader);
             EXPECT_EQ(nulls.IsNull().count(), documents);
@@ -1011,8 +1013,8 @@ TEST_F(BuildSessionTest, MissingStructTextManifestCandidateSiblings) {
         const auto& nulls = dynamic_cast<const index::INullReader&>(*reader);
         if (mode == Mode::PrimaryPresent) {
             ASSERT_EQ(reader->Count(), 3);
-            EXPECT_EQ(text.MatchQuery("hello", 1).count(), 1);
-            EXPECT_EQ(text.MatchQuery("world", 1).count(), 1);
+            EXPECT_EQ(index::test::TextHits(text, "hello").count(), 1);
+            EXPECT_EQ(index::test::TextHits(text, "world").count(), 1);
             EXPECT_EQ(nulls.IsNull().count(), 1);
         } else if (mode == Mode::FallbackSecondCandidate) {
             ASSERT_EQ(reader->Count(), 3);
@@ -1118,8 +1120,8 @@ TEST_F(BuildSessionTest,
     ASSERT_EQ(reader->Count(), 3);
     const auto& text = dynamic_cast<const index::ITextMatchReader&>(*reader);
     const auto& nulls = dynamic_cast<const index::INullReader&>(*reader);
-    const auto alpha_hits = text.MatchQuery("alpha", 1);
-    const auto beta_hits = text.MatchQuery("beta", 1);
+    const auto alpha_hits = index::test::TextHits(text, "alpha");
+    const auto beta_hits = index::test::TextHits(text, "beta");
     EXPECT_TRUE(alpha_hits[0]);
     EXPECT_FALSE(alpha_hits[1]);
     EXPECT_FALSE(alpha_hits[2]);

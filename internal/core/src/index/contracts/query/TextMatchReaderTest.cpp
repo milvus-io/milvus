@@ -16,29 +16,25 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <optional>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "index/Meta.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "index/test_utils/AssertHelpers.h"
 #include "index/test_utils/CaseTestDriver.h"
+#include "index/test_utils/TextMatch.h"
 
 namespace milvus::index::test {
 namespace {
 
-enum class TextQueryKind {
-    Match,
-    Phrase,
-    Fuzzy,
-};
-
+// The same case runs against multiple reader backends.
 struct TextQueryArgs {
     TextQueryKind kind;
     std::string query;
@@ -47,17 +43,72 @@ struct TextQueryArgs {
 
 using BackendSelector = std::function<bool(const ReaderBackend&)>;
 
-TargetBitmap
-RunTextQuery(const ITextMatchReader& reader, const TextQueryArgs& args) {
-    switch (args.kind) {
-        case TextQueryKind::Match:
-            return reader.MatchQuery(args.query, args.parameter);
-        case TextQueryKind::Phrase:
-            return reader.PhraseMatchQuery(args.query, args.parameter);
-        case TextQueryKind::Fuzzy:
-            return reader.FuzzyMatchQuery(args.query, args.parameter);
+// A Tantivy V5 text index, which scalar index engine version 1 builds, keeps
+// row offsets in a fast field: its document ids are not row offsets.
+bool
+KeepsDocumentsAtRowOffsets(const ReaderBackend& backend) {
+    const auto& params = backend.BuildParams();
+    return !params.contains(SCALAR_INDEX_ENGINE_VERSION) ||
+           params.at(SCALAR_INDEX_ENGINE_VERSION).get<int>() > 1;
+}
+
+void
+ExpectQueryResults(const ReaderBackend& backend,
+                   const IIndexReaderBasePtr& reader,
+                   const TextQueryArgs& args,
+                   const TargetBitmap& expected,
+                   const TargetBitmap& valid) {
+    const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
+    ASSERT_NE(text, nullptr);
+    ExpectBitmap(TextHits(*text, args.query, args.kind, args.parameter),
+                 expected);
+    ASSERT_EQ(expected.size(), valid.size());
+
+    // The query does not borrow its text.
+    auto input = args.query;
+    const auto query = text->Prepare(args.kind, input, args.parameter);
+    input.assign(input.size(), '#');
+
+    const auto n = static_cast<int64_t>(expected.size());
+    if (n > 0) {
+        const auto last = static_cast<int32_t>(n - 1);
+        const std::vector<int32_t> offsets{last, 0, last};
+        // Small fixtures get visible rows that are not indexed yet.
+        const auto visible = std::max<int64_t>(n, 64);
+        auto result = query->Match({n, visible, 0, offsets});
+        ASSERT_EQ(result.has_value(),
+                  KeepsDocumentsAtRowOffsets(backend) &&
+                      args.kind != TextQueryKind::Fuzzy);
+        if (result) {
+            ASSERT_EQ(result->hits.size(), offsets.size());
+            ASSERT_EQ(result->valid.size(), offsets.size());
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                EXPECT_EQ(result->hits[i], expected[offsets[i]]);
+                EXPECT_EQ(result->valid[i], valid[offsets[i]]);
+            }
+        }
+        // The first and the last row, and one that is not indexed yet.
+        TargetBitmap mask(visible);
+        const int64_t rows[] = {0, n - 1, visible - 1};
+        for (const auto row : rows) {
+            mask.set(row);
+        }
+        result = query->Match({n, visible, 0, {}, mask.view()});
+        ASSERT_EQ(result.has_value(),
+                  KeepsDocumentsAtRowOffsets(backend) &&
+                      args.kind != TextQueryKind::Fuzzy);
+        if (result) {
+            for (const auto row : rows) {
+                EXPECT_EQ(result->hits[row], row < n && expected[row]);
+                EXPECT_EQ(result->valid[row], row < n && valid[row]);
+            }
+        }
     }
-    throw std::logic_error("unknown text query kind");
+    // The same query gives the full result, also after a declined batch.
+    auto result = query->Match({n, n});
+    ASSERT_TRUE(result.has_value());
+    ExpectBitmap(result->hits, expected);
+    ExpectBitmap(result->valid, valid);
 }
 
 bool
@@ -97,20 +148,20 @@ AddTextCase(IndexTestCases& cases,
                 .run =
                     [args = std::move(args),
                      expected_offsets = std::move(expected_offsets)](
-                        const ReaderBackend&,
+                        const ReaderBackend& backend,
                         const ScalarTestData<std::string_view>& data,
                         IIndexReaderBasePtr& reader) {
                         ASSERT_TRUE(reader->Caps().text_match);
                         EXPECT_TRUE(reader->Caps().exact);
-                        const auto* text_reader =
-                            dynamic_cast<const ITextMatchReader*>(reader.get());
-                        ASSERT_NE(text_reader, nullptr);
-
-                        const auto expected =
-                            Hits(data.values.size(), expected_offsets);
-                        auto actual = RunTextQuery(*text_reader, args);
-                        ExpectBitmap(actual, expected);
-                        ExpectNullState(data, *reader);
+                        if (dynamic_cast<const INullReader*>(reader.get())) {
+                            ExpectNullState(data, *reader);
+                        }
+                        ExpectQueryResults(
+                            backend,
+                            reader,
+                            args,
+                            Hits(data.values.size(), expected_offsets),
+                            data.validity);
                     },
             },
     });

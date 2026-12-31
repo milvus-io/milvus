@@ -28,6 +28,7 @@
 #include "milvus-storage/writer.h"
 #include "segcore/default_fs.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
+#include "index/test_utils/TextMatch.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 
@@ -377,7 +378,7 @@ TEST(SegmentTextFieldLoadTest,
     const auto& text = TextReader(pin.Reader());
     ExpectOnlyTextMatchHit(text, large_term, 3, rows);
     ExpectOnlyTextMatchHit(text, batch_term, 1025, rows);
-    EXPECT_EQ(text.MatchQuery(null_term, 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(text, null_term).count(), 0);
     auto valid = std::vector<bool>(rows, true);
     valid[7] = false;
     ExpectNullRows(pin.Reader(), valid);

@@ -8,7 +8,6 @@ mod array;
 mod bitset_wrapper;
 mod data_type;
 mod demo_c;
-mod direct_bitset_collector;
 mod distinct_terms;
 mod docid_collector;
 mod error;

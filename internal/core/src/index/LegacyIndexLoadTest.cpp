@@ -65,6 +65,7 @@
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
@@ -1396,7 +1397,7 @@ TEST_F(LegacyIndexLoadTest, TextSlicedNullOffsetsPreserveAllNullRows) {
         ASSERT_NE(text, nullptr);
         EXPECT_EQ(nulls->IsNull().count(), rows);
         EXPECT_EQ(nulls->IsNotNull().count(), 0);
-        EXPECT_EQ(text->MatchQuery("token", 1).count(), 0);
+        EXPECT_EQ(TextHits(*text, "token").count(), 0);
         ExpectNativeReads();
         reader.reset();
         EXPECT_TRUE(std::filesystem::is_empty(staging_));

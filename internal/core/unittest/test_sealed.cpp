@@ -79,6 +79,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
@@ -1916,7 +1917,7 @@ TEST(SealedLazyIndexSlot, TextArtifactSupportsEagerAndLazySlots) {
         const auto* reader =
             dynamic_cast<const index::ITextMatchReader*>(pin.get());
         ASSERT_NE(reader, nullptr);
-        const auto matches = reader->MatchQuery("alpha", 1);
+        const auto matches = index::test::TextHits(*reader, "alpha");
         EXPECT_GT(query_context.storage_usage.scanned_cold_bytes.load(), 0);
         ASSERT_EQ(matches.size(), 3);
         EXPECT_TRUE(matches[0]);
@@ -1990,7 +1991,7 @@ TEST(Sealed, CreateTextIndexFromNullableScalarIndexRawData) {
     EXPECT_TRUE(nulls[4]);
     EXPECT_FALSE(nulls[5]);
 
-    auto alpha = text_reader->MatchQuery("alpha", 1);
+    auto alpha = index::test::TextHits(*text_reader, "alpha");
     ASSERT_EQ(alpha.size(), values.size());
     EXPECT_TRUE(alpha[0]);
     EXPECT_FALSE(alpha[1]);
@@ -6277,8 +6278,9 @@ TEST(SealedSegmentReopen, TextBuildUsesPlannedDataPreparation) {
         const auto* reader =
             dynamic_cast<const index::ITextMatchReader*>(pin.get());
         ASSERT_NE(reader, nullptr);
-        const auto matches = reader->MatchQuery(
-            preparation == TextSource::FillDefault ? "omega" : "alpha", 1);
+        const auto matches = index::test::TextHits(
+            *reader,
+            preparation == TextSource::FillDefault ? "omega" : "alpha");
         EXPECT_EQ(matches.size(), rows);
         EXPECT_EQ(matches.count(), rows);
     }

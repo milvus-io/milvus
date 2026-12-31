@@ -3192,7 +3192,7 @@ dependencies = [
 [[package]]
 name = "ownedbytes"
 version = "0.7.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -4161,7 +4161,7 @@ dependencies = [
 [[package]]
 name = "tantivy"
 version = "0.23.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -4276,7 +4276,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.6.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "bitpacking 0.9.2",
 ]
@@ -4299,7 +4299,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.3.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -4326,7 +4326,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.7.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -4369,7 +4369,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.22.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "nom",
 ]
@@ -4387,7 +4387,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.3.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "futures-util",
  "itertools 0.14.0",
@@ -4409,7 +4409,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.3.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "murmurhash32",
  "rand_distr",
@@ -4427,7 +4427,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.3.0"
-source = "git+https://github.com/zilliztech/tantivy.git#b6fc44c5c2a579f17d7cd19f5d339f941c2b68a2"
+source = "git+https://github.com/zilliztech/tantivy.git#b1d578c865f23b6df2e9cf4a0e733a6cce0c2a6f"
 dependencies = [
  "serde",
 ]

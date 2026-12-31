@@ -1,10 +1,11 @@
 use std::collections::HashSet;
-use std::ffi::{c_void, CString};
+use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::json;
+use tantivy::query::MatchRule::{AtLeast, Phrase};
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, MAX_TOKEN_LEN};
 use tempfile::TempDir;
 
@@ -140,18 +141,14 @@ fn empty_policy_returns_a_successful_empty_native_stream() {
 
 fn check_failed_queries(reader: &IndexReaderWrapper) {
     for query in ["error", "panic"] {
-        let mut found = HashSet::<u32>::new();
-        let bits = &mut found as *mut _ as *mut c_void;
-        reader.match_query(query, bits).unwrap();
-        assert!(found.is_empty(), "{query}");
-        reader.phrase_match_query(query, 0, bits).unwrap();
-        assert!(found.is_empty(), "{query}");
+        for rule in [AtLeast(1), Phrase { slop: 0 }] {
+            assert!(reader.matching_rows(query, rule).is_empty(), "{query}");
+        }
     }
-    let mut found = HashSet::<u32>::new();
-    reader
-        .match_query("before", &mut found as *mut _ as *mut c_void)
-        .unwrap();
-    assert_eq!(found, HashSet::from([0]));
+    assert_eq!(
+        reader.matching_rows("before", AtLeast(1)),
+        HashSet::from([0])
+    );
 }
 
 fn register_writer_analyzer(writer: &IndexWriterWrapper, analyzer: TextAnalyzer) {
@@ -215,14 +212,11 @@ fn sudachi_empty_policy_preserves_other_array_values() {
         check_failed_queries(&reader);
 
         // Query with a working tokenizer so an empty query cannot mask a
-        // spurious indexed marker. The phrase collector also resolves V5's
+        // spurious indexed marker. The phrase query also resolves V5's
         // segment-local document IDs to the original row offsets.
         reader.register_tokenizer("test".into(), create_analyzer(STANDARD, "").unwrap());
         for term in ["left", "right"] {
-            let mut found = HashSet::<u32>::new();
-            reader
-                .match_query(term, &mut found as *mut _ as *mut c_void)
-                .unwrap();
+            let found = reader.matching_rows(term, AtLeast(1));
             assert!(found.is_empty(), "{version:?}, {term}");
         }
         for (term, row) in [
@@ -235,10 +229,7 @@ fn sudachi_empty_policy_preserves_other_array_values() {
             ("kept", 4),
             ("after", 5),
         ] {
-            let mut found = HashSet::<u32>::new();
-            reader
-                .phrase_match_query(term, 0, &mut found as *mut _ as *mut c_void)
-                .unwrap();
+            let found = reader.matching_rows(term, Phrase { slop: 0 });
             assert_eq!(found, HashSet::from([row]), "{version:?}, {term}");
         }
     }
@@ -303,10 +294,7 @@ fn sudachi_empty_policy_discards_whole_values_only_on_failure() {
             ("left right", 0, HashSet::from([2])),
             ("left right", 1, HashSet::from([2])),
         ] {
-            let mut found = HashSet::<u32>::new();
-            reader
-                .phrase_match_query(query, slop, &mut found as *mut _ as *mut c_void)
-                .unwrap();
+            let found = reader.matching_rows(query, Phrase { slop });
             assert_eq!(found, expected, "{version:?}, {query}, slop={slop}");
         }
     }
@@ -357,20 +345,16 @@ fn check_long_terms(params: &str, accepted: &str, oversized: &str) {
             (oversized, HashSet::new()),
             ("x", HashSet::from([1, 2])),
         ] {
-            let mut found = HashSet::<u32>::new();
-            reader
-                .match_query(query, &mut found as *mut _ as *mut c_void)
-                .unwrap();
+            let found = reader.matching_rows(query, AtLeast(1));
             assert_eq!(found, expected, "{version:?}, query bytes={}", query.len());
         }
         if params == STANDARD {
             // Skipping an overlong term must not make its neighbors adjacent.
-            let mut found = HashSet::<u32>::new();
-            let bits = &mut found as *mut _ as *mut c_void;
-            reader.phrase_match_query("p q", 0, bits).unwrap();
-            assert!(found.is_empty());
-            reader.phrase_match_query("p q", 1, bits).unwrap();
-            assert_eq!(found, HashSet::from([3]));
+            assert!(reader.matching_rows("p q", Phrase { slop: 0 }).is_empty());
+            assert_eq!(
+                reader.matching_rows("p q", Phrase { slop: 1 }),
+                HashSet::from([3])
+            );
         }
     }
 }
@@ -449,15 +433,9 @@ pub(super) fn check_index_with_resources(
         writer.finish().unwrap();
         let reader = IndexReaderWrapper::load(path, true, set_bitset).unwrap();
         reader.register_tokenizer("test".into(), create_analyzer(params, extra_info).unwrap());
-        let mut found = HashSet::<u32>::new();
-        reader
-            .phrase_match_query(phrase, 0, &mut found as *mut _ as *mut c_void)
-            .unwrap();
+        let found = reader.matching_rows(phrase, Phrase { slop: 0 });
         assert_eq!(found, HashSet::from([1, 2]), "phrase / {version:?}");
-        found.clear();
-        reader
-            .match_query(phrase, &mut found as *mut _ as *mut c_void)
-            .unwrap();
+        let found = reader.matching_rows(phrase, AtLeast(1));
         assert_eq!(found, HashSet::from([1, 2]), "match / {version:?}");
     }
 }
@@ -478,10 +456,7 @@ fn check_distinct_phrases(params: &str, documents: &[&str], queries: &[&str]) {
         let reader = IndexReaderWrapper::load(path, true, set_bitset).unwrap();
         reader.register_tokenizer("test".into(), create_analyzer(params, "").unwrap());
         for (i, query) in queries.iter().enumerate() {
-            let mut found = HashSet::<u32>::new();
-            reader
-                .phrase_match_query(query, 0, &mut found as *mut _ as *mut c_void)
-                .unwrap();
+            let found = reader.matching_rows(query, Phrase { slop: 0 });
             assert_eq!(found, HashSet::from([i as u32]), "{query} / {version:?}");
         }
     }
