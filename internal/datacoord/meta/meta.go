@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -87,6 +88,10 @@ type CompactionMeta interface {
 	ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.CompactionTask) error
 
 	GetFileResources(ctx context.Context, resourceIDs ...int64) ([]*internalpb.FileResourceInfo, error)
+
+	IsSnapshotCompactionBlocked(collectionID int64) bool
+	IsPKUniqueJobCompactionBlocked(collectionID int64) bool
+	IsCollectionTTLCompactionPaused(collectionID int64) bool
 }
 
 var _ CompactionMeta = (*Meta)(nil)
@@ -131,6 +136,7 @@ type Meta struct {
 	IndexCatalog         SegmentIndexCatalog
 	Broker               broker.Broker
 	CompactionProtection CompactionProtection
+	pkUniqueJobFence     atomic.Pointer[PKUniqueJobFence]
 	PartitionStats       PartitionStatsPublication
 	quotaMetricsMu       sync.Mutex
 	quotaDisplay         *quotaDisplayCache
@@ -3286,13 +3292,43 @@ func (m *Meta) IsSegmentCompactionProtected(segmentID int64) bool {
 	return m.CompactionProtection.IsSegmentCompactionProtected(segmentID)
 }
 
-// isCollectionCompactionBlocked checks if compaction is blocked for a collection
-// because a protected snapshot's RefIndex hasn't been loaded yet (fail-closed).
-func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
+// SetPKUniqueJobFence installs (or clears when nil) the PKUniqueJob compaction
+// and TTL fence consulted by compaction triggers, policies, and task builders.
+func (m *Meta) SetPKUniqueJobFence(fence PKUniqueJobFence) {
+	if fence == nil {
+		m.pkUniqueJobFence.Store(nil)
+		return
+	}
+	m.pkUniqueJobFence.Store(&fence)
+}
+
+// IsSnapshotCompactionBlocked reports whether compaction is blocked ONLY
+// by SnapshotMeta CompactionProtection (pending snapshot or unloaded RefIndex).
+func (m *Meta) IsSnapshotCompactionBlocked(collectionID int64) bool {
 	if m.CompactionProtection == nil {
 		return false
 	}
 	return m.CompactionProtection.IsCollectionCompactionBlocked(collectionID)
+}
+
+// IsPKUniqueJobCompactionBlocked reports whether compaction is blocked ONLY
+// by an active PKUniqueJob fence (Backfill or DeduplicateCollection).
+func (m *Meta) IsPKUniqueJobCompactionBlocked(collectionID int64) bool {
+	f := m.pkUniqueJobFence.Load()
+	return f != nil && (*f).IsCollectionCompactionBlocked(collectionID)
+}
+
+// IsCollectionCompactionBlocked reports whether compaction is blocked by
+// either snapshot protection or an active PKUniqueJob fence.
+func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
+	return m.IsSnapshotCompactionBlocked(collectionID) || m.IsPKUniqueJobCompactionBlocked(collectionID)
+}
+
+// IsCollectionTTLCompactionPaused reports whether TTL expiry triggers and
+// DataNode TTL row filtering are paused for collectionID by an active PKUniqueJob fence.
+func (m *Meta) IsCollectionTTLCompactionPaused(collectionID int64) bool {
+	f := m.pkUniqueJobFence.Load()
+	return f != nil && (*f).IsCollectionTTLCompactionPaused(collectionID)
 }
 
 // GetCompactableSegmentGroupByCollection returns eligible L0 segments grouped by collection.

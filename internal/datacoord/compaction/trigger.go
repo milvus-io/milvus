@@ -577,6 +577,7 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 				MaxSize:                bucket.maxSize,
 				MaxSegmentRows:         policy.PlanMaxSegmentRows(bucket.maxSize, expectedSize, maxRows),
 				PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+				DisableTtlFilter:       t.meta != nil && t.meta.IsCollectionTTLCompactionPaused(group.CollectionID),
 			}
 			err = enqueueCompaction(ctx, t.inspector, task)
 			if err != nil {
@@ -936,6 +937,9 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 }
 
 func (t *compactionTrigger) ShouldCompactExpiry(fromTs uint64, compactTime *view.CompactTime, segment *meta.SegmentInfo) bool {
+	if t.meta != nil && t.meta.IsCollectionTTLCompactionPaused(segment.GetCollectionID()) {
+		return false
+	}
 	if Params.DataCoordCfg.CompactionExpiryTolerance.GetAsInt() >= 0 {
 		tolerantDuration := Params.DataCoordCfg.CompactionExpiryTolerance.GetAsDuration(time.Hour)
 		expireTime, _ := tsoutil.ParseTS(compactTime.ExpireTime)
@@ -976,6 +980,9 @@ func getExpirQuantilesIndexByRatio(ratio float64, percentilesLen int) int {
 }
 
 func (t *compactionTrigger) ShouldCompactExpiryWithTTLField(compactTime *view.CompactTime, segment *meta.SegmentInfo) bool {
+	if t.meta != nil && t.meta.IsCollectionTTLCompactionPaused(segment.GetCollectionID()) {
+		return false
+	}
 	percentiles := segment.GetExpirQuantiles()
 	if len(percentiles) == 0 {
 		return false
@@ -993,59 +1000,62 @@ func (t *compactionTrigger) ShouldCompactExpiryWithTTLField(compactTime *view.Co
 func (t *compactionTrigger) ShouldDoSingleCompaction(segment *meta.SegmentInfo, compactTime *view.CompactTime) bool {
 	// no longer restricted binlog numbers because this is now related to field numbers
 
-	stats := segment.EnsureStats()
-	commitTs := segment.GetCommitTimestamp()
+	ttlPaused := t.meta != nil && t.meta.IsCollectionTTLCompactionPaused(segment.GetCollectionID())
+	if !ttlPaused {
+		stats := segment.EnsureStats()
+		commitTs := segment.GetCommitTimestamp()
 
-	// Strict-tolerance path: exact min via Stats.TimestampFrom. For import
-	// segments commit_timestamp overrides every row's effective timestamp.
-	earliestFromTs := tsoutil.EffectiveTimestamp(stats.GetTimestampFrom(), commitTs)
-	if t.ShouldCompactExpiry(earliestFromTs, compactTime, segment) {
-		return true
-	}
-
-	// Ratio + size path: derive an expired-row fraction from the quantile
-	// distribution (20%-bucket granularity). Approximate; the strict-
-	// tolerance check above covers the precise edges.
-	//
-	// We deliberately UNDER-estimate. Q[i] < expireTime guarantees
-	// percentiles[i] of rows are expired; that fraction times
-	// InsertBinlogSize is the byte estimate under a uniform-per-row-size
-	// assumption that does NOT hold when expired binlogs are smaller than
-	// the segment-wide average. To prevent over-triggering on segments
-	// whose precise expired-byte sum sits exactly at threshold, we shift
-	// the fraction down one 20% bucket.
-	ratio := Params.DataCoordCfg.SingleCompactionRatioThreshold.GetAsFloat()
-	expiredFraction := 0.0
-	if commitTs > 0 {
-		if commitTs < compactTime.ExpireTime {
-			expiredFraction = 1.0
+		// Strict-tolerance path: exact min via Stats.TimestampFrom. For import
+		// segments commit_timestamp overrides every row's effective timestamp.
+		earliestFromTs := tsoutil.EffectiveTimestamp(stats.GetTimestampFrom(), commitTs)
+		if t.ShouldCompactExpiry(earliestFromTs, compactTime, segment) {
+			return true
 		}
-	} else {
-		// Quantile i covers fraction (i+1)/len(quantiles) of rows. Count the
-		// prefix of quantiles older than the expiration horizon, then shift
-		// down one bucket (the deliberate under-estimate described above).
-		quantiles := stats.GetTimestampQuantiles()
-		qualifying := 0
-		for _, q := range quantiles {
-			if q <= 0 || uint64(q) >= compactTime.ExpireTime {
-				break
+
+		// Ratio + size path: derive an expired-row fraction from the quantile
+		// distribution (20%-bucket granularity). Approximate; the strict-
+		// tolerance check above covers the precise edges.
+		//
+		// We deliberately UNDER-estimate. Q[i] < expireTime guarantees
+		// percentiles[i] of rows are expired; that fraction times
+		// InsertBinlogSize is the byte estimate under a uniform-per-row-size
+		// assumption that does NOT hold when expired binlogs are smaller than
+		// the segment-wide average. To prevent over-triggering on segments
+		// whose precise expired-byte sum sits exactly at threshold, we shift
+		// the fraction down one 20% bucket.
+		ratio := Params.DataCoordCfg.SingleCompactionRatioThreshold.GetAsFloat()
+		expiredFraction := 0.0
+		if commitTs > 0 {
+			if commitTs < compactTime.ExpireTime {
+				expiredFraction = 1.0
 			}
-			qualifying++
+		} else {
+			// Quantile i covers fraction (i+1)/len(quantiles) of rows. Count the
+			// prefix of quantiles older than the expiration horizon, then shift
+			// down one bucket (the deliberate under-estimate described above).
+			quantiles := stats.GetTimestampQuantiles()
+			qualifying := 0
+			for _, q := range quantiles {
+				if q <= 0 || uint64(q) >= compactTime.ExpireTime {
+					break
+				}
+				qualifying++
+			}
+			if qualifying >= 2 {
+				expiredFraction = float64(qualifying-1) / float64(len(quantiles))
+			}
 		}
-		if qualifying >= 2 {
-			expiredFraction = float64(qualifying-1) / float64(len(quantiles))
+		expiredApproxSize := int64(expiredFraction * float64(stats.GetInsertBinlogSize()))
+		if expiredFraction >= ratio ||
+			expiredApproxSize > Params.DataCoordCfg.SingleCompactionExpiredLogMaxSize.GetAsInt64() {
+			mlog.Info(context.TODO(), "expired entities exceed ratio/size threshold, trigger compaction",
+				mlog.Int64("segmentID", segment.ID),
+				mlog.Float64("expiredFraction", expiredFraction),
+				mlog.Int64("approxExpiredSize", expiredApproxSize),
+				mlog.Bool("createdByCompaction", segment.CreatedByCompaction),
+				mlog.Int64s("compactionFrom", segment.CompactionFrom))
+			return true
 		}
-	}
-	expiredApproxSize := int64(expiredFraction * float64(stats.GetInsertBinlogSize()))
-	if expiredFraction >= ratio ||
-		expiredApproxSize > Params.DataCoordCfg.SingleCompactionExpiredLogMaxSize.GetAsInt64() {
-		mlog.Info(context.TODO(), "expired entities exceed ratio/size threshold, trigger compaction",
-			mlog.Int64("segmentID", segment.ID),
-			mlog.Float64("expiredFraction", expiredFraction),
-			mlog.Int64("approxExpiredSize", expiredApproxSize),
-			mlog.Bool("createdByCompaction", segment.CreatedByCompaction),
-			mlog.Int64s("compactionFrom", segment.CompactionFrom))
-		return true
 	}
 
 	// check if deltalog count, size, and deleted rowcount ratio exceeds threshold
@@ -1057,7 +1067,7 @@ func (t *compactionTrigger) ShouldDoSingleCompaction(segment *meta.SegmentInfo, 
 		return true
 	}
 
-	if t.ShouldCompactExpiryWithTTLField(compactTime, segment) {
+	if !ttlPaused && t.ShouldCompactExpiryWithTTLField(compactTime, segment) {
 		mlog.Info(context.TODO(), "ttl field is expired, trigger compaction", mlog.FieldSegmentID(segment.ID),
 			mlog.FieldCollectionID(segment.CollectionID),
 			mlog.FieldPartitionID(segment.PartitionID),

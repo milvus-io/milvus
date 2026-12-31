@@ -133,6 +133,12 @@ func (s chunkManagerStore) MultiRemove(ctx context.Context, keys []string) error
 	return s.cm.MultiRemove(ctx, keys)
 }
 
+// PKIndexGC returns the primary key index GC instance, or nil when GC is
+// disabled or failed to initialize.
+func (s *Server) PKIndexGC() *pkindexgc.GC {
+	return s.pkindexGC
+}
+
 // initPKIndex builds the primary key index manifest manager, the compaction
 // inspector and the GC on the meta kv and cm, and gives the manager to the
 // service. The manager reports each manifest change to the inspector, and the

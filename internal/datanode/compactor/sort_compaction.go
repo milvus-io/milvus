@@ -138,7 +138,11 @@ func (t *sortCompactionTask) preCompact() error {
 	t.segmentStorageVersion = segment.GetStorageVersion()
 	t.manifest = segment.GetManifest()
 	t.useLoonFFI = t.compactionParams.UseLoonFFI
-	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+	if t.plan.GetDisableTtlFilter() {
+		t.ttlFieldID = -1
+	} else {
+		t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+	}
 
 	mlog.Info(t.ctx, "preCompaction analyze",
 		mlog.Int64("planID", t.GetPlanID()),
@@ -286,7 +290,13 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	loadDeltaCost := time.Since(phaseStart)
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 
-	entityFilter := compaction.NewEntityFilter(deletePKs, t.plan.GetCollectionTtl(), t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	entityFilter := compaction.NewEntityFilter(
+		deletePKs,
+		t.plan.GetCollectionTtl(),
+		t.currentTime,
+		t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp(),
+		compaction.WithDisableTTLFilter(t.plan.GetDisableTtlFilter()),
+	)
 	var predicate func(r storage.Record, ri, i int) bool
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:

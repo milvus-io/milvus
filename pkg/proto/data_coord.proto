@@ -994,6 +994,9 @@ message CompactionPlan {
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
   HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
+  // When true, DataNode disables BOTH relative CollectionTtl and schema
+  // CollectionTTLFieldKey expiry filtering while preserving delete filtering.
+  bool disable_ttl_filter = 35;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -2065,6 +2068,8 @@ message CompactionTask{
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
   HashSplitRouting split_routing = 32; // Retain HashSplitCompaction routing across rescheduling.
+  // Persisted TTL-filter fence propagated to CompactionPlan across retries and restarts.
+  bool disable_ttl_filter = 33;
 }
 
 message PartitionStatsInfo {

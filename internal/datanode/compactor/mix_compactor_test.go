@@ -21,9 +21,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"path"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -1713,4 +1717,222 @@ func expectPkStatsCollector(t *testing.T, rows int64, enabled bool) {
 		assert.Equal(t, 1, patch.Times())
 		patch.UnPatch()
 	})
+}
+
+func makeTTLFilterTestSchema(includeDroppedField bool) *schemapb.CollectionSchema {
+	fields := []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: "row_id", DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, IsClusteringKey: true},
+		{FieldID: 101, Name: "expire_at", DataType: schemapb.DataType_Timestamptz},
+		{
+			FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+		},
+	}
+	if includeDroppedField {
+		fields = append(fields, &schemapb.FieldSchema{FieldID: 103, Name: "dropped", DataType: schemapb.DataType_Int64})
+	}
+	return &schemapb.CollectionSchema{
+		Name:   "ttl_filter_test",
+		Fields: fields,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.CollectionTTLFieldKey, Value: "expire_at"},
+		},
+	}
+}
+
+// writeTTLFilterTestV3Segment writes a 4-row StorageV3 segment with a real V3
+// manifest deltalog covering:
+//   - pkBase+0: expired by relative CollectionTtl only
+//   - pkBase+1: expired by CollectionTTLFieldKey only
+//   - pkBase+2: alive under both TTL checks
+//   - pkBase+3: expired by both AND deleted by the manifest deltalog
+func writeTTLFilterTestV3Segment(
+	t *testing.T,
+	compParams compaction.Params,
+	segID, pkBase int64,
+	now time.Time,
+	isSorted bool,
+	includeDroppedField bool,
+) *datapb.CompactionSegmentBinlogs {
+	t.Helper()
+	ctx := context.Background()
+	schema := makeTTLFilterTestSchema(includeDroppedField)
+	segIDAlloc := allocator.NewLocalAllocator(segID, segID+100)
+	logIDAlloc := allocator.NewLocalAllocator(segID*100, segID*100+500)
+	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
+
+	mockIO := mock_util.NewMockBinlogIO(t)
+	mockIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	writer, err := NewMultiSegmentWriter(
+		ctx,
+		mockIO,
+		compAlloc,
+		64*1024*1024,
+		schema,
+		compParams,
+		100,
+		PartitionID,
+		CollectionID,
+		"ch-ttl-test",
+		compactionBatchSize,
+		storage.WithStorageConfig(compParams.StorageConfig),
+		storage.WithUseLoonFFI(true),
+		storage.WithVersion(storage.StorageV3),
+	)
+	require.NoError(t, err)
+
+	expiredTS := int64(tsoutil.ComposeTSByTime(now.Add(-2 * time.Hour)))
+	freshTS := int64(tsoutil.ComposeTSByTime(now.Add(-5 * time.Minute)))
+	expiredField := now.Add(-1 * time.Hour).UnixMicro()
+	freshField := now.Add(2 * time.Hour).UnixMicro()
+
+	rows := []struct {
+		pk       int64
+		ts       int64
+		expireAt int64
+	}{
+		{pk: pkBase + 0, ts: expiredTS, expireAt: freshField},
+		{pk: pkBase + 1, ts: freshTS, expireAt: expiredField},
+		{pk: pkBase + 2, ts: freshTS, expireAt: freshField},
+		{pk: pkBase + 3, ts: expiredTS, expireAt: expiredField},
+	}
+	for i, row := range rows {
+		val := map[int64]interface{}{
+			common.RowIDField:     pkBase + int64(i),
+			common.TimeStampField: row.ts,
+			100:                   row.pk,
+			101:                   row.expireAt,
+			102:                   []float32{1, 2, 3, 4},
+		}
+		if includeDroppedField {
+			val[103] = int64(i)
+		}
+		require.NoError(t, writer.WriteValue(&storage.Value{
+			PK:        storage.NewInt64PrimaryKey(row.pk),
+			Timestamp: row.ts,
+			Value:     val,
+		}))
+	}
+	require.NoError(t, writer.Close())
+	segs := writer.GetCompactionSegments()
+	require.Len(t, segs, 1)
+
+	// Write a real StorageV3 deltalog deleting pkBase+3 and register it in the manifest.
+	deltaLogID := segID*100 + 99
+	deltaPath := path.Join(compParams.StorageConfig.GetRootPath(), common.SegmentDeltaLogPath,
+		fmt.Sprintf("%d/%d/%d/%d", CollectionID, PartitionID, segs[0].GetSegmentID(), deltaLogID))
+	deltaArrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "pk", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "ts", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+	}, nil)
+	rb := array.NewRecordBuilder(memory.DefaultAllocator, deltaArrowSchema)
+	defer rb.Release()
+	rb.Field(0).(*array.Int64Builder).Append(pkBase + 3)
+	rb.Field(1).(*array.Int64Builder).Append(int64(tsoutil.ComposeTSByTime(now)))
+	deltaRec := storage.NewSimpleArrowRecord(rb.NewRecord(), map[int64]int{0: 0, 1: 1})
+	defer deltaRec.Release()
+
+	dw, err := storage.NewDeltalogWriter(ctx, CollectionID, PartitionID, segs[0].GetSegmentID(), deltaLogID, schemapb.DataType_Int64, deltaPath,
+		storage.WithVersion(storage.StorageV2),
+		storage.WithStorageConfig(compParams.StorageConfig))
+	require.NoError(t, err)
+	require.NoError(t, dw.Write(deltaRec))
+	require.NoError(t, dw.Close())
+
+	manifestWithDelta, err := packed.AddDeltaLogsToManifest(segs[0].GetManifest(), compParams.StorageConfig, []packed.DeltaLogEntry{
+		{Path: deltaPath, NumEntries: 1},
+	})
+	require.NoError(t, err)
+
+	return &datapb.CompactionSegmentBinlogs{
+		CollectionID:   CollectionID,
+		PartitionID:    PartitionID,
+		SegmentID:      segs[0].GetSegmentID(),
+		InsertChannel:  "ch-ttl-test",
+		FieldBinlogs:   segs[0].GetInsertLogs(),
+		StorageVersion: storage.StorageV3,
+		Manifest:       manifestWithDelta,
+		IsSorted:       isSorted,
+	}
+}
+
+func TestMixCompaction_DisableTTLFilter(t *testing.T) {
+	paramtable.Get().Init(paramtable.NewBaseTable())
+	for _, tc := range []struct {
+		name         string
+		useMergeSort bool
+		numSegments  int
+	}{
+		{name: "mergeSplit", useMergeSort: false, numSegments: 1},
+		{name: "mergeSort", useMergeSort: true, numSegments: 2},
+	} {
+		for _, disableTTL := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disableTTL=%t", tc.name, disableTTL), func(t *testing.T) {
+				rootDir := t.TempDir()
+				paramtable.Get().Save(paramtable.Get().CommonCfg.StorageType.Key, "local")
+				paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+				paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootDir)
+				initcore.CleanArrowFileSystem()
+				initcore.InitLocalArrowFileSystem(rootDir)
+				t.Cleanup(func() {
+					initcore.CleanArrowFileSystem()
+					paramtable.Get().Reset(paramtable.Get().CommonCfg.StorageType.Key)
+					paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+					paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
+				})
+
+				now := time.Now()
+				schema := makeTTLFilterTestSchema(false)
+				paramsJSON, err := compaction.GenerateJSONParams(schema)
+				require.NoError(t, err)
+				compParams, err := compaction.ParseParamsFromJSON(paramsJSON)
+				require.NoError(t, err)
+				compParams.StorageVersion = storage.StorageV3
+				compParams.UseLoonFFI = true
+				compParams.UseMergeSort = tc.useMergeSort
+
+				mockIO := mock_util.NewMockBinlogIO(t)
+				mockIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+				segBinlogs := make([]*datapb.CompactionSegmentBinlogs, 0, tc.numSegments)
+				for i := 0; i < tc.numSegments; i++ {
+					segID := int64(1000 + i)
+					pkBase := int64(100 * (i + 1))
+					seg := writeTTLFilterTestV3Segment(t, compParams, segID, pkBase, now, tc.useMergeSort, false)
+					segBinlogs = append(segBinlogs, seg)
+				}
+
+				plan := &datapb.CompactionPlan{
+					PlanID:                 901,
+					Type:                   datapb.CompactionType_MixCompaction,
+					Channel:                "ch-ttl-test",
+					CollectionTtl:          int64(time.Hour),
+					DisableTtlFilter:       disableTTL,
+					Schema:                 schema,
+					SegmentBinlogs:         segBinlogs,
+					MaxSize:                64 * 1024 * 1024,
+					TotalRows:              int64(4 * tc.numSegments),
+					PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 50000, End: 50100},
+					PreAllocatedLogIDs:     &datapb.IDRange{Begin: 60000, End: 61000},
+					JsonParams:             paramsJSON,
+				}
+				task := NewMixCompactionTask(context.Background(), mockIO, nil, plan, compParams, []int64{100})
+				task.currentTime = now
+
+				res, err := task.Compact()
+				require.NoError(t, err)
+				require.Len(t, res.GetSegments(), 1)
+				if disableTTL {
+					assert.EqualValues(t, 3*tc.numSegments, res.GetSegments()[0].GetNumOfRows(),
+						"DisableTtlFilter=true must retain both relative-TTL and TTL-field expired rows while filtering deletes")
+				} else {
+					assert.EqualValues(t, 1*tc.numSegments, res.GetSegments()[0].GetNumOfRows(),
+						"DisableTtlFilter=false must filter relative-TTL, TTL-field, and deleted rows")
+				}
+			})
+		}
+	}
 }

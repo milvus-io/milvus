@@ -121,6 +121,17 @@ type CompactionProtection interface {
 	IsCollectionCompactionBlocked(collectionID int64) bool
 }
 
+// PKUniqueJobFence gates compaction and physical TTL expiry while a
+// collection has an active PKUniqueJob (Backfill or DeduplicateCollection).
+type PKUniqueJobFence interface {
+	// IsCollectionCompactionBlocked reports whether automatic/manual
+	// compaction (including L0 compaction) must be blocked for collectionID.
+	IsCollectionCompactionBlocked(collectionID int64) bool
+	// IsCollectionTTLCompactionPaused reports whether TTL expiry triggers
+	// and DataNode TTL row filtering must be paused for collectionID.
+	IsCollectionTTLCompactionPaused(collectionID int64) bool
+}
+
 // DomainMetaLoader builds the per-domain metas. newMeta runs it in parallel
 // with segment loading and binds index summary reads to the loaded segment metadata.
 type DomainMetaLoader func(ctx context.Context, collectionIDs []int64) (SegmentIndexCatalog, CompactionProtection, error)

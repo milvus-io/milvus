@@ -632,6 +632,7 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		LastStateStartTime:     now,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
 		MaxSize:                expectedSegmentSize,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 	if ctx.Err() != nil {
 		return
@@ -708,6 +709,7 @@ func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Conte
 		MaxSize:                expectedSize,
 		MaxSegmentRows:         maxRows,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 	if ctx.Err() != nil {
 		return
@@ -879,6 +881,7 @@ func (m *CompactionTriggerManager) SubmitForceMergeViewToScheduler(ctx context.C
 		LastStateStartTime:     now,
 		MaxSize:                forceMergeView.GetTargetSegmentSize(),
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 
 	if ctx.Err() != nil {
@@ -954,6 +957,7 @@ func (m *CompactionTriggerManager) SubmitBumpSchemaVersionViewToScheduler(ctx co
 		LastStateStartTime:     now,
 		MaxSize:                expectedSize,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 	if ctx.Err() != nil {
 		return

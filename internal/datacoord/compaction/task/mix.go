@@ -491,6 +491,7 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 	if err != nil {
 		return nil, err
 	}
+	disableTTL := taskProto.GetDisableTtlFilter() || t.Meta.IsCollectionTTLCompactionPaused(taskProto.GetCollectionID())
 	plan := &datapb.CompactionPlan{
 		PlanID:                    taskProto.GetPlanID(),
 		StartTime:                 taskProto.GetStartTime(),
@@ -505,6 +506,10 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		MaxSegmentRows:            taskProto.GetMaxSegmentRows(),
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
+		DisableTtlFilter:          disableTTL,
+	}
+	if disableTTL {
+		plan.CollectionTtl = 0
 	}
 	if taskProto.GetType() == datapb.CompactionType_SortCompaction && len(taskProto.GetInputSegments()) == 1 {
 		{

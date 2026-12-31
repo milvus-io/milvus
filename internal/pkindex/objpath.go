@@ -35,10 +35,75 @@ import (
 //	└── manifest/                   ManifestDir
 //	    └── <version>-<nonce>.pb    ManifestBodyKey, ParseManifestBodyKey
 //
+//	<rootPath>/pk_index/_staging/<collectionID>/<jobID>/
+//	├── <vchannel>/{backfill,dedup}/    StagingSSTBasePath
+//	│   └── <sstID>.sst                 SSTKey, ParseSSTKey
+//	└── rowid_drop/                     StagingRowIDDropDir
+//	    └── <segmentID>-<runID>.binlog  StagingRowIDDropKey
+//
 // For example: files/pk_index/449/101/by-dev-rootcoord-dml_0_449v0/sst/450123.sst
 //
 // A streaming node handover and a data node compaction write SSTs. DataCoord
 // writes the manifest bodies. The DataCoord GC deletes both.
+
+const (
+	StagingSubdir       = "_staging"
+	RowIDDropSubdir     = "rowid_drop"
+	StagingModeBackfill = "backfill"
+	StagingModeDedup    = "dedup"
+)
+
+// StagingRootDir returns <rootPath>/pk_index/_staging.
+func StagingRootDir(rootPath string) string {
+	return path.Join(rootPath, common.PKIndexPath, StagingSubdir)
+}
+
+// StagingJobDir returns <rootPath>/pk_index/_staging/<collectionID>/<jobID>.
+// Placing collectionID before jobID lets runStagingGC check CollectionPaused(collectionID)
+// directly from the key prefix.
+func StagingJobDir(rootPath string, collectionID, jobID int64) string {
+	return StagingRootDir(rootPath) + "/" + strconv.FormatInt(collectionID, 10) + "/" + strconv.FormatInt(jobID, 10)
+}
+
+// StagingSSTBasePath returns <rootPath>/pk_index/_staging/<collectionID>/<jobID>/<vchannel>/<modeDir>.
+// Used as SSTBasePath so Coarse-SSTs reuse SSTRef and SSTKey directly.
+func StagingSSTBasePath(rootPath string, collectionID, jobID int64, vchannel, modeDir string) string {
+	return path.Join(StagingJobDir(rootPath, collectionID, jobID), vchannel, modeDir)
+}
+
+// StagingRowIDDropDir returns <rootPath>/pk_index/_staging/<collectionID>/<jobID>/rowid_drop.
+func StagingRowIDDropDir(rootPath string, collectionID, jobID int64) string {
+	return StagingJobDir(rootPath, collectionID, jobID) + "/" + RowIDDropSubdir
+}
+
+// StagingRowIDDropKey returns <rootPath>/pk_index/_staging/<collectionID>/<jobID>/rowid_drop/<segmentID>-<runID>.binlog.
+func StagingRowIDDropKey(rootPath string, collectionID, jobID, segmentID, runID int64) string {
+	return fmt.Sprintf("%s/%d-%d.binlog", StagingRowIDDropDir(rootPath, collectionID, jobID), segmentID, runID)
+}
+
+// ParseStagingObject extracts (collectionID, jobID) from any object key under
+// <rootPath>/pk_index/_staging/<collectionID>/<jobID>/... (compatible with both
+// remote bucket-relative keys and local absolute paths).
+func ParseStagingObject(rootPath, key string) (collectionID, jobID int64, ok bool) {
+	prefix := StagingRootDir(rootPath) + "/"
+	rest, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(rest, "/", 3)
+	if len(parts) < 3 || parts[2] == "" {
+		return 0, 0, false
+	}
+	collectionID, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || collectionID <= 0 || strconv.FormatInt(collectionID, 10) != parts[0] {
+		return 0, 0, false
+	}
+	jobID, err = strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || jobID <= 0 || strconv.FormatInt(jobID, 10) != parts[1] {
+		return 0, 0, false
+	}
+	return collectionID, jobID, true
+}
 
 // CollectionDir returns the complete object key prefix of all objects of a collection.
 func CollectionDir(rootPath string, collectionID int64) string {

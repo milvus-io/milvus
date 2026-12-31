@@ -119,6 +119,11 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 	if !segment.GetIsInvisible() && !segment.GetIsImporting() && HasPendingSnapshot(segment.GetCollectionID()) {
 		return nil
 	}
+	if policy.Meta.IsPKUniqueJobCompactionBlocked(segment.GetCollectionID()) {
+		log.Info(ctx, "skip sort compaction for collection due to active pk unique job compaction block",
+			mlog.FieldCollectionID(segment.GetCollectionID()))
+		return nil
+	}
 	if policy.Meta.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
 		return nil
 	}

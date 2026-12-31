@@ -67,6 +67,85 @@ func TestClusteringCompactionTaskSuite(t *testing.T) {
 	suite.Run(t, new(ClusteringCompactionTaskSuite))
 }
 
+func TestClusteringCompaction_DisableTTLFilter(t *testing.T) {
+	paramtable.Get().Init(paramtable.NewBaseTable())
+	for _, disableTTL := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableTTL=%t", disableTTL), func(t *testing.T) {
+			rootDir := t.TempDir()
+			paramtable.Get().Save(paramtable.Get().CommonCfg.StorageType.Key, "local")
+			paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+			paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootDir)
+			initcore.CleanArrowFileSystem()
+			initcore.InitLocalArrowFileSystem(rootDir)
+			t.Cleanup(func() {
+				initcore.CleanArrowFileSystem()
+				paramtable.Get().Reset(paramtable.Get().CommonCfg.StorageType.Key)
+				paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+				paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
+			})
+
+			now := time.Now()
+			schema := makeTTLFilterTestSchema(false)
+			paramsJSON, err := compaction.GenerateJSONParams(schema)
+			require.NoError(t, err)
+			compParams, err := compaction.ParseParamsFromJSON(paramsJSON)
+			require.NoError(t, err)
+			compParams.StorageVersion = storage.StorageV3
+			compParams.UseLoonFFI = true
+
+			seg := writeTTLFilterTestV3Segment(t, compParams, 3001, 300, now, false, false)
+
+			mockIO := mock_util.NewMockBinlogIO(t)
+			mockIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+			plan := &datapb.CompactionPlan{
+				PlanID:                 903,
+				Type:                   datapb.CompactionType_ClusteringCompaction,
+				Channel:                "ch-ttl-test",
+				CollectionTtl:          int64(time.Hour),
+				DisableTtlFilter:       disableTTL,
+				Schema:                 schema,
+				ClusteringKeyField:     100,
+				SegmentBinlogs:         []*datapb.CompactionSegmentBinlogs{seg},
+				MaxSize:                64 * 1024 * 1024,
+				MaxSegmentRows:         100,
+				PreferSegmentRows:      100,
+				TotalRows:              4,
+				PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 52000, End: 52100},
+				PreAllocatedLogIDs:     &datapb.IDRange{Begin: 62000, End: 63000},
+				JsonParams:             paramsJSON,
+			}
+
+			task := NewClusteringCompactionTask(context.Background(), mockIO, plan, compParams)
+			require.NoError(t, task.init())
+			defer task.cleanUp(context.Background())
+			task.currentTime = now
+			require.NoError(t, task.initLOBCompactionContext(context.Background()))
+
+			// 1. Verify scalarAnalyzeSegment honors DisableTtlFilter (ignores deltalog, only filters TTL).
+			frequencies := &scalarFrequencies{counts: make(map[any]int64)}
+			require.NoError(t, task.scalarAnalyzeSegment(context.Background(), seg, frequencies))
+			if disableTTL {
+				assert.Len(t, frequencies.counts, 4, "scalarAnalyzeSegment must retain all 4 rows when DisableTtlFilter=true")
+			} else {
+				assert.Len(t, frequencies.counts, 1, "scalarAnalyzeSegment must filter the 3 expired rows when DisableTtlFilter=false")
+			}
+
+			// 2. Verify full Compact() (init + scalarAnalyze + mappingSegment) retains expired rows while filtering deletes.
+			task2 := NewClusteringCompactionTask(context.Background(), mockIO, plan, compParams)
+			// Pin currentTime after init via Compact by constructing rows > 1h old and future expire_at +2h.
+			res, err := task2.Compact()
+			require.NoError(t, err)
+			totalRows := lo.SumBy(res.GetSegments(), func(s *datapb.CompactionSegment) int64 { return s.GetNumOfRows() })
+			if disableTTL {
+				assert.EqualValues(t, 3, totalRows, "clustering mappingSegment must retain expired rows while filtering deltalog deletes")
+			} else {
+				assert.EqualValues(t, 1, totalRows, "clustering mappingSegment must filter expired and deleted rows")
+			}
+		})
+	}
+}
+
 type ClusteringCompactionTaskSuite struct {
 	suite.Suite
 

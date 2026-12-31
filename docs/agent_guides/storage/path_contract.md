@@ -28,8 +28,12 @@ Explore is a separate layout: local temporary manifests live under
   `SegmentPartitionBasePath`, and the binlog/index helpers in `metautil`.
 - Primary key index objects live under
   `minio.rootPath/pk_index/<collectionID>/<indexID>/<vchannel>/`: manifest bodies in
-  `manifest/<version>-<uuid>.pb` and SSTs in `sst/<id>.sst`. All writers, the
-  manifest service, compaction, and its GC build these keys with
+  `manifest/<version>-<uuid>.pb` and SSTs in `sst/<id>.sst`. Backfill and
+  deduplication staging objects live under
+  `<rootPath>/pk_index/_staging/<collectionID>/<jobID>/`: coarse SSTs in
+  `<vchannel>/{backfill,dedup}/<sstID>.sst` and spilled row-ID drop lists in
+  `rowid_drop/<segmentID>-<runID>.binlog`. All writers, the manifest service,
+  compaction, and its GC build and parse these keys with
   `internal/pkindex/objpath.go`. `pk_index` is `common.PKIndexPath` and is
   listed in `InternalStorageRootSegments`. The manifest pointers are meta kv
   keys under `pkindex-meta/manifest/<collectionID>/<indexID>/<vchannel>`, built by
@@ -352,7 +356,14 @@ behavior.
   `pk_index/<collectionID>/<indexID>/` prefixes, dropping pointers (and
   notifying compaction via `Observer.ManifestDropped`) and deleting all objects
   of deleted/missing indexes and dropped collections after their configured GC
-  tolerances. The other orphan scans do not enter `pk_index/`.
+  tolerances. Staging GC (`staging_gc.go`) scans `pk_index/_staging/<collectionID>/<jobID>/`
+  independently of `runVChannel` and `runIndexes` (`ParseIndexDir` rejects the
+  non-numeric `_staging` segment so whole-index GC never touches staging files)
+  and deletes objects whose newest modification time is older than
+  `MissingTolerance` once `StagingDeps.JobAlive` confirms the job is no longer
+  active, failing closed on `JobAlive` errors and rechecking `CollectionPaused`
+  and `JobAlive` before each `MultiRemove` batch. The other orphan scans do not
+  enter `pk_index/`.
 - Legacy `R/M/insert_log` orphan/LOB layouts and old Explore temporary paths
   have separate cleanup gaps. Do not claim this PR repairs all such leftovers.
   Startup cannot recover indexes hidden with an old container's CWD.

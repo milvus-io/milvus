@@ -668,11 +668,23 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	if err != nil {
 		return nil, err
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
-	ttlFieldID := getTTLFieldID(t.plan.GetSchema())
-	_, ttlFieldPhysicallyPresent := existingFields[ttlFieldID]
-	sourceHasTTLField := ttlFieldID >= common.StartOfUserFieldID && ttlFieldPhysicallyPresent
-	preMaterializeFilter := len(delta) > 0 || t.plan.GetCollectionTtl() > 0 || sourceHasTTLField
+	disableTTLFilter := t.plan.GetDisableTtlFilter()
+	entityFilter := compaction.NewEntityFilter(
+		delta,
+		t.plan.GetCollectionTtl(),
+		t.currentTime,
+		segment.GetCommitTimestamp(),
+		compaction.WithDisableTTLFilter(disableTTLFilter),
+	)
+	ttlFieldID := int64(-1)
+	sourceHasTTLField := false
+	preMaterializeFilter := len(delta) > 0
+	if !disableTTLFilter {
+		ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+		_, ttlFieldPhysicallyPresent := existingFields[ttlFieldID]
+		sourceHasTTLField = ttlFieldID >= common.StartOfUserFieldID && ttlFieldPhysicallyPresent
+		preMaterializeFilter = preMaterializeFilter || t.plan.GetCollectionTtl() > 0 || sourceHasTTLField
+	}
 
 	// Prepare LOB (TEXT) handling before opening the source reader: a legacy
 	// partition namespace needs a TEXT-decoding reader rooted at the source.
