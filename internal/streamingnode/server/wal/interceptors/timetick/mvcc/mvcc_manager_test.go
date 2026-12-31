@@ -206,3 +206,35 @@ func TestRetainedMVCCClusterBroadcast(t *testing.T) {
 		})
 	}
 }
+
+func TestReplicaTimeTick(t *testing.T) {
+	cm := NewMVCCManager(10)
+	check := func(tick, confirmed uint64) {
+		t.Helper()
+		actual, logical := cm.GetReplicaTimeTick()
+		require.Equal(t, tick, actual)
+		require.Equal(t, confirmed, logical)
+	}
+	cm.UpdateMVCC(createQueryTestMessage(t, 80, "a", message.MessageTypeInsert, true, true))
+	cm.UpdateMVCC(createQueryTestMessage(t, 90, "b", message.MessageTypeDelete, false, false))
+	check(10, 10)
+	write := createQueryTestMessage(t, 30, "a", message.MessageTypeInsert, false, true)
+	cm.UpdateMVCC(write)
+	cm.UpdateMVCC(createQueryTestMessage(t, 20, "b", message.MessageTypeDelete, false, true))
+	publishQueryTestPrefix(t, cm.QueryMVCC(), 30, write)
+	check(10, 10)
+	cm.UpdateMVCC(createQueryTestMessage(t, 30, "", message.MessageTypeTimeTick, false, true))
+	check(30, 30)
+	cm.UpdateMVCC(createQueryTestMessage(t, 40, "", message.MessageTypeFlushAll, false, true))
+	check(30, 30)
+	cm.UpdateMVCC(createQueryTestMessage(t, 40, "", message.MessageTypeTimeTick, false, true))
+	check(40, 40)
+	cm.UpdateMVCC(createQueryTestMessage(t, 81, "a", message.MessageTypeCommitTxn, true, true))
+	check(40, 40)
+	cm.UpdateMVCC(createQueryTestMessage(t, 100, "", message.MessageTypeTimeTick, false, false))
+	check(40, 100)
+	cm.UpdateMVCC(createQueryTestMessage(t, 90, "", message.MessageTypeTimeTick, false, true))
+	check(90, 100)
+	cm.UpdateMVCC(createQueryTestMessage(t, 80, "", message.MessageTypeTimeTick, false, true))
+	check(90, 100)
+}

@@ -84,6 +84,23 @@ OpenParquetFile(const milvus_storage::ArrowFileSystemPtr& fs,
     return std::move(result).ValueOrDie();
 }
 
+template <typename Tasks>
+auto
+RunGrowingFileTasks(Tasks tasks,
+                    proto::common::LoadPriority priority,
+                    OpContext* ctx) {
+    constexpr size_t kMaxConcurrentFiles = 4;
+    auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
+    auto executor = storage::ResolveLoadExecutor(
+        folly::getKeepAliveToken(&pool), ctx, priority);
+    auto batch =
+        folly::coro::collectAllWindowed(std::move(tasks), kMaxConcurrentFiles);
+    auto token = ctx ? ctx->cancellation_token : folly::CancellationToken{};
+    return folly::coro::blockingWait(folly::coro::co_withExecutor(
+        std::move(executor),
+        folly::coro::co_withCancellation(std::move(token), std::move(batch))));
+}
+
 }  // namespace
 
 int64_t
@@ -139,7 +156,8 @@ ReadFileRowGroupBlock(
     const std::shared_ptr<milvus_storage::PreparedParquetFile>& file,
     int64_t rg_offset,
     int64_t rg_count,
-    int64_t reader_memory_limit) {
+    int64_t reader_memory_limit,
+    const folly::CancellationToken& token = {}) {
     ARROW_ASSIGN_OR_RAISE(
         auto reader,
         file->MakeReader(nullptr,
@@ -151,6 +169,8 @@ ReadFileRowGroupBlock(
     tables.reserve(rg_count);
     for (int64_t i = 0; i < rg_count; ++i) {
         std::shared_ptr<arrow::Table> table;
+        static const std::string operation = "ReadFileRowGroupBlock";
+        storage::ThrowIfCancelled(token, operation);
         ARROW_RETURN_NOT_OK(reader->ReadNextRowGroup(&table));
         tables.push_back(std::move(table));
     }
@@ -237,9 +257,6 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
 
     check_cancel();
     priority = ResolveLoadPriority(ctx, priority);
-    auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
-    auto executor = storage::ResolveLoadExecutor(
-        folly::getKeepAliveToken(&pool), ctx, priority);
     auto open = [&](const std::string& file)
         -> folly::coro::Task<PreparedParquetFiles::value_type> {
         // collectAllWindowed keeps iterating after a sibling fails.
@@ -251,16 +268,89 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
         storage::ThrowIfCancelled(token, operation);
         co_return OpenParquetFile(fs, file);
     };
-    constexpr size_t kMaxConcurrentFooterReads = 4;
-    auto tasks = files | std::views::transform(open);
-    auto batch = folly::coro::collectAllWindowed(std::move(tasks),
-                                                 kMaxConcurrentFooterReads);
-    auto token = ctx ? ctx->cancellation_token : folly::CancellationToken{};
-    auto prepared = folly::coro::blockingWait(folly::coro::co_withExecutor(
-        std::move(executor),
-        folly::coro::co_withCancellation(std::move(token), std::move(batch))));
+    auto prepared =
+        RunGrowingFileTasks(files | std::views::transform(open), priority, ctx);
     check_cancel();
     return prepared;
+}
+
+bool
+TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t,
+                             const arrow::Table&,
+                             const folly::CancellationToken&)>& consume) {
+    if (!storage::LoadAsyncReadEnabled() || files.size() < 2) {
+        return false;
+    }
+    AssertInfo(paths.size() == files.size(),
+               "[StorageV2] Prepared files must match binlog paths");
+    // Keep the existing block splitter for large, unknown or multi-group files.
+    for (const auto& file : files) {
+        const auto& groups = file->row_group_metadata();
+        if (groups.size() != 1 || groups.Get(0).memory_size() == 0 ||
+            groups.Get(0).memory_size() >
+                kDefaultFieldDataLoadBatchTargetBytes) {
+            return false;
+        }
+    }
+
+    static const std::string operation = "TryReadGrowingRowGroups";
+    priority = ResolveLoadPriority(ctx, priority);
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    const auto scheduling_priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            ctx, ToLoadSchedulingPriority(priority));
+    folly::CancellationSource stop;
+    auto read = [&](const PreparedParquetFiles::value_type& file)
+        -> folly::coro::Task<void> {
+        if (stop.isCancellationRequested()) {
+            co_return;
+        }
+        cachinglayer::LoadAdmissionLease lease;
+        try {
+            const auto token = folly::cancellation_token_merge(
+                stop.getToken(),
+                co_await folly::coro::co_current_cancellation_token);
+            storage::ThrowIfCancelled(token, operation);
+            co_await folly::coro::co_reschedule_on_current_executor;
+            const size_t index = &file - files.data();
+            const auto bytes = file->row_group_metadata().Get(0).memory_size();
+            lease = co_await budget.AcquireAsync({bytes, 1},
+                                                 scheduling_priority,
+                                                 token,
+                                                 ctx ? ctx->sequence_id : 0);
+            storage::ThrowIfCancelled(token, operation);
+            auto tables = ReadFileRowGroupBlock(file, 0, 1, bytes, token);
+            if (!tables.ok()) {
+                ThrowInfo(storage::ArrowStatusToErrorCode(tables.status()),
+                          "[StorageV2] Failed to read growing file {}: {}",
+                          paths[index],
+                          tables.status().ToString());
+            }
+            storage::ThrowIfCancelled(token, operation);
+            // The Arrow buffers must be destroyed before releasing admission.
+            consume(index, *tables.ValueOrDie().front(), token);
+        } catch (const folly::OperationCancelled&) {
+            if (!stop.requestCancellation()) {
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "Growing row group load cancelled");
+            }
+        } catch (...) {
+            // Cancel waiters before releasing the slot. Only the first failure
+            // escapes so a cancelled peer cannot mask the original error.
+            if (!stop.requestCancellation()) {
+                throw;
+            }
+        }
+    };
+    auto tasks = files | std::views::transform(read);
+    RunGrowingFileTasks(std::move(tasks), priority, ctx);
+    CheckCancellation(ctx, -1, operation);
+    return true;
 }
 
 void

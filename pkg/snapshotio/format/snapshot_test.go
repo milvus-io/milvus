@@ -1111,3 +1111,65 @@ func TestInlineV3SegmentMetaPreservesAndValidatesStats(t *testing.T) {
 	}, []string{"ch0"})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
+
+func TestCanInlineV3SegmentNormalizedStatsFiles(t *testing.T) {
+	const base = "files/insert_log/100/10/7102"
+	newSeg := func() *datapb.SegmentDescription {
+		return &datapb.SegmentDescription{
+			SegmentId:        7102,
+			PartitionId:      10,
+			SegmentLevel:     datapb.SegmentLevel_L1,
+			ChannelName:      "ch0",
+			NumOfRows:        100,
+			StorageVersion:   3,
+			ManifestPath:     `{"base_path":"` + base + `","ver":2}`,
+			ManifestHasIndex: proto.Bool(true),
+		}
+	}
+
+	t.Run("normalized empty text and json stats files with positive build ids inline", func(t *testing.T) {
+		seg := newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 501}}
+		seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 502, JsonKeyStatsDataFormat: 3}}
+		require.True(t, CanInlineV3Segment(seg))
+
+		meta := InlineV3SegmentMeta(seg, map[string]int32{"ch0": 0})
+		require.Equal(t, map[int64]int64{101: 501}, meta.GetTextIndexBuildIds())
+		require.Equal(t, map[int64]int64{102: 502}, meta.GetJsonKeyIndexBuildIds())
+
+		rebuilt, err := ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+			SegmentId:   seg.GetSegmentId(),
+			Manifest:    seg.GetManifestPath(),
+			SegmentMeta: meta,
+		}, []string{"ch0"})
+		require.NoError(t, err)
+		require.EqualValues(t, 501, rebuilt.GetTextIndexFiles()[101].GetBuildID())
+		require.Empty(t, rebuilt.GetTextIndexFiles()[101].GetFiles())
+		require.EqualValues(t, 502, rebuilt.GetJsonKeyIndexFiles()[102].GetBuildID())
+		require.Empty(t, rebuilt.GetJsonKeyIndexFiles()[102].GetFiles())
+	})
+
+	t.Run("empty stats files with zero build id rejected", func(t *testing.T) {
+		seg := newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 0}}
+		require.False(t, CanInlineV3Segment(seg))
+
+		seg = newSeg()
+		seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 0}}
+		require.False(t, CanInlineV3Segment(seg))
+	})
+
+	t.Run("non-empty legacy or cross-segment files still rejected even with positive build id", func(t *testing.T) {
+		seg := newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 501, Files: []string{"files/text_log/index"}}}
+		require.False(t, CanInlineV3Segment(seg))
+
+		seg = newSeg()
+		seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 502, Files: []string{base + "0/_stats/json_stats.102/data"}}}
+		require.False(t, CanInlineV3Segment(seg))
+
+		seg = newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 501, Files: []string{""}}}
+		require.False(t, CanInlineV3Segment(seg))
+	})
+}

@@ -2,6 +2,7 @@ package snview
 
 import (
 	"context"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -14,6 +15,12 @@ import (
 )
 
 func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
+	return h.OpenScopeWithWaitDeadline(ctx, time.Time{}, scope)
+}
+
+// OpenScopeWithWaitDeadline bounds only recovery and visibility. An expired wait
+// still permits a prepared view whose watermarks already cover the plan.
+func (h *SNQueryViewHandler) OpenScopeWithWaitDeadline(ctx context.Context, waitDeadline time.Time, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
 	ts := scope.MVCC.GetGrowingTimetick()
 	channel := scope.ShardID.VChannel
 	if scope.SkipGrowing {
@@ -25,7 +32,7 @@ func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 		}, nil
 	}
 	timer := queryLease.Begin()
-	lease, err := h.acquireUpView(ctx, scope.ShardID, scope.Version, false)
+	lease, err := h.acquireView(ctx, waitDeadline, scope.ShardID, scope.Version, executionLease)
 	timer.End(err)
 	if err != nil {
 		return nil, err
@@ -43,7 +50,7 @@ func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.Read
 		return nil, err
 	}
 	timer = queryVisible.Begin()
-	err = runtime.WaitMVCCVisible(ctx, ts, scope.MVCC.GetTransformingTimetick())
+	err = runtime.WaitMVCCVisibleUntil(ctx, waitDeadline, ts, scope.MVCC.GetTransformingTimetick())
 	timer.End(err)
 	if err != nil {
 		return nil, err

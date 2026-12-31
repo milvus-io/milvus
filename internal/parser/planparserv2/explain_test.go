@@ -1060,7 +1060,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 		JsonPath:             "/a/b",
 		JsonType:             schemapb.DataType_Float,
 		StrictCast:           true,
-		Hints:                "iterative_filter",
+		Hints:                "in_filter",
 	})
 	vs := got.VectorSearch
 	require.NotNil(t, vs)
@@ -1076,7 +1076,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 	assert.InDelta(t, 0.5, float64(*vs.Iterator.LastBound), 1e-6)
 	require.NotNil(t, vs.JSONPath)
 	assert.Equal(t, JSONPathExplanation{Path: "/a/b", Type: "Float", StrictCast: true}, *vs.JSONPath)
-	assert.Equal(t, "iterative_filter", vs.Hints)
+	assert.Equal(t, "in_filter", vs.Hints)
 
 	js, err := got.JSON()
 	require.NoError(t, err)
@@ -1087,7 +1087,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 	assert.Contains(t, text, "group_by: Int64Field group_size=3 strict=true max_group_size=9\n")
 	assert.Contains(t, string(js), `"max_group_size":9`)
 	assert.Contains(t, text, "iterator: batch_size=100 last_bound=0.5\n")
-	assert.Contains(t, text, "hints: iterative_filter\n")
+	assert.Contains(t, text, "hints: in_filter\n")
 
 	t.Run("legacy single group_by field", func(t *testing.T) {
 		got := explainSearch(t, helper, "", &planpb.QueryInfo{Topk: 10, GroupByFieldId: intID})

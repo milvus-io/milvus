@@ -591,6 +591,7 @@ func TestLoadManifestFieldUncompressedSizesWithLobFiles(t *testing.T) {
 				pointer, err = AddLobFilesToTransaction(pointer, cfg, lobs)
 				if tc.wantCommitErr != "" {
 					require.ErrorContains(t, err, tc.wantCommitErr)
+					require.Empty(t, pointer)
 					// Also verify read-side fail-closed handling for legacy manifests
 					// that already contain conflicting LOB entries.
 					groups := []ColumnGroupEntry{{

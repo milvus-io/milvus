@@ -34,77 +34,10 @@
 
 namespace milvus {
 namespace exec {
-// Binary search to find insert position for sorted order
-// Used by iterative filter and element filter nodes
-template <bool large_is_better>
-inline size_t
-find_binsert_position(const std::vector<float>& distances,
-                      size_t lo,
-                      size_t hi,
-                      float dist) {
-    auto first = distances.begin() + lo;
-    auto last = distances.begin() + hi;
-    auto it = large_is_better
-                  ? std::upper_bound(first, last, dist, std::greater<float>{})
-                  : std::upper_bound(first, last, dist);
-    return static_cast<size_t>(it - distances.begin());
-}
-
-// Insert one (distance, seg_offset[, elem_idx]) into the per-query result
-// window [base_idx, base_idx + count) of search_result, keeping that window
-// sorted best-first for the metric. Advances count. elem_idx == std::nullopt
-// means non-element-level (element_indices_ is left untouched).
-//
-// Single owner of the top-k insertion invariant, shared by the iterative
-// filter and iterative element filter nodes so the two cannot drift apart.
-inline void
-topk_binsert(SearchResult& search_result,
-             size_t base_idx,
-             int64_t& count,
-             bool large_is_better,
-             float distance,
-             int64_t seg_offset,
-             std::optional<int32_t> elem_idx) {
-    size_t pos = large_is_better
-                     ? find_binsert_position<true>(search_result.distances_,
-                                                   base_idx,
-                                                   base_idx + count,
-                                                   distance)
-                     : find_binsert_position<false>(search_result.distances_,
-                                                    base_idx,
-                                                    base_idx + count,
-                                                    distance);
-
-    // The window is [base_idx, base_idx + count); shift only when inserting
-    // before its current end. Guard/size with the ABSOLUTE window end
-    // (base_idx + count), not the relative count — otherwise for nq_index >= 1
-    // (base_idx > 0) the shift is wrongly skipped and out-of-order insertions
-    // overwrite existing top-k entries.
-    if (count > 0 && pos < base_idx + count) {
-        size_t n = base_idx + count - pos;
-        std::memmove(&search_result.distances_[pos + 1],
-                     &search_result.distances_[pos],
-                     n * sizeof(float));
-        std::memmove(&search_result.seg_offsets_[pos + 1],
-                     &search_result.seg_offsets_[pos],
-                     n * sizeof(int64_t));
-        if (elem_idx.has_value()) {
-            std::memmove(&search_result.element_indices_[pos + 1],
-                         &search_result.element_indices_[pos],
-                         n * sizeof(int32_t));
-        }
-    }
-    search_result.seg_offsets_[pos] = seg_offset;
-    if (elem_idx.has_value()) {
-        search_result.element_indices_[pos] = elem_idx.value();
-    }
-    search_result.distances_[pos] = distance;
-    ++count;
-}
 
 [[maybe_unused]] static bool
 UseVectorIterator(const SearchInfo& search_info) {
-    return search_info.has_group_by() || search_info.iterative_filter_execution;
+    return search_info.has_group_by();
 }
 
 inline index::VectorSearchParams
@@ -122,9 +55,8 @@ PrepareVectorIteratorsFromIndex(const SearchInfo& search_info,
                                 SearchResult& search_result,
                                 const BitsetView& bitset,
                                 const index::IVectorReader& reader) {
-    // when we use group by, we will use vector iterator to continously get results and group on them
-    // when we use iterative filtered search, we will use vector iterator to continously get results and check scalar attr on them
-    // until we get valid topk results
+    // When we use group by, we use vector iterators to continuously fetch
+    // candidates and group on them until valid topk results are collected.
     if (UseVectorIterator(search_info)) {
         try {
             auto search_conf = reader.PrepareSearchParams(
@@ -138,12 +70,7 @@ PrepareVectorIteratorsFromIndex(const SearchInfo& search_info,
                 search_result.AssembleChunkVectorIterators(
                     nq, 1, iterators_val.value(), larger_is_closer);
             } else {
-                std::string operator_type = "";
-                if (search_info.has_group_by()) {
-                    operator_type = "group_by";
-                } else {
-                    operator_type = "iterative filter";
-                }
+                constexpr const char* operator_type = "group_by";
                 LOG_ERROR(
                     "Returned knowhere iterator has non-ready iterators "
                     "inside, terminate {} operation:{}",
@@ -172,12 +99,7 @@ PrepareVectorIteratorsFromIndex(const SearchInfo& search_info,
                 se->get_error_code() != milvus::ErrorCode::Unsupported) {
                 throw;
             }
-            std::string operator_type = "";
-            if (search_info.has_group_by()) {
-                operator_type = "group_by";
-            } else {
-                operator_type = "iterative filter";
-            }
+            constexpr const char* operator_type = "group_by";
             LOG_ERROR(
                 "Caught error:{} when trying to initialize ann iterators for "
                 "{}: "

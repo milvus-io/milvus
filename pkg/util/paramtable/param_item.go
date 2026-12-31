@@ -280,6 +280,14 @@ func (pi *ParamItem) get() (string, error) {
 	return result, err
 }
 
+// Capture the epoch before resolving inputs so a fallback update during
+// the read prevents caching the stale result.
+func (pi *ParamItem) getWithEpoch() (result, raw string, epoch uint64) {
+	epoch = pi.manager.CacheEpoch()
+	result, raw, _ = pi.getWithRaw()
+	return result, raw, epoch
+}
+
 func (pi *ParamItem) getWithRaw() (result, raw string, err error) {
 	return pi.readValue(true)
 }
@@ -382,9 +390,9 @@ func (pi *ParamItem) GetAsStrings() []string {
 			return strings
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	realStrs := getAsStrings(val)
-	pi.manager.CASCachedValue(pi.Key, raw, realStrs)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, realStrs)
 	return realStrs
 }
 
@@ -394,9 +402,9 @@ func (pi *ParamItem) GetAsBool() bool {
 			return boolVal
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	boolVal := getAsBool(val)
-	pi.manager.CASCachedValue(pi.Key, raw, boolVal)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, boolVal)
 	return boolVal
 }
 
@@ -406,9 +414,9 @@ func (pi *ParamItem) GetAsInt() int {
 			return intVal
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	intVal := getAsInt(val)
-	pi.manager.CASCachedValue(pi.Key, raw, intVal)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, intVal)
 	return intVal
 }
 
@@ -418,9 +426,9 @@ func (pi *ParamItem) GetAsInt32() int32 {
 			return int32Val
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	int32Val := int32(getAsInt64(val))
-	pi.manager.CASCachedValue(pi.Key, raw, int32Val)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, int32Val)
 	return int32Val
 }
 
@@ -430,9 +438,9 @@ func (pi *ParamItem) GetAsUint() uint {
 			return uintVal
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	uintVal := uint(getAsUint64(val))
-	pi.manager.CASCachedValue(pi.Key, raw, uintVal)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, uintVal)
 	return uintVal
 }
 
@@ -442,9 +450,9 @@ func (pi *ParamItem) GetAsUint32() uint32 {
 			return uint32Val
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	uint32Val := uint32(getAsUint64(val))
-	pi.manager.CASCachedValue(pi.Key, raw, uint32Val)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, uint32Val)
 	return uint32Val
 }
 
@@ -454,9 +462,9 @@ func (pi *ParamItem) GetAsUint64() uint64 {
 			return uint64Val
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	uint64Val := getAsUint64(val)
-	pi.manager.CASCachedValue(pi.Key, raw, uint64Val)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, uint64Val)
 	return uint64Val
 }
 
@@ -466,9 +474,9 @@ func (pi *ParamItem) GetAsUint16() uint16 {
 			return uint16Val
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	uint16Val := uint16(getAsUint64(val))
-	pi.manager.CASCachedValue(pi.Key, raw, uint16Val)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, uint16Val)
 	return uint16Val
 }
 
@@ -478,9 +486,9 @@ func (pi *ParamItem) GetAsInt64() int64 {
 			return int64Val
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	int64Val := getAsInt64(val)
-	pi.manager.CASCachedValue(pi.Key, raw, int64Val)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, int64Val)
 	return int64Val
 }
 
@@ -490,9 +498,9 @@ func (pi *ParamItem) GetAsFloat() float64 {
 			return floatVal
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	floatVal := getAsFloat(val)
-	pi.manager.CASCachedValue(pi.Key, raw, floatVal)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, floatVal)
 	return floatVal
 }
 
@@ -512,9 +520,9 @@ func (pi *ParamItem) GetAsDuration(unit time.Duration) time.Duration {
 			return durationVal.value
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	durationVal := getAsDuration(val, unit)
-	pi.manager.CASCachedValue(pi.Key, raw, cachedDuration{unit: unit, value: durationVal})
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, cachedDuration{unit: unit, value: durationVal})
 	return durationVal
 }
 
@@ -532,7 +540,7 @@ func (pi *ParamItem) GetAsDurationByParse() time.Duration {
 			return durationVal
 		}
 	}
-	val, raw, _ := pi.getWithRaw()
+	val, raw, epoch := pi.getWithEpoch()
 	durationVal, err := time.ParseDuration(val)
 	if err != nil {
 		durationVal, err = time.ParseDuration(pi.DefaultValue)
@@ -540,7 +548,7 @@ func (pi *ParamItem) GetAsDurationByParse() time.Duration {
 			panic(fmt.Sprintf("unreachable: parse duration from default value failed, %s, err: %s", pi.DefaultValue, err.Error()))
 		}
 	}
-	pi.manager.CASCachedValue(pi.Key, raw, durationVal)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, durationVal)
 	return durationVal
 }
 

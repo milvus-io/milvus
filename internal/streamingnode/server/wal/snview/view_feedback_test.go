@@ -51,12 +51,12 @@ func TestViewFeedbackSizeNotification(t *testing.T) {
 		}
 		id := qviews.ShardID{VChannel: "p_1v0"}
 		for range qviews.ViewFeedbackMaxEntries * 2 {
-			feedback.record(id, 1)
+			feedback.record(id, 1, 1)
 		}
 		ready := feedback.ready()
 		require.Empty(t, ready, "query count is not the window size")
 		for i := 1; i < qviews.ViewFeedbackMaxEntries; i++ {
-			feedback.record(qviews.ShardID{ReplicaID: int64(i), VChannel: "p_1v0"}, 2)
+			feedback.record(qviews.ShardID{ReplicaID: int64(i), VChannel: "p_1v0"}, 1, 2)
 		}
 		require.Len(t, ready, 1)
 		require.Equal(t, ready, feedback.ready())
@@ -67,7 +67,7 @@ func TestViewFeedbackSizeNotification(t *testing.T) {
 	}
 	var late viewFeedback
 	for i := range qviews.ViewFeedbackMaxEntries {
-		late.record(qviews.ShardID{ReplicaID: int64(i)}, 1)
+		late.record(qviews.ShardID{ReplicaID: int64(i)}, 1, 1)
 	}
 	require.Len(t, late.ready(), 1, "discovery after the threshold must still wake the sender")
 }
@@ -81,7 +81,7 @@ func TestViewFeedbackConcurrentRecordAndTake(t *testing.T) {
 			go func(id int64) {
 				defer wg.Done()
 				for n := int64(1); n <= 1000; n++ {
-					feedback.record(qviews.ShardID{ReplicaID: id, VChannel: "p_1v0"}, n)
+					feedback.record(qviews.ShardID{ReplicaID: id, VChannel: "p_1v0"}, 1, n)
 				}
 			}(replica)
 		}
@@ -114,13 +114,13 @@ func BenchmarkViewFeedback(b *testing.B) {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			var feedback viewFeedback
 			for i := range n {
-				feedback.record(qviews.ShardID{ReplicaID: int64(i), VChannel: "p_1v0"}, 1)
+				feedback.record(qviews.ShardID{ReplicaID: int64(i), VChannel: "p_1v0"}, 1, 1)
 			}
 			b.Run("record", func(b *testing.B) {
 				b.ReportAllocs()
 				b.RunParallel(func(pb *testing.PB) {
 					for pb.Next() {
-						feedback.record(qviews.ShardID{VChannel: "p_1v0"}, 2)
+						feedback.record(qviews.ShardID{VChannel: "p_1v0"}, 1, 2)
 					}
 				})
 			})

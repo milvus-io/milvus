@@ -144,14 +144,10 @@ PhyVectorSearchNode::GetOutput() {
     if (query_context_->get_all_rows_visible() && !ph.element_level_) {
         // search_view stays default-constructed (empty)
     } else {
-        // There are two types of execution: pre-filter and iterative filter
-        // For **pre-filter**: FilterBitsNode -> MvccNode -> ElementFilterBitsNode -> VectorSearchNode -> ...
-        // For **iterative filter**: MvccNode -> VectorSearchNode -> IterativeElementFilterNode -> IterativeFilterNode -> ...
-        //
-        // When element_level_ is true, we need to transform doc-level bitset
-        // to element-level bitset.  In pre-filter path, ElementFilterBitsNode
-        // already does this.  We only need to do it here for the iterative
-        // path or when ElementFilterBitsNode is not present.
+        // Pipeline: FilterBitsNode -> MvccNode -> ElementFilterBitsNode -> VectorSearchNode -> ...
+        // When element_level_ is true and ElementFilterBitsNode is not present
+        // (e.g. doc-level filter only), transform the doc-level bitset into an
+        // element-level bitset here.
         if (ph.element_level_ && !query_context_->bitset_is_element_level()) {
             auto col_input = GetColumnVector(input_);
             TargetBitmapView view(col_input->GetRawData(), col_input->size());

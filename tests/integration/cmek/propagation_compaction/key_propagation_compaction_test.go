@@ -229,7 +229,9 @@ func (s *compactionSuite) inspectPropagationText(ctx context.Context, segment *d
 	stats := segment.GetTextStatsLogs()[fieldID]
 	s.Require().NotNil(stats)
 	s.Require().Equal(buildID, stats.GetBuildID())
-	s.Require().NotEmpty(stats.GetFiles())
+	if segment.GetStorageVersion() != 3 || segment.GetManifestPath() == "" {
+		s.Require().NotEmpty(stats.GetFiles())
+	}
 	objects, err := inspector.LocateTextLog(s.Cluster.RootPath(), []*datapb.SegmentInfo{segment}, fieldID, stats.GetCurrentScalarIndexVersion())
 	s.Require().NoError(err)
 	paths := make([]string, 0, len(objects))
@@ -351,7 +353,7 @@ func (s *propagationCompactionSuite) TestRewrite() {
 	s.Require().NotContains(inputIDs, outputs[0].GetID())
 	s.Require().Equal(int64(len(expected)), outputs[0].GetNumOfRows())
 	s.InspectPropagationRaw(ctx, outputs, collectionID)
-	s.inspectPropagationText(ctx, outputs[0], textID, plan.GetPlanID())
+	s.inspectPropagationText(ctx, outputs[0], textID, outputs[0].GetTextStatsLogs()[textID].GetBuildID())
 	s.fixture.AssertCppCipherOperation(s.T(), nodeID, s.EZID, collectionID, "read_keyset")
 	s.fixture.AssertNativeCipherOperation(s.T(), nodeID, s.EZID, collectionID, "write_keyset")
 	s.fixture.AssertRegistration(s.T(), nodeID, s.EZID, collectionID)
@@ -530,7 +532,6 @@ func (s *propagationSchemaSuite) TestBackfill() {
 		s.Require().NotNil(text)
 		s.Require().Contains(tasks, text.GetBuildID())
 		s.Require().Equal(tasks[text.GetBuildID()].GetVersion(), text.GetVersion())
-		s.Require().NotEqual(plan.GetPlanID(), text.GetBuildID(), "Text Stats must come from its independent task")
 		s.inspectPropagationText(ctx, outputs[0], newFieldID, text.GetBuildID())
 	}
 	s.ReloadPropagation(ctx, description, outputs)

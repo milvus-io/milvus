@@ -5,10 +5,12 @@ import (
 	"io"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -105,7 +107,7 @@ func TestReplicaFollowerConfirmsDownBeforeRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ready, report.LocalState)
 	sub.Report(report)
-	require.NoError(t, writer.WaitReports(ctx, key, ready))
+	require.NoError(t, writer.WaitReports(ctx, key, ready, time.Now().Add(time.Second)))
 
 	// The subscription coalesces Up and Down while the follower is still Ready.
 	durable := []*viewpb.QueryViewOfShard{newQueryShutdownTestView("p_1v0", 10, up)}
@@ -287,7 +289,7 @@ func TestReplicaWatchReportsPinnedFloorAndResendsOnReconnect(t *testing.T) {
 		req, err := f.nextRequest(ctx, b)
 		require.NoError(t, err)
 		require.IsType(t, &streamingpb.WatchWALReplicaStateRequest_BufferFloor{}, req.Request)
-		return req.GetBufferFloor()
+		return req.GetBufferFloor().GetTimeTick()
 	}
 	require.EqualValues(t, 90, floor())
 	b.Observe(nil, 130)
@@ -608,6 +610,76 @@ func (g *migrationCommitGate) MultiSaveAndRemove(ctx context.Context, saves map[
 	return g.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
 }
 
+func TestPromotedReplicaWriterRetainsReaderDrops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	opener, _, _ := coldReplicaTestOpener(t)
+	cfg := &paramtable.Get().StreamingCfg
+	interval := cfg.WALRecoveryPersistInterval.SwapTempValue("100ms")
+	threshold := cfg.WALRecoveryFlushMessageThreshold.SwapTempValue("1")
+	t.Cleanup(func() {
+		cfg.WALRecoveryPersistInterval.SwapTempValue(interval)
+		cfg.WALRecoveryFlushMessageThreshold.SwapTempValue(threshold)
+	})
+	opener.interceptorBuilders = []interceptors.InterceptorBuilder{timetick.NewInterceptorBuilder()}
+	defer mockey.Mock((*openerAdaptorImpl).determineWALName).Return(message.WALNameTest, nil).Build().UnPatch()
+	channel := types.PChannelInfo{Name: t.Name() + uuid.NewString(), Term: 1, AccessMode: types.AccessModeRW, WALReplicaID: 1}
+	first, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	original := first.(*walAdaptorImpl)
+	shard := qviews.ShardID{VChannel: channel.Name + "_1v0", ReplicaID: 1}
+	original.queryViewHandler.RecordShardAccess(shard)
+	require.NoError(t, original.PrepareHandoff(ctx))
+	require.NoError(t, original.SealHandoff(ctx))
+	reader := original.Demote().(*roWALAdaptorImpl)
+	channel.Term++
+	beforePromotion := time.Now().UnixNano()
+	writer, err := reader.Promote(ctx, channel, func(context.Context, message.WALName) error { return nil })
+	require.NoError(t, err)
+	defer writer.Close()
+	require.Same(t, reader, writer.(*walAdaptorImpl).readSide)
+
+	// A retained handler starts a new feedback window for each writer term.
+	views := writer.(*walAdaptorImpl).queryViewHandler
+	require.Same(t, reader.readViews, views)
+	views.RecordShardAccess(shard)
+	window := views.TakeViewFeedback()
+	require.Greater(t, window.StartUnixNanos, beforePromotion)
+	require.EqualValues(t, 1, window.Shards[shard].RequestCount)
+
+	// Exercise the actual writer append and scanner across in-place handoff.
+	w := writer.(*walAdaptorImpl)
+	before := w.param.MVCCManager.GetConfirmedTimeTick()
+	w.TriggerRecoveryBarrier()
+	require.Eventually(t, func() bool {
+		pair, ok := reader.replicaBuffer.QuerySnapshot("historical", 0)
+		return ok && pair.GrowingTimetick > before && pair.TransformingTimetick == pair.GrowingTimetick &&
+			reader.replicaBuffer.Through() >= pair.GrowingTimetick && w.param.MVCCManager.GetConfirmedTimeTick() >= pair.GrowingTimetick
+	}, 5*time.Second, time.Millisecond)
+
+	var lastDrop uint64
+	for id := int64(1); id <= 4; id++ {
+		vc := channel.Name + "_" + strconv.FormatInt(id, 10) + "v0"
+		_, err := writer.Append(ctx, message.NewCreateCollectionMessageBuilderV1().WithVChannel(vc).
+			WithHeader(&message.CreateCollectionMessageHeader{CollectionId: id, PartitionIds: []int64{2}}).
+			WithBody(&msgpb.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{Name: "test"}}).MustBuildMutable())
+		require.NoError(t, err)
+		drop, err := writer.Append(ctx, message.NewDropCollectionMessageBuilderV1().WithVChannel(vc).
+			WithHeader(&message.DropCollectionMessageHeader{CollectionId: id}).WithBody(&msgpb.DropCollectionRequest{}).MustBuildMutable())
+		require.NoError(t, err)
+		lastDrop = drop.TimeTick
+	}
+	resource.Resource().TimeTickInspector().TriggerSync(channel, true)
+	require.Eventually(t, func() bool {
+		floor, _ := reader.replicaBuffer.Floor()
+		return floor >= lastDrop
+	}, 20*time.Second, 10*time.Millisecond)
+	for id := int64(1); id <= 4; id++ {
+		_, ok := reader.replicaBuffer.QuerySnapshot(channel.Name+"_"+strconv.FormatInt(id, 10)+"v0", 0)
+		require.False(t, ok)
+	}
+}
+
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name                                           string
@@ -836,22 +908,23 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	b := replica.NewBuffer(10, replica.WithRangeReader(w), replica.WithL1MaxBytes(0))
 	w.replicaBuffer = b
 	w.readQueries = vchannel.NewReplicaQueries(ctx, "p", b, 10)
-	w.follower = newFollower("p", nil, nil)
+	w.readViews = snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, w.readQueries, nil)
+	w.follower = newFollower("p", w.readViews, nil)
 	b.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 20, "v1", message.MessageTypeInsert, true)}, 20)
 	id := walimplstest.NewTestMessageID(12)
 	applied := make(chan error, 1)
-	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, handler clientmanager.ReplicaWatchHandler) {
 		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{TimeTick: 15}}
-		if err := apply(ctx, state, false); err == nil {
+		if err := handler.Apply(ctx, 1, state, false); err == nil {
 			applied <- io.ErrUnexpectedEOF
 			return
 		}
 		state.Checkpoint.MessageId = id.IntoProto()
-		if err := apply(ctx, state, false); err != nil {
+		if err := handler.Apply(ctx, 1, state, false); err != nil {
 			applied <- err
 			return
 		}
-		_, err := reports(ctx)
+		_, err := handler.NextReport(ctx)
 		applied <- err
 	}).Build().UnPatch()
 	w.startFollowing()
@@ -876,4 +949,276 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	defer replay.UnPatch()
 	_, err = c.Window(ctx, 20, "")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestReplicaFollowerSnapshotRemovalPreemptsServingLease(t *testing.T) {
+	leaseCfg := &paramtable.Get().QueryViewCfg.LeaseDuration
+	defer leaseCfg.SwapTempValue(leaseCfg.SwapTempValue("30s"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	released := make(chan qviews.QueryViewKey, 1)
+	res := newQueryShutdownTestResMgr(func(r snview.ReleaseResource) {
+		released <- r.Key
+	})
+	views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+	defer views.CloseForHandoff()
+	follower := newFollower("p", views, nil)
+
+	view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	key := viewKey(view)
+	require.NoError(t, follower.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{view}}, true))
+	acquired, ok := res.getAcquired(key)
+	require.True(t, ok)
+	acquired.OnReady()
+	for {
+		report, err := follower.next(ctx)
+		require.NoError(t, err)
+		if report.LocalState == viewpb.QueryViewState_QueryViewStateUp {
+			break
+		}
+		require.Equal(t, viewpb.QueryViewState_QueryViewStateReady, report.LocalState)
+	}
+
+	lease, err := views.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
+	require.NoError(t, err)
+
+	// Reconnect after the writer timed out Down and dropped the view from the snapshot.
+	require.NoError(t, follower.apply(ctx, &streamingpb.WALReplicaState{}, true))
+
+	// New lease acquisitions must be rejected immediately rather than renewing the 30s lease.
+	_, err = views.AcquireUpView(ctx, key.ShardID, key.QueryViewVersion)
+	require.Error(t, err)
+	select {
+	case k := <-released:
+		t.Fatalf("view %s released while an active call still holds a lease", k)
+	default:
+	}
+
+	// Once the in-flight call finishes, Down -> Dropped completes immediately without waiting 30s.
+	lease.Release()
+	select {
+	case k := <-released:
+		require.Equal(t, key, k)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for view release after lease drain: %v", ctx.Err())
+	}
+	for {
+		report, err := follower.next(ctx)
+		require.NoError(t, err)
+		if report.LocalState == viewpb.QueryViewState_QueryViewStateDropped {
+			break
+		}
+		require.Equal(t, viewpb.QueryViewState_QueryViewStateDown, report.LocalState)
+	}
+}
+
+func TestStopFollowingDrainsFollowerContinuation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	res := newQueryShutdownTestResMgr(nil)
+	views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+	defer views.CloseForHandoff()
+	follower := newFollower("p", views, nil)
+
+	followCtx, stopFollow := context.WithCancel(ctx)
+	followDone := make(chan struct{})
+	close(followDone)
+	w := &roWALAdaptorImpl{
+		follower:   follower,
+		stopFollow: stopFollow,
+		followDone: followDone,
+	}
+
+	view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	key := viewKey(view)
+	require.NoError(t, follower.apply(followCtx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{view}}, true))
+	acquired, ok := res.getAcquired(key)
+	require.True(t, ok)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var orig func(*snview.SNQueryViewHandler, []handler.ApplyView)
+	var enteredOnce sync.Once
+	patch := mockey.Mock((*snview.SNQueryViewHandler).ApplyViews).To(func(h *snview.SNQueryViewHandler, batch []handler.ApplyView) {
+		if len(batch) == 1 && batch[0].View.State() == qviews.QueryViewStateUp {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+		orig(h, batch)
+	}).Origin(&orig).Build()
+	defer patch.UnPatch()
+
+	// Ready spawns the asynchronous Up continuation while holding applyMu.
+	acquired.OnReady()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for follower Up continuation to enter ApplyViews")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		w.stopFollowing()
+		close(stopped)
+	}()
+
+	// stopFollowing must wait for the in-flight continuation before promotion takes over.
+	select {
+	case <-stopped:
+		t.Fatal("stopFollowing returned while follower continuation was still inside ApplyViews")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("stopFollowing did not complete after follower continuation finished")
+	}
+}
+
+// Hold the asynchronous release callback, never the shard lock.
+func holdReplicaRelease(t *testing.T) <-chan snview.ReleaseResource {
+	t.Helper()
+	releases := make(chan snview.ReleaseResource, 4)
+	patch := mockey.Mock((*queryShutdownTestResMgr).Release).To(func(_ *queryShutdownTestResMgr, req snview.ReleaseResource) {
+		releases <- req
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+	return releases
+}
+
+func TestReplicaFollowerReplacesWatchAfterTeardown(t *testing.T) {
+	const (
+		preparing = viewpb.QueryViewState_QueryViewStatePreparing
+		ready     = viewpb.QueryViewState_QueryViewStateReady
+		up        = viewpb.QueryViewState_QueryViewStateUp
+		dropped   = viewpb.QueryViewState_QueryViewStateDropped
+	)
+	for _, tc := range []struct {
+		name      string
+		blockDrop bool
+		target    viewpb.QueryViewState
+	}{{"dropping", false, up}, {"down", true, up}, {"preparing", false, preparing}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				res := newQueryShutdownTestResMgr(nil)
+				views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, res, nil)
+				t.Cleanup(views.CloseForHandoff)
+				releases := holdReplicaRelease(t)
+				f := newFollower("p", views, nil)
+				p := replica.NewPublisher(nil)
+				defer p.Close()
+				p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
+				view := newQueryShutdownTestView("p_1v0", 10, preparing)
+				key := viewKey(view)
+				p.PublishView(view, preparing)
+				old, initial, err := p.Subscribe(2)
+				require.NoError(t, err)
+				require.NoError(t, f.apply(ctx, initial, true))
+				first, ok := res.getAcquired(key)
+				require.True(t, ok)
+				first.OnReady()
+				vote, err := f.next(ctx)
+				require.NoError(t, err)
+				require.Equal(t, ready, vote.LocalState)
+				old.Report(vote)
+
+				// Let a replacement command overtake the omission's Down -> Dropped continuation.
+				var pause *mockey.Mocker
+				if tc.blockDrop {
+					pause = mockey.Mock((*replicaFollower).continueCommand).Return().Build()
+				}
+				require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{}, true))
+				synctest.Wait()
+				omitted := f.current[key]
+				if tc.blockDrop {
+					pause.UnPatch()
+					require.Empty(t, releases)
+					require.Equal(t, dropped, omitted.target)
+				} else {
+					require.Len(t, releases, 1)
+				}
+				p.PublishView(view, tc.target)
+				next := proto.CloneOf(view)
+				next.Meta.State = tc.target
+				require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{next}}, false))
+				if tc.blockDrop {
+					f.continueCommand(ctx, key, omitted, dropped)
+				}
+				synctest.Wait()
+				require.Len(t, releases, 1)
+				require.False(t, f.resubscribe)
+				(<-releases).OnDropped()
+				require.Equal(t, tc.target, f.current[key].target)
+				require.True(t, f.resubscribe)
+				// A duplicate frame on the retiring watch cannot reacquire the key.
+				res.mu.Lock()
+				delete(res.acquired, key)
+				res.mu.Unlock()
+				require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{next}}, false))
+				_, reacquired := res.getAcquired(key)
+				require.False(t, reacquired)
+				w := &roWALAdaptorImpl{follower: f, readViews: views, replicaBuffer: replica.NewBuffer(0)}
+				defer w.replicaBuffer.Close()
+				feedback := time.Now().Add(time.Second)
+				req, err := w.nextReplicaRequest(ctx, &feedback)
+				require.Nil(t, req)
+				require.ErrorIs(t, err, errReplicaWatchResubscribe)
+				if tc.target == up {
+					_, err = views.AcquireUpViewForPlanning(ctx, time.Time{}, time.Now(), key.ShardID, nil, snview.PlanningOptions{})
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+
+				fresh, snapshot, err := p.Subscribe(2)
+				require.NoError(t, err)
+				defer fresh.Close()
+				require.NoError(t, f.apply(ctx, snapshot, true))
+				old.Report(vote)
+				confirmed := make(chan error, 1)
+				go func() { confirmed <- p.WaitReports(ctx, key, ready, time.Now().Add(time.Hour)) }()
+				synctest.Wait()
+				require.Empty(t, confirmed, "stale Ready crossed the watch replacement")
+				load, ok := res.getAcquired(key)
+				require.True(t, ok)
+				load.OnReady()
+				synctest.Wait()
+				report, err := f.next(ctx)
+				require.NoError(t, err)
+				if tc.target == up {
+					require.Equal(t, up, report.LocalState)
+					lease, err := views.AcquireLatestUpView(ctx, key.ShardID)
+					require.NoError(t, err)
+					lease.Release()
+				} else {
+					require.Equal(t, ready, report.LocalState)
+				}
+				fresh.Report(report)
+				synctest.Wait()
+				require.Len(t, confirmed, 1)
+				require.NoError(t, <-confirmed)
+			})
+		})
+	}
+}
+
+func TestReplicaFollowerClearsOmittedFence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		views := snview.RecoverPChannelSNQueryViewHandler(ctx, "p", nil, newQueryShutdownTestResMgr(nil), nil)
+		defer views.CloseForHandoff()
+		f := newFollower("p", views, nil)
+		v := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+		require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v}}, true))
+		require.NoError(t, f.apply(ctx, &streamingpb.WALReplicaState{}, true))
+		synctest.Wait()
+		require.Empty(t, f.current)
+		require.False(t, f.resubscribe)
+		_, err := views.AcquireUpViewForPlanning(ctx, time.Time{}, time.Now(), viewKey(v).ShardID, nil, snview.PlanningOptions{})
+		require.Error(t, err)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+	})
 }

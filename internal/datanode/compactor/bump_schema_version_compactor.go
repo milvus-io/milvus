@@ -889,7 +889,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	}
 
 	if writtenRows > 0 {
-		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID())
+		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID(), alloc)
 		if err := indexes.finish(t.ctx, resultSegment, nil); err != nil {
 			return nil, err
 		}
@@ -1162,6 +1162,7 @@ func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int6
 		FieldID: fieldID,
 		Binlogs: []*datapb.Binlog{{
 			LogPath:    absStatsPath,
+			LogSize:    int64(len(bytes)),
 			MemorySize: memorySize,
 		}},
 	}))

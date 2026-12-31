@@ -255,8 +255,8 @@ func (s *Suite) TestSearchCounters() {
 		},
 		{
 			name: "hints",
-			run:  func() { s.searchWith(ctx, withSearchParam(common.HintsKey, "iterative_filter")) },
-			want: map[string]int64{"hints=iterative_filter": 1},
+			run:  func() { s.searchWith(ctx, withSearchParam(common.HintsKey, "in_filter")) },
+			want: map[string]int64{"hints=in_filter": 1},
 		},
 		{
 			name: "an undocumented hint folds into _other",

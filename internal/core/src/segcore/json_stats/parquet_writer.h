@@ -240,6 +240,7 @@ class JsonStatsParquetWriter {
     size_t
     AddCurrentRow();
 
+    // Stored bytes per file, available after a successful Close.
     const std::map<std::string, int64_t>&
     GetPathsToSize() const {
         return path_size_map_;
@@ -261,10 +262,11 @@ class JsonStatsParquetWriter {
         return written_batch_count_;
     }
 
-    void
-    UpdatePathSizeMap(const std::vector<std::shared_ptr<arrow::Array>>& arrays);
-
  private:
+    void
+    AccumulateMemorySize(
+        const std::vector<std::shared_ptr<arrow::Array>>& arrays);
+
     // init info
     std::shared_ptr<arrow::Schema> schema_{nullptr};
 

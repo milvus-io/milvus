@@ -40,6 +40,35 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, "30s", p.NonEquivalentCohortPromoteTimeout.DefaultValue)
 	require.NoError(t, params.Save(p.NonEquivalentCohortPromoteTimeout.Key, "0"))
 	require.Zero(t, p.NonEquivalentCohortPromoteTimeout.GetAsDurationByParse())
+	require.Equal(t, 4.0, p.ReadWaitTimeTickMultiplier.GetAsFloat())
+	require.Equal(t, 10*time.Second, p.ReplicaSyncTimeout.GetAsDurationByParse())
+	require.Equal(t, p.ReplicaSyncTimeout.DefaultValue, yaml.Get(p.ReplicaSyncTimeout.Key))
+	for _, value := range []string{"0", "-1s", "50ms"} {
+		require.NoError(t, params.Save(p.ReplicaSyncTimeout.Key, value))
+		want, err := time.ParseDuration(value)
+		require.NoError(t, err)
+		require.Equal(t, want, p.ReplicaSyncTimeout.GetAsDurationByParse())
+	}
+	require.NoError(t, params.Save(p.ReplicaSyncTimeout.Key, "25"))
+	require.Equal(t, 25*time.Millisecond, p.ReplicaSyncTimeout.GetAsDurationByParse())
+	require.NoError(t, params.Reset(p.ReplicaSyncTimeout.Key))
+	require.Equal(t, 30*time.Second, p.NonEquivalentReplicaSyncTimeout.GetAsDurationByParse())
+	require.Equal(t, p.NonEquivalentReplicaSyncTimeout.DefaultValue, yaml.Get(p.NonEquivalentReplicaSyncTimeout.Key))
+	for _, value := range []string{"0", "-1s", "75ms"} {
+		require.NoError(t, params.Save(p.NonEquivalentReplicaSyncTimeout.Key, value))
+		want, err := time.ParseDuration(value)
+		require.NoError(t, err)
+		require.Equal(t, want, p.NonEquivalentReplicaSyncTimeout.GetAsDurationByParse())
+	}
+	require.NoError(t, params.Save(p.NonEquivalentReplicaSyncTimeout.Key, "45"))
+	require.Equal(t, 45*time.Millisecond, p.NonEquivalentReplicaSyncTimeout.GetAsDurationByParse())
+	require.NoError(t, params.Reset(p.NonEquivalentReplicaSyncTimeout.Key))
+	require.Equal(t, p.ReadWaitTimeTickMultiplier.DefaultValue, yaml.Get(p.ReadWaitTimeTickMultiplier.Key))
+	for value, want := range map[string]float64{"2.5": 2.5, "0": 0, "-1": -1} {
+		require.NoError(t, params.Save("queryView.readWaitTimeTickMultiplier", value))
+		require.Equal(t, want, p.ReadWaitTimeTickMultiplier.GetAsFloat())
+	}
+	require.NoError(t, params.Reset("queryView.readWaitTimeTickMultiplier"))
 	require.Equal(t, HandoffPolicyLinear, p.GetHandoffPolicy())
 	require.Equal(t, 30*time.Second, p.LinearHandoffDuration.GetAsDurationByParse())
 	require.Equal(t, .1, p.LinearHandoffInitialRatio.GetAsFloat())
@@ -61,6 +90,9 @@ func TestQueryViewConfiguration(t *testing.T) {
 	defaults := map[string]string{
 		"nonEquivalentCohortPromoteTimeout":                "30s",
 		"cohortPromoteTimeout":                             "10s",
+		"replicaSyncTimeout":                               "10s",
+		"nonEquivalentReplicaSyncTimeout":                  "30s",
+		"readWaitTimeTickMultiplier":                       "4",
 		"handoffPolicy.mirroringLinear.mirrorDuration":     "30s",
 		"handoffPolicy.mirroringLinear.mirrorRatio":        "0.01",
 		"handoffPolicy.mirroringLinear.linearDuration":     "30s",

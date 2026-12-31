@@ -18,6 +18,7 @@ package elementnullable
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -197,23 +199,18 @@ func (s *ElementNullableSuite) TestArrayTextMatchLifecycle() {
 			}
 			require.ElementsMatch(t, want, got, tc.expr)
 
-			for _, hint := range []string{"", "iterative_filter"} {
-				var params []*commonpb.KeyValuePair
-				if hint != "" {
-					params = append(params, kv(common.HintsKey, hint))
-				}
-				if ignoreGrowing {
-					params = append(params, kv("ignore_growing", "true"))
-				}
-				request := vsSearchRequest(name, "reviews[vec]", tc.expr, true, vsLimit, nil, params...)
-				resp, err := s.Cluster.MilvusClient.Search(ctx, request)
-				require.NoError(t, merr.CheckRPCCall(resp, err), "%s hint=%q", tc.expr, hint)
-				var found []hit
-				for _, h := range vsHits(resp.GetResults()) {
-					found = append(found, hit{h.pk, h.offset})
-				}
-				require.ElementsMatch(t, want, found, "%s hint=%q", tc.expr, hint)
+			var params []*commonpb.KeyValuePair
+			if ignoreGrowing {
+				params = append(params, kv("ignore_growing", "true"))
 			}
+			request := vsSearchRequest(name, "reviews[vec]", tc.expr, true, vsLimit, nil, params...)
+			resp, err := s.Cluster.MilvusClient.Search(ctx, request)
+			require.NoError(t, merr.CheckRPCCall(resp, err), "%s", tc.expr)
+			var found []hit
+			for _, h := range vsHits(resp.GetResults()) {
+				found = append(found, hit{h.pk, h.offset})
+			}
+			require.ElementsMatch(t, want, found, "%s", tc.expr)
 		}
 	}
 	insert([]int64{1, 2, 3},
@@ -266,8 +263,19 @@ func (s *ElementNullableSuite) TestArrayTextMatchLifecycle() {
 			}
 			indexed := typeutil.NewSet[int64]()
 			for _, seg := range segments {
-				stats := seg.GetTextStatsLogs()
-				if len(stats[bodySchema.GetFieldID()].GetFiles()) > 0 {
+				stats := seg.GetTextStatsLogs()[bodySchema.GetFieldID()]
+				if stats == nil {
+					continue
+				}
+				files := stats.GetFiles()
+				if seg.GetManifestPath() != "" {
+					manifestStats, err := packed.GetManifestStats(seg.GetManifestPath(), packed.CreateStorageConfig())
+					if err != nil {
+						continue
+					}
+					files = manifestStats[fmt.Sprintf("text_index.%d", bodySchema.GetFieldID())].Paths
+				}
+				if len(files) > 0 {
 					indexed.Insert(seg.GetID())
 				}
 			}

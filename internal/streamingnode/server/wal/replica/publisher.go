@@ -5,10 +5,12 @@ import (
 	"io"
 	"maps"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -17,6 +19,10 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
+	// Serialize catalog writes without blocking membership or watch updates.
+	// Never wait for commitLock while holding mu.
+	commitLock chan struct{}
+
 	selfReplicaID  int64
 	topology       *streamingpb.WALReplicaTopology
 	members        map[int64]bool
@@ -25,6 +31,7 @@ type Publisher struct {
 	cleanupChanged chan struct{}
 
 	mu            sync.Mutex
+	viewRevision  uint64
 	checkpoint    *streamingpb.WALCheckpoint
 	views         map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
 	subscriptions map[int64]*Subscription
@@ -42,6 +49,7 @@ func WithSelfReplicaID(id int64) PublisherOption {
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption) *Publisher {
 	p := &Publisher{
+		commitLock:     make(chan struct{}, 1),
 		members:        make(map[int64]bool),
 		subscriptions:  make(map[int64]*Subscription),
 		views:          make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
@@ -54,6 +62,14 @@ func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption
 	}
 	p.PublishCheckpoint(checkpoint)
 	return p
+}
+
+// WatchStatus snapshots membership without holding the lock across watch I/O.
+func (s *Subscription) WatchStatus() (active, confirmed bool) {
+	p := s.publisher
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.subscriptions[s.id] == s, p.confirmed
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
@@ -91,6 +107,7 @@ func (p *Publisher) PublishView(view *viewpb.QueryViewOfShard, state viewpb.Quer
 		// definition even when the target state has not changed.
 		p.views[key] = viewWithState(view, state)
 	}
+	p.viewRevision++
 	p.notifyLocked()
 }
 
@@ -103,7 +120,7 @@ func (p *Publisher) Subscribe(id int64) (*Subscription, *streamingpb.WALReplicaS
 		return nil, nil, io.EOF
 	}
 	if old := p.subscriptions[id]; old != nil {
-		close(old.done)
+		p.removeSubscriptionLocked(old)
 	}
 	s := &Subscription{publisher: p, id: id, done: make(chan struct{}), reports: make(map[qviews.QueryViewKey]viewpb.QueryViewState)}
 	p.subscriptions[id] = s
@@ -117,6 +134,7 @@ type Subscription struct {
 	id            int64
 	done          chan struct{}
 	previous      map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
+	viewRevision  uint64
 	checkpoint    *streamingpb.WALCheckpoint
 	floor         uint64
 	floorReported bool
@@ -130,6 +148,10 @@ func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
 		change.Checkpoint = p.checkpoint
 		s.checkpoint = p.checkpoint
 	}
+	if s.previous != nil && s.viewRevision == p.viewRevision {
+		return change
+	}
+	s.viewRevision = p.viewRevision
 	for key, signal := range p.views {
 		if s.previous[key] != signal {
 			change.QueryViews = append(change.QueryViews, signal)
@@ -251,10 +273,14 @@ func (s *Subscription) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.subscriptions[s.id] == s {
-		delete(p.subscriptions, s.id)
-		close(s.done)
+		p.removeSubscriptionLocked(s)
 		p.notifyReportsLocked()
 	}
+}
+
+func (p *Publisher) removeSubscriptionLocked(s *Subscription) {
+	delete(p.subscriptions, s.id)
+	close(s.done)
 }
 
 func (p *Publisher) Close() {
@@ -262,9 +288,8 @@ func (p *Publisher) Close() {
 	defer p.mu.Unlock()
 	p.closed = true
 	for _, s := range p.subscriptions {
-		close(s.done)
+		p.removeSubscriptionLocked(s)
 	}
-	clear(p.subscriptions)
 	p.notifyReportsLocked()
 	clear(p.views)
 	p.checkpoint = nil
@@ -287,8 +312,7 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	}
 	for id, s := range p.subscriptions {
 		if !p.members[id] {
-			delete(p.subscriptions, id)
-			close(s.done)
+			p.removeSubscriptionLocked(s)
 		}
 	}
 	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {
@@ -313,49 +337,92 @@ func (p *Publisher) notifyReportsLocked() {
 	p.reportChanged = make(chan struct{})
 }
 
-// WaitReports waits for acknowledgements on the current streams. Losing a
-// stream withdraws its earlier report until a replacement reports again.
-func (p *Publisher) WaitReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState) error {
-	return p.WithReports(ctx, key, want, nil)
+// WaitReports bounds the time spent collecting acknowledgements for Coord.
+func (p *Publisher) WaitReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, deadline time.Time) error {
+	return p.WithReports(ctx, key, want, deadline, nil)
 }
 
-// WithReports serializes the conditional catalog transaction with changes in
-// membership and reports on the currently connected streams.
-func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, commit func(*streamingpb.WALReplicaTopology) error) error {
+// WithReports can skip lagging reports but a catalog commit always needs a
+// confirmed topology. The catalog compares that snapshot and the writer term.
+func (p *Publisher) WithReports(ctx context.Context, key qviews.QueryViewKey, want viewpb.QueryViewState, deadline time.Time, commit func(*streamingpb.WALReplicaTopology) error) error {
+	var timeout <-chan time.Time
+	if remaining := time.Until(deadline); remaining > 0 {
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	checkReportsLocked := func() (lagging []int64, proceed bool) {
+		expired := timeout == nil || !time.Now().Before(deadline)
+		for id := range p.members {
+			sub := p.subscriptions[id]
+			if sub == nil || !matchesReport(sub.reports[key], want) {
+				lagging = append(lagging, id)
+				if !expired {
+					break
+				}
+			}
+		}
+		ready := p.confirmed && len(lagging) == 0
+		return lagging, ready || (expired && (commit == nil || p.confirmed))
+	}
 	for {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return io.EOF
 		}
-		ready := p.confirmed
-		for id := range p.members {
-			s := p.subscriptions[id]
-			if s == nil {
-				ready = false
-				break
-			}
-			report := s.reports[key]
-			matches := report == want || (want == viewpb.QueryViewState_QueryViewStateDown && report == viewpb.QueryViewState_QueryViewStateDropped) || (want == viewpb.QueryViewState_QueryViewStateReady && report == viewpb.QueryViewState_QueryViewStateUp)
-			if !matches {
-				ready = false
-				break
-			}
-		}
+		lagging, proceed := checkReportsLocked()
 		changed := p.reportChanged
-		if ready {
-			err := ctx.Err()
-			if err == nil && commit != nil {
-				err = commit(p.topology)
+		p.mu.Unlock()
+		if !proceed {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-changed:
+			case <-timeout:
+				timeout = nil
 			}
+			continue
+		}
+
+		var topology *streamingpb.WALReplicaTopology
+		if commit != nil {
+			select {
+			case p.commitLock <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			// A member may have joined or reconnected while this commit queued.
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				<-p.commitLock
+				return io.EOF
+			}
+			lagging, proceed = checkReportsLocked()
+			topology = p.topology
 			p.mu.Unlock()
+			if !proceed {
+				<-p.commitLock
+				continue
+			}
+			defer func() { <-p.commitLock }()
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
+		if len(lagging) > 0 {
+			mlog.RatedWarn(ctx, 1, "WAL replica QueryView sync timed out", mlog.String("view", key.String()), mlog.String("target", want.String()), mlog.Int64s("laggingReplicaIDs", lagging))
 		}
+		if commit == nil {
+			return nil
+		}
+		return commit(topology)
 	}
+}
+
+func matchesReport(report, want viewpb.QueryViewState) bool {
+	return report == want ||
+		(want == viewpb.QueryViewState_QueryViewStateDown && report == viewpb.QueryViewState_QueryViewStateDropped) ||
+		(want == viewpb.QueryViewState_QueryViewStateReady && report == viewpb.QueryViewState_QueryViewStateUp)
 }

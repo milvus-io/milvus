@@ -80,9 +80,11 @@ func TestColumnGroupEntriesProtoEmpty(t *testing.T) {
 func TestStatEntriesProtoRoundTrip(t *testing.T) {
 	entries := []StatEntry{
 		{
-			Key:      "bm25.102",
-			Files:    []string{"stats/bm25/9003", "stats/bm25/9004"},
-			Metadata: map[string]string{"num_rows": "3"},
+			Key:        "bm25.102",
+			FileSize:   4096,
+			MemorySize: 8192,
+			Files:      []string{"stats/bm25/9003", "stats/bm25/9004"},
+			Metadata:   map[string]string{"num_rows": "3"},
 		},
 		{
 			Key:   "bloom_filter.100",
@@ -95,6 +97,8 @@ func TestStatEntriesProtoRoundTrip(t *testing.T) {
 	assert.Equal(t, entries[0].Key, got[0].Key)
 	assert.Equal(t, entries[0].Files, got[0].Files)
 	assert.Equal(t, "3", got[0].Metadata["num_rows"])
+	assert.Equal(t, entries[0].FileSize, got[0].FileSize)
+	assert.Equal(t, entries[0].MemorySize, got[0].MemorySize)
 	assert.Equal(t, entries[1].Key, got[1].Key)
 	assert.Equal(t, entries[1].Files, got[1].Files)
 	assert.Empty(t, got[1].Metadata)

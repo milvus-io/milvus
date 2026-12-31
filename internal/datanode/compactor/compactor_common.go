@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
@@ -93,6 +94,7 @@ type compactionTextIndexes struct {
 	plan                      *datapb.CompactionPlan
 	params                    compaction.Params
 	collectionID, partitionID int64
+	logIDAlloc                allocator.Interface
 	fields                    []*schemapb.FieldSchema
 	reusable                  []*schemapb.FieldSchema
 	columns                   util.SortedTextColumns
@@ -100,13 +102,16 @@ type compactionTextIndexes struct {
 	elapsed                   time.Duration
 }
 
-func newCompactionTextIndexes(cm storage.ChunkManager, plan *datapb.CompactionPlan, params compaction.Params, collectionID, partitionID int64) *compactionTextIndexes {
+// newCompactionTextIndexes takes build IDs from logIDAlloc. It must be the
+// allocator that the plan's writers use, or the two would hand out the same IDs.
+func newCompactionTextIndexes(cm storage.ChunkManager, plan *datapb.CompactionPlan, params compaction.Params, collectionID, partitionID int64, logIDAlloc allocator.Interface) *compactionTextIndexes {
 	indexes := &compactionTextIndexes{
 		cm:           cm,
 		plan:         plan,
 		params:       params,
 		collectionID: collectionID,
 		partitionID:  partitionID,
+		logIDAlloc:   logIDAlloc,
 		fields:       util.TextIndexFields(plan.GetSchema()),
 		reusable:     util.ReusableTextFields(plan.GetSchema()),
 	}
@@ -127,6 +132,11 @@ func (t *compactionTextIndexes) build(ctx context.Context, segment *datapb.Compa
 	if err != nil {
 		return nil, err
 	}
+	// The plan ID is not usable here: one plan can write several segments.
+	buildID, err := t.logIDAlloc.AllocOne()
+	if err != nil {
+		return nil, err
+	}
 	build := util.FieldIndexBuild{
 		IndexSource: util.IndexSource{
 			StorageVersion: segment.GetStorageVersion(),
@@ -140,7 +150,7 @@ func (t *compactionTextIndexes) build(ctx context.Context, segment *datapb.Compa
 		},
 		Schema:         t.plan.GetSchema(),
 		Resources:      t.plan.GetFileResources(),
-		BuildID:        t.plan.GetPlanID(),
+		BuildID:        buildID,
 		Rows:           segment.GetNumOfRows(),
 		ScalarVersion:  t.plan.GetCurrentScalarIndexVersion(),
 		MemoryBytes:    t.params.TaskMemoryBytes,

@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -140,7 +141,12 @@ func (w *walAdaptorImpl) ReadReplica() wal.WAL { return w.readSide }
 
 func (w *walAdaptorImpl) Demote() wal.WAL {
 	reader := w.readSide
+	// Wake tailing immediately; writer draining can take seconds.
+	if reader.replicaScanner != nil {
+		reader.replicaScanner.UnbindWriteAheadBuffer(w.param.WriteAheadBuffer)
+	}
 	w.closeWriter()
+	w.releaseWriter()
 	reader.replicaBuffer.SetCacheEnabled(true)
 	reader.startFollowing()
 	return reader
@@ -148,6 +154,18 @@ func (w *walAdaptorImpl) Demote() wal.WAL {
 
 func (w *walAdaptorImpl) PersistedTimeTick() (uint64, error) {
 	return w.param.WriteAheadBuffer.PersistedTimeTick()
+}
+
+func (w *walAdaptorImpl) TriggerRecoveryBarrier() {
+	resource.Resource().TimeTickInspector().TriggerRecoveryBarrier(w.Channel())
+}
+
+func (w *walAdaptorImpl) ReplicaTimeTick() (uint64, uint64) {
+	return w.param.MVCCManager.GetReplicaTimeTick()
+}
+
+func (w *walAdaptorImpl) MergeShardAccess(id qviews.ShardID, count uint64) {
+	w.readSide.readViews.MergeShardAccess(id, count)
 }
 
 // ReplicaPublisher exposes writer signals only on the read-write adaptor.
@@ -545,8 +563,11 @@ func (w *walAdaptorImpl) Close() {
 	if w.readSide != nil {
 		w.readSide.Close()
 	}
+	w.releaseWriter()
 }
 
+// closeWriter drains writer operations and stops recovery and interceptors before
+// full retirement may hand off query views and stop the shared replica reader.
 func (w *walAdaptorImpl) closeWriter() {
 	w.cancelWriter()
 	if w.replicaViews != nil {
@@ -597,7 +618,11 @@ func (w *walAdaptorImpl) closeWriter() {
 
 	w.Logger().Info(context.TODO(), "wal close done, close interceptors...")
 	w.interceptorBuildResult.Close()
+}
 
+// releaseWriter runs after the replica reader has either detached (Demote) or
+// closed (Close), so closing WAB cannot start a reader during full retirement.
+func (w *walAdaptorImpl) releaseWriter() {
 	w.Logger().Info(context.TODO(), "close the write ahead buffer...")
 	w.param.WriteAheadBuffer.Close()
 

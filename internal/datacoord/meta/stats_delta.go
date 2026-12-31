@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -31,7 +32,7 @@ import (
 // addStatsDelta applies an in-place rewrite. File aggregates are additive, and
 // deprecated FieldLogicalSizes are always cleared.
 func addStatsDelta(ctx context.Context, segment *SegmentInfo, result *datapb.CompactionSegment) *datapb.Statistics {
-	out := addFileStatsDelta(ctx, segment.GetID(), segment.GetStats(), materializationDelta(result))
+	out := addFileStatsDelta(ctx, segment.GetID(), segment.GetNumOfRows() > 0 || len(segment.GetBinlogs()) > 0, segment.GetStats(), materializationDelta(segment.GetStats(), result))
 	if out != nil {
 		out.FieldLogicalSizes = nil //nolint:staticcheck // clear deprecated field
 	}
@@ -55,7 +56,7 @@ func addStatsDelta(ctx context.Context, segment *SegmentInfo, result *datapb.Com
 // add columns, so every field is expected to be non-negative. Each result is
 // clamped at zero anyway: nothing emits a negative increment today, and the
 // clamp keeps a future producer that does from silently corrupting Stats.
-func addFileStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb.Statistics) *datapb.Statistics {
+func addFileStatsDelta(ctx context.Context, segmentID int64, baseHasPreexistingData bool, base, delta *datapb.Statistics) *datapb.Statistics {
 	if delta == nil {
 		// Still hand back an independent copy: the caller may freely mutate
 		// the result, and that must never reach back into the segment's
@@ -77,10 +78,19 @@ func addFileStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb
 	out.StatsBinlogSize = clampStatsField(ctx, segmentID, "stats_binlog_size",
 		out.StatsBinlogSize+delta.GetStatsBinlogSize())
 
+	baseHasData := base == nil || baseHasPreexistingData || base.GetInsertBinlogCount() > 0 || base.GetInsertBinlogSize() > 0 ||
+		len(base.GetLoadResource().GetColumnGroups()) > 0 || len(base.GetNullCounts()) > 0
+	deltaHasData := delta.GetInsertBinlogCount() > 0 || delta.GetInsertBinlogSize() > 0 ||
+		len(delta.GetLoadResource().GetColumnGroups()) > 0
+	baseHasFormats := len(out.Formats) > 0
+	deltaHasFormats := len(delta.GetFormats()) > 0
 	out.Formats = append(out.Formats, delta.GetFormats()...)
+	if len(out.Formats) > 0 && ((baseHasData && !baseHasFormats) || (deltaHasData && !deltaHasFormats)) {
+		out.Formats = append(out.Formats, storage.FormatUnknown)
+	}
 	slices.Sort(out.Formats)
 	out.Formats = slices.Compact(out.Formats)
-	if delta.GetInsertBinlogCount() > 0 {
+	if delta.GetInsertBinlogCount() > 0 || len(delta.GetLoadResource().GetColumnGroups()) > 0 {
 		out.LoadResource = appendMaterializedGroups(out.GetLoadResource(), delta.GetLoadResource())
 	}
 
@@ -114,18 +124,105 @@ func addFileStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb
 }
 
 // Older compactors report per-group sizes and formats through InsertLogs.
-func materializationDelta(result *datapb.CompactionSegment) *datapb.Statistics {
+// Legacy v3.0.0 DataNodes may also omit Stats entirely (result.GetStats() == nil)
+// on BumpSchemaVersionCompaction while returning InsertLogs that echo existing
+// groups alongside newly materialized groups. Filter out already-covered groups
+// against base.LoadResource so retries/echoes never double-count while new
+// column groups and formats are still merged into segment.Stats before V3
+// metacache normalization clears runtime Binlogs.
+func materializationDelta(base *datapb.Statistics, result *datapb.CompactionSegment) *datapb.Statistics {
 	delta := result.GetStats()
-	if delta == nil || delta.GetLoadResource() != nil || len(result.GetInsertLogs()) == 0 {
-		return delta
+	if delta != nil {
+		if delta.GetLoadResource() != nil || len(result.GetInsertLogs()) == 0 {
+			return delta
+		}
+		out := copyStatistics(delta)
+		fromLogs := storage.BuildStatsFromFieldBinlogs(result.GetInsertLogs(), nil, nil, nil)
+		out.LoadResource = fromLogs.GetLoadResource()
+		if len(out.Formats) == 0 {
+			out.Formats = fromLogs.GetFormats()
+		}
+		return out
 	}
-	out := copyStatistics(delta)
-	fromLogs := storage.BuildStatsFromFieldBinlogs(result.GetInsertLogs(), nil, nil, nil)
-	out.LoadResource = fromLogs.GetLoadResource()
-	if len(out.Formats) == 0 {
-		out.Formats = fromLogs.GetFormats()
+	if base == nil || len(result.GetInsertLogs()) == 0 {
+		return nil
 	}
-	return out
+	existingFields := make(map[int64]struct{})
+	for _, group := range base.GetLoadResource().GetColumnGroups() {
+		fields := group.GetFieldIds()
+		if len(fields) == 0 {
+			existingFields[group.GetGroupId()] = struct{}{}
+			continue
+		}
+		for _, fid := range fields {
+			existingFields[fid] = struct{}{}
+		}
+	}
+	if len(existingFields) == 0 {
+		// Base has no LoadResource groups, so echoed vs newly added groups cannot
+		// be separated safely for byte/count addition. Propagate any observed
+		// formats alongside FormatUnknown when format tracking is active so
+		// format compaction is never suppressed.
+		fromLogs := storage.BuildStatsFromFieldBinlogs(result.GetInsertLogs(), nil, nil, nil)
+		if len(base.GetFormats()) == 0 && len(fromLogs.GetFormats()) == 0 {
+			return nil
+		}
+		formats := append(slices.Clone(fromLogs.GetFormats()), storage.FormatUnknown)
+		return &datapb.Statistics{Formats: formats}
+	}
+	var newGroups []*datapb.FieldBinlog
+	hasPartialOverlap := false
+	hasEmptyFormatNewGroup := false
+	for _, fb := range result.GetInsertLogs() {
+		if fb == nil {
+			continue
+		}
+		fields := fb.GetChildFields()
+		if len(fields) == 0 {
+			fields = []int64{fb.GetFieldID()}
+		}
+		covered := 0
+		for _, fid := range fields {
+			if _, ok := existingFields[fid]; ok {
+				covered++
+			}
+		}
+		switch {
+		case covered == len(fields):
+			// Echoed pre-existing column group: exclude to avoid double-counting.
+			continue
+		case covered == 0:
+			newGroups = append(newGroups, fb)
+			if fmt := strings.TrimSpace(fb.GetFormat()); fmt == "" || fmt == storage.FormatUnknown {
+				hasEmptyFormatNewGroup = true
+			}
+		default:
+			hasPartialOverlap = true
+		}
+	}
+	if hasPartialOverlap {
+		// Cannot add sizes without risking double-counting; mark formats unknown
+		// and invalidate LoadResource if any format tracking is present.
+		out := &datapb.Statistics{}
+		if len(base.GetFormats()) > 0 || storage.BinlogsHaveAnyFormat(result.GetInsertLogs()) {
+			fromLogs := storage.BuildStatsFromFieldBinlogs(result.GetInsertLogs(), nil, nil, nil)
+			out.Formats = append(slices.Clone(fromLogs.GetFormats()), storage.FormatUnknown)
+		}
+		// Trigger LoadResource invalidation in addFileStatsDelta via a sentinel
+		// empty-LoadResource delta only if no safe layout can be kept.
+		if len(out.Formats) == 0 {
+			return nil
+		}
+		return out
+	}
+	if len(newGroups) == 0 {
+		return nil
+	}
+	fromNew := storage.BuildStatsFromFieldBinlogs(newGroups, nil, nil, nil)
+	if hasEmptyFormatNewGroup && (len(fromNew.Formats) > 0 || len(base.GetFormats()) > 0) {
+		fromNew.Formats = append(fromNew.Formats, storage.FormatUnknown)
+	}
+	return fromNew
 }
 
 // A materialization adds whole groups to an existing segment. A partial

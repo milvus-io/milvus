@@ -54,7 +54,6 @@ set(MILVUS_TEST_FILES
         test_expr_materialized_view.cpp
         test_float16.cpp
         test_search_group_by.cpp
-        test_iterative_filter.cpp
         test_integer_overflow.cpp
         test_query.cpp
         test_scorer.cpp

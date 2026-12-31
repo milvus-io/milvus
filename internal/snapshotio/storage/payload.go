@@ -30,7 +30,8 @@ import (
 )
 
 // PrepareSnapshotPayload freezes snapshot metadata and Avro manifests without
-// performing object-storage I/O or changing the caller's snapshot.
+// writing to object storage or changing the caller's snapshot. Normalized V3
+// inline stats are verified against their pinned native manifests before inlining.
 func (w *SnapshotWriter) PrepareSnapshotPayload(
 	ctx context.Context,
 	snapshot *SnapshotData,
@@ -93,6 +94,36 @@ func (w *SnapshotWriter) PrepareSnapshotPayload(
 		IndexFilesFromManifest: snapshot.IndexFilesFromManifest,
 	}
 
+	// Reject snapshots whose static lower-bound size already exceeds maxBytes
+	// before performing any manifest verification I/O.
+	minEstimatedBytes := int64(len(segmentIDs) + len(buildIDs))
+	for _, segment := range snapshot.Segments {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if segment.GetManifestPath() != "" {
+			minEstimatedBytes += int64(len(segment.GetManifestPath())) + 16
+			if inline && snapshotio.CanInlineV3Segment(segment) {
+				indexCount := int64(len(segment.GetTextIndexFiles()) + len(segment.GetJsonKeyIndexFiles()))
+				if indexCount > maxBytes || minEstimatedBytes+indexCount*16 > maxBytes {
+					return nil, false, nil
+				}
+				minEstimatedBytes += indexCount * 16
+				continue
+			}
+		}
+		manifestPath := GetSegmentManifestPath(manifestDir, segment.GetSegmentId())
+		minEstimatedBytes += int64(len(manifestPath)) + 4
+		if minEstimatedBytes > maxBytes {
+			return nil, false, nil
+		}
+	}
+
+	verifyCache, err := w.prefetchInlineV3NormalizedStats(ctx, snapshot.Segments, inline)
+	if err != nil {
+		return nil, false, err
+	}
+
 	var artifacts []*datapb.SegmentDescription
 	estimatedBytes := int64(len(segmentIDs) + len(buildIDs))
 	for _, segment := range snapshot.Segments {
@@ -108,9 +139,11 @@ func (w *SnapshotWriter) PrepareSnapshotPayload(
 				if indexCount > maxBytes || estimatedBytes+indexCount*16 > maxBytes {
 					return nil, false, nil
 				}
-				estimatedBytes += indexCount * 16
-				mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
-				continue
+				if checkInlineV3NormalizedStats(ctx, segment, verifyCache) {
+					estimatedBytes += indexCount * 16
+					mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
+					continue
+				}
 			}
 		}
 		manifestPath := GetSegmentManifestPath(manifestDir, segment.GetSegmentId())
@@ -160,6 +193,9 @@ func (w *SnapshotWriter) PrepareSnapshotPayload(
 	}
 	if int64(proto.Size(base)) > maxBytes {
 		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	return base, true, nil
 }

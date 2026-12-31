@@ -353,11 +353,13 @@ type LocalSegment struct {
 	csegment segcore.CSegment
 
 	// cached results, to avoid too many CGO calls
-	memSize         *atomic.Int64
-	binlogSize      *atomic.Int64
-	relatedDataSize *atomic.Int64
-	rowNum          *atomic.Int64
-	insertCount     *atomic.Int64
+	memSize            *atomic.Int64
+	binlogSize         *atomic.Int64
+	binlogSizeMu       sync.Mutex
+	binlogSizeReleased bool
+	relatedDataSize    *atomic.Int64
+	rowNum             *atomic.Int64
+	insertCount        *atomic.Int64
 
 	deltaMut           sync.Mutex
 	lastDeltaTimestamp *atomic.Uint64
@@ -1158,14 +1160,48 @@ func (s *LocalSegment) Release(ctx context.Context, opts ...releaseOption) {
 	// Refund PK candidate resource
 	s.Refund()
 
-	binlogSize := s.binlogSize.Load()
-	if binlogSize > 0 {
-		// no concurrent change to s.binlogSize, so the subtraction is safe
-		s.manager.SubLoadedBinlogSize(binlogSize)
-		s.binlogSize.Store(0)
-	}
+	s.releaseLoadedBinlogSize()
 
 	log.Info(ctx, "delete segment from memory")
+}
+
+// updateLoadedBinlogSize adjusts the segment's single LoadedBinlogSize ledger
+// entry by delta under binlogSizeMu so AdoptReadState and Release cannot race
+// into leaking or double-subtracting bytes.
+func (s *LocalSegment) updateLoadedBinlogSize(newSize int64) {
+	if newSize < 0 {
+		newSize = 0
+	}
+	s.binlogSizeMu.Lock()
+	defer s.binlogSizeMu.Unlock()
+	if s.binlogSizeReleased {
+		return
+	}
+	if s.binlogSize == nil {
+		s.binlogSize = atomic.NewInt64(0)
+	}
+	oldSize := s.binlogSize.Swap(newSize)
+	if s.manager == nil {
+		return
+	}
+	if delta := newSize - oldSize; delta > 0 {
+		s.manager.AddLoadedBinlogSize(delta)
+	} else if delta < 0 {
+		s.manager.SubLoadedBinlogSize(-delta)
+	}
+}
+
+func (s *LocalSegment) releaseLoadedBinlogSize() {
+	s.binlogSizeMu.Lock()
+	defer s.binlogSizeMu.Unlock()
+	s.binlogSizeReleased = true
+	if s.binlogSize == nil {
+		return
+	}
+	binlogSize := s.binlogSize.Swap(0)
+	if binlogSize > 0 && s.manager != nil {
+		s.manager.SubLoadedBinlogSize(binlogSize)
+	}
 }
 
 // ReleaseSegmentData releases the segment data.

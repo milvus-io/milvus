@@ -48,7 +48,7 @@ func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 			req.ShardId = &viewpb.ShardID{Vchannel: "p_1v0", ReplicaId: 3}
 			req.BypassHandoff = bypass
 			unavailable := viewerror.NewViewNotFound("not ready")
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, shard qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _, _ time.Time, shard qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				require.Equal(t, qviews.FromProtoShardID(req.ShardId), shard)
 				if req.GetStatisticsRequest() != nil {
 					require.Nil(t, schema)
@@ -227,7 +227,7 @@ func patchQueryReadRuntime(t *testing.T) *mockey.Mocker {
 	t.Cleanup(func() { patch.UnPatch() })
 	optimizer := mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build()
 	t.Cleanup(func() { optimizer.UnPatch() })
-	wait := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).Return(nil).Build()
+	wait := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).Return(nil).Build()
 	t.Cleanup(func() { wait.UnPatch() })
 	return wait
 }
@@ -236,7 +236,7 @@ func TestQueryPlanWaitsForFixedMVCCBeforePlanning(t *testing.T) {
 	wait := patchQueryReadRuntime(t)
 	wait.UnPatch()
 	calls := 0
-	waiting := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, ctx context.Context, growing, transform uint64) error {
+	waiting := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, _ context.Context, _ time.Time, growing, transform uint64) error {
 		calls++
 		require.EqualValues(t, 123, growing)
 		require.EqualValues(t, 122, transform)
@@ -671,7 +671,7 @@ func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 			} else {
 				req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: tc.search}
 			}
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _, _ time.Time, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				require.Equal(t, tc.bypass, opts.BypassHandoff)
 				return nil, context.Canceled
 			}).Build()
@@ -718,7 +718,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			case "incompatible collection":
 				b.Meta.CollectionId = 2
 			}
-			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _, _ time.Time, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				require.Equal(t, op == "sealed", opts.BypassHandoff)
 				require.Equal(t, op == "primary only", opts.PrimaryOnly)
 				if !opts.BypassHandoff && !opts.PrimaryOnly {
@@ -729,7 +729,7 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			}).Build()
 			defer patch.UnPatch()
 			calls := 0
-			visibility := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, planCtx context.Context, growing, transforming uint64) error {
+			visibility := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).To(func(_ *queryresource.QueryRuntime, planCtx context.Context, _ time.Time, growing, transforming uint64) error {
 				calls++
 				require.EqualValues(t, 42, growing)
 				require.EqualValues(t, 41, transforming)
@@ -862,7 +862,7 @@ func TestQueryPlanFilteredSearchPopulatesOptimizeInfoWhenAutoFilterEnabled(t *te
 	runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
 	defer mockey.Mock((*vchannel.PChannelRecoveryManager).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
 	defer mockey.Mock((*queryresource.ReadRuntime).GlobalOptimizer).Return(optimizer.NewNoopGlobalOptimizer()).Build().UnPatch()
-	defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisibleUntil).Return(nil).Build().UnPatch()
 	hints := mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).To(func(_ *queryresource.ReadRuntime, fieldID int64, count uint32, rowCounts []int64) (*viewpb.SearchOptimizationInfo, error) {
 		return &viewpb.SearchOptimizationInfo{
 			SealedSegmentCount:     count,

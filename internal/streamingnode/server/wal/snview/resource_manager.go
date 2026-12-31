@@ -2,6 +2,7 @@ package snview
 
 import (
 	"context"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -83,7 +84,7 @@ type QueryRuntimeProvider interface {
 
 type QueryRuntime interface {
 	ResolvePartitions(loadInfoVersion uint64, requested []int64) ([]int64, error)
-	WaitMVCCVisible(ctx context.Context, growingTimetick uint64, transformingTimetick uint64) error
+	WaitMVCCVisibleUntil(ctx context.Context, waitDeadline time.Time, growingTimetick uint64, transformingTimetick uint64) error
 	AcquireGrowingSegmentHandles(ctx context.Context, dataVersion qviews.DataVersion, partitionIDs []int64) ([]GrowingSegmentHandle, error)
 }
 

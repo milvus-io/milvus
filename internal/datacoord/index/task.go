@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -727,6 +728,16 @@ func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, s
 	if err == nil {
 		return vectorArrayElementCountEstimate{vectorCount: count}, nil
 	}
+	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != "" {
+		// When V3 runtime Binlogs are absent (cleared post-publish or after restart),
+		// use the exact valid element count recorded in Statistics (preserving 0).
+		// When ValidElementCounts is also absent (e.g., legacy or snapshot-restored
+		// segments whose ColumnGroup MemorySize may reflect compressed bytes), fall
+		// through to manifestBacked rather than risking a false under-estimate.
+		if cnt, ok := segment.GetStats().GetValidElementCounts()[field.GetFieldID()]; ok && cnt >= 0 {
+			return vectorArrayElementCountEstimate{vectorCount: cnt}, nil
+		}
+	}
 	if isMissingVectorArrayFieldOnStaleSchema(err, segment, schema, field) {
 		// An added sub-field has no binlog in an older segment even when its
 		// parent struct is non-nullable. It contributes zero indexed vectors.
@@ -794,6 +805,12 @@ func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentIn
 	if typeutil.IsExternalCollection(schema) {
 		return false
 	}
+	// Once V3 runtime Binlogs are cleared, an existing VectorArray field still
+	// leaves its presence in Stats.NullCounts or Stats.LoadResource.ColumnGroups.
+	// Do not misclassify an existing column as missing after an unrelated schema bump.
+	if segmentHasPersistedFieldMetadata(segment, field.GetFieldID()) {
+		return false
+	}
 	for _, structField := range schema.GetStructArrayFields() {
 		for _, subField := range structField.GetFields() {
 			if subField.GetFieldID() == field.GetFieldID() {
@@ -807,6 +824,31 @@ func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentIn
 		}
 	}
 	return field.GetNullable()
+}
+
+func segmentHasPersistedFieldMetadata(segment *datapb.SegmentInfo, fieldID int64) bool {
+	stats := segment.GetStats()
+	if stats == nil {
+		return false
+	}
+	if _, ok := stats.GetNullCounts()[fieldID]; ok {
+		return true
+	}
+	if _, ok := stats.GetValidElementCounts()[fieldID]; ok {
+		return true
+	}
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		if len(group.GetFieldIds()) == 0 {
+			if group.GetGroupId() == fieldID {
+				return true
+			}
+			continue
+		}
+		if slices.Contains(group.GetFieldIds(), fieldID) {
+			return true
+		}
+	}
+	return false
 }
 
 func fieldBinlogContainsField(fieldBinlog *datapb.FieldBinlog, fieldID int64) bool {
@@ -949,6 +991,27 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
+	insertLogs := segment.GetBinlogs()
+	if len(insertLogs) == 0 && field.GetDataType() == schemapb.DataType_ArrayOfVector {
+		if committed, err := meta.HasCommittedManifest(segment); err != nil {
+			log.Warn(ctx, "failed to check committed manifest for array of vector insert logs", mlog.Err(err))
+		} else if committed {
+			// Rolling-upgrade compatibility: an older DataNode computes ArrayOfVector
+			// DISKANN budgets solely from InsertLogs. For a committed V3 segment whose
+			// in-memory Binlogs are empty, carry a size-only entry (without a fake
+			// LogPath); C++ reads exclusively from Manifest when Manifest is non-empty.
+			syntheticSize := readBasis
+			if syntheticSize <= 0 {
+				syntheticSize = fieldSize
+			}
+			if syntheticSize > 0 {
+				insertLogs = []*datapb.FieldBinlog{{
+					FieldID: fieldID,
+					Binlogs: []*datapb.Binlog{{MemorySize: syntheticSize}},
+				}}
+			}
+		}
+	}
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -976,7 +1039,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		StorageVersion:            segment.GetStorageVersion(),
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
-		InsertLogs:                segment.GetBinlogs(),
+		InsertLogs:                insertLogs,
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),

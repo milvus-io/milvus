@@ -5,13 +5,16 @@ package growingruntime
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestRuntimeWaitMVCCVisibleBlocksUntilBothFrontiersReachTarget(t *testing.T) {
@@ -31,6 +34,74 @@ func TestRuntimeWaitMVCCVisibleBlocksUntilBothFrontiersReachTarget(t *testing.T)
 
 	runtime.markTransformTimeTick(10)
 	require.NoError(t, <-done)
+}
+
+func TestRuntimeWaitMVCCVisibleLocalDeadline(t *testing.T) {
+	r := newRuntime()
+	expired := time.Now()
+	expiredCaller, cancel := context.WithDeadline(t.Context(), expired)
+	defer cancel()
+	r.markTimeTicks(20, 9)
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10), context.DeadlineExceeded)
+	r.markTimeTicks(20, 10)
+	require.NoError(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10))
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(t.Context(), expired, 21, 10), context.DeadlineExceeded)
+
+	caller, stop := context.WithCancel(t.Context())
+	wait := time.Now().Add(time.Minute)
+	stop()
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(caller, wait, 20, 10), context.Canceled)
+	require.ErrorIs(t, r.WaitMVCCVisibleUntil(caller, expired, 20, 10), context.Canceled)
+	require.ErrorIs(t, r.WaitMVCCVisible(expiredCaller, 20, 10), context.DeadlineExceeded)
+	r.Close()
+	require.True(t, viewerror.AsViewError(r.WaitMVCCVisibleUntil(t.Context(), expired, 20, 10)).IsViewInvalidated())
+}
+
+func TestRuntimeWaitMVCCVisibleProbeAllocations(t *testing.T) {
+	r := newRuntime()
+	defer r.Close()
+	r.markTimeTicks(20, 10)
+	ctx := t.Context()
+	for _, deadline := range []time.Time{{}, time.Now(), time.Now().Add(time.Minute)} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := r.WaitMVCCVisibleUntil(ctx, deadline, 20, 10); err != nil {
+				t.Fatal(err)
+			}
+		})
+		require.Zero(t, allocs)
+	}
+}
+
+func TestRuntimeWaitMVCCVisibleLocalDeadlineRace(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		target  uint64
+		waitErr error
+	}{
+		{"growing", 20, context.DeadlineExceeded},
+		{"transform", 10, context.DeadlineExceeded},
+		{"after both waits", 10, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newRuntime()
+				deadline := time.Now().Add(time.Second)
+				// Arrange both possible select outcomes when progress and the
+				// local deadline arrive together, after the initial context check.
+				defer mockey.Mock((*syncutil.WatermarkNotifier).Wait).To(func(ctx context.Context, target uint64) (uint64, error) {
+					if target == tc.target {
+						<-ctx.Done()
+						r.markTimeTicks(20, 10)
+						return target, tc.waitErr
+					}
+					r.markGrowingTimeTick(target)
+					return target, nil
+				}).Build().UnPatch()
+				require.NoError(t, r.WaitMVCCVisibleUntil(t.Context(), deadline, 20, 10))
+				require.Equal(t, deadline, time.Now())
+			})
+		})
+	}
 }
 
 func TestRuntimeCloseInvalidatesWaitingQueries(t *testing.T) {

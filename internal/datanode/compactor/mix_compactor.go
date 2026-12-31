@@ -205,6 +205,7 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 
 func (t *mixCompactionTask) mergeSplit(
 	ctx context.Context,
+	logIDAlloc allocator.Interface,
 ) ([]*datapb.CompactionSegment, error) {
 	_ = t.tr.RecordSpan()
 
@@ -216,7 +217,6 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 
 	segIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedSegmentIDs().GetBegin(), t.plan.GetPreAllocatedSegmentIDs().GetEnd())
-	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
 	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
 
 	writerSchema := t.plan.GetSchema()
@@ -518,10 +518,11 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 
 	var res []*datapb.CompactionSegment
 	var err error
-	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
+	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID, logIDAlloc)
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
-		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes)
+		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes, logIDAlloc)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -534,7 +535,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			return nil, err
 		}
 	} else {
-		res, err = t.mergeSplit(ctxTimeout)
+		res, err = t.mergeSplit(ctxTimeout, logIDAlloc)
 		if err != nil {
 			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
 			return nil, err

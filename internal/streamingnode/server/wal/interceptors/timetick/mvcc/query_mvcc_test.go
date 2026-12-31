@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -36,7 +37,7 @@ func TestUpsertPublishesGrowingAndTransformTogether(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 20, upsert)
 	actual, ready := cm.Snapshot("v", 20)
 	require.True(t, ready)
-	require.Equal(t, QueryVChannelMVCC{20, 20}, actual)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 20, TransformingTimetick: 20}, actual)
 }
 
 func publishQueryTestPrefix(t *testing.T, cm *QueryMVCCManager, through uint64, msgs ...message.MutableMessage) {
@@ -58,7 +59,7 @@ func TestQueryMVCCPublishesOneCompletePrefix(t *testing.T) {
 	require.EqualValues(t, 200, minimum)
 	old, ready := cm.Snapshot("v", minimum)
 	require.False(t, ready)
-	require.Equal(t, QueryVChannelMVCC{100, 100}, old)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 100, TransformingTimetick: 100}, old)
 	weak, ready := cm.Snapshot("v", cm.Minimum("v", false))
 	require.True(t, ready)
 	require.Equal(t, old, weak)
@@ -67,7 +68,7 @@ func TestQueryMVCCPublishesOneCompletePrefix(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 200, deletion, insert)
 	snapshot, err := cm.WaitSnapshot(t.Context(), "v", minimum)
 	require.NoError(t, err)
-	require.Equal(t, QueryVChannelMVCC{200, 150}, snapshot)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 200, TransformingTimetick: 150}, snapshot)
 	// ACK publication ran before the delayed append callbacks. They cannot
 	// regress the complete pair or replace a newer pending lower bound.
 	cm.ObserveAppend(deletion)
@@ -76,7 +77,7 @@ func TestQueryMVCCPublishesOneCompletePrefix(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 300, later)
 	snapshot, ready = cm.Snapshot("v", 300)
 	require.True(t, ready)
-	require.Equal(t, QueryVChannelMVCC{250, 150}, snapshot)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 250, TransformingTimetick: 150}, snapshot)
 	require.Empty(t, cm.pending)
 }
 
@@ -105,7 +106,7 @@ func TestQueryMVCCPublicationOwnsCreateAndDrop(t *testing.T) {
 			cm.Publish(nil, 50, []string{"v", "unknown", "live"})
 			_, err := cm.WaitSnapshot(t.Context(), "v", 40)
 			require.ErrorIs(t, err, merr.ErrChannelNotFound)
-			require.Equal(t, map[string]QueryVChannelMVCC{"live": {50, 50}}, cm.frontiers)
+			require.Equal(t, map[string]QueryVChannelMVCC{"live": {GrowingTimetick: 50, TransformingTimetick: 50}}, cm.frontiers)
 			// Internal messages after Drop cannot recreate membership either.
 			late := createQueryTestMessage(t, 60, "v", message.MessageTypeFlush, false, true)
 			cm.ObserveAppend(late)
@@ -127,7 +128,7 @@ func TestQueryMVCCCreatePublishedBeforeCallback(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 30, insert)
 	current, ready := cm.Snapshot("v", 30)
 	require.True(t, ready)
-	require.Equal(t, QueryVChannelMVCC{30, 20}, current)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 30, TransformingTimetick: 20}, current)
 }
 
 func TestQueryMVCCRestoreCreatesChannelAtPublishedPrefix(t *testing.T) {
@@ -139,13 +140,13 @@ func TestQueryMVCCRestoreCreatesChannelAtPublishedPrefix(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 20, restore)
 	current, err := cm.WaitSnapshot(t.Context(), "restored", 20)
 	require.NoError(t, err)
-	require.Equal(t, QueryVChannelMVCC{20, 20}, current)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 20, TransformingTimetick: 20}, current)
 	insert := createQueryTestMessage(t, 30, "restored", message.MessageTypeInsert, false, true)
 	publishQueryTestPrefix(t, cm, 30, insert)
 	cm.ObserveAppend(restore)
 	current, err = cm.WaitSnapshot(t.Context(), "restored", 30)
 	require.NoError(t, err)
-	require.Equal(t, QueryVChannelMVCC{30, 20}, current)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 30, TransformingTimetick: 20}, current)
 }
 
 func TestQueryMVCCMessageProjection(t *testing.T) {
@@ -159,12 +160,12 @@ func TestQueryMVCCMessageProjection(t *testing.T) {
 			publishQueryTestPrefix(t, cm, 200, msg)
 			got, ready := cm.Snapshot("v", 200)
 			require.True(t, ready)
-			expected := QueryVChannelMVCC{100, 150}
+			expected := QueryVChannelMVCC{GrowingTimetick: 100, TransformingTimetick: 150}
 			if kind == message.MessageTypeInsert {
-				expected = QueryVChannelMVCC{150, 100}
+				expected = QueryVChannelMVCC{GrowingTimetick: 150, TransformingTimetick: 100}
 			}
 			if kind == message.MessageTypeDelete || kind == message.MessageTypeCommitTxn || kind == message.MessageTypeRestoreSnapshot {
-				expected = QueryVChannelMVCC{150, 150}
+				expected = QueryVChannelMVCC{GrowingTimetick: 150, TransformingTimetick: 150}
 			}
 			require.Equal(t, expected, got)
 		})
@@ -180,14 +181,14 @@ func TestQueryMVCCUncommittedAndGlobalPublication(t *testing.T) {
 	require.EqualValues(t, 100, cm.Minimum("v", true))
 	publishQueryTestPrefix(t, cm, 160, body)
 	current, _ := cm.Snapshot("v", 160)
-	require.Equal(t, QueryVChannelMVCC{100, 100}, current)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 100, TransformingTimetick: 100}, current)
 	global := createQueryTestMessage(t, 200, "", message.MessageTypeFlushAll, false, true)
 	cm.ObserveAppend(global)
 	require.EqualValues(t, 200, cm.Minimum("other", true))
 	publishQueryTestPrefix(t, cm, 200, global)
 	for _, channel := range []string{"v", "other"} {
 		got, _ := cm.Snapshot(channel, 200)
-		require.Equal(t, QueryVChannelMVCC{100, 200}, got)
+		require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 100, TransformingTimetick: 200}, got)
 	}
 	require.Zero(t, cm.pendingAll)
 }
@@ -207,13 +208,13 @@ func TestQueryMVCCWaitAndRecovery(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 200, create)
 	got, err := cm.WaitSnapshot(t.Context(), "new", 200)
 	require.NoError(t, err)
-	require.Equal(t, QueryVChannelMVCC{200, 200}, got)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 200, TransformingTimetick: 200}, got)
 	// A recovered owner uses only live channels at its own complete opening fence.
 	replacement := NewQueryMVCCManager(300)
 	replacement.ApplyRecoveryBarrier("new", 300)
 	got, err = replacement.WaitSnapshot(t.Context(), "new", replacement.Minimum("new", true))
 	require.NoError(t, err)
-	require.Equal(t, QueryVChannelMVCC{300, 300}, got)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 300, TransformingTimetick: 300}, got)
 	_, err = replacement.WaitSnapshot(t.Context(), "v", 300)
 	require.ErrorIs(t, err, merr.ErrChannelNotFound)
 }
@@ -239,9 +240,9 @@ func TestQueryMVCCSnapshotAtRequiresCompletePrefix(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 250, deletion, insert)
 	got, ready := cm.SnapshotAt("v", 175)
 	require.True(t, ready)
-	require.Equal(t, QueryVChannelMVCC{175, 150}, got)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 175, TransformingTimetick: 150}, got)
 	original, _ := cm.Snapshot("v", 250)
-	require.Equal(t, QueryVChannelMVCC{200, 150}, original, "clipping must not mutate published frontiers")
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 200, TransformingTimetick: 150}, original, "clipping must not mutate published frontiers")
 	_, ready = cm.SnapshotAt("v", 251)
 	require.False(t, ready)
 	got, ready = cm.SnapshotAt("absent", 175)
@@ -340,7 +341,7 @@ func TestPureUpsertPublishesOnlyGrowing(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 20, msg)
 	actual, ready := cm.Snapshot("v", 20)
 	require.True(t, ready)
-	require.Equal(t, QueryVChannelMVCC{20, 10}, actual)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 20, TransformingTimetick: 10}, actual)
 }
 
 func TestWaitSnapshotTargetedPublication(t *testing.T) {
@@ -384,5 +385,22 @@ func TestUpdatePublishesTransformAtCommittedPrefix(t *testing.T) {
 	publishQueryTestPrefix(t, cm, 20, update)
 	actual, ready := cm.Snapshot("v", 20)
 	require.True(t, ready)
-	require.Equal(t, QueryVChannelMVCC{20, 20}, actual)
+	require.Equal(t, QueryVChannelMVCC{GrowingTimetick: 20, TransformingTimetick: 20}, actual)
+}
+
+func TestWriterAndReplicaQueryFrontiers(t *testing.T) {
+	writer := NewQueryMVCCManager(0)
+	reader := replica.NewBuffer(0)
+	defer reader.Close()
+	for i, kind := range []message.MessageType{message.MessageTypeCreateCollection, message.MessageTypeInsert, message.MessageTypeDelete, message.MessageTypeUpsert, message.MessageTypeUpdate, message.MessageTypeFlush, message.MessageTypeTimeTick, message.MessageTypeDropCollection, message.MessageTypeRestoreSnapshot} {
+		tick := uint64(i + 1)
+		batch := []message.ImmutableMessage{createQueryTestMessage(t, tick, "v", kind, false, true).IntoImmutableMessage(nil)}
+		writer.Publish(queryMVCCMessages(batch), tick, nil)
+		reader.Observe(batch, tick)
+		want, ready := writer.Snapshot("v", tick)
+		require.True(t, ready)
+		got, live := reader.QuerySnapshot("v", 0)
+		require.Equal(t, kind != message.MessageTypeDropCollection, live)
+		require.Equal(t, want, got, "after %v", kind)
+	}
 }

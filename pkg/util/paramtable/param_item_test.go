@@ -17,7 +17,11 @@
 package paramtable
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,6 +202,199 @@ func TestGetWithRaw_FallbackKeyCacheSuccess(t *testing.T) {
 		result := param.GetAsInt()
 		assert.Equal(t, 42, result)
 	})
+}
+
+// Pause after resolving the value but before the typed getter can cache it.
+func readDuringInvalidation[T any](t *testing.T, item *ParamItem, read func() T, invalidate func()) T {
+	t.Helper()
+	resolved := make(chan struct{})
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	item.Formatter = func(value string) string {
+		close(resolved)
+		<-resume
+		return value
+	}
+	result := make(chan T, 1)
+	go func() { result <- read() }()
+	select {
+	case <-resolved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("typed read did not reach the formatter")
+	}
+	invalidate()
+	release()
+	value := <-result
+	item.Formatter = nil
+	_, cached := item.manager.GetCachedValue(item.Key)
+	require.False(t, cached, "the in-flight read repopulated the invalidated cache")
+	return value
+}
+
+func TestParamItemGetWithEpochCapturesBeforeRead(t *testing.T) {
+	mgr := config.NewManager()
+	mgr.SetConfig("primary", "0")
+	mgr.SetConfig("fallback", "1")
+	item := &ParamItem{Key: "primary", DefaultValue: "0", FallbackKeys: []string{"fallback"}}
+	item.Init(mgr)
+	item.Formatter = func(value string) string {
+		mgr.SetConfig("fallback", "2")
+		return value
+	}
+
+	before := mgr.CacheEpoch()
+	value, raw, epoch := item.getWithEpoch()
+	require.Equal(t, "1", value)
+	require.Equal(t, "0", raw)
+	require.Greater(t, mgr.CacheEpoch(), before)
+	require.Equal(t, before, epoch)
+	require.False(t, mgr.CASCachedValueWithEpoch(item.Key, epoch, raw, getAsInt(value)))
+	_, cached := mgr.GetCachedValue(item.Key)
+	require.False(t, cached)
+}
+
+func TestParamItemFallbackCacheInvalidation(t *testing.T) {
+	const primary, fallback = "test.primary", "test.fallback"
+	for _, tc := range []struct {
+		name              string
+		primary, fallback string
+		change            func(*config.Manager)
+		before, after     int
+	}{
+		{"primary missing", "", "1", func(m *config.Manager) { m.SetConfig(fallback, "2") }, 1, 2},
+		{"primary equals default", "0", "1", func(m *config.Manager) { m.SetConfig(fallback, "2") }, 1, 2},
+		{"fallback created", "", "", func(m *config.Manager) { m.SetConfig(fallback, "1") }, 0, 1},
+		{"fallback deleted", "", "1", func(m *config.Manager) { m.DeleteConfig(fallback) }, 1, 0},
+		{"primary deleted", "1", "2", func(m *config.Manager) { m.DeleteConfig(primary) }, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := config.NewManager()
+			if tc.primary != "" {
+				mgr.SetConfig(primary, tc.primary)
+			}
+			if tc.fallback != "" {
+				mgr.SetConfig(fallback, tc.fallback)
+			}
+			item := &ParamItem{Key: primary, DefaultValue: "0", FallbackKeys: []string{fallback}}
+			item.Init(mgr)
+			got := readDuringInvalidation(t, item, item.GetAsInt, func() { tc.change(mgr) })
+			require.Equal(t, tc.before, got)
+			require.Equal(t, tc.after, item.GetAsInt())
+			cached, ok := mgr.GetCachedValue(primary)
+			require.True(t, ok)
+			require.Equal(t, tc.after, cached)
+		})
+	}
+}
+
+func TestParamItemFallbackCacheFileRefresh(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "milvus.yaml")
+	require.NoError(t, os.WriteFile(filename, []byte("fallback: 1s\n"), 0o600))
+	mgr := config.NewManager()
+	t.Cleanup(mgr.Close)
+	source := config.NewFileSource(&config.FileInfo{Files: []string{filename}})
+	require.NoError(t, mgr.AddSource(source))
+	item := &ParamItem{Key: "primary", DefaultValue: "0s", FallbackKeys: []string{"fallback"}}
+	item.Init(mgr)
+	got := readDuringInvalidation(t, item, item.GetAsDurationByParse, func() {
+		require.NoError(t, os.WriteFile(filename, []byte("fallback: 2s\n"), 0o600))
+		_, err := source.GetConfigurations()
+		require.NoError(t, err)
+	})
+	require.Equal(t, time.Second, got)
+	require.Equal(t, 2*time.Second, item.GetAsDurationByParse())
+	cached, ok := mgr.GetCachedValue(item.Key)
+	require.True(t, ok)
+	require.Equal(t, 2*time.Second, cached)
+	require.Equal(t, cached, item.GetAsDurationByParse(), "cache hit after refresh")
+}
+
+func TestParamItemFallbackCacheTempValue(t *testing.T) {
+	mgr := config.NewManager()
+	mgr.SetConfig("fallback", "1")
+	item := &ParamItem{Key: "primary", DefaultValue: "0", FallbackKeys: []string{"fallback"}}
+	item.Init(mgr)
+	got := readDuringInvalidation(t, item, item.GetAsUint16, func() { item.SwapTempValue("2") })
+	require.Equal(t, uint16(1), got)
+	require.Equal(t, uint16(2), item.GetAsUint16())
+	require.Equal(t, uint16(2), item.GetAsUint16(), "cache hit")
+	item.SwapTempValue("")
+	require.Equal(t, uint16(1), item.GetAsUint16())
+}
+
+func TestParamItemFallbackCacheDurationUnits(t *testing.T) {
+	mgr := config.NewManager()
+	mgr.SetConfig("fallback", "1")
+	item := &ParamItem{Key: "primary", DefaultValue: "0", FallbackKeys: []string{"fallback"}}
+	item.Init(mgr)
+
+	checkCached := func(unit, want time.Duration) {
+		t.Helper()
+		formats := 0
+		item.Formatter = func(value string) string {
+			formats++
+			return value
+		}
+		require.Equal(t, want, item.GetAsDuration(unit))
+		cached, ok := mgr.GetCachedValue(item.Key)
+		require.True(t, ok)
+		require.Equal(t, cachedDuration{unit: unit, value: want}, cached)
+		require.Equal(t, want, item.GetAsDuration(unit))
+		require.Equal(t, 1, formats, "the second read should hit the cache")
+	}
+
+	got := readDuringInvalidation(t, item, func() time.Duration {
+		return item.GetAsDuration(time.Millisecond)
+	}, func() { mgr.SetConfig("fallback", "2") })
+	require.Equal(t, time.Millisecond, got)
+	checkCached(time.Millisecond, 2*time.Millisecond)
+
+	// The millisecond entry must miss when the next reader asks for seconds.
+	got = readDuringInvalidation(t, item, func() time.Duration {
+		return item.GetAsDuration(time.Second)
+	}, func() { mgr.SetConfig("fallback", "3") })
+	require.Equal(t, 2*time.Second, got)
+	checkCached(time.Second, 3*time.Second)
+	checkCached(time.Millisecond, 3*time.Millisecond)
+}
+
+func TestParamItemFallbackCacheInvalidDuration(t *testing.T) {
+	mgr := config.NewManager()
+	mgr.SetConfig("fallback", "invalid")
+	item := &ParamItem{Key: "primary", DefaultValue: "1s", FallbackKeys: []string{"fallback"}}
+	item.Init(mgr)
+	got := readDuringInvalidation(t, item, item.GetAsDurationByParse, func() {
+		mgr.SetConfig("fallback", "2s")
+	})
+	require.Equal(t, time.Second, got)
+	require.Equal(t, 2*time.Second, item.GetAsDurationByParse())
+}
+
+func TestParamItemFallbackCacheConcurrent(t *testing.T) {
+	mgr := config.NewManager()
+	item := &ParamItem{Key: "primary", DefaultValue: "0", FallbackKeys: []string{"fallback"}}
+	item.Init(mgr)
+	const updates = 500
+	var readers sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		readers.Go(func() {
+			<-start
+			for range updates {
+				item.GetAsInt()
+			}
+		})
+	}
+	close(start)
+	for i := 1; i <= updates; i++ {
+		mgr.SetConfig("fallback", strconv.Itoa(i))
+	}
+	readers.Wait()
+	require.Equal(t, updates, item.GetAsInt())
+	cached, ok := mgr.GetCachedValue(item.Key)
+	require.True(t, ok)
+	require.Equal(t, updates, cached)
 }
 
 func TestGetAsDuration_UnitIsPartOfCacheKey(t *testing.T) {

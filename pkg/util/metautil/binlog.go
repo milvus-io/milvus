@@ -5,6 +5,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unique"
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -165,32 +166,61 @@ func BuildJSONKeyStatsPrefix(rootPath string, dataFormat, buildID, version, coll
 // ExtractJSONKeyStatsRelativePaths strips V2/V3 JSON stats base paths before etcd storage.
 // JSON stats files may have nested relative paths (for example shared_key_index/file),
 // so this keeps everything under the stats field directory instead of taking basename.
+// It updates each stats.Files slice in place and interns the resulting relative paths.
 func ExtractJSONKeyStatsRelativePaths(jsonKeyStats map[int64]*datapb.JsonKeyStats) {
 	for _, stats := range jsonKeyStats {
-		if stats == nil {
+		if stats == nil || len(stats.Files) == 0 {
 			continue
 		}
-		files := make([]string, 0, len(stats.GetFiles()))
-		for _, file := range stats.GetFiles() {
-			files = append(files, ExtractJSONKeyStatsRelativePath(file))
+		for i, file := range stats.Files {
+			stats.Files[i] = unique.Make(ExtractJSONKeyStatsRelativePath(file)).Value()
 		}
-		stats.Files = files
 	}
 }
 
 // ExtractJSONKeyStatsRelativePath converts a JSON stats file path to the relative
 // path stored in SegmentInfo.JsonKeyStats.Files.
 func ExtractJSONKeyStatsRelativePath(file string) string {
-	parts := strings.Split(file, pathSep)
-	for i, part := range parts {
-		if part == common.JSONStatsPath && i+8 < len(parts) {
-			return path.Join(parts[i+8:]...)
+	if !strings.Contains(file, common.JSONStatsPath) && !strings.Contains(file, "_stats") {
+		return file
+	}
+	for rest := file; rest != ""; {
+		seg, after, found := strings.Cut(rest, pathSep)
+		if !found {
+			break
 		}
-		if part == "_stats" && i+2 < len(parts) && strings.HasPrefix(parts[i+1], "json_stats.") {
-			return path.Join(parts[i+2:]...)
+		switch seg {
+		case common.JSONStatsPath:
+			tail := after
+			ok := true
+			for range 7 {
+				_, tail, ok = strings.Cut(tail, pathSep)
+				if !ok {
+					break
+				}
+			}
+			if ok {
+				return cleanRelativeTail(tail)
+			}
+		case "_stats":
+			next, tail, ok := strings.Cut(after, pathSep)
+			if ok && strings.HasPrefix(next, "json_stats.") {
+				return cleanRelativeTail(tail)
+			}
 		}
+		rest = after
 	}
 	return file
+}
+
+// cleanRelativeTail matches path.Join(parts[k:]...) on the raw suffix after the
+// k-th separator without allocating when the tail is already clean.
+func cleanRelativeTail(tail string) string {
+	trimmed := strings.TrimLeft(tail, pathSep)
+	if trimmed == "" {
+		return ""
+	}
+	return path.Clean(trimmed)
 }
 
 // BuildJSONKeyStatsV3Prefix returns the V3 remote base path for JSON key stats.

@@ -2,22 +2,68 @@ package growingruntime
 
 import (
 	"context"
+	"time"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func (r *Runtime) WaitMVCCVisible(ctx context.Context, growingTimetick uint64, transformTimetick uint64) error {
+	return r.WaitMVCCVisibleUntil(ctx, time.Time{}, growingTimetick, transformTimetick)
+}
+
+// WaitMVCCVisibleUntil limits blocking to waitDeadline (zero disables the
+// local bound) while ctx owns request validity.
+func (r *Runtime) WaitMVCCVisibleUntil(ctx context.Context, waitDeadline time.Time, growingTimetick, transformTimetick uint64) error {
 	if r == nil {
 		return merr.WrapErrServiceInternalMsg("growing runtime is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := r.growingWatermark.Wait(ctx, growingTimetick); err != nil {
-		return err
+	if closed := r.growingWatermark.Err(); closed != nil {
+		return closed
 	}
-	if _, err := r.transformWatermark.Wait(ctx, transformTimetick); err != nil {
+	if closed := r.transformWatermark.Err(); closed != nil {
+		return closed
+	}
+	visible := func() bool {
+		return r.growingWatermark.Current() >= growingTimetick && r.transformWatermark.Current() >= transformTimetick
+	}
+	if visible() {
+		return ctx.Err()
+	}
+
+	waitCtx := ctx
+	if !waitDeadline.IsZero() {
+		if !time.Now().Before(waitDeadline) {
+			return context.DeadlineExceeded
+		}
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithDeadline(ctx, waitDeadline)
+		defer cancel()
+	}
+	_, err := r.growingWatermark.Wait(waitCtx, growingTimetick)
+	if err == nil {
+		_, err = r.transformWatermark.Wait(waitCtx, transformTimetick)
+	}
+	if callerErr := ctx.Err(); callerErr != nil {
+		return callerErr
+	}
+	// A satisfied watermark can outlive its notifier. Never serve a closed runtime.
+	if closed := r.growingWatermark.Err(); closed != nil {
+		return closed
+	}
+	if closed := r.transformWatermark.Err(); closed != nil {
+		return closed
+	}
+	if err != nil {
+		// Local expiry may race with the publication of both frontiers.
+		if !waitDeadline.IsZero() && errors.Is(err, context.DeadlineExceeded) && visible() {
+			return nil
+		}
 		return err
 	}
 	return ctx.Err()

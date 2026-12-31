@@ -187,7 +187,7 @@ func (s *StructSubFieldSuite) TestTextMatchOnAddedVarChar() {
 					continue
 				}
 				stats := seg.GetTextStatsLogs()[storedBody.GetFieldID()]
-				if len(stats.GetFiles()) == 0 {
+				if stats == nil {
 					return false
 				}
 				basePath := metautil.BuildTextIndexPrefix(s.Cluster.ChunkManager.RootPath(), stats.GetBuildID(), stats.GetVersion(),

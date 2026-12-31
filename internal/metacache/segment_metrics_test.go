@@ -168,6 +168,36 @@ func TestSegFormatLabel(t *testing.T) {
 			},
 			want: "mixed",
 		},
+		{
+			name: "partial known and unknown formats",
+			segment: &datapb.SegmentInfo{
+				StorageVersion: storage.StorageV3,
+				Stats: &datapb.Statistics{
+					Formats: []string{storage.FormatUnknown, "vortex"},
+				},
+			},
+			want: "mixed",
+		},
+		{
+			name: "only unknown format marker",
+			segment: &datapb.SegmentInfo{
+				StorageVersion: storage.StorageV3,
+				Stats: &datapb.Statistics{
+					Formats: []string{storage.FormatUnknown},
+				},
+			},
+			want: "unknown",
+		},
+		{
+			name: "empty format entry maps to unknown",
+			segment: &datapb.SegmentInfo{
+				StorageVersion: storage.StorageV3,
+				Stats: &datapb.Statistics{
+					Formats: []string{""},
+				},
+			},
+			want: "unknown",
+		},
 	}
 
 	for _, test := range tests {
