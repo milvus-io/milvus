@@ -182,6 +182,13 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
         return enable_expr_cache_;
     }
 
+    // Optional per-query explain sink, forwarded to every QueryContext this
+    // visitor creates.
+    void
+    SetExplainRecorder(std::shared_ptr<exec::ExplainRecorder> explain) {
+        explain_ = std::move(explain);
+    }
+
     static RowVectorPtr
     ExecuteTask(plan::PlanFragment& plan,
                 std::shared_ptr<milvus::exec::QueryContext> query_context);
@@ -202,6 +209,7 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
         return read_snapshot_ ? *read_snapshot_ : segment.CaptureReadSnapshot();
     }
 
+    std::shared_ptr<exec::ExplainRecorder> explain_{nullptr};
     const segcore::SegmentInterface& segment_;
     // A bound nullptr is the growing segment snapshot.
     std::optional<segcore::SegmentReadSnapshotPtr> read_snapshot_;

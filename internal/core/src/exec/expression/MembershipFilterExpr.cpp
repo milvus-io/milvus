@@ -37,15 +37,15 @@ template <typename LogicalExpr, typename ProbePolicy>
 void
 PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::Eval(EvalCtx& context,
                                                         VectorPtr& result) {
-    WaitPrefetch();
     // Honor iterative-filter candidate offsets: when the upstream passes an
     // offset input, ExecVisitorImpl must evaluate those candidate rows via
     // ProcessDataByOffsets rather than the first N rows sequentially.
     // Mirrors TermExpr.
-    auto* input = context.get_offset_input();
-    SetHasOffsetInput(input != nullptr);
+    auto eval_guard =
+        PrepareLeafEval(context, /*bind_offset_before_wait=*/false);
     if constexpr (kHoldsValues) {
         if (GetExecPath() == ExprExecPath::Constant) {
+            auto* input = context.get_offset_input();
             const auto size = GetNextRealBatchSize(input, false);
             if (!size) {
                 result = nullptr;
@@ -339,6 +339,7 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecPredicateIndex(
     if (!batch_size.has_value()) {
         return nullptr;
     }
+    MarkIndexUsedInEval();
     if (cached_result_ == nullptr) {
         const auto* reader = PredicateReader<T>();
         AssertInfo(reader != nullptr && null_reader_ != nullptr,

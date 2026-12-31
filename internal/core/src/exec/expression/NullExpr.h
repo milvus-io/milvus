@@ -72,7 +72,7 @@ class PhyNullExpr : public SegmentExpr {
         return false;
     }
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override;
 
     void

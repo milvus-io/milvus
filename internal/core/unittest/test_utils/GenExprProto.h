@@ -24,12 +24,18 @@ class BaseVector;
 using VectorPtr = std::shared_ptr<BaseVector>;
 class ColumnVector;
 using ColumnVectorPtr = std::shared_ptr<ColumnVector>;
+namespace exec {
+class ExplainRecorder;
+}  // namespace exec
 namespace expr {
 class ITypeExpr;
 }  // namespace expr
 namespace plan {
 class PlanNode;
 }  // namespace plan
+namespace query {
+struct PlanOptions;
+}  // namespace query
 namespace segcore {
 class SegmentInternalInterface;
 }  // namespace segcore
@@ -110,5 +116,22 @@ gen_filter_res(milvus::plan::PlanNode* plan_node,
                uint64_t timestamp,
                FixedVector<int32_t>* offsets = nullptr,
                int32_t consistency_level = 0);
+
+ColumnVectorPtr
+gen_filter_res(milvus::plan::PlanNode* plan_node,
+               const milvus::segcore::SegmentInternalInterface* segment,
+               uint64_t active_count,
+               uint64_t timestamp,
+               FixedVector<int32_t>* offsets,
+               std::shared_ptr<milvus::exec::ExplainRecorder> explain);
+
+ColumnVectorPtr
+gen_filter_res(milvus::plan::PlanNode* plan_node,
+               const milvus::segcore::SegmentInternalInterface* segment,
+               uint64_t active_count,
+               uint64_t timestamp,
+               FixedVector<int32_t>* offsets,
+               std::shared_ptr<milvus::exec::ExplainRecorder> explain,
+               const milvus::query::PlanOptions& plan_options);
 
 }  // namespace milvus::test

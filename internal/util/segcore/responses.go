@@ -12,6 +12,9 @@ import "C"
 import (
 	"unsafe"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -80,6 +83,26 @@ func (r *SearchResult) GetMetadata() SearchResultMetadata {
 			ScannedTotalBytes:  int64(total),
 		},
 	}
+}
+
+// GetExplain returns the execution explain recorded by the segment search, or nil
+// when nothing was recorded.
+func (r *SearchResult) GetExplain() (*explainpb.ExecutionExplain, error) {
+	var blob unsafe.Pointer
+	var size C.int
+	C.GetSearchResultExplain(r.cSearchResult, &blob, &size)
+	if blob == nil {
+		return nil, nil
+	}
+	defer C.free(blob)
+	if size <= 0 {
+		return nil, nil
+	}
+	explain := &explainpb.ExecutionExplain{}
+	if err := proto.Unmarshal(C.GoBytes(blob, size), explain); err != nil {
+		return nil, merr.WrapErrServiceInternalErr(err, "failed to unmarshal segment search explain")
+	}
+	return explain, nil
 }
 
 // ValidCount returns the count of rows that pass the filter (for two-stage search).

@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -75,7 +76,12 @@ func (h *SQHandle) SubmitSearches(inputs []SearchSegmentsInput, advanced bool) (
 func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 	r := newStageRequest(b.ctx, "search", len(b.parts))
 	r.gpu = !plan.GetFilterOnly() && b.reads.Collection.IsGpuIndex()
-	r.search = &scheduledSearch{reads: b.reads, req: plan, state: b}
+	r.search = &scheduledSearch{
+		reads:   b.reads,
+		req:     plan,
+		state:   b,
+		explain: b.prepared.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone,
+	}
 	r.search.prepare()
 	r.release = b.release
 	r.visit = func(ctx context.Context, i int) error {

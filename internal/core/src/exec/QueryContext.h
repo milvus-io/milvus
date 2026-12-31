@@ -30,6 +30,7 @@
 #include "common/Exception.h"
 #include "common/StructElementOffsets.h"
 #include "common/OpContext.h"
+#include "exec/ExplainRecorder.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
 
@@ -188,6 +189,20 @@ class QueryContext : public Context {
     folly::Executor*
     executor() const {
         return executor_;
+    }
+
+    const std::shared_ptr<milvus::exec::ExplainRecorder>&
+    get_explain() const {
+        return explain_;
+    }
+
+    void
+    set_explain(std::shared_ptr<milvus::exec::ExplainRecorder> explain) {
+        explain_ = std::move(explain);
+        if (explain_ != nullptr && segment_ != nullptr) {
+            explain_->RegisterHints(
+                *segment_, plan_options_.index_hints, read_snapshot_.get());
+        }
     }
 
     std::shared_ptr<QueryConfig>
@@ -437,6 +452,7 @@ class QueryContext : public Context {
     // physical time in microseconds (for entity-level TTL filtering)
     // This is already converted from TSO timestamp to physical time in Go layer
     int64_t entity_ttl_physical_time_us_;
+    std::shared_ptr<milvus::exec::ExplainRecorder> explain_{nullptr};
     milvus::Timestamp collection_ttl_timestamp_;
     // used for vector search
     milvus::SearchInfo search_info_;
@@ -485,7 +501,10 @@ class QueryContext : public Context {
 class ExecContext : public Context {
  public:
     explicit ExecContext(QueryContext* query_context)
-        : Context(ContextScope::Executor), query_context_(query_context) {
+        : Context(ContextScope::Executor),
+          query_context_(query_context),
+          explain_(query_context != nullptr ? query_context->get_explain()
+                                            : nullptr) {
     }
 
     QueryContext*
@@ -498,8 +517,30 @@ class ExecContext : public Context {
         return query_context_->query_config();
     }
 
+    const std::shared_ptr<milvus::exec::ExplainRecorder>&
+    get_explain() const {
+        return explain_;
+    }
+
+    void
+    set_explain(std::shared_ptr<milvus::exec::ExplainRecorder> explain) {
+        explain_ = std::move(explain);
+    }
+
+    void
+    set_op_step(int32_t step) {
+        op_step_ = step;
+    }
+
+    int32_t
+    get_op_step() const {
+        return op_step_;
+    }
+
  private:
     QueryContext* query_context_;
+    std::shared_ptr<milvus::exec::ExplainRecorder> explain_{nullptr};
+    int32_t op_step_{-1};
 };
 
 /// @brief Helper function to check cancellation token and throw if cancelled.
