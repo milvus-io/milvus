@@ -307,6 +307,11 @@ RustResult tantivy_regex_match_query(void *ptr,
                                      RegexMatchFn matcher,
                                      void *bitset);
 
+RustResult tantivy_scan_postings(void *ptr,
+                                 void *bitset,
+                                 const void *ctx,
+                                 bool (*cancelled)(const void*));
+
 RustResult tantivy_ngram_match_query(void *ptr,
                                      const char *literal,
                                      uintptr_t literal_len,

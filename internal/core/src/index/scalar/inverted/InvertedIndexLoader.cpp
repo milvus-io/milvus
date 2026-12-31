@@ -65,6 +65,7 @@
 #include <functional>
 namespace milvus::index::test {
 std::function<void()> on_json_validity_scan;
+std::function<void()> on_json_validity_block;
 }
 #endif
 
@@ -581,18 +582,29 @@ HasCompleteJsonScalarValidity(int32_t version, const Config& params) {
 // Legacy JSON scalar indexes recorded only field NULLs, but every comparable
 // scalar, including an empty keyword, has a posting.
 void
-RestoreJsonScalarValidity(InvertedLoadState& state) {
+RestoreJsonScalarValidity(InvertedLoadState& state,
+                          const folly::CancellationToken& token) {
+    storage::ThrowIfCancelled(token, "restore JSON scalar validity");
 #ifdef MILVUS_INVERTED_TEST_HOOKS
     if (test::on_json_validity_scan) {
         test::on_json_validity_scan();
     }
 #endif
     TargetBitmap comparable(state.engine->count());
-    // Accept every binary term without interpreting its type or encoding.
-    state.engine->regex_match_query(
-        nullptr,
-        [](void*, const uint8_t*, uintptr_t) { return true; },
-        &comparable);
+    // Never unwind through Rust or install a partially populated bitmap.
+    const auto cancelled = [](const void* ctx) noexcept {
+#ifdef MILVUS_INVERTED_TEST_HOOKS
+        if (test::on_json_validity_block) {
+            test::on_json_validity_block();
+        }
+#endif
+        return static_cast<const folly::CancellationToken*>(ctx)
+            ->isCancellationRequested();
+    };
+    if (!state.engine->scan_postings(&comparable, &token, cancelled)) {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "restore JSON scalar validity cancelled");
+    }
     if (!state.validity.all_valid) {
         state.validity.valid_bitmap &= comparable;
     } else if (!comparable.all()) {
@@ -617,22 +629,18 @@ FinalizeJsonScalarValidity(InvertedLoadState& state,
         HasCompleteJsonScalarValidity(packed_build_version, opts.params)) {
         co_return;
     }
-    if (!use_async || !state.mmap) {
-        RestoreJsonScalarValidity(state);
-        co_return;
-    }
-
-    // The local I/O phase drains even on cancellation. Check the original
-    // token again on the worker in case the request was cancelled in queue.
     const auto token = folly::cancellation_token_merge(
         opts.op_ctx ? opts.op_ctx->cancellation_token
                     : folly::CancellationToken{},
         co_await folly::coro::co_current_cancellation_token);
+    auto scan = [&] { RestoreJsonScalarValidity(state, token); };
+    if (!use_async || !state.mmap) {
+        scan();
+        co_return;
+    }
+    // The local I/O phase drains on cancellation. Poll the original token
+    // rather than the worker's shielded coroutine token.
     storage::ThrowIfCancelled(token, "restore JSON scalar validity");
-    auto scan = [&] {
-        storage::ThrowIfCancelled(token, "restore JSON scalar validity");
-        RestoreJsonScalarValidity(state);
-    };
     co_await storage::RunLocalFileIOAsync(
         scan, milvus::ResolveLoadPriority(opts.op_ctx));
 }

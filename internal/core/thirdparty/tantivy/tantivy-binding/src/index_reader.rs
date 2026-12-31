@@ -473,6 +473,21 @@ impl IndexReaderWrapper {
         matcher: RegexMatchFn,
         bitset: *mut c_void,
     ) -> Result<()> {
+        self.scan_postings(
+            bitset,
+            |term| matcher(matcher_ctx, term.as_ptr(), term.len()),
+            || false,
+        )?;
+        Ok(())
+    }
+
+    // False means the caller must discard the partially populated bitset.
+    pub(crate) fn scan_postings(
+        &self,
+        bitset: *mut c_void,
+        matches: impl Fn(&[u8]) -> bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
         let searcher = self.reader.searcher();
         let bitset_wrapper = BitsetWrapper::new(bitset, self.set_bitset);
 
@@ -488,7 +503,7 @@ impl IndexReaderWrapper {
 
             while stream.advance() {
                 let term = stream.key();
-                if !matcher(matcher_ctx, term.as_ptr(), term.len()) {
+                if !matches(term) {
                     continue;
                 }
 
@@ -510,11 +525,15 @@ impl IndexReaderWrapper {
                     } else {
                         bitset_wrapper.batch_set(docs);
                     }
+                    // Stop before decoding another block, even within a single term.
+                    if cancelled() {
+                        return Ok(false);
+                    }
                     block_segment_postings.advance();
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     // **Note**: literal length must be larger or equal to min_gram. The C++

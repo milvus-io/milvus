@@ -40,6 +40,7 @@
 
 namespace milvus::index::test {
 extern std::function<void()> on_json_validity_scan;
+extern std::function<void()> on_json_validity_block;
 namespace {
 
 storage::ArtifactPtr
@@ -426,6 +427,111 @@ TEST(InvertedIndexArtifactTest, JsonValidityScanUsesLocalIOForAsyncMmap) {
         auto* nulls = dynamic_cast<const INullReader*>(scalar.get());
         ASSERT_NE(nulls, nullptr);
         ExpectHits(nulls->IsNotNull(), 4, {0, 2});
+    }
+}
+
+// After cancellation between posting blocks, a retry must rebuild validity
+// from scratch rather than reuse a partial bitmap.
+TEST(InvertedIndexArtifactTest, CancelJsonValidityBetweenPostingBlocks) {
+    constexpr size_t rows = 2048;
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedInvertedDoubleMmap");
+    auto reset = folly::makeGuard([] { on_json_validity_block = {}; });
+    for (bool distinct : {false, true}) {
+        // Exercise both a single multi-block posting list and singleton terms.
+        std::vector<double> values(rows, 1.);
+        if (distinct) {
+            for (size_t i = 0; i < rows; ++i) {
+                values[i] = i;
+            }
+        }
+        ScalarTestData<double> data(std::move(values));
+        data.validity.reset(1);
+        data.validity.reset(3);
+        const ScalarTestInput<double> input(data);
+        const BackendCaseMetadata meta{
+            .row_count = rows,
+            .values = {{"non_exist_offsets", std::vector<size_t>{3}}}};
+        auto artifact = backend.Build(input.View(), meta);
+        for (bool packed : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << distinct << packed);
+            auto files =
+                packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+            auto& offsets = files.entries.at(INDEX_NULL_OFFSET);
+            ASSERT_EQ(offsets.size(), 2 * sizeof(size_t));
+            offsets.erase(offsets.begin(), offsets.begin() + sizeof(size_t));
+            auto staging = storage::LocalDirectory::CreateOwned(
+                std::filesystem::temp_directory_path().string(),
+                "inverted-cancel-XXXXXX",
+                "Inverted cancellation test");
+            storage::LoadOptions opts;
+            opts.enable_mmap = true;
+            opts.mmap_dir_path = staging->Path();
+            opts.params = backend.LoadParams(meta);
+            auto source = [&]() -> OpenedIndexSource {
+                if (!packed) {
+                    auto src = std::make_shared<TestArtifactSource>(
+                        files, storage::Generation::V1V2);
+                    opts.params = AnnotateJsonProjectionCompleteness(
+                        std::move(opts.params), *src);
+                    return LegacyIndexSource{src, true};
+                }
+                auto stream = std::make_shared<storage::RemoteInputStream>(
+                    std::make_shared<arrow::io::BufferReader>(
+                        MakePackedArtifactBuffer(files)));
+                auto src =
+                    storage::IndexEntryReader::Open(stream, stream->Size());
+                opts.params = AnnotateJsonProjectionCompleteness(
+                    std::move(opts.params), src->Directory(), src->IndexMeta());
+                return PackedIndexSource{
+                    std::shared_ptr<storage::IndexEntryReader>(std::move(src))};
+            }();
+            IndexCacheConfig cache{
+                staging->Path(),
+                cachinglayer::Meta{cachinglayer::StorageType::DISK,
+                                   cachinglayer::CellIdMappingMode::IDENTICAL,
+                                   cachinglayer::CellDataType::OTHER,
+                                   CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                   true},
+                {1024 * 1024, 1024 * 1024},
+                {},
+                4096};
+            auto index = LoaderRegistry::Instance()
+                             .Lookup(backend.Family())
+                             .Load({std::move(source), opts, cache});
+            folly::CancellationSource cancel;
+            OpContext ctx(cancel.getToken());
+            size_t blocks = 0;
+            on_json_validity_block = [&]() noexcept {
+                if (++blocks == 2) {
+                    cancel.requestCancellation();
+                }
+            };
+            ExpectSegcoreError(ErrorCode::FollyCancel, [&] {
+                auto reader = index->CreateReader(&ctx);
+                auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
+                (void)json.Exists("/a");
+            });
+            EXPECT_EQ(blocks, 2);
+            EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+
+            // The same slot must reload rather than expose the partial bitmap.
+            on_json_validity_block = [&]() noexcept { ++blocks; };
+            OpContext retry;
+            auto reader = index->CreateReader(&retry);
+            auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
+            auto exists = json.Exists("/a");
+            auto scalar =
+                json.Resolve("/a", JsonCastType::FromString("DOUBLE"));
+            auto& nulls = dynamic_cast<const INullReader&>(*scalar.get());
+            auto valid = nulls.IsNotNull();
+            on_json_validity_block = {};
+            EXPECT_GT(blocks, 4);
+            for (size_t i = 0; i < rows; ++i) {
+                ASSERT_EQ(bool(exists[i]), i != 3) << i;
+                ASSERT_EQ(bool(valid[i]), i != 1 && i != 3) << i;
+            }
+        }
     }
 }
 

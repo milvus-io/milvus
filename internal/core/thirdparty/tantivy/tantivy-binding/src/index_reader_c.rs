@@ -464,6 +464,21 @@ pub extern "C" fn tantivy_regex_match_query(
     }
 }
 
+// Return 1 for a complete bitmap, 0 for cancellation. Errors stay RustResult errors.
+#[no_mangle]
+pub extern "C" fn tantivy_scan_postings(
+    ptr: *mut c_void,
+    bitset: *mut c_void,
+    ctx: *const c_void,
+    cancelled: extern "C" fn(*const c_void) -> bool,
+) -> RustResult {
+    let reader = unsafe { &*(ptr as *const IndexReaderWrapper) };
+    reader
+        .scan_postings(bitset, |_| true, || cancelled(ctx))
+        .map(u32::from)
+        .into()
+}
+
 // The ngram entry points take (pointer, length) rather than C strings: a
 // LIKE literal may carry an interior NUL, and truncating it there would make
 // the rust side query a different literal than the one the C++ gate checked.
