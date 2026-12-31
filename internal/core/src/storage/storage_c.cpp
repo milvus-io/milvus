@@ -22,6 +22,9 @@
 #include <memory>
 #include <string>
 
+#include <arrow/io/interfaces.h>
+#include <arrow/util/thread_pool.h>
+
 #include "PluginInterface.h"
 #include "common/EasyAssert.h"
 #include "common/init_c.h"
@@ -80,32 +83,6 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config) {
         milvus::storage::RemoteChunkManagerSingleton::GetInstance().Init(
             MakeStorageProperties(c_storage_config));
 
-        return milvus::SuccessCStatus();
-    }
-    CGO_CATCH_AND_RETURN_CSTATUS
-}
-
-CStatus
-InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
-    try {
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetS3CrtQueueSizes(crt_queue_sizes);
-        return milvus::SuccessCStatus();
-    }
-    CGO_CATCH_AND_RETURN_CSTATUS
-}
-
-uint32_t
-GetS3CrtQueueSizes() {
-    return milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-        .GetS3CrtQueueSizes();
-}
-
-CStatus
-InitAzureForceFlatNamespace(bool enabled) {
-    try {
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetAzureForceFlatNamespace(enabled);
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -184,16 +161,31 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
 }
 
 CStatus
-InitStorageRuntime(const int cpu_threads, const int io_threads) {
+InitStorageRuntime(CStorageRuntimeConfig config) {
     try {
-        if (cpu_threads <= 0 || io_threads <= 0) {
+        if (config.cpu_threads <= 0 || config.io_threads <= 0) {
             return milvus::FailureCStatus(
                 milvus::ConfigInvalid,
                 "storage runtime thread counts must be positive");
         }
+        if (config.parquet_reader_backend == nullptr ||
+            config.external_parquet_reader_backend == nullptr) {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "parquet reader backends must not be null");
+        }
+        const milvus::storage::ParquetReaderBackends backends{
+            config.parquet_reader_backend,
+            config.external_parquet_reader_backend};
+        if ((backends.internal != "cpp" && backends.internal != "rust") ||
+            (backends.external != "cpp" && backends.external != "rust")) {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "parquet reader backends must be one of [cpp, rust]");
+        }
         const auto status = milvus_storage::ConfigureStorageRuntime(
-            static_cast<uint32_t>(cpu_threads),
-            static_cast<uint32_t>(io_threads));
+            static_cast<uint32_t>(config.cpu_threads),
+            static_cast<uint32_t>(config.io_threads));
         if (!status.ok()) {
             // Storage reports late/duplicate Tokio initialization as Invalid.
             // With validated counts this is a runtime setup failure, not bad input.
@@ -201,9 +193,29 @@ InitStorageRuntime(const int cpu_threads, const int io_threads) {
                                           status.ToString());
         }
         UpdateArrowIOThreadPoolMetrics();
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetStorageRuntimeConfig(milvus::storage::StorageRuntimeConfig{
+                config.s3_crt_queue_sizes,
+                config.azure_force_flat_namespace,
+                backends});
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStorageRuntimeConfig
+GetStorageRuntimeConfig() {
+    const auto config =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .GetStorageRuntimeConfig();
+    return CStorageRuntimeConfig{
+        arrow::GetCpuThreadPoolCapacity(),
+        arrow::io::GetIOThreadPoolCapacity(),
+        config.s3_crt_queue_sizes,
+        config.azure_force_flat_namespace,
+        config.parquet_reader_backends.internal == "rust" ? "rust" : "cpp",
+        config.parquet_reader_backends.external == "rust" ? "rust" : "cpp",
+    };
 }
 
 CStatus
@@ -228,38 +240,6 @@ InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config) {
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
-}
-
-CStatus
-InitParquetReaderBackend(const char* reader, const char* external_reader) {
-    try {
-        if (reader == nullptr || external_reader == nullptr) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "parquet reader backends must not be null");
-        }
-        const milvus::storage::ParquetReaderBackends backends{reader,
-                                                              external_reader};
-        if ((backends.internal != "cpp" && backends.internal != "rust") ||
-            (backends.external != "cpp" && backends.external != "rust")) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "parquet reader backends must be one of [cpp, rust]");
-        }
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetParquetReaderBackends(backends);
-        return milvus::SuccessCStatus();
-    }
-    CGO_CATCH_AND_RETURN_CSTATUS
-}
-
-const char*
-GetParquetReaderBackend(bool external) {
-    const auto backends =
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .GetParquetReaderBackends();
-    const auto& reader = external ? backends.external : backends.internal;
-    return reader == "rust" ? "rust" : "cpp";
 }
 
 void

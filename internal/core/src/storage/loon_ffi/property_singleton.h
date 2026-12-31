@@ -51,6 +51,19 @@ struct ParquetReaderBackends {
     operator==(const ParquetReaderBackends&) const = default;
 };
 
+// Process-wide startup storage runtime settings published once via
+// InitStorageRuntime. Job messages do not carry these node-local options.
+struct StorageRuntimeConfig {
+    uint32_t s3_crt_queue_sizes = 250;
+    // minio.azure.forceFlatNamespace: Azure filesystems skip the DFS
+    // Hierarchical Namespace check and use only the Blob endpoint.
+    bool azure_force_flat_namespace = false;
+    ParquetReaderBackends parquet_reader_backends{};
+
+    bool
+    operator==(const StorageRuntimeConfig&) const = default;
+};
+
 struct PropertiesOptions {
     // Requested Talon stage bits; zero leaves the shared properties unchanged.
     uint32_t talon_stage = 0;
@@ -76,10 +89,10 @@ class LoonFFIPropertiesSingleton {
                          int64_t range_size_limit_bytes);
 
     void
-    SetParquetReaderBackends(ParquetReaderBackends backends);
+    SetStorageRuntimeConfig(StorageRuntimeConfig config);
 
-    ParquetReaderBackends
-    GetParquetReaderBackends() const;
+    StorageRuntimeConfig
+    GetStorageRuntimeConfig() const;
 
     // Applies the configured V3 Parquet reader backend ("cpp" or "rust") to
     // `properties`. Guarded by config_mutex_ so it stays callable while
@@ -101,22 +114,6 @@ class LoonFFIPropertiesSingleton {
     // whole manifest. The stage mask is consumed here, not by storage.
     std::shared_ptr<const milvus_storage::api::Properties>
     GetProperties(const PropertiesOptions& options) const;
-
-    void
-    SetS3CrtQueueSizes(uint32_t crt_queue_sizes);
-
-    // Job messages do not carry node-local CRT resource tuning.
-    uint32_t
-    GetS3CrtQueueSizes() const;
-
-    // minio.azure.forceFlatNamespace: Azure filesystems skip the DFS
-    // Hierarchical Namespace check and use only the Blob endpoint.
-    void
-    SetAzureForceFlatNamespace(bool enabled);
-
-    // Job messages do not carry this node-local option.
-    bool
-    GetAzureForceFlatNamespace() const;
 
     void
     SetExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
@@ -150,9 +147,7 @@ class LoonFFIPropertiesSingleton {
     // while mutex_ is held; see ApplyArrowReaderConfig.
     mutable std::shared_mutex config_mutex_;
     ArrowReaderLimits arrow_reader_limits_{};
-    ParquetReaderBackends parquet_reader_backends_{};
-    uint32_t s3_crt_queue_sizes_ = 250;
-    bool azure_force_flat_namespace_ = false;
+    StorageRuntimeConfig runtime_config_{};
     ExternalIopsConfig external_iops_config_{};
 };
 

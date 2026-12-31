@@ -67,12 +67,13 @@ TEST(ArrowFileSystem,
      JobStorageUsesNodeCrtQueueSizesWithoutFilesystemInitialization) {
     auto& singleton =
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-    const auto previous = singleton.GetS3CrtQueueSizes();
+    const auto previous = singleton.GetStorageRuntimeConfig();
     auto restore =
-        folly::makeGuard([previous] { InitS3CrtQueueSizes(previous); });
+        folly::makeGuard([&] { singleton.SetStorageRuntimeConfig(previous); });
     const auto filesystem_properties = singleton.GetProperties();
-    auto status = InitS3CrtQueueSizes(180);
-    ASSERT_EQ(status.error_code, 0);
+    auto updated = previous;
+    updated.s3_crt_queue_sizes = 180;
+    singleton.SetStorageRuntimeConfig(updated);
     EXPECT_EQ(singleton.GetProperties(), filesystem_properties);
     CStorageConfig job = {};
     auto properties = MakeInternalPropertiesFromStorageConfig(job);

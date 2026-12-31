@@ -115,35 +115,83 @@ get_azure_storage_config() {
 TEST(StorageRuntimeDeathTest, ConfiguresBothPoolsAndPreservesFailure) {
     // Rust runtime configuration is process-wide and cannot be reset.
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(
-        {
-            const auto invalid = InitStorageRuntime(0, 3);
-            if (invalid.error_code != milvus::ConfigInvalid) {
+    const auto verify_validation_and_repeat = [] {
+        const auto check_defaults = [] {
+            const auto cur = GetStorageRuntimeConfig();
+            return cur.s3_crt_queue_sizes == 250 &&
+                   !cur.azure_force_flat_namespace &&
+                   std::string_view(cur.parquet_reader_backend) == "cpp" &&
+                   std::string_view(cur.external_parquet_reader_backend) ==
+                       "cpp";
+        };
+        const CStorageRuntimeConfig invalid_cases[] = {
+            {0, 3, 180, true, "cpp", "rust"},
+            {2, 0, 180, true, "cpp", "rust"},
+            {2, 3, 180, true, nullptr, "cpp"},
+            {2, 3, 180, true, "cpp", nullptr},
+            {2, 3, 180, true, "auto", "rust"},
+            {2, 3, 180, true, "rust", "auto"},
+            {2, 3, 180, true, "", "cpp"},
+            {2, 3, 180, true, "invalid", "rust"},
+        };
+        for (const auto& cfg : invalid_cases) {
+            const auto invalid = InitStorageRuntime(cfg);
+            const bool rejected = invalid.error_code == milvus::ConfigInvalid;
+            std::free(const_cast<char*>(invalid.error_msg));
+            if (!rejected || !check_defaults()) {
                 std::_Exit(1);
             }
-            std::free(const_cast<char*>(invalid.error_msg));
+        }
 
-            const auto status = InitStorageRuntime(2, 3);
-            if (status.error_code != 0 ||
-                arrow::GetCpuThreadPoolCapacity() != 2 ||
-                arrow::io::GetIOThreadPoolCapacity() != 3) {
-                std::_Exit(2);
-            }
+        const auto status = InitStorageRuntime(
+            CStorageRuntimeConfig{2, 3, 180, true, "cpp", "rust"});
+        const auto applied = GetStorageRuntimeConfig();
+        if (status.error_code != 0 || arrow::GetCpuThreadPoolCapacity() != 2 ||
+            arrow::io::GetIOThreadPoolCapacity() != 3 ||
+            applied.cpu_threads != 2 || applied.io_threads != 3 ||
+            applied.s3_crt_queue_sizes != 180 ||
+            !applied.azure_force_flat_namespace ||
+            std::string_view(applied.parquet_reader_backend) != "cpp" ||
+            std::string_view(applied.external_parquet_reader_backend) !=
+                "rust") {
+            std::_Exit(2);
+        }
 
-            const auto repeated = InitStorageRuntime(4, 5);
-            const bool preserved =
-                repeated.error_code == milvus::UnexpectedError &&
-                std::string(repeated.error_msg)
-                        .find("already been configured") != std::string::npos;
-            std::free(const_cast<char*>(repeated.error_msg));
-            if (!preserved || arrow::GetCpuThreadPoolCapacity() != 2 ||
-                arrow::io::GetIOThreadPoolCapacity() != 3) {
-                std::_Exit(3);
-            }
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
+        const auto repeated = InitStorageRuntime(
+            CStorageRuntimeConfig{4, 5, 400, false, "rust", "cpp"});
+        const bool preserved =
+            repeated.error_code == milvus::UnexpectedError &&
+            std::string(repeated.error_msg).find("already been configured") !=
+                std::string::npos;
+        std::free(const_cast<char*>(repeated.error_msg));
+        const auto after = GetStorageRuntimeConfig();
+        if (!preserved || arrow::GetCpuThreadPoolCapacity() != 2 ||
+            arrow::io::GetIOThreadPoolCapacity() != 3 ||
+            after.s3_crt_queue_sizes != 180 ||
+            !after.azure_force_flat_namespace ||
+            std::string_view(after.parquet_reader_backend) != "cpp" ||
+            std::string_view(after.external_parquet_reader_backend) != "rust") {
+            std::_Exit(3);
+        }
+        std::_Exit(0);
+    };
+    ASSERT_EXIT(
+        verify_validation_and_repeat(), ::testing::ExitedWithCode(0), "");
+
+    const auto verify_default_queue_size = [] {
+        const auto status = InitStorageRuntime(
+            CStorageRuntimeConfig{2, 3, 0, false, "rust", "rust"});
+        const auto applied = GetStorageRuntimeConfig();
+        if (status.error_code != 0 || applied.s3_crt_queue_sizes != 250 ||
+            applied.azure_force_flat_namespace ||
+            std::string_view(applied.parquet_reader_backend) != "rust" ||
+            std::string_view(applied.external_parquet_reader_backend) !=
+                "rust") {
+            std::_Exit(4);
+        }
+        std::_Exit(0);
+    };
+    ASSERT_EXIT(verify_default_queue_size(), ::testing::ExitedWithCode(0), "");
 }
 
 class StorageTest : public testing::Test {
@@ -1197,11 +1245,17 @@ TEST_F(StorageTest, ArrowReaderConfigAppliesToFreshLoonProperties) {
     EXPECT_EQ(range_size_limit.ValueOrDie(), 0);
 }
 
-TEST_F(StorageTest, InitParquetReaderBackend) {
+TEST_F(StorageTest, StorageRuntimeConfigParquetReaderBackend) {
     auto& singleton = LoonFFIPropertiesSingleton::GetInstance();
-    const auto previous = singleton.GetParquetReaderBackends();
+    const auto previous = singleton.GetStorageRuntimeConfig();
     auto restore =
-        folly::makeGuard([&] { singleton.SetParquetReaderBackends(previous); });
+        folly::makeGuard([&] { singleton.SetStorageRuntimeConfig(previous); });
+    const auto set_backends = [&](const char* reader,
+                                  const char* external_reader) {
+        auto cfg = singleton.GetStorageRuntimeConfig();
+        cfg.parquet_reader_backends = {reader, external_reader};
+        singleton.SetStorageRuntimeConfig(std::move(cfg));
+    };
 
     using milvus_storage::parquet::Backend;
     using milvus_storage::parquet::GetReaderBackend;
@@ -1214,10 +1268,10 @@ TEST_F(StorageTest, InitParquetReaderBackend) {
     for (const auto& [reader, external_reader] :
          std::initializer_list<std::pair<const char*, const char*>>{
              {"cpp", "cpp"}, {"cpp", "rust"}, {"rust", "rust"}}) {
-        auto status = InitParquetReaderBackend(reader, external_reader);
-        ASSERT_EQ(status.error_code, Success) << status.error_msg;
-        EXPECT_STREQ(GetParquetReaderBackend(false), reader);
-        EXPECT_STREQ(GetParquetReaderBackend(true), external_reader);
+        set_backends(reader, external_reader);
+        const auto current = GetStorageRuntimeConfig();
+        EXPECT_STREQ(current.parquet_reader_backend, reader);
+        EXPECT_STREQ(current.external_parquet_reader_backend, external_reader);
 
         auto shared = singleton.GetProperties();
         ASSERT_NE(shared, nullptr);
@@ -1242,8 +1296,7 @@ TEST_F(StorageTest, InitParquetReaderBackend) {
 
     // Already-bound snapshots retain their backend after policy changes.
     {
-        auto status = InitParquetReaderBackend("cpp", "rust");
-        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        set_backends("cpp", "rust");
         auto internal_snap = singleton.GetProperties();
         ASSERT_NE(internal_snap, nullptr);
         auto external_snap =
@@ -1251,37 +1304,15 @@ TEST_F(StorageTest, InitParquetReaderBackend) {
         ::InjectExternalSpecProperties(
             *external_snap, 42, "s3://s3.amazonaws.com/bucket/data/", "");
 
-        status = InitParquetReaderBackend("rust", "cpp");
-        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        set_backends("rust", "cpp");
         EXPECT_EQ(GetReaderBackend(internal_snap).ValueOrDie(), Backend::Cpp);
         EXPECT_EQ(GetReaderBackend(external_snap).ValueOrDie(), Backend::Rust);
-    }
-
-    // Invalid configurations are rejected without mutating the current policy.
-    {
-        auto status = InitParquetReaderBackend("cpp", "rust");
-        ASSERT_EQ(status.error_code, Success) << status.error_msg;
-        for (const auto& [bad_reader, bad_external] :
-             std::initializer_list<std::pair<const char*, const char*>>{
-                 {nullptr, "cpp"},
-                 {"cpp", nullptr},
-                 {"auto", "rust"},
-                 {"rust", "auto"},
-                 {"", "cpp"},
-                 {"invalid", "rust"}}) {
-            status = InitParquetReaderBackend(bad_reader, bad_external);
-            EXPECT_EQ(status.error_code, ConfigInvalid);
-            FreeErrorStatus(status);
-            EXPECT_STREQ(GetParquetReaderBackend(false), "cpp");
-            EXPECT_STREQ(GetParquetReaderBackend(true), "rust");
-        }
     }
 
     // MakeInternalProperties preserves explicit overrides and fills missing
     // reader backend from the singleton.
     {
-        auto status = InitParquetReaderBackend("rust", "cpp");
-        ASSERT_EQ(status.error_code, Success) << status.error_msg;
+        set_backends("rust", "cpp");
 
         auto explicit_props =
             std::make_shared<milvus_storage::api::Properties>();

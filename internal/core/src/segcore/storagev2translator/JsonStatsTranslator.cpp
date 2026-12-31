@@ -140,7 +140,8 @@ JsonStatsTranslator::get_cells(
     if (load_info_.is_external_collection) {
         auto& singleton =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-        const auto backends = singleton.GetParquetReaderBackends();
+        const auto backends =
+            singleton.GetStorageRuntimeConfig().parquet_reader_backends;
         if (backends.external != backends.internal) {
             auto base = singleton.GetProperties();
             auto props =

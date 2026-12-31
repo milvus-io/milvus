@@ -100,7 +100,8 @@ LoonFFIPropertiesSingleton::Init(CStorageConfig c_storage_config) {
     if (properties_ == nullptr) {
         if (c_storage_config.crt_queue_sizes > 0) {
             std::unique_lock cfg_lck(config_mutex_);
-            s3_crt_queue_sizes_ = c_storage_config.crt_queue_sizes;
+            runtime_config_.s3_crt_queue_sizes =
+                c_storage_config.crt_queue_sizes;
         }
         auto properties =
             MakeInternalPropertiesFromStorageConfig(c_storage_config);
@@ -136,14 +137,23 @@ LoonFFIPropertiesSingleton::SetArrowReaderConfig(
 }
 
 void
-LoonFFIPropertiesSingleton::SetParquetReaderBackends(
-    ParquetReaderBackends backends) {
+LoonFFIPropertiesSingleton::SetStorageRuntimeConfig(
+    StorageRuntimeConfig config) {
+    bool parquet_backends_changed = false;
     {
         std::unique_lock cfg_lck(config_mutex_);
-        if (parquet_reader_backends_ == backends) {
+        if (config.s3_crt_queue_sizes == 0) {
+            config.s3_crt_queue_sizes = runtime_config_.s3_crt_queue_sizes;
+        }
+        if (runtime_config_ == config) {
             return;
         }
-        parquet_reader_backends_ = std::move(backends);
+        parquet_backends_changed = runtime_config_.parquet_reader_backends !=
+                                   config.parquet_reader_backends;
+        runtime_config_ = std::move(config);
+    }
+    if (!parquet_backends_changed) {
+        return;
     }
     std::unique_lock lck(mutex_);
     if (properties_ != nullptr) {
@@ -155,18 +165,19 @@ LoonFFIPropertiesSingleton::SetParquetReaderBackends(
     }
 }
 
-ParquetReaderBackends
-LoonFFIPropertiesSingleton::GetParquetReaderBackends() const {
+StorageRuntimeConfig
+LoonFFIPropertiesSingleton::GetStorageRuntimeConfig() const {
     std::shared_lock cfg_lck(config_mutex_);
-    return parquet_reader_backends_;
+    return runtime_config_;
 }
 
 void
 LoonFFIPropertiesSingleton::ApplyParquetReaderBackend(
     milvus_storage::api::Properties& properties, bool external) const {
-    const auto backends = GetParquetReaderBackends();
+    const auto config = GetStorageRuntimeConfig();
     properties[PROPERTY_READER_PARQUET_BACKEND] =
-        external ? backends.external : backends.internal;
+        external ? config.parquet_reader_backends.external
+                 : config.parquet_reader_backends.internal;
 }
 
 std::shared_ptr<const milvus_storage::api::Properties>
@@ -210,30 +221,6 @@ LoonFFIPropertiesSingleton::GetProperties(
     (*properties)[PROPERTY_FS_TALON_OPEN_ONLY] = key->talon_open_only;
     properties_cache_->entries.put(*key, properties);
     return properties;
-}
-
-void
-LoonFFIPropertiesSingleton::SetS3CrtQueueSizes(uint32_t crt_queue_sizes) {
-    std::unique_lock cfg_lck(config_mutex_);
-    s3_crt_queue_sizes_ = crt_queue_sizes;
-}
-
-uint32_t
-LoonFFIPropertiesSingleton::GetS3CrtQueueSizes() const {
-    std::shared_lock cfg_lck(config_mutex_);
-    return s3_crt_queue_sizes_;
-}
-
-void
-LoonFFIPropertiesSingleton::SetAzureForceFlatNamespace(bool enabled) {
-    std::unique_lock cfg_lck(config_mutex_);
-    azure_force_flat_namespace_ = enabled;
-}
-
-bool
-LoonFFIPropertiesSingleton::GetAzureForceFlatNamespace() const {
-    std::shared_lock cfg_lck(config_mutex_);
-    return azure_force_flat_namespace_;
 }
 
 void

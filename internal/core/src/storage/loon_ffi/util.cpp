@@ -511,17 +511,17 @@ MakeStorageProperties(CStorageConfig config) {
     (*properties)[PROPERTY_FS_REQUEST_TIMEOUT_MS] = config.requestTimeoutMs;
     (*properties)[PROPERTY_FS_USE_CRC32C_CHECKSUM] = config.use_crc32c_checksum;
     // Node-local, like the CRT queue sizes: job messages do not carry it.
-    (*properties)[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] =
+    const auto runtime_config =
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .GetAzureForceFlatNamespace();
+            .GetStorageRuntimeConfig();
+    (*properties)[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] =
+        runtime_config.azure_force_flat_namespace;
     if (config.max_connections > 0) {
         (*properties)[PROPERTY_FS_MAX_CONNECTIONS] = config.max_connections;
     }
     (*properties)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
-        config.crt_queue_sizes > 0
-            ? config.crt_queue_sizes
-            : milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-                  .GetS3CrtQueueSizes();
+        config.crt_queue_sizes > 0 ? config.crt_queue_sizes
+                                   : runtime_config.s3_crt_queue_sizes;
     // Shared filesystems serve arbitrary operations. Restricted stage masks
     // enable Talon only in the stage-specific properties selected by readers.
     const uint32_t data_mode =
@@ -617,7 +617,8 @@ MakeInternalProperties(
     if (!result->contains(PROPERTY_FS_S3_CRT_QUEUE_SIZES)) {
         (*result)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-                .GetS3CrtQueueSizes();
+                .GetStorageRuntimeConfig()
+                .s3_crt_queue_sizes;
     }
     if (!result->contains(PROPERTY_READER_PARQUET_BACKEND)) {
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()

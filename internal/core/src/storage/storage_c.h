@@ -34,15 +34,6 @@ InitLocalChunkManagerSingleton(const char* path);
 CStatus
 InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config);
 
-CStatus
-InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
-
-uint32_t
-GetS3CrtQueueSizes();
-
-CStatus
-InitAzureForceFlatNamespace(bool enabled);
-
 void
 SetMmapWriteback(bool enabled);
 
@@ -58,19 +49,17 @@ ResizeTheadPool(int64_t priority, float ratio);
 CStatus
 InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config);
 
-// Configure process-wide Arrow CPU/IO pools and the shared storage Tokio
-// runtime. The caller must invoke this once before the first Rust bridge use.
+// Configure process-wide Arrow CPU/IO pools, the shared storage Tokio
+// runtime, and startup-only storage properties. The caller must invoke this
+// once before the first Rust bridge use.
 CStatus
-InitStorageRuntime(int cpu_threads, int io_threads);
+InitStorageRuntime(CStorageRuntimeConfig config);
+
+CStorageRuntimeConfig
+GetStorageRuntimeConfig();
 
 CStatus
 InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config);
-
-CStatus
-InitParquetReaderBackend(const char* reader, const char* external_reader);
-
-const char*
-GetParquetReaderBackend(bool external);
 
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled);

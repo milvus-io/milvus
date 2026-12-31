@@ -1841,19 +1841,21 @@ class JsonStatsPreparationTest : public JsonKeyStatsUploadLoadTest,
     SetUp() override {
         JsonKeyStatsUploadLoadTest::SetUp();
         auto& singleton = storage::LoonFFIPropertiesSingleton::GetInstance();
-        previous_backends_ = singleton.GetParquetReaderBackends();
+        previous_runtime_config_ = singleton.GetStorageRuntimeConfig();
+        auto updated = previous_runtime_config_;
         const auto& backend = std::get<2>(GetParam());
-        singleton.SetParquetReaderBackends({backend, backend});
+        updated.parquet_reader_backends = {backend, backend};
+        singleton.SetStorageRuntimeConfig(std::move(updated));
     }
 
     void
     TearDown() override {
         storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetParquetReaderBackends(previous_backends_);
+            .SetStorageRuntimeConfig(previous_runtime_config_);
         JsonKeyStatsUploadLoadTest::TearDown();
     }
 
-    storage::ParquetReaderBackends previous_backends_;
+    storage::StorageRuntimeConfig previous_runtime_config_;
 };
 
 TEST_P(JsonStatsPreparationTest, PinsModeAndPreservesLegacyLayout) {
@@ -2061,13 +2063,15 @@ TEST_F(JsonKeyStatsUploadLoadTest, TranslatorRoutesExternalAutoToRustBackend) {
     };
 
     auto& singleton = storage::LoonFFIPropertiesSingleton::GetInstance();
-    const auto prev_backends = singleton.GetParquetReaderBackends();
+    const auto prev_runtime_config = singleton.GetStorageRuntimeConfig();
     const bool prev_async = milvus::storage::LoadAsyncReadEnabled();
     auto restore = folly::makeGuard([&] {
-        singleton.SetParquetReaderBackends(prev_backends);
+        singleton.SetStorageRuntimeConfig(prev_runtime_config);
         milvus::storage::SetLoadAsyncReadEnabled(prev_async);
     });
-    singleton.SetParquetReaderBackends({"cpp", "rust"});
+    auto updated = prev_runtime_config;
+    updated.parquet_reader_backends = {"cpp", "rust"};
+    singleton.SetStorageRuntimeConfig(std::move(updated));
     milvus::storage::SetLoadAsyncReadEnabled(false);
 
     for (const bool is_external : {false, true}) {
