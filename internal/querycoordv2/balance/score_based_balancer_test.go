@@ -460,7 +460,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceOneRound() {
 				nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 				nodeInfo.SetState(c.states[i])
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 			utils.RecoverAllCollection(suite.meta)
 
@@ -561,7 +561,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestDelegatorPreserveMemory() {
 				nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 				nodeInfo.SetState(c.states[i])
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 			utils.RecoverAllCollection(suite.meta)
 
@@ -664,7 +664,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceWithExecutingTask() {
 				nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 				nodeInfo.SetState(c.states[i])
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 			utils.RecoverAllCollection(suite.meta)
 
@@ -789,7 +789,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceMultiRound() {
 		})
 		nodeInfo.SetState(balanceCase.states[i])
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, balanceCase.nodes[i])
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 
 	// 4. first round balance
@@ -911,7 +911,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestMultiReplicaBalance() {
 					nodeInfo.UpdateStats(session.WithChannelCnt(len(c.channelDist[nodes[i]])))
 					nodeInfo.SetState(c.states[i])
 					suite.balancer.nodeManager.Add(nodeInfo)
-					suite.meta.HandleNodeUp(ctx, nodes[i])
+					suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 				}
 			}
 
@@ -1011,7 +1011,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestQNMemoryCapacity() {
 				nodeInfo.SetState(c.states[i])
 				nodeInfoMap[c.nodes[i]] = nodeInfo
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 			utils.RecoverAllCollection(suite.meta)
 
@@ -1087,7 +1087,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceSegmentAndChannel() {
 		})
 		nodeInfo.SetState(states[i])
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, nodes[i])
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 	utils.RecoverAllCollection(suite.meta)
 
@@ -1178,7 +1178,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceChannelOnMultiCollections()
 	})
 	nodeInfo.SetState(session.NodeStateNormal)
 	suite.balancer.nodeManager.Add(nodeInfo)
-	suite.meta.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	utils.RecoverAllCollection(suite.meta)
 
 	// mock channel distribution
@@ -1212,7 +1212,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceChannelOnMultiCollections()
 		Version:  common.Version,
 	})
 	suite.balancer.nodeManager.Add(nodeInfo2)
-	suite.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	utils.RecoverAllCollection(suite.meta)
 
 	_, channelPlans := suite.getCollectionBalancePlans(balancer, 1)
@@ -1264,7 +1264,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceChannelOnDifferentQN() {
 	})
 	nodeInfo.UpdateStats(session.WithMemCapacity(1024))
 	suite.balancer.nodeManager.Add(nodeInfo)
-	suite.meta.HandleNodeUp(ctx, 1)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	utils.RecoverAllCollection(suite.meta)
 
 	// mock channel distribution
@@ -1290,7 +1290,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceChannelOnDifferentQN() {
 		Version:  common.Version,
 	})
 	suite.balancer.nodeManager.Add(nodeInfo2)
-	suite.meta.HandleNodeUp(ctx, 2)
+	suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	utils.RecoverAllCollection(suite.meta)
 
 	paramtable.Get().Save(paramtable.Get().QueryCoordCfg.BalanceChannelBatchSize.Key, "10")
@@ -1345,7 +1345,7 @@ func (suite *ScoreBasedBalancerTestSuite) TestBalanceChannelOnChannelExclusive()
 		})
 		nodeInfo.SetState(session.NodeStateNormal)
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, nodeID)
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 
 	utils.RecoverAllCollection(suite.meta)

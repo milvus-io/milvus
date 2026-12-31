@@ -305,7 +305,7 @@ func (suite *RowCountBasedBalancerTestSuite) TestBalance() {
 				nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 				nodeInfo.SetState(c.states[i])
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 			utils.RecoverAllCollection(suite.meta)
 
@@ -319,8 +319,8 @@ func (suite *RowCountBasedBalancerTestSuite) TestBalance() {
 			}
 
 			for _, node := range c.nodes {
-				suite.meta.HandleNodeDown(ctx, node)
 				balancer.nodeManager.Remove(node)
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 				balancer.dist.SegmentDistManager.Update(node)
 				balancer.dist.ChannelDistManager.Update(node)
 			}
@@ -555,7 +555,7 @@ func (suite *RowCountBasedBalancerTestSuite) TestDisableBalanceChannel() {
 				nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 				nodeInfo.SetState(c.states[i])
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 
 			Params.Save(Params.QueryCoordCfg.AutoBalanceChannel.Key, fmt.Sprint(c.enableBalanceChannel))
@@ -685,7 +685,7 @@ func (suite *RowCountBasedBalancerTestSuite) TestMultiReplicaBalance() {
 					nodeInfo.UpdateStats(session.WithChannelCnt(len(c.channelDist[nodes[i]])))
 					nodeInfo.SetState(c.states[i])
 					suite.balancer.nodeManager.Add(nodeInfo)
-					suite.meta.HandleNodeUp(ctx, nodes[i])
+					suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 				}
 			}
 

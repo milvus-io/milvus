@@ -18,6 +18,7 @@ package session
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 
@@ -50,26 +51,51 @@ type NodeManager struct {
 	startOnce sync.Once
 }
 
-func (m *NodeManager) Add(node *NodeInfo) {
+// NodeChanges describes one discovery event or a complete relist.
+type NodeChanges struct {
+	Removed  []int64
+	Added    []*NodeInfo
+	Stopping []int64
+}
+
+// ApplyChanges publishes all changes together so readers cannot see a vacancy
+// between the removal of a stale session and the arrival of its replacement.
+func (m *NodeManager) ApplyChanges(changes NodeChanges) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.nodes[node.ID()] = node
-	metrics.QueryCoordNumQueryNodes.WithLabelValues().Set(float64(len(m.nodes)))
+	for _, id := range changes.Removed {
+		delete(m.nodes, id)
+	}
+	for _, node := range changes.Added {
+		m.nodes[node.ID()] = node
+	}
+	for _, id := range changes.Stopping {
+		if node := m.nodes[id]; node != nil {
+			node.SetState(NodeStateStopping)
+		}
+	}
+	if len(changes.Removed) > 0 || len(changes.Added) > 0 {
+		metrics.QueryCoordNumQueryNodes.WithLabelValues().Set(float64(len(m.nodes)))
+	}
+}
+
+func (m *NodeManager) Add(node *NodeInfo) {
+	m.ApplyChanges(NodeChanges{Added: []*NodeInfo{node}})
 }
 
 func (m *NodeManager) Remove(nodeID int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.nodes, nodeID)
-	metrics.QueryCoordNumQueryNodes.WithLabelValues().Set(float64(len(m.nodes)))
+	m.ApplyChanges(NodeChanges{Removed: []int64{nodeID}})
 }
 
 func (m *NodeManager) Stopping(nodeID int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if nodeInfo, ok := m.nodes[nodeID]; ok {
-		nodeInfo.SetState(NodeStateStopping)
-	}
+	m.ApplyChanges(NodeChanges{Stopping: []int64{nodeID}})
+}
+
+// Snapshot captures session membership while preserving each session's identity.
+func (m *NodeManager) Snapshot() map[int64]*NodeInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return maps.Clone(m.nodes)
 }
 
 func (m *NodeManager) IsStoppingNode(nodeID int64) (bool, error) {
