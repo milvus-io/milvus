@@ -1413,9 +1413,9 @@ class TestMilvusClientRbacInvalid(_TestMilvusClientRbacTrackedBase):
     @pytest.mark.tags(CaseLabel.L2, CaseLabel.RBAC)
     def test_milvus_client_delete_all_users(self, host, port):
         """
-        target: test milvus client api delete all non-root users
-        method: create 3 users, delete all non-root users
-        expected: only root user remains
+        target: delete all users created by this test
+        method: create three users, verify they exist, then drop each one
+        expected: the three users are gone and root is still present
         """
         client = self._client()
         user_names = []
@@ -1428,12 +1428,11 @@ class TestMilvusClientRbacInvalid(_TestMilvusClientRbacTrackedBase):
         users, _ = self.list_users(client)
         for un in user_names:
             assert un in users
-        # delete all non-root users
         for un in user_names:
             self.drop_user(client, user_name=un)
-        # verify only root remains
+        # Other workers may have created users on the same instance.
         users, _ = self.list_users(client)
-        assert len(users) == 1
+        assert set(user_names).isdisjoint(users)
         assert ct.default_user in users
 
 
