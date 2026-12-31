@@ -156,6 +156,7 @@ func (t *SyncTask) Run(ctx context.Context) (err error) {
 		PreparedStats() *metacache.SegmentStats
 	}
 
+	registrationOnly := t.pack.streamingL0 != nil && t.pack.streamingL0.written != nil
 	var flushedSize int64
 	switch segmentInfo.GetStorageVersion() {
 	case storage.StorageV2:
@@ -200,22 +201,9 @@ func (t *SyncTask) Run(ctx context.Context) (err error) {
 		return err
 	}
 
-	var deletes, updates int64
-	for _, binlog := range t.deltaBinlog.GetBinlogs() {
-		deletes += storage.DeleteKeyCount(binlog)
-		updates += binlog.GetUpdateKeys()
+	if !registrationOnly {
+		t.observeStorageWrite()
 	}
-	nodeID, collection := paramtable.GetStringNodeID(), fmt.Sprint(t.collectionID)
-	metrics.DataNodeWriteDataCount.WithLabelValues(nodeID, t.dataSource, metrics.InsertLabel, collection).Add(float64(t.batchRows))
-	metrics.DataNodeWriteDataCount.WithLabelValues(nodeID, t.dataSource, metrics.DeleteLabel, collection).Add(float64(deletes))
-	if updates > 0 {
-		metrics.DataNodeWriteDataCount.WithLabelValues(nodeID, t.dataSource, metrics.UpdateLabel, collection).Add(float64(updates))
-	}
-	metrics.DataNodeFlushedSize.WithLabelValues(paramtable.GetStringNodeID(), t.dataSource, t.level.String()).Add(float64(t.flushedSize))
-
-	metrics.DataNodeFlushedRows.WithLabelValues(paramtable.GetStringNodeID(), t.dataSource).Add(float64(t.batchRows))
-
-	metrics.DataNodeSave2StorageLatency.WithLabelValues(paramtable.GetStringNodeID(), t.level.String()).Observe(float64(t.tr.RecordSpan().Milliseconds()))
 
 	if t.metaWriter != nil {
 		err = t.writeMeta(ctx)
@@ -259,6 +247,25 @@ func (t *SyncTask) Run(ctx context.Context) (err error) {
 	metrics.DataNodeFlushBufferCount.WithLabelValues(paramtable.GetStringNodeID(), metrics.SuccessLabel, t.level.String()).Inc()
 
 	return nil
+}
+
+func (t *SyncTask) observeStorageWrite() {
+	var deletes, updates int64
+	for _, binlog := range t.deltaBinlog.GetBinlogs() {
+		deletes += storage.DeleteKeyCount(binlog)
+		updates += binlog.GetUpdateKeys()
+	}
+	nodeID, collection := paramtable.GetStringNodeID(), fmt.Sprint(t.collectionID)
+	metrics.DataNodeWriteDataCount.WithLabelValues(nodeID, t.dataSource, metrics.InsertLabel, collection).Add(float64(t.batchRows))
+	metrics.DataNodeWriteDataCount.WithLabelValues(nodeID, t.dataSource, metrics.DeleteLabel, collection).Add(float64(deletes))
+	if updates > 0 {
+		metrics.DataNodeWriteDataCount.WithLabelValues(nodeID, t.dataSource, metrics.UpdateLabel, collection).Add(float64(updates))
+	}
+	metrics.DataNodeFlushedSize.WithLabelValues(paramtable.GetStringNodeID(), t.dataSource, t.level.String()).Add(float64(t.flushedSize))
+
+	metrics.DataNodeFlushedRows.WithLabelValues(paramtable.GetStringNodeID(), t.dataSource).Add(float64(t.batchRows))
+
+	metrics.DataNodeSave2StorageLatency.WithLabelValues(paramtable.GetStringNodeID(), t.level.String()).Observe(float64(t.tr.RecordSpan().Milliseconds()))
 }
 
 func (t *SyncTask) getColumnGroups(segmentInfo *metacache.SegmentInfo) []storagecommon.ColumnGroup {

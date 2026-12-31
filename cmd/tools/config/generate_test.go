@@ -151,3 +151,31 @@ func TestBrokerAllowlistYamlRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestPackedL0WriterControlIsInternal(t *testing.T) {
+	values, err := collect()
+	require.NoError(t, err)
+	items := make(map[string]DocContent, len(values))
+	for _, item := range values {
+		items[item.key] = item
+	}
+	for _, tc := range []struct {
+		key, value, refreshable string
+		export                  bool
+	}{
+		{"common.storage.enablePackedL0Deltalog", "false", "true", false},
+		{"common.storage.useLoonFFI", "true", "true", true},
+		{"dataNode.storage.deltalog", "json", "false", true},
+	} {
+		item, ok := items[tc.key]
+		require.True(t, ok, tc.key)
+		require.Equal(t, tc.value, item.defaultValue, tc.key)
+		require.Equal(t, tc.refreshable, item.refreshable, tc.key)
+		require.Equal(t, tc.export, item.exportToUser, tc.key)
+	}
+	var output bytes.Buffer
+	WriteYaml(&output, values)
+	require.NotContains(t, output.String(), "enablePackedL0Deltalog")
+	require.Contains(t, output.String(), "useLoonFFI: true")
+	require.Contains(t, output.String(), "deltalog: json")
+}

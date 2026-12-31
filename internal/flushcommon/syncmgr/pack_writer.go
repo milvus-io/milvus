@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -44,6 +45,7 @@ type BulkPackWriter struct {
 	metaCache      metacache.MetaCache
 	schema         *schemapb.CollectionSchema
 	chunkManager   storage.ChunkManager
+	storageConfig  *indexpb.StorageConfig
 	allocator      allocator.Interface
 	writeRetryOpts []retry.Option
 
@@ -283,6 +285,14 @@ func (bw *BulkPackWriter) writeBM25Stasts(ctx context.Context, pack *SyncPack) (
 }
 
 func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*datapb.FieldBinlog, error) {
+	// Validate the materializer's record count before the empty-batch fast path.
+	// A short count would silently limit the range of a future FFI read.
+	if pack.streamingL0 != nil {
+		data := pack.deltaData
+		if data == nil || data.RowCount != int64(len(data.Pks)) || len(data.Pks) != len(data.Tss) {
+			return nil, merr.WrapErrServiceInternalMsg("invalid streaming L0 delete batch")
+		}
+	}
 	if pack.deltaBatch.Rows == 0 && (pack.deltaData == nil || pack.deltaData.RowCount == 0) {
 		return &datapb.FieldBinlog{}, nil
 	}
@@ -291,20 +301,27 @@ func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*data
 	if err != nil {
 		return nil, merr.Wrap(err, "primary key field not found")
 	}
+	if pack.streamingL0 != nil {
+		return bw.writeStreamingL0(ctx, pack, pkField)
+	}
+	return bw.writeLegacyDelta(ctx, pack, pkField)
+}
 
+func (bw *BulkPackWriter) writeLegacyDelta(ctx context.Context, pack *SyncPack, pkField *schemapb.FieldSchema) (*datapb.FieldBinlog, error) {
 	logID, err := bw.allocator.AllocOne()
 	if err != nil {
 		return nil, err
 	}
 
-	k := metautil.JoinIDPath(pack.collectionID, pack.partitionID, pack.segmentID, logID)
-	deltaPath := path.Join(bw.chunkManager.RootPath(), common.SegmentDeltaLogPath, k)
+	deltaPath := metautil.BuildDeltaLogPath(bw.chunkManager.RootPath(), pack.collectionID, pack.partitionID, pack.segmentID, logID)
+	var uploadedSize int64
 
 	writer, err := storage.NewDeltalogWriter(
 		ctx, pack.collectionID, pack.partitionID, pack.segmentID, logID, pkField.DataType, deltaPath,
 		storage.WithVersion(storage.StorageV1),
 		storage.WithUploader(func(_ context.Context, kvs map[string][]byte) error {
 			for k, blob := range kvs {
+				uploadedSize = int64(len(blob))
 				return bw.writeBlob(ctx, k, blob)
 			}
 			return nil
@@ -314,6 +331,9 @@ func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*data
 		return nil, err
 	}
 
+	if pack.streamingL0 != nil {
+		writer = observedL0Writer{RecordWriter: writer, format: "legacy"}
+	}
 	rows, size := pack.deltaBatch.Rows, pack.deltaBatch.LogicalBytes
 	var tsFrom, tsTo uint64
 	if pack.deltaData != nil {
@@ -342,6 +362,9 @@ func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*data
 		LogPath:       deltaPath,
 		LogSize:       size / 4,
 		MemorySize:    size,
+	}
+	if pack.streamingL0 != nil {
+		deltalog.LogSize = uploadedSize
 	}
 	bw.sizeWritten += deltalog.LogSize
 

@@ -34,6 +34,31 @@ const (
 )
 
 var (
+	L0DeltalogWriteDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: "storage",
+			Name:      "l0_deltalog_write_duration_seconds",
+			Help:      "Duration of each streaming L0 writer operation, including retries and excluding registration.",
+			Buckets:   prometheus.ExponentialBuckets(0.00001, 2, 20),
+		}, []string{"format", "stage", statusLabelName})
+
+	L0DeltalogRegisteredFiles = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: "storage",
+			Name:      "l0_deltalog_registered_files_total",
+			Help:      "Streaming L0 files acknowledged by DataCoord, by encoding.",
+		}, []string{"format"})
+
+	L0DeltalogRegisteredBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: "storage",
+			Name:      "l0_deltalog_registered_bytes_total",
+			Help:      "Physical bytes of streaming L0 files acknowledged by DataCoord, by encoding.",
+		}, []string{"format"})
+
 	L0DeltalogReadFiles = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -271,6 +296,7 @@ func PublishFilesystemMetrics(fs string, readCount, writeCount, readBytes, write
 // RegisterStorageMetrics registers storage metrics
 func RegisterStorageMetrics(registry *prometheus.Registry) {
 	registry.MustRegister(L0DeltalogReadFiles, L0DeltalogProbeLatency)
+	registry.MustRegister(L0DeltalogRegisteredFiles, L0DeltalogRegisteredBytes, L0DeltalogWriteDuration)
 	registry.MustRegister(PersistentDataKvSize)
 	registry.MustRegister(PersistentDataRequestLatency)
 	registry.MustRegister(PersistentDataOpCounter)

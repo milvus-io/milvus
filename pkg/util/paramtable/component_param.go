@@ -196,6 +196,14 @@ func (p *ComponentParam) init(bt *BaseTable) {
 		Doc:          `Whether to use Storage V3 for new writes and compaction output. This parameter is refreshable.`,
 	}
 	p.CommonCfg.UseLoonFFI.Init(bt.mgr)
+	p.CommonCfg.EnablePackedL0Deltalog = ParamItem{
+		Key:          "common.storage.enablePackedL0Deltalog",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Export:       false,
+		Doc:          "Internal rollout control for new Storage V3 L0 writes. Requires compatible readers. Disabling affects future writes only.",
+	}
+	p.CommonCfg.EnablePackedL0Deltalog.Init(bt.mgr)
 	p.DataNodeCfg.init(bt)
 	p.StreamingCfg.init(bt)
 	p.QueryViewCfg.init(bt)
@@ -447,6 +455,7 @@ type commonConfig struct {
 	Stv2SplitByAvgSize                   ParamItem `refreshable:"true"`
 	Stv2SplitAvgSizeThreshold            ParamItem `refreshable:"true"`
 	UseLoonFFI                           ParamItem `refreshable:"true"`
+	EnablePackedL0Deltalog               ParamItem `refreshable:"true"`
 	EnableCollectionWithoutVector        ParamItem `refreshable:"true"`
 
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`

@@ -49,7 +49,6 @@ type BulkPackWriterV2 struct {
 	bufferSize          int64
 	multiPartUploadSize int64
 
-	storageConfig *indexpb.StorageConfig
 	columnGroups  []storagecommon.ColumnGroup
 	preparedStats *metacache.SegmentStats
 }
@@ -97,12 +96,12 @@ func NewBulkPackWriterV2(metaCache metacache.MetaCache, schema *schemapb.Collect
 			metaCache:      metaCache,
 			schema:         schema,
 			chunkManager:   chunkManager,
+			storageConfig:  storageConfig,
 			allocator:      allocator,
 			writeRetryOpts: writeRetryOpts,
 		},
 		bufferSize:          bufferSize,
 		multiPartUploadSize: multiPartUploadSize,
-		storageConfig:       storageConfig,
 		columnGroups:        columnGroups,
 	}
 }

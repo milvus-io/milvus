@@ -49,6 +49,7 @@ func TestRepositoryTestConfig(t *testing.T) {
 
 	// Use the same isolated baseline as the release configuration generator.
 	defaults := loadReleaseDefaults(t)
+	require.False(t, defaults.CommonCfg.EnablePackedL0Deltalog.GetAsBool())
 	for key, value := range overrides {
 		require.False(t, matchesReleaseDefault(t, defaults, key, fmt.Sprint(value)),
 			"remove %q from %s: it already matches the release default", key, TestConfigFile)
@@ -130,6 +131,7 @@ func matchesReleaseDefault(t *testing.T, defaults *ComponentParam, key, raw stri
 	coord := &defaults.DataCoordCfg
 	for _, item := range []*ParamItem{
 		&defaults.CommonCfg.UseLoonFFI,
+		&defaults.CommonCfg.EnablePackedL0Deltalog,
 		&coord.ForceRebuildScalarSegmentIndex,
 		&coord.BumpSchemaVersionCompactionEnabled,
 		&coord.EnableAutoCompaction,
@@ -174,6 +176,7 @@ func TestSharedOverrideReleaseDefaults(t *testing.T) {
 	require.True(t, matchesReleaseDefault(t, defaults, "log.level", "WARN"))
 	require.False(t, matchesReleaseDefault(t, defaults, "log.level", "debug"))
 
+	require.False(t, defaults.CommonCfg.EnablePackedL0Deltalog.GetAsBool())
 	// Keys omitted from milvus.yaml use their built-in defaults.
 	item := &defaults.CommonCfg.UseLoonFFI
 	require.True(t, matchesReleaseDefault(t, defaults, item.Key, strings.ToUpper(item.DefaultValue)))
@@ -345,4 +348,21 @@ func TestRepositoryOverrideYAML(t *testing.T) {
 	overrides, err := decodeRepositoryOverrides([]byte("log: {<<: {level: info}, level: debug}\nfeature: !!bool yes"))
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"log.level": "debug", "feature": true}, overrides)
+}
+
+func TestPackedL0DeltalogInternalOverride(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+	t.Cleanup(base.Manager().Close)
+	params := NewComponentParamForConfigGeneration(base)
+	control := &params.CommonCfg.EnablePackedL0Deltalog
+	require.False(t, control.GetAsBool())
+	v3, layout := params.CommonCfg.UseLoonFFI.GetAsBool(), params.DataNodeCfg.DeltalogFormat.GetValue()
+	for _, enabled := range []bool{true, false, true} {
+		require.NoError(t, base.Save(control.Key, strconv.FormatBool(enabled)))
+		require.Equal(t, enabled, control.GetAsBool())
+		require.Equal(t, v3, params.CommonCfg.UseLoonFFI.GetAsBool())
+		require.Equal(t, layout, params.DataNodeCfg.DeltalogFormat.GetValue())
+	}
+	require.NoError(t, base.Reset(control.Key))
+	require.False(t, control.GetAsBool())
 }

@@ -225,7 +225,11 @@ func newPackedRecordWriter(
 	}
 	writer, err := packed.NewPackedWriter(paths, arrowSchema, bufferSize, multiPartUploadSize, columnGroups, storageConfig, storagePluginContext)
 	if err != nil {
-		return nil, merr.WrapErrStorage(err, "can not new packed record writer")
+		// Preserve classified native storage failures for write retries.
+		if merr.IsMilvusError(err) {
+			return nil, merr.Wrap(err, "open packed record writer")
+		}
+		return nil, merr.WrapErrStorage(err, "open packed record writer")
 	}
 	columnGroupUncompressed := make(map[typeutil.UniqueID]uint64)
 	columnGroupCompressed := make(map[typeutil.UniqueID]uint64)

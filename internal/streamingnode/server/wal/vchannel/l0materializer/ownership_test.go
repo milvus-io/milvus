@@ -51,10 +51,19 @@ func TestL0MaterializerRegistrationErrors(t *testing.T) {
 			b := broker.NewCoordBroker(nil, 1)
 			outputErr := tc.err
 			registrations := 0
+			var firstID int64
+			var firstPath string
 			save := mockey.Mock(mockey.GetMethod(b, "SaveBinlogPaths")).To(func(_ context.Context, req *datapb.SaveBinlogPathsRequest) error {
 				registrations++
 				require.Equal(t, datapb.SegmentLevel_L0, req.GetSegLevel())
 				require.NotEmpty(t, req.GetDeltalogs())
+				file := req.GetDeltalogs()[0].GetBinlogs()[0]
+				if registrations == 1 {
+					firstID, firstPath = req.SegmentID, file.LogPath
+				} else if registrations == 2 && !tc.ignored {
+					require.Equal(t, firstID, req.SegmentID)
+					require.Equal(t, firstPath, file.LogPath)
+				}
 				return outputErr
 			}).Build()
 			defer save.UnPatch()
