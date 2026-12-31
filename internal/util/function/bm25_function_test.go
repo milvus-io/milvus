@@ -19,6 +19,8 @@
 package function
 
 import (
+	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -27,10 +29,12 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestBM25FunctionRunnerSuite(t *testing.T) {
@@ -245,4 +249,59 @@ func (s *BM25FunctionRunnerSuite) TestResizeAnalyzerPool() {
 	cfg.SwapTempValue("2")
 	ResizeAnalyzerPool(&config.Event{HasUpdated: true})
 	s.Equal(hardware.GetCPUNum()*2, pool.Cap())
+}
+
+func (s *BM25FunctionRunnerSuite) TestTermFrequenciesAcrossBatches() {
+	a, err := analyzer.NewAnalyzer(`{"tokenizer":"whitespace"}`, "")
+	s.Require().NoError(err)
+	defer a.Destroy()
+
+	prefix := strings.Repeat("p", 100)
+	text := strings.Repeat("合同 a\x00b ", 2500) + prefix + "x " + prefix + "y"
+	expected := map[uint32]float32{
+		typeutil.HashString2LessUint32("合同"):     2500,
+		typeutil.HashString2LessUint32("a\x00b"): 2500,
+		typeutil.HashString2LessUint32(prefix):   2,
+	}
+	want := buildSparseFloatArray([]map[uint32]float32{
+		expected, {}, {typeutil.HashString2LessUint32("合同"): 1},
+	})
+	check := func(runner FunctionRunner, inputs ...any) {
+		s.T().Helper()
+		out, err := runner.BatchRun(inputs...)
+		s.Require().NoError(err)
+		got := out[0].(*schemapb.SparseFloatArray)
+		s.Equal(want.GetContents(), got.GetContents())
+		s.Equal(want.GetDim(), got.GetDim())
+	}
+
+	rows := []string{text, "", "合同"}
+	check(&BM25FunctionRunner{tokenizer: a}, rows)
+	multi := &MultiAnalyzerBM25FunctionRunner{analyzers: map[string]analyzer.Analyzer{"default": a}}
+	check(multi, rows, []string{"default", "default", "default"})
+}
+
+type failingBatchStream struct {
+	singleTokenStream
+	destroyed bool
+}
+
+func (s *failingBatchStream) VisitTokenTexts(visit func(string)) error {
+	visit("partial")
+	return io.ErrUnexpectedEOF
+}
+
+func (s *failingBatchStream) Destroy() {
+	s.destroyed = true
+}
+
+func (s *BM25FunctionRunnerSuite) TestBatchReadFailure() {
+	stream := &failingBatchStream{}
+	a := interfaces.NewMockAnalyzer(s.T())
+	a.EXPECT().NewTokenStream("text").Return(stream, nil).Once()
+
+	tf, err := bm25TermFrequencies(a, "text")
+	s.ErrorIs(err, io.ErrUnexpectedEOF)
+	s.Nil(tf)
+	s.True(stream.destroyed)
 }
