@@ -5520,37 +5520,18 @@ class TestDeleteVectorNegative(TestBase):
 @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestVectorWithAuth(TestBase):
     def test_upsert_vector_with_invalid_api_key(self):
-        """
-        Insert a vector with invalid api key
-        """
-        # create a collection
+        """Reject an otherwise valid upsert with an invalid API key."""
         name = gen_collection_name()
         dim = 128
+        rsp = self.collection_client.collection_create({"collectionName": name, "dimension": dim, "autoID": False})
+        assert rsp["code"] == 0, rsp
         payload = {
             "collectionName": name,
-            "dimension": dim,
+            "data": [{"id": i, "vector": [random.random() for _ in range(dim)]} for i in range(10)],
         }
-        rsp = self.collection_client.collection_create(payload)
-        assert rsp["code"] == 0
-        rsp = self.collection_client.collection_describe(name)
-        assert rsp["code"] == 0
-        # insert data
-        nb = 10
-        data = [
-            {
-                "vector": [np.float64(random.random()) for _ in range(dim)],
-            }
-            for _ in range(nb)
-        ]
-        payload = {
-            "collectionName": name,
-            "data": data,
-        }
-        body_size = sys.getsizeof(json.dumps(payload))
-        logger.info(f"body size: {body_size / 1024 / 1024} MB")
         illegal_client = self.vector_client.__class__(self.endpoint, "invalid_api_key")
-        rsp = illegal_client.vector_insert(payload)
-        assert rsp["code"] == 1800
+        rsp = illegal_client.vector_upsert(payload)
+        assert rsp["code"] == 1800, rsp
 
     def test_insert_vector_with_invalid_api_key(self):
         """
