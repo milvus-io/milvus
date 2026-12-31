@@ -1199,66 +1199,229 @@ all of those operations constant-time.
 
 ### TODO: Reliable Retention For Query Recovery
 
-Complete the retention protocol before claiming complete historical replay for
-every SN/QN consumer. TransformLog subscriptions currently accept Summary's
-lower bound when their requested start is older; this compatibility behavior
-does not reconstruct skipped Deletes or prove that the skipped interval was empty.
+The current GC rules protect replay from a retained DataView's start when
+that history was available to begin with and discovery can still observe
+the continuous chunk tail. TransformLog accepts Summary's lower bound
+(§5.4); a successful subscription cannot distinguish an empty initial
+interval from skipped Deletes or reconstruct earlier missing history.
 
-The follow-up must distinguish an initial interval with no Summary history from
-history retired by GC, preserve the required coverage evidence across restart,
-and protect the minimum replay start of retained QueryViews/DataViews, future
-loads, reconnects and local recovery. Requirements must be restored before GC
-starts and released only after the associated view/base state is durably safe.
-Delivery cursors and L0 materialization alone do not prove a query no longer
-needs a Delete. Existing SN retained-segment pins remain active; QN/remote
-consumer retention and cross-owner deletion coordination remain unfinished.
-
-Validate empty-history restart, upgrade from a version without Summary,
-slow/disconnected consumers, old views, and crashes or term handoff during GC.
-Recording all committed Inserts prevents keyless data from bypassing Summary
-confirmation, but neither restores older missing history nor replaces this
-retention protocol. This TODO does not change GC behavior in this PR.
+The follow-up must preserve coverage evidence across restart, restore
+replay requirements before GC starts, and close remote/RO WAL replica
+discovery and cross-owner deletion gaps described below. Validate
+empty-history restart, upgrades from a version without Summary, old views,
+future loads, slow or disconnected subscribers, RO WAL replica capture,
+local recovery and crashes or term handoff during GC. Neither delivery
+progress nor L0 materialization alone releases a view's history, and
+recording all committed Inserts cannot restore earlier gaps.
 
 ### Cross-Owner Coordination
 
-**TODO:** Define the GC protocol across term handoff. The retention rules in §4
-do not by themselves prevent an old owner from deleting objects referenced by
-its successor. No cross-owner protection mechanism has been selected yet.
+**TODO:** A strict distributed cross-owner GC exclusion protocol is not yet
+implemented. Under the current architecture, however, strict cross-term
+physical deletion fencing can be relaxed for caught-up online QueryViews
+and L0 materialization **subject to the retention-margin and reader
+preconditions below**, because every chunk eligible for Regular GC is
+already constrained by monotonic retention floors and self-healing cleanup:
+
+1. **QueryView lifetime is bounded by `DataViewRef` (`lifetime(QueryView) < lifetime(DataView)`).**
+   In the integrated Coord path, `ShardViewManager`
+   (`internal/views/coord/coordview/shard_view_manager.go`) acquires the
+   exact `DataViewRef` when creating or recovering a
+   `CoordQueryViewStateMachine` (`state_machine.go`), and `finalizeRemoval`
+   releases that reference only after durable `Dropped` persistence.
+   `dataViewManager.GarbageCollect` (`internal/dataview/manager.go`) never
+   collects a version while `entry.refs.count > 0`, nor `state.latest` or
+   the newest `retainLatest` versions. As long as a QueryView remains alive
+   on Coord, its backing DataView cannot be GC'd.
+2. **Monotonic `F = min(W, A)` and layered Regular GC protection.**
+   Each DataView shard's shared replay start is `F = min(W, A)`, where `W`
+   is the WAL Flush certificate and `A` is the minimum segment cursor `C_i`
+   across selected bases (`W` for an empty shard). Both
+   `advanceTransformFrontiers` and `restoreTransformFrontiers`
+   (`internal/dataview/transform_frontier.go`) enforce that `F` never
+   regresses across `DataVersion`s. Until L0 compaction or segment push
+   publishes coverage for a base, its cursor `C_i` does not advance, which
+   bounds `A`, `F`, and `DataViewRetention` (`internal/dataview/retention.go`,
+   reading `state.oldest.transformStarts` per VChannel so every retained
+   version—including QueryView-pinned versions—is covered). In WALSummary
+   Regular GC (`internal/streamingnode/server/wal/walsummary/gc.go`),
+   `chunkReleasedLocked` requires a nonzero floor and
+   `end <= min(dataViewRetention[vc], gcFrontiers[vc])` for every Transform
+   section (where `gcFrontiers` tracks the catalog-confirmed L0 cursor `M`),
+   in addition to `SummaryMaxRetentionDuration` (`streaming.summary.maxRetentionDuration`,
+   default 24h), `SummaryMaxRetentionBytes` (`streaming.summary.maxRetentionBytes`,
+   default 4 GiB), and the durable idempotency recovery suffix
+   (`planDurableIdempotencyRecoveryLocked`, §5.1). Under normal defaults
+   (24h / 4 GiB), every chunk still needed by caught-up online QueryViews,
+   unfinished L0 materialization, or idempotency recovery is protected.
 
 ### Race To Resolve
 
-1. The new owner reads manifest T, which still references chunk C.
-2. The old owner publishes its own retention update removing C, then deletes C.
-3. The new owner publishes manifest T+1 from its earlier snapshot, retaining
-   the reference to C. Its manifest now points to a missing object.
+1. During an ungraceful handoff, the successor reads manifest T, which still
+   references chunk C at the head of its retained prefix.
+2. The old owner publishes its own retention update retiring C, drains its
+   local readers, and deletes C.
+3. The successor publishes manifest T+1 from its earlier snapshot, retaining
+   the reference to C. Its manifest now carries a dangling head reference
+   to a missing object.
 
-The same deletion can also race the successor's recovery reads before it
-publishes a manifest.
+Concurrent deletion can also race discovery and recovery before the
+successor publishes a manifest, or race an RO WAL replica's snapshot reads
+against the active same-term writer. Catalog term fencing prevents stale
+checkpoint advancement, but does not fence object-store DELETEs or extend a
+process-local `pinRead` across nodes.
 
 ### Existing Mechanisms And Their Limits
 
-The earlier idempotency design published `pending_gc` before deleting exact
-`{generation, term}` objects and serialized manifest updates within a manager.
-Catalog term fencing prevents stale checkpoint advancement, but does not
-fence S3 deletions or protect readers on another node.
+When `SummaryMaxRetentionDuration` and `SummaryMaxRetentionBytes` provide a
+sufficient retention margin (such as the default 24h / 4 GiB, well above
+handoff, discovery, and the 1h idempotency TTL), a dangling head reference
+is tolerated and self-healing for caught-up readers, **with the explicit
+limits noted below**:
 
-Its argument that an old owner's retention boundary is more conservative does
-not establish that the successor has already removed those references. An
-object being eligible for release is different from its removal being reflected
-in every manifest or recovery snapshot still using it.
+- **Stale floors only lag behind durable progress (for caught-up cursors).**
+  Within a VChannel lifetime, both `DataViewRetention` (oldest retained `F`)
+  and durable L0 `gcFrontiers` (`M`) are monotonically nondecreasing. A
+  superseded term holding a stale floor can only compute a release boundary
+  less than or equal to the true current floor. Any chunk C retired by the
+  old owner's Regular GC therefore ends at or before every live QueryView's
+  `F` and every unfinished L0's `M`; `ReadTransform` (`reader.go`) skips
+  Transform sections whose `EndTimeTick <= after` before fetching payloads.
+  - **Open limit — lagging QN catchup cursors (reachable even at 24h / 4 GiB):**
+    A QN `resumableSubscription` (`internal/distributed/streaming/internal/transformlog/subscription.go`)
+    only advances `nextStartAfter` when an `Entry` or `SyncUp` is delivered.
+    If a buffer is still paging initial catchup from an older `F1` while
+    cluster retention advances to `F2`, and an ungraceful handoff leaves a
+    dangling chunk C in `(cursor, F2]` without raising
+    `TransformFastForwardTimeTick` in the successor's manifest, `ReadTransform`
+    fetches C, hits non-retryable `ErrIoKeyNotFound`, and `catchupLoop`
+    cancels the entire `DispatchStream` (`dispatch_stream.go`). The client
+    resubscribes from the same cursor in a retry loop, stalling every VChannel
+    on that QN/PChannel stream until the successor's next eligible Regular GC
+    retires C.
+- **Restore and RO WAL replica tail discovery depend on a retention margin.**
+  During `Restore`, `ReadSnapshot` calls `validateManifest` (`recover.go`)
+  on manifest metadata alone and only reads unpublished tail chunks beyond
+  `Coverage.Generation` via `ProbeChunkForwardOfTerm` (`store.go`).
+  - **Open limit — tail-probe truncation across term change:** Because
+    `writeChunk` (`manager.go`) advances `lastAcked` before the async
+    manifest PUT (`async.go`), `ConsumeCheckpoint` (`recovery_storage_impl.go`)
+    can advance past the published manifest's `Coverage.Generation` (e.g., to
+    `G+2.End` while `manifest/T` still shows `G`). During replica promotion
+    (`recovery_persisted.go`) or ungraceful handoff, if the old owner
+    publishes and GCs through `G+1` between the successor's `manifest/T` GET
+    and `ProbeChunkForwardOfTerm`, the probe stops at the missing `G+1` with
+    no error (`store.go`). WAL replay skips messages `<= checkpoint`
+    (`recovery_stream.go`), and the successor's next sealed chunk starts at
+    `G.End + 1` (`manager.go`), silently marking `(G.End, G+2.End]` covered
+    and permanently losing `G+2`'s Deletes.
+  - **Open limit — steady-state RO WAL replica capture (no handoff):** An RO
+    WAL replica truncates its buffer to `ConsumeCheckpoint`
+    (`ro_wal_adaptor.go`), calls `ReadSnapshot` without a writer-side
+    `pinRead` (`replica_capture.go`), and starts `readCaptureTail` Delete
+    windows at `>= floor` (`replica_queries.go`) without verifying
+    `CoverageEndTimeTick >= floor`. Under small/zero retention, same-term
+    writer GC between manifest GET and forward probe triggers the same
+    silent Delete loss.
+  - Both tail-probe races are unreachable under default 24h / 4 GiB because
+    freshly uploaded tail chunks cannot satisfy the age/byte cutoffs during
+    discovery, but remain open under small or zero retention settings until
+    discovery re-validates the source manifest, enforces recovered coverage
+    `>= checkpoint`/`floor`, or isolates physical deletion during discovery.
+- **Idempotency recovery requires `maxRetentionDuration >= ttlPerPChannel` plus margin.**
+  `ReadIdempotencyRecovery` (`idempotency_recovery.go`) shares
+  `planDurableIdempotencyRecoveryLocked` with Regular GC (without crediting
+  pending/sealed records), and the default 24h Summary retention far exceeds
+  the default 1h idempotency TTL.
+  - **Open limit — `maxRetentionDuration < ttlPerPChannel`:** Config
+    validation does not enforce `maxRetentionDuration >= ttlPerPChannel`.
+    When `maxRetentionDuration < ttlPerPChannel`, node-local `time.Now()`
+    skew, process-local `pinRead`, and pending-vs-durable budget differences
+    (pending skips keyless inserts whereas durable mixed sections charge them
+    in full) can let the successor's recovery plan select a chunk C that the
+    old owner already deleted. Because `RestoreSnapshot` queues
+    `manifest/(T+1)` before bounded recovery runs (`recover.go`,
+    `recovery_persisted.go`), `manifest/(T+1)` can publish with the dangling
+    reference to C, causing repeated WAL-open failures (`ErrIoKeyNotFound`)
+    until C ages past `ttlPerPChannel`.
+- **Orphan GC isolates higher-term writes, not overlapping lower-term adoption.**
+  `sweepGarbage` (`store.go`) requires a known object `ModifyTime` older than
+  `MaxRetentionDuration` and skips referenced chunks, higher terms
+  (`keyTerm > term`), and the current term's unpublished tail
+  (`keyTerm == term && (coverage == nil || generation > coverage.Generation)`).
+  `DeleteManifestsBelowTerm` (`store.go`) similarly skips `term >= belowTerm`.
+  A superseded owner therefore never deletes chunks *written* by a higher
+  term or manifests at or above its own term.
+  - **Open limit — overlapping multi-term handoffs:** `sweepGarbage` still
+    evaluates `keyTerm < term` against only its own manifest, without
+    checking `DataViewRetention`, `gcFrontiers`, or idempotency retention.
+    Under small/zero `MaxRetentionDuration` and overlapping ungraceful
+    handoffs (e.g., terms `7 -> 8 -> 9`), zombie term 8 can delete a term-7
+    tail chunk `(G+1, 7)` that term 9 already adopted into `manifest/9`,
+    leaving term 9 with a permanent `ErrIoKeyNotFound`. Current safety
+    therefore relies on `MaxRetentionDuration` (default 24h) covering
+    overlapping handoffs.
+- **Self-healing on the successor's next eligible Regular GC.** Once the
+  successor's Regular GC next retires the prefix containing a dangling C, it
+  publishes the updated manifest and calls `DeleteChunk` (`store.go`), which
+  treats `fs.ErrNotExist` and `merr.ErrIoKeyNotFound` as success, cleaning up
+  the dangling reference automatically. (The reference persists until prefix
+  retention thresholds are next met.)
 
-### Design Work Remaining
+### Applicability Boundary And Design Work Remaining
+
+The relaxed cross-term assumption above holds **only** when:
+1. `SummaryMaxRetentionDuration` and `SummaryMaxRetentionBytes` retain a
+   sufficient margin over handoff, discovery, overlapping-term sweeps, and
+   `streaming.idempotency.ttlPerPChannel` (satisfied by the default
+   24h / 4 GiB vs 1h TTL, not by arbitrary zero/small settings); and
+2. Every reader of historical Summary chunks is caught up to or protected by
+   `DataViewRef` / `DataViewRetention`, durable L0 `gcFrontiers`, or the
+   protected idempotency suffix.
+
+The assumption breaks immediately if:
+- Any of the open limits above is hit (small/zero retention during
+  `ReadSnapshot` or RO WAL replica tail discovery, overlapping multi-term
+  Orphan GC, `maxRetentionDuration < ttlPerPChannel`, or a lagging QN
+  catchup cursor behind an advancing `DataViewRetention`); or
+- An independent background consumer reads historical WALSummary chunks
+  without `DataViewRef` / `DataViewRetention` protection—for example, if a
+  future Global Delta design stops L0 writes and has Compaction or Snapshot
+  jobs read historical Summary directly, or if any slow reader bypasses
+  `DataViewRetention` and attempts to fetch a dangling head chunk C.
+
+Before enabling such readers or relaxing retention margins, close the
+remaining gaps:
+
+- **Unify background readers into `DataViewRetention`.** Protect every
+  historical consumer before retiring chunks—for example, a future NEC
+  frontier `F = min(W, A, R)` where `R` bounds background replay, combined
+  with Snapshot holding a `DataViewRef` for the lifetime of the job.
+- **Close discovery, catchup, and config-margin gaps.** Require recovered
+  coverage `>= checkpoint`/`floor` (or re-validate the source manifest)
+  after `ProbeChunkForwardOfTerm` for both `Restore` and RO WAL replicas;
+  handle lagging QN catchup cursors hitting missing bodies below current
+  retention/fast-forward without livelocking the whole PChannel stream;
+  enforce or document `maxRetentionDuration >= ttlPerPChannel` (or align
+  pending/durable budget accounting and defer `manifest/(T+1)` publication
+  until bounded recovery succeeds); and prevent stale lower-term orphan
+  sweeps during overlapping handoffs.
+- **Coordinate physical deletion across owners.** Alternatively, introduce a
+  single physical cleaner, a deletion grace period covering all reader
+  lifetimes, or cross-owner fencing covering in-flight DELETEs.
+
+If strict cross-owner physical coordination is implemented:
 
 - Define when the old owner must stop GC and how outstanding deletions are
   accounted for during handoff.
 - Protect the successor's manifest discovery, consumer reads and inherited
   manifest publication from concurrent deletion.
-- Specify crash and retry behavior for that protocol. A term check immediately
-  before deletion alone leaves a check/delete race.
+- Specify crash and retry behavior for that protocol. A term check
+  immediately before deletion alone leaves a check/delete race.
 
-The solution must preserve the agreed manifest contract: it describes data
-organization and coverage, without a persisted GC work queue. This TODO does
-not select a new catalog key, locking mechanism or deletion delay.
+Any follow-up must preserve the agreed manifest contract: it describes data
+organization and coverage, without a persisted GC work queue. This TODO
+does not select a new catalog key, locking mechanism or deletion delay.
 
 ## 10. Validation And Source Map
 
