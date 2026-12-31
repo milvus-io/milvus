@@ -633,7 +633,6 @@ TEST(StrictGroupPerGroupTest, OrdinarySearchSettingsDoNotMutatePhaseOne) {
     original.group_by_field_ids_ = {FieldId(101)};
     original.group_size_ = 3;
     original.strict_group_size_ = true;
-    original.iterative_filter_execution = true;
     original.iterator_v2_info_ = SearchIteratorV2Info{};
     original.field_id_ = FieldId(100);
     original.metric_type_ = knowhere::metric::IP;

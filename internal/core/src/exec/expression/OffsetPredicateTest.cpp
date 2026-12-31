@@ -533,6 +533,31 @@ TEST(OffsetPredicateTest,
         const auto no_filter_info =
             ProtoParser(schema).PlanNodeFromProto(no_filter_node)->search_info_;
         EXPECT_FALSE(no_filter_info.in_filter_execution);
+
+        EXPECT_THROW(
+            (void)make_plan(
+                "text like '%keep%'", R"({"ef":64})", "iterative_filter"),
+            SegcoreError);
+        EXPECT_THROW((void)make_plan("text like '%keep%'",
+                                     R"({"ef":64,"hints":"iterative_filter"})"),
+                     SegcoreError);
+        EXPECT_THROW((void)make_plan("text like '%keep%'",
+                                     R"({"ef":64,"radius":10.0})",
+                                     "iterative_filter"),
+                     SegcoreError);
+        EXPECT_THROW(
+            (void)make_plan(
+                "text like '%keep%'",
+                R"({"ef":64,"radius":10.0,"hints":"iterative_filter"})"),
+            SegcoreError);
+        EXPECT_THROW(
+            (void)make_plan("text like '%keep%'", R"({"ef":64,"hints":123})"),
+            SegcoreError);
+        EXPECT_NE(make_plan("text like '%keep%'", R"({"ef":64,"hints":""})"),
+                  nullptr);
+        EXPECT_NE(make_plan("text like '%keep%'",
+                            R"({"ef":64,"radius":10.0,"hints":"disable"})"),
+                  nullptr);
     }
 
     auto ph_raw = CreatePlaceholderGroup(1, kDim, 1024);

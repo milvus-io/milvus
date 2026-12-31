@@ -3182,11 +3182,12 @@ class TestMilvusClientSearchValid(TestMilvusClientV2Base):
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)
-    def test_client_search_with_iterative_filter(self):
+    def test_client_search_with_hints(self):
         """
-        target: test search with iterative filter
-        method: create connection, collection, insert, search with iterative filter
-        expected: search successfully
+        target: test search with supported and unsupported filter hints
+        method: create connection, collection, insert, search with in_filter hint and verify
+                removed/unsupported hints ("iterative_filter", "not_supported_hints") fail
+        expected: supported hint succeeds; unsupported hints return error
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -3223,17 +3224,17 @@ class TestMilvusClientSearchValid(TestMilvusClientV2Base):
                                   nullable=True, max_length=100)
         # 3. search
         search_vector = list(rng.random((1, dim))[0])
-        search_params = {'hints': "iterative_filter",
+        search_params = {'hints': "in_filter",
                          'params': cf.get_search_params_params('IVF_FLAT')}
         self.search(client, collection_name, data=[search_vector], filter='id >= 10',
                     search_params=search_params, limit=default_limit)
-        not_supported_hints = "not_supported_hints"
-        error = {ct.err_code: 0,
-                 ct.err_msg: f"hints: {not_supported_hints} not supported"}
-        search_params = {'hints': not_supported_hints,
-                         'params': cf.get_search_params_params('IVF_FLAT')}
-        self.search(client, collection_name, data=[search_vector], filter='id >= 10',
-                    search_params=search_params, check_task=CheckTasks.err_res, check_items=error)
+        for not_supported_hints in ("iterative_filter", "not_supported_hints"):
+            error = {ct.err_code: 0,
+                     ct.err_msg: f"hints: {not_supported_hints} not supported"}
+            search_params = {'hints': not_supported_hints,
+                             'params': cf.get_search_params_params('IVF_FLAT')}
+            self.search(client, collection_name, data=[search_vector], filter='id >= 10',
+                        search_params=search_params, check_task=CheckTasks.err_res, check_items=error)
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)

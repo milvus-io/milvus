@@ -32,15 +32,14 @@ import (
 )
 
 const (
-	searchHintsKey      = "hints"
-	searchRadiusKey     = "radius"
-	inFilterHint        = "in_filter"
-	iterativeFilterHint = "iterative_filter"
-	disableFilterHint   = "disable"
+	searchHintsKey    = "hints"
+	searchRadiusKey   = "radius"
+	inFilterHint      = "in_filter"
+	disableFilterHint = "disable"
 )
 
 func isKnownFilterHint(h string) bool {
-	return h == "" || h == disableFilterHint || h == iterativeFilterHint || h == inFilterHint
+	return h == "" || h == disableFilterHint || h == inFilterHint
 }
 
 // ResolveSearchFilterStrategy evaluates in-filter eligibility before Two-Stage
@@ -77,8 +76,8 @@ func ResolveSearchFilterStrategy(
 		return false, err
 	}
 
-	explicitHint := extractExplicitHint(queryInfo, params)
-	if !isKnownFilterHint(explicitHint) {
+	explicitHint, validHint := extractExplicitHint(queryInfo, params)
+	if !validHint || !isKnownFilterHint(explicitHint) {
 		if hadInternal {
 			return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
 		}
@@ -176,23 +175,33 @@ func decodeSanitizedSearchParams(raw string) (map[string]json.RawMessage, bool, 
 	return params, hadAuto || hadSample, nil
 }
 
-// inspectInFilterSearchParams parses auto in-filter flags and explicit
-// in_filter hints in a single JSON unmarshal pass before queryHook.Run.
-func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearch bool) (autoInFilter bool, sampleRows int32, explicitInFilter bool) {
+// inspectInFilterSearchParams parses auto in-filter flags and validates explicit
+// hints in a single JSON unmarshal pass before queryHook.Run overwrites SearchParams.
+func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearch bool) (autoInFilter bool, sampleRows int32, explicitInFilter bool, err error) {
 	if queryInfo == nil {
-		return false, 0, false
+		return false, 0, false, nil
 	}
-	explicitInFilter = queryInfo.GetHints() == inFilterHint
+	topHint := queryInfo.GetHints()
+	if !isKnownFilterHint(topHint) {
+		return false, 0, false, merr.WrapErrParameterInvalidMsg("hints: %s not supported", topHint)
+	}
+	explicitInFilter = topHint == inFilterHint
 	raw := queryInfo.GetSearchParams()
 	if raw == "" {
-		return false, 0, explicitInFilter
+		return false, 0, explicitInFilter, nil
 	}
 	var params map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &params) != nil {
-		return false, 0, explicitInFilter
+		return false, 0, explicitInFilter, nil
 	}
-	if !explicitInFilter && extractExplicitHint(queryInfo, params) == inFilterHint {
-		explicitInFilter = true
+	if topHint == "" {
+		hint, ok := extractExplicitHint(queryInfo, params)
+		if !ok || !isKnownFilterHint(hint) {
+			return false, 0, false, merr.WrapErrParameterInvalidMsg("hints: %s not supported", hint)
+		}
+		if hint == inFilterHint {
+			explicitInFilter = true
+		}
 	}
 	if !isSecondStageSearch {
 		var enabled bool
@@ -203,7 +212,7 @@ func inspectInFilterSearchParams(queryInfo *planpb.QueryInfo, isSecondStageSearc
 			}
 		}
 	}
-	return autoInFilter, sampleRows, explicitInFilter
+	return autoInFilter, sampleRows, explicitInFilter, nil
 }
 
 func setAutoInFilterFlag(raw string, enabled bool, sampleRows int32) (string, error) {
@@ -255,17 +264,18 @@ func marshalUpdatedSearchParams(
 	return nil
 }
 
-func extractExplicitHint(queryInfo *planpb.QueryInfo, params map[string]json.RawMessage) string {
+func extractExplicitHint(queryInfo *planpb.QueryInfo, params map[string]json.RawMessage) (string, bool) {
 	if h := queryInfo.GetHints(); h != "" {
-		return h
+		return h, true
 	}
 	if raw, ok := params[searchHintsKey]; ok {
 		var h string
-		if json.Unmarshal(raw, &h) == nil {
-			return h
+		if json.Unmarshal(raw, &h) != nil {
+			return string(raw), false
 		}
+		return h, true
 	}
-	return ""
+	return "", true
 }
 
 // SanitizeSearchRequestInternalParams strips reserved internal __auto_in_filter*

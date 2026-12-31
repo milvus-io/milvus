@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
@@ -5227,6 +5228,76 @@ func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolat
 		task.IsAdvanced = isAdvanced
 		task.request.Dsl = testVarCharField + " == \"a\" || " + testVarCharField + "  == \"b\" || " + testVarCharField + " == \"c\""
 		s.ErrorContains(task.PreExecute(s.ctx), "partition key isolation does not support IN")
+	}
+}
+
+func (s *MaterializedViewTestSuite) TestMvEnabledWithIsolationRejectsIterativeFilterHint() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	schemaInfo := mustNewSchemaInfo(schema)
+	s.collectionInfo.Schema = schemaInfo
+	s.collectionInfo.PartitionKeyIsolation = true
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	wasEnabled := featureusage.Enabled()
+	s.T().Cleanup(func() { featureusage.SetEnabled(wasEnabled) })
+	featureusage.SetEnabled(true)
+
+	setParam := func(params []*commonpb.KeyValuePair, key, val string) []*commonpb.KeyValuePair {
+		for _, kv := range params {
+			if kv.GetKey() == key {
+				kv.Value = val
+				return params
+			}
+		}
+		return append(params, &commonpb.KeyValuePair{Key: key, Value: val})
+	}
+
+	dsl := testVarCharField + " == \"a\""
+	for _, topLevel := range []bool{true, false} {
+		// Plain search on isolated MV collection
+		plainTask := s.getSearchTask()
+		plainTask.enableMaterializedView = true
+		plainTask.SetCountFeatures(true)
+		plainTask.request.Dsl = dsl
+		if topLevel {
+			plainTask.request.SearchParams = setParam(plainTask.request.SearchParams, common.HintsKey, "iterative_filter")
+		} else {
+			plainTask.request.SearchParams = setParam(plainTask.request.SearchParams, ParamsKey, `{"nprobe": 10, "hints": "iterative_filter"}`)
+		}
+		before := counterSnapshot()
+		err := plainTask.PreExecute(s.ctx)
+		s.ErrorContains(err, "hints: iterative_filter not supported")
+		s.Equal(int64(1), counterSnapshot()["hints=_other"]-before["hints=_other"])
+
+		// Hybrid search sub-request on isolated MV collection
+		hybridTask := s.getHybridSearchTask(dsl)
+		hybridTask.enableMaterializedView = true
+		hybridTask.SetCountFeatures(true)
+		if topLevel {
+			hybridTask.request.SubReqs[0].SearchParams = setParam(hybridTask.request.SubReqs[0].SearchParams, common.HintsKey, "iterative_filter")
+		} else {
+			hybridTask.request.SubReqs[0].SearchParams = setParam(hybridTask.request.SubReqs[0].SearchParams, ParamsKey, `{"nprobe": 10, "hints": "iterative_filter"}`)
+		}
+		before = counterSnapshot()
+		err = hybridTask.PreExecute(s.ctx)
+		s.ErrorContains(err, "hints: iterative_filter not supported")
+		s.Equal(int64(1), counterSnapshot()["hints=_other"]-before["hints=_other"])
+
+		// Supported in_filter hint (top-level and JSON-nested) increments hints=in_filter
+		plainInFilter := s.getSearchTask()
+		plainInFilter.enableMaterializedView = true
+		plainInFilter.SetCountFeatures(true)
+		plainInFilter.request.Dsl = dsl
+		if topLevel {
+			plainInFilter.request.SearchParams = setParam(plainInFilter.request.SearchParams, common.HintsKey, "in_filter")
+		} else {
+			plainInFilter.request.SearchParams = setParam(plainInFilter.request.SearchParams, ParamsKey, `{"nprobe": 10, "hints": "in_filter"}`)
+		}
+		before = counterSnapshot()
+		s.NoError(plainInFilter.PreExecute(s.ctx))
+		s.Equal(int64(1), counterSnapshot()["hints=in_filter"]-before["hints=in_filter"])
+		s.Equal(int64(0), counterSnapshot()["hints=_other"]-before["hints=_other"])
 	}
 }
 

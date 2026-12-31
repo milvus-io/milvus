@@ -202,7 +202,7 @@ func isTrueValue(v string) bool {
 // parseSearchInfo has just parsed. It runs once per search and once per
 // hybrid sub-request; the set makes a feature several sub-requests share
 // count once for the whole request.
-func collectSearchInfoFeatures(isIterator, isRangeSearch bool, groupByFieldID int64, isIteratorV2, iterativeFilter bool, set *featureusage.FeatureSet) {
+func collectSearchInfoFeatures(isIterator, isRangeSearch bool, groupByFieldID int64, isIteratorV2 bool, set *featureusage.FeatureSet) {
 	if set == nil {
 		return
 	}
@@ -220,12 +220,6 @@ func collectSearchInfoFeatures(isIterator, isRangeSearch bool, groupByFieldID in
 	}
 	if groupByFieldID > 0 {
 		set.Set(featureusage.FeatureGroupByField)
-	}
-	// The hint is also honored inside the "params" JSON, which is where the
-	// REST API and pymilvus's param={"params": {...}} put it; the key scan
-	// sees only a top-level hints key.
-	if iterativeFilter {
-		set.Set(featureusage.FeatureHints)
 	}
 }
 
@@ -334,6 +328,19 @@ const (
 	scopeHybridSub
 )
 
+const inFilterHintKey = "in_filter"
+
+func collectHintValueFeature(hint string, set *featureusage.FeatureSet) {
+	if set == nil || hint == "" {
+		return
+	}
+	if hint == inFilterHintKey {
+		set.Set(featureusage.FeatureHintsInFilter)
+	} else {
+		set.Set(featureusage.FeatureHintsOther)
+	}
+}
+
 // collectSearchParamKeyFeatures marks the search_params features in one pass
 // over the key/value list: group_size, strict_group_size, rank_group_scorer,
 // hints and analyzer_name by presence; ignore_growing by its effective value,
@@ -364,15 +371,8 @@ func collectSearchParamKeyFeatures(params []*commonpb.KeyValuePair, scope search
 				set.Set(featureusage.FeatureSearchOrderBy)
 			}
 		case common.HintsKey:
-			// iterative_filter is the only documented hint; any other value is a
-			// user string and folds into _other.
-			if !perANN {
-				continue
-			}
-			if kv.GetValue() == iterativeFilterKey {
-				set.Set(featureusage.FeatureHints)
-			} else {
-				set.Set(featureusage.FeatureHintsOther)
+			if perANN {
+				collectHintValueFeature(kv.GetValue(), set)
 			}
 		case AnalyzerKey:
 			if perANN {

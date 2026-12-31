@@ -150,8 +150,12 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         }
         params.erase("__auto_in_filter_sample_rows");
     }
-    auto hint = query_info_proto.hints();
-    if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {
+    std::string hint = query_info_proto.hints();
+    if (hint.empty() && params.contains(HINTS)) {
+        if (!params[HINTS].is_string()) {
+            ThrowInfo(
+                ConfigInvalid, "hints: {} not supported", params[HINTS].dump());
+        }
         hint = params[HINTS].get<std::string>();
     }
     if (hint == IN_FILTER) {
@@ -160,31 +164,13 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
                       "in_filter does not support range searches");
         }
         search_info.in_filter_execution = true;
-    } else if (hint.empty() && auto_in_filter && !params.contains(RADIUS)) {
-        search_info.in_filter_execution = true;
-        search_info.auto_in_filter_sample_rows = configured_sample_rows;
-    } else if (!params.contains(RADIUS)) {
-        if (query_info_proto.hints() != "") {
-            if (query_info_proto.hints() == "disable") {
-                search_info.iterative_filter_execution = false;
-            } else if (query_info_proto.hints() == ITERATIVE_FILTER) {
-                search_info.iterative_filter_execution = true;
-            } else {
-                // check if hints is valid
-                ThrowInfo(ConfigInvalid,
-                          "hints: {} not supported",
-                          query_info_proto.hints());
-            }
-        } else if (search_info.search_params_.contains(HINTS)) {
-            if (search_info.search_params_[HINTS] == ITERATIVE_FILTER) {
-                search_info.iterative_filter_execution = true;
-            } else {
-                // check if hints is valid
-                ThrowInfo(ConfigInvalid,
-                          "hints: {} not supported",
-                          search_info.search_params_[HINTS].dump());
-            }
+    } else if (hint.empty()) {
+        if (auto_in_filter && !params.contains(RADIUS)) {
+            search_info.in_filter_execution = true;
+            search_info.auto_in_filter_sample_rows = configured_sample_rows;
         }
+    } else if (hint != "disable") {
+        ThrowInfo(ConfigInvalid, "hints: {} not supported", hint);
     }
 
     if (query_info_proto.bm25_avgdl() > 0) {
@@ -794,85 +780,51 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
             doc_expr = std::make_shared<expr::AlwaysTrueExpr>();
         }
 
-        bool is_iterative =
-            plan_node->search_info_.iterative_filter_execution &&
-            !plan_node->search_info_.has_group_by();
-        if (is_iterative) {
-            plannode = std::make_shared<milvus::plan::MvccNode>(
-                milvus::plan::GetNextPlanNodeId());
+        if (doc_expr) {
+            plannode = std::make_shared<plan::FilterBitsNode>(
+                milvus::plan::GetNextPlanNodeId(), doc_expr);
             sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
 
-            plannode = std::make_shared<milvus::plan::VectorSearchNode>(
-                milvus::plan::GetNextPlanNodeId(), sources);
-            sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-
-            // Add element-level filter if needed
-            if (is_element_level) {
-                bool has_doc_pred = (doc_expr != nullptr);
-                plannode = std::make_shared<plan::IterativeElementFilterNode>(
-                    milvus::plan::GetNextPlanNodeId(),
-                    element_expr,
-                    struct_name,
-                    sources,
-                    has_doc_pred);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-            }
-
-            // Add doc-level filter if present
-            if (doc_expr) {
-                plannode = std::make_shared<plan::IterativeFilterNode>(
-                    milvus::plan::GetNextPlanNodeId(), doc_expr, sources);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-            }
-        } else {
-            if (doc_expr) {
-                plannode = std::make_shared<plan::FilterBitsNode>(
-                    milvus::plan::GetNextPlanNodeId(), doc_expr);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-
-                if (!is_element_level &&
-                    plan_node->search_info_.materialized_view_involved) {
-                    const auto expr_info = plannode->GatherInfo();
-                    knowhere::MaterializedViewSearchInfo
-                        materialized_view_search_info;
-                    for (const auto& [expr_field_id, vals] :
-                         expr_info.field_id_to_values) {
-                        materialized_view_search_info
-                            .field_id_to_touched_categories_cnt[expr_field_id] =
-                            vals.size();
-                    }
-                    materialized_view_search_info.is_pure_and =
-                        expr_info.is_pure_and;
-                    materialized_view_search_info.has_not = expr_info.has_not;
-
-                    plan_node->search_info_.search_params_
-                        [knowhere::meta::MATERIALIZED_VIEW_SEARCH_INFO] =
-                        materialized_view_search_info;
+            if (!is_element_level &&
+                plan_node->search_info_.materialized_view_involved) {
+                const auto expr_info = plannode->GatherInfo();
+                knowhere::MaterializedViewSearchInfo
+                    materialized_view_search_info;
+                for (const auto& [expr_field_id, vals] :
+                     expr_info.field_id_to_values) {
+                    materialized_view_search_info
+                        .field_id_to_touched_categories_cnt[expr_field_id] =
+                        vals.size();
                 }
+                materialized_view_search_info.is_pure_and =
+                    expr_info.is_pure_and;
+                materialized_view_search_info.has_not = expr_info.has_not;
+
+                plan_node->search_info_.search_params_
+                    [knowhere::meta::MATERIALIZED_VIEW_SEARCH_INFO] =
+                    materialized_view_search_info;
             }
+        }
 
-            plannode = std::make_shared<milvus::plan::MvccNode>(
-                milvus::plan::GetNextPlanNodeId(), sources);
-            sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
+        plannode = std::make_shared<milvus::plan::MvccNode>(
+            milvus::plan::GetNextPlanNodeId(), sources);
+        sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
 
-            if (is_element_level) {
-                plannode = std::make_shared<plan::ElementFilterBitsNode>(
-                    milvus::plan::GetNextPlanNodeId(),
-                    element_expr,
-                    struct_name,
-                    sources);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-            }
-
-            plannode = std::make_shared<milvus::plan::VectorSearchNode>(
-                milvus::plan::GetNextPlanNodeId(), sources);
+        if (is_element_level) {
+            plannode = std::make_shared<plan::ElementFilterBitsNode>(
+                milvus::plan::GetNextPlanNodeId(),
+                element_expr,
+                struct_name,
+                sources);
             sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
         }
+
+        plannode = std::make_shared<milvus::plan::VectorSearchNode>(
+            milvus::plan::GetNextPlanNodeId(), sources);
+        sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
     } else {
-        // No user filter. Force non-iterative: the iterative path requires
-        // an IterativeFilterNode for row-by-row post-filtering, which doesn't
-        // apply here (TTL uses bitmap pre-filtering via FilterBitsNode).
-        plan_node->search_info_.iterative_filter_execution = false;
+        // No user filter: disable in_filter (TTL uses bitmap pre-filtering via
+        // FilterBitsNode).
         plan_node->search_info_.in_filter_execution = false;
 
         // When entity-level TTL is enabled, add an AlwaysTrueExpr so that

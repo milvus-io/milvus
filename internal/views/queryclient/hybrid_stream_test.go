@@ -168,14 +168,14 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 	}
 }
 
-func TestSearchStreamsPreserveRangeAndIterativeFilterPlans(t *testing.T) {
+func TestSearchStreamsPreserveRangePlans(t *testing.T) {
 	setupTestReplicaRouting(t)
 	for _, hybrid := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "hybrid"}[hybrid], func(t *testing.T) {
 			request := hybridStreamRequest()
 			infos := []*planpb.QueryInfo{
 				{SearchParams: `{"radius":10,"range_filter":1}`},
-				{SearchParams: `{"ef":128}`, Hints: "iterative_filter"},
+				{SearchParams: `{"radius":5}`},
 			}
 			for i, sub := range request.SubReqs {
 				plan := &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{QueryInfo: infos[i]}}}
