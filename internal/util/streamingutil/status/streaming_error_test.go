@@ -113,3 +113,22 @@ func TestUnavailableRejectionError(t *testing.T) {
 	require.True(t, roundTrip.IsUnavailableRejection())
 	require.True(t, roundTrip.IsUnrecoverable())
 }
+
+func TestPrimaryKeyDuplicateError(t *testing.T) {
+	dup := NewPrimaryKeyDuplicate("duplicate primary key on vchannel %s: %d conflicting row(s)", "v1", 2)
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_PRIMARY_KEY_DUPLICATE, dup.Code)
+	require.True(t, dup.IsPrimaryKeyDuplicate())
+	require.True(t, dup.IsUnrecoverable())
+	require.False(t, dup.IsInvalidArgument())
+	require.Contains(t, dup.Error(), "STREAMING_CODE_PRIMARY_KEY_DUPLICATE")
+
+	grpcStatus := NewGRPCStatusFromStreamingError(dup)
+	require.Equal(t, codes.AlreadyExists, grpcStatus.Code())
+
+	clientErr := ConvertStreamingError("Append", grpcStatus.Err())
+	recovered := AsStreamingError(clientErr)
+	require.NotNil(t, recovered)
+	require.True(t, recovered.IsPrimaryKeyDuplicate())
+	require.True(t, recovered.IsUnrecoverable())
+	require.Equal(t, dup.Cause, recovered.Cause)
+}

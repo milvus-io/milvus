@@ -112,7 +112,7 @@ func TestHandoverNormal(t *testing.T) {
 
 	assert.Equal(t, int64(1), idx.sstStore.version(), "the first flush creates version 1")
 	for _, pk := range []int64{1, 2, 3} {
-		assert.EqualValues(t, 10, idx.segmentOf(t, pk))
+		assert.EqualValues(t, 10, idx.partitionOf(t, pk))
 	}
 	stats := idx.eng.Stats()
 	assert.Equal(t, 0, stats.FrozenGenerations)
@@ -163,8 +163,8 @@ func TestTwoHandoversInOneProcess(t *testing.T) {
 	assert.Subset(t, sstIDs(second), sstIDs(first))
 	assert.Equal(t, len(second.SSTs), idx.eng.Stats().CommittedTables)
 	assert.EqualValues(t, 20, idx.LastCommittedTimeTick())
-	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
-	assert.EqualValues(t, 20, idx.segmentOf(t, 4))
+	assert.EqualValues(t, 10, idx.partitionOf(t, 1))
+	assert.EqualValues(t, 20, idx.partitionOf(t, 4))
 	assert.Zero(t, idx.store.downloads.Load())
 	assert.False(t, idx.dirty())
 }
@@ -226,7 +226,7 @@ func TestHandoverCommitFailsBeforeApplyThenRetry(t *testing.T) {
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations)
 	assert.Equal(t, uint64(50), idx.LastCommittedTimeTick())
 	for _, pk := range []int64{1, 2, 3} {
-		assert.EqualValues(t, 10, idx.segmentOf(t, pk))
+		assert.EqualValues(t, 10, idx.partitionOf(t, pk))
 	}
 }
 
@@ -384,7 +384,7 @@ func TestUploadFailuresKeepThePending(t *testing.T) {
 	assert.EqualValues(t, 10, idx.LastCommittedTimeTick())
 	assert.Empty(t, idx.eng.FrozenGenerations(), "exactly one rotate happened")
 	assert.Equal(t, len(reqs[0].AddSSTs), idx.store.Len())
-	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
+	assert.EqualValues(t, 10, idx.partitionOf(t, 1))
 }
 
 func TestCommitReuploadFailureKeepsThePending(t *testing.T) {
@@ -548,7 +548,7 @@ func TestReclaimedTablesAreRenamed(t *testing.T) {
 	assert.Equal(t, int64(1), idx.sstStore.version())
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations)
 	for _, pk := range []int64{1, 2, 3} {
-		assert.EqualValues(t, 10, idx.segmentOf(t, pk))
+		assert.EqualValues(t, 10, idx.partitionOf(t, pk))
 	}
 }
 

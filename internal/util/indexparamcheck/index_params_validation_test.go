@@ -344,6 +344,72 @@ func TestValidateVisibleIndexParamsCanonicalization(t *testing.T) {
 	assert.Error(t, ValidateVisibleIndexParams(false, map[string]string{common.IndexVisibleKey: "not_a_bool"}))
 }
 
+func TestValidateFieldIndexParamsMinHashBand(t *testing.T) {
+	paramtable.Init()
+	field := &schemapb.FieldSchema{
+		DataType:         schemapb.DataType_BinaryVector,
+		IsFunctionOutput: true,
+		TypeParams:       []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "512"}},
+	}
+	for _, tc := range []struct {
+		band    string
+		wantErr string
+	}{
+		{"1", ""},
+		{"6", ""},
+		{"16", ""},
+		{"0", "positive integer"},
+		{"-1", "positive integer"},
+		{"", "positive integer"},
+		{"1.5", "positive integer"},
+		{"bad", "positive integer"},
+		{"2147483648", "positive integer"},
+		{"17", "num_hashes (16)"},
+		{"26", "num_hashes (16)"},
+	} {
+		t.Run("band="+tc.band, func(t *testing.T) {
+			params := map[string]string{
+				common.IndexTypeKey:  "MINHASH_LSH",
+				common.MetricTypeKey: metric.MHJACCARD,
+				"mh_lsh_band":        tc.band,
+			}
+			err := ValidateFieldIndexParams(field, params)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "mh_lsh_band")
+			assert.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("omitted band keeps the index default", func(t *testing.T) {
+		params := map[string]string{common.IndexTypeKey: "MINHASH_LSH", common.MetricTypeKey: metric.MHJACCARD}
+		assert.NoError(t, ValidateFieldIndexParams(field, params))
+		assert.NotContains(t, params, "mh_lsh_band")
+	})
+
+	t.Run("nested JSON band is not rounded to an integer", func(t *testing.T) {
+		params, err := ExpandIndexParams([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "MINHASH_LSH"},
+			{Key: common.MetricTypeKey, Value: metric.MHJACCARD},
+			{Key: common.ParamsKey, Value: `{"mh_lsh_band":1.0000000000000001}`},
+		})
+		assert.NoError(t, err)
+		assert.ErrorContains(t, ValidateFieldIndexParams(field, params), "mh_lsh_band must be a positive integer")
+	})
+
+	t.Run("raw binary signatures may use narrower hashes", func(t *testing.T) {
+		raw := &schemapb.FieldSchema{DataType: schemapb.DataType_BinaryVector, TypeParams: field.TypeParams}
+		params := map[string]string{
+			common.IndexTypeKey: "MINHASH_LSH", common.MetricTypeKey: metric.MHJACCARD,
+			"mh_lsh_band": "32", "mh_element_bit_width": "8",
+		}
+		assert.NoError(t, ValidateFieldIndexParams(raw, params))
+	})
+}
+
 func TestValidateFieldIndexParams(t *testing.T) {
 	paramtable.Init()
 

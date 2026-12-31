@@ -186,8 +186,8 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			if sErr.IsUnrecoverable() {
 				// If an earlier attempt may have persisted before its ack was lost,
 				// a subsequent unrecoverable error (e.g. SHARD_FENCED, ROUTING_STALE,
-				// or a cipher/encryption failure on retry) no longer proves the
-				// earlier attempt aborted.
+				// PRIMARY_KEY_DUPLICATE, or a cipher/encryption failure on retry) no
+				// longer proves the earlier attempt aborted.
 				if commitsOnAppend && hadUncertainAttempt {
 					err = status.MarkAppendOutcomeUnknown(err)
 				} else if sErr.IsUnavailableRejection() {

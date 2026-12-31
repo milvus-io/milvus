@@ -27,6 +27,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+// defaultTargetFileSize is the default size at which a compaction output table
+// is closed when the configured target is non-positive.
+const defaultTargetFileSize int64 = 32 << 20
+
 // minTargetFileSize prevents pathological output counts from tiny targets.
 const minTargetFileSize int64 = 1 << 20
 
@@ -96,8 +100,8 @@ func (c Config) normalize() (Config, []correction) {
 		n.MaxInputBytes = math.MaxInt64
 	}
 	if n.TargetFileSize <= 0 {
-		fix("TargetFileSize", true, c.TargetFileSize, 128<<20)
-		n.TargetFileSize = 128 << 20
+		fix("TargetFileSize", true, c.TargetFileSize, defaultTargetFileSize)
+		n.TargetFileSize = defaultTargetFileSize
 	} else if n.TargetFileSize < minTargetFileSize {
 		fix("TargetFileSize", true, c.TargetFileSize, minTargetFileSize)
 		n.TargetFileSize = minTargetFileSize

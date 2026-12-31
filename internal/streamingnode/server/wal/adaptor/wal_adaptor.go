@@ -330,12 +330,13 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		})
 	metricsGuard.FinishAppend()
 	if err != nil {
-		// A 0-match single-partition Delete returns IgnoreOperation from
-		// shard.handleDeleteMessage WITHOUT entering the physical-append closure
-		// above. If a prior writer on the same PK failed at physical append,
-		// called markFenced/markUnavailable, and woke this Delete via
-		// NotAppended(), IgnoreOperation must never escape as a no-op success.
-		if sErr := status.AsStreamingError(err); sErr != nil && sErr.IsIgnoredOperation() {
+		// Both 0-match Delete (IgnoreOperation) and rejected-conflict
+		// Insert (PrimaryKeyDuplicate) return WITHOUT entering the physical-append
+		// closure above. If a prior writer on the same PK failed at physical append,
+		// called markFenced/markUnavailable, and woke this writer via NotAppended(),
+		// neither error may escape based on stale local PK index state.
+		if sErr := status.AsStreamingError(err); sErr != nil &&
+			(sErr.IsIgnoredOperation() || sErr.IsPrimaryKeyDuplicate()) {
 			if w.isFenced.Load() {
 				err = status.NewChannelFenced(w.Channel().String())
 			} else if w.availableCtx.Err() != nil {

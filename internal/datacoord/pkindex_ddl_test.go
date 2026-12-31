@@ -587,3 +587,52 @@ func TestPKIndexCreateResultSurvivesFastCompensationDelete(t *testing.T) {
 	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, nil)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
+
+func TestPKIndexCreateTTLMutualExclusion(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("collection.ttl.seconds > 0 in collection properties rejected", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		coll := s.meta.GetCollection(pkTestCollectionID)
+		coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("collection.ttl.seconds > 0 in schema properties fallback rejected", func(t *testing.T) {
+		schema := pkTestSchema(false)
+		schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
+		s, rec := newPKIndexTestServer(t, schema)
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("non-empty ttl_field rejected", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		coll := s.meta.GetCollection(pkTestCollectionID)
+		coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "expire_at"}}
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("ttl 0 or -1 allowed", func(t *testing.T) {
+		for _, val := range []string{"0", "-1"} {
+			t.Run("ttl="+val, func(t *testing.T) {
+				s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+				rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
+				coll := s.meta.GetCollection(pkTestCollectionID)
+				coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: val}}
+				status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+				require.NoError(t, err)
+				require.NoError(t, merr.Error(status))
+				assert.Len(t, rec.list(), 1)
+			})
+		}
+	})
+}

@@ -240,8 +240,12 @@ public final class PaimonFixtures {
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("snapshot_id", snapshot);
         metadata.put("dimension", DIM);
-        metadata.put("writer", "org.apache.paimon:paimon-bundle:1.2.0");
-        metadata.put("reader", "Paimon Java 1.2.0 pinned batch reader");
+        String version = FileStoreTable.class.getPackage().getImplementationVersion();
+        if (version == null || version.isBlank()) {
+            throw new IllegalStateException("Missing implementation version in Paimon JAR");
+        }
+        metadata.put("writer", "org.apache.paimon:paimon-bundle:" + version);
+        metadata.put("reader", "Paimon Java " + version + " pinned batch reader");
         metadata.put("generator_sha256", System.getProperty("paimon.fixture.generator.sha256"));
         metadata.put("java_version", System.getProperty("java.version"));
         metadata.put("options", table.options());

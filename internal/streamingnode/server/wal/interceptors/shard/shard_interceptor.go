@@ -361,7 +361,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, err
 	}
 	if skip {
-		return nil, status.NewIgnoreOperation("delete skipped: no primary keys match partition on vchannel %s", msg.VChannel())
+		return nil, status.NewIgnoreOperation("delete skipped: no matching primary keys on vchannel %s", msg.VChannel())
 	}
 	targetMsg := msg
 	if outMsg != nil {
@@ -571,7 +571,14 @@ func (impl *shardInterceptor) handleTruncateCollectionMessage(ctx context.Contex
 	header.SegmentIds = segmentIDs
 	truncateCollectionMsg.OverwriteHeader(header)
 
-	return appendOp(ctx, msg)
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	if impl.pkIndex != nil {
+		impl.pkIndex.onObserveBarrier(msg.VChannel(), msg.TimeTick())
+	}
+	return msgID, nil
 }
 
 // Close closes the segment interceptor.

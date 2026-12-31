@@ -933,6 +933,13 @@ type IndexParam struct {
 	Params     map[string]interface{} `json:"params"`
 }
 
+// UnmarshalJSON preserves numeric literals in Params so a fractional value
+// cannot round to an integer before index validation.
+func (p *IndexParam) UnmarshalJSON(data []byte) error {
+	type plainIndexParam IndexParam
+	return json.UnmarshalUseNumber(data, (*plainIndexParam)(p))
+}
+
 type IndexParamReq struct {
 	DbName         string       `json:"dbName"`
 	CollectionName string       `json:"collectionName" binding:"required"`

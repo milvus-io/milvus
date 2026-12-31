@@ -90,6 +90,12 @@ the primary key index first.
     field (for example STL_SORT) blocks the primary key index.
   - An external collection is rejected: its rows come from a refresh job, not
     from the WAL.
+  - A collection with TTL enabled (`collection.ttl.seconds > 0` or non-empty
+    `ttl_field`) is rejected until native TTL expiration is supported in the
+    primary key index; conversely, enabling TTL via `alter_collection_properties`
+    is rejected on any collection that has a live `KV(unique=true)` index
+    (including a `Failed` index awaiting cleanup). Disabling TTL (`0`, `-1`, or
+    deleting the TTL keys) remains allowed.
   - `streaming.pkindex.enabled` must be true on the proxy and on DataCoord.
   - Every streaming node must have a session version in the supported range.
 - The collection must be empty. A truncate makes a collection empty again.
@@ -100,10 +106,11 @@ the primary key index first.
     the index again later.
 - Transition window. It occurs only in a race: the precheck passes, and a
   concurrent write reaches a vchannel before the CreateIndex. Between the
-  create and the end of the cleanup (usually seconds), some vchannels may
-  deduplicate. A duplicate key that one of them overwrote in that window stays
-  overwritten. PostgreSQL documents the same kind of window for an INVALID
-  index.
+  create and the end of the cleanup (usually seconds), some empty vchannels may
+  briefly enforce the unique primary key index (rejecting duplicate inserts
+  with `ErrDuplicatePrimaryKey` and pruning upsert delete effects) until
+  compensation drops the failed index. Any write already rejected or pruned in
+  that window is not replayed.
 - A user can drop the primary key index via `drop_index` by `index_name` (or
   drop-all), as with all other Milvus indexes. `alter_index` on a `KV` index is
   rejected (`ParameterInvalid`), and `unique` is not a configurable index
@@ -366,13 +373,20 @@ the index from the schema. See [recovery](recovery.md).
   rewrite (`IsScalarIndexType(IndexKV)` is `false`).
 - **DataCoord checks** (`checkPKIndexCreate`), under the collection lock of the
   broadcast:
-  - the switch, the field and the external collection: Input errors.
+  - the switch, the field, TTL mutual exclusion (`collection.ttl.seconds > 0` or
+    non-empty `ttl_field`), and the external collection: Input errors.
   - the version gate: every streaming node session must be in
     `pkIndexStreamingNodeVersions` (now `>=3.0.0-beta`). Otherwise the create
     returns a retriable ServiceNotReady error.
   - the precheck: no segment that is not dropped (growing and importing
     segments count, row counts do not), and no snapshot restore job that still
     copies segments into the collection. Otherwise an Input error.
+- **RootCoord and Proxy TTL mutual exclusion.** Under the same exclusive
+  collection broadcast lock (`ExclusiveCollectionName`), RootCoord rejects
+  `AlterCollection` requests that enable TTL (`collection.ttl.seconds > 0` or
+  non-empty `ttl_field`) when `DescribeIndex` reports any live `KV(unique=true)`
+  index (`common.IsUniqueKVIndexParams`). Proxy enforces matching fast-fail
+  checks on both `CreateIndex` and `AlterCollection`.
 - **Create on a Failed index.** A create on the field or the name of a Failed
   primary key index that is not deleted returns a retriable ServiceNotReady
   error. The compensation ends without user action.
@@ -407,6 +421,7 @@ the index from the schema. See [recovery](recovery.md).
 | Proxy, DataCoord | missing, `false`, or non-bool `unique` on `KV`, or `unique` on a non-`KV` index | `ParameterInvalid` | Input |
 | Proxy, DataCoord | not the primary key, autoID, unsupported type, extra param (e.g. `mmap.enabled`, `visible`, `warmup`), external collection | `ParameterInvalid` | Input |
 | Proxy, DataCoord | `streaming.pkindex.enabled` is false | `ParameterInvalid` | Input |
+| Proxy, DataCoord, RootCoord | creating `KV(unique=true)` on a TTL-enabled collection, or enabling TTL on a collection with a live `KV(unique=true)` index | `ParameterInvalid` | Input |
 | DataCoord `AlterIndex` | target index is `KV` | `ParameterInvalid` | Input |
 | DataCoord | a streaming node outside the version range | `ServiceNotReady` | System, retriable |
 | DataCoord precheck | a segment that is not dropped, or a running restore | `ParameterInvalid` | Input |
@@ -465,8 +480,9 @@ different states. See [Not done](#not-done).
 - **Backfill on a non-empty collection.** The create fails with "collection is
   not empty". A later phase adds a backfill. Then "not empty" stops being a
   failure reason.
-- **DropPartition and TTL.** They remove rows but leave their keys in the
-  index. See [lifecycle.md](lifecycle.md#allowed-and-not-handled).
+- **DropPartition and TTL.** Native cleanup is deferred to a follow-up phase
+  (TTL is mutually excluded with `KV(unique=true)` in the meantime). See
+  [lifecycle.md](lifecycle.md#follow-up-cleanup-scope).
 
 ## Test plan
 

@@ -1,6 +1,6 @@
 """Lossless runtime physical-format conversion of a Java append-table fixture.
 
-Paimon Java 1.2.0 has no Vortex plugin. Keep its independently read logical GT,
+The Paimon Java fixture uses Parquet. Keep its independently read logical GT,
 convert each Parquet file with the Python Vortex writer and verify every Arrow
 value after reading it back. Rewrite typed Avro metadata (never binary search
 and replace), including all transitive file sizes. This is a converted fixture,
@@ -89,7 +89,7 @@ def convert_append_fixture(source, destination):
         oracle_path = stage / "oracle.json"
         oracle = json.loads(oracle_path.read_bytes())
         oracle["physical_conversion"] = {
-            "source": "Java Paimon 1.2.0 append table, Parquet",
+            "source": f"{oracle['writer']} append table, Parquet",
             "target": "Vortex 0.56.0",
             "roundtrip": "Arrow table.equals for every physical file",
             "reader_boundary": "logical oracle was read before physical conversion",

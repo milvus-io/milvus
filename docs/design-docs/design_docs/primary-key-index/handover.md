@@ -694,26 +694,31 @@ reach 64 MiB and hand over through triggers 2 and 4.
 
 Metrics:
 
-- `pkindex_handover_total{node_id, trigger}`: finished handovers by trigger (`pending`, `explicit`, `size`, `tail`, `stall`).
+- `pkindex_handover_total{node_id, trigger}`: finished handovers by trigger (`pending`, `explicit`, `size`, `active_l0`, `tail`, `stall`).
 - `pkindex_handover_failures_total{node_id, stage, reason}`: handover failures by stage (`prepare`, `upload`, `commit`, `install`, `reallocate`) and reason (`retryable`, `reclaimed`, `fatal`).
 - `pkindex_handover_duration_seconds{node_id, stage}`: stage latency histogram (`prepare`, `upload`, `commit`, `install`, `total`).
 - `pkindex_handover_uploaded_bytes_total{node_id}` and `pkindex_handover_uploaded_ssts_total{node_id}`: uploaded SST volume and file count.
+- Node-level shared block cache metrics (`{node_id}`):
+  - `pkindex_block_cache_hits_total`, `pkindex_block_cache_misses_total`: cumulative shared block cache hits and misses.
+  - `pkindex_block_cache_bytes`: current bytes held in the shared block cache.
 - Per-pchannel gauges (`{node_id, channel_name}`, cleaned up on channel `Close`):
   - `pkindex_checkpoint_stall_seconds`: how long in observed time the index has held back the WAL checkpoint.
   - `pkindex_checkpoint_lag_seconds`: physical time gap between `lastObserved` and `LastAcked` once a checkpoint is committed.
   - `pkindex_dirty_indexes`, `pkindex_pending_handovers`, `pkindex_frozen_generations`, `pkindex_active_bytes`: backlog and retry-queue gauges.
+  - `pkindex_active_l0_files`, `pkindex_committed_runs`, `pkindex_local_disk_bytes`: active-generation L0 SST count, committed sorted runs, and total local SST bytes (active + frozen + committed).
 
 ## Configuration
 
 | Key | Default | Refreshable | Meaning |
 |---|---|---|---|
 | `streaming.pkindex.enabled` | `false` | No, forbidden at runtime | Experimental. Gates creating new `KV` (`unique=true`) primary key indexes on Proxy/DataCoord; existing indexes always recover on streaming nodes. |
-| `streaming.pkindex.blockCacheSize` | `512m` | No, forbidden at runtime | Block cache that all indexes on one streaming node share. |
+| `streaming.pkindex.blockCacheSize` | `0` (auto 8% cgroup RAM, 64 MiB floor) | No, forbidden at runtime | Committed SST `blockCache` that all indexes on one streaming node share; explicit positive values override auto-sizing. Active/frozen generation Pebble DBs use a separate lazy `generation.cache` sized to `max(blockCache, 512 MiB)` so memtable reservations never evict committed SST blocks. |
 | `streaming.pkindex.maxOpenFiles` | `4096` | No, forbidden at runtime | Table cache size that all indexes on one streaming node share. |
 | `streaming.pkindex.handover.activeBytes` | `64m` | Yes, at the next observed TimeTick | Size trigger. |
+| `streaming.pkindex.handover.maxActiveL0Files` | `12` | Yes, at the next observed TimeTick | Active-layer L0 SST file count trigger (`0` disables). |
 | `streaming.pkindex.handover.tailBytes` | `2g` | Yes, at the next observed TimeTick | Early tail trigger. Keep it below `streaming.walRecovery.tail.lowWatermark`. |
 | `streaming.pkindex.handover.maxBackoff` | `60s` | Yes: a handover when the `Index` opens or after its next success | Longest wait between two attempts of a failed handover or manifest lookup. A new value does not change the wait of a handover that keeps failing. |
-| `streaming.pkindex.memTableSize` | `4m` | No, read when an `Index` opens | Memtable size of the engine of one vchannel. |
+| `streaming.pkindex.memTableSize` | `32m` | No, read when an `Index` opens | Memtable size of the engine of one vchannel. |
 | `streaming.walRecovery.tail.softWatermark` | `8g` | Yes, at the next observed TimeTick | Existing key. Soft pressure trigger. |
 | `dataNode.segment.syncPeriod` | `600` (s) | Yes, at the next observed TimeTick | Existing key. Stall trigger, in observed time. |
 | `dataCoord.pkindex.gc.grace` | `86400` (s) | No, read when the params are read | Key defined by the manifest service on master. `ReuploadAfter` of the primary key index is half of it: a retry uploads the tables again after that age, so that the garbage collection of the manifest service is less likely to select them before the commit. |
@@ -752,7 +757,7 @@ while `streaming.pkindex.enabled` gates creating new primary key indexes.
 - **Post-compaction view sync, `sorted_run_id` propagation, and local `sst/` cleanup.**
   Compaction is now on master (#54363). Once a `Committer` is wired,
   `CommitFlush` may return a compacted manifest whose outputs (up to
-  `targetFileSize`, 128 MiB) are downloaded synchronously in `installIfNewer`.
+  `targetFileSize`, 32 MiB) are downloaded in `installIfNewer` via the node-level `downloadPool`.
   Periodic manifest sync between handovers, carrying `SSTRef.sorted_run_id`
   through the adapter/install path, and deleting obsolete local files in `sst/`
   after tables leave the installed set remain follow-up work.

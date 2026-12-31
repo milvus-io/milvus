@@ -346,7 +346,14 @@ pulsar:
   # By default, Pulsar can transmit at most 2MB of data in a single message. The StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
   # Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must be no smaller than this effective value; otherwise Pulsar can still reject records that Milvus considers valid. Invalid or out-of-range values fall back to the default 2 MiB limit.
   maxMessageSize: 2097152
-  # Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+  # Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression under the active WAL limit.
+  # Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+  # ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+  # 2 MiB limit  | LZ4 16432 | ZSTD 16384
+  # 5 MiB limit  | LZ4 28768 | ZSTD 28672
+  # 8 MiB limit  | LZ4 41104 | ZSTD 40960
+  # 20 MiB limit | LZ4 90449 | ZSTD 90112
+  # The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
   # The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
@@ -372,6 +379,13 @@ pulsar:
   # exclusive access is enforced by pulsar broker 2.8.0 or later.
   # Use the same mode on streaming coord and streaming nodes. Requires restart.
   producerAccessMode: exclusive
+  # Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+  # Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+  # Restart streaming nodes after changing the compression type or level.
+  producerCompressionType: zstd
+  # ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+  # Omitted or invalid values use default. Ignored for lz4 and none.
+  producerCompressionLevel: default
   # The deadline for creating the pulsar producer when opening a wal, 1m by default.
   # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
   # Checked before and after a single creation attempt; the SDK call may return after this deadline.
@@ -1114,7 +1128,7 @@ dataCoord:
       maxInputBytes: 8589934592 # Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.
       maxInputTables: 64 # Maximum number of flushed tables in one compaction.
       maxConcurrent: 16 # Maximum number of compaction tasks in flight across all vchannels.
-      targetFileSize: 134217728 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
+      targetFileSize: 33554432 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
   snapshot:
     inlineV3MetadataEnabled: false # Inline eligible StorageV3 segment metadata in snapshot metadata.json when dataCoord.index.writeSegmentIndexToManifest is enabled. Enable only after upgrading all snapshot readers.
     enableSmallSnapshotOptimize: false # Store eligible small snapshot metadata payloads in MetaKV instead of object storage. Enable only after all DataCoord nodes support MetaKV snapshot reads.
@@ -1993,11 +2007,12 @@ streaming:
     # If the wal implementation is woodpecker, the minimum threshold is 3s
     appendSlowThreshold: 1s
   pkindex:
-    blockCacheSize: 512m # The size of the block cache that all primary key indexes on one streaming node share.
+    blockCacheSize: 0 # The size of the committed SST block cache that all primary key indexes on one streaming node share. 0 (or non-positive) auto-sizes to 8% of the streaming node's cgroup memory (floor 64 MiB). Active/frozen generation Pebble DBs use a separate lazy cache sized to max(blockCacheSize, 512 MiB).
     maxOpenFiles: 4096 # The maximum number of open files in the table cache that all primary key indexes on one streaming node share.
-    memTableSize: 4m # The memtable size of the primary key index of one vchannel.
+    memTableSize: 32m # The memtable size of the primary key index of one vchannel.
     handover:
       activeBytes: 64m # A vchannel hands over its primary key index writes to object storage after this many bytes of writes.
+      maxActiveL0Files: 12 # A vchannel hands over its primary key index writes when the active generation accumulates this many L0 SST files. Set to 0 to disable.
       tailBytes: 2g # When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.
       maxBackoff: 60s # The maximum wait between two attempts of a failed primary key index handover.
   flush:

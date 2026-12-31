@@ -72,9 +72,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		refused, appendErr := outcome.refused, outcome.err
 		if appendErr != nil {
 			mlog.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
-			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
-				appendErr = merr.ErrCollectionSchemaMismatch
-			}
+			appendErr = translateInsertAppendError(appendErr)
 			appendErr = projectPartialCommitErr(appendErr, outcome.hasCommitted, "insert failed after partial shard commit")
 			it.result.Status = merr.Status(appendErr)
 			return nil
@@ -135,4 +133,25 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		}
 		return nil
 	}
+}
+
+// translateInsertAppendError translates streaming-dialect insert rejections into
+// public merr codes at the Proxy boundary. Already-translated Milvus errors
+// (such as ErrServiceWriteOutcomeUnknown from evaluateSplitAppend) pass through
+// untouched so an ambiguous lost-ACK outcome is never remapped.
+func translateInsertAppendError(err error) error {
+	if err == nil || merr.IsMilvusError(err) {
+		return err
+	}
+	if se := status.AsStreamingError(err); se != nil {
+		switch {
+		case se.IsPrimaryKeyDuplicate():
+			return merr.WrapErrDuplicatePrimaryKeyMsg("%s", se.Cause)
+		case se.IsInvalidArgument():
+			return merr.WrapErrParameterInvalidMsg("%s", se.Cause)
+		case se.IsSchemaVersionMismatch():
+			return merr.ErrCollectionSchemaMismatch
+		}
+	}
+	return err
 }

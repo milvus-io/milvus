@@ -74,16 +74,15 @@ Order preservation is what lets an SST's min/max key prune point lookups
 without decoding.
 
 A value starts with a kind byte that selects its layout: `0x00` is a tombstone
-and carries nothing else, `0x01` is a 17-byte PK entry carrying the 8-byte
-big-endian segment ID followed by the 8-byte big-endian partition ID
-(`[0x01][SegmentID 8B BE][PartitionID 8B BE]`).
+and carries nothing else, `0x01` is a 9-byte PK entry carrying the 8-byte
+big-endian partition ID (`[0x01][PartitionID 8B BE]`).
 
 Later optional fields, redundant field data and a custom timestamp, go into a
 protobuf message `PKEntryExt` appended after the fixed part, as a new kind
-`0x02` = `[SegmentID 8B BE][PartitionID 8B BE][PKEntryExt]`. The message runs to the end of the
+`0x02` = `[PartitionID 8B BE][PKEntryExt]`. The message runs to the end of the
 value, so it needs no length prefix, and a node that does not know a field
-skips it instead of failing. SegmentID and PartitionID keep the same offsets as in `0x01`, so
-the hot path that only reads SegmentID/PartitionID never unmarshals protobuf; only a
+skips it instead of failing. PartitionID keeps the same offset as in `0x01`, so
+the hot path that only reads PartitionID never unmarshals protobuf; only a
 caller that wants the optional fields pays for decoding. This follows
 CockroachDB's `MVCCValue`, which likewise pairs a hand-encoded simple form
 with an extended one.
@@ -294,7 +293,7 @@ A generation's directory disappears when it retires, so `StageFrozen` writes
 the generation out into a staging directory of its own. It flushes the
 memtable, then merges all entries of the generation in key order into one
 table. Each key keeps only its newest value, and tombstones are kept. Above a
-size cap (128 MiB) the output is split into several tables with disjoint key
+size cap (32 MiB) the output is split into several tables with disjoint key
 ranges. Each table is named by the ID allocated for it, and the order is
 recorded in a list, `STAGED`, written last. Each table file is synced before it
 is renamed into place, and the directory is synced before the list is written,
@@ -350,14 +349,24 @@ outside every one of these locks.
 
 ### Shared caches
 
-`SharedResources` holds one block cache and one table cache per node.
-Generations and committed readers all attach to it. `sst.ReadInfo`, which only
-reads metadata, reads without caching. `SharedConfig` sizes it: the block cache
-budget in bytes (default 8 MiB, as in pebble), the number of sstables the table
-cache keeps open (default 4096), and the number of table cache shards (default
-`GOMAXPROCS`, as in pebble). The table cache serves only the generations' DBs;
-a committed reader holds its own file handle. Turning these sizes into Milvus
-configuration waits until a component uses the engine.
+`SharedResources` holds node-level Pebble resources separated by layer:
+
+- `blockCache` serves read-only committed `sst.Reader` instances exclusively
+  (sized by `SharedConfig.CacheBytes`, default 8 MiB in the engine library;
+  configured on streaming nodes via `streaming.pkindex.blockCacheSize`, auto
+  8% of cgroup RAM with a 64 MiB floor). Because no `pebble.DB` attaches to
+  `blockCache`, Pebble's memtable `Cache.Reserve` accounting can never evict
+  committed Bloom filter or index blocks.
+- `generation.cache` and `generation.tableCache` serve active and frozen
+  generation Pebble DBs. `generation.cache` is sized lazily to
+  `max(blockCache, 512 MiB)` (Pebble's `NewCache` allocates memory on demand)
+  so multiple active vchannels' memtable + recycled-arena reservations leave
+  headroom for active/frozen L0 blocks; `generation.tableCache` bounds open
+  generation L0 file handles (`MaxOpenFiles`, default 4096; `TableCacheShards`,
+  default `GOMAXPROCS`). Committed readers hold their own file handles and do
+  not use `generation.tableCache`.
+
+`sst.ReadInfo`, which only reads metadata, reads without caching.
 
 A lookup on the write path runs while the caller holds a lock, so it must not
 be the thing that faults an index or a filter in from disk. `InstallCommitted`

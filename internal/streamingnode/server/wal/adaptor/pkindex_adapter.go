@@ -57,6 +57,24 @@ func (e *pendingEnableWaitError) Wait(ctx context.Context) error {
 	return e.ch.WaitObserved(ctx, e.vchannel, e.tt)
 }
 
+// observeBarrierWaitError signals that a per-vchannel observe barrier (e.g.
+// TruncateCollection) is waiting for observe to advance strictly past tt before
+// writes may probe the index. It passes vchannel == "" to WaitObserved so it
+// never wakes early on an already-open Index.
+type observeBarrierWaitError struct {
+	ch       *snpkindex.PChannelIndexManager
+	vchannel string
+	tt       uint64
+}
+
+func (e *observeBarrierWaitError) Error() string {
+	return "primary key index observe barrier is pending on vchannel " + e.vchannel
+}
+
+func (e *observeBarrierWaitError) Wait(ctx context.Context) error {
+	return e.ch.WaitObserved(ctx, "", e.tt)
+}
+
 // pkIndexWALAdapter bridges RecoverySnapshot.PKIndex (owned by RecoveryStorage)
 // to the write-path interceptors without exposing the full Recovery or
 // PChannelIndexManager to the interceptors package.
@@ -67,13 +85,15 @@ type pkIndexWALAdapter struct {
 	promoteTT uint64                          // pchannel-wide observe barrier set on SwitchOver promotion
 	pending   map[string]pendingPKIndexCreate // vchannel -> CreateIndex awaiting observe
 	dropped   map[string]droppedPKIndex       // vchannel -> drop barrier awaiting observedTT > dropTT
+	barriers  map[string]uint64               // vchannel -> observe barrier awaiting observedTT > barrierTT (e.g. TruncateCollection)
 }
 
 func newPKIndexWALAdapter(rec *snpkindex.Recovery) *pkIndexWALAdapter {
 	return &pkIndexWALAdapter{
-		rec:     rec,
-		pending: make(map[string]pendingPKIndexCreate),
-		dropped: make(map[string]droppedPKIndex),
+		rec:      rec,
+		pending:  make(map[string]pendingPKIndexCreate),
+		dropped:  make(map[string]droppedPKIndex),
+		barriers: make(map[string]uint64),
 	}
 }
 
@@ -131,30 +151,71 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 		}
 	}
 
-	// 2. Apply pending CreateIndex barrier.
+	// 2. Apply pending CreateIndex barrier. Do NOT early-return here so Step 3
+	//    per-vchannel observe barriers (e.g. TruncateCollection appended after
+	//    CreateIndex) still gate writes until observedTT > barrierTT.
 	if pending, hasPending := a.pending[vchannel]; hasPending {
 		if idx != nil && (idx.IndexID() == pending.indexID || idx.EnableTimeTick() >= pending.tt) {
 			delete(a.pending, vchannel)
-			return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
-		}
-		if observedTT > pending.tt {
+		} else if observedTT > pending.tt {
 			delete(a.pending, vchannel)
-			if idx != nil {
-				return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
+		} else {
+			return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
+				ch:       ch,
+				vchannel: vchannel,
+				tt:       pending.tt,
 			}
-			return interceptors.PKIndexTarget{}, false, nil
-		}
-		return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
-			ch:       ch,
-			vchannel: vchannel,
-			tt:       pending.tt,
 		}
 	}
 
+	// 3. Apply per-vchannel observe barrier (e.g. TruncateCollection).
+	//    observeBarrierWaitError passes vchannel == "" to WaitObserved so it
+	//    waits strictly for observedTT > barrierTT rather than waking on an
+	//    already-open Index.
+	if barrierTT, hasBarrier := a.barriers[vchannel]; hasBarrier {
+		if observedTT > barrierTT {
+			delete(a.barriers, vchannel)
+		} else {
+			return interceptors.PKIndexTarget{}, false, &observeBarrierWaitError{
+				ch:       ch,
+				vchannel: vchannel,
+				tt:       barrierTT,
+			}
+		}
+	}
+
+	// 4. Return active index target if present.
 	if idx != nil {
 		return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
 	}
 	return interceptors.PKIndexTarget{}, false, nil
+}
+
+// OnObserveBarrier arms a per-vchannel observe barrier at tt (e.g. after
+// TruncateCollection is appended under the vchannel exclusive lock) so
+// subsequent writes wait until observe passes tt before probing.
+func (a *pkIndexWALAdapter) OnObserveBarrier(vchannel string, tt uint64) {
+	ch := a.rec.Manager()
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	observedTT := ch.ObservedTimeTick()
+	idx, _ := ch.IndexOf(vchannel)
+	for vch, bTT := range a.barriers {
+		if observedTT > bTT {
+			delete(a.barriers, vch)
+		}
+	}
+	_, hasPending := a.pending[vchannel]
+	if idx == nil && !hasPending {
+		return
+	}
+	if observedTT > tt {
+		return
+	}
+	if tt > a.barriers[vchannel] {
+		a.barriers[vchannel] = tt
+	}
 }
 
 // OnCreateIndexPending marks vchannel as waiting for observe to decide indexID at tt.
@@ -176,11 +237,21 @@ func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int6
 	defer a.mu.Unlock()
 	observedTT := ch.ObservedTimeTick()
 	idx, _ := ch.IndexOf(vchannel)
-	// Lazily prune expired drop barriers from any vchannel (e.g. previously
-	// dropped collections whose vchannel will never receive another Lookup).
+	// Lazily prune expired drop and observe barriers from any vchannel (e.g.
+	// previously dropped collections whose vchannel will never receive another Lookup).
 	for vch, d := range a.dropped {
 		if observedTT > d.dropTT {
 			delete(a.dropped, vch)
+		}
+	}
+	for vch, bTT := range a.barriers {
+		if observedTT > bTT {
+			delete(a.barriers, vch)
+		}
+	}
+	if len(indexIDs) == 0 {
+		if bTT, ok := a.barriers[vchannel]; ok && bTT <= dropTT {
+			delete(a.barriers, vchannel)
 		}
 	}
 	p, hasPending := a.pending[vchannel]

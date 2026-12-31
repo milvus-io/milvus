@@ -69,9 +69,9 @@ func TestAddRejectsKeysOutOfOrder(t *testing.T) {
 			w, err := NewWriter(t.TempDir(), fixtureID)
 			require.NoError(t, err)
 			defer w.Abort()
-			require.NoError(t, w.Add(codec.EncodeInt64PK(5), codec.EncodePKEntry(codec.PKEntry{SegmentID: 1})))
+			require.NoError(t, w.Add(codec.EncodeInt64PK(5), codec.EncodePKEntry(codec.PKEntry{PartitionID: 1})))
 
-			err = w.Add(codec.EncodeInt64PK(second), codec.EncodePKEntry(codec.PKEntry{SegmentID: 1}))
+			err = w.Add(codec.EncodeInt64PK(second), codec.EncodePKEntry(codec.PKEntry{PartitionID: 1}))
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, errKeyOrder), "got %v", err)
 			assert.False(t, errors.Is(err, pkindex.ErrIO), "a caller bug must not look like a disk failure: %v", err)
@@ -84,7 +84,7 @@ func TestAbort(t *testing.T) {
 	dir := t.TempDir()
 	w, err := NewWriter(dir, fixtureID)
 	require.NoError(t, err)
-	require.NoError(t, w.Add(codec.EncodeInt64PK(1), codec.EncodePKEntry(codec.PKEntry{SegmentID: 1})))
+	require.NoError(t, w.Add(codec.EncodeInt64PK(1), codec.EncodePKEntry(codec.PKEntry{PartitionID: 1})))
 	w.Abort()
 
 	ents, err := os.ReadDir(dir)

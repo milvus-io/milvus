@@ -62,6 +62,7 @@ func (e *StreamingError) IsSkippedOperation() bool {
 func (e *StreamingError) IsUnrecoverable() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE ||
 		e.IsInvalidArgument() ||
+		e.IsPrimaryKeyDuplicate() ||
 		e.IsReplicateViolation() ||
 		e.IsTxnNotFound() ||
 		e.IsRoutingStale() || e.IsShardFenced() ||
@@ -118,6 +119,11 @@ func (e *StreamingError) IsSchemaVersionMismatch() bool {
 // IsInvalidArgument returns true if the error is caused by invalid argument.
 func (e *StreamingError) IsInvalidArgument() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_INVAILD_ARGUMENT
+}
+
+// IsPrimaryKeyDuplicate returns true if the error is caused by a duplicate primary key conflict.
+func (e *StreamingError) IsPrimaryKeyDuplicate() bool {
+	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_PRIMARY_KEY_DUPLICATE
 }
 
 // IsOnShutdown returns true if the error is caused by on shutdown.
@@ -186,6 +192,11 @@ func NewInner(format string, args ...interface{}) *StreamingError {
 // (The proto enum still carries the historical typo INVAILD; only the Go factory uses the correct spelling.)
 func NewInvalidArgument(format string, args ...interface{}) *StreamingError {
 	return New(streamingpb.StreamingCode_STREAMING_CODE_INVAILD_ARGUMENT, format, args...)
+}
+
+// NewPrimaryKeyDuplicate creates a new StreamingError with code STREAMING_CODE_PRIMARY_KEY_DUPLICATE.
+func NewPrimaryKeyDuplicate(format string, args ...interface{}) *StreamingError {
+	return New(streamingpb.StreamingCode_STREAMING_CODE_PRIMARY_KEY_DUPLICATE, format, args...)
 }
 
 // NewRoutingStale rejects a batch that the proxy must route again.

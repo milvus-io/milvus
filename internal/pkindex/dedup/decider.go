@@ -27,6 +27,7 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 var (
@@ -165,12 +166,26 @@ func (d *decider) Decide(ctx context.Context, req DecideRequest) (*WriteIntent, 
 
 	switch req.Kind {
 	case KindPut:
-		present, err := d.decidePut(ctx, intent.write, req.PKs)
+		presentIndices, err := d.decidePut(ctx, intent.write, req.PKs)
 		if err != nil {
 			intent.abort()
 			return nil, err
 		}
-		intent.companionDeletePKs = present
+		if req.RejectOnConflict && len(presentIndices) > 0 {
+			// Conflict rejection: release all PK locks immediately inside Decide
+			// so queued writers wake without waiting for downstream teardown.
+			intent.abort()
+			intent.conflictIndices = presentIndices
+			intent.rejectedConflict = true
+			return intent, nil
+		}
+		if len(presentIndices) > 0 {
+			companion := make([]PK, len(presentIndices))
+			for k, idx := range presentIndices {
+				companion[k] = req.PKs[idx]
+			}
+			intent.companionDeletePKs = companion
+		}
 		return intent, nil
 
 	case KindDelete:
@@ -198,9 +213,9 @@ func errClosed(vchannel string) error {
 	return errors.Mark(errors.Wrapf(engine.ErrClosed, "primary key index of vchannel %s is closed", vchannel), pkroot.ErrUnavailable)
 }
 
-// decidePut returns the keys of pks that currently exist (in any partition), in
-// the order of pks. Rule B: inflightSet first, then engine without value decoding.
-func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]PK, error) {
+// decidePut returns the strictly ascending indices into pks that currently exist
+// (in any partition). Rule B: inflightSet first, then engine without value decoding.
+func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]int, error) {
 	states := d.inflight.statesAhead(w)
 	if len(states) == 0 {
 		// Common hot path: no key has a predecessor in inflightSet; engine
@@ -208,26 +223,28 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]
 		return d.probePresent(ctx, pks)
 	}
 	var toProbe []PK
-	for _, pk := range pks {
+	var toProbeIdx []int
+	for i, pk := range pks {
 		if _, ok := states[pk]; !ok {
 			toProbe = append(toProbe, pk)
+			toProbeIdx = append(toProbeIdx, i)
 		}
 	}
 	inEngine, err := d.probePresent(ctx, toProbe)
 	if err != nil {
 		return nil, err
 	}
-	var present []PK
+	var present []int
 	j := 0
-	for _, pk := range pks {
+	for i, pk := range pks {
 		if st, ok := states[pk]; ok {
 			if st.kind == KindPut {
-				present = append(present, pk)
+				present = append(present, i)
 			}
 			continue
 		}
-		if j < len(inEngine) && pk == inEngine[j] {
-			present = append(present, pk)
+		if j < len(inEngine) && toProbeIdx[inEngine[j]] == i {
+			present = append(present, i)
 			j++
 		}
 	}
@@ -235,9 +252,11 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]
 }
 
 // decideDelete returns the strictly ascending indices into pks whose current
-// live row resides in targetPartID. Rule B: inflightSet first, then engine with
-// codec.DecodePKEntry.
+// live row matches targetPartID (or exists in any partition when
+// targetPartID == common.AllPartitionsID). Rule B: inflightSet first, then
+// engine.
 func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64) ([]int, error) {
+	allPartitions := targetPartID == common.AllPartitionsID
 	states := d.inflight.statesAhead(w)
 	var toProbe []PK
 	var toProbeIdx []int
@@ -252,7 +271,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 		}
 	}
 
-	engineMatched, err := d.probePartitionMatch(ctx, toProbe, targetPartID)
+	engineMatched, err := d.probeDeleteMatch(ctx, toProbe, targetPartID)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +283,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 	ej := 0
 	for i, pk := range pks {
 		if st, ok := states[pk]; ok {
-			if st.kind == KindPut && st.partID == targetPartID {
+			if st.kind == KindPut && (allPartitions || st.partID == targetPartID) {
 				matched = append(matched, i)
 			}
 			continue
@@ -277,9 +296,9 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 	return matched, nil
 }
 
-// probePresent returns the keys of pks that the engine holds, in the order of pks.
-// Only the presence of a key matters, so the values are not decoded.
-func (d *decider) probePresent(ctx context.Context, pks []PK) ([]PK, error) {
+// probePresent returns the strictly ascending indices into pks that the engine
+// holds. Only the presence of a key matters, so the values are not decoded.
+func (d *decider) probePresent(ctx context.Context, pks []PK) ([]int, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -294,18 +313,19 @@ func (d *decider) probePresent(ctx context.Context, pks []PK) ([]PK, error) {
 	if len(values) != len(keys) {
 		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
-	var present []PK
-	for i, pk := range pks {
+	var present []int
+	for i := range pks {
 		if values[i] != nil {
-			present = append(present, pk)
+			present = append(present, i)
 		}
 	}
 	return present, nil
 }
 
-// probePartitionMatch returns the strictly ascending indices into pks whose
-// stored PKEntry in engine has PartitionID == targetPartID.
-func (d *decider) probePartitionMatch(ctx context.Context, pks []PK, targetPartID int64) ([]int, error) {
+// probeDeleteMatch returns the strictly ascending indices into pks whose
+// stored PKEntry in engine exists (when targetPartID == common.AllPartitionsID,
+// without decoding values) or has PartitionID == targetPartID.
+func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID int64) ([]int, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -320,9 +340,14 @@ func (d *decider) probePartitionMatch(ctx context.Context, pks []PK, targetPartI
 	if len(values) != len(keys) {
 		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
+	allPartitions := targetPartID == common.AllPartitionsID
 	var matched []int
 	for i, val := range values {
 		if val == nil {
+			continue
+		}
+		if allPartitions {
+			matched = append(matched, i)
 			continue
 		}
 		entry, err := codec.DecodePKEntry(val)
@@ -345,6 +370,10 @@ func (i *WriteIntent) CompanionDeletePKs() []PK {
 	return i.companionDeletePKs
 }
 
+func (i *WriteIntent) ConflictIndices() []int {
+	return i.conflictIndices
+}
+
 func (i *WriteIntent) MatchedIndices() []int {
 	return i.matchedIndices
 }
@@ -358,6 +387,9 @@ func (i *WriteIntent) Appended(tt uint64) {
 	if i.write == nil {
 		if i.zeroMatch {
 			panic("primary key index zero-match delete intent cannot be marked appended")
+		}
+		if i.rejectedConflict {
+			panic("primary key index rejected-conflict intent cannot be marked appended")
 		}
 		return
 	}
