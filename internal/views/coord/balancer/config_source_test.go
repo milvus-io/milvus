@@ -120,8 +120,14 @@ func TestBalanceConfigSourcePublicationAndValidation(t *testing.T) {
 	previous = c.GetBalanceConfig()
 	require.NoError(t, p.Save(p.QueryViewCfg.BalancerOptimizationEnabled.Key, "invalid"))
 	require.Same(t, previous, c.GetBalanceConfig())
+	require.NoError(t, p.Reset(p.QueryViewCfg.BalancerOptimizationEnabled.Key))
+	require.NoError(t, p.Save(p.QueryViewCfg.BalancerMoveShareLimitEnabled.Key, "false"))
+	require.False(t, c.GetBalanceConfig().MoveShareLimitEnabled)
+	previous = c.GetBalanceConfig()
+	require.NoError(t, p.Save(p.QueryViewCfg.BalancerMoveShareLimitEnabled.Key, "invalid"))
+	require.Same(t, previous, c.GetBalanceConfig())
 	stop()
-	require.NoError(t, p.Save(p.QueryViewCfg.BalancerOptimizationEnabled.Key, "true"))
+	require.NoError(t, p.Reset(p.QueryViewCfg.BalancerMoveShareLimitEnabled.Key))
 	require.Same(t, previous, c.GetBalanceConfig(), "unregistration prevents further updates")
 }
 

@@ -32,8 +32,9 @@ type BalanceConfig struct {
 	ReconcileInterval time.Duration
 	ShardBatchSize    int64
 
-	OptimizationEnabled bool
-	MinScoreGain        float64
+	OptimizationEnabled   bool
+	MoveShareLimitEnabled bool
+	MinScoreGain          float64
 
 	TargetLogicalSizePerNode       int64
 	ResourceGroupWeight            float64
@@ -50,7 +51,7 @@ type BalanceConfig struct {
 
 func DefaultBalanceConfig() *BalanceConfig {
 	return &BalanceConfig{
-		OptimizationEnabled: true, ReconcileInterval: time.Minute, ShardBatchSize: 100,
+		OptimizationEnabled: true, MoveShareLimitEnabled: true, ReconcileInterval: time.Minute, ShardBatchSize: 100,
 		ResourceGroupWeight: 1, ShardConcentrationWeight: 1, CollectionConcentrationWeight: 1, FanoutWeight: 1,
 		MoveCostPerUnit: 0.02, LoadCostPerUnit: 0.08,
 		ResourceGroupRelativeTolerance: 0.1, ConcentrationRelativeTolerance: 0.1, FanoutHysteresis: 0.1,

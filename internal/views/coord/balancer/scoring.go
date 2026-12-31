@@ -77,6 +77,7 @@ type allocationContext struct {
 	reusable                                     map[int64]map[int64]bool
 	mean, tolerance, shardLimit, collectionLimit float64
 	fanout                                       int
+	quota                                        *moveQuota
 }
 
 func newAllocationContext(p *planningContext, id qviews.ShardID, base map[int64]int64, entries []*SegmentDataView, previousFanout int) *allocationContext {
@@ -237,6 +238,7 @@ func (ctx *allocationContext) optimize(entries []*SegmentDataView) {
 		byNode[node] = append(byNode[node], segment)
 	}
 
+	ctx.quota = newMoveQuota(ctx)
 	ctx.tryMoves(entries)
 	for _, node := range ctx.nodes {
 		if group := byNode[node]; len(group) > 0 {
@@ -260,7 +262,7 @@ func (ctx *allocationContext) tryMoves(segments []*SegmentDataView) {
 		}
 		gain, global := ctx.evaluate(segments, destination)
 		gain -= risk
-		if global >= -scoreEpsilon && gain > ctx.config.MinScoreGain {
+		if global >= -scoreEpsilon && gain > ctx.config.MinScoreGain && ctx.quota.take(ctx, segments, destination) {
 			ctx.assign(segments, destination)
 		}
 	}

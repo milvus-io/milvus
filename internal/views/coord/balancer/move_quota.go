@@ -1,0 +1,107 @@
+package balancer
+
+import (
+	"maps"
+	"math"
+)
+
+// moveQuota bounds how much one shard moves in one optional pass. Shards are
+// planned one after another, so without a bound the first ones fill a new node
+// alone and later passes move the excess back. A node receives at most this
+// shard's share of its gap to the mean, and gives up at most this shard's share
+// of its surplus. Mandatory placement never uses a quota.
+type moveQuota struct {
+	origin                map[int64]int64 // assignment at the start of the pass
+	inLimit, outLimit     map[int64]float64
+	movedInto, movedOutOf map[int64]float64
+}
+
+// newMoveQuota returns nil, meaning unlimited, when the limit is disabled or the
+// shard prefers one node: such a shard must move as a whole.
+func newMoveQuota(ctx *allocationContext) *moveQuota {
+	if !ctx.config.MoveShareLimitEnabled || ctx.fanout <= 1 || ctx.mean <= 0 {
+		return nil
+	}
+	var size float64
+	for _, rows := range ctx.rows {
+		size += float64(rows)
+	}
+	q := &moveQuota{
+		origin:  maps.Clone(ctx.assignments),
+		inLimit: make(map[int64]float64), outLimit: make(map[int64]float64),
+		movedInto: make(map[int64]float64), movedOutOf: make(map[int64]float64),
+	}
+	share := size / (ctx.mean * float64(len(ctx.nodes)))
+	for _, node := range ctx.nodes {
+		load := float64(ctx.base[node]) + float64(ctx.rows[node])
+		q.inLimit[node] = math.Max(0, ctx.mean-load) * share
+		if load > ctx.mean {
+			q.outLimit[node] = (load - ctx.mean) * float64(ctx.rows[node]) / load
+		}
+	}
+	return q
+}
+
+// take reserves quota for a move and reports whether it fits. Only the net
+// displacement of the pass counts: the search can walk a segment through several
+// nodes, and an intermediate stop must not consume that node's quota. One segment
+// per node always fits, otherwise a segment larger than the share never moves.
+func (q *moveQuota) take(ctx *allocationContext, segments []*SegmentDataView, destination int64) bool {
+	if q == nil || closesExcessNode(ctx, segments, destination) {
+		return true
+	}
+	out, in := make(map[int64]float64), make(map[int64]float64)
+	for _, segment := range segments {
+		size := float64(segment.LogicalSize)
+		origin, current := q.origin[segment.SegmentID], ctx.assignments[segment.SegmentID]
+		if current == destination {
+			continue
+		}
+		if current == origin {
+			out[origin] += size
+		} else {
+			in[current] -= size
+		}
+		if destination == origin {
+			out[origin] -= size
+		} else {
+			in[destination] += size
+		}
+	}
+	fits := func(delta, moved, limit map[int64]float64) bool {
+		for node, size := range delta {
+			if size > 0 && moved[node]+size > limit[node] && (len(segments) > 1 || moved[node] > 0) {
+				return false
+			}
+		}
+		return true
+	}
+	if !fits(out, q.movedOutOf, q.outLimit) || !fits(in, q.movedInto, q.inLimit) {
+		return false
+	}
+	for node, size := range out {
+		q.movedOutOf[node] += size
+	}
+	for node, size := range in {
+		q.movedInto[node] += size
+	}
+	return true
+}
+
+// closesExcessNode reports a move that empties a node beyond the preferred
+// fanout. It only pays off when complete, so a partial quota would block it forever.
+func closesExcessNode(ctx *allocationContext, segments []*SegmentDataView, destination int64) bool {
+	if ctx.opened <= ctx.fanout || ctx.counts[destination] == 0 {
+		return false
+	}
+	source := ctx.assignments[segments[0].SegmentID]
+	if source == destination || len(segments) != ctx.counts[source] {
+		return false
+	}
+	for _, segment := range segments {
+		if ctx.assignments[segment.SegmentID] != source {
+			return false
+		}
+	}
+	return true
+}

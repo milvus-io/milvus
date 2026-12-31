@@ -51,6 +51,7 @@ type queryViewConfig struct {
 	BalancerReconcileInterval              ParamItem `refreshable:"true"`
 	BalancerShardBatchSize                 ParamItem `refreshable:"true"`
 	BalancerOptimizationEnabled            ParamItem `refreshable:"true"`
+	BalancerMoveShareLimitEnabled          ParamItem `refreshable:"true"`
 	BalancerMinScoreGain                   ParamItem `refreshable:"true"`
 	BalancerTargetLogicalSizePerNode       ParamItem `refreshable:"true"`
 	BalancerResourceGroupWeight            ParamItem `refreshable:"true"`
@@ -232,6 +233,15 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Enables optional placement optimization. Disable to stop optional movement; mandatory recovery, version updates and releases continue independently of queryCoord.autoBalance.",
 	}
 	p.BalancerOptimizationEnabled.Init(base.mgr)
+
+	p.BalancerMoveShareLimitEnabled = ParamItem{
+		Key:          "queryView.balancer.optimization.moveShareLimit.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "true",
+		Export:       true,
+		Doc:          "Limits how much one shard moves in one optional pass to its share of each node's surplus or gap, so a scale-out does not overfill new nodes and move data back. Mandatory placement, including node removal, is never limited. Disable to restore unlimited optional moves.",
+	}
+	p.BalancerMoveShareLimitEnabled.Init(base.mgr)
 
 	p.BalancerMinScoreGain = ParamItem{
 		Key:          "queryView.balancer.optimization.minScoreGain",
