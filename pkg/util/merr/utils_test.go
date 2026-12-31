@@ -22,6 +22,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 )
@@ -148,4 +150,37 @@ func TestIsMilvusError_WrappedChain(t *testing.T) {
 	// Non-milvus error
 	assert.False(t, IsMilvusError(errors.New("plain error")))
 	assert.False(t, IsMilvusError(nil))
+}
+
+func TestCollectionDDLConflictWireRoundTrip(t *testing.T) {
+	cause := WrapErrServiceNotReadyMsg("querycoord booting")
+	err := WrapErrCollectionDDLConflictMsg("failed to check partition load status after resolving target collection; refusing automatic retry: %s", cause.Error())
+
+	assert.ErrorIs(t, err, ErrCollectionDDLConflict)
+	assert.False(t, errors.Is(err, ErrServiceNotReady))
+	assert.Equal(t, int32(113), Code(err))
+	assert.Equal(t, SystemError, GetErrorType(err))
+	assert.False(t, IsRetryableErr(err))
+	assert.Contains(t, err.Error(), "querycoord booting")
+
+	status := Status(err)
+	assert.Equal(t, int32(113), status.GetCode())
+	assert.False(t, status.GetRetriable())
+	assert.NotEqual(t, "true", status.GetExtraInfo()[InputErrorFlagKey])
+
+	raw, marshalErr := proto.Marshal(status)
+	require.NoError(t, marshalErr)
+
+	var wireStatus commonpb.Status
+	require.NoError(t, proto.Unmarshal(raw, &wireStatus))
+	assert.Equal(t, int32(113), wireStatus.GetCode())
+	assert.False(t, wireStatus.GetRetriable())
+
+	wireErr := Error(&wireStatus)
+	assert.ErrorIs(t, wireErr, ErrCollectionDDLConflict)
+	assert.False(t, errors.Is(wireErr, ErrServiceNotReady))
+	assert.Equal(t, int32(113), Code(wireErr))
+	assert.Equal(t, SystemError, GetErrorType(wireErr))
+	assert.False(t, IsRetryableErr(wireErr))
+	assert.Contains(t, wireErr.Error(), "querycoord booting")
 }

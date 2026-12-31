@@ -751,6 +751,14 @@ func withValidMixCoord() Opt {
 		}, nil,
 	)
 
+	mixc.EXPECT().ShowLoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.ShowPartitionsRequest) bool {
+		return len(req.GetPartitionIDs()) == 1
+	})).Return(
+		&querypb.ShowPartitionsResponse{
+			Status: merr.Status(merr.WrapErrPartitionNotLoaded("test")),
+		}, nil,
+	)
+
 	mixc.EXPECT().ManualUpdateCurrentTarget(mock.Anything, mock.Anything).Return(nil)
 
 	mixc.EXPECT().UpdateLoadConfig(mock.Anything, mock.Anything).Return(merr.Success(), nil)

@@ -20,33 +20,32 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/pkg/v2/common"
+	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
-	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
 func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPartitionRequest) error {
 	if in.GetPartitionName() == Params.CommonCfg.DefaultPartitionName.GetValue() {
 		return merr.WrapErrParameterInvalidMsg("default partition cannot be deleted")
 	}
+	if c.mixCoord == nil {
+		return merr.WrapErrServiceNotReadyMsg("mixCoord is not initialized")
+	}
 
-	broadcaster, err := c.startBroadcastWithAliasOrCollectionLock(ctx, in.GetDbName(), in.GetCollectionName())
+	broadcaster, collMeta, dbName, err := c.startBroadcastWithAliasOrCollectionLock(ctx, in.GetDbName(), in.GetCollectionName())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
-
-	collMeta, err := c.meta.GetCollectionByName(ctx, in.GetDbName(), in.GetCollectionName(), typeutil.MaxTimestamp)
-	if err != nil {
-		// Is this idempotent?
-		return err
-	}
 
 	partID := common.InvalidPartitionID
 	for _, partition := range collMeta.Partitions {
@@ -57,6 +56,27 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	}
 	if partID == common.InvalidPartitionID {
 		return errIgnoredDropPartition
+	}
+
+	// double check if the partition is loaded under the collection broadcast lock.
+	// Once target collection identity has been resolved, never return a retriable
+	// error here: grpcclient.ReCall would automatically resend DropPartition after
+	// lock release and could re-resolve an alias to a different collection.
+	resp, err := c.mixCoord.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
+		CollectionID: collMeta.CollectionID,
+		PartitionIDs: []int64{partID},
+	})
+	if err = merr.CheckRPCCall(resp, err); err != nil {
+		if !errors.Is(err, merr.ErrPartitionNotLoaded) && !errors.Is(err, merr.ErrCollectionNotLoaded) {
+			if merr.IsRetryableErr(err) {
+				// Preserve the cause message text without %w/wrapInner wrapping the
+				// retryable sentinel so merr.IsRetryableErr and merr.Status stay non-retriable.
+				return merr.WrapErrCollectionDDLConflictMsg("failed to check partition load status after resolving target collection; refusing automatic retry: %s", err.Error())
+			}
+			return err
+		}
+	} else {
+		return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first")
 	}
 
 	channels := make([]string, 0, collMeta.ShardsNum+1)
@@ -74,8 +94,8 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			Base: &commonpb.MsgBase{
 				MsgType: commonpb.MsgType_DropPartition,
 			},
-			DbName:         in.GetDbName(),
-			CollectionName: in.GetCollectionName(),
+			DbName:         dbName,
+			CollectionName: collMeta.Name,
 			PartitionName:  in.GetPartitionName(),
 			DbID:           collMeta.DBID,
 			CollectionID:   collMeta.CollectionID,
