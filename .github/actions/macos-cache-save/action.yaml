@@ -1,5 +1,5 @@
 name: 'Milvus Cache'
-description: ''
+description: 'Save build caches for macOS'
 inputs:
   os:
     description: 'OS name'
@@ -26,7 +26,7 @@ runs:
       echo "Set CCache hash to ${CORE_HASH:-empty}"
     shell: bash
   - name: Mac Cache CCache Volumes
-    uses: actions/cache/save@v4
+    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
     with:
       path: /var/tmp/ccache
       key: macos15-arm-ccache-${{ env.corehash }}
@@ -40,7 +40,7 @@ runs:
       echo "hash=${GO_MOD_HASH}" >> $GITHUB_OUTPUT
     shell: bash
   - name: Mac Cache Go Mod Volumes
-    uses: actions/cache/save@v4
+    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
     with:
       path: ~/go/pkg/mod
       key: macos15-arm-go-mod-${{ steps.go-mod-hash.outputs.hash }}
@@ -54,7 +54,7 @@ runs:
       echo "hash=${CONAN_HASH}" >> $GITHUB_OUTPUT
     shell: bash
   - name: Mac Cache Conan Packages
-    uses: actions/cache/save@v4
+    uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
     with:
       path: ~/.conan2
       key: macos15-arm-conan2-${{ steps.conan-hash.outputs.hash }}

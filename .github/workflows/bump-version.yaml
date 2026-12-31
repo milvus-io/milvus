@@ -8,6 +8,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   update-knowhere-commits:
     name: Bump Milvus Version for release
@@ -15,24 +18,32 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Update milvus image tag
-        # continue-on-error: true
+        env:
+          IMAGE_TAG: ${{ inputs.imageTag }}
         shell: bash
         run: |
-          sed -i 's/\(milvusdb\/milvus:\)[^[:space:]]*/\1${{ inputs.imageTag }}/' deployments/docker/standalone/docker-compose.yml
-          sed -i 's/\(milvusdb\/milvus:\)[^[:space:]]*/\1${{ inputs.imageTag }}/' deployments/binary/README.md
-          sed -i 's/\(milvusdb\/milvus:\)[^[:space:]]*-gpu/\1${{ inputs.imageTag }}-gpu/' deployments/docker/gpu/standalone/docker-compose.yml
-          sed -i 's/\(milvusdb\/milvus:\)[^[:space:]]*/\1${{ inputs.imageTag }}/' deployments/docker/cluster-distributed-deployment/inventory.ini
+          # Leave room for the -gpu suffix within the 128-character tag limit.
+          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,123}$ ]]; then
+            echo "::error::Invalid image tag"
+            exit 1
+          fi
+          sed -i "s#milvusdb/milvus:[^[:space:]]*#milvusdb/milvus:${IMAGE_TAG}#" deployments/docker/standalone/docker-compose.yml
+          sed -i "s#milvusdb/milvus:[^[:space:]]*#milvusdb/milvus:${IMAGE_TAG}#" deployments/binary/README.md
+          sed -i "s#milvusdb/milvus:[^[:space:]]*-gpu#milvusdb/milvus:${IMAGE_TAG}-gpu#" deployments/docker/gpu/standalone/docker-compose.yml
+          sed -i "s#milvusdb/milvus:[^[:space:]]*#milvusdb/milvus:${IMAGE_TAG}#" deployments/docker/cluster-distributed-deployment/inventory.ini
           git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git diff
           git add deployments
-          git commit -m "Bump milvus version to ${{ inputs.imageTag }}"
+          git commit -m "Bump milvus version to $IMAGE_TAG"
       - name: Create Pull Request
         id: cpr
         continue-on-error: true
-        uses: peter-evans/create-pull-request@v3
+        uses: peter-evans/create-pull-request@18f7dc018cc2cd597073088f7c7591b9d1c02672 # v3
         with:
           token: ${{ secrets.ALL_CONTRIBUTORS_TOKEN }}
           author: sre-ci-robot <sre-ci-robot@users.noreply.github.com>

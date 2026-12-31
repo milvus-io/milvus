@@ -26,32 +26,35 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   ruff:
     name: Ruff (changed files only)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Detect changed Python files under tests/
         id: changed
-        uses: tj-actions/changed-files@v46
+        uses: tj-actions/changed-files@ed68ef82c095e0d48ec87eccea555d944a631a4c # v46
         with:
           files: tests/**/*.py
 
       - name: ruff check
         if: steps.changed.outputs.any_changed == 'true'
-        uses: astral-sh/ruff-action@v4.0.0
+        uses: astral-sh/ruff-action@0ce1b0bf8b818ef400413f810f8a11cdbda0034b # v4.0.0
         with:
           version: "0.15.11"
           src: ${{ steps.changed.outputs.all_changed_files }}
 
       - name: ruff format --check
         if: steps.changed.outputs.any_changed == 'true'
-        uses: astral-sh/ruff-action@v4.0.0
+        uses: astral-sh/ruff-action@0ce1b0bf8b818ef400413f810f8a11cdbda0034b # v4.0.0
         with:
           version: "0.15.11"
           src: ${{ steps.changed.outputs.all_changed_files }}
@@ -61,7 +64,7 @@ jobs:
         # Always runs so config-only PRs still catch a broken ruff.toml.
         # --exit-zero ignores existing baseline violations; only fails when
         # ruff cannot load the config at all.
-        uses: astral-sh/ruff-action@v4.0.0
+        uses: astral-sh/ruff-action@0ce1b0bf8b818ef400413f810f8a11cdbda0034b # v4.0.0
         with:
           version: "0.15.11"
           src: "tests/scripts"
@@ -69,21 +72,21 @@ jobs:
 
       # Keep the existing check identity; run runtime checks in this same job.
       - name: Check PyUDF runtime Python
-        uses: astral-sh/ruff-action@v4.0.0
+        uses: astral-sh/ruff-action@0ce1b0bf8b818ef400413f810f8a11cdbda0034b # v4.0.0
         with:
           version: "0.15.11"
           src: "internal/util/function/pyudf/python scripts/generate_pyudf_python_proto.py"
           args: "check --config internal/util/function/pyudf/python/pyproject.toml"
 
       - name: Check PyUDF runtime Python formatting
-        uses: astral-sh/ruff-action@v4.0.0
+        uses: astral-sh/ruff-action@0ce1b0bf8b818ef400413f810f8a11cdbda0034b # v4.0.0
         with:
           version: "0.15.11"
           src: "internal/util/function/pyudf/python scripts/generate_pyudf_python_proto.py"
           args: "format --check --diff --config internal/util/function/pyudf/python/pyproject.toml"
 
       - name: Set up Python for PyUDF tests
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
           cache: 'pip'
