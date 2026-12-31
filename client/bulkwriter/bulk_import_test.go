@@ -36,7 +36,7 @@ func (s *BulkImportSuite) TestBulkImport() {
 			authHeader := req.Header.Get("Authorization")
 			s.Equal("Bearer root:Milvus", authHeader)
 			s.True(strings.Contains(req.URL.Path, "/v2/vectordb/jobs/import/create"))
-			rw.Write([]byte(`{"status":0, "data":{"jobId": "123"}}`))
+			rw.Write([]byte(`{"code":0, "data":{"jobId": "123"}}`))
 		}))
 		defer svr.Close()
 
@@ -70,8 +70,11 @@ func (s *BulkImportSuite) TestBulkImport() {
 		}))
 		defer svr.Close()
 
-		_, err := BulkImport(context.Background(), NewBulkImportOption(svr.URL, "hello_milvus", [][]string{{"files/a.json", "files/b.json"}}))
-		s.Error(err)
+		resp, err := BulkImport(context.Background(), NewBulkImportOption(svr.URL, "hello_milvus", [][]string{{"files/a.json", "files/b.json"}}))
+		s.ErrorContains(err, "1100, message: import job failed")
+		s.Require().NotNil(resp)
+		s.Equal(1100, resp.Status)
+		s.Zero(resp.Code)
 	})
 
 	s.Run("server_closed", func() {
@@ -80,6 +83,37 @@ func (s *BulkImportSuite) TestBulkImport() {
 		_, err := BulkImport(context.Background(), NewBulkImportOption(svr2.URL, "hello_milvus", [][]string{{"files/a.json", "files/b.json"}}))
 		s.Error(err)
 	})
+}
+
+func (s *BulkImportSuite) TestRESTErrorCodes() {
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/abort") {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"code":1401,"message":"privilege not permitted"}`))
+			return
+		}
+		w.Write([]byte(`{"code":1100,"message":"invalid parameter"}`))
+	}))
+	defer svr.Close()
+
+	ctx := context.Background()
+	const invalid = "1100, message: invalid parameter"
+	resp, err := BulkImport(ctx, NewBulkImportOption(svr.URL, "books", [][]string{{"a.json"}}))
+	s.ErrorContains(err, invalid)
+	s.Require().NotNil(resp)
+	s.Equal(1100, resp.Code)
+	s.Zero(resp.Status)
+	s.Equal("invalid parameter", resp.Message)
+	s.Empty(resp.Data.JobID)
+
+	_, err = ListImportJobs(ctx, NewListImportJobsOption(svr.URL, "books"))
+	s.ErrorContains(err, invalid)
+	_, err = GetImportProgress(ctx, NewGetImportProgressOption(svr.URL, "123"))
+	s.ErrorContains(err, invalid)
+	_, err = CommitImport(ctx, NewCommitImportOption(svr.URL, "123"))
+	s.ErrorContains(err, invalid)
+	_, err = AbortImport(ctx, NewAbortImportOption(svr.URL, "123"))
+	s.ErrorContains(err, "1401, message: privilege not permitted")
 }
 
 func (s *BulkImportSuite) TestBulkImportRLSOptions() {

@@ -28,12 +28,17 @@ import (
 
 // ResponseBase is the common milvus restful response struct.
 type ResponseBase struct {
+	Code    int    `json:"code,omitempty"`
 	Status  int    `json:"status"`
 	Message string `json:"message"`
 }
 
 // CheckStatus checks the response status and return error if not ok.
 func (b ResponseBase) CheckStatus() error {
+	// REST v2 uses code. Keep accepting responses that use status.
+	if b.Code != 0 {
+		b.Status = b.Code
+	}
 	if b.Status != 0 {
 		return fmt.Errorf("bulk import return error, status: %d, message: %s", b.Status, b.Message)
 	}
