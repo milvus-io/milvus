@@ -3168,7 +3168,10 @@ SegmentGrowingImpl::BuildTextIndexForMeta(const FieldMeta& field_meta) {
         field_meta.get_analyzer_params().c_str(),
         /*enable_background_merge=*/true);
     index->Commit();
-    index->CreateGrowingReader();
+    // A delayed automatic reload could replace the searcher after the growing
+    // index has already recorded a newer reloaded_count_.
+    index->CreateReader(milvus::index::SetBitsetGrowing,
+                        /*manual_reload=*/true);
     index->RegisterAnalyzer("milvus_tokenizer",
                             field_meta.get_analyzer_params().c_str());
     return index;

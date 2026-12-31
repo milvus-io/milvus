@@ -101,10 +101,7 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
 
  public:
     void
-    CreateReader(SetBitsetFn set_bitset);
-
-    void
-    CreateGrowingReader();
+    CreateReader(SetBitsetFn set_bitset, bool manual_reload = false);
 
     void
     RegisterAnalyzer(const char* analyzer_name, const char* analyzer_params);
