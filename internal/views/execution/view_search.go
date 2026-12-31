@@ -22,6 +22,8 @@ import (
 // PreparedViewSearch owns the native plan and placeholders for one logical search.
 // Physical NQ batches borrow these inputs without mutating their plans or vectors.
 type PreparedViewSearch struct {
+	identity            *inputID
+	merged              mergedCache[mergedSearch]
 	search              *Search
 	request             *segcore.SearchRequest
 	chains              *preparedQueryNodeFunctionChains
@@ -36,7 +38,10 @@ func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req
 // CollectHitLocations preserves the final winning coordinates of this logical search.
 func (p *PreparedViewSearch) CollectHitLocations() { p.collectHitLocations = true }
 
-func (p *PreparedViewSearch) Release() { p.request.Delete() }
+func (p *PreparedViewSearch) Release() {
+	p.merged.clear()
+	p.request.Delete()
+}
 
 func (p *PreparedViewSearch) attachReadUsage() {
 	for i, usage := range p.memberReadUsage {
@@ -54,22 +59,43 @@ type SegmentSearchMember struct {
 	DeferExport bool
 }
 
-// ScanMergedViewSegment uses a private native request. Other segments of any
-// member may be scanning with a different set of vectors at the same time.
+type mergedSearch struct {
+	placeholders *segcore.PreparedPlaceholders
+	nqs          []int64
+}
+
+// ScanMergedViewSegment reuses preparation only after per-segment admission.
+// Stage ownership keeps the leading plan alive even when its caller cancels.
 // A shared scan/split failure affects every member. After a successful split,
 // errors are indexed by member and allocated only if an export fails.
 func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, members []SegmentSearchMember) ([]error, error) {
-	first := members[0].Input.search
-	merged := NewSearch(ctx, first.collection, first.req, first.serverID)
-	for _, m := range members[1:] {
-		merged.AddMember(m.Input.search)
+	head := members[0].Input
+	ids := make([]*inputID, len(members))
+	for i, m := range members {
+		ids[i] = m.Input.identity
 	}
-	if err := merged.combinePlaceHolderGroups(); err != nil {
+	entry, err := head.merged.acquire(ctx, ids, func() (mergedSearch, func(), error) {
+		first := head.search
+		merged := NewSearch(ctx, first.collection, first.req, first.serverID)
+		for _, m := range members[1:] {
+			merged.AddMember(m.Input.search)
+		}
+		if err := merged.combinePlaceHolderGroups(); err != nil {
+			return mergedSearch{}, nil, err
+		}
+		group, err := head.request.PreparePlaceholders(merged.placeholderGroup)
+		if err != nil {
+			return mergedSearch{}, nil, err
+		}
+		return mergedSearch{group, merged.originNqs}, group.Release, nil
+	})
+	if err != nil {
 		return nil, err
 	}
+	defer entry.drop()
 	var raw *segments.SearchResult
 	var sharedColdRead uint64
-	err := members[0].Input.request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
+	err = entry.value.placeholders.Visit(func(req *segcore.SearchRequest) error {
 		results, err := segments.SearchSelectedSegments(ctx, req, []segments.Segment{segment})
 		if err != nil {
 			return err
@@ -82,7 +108,7 @@ func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, member
 		return nil, err
 	}
 	defer raw.Release()
-	slices, err := raw.SplitByNQ(merged.originNqs)
+	slices, err := raw.SplitByNQ(entry.value.nqs)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +183,7 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 		}
 	}()
 	t.setTakeForOutputAllowed(req)
-	prepared := &PreparedViewSearch{search: t, request: req}
+	prepared := &PreparedViewSearch{identity: new(inputID), search: t, request: req}
 	filterOnly := req.FilterOnly()
 	collect := selected != nil && t.req.GetReq().GetCollectSearchReadUsage()
 	var plan *planpb.PlanNode

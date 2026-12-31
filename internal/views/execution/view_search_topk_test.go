@@ -92,7 +92,15 @@ func TestViewSearchMergedScanSplitsNQ(t *testing.T) {
 		req.Req.IsRecallEvaluation = i == 1
 		requests[i] = req
 	}
+	var parse func(*segcore.SearchRequest, []byte) (*segcore.PreparedPlaceholders, error)
+	parses := 0
+	patch := mockey.Mock((*segcore.SearchRequest).PreparePlaceholders).To(func(req *segcore.SearchRequest, blob []byte) (*segcore.PreparedPlaceholders, error) {
+		parses++
+		return parse(req, blob)
+	}).Origin(&parse).Build()
+	defer patch.UnPatch()
 	results := runMergedViewSearch(t, ctx, ts, requests...)
+	require.Equal(t, 1, parses, "one merged parse across both segments")
 	for i, nq := range subTaskNqs {
 		res := results[i]
 		mock_segcore.CheckSearchResult(t, res, nq, topK)
@@ -101,6 +109,11 @@ func TestViewSearchMergedScanSplitsNQ(t *testing.T) {
 
 		slice := &schemapb.SearchResultData{}
 		require.NoError(t, proto.Unmarshal(res.SlicedBlob, slice))
+		control := runViewSearchStages(t, ctx, ts.Collection, requests[i], ts.Segments, 1, false)
+		want := &schemapb.SearchResultData{}
+		require.NoError(t, proto.Unmarshal(control.SlicedBlob, want))
+		require.True(t, proto.Equal(want.GetIds(), slice.GetIds()))
+		require.InDeltaSlice(t, want.GetScores(), slice.GetScores(), 1e-5)
 		assert.Equal(t, int64(numSegments*msgLength), slice.GetAllSearchCount(),
 			"sub %d AllSearchCount must match legacy C++ reduce all_search_count", i)
 	}
