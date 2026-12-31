@@ -188,7 +188,7 @@ TEST_F(AwsCredentialsDeathTest, CrtRuleEngineUsesSdkInitialization) {
         "");
 }
 
-TEST_F(AwsCredentialsDeathTest, AwsCredentialsRequireOptInForNodeRole) {
+TEST_F(AwsCredentialsDeathTest, NodeRoleIsDefaultUnlessMetadataIsDisabled) {
     ASSERT_EXIT(
         RunWithSdk([](RecordingHttpClient& http) {
             unsetenv("AWS_ACCESS_KEY_ID");
@@ -199,44 +199,48 @@ TEST_F(AwsCredentialsDeathTest, AwsCredentialsRequireOptInForNodeRole) {
             unsetenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
             unsetenv("AWS_CONTAINER_CREDENTIALS_FULL_URI");
             setenv("AWS_DEFAULT_REGION", "us-east-1", 1);
-            setenv("AWS_EC2_METADATA_DISABLED", "false", 1);
 
-            const char* const disabled_values[] = {nullptr, "", "false", "1"};
-            for (const auto* const value : disabled_values) {
+            // The legacy opt-in cannot override the SDK's metadata switch.
+            setenv("AWS_EC2_METADATA_ENABLE", "true", 1);
+            setenv("AWS_EC2_METADATA_DISABLED", "TrUe", 1);
+            milvus_storage::AwsCredentialsProviderChain disabled_chain;
+            EXPECT_TRUE(disabled_chain.GetProviders().empty());
+            EXPECT_TRUE(disabled_chain.GetAWSCredentials().IsEmpty());
+            EXPECT_EQ(http.metadata_requests, 0);
+
+            unsetenv("AWS_EC2_METADATA_DISABLED");
+            const char* const legacy_values[] = {
+                nullptr, "", "false", "1", "true"};
+            for (const auto* const value : legacy_values) {
                 SCOPED_TRACE(value == nullptr ? "unset" : value);
                 if (value == nullptr) {
                     unsetenv("AWS_EC2_METADATA_ENABLE");
                 } else {
                     setenv("AWS_EC2_METADATA_ENABLE", value, 1);
                 }
+                const auto before = http.metadata_requests;
                 milvus_storage::AwsCredentialsProviderChain chain;
-                EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
-                EXPECT_EQ(http.metadata_requests, 0);
-                // These are the only allowed credential sources by default.
                 const auto& providers = chain.GetProviders();
-                ASSERT_EQ(providers.size(), 2);
+                ASSERT_EQ(providers.size(), 1u);
                 EXPECT_NE(std::dynamic_pointer_cast<
-                              Aws::Auth::EnvironmentAWSCredentialsProvider>(
+                              Aws::Auth::InstanceProfileCredentialsProvider>(
                               providers[0]),
                           nullptr);
-                EXPECT_NE(
-                    std::dynamic_pointer_cast<
-                        Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>(
-                        providers[1]),
-                    nullptr);
+                const auto node_credentials = chain.GetAWSCredentials();
+                EXPECT_EQ(node_credentials.GetAWSAccessKeyId(), "NODE_AK");
+                EXPECT_EQ(node_credentials.GetSessionToken(), "NODE_TOKEN");
+                EXPECT_GT(http.metadata_requests, before);
             }
-
-            setenv("AWS_EC2_METADATA_ENABLE", "TrUe", 1);
-            milvus_storage::AwsCredentialsProviderChain enabled_chain;
-            const auto node_credentials = enabled_chain.GetAWSCredentials();
-            EXPECT_EQ(node_credentials.GetAWSAccessKeyId(), "NODE_AK");
-            EXPECT_EQ(node_credentials.GetSessionToken(), "NODE_TOKEN");
-            EXPECT_GT(http.metadata_requests, 0);
 
             const auto metadata_requests = http.metadata_requests;
             setenv("AWS_ACCESS_KEY_ID", "ENV_AK", 1);
             setenv("AWS_SECRET_ACCESS_KEY", "ENV_SK", 1);
             milvus_storage::AwsCredentialsProviderChain environment_chain;
+            ASSERT_EQ(environment_chain.GetProviders().size(), 1u);
+            EXPECT_NE(std::dynamic_pointer_cast<
+                          Aws::Auth::EnvironmentAWSCredentialsProvider>(
+                          environment_chain.GetProviders()[0]),
+                      nullptr);
             const auto credentials = environment_chain.GetAWSCredentials();
             EXPECT_EQ(credentials.GetAWSAccessKeyId(), "ENV_AK");
             EXPECT_TRUE(credentials.GetSessionToken().empty());
@@ -248,26 +252,32 @@ TEST_F(AwsCredentialsDeathTest, AwsCredentialsRequireOptInForNodeRole) {
 
 TEST_F(AwsCredentialsDeathTest,
        AwsCredentialsDoNotFallBackToNodeRoleOnWebIdentityFailure) {
-    ASSERT_EXIT(RunWithSdk([](RecordingHttpClient& http) {
-                    unsetenv("AWS_ACCESS_KEY_ID");
-                    unsetenv("AWS_SECRET_ACCESS_KEY");
-                    unsetenv("AWS_SESSION_TOKEN");
-                    unsetenv("AWS_EC2_METADATA_ENABLE");
-                    setenv("AWS_EC2_METADATA_DISABLED", "false", 1);
-                    setenv("AWS_DEFAULT_REGION", "us-east-1", 1);
-                    setenv("AWS_ROLE_ARN",
-                           "arn:aws:iam::123456789012:role/pod-role",
-                           1);
-                    // Reading this token fails before any STS request can be sent.
-                    setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/dev/null/token", 1);
+    ASSERT_EXIT(
+        RunWithSdk([](RecordingHttpClient& http) {
+            unsetenv("AWS_ACCESS_KEY_ID");
+            unsetenv("AWS_SECRET_ACCESS_KEY");
+            unsetenv("AWS_SESSION_TOKEN");
+            unsetenv("AWS_EC2_METADATA_ENABLE");
+            setenv("AWS_EC2_METADATA_DISABLED", "false", 1);
+            setenv("AWS_DEFAULT_REGION", "us-east-1", 1);
+            setenv(
+                "AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/pod-role", 1);
+            // Reading this token fails before any STS request can be sent.
+            setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/dev/null/token", 1);
 
-                    milvus_storage::AwsCredentialsProviderChain chain;
-                    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
-                    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
-                    EXPECT_EQ(http.metadata_requests, 0);
-                }),
-                ::testing::ExitedWithCode(0),
-                "");
+            milvus_storage::AwsCredentialsProviderChain chain;
+            ASSERT_EQ(chain.GetProviders().size(), 1u);
+            EXPECT_NE(
+                std::dynamic_pointer_cast<
+                    Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>(
+                    chain.GetProviders()[0]),
+                nullptr);
+            EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+            EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+            EXPECT_EQ(http.metadata_requests, 0);
+        }),
+        ::testing::ExitedWithCode(0),
+        "");
 }
 
 }  // namespace

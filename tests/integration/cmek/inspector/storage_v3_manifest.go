@@ -29,6 +29,7 @@ import (
 	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type ManifestLocatorV3 struct {
@@ -103,9 +104,10 @@ type manifestV3Summary struct {
 }
 
 type manifestV3ColumnGroup struct {
-	Columns []string         `json:"columns"`
-	Files   []manifestV3File `json:"files"`
-	Format  string           `json:"format"`
+	Columns       []string         `json:"columns"`
+	Files         []manifestV3File `json:"files"`
+	Format        string           `json:"format"`
+	FooterBundles json.RawMessage  `json:"footer_bundles"`
 }
 
 type manifestV3File struct {
@@ -207,6 +209,10 @@ func (manifest *manifestV3) parquetObjects(basePath string) ([]ParquetObjectV3, 
 		}
 		if len(group.Columns) == 0 || len(group.Files) == 0 {
 			return nil, errors.New("manifest has empty column group")
+		}
+		// Native v11 groups write an empty array. External bundles reference additional objects.
+		if group.FooterBundles != nil && !bytes.Equal(group.FooterBundles, []byte("[]")) {
+			return nil, merr.WrapErrServiceInternalMsg("unexpected footer_bundles in native manifest")
 		}
 		for _, column := range group.Columns {
 			if id, err := strconv.ParseInt(column, 10, 64); err != nil || id < 0 || columns[column] {

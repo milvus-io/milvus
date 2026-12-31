@@ -174,6 +174,7 @@ func TestManifestV3RejectsUnknownData(t *testing.T) {
 		// Avro accepts these names alongside the canonical lower-case fields.
 		{"Manifest", "Stats", `"string"`, "uninspected"},
 		{"ColumnGroup", "Format", `"string"`, "uninspected"},
+		{"ColumnGroup", "Footer_Bundles", `{"type":"array","items":"string"}`, []string{}},
 		{"File", "Path", `"string"`, "other.parquet"},
 		{"Manifest", "future_field", `"string"`, "future value"},
 		{"File", "inline_value", `"string"`, "sensitive"},
@@ -298,6 +299,43 @@ func TestManifestV3AcceptsSummaryAndEmptyVOEGroup(t *testing.T) {
 	record["voe_group"] = []any{map[string]any{"group_id": int64(1)}}
 	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
 	require.ErrorContains(t, err, "unexpected VOE objects in manifest")
+	require.Nil(t, objects)
+}
+
+func TestManifestV3FooterBundles(t *testing.T) {
+	const anchor = `"name":"ColumnGroup","fields":[`
+	const bundles = `{"name":"footer_bundles","type":{"type":"array","items":{
+		"type":"record","name":"FooterBundleInfo","fields":[
+		{"name":"path","type":"string"},{"name":"file_size","type":"long","default":0},
+		{"name":"min_path","type":"string","default":""},{"name":"max_path","type":"string","default":""},
+		{"name":"format_version","type":"string","default":""},{"name":"encoding","type":"string","default":""}
+	]}}, "default":[]},`
+	schema := strings.Replace(manifestV3TestSchema, anchor, anchor+bundles, 1)
+	record := manifestV3Fixture()
+	expected, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
+	require.NoError(t, err)
+	groups := record["column_groups"].([]any)
+	for _, group := range groups {
+		group.(map[string]any)["footer_bundles"] = []any{}
+	}
+	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.NoError(t, err)
+	require.Equal(t, expected, objects)
+
+	groups[1].(map[string]any)["footer_bundles"] = []any{map[string]any{
+		"path": "footers-test.vortex", "file_size": int64(128),
+		"min_path": "c.parquet", "max_path": "d.parquet", "format_version": "1", "encoding": "raw_tail_v1",
+	}}
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.ErrorContains(t, err, "unexpected footer_bundles")
+	require.Nil(t, objects)
+
+	schema = strings.Replace(manifestV3TestSchema, anchor, anchor+`{"name":"footer_bundles","type":"null"},`, 1)
+	for _, group := range groups {
+		group.(map[string]any)["footer_bundles"] = nil
+	}
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.ErrorContains(t, err, "unexpected footer_bundles")
 	require.Nil(t, objects)
 }
 
