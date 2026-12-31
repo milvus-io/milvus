@@ -229,7 +229,7 @@ func (r *Recovery) StartBackfillPrewarm(
 			continue
 		}
 
-		sessCtx, cancel := context.WithCancel(r.m.ctx)
+		sessCtx, cancel := context.WithCancel(r.m.ctx) //nolint:gosec // G118: cancel is stored in sess.cancel and invoked by runBackfillPrewarm defer, DropIndex, and Recovery.Close.
 		sess := &backfillPrewarmSession{
 			vchannel:     vchannel,
 			collectionID: pin.CollectionID,
@@ -336,6 +336,7 @@ func (r *Recovery) recordActivateOutcomeLocked(
 func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 	defer r.prewarmWG.Done()
 	defer close(sess.done)
+	defer sess.cancel()
 
 	ctx := sess.ctx
 	cleanupCtx := context.WithoutCancel(ctx)
@@ -501,9 +502,6 @@ phase2:
 			if msg.TimeTick() > handoffTT {
 				// Strictly ordered delivery guarantees all messages <= handoffTT
 				// have been delivered; messages > handoffTT belong to stagingBuffer.
-				if message.IsTimeTickConfirmBarrier(msg) && msg.TimeTick() > lastConfirmBarrierTT {
-					lastConfirmBarrierTT = msg.TimeTick()
-				}
 				break phase2
 			}
 			if message.IsTimeTickConfirmBarrier(msg) {
