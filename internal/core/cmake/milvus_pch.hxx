@@ -14,37 +14,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Milvus precompiled header - STL + commonly-used third-party headers.
-// This file is auto-included via CMake's target_precompile_headers().
-// Adding a header here speeds up compilation for ALL 350+ .cpp files.
-// NOTE: Avoid adding very large headers (protobuf .pb.h) here — the per-target
-// PCH compilation cost outweighs the benefit at low parallelism (j8).
+// Milvus precompiled header (Pareto-optimal Tier B) - STL + ubiquitous stable
+// third-party & generated protobuf headers included across 70-85% of TUs.
+// Built once via milvus_core_pch and reused across all Milvus-owned OBJECT
+// targets via CMake REUSE_FROM.
+//
+// Keep lower-fanout heavy headers (folly/coro/*, arrow/api.h, milvus-storage/*,
+// opentelemetry/*, pb/milvus.pb.h) out of the shared PCH so .gch load time
+// stays small across all translation units.
 
-// ---- STL headers (included in 50+ .cpp files) ----
-#include <string>
-#include <vector>
-#include <memory>
-#include <cstdint>
-#include <utility>
+// ---- STL headers ----
 #include <algorithm>
-#include <map>
-#include <unordered_map>
-#include <optional>
-#include <functional>
-#include <chrono>
-#include <string_view>
-#include <type_traits>
-#include <exception>
-#include <cstddef>
-#include <limits>
-#include <tuple>
-#include <set>
-#include <numeric>
-#include <mutex>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <shared_mutex>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <variant>
+#include <vector>
 
-// ---- Third-party headers (included in 40+ .cpp files, small parse cost) ----
+// ---- Core third-party headers (high fan-in after #57487 & #57624) ----
 #include "fmt/core.h"
 #include "glog/logging.h"
+#include <folly/CancellationToken.h>
+#include <folly/ExceptionWrapper.h>
+#include <folly/FBVector.h>
+#include <folly/ScopeGuard.h>
+#include <folly/futures/Future.h>
+
+// ---- Arrow type / CachingLayer / Generated Protobuf (>65% fan-in) ----
+#include "arrow/type.h"
+#include "cachinglayer/CacheSlot.h"
+#include "cachinglayer/Manager.h"
+#include "pb/common.pb.h"
+#include "pb/schema.pb.h"

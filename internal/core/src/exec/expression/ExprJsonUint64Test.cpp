@@ -38,9 +38,9 @@ using namespace milvus;
 using namespace milvus::exec;
 
 // Helper: create a Json object from a raw JSON string.
-static Json
+static milvus::Json
 makeJson(const std::string& s) {
-    return Json(simdjson::padded_string(s));
+    return milvus::Json(simdjson::padded_string(s));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -177,7 +177,7 @@ TEST(JsonNumericTest, Uint64FallsBackToDouble) {
 TEST(JsonNumericTest, BinaryRangeUint64OutsideSmallRange) {
     // uint64 values (as double) are far outside [-1000, 1000].
     const int N = 6;
-    std::vector<Json> col;
+    std::vector<milvus::Json> col;
     col.push_back(makeJson(R"({"k": 9223372036854775808})"));   // INT64_MAX + 1
     col.push_back(makeJson(R"({"k": 9223372036854775809})"));   // INT64_MAX + 2
     col.push_back(makeJson(R"({"k": 18446744073709551615})"));  // UINT64_MAX
@@ -216,7 +216,7 @@ TEST(JsonNumericTest, BinaryRangeUint64WithMaxRange) {
     // INT64_MAX+1 as double == INT64_MAX as double (precision limit),
     // so the range check [0, INT64_MAX] includes it.
     const int N = 3;
-    std::vector<Json> col;
+    std::vector<milvus::Json> col;
     col.push_back(makeJson(R"({"k": 9223372036854775808})"));  // INT64_MAX + 1
     col.push_back(makeJson(R"({"k": 9223372036854775807})"));  // INT64_MAX
     col.push_back(makeJson(R"({"k": 100})"));                  // normal
@@ -248,7 +248,7 @@ TEST(JsonNumericTest, BinaryRangeUint64WithMaxRange) {
 
 TEST(JsonNumericTest, DoubleValuesStillWorkInBinaryRange) {
     const int N = 3;
-    std::vector<Json> col;
+    std::vector<milvus::Json> col;
     col.push_back(makeJson(R"({"k": 1.5})"));
     col.push_back(makeJson(R"({"k": 50.0})"));
     col.push_back(makeJson(R"({"k": -10.5})"));
@@ -278,7 +278,7 @@ TEST(JsonNumericTest, DoubleValuesStillWorkInBinaryRange) {
 
 TEST(JsonNumericTest, MixedTypeBinaryRange) {
     const int N = 7;
-    std::vector<Json> col;
+    std::vector<milvus::Json> col;
     col.push_back(makeJson(R"({"k": 50})"));                    // int64
     col.push_back(makeJson(R"({"k": 9223372036854775808})"));   // uint64
     col.push_back(makeJson(R"({"k": 3.14})"));                  // double
@@ -329,7 +329,7 @@ TEST(JsonNumericTest, Int64PrecisionPreservedInBinaryRange) {
     ASSERT_EQ(static_cast<double>(precise_val), static_cast<double>(adjacent));
 
     const int N = 2;
-    std::vector<Json> col;
+    std::vector<milvus::Json> col;
     col.push_back(makeJson(R"({"k": 9007199254740993})"));  // 2^53 + 1
     col.push_back(makeJson(R"({"k": 9007199254740992})"));  // 2^53
 
@@ -415,8 +415,9 @@ TEST(JsonNumericTest, TermFloorCheckWithAtNumeric) {
     // 2. For int64: direct term lookup
     // 3. For uint64/double: floor check + cast to int64 for lookup
 
-    auto check_in_terms =
-        [](const Json& j, std::string_view pointer, int64_t term) -> bool {
+    auto check_in_terms = [](const milvus::Json& j,
+                             std::string_view pointer,
+                             int64_t term) -> bool {
         auto x_num = j.at_numeric(pointer);
         if (x_num.error())
             return false;
@@ -455,7 +456,7 @@ TEST(JsonNumericTest, TermFloorCheckWithAtNumeric) {
 
 TEST(JsonNumericTest, ArithmeticExprWithAtNumeric) {
     // Simulates: json["k"] + right_operand == val
-    auto check_arith_eq = [](const Json& j,
+    auto check_arith_eq = [](const milvus::Json& j,
                              std::string_view pointer,
                              int64_t right_operand,
                              int64_t val) -> bool {

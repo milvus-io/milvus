@@ -23,11 +23,14 @@
 #include <utility>
 
 #include "common/QueryResult.h"
-#include "exec/QueryContext.h"
-#include "exec/expression/Expr.h"
 #include "folly/FBVector.h"
 
 namespace milvus {
+
+namespace exec {
+class ExecContext;
+class ExprSet;
+}  // namespace exec
 
 class ElementFilterIterator : public VectorIterator {
  public:

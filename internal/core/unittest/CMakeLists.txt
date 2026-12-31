@@ -271,7 +271,9 @@ add_executable(index_tests
 # The serialization test constructs an IndexNode subclass in Milvus.
 set_source_files_properties(
         ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp
-        PROPERTIES COMPILE_DEFINITIONS NOT_COMPILE_FOR_SWIG)
+        PROPERTIES COMPILE_DEFINITIONS NOT_COMPILE_FOR_SWIG
+                   SKIP_PRECOMPILE_HEADERS ON
+                   SKIP_UNITY_BUILD_INCLUSION ON)
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     set_property(SOURCE
             ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp
@@ -383,3 +385,134 @@ target_link_options(test_json_uint64 PRIVATE "-L${PLANPARSER_LIB_DIR}")
 target_link_libraries(test_json_uint64 milvus-planparser-cpp)
 set_target_properties(test_json_uint64 PROPERTIES BUILD_RPATH "${PLANPARSER_LIB_DIR}" INSTALL_RPATH "${PLANPARSER_LIB_DIR}")
 install(TARGETS test_json_uint64 DESTINATION unittest)
+
+# ---- Unit Test Compile Acceleration (Shared PCH + Unity Build) ----
+set(MILVUS_UT_ACCEL_TARGETS
+    all_tests
+    index_tests
+    index_runtime_acceptance_test
+    json_stats_test
+    test_json_uint64)
+
+if (MILVUS_UNITY_BUILD)
+    # Exclude test files that include custom DataGen overloads
+    # (TextMatchTestUtils.h / ConsumerCApiTestUtils.h), global `using namespace`
+    # leaks, colliding TU-local helpers/macros, or heavy standalone test TUs.
+    set_source_files_properties(
+        # ConsumerCApiTestUtils.h & TextMatchTestUtils.h (custom DataGen / helpers)
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/load_index_c_test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/segment_c_test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/grep/SegmentGrepTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/exec/expression/TextMatchCacheTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/exec/expression/ExprCacheFlightTextTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/SegmentTextFieldLoadTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/SegmentTextMatchTest.cpp
+        # Overlapping TU-local helpers, global `using namespace` leaks, or
+        # heavy standalone test TUs on the critical path.
+        ${CMAKE_HOME_DIRECTORY}/src/common/OffsetMappingTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/exec/expression/ExprArrayTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/exec/expression/ExprCacheTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/exec/expression/JsonContainsByStatsTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/grep/GrepFaultTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/growing/KnowhereGrowingVectorIndexTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexInt32Test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexWidthsTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/hybrid/HybridIndexBuilderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/inverted/InvertedIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/sort/SortedIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/spatial/RTreeIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/skipindex_stats/SkipIndexStatsTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/indexbuilder/VectorDiskBuildSessionTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/mmap/VortexColumnTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/monitor/MonitorTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/query/SearchBruteForceSparseTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/ChunkedSegmentSealedBinlogIndexTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/ChunkedSegmentSealedStorageV2Test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/ChunkedSegmentSealedTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/search_result_export_c_test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/storagev2translator/GroupChunkTranslatorTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/vector_index_c_test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/ArrowFileSystemChunkManagerTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/DiskFileManagerTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/IndexEntryWriterTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/storage/LocalChunkManagerTest.cpp
+        test_exec.cpp
+        test_float16.cpp
+        test_iterative_filter.cpp
+        test_query.cpp
+        test_query_order_by.cpp
+        test_search_group_by.cpp
+        test_sealed.cpp
+        test_storage.cpp
+        test_element_filter.cpp
+        test_query_group_by.cpp
+        test_virtual_pk.cpp
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+    # Batch unit test TUs to avoid re-parsing internal Milvus headers
+    # (SegmentInterface, ChunkedSegmentSealedImpl, Expr, DataGen, etc.)
+    # hundreds of times.
+    foreach(_ut_unity_target all_tests index_tests json_stats_test)
+        set_target_properties(${_ut_unity_target} PROPERTIES
+            UNITY_BUILD ON
+            UNITY_BUILD_BATCH_SIZE 12)
+    endforeach()
+endif()
+
+if (MILVUS_USE_PCH)
+    # Files that define preprocessor macros BEFORE their first #include
+    # (e.g. NOT_COMPILE_FOR_SWIG for Knowhere IndexNode ABI layout, or
+    # grep C API fault-injection remapping) must not reuse a PCH compiled
+    # without those definitions.
+    set_source_files_properties(
+        ${CMAKE_HOME_DIRECTORY}/src/index/growing/KnowhereGrowingVectorIndexTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/grep/GrepFaultTest.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
+    set(MILVUS_TEST_PCH_HEADERS
+        $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_HOME_DIRECTORY}/cmake/milvus_test_pch.hxx>
+    )
+    if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+        # Build the test PCH on a dedicated single-file OBJECT target with -fPIE
+        # (matching executable targets under -Werror=invalid-pch). Using a
+        # dedicated donor avoids serializing index_tests and sibling test
+        # executables behind all_tests' link step in Ninja.
+        add_library(milvus_test_pch OBJECT EXCLUDE_FROM_ALL
+            ${CMAKE_HOME_DIRECTORY}/cmake/milvus_pch_stub.cpp)
+        set_target_properties(milvus_test_pch PROPERTIES
+            POSITION_INDEPENDENT_CODE OFF
+            UNITY_BUILD OFF)
+        target_link_libraries(milvus_test_pch PRIVATE
+            GTest::gtest
+            GTest::gmock
+            $<COMPILE_ONLY:milvus_core>
+            milvus_conan_deps
+            knowhere
+            milvus-storage
+            AWS::aws-crt-cpp)
+        if (CMAKE_POSITION_INDEPENDENT_CODE AND NOT WIN32)
+            target_compile_options(milvus_test_pch PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-fPIE>)
+        endif()
+        target_precompile_headers(milvus_test_pch PRIVATE ${MILVUS_TEST_PCH_HEADERS})
+        if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
+            set_property(TARGET milvus_test_pch PROPERTY
+                CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
+        endif()
+        foreach(_ut_target ${MILVUS_UT_ACCEL_TARGETS})
+            target_precompile_headers(${_ut_target} REUSE_FROM milvus_test_pch)
+            if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
+                set_property(TARGET ${_ut_target} PROPERTY
+                    CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
+            endif()
+        endforeach()
+    else()
+        foreach(_ut_target ${MILVUS_UT_ACCEL_TARGETS})
+            target_precompile_headers(${_ut_target} PRIVATE ${MILVUS_TEST_PCH_HEADERS})
+            if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
+                set_property(TARGET ${_ut_target} PROPERTY
+                    CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
+            endif()
+        endforeach()
+    endif()
+endif()

@@ -39,9 +39,71 @@ set_source_files_properties(
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 if (BUILD_UNIT_TEST)
+    # Source-specific COMPILE_DEFINITIONS differ from the shared PCH, so skip
+    # PCH on BitmapIndexLoader.cpp under -Werror=invalid-pch.
     set_property(SOURCE scalar/bitmap/BitmapIndexLoader.cpp APPEND
         PROPERTY COMPILE_DEFINITIONS MILVUS_BITMAP_TEST_HOOKS)
+    set_source_files_properties(scalar/bitmap/BitmapIndexLoader.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif()
+
+# Per-family unity groups for UNITY_BUILD_MODE GROUP (keeps *Loader.cpp solo
+# to avoid TU-local helper collisions and critical-path stalls).
+set_source_files_properties(
+    scalar/bitmap/BitmapIndexArtifact.cpp
+    scalar/bitmap/BitmapIndexBuilder.cpp
+    scalar/bitmap/BitmapIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_bitmap")
+set_source_files_properties(
+    scalar/bsi/BitSlicedIndexBuilder.cpp
+    scalar/bsi/BitSlicedIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_bsi")
+set_source_files_properties(
+    scalar/fmindex/FmIndexArtifact.cpp
+    scalar/fmindex/FmIndexBuilder.cpp
+    scalar/fmindex/FmIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_fmindex")
+set_source_files_properties(
+    scalar/hybrid/HybridIndexArtifact.cpp
+    scalar/hybrid/HybridIndexBuilder.cpp
+    PROPERTIES UNITY_GROUP "idx_hybrid")
+set_source_files_properties(
+    scalar/inverted/InvertedIndexArtifact.cpp
+    scalar/inverted/InvertedIndexBuilder.cpp
+    scalar/inverted/InvertedIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_inverted")
+set_source_files_properties(
+    scalar/json/JsonPathIndexReader.cpp
+    scalar/json/JsonProjectedIndexArtifact.cpp
+    scalar/json/JsonValueProjection.cpp
+    PROPERTIES UNITY_GROUP "idx_json")
+set_source_files_properties(
+    scalar/marisa/MarisaIndexArtifact.cpp
+    scalar/marisa/MarisaIndexBuilder.cpp
+    scalar/marisa/MarisaIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_marisa")
+set_source_files_properties(
+    scalar/ngram/NgramIndexArtifact.cpp
+    scalar/ngram/NgramIndexBuilder.cpp
+    scalar/ngram/NgramIndexReader.cpp
+    scalar/ngram/NgramRegex.cpp
+    PROPERTIES UNITY_GROUP "idx_ngram")
+set_source_files_properties(
+    scalar/sort/SortedIndexArtifact.cpp
+    scalar/sort/SortedIndexBuilder.cpp
+    scalar/sort/SortedIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_sort")
+set_source_files_properties(
+    scalar/spatial/RTreeEngine.cpp
+    scalar/spatial/RTreeIndexArtifact.cpp
+    scalar/spatial/RTreeIndexBuilder.cpp
+    scalar/spatial/RTreeIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_spatial")
+set_source_files_properties(
+    scalar/text/TextIndexArtifact.cpp
+    scalar/text/TextIndexBuilder.cpp
+    scalar/text/TextIndexReader.cpp
+    PROPERTIES UNITY_GROUP "idx_text")
 
 add_library(milvus_index OBJECT ${SOURCE_FILES})
 # libsais (PUBLIC) propagates its include dir so the vendored FM-index sources

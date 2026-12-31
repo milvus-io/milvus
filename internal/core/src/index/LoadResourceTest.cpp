@@ -620,11 +620,11 @@ TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {
                                                            mmap,
                                                            rows);
                         const auto high_tasks =
-                            monitor::
+                            milvus::monitor::
                                 internal_storage_pool_task_submitted_total_high
                                     .Value();
                         const auto low_tasks =
-                            monitor::
+                            milvus::monitor::
                                 internal_storage_pool_task_submitted_total_low
                                     .Value();
                         resources = ScalarIndexFileLoadResource(DataType::INT64,
@@ -635,12 +635,12 @@ TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {
                                                                 sync_files,
                                                                 ctx);
                         EXPECT_EQ(
-                            monitor::
+                            milvus::monitor::
                                 internal_storage_pool_task_submitted_total_high
                                     .Value(),
                             high_tasks);
                         EXPECT_EQ(
-                            monitor::
+                            milvus::monitor::
                                 internal_storage_pool_task_submitted_total_low
                                     .Value(),
                             low_tasks);

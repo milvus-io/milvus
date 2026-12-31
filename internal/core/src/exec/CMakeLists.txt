@@ -18,6 +18,10 @@ set_source_files_properties(
     expression/SimdFilter.cpp
     expression/SimdFilterAvx2.cpp
     expression/SimdFilterAvx512.cpp
+    expression/BinaryArithOpEvalRangeExpr.cpp
+    expression/UnaryExpr.cpp
+    expression/CompareExpr.cpp
+    expression/JsonContainsExpr.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 add_library(milvus_exec OBJECT ${SOURCE_FILES})

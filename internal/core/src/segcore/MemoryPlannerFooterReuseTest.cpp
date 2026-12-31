@@ -409,7 +409,7 @@ TEST_F(GrowingFooterTest, OneSlotMakesProgressAndIsReturnedOnFailure) {
 
     const std::vector<std::string> files(128, "missing");
     const auto& submitted =
-        monitor::internal_storage_pool_task_submitted_total_high;
+        milvus::monitor::internal_storage_pool_task_submitted_total_high;
     const auto before = submitted.Value();
     try {
         PrepareGrowingParquetFiles(files, fs, priority, nullptr, 1, 100);

@@ -1028,7 +1028,7 @@ TEST_P(ExprTest, TestExistsWithJSONNullable) {
 }
 
 template <typename T>
-struct Testcase {
+struct JsonAdvancedTestcase {
     std::vector<T> term;
     std::vector<std::string> nested_path;
     bool res;
@@ -1061,8 +1061,8 @@ TEST_P(ExprTest, TestTermInFieldJson) {
     auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
     query::ExecPlanNodeVisitor visitor(*seg_promote, MAX_TIMESTAMP);
 
-    std::vector<Testcase<bool>> bool_testcases{{{true}, {"bool"}},
-                                               {{false}, {"bool"}}};
+    std::vector<JsonAdvancedTestcase<bool>> bool_testcases{{{true}, {"bool"}},
+                                                           {{false}, {"bool"}}};
 
     for (auto testcase : bool_testcases) {
         auto check = [&](const std::vector<bool>& values) {
@@ -1116,7 +1116,7 @@ TEST_P(ExprTest, TestTermInFieldJson) {
         }
     }
 
-    std::vector<Testcase<double>> double_testcases{
+    std::vector<JsonAdvancedTestcase<double>> double_testcases{
         {{1.123}, {"double"}},
         {{10.34}, {"double"}},
         {{100.234}, {"double"}},
@@ -1175,7 +1175,7 @@ TEST_P(ExprTest, TestTermInFieldJson) {
         }
     }
 
-    std::vector<Testcase<int64_t>> testcases{
+    std::vector<JsonAdvancedTestcase<int64_t>> testcases{
         {{1}, {"int"}},
         {{10}, {"int"}},
         {{100}, {"int"}},
@@ -1234,7 +1234,7 @@ TEST_P(ExprTest, TestTermInFieldJson) {
         }
     }
 
-    std::vector<Testcase<std::string>> testcases_string = {
+    std::vector<JsonAdvancedTestcase<std::string>> testcases_string = {
         {{"1sads"}, {"string"}},
         {{"10dsf"}, {"string"}},
         {{"100"}, {"string"}},
@@ -1323,8 +1323,8 @@ TEST_P(ExprTest, TestTermInFieldJsonNullable) {
     auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
     query::ExecPlanNodeVisitor visitor(*seg_promote, MAX_TIMESTAMP);
 
-    std::vector<Testcase<bool>> bool_testcases{{{true}, {"bool"}},
-                                               {{false}, {"bool"}}};
+    std::vector<JsonAdvancedTestcase<bool>> bool_testcases{{{true}, {"bool"}},
+                                                           {{false}, {"bool"}}};
 
     for (auto testcase : bool_testcases) {
         auto check = [&](const std::vector<bool>& values, bool valid) {
@@ -1381,7 +1381,7 @@ TEST_P(ExprTest, TestTermInFieldJsonNullable) {
         }
     }
 
-    std::vector<Testcase<double>> double_testcases{
+    std::vector<JsonAdvancedTestcase<double>> double_testcases{
         {{1.123}, {"double"}},
         {{10.34}, {"double"}},
         {{100.234}, {"double"}},
@@ -1443,7 +1443,7 @@ TEST_P(ExprTest, TestTermInFieldJsonNullable) {
         }
     }
 
-    std::vector<Testcase<int64_t>> testcases{
+    std::vector<JsonAdvancedTestcase<int64_t>> testcases{
         {{1}, {"int"}},
         {{10}, {"int"}},
         {{100}, {"int"}},
@@ -1505,7 +1505,7 @@ TEST_P(ExprTest, TestTermInFieldJsonNullable) {
         }
     }
 
-    std::vector<Testcase<std::string>> testcases_string = {
+    std::vector<JsonAdvancedTestcase<std::string>> testcases_string = {
         {{"1sads"}, {"string"}},
         {{"10dsf"}, {"string"}},
         {{"100"}, {"string"}},

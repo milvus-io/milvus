@@ -34,7 +34,7 @@ namespace {
 constexpr std::string_view kAvgRowSizeEntry = "ngram_avg_row_size";
 
 std::vector<std::filesystem::path>
-IndexFiles(const std::string& directory) {
+ListIndexFiles(const std::string& directory) {
     auto files = storage::ListLocalFiles(
         directory, storage::LocalEntrySelection::RegularFiles, "NGRAM");
     return files;
@@ -82,7 +82,7 @@ NgramIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
 template <typename Output>
 void
 NgramIndexArtifact::SerializeImpl(Output& sink) const {
-    const auto files = IndexFiles(directory_->Path());
+    const auto files = ListIndexFiles(directory_->Path());
     AssertInfo(!files.empty(), "NGRAM artifact has no Tantivy engine files");
 
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {

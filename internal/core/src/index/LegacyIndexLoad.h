@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "folly/coro/Task.h"
 #include "index/contracts/Registry.h"
 #include "index/IndexLoadInput.h"
 #include <functional>
@@ -29,6 +30,21 @@ template <typename Result>
 using LegacyLoad = std::function<folly::coro::Task<Result>(
     storage::FileSource&, const storage::LoadOptions&, bool)>;
 using LegacyLoadFn = LegacyLoad<IndexPtr>;
+
+namespace detail {
+
+using ErasedLegacyLoad = std::function<folly::coro::Task<void>(
+    storage::FileSource&, const storage::LoadOptions&, bool)>;
+
+folly::coro::Task<void>
+RunLegacyLoadErased(LegacyIndexSource& source,
+                    const storage::LoadOptions& fixed_options,
+                    ErasedLegacyLoad load,
+                    bool (*has_result)(const void*),
+                    void* result_slot,
+                    milvus::OpContext* context);
+
+}  // namespace detail
 
 /**
  * @brief Execute family decoding with a per-call legacy source context.

@@ -56,34 +56,106 @@ template <typename T>
 inline constexpr bool IsCompareStringViewType =
     std::is_same_v<std::remove_cv_t<T>, std::string_view>;
 
+template <typename T, typename U>
+inline bool
+CompareColumnValuesRuntime(proto::plan::OpType op,
+                           const T& left,
+                           const U& right) {
+    switch (op) {
+        case proto::plan::OpType::Equal:
+            return left == right;
+        case proto::plan::OpType::NotEqual:
+            return left != right;
+        case proto::plan::OpType::GreaterThan:
+            return left > right;
+        case proto::plan::OpType::LessThan:
+            return left < right;
+        case proto::plan::OpType::GreaterEqual:
+            return left >= right;
+        case proto::plan::OpType::LessEqual:
+            return left <= right;
+        case proto::plan::OpType::PrefixMatch:
+            if constexpr (IsCompareStringViewType<T> &&
+                          IsCompareStringViewType<U>) {
+                return PrefixMatch(left, right);
+            } else {
+                ThrowInfo(OpTypeInvalid,
+                          "PrefixMatch only supports string compare expr");
+            }
+        default:
+            ThrowInfo(
+                OpTypeInvalid,
+                fmt::format("unsupported op_type:{} for compare expr", op));
+    }
+    return false;
+}
+
 template <typename T, typename U, proto::plan::OpType op>
 inline bool
 CompareColumnValues(const T& left, const U& right) {
-    if constexpr (op == proto::plan::OpType::Equal) {
-        return left == right;
-    } else if constexpr (op == proto::plan::OpType::NotEqual) {
-        return left != right;
-    } else if constexpr (op == proto::plan::OpType::GreaterThan) {
-        return left > right;
-    } else if constexpr (op == proto::plan::OpType::LessThan) {
-        return left < right;
-    } else if constexpr (op == proto::plan::OpType::GreaterEqual) {
-        return left >= right;
-    } else if constexpr (op == proto::plan::OpType::LessEqual) {
-        return left <= right;
-    } else if constexpr (op == proto::plan::OpType::PrefixMatch) {
-        if constexpr (IsCompareStringViewType<T> &&
-                      IsCompareStringViewType<U>) {
-            return PrefixMatch(left, right);
-        } else {
+    return CompareColumnValuesRuntime(op, left, right);
+}
+
+inline milvus::bitset::CompareOpType
+ToBitsetCompareOp(proto::plan::OpType op) {
+    switch (op) {
+        case proto::plan::OpType::Equal:
+            return milvus::bitset::CompareOpType::EQ;
+        case proto::plan::OpType::NotEqual:
+            return milvus::bitset::CompareOpType::NE;
+        case proto::plan::OpType::GreaterThan:
+            return milvus::bitset::CompareOpType::GT;
+        case proto::plan::OpType::LessThan:
+            return milvus::bitset::CompareOpType::LT;
+        case proto::plan::OpType::GreaterEqual:
+            return milvus::bitset::CompareOpType::GE;
+        case proto::plan::OpType::LessEqual:
+            return milvus::bitset::CompareOpType::LE;
+        default:
             ThrowInfo(OpTypeInvalid,
-                      "PrefixMatch only supports string compare expr");
-        }
-    } else {
-        ThrowInfo(OpTypeInvalid,
-                  fmt::format("unsupported op_type:{} for compare expr", op));
+                      fmt::format(
+                          "unsupported op_type:{} for CompareElementFunc", op));
     }
-    return false;
+}
+
+template <typename T, typename U, FilterType filter_type>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void
+EvalCompareElement(const T* left,
+                   const U* right,
+                   size_t size,
+                   TargetBitmapView res,
+                   const TargetBitmapView& bitmap_input,
+                   size_t start_cursor,
+                   proto::plan::OpType op,
+                   const int32_t* offsets = nullptr) {
+    if constexpr (filter_type == FilterType::random) {
+        for (size_t i = 0; i < size; ++i) {
+            auto offset = (offsets != nullptr) ? offsets[i] : i;
+            res[i] =
+                CompareColumnValuesRuntime(op, left[offset], right[offset]);
+        }
+        return;
+    }
+
+    if (!bitmap_input.empty()) {
+        ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
+            res[i] = CompareColumnValuesRuntime(op, left[i], right[i]);
+        });
+        return;
+    }
+
+    if constexpr (IsCompareStringViewType<T> || IsCompareStringViewType<U>) {
+        for (size_t i = 0; i < size; ++i) {
+            res[i] = CompareColumnValuesRuntime(op, left[i], right[i]);
+        }
+        return;
+    } else {
+        const auto cmp_op = ToBitsetCompareOp(op);
+        res.inplace_compare_column<T, U>(left, right, size, cmp_op);
+    }
 }
 
 template <typename T,
@@ -99,68 +171,8 @@ struct CompareElementFunc {
                const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
-        // This is the original code, kept here for the documentation purposes
-        // also, used for iterative filter
-        if constexpr (filter_type == FilterType::random) {
-            for (int i = 0; i < size; ++i) {
-                auto offset = (offsets != nullptr) ? offsets[i] : i;
-                res[i] =
-                    CompareColumnValues<T, U, op>(left[offset], right[offset]);
-            }
-            return;
-        }
-
-        if (!bitmap_input.empty()) {
-            ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
-                res[i] = CompareColumnValues<T, U, op>(left[i], right[i]);
-            });
-            return;
-        }
-
-        if constexpr (IsCompareStringViewType<T> ||
-                      IsCompareStringViewType<U>) {
-            for (int i = 0; i < size; ++i) {
-                res[i] = CompareColumnValues<T, U, op>(left[i], right[i]);
-            }
-            return;
-        } else {
-            if constexpr (op == proto::plan::OpType::Equal) {
-                res.inplace_compare_column<T,
-                                           U,
-                                           milvus::bitset::CompareOpType::EQ>(
-                    left, right, size);
-            } else if constexpr (op == proto::plan::OpType::NotEqual) {
-                res.inplace_compare_column<T,
-                                           U,
-                                           milvus::bitset::CompareOpType::NE>(
-                    left, right, size);
-            } else if constexpr (op == proto::plan::OpType::GreaterThan) {
-                res.inplace_compare_column<T,
-                                           U,
-                                           milvus::bitset::CompareOpType::GT>(
-                    left, right, size);
-            } else if constexpr (op == proto::plan::OpType::LessThan) {
-                res.inplace_compare_column<T,
-                                           U,
-                                           milvus::bitset::CompareOpType::LT>(
-                    left, right, size);
-            } else if constexpr (op == proto::plan::OpType::GreaterEqual) {
-                res.inplace_compare_column<T,
-                                           U,
-                                           milvus::bitset::CompareOpType::GE>(
-                    left, right, size);
-            } else if constexpr (op == proto::plan::OpType::LessEqual) {
-                res.inplace_compare_column<T,
-                                           U,
-                                           milvus::bitset::CompareOpType::LE>(
-                    left, right, size);
-            } else {
-                ThrowInfo(
-                    OpTypeInvalid,
-                    fmt::format("unsupported op_type:{} for CompareElementFunc",
-                                op));
-            }
-        }
+        EvalCompareElement<T, U, filter_type>(
+            left, right, size, res, bitmap_input, start_cursor, op, offsets);
     }
 };
 
@@ -242,6 +254,12 @@ class PhyCompareFilterExpr : public Expr {
     }
 
  private:
+    using ChunkEvalFn = void (*)(void* ctx,
+                                 const void* left,
+                                 const void* right,
+                                 int size,
+                                 TargetBitmapView res);
+
     // The single sequential execution position of this expression. Scan
     // cursors are addressed by absolute segment offset, so the position must
     // not depend on a later published chunk layout.
@@ -272,257 +290,38 @@ class PhyCompareFilterExpr : public Expr {
         return milvus::TargetTypeOf<T>();
     }
 
-    // Finite offset input goes through one Take per column, preserving order,
-    // duplicates and nulls. Returns -1 when either column cannot serve Take.
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
     int64_t
-    ProcessBothDataByOffsetsByTake(FUNC func,
-                                   OffsetVector* input,
+    TryProcessBothDataByScanErased(ColumnInterface::TargetType left_target,
+                                   int32_t left_byte_width,
+                                   ColumnInterface::TargetType right_target,
+                                   int32_t right_byte_width,
+                                   bool is_string_compare,
+                                   int64_t real_batch_size,
                                    TargetBitmapView res,
                                    TargetBitmapView valid_res,
-                                   const ValTypes&... values) {
-        auto left_column = CaptureDataColumn(left_field_);
-        auto right_column = CaptureDataColumn(right_field_);
-        if (left_column == nullptr || right_column == nullptr) {
-            return -1;
-        }
+                                   size_t& processed_cursor,
+                                   ChunkEvalFn chunk_eval,
+                                   void* eval_ctx);
 
-        const auto offset_view = ColumnInterface::OffsetView::From(
-            input->data(), static_cast<int64_t>(input->size()));
-        auto left_take = left_column->Take(
-            op_ctx_,
-            ColumnInterface::TakeOptions{offset_view, DataTargetType<T>()});
-        auto right_take = right_column->Take(
-            op_ctx_,
-            ColumnInterface::TakeOptions{offset_view, DataTargetType<U>()});
-        if (left_take == nullptr || right_take == nullptr) {
-            return -1;
-        }
-        const auto size = static_cast<int64_t>(input->size());
-        AssertInfo(left_take->Size() == size && right_take->Size() == size,
-                   "compare take sizes ({}, {}) do not match input {}",
-                   left_take->Size(),
-                   right_take->Size(),
-                   size);
+    // Non-templated take helper for the owned-take path; falls back to the
+    // caller's typed Access<T>/Access<U> path when either TakeResult is lazy.
+    bool
+    FetchBothDataTake(ColumnInterface::TargetType left_target,
+                      ColumnInterface::TargetType right_target,
+                      OffsetVector* input,
+                      TakeResultPtr& left_take,
+                      TakeResultPtr& right_take);
 
-        const auto left_is_owned = left_take->IsOwned();
-        const auto right_is_owned = right_take->IsOwned();
-        if (left_is_owned && right_is_owned) {
-            auto left_owned = left_take->GetOwn();
-            auto right_owned = right_take->GetOwn();
-            AssertInfo(left_owned.size == size && right_owned.size == size &&
-                           !left_owned.values.empty() &&
-                           !right_owned.values.empty(),
-                       "invalid owned compare take results");
-            const auto left_data = left_owned.values.data_as<T>();
-            const auto right_data = right_owned.values.data_as<U>();
-            if (!left_owned.validity && !right_owned.validity) {
-                func.template operator()<FilterType::sequential>(
-                    left_data, right_data, nullptr, size, res, values...);
-                return size;
-            }
-            for (int64_t i = 0; i < size; ++i) {
-                const auto left_valid =
-                    !left_owned.validity || left_owned.validity[i];
-                const auto right_valid =
-                    !right_owned.validity || right_owned.validity[i];
-                if (!left_valid || !right_valid) {
-                    res[i] = false;
-                    valid_res[i] = false;
-                    continue;
-                }
-                func.template operator()<FilterType::random>(left_data + i,
-                                                             right_data + i,
-                                                             nullptr,
-                                                             1,
-                                                             res + i,
-                                                             values...);
-            }
-        } else {
-            const auto left_items = left_take->template Access<T>();
-            const auto right_items = right_take->template Access<U>();
-            for (int64_t i = 0; i < size; ++i) {
-                const auto left_item = left_items[i];
-                const auto right_item = right_items[i];
-                if (!left_item.is_valid || !right_item.is_valid) {
-                    res[i] = false;
-                    valid_res[i] = false;
-                    continue;
-                }
-                const auto& left = *left_item.value;
-                const auto& right = *right_item.value;
-                func.template operator()<FilterType::random>(
-                    &left, &right, nullptr, 1, res + i, values...);
-            }
-        }
-        return size;
-    }
-
-    template <typename T, typename U, typename FUNC, typename... ValTypes>
+    template <typename T, typename U>
     int64_t
-    TryProcessBothDataByScan(FUNC func,
-                             int64_t real_batch_size,
-                             TargetBitmapView res,
-                             TargetBitmapView valid_res,
-                             size_t& processed_cursor,
-                             const ValTypes&... values) {
-        if (!data_scan_initialized_) {
-            data_scan_initialized_ = true;
-            left_data_column_ = CaptureDataColumn(left_field_);
-            right_data_column_ = CaptureDataColumn(right_field_);
-        }
-        if (left_data_column_ == nullptr || right_data_column_ == nullptr) {
-            return -1;
-        }
+    ProcessBothDataByOffsetsByTake(OffsetVector* input,
+                                   TargetBitmapView res,
+                                   TargetBitmapView valid_res,
+                                   const TargetBitmapView& bitmap_input,
+                                   size_t& processed_cursor);
 
-        const auto window_start = GetCurrentRows();
-        if (left_data_scan_cursor_ == nullptr) {
-            auto left_cursor =
-                left_data_column_->Scan(op_ctx_,
-                                        ColumnInterface::ScanOptions::ForData(
-                                            window_start, DataTargetType<T>()));
-            auto right_cursor = right_data_column_->Scan(
-                op_ctx_,
-                ColumnInterface::ScanOptions::ForData(window_start,
-                                                      DataTargetType<U>()));
-            if (left_cursor == nullptr || right_cursor == nullptr) {
-                left_data_column_.reset();
-                right_data_column_.reset();
-                return -1;
-            }
-            left_data_scan_cursor_ = std::move(left_cursor);
-            right_data_scan_cursor_ = std::move(right_cursor);
-        }
-
-        AssertInfo(right_data_scan_cursor_ != nullptr,
-                   "compare scan cursors are not initialized together");
-        try {
-            ColumnInterface::ScanBatch left_data_batch;
-            ColumnInterface::ScanBatch right_data_batch;
-            int64_t left_data_batch_pos = 0;
-            int64_t right_data_batch_pos = 0;
-            int64_t processed_size = 0;
-            while (processed_size < real_batch_size) {
-                const auto expected_row = window_start + processed_size;
-                const auto remaining = real_batch_size - processed_size;
-                if (left_data_batch_pos == left_data_batch.size) {
-                    if (left_data_scan_cursor_->Position() != expected_row) {
-                        left_data_scan_cursor_->Seek(expected_row);
-                    }
-                    const auto returned = left_data_scan_cursor_->Next(
-                        remaining,
-                        ColumnInterface::ScanReadMode::DataAndValidity,
-                        &left_data_batch);
-                    AssertDataScanBatch(
-                        returned, left_data_batch, expected_row, remaining);
-                    left_data_batch_pos = 0;
-                }
-                if (right_data_batch_pos == right_data_batch.size) {
-                    if (right_data_scan_cursor_->Position() != expected_row) {
-                        right_data_scan_cursor_->Seek(expected_row);
-                    }
-                    const auto returned = right_data_scan_cursor_->Next(
-                        remaining,
-                        ColumnInterface::ScanReadMode::DataAndValidity,
-                        &right_data_batch);
-                    AssertDataScanBatch(
-                        returned, right_data_batch, expected_row, remaining);
-                    right_data_batch_pos = 0;
-                }
-
-                const auto left_row =
-                    left_data_batch.row_id_start + left_data_batch_pos;
-                const auto right_row =
-                    right_data_batch.row_id_start + right_data_batch_pos;
-                AssertInfo(
-                    left_row == expected_row && right_row == expected_row,
-                    "compare data scan row mismatch, left {}, right "
-                    "{}, expected {}",
-                    left_row,
-                    right_row,
-                    expected_row);
-
-                auto size = std::min<int64_t>(
-                    {real_batch_size - processed_size,
-                     left_data_batch.size - left_data_batch_pos,
-                     right_data_batch.size - right_data_batch_pos});
-                const auto* left_data =
-                    left_data_batch.values.data_as<T>() + left_data_batch_pos;
-                const auto* right_data =
-                    right_data_batch.values.data_as<U>() + right_data_batch_pos;
-
-                const auto left_validity =
-                    left_data_batch.validity.Subview(left_data_batch_pos);
-                const auto right_validity =
-                    right_data_batch.validity.Subview(right_data_batch_pos);
-                if constexpr (IsCompareStringViewType<T> ||
-                              IsCompareStringViewType<U>) {
-                    if (!left_validity && !right_validity) {
-                        func(left_data,
-                             right_data,
-                             nullptr,
-                             size,
-                             res + processed_size,
-                             values...);
-                    } else {
-                        const auto is_valid = [&](int64_t i) {
-                            return (!left_validity || left_validity[i]) &&
-                                   (!right_validity || right_validity[i]);
-                        };
-                        int64_t row = 0;
-                        while (row < size) {
-                            if (is_valid(row)) {
-                                const auto run_start = row;
-                                while (row < size && is_valid(row)) {
-                                    ++row;
-                                }
-                                func(left_data + run_start,
-                                     right_data + run_start,
-                                     nullptr,
-                                     row - run_start,
-                                     res + processed_size + run_start,
-                                     values...);
-                                continue;
-                            }
-                            res[processed_size + row] = false;
-                            valid_res[processed_size + row] = false;
-                            ++processed_cursor;
-                            ++row;
-                        }
-                    }
-                } else {
-                    func(left_data,
-                         right_data,
-                         nullptr,
-                         size,
-                         res + processed_size,
-                         values...);
-                    ApplyValidMask(left_validity,
-                                   res + processed_size,
-                                   valid_res + processed_size,
-                                   size);
-                    ApplyValidMask(right_validity,
-                                   res + processed_size,
-                                   valid_res + processed_size,
-                                   size);
-                }
-
-                processed_size += size;
-                left_data_batch_pos += size;
-                right_data_batch_pos += size;
-            }
-        } catch (...) {
-            left_data_scan_cursor_.reset();
-            right_data_scan_cursor_.reset();
-            throw;
-        }
-
-        return real_batch_size;
-    }
-
-    template <typename OpType>
     VectorPtr
-    ExecCompareWithValueLookup(OpType op, EvalCtx& context);
+    ExecCompareWithValueLookup(EvalCtx& context);
 
     ColumnVectorPtr
     GatherValues(const ValueLookupSource& source,
