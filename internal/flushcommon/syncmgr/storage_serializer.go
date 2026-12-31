@@ -246,12 +246,3 @@ func (s *storageV1Serializer) serializeMergedBM25StatsFrom(
 	}
 	return blobs, nil
 }
-
-func hasBM25Function(schema *schemapb.CollectionSchema) bool {
-	for _, function := range schema.GetFunctions() {
-		if function.GetType() == schemapb.FunctionType_BM25 {
-			return true
-		}
-	}
-	return false
-}

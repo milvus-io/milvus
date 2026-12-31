@@ -647,8 +647,9 @@ message SaveBinlogPathsRequest {
   // earlier TransformLog start. Zero means no new proof (older writers).
   uint64 growing_transform_start_after_timetick = 20;
   string split_target_vchannel = 21;
+  // Complete, immutable contributions adopted atomically with final flush.
+  repeated GlobalStatsDelta global_stats = 22;
 }
-
 message CheckPoint {
   int64 segmentID = 1;
   msg.MsgPosition position = 2;

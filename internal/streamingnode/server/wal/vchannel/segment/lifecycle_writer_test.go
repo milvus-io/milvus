@@ -21,12 +21,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-// coordStub is a minimal MixCoordClient that only implements AllocSegment and
-// SaveBinlogPaths, enough to drive the lifecycle writer error classification.
+// coordStub implements the RPCs used by the segment lifecycle writer.
 type coordStub struct {
 	types.MixCoordClient
 	allocSegment    func(ctx context.Context, req *datapb.AllocSegmentRequest) (*datapb.AllocSegmentResponse, error)
+	getSegmentInfo  func(context.Context, *datapb.GetSegmentInfoRequest) (*datapb.GetSegmentInfoResponse, error)
 	saveBinlogPaths func(ctx context.Context, req *datapb.SaveBinlogPathsRequest) (*commonpb.Status, error)
+}
+
+func (c *coordStub) GetSegmentInfo(ctx context.Context, req *datapb.GetSegmentInfoRequest, _ ...grpc.CallOption) (*datapb.GetSegmentInfoResponse, error) {
+	return c.getSegmentInfo(ctx, req)
 }
 
 func (c *coordStub) AllocSegment(ctx context.Context, req *datapb.AllocSegmentRequest, _ ...grpc.CallOption) (*datapb.AllocSegmentResponse, error) {
@@ -60,26 +64,28 @@ func TestCommitL1SegmentIgnoresSegmentNotFound(t *testing.T) {
 			return merr.Status(merr.WrapErrSegmentNotFound(1)), nil
 		}},
 	}
-	version, err := w.CommitL1Segment(context.Background(), newCommitL1SegmentTestMeta())
+	version, err := w.CommitL1Segment(context.Background(), newCommitL1SegmentTestMeta(), 0, nil)
 	require.NoError(t, err)
 	require.Nil(t, version)
 }
 
-// TestCommitL1SegmentFailsOnInputError covers the Unrecoverable
-// classification for request-content rejections (e.g. a TEXT segment saved
-// with a pre-V3 storage version): DataCoord will never accept the same
-// request, so the error is marked unrecoverable and fails the segment
-// instead of hot-looping on it.
-func TestCommitL1SegmentFailsOnInputError(t *testing.T) {
-	w := &segmentLifecycleWriter{
-		serverID: 1,
-		coord: &coordStub{saveBinlogPaths: func(_ context.Context, _ *datapb.SaveBinlogPathsRequest) (*commonpb.Status, error) {
-			return merr.Status(merr.WrapErrParameterInvalid("v2", "v3")), nil
-		}},
+// Permanent request and integrity errors stop the task.
+func TestCommitL1SegmentFailsOnPermanentRejection(t *testing.T) {
+	for _, rejection := range []error{
+		merr.WrapErrParameterInvalid("v2", "v3"),
+		merr.WrapErrDataIntegrityMsg("invalid global stats contribution"),
+	} {
+		w := &segmentLifecycleWriter{
+			serverID: 1,
+			coord: &coordStub{saveBinlogPaths: func(_ context.Context, _ *datapb.SaveBinlogPathsRequest) (*commonpb.Status, error) {
+				return merr.Status(rejection), nil
+			}},
+		}
+		_, err := w.CommitL1Segment(context.Background(), newCommitL1SegmentTestMeta(), 0, nil)
+		require.Error(t, err)
+		require.Equal(t, merr.Code(rejection), merr.Code(err))
+		require.False(t, retry.IsRecoverable(err))
 	}
-	_, err := w.CommitL1Segment(context.Background(), newCommitL1SegmentTestMeta())
-	require.Error(t, err)
-	require.False(t, retry.IsRecoverable(err))
 }
 
 // TestEnsureGrowingSegmentTaskFailsOnCoordInputError drives the full
@@ -124,7 +130,7 @@ func TestCommitL1SegmentCarriesConditionalTransformProof(t *testing.T) {
 	}).Build()
 	defer patch.UnPatch()
 	writer := &segmentLifecycleWriter{serverID: 7, coord: coord}
-	_, err := writer.CommitL1SegmentWithTransformStart(t.Context(), newCommitL1SegmentTestMeta(), 123)
+	_, err := writer.CommitL1Segment(t.Context(), newCommitL1SegmentTestMeta(), 123, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(123), saved.GetGrowingTransformStartAfterTimetick())
 	require.True(t, saved.GetFlushed())

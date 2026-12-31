@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -778,7 +779,7 @@ func TestQueryViewYieldsWorkerForSegmentPublication(t *testing.T) {
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
 	defer q.Close()
 	lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
-	defer mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).To(func(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64) (*viewpb.DataVersion, error) {
+	defer mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1Segment")).To(func(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64, _ []*datapb.GlobalStatsDelta) (*viewpb.DataVersion, error) {
 		return &viewpb.DataVersion{StreamingVersion: meta.SegmentId}, nil
 	}).Build().UnPatch()
 	m, err := NewPChannelRecoveryManager(PChannelManagerConfig{

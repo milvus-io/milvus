@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
@@ -241,6 +242,58 @@ func (r *StatsResolver) BM25StatsPaths() (map[int64][]string, error) {
 		if !found {
 			result[fieldID] = resolved
 		}
+	}
+	return result, nil
+}
+
+// BM25StatsFragmentPaths returns every committed fragment for growing recovery
+// from V1/V2 snapshots that may store only the LogID, or from a V3 manifest.
+// A field's compound is only used when it has no per-batch fragments.
+func (r *StatsResolver) BM25StatsFragmentPaths(collectionID, partitionID, segmentID int64) (map[int64][]string, error) {
+	result := make(map[int64][]string)
+	if r.isManifest() {
+		if err := r.loadManifest(context.Background()); err != nil {
+			return nil, err
+		}
+		for key, stat := range r.manifestStats {
+			prefix, fieldID, ok := ParseStatKey(key)
+			if ok && prefix == "bm25" && len(stat.Paths) > 0 {
+				result[fieldID] = append(result[fieldID], r.resolveStatPaths(stat.Paths)...)
+			}
+		}
+	} else {
+		for _, field := range r.bm25Logs {
+			fieldID := field.GetFieldID()
+			for _, log := range field.GetBinlogs() {
+				p := log.GetLogPath()
+				if p == "" && log.GetLogID() > 0 {
+					p = metautil.BuildBm25LogPath(r.storageConfig.GetRootPath(), collectionID, partitionID, segmentID, fieldID, log.GetLogID())
+				}
+				result[fieldID] = append(result[fieldID], p)
+			}
+		}
+	}
+	for fieldID, paths := range result {
+		var fragments []string
+		var compound string
+		seen := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			if path.Base(p) == compoundStatsLogIdx {
+				compound = p
+			} else if !seen[p] {
+				fragments = append(fragments, p)
+				seen[p] = true
+			}
+		}
+		// Growing recovery must include fragments written after an earlier compound.
+		if compound != "" && len(fragments) == 0 {
+			result[fieldID] = []string{compound}
+			continue
+		}
+		if seen[""] {
+			return nil, merr.WrapErrDataIntegrityMsg("BM25 fragment has no resolved path")
+		}
+		result[fieldID] = fragments
 	}
 	return result, nil
 }

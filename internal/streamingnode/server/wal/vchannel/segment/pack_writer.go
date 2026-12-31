@@ -89,6 +89,38 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	if err != nil {
 		return nil, err
 	}
+	fields := pack.GlobalBM25Fields
+	fullStats := pack.BM25Stats
+	if len(fields) > 0 {
+		rows := pack.Meta.GetStat().GetModifiedRows()
+		if rows < pack.Rows {
+			return nil, retry.Unrecoverable(merr.WrapErrDataIntegrityMsg("BM25 batch exceeds cumulative insert rows"))
+		}
+		if fullStats == nil && rows > pack.Rows {
+			fullStats, err = w.loadBM25Stats(ctx, pack.Meta, fields)
+			if err != nil {
+				if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, packed.ErrLoonPermanent) {
+					return nil, retry.Unrecoverable(err)
+				}
+				return nil, err
+			}
+		}
+		if err := validateFullBM25Stats(fields, bm25Stats, pack.Rows); err != nil {
+			return nil, err
+		}
+		if err := validateFullBM25Stats(fields, fullStats, rows-pack.Rows); err != nil {
+			return nil, err
+		}
+		for _, id := range fields {
+			base := fullStats[id]
+			if base == nil {
+				base = storage.NewBM25Stats()
+			}
+			if err := base.ValidateAppend(bm25Stats[id]); err != nil {
+				return nil, retry.Unrecoverable(err)
+			}
+		}
+	}
 
 	currentSplit, err := currentSplitForGrowingPack(ctx, schema, insertData, pack.Meta, w.storageConfig)
 	if err != nil {
@@ -144,7 +176,19 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 		return nil, err
 	}
 
+	// The pack persists all fields. Only registered fields need an in-memory total.
+	var delta map[int64]*storage.BM25Stats
+	if len(fields) == len(bm25Stats) {
+		delta = bm25Stats
+	} else if len(fields) > 0 {
+		delta = make(map[int64]*storage.BM25Stats, len(fields))
+		for _, id := range fields {
+			delta[id] = bm25Stats[id]
+		}
+	}
 	return &flushResult{
+		BM25Stats: fullStats,
+		BM25Delta: delta,
 		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
 			ManifestPath: writeResult.manifestPath,
 			Statistics:   writeResult.statistics,

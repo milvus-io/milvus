@@ -509,6 +509,7 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 			IntoImmutableMessage(walimplstest.NewTestMessageID(1))
 		pack := crashTestPack(991059427, 2, 3, "consumer_fallback", 10, schema, msg)
 		pack.Rows = 2
+		pack.Meta.Stat.ModifiedRows = 2
 		return pack
 	}
 

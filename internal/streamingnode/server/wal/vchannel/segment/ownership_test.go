@@ -37,7 +37,7 @@ func TestL1PublicationClassifiesWALOwnership(t *testing.T) {
 			defer patch.UnPatch()
 			writer := NewSegmentLifecycleWriter(coord, 1)
 			meta := newCommitL1SegmentTestMeta()
-			_, commitErr := writer.CommitL1Segment(context.Background(), meta)
+			_, commitErr := writer.CommitL1Segment(context.Background(), meta, 0, nil)
 			persistErr := writer.PersistGrowingSegment(context.Background(), meta, nil, nil)
 			for _, err := range []error{commitErr, persistErr} {
 				if tc.ignored {

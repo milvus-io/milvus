@@ -81,7 +81,7 @@ func TestGrowingPacksReleaseLargeUpsertsBeforeFinalL1Commit(t *testing.T) {
 	lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
 	published := mockey.Mock(mockey.GetMethod(lifecycle, "PersistGrowingSegment")).Return(nil).Build()
 	defer published.UnPatch()
-	defer mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build().UnPatch()
+	defer mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1Segment")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build().UnPatch()
 	var ticks []uint64
 	defer mockey.Mock((*l0materializer.SyncMaterializer).Materialize).To(func(_ context.Context, req l0materializer.MaterializeRequest) error {
 		for _, entry := range req.Entries {

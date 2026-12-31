@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -123,6 +124,30 @@ func TestParseStatKey(t *testing.T) {
 		_, _, ok := ParseStatKey("")
 		assert.False(t, ok)
 	})
+}
+
+func TestBM25StatsFragmentPaths(t *testing.T) {
+	const root = "/root"
+	oldFragment := metautil.BuildBm25LogPath(root, 1, 2, 3, 103, 12)
+	logs := []*datapb.FieldBinlog{
+		{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: "/stats/10"}, {LogPath: "/stats/1"}}},
+		{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: "/stats/11"}}},
+		{FieldID: 103, Binlogs: []*datapb.Binlog{{LogID: 12}, {LogPath: "/old/1"}}},
+	}
+	legacy := NewStatsResolver("", &indexpb.StorageConfig{RootPath: root}).WithBM25Logs(logs)
+	manifest := NewStatsResolver("manifest", nil)
+	manifest.manifestLoaded = true
+	manifest.manifestStats = map[string]ManifestStat{
+		"bm25.102": {Paths: []string{"/stats/10", "/stats/1", "/stats/11"}},
+		"bm25.103": {Paths: []string{oldFragment, "/old/1"}},
+	}
+	for _, resolver := range []*StatsResolver{legacy, manifest} {
+		fragments, err := resolver.BM25StatsFragmentPaths(1, 2, 3)
+		require.NoError(t, err)
+		require.Equal(t, []string{"/stats/10", "/stats/11"}, fragments[102])
+		require.Equal(t, []string{oldFragment}, fragments[103])
+	}
+	require.Empty(t, logs[2].GetBinlogs()[0].GetLogPath(), "resolving an ID must preserve the assignment snapshot")
 }
 
 func TestFilterPKStatsBinlogs(t *testing.T) {

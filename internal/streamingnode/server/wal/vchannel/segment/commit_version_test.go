@@ -103,7 +103,7 @@ func TestCommitWriterDistinguishesRetirement(t *testing.T) {
 	} {
 		patch := mockey.Mock((*coordStub).SaveBinlogPaths).Return(status, nil).Build()
 		writer := &segmentLifecycleWriter{coord: &coordStub{}}
-		version, err := writer.CommitL1Segment(context.Background(), newCommitL1SegmentTestMeta())
+		version, err := writer.CommitL1Segment(context.Background(), newCommitL1SegmentTestMeta(), 0, nil)
 		patch.UnPatch()
 		require.NoError(t, err)
 		require.Nil(t, version)

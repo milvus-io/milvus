@@ -300,7 +300,11 @@ func (*legacySchemaNativeLifecycle) PersistGrowingSegment(context.Context, *stre
 	return nil
 }
 
-func (l *legacySchemaNativeLifecycle) CommitL1Segment(_ context.Context, meta *streamingpb.SegmentAssignmentMeta) (*viewpb.DataVersion, error) {
+func (*legacySchemaNativeLifecycle) LookupL1Commit(context.Context, int64) (*viewpb.DataVersion, bool, error) {
+	return nil, false, nil
+}
+
+func (l *legacySchemaNativeLifecycle) CommitL1Segment(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64, _ []*datapb.GlobalStatsDelta) (*viewpb.DataVersion, error) {
 	l.committed = proto.Clone(meta).(*streamingpb.SegmentAssignmentMeta)
 	return &viewpb.DataVersion{StreamingVersion: 1}, nil
 }
