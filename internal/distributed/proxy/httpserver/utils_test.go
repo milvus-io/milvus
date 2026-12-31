@@ -5078,6 +5078,75 @@ func TestBuildSearchAggregationResp(t *testing.T) {
 	require.NotContains(t, msg, "bucket count")
 }
 
+func TestBuildSearchAggregationRespJSON(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.HTTPCfg.NativeJSONResponse.Key
+	defer params.Reset(key)
+
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "meta", DataType: schemapb.DataType_JSON},
+		{FieldID: 102, Name: "binary", DataType: schemapb.DataType_BinaryVector},
+		{FieldID: 103, Name: "other", DataType: schemapb.DataType_JSON},
+	}}
+	const document = `{"id":9223372036854775807}`
+	binary := []byte{0xff, 0x01}
+	topHit := &schemapb.AggHit{Fields: []*schemapb.AggHitField{
+		{FieldId: 101, FieldName: "meta", Value: &schemapb.AggHitField_BytesVal{BytesVal: []byte(document)}},
+		{FieldId: 102, FieldName: "binary", Value: &schemapb.AggHitField_BytesVal{BytesVal: binary}},
+		{FieldId: 103, FieldName: "other"}, // null
+	}}
+	nested := &schemapb.AggHitField_BytesVal{BytesVal: []byte(`[1,2]`)}
+	nestedHit := &schemapb.AggHit{Fields: []*schemapb.AggHitField{
+		{FieldId: 103, FieldName: "other", Value: nested},
+	}}
+	results := &schemapb.SearchResultData{
+		NumQueries: 2,
+		AggTopks:   []int64{1, 1},
+		AggBuckets: []*schemapb.AggBucket{
+			{Hits: []*schemapb.AggHit{topHit}},
+			{SubGroups: []*schemapb.AggBucket{{Hits: []*schemapb.AggHit{nestedHit}}}},
+		},
+	}
+	render := func(schema *schemapb.CollectionSchema) gjson.Result {
+		t.Helper()
+		resp, err := buildSearchAggregationResp(results, false, schema)
+		require.NoError(t, err)
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		wire := gjson.ParseBytes(raw)
+		require.Equal(t, base64.StdEncoding.EncodeToString(binary), wire.Get("0.buckets.0.hits.0.binary").String())
+		require.Equal(t, "null", wire.Get("0.buckets.0.hits.0.other").Raw)
+		return wire
+	}
+	const (
+		first = "0.buckets.0.hits.0.meta"
+		last  = "1.buckets.0.subGroups.0.hits.0.other"
+	)
+	params.Save(key, "false")
+	wire := render(schema)
+	require.Equal(t, gjson.String, wire.Get(first).Type)
+	require.Equal(t, document, wire.Get(first).String())
+	require.Equal(t, gjson.String, wire.Get(last).Type)
+	require.Equal(t, "[1,2]", wire.Get(last).String())
+
+	params.Save(key, "true")
+	wire = render(schema)
+	require.Equal(t, document, wire.Get(first).Raw)
+	require.Equal(t, "[1,2]", wire.Get(last).Raw)
+	require.Equal(t, base64.StdEncoding.EncodeToString([]byte(document)), render(nil).Get(first).String())
+
+	// A malformed document in the last subgroup also changes the first query.
+	for _, invalid := range []string{"legacy", "\"\xff\""} {
+		nested.BytesVal = []byte(invalid)
+		wire = render(schema)
+		require.Equal(t, gjson.String, wire.Get(first).Type)
+		require.Equal(t, document, wire.Get(first).String())
+		require.Equal(t, gjson.String, wire.Get(last).Type)
+		require.Equal(t, strings.ToValidUTF8(invalid, "\uFFFD"), wire.Get(last).String())
+	}
+}
+
 func TestGenFunctionSchem(t *testing.T) {
 	{
 		funcSchema := &FunctionSchema{
