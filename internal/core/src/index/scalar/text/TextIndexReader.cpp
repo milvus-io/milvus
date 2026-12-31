@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <limits>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "common/EasyAssert.h"
@@ -339,6 +340,42 @@ TextIndexReader::FuzzyMatchQuery(std::string_view query,
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
     storage->engine_->fuzzy_match_query(query, max_edit_distance, &bitset);
+    return bitset;
+}
+
+namespace {
+
+void
+MaskNulls(TargetBitmap& hits, const SharedValidityBitmap::Snapshot& validity) {
+    if (!validity.AllValid()) {
+        hits &= validity.ToBitmap();
+    }
+}
+
+}  // namespace
+
+TargetBitmap
+TextIndexReader::BooleanMatchQuery(std::string_view query,
+                                   double sparse_ratio,
+                                   bool reuse_terms) const {
+    const auto& storage = GetStorage();
+    TargetBitmap bitset(static_cast<size_t>(storage->count_));
+    static_assert(
+        std::is_same_v<std::remove_reference_t<decltype(*bitset.data())>,
+                       uint64_t>,
+        "the binding writes 64-bit words");
+    storage->engine_->boolean_match_query(
+        query, sparse_ratio, reuse_terms, bitset.data(), bitset.size());
+    MaskNulls(bitset, storage->validity_);
+    return bitset;
+}
+
+TargetBitmap
+TextIndexReader::BooleanMatchQueryNaive(std::string_view query) const {
+    const auto& storage = GetStorage();
+    TargetBitmap bitset(static_cast<size_t>(storage->count_));
+    storage->engine_->boolean_match_query_naive(query, &bitset);
+    MaskNulls(bitset, storage->validity_);
     return bitset;
 }
 

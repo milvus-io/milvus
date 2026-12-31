@@ -61,6 +61,48 @@ pub extern "C" fn tantivy_fuzzy_match_query(
     }
 }
 
+/// `words` must point to `ceil(num_bits / 64)` zeroed words. Bit `i` of the
+/// result is bit `i % 64` of word `i / 64`.
+#[no_mangle]
+pub extern "C" fn tantivy_boolean_match_query(
+    ptr: *mut c_void,
+    query: *const c_char,
+    query_len: usize,
+    sparse_ratio: f64,
+    reuse_terms: bool,
+    words: *mut u64,
+    num_bits: usize,
+) -> RustResult {
+    let real = ptr as *mut IndexReaderWrapper;
+    unsafe {
+        input_text(query, query_len)
+            .and_then(|query| {
+                let words: &mut [u64] = if num_bits == 0 {
+                    &mut []
+                } else {
+                    std::slice::from_raw_parts_mut(words, num_bits.div_ceil(64))
+                };
+                (*real).boolean_match_query(query, sparse_ratio, reuse_terms, words, num_bits)
+            })
+            .into()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn tantivy_boolean_match_query_naive(
+    ptr: *mut c_void,
+    query: *const c_char,
+    query_len: usize,
+    bitset: *mut c_void,
+) -> RustResult {
+    let real = ptr as *mut IndexReaderWrapper;
+    unsafe {
+        input_text(query, query_len)
+            .and_then(|query| (*real).boolean_match_query_naive(query, bitset))
+            .into()
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn tantivy_register_tokenizer(
     ptr: *mut c_void,
