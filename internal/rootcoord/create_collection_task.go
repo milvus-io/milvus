@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	util "github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -65,6 +66,8 @@ type createCollectionTask struct {
 	// preserve field IDs but still has to validate a newly supplied schema.
 	fromSnapshot        bool
 	verifiedMilvusTable bool
+	// A legacy retry can match the source before new dictionary roots are applied.
+	newMilvusTablePathErr error
 
 	// heldFileResourceIds tracks file resources whose refCnt was incremented
 	// during validation, to be released if the task fails before Broadcast.
@@ -274,6 +277,9 @@ func (t *createCollectionTask) validateSchema(ctx context.Context, schema *schem
 }
 
 func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, schema *schemapb.CollectionSchema) error {
+	if t.newMilvusTablePathErr != nil {
+		return t.newMilvusTablePathErr
+	}
 	var fileResourceIds []int64
 	var err error
 	if t.restoreAnalyzerDefinitions {
@@ -458,6 +464,7 @@ func (t *createCollectionTask) appendSysFields(schema *schemapb.CollectionSchema
 // prepareMilvusTableSnapshotSchema validates logical source compatibility.
 // Target IDs use normal allocation; DataNode binds source IDs in manifests.
 func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Context) error {
+	t.newMilvusTablePathErr = nil
 	schema := t.body.CollectionSchema
 	if schema == nil || schema.GetExternalSource() == "" || schema.GetExternalSpec() == "" {
 		return nil
@@ -519,8 +526,21 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	if err := typeutil.NormalizeAndValidateExternalCollectionSchema(schema); err != nil {
 		return err
 	}
-	if err := typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema); err != nil {
-		return merr.Wrap(err, "milvus-table target schema must match source snapshot schema")
+	// Preview the same text admission and paths as validateSchema and collectAnalyzerInfos.
+	target := proto.Clone(schema).(*schemapb.CollectionSchema)
+	schemautil.MarkStructSubFieldsTextMatch(target.GetStructArrayFields())
+	err = resolveSchemaAnalyzerPaths(target, nil)
+	if err == nil {
+		if mismatch := typeutil.ValidateMilvusTableSchemaIdentity(target, sourceSchema); mismatch != nil {
+			err = merr.Wrap(mismatch, "milvus-table target schema must match source snapshot schema")
+		}
+	}
+	if err != nil {
+		// Only an identical duplicate can bypass fresh admission in Prepare.
+		if typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema) != nil {
+			return err
+		}
+		t.newMilvusTablePathErr = err
 	}
 	t.verifiedMilvusTable = true
 	return nil
@@ -811,6 +831,36 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 	return t.admitCollectionAnalyzers(ctx, t.body.CollectionSchema)
 }
 
+// Collection.Equal omits the external source. Use the native reader's spec
+// normalization so equivalent spellings still identify the same snapshot.
+func differentMilvusTableSource(previous, candidate *schemapb.CollectionSchema) bool {
+	sameSource := previous.GetExternalSource() == candidate.GetExternalSource()
+	if sameSource && previous.GetExternalSpec() == candidate.GetExternalSpec() {
+		return false
+	}
+	if !typeutil.NewStorageColumnResolver(previous).IsMilvusTable() && !typeutil.NewStorageColumnResolver(candidate).IsMilvusTable() {
+		return false
+	}
+	if !sameSource {
+		return true
+	}
+	comparable := func(raw string) map[string]string {
+		normalized, err := specutil.NormalizeExternalSpec(raw)
+		var fields map[string]json.RawMessage
+		if err != nil || json.Unmarshal([]byte(normalized), &fields) != nil {
+			return nil
+		}
+		// Match DescribeCollection's top-level keys without redacting credentials.
+		spec := make(map[string]string, len(fields))
+		for key, value := range fields {
+			spec[specutil.CanonicalSpecKey(key)] = string(value)
+		}
+		return spec
+	}
+	before := comparable(previous.GetExternalSpec())
+	return before == nil || !maps.EqualFunc(before, comparable(candidate.GetExternalSpec()), sameJSONParams)
+}
+
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
 	// Check if the collection name duplicates an alias.
 	if _, err := t.meta.DescribeAlias(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp); err == nil {
@@ -828,7 +878,10 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err == nil {
 		// Compare legacy spellings and pinned paths without reopening an admitted file.
-		previous := existedCollInfo.ToCollectionSchemaPB()
+		previous := existedCollInfo.SchemaView()
+		if differentMilvusTableSource(previous, t.body.CollectionSchema) {
+			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different parameters, collection: %s", t.Req.GetCollectionName())
+		}
 		if !maps.Equal(analyzerFunctionInputs(previous), analyzerFunctionInputs(t.body.CollectionSchema)) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different analyzer function inputs, collection: %s", t.Req.GetCollectionName())
 		}
@@ -862,8 +915,6 @@ func withoutInternalStructSubFieldParams(coll *model.Collection) *model.Collecti
 func (t *createCollectionTask) matchesExistingMilvusTable(existing, candidate *model.Collection) bool {
 	if t.preserveFieldID ||
 		!typeutil.NewStorageColumnResolver(t.body.GetCollectionSchema()).IsMilvusTable() ||
-		existing.ExternalSource != candidate.ExternalSource ||
-		existing.ExternalSpec != candidate.ExternalSpec ||
 		len(existing.Fields) != len(candidate.Fields) {
 		return false
 	}

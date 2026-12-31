@@ -77,6 +77,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
@@ -6773,8 +6774,12 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 	}
 
 	if req.GetCollectionName() == "" {
+		params, err := analyzer.ExpandBuiltin(req.GetAnalyzerParams())
+		if err != nil {
+			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
+		}
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{
-			InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: req.GetAnalyzerParams()},
+			InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: params},
 		}
 	} else {
 		if err := validateRunAnalyzer(req); err != nil {
@@ -7435,13 +7440,17 @@ func (node *Proxy) ComputePhraseMatchSlop(ctx context.Context, req *milvuspb.Com
 
 	mlog.Debug(ctx, rpcReceived(method))
 
+	params, err := analyzer.ExpandBuiltin(req.GetAnalyzerParams())
+	if err != nil {
+		return &milvuspb.ComputePhraseMatchSlopResponse{Status: merr.Status(err)}, nil
+	}
 	texts := make([][]byte, len(req.GetDataTexts()))
 	for i, text := range req.GetDataTexts() {
 		texts[i] = []byte(text)
 	}
 	resp, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, &streamingpb.StreamingNodeRunAnalyzerRequest{
 		Placeholder: texts,
-		Source:      &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: req.GetAnalyzerParams()}},
+		Source:      &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: params}},
 		Operation:   &streamingpb.StreamingNodeRunAnalyzerRequest_PhraseMatch{PhraseMatch: &streamingpb.PhraseMatchOptions{QueryText: req.GetQueryText()}},
 	})
 	if err != nil {

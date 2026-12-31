@@ -38,9 +38,85 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	builtin "github.com/milvus-io/milvus/pkg/v3/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestBuiltinAnalyzerPersistence(t *testing.T) {
+	paramtable.Init()
+	const raw = `{"type":"standard","stop_words":["cat"]}`
+	const pinned = `{"tokenizer":"standard","filter":["lowercase",{"type":"stop","stop_words":["cat"]}]}`
+	schema := &schemapb.CollectionSchema{
+		Name: "docs",
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.ConsistencyLevel, Value: "Strong"},
+			{Key: common.MaxFieldIDKey, Value: "100"},
+		},
+		Fields: []*schemapb.FieldSchema{{
+			FieldID: 100, Name: "body", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.AnalyzerParamKey, Value: raw}},
+		}},
+	}
+	candidate := proto.Clone(schema).(*schemapb.CollectionSchema)
+	require.NoError(t, builtin.ExpandFields(candidate.Fields...))
+	infos, err := collectAnalyzerInfos(candidate, false)
+	require.NoError(t, err)
+	require.Len(t, infos, 1)
+	require.JSONEq(t, pinned, infos[0].Params)
+	require.Equal(t, infos[0].Params, candidate.Fields[0].TypeParams[1].Value)
+
+	meta := mockrootcoord.NewIMetaTable(t)
+	task := &createCollectionTask{
+		Core: &Core{meta: meta}, Req: &milvuspb.CreateCollectionRequest{CollectionName: schema.Name},
+		header: &message.CreateCollectionMessageHeader{}, body: &message.CreateCollectionRequest{CollectionSchema: candidate},
+	}
+	stored := newCollectionModel(task.header, task.body, 0)
+	meta.EXPECT().DescribeAlias(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", merr.ErrCollectionNotFound)
+	meta.EXPECT().GetCollectionByName(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(stored, nil)
+	for _, previous := range []string{pinned, raw} {
+		stored.Fields[0].TypeParams[1].Value = previous
+		task.body.CollectionSchema = proto.Clone(schema).(*schemapb.CollectionSchema)
+		require.NoError(t, builtin.ExpandFields(task.body.CollectionSchema.Fields...))
+		require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), errIgnoredCreateCollection)
+		req := &milvuspb.AlterCollectionFieldRequest{FieldName: "body", Properties: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: raw}}}
+		require.NoError(t, builtin.ExpandParams(req.Properties))
+		_, err = buildAlterCollectionFieldSchema(stored, req)
+		require.ErrorIs(t, err, errIgnoredAlterCollection)
+		req.Properties[0].Value = `{"type":"chinese"}`
+		require.NoError(t, builtin.ExpandParams(req.Properties))
+		updated, err := buildAlterCollectionFieldSchema(stored, req)
+		require.NoError(t, err)
+		value, _ := common.GetStringValue(updated.Fields[0].TypeParams, common.AnalyzerParamKey)
+		require.JSONEq(t, `{"tokenizer":"jieba","filter":["cnalphanumonly"]}`, value)
+		require.Equal(t, previous, stored.Fields[0].TypeParams[1].Value)
+	}
+	task.body.CollectionSchema.Fields[0].TypeParams[1].Value = `{"type":"standard"}`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
+
+	stored.ExternalSource = "s3://bucket/snapshot-a.json"
+	stored.ExternalSpec = `{"format":"milvus-table","snapshot_id":42}`
+	task.body.CollectionSchema = proto.Clone(candidate).(*schemapb.CollectionSchema)
+	task.body.CollectionSchema.Fields[0].TypeParams[1].Value = pinned
+	task.body.CollectionSchema.ExternalSource = "s3://bucket/snapshot-b.json"
+	task.body.CollectionSchema.ExternalSpec = stored.ExternalSpec
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
+	task.body.CollectionSchema.ExternalSource = stored.ExternalSource
+	task.body.CollectionSchema.ExternalSpec = `{"format":"milvus-table","snapshot_id":43}`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
+	task.body.CollectionSchema.ExternalSpec = `{ "snapshot_id": "42", "format": "milvus-table" }`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), errIgnoredCreateCollection)
+	task.body.CollectionSchema.ExternalSpec = stored.ExternalSpec
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), errIgnoredCreateCollection)
+	stored.ExternalSpec = `{"format":"milvus-table","Cloud_Extra":{"id":9007199254740993,"name":"a"}}`
+	task.body.CollectionSchema.ExternalSpec = `{"format":"milvus-table","cloud_extra":{"name":"a","id":9007199254740993}}`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), errIgnoredCreateCollection)
+	task.body.CollectionSchema.ExternalSpec = `{"format":"milvus-table","cloud_extra":{"name":"a","id":9007199254740992}}`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
+	task.body.CollectionSchema.ExternalSpec = `{"format":"milvus-table","cloud_extra":{"Name":"a","id":9007199254740993}}`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
+}
 
 func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
 	paramtable.Init()
@@ -70,6 +146,7 @@ func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
 		{name: "unsupported legacy String field", dataType: schemapb.DataType_String, want: "VARCHAR/TEXT"},
 		{name: "scalar and named conflict with BM25", params: valid, analyzer: true, bm25: true, scalar: true, want: "analyzer params should be none"},
 		{name: "valid BM25", params: valid, analyzer: true, bm25: true},
+		{name: "BM25 alias with lone surrogate", params: `{"by_field":"lang","alias":{"\ud800":"default"},"analyzers":{"default":{"type":"standard"}}}`, analyzer: true, bm25: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dataType := tc.dataType
@@ -103,6 +180,7 @@ func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
 			if tc.bm25 {
 				schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{field.GetName()}}}
 			}
+			require.NoError(t, builtin.ExpandFields(schema.GetFields()...))
 			infos, err := collectAnalyzerInfos(schema, false)
 			if tc.want != "" {
 				require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -114,6 +192,7 @@ func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
 			require.Len(t, infos, 1)
 			require.Equal(t, field.GetName(), infos[0].GetField())
 			require.Equal(t, "default", infos[0].GetName())
+			require.JSONEq(t, `{"tokenizer":"standard","filter":["lowercase"]}`, infos[0].GetParams())
 		})
 	}
 }
@@ -139,12 +218,18 @@ func TestDormantMultiAnalyzerDefinitions(t *testing.T) {
 						},
 					}
 					schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
-					before := proto.Clone(field)
 					core := &Core{}
 					task := &createCollectionTask{Core: core}
 					// With no streaming or resource client configured, only dormant definitions can pass.
+					require.NoError(t, builtin.ExpandFields(schema.Fields...))
 					require.NoError(t, task.admitCollectionAnalyzers(context.Background(), schema))
 					require.Empty(t, schema.GetFileResourceIds())
+					if tc.name == "valid" {
+						require.JSONEq(t, `{"by_field":"lang","analyzers":{"default":{"tokenizer":"standard","filter":["lowercase"]}}}`, field.TypeParams[1].Value)
+					} else {
+						require.Equal(t, tc.params, field.TypeParams[1].Value)
+					}
+					before := proto.Clone(field)
 					ids, err := core.rebuildSchemaAnalyzers(context.Background(), &model.Collection{}, schema)
 					require.NoError(t, err)
 					require.Empty(t, ids)
@@ -152,6 +237,22 @@ func TestDormantMultiAnalyzerDefinitions(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDormantScalarAnalyzerDuplicateCreateComparison(t *testing.T) {
+	for _, stored := range []string{`{"type":"standard"}`, `{"filter":["lowercase"],"tokenizer":"standard"}`} {
+		previous := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+			Name: "body", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: stored}},
+		}}}
+		retry := proto.Clone(previous).(*schemapb.CollectionSchema)
+		retry.Fields[0].TypeParams[0].Value = `{"tokenizer":"standard","filter":["lowercase"]}`
+		require.NoError(t, resolveSchemaAnalyzerPaths(retry, previous))
+		require.True(t, proto.Equal(previous, retry))
+		retry.Fields[0].TypeParams[0].Value = `{"tokenizer":"standard","filter":["uppercase"]}`
+		require.NoError(t, resolveSchemaAnalyzerPaths(retry, previous))
+		require.False(t, proto.Equal(previous, retry))
 	}
 }
 
@@ -187,6 +288,11 @@ func TestDormantMultiAnalyzerDuplicateCreateComparison(t *testing.T) {
 				require.True(t, present)
 				require.Equal(t, tc.compared, got)
 			}
+			_, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
+				FieldName: field.Name, Properties: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: equivalent}},
+			})
+			require.ErrorIs(t, err, errIgnoredAlterCollection)
+
 			setDefinition(schema, equivalent)
 			ids, err := (&Core{}).rebuildSchemaAnalyzers(context.Background(), coll, schema)
 			require.NoError(t, err)
@@ -409,6 +515,119 @@ func TestAnalyzerAdmissionOnlyChecksChangedDefinitions(t *testing.T) {
 	require.Equal(t, 2, checked)
 }
 
+func TestAnalyzerPresetAdmissionChecksEffectivePaths(t *testing.T) {
+	paramtable.Init()
+	const raw = `{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"type":"standard"}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"../words.txt"}}]}`
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		Name: "body", DataType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.AnalyzerParamKey, Value: raw}},
+	}}}
+	require.NoError(t, builtin.ExpandFields(schema.Fields...))
+	_, err := collectAnalyzerInfos(schema, false)
+	require.ErrorContains(t, err, "invalid relative analyzer file path")
+	require.ErrorContains(t, resolveSchemaAnalyzerPaths(schema, &schemapb.CollectionSchema{}), "invalid relative analyzer file path")
+	_, err = (&Core{}).rebuildSchemaAnalyzers(t.Context(), &model.Collection{}, schema)
+	require.ErrorContains(t, err, "invalid relative analyzer file path")
+}
+
+func TestAlterAnalyzerActivationUsesSubmittedPreset(t *testing.T) {
+	paramtable.Init()
+	coll := &model.Collection{
+		Properties: []*commonpb.KeyValuePair{{Key: common.MaxFieldIDKey, Value: "100"}},
+		Fields: []*model.Field{{
+			FieldID: 100, Name: "body", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: `{"type":"standard","tokenizer":{"type":"local","path":"./old"}}`}},
+		}},
+	}
+	req := &milvuspb.AlterCollectionFieldRequest{FieldName: "body", Properties: []*commonpb.KeyValuePair{
+		{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.AnalyzerParamKey, Value: `{"type":"standard"}`},
+	}}
+	require.NoError(t, builtin.ExpandParams(req.Properties))
+	updated, err := buildAlterCollectionFieldSchema(coll, req)
+	require.NoError(t, err)
+	value, _ := common.GetStringValue(updated.GetFields()[0].GetTypeParams(), common.AnalyzerParamKey)
+	require.JSONEq(t, `{"tokenizer":"standard","filter":["lowercase"]}`, value)
+}
+
+func TestAlterMultiAnalyzerLeavesLegacyScalarUntouched(t *testing.T) {
+	paramtable.Init()
+	const raw = `{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"type":"standard"}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"legacy.txt"}}]}`
+	coll := &model.Collection{
+		Properties: []*commonpb.KeyValuePair{{Key: common.MaxFieldIDKey, Value: "100"}},
+		Fields: []*model.Field{{
+			FieldID: 100, Name: "body", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.AnalyzerParamKey, Value: raw}},
+		}},
+	}
+	_, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{FieldName: "body", DeleteKeys: []string{common.MultiAnalyzerParamKey}})
+	require.ErrorIs(t, err, errIgnoredAlterCollection)
+	updated, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{FieldName: "body", Properties: []*commonpb.KeyValuePair{
+		{Key: common.MultiAnalyzerParamKey, Value: `{"by_field":"lang","analyzers":{"default":{"type":"thai"}}}`},
+	}})
+	require.NoError(t, err)
+	value, _ := common.GetStringValue(updated.GetFields()[0].GetTypeParams(), common.AnalyzerParamKey)
+	require.Equal(t, raw, value)
+}
+
+func TestDuplicateCreateMultiAnalyzerInvalidAlias(t *testing.T) {
+	const stored = `{"by_field":"lang","alias":{"a":"default","x":"\ud800"},"analyzers":{"default":{"filter":["lowercase"],"tokenizer":"standard"}}}`
+	const retry = `{"alias":{"x":"\ud800","\u0061":"\u0064efault"},"by_field":"l\u0061ng","analyzers":{"default":{"type":"standard"}}}`
+	old := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		Name: "body", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: stored}, {Key: common.EnableAnalyzerKey, Value: "true"}},
+	}}}
+	for _, active := range []bool{false, true} {
+		if active {
+			old.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"body"}}}
+		}
+		candidate := proto.Clone(old).(*schemapb.CollectionSchema)
+		candidate.Fields[0].TypeParams[0].Value = retry
+		require.NoError(t, builtin.ExpandFields(candidate.Fields...))
+		require.NoError(t, resolveSchemaAnalyzerPaths(candidate, old))
+		require.True(t, proto.Equal(old, candidate))
+	}
+}
+
+func TestDuplicateCreateAnalyzerPresetWithRelativePath(t *testing.T) {
+	paramtable.Init()
+	const children = `"analyzers":{"default":{"type":"english"},"custom":{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"words.txt"}}]}}`
+	for _, tc := range []struct{ key, raw string }{
+		{common.AnalyzerParamKey, `{"tokenizer":{"type":"language_identifier",` + children + `}}`},
+		{common.MultiAnalyzerParamKey, `{"by_field":"lang",` + children + `}`},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+				Name: "body", DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: tc.key, Value: tc.raw}},
+			}}}
+			if tc.key == common.MultiAnalyzerParamKey {
+				schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"body"}}}
+			}
+			stored := proto.Clone(schema).(*schemapb.CollectionSchema)
+			require.NoError(t, resolveFieldAnalyzerPaths(stored, stored.Fields[0], nil, nil))
+			require.Contains(t, stored.Fields[0].TypeParams[1].Value, "/words.txt")
+			for _, legacy := range []bool{true, false} {
+				if !legacy {
+					require.NoError(t, builtin.ExpandFields(stored.Fields...))
+				}
+				retry := proto.Clone(schema).(*schemapb.CollectionSchema)
+				require.NoError(t, builtin.ExpandFields(retry.Fields...))
+				require.NoError(t, resolveSchemaAnalyzerPaths(retry, stored))
+				require.True(t, proto.Equal(stored, retry))
+				if tc.key == common.AnalyzerParamKey {
+					coll := &model.Collection{Fields: stored.Fields}
+					req := &milvuspb.AlterCollectionFieldRequest{FieldName: "body", Properties: []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.raw}}}
+					_, err := buildAlterCollectionFieldSchema(coll, req)
+					require.ErrorIs(t, err, errIgnoredAlterCollection)
+				}
+				retry.Fields[0].TypeParams[1].Value = strings.Replace(tc.raw, "english", "chinese", 1)
+				require.NoError(t, builtin.ExpandFields(retry.Fields...))
+				require.NoError(t, resolveSchemaAnalyzerPaths(retry, stored))
+				require.False(t, proto.Equal(stored, retry))
+			}
+		})
+	}
+}
+
 func TestResolveMultiAnalyzerPreservesUnchangedLegacyRelativePath(t *testing.T) {
 	paramtable.Init()
 	field := func(value string) *schemapb.FieldSchema {
@@ -433,7 +652,8 @@ func TestResolveMultiAnalyzerPreservesUnchangedLegacyRelativePath(t *testing.T) 
 	require.Contains(t, result, `"path":"legacy.txt"`)
 	require.NotContains(t, result, `"path":"new.txt"`)
 	require.Contains(t, result, "/new.txt")
-	require.False(t, sameAnalyzerParams(`{"tokenizer":"standard"} trailing`, `{"tokenizer":"standard"}`))
+	require.False(t, sameJSONParams(`{"tokenizer":"standard"} trailing`, `{"tokenizer":"standard"}`))
+	require.False(t, sameJSONParams(`{"alias":{"en":"\ud800"}}`, `{"alias":{"en":"\ufffd"}}`))
 }
 
 func TestMinHashAnalyzerAdmissionWithoutEnableAnalyzer(t *testing.T) {
@@ -515,11 +735,15 @@ func TestAnalyzerRetentionIgnoresUnconsumedResourceCandidates(t *testing.T) {
 
 func TestAnalyzerAdmissionOnlyExemptsStoredSnapshots(t *testing.T) {
 	paramtable.Init()
-	const params = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"legacy.txt"}}]}`
-	schema := &schemapb.CollectionSchema{Name: "restored", Fields: []*schemapb.FieldSchema{{
-		FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "100"}, {Key: "enable_analyzer", Value: "true"}, {Key: "analyzer_params", Value: params}},
-	}}}
+	const params = `{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"type":"standard"}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"legacy.txt"}}]}`
+	schema := &schemapb.CollectionSchema{Name: "restored", Fields: []*schemapb.FieldSchema{
+		{
+			FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "100"}, {Key: "enable_analyzer", Value: "true"}, {Key: "analyzer_params", Value: params}},
+		},
+		{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+	}}
 	patch := mockey.Mock((*Core).validateAnalyzerInfos).To(func(_ *Core, _ context.Context, changed, retained []*querypb.AnalyzerInfo, _ []*internalpb.FileResourceInfo) ([]int64, error) {
 		if len(changed) != 0 {
 			require.Len(t, changed, 1)
@@ -531,15 +755,31 @@ func TestAnalyzerAdmissionOnlyExemptsStoredSnapshots(t *testing.T) {
 		return nil, nil
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
-	task := &createCollectionTask{Core: &Core{}, Req: &milvuspb.CreateCollectionRequest{CollectionName: "restored"}, preserveFieldID: true, restoreAnalyzerDefinitions: true}
+	task := &createCollectionTask{Core: &Core{}, Req: &milvuspb.CreateCollectionRequest{CollectionName: "restored"}, preserveFieldID: true, fromSnapshot: true, restoreAnalyzerDefinitions: true}
 	restored := proto.Clone(schema).(*schemapb.CollectionSchema)
+	task.body = &message.CreateCollectionRequest{CollectionSchema: restored}
+	require.NoError(t, task.prepareSchema(t.Context()))
 	require.NoError(t, task.admitCollectionAnalyzers(context.Background(), restored))
 	require.Equal(t, params, restored.Fields[0].TypeParams[2].Value)
 	require.Equal(t, 1, patch.Times())
-	// A client-provided preserve_field_ids request is still new admission.
+	// External snapshots reuse existing tokens but must pass the local file policy.
 	task.restoreAnalyzerDefinitions = false
-	require.ErrorIs(t, task.admitCollectionAnalyzers(context.Background(), proto.Clone(schema).(*schemapb.CollectionSchema)), merr.ErrParameterInvalid)
-	require.Equal(t, 2, patch.Times())
+	external := proto.Clone(schema).(*schemapb.CollectionSchema)
+	task.body.CollectionSchema = external
+	require.NoError(t, task.prepareSchema(t.Context()))
+	require.ErrorIs(t, task.admitCollectionAnalyzers(t.Context(), external), merr.ErrParameterInvalid)
+	require.Contains(t, external.Fields[0].TypeParams[2].Value, `"type":"standard"`)
+	require.Contains(t, external.Fields[0].TypeParams[2].Value, "/legacy.txt")
+	// A client-provided preserve_field_ids request is still new admission.
+	task.fromSnapshot = false
+	fresh := proto.Clone(schema).(*schemapb.CollectionSchema)
+	task.body.CollectionSchema = fresh
+	require.NoError(t, builtin.ExpandFields(fresh.Fields...))
+	require.NoError(t, task.prepareSchema(t.Context()))
+	require.ErrorIs(t, task.admitCollectionAnalyzers(t.Context(), fresh), merr.ErrParameterInvalid)
+	require.Contains(t, fresh.Fields[0].TypeParams[2].Value, `"tokenizer":"standard"`)
+	require.NotContains(t, fresh.Fields[0].TypeParams[2].Value, `"type":"standard"`)
+	require.Equal(t, 3, patch.Times())
 }
 
 func TestResolveLocalPaths(t *testing.T) {
@@ -556,6 +796,10 @@ func TestResolveLocalPaths(t *testing.T) {
 	require.JSONEq(t, resolved, again)
 	_, err = analyzer.ResolveLocalPaths(`{"filter":[{"stop_words_file":{"type":"local","path":"../secret"}}]}`, "/dictionary", "/credentials")
 	require.Error(t, err)
+	_, err = analyzer.ResolveLocalPaths(`{"tokenizer":"standard"} trailing`, "/dictionary", "/credentials")
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	_, err = analyzer.ResolveLocalPaths(`{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"type":"standard","stop_words":["\ud800"]}}},"filter":[{"type":"stop","stop_words_file":{"type":"local","path":"stop.txt"}}]}`, "/dictionary", "/credentials")
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
 func TestResolveLocalPathsPreservesNestedUnchangedInput(t *testing.T) {

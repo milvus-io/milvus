@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/util/analyzer/canalyzer"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -71,13 +72,8 @@ func ResolveLocalPaths(params, dictionaryRoot, tlsRoot string) (string, error) {
 	if params == "" {
 		return params, nil
 	}
-	if !json.Valid([]byte(params)) {
-		return "", merr.WrapErrParameterInvalidMsg("invalid analyzer parameters")
-	}
 	var value any
-	decoder := json.NewDecoder(strings.NewReader(params))
-	decoder.UseNumber()
-	if err := decoder.Decode(&value); err != nil {
+	if err := json.UnmarshalUseNumber([]byte(params), &value); err != nil {
 		return "", merr.WrapErrParameterInvalidMsg("invalid analyzer parameters")
 	}
 	changed := false
@@ -133,6 +129,10 @@ func ResolveLocalPaths(params, dictionaryRoot, tlsRoot string) (string, error) {
 	}
 	if !changed {
 		return params, nil
+	}
+	// Re-encoding would turn an invalid escape into a valid replacement character.
+	if common.HasLoneSurrogate(params) {
+		return "", merr.WrapErrParameterInvalidMsg("unpaired surrogate in analyzer parameters")
 	}
 	resolved, err := json.Marshal(value)
 	if err != nil {

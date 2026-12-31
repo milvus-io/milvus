@@ -3078,7 +3078,11 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
 
         before_add_desc = client.describe_collection(collection_name)
         text_field_before = next(field for field in before_add_desc["fields"] if field["name"] == "text")
-        assert json.loads(text_field_before["params"]["multi_analyzer_params"]) == multi_analyzer_params
+        expected_params = {
+            **multi_analyzer_params,
+            "analyzers": {**multi_analyzer_params["analyzers"], "en": ct.expanded_english_analyzer},
+        }
+        assert json.loads(text_field_before["params"]["multi_analyzer_params"]) == expected_params
 
         sparse_field = FieldSchema(name="sparse", dtype=DataType.SPARSE_FLOAT_VECTOR)
         bm25_function = Function(
@@ -3093,7 +3097,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
 
         after_add_desc = client.describe_collection(collection_name)
         text_field_after = next(field for field in after_add_desc["fields"] if field["name"] == "text")
-        assert json.loads(text_field_after["params"]["multi_analyzer_params"]) == multi_analyzer_params
+        assert json.loads(text_field_after["params"]["multi_analyzer_params"]) == expected_params
 
         assert self.wait_for_index_ready(client, collection_name, index_name="sparse", timeout=120)
 

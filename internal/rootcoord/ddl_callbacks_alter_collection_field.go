@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -153,7 +154,7 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			return nil, merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, req.GetFieldName())
 		}
 	}
-	oldFieldPropertiesMap := common.CloneKeyValuePairs(oldFieldProperties).ToMap()
+	oldFieldPropertiesMap := common.KeyValuePairs(oldFieldProperties).ToMap()
 	var desc *commonpb.KeyValuePair = nil
 	for _, prop := range req.GetProperties() {
 		// field.description is a special property to change field's description, skip it here, apply it later.
@@ -169,6 +170,21 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 	}
 
 	newFieldProperties := common.NewKeyValuePairs(oldFieldPropertiesMap)
+	if multiAnalyzerMutated || slices.Contains(propertyKeys, common.AnalyzerParamKey) {
+		if old := getAlterCollectionField(schema, req.GetFieldName()); old != nil {
+			field := model.CloneField(old)
+			field.TypeParams = newFieldProperties
+			// An enablement change is never a retry. Admit the submitted definition as-is.
+			if typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() == typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() {
+				if err := analyzer.MatchLegacy(newFieldProperties, oldFieldProperties); err != nil {
+					return nil, err
+				}
+				if err := resolveFieldAnalyzerPaths(schema, field, schema, old); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	propertiesChanged := !newFieldProperties.Equal(oldFieldProperties)
 	if !propertiesChanged && desc == nil {
 		// if there's no change, return nil directly to promise idempotent.

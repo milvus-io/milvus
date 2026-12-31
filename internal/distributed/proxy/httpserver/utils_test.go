@@ -8210,7 +8210,7 @@ func TestHasLoneSurrogate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.raw, func(t *testing.T) {
-			assert.Equal(t, tt.want, hasLoneSurrogate(tt.raw))
+			assert.Equal(t, tt.want, common.HasLoneSurrogate(tt.raw))
 		})
 	}
 }

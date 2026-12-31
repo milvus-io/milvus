@@ -17,8 +17,8 @@
 package rootcoord
 
 import (
-	"bytes"
 	"context"
+	"reflect"
 	"strconv"
 
 	"github.com/samber/lo"
@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	builtin "github.com/milvus-io/milvus/pkg/v3/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -58,25 +59,16 @@ func rollbackAlterCollectionAnalyzerFileResourceReservation(ctx context.Context,
 }
 
 // Compare decoded JSON without converting integer parameters through float64.
-func sameAnalyzerParams(a, b string) bool {
+func sameJSONParams(a, b string) bool {
 	if a == b {
 		return true
 	}
-	if !json.Valid([]byte(a)) || !json.Valid([]byte(b)) {
-		return false
-	}
+	// Decoding would equate malformed escapes with a literal replacement character.
 	var left, right any
-	decode := func(raw string, value *any) error {
-		d := json.NewDecoder(bytes.NewBufferString(raw))
-		d.UseNumber()
-		return d.Decode(value)
-	}
-	if decode(a, &left) != nil || decode(b, &right) != nil {
-		return false
-	}
-	x, _ := json.Marshal(left)
-	y, _ := json.Marshal(right)
-	return bytes.Equal(x, y)
+	return !common.HasLoneSurrogate(a) && !common.HasLoneSurrogate(b) &&
+		json.UnmarshalUseNumber([]byte(a), &left) == nil &&
+		json.UnmarshalUseNumber([]byte(b), &right) == nil &&
+		reflect.DeepEqual(left, right)
 }
 
 // Duplicate creates must preserve the functions that select analyzer inputs.
@@ -118,60 +110,56 @@ func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) err
 	oldFields := lo.KeyBy(typeutil.GetAllFieldSchemas(previous), (*schemapb.FieldSchema).GetName)
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		old := oldFields[field.GetName()]
-		// Duplicate CREATE compares dormant definitions as JSON. Schema updates
-		// use resolveFieldAnalyzerPaths directly and preserve their original bytes.
-		if old != nil && !usesNamedAnalyzers(schema, field) && !usesNamedAnalyzers(previous, old) {
-			if before, present := common.GetStringValue(old.GetTypeParams(), common.MultiAnalyzerParamKey); present {
-				for _, kv := range field.GetTypeParams() {
-					if kv.GetKey() == common.MultiAnalyzerParamKey && sameAnalyzerParams(kv.GetValue(), before) {
-						kv.Value = before
-					}
-				}
-			}
-		}
 		if err := resolveFieldAnalyzerPaths(schema, field, previous, old); err != nil {
 			return err
+		}
+		// Duplicate CREATE also compares definitions not currently in use.
+		if old == nil {
+			continue
+		}
+		for _, kv := range field.GetTypeParams() {
+			multi := kv.GetKey() == common.MultiAnalyzerParamKey
+			if !multi && kv.GetKey() != common.AnalyzerParamKey {
+				continue
+			}
+			if before, ok := common.GetStringValue(old.GetTypeParams(), kv.Key); ok && builtin.EqualParams(kv.Value, before, multi) {
+				kv.Value = before
+			}
 		}
 	}
 	return nil
 }
 
 func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, old *schemapb.FieldSchema) error {
-	enabled := typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer()
-	if !enabled && !typeutil.IsMinHashFunctionInputField(schema, field) {
+	if !typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() && !typeutil.IsMinHashFunctionInputField(schema, field) {
 		return nil
 	}
 	cfg := paramtable.Get()
 	resolve := func(value, before string) (string, error) {
-		if sameAnalyzerParams(value, before) {
-			return before, nil
+		if builtin.EqualParams(value, before, false) {
+			return value, nil
 		}
 		return analyzer.ResolveLocalPaths(value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
 	}
 	named := usesNamedAnalyzers(schema, field)
-	var oldParams map[string]string
+	key := common.AnalyzerParamKey
+	if named {
+		key = common.MultiAnalyzerParamKey
+	}
+	var before string
+	var had bool
 	if old != nil && named == usesNamedAnalyzers(previous, old) && (typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() || typeutil.IsMinHashFunctionInputField(previous, old)) {
-		oldParams = common.KeyValuePairs(old.GetTypeParams()).ToMap()
+		before, had = common.GetStringValue(old.GetTypeParams(), key)
 	}
 	for _, kv := range field.GetTypeParams() {
-		switch kv.Key {
-		case common.MultiAnalyzerParamKey:
-			if !named {
-				continue
-			}
-		case common.AnalyzerParamKey:
-		default:
+		if kv.GetKey() != key {
 			continue
 		}
-		before, had := oldParams[kv.Key]
-		if had && sameAnalyzerParams(kv.Value, before) {
+		if had && builtin.EqualParams(kv.Value, before, named) {
 			kv.Value = before
 			continue
 		}
-		if kv.Key == common.AnalyzerParamKey && named {
-			continue
-		}
-		if kv.Key == common.AnalyzerParamKey {
+		if !named {
 			value, err := analyzer.ResolveLocalPaths(kv.Value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
 			if err != nil {
 				return err
@@ -197,7 +185,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 			data, _ := json.Marshal(multi)
 			kv.Value = string(data)
 		}
-		if had && sameAnalyzerParams(kv.Value, before) {
+		if had && builtin.EqualParams(kv.Value, before, named) {
 			kv.Value = before
 		}
 	}
@@ -248,7 +236,7 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 		}
 		old := lo.KeyBy(oldInfos, (*querypb.AnalyzerInfo).GetName)
 		for _, info := range infos {
-			if prior := old[info.Name]; prior != nil && sameAnalyzerParams(prior.Params, info.Params) {
+			if prior := old[info.Name]; prior != nil && sameJSONParams(prior.Params, info.Params) {
 				retained = append(retained, info)
 			} else {
 				changed = append(changed, info)

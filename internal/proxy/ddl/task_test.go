@@ -1244,6 +1244,55 @@ func newAddStructFieldSchema(name string) *schemapb.StructArrayFieldSchema {
 	}
 }
 
+func TestBuiltinAnalyzerDDL(t *testing.T) {
+	paramtable.Init()
+	const raw = `{"type":"standard"}`
+	const pinned = `{"tokenizer":"standard","filter":["lowercase"]}`
+	schema := constructCollectionSchemaByDataType("docs", map[string]schemapb.DataType{"id": schemapb.DataType_Int64, "vec": schemapb.DataType_FloatVector}, "id", false)
+	text := &schemapb.FieldSchema{Name: "body", DataType: schemapb.DataType_VarChar, Nullable: true, TypeParams: []*commonpb.KeyValuePair{
+		{Key: common.MaxLengthKey, Value: "128"}, {Key: common.AnalyzerParamKey, Value: raw},
+	}}
+	check := func(field *schemapb.FieldSchema) {
+		t.Helper()
+		params, ok := common.GetStringValue(field.GetTypeParams(), common.AnalyzerParamKey)
+		require.True(t, ok)
+		require.JSONEq(t, pinned, params)
+	}
+	input := proto.CloneOf(schema)
+	input.Fields = append(input.Fields, text)
+	data, err := proto.Marshal(input)
+	require.NoError(t, err)
+	create := &CreateCollectionTask{CreateCollectionRequest: &milvuspb.CreateCollectionRequest{Base: &commonpb.MsgBase{}, CollectionName: schema.Name, Schema: data, ShardsNum: common.DefaultShardsNum}}
+	require.NoError(t, create.PreExecute(t.Context()))
+	sent := &schemapb.CollectionSchema{}
+	require.NoError(t, proto.Unmarshal(create.GetSchema(), sent))
+	check(typeutil.GetFieldByName(sent, "body"))
+
+	data, err = proto.Marshal(text)
+	require.NoError(t, err)
+	add := &AddCollectionFieldTask{oldSchema: schema, AddCollectionFieldRequest: &milvuspb.AddCollectionFieldRequest{Schema: data, CollectionName: schema.Name}}
+	require.NoError(t, add.PreExecute(t.Context()))
+	sentField := &schemapb.FieldSchema{}
+	require.NoError(t, proto.Unmarshal(add.GetSchema(), sentField))
+	check(sentField)
+
+	parent := newAddStructFieldSchema("profile")
+	child := parent.Fields[0]
+	child.ElementType = schemapb.DataType_VarChar
+	child.TypeParams = append(child.TypeParams, text.TypeParams...)
+	addStruct := &AddCollectionStructFieldTask{oldSchema: schema, AddCollectionStructFieldRequest: &milvuspb.AddCollectionStructFieldRequest{StructArrayFieldSchema: parent}}
+	require.NoError(t, addStruct.PreExecute(t.Context()))
+	check(addStruct.GetStructArrayFieldSchema().Fields[0])
+	require.Equal(t, raw, text.TypeParams[1].Value)
+
+	action := &milvuspb.AlterCollectionSchemaRequest_AddRequest{FieldInfos: []*milvuspb.AlterCollectionSchemaRequest_FieldInfo{{FieldSchema: text}}}
+	alter := &AlterCollectionSchemaTask{oldSchema: schema, AlterCollectionSchemaRequest: &milvuspb.AlterCollectionSchemaRequest{
+		Action: &milvuspb.AlterCollectionSchemaRequest_Action{Op: &milvuspb.AlterCollectionSchemaRequest_Action_AddRequest{AddRequest: action}},
+	}}
+	require.NoError(t, alter.PreExecute(t.Context()))
+	check(alter.GetAction().GetAddRequest().GetFieldInfos()[0].GetFieldSchema())
+}
+
 func TestDDLTaskMalformedSchema(t *testing.T) {
 	ctx := context.Background()
 	createTask := &CreateCollectionTask{
@@ -7269,6 +7318,15 @@ func TestAlterCollectionField(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("expand dormant multi analyzer before forwarding", func(t *testing.T) {
+		task := &AlterCollectionFieldTask{baseTask: baseTask{MetaCache: cache}, mixCoord: qc, AlterCollectionFieldRequest: &milvuspb.AlterCollectionFieldRequest{
+			Base: &commonpb.MsgBase{}, CollectionName: collectionName, FieldName: "string_field",
+			Properties: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: `{"by_field":"lang","analyzers":{"default":{"type":"chinese"}}}`}},
+		}}
+		require.NoError(t, task.PreExecute(t.Context()))
+		require.JSONEq(t, `{"by_field":"lang","analyzers":{"default":{"tokenizer":"jieba","filter":["cnalphanumonly"]}}}`, task.GetProperties()[0].Value)
+	})
 
 	t.Run("dormant multi analyzer corrections on a loaded collection", func(t *testing.T) {
 		ctx := context.Background()
