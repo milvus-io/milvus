@@ -29,6 +29,7 @@ type BalanceNode struct {
 
 // BalanceConfig pins one complete incremental-scoring profile for a batch.
 type BalanceConfig struct {
+	SlowStartWindow   time.Duration
 	ReconcileInterval time.Duration
 	ShardBatchSize    int64
 
@@ -72,5 +73,5 @@ func (c *BalanceConfig) Valid() bool {
 	sum := c.ResourceGroupWeight + c.ShardConcentrationWeight + c.CollectionConcentrationWeight + c.FanoutWeight
 	return sum > 0 && !math.IsInf(sum, 0) && c.ResourceGroupRelativeTolerance < 1 && c.FanoutHysteresis < 1 &&
 		c.ResourceGroupAbsoluteTolerance > 0 && c.TargetLogicalSizePerNode > 0 && c.MinScoreGain > 0 &&
-		c.ReconcileInterval > 0 && c.ShardBatchSize > 0
+		c.SlowStartWindow >= 0 && c.ReconcileInterval > 0 && c.ShardBatchSize > 0
 }
