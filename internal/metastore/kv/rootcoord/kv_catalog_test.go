@@ -70,22 +70,6 @@ const (
 func TestCatalog_ListCollections(t *testing.T) {
 	ctx := context.Background()
 
-	coll1 := &pb.CollectionInfo{
-		ID:                         1,
-		PartitionIDs:               []int64{100},
-		PartitionNames:             []string{"0"},
-		PartitionCreatedTimestamps: []uint64{1},
-		Schema: &schemapb.CollectionSchema{
-			Name: "c1",
-			Fields: []*schemapb.FieldSchema{
-				{
-					FieldID: 1,
-					Name:    "f1",
-				},
-			},
-		},
-	}
-
 	coll2 := &pb.CollectionInfo{
 		ID:   2,
 		DbId: testDb,
@@ -114,11 +98,11 @@ func TestCatalog_ListCollections(t *testing.T) {
 	t.Run("load collection with prefix fail", func(t *testing.T) {
 		kv := mocks.NewTxnKV(t)
 		ts := uint64(1)
-		kv.On("LoadWithPrefix", mock.Anything, getDatabasePrefix(util.NonDBID)).
+		kv.On("LoadWithPrefix", mock.Anything, BuildDatabasePrefixWithDBID(testDb)).
 			Return(nil, nil, targetErr)
 
 		kc := NewCatalog(kv)
-		ret, err := kc.ListCollections(ctx, util.NonDBID, ts)
+		ret, err := kc.ListCollections(ctx, testDb, ts)
 		assert.ErrorIs(t, err, targetErr)
 		assert.Nil(t, ret)
 	})
@@ -129,12 +113,12 @@ func TestCatalog_ListCollections(t *testing.T) {
 
 		bColl, err := proto.Marshal(coll2)
 		assert.NoError(t, err)
-		kv.On("LoadWithPrefix", mock.Anything, getDatabasePrefix(util.NonDBID)).
+		kv.On("LoadWithPrefix", mock.Anything, BuildDatabasePrefixWithDBID(testDb)).
 			Return([]string{"key"}, []string{string(bColl)}, nil)
 		kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, targetErr)
 		kc := NewCatalog(kv)
 
-		ret, err := kc.ListCollections(ctx, util.NonDBID, ts)
+		ret, err := kc.ListCollections(ctx, testDb, ts)
 		assert.ErrorIs(t, err, targetErr)
 		assert.Nil(t, ret)
 	})
@@ -145,7 +129,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 
 		bColl, err := proto.Marshal(coll2)
 		assert.NoError(t, err)
-		kv.On("LoadWithPrefix", mock.Anything, getDatabasePrefix(util.NonDBID)).
+		kv.On("LoadWithPrefix", mock.Anything, BuildDatabasePrefixWithDBID(testDb)).
 			Return([]string{"key"}, []string{string(bColl)}, nil)
 
 		partitionMeta := &pb.PartitionInfo{}
@@ -164,7 +148,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 			})).
 			Return(nil, nil, targetErr)
 
-		// appendPartitionAndFieldsInfo runs all 4 list calls in parallel,
+		// loadChildMetadata runs all 4 list calls in parallel,
 		// so structArrayFields and functions calls also need mock expectations.
 		kv.On("LoadWithPrefix", mock.Anything, mock.MatchedBy(
 			func(prefix string) bool {
@@ -180,27 +164,9 @@ func TestCatalog_ListCollections(t *testing.T) {
 
 		kc := NewCatalog(kv)
 
-		ret, err := kc.ListCollections(ctx, util.NonDBID, ts)
+		ret, err := kc.ListCollections(ctx, testDb, ts)
 		assert.ErrorIs(t, err, targetErr)
 		assert.Nil(t, ret)
-	})
-
-	t.Run("list collection ok for 210 version", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
-		ts := uint64(1)
-
-		bColl, err := proto.Marshal(coll1)
-		assert.NoError(t, err)
-		kv.On("LoadWithPrefix", mock.Anything, getDatabasePrefix(util.NonDBID)).
-			Return([]string{"key"}, []string{string(bColl)}, nil)
-		kv.On("MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		kc := NewCatalog(kv)
-
-		ret, err := kc.ListCollections(ctx, util.NonDBID, ts)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ret))
-		assert.Equal(t, coll1.ID, ret[0].CollectionID)
-		assert.Equal(t, util.DefaultDBID, ret[0].DBID)
 	})
 
 	t.Run("list collection with db", func(t *testing.T) {
@@ -255,7 +221,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 		assert.Equal(t, int64(testDb), ret[0].DBID)
 	})
 
-	t.Run("list collection ok for the newest version", func(t *testing.T) {
+	t.Run("list includes dropping collections", func(t *testing.T) {
 		kv := mocks.NewTxnKV(t)
 		ts := uint64(1)
 
@@ -265,7 +231,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 		aColl, err := proto.Marshal(coll3)
 		assert.NoError(t, err)
 
-		kv.On("LoadWithPrefix", mock.Anything, getDatabasePrefix(util.NonDBID)).
+		kv.On("LoadWithPrefix", mock.Anything, BuildDatabasePrefixWithDBID(testDb)).
 			Return([]string{"key", "key2"}, []string{string(bColl), string(aColl)}, nil)
 
 		partitionMeta := &pb.PartitionInfo{}
@@ -303,257 +269,106 @@ func TestCatalog_ListCollections(t *testing.T) {
 			})).
 			Return([]string{}, []string{}, nil)
 
-		kv.On("MultiSaveAndRemove", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		kc := NewCatalog(kv)
 
-		ret, err := kc.ListCollections(ctx, util.NonDBID, ts)
+		ret, err := kc.ListCollections(ctx, testDb, ts)
 		assert.NoError(t, err)
 		assert.NotNil(t, ret)
 		assert.Equal(t, 2, len(ret))
 		assert.Equal(t, int64(2), ret[0].CollectionID)
 		assert.Equal(t, int64(3), ret[1].CollectionID)
+		assert.Equal(t, int64(testDb), ret[1].DBID)
 	})
 }
 
-func TestCatalog_loadCollection(t *testing.T) {
-	t.Run("load failed", func(t *testing.T) {
-		ctx := context.Background()
+func TestCatalog_GetCollectionByID_InvalidMetadata(t *testing.T) {
+	ctx := context.Background()
+	missingSchema, err := proto.Marshal(&pb.CollectionInfo{ID: 1, DbId: testDb})
+	require.NoError(t, err)
+	for _, value := range []string{"invalid protobuf", string(missingSchema)} {
 		kv := mocks.NewTxnKV(t)
-		kv.EXPECT().Load(mock.Anything, mock.Anything).Return("", errors.New("mock"))
-		kc := NewCatalog(kv).(*Catalog)
-		_, err := kc.loadCollection(ctx, testDb, 1, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("load, not collection info", func(t *testing.T) {
-		ctx := context.Background()
-		kv := mocks.NewTxnKV(t)
-		kv.EXPECT().Load(mock.Anything, mock.Anything).Return("not in pb format", nil)
-		kc := NewCatalog(kv).(*Catalog)
-		_, err := kc.loadCollection(ctx, testDb, 1, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("load, normal collection info", func(t *testing.T) {
-		ctx := context.Background()
-		coll := &pb.CollectionInfo{ID: 1, DbId: util.DefaultDBID}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-		kv := mocks.NewTxnKV(t)
-		kv.EXPECT().Load(mock.Anything, mock.Anything).Return(string(value), nil)
-		kc := NewCatalog(kv).(*Catalog)
-		got, err := kc.loadCollection(ctx, util.DefaultDBID, 1, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, got.GetID(), coll.GetID())
-	})
-
-	t.Run("load, nonDBID collection info", func(t *testing.T) {
-		ctx := context.Background()
-		coll := &pb.CollectionInfo{
-			ID:     1,
-			DbId:   util.NonDBID,
-			Schema: &schemapb.CollectionSchema{},
-		}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-		kv := mocks.NewTxnKV(t)
-		kv.EXPECT().Load(mock.Anything, mock.Anything).Return(string(value), nil)
-		kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		kc := NewCatalog(kv).(*Catalog)
-		got, err := kc.loadCollection(ctx, util.NonDBID, 1, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, got.GetID(), coll.GetID())
-	})
+		kv.EXPECT().Load(mock.Anything, BuildCollectionKeyWithDBID(testDb, 1)).Return(value, nil).Once()
+		coll, err := NewCatalog(kv).GetCollectionByID(ctx, testDb, 1, 1)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		assert.Nil(t, coll)
+	}
 }
 
-func Test_partitionVersionAfter210(t *testing.T) {
-	t.Run("after 210", func(t *testing.T) {
-		coll := &pb.CollectionInfo{}
-		assert.True(t, partitionVersionAfter210(coll))
+func TestCatalog_CollectionReadsUseDatabaseKeys(t *testing.T) {
+	ctx := context.Background()
+	store := memkv.NewMemoryKV()
+	kc := NewCatalog(store)
+	const legacyKey = "root-coord/collection/42"
+	key := BuildCollectionKeyWithDBID(util.DefaultDBID, 42)
+	header, err := proto.Marshal(&pb.CollectionInfo{
+		ID: 42,
+		Schema: &schemapb.CollectionSchema{
+			Name:   "items",
+			Fields: []*schemapb.FieldSchema{{FieldID: 1, Name: "stale"}},
+		},
+		PartitionIDs:               []int64{1},
+		PartitionNames:             []string{"stale"},
+		PartitionCreatedTimestamps: []uint64{1},
 	})
+	require.NoError(t, err)
+	require.NoError(t, store.Save(ctx, legacyKey, string(header)))
 
-	t.Run("before 210", func(t *testing.T) {
-		coll := &pb.CollectionInfo{
-			PartitionIDs:               []int64{1},
-			PartitionNames:             []string{"partition"},
-			PartitionCreatedTimestamps: []uint64{2},
-		}
-		assert.False(t, partitionVersionAfter210(coll))
-	})
-}
+	_, err = kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 42)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	_, err = kc.GetCollectionByName(ctx, util.DefaultDBID, util.DefaultDBName, "items", 1)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	collections, err := kc.ListCollections(ctx, util.DefaultDBID, 1)
+	require.NoError(t, err)
+	require.Empty(t, collections)
 
-func Test_partitionExist(t *testing.T) {
-	t.Run("in partitions ids", func(t *testing.T) {
-		coll := &pb.CollectionInfo{
-			PartitionIDs: []int64{1},
-		}
-		assert.True(t, partitionExistByID(coll, 1))
-	})
+	// A qualified key identifies the database even if the payload omits DbId.
+	require.NoError(t, store.Save(ctx, key, string(header)))
+	field, err := proto.Marshal(&schemapb.FieldSchema{FieldID: 100, Name: "live"})
+	require.NoError(t, err)
+	require.NoError(t, store.Save(ctx, BuildFieldKey(42, 100), string(field)))
+	partition := &model.Partition{CollectionID: 42, PartitionID: 43, PartitionName: "live"}
+	require.NoError(t, kc.CreatePartition(ctx, util.DefaultDBID, partition, 1))
 
-	t.Run("not exist", func(t *testing.T) {
-		coll := &pb.CollectionInfo{}
-		assert.False(t, partitionExistByID(coll, 1))
-	})
-}
+	byID, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 42)
+	require.NoError(t, err)
+	require.Equal(t, util.DefaultDBID, byID.DBID)
+	require.Len(t, byID.Fields, 1)
+	assert.Equal(t, int64(100), byID.Fields[0].FieldID)
+	require.Len(t, byID.Partitions, 1)
+	assert.Equal(t, partition.PartitionID, byID.Partitions[0].PartitionID)
+	byName, err := kc.GetCollectionByName(ctx, util.DefaultDBID, util.DefaultDBName, "items", 1)
+	require.NoError(t, err)
+	assert.Equal(t, byID, byName)
+	collections, err = kc.ListCollections(ctx, util.DefaultDBID, 1)
+	require.NoError(t, err)
+	require.Len(t, collections, 1)
+	assert.Equal(t, byID, collections[0])
 
-func Test_partitionExistByName(t *testing.T) {
-	t.Run("in partitions ids", func(t *testing.T) {
-		coll := &pb.CollectionInfo{
-			PartitionNames: []string{"partition"},
-		}
-		assert.True(t, partitionExistByName(coll, "partition"))
-	})
-
-	t.Run("not exist", func(t *testing.T) {
-		coll := &pb.CollectionInfo{}
-		assert.False(t, partitionExistByName(coll, "partition"))
-	})
-}
-
-func TestCatalog_GetCollectionByID(t *testing.T) {
-	ctx := context.TODO()
-	ss := mocks.NewTxnKV(t)
-	c := NewCatalog(ss)
-
-	ss.EXPECT().Load(mock.Anything, mock.Anything).Return("", errors.New("load error")).Once()
-	coll, err := c.GetCollectionByID(ctx, 0, 1, 1)
-	assert.Error(t, err)
-	assert.False(t, merr.ErrCollectionNotFound.Is(err))
-	assert.Nil(t, coll)
-
-	ss.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-		collByte, err := proto.Marshal(&pb.CollectionInfo{
-			ID: 1,
-			Schema: &schemapb.CollectionSchema{
-				Fields: []*schemapb.FieldSchema{
-					{},
-				},
-			},
-			PartitionIDs:               []int64{1, 2, 3},
-			PartitionNames:             []string{"1", "2", "3"},
-			PartitionCreatedTimestamps: []uint64{1, 2, 3},
-		})
+	require.NoError(t, kc.DropPartition(ctx, util.DefaultDBID, 42, 43, 1))
+	_, err = store.Load(ctx, BuildPartitionKey(42, 43))
+	assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	for _, k := range []string{legacyKey, key} {
+		value, err := store.Load(ctx, k)
 		require.NoError(t, err)
-		return string(collByte), nil
-	}).Once()
-	ss.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-
-	coll, err = c.GetCollectionByID(ctx, 0, 10000, 1)
-	assert.NoError(t, err)
-	assert.NotNil(t, coll)
-	assert.Equal(t, util.DefaultDBID, coll.DBID)
+		assert.Equal(t, string(header), value)
+	}
 }
 
 func TestCatalog_CreatePartitionV2(t *testing.T) {
-	t.Run("collection not exist", func(t *testing.T) {
-		ctx := context.Background()
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return "", errors.New("mock")
-		})
-		kc := NewCatalog(snapshot).(*Catalog)
-		err := kc.CreatePartition(ctx, 0, &model.Partition{}, 0)
-		assert.Error(t, err)
-	})
+	ctx := context.Background()
+	kv := mocks.NewTxnKV(t)
+	kc := NewCatalog(kv)
+	partition := &model.Partition{CollectionID: 100, PartitionID: 101}
+	key := BuildCollectionKeyWithDBID(testDb, 100)
+	kv.EXPECT().Load(mock.Anything, key).Return("", merr.WrapErrIoKeyNotFound(key)).Once()
+	require.ErrorIs(t, kc.CreatePartition(ctx, testDb, partition, 0), merr.ErrCollectionNotFound)
 
-	t.Run("partition version after 210", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.CollectionInfo{
-			DbId: util.DefaultDBID,
-		}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return string(value), nil
-		})
-		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
-			return errors.New("mock")
-		}).Once()
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err = kc.CreatePartition(ctx, 0, &model.Partition{}, 0)
-		assert.Error(t, err)
-
-		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
-			return nil
-		})
-		err = kc.CreatePartition(ctx, 0, &model.Partition{}, 0)
-		assert.NoError(t, err)
-	})
-
-	t.Run("partition version before 210, id exist", func(t *testing.T) {
-		ctx := context.Background()
-
-		partID := typeutil.UniqueID(1)
-		coll := &pb.CollectionInfo{DbId: util.DefaultDBID, PartitionIDs: []int64{partID}}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return string(value), nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err = kc.CreatePartition(ctx, 0, &model.Partition{PartitionID: partID}, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("partition version before 210, name exist", func(t *testing.T) {
-		ctx := context.Background()
-
-		partition := "partition"
-		coll := &pb.CollectionInfo{DbId: util.DefaultDBID, PartitionNames: []string{partition}}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return string(value), nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err = kc.CreatePartition(ctx, 0, &model.Partition{PartitionName: partition}, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("partition version before 210, not exist", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.CollectionInfo{
-			DbId:                       util.DefaultDBID,
-			PartitionNames:             []string{"partition"},
-			PartitionIDs:               []int64{111},
-			PartitionCreatedTimestamps: []uint64{111111},
-		}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return string(value), nil
-		})
-		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
-			return errors.New("mock")
-		}).Once()
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err = kc.CreatePartition(ctx, 0, &model.Partition{}, 0)
-		assert.Error(t, err)
-
-		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
-			return nil
-		})
-		err = kc.CreatePartition(ctx, 0, &model.Partition{}, 0)
-		assert.NoError(t, err)
-	})
+	value, err := proto.Marshal(&pb.CollectionInfo{ID: 100, DbId: testDb, Schema: &schemapb.CollectionSchema{}})
+	require.NoError(t, err)
+	kv.EXPECT().Load(mock.Anything, key).Return(string(value), nil).Once()
+	saveErr := errors.New("save failed")
+	kv.EXPECT().Save(mock.Anything, BuildPartitionKey(100, 101), mock.Anything).Return(saveErr).Once()
+	require.ErrorIs(t, kc.CreatePartition(ctx, testDb, partition, 0), saveErr)
 }
 
 func TestCatalog_CreateAliasV2(t *testing.T) {
@@ -572,7 +387,7 @@ func TestCatalog_CreateAliasV2(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestCatalog_listPartitionsAfter210(t *testing.T) {
+func TestCatalog_listPartitions(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -583,7 +398,7 @@ func TestCatalog_listPartitionsAfter210(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 
-		_, err := kc.listPartitionsAfter210(ctx, 1, 0)
+		_, err := kc.listPartitions(ctx, 1, 0)
 		assert.Error(t, err)
 	})
 
@@ -597,7 +412,7 @@ func TestCatalog_listPartitionsAfter210(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 
-		_, err := kc.listPartitionsAfter210(ctx, 1, 0)
+		_, err := kc.listPartitions(ctx, 1, 0)
 		assert.Error(t, err)
 	})
 
@@ -615,22 +430,14 @@ func TestCatalog_listPartitionsAfter210(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 
-		got, err := kc.listPartitionsAfter210(ctx, 1, 0)
+		got, err := kc.listPartitions(ctx, 1, 0)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(got))
 		assert.Equal(t, int64(100), got[0].PartitionID)
 	})
 }
 
-func Test_fieldVersionAfter210(t *testing.T) {
-	coll := &pb.CollectionInfo{Schema: &schemapb.CollectionSchema{}}
-	assert.True(t, fieldVersionAfter210(coll))
-
-	coll.Schema.Fields = []*schemapb.FieldSchema{{FieldID: 101}}
-	assert.False(t, fieldVersionAfter210(coll))
-}
-
-func TestCatalog_listFieldsAfter210(t *testing.T) {
+func TestCatalog_listFields(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -641,7 +448,7 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 
-		_, err := kc.listFieldsAfter210(ctx, 1, 0)
+		_, err := kc.listFields(ctx, 1, 0)
 		assert.Error(t, err)
 	})
 
@@ -655,7 +462,7 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 
-		_, err := kc.listFieldsAfter210(ctx, 1, 0)
+		_, err := kc.listFields(ctx, 1, 0)
 		assert.Error(t, err)
 	})
 
@@ -673,7 +480,7 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 
-		got, err := kc.listFieldsAfter210(ctx, 1, 0)
+		got, err := kc.listFields(ctx, 1, 0)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(got))
 		assert.Equal(t, int64(101), got[0].FieldID)
@@ -696,116 +503,22 @@ func TestCatalog_AlterAliasV2(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func Test_dropPartition(t *testing.T) {
-	t.Run("nil, won't panic", func(t *testing.T) {
-		dropPartition(nil, 1)
-	})
-
-	t.Run("not exist", func(t *testing.T) {
-		coll := &pb.CollectionInfo{}
-		dropPartition(coll, 100)
-	})
-
-	t.Run("in partition ids", func(t *testing.T) {
-		coll := &pb.CollectionInfo{
-			PartitionIDs:               []int64{100, 101, 102, 103, 104},
-			PartitionNames:             []string{"0", "1", "2", "3", "4"},
-			PartitionCreatedTimestamps: []uint64{1, 2, 3, 4, 5},
-		}
-		dropPartition(coll, 100)
-		assert.Equal(t, 4, len(coll.GetPartitionIDs()))
-		dropPartition(coll, 104)
-		assert.Equal(t, 3, len(coll.GetPartitionIDs()))
-		dropPartition(coll, 102)
-		assert.Equal(t, 2, len(coll.GetPartitionIDs()))
-		dropPartition(coll, 103)
-		assert.Equal(t, 1, len(coll.GetPartitionIDs()))
-		dropPartition(coll, 101)
-		assert.Equal(t, 0, len(coll.GetPartitionIDs()))
-	})
-}
-
 func TestCatalog_DropPartitionV2(t *testing.T) {
-	t.Run("failed to load collection", func(t *testing.T) {
-		ctx := context.Background()
+	ctx := context.Background()
+	kv := mocks.NewTxnKV(t)
+	kc := NewCatalog(kv)
+	key := BuildCollectionKeyWithDBID(testDb, 100)
+	kv.EXPECT().Load(mock.Anything, key).Return("invalid protobuf", nil).Once()
+	require.ErrorIs(t, kc.DropPartition(ctx, testDb, 100, 101, 0), merr.ErrDataIntegrity)
+	kv.EXPECT().Load(mock.Anything, key).Return("", merr.WrapErrIoKeyNotFound(key)).Once()
+	require.NoError(t, kc.DropPartition(ctx, testDb, 100, 101, 0))
 
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.On("Load",
-			mock.Anything, mock.Anything).Return("not in codec format", nil)
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err := kc.DropPartition(ctx, 0, 100, 101, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("failed to load collection, no key found", func(t *testing.T) {
-		ctx := context.Background()
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.On("Load",
-			mock.Anything, mock.Anything).Return("", merr.WrapErrIoKeyNotFound("partition"))
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err := kc.DropPartition(ctx, 0, 100, 101, 0)
-		assert.NoError(t, err)
-	})
-
-	t.Run("partition version after 210", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.CollectionInfo{DbId: util.DefaultDBID}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return string(value), nil
-		})
-		snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err = kc.DropPartition(ctx, 0, 100, 101, 0)
-		assert.Error(t, err)
-
-		snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		err = kc.DropPartition(ctx, 0, 100, 101, 0)
-		assert.NoError(t, err)
-	})
-
-	t.Run("partition before 210", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.CollectionInfo{
-			DbId:                       util.DefaultDBID,
-			PartitionIDs:               []int64{101, 102},
-			PartitionNames:             []string{"partition1", "partition2"},
-			PartitionCreatedTimestamps: []uint64{101, 102},
-		}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
-			return string(value), nil
-		})
-		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
-			return errors.New("mock")
-		}).Once()
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		err = kc.DropPartition(ctx, 0, 100, 101, 0)
-		assert.Error(t, err)
-
-		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
-			return nil
-		})
-		err = kc.DropPartition(ctx, 0, 100, 102, 0)
-		assert.NoError(t, err)
-	})
+	value, err := proto.Marshal(&pb.CollectionInfo{ID: 100, DbId: testDb, Schema: &schemapb.CollectionSchema{}})
+	require.NoError(t, err)
+	kv.EXPECT().Load(mock.Anything, key).Return(string(value), nil).Once()
+	removeErr := errors.New("remove failed")
+	kv.EXPECT().Remove(mock.Anything, BuildPartitionKey(100, 101)).Return(removeErr).Once()
+	require.ErrorIs(t, kc.DropPartition(ctx, testDb, 100, 101, 0), removeErr)
 }
 
 func TestCatalog_DropAliasV2(t *testing.T) {
@@ -1060,6 +773,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		ctx := context.Background()
 		var collectionID int64 = 1
 		oldC := &model.Collection{
+			DBID:           testDb,
 			CollectionID:   collectionID,
 			State:          pb.CollectionState_CollectionCreated,
 			ExternalSource: "s3://bucket/old/",
@@ -1067,6 +781,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		}
 		newSpec := `{"format":"parquet","my_extra":{"k":"v"}}`
 		newC := &model.Collection{
+			DBID:            testDb,
 			CollectionID:    collectionID,
 			State:           pb.CollectionState_CollectionCreated,
 			UpdateTimestamp: rand.Uint64(),
@@ -1075,7 +790,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		}
 		err := kc.AlterCollection(ctx, oldC, newC, metastore.MODIFY, 0, true)
 		assert.NoError(t, err)
-		key := BuildCollectionKey(0, collectionID)
+		key := BuildCollectionKeyWithDBID(testDb, collectionID)
 		value, ok := kvs[key]
 		assert.True(t, ok)
 		var collPb pb.CollectionInfo
@@ -1101,12 +816,14 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		ctx := context.Background()
 		var collectionID int64 = 1
 		oldC := &model.Collection{
+			DBID:               testDb,
 			CollectionID:       collectionID,
 			State:              pb.CollectionState_CollectionCreated,
 			EnableDynamicField: false,
 			SchemaVersion:      1,
 		}
 		newC := &model.Collection{
+			DBID:               testDb,
 			CollectionID:       collectionID,
 			State:              pb.CollectionState_CollectionCreated,
 			EnableDynamicField: true,
@@ -1115,7 +832,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		}
 		err := kc.AlterCollection(ctx, oldC, newC, metastore.MODIFY, 0, true)
 		assert.NoError(t, err)
-		key := BuildCollectionKey(0, collectionID)
+		key := BuildCollectionKeyWithDBID(testDb, collectionID)
 		value, ok := kvs[key]
 		assert.True(t, ok)
 		var collPb pb.CollectionInfo
@@ -1144,7 +861,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 
 		kc := NewCatalog(snapshot).(*Catalog)
 		ctx := context.Background()
-		oldC := &model.Collection{DBID: 0, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated}
+		oldC := &model.Collection{DBID: testDb, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated}
 		newC := &model.Collection{DBID: 1, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated}
 		err := kc.AlterCollection(ctx, oldC, newC, metastore.MODIFY, 0, true)
 		assert.Error(t, err)
@@ -1167,8 +884,8 @@ func TestCatalog_AlterCollection(t *testing.T) {
 				FieldID: int64(i),
 			}
 		}
-		oldC := &model.Collection{DBID: 0, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, Fields: fields}
-		newC := &model.Collection{DBID: 0, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, Fields: fields}
+		oldC := &model.Collection{DBID: testDb, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, Fields: fields}
+		newC := &model.Collection{DBID: testDb, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, Fields: fields}
 		err := kc.AlterCollection(ctx, oldC, newC, metastore.MODIFY, 0, true)
 		assert.NoError(t, err)
 	})
@@ -1190,8 +907,8 @@ func TestCatalog_AlterCollection(t *testing.T) {
 			},
 		}
 
-		oldC := &model.Collection{DBID: 0, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated}
-		newC := &model.Collection{DBID: 0, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, Functions: functions}
+		oldC := &model.Collection{DBID: testDb, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated}
+		newC := &model.Collection{DBID: testDb, CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, Functions: functions}
 		err := kc.AlterCollection(ctx, oldC, newC, metastore.MODIFY, 0, true)
 		assert.NoError(t, err)
 	})
@@ -1201,7 +918,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		snapshot := mocks.NewTxnKV(t)
 		snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
-				assert.Contains(t, saves, BuildCollectionKey(0, collectionID))
+				assert.Contains(t, saves, BuildCollectionKeyWithDBID(testDb, collectionID))
 				assert.Contains(t, saves, BuildFieldKey(collectionID, 100))
 				assert.Contains(t, saves, BuildStructArrayFieldKey(collectionID, 200))
 				assert.Contains(t, saves, BuildFunctionKey(collectionID, 300))
@@ -1219,7 +936,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 		kc := NewCatalog(snapshot).(*Catalog)
 		ctx := context.Background()
 		oldC := &model.Collection{
-			DBID:         0,
+			DBID:         testDb,
 			CollectionID: collectionID,
 			State:        pb.CollectionState_CollectionCreated,
 			Fields: []*model.Field{
@@ -1236,7 +953,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 			},
 		}
 		newC := &model.Collection{
-			DBID:         0,
+			DBID:         testDb,
 			CollectionID: collectionID,
 			State:        pb.CollectionState_CollectionCreated,
 			Fields: []*model.Field{
@@ -1267,14 +984,14 @@ func TestCatalog_AlterCollectionDB(t *testing.T) {
 	ctx := context.Background()
 	var collectionID int64 = 1
 	t.Run("rename tencentid", func(t *testing.T) {
-		oldC := &model.Collection{TenantID: "0", CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, DBID: 0}
+		oldC := &model.Collection{TenantID: "0", CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, DBID: testDb}
 		newC := &model.Collection{TenantID: "1", CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, DBID: 1}
 		err := kc.AlterCollectionDB(ctx, oldC, newC, 0)
 		assert.Error(t, err)
 	})
 
 	t.Run("modify db", func(t *testing.T) {
-		oldC := &model.Collection{CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, DBID: 0}
+		oldC := &model.Collection{CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, DBID: testDb}
 		newC := &model.Collection{CollectionID: collectionID, State: pb.CollectionState_CollectionCreated, DBID: 1}
 		err := kc.AlterCollectionDB(ctx, oldC, newC, 0)
 		assert.NoError(t, err)
@@ -1493,6 +1210,7 @@ func TestCatalog_DropCollection(t *testing.T) {
 		kc := NewCatalog(mockSnapshot)
 		ctx := context.Background()
 		coll := &model.Collection{
+			DBID:         testDb,
 			CollectionID: 1,
 			Partitions: []*model.Partition{
 				{PartitionID: 10, PartitionName: "test"},
@@ -1502,7 +1220,7 @@ func TestCatalog_DropCollection(t *testing.T) {
 		err := kc.DropCollection(ctx, coll, 100)
 		assert.NoError(t, err)
 		assert.Empty(t, gotSaves)
-		assert.Contains(t, gotRemovals, BuildCollectionKey(coll.DBID, coll.CollectionID))
+		assert.Contains(t, gotRemovals, BuildCollectionKeyWithDBID(coll.DBID, coll.CollectionID))
 		assert.Contains(t, gotRemovals, BuildPartitionKey(coll.CollectionID, 10))
 	})
 

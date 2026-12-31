@@ -277,15 +277,6 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 		return nil
 	}
 
-	// backward compatible for deprecated fields
-	partitions := make([]*Partition, len(coll.PartitionIDs))
-	for idx := range coll.PartitionIDs {
-		partitions[idx] = &Partition{
-			PartitionID:               coll.PartitionIDs[idx],
-			PartitionName:             coll.PartitionNames[idx],
-			PartitionCreatedTimestamp: coll.PartitionCreatedTimestamps[idx],
-		}
-	}
 	shardInfos := make(map[string]*ShardInfo, len(coll.VirtualChannelNames))
 	for idx, channelName := range coll.VirtualChannelNames {
 		var info *pb.CollectionShardInfo
@@ -310,7 +301,6 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 		AutoID:               coll.Schema.AutoID,
 		Fields:               CloneFields(coll.GetSchema().GetFields()),
 		StructArrayFields:    UnmarshalStructArrayFieldModels(coll.GetSchema().GetStructArrayFields()),
-		Partitions:           partitions,
 		VirtualChannelNames:  coll.VirtualChannelNames,
 		PhysicalChannelNames: coll.PhysicalChannelNames,
 		ShardsNum:            coll.ShardsNum,
@@ -330,43 +320,8 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 	}
 }
 
-// MarshalCollectionModel marshal only collection-related information.
-// partitions, aliases and fields won't be marshaled. They should be written to newly path.
+// MarshalCollectionModel encodes the collection header. Child metadata is stored separately.
 func MarshalCollectionModel(coll *Collection) *pb.CollectionInfo {
-	return marshalCollectionModelWithConfig(coll, newDefaultConfig())
-}
-
-type config struct {
-	withFields            bool
-	withPartitions        bool
-	withStructArrayFields bool
-}
-
-type Option func(c *config)
-
-func newDefaultConfig() *config {
-	return &config{withFields: false, withPartitions: false, withStructArrayFields: false}
-}
-
-func WithFields() Option {
-	return func(c *config) {
-		c.withFields = true
-	}
-}
-
-func WithPartitions() Option {
-	return func(c *config) {
-		c.withPartitions = true
-	}
-}
-
-func WithStructArrayFields() Option {
-	return func(c *config) {
-		c.withStructArrayFields = true
-	}
-}
-
-func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.CollectionInfo {
 	if coll == nil {
 		return nil
 	}
@@ -383,16 +338,6 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		ExternalSpec:       coll.ExternalSpec,
 	}
 
-	if c.withFields {
-		fields := CloneFields(coll.Fields)
-		collSchema.Fields = fields
-	}
-
-	if c.withStructArrayFields {
-		structArrayFields := MarshalStructArrayFieldModels(coll.StructArrayFields)
-		collSchema.StructArrayFields = structArrayFields
-	}
-
 	shardInfos := make([]*pb.CollectionShardInfo, len(coll.VirtualChannelNames))
 	for idx, channelName := range coll.VirtualChannelNames {
 		if shard, ok := coll.ShardInfos[channelName]; ok {
@@ -407,7 +352,7 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 			}
 		}
 	}
-	collectionPb := &pb.CollectionInfo{
+	return &pb.CollectionInfo{
 		ID:                   coll.CollectionID,
 		DbId:                 coll.DBID,
 		Schema:               collSchema,
@@ -423,22 +368,4 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		ShardInfos:           shardInfos,
 		ShardModulus:         coll.ShardModulus,
 	}
-
-	if c.withPartitions {
-		for _, partition := range coll.Partitions {
-			collectionPb.PartitionNames = append(collectionPb.PartitionNames, partition.PartitionName)
-			collectionPb.PartitionIDs = append(collectionPb.PartitionIDs, partition.PartitionID)
-			collectionPb.PartitionCreatedTimestamps = append(collectionPb.PartitionCreatedTimestamps, partition.PartitionCreatedTimestamp)
-		}
-	}
-
-	return collectionPb
-}
-
-func MarshalCollectionModelWithOption(coll *Collection, opts ...Option) *pb.CollectionInfo {
-	c := newDefaultConfig()
-	for _, opt := range opts {
-		opt(c)
-	}
-	return marshalCollectionModelWithConfig(coll, c)
 }

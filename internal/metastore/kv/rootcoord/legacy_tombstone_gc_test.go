@@ -48,7 +48,6 @@ func Test_gcLegacyTombstoneBatch(t *testing.T) {
 
 	// Seed: tombstone-valued key under each tracked prefix.
 	tombKeys := []string{
-		CollectionMetaPrefix + "/1001",
 		CollectionInfoMetaPrefix + "/1/1001",
 		PartitionMetaPrefix + "/1001/1",
 		FieldMetaPrefix + "/1001/100",
@@ -73,7 +72,7 @@ func Test_gcLegacyTombstoneBatch(t *testing.T) {
 		require.NoError(t, metaKV.Save(ctx, k, fmt.Sprintf("normal-%d", i)))
 	}
 
-	threeByteNonTomb := CollectionMetaPrefix + "/3003"
+	threeByteNonTomb := CollectionInfoMetaPrefix + "/1/3003"
 	require.NoError(t, metaKV.Save(ctx, threeByteNonTomb, string([]byte{0x01, 0x02, 0x03})))
 
 	// Run one pass: should delete exactly len(tombKeys) entries.
@@ -129,7 +128,7 @@ func Test_gcLegacyTombstoneBatch_WalkError(t *testing.T) {
 	kvMock.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(fmt.Errorf("etcd unavailable"))
 
-	deleted, err := gcLegacyTombstoneBatch(context.TODO(), kvMock, CollectionMetaPrefix+"/")
+	deleted, err := gcLegacyTombstoneBatch(context.TODO(), kvMock, CollectionInfoMetaPrefix+"/")
 	assert.Error(t, err)
 	assert.Equal(t, 0, deleted)
 }
@@ -144,7 +143,7 @@ func Test_gcLegacyTombstoneBatch_PrefixMismatch(t *testing.T) {
 		})
 	kvMock.EXPECT().GetPath(mock.Anything).Return("root/root-coord/collection/")
 
-	deleted, err := gcLegacyTombstoneBatch(context.TODO(), kvMock, CollectionMetaPrefix+"/")
+	deleted, err := gcLegacyTombstoneBatch(context.TODO(), kvMock, CollectionInfoMetaPrefix+"/")
 	assert.NoError(t, err)
 	assert.Equal(t, 0, deleted)
 }

@@ -4,13 +4,13 @@ import (
 	"github.com/blang/semver/v4"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/cmd/tools/migration/legacy"
 	"github.com/milvus-io/milvus/cmd/tools/migration/versions"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util"
 )
 
 type (
@@ -43,32 +43,34 @@ type (
 	PartitionLoadInfo220  map[UniqueID]map[UniqueID]*model.PartitionLoadInfo // collectionID, partitionID -> PartitionLoadInfo
 )
 
+func marshalCollection220(collection *model.Collection, sourceVersion semver.Version) (string, error) {
+	if collection == nil {
+		return string(rootcoord.ConstructTombstone()), nil
+	}
+	info := model.MarshalCollectionModel(collection)
+	if sourceVersion.LT(versions.Version220) {
+		info.Schema.Fields = model.CloneFields(collection.Fields)
+		info.Schema.StructArrayFields = model.MarshalStructArrayFieldModels(collection.StructArrayFields)
+		for _, partition := range collection.Partitions {
+			info.PartitionNames = append(info.PartitionNames, partition.PartitionName)
+			info.PartitionIDs = append(info.PartitionIDs, partition.PartitionID)
+			info.PartitionCreatedTimestamps = append(info.PartitionCreatedTimestamps, partition.PartitionCreatedTimestamp)
+		}
+	}
+	data, err := proto.Marshal(info)
+	return string(data), err
+}
+
 func (meta *TtCollectionsMeta220) GenerateSaves(sourceVersion semver.Version) (map[string]string, error) {
 	saves := make(map[string]string)
 
-	opts := make([]model.Option, 0)
-	if sourceVersion.LT(versions.Version220) {
-		opts = append(opts, model.WithFields())
-		opts = append(opts, model.WithPartitions())
-		opts = append(opts, model.WithStructArrayFields())
-	}
-
 	for collectionID := range *meta {
 		for ts := range (*meta)[collectionID] {
-			ckey := rootcoord.BuildCollectionKey(util.NonDBID, collectionID)
+			ckey := legacy.BuildCollectionKey(collectionID)
 			key := rootcoord.ComposeSnapshotKey(rootcoord.SnapshotPrefix, ckey, rootcoord.SnapshotsSep, ts)
-			collection := (*meta)[collectionID][ts]
-			var value string
-			if collection == nil {
-				// save a tombstone.
-				value = string(rootcoord.ConstructTombstone())
-			} else {
-				collectionPb := model.MarshalCollectionModelWithOption(collection, opts...)
-				marshaledCollectionPb, err := proto.Marshal(collectionPb)
-				if err != nil {
-					return nil, err
-				}
-				value = string(marshaledCollectionPb)
+			value, err := marshalCollection220((*meta)[collectionID][ts], sourceVersion)
+			if err != nil {
+				return nil, err
 			}
 			saves[key] = value
 		}
@@ -95,27 +97,11 @@ func (meta *CollectionsMeta220) AddCollection(collectionID UniqueID, coll *model
 func (meta *CollectionsMeta220) GenerateSaves(sourceVersion semver.Version) (map[string]string, error) {
 	saves := make(map[string]string)
 
-	opts := make([]model.Option, 0)
-	if sourceVersion.LT(versions.Version220) {
-		opts = append(opts, model.WithFields())
-		opts = append(opts, model.WithPartitions())
-		opts = append(opts, model.WithStructArrayFields())
-	}
-
 	for collectionID := range *meta {
-		ckey := rootcoord.BuildCollectionKey(util.NonDBID, collectionID)
-		collection := (*meta)[collectionID]
-		var value string
-		if collection == nil {
-			// save a tombstone.
-			value = string(rootcoord.ConstructTombstone())
-		} else {
-			collectionPb := model.MarshalCollectionModelWithOption(collection, opts...)
-			marshaledCollectionPb, err := proto.Marshal(collectionPb)
-			if err != nil {
-				return nil, err
-			}
-			value = string(marshaledCollectionPb)
+		ckey := legacy.BuildCollectionKey(collectionID)
+		value, err := marshalCollection220((*meta)[collectionID], sourceVersion)
+		if err != nil {
+			return nil, err
 		}
 		saves[ckey] = value
 	}

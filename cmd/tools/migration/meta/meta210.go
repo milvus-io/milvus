@@ -11,7 +11,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/util"
 )
 
 type FieldIndexesWithSchema struct {
@@ -170,7 +169,7 @@ func (meta *TtCollectionsMeta210) GenerateSaves() map[string]string {
 	var err error
 	for collection := range *meta {
 		for ts := range (*meta)[collection] {
-			k := rootcoord.ComposeSnapshotKey(rootcoord.SnapshotPrefix, rootcoord.BuildCollectionKey(util.NonDBID, collection), rootcoord.SnapshotsSep, ts)
+			k := rootcoord.ComposeSnapshotKey(rootcoord.SnapshotPrefix, legacy.BuildCollectionKey(collection), rootcoord.SnapshotsSep, ts)
 			record := (*meta)[collection][ts]
 			if record == nil {
 				v = rootcoord.ConstructTombstone()
@@ -196,7 +195,7 @@ func (meta *CollectionsMeta210) GenerateSaves() map[string]string {
 	var err error
 	for collection := range *meta {
 		record := (*meta)[collection]
-		k := rootcoord.BuildCollectionKey(util.NonDBID, collection)
+		k := legacy.BuildCollectionKey(collection)
 		if record == nil {
 			v = rootcoord.ConstructTombstone()
 		} else {
