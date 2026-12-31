@@ -45,6 +45,26 @@ func TestReranker(t *testing.T) {
 		assert.True(t, checkParam(params, rerankType, rrfRerankType))
 		assert.True(t, checkParam(params, rerankParams, `{"k":50}`))
 
+		// Explicit values must reach the server validator, rather than
+		// becoming an omitted parameter and falling back to the default k.
+		for _, tc := range []struct {
+			name string
+			k    float64
+			want string
+		}{
+			{name: "zero", k: 0, want: `{"k":0}`},
+			{name: "negative", k: -1, want: `{"k":-1}`},
+			{name: "fractional", k: 0.5, want: `{"k":0.5}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				params := NewRRFReranker().WithK(tc.k).GetParams()
+				assert.True(t, checkParam(params, rerankParams, tc.want))
+			})
+		}
+
+		zeroWithWeights := NewRRFReranker().WithK(0).WithWeights([]float64{0.8, 0.2})
+		assert.True(t, checkParam(zeroWithWeights.GetParams(), rerankParams, `{"k":0,"weights":[0.8,0.2]}`))
+
 		rr.WithWeights([]float64{0.8, 0.2})
 		params = rr.GetParams()
 		assert.True(t, checkParam(params, rerankParams, `{"k":50,"weights":[0.8,0.2]}`))
