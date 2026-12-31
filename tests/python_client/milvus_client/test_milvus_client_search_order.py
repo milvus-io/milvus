@@ -1000,12 +1000,8 @@ class TestMilvusClientSearchOrderInvalid(TestMilvusClientV2Base):
 
         vectors_to_search = cf.gen_vectors(1, default_dim)
         error = {
-            ct.err_code: 65536,
-            ct.err_msg: (
-                "order_by field 'embeddings' has unsortable type FloatVector; supported types: "
-                "bool, int8/16/32/64, float, double, string, varchar; for JSON fields use path "
-                'syntax like field["key"]'
-            ),
+            ct.err_code: 1100,
+            ct.err_msg: "order_by field 'embeddings' has unsortable type FloatVector",
         }
         self.search(
             client,

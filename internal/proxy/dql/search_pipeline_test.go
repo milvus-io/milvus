@@ -4039,11 +4039,12 @@ func (s *SearchPipelineSuite) TestParseOrderByFieldsEdgeCases() {
 			{Name: "f_double", DataType: schemapb.DataType_Double},
 			{Name: "f_string", DataType: schemapb.DataType_String},
 			{Name: "f_varchar", DataType: schemapb.DataType_VarChar},
+			{Name: "f_timestamptz", DataType: schemapb.DataType_Timestamptz},
 		},
 	}
 
 	// All these should be valid
-	for _, fieldName := range []string{"f_bool", "f_int8", "f_int16", "f_int32", "f_int64", "f_float", "f_double", "f_string", "f_varchar"} {
+	for _, fieldName := range []string{"f_bool", "f_int8", "f_int16", "f_int32", "f_int64", "f_float", "f_double", "f_string", "f_varchar", "f_timestamptz"} {
 		params = []*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: fieldName}}
 		result, err = parseOrderByFields(params, schemaAllTypes)
 		s.NoError(err, "field %s should be sortable", fieldName)
@@ -4070,25 +4071,22 @@ func (s *SearchPipelineSuite) TestParseOrderByFieldsEdgeCases() {
 	}
 }
 
-// Test isSortableFieldType function
-func (s *SearchPipelineSuite) TestIsSortableFieldType() {
-	// Sortable types
-	s.True(isSortableFieldType(schemapb.DataType_Bool))
-	s.True(isSortableFieldType(schemapb.DataType_Int8))
-	s.True(isSortableFieldType(schemapb.DataType_Int16))
-	s.True(isSortableFieldType(schemapb.DataType_Int32))
-	s.True(isSortableFieldType(schemapb.DataType_Int64))
-	s.True(isSortableFieldType(schemapb.DataType_Float))
-	s.True(isSortableFieldType(schemapb.DataType_Double))
-	s.True(isSortableFieldType(schemapb.DataType_String))
-	s.True(isSortableFieldType(schemapb.DataType_VarChar))
-
-	// Non-sortable types
-	// Note: JSON type requires path syntax (e.g., field["key"]) for sorting
-	s.False(isSortableFieldType(schemapb.DataType_JSON))
-	s.False(isSortableFieldType(schemapb.DataType_FloatVector))
-	s.False(isSortableFieldType(schemapb.DataType_BinaryVector))
-	s.False(isSortableFieldType(schemapb.DataType_Array))
+// Query and Search must accept the same order_by field types, and Search must
+// be able to compare every type it accepts.
+func (s *SearchPipelineSuite) TestOrderByTypesMatchQuery() {
+	for value, name := range schemapb.DataType_name {
+		dataType := schemapb.DataType(value)
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "f", DataType: dataType}}}
+		_, queryErr := translateOrderByFields([]string{"f"}, nil, schema)
+		_, searchErr := parseOrderByFields([]*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: "f"}}, schema)
+		s.Equal(queryErr == nil, searchErr == nil, name)
+		if searchErr == nil {
+			// The column is empty, so a type with its own comparison fails the
+			// bounds check. A type without one fails as unsupported instead.
+			_, err := compareFieldDataAt(&schemapb.FieldData{Type: dataType, FieldName: "f"}, 0, 0, false)
+			s.ErrorContains(err, "index out of bounds", name)
+		}
+	}
 }
 
 // Test compareFieldDataAt function
@@ -7358,6 +7356,346 @@ func (s *SearchPipelineSuite) TestCompareOrderByFieldNullableJSON() {
 	cmp, err = compareOrderByField(jsonField, orderBy, 2, 0, cache)
 	s.NoError(err)
 	s.Equal(1, cmp) // 150 > 100
+}
+
+// reorderFieldData must permute every scalar type a search can return, not only
+// the sortable ones: order_by reorders all output columns (issue #54921).
+func (s *SearchPipelineSuite) TestReorderFieldDataTimestamptzGeometryText() {
+	indices := []int{2, 0, 1}
+
+	tests := []struct {
+		name   string
+		field  *schemapb.FieldData
+		assert func(*schemapb.FieldData)
+	}{
+		{
+			name: "timestamptz",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Timestamptz,
+				FieldName: "created_at_tz",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_TimestamptzData{
+						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 200, 300}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]int64{300, 100, 200}, f.GetScalars().GetTimestamptzData().GetData())
+				s.Empty(typeutil.GetFieldDataValidData(f))
+			},
+		},
+		{
+			name: "nullable_timestamptz",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Timestamptz,
+				FieldName: "updated_at_tz",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					ValidData: []bool{true, false, true}, // index 1 is null
+					Data: &schemapb.ScalarField_TimestamptzData{
+						TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 0, 300}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]int64{300, 100, 0}, f.GetScalars().GetTimestamptzData().GetData())
+				s.Equal([]bool{true, true, false}, typeutil.GetFieldDataValidData(f))
+			},
+		},
+		{
+			name: "text",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Text,
+				FieldName: "doc",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{
+						StringData: &schemapb.StringArray{Data: []string{"a", "b", "c"}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]string{"c", "a", "b"}, f.GetScalars().GetStringData().GetData())
+			},
+		},
+		{
+			name: "geometry_wkb",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Geometry,
+				FieldName: "location",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_GeometryData{
+						GeometryData: &schemapb.GeometryArray{Data: [][]byte{{0x01}, {0x02}, {0x03}}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([][]byte{{0x03}, {0x01}, {0x02}}, f.GetScalars().GetGeometryData().GetData())
+			},
+		},
+		{
+			name: "geometry_wkt",
+			field: &schemapb.FieldData{
+				Type:      schemapb.DataType_Geometry,
+				FieldName: "location",
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_GeometryWktData{
+						GeometryWktData: &schemapb.GeometryWktArray{Data: []string{"POINT (1 1)", "POINT (2 2)", "POINT (3 3)"}},
+					},
+				}},
+			},
+			assert: func(f *schemapb.FieldData) {
+				s.Equal([]string{"POINT (3 3)", "POINT (1 1)", "POINT (2 2)"}, f.GetScalars().GetGeometryWktData().GetData())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.NoError(reorderFieldData(tt.field, indices))
+			tt.assert(tt.field)
+		})
+	}
+}
+
+// reorderFieldData: an index past the scalar payload is reported, not a panic.
+func (s *SearchPipelineSuite) TestReorderFieldDataTimestamptzGeometryTextOutOfBounds() {
+	oob := []int{0, 5}
+
+	fields := []*schemapb.FieldData{
+		{
+			Type:      schemapb.DataType_Timestamptz,
+			FieldName: "ts",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_TimestamptzData{
+					TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{100, 200}},
+				},
+			}},
+		},
+		{
+			Type:      schemapb.DataType_Text,
+			FieldName: "doc",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{
+					StringData: &schemapb.StringArray{Data: []string{"a", "b"}},
+				},
+			}},
+		},
+		{
+			Type:      schemapb.DataType_Geometry,
+			FieldName: "wkb",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_GeometryData{
+					GeometryData: &schemapb.GeometryArray{Data: [][]byte{{0x01}, {0x02}}},
+				},
+			}},
+		},
+		{
+			Type:      schemapb.DataType_Geometry,
+			FieldName: "wkt",
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_GeometryWktData{
+					GeometryWktData: &schemapb.GeometryWktArray{Data: []string{"POINT (1 1)", "POINT (2 2)"}},
+				},
+			}},
+		},
+	}
+
+	for _, field := range fields {
+		err := reorderFieldData(field, oob)
+		s.Error(err, field.GetFieldName())
+		s.Contains(err.Error(), "out of bounds", field.GetFieldName())
+	}
+}
+
+// Issue #54921: ordering by a sortable field while a nullable TIMESTAMPTZ
+// column is among the output fields must reorder that column with the rows.
+func (s *SearchPipelineSuite) TestOrderByOperatorReturnsTimestamptzField() {
+	result := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
+				},
+			},
+			Scores: []float32{0.9, 0.8, 0.7, 0.6},
+			Topks:  []int64{4},
+			FieldsData: []*schemapb.FieldData{
+				{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "id",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{
+								LongData: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}},
+							},
+						},
+					},
+				},
+				{
+					Type:      schemapb.DataType_Timestamptz,
+					FieldName: "created_at_tz",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							ValidData: []bool{true, false, true, true}, // id 2 is null
+							Data: &schemapb.ScalarField_TimestamptzData{
+								TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1000, 0, 3000, 4000}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	op := &orderByOperator{
+		orderByFields: []OrderByField{
+			{FieldName: "id", Ascending: false},
+		},
+		groupByFieldId: -1,
+	}
+
+	outputs, err := op.run(context.Background(), s.span, result)
+	s.NoError(err)
+	sortedResult := outputs[0].(*milvuspb.SearchResults)
+
+	s.Equal([]int64{4, 3, 2, 1}, sortedResult.Results.Ids.GetIntId().Data)
+	s.Equal([]float32{0.6, 0.7, 0.8, 0.9}, sortedResult.Results.Scores)
+
+	tsField := sortedResult.Results.FieldsData[1]
+	s.Equal([]int64{4000, 3000, 0, 1000}, tsField.GetScalars().GetTimestamptzData().Data)
+	s.Equal([]bool{true, true, false, true}, typeutil.GetFieldDataValidData(tsField))
+}
+
+func (s *SearchPipelineSuite) TestOrderByOperatorSortsByTimestamptz() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "ts", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+	}}
+	for _, tc := range []struct {
+		orderBy       string
+		offset, limit int64
+		want          []int64
+	}{
+		{"ts", 0, 4, []int64{3, 1, 4, 2}},
+		{"ts:desc", 0, 4, []int64{2, 4, 1, 3}},
+		{"ts:desc:nulls_last", 1, 2, []int64{1, 3}},
+	} {
+		s.Run(tc.orderBy, func() {
+			fields, err := parseOrderByFields([]*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: tc.orderBy}}, schema)
+			s.Require().NoError(err)
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids:    makeTestIntIDs([]int64{1, 2, 3, 4}),
+				Scores: []float32{0.9, 0.8, 0.7, 0.6},
+				Topks:  []int64{4},
+				FieldsData: []*schemapb.FieldData{{
+					Type:      schemapb.DataType_Timestamptz,
+					FieldName: "ts",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						// The placeholder of the NULL row falls between the real values.
+						ValidData: []bool{true, false, true, true},
+						Data: &schemapb.ScalarField_TimestamptzData{
+							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{2000, 0, -1000, 2001}},
+						},
+					}},
+				}},
+			}}
+			op := &orderByOperator{orderByFields: fields, groupByFieldId: -1, offset: tc.offset, limit: tc.limit}
+			outputs, err := op.run(context.Background(), s.span, result)
+			s.Require().NoError(err)
+			s.Equal(tc.want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+		})
+	}
+}
+
+// Group-by on a TIMESTAMPTZ field is allowed (checkGroupByFieldType), so the
+// order_by operator must both detect its groups and reorder the group-by column.
+func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByTimestamptz() {
+	result := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}},
+				},
+			},
+			Scores: []float32{0.9, 0.85, 0.8, 0.75, 0.7},
+			Topks:  []int64{5},
+			FieldsData: []*schemapb.FieldData{
+				{
+					Type:      schemapb.DataType_Int64,
+					FieldName: "price",
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{
+								LongData: &schemapb.LongArray{Data: []int64{30, 25, 10, 20, 15}},
+							},
+						},
+					},
+				},
+			},
+			// Group 1000: ids [1,2], prices [30,25]
+			// Group 2000: ids [3], price [10]
+			// Group 3000: ids [4,5], prices [20,15]
+			GroupByFieldValues: []*schemapb.FieldData{{
+				Type: schemapb.DataType_Timestamptz,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_TimestamptzData{
+							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1000, 1000, 2000, 3000, 3000}},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	op := &orderByOperator{
+		orderByFields: []OrderByField{
+			{FieldName: "price", Ascending: true},
+		},
+		groupByFieldId: 100,
+		groupSize:      2,
+	}
+
+	outputs, err := op.run(context.Background(), s.span, result)
+	s.NoError(err)
+	sortedResult := outputs[0].(*milvuspb.SearchResults)
+
+	// Groups sorted by their first row's price: 2000 (10) -> 3000 (20) -> 1000 (30).
+	// Rows of one group stay together; treating every row as its own group
+	// would give [3, 5, 4, 2, 1] instead.
+	s.Equal([]int64{3, 4, 5, 1, 2}, sortedResult.Results.Ids.GetIntId().Data)
+	s.Equal([]int64{2000, 3000, 3000, 1000, 1000},
+		sortedResult.Results.GroupByFieldValues[0].GetScalars().GetTimestamptzData().Data)
+}
+
+func (s *SearchPipelineSuite) TestOrderByOperatorSeparatesNullAndEpochTimestamptzGroups() {
+	ids := []int64{1, 2, 6, 7}
+	result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+		Ids:        makeTestIntIDs(ids),
+		Scores:     []float32{0.9, 0.8, 0.7, 0.6},
+		Topks:      []int64{4},
+		FieldsData: []*schemapb.FieldData{makeTestInt64Field(101, "id", ids)},
+		GroupByFieldValues: []*schemapb.FieldData{{
+			FieldId: 100,
+			Type:    schemapb.DataType_Timestamptz,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				ValidData: []bool{false, false, true, true},
+				Data: &schemapb.ScalarField_TimestamptzData{
+					TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{0, 0, 0, 0}},
+				},
+			}},
+		}},
+	}}
+	op := &orderByOperator{
+		orderByFields:  []OrderByField{{FieldName: "id", Ascending: false}},
+		groupByFieldId: 100,
+		groupSize:      2,
+	}
+	outputs, err := op.run(context.Background(), s.span, result)
+	s.Require().NoError(err)
+	sorted := outputs[0].(*milvuspb.SearchResults).GetResults()
+	// The epoch group sorts before the NULL group. Both keep their hit order.
+	s.Equal([]int64{6, 7, 1, 2}, sorted.GetIds().GetIntId().GetData())
+	s.Require().Len(sorted.GetGroupByFieldValues(), 1)
+	s.Equal([]bool{true, true, false, false}, typeutil.GetFieldDataValidData(sorted.GetGroupByFieldValues()[0]))
 }
 
 // Test reorderFieldData returns error for unhandled data type

@@ -61,7 +61,8 @@ Client SDK
 |----------|-------------|
 | Bool, Int8, Int16, Int32, Int64 | FloatVector, BFloat16Vector, ... |
 | Float, Double | Array, JSON (without path) |
-| String, VarChar | Timestamptz (not yet supported) |
+| String, VarChar | |
+| Timestamptz | |
 
 ## 2. API & Proto
 
@@ -83,7 +84,7 @@ Format: `"field_name:direction"` where direction is `asc` (default) or `desc`. M
 
 - Splits on `:` or space → field name + direction
 - Looks up field_id from collection schema
-- Validates the field type is sortable via `isSortableFieldType`
+- Validates the field type is sortable via `orderby.IsSortableType`, shared with Search
 - Default direction: ascending. Default null ordering follows SQL/PostgreSQL convention: **ASC → NULLS LAST, DESC → NULLS FIRST** (NULL is treated as larger than any non-null value). Users can override with explicit `:nulls_first` or `:nulls_last` suffix (e.g., `"price:desc:nulls_last"`).
 
 ### 3.2 Validation Rules
