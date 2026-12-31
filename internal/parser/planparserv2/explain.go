@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -157,11 +158,11 @@ type PlanExplanation struct {
 	ScoreOption    *ScoreOptionExplanation    `json:"score_option,omitempty"`
 	FunctionChains []FunctionChainExplanation `json:"function_chains,omitempty"`
 	Options        *PlanOptionsExplanation    `json:"options,omitempty"`
-	// UnknownNodeCount counts expression nodes, value kinds, and plan node
-	// kinds this version does not recognize, whether they decode as a Go type
+	// UnknownNodeCount counts expression nodes, value kinds, path selectors, and
+	// plan node kinds this version does not recognize, whether they decode as a Go type
 	// this version has no case for or, when the plan comes from a newer
-	// planpb, as unknown fields on an otherwise empty union. Only those three
-	// unions (Expr, GenericValue, PlanNode) are checked: a field a newer
+	// planpb, as unknown fields on an otherwise empty union. Only these four
+	// unions (Expr, GenericValue, PathStep, PlanNode) are checked: a field a newer
 	// planpb adds to any other plan message, QueryInfo or ColumnInfo for
 	// example, is left out of the explanation without being counted. Zero
 	// means every node of the plan was recognized; it says nothing about such
@@ -180,7 +181,15 @@ type PlanExplanation struct {
 // the plan's own ColumnInfo and are therefore only present on predicate
 // columns; CandidateIndexes is filled from ExplainOptions.FieldIndexes for
 // predicate columns and the vector field.
+// AccessStepRef keeps object keys and array offsets distinct in explanations.
+type AccessStepRef struct {
+	ObjectKey  *string `json:"object_key,omitempty"`
+	ArrayIndex *int64  `json:"array_index,omitempty"`
+	Unknown    string  `json:"unknown,omitempty"`
+}
+
 type FieldRef struct {
+	AccessPath       []AccessStepRef  `json:"access_path,omitempty"`
 	ID               int64            `json:"id"`
 	Name             string           `json:"name,omitempty"`
 	Type             string           `json:"type,omitempty"`
@@ -1040,7 +1049,23 @@ func (e *explainer) column(info *planpb.ColumnInfo) *FieldRef {
 	ref.ClusteringKey = info.GetIsClusteringKey()
 	ref.Nullable = info.GetNullable()
 	ref.ElementLevel = info.GetIsElementLevel()
-	ref.CandidateIndexes = e.candidateIndexes(info.GetFieldId(), info.GetNestedPath())
+	for _, step := range info.GetAccessPath().GetSteps() {
+		switch s := step.GetSelector().(type) {
+		case *planpb.PathStep_ObjectKey:
+			key := s.ObjectKey
+			ref.AccessPath = append(ref.AccessPath, AccessStepRef{ObjectKey: &key})
+		case *planpb.PathStep_ArrayIndex:
+			index := s.ArrayIndex
+			ref.AccessPath = append(ref.AccessPath, AccessStepRef{ArrayIndex: &index})
+		default:
+			e.unknown++
+			detail := emptyOneofDetail(step.ProtoReflect(), "unset path selector")
+			ref.AccessPath = append(ref.AccessPath, AccessStepRef{Unknown: detail})
+		}
+	}
+	if path, safe := planutil.LegacyIndexPath(info); safe {
+		ref.CandidateIndexes = e.candidateIndexes(info.GetFieldId(), path)
+	}
 	return &ref
 }
 
@@ -1243,6 +1268,20 @@ func fieldLabel(f FieldRef) string {
 	// quoted key there), so its subscripts stay bare. A JSON path component is
 	// stored as a string whether it was written [0] or ["0"], and segcore reads
 	// both the same way, so JSON components are always quoted.
+	if len(f.AccessPath) > 0 {
+		for _, step := range f.AccessPath {
+			if step.Unknown != "" {
+				label += "[<unknown: " + step.Unknown + ">]"
+			}
+			if step.ObjectKey != nil {
+				label += "[" + strconv.Quote(*step.ObjectKey) + "]"
+			}
+			if step.ArrayIndex != nil {
+				label += "[" + strconv.FormatInt(*step.ArrayIndex, 10) + "]"
+			}
+		}
+		return label
+	}
 	isArray := f.Type == schemapb.DataType_Array.String()
 	for _, key := range f.NestedPath {
 		if _, err := strconv.ParseInt(key, 10, 64); !isArray || err != nil {

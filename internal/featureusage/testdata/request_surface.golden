@@ -961,6 +961,7 @@ field	milvus.proto.msg.MsgPosition.channel_name
 field	milvus.proto.msg.MsgPosition.msgGroup
 field	milvus.proto.msg.MsgPosition.msgID
 field	milvus.proto.msg.MsgPosition.timestamp
+field	milvus.proto.plan.AccessPath.steps
 field	milvus.proto.plan.Aggregate.field_id
 field	milvus.proto.plan.Aggregate.input_type
 field	milvus.proto.plan.Aggregate.merge_rule
@@ -1003,6 +1004,7 @@ field	milvus.proto.plan.CalcDistanceSpec.vector_field_id
 field	milvus.proto.plan.CallExpr.function_name
 field	milvus.proto.plan.CallExpr.function_parameters
 field	milvus.proto.plan.ColumnExpr.info
+field	milvus.proto.plan.ColumnInfo.access_path
 field	milvus.proto.plan.ColumnInfo.data_type
 field	milvus.proto.plan.ColumnInfo.element_type
 field	milvus.proto.plan.ColumnInfo.field_id
@@ -1074,6 +1076,8 @@ field	milvus.proto.plan.NullExpr.op
 field	milvus.proto.plan.OrderByField.ascending
 field	milvus.proto.plan.OrderByField.field_id
 field	milvus.proto.plan.OrderByField.nulls_first
+field	milvus.proto.plan.PathStep.array_index
+field	milvus.proto.plan.PathStep.object_key
 field	milvus.proto.plan.PercentileScan.buckets
 field	milvus.proto.plan.PercentileScan.targets
 field	milvus.proto.plan.PercentileTarget.collect_after

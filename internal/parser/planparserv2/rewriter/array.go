@@ -3,6 +3,7 @@ package rewriter
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 // normalizeEmptyArrayComparisons lowers whole ARRAY == [] and ARRAY != [] to
@@ -55,7 +56,7 @@ func normalizeEmptyArrayUnaryRange(original *planpb.Expr, unaryRange *planpb.Una
 	}
 	columnInfo := unaryRange.GetColumnInfo()
 	if columnInfo.GetDataType() != schemapb.DataType_Array ||
-		len(columnInfo.GetNestedPath()) != 0 || columnInfo.GetIsElementLevel() {
+		planutil.HasNestedAccess(columnInfo) || columnInfo.GetIsElementLevel() {
 		return original
 	}
 	if unaryRange.GetOp() != planpb.OpType_Equal && unaryRange.GetOp() != planpb.OpType_NotEqual {

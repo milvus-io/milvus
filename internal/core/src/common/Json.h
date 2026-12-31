@@ -27,6 +27,7 @@
 #include <string_view>
 
 #include "common/EasyAssert.h"
+#include "common/JsonPath.h"
 #include "simdjson.h"
 #include "fmt/core.h"
 #include "simdjson/common_defs.h"
@@ -293,6 +294,84 @@ class Json {
             return res.error() == simdjson::SUCCESS &&
                    !isObjectEmpty(res.value());
         }
+    }
+
+    // Resolve every typed step against its required container. No implicit
+    // object-key/array-offset coercion is allowed. The caller must keep the
+    // document alive until it has consumed the returned ondemand value/array.
+    static value_result<simdjson::ondemand::value>
+    at_path(value_result<document>& document, const JsonPath& path) {
+        if (!path.IsTyped()) {
+            return document.at_pointer(path.StoragePointer());
+        }
+        const auto& steps = path.TypedSteps();
+        AssertInfo(!steps.empty(), "typed JSON path must not be empty");
+        auto select = [](auto&& parent, const JsonPath::Step& step)
+            -> value_result<simdjson::ondemand::value> {
+            if (const auto* key = std::get_if<std::string>(&step)) {
+                // Keep ondemand's existing raw-key matching, as used by
+                // legacy at_pointer and projected JSON index construction.
+                return parent.get_object().find_field_unordered(*key);
+            }
+            return parent.get_array().at(std::get<int64_t>(step));
+        };
+        auto value = select(document, steps.front());
+        for (size_t i = 1; i < steps.size(); ++i) {
+            if (value.error()) {
+                return value.error();
+            }
+            value = select(value, steps[i]);
+        }
+        return value;
+    }
+
+    template <typename T>
+    value_result<T>
+    at(const JsonPath& path) const {
+        if (!path.IsTyped()) {
+            return at<T>(path.StoragePointer());
+        }
+        auto document = doc();
+        return at_path(document, path).template get<T>();
+    }
+
+    value_result<simdjson::ondemand::number>
+    at_numeric(const JsonPath& path) const {
+        if (!path.IsTyped()) {
+            return at_numeric(path.StoragePointer());
+        }
+        auto document = doc();
+        return at_path(document, path).get_number();
+    }
+
+    bool
+    exist(const JsonPath& path) const {
+        if (!path.IsTyped()) {
+            return exist(path.StoragePointer());
+        }
+        auto document = doc();
+        auto value = at_path(document, path);
+        return !value.error() && !isObjectEmpty(value.value());
+    }
+
+    value_result<simdjson::dom::array>
+    array_at(const JsonPath& path) const {
+        if (!path.IsTyped()) {
+            return array_at(path.StoragePointer());
+        }
+        auto value = dom_doc();
+        for (const auto& step : path.TypedSteps()) {
+            if (value.error()) {
+                return value.error();
+            }
+            if (const auto* key = std::get_if<std::string>(&step)) {
+                // DOM-based operators retain DOM's existing key matching.
+                value = value[*key];
+            } else {
+                value = value.at(std::get<int64_t>(step));
+            }
+        }
+        return value.get_array();
     }
 
     // construct JSON pointer with provided path

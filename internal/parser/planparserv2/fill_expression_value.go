@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/roaringfilter"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/valueset"
@@ -140,6 +141,15 @@ func (c *fillExpressionContext) membershipFieldName(columnInfo *planpb.ColumnInf
 	if c != nil && c.schema != nil {
 		if field, err := c.schema.GetFieldFromID(columnInfo.GetFieldId()); err == nil {
 			name := field.GetName()
+			if path := columnInfo.GetAccessPath(); path != nil {
+				if field.GetIsDynamic() && len(path.GetSteps()) != 0 {
+					if key, ok := path.Steps[0].GetSelector().(*planpb.PathStep_ObjectKey); ok {
+						suffix := &planpb.ColumnInfo{AccessPath: &planpb.AccessPath{Steps: path.Steps[1:]}}
+						return key.ObjectKey + planutil.PathSuffix(suffix)
+					}
+				}
+				return name + planutil.PathSuffix(columnInfo)
+			}
 			nestedPath := columnInfo.GetNestedPath()
 			if field.GetIsDynamic() && len(nestedPath) != 0 {
 				// An implicit dynamic key is represented by the $meta field ID
@@ -390,7 +400,7 @@ func FillTermExpressionValue(expr *planpb.TermExpr, templateValues map[string]*p
 	dataType := expr.GetColumnInfo().GetDataType()
 	if typeutil.IsArrayType(dataType) {
 		// Use element type if accessing array element
-		if len(expr.GetColumnInfo().GetNestedPath()) != 0 || expr.GetColumnInfo().GetIsElementLevel() {
+		if planutil.HasNestedAccess(expr.GetColumnInfo()) || expr.GetColumnInfo().GetIsElementLevel() {
 			dataType = expr.GetColumnInfo().GetElementType()
 		}
 	}
@@ -460,7 +470,7 @@ func FillUnaryRangeExpressionValue(expr *planpb.UnaryRangeExpr, templateValues m
 	dataType := expr.GetColumnInfo().GetDataType()
 	if typeutil.IsArrayType(dataType) {
 		// Use element type if accessing array element
-		if len(expr.GetColumnInfo().GetNestedPath()) != 0 || expr.GetColumnInfo().GetIsElementLevel() {
+		if planutil.HasNestedAccess(expr.GetColumnInfo()) || expr.GetColumnInfo().GetIsElementLevel() {
 			dataType = expr.GetColumnInfo().GetElementType()
 		}
 	}
@@ -501,7 +511,7 @@ func FillBinaryRangeExpressionValue(expr *planpb.BinaryRangeExpr, templateValues
 	var ok bool
 	dataType := expr.GetColumnInfo().GetDataType()
 	// Use element type if accessing array element
-	if typeutil.IsArrayType(dataType) && (len(expr.GetColumnInfo().GetNestedPath()) != 0 || expr.GetColumnInfo().GetIsElementLevel()) {
+	if typeutil.IsArrayType(dataType) && (planutil.HasNestedAccess(expr.GetColumnInfo()) || expr.GetColumnInfo().GetIsElementLevel()) {
 		dataType = expr.GetColumnInfo().GetElementType()
 	}
 	lowerValue := expr.GetLowerValue()

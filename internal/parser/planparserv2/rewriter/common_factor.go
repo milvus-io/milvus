@@ -6,6 +6,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 // Budgets for common-factor extraction. An OR or AND chain that exceeds any of
@@ -417,7 +418,7 @@ func isCommonFactorOp(op planpb.OpType) bool {
 
 // isCommonFactorColumn accepts ordinary top-level scalar fields only.
 func isCommonFactorColumn(col *planpb.ColumnInfo) bool {
-	if col == nil || len(col.GetNestedPath()) > 0 || col.GetIsElementLevel() {
+	if col == nil || planutil.HasNestedAccess(col) || col.GetIsElementLevel() {
 		return false
 	}
 	switch col.GetDataType() {

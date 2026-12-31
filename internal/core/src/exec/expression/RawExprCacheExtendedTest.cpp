@@ -40,6 +40,7 @@
 #include "exec/expression/JsonContainsExpr.h"
 #include "exec/expression/RawExprCacheAdapter.h"
 #include "exec/expression/TimestamptzArithCompareExpr.h"
+#include "exec/expression/UnaryExpr.h"
 #include "segcore/SegmentGrowing.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
@@ -604,6 +605,39 @@ TEST_P(RawExprCacheExtendedTest, SignaturesAndNotPreserveIndependentResults) {
             }
         }
         EXPECT_EQ(manager.GetEntryCount(), entries);
+    }
+}
+
+TEST_P(RawExprCacheExtendedTest, TypedJsonPathsAreIsolatedInBothCacheBackends) {
+    auto& manager = ExprResCacheManager::Instance();
+    expr::ColumnInfo legacy(json_, DataType::JSON, {"items", "0"}, true);
+    expr::ColumnInfo key(json_, DataType::JSON, {}, true);
+    key.access_path_ = JsonPath::Steps{std::string("items"), std::string("0")};
+    expr::ColumnInfo index(json_, DataType::JSON, {}, true);
+    index.access_path_ = JsonPath::Steps{std::string("items"), int64_t{0}};
+    const auto make = [&](const expr::ColumnInfo& column) {
+        return std::make_shared<expr::UnaryRangeFilterExpr>(
+            column, proto::plan::OpType::Equal, IntValue(1));
+    };
+    auto legacy_expr = make(legacy), key_expr = make(key),
+         index_expr = make(index);
+    EXPECT_NE(legacy_expr->CacheSignature(), key_expr->CacheSignature());
+    EXPECT_NE(legacy_expr->CacheSignature(), index_expr->CacheSignature());
+    EXPECT_NE(key_expr->CacheSignature(), index_expr->CacheSignature());
+    std::vector<PredicateCase> cases{
+        {"legacy", legacy_expr, 0x41, 0x63},
+        {"typed_key", key_expr, 0, 0},
+        {"typed_index", index_expr, 0x41, 0x63},
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& c : cases) {
+            SCOPED_TRACE(c.name);
+            auto compiled =
+                CompileExpressions({c.logical}, exec_.get(), {}, false);
+            EvalCtx context(exec_.get());
+            Check(ReadAll(compiled[0], context), c);
+        }
+        EXPECT_EQ(manager.GetEntryCount(), 3u);
     }
 }
 

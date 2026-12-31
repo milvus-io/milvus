@@ -134,6 +134,7 @@ struct ColumnInfo {
     std::vector<std::string> nested_path_;
     bool nullable_;
     bool element_level_;
+    std::optional<JsonPath::Steps> access_path_;
 
     ColumnInfo(const proto::plan::ColumnInfo& column_info)
         : field_id_(column_info.field_id()),
@@ -143,6 +144,45 @@ struct ColumnInfo {
                        column_info.nested_path().end()),
           nullable_(column_info.nullable()),
           element_level_(column_info.is_element_level()) {
+        if (column_info.has_access_path()) {
+            if (data_type_ != DataType::JSON || element_level_) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "typed access_path requires a JSON column outside "
+                          "element scope");
+            }
+            if (!nested_path_.empty()) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "access_path and nested_path cannot both be set");
+            }
+            if (column_info.access_path().steps_size() == 0) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "typed access_path must not be empty");
+            }
+            access_path_.emplace();
+            for (const auto& step : column_info.access_path().steps()) {
+                switch (step.selector_case()) {
+                    case proto::plan::PathStep::kObjectKey:
+                        access_path_->emplace_back(step.object_key());
+                        break;
+                    case proto::plan::PathStep::kArrayIndex:
+                        if (step.array_index() < 0) {
+                            ThrowInfo(ErrorCode::ExprInvalid,
+                                      "typed array index must be nonnegative");
+                        }
+                        access_path_->emplace_back(step.array_index());
+                        break;
+                    default:
+                        ThrowInfo(NotImplemented,
+                                  "unsupported typed JSON path selector");
+                }
+            }
+        }
+    }
+
+    milvus::JsonPath
+    GetJsonPath() const {
+        return access_path_ ? milvus::JsonPath(*access_path_)
+                            : milvus::JsonPath(nested_path_);
     }
 
     ColumnInfo(FieldId field_id,
@@ -171,30 +211,20 @@ struct ColumnInfo {
     }
 
     bool
-    operator==(const ColumnInfo& other) {
-        if (field_id_ != other.field_id_) {
-            return false;
-        }
-
-        if (data_type_ != other.data_type_) {
-            return false;
-        }
-
-        if (element_type_ != other.element_type_) {
-            return false;
-        }
-
-        if (element_level_ != other.element_level_) {
-            return false;
-        }
-
-        for (int i = 0; i < nested_path_.size(); ++i) {
-            if (nested_path_[i] != other.nested_path_[i]) {
-                return false;
-            }
-        }
-
-        return true;
+    operator==(const ColumnInfo& other) const {
+        return std::tie(field_id_,
+                        data_type_,
+                        element_type_,
+                        nested_path_,
+                        nullable_,
+                        element_level_,
+                        access_path_) == std::tie(other.field_id_,
+                                                  other.data_type_,
+                                                  other.element_type_,
+                                                  other.nested_path_,
+                                                  other.nullable_,
+                                                  other.element_level_,
+                                                  other.access_path_);
     }
 
     bool
@@ -204,24 +234,27 @@ struct ColumnInfo {
                         element_type_,
                         nested_path_,
                         nullable_,
-                        element_level_) < std::tie(other.field_id_,
-                                                   other.data_type_,
-                                                   other.element_type_,
-                                                   other.nested_path_,
-                                                   other.nullable_,
-                                                   other.element_level_);
+                        element_level_,
+                        access_path_) < std::tie(other.field_id_,
+                                                 other.data_type_,
+                                                 other.element_type_,
+                                                 other.nested_path_,
+                                                 other.nullable_,
+                                                 other.element_level_,
+                                                 other.access_path_);
     }
 
     std::string
     ToString() const {
         return fmt::format(
             "[FieldId:{}, data_type:{}, element_type:{}, nested_path:{}, "
-            "element_level:{}]",
+            "element_level:{}, nullable:{}]",
             std::to_string(field_id_.get()),
             data_type_,
             element_type_,
-            milvus::Json::pointer(nested_path_),
-            element_level_);
+            GetJsonPath().Identity(),
+            element_level_,
+            nullable_);
     }
 };
 

@@ -38,7 +38,7 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
                       op_ctx,
                       segment,
                       expr->column_.field_id_,
-                      expr->column_.nested_path_,
+                      expr->column_.GetJsonPath(),
                       DataType::TIMESTAMPTZ,
                       active_count,
                       batch_size,

@@ -150,10 +150,11 @@ struct BinaryRangeElementFuncForJson {
     using GetType = std::conditional_t<std::is_same_v<ValueType, std::string>,
                                        std::string_view,
                                        ValueType>;
+    template <typename Path>
     void
     operator()(const ValueType& val1,
                const ValueType& val2,
-               const std::string& pointer,
+               const Path& pointer,
                const milvus::Json* src,
                ValidityView valid_data,
                size_t n,
@@ -271,7 +272,7 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
                       op_ctx,
                       segment,
                       expr->column_.field_id_,
-                      expr->column_.nested_path_,
+                      expr->column_.GetJsonPath(),
                       FromValCase(expr->lower_val_.val_case()),
                       active_count,
                       batch_size,

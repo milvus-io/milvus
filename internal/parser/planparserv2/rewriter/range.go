@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 type bound struct {
@@ -51,7 +52,7 @@ func resolveEffectiveType(col *planpb.ColumnInfo) (schemapb.DataType, bool) {
 	}
 	// JSON fields with nested paths are eligible; the effective type will be
 	// determined from the literal value in the comparison.
-	if dt == schemapb.DataType_JSON && len(col.GetNestedPath()) > 0 {
+	if dt == schemapb.DataType_JSON && planutil.HasNestedAccess(col) {
 		// Return a placeholder type; actual type checking happens in resolveJSONEffectiveType
 		return schemapb.DataType_JSON, true
 	}

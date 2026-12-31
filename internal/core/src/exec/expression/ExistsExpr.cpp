@@ -94,7 +94,7 @@ PhyExistsFilterExpr::DetermineExecPath() {
     // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
     // index serves this path; see SegmentExpr::FallbackToJsonStatsIfEligible().
     auto req = GetIndexRequirement();
-    const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    const auto pointer = json_path_.StoragePointer();
     SelectAndCreateIndexReader(*req, [&]() {
         return json_reader_ != nullptr &&
                !json_reader_->CastTypesOf(pointer).empty();
@@ -148,8 +148,7 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
             [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
-                auto pointer =
-                    milvus::Json::pointer(expr_->column_.nested_path_);
+                auto pointer = json_path_.StoragePointer();
                 AssertInfo(json_reader_ != nullptr,
                            "Cannot find json index with path: " + pointer);
                 TargetBitmap res = json_reader_->Exists(pointer);
@@ -196,7 +195,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     int processed_cursor = 0;
     auto execute_sub_batch =
         [&bitmap_input, &
@@ -207,7 +206,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer) {
+            const milvus::JsonPath& pointer) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
         if (data == nullptr) {
@@ -260,7 +259,7 @@ PhyExistsFilterExpr::RecheckLegacyJsonStatsExists(TargetBitmapView result) {
     constexpr size_t kRecheckBatchSize = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
     OffsetVector offsets;
     offsets.reserve(kRecheckBatchSize);
-    const auto pointer = milvus::Json::pointer(nested_path_);
+    const auto pointer = json_path_;
     auto evaluate = [&]<FilterType filter_type = FilterType::sequential>(
         const milvus::Json* data,
         ValidityView valid,

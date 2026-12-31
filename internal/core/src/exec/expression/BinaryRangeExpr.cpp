@@ -229,7 +229,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
                                        TargetBitmap(real_batch_size, true));
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     auto lower_bound = expr_->lower_val_;
     auto upper_bound = expr_->upper_val_;
     const auto lower_inclusive = expr_->lower_inclusive_;
@@ -648,7 +648,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
     }
     const ValueType& val1 = lower_arg_.GetValue<ValueType>();
     const ValueType& val2 = upper_arg_.GetValue<ValueType>();
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
 
     size_t processed_cursor = 0;
     auto execute_sub_batch =

@@ -670,7 +670,7 @@ class SegmentExpr : public Expr {
                 milvus::OpContext* op_ctx,
                 const segcore::SegmentInternalInterface* segment,
                 const FieldId field_id,
-                const std::vector<std::string>& nested_path,
+                const milvus::JsonPath& json_path,
                 const DataType value_type,
                 int64_t active_count,
                 int64_t batch_size,
@@ -684,7 +684,8 @@ class SegmentExpr : public Expr {
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
           snapshot_(snapshot),
           field_id_(field_id),
-          nested_path_(nested_path),
+          nested_path_(json_path.Tokens()),
+          json_path_(json_path),
           value_type_(value_type),
           allow_any_json_cast_type_(allow_any_json_cast_type),
           active_count_(active_count),
@@ -3256,6 +3257,10 @@ class SegmentExpr : public Expr {
     bool
     SelectAndCreateIndexReader(const ExprIndexRequirement& base_req,
                                Validator&& post_pin_validator) {
+        if (!json_path_.CanUseLegacyIndex()) {
+            exec_path_ = ExprExecPath::RawData;
+            return false;
+        }
         const segcore::CapabilityResolveOption resolve_option{
             .json_path =
                 base_req.is_json_field
@@ -3385,8 +3390,11 @@ class SegmentExpr : public Expr {
     // All conditions are available before execution path determination.
     bool
     CanUseJsonStatsAtInit() const {
-        return plan_options_.expr_use_json_stats && HasJsonStats(field_id_) &&
-               !nested_path_.empty() && !PathContainsInteger(nested_path_);
+        // Typed stats require separate suffix traversal and an audit of key
+        // matching, numeric precision and historical format capabilities.
+        return !json_path_.IsTyped() && plan_options_.expr_use_json_stats &&
+               HasJsonStats(field_id_) && !nested_path_.empty() &&
+               !PathContainsInteger(nested_path_);
     }
 
     // Whether Eval() implements ExprExecPath::JsonStats for this expression.
@@ -3559,6 +3567,11 @@ class SegmentExpr : public Expr {
     // resolving lazy metadata. JSON indexes must cover this expression's path.
     bool
     HasIndexForThisPath() const {
+        // An incompatible legacy index is not an eligible index declined by
+        // the selector; do not report it as FilterIndexDeclined.
+        if (field_type_ == DataType::JSON && !json_path_.CanUseLegacyIndex()) {
+            return false;
+        }
         const auto registrations =
             snapshot_ ? snapshot_->IndexRegistrations(field_id_)
                       : segment_->IndexRegistrations(field_id_);
@@ -3860,6 +3873,7 @@ class SegmentExpr : public Expr {
     int64_t batch_size_;
 
     std::vector<std::string> nested_path_;
+    milvus::JsonPath json_path_;
     DataType field_type_;
     DataType value_type_;
     bool allow_any_json_cast_type_{false};

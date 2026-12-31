@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 type ShowExprVisitor struct{}
@@ -17,6 +18,7 @@ func extractColumnInfo(info *planpb.ColumnInfo) interface{} {
 	js["auto_id"] = info.GetIsAutoID()
 	js["is_pk"] = info.GetIsPrimaryKey()
 	js["nullable"] = info.GetNullable()
+	js["path_identity"] = planutil.ColumnPathKey(info)
 	return js
 }
 
