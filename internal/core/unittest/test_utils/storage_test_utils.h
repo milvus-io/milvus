@@ -239,11 +239,14 @@ CreateSealedWithFieldDataLoaded(milvus::SchemaPtr schema,
 // Build a sealed segment whose data spans two chunks: one binlog per input
 // dataset, both datasets must share the same schema. Useful for exercising
 // per-chunk reads (chunk boundaries, validity) that a single-chunk sealed
-// segment cannot cover.
+// segment cannot cover. Chunks are read from the binlogs lazily, so segments
+// that are alive at the same time need distinct `segment_id`s: binlogs written
+// later under the same id replace the data of the earlier segment.
 inline std::unique_ptr<milvus::segcore::SegmentSealed>
 CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
                      const GeneratedData& first,
-                     const GeneratedData& second) {
+                     const GeneratedData& second,
+                     int64_t segment_id = kSegmentID) {
     std::unordered_map<int64_t, std::vector<FieldDataPtr>> field_chunks;
 
     auto append_dataset = [&](const GeneratedData& dataset) {
@@ -277,7 +280,7 @@ CreateTwoChunkSealed(const milvus::SchemaPtr& schema,
     for (auto& [field_id, chunks] : field_chunks) {
         auto field_load_info = PrepareSingleFieldInsertBinlog(kCollectionID,
                                                               kPartitionID,
-                                                              kSegmentID,
+                                                              segment_id,
                                                               field_id,
                                                               std::move(chunks),
                                                               cm);
