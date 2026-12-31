@@ -374,6 +374,8 @@ class QueryContext : public Context {
     }
 
     std::shared_ptr<OffsetPredicate> offset_predicate;
+    bool has_scalar_filter = false;
+    bool in_filter_fallback = false;
 
     // Exprs own mutable cursors. Each ANN task gets its own context but reads
     // the same leased segment and logical schema as the originating request.

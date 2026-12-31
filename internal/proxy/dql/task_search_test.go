@@ -5301,6 +5301,57 @@ func (s *MaterializedViewTestSuite) TestMvEnabledWithIsolationRejectsIterativeFi
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestMvEnabledNonIsolationSetsInvolvedOnlyWhenPredicateReferencesPartitionKey() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	schemaInfo := mustNewSchemaInfo(schema)
+	s.collectionInfo.Schema = schemaInfo
+	s.collectionInfo.PartitionKeyIsolation = false
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	for _, tc := range []struct {
+		name           string
+		dsl            string
+		hint           string
+		expectInvolved bool
+	}{
+		{name: "empty_dsl", dsl: "", expectInvolved: false},
+		{name: "non_partition_key_range", dsl: testInt64Field + " > 1", expectInvolved: false},
+		{name: "non_partition_key_in_with_in_filter_hint", dsl: testInt64Field + " in [1, 2, 3]", hint: "in_filter", expectInvolved: false},
+		{name: "partition_key_eq", dsl: testVarCharField + " == \"a\"", expectInvolved: true},
+		{name: "partition_key_and_other", dsl: testVarCharField + " == \"a\" && " + testInt64Field + " > 1", expectInvolved: true},
+		{name: "partition_key_in", dsl: testVarCharField + " in [\"a\", \"b\"]", expectInvolved: true},
+	} {
+		s.Run(tc.name, func() {
+			task := s.getSearchTask()
+			task.enableMaterializedView = true
+			task.request.Dsl = tc.dsl
+			if tc.hint != "" {
+				task.request.SearchParams = append(task.request.SearchParams, &commonpb.KeyValuePair{
+					Key:   common.HintsKey,
+					Value: tc.hint,
+				})
+			}
+			s.NoError(task.PreExecute(s.ctx))
+			s.Require().Len(task.queryInfos, 1)
+			s.Equal(tc.expectInvolved, task.queryInfos[0].GetMaterializedViewInvolved())
+			s.Equal(tc.hint, task.queryInfos[0].GetHints())
+		})
+	}
+
+	// HybridSearch: sub-request 0 references partition key, sub-request 1 filters only on non-partition-key column.
+	hybridTask := s.getHybridSearchTask("")
+	hybridTask.enableMaterializedView = true
+	hybridTask.request.SubReqs[0].Dsl = testVarCharField + " == \"a\" && " + testInt64Field + " > 1"
+	hybridTask.request.SubReqs[1].Dsl = testInt64Field + " > 1"
+	s.NoError(hybridTask.PreExecute(s.ctx))
+	s.Require().Len(hybridTask.queryInfos, 2)
+	s.True(hybridTask.queryInfos[0].GetMaterializedViewInvolved())
+	s.Empty(hybridTask.queryInfos[0].GetHints())
+	s.False(hybridTask.queryInfos[1].GetMaterializedViewInvolved())
+	s.Empty(hybridTask.queryInfos[1].GetHints())
+}
+
 func TestMaterializedView(t *testing.T) {
 	suite.Run(t, new(MaterializedViewTestSuite))
 }

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,11 +30,17 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/Vector.h"
+#include "exec/Driver.h"
 #include "exec/Task.h"
+#include "exec/expression/OffsetPredicate.h"
 #include "exec/operator/FilterBitsNode.h"
+#include "knowhere/comp/index_param.h"
+#include "monitor/Monitor.h"
 #include "opentelemetry/sdk/trace/tracer_provider.h"
 #include "opentelemetry/trace/provider.h"
 #include "plan/PlanNode.h"
+#include "query/PlanImpl.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
@@ -421,6 +428,231 @@ TEST_F(FilterBitsTraceTest, DisabledTracingPreservesResultsWithoutSpans) {
     const auto trace = Run(PartialTracePredicate,
                            {false, true, true, false, true, false, true, true});
     EXPECT_EQ(trace.find("PhyFilterBitsNode::Execute"), std::string::npos);
+}
+
+class InFilterTraceTestSegment : public segcore::ChunkedSegmentSealedImpl {
+ public:
+    InFilterTraceTestSegment(SchemaPtr schema, int64_t segment_id)
+        : ChunkedSegmentSealedImpl(schema,
+                                   empty_index_meta,
+                                   segcore::SegcoreConfig::default_config(),
+                                   segment_id) {
+    }
+
+    void
+    vector_search(SearchInfo& search_info,
+                  const void*,
+                  const size_t*,
+                  int64_t query_count,
+                  Timestamp,
+                  const BitsetView& bitset,
+                  milvus::OpContext*,
+                  SearchResult& output) const override {
+        saw_in_filter_bitset_ = !bitset.is_bitmap();
+        output.total_nq_ = query_count;
+        output.unity_topK_ = search_info.topk_;
+        output.seg_offsets_.assign(query_count * search_info.topk_, 0);
+        output.distances_.assign(query_count * search_info.topk_, 0.0f);
+    }
+
+    void
+    prefetch_vector(milvus::OpContext*, FieldId) const override {
+        if (fail_prefetch_) {
+            throw std::runtime_error("simulated vector prefetch failure");
+        }
+    }
+
+    mutable bool saw_in_filter_bitset_{false};
+    mutable bool fail_prefetch_{false};
+};
+
+class VectorSearchTraceTest : public testing::Test {
+ protected:
+    static constexpr int kDim = 16;
+    static constexpr int64_t kRows = 8;
+    static constexpr int64_t kTopK = 4;
+    static constexpr int64_t kSegmentId = 424242;
+
+    void
+    SetUp() override {
+        previous_provider_ =
+            opentelemetry::trace::Provider::GetTracerProvider();
+        previous_root_ = tracer::GetRootSpan();
+        previous_enabled_ = tracer::IsTraceEnabled();
+        previous_cache_enabled_ = ExprResCacheManager::IsEnabled();
+        tracer::SetRootSpan(nullptr);
+        tracer::TraceConfig config{};
+        config.exporter = "stdout";
+        config.sampleFraction = 1.0;
+        tracer::initTelemetry(config);
+        ExprResCacheManager::SetEnabled(false);
+        ExprResCacheManager::Instance().Clear();
+
+        auto schema = std::make_shared<Schema>();
+        auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+        vec_fid_ = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, kDim, knowhere::metric::L2);
+        schema->set_primary_field_id(pk_fid);
+        const auto data = segcore::DataGen(schema, kRows);
+        segment_ =
+            std::make_unique<InFilterTraceTestSegment>(schema, kSegmentId);
+        LoadGeneratedDataIntoSegment(data, segment_.get());
+    }
+
+    void
+    TearDown() override {
+        ExprResCacheManager::Instance().Clear();
+        ExprResCacheManager::SetEnabled(previous_cache_enabled_);
+        tracer::TraceConfig config{};
+        config.exporter = previous_enabled_ ? "stdout" : "noop";
+        tracer::initTelemetry(config);
+        opentelemetry::trace::Provider::SetTracerProvider(previous_provider_);
+        tracer::SetRootSpan(previous_root_);
+    }
+
+    std::string
+    RunSearchPipeline(expression::FilterFunctionPtr function,
+                      bool simulate_in_filter_admitted,
+                      bool request_in_filter = false,
+                      bool fail_vector_prefetch = false) {
+        expr::TypedExprPtr predicate = nullptr;
+        std::vector<plan::PlanNodePtr> mvcc_sources;
+        if (function != nullptr) {
+            predicate = std::make_shared<expr::CallExpr>(
+                "vector_search_trace_filter",
+                std::vector<expr::TypedExprPtr>{},
+                function);
+            mvcc_sources.push_back(std::make_shared<plan::FilterBitsNode>(
+                "filter", predicate, std::vector<plan::PlanNodePtr>{}));
+        }
+        auto mvcc =
+            std::make_shared<plan::MvccNode>("mvcc", std::move(mvcc_sources));
+        auto search_node = std::make_shared<plan::VectorSearchNode>(
+            "vector_search", std::vector<plan::PlanNodePtr>{mvcc});
+
+        query::PlaceholderGroup ph_group;
+        query::Placeholder ph;
+        ph.tag_ = "$0";
+        ph.num_of_queries_ = 1;
+        ph.blob_.resize(kDim * sizeof(float), 0);
+        ph_group.emplace_back(std::move(ph));
+
+        SearchInfo search_info;
+        search_info.field_id_ = vec_fid_;
+        search_info.metric_type_ = knowhere::metric::L2;
+        search_info.topk_ = kTopK;
+        search_info.round_decimal_ = -1;
+        search_info.in_filter_execution =
+            (function != nullptr) &&
+            (simulate_in_filter_admitted || request_in_filter);
+
+        auto context = std::make_shared<QueryContext>(
+            "vector-search-trace", segment_.get(), kRows, MAX_TIMESTAMP);
+        context->set_read_snapshot(segment_->CaptureReadSnapshot());
+        context->set_search_info(search_info);
+        context->set_placeholder_group(&ph_group);
+        if (simulate_in_filter_admitted && predicate != nullptr) {
+            context->has_scalar_filter = true;
+            context->offset_predicate =
+                std::make_shared<OffsetPredicate>(predicate, context.get());
+        }
+
+        const bool prev_prefetch = ENABLE_DRIVER_PREFETCH.load();
+        auto restore_prefetch = folly::makeGuard([&]() {
+            ENABLE_DRIVER_PREFETCH.store(prev_prefetch);
+            segment_->fail_prefetch_ = false;
+        });
+        if (fail_vector_prefetch) {
+            ENABLE_DRIVER_PREFETCH.store(true);
+            segment_->fail_prefetch_ = true;
+        }
+
+        auto task = Task::Create(
+            "vector-search-trace", plan::PlanFragment(search_node), 0, context);
+
+        testing::internal::CaptureStdout();
+        auto restore_stdout =
+            folly::makeGuard([] { testing::internal::GetCapturedStdout(); });
+        if (fail_vector_prefetch) {
+            EXPECT_THROW(
+                {
+                    while (task->Next() != nullptr) {
+                    }
+                },
+                std::runtime_error);
+        } else {
+            while (task->Next() != nullptr) {
+            }
+        }
+        if (simulate_in_filter_admitted && predicate != nullptr) {
+            EXPECT_FALSE(context->in_filter_fallback);
+        }
+        auto provider = opentelemetry::trace::Provider::GetTracerProvider();
+        if (auto* sdk =
+                dynamic_cast<opentelemetry::sdk::trace::TracerProvider*>(
+                    provider.get())) {
+            EXPECT_TRUE(sdk->ForceFlush());
+        }
+        auto text = testing::internal::GetCapturedStdout();
+        restore_stdout.dismiss();
+        text.erase(
+            std::remove_if(text.begin(),
+                           text.end(),
+                           [](unsigned char c) { return std::isspace(c); }),
+            text.end());
+        return text;
+    }
+
+    FieldId vec_fid_;
+    std::unique_ptr<InFilterTraceTestSegment> segment_;
+    opentelemetry::nostd::shared_ptr<opentelemetry::trace::TracerProvider>
+        previous_provider_;
+    std::shared_ptr<tracer::trace::Span> previous_root_;
+    bool previous_enabled_;
+    bool previous_cache_enabled_;
+};
+
+TEST_F(VectorSearchTraceTest,
+       EmitsSegmentIdAndStrategyAcrossInFilterFallbackEmptyAndPrefetchFailure) {
+    const auto seg_tag = "segment_id:" + std::to_string(kSegmentId);
+
+    const auto in_trace = RunSearchPipeline(PartialTracePredicate, true);
+    EXPECT_TRUE(segment_->saw_in_filter_bitset_);
+    EXPECT_EQ(in_trace.find("PhyFilterBitsNode::Execute"), std::string::npos);
+    EXPECT_NE(in_trace.find("PhyVectorSearchNode::Execute"), std::string::npos);
+    EXPECT_NE(in_trace.find(seg_tag), std::string::npos);
+    EXPECT_NE(in_trace.find("filter_strategy:in_filter"), std::string::npos);
+    EXPECT_NE(in_trace.find("result_count:4"), std::string::npos);
+
+    const auto pre_trace = RunSearchPipeline(PartialTracePredicate, false);
+    EXPECT_NE(pre_trace.find("PhyFilterBitsNode::Execute"), std::string::npos);
+    EXPECT_NE(pre_trace.find("filter_strategy:pre_filter"), std::string::npos);
+
+    const auto fb_trace = RunSearchPipeline(PartialTracePredicate, false, true);
+    EXPECT_NE(fb_trace.find("PhyFilterBitsNode::Execute"), std::string::npos);
+    EXPECT_NE(fb_trace.find("filter_strategy:pre_fallback"), std::string::npos);
+
+    const auto empty_trace = RunSearchPipeline(NoneTracePredicate, false);
+    EXPECT_NE(empty_trace.find("filter_strategy:pre_filter"),
+              std::string::npos);
+    EXPECT_NE(empty_trace.find("result_count:0"), std::string::npos);
+
+    const auto none_trace = RunSearchPipeline(nullptr, false);
+    EXPECT_EQ(none_trace.find("PhyFilterBitsNode::Execute"), std::string::npos);
+    EXPECT_NE(none_trace.find("filter_strategy:none"), std::string::npos);
+
+    const double in_before =
+        milvus::monitor::internal_core_search_filter_strategy_in_filter_total
+            .Value();
+    const auto fail_trace =
+        RunSearchPipeline(PartialTracePredicate, true, false, true);
+    EXPECT_NE(fail_trace.find(seg_tag), std::string::npos);
+    EXPECT_NE(fail_trace.find("filter_strategy:in_filter"), std::string::npos);
+    EXPECT_DOUBLE_EQ(
+        milvus::monitor::internal_core_search_filter_strategy_in_filter_total
+                .Value() -
+            in_before,
+        0.0);
 }
 
 }  // namespace
