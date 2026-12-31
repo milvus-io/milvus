@@ -46,9 +46,10 @@ their own suffixes.
 
 | Value | Meaning | How it is maintained |
 | --- | --- | --- |
-| `GlobalID` | One instance within a vchannel and field of a collection. | DataCoord uses the highest retained ID in that scope plus one, starting at 1. It currently registers one map per scope. |
+| `GlobalID` | One instance within a vchannel and field of a collection. | DataCoord uses the highest retained ID in that scope plus one, starting at 1. A reset adds a replacement map in that scope. |
 | `Version` | A revision of that instance's statistics and coverage. | DataCoord advances it when files, partition exclusions, the truncate cutoff or coverage change. A new empty map starts at version 0, including when it inherits the channel's current cutoff. |
-| Segment coverage | Whether the current Global includes a segment's contribution to the field. | DataCoord stores one `merged:<segmentID>` key with value `true` per covered segment. A missing key means uncovered. |
+| Segment coverage | Whether the current Global includes a segment's contribution to the field. | Before completion, DataCoord stores one `merged:<segmentID>` key with value `true` per covered segment. A missing key means uncovered. |
+| `CompleteVersion` | First version with full coverage and confirmed writer support. | DataCoord publishes the `complete` column and advances the version together. Later writes must supply the applicable typed results. |
 | `DataVersion` | The DataView snapshot from which a QueryView gets its segment membership and Global descriptors. | Each retained DataView preserves its selected descriptors and fallback segment IDs even as the catalog advances. |
 
 DataCoord stores the current Global as independently updated columns of one
@@ -84,10 +85,33 @@ the outputs remain uncovered.
 
 DataCoord adopts contributions with the segment changes they describe.
 Uploading or staging files has no effect on serving statistics. Final flush
-publishes the seal and DataView together. The statistics join that transaction
-when they fit, or are persisted first. For staged changes, publication adopts
-the group's final contributions and makes the new DataView visible with the
-group's committed state.
+publishes the seal and DataView atomically. Statistics share that transaction
+when they fit. Otherwise DataCoord persists them first in ordered batches.
+Recovery after a partial write can temporarily count both a growing segment
+and its diff. Flush replay fills any gaps by owner before consolidation can
+consume the diff. For staged changes, publication adopts the group's final contributions
+and makes the new DataView visible with the group's committed state.
+
+## Online reset and completion
+
+`ResetBM25Stats(db_name, collection_name)` requires the collection's Compaction
+privilege. A successful Status acknowledges registration for all BM25 output
+fields. Each shard and field registers and switches independently. An error
+can leave some replacements building. Repeating the request starts a fresh
+replacement for every field, superseding any unfinished one. Only the serving
+map and its latest replacement receive new contributions. Automatic startup
+registration fills missing fields without replacing existing maps.
+
+The initial map can serve using segment statistics. A replacement starts
+empty and receives new contributions alongside the serving map. For missing
+segments, a single-segment compaction reads the stored sparse columns and
+adds their full insert contribution. It leaves the segment unchanged. A column
+that has yet to be materialized contributes zero until its schema backfill.
+
+Completion requires both a consumed WAL boundary for the format and coverage
+of every live sealed segment. The same format reuses the existing boundary.
+The highest completed ID serves new Views. Its coverage needs no further
+per-segment markers. Consolidation continues on its own schedule.
 
 ## Baselines and partition scope
 
@@ -136,8 +160,8 @@ the merged inputs. The newer cutoff still applies to its result.
 
 ## QueryView readiness and lifetime
 
-DataCoord prefers full coverage, then a map that can use segment statistics.
-The highest ID wins among equally eligible instances. Each QueryView selects
+DataCoord continues to select the serving map while a replacement builds.
+Each QueryView selects
 at most one Global per required field on the shard.
 
 - **Unregistered field.** The SN uses segment statistics for sealed data.
@@ -178,7 +202,7 @@ and QueryNodes. Mixed-version upgrades and switchover need separate validation.
 | `dataCoord.globalStats.keepSegmentStats` | `true` | Keep redundant segment statistics on compaction, backfill and import outputs. Growing recovery fragments are always retained. |
 | `dataCoord.compaction.globalStats.maxDiffNum` | `16` | Trigger consolidation by eligible diff count across live partitions of one Global. |
 | `dataCoord.compaction.globalStats.maxInterval` | `3600` seconds | Trigger by elapsed time when eligible diffs or partition drops are pending. Either trigger suffices with auto-compaction enabled. |
-| `queryView.globalStats.loadConcurrencyRatio` | `4` | Limit concurrent file reads and decoding per process relative to CPU count. |
+| `queryView.globalStats.loadConcurrencyRatio` | `4` | Limit concurrent file reads and decoding during View loading per process relative to CPU count. Legacy retirement can proceed independently. |
 
 The SN prepares statistics before serving. It no longer uses
 `queryView.idfOracle.lazyLoadSealedStats` or
@@ -188,8 +212,20 @@ The QueryNode delegator keeps its existing settings.
 Keeping segment files helps emergency downgrade. Re-enabling retention cannot
 recreate omitted files. An older coordinator can change segments without
 maintaining Globals, so operators must clear stale Global state before reuse.
-Clustering compaction rejects BM25 collections. Snapshot restore of Global files
-and reclamation of unreferenced Global objects remain follow-up work.
+Clustering compaction rejects BM25 collections. Snapshot restore of Global
+files remains follow-up work.
+
+## Reclamation
+
+An older generation stops receiving writes after cutover. Once retained
+DataViews and active consolidation tasks release it, DataCoord removes its
+private mains before removing the instance metadata. The same rule applies
+when a field or collection disappears.
+
+Shared diffs and abandoned uploads follow the orphan scan and its age
+threshold. The scan protects file IDs in retained instances, retained
+DataViews, staged segment changes and import receipts. A running consolidation
+also protects its generation's mains.
 
 ## Consistency limits and verification
 

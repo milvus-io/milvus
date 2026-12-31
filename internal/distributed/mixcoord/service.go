@@ -1027,6 +1027,10 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 	return s.mixCoord.GetSegmentsByStates(ctx, req)
 }
 
+func (s *Server) ResetBM25Stats(ctx context.Context, req *datapb.ResetBM25StatsRequest) (*commonpb.Status, error) {
+	return s.mixCoord.ResetBM25Stats(ctx, req)
+}
+
 // ManualCompaction triggers a compaction for a collection
 func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompactionRequest) (*milvuspb.ManualCompactionResponse, error) {
 	return s.mixCoord.ManualCompaction(ctx, req)

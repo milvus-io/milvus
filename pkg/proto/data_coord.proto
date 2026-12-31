@@ -137,6 +137,7 @@ service DataCoord {
   rpc CommitImport(CommitImportRequest)                 returns (common.Status) {}
   rpc AbortImport(AbortImportRequest)                   returns (common.Status) {}
   rpc HandleCommitVchannel(HandleCommitVchannelRequest) returns (common.Status) {}
+  rpc ResetBM25Stats(ResetBM25StatsRequest) returns (common.Status) {}
 }
 
 service DataNode {
@@ -2824,4 +2825,8 @@ message GlobalStatsCompactionResult {
   int64 main = 1;
   map<int64, int64> partition_mains = 2;
   uint64 truncate_tt = 3;
+}
+
+message ResetBM25StatsRequest {
+  int64 collection_id = 1;
 }

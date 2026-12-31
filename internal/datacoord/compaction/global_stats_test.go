@@ -17,14 +17,17 @@
 package compaction
 
 import (
+	"context"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
@@ -32,11 +35,52 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestGlobalStatsBackfillTrigger(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	store := meta.NewMetaStoreWithCollections(catalog, 10)
+	const channel = "coll-10_v0"
+	store.PutCollection(&meta.CollectionInfo{ID: 10, Partitions: []int64{20}, VChannelNames: []string{channel}, Schema: meta.GlobalStatsTestSchema(100, 101)})
+	gate := &paramtable.Get().DataCoordCfg.EnableGlobalStats
+	prev := gate.SwapTempValue("true")
+	t.Cleanup(func() { gate.SwapTempValue(prev) })
+	mt, err := meta.NewMeta(ctx, catalog, nil, store, nil, meta.NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(mt.CloseManifestCommitExecutor)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 500, CollectionID: 10, PartitionID: 20, InsertChannel: channel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 3})))
+	sn := mock_metastore.NewMockStreamingNodeCataLog(t)
+	mt.StreamingNodeCatalog = sn
+	// Pending imports delay Complete but must not prevent backfill.
+	mt.PendingImportChannels = func(context.Context) typeutil.Set[string] { return typeutil.NewSet(channel) }
+	sn.EXPECT().GetVChannelBase(mock.Anything, mock.Anything, channel).Return(&streamingpb.VChannelMeta{
+		GlobalStatsStarts: []*streamingpb.GlobalStatsStart{
+			{FieldId: 100, Format: "map", StartTimeTick: 5},
+			{FieldId: 101, Format: "map", StartTimeTick: 5},
+		},
+		TransformMaterializedTimeTick: 6,
+	}, nil)
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocID(mock.Anything).Return(900, nil).Once()
+	inspector := NewMockCompactionInspector(t)
+	inspector.EXPECT().isFull().Return(true).Once()
+	inspector.EXPECT().isFull().Return(false)
+	inspector.EXPECT().EnqueueCompaction(mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+		return task.GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction && task.GetPlanID() == 900 && slices.Equal(task.GetInputSegments(), []int64{500}) && task.GetPreAllocatedSegmentIDs() == nil
+	})).Return(nil).Once()
+	m := &CompactionTriggerManager{meta: mt, allocator: alloc, inspector: inspector}
+	m.triggerGlobalStatsBackfill(ctx)
+	m.triggerGlobalStatsBackfill(ctx)
+}
 
 func TestGlobalStatsTaskSkippedByCompactionRecovery(t *testing.T) {
 	ctx := t.Context()

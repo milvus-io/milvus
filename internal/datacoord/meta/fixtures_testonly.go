@@ -1414,6 +1414,10 @@ func (s *MockMixCoord) GetSegmentsByStates(ctx context.Context, req *datapb.GetS
 	panic("implement me")
 }
 
+func (s *MockMixCoord) ResetBM25Stats(ctx context.Context, req *datapb.ResetBM25StatsRequest) (*commonpb.Status, error) {
+	return merr.Success(), nil
+}
+
 func (s *MockMixCoord) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompactionRequest) (*milvuspb.ManualCompactionResponse, error) {
 	panic("implement me")
 }

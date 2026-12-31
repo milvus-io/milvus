@@ -157,11 +157,21 @@ func (m *CompactionTriggerManager) lifecycleCtx() context.Context {
 
 func (m *CompactionTriggerManager) Start() {
 	ctx := m.lifecycleCtx()
-	m.closeWg.Add(1)
-	go func() {
-		defer m.closeWg.Done()
-		m.loop(ctx)
-	}()
+	m.closeWg.Go(func() { m.loop(ctx) })
+	// Backfill waits for writer checkpoints and must not stall sort or L0 triggers.
+	m.closeWg.Go(func() {
+		defer logutil.LogPanic()
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.triggerGlobalStatsBackfill(ctx)
+			}
+		}
+	})
 }
 
 func (m *CompactionTriggerManager) Stop() {

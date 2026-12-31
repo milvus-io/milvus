@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -82,7 +83,7 @@ func (t *MixCompactionTask) GetTaskState() taskcommon.State {
 func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		taskProto := t.GetTaskProto()
-		if taskProto.GetType() != datapb.CompactionType_SortCompaction {
+		if taskProto.GetType() != datapb.CompactionType_SortCompaction && taskProto.GetType() != datapb.CompactionType_UpdateGlobalStatsCompaction {
 			return mergeResource(t.Meta, taskProto, t.compactionParams())
 		}
 		inputs := taskProto.GetInputSegments()
@@ -91,6 +92,11 @@ func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 			return taskresource.Default(), false
 		}
 		size := taskresource.EstimateSegmentSize(segment, taskProto.GetSchema())
+		if taskProto.GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction {
+			// Backfill reads inserts only. It builds no delete map or inline index.
+			reader := taskresource.CompactionReaderMemory(segment, taskProto.GetSchema())
+			return taskresource.MixCompaction(size, reader, taskProto.GetMaxSize(), nil, false), size > 0
+		}
 		// Sort materializes the entire input. Only use the plan target while
 		// the segment is unsized, and retry the measurement on the next lookup.
 		measured := size > 0
@@ -209,7 +215,7 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
-		if len(result.GetSegments()) == 0 {
+		if len(result.GetSegments()) == 0 && task.GetType() != datapb.CompactionType_UpdateGlobalStatsCompaction {
 			mlog.Info(context.TODO(), "compaction result is empty, all data may have been deleted")
 		}
 		err = t.Meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
@@ -408,7 +414,11 @@ func (t *MixCompactionTask) NeedReAssignNodeID() bool {
 }
 
 func (t *MixCompactionTask) processCompleted() bool {
-	t.resetSegmentCompacting()
+	// Stats backfill leaves the input live. Only Clean may release it, or a
+	// delayed cleanup could clear the next compaction's reservation.
+	if t.GetTaskProto().GetType() != datapb.CompactionType_UpdateGlobalStatsCompaction {
+		t.resetSegmentCompacting()
+	}
 	mlog.Info(context.TODO(), "mixCompactionTask processCompleted done")
 	return true
 }
@@ -514,6 +524,9 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 	var targets []*datapb.GlobalStatsDiffTarget
 	if len(fields) > 0 {
 		targets = t.Meta.GlobalStatsDiffTargets(taskProto.GetCollectionID(), taskProto.GetChannel(), fields, taskProto.GetInputSegments())
+		if taskProto.GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction {
+			targets = slices.DeleteFunc(targets, func(target *datapb.GlobalStatsDiffTarget) bool { return len(target.GetLackSegmentIds()) == 0 })
+		}
 	}
 	plan := &datapb.CompactionPlan{
 		GlobalStatsTargets:        targets,
@@ -593,7 +606,14 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		return nil, err
 	}
 
-	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, taskSchema, len(targets))
+	var logIDRange *datapb.IDRange
+	if plan.GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction {
+		// Backfill writes only diffs. DataNode requires a nonempty range even if all targets are gone.
+		logIDRange = &datapb.IDRange{}
+		logIDRange.Begin, logIDRange.End, err = t.Allocator.AllocN(max(1, int64(len(targets))))
+	} else {
+		logIDRange, err = PreAllocateBinlogIDs(t.Allocator, segments, taskSchema, len(targets))
+	}
 	if err != nil {
 		return nil, err
 	}

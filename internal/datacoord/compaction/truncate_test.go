@@ -159,7 +159,7 @@ func TestPendingSnapshotDefersCompaction(t *testing.T) {
 		require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(id).WithIsForce(force)))
 	}
 	require.Empty(t, recorder.snapshot())
-	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
+	for _, typ := range []datapb.CompactionType{datapb.CompactionType_UpdateGlobalStatsCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
 		require.ErrorIs(t, enqueueCompaction(ctx, recorder, &datapb.CompactionTask{CollectionID: id, Type: typ}), merr.ErrCompactionPlanConflict)
 	}
 	l0 := policy.NewL0CompactionPolicy(m, alloc)

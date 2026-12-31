@@ -56,6 +56,7 @@ var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration
 	datapb.CompactionType_ClusteringCompaction:          60 * time.Minute,
 	datapb.CompactionType_SortCompaction:                20 * time.Minute,
 	datapb.CompactionType_BumpSchemaVersionCompaction:   30 * time.Minute,
+	datapb.CompactionType_UpdateGlobalStatsCompaction:   30 * time.Minute,
 }
 
 type CompactionInspector interface {
@@ -346,7 +347,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+		case datapb.CompactionType_UpdateGlobalStatsCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
 		case datapb.CompactionType_ClusteringCompaction:
@@ -369,7 +370,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				}
 				l0ChannelExcludes.Insert(ch)
 				return true
-			case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+			case datapb.CompactionType_UpdateGlobalStatsCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 				// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
 				// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
 				// - Label-level exclusion registered for Clustering awareness
@@ -408,7 +409,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			pass.startIdx = i + 1
 			c.schedulePassMu.Unlock()
 			c.executingGuard.Unlock()
-			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+			c.dropPendingTask(t)
 			continue
 		}
 		c.schedulePassMu.Unlock()
@@ -663,15 +664,36 @@ func (c *Inspector) removeExecutingTaskLocked(planID int64) (ctask.CompactionTas
 	return t, true
 }
 
+func isGlobalStatsBackfill(t ctask.CompactionTask) bool {
+	return t.GetTaskProto().GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction
+}
+
+// A persisted backfill holds its input reservation until Clean succeeds.
+func (c *Inspector) queueCleanup(t ctask.CompactionTask) {
+	c.cleaningGuard.Lock()
+	c.cleaningTasks[t.GetTaskID()] = t
+	c.cleaningGuard.Unlock()
+}
+
+func (c *Inspector) dropPendingTask(t ctask.CompactionTask) {
+	if isGlobalStatsBackfill(t) {
+		c.queueCleanup(t)
+	}
+	metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Dec()
+}
+
 func (c *Inspector) removeExecutingTasksByChannelLocked(channel string) []ctask.CompactionTask {
 	byPlan, ok := c.executingTasksByChannel[channel]
 	if !ok || len(byPlan) == 0 {
 		return nil
 	}
-	delete(c.executingTasksByChannel, channel)
 	removed := make([]ctask.CompactionTask, 0, len(byPlan))
 	for planID, t := range byPlan {
-		delete(c.executingTasks, planID)
+		// Dispatched backfills must reach Clean to release their input segments.
+		if isGlobalStatsBackfill(t) {
+			continue
+		}
+		c.removeExecutingTaskLocked(planID)
 		removed = append(removed, t)
 	}
 	return removed
@@ -682,11 +704,7 @@ func (c *Inspector) RemoveTasksByChannel(channel string) {
 	if c.queueTasks != nil {
 		removedQueued = c.queueTasks.removeByChannel(channel)
 		for _, t := range removedQueued {
-			metrics.DataCoordCompactionTaskNum.WithLabelValues(
-				fmt.Sprintf("%d", meta.NullNodeID),
-				t.GetTaskProto().GetType().String(),
-				metrics.Pending,
-			).Dec()
+			c.dropPendingTask(t)
 		}
 	}
 
@@ -778,7 +796,7 @@ func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task 
 	// A truncate or snapshot may have started since the policy selected the inputs.
 	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
 	switch task.GetType() {
-	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
+	case datapb.CompactionType_UpdateGlobalStatsCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
 		if policy.HasPendingTruncateOrSnapshot(task.GetCollectionID()) {
 			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate or snapshot")
 		}
@@ -853,7 +871,7 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
 	var task ctask.CompactionTask
 	switch t.GetType() {
-	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
+	case datapb.CompactionType_UpdateGlobalStatsCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)

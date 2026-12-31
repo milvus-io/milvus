@@ -139,6 +139,20 @@ func TestCompactionTaskResource_MixBoundedByOutput(t *testing.T) {
 	}
 }
 
+func TestGlobalStatsBackfillResourceSkipsDeleteMap(t *testing.T) {
+	paramtable.Init()
+	mt := NewDefaultMockCompactionMeta(t)
+	mt.EXPECT().GetHealthySegment(mock.Anything, int64(10)).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 10, StorageVersion: 3, ManifestPath: "manifest",
+		Stats: &datapb.Statistics{InsertBinlogSize: 128 * mib, DeleteNumRows: 4 << 20},
+	}}).Once()
+	task := NewMixCompactionTask(&datapb.CompactionTask{
+		Type: datapb.CompactionType_UpdateGlobalStatsCompaction, InputSegments: []int64{10},
+		Schema: taskresource.FixtureSchema(), MaxSize: 128 * mib,
+	}, nil, mt, nil, index.NewTestVersionManager())
+	assert.Equal(t, taskresource.MixCompaction(128*mib, 0, 128*mib, nil, false), task.GetTaskResource())
+}
+
 func TestCompactionTaskResource_MixDeleteMaps(t *testing.T) {
 	paramtable.Init()
 	useSortedPKPolicy(t)

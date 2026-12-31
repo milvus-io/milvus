@@ -207,6 +207,18 @@ func TestPendingTransformBoundsWithoutCollectionCacheOrCheckpoint(t *testing.T) 
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }
 
+func TestGlobalStatsPendingImportChannels(t *testing.T) {
+	job := func(id int64, state internalpb.ImportJobState, channels ...string) *bulkimport.Job {
+		return &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: id, State: state, Vchannels: channels}}
+	}
+	imports := bulkimport.NewMetaForTest(nil,
+		job(1, internalpb.ImportJobState_PreImporting, "v1", "v2"),
+		job(2, internalpb.ImportJobState_Committing, "v2", "v3"),
+		job(3, internalpb.ImportJobState_Failed, "v4"),
+		job(4, internalpb.ImportJobState_Completed, "v5"))
+	require.ElementsMatch(t, []string{"v1", "v2", "v3"}, pendingImportChannels(t.Context(), imports).Collect())
+}
+
 func TestPendingImportFreezesWWithoutBlockingPublication(t *testing.T) {
 	ctx := t.Context()
 	store := metacache.NewMetaStore(nil)

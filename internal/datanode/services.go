@@ -270,6 +270,11 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 			req,
 			compactionParams,
 		)
+	case datapb.CompactionType_UpdateGlobalStatsCompaction:
+		if len(req.GetSegmentBinlogs()) != 1 {
+			return merr.Status(merr.WrapErrIllegalCompactionPlan("BM25 backfill requires one segment")), nil
+		}
+		task = compactor.NewMixCompactionTask(taskCtx, io.NewBinlogIO(cm), cm, req, compactionParams, nil)
 	case datapb.CompactionType_MixCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil

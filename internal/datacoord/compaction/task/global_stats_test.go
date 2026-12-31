@@ -37,6 +37,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestGlobalStatsBackfillReleasesInputOnlyAfterCleanup(t *testing.T) {
+	paramtable.Init()
+	mt := NewDefaultMockCompactionMeta(t)
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(merr.ErrServiceUnavailable).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
+	task := NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID: 9, TriggerID: 9, CollectionID: 10, InputSegments: []int64{101},
+		Type: datapb.CompactionType_UpdateGlobalStatsCompaction, State: datapb.CompactionTaskState_meta_saved,
+	}, nil, mt, NewCompactionTaskMetaOverCatalog(catalog), nil)
+	require.True(t, task.Process())
+	require.True(t, task.Process())
+	require.False(t, task.Clean())
+	mt.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{101}, false).Once()
+	require.True(t, task.Clean())
+}
+
 func TestGlobalStatsTaskRetainsUncertainAssignment(t *testing.T) {
 	paramtable.Init()
 	catalog := mocks.NewGenericCatalog(t)

@@ -44,6 +44,32 @@ func (s *MixCompactionTaskSuite) SetupTest() {
 	s.compactionTaskMeta = NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 }
 
+func (s *MixCompactionTaskSuite) TestGlobalStatsBackfillAllocatesOnlyDiffIDs() {
+	for _, count := range []int64{0, 2} {
+		targets := []*datapb.GlobalStatsDiffTarget{{FieldId: 102}}
+		for j := int64(0); j < count; j++ {
+			targets = append(targets, &datapb.GlobalStatsDiffTarget{FieldId: 100 + j, LackSegmentIds: []int64{200}})
+		}
+		s.mockMeta.EXPECT().GlobalStatsDiffTargets(int64(1), "ch", mock.Anything, []int64{200}).Return(targets).Once()
+		s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 200, CollectionID: 1, InsertChannel: "ch", State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{DeltaBinlogCount: 500000},
+		}}).Once()
+		task := NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID: 1, CollectionID: 1, Channel: "ch", InputSegments: []int64{200},
+			Type: datapb.CompactionType_UpdateGlobalStatsCompaction, Schema: meta.GlobalStatsTestSchema(100, 101, 102),
+		}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
+		alloc := allocator.NewMockAllocator(s.T())
+		n := max(int64(1), count)
+		alloc.EXPECT().AllocN(n).Return(int64(100), 100+n, nil).Once()
+		task.Allocator = alloc
+		plan, err := task.BuildCompactionRequest()
+		s.Require().NoError(err)
+		s.Len(plan.GetGlobalStatsTargets(), int(count))
+		s.Equal(100+n, plan.GetPreAllocatedLogIDs().GetEnd())
+	}
+}
+
 func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 	channel := "Ch-1"
 	binLogs := []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 3)}
