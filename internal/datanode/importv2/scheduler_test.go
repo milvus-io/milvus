@@ -398,7 +398,7 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 	ma := NewMemoryAllocator(taskMemory).(*memoryAllocator)
 	memoryPatch := mockey.Mock(GetMemoryAllocator).Return(ma).Build()
 	defer memoryPatch.UnPatch()
-	for _, mode := range []string{"manifest_source_commit", "zero_rows", "clamped_buffer", "preimport_admission", "import_admission", "cancel_import", "shared", "shared_mapped", "shared_packed", "shared_source_commit", "shared_multi", "shared_missing", "shared_external_multi", "external_no_l0_multi", "shared_large", "shared_large_preimport_budget", "shared_large_import_budget"} {
+	for _, mode := range []string{"manifest_source_commit", "zero_rows", "clamped_buffer", "preimport_admission", "import_admission", "cancel_import", "shared", "shared_mapped", "shared_packed", "shared_mixed_multi", "shared_mixed_corrupt", "shared_source_commit", "shared_multi", "shared_missing", "shared_external_multi", "external_no_l0_multi", "shared_large", "shared_large_preimport_budget", "shared_large_import_budget"} {
 		t.Run(mode, func(t *testing.T) {
 			external := strings.Contains(mode, "external")
 			multi := strings.HasSuffix(mode, "multi")
@@ -438,6 +438,12 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 					timestamps = append(timestamps, ts)
 				}
 			}
+			mixed := strings.HasPrefix(mode, "shared_mixed")
+			if mixed {
+				// Each object must remove a different row. Opening just one or
+				// skipping the second file leaves an extra row in both phases.
+				pks, timestamps = pks[:1], timestamps[:1]
+			}
 			deltaRecord, _, _, err := storage.BuildDeleteRecord(pks, timestamps)
 			require.NoError(t, err)
 			deltaVersion := storage.StorageV1
@@ -450,6 +456,17 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 			require.NoError(t, writer.Write(deltaRecord))
 			deltaRecord.Release()
 			require.NoError(t, writer.Close())
+			packedPath := filepath.Join(storageCfg.RootPath, "second.delta")
+			if mixed {
+				rec, _, _, err := storage.BuildDeleteRecord([]storage.PrimaryKey{storage.NewInt64PrimaryKey(2)}, []uint64{ts})
+				require.NoError(t, err)
+				w, err := storage.NewDeltalogWriter(t.Context(), 1, 10, 31, 2, schemapb.DataType_Int64, packedPath,
+					storage.WithVersion(storage.StorageV2), storage.WithStorageConfig(storageCfg))
+				require.NoError(t, err)
+				require.NoError(t, w.Write(rec))
+				rec.Release()
+				require.NoError(t, w.Close())
+			}
 			var deltaOpens atomic.Int64
 			openPatch := mockey.Mock((*storage.LocalChunkManager).MultiRead).When(func(*storage.LocalChunkManager, context.Context, []string) bool {
 				deltaOpens.Add(1)
@@ -534,6 +551,9 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 				file.SnapshotSource.SourceChannel = "source"
 				file.SnapshotSource.SourcePartitionId = 42
 				l0Source = &internalpb.SnapshotImportL0Source{SourceChannel: "source", SourcePartitionId: 42, LegacyL0Deltalogs: []string{deltaPath}}
+				if mixed {
+					l0Source.LegacyL0Deltalogs = []string{deltaPath, packedPath}
+				}
 				if mode == "shared_packed" {
 					l0Source.LegacyL0Deltalogs = nil
 					l0Source.ManifestL0Paths = []string{packed.MarshalManifestPath("root/l0", 1)}
@@ -588,6 +608,9 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 			if mode == "shared_missing" {
 				require.NoError(t, cm.Remove(context.Background(), deltaPath))
 			}
+			if mode == "shared_mixed_corrupt" {
+				require.NoError(t, cm.Write(t.Context(), packedPath, []byte("PAR1")))
+			}
 			imp := NewImportTask(&datapb.ImportRequest{
 				TaskID: 2, Schema: schema, Options: options, Files: taskFiles,
 				Ts: 9999, IDRange: &datapb.IDRange{Begin: 100, End: 1000}, PartitionIDs: []int64{10}, Vchannels: []string{"target"},
@@ -608,9 +631,12 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 				imp.Cancel()
 			}
 			err = conc.AwaitAll(imp.Execute()...)
-			if mode == "shared_missing" || mode == "import_admission" || mode == "cancel_import" {
+			if mode == "shared_missing" || mode == "shared_mixed_corrupt" || mode == "import_admission" || mode == "cancel_import" {
 				require.Error(t, err)
 				require.Equal(t, datapb.ImportTaskStateV2_Failed, manager.Get(2).GetState())
+				if mode == "shared_mixed_corrupt" {
+					require.Empty(t, imported)
+				}
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, want, imported, "target commit timestamp must not participate in source delete ordering")

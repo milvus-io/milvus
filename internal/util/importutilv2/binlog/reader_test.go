@@ -132,10 +132,10 @@ func TestSnapshotBitmapTextAndLocalDeletes(t *testing.T) {
 	for _, end := range []uint64{150, 300} {
 		for _, batchBudget := range []int64{int64(len(paths[0])) + 64 + 256, 1 << 20} {
 			opens := make(map[string]int)
-			patch := mockey.Mock((*DeleteMerger).mergeFile).When(func(_ *DeleteMerger, _ context.Context, path string, _, _ uint64, _ int64) bool {
+			patch := mockey.Mock((*DeleteMerger).mergeFile).When(func(_ *DeleteMerger, _ context.Context, path string, _, _ uint64, _ bool) bool {
 				opens[path]++
 				return false
-			}).Return(false, nil).Build()
+			}).Return(nil).Build()
 			masks, err := BuildSnapshotDeleteMasks(ctx, cm, schema, cfg, []*internalpb.SnapshotImportSource{source}, input,
 				0, end, batchBudget, 1<<20, SourceEncryption{}, nil)
 			patch.UnPatch()
@@ -823,7 +823,7 @@ func TestSnapshotDeleteReadErrors(t *testing.T) {
 			defer record.Release()
 			cause := merr.ErrIoKeyNotFound
 			reads, opens, closes := 0, 0, 0
-			openPatch := mockey.Mock(storage.NewDeltalogReader).To(func(context.Context, schemapb.DataType, []string, ...storage.RwOption) (storage.RecordReader, error) {
+			openPatch := mockey.Mock(storage.NewL0DeltalogReader).To(func(context.Context, schemapb.DataType, string, ...storage.RwOption) (storage.RecordReader, error) {
 				opens++
 				if mode == "open" {
 					return nil, cause
@@ -846,7 +846,7 @@ func TestSnapshotDeleteReadErrors(t *testing.T) {
 			defer closePatch.UnPatch()
 			if mode == "cancel_before_read" {
 				cancel()
-				_, err = m.mergeFile(ctx, "delta", 0, math.MaxUint64, storage.StorageV3)
+				err = m.mergeFile(ctx, "delta", 0, math.MaxUint64, true)
 			} else {
 				var data map[any]uint64
 				data, err = m.Merge(ctx, []string{"delta"}, 0, math.MaxUint64, true)
@@ -854,10 +854,7 @@ func TestSnapshotDeleteReadErrors(t *testing.T) {
 			}
 			require.Error(t, err)
 			switch mode {
-			case "open", "read":
-				require.ErrorIs(t, err, cause)
-				require.Equal(t, 2, opens)
-			case "terminal_after_record":
+			case "open", "read", "terminal_after_record":
 				require.ErrorIs(t, err, cause)
 				require.Equal(t, 1, opens)
 			case "cancel_after_record", "cancel_before_read":
@@ -943,6 +940,41 @@ func TestSnapshotL0RealFiles(t *testing.T) {
 				deltaRecord.Release()
 				require.NoError(t, deltaWriter.Close())
 			}
+			multi := path.Join(root, "multi.delta")
+			format := &paramtable.Get().DataNodeCfg.DeltalogFormat
+			old := format.SwapTempValue("parquet")
+			mw, err := storage.NewDeltalogWriter(ctx, 1, 10, 31, 3, pkType, multi,
+				storage.WithVersion(storage.StorageV1), storage.WithUploader(cm.MultiWrite))
+			format.SwapTempValue(old)
+			require.NoError(t, err)
+			var key storage.PrimaryKey = storage.NewInt64PrimaryKey(4)
+			if pkType == schemapb.DataType_VarChar {
+				key = storage.NewVarCharPrimaryKey("4")
+			}
+			mr, _, _, err := storage.BuildDeleteRecord([]storage.PrimaryKey{key}, []uint64{450})
+			require.NoError(t, err)
+			require.NoError(t, mw.Write(mr))
+			mr.Release()
+			require.NoError(t, mw.Close())
+			for _, mixed := range [][]string{{paths[0], multi, paths[1], multi}, {paths[1], multi, paths[0], paths[1]}} {
+				var got map[any]uint64
+				source := &internalpb.SnapshotImportL0Source{LegacyL0Deltalogs: mixed}
+				loaded, err := loadSnapshotL0Deletes(ctx, cm, schema, cfg, source, 100, 450, 1<<20,
+					func(batch map[any]uint64) error {
+						got = make(map[any]uint64, len(batch))
+						for k, ts := range batch {
+							got[k] = ts
+						}
+						return nil
+					}, nil)
+				require.NoError(t, err)
+				require.Len(t, loaded.loadedPaths, 3)
+				if pkType == schemapb.DataType_VarChar {
+					require.Equal(t, map[any]uint64{"1": 200, "2": 100, "3": 400, "4": 450}, got)
+				} else {
+					require.Equal(t, map[any]uint64{int64(1): 200, int64(2): 100, int64(3): 400, int64(4): 450}, got)
+				}
+			}
 			l0Manifest, err := packed.AddDeltaLogsToManifest(packed.MarshalManifestPath(path.Join(root, "l0"), packed.ManifestLatest), cfg,
 				[]packed.DeltaLogEntry{{Path: paths[1], NumEntries: 3}})
 			require.NoError(t, err)
@@ -957,7 +989,7 @@ func TestSnapshotL0RealFiles(t *testing.T) {
 			first, err := merger.Merge(ctx, paths[:1], 0, 450, true)
 			require.NoError(t, err)
 			require.Len(t, first, 2)
-			merged, err := merger.Merge(ctx, paths[1:], 0, 450, true) // V2 fallback
+			merged, err := merger.Merge(ctx, paths[1:], 0, 450, true) // explicit packed object
 			require.NoError(t, err)
 			require.Len(t, merged, 3)
 			require.Len(t, first, 3, "incremental calls share one owned map, not a copy")
@@ -1063,8 +1095,8 @@ func TestSnapshotL0RealFiles(t *testing.T) {
 			source := &internalpb.SnapshotImportSource{
 				Version: 1, ManifestPath: manifest,
 			}
-			// V2 metadata can reference either legacy or packed files; the
-			// legacy inventory must retain its established V1/V2 fallback.
+			// V2 metadata may identify either encoding in its explicit list.
+			// Each file is independently identified before the first read.
 			shared, err := BuildSnapshotDeleteMasks(ctx, cm, schema, cfg, []*internalpb.SnapshotImportSource{source},
 				&internalpb.SnapshotImportL0Source{LegacyL0Deltalogs: paths}, 0, 450, budget, 1<<20, SourceEncryption{}, nil)
 			require.NoError(t, err)
@@ -3561,7 +3593,7 @@ func TestSnapshotV2ReaderFailureBoundaries(t *testing.T) {
 				schema.Fields[0].IsPrimaryKey = false
 			case "delete_read":
 				segment.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "root/delete"}}}}
-				read := mockey.Mock(storage.NewDeltalogReader).Return(nil, merr.ErrIoPermissionDenied).Build()
+				read := mockey.Mock(storage.NewL0DeltalogReader).Return(nil, merr.ErrIoPermissionDenied).Build()
 				defer read.UnPatch()
 			case "data_open":
 				read := mockey.Mock(storage.NewBinlogRecordReader).Return(nil, merr.ErrIoPermissionDenied).Build()
@@ -3638,6 +3670,59 @@ func TestSnapshotV2BitmapResolutionFailures(t *testing.T) {
 			require.Nil(t, shared, "failed resolution must never publish partial preparation")
 			if resolve != nil {
 				require.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
+func TestSnapshotL0ProbeErrors(t *testing.T) {
+	paramtable.Init()
+	const file = "source/delta_log/1/2/3/4"
+	for _, mode := range []string{"denied", "retry", "unknown", "outside", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cm := mocks.NewChunkManager(t)
+			denied := merr.ErrIoPermissionDenied
+			var want error
+			validate := func(string) error { return nil }
+			switch mode {
+			case "denied":
+				cm.EXPECT().ReadAt(mock.Anything, file, int64(0), int64(4)).Return(nil, denied).Once()
+				want = denied
+			case "retry":
+				blob, err := storage.NewDeleteCodec().Serialize(1, 2, 3,
+					storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)}, []uint64{100}))
+				require.NoError(t, err)
+				cm.EXPECT().ReadAt(mock.Anything, file, int64(0), int64(4)).Return(nil, merr.ErrIoFailed).Once()
+				cm.EXPECT().ReadAt(mock.Anything, file, int64(0), int64(4)).Return(blob.Value[:4], nil).Once()
+				cm.EXPECT().MultiRead(mock.Anything, []string{file}).Return([][]byte{blob.Value}, nil).Once()
+			case "unknown":
+				cm.EXPECT().ReadAt(mock.Anything, file, int64(0), int64(4)).Return([]byte("BAD!"), nil).Once()
+				want = merr.ErrDataIntegrity
+			case "outside":
+				validate = func(string) error { return denied }
+				want = denied
+			case "canceled":
+				cancel()
+				want = context.Canceled
+			}
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}
+			source := &internalpb.SnapshotImportL0Source{LegacyL0Deltalogs: []string{file, file}}
+			batches := 0
+			result, err := loadSnapshotL0Deletes(ctx, cm, schema, nil, source, 0, math.MaxUint64, 1<<20, func(rows map[any]uint64) error {
+				batches++
+				require.Equal(t, map[any]uint64{int64(42): 100}, rows)
+				return nil
+			}, validate)
+			if want == nil {
+				require.NoError(t, err)
+				require.Equal(t, 1, batches)
+				require.NotNil(t, result)
+			} else {
+				require.ErrorIs(t, err, want)
+				require.Zero(t, batches)
+				require.Nil(t, result)
 			}
 		})
 	}
