@@ -154,3 +154,56 @@ func TestBalanceSimulationScaleOutMoves(t *testing.T) {
 	require.Less(t, moves, freeMoves)
 	require.Zero(t, returns, "no segment goes back to a node it left")
 }
+
+// Node totals are even, so only the shard's or collection's own skew asks for moves.
+func TestMoveQuotaFollowsConcentration(t *testing.T) {
+	for _, test := range []struct {
+		name                        string
+		shardLimit, collectionLimit float64
+		collectionBase              map[int64]int64
+		out, in                     float64
+	}{
+		{name: "within both limits", shardLimit: 20, collectionLimit: 20},
+		{name: "shard", shardLimit: 4.4, collectionLimit: 20, out: 8, in: 4},
+		// The collection holds 24/0/0 rows and the shard owns half of them.
+		{name: "collection", shardLimit: 20, collectionLimit: 8.8, collectionBase: map[int64]int64{1: 12}, out: 8, in: 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, _ := quotaContext(100, 3, map[int64]int64{1: 88, 2: 100, 3: 100}, 12, 0, 0)
+			ctx.shardLimit, ctx.collectionLimit, ctx.collectionBase = test.shardLimit, test.collectionLimit, test.collectionBase
+			quota := newMoveQuota(ctx)
+			require.InDelta(t, test.out, quota.outLimit[1], 1e-9)
+			require.Zero(t, quota.inLimit[1])
+			for _, node := range []int64{2, 3} {
+				require.Zero(t, quota.outLimit[node])
+				require.InDelta(t, test.in, quota.inLimit[node], 1e-9)
+			}
+		})
+	}
+}
+
+// Spreading a concentrated shard over evenly loaded nodes must not take one
+// view change per segment.
+func TestBalanceSimulationSpreadsConcentratedShard(t *testing.T) {
+	s := newBalanceSimulation(t, 6)
+	cfg := DefaultBalanceConfig()
+	cfg.TargetLogicalSizePerNode = 2_000_000
+	s.cache.UpdateBalanceConfig(cfg)
+	even, small := make([]int64, 600), make([]int64, 20)
+	for i := range even {
+		even[i] = 1_000_000
+	}
+	for i := range small {
+		small[i] = 90_000
+	}
+	s.addCollection(1, []string{"rg1"}, [][]int64{even})
+	s.addCollection(2, []string{"rg1"}, [][]int64{small})
+	s.settle("concentrated", nil, 0, 20)
+
+	spread := *cfg
+	spread.TargetLogicalSizePerNode = 1
+	s.cache.UpdateBalanceConfig(&spread)
+	result := s.settle("spread", nil, 0, 40)
+	require.Positive(t, result.Counters.MovedRows)
+	require.LessOrEqual(t, result.Counters.Prepares, 2)
+}

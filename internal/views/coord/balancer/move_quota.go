@@ -9,7 +9,10 @@ import (
 // planned one after another, so without a bound the first ones fill a new node
 // alone and later passes move the excess back. A node receives at most this
 // shard's share of its gap to the mean, and gives up at most this shard's share
-// of its surplus. Mandatory placement never uses a quota.
+// of its surplus. A shard or collection above its own concentration limit gets at
+// least the quota that evens it out, or it would spread one segment per pass
+// between nodes whose totals are already even. Mandatory placement never uses a
+// quota.
 type moveQuota struct {
 	origin                map[int64]int64 // assignment at the start of the pass
 	inLimit, outLimit     map[int64]float64
@@ -39,7 +42,34 @@ func newMoveQuota(ctx *allocationContext) *moveQuota {
 			q.outLimit[node] = (load - ctx.mean) * float64(ctx.rows[node]) / load
 		}
 	}
+	q.allowSpread(ctx, nil, ctx.shardLimit, size)
+	q.allowSpread(ctx, ctx.collectionBase, ctx.collectionLimit, size)
 	return q
+}
+
+// allowSpread raises the limits to this shard's share of the skew of the rows it
+// is scored with: its own, or those of its collection when base is given. It
+// does nothing unless a node exceeds the limit that the score penalizes.
+func (q *moveQuota) allowSpread(ctx *allocationContext, base map[int64]int64, limit, size float64) {
+	target := limit / (1 + ctx.config.ConcentrationRelativeTolerance)
+	var total float64
+	exceeded := false
+	for _, node := range ctx.nodes {
+		rows := float64(base[node] + ctx.rows[node])
+		total += rows
+		exceeded = exceeded || rows > limit
+	}
+	if !exceeded || limit <= 0 {
+		return
+	}
+	for _, node := range ctx.nodes {
+		rows := float64(base[node] + ctx.rows[node])
+		if rows > target {
+			q.outLimit[node] = math.Max(q.outLimit[node], (rows-target)*float64(ctx.rows[node])/rows)
+		} else {
+			q.inLimit[node] = math.Max(q.inLimit[node], (target-rows)*size/total)
+		}
+	}
 }
 
 // take reserves quota for a move and reports whether it fits. Only the net

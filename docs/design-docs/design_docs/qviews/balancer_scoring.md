@@ -292,6 +292,12 @@ indivisible large segments still progress. A move that empties a node beyond K_s
 is exempt because it only pays off when complete. Must placement, including
 node removal, is never limited.
 
+These bounds follow node totals, so they are near zero when totals are even.
+When a shard or its collection exceeds U_s or U_c on a node, raise them to the
+shard's share of that skew: rows above the untolerated target on the source and
+rows below it on the destination. Otherwise a concentrated shard would spread
+one segment per pass.
+
 Keep Must before Optional, descending shard rows within the selected classes,
 and shared projected loads. Merge accepted changes into one final QueryView per
 changed shard. Plan the complete selected batch before applying it. Within each shard,
