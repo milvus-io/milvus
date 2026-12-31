@@ -137,6 +137,15 @@ func TestOption_GetTimeout(t *testing.T) {
 	options = []*commonpb.KeyValuePair{{Key: Timeout, Value: "invalidTime"}}
 	_, err = GetTimeoutTs(options)
 	assert.Error(t, err)
+
+	// non-positive timeouts would yield a deadline already in the past (or,
+	// for huge negative values, one that wraps far into the future)
+	for _, value := range []string{"0", "0s", "-1h", "-1ns", "-2500000h"} {
+		options = []*commonpb.KeyValuePair{{Key: Timeout, Value: value}}
+		_, err = GetTimeoutTs(options)
+		assert.Error(t, err, value)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid, value)
+	}
 }
 
 func TestOption_ParseTimeRange(t *testing.T) {
