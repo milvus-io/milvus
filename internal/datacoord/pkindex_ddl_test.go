@@ -269,7 +269,9 @@ func newPKIndexTestServer(t *testing.T, schema *schemapb.CollectionSchema) (*Ser
 
 	mixCoord := mocks.NewMixCoord(t)
 	mixCoord.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{Status: merr.Success()}, nil).Maybe()
-	mixCoord.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+	mixCoord.EXPECT().DescribeCollectionInternal(mock.Anything, mock.MatchedBy(func(req *milvuspb.DescribeCollectionRequest) bool {
+		return req.GetBase() != nil && req.GetBase().GetMsgType() == commonpb.MsgType_DescribeCollection
+	})).Return(&milvuspb.DescribeCollectionResponse{
 		Status: merr.Success(),
 	}, nil).Maybe()
 
