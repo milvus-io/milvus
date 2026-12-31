@@ -1005,6 +1005,7 @@ dataCoord:
   # if param targetScalarIndexVersion is not set, the default value is -1, which means no target scalar index version, then the scalar index will be aligned with scalar index engine's version
   targetScalarIndexVersion: -1
   globalStats:
+    enabled: auto # Enable BM25 Global Stats for new registrations. In auto mode, wait until all online components have reached 3.1.0 for one minute. Set false to defer activation or true to bypass the version check on a fully upgraded cluster. Existing Global Stats remain active.
     keepSegmentStats: true # Keep numeric segment-level BM25 statistics for downgrade after Global Stats activation. Disabling skips redundant files on new compaction, backfill and import outputs. Growing recovery fragments are always retained.
   enableArraySortIndex: auto # Whether ordinary ARRAY HYBRID may select STL_SORT, ordinary ARRAY may use explicit STL_SORT, and typed JSON ARRAY paths may use HYBRID or STL_SORT. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: keep ordinary ARRAY HYBRID high cardinality on INVERTED, downgrade affected AUTOINDEX requests to INVERTED, and reject explicit ARRAY STL_SORT or JSON ARRAY HYBRID/STL_SORT; true: force enable and bypass the software-version gate.
   segmentFlushInterval: 2 # the minimal interval duration(unit: Seconds) between flushing operation on same segment
@@ -1916,9 +1917,8 @@ queryView:
       linearDuration: 30s # Duration of the linear shift after mirroring in mirroringLinear policy. Non-positive values skip the linear shift.
       linearInitialRatio: 0.1 # Initial fraction of new plans routed to the target View when mirroringLinear enters its linear shift, in [0,1). Invalid values use immediate handoff.
       timeout: 5s # Time allowed for the target to finish warming after the source wins. Non-positive values cancel it immediately.
-  idfOracle:
-    lazyLoadSealedStats: false # Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.
-    sealedStatsLoadConcurrencyRatio: 4 # Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.
+  globalStats:
+    loadConcurrencyRatio: 4 # Process-wide limit on Global Stats file reads and decodes during View loading, relative to CPU count. Excludes legacy retirement.
   leaseDuration: 5s # Renewable SN Up-view retention after query access. Delays normal Down; non-positive durations disable timed retention. Not refreshable.
   replicaSyncTimeout: 10s # RW wait budget for RO reports per QueryView command. Preparing waits for Ready. Up shares one deadline across Ready before commit and Up before reporting to Coord. Down waits for Down or Dropped. Non-positive values skip report waits. Metadata GC still requires buffer_floor synchronization.
   nonEquivalentReplicaSyncTimeout: 30s # RW wait budget for RO reports on Preparing and Up when replacing an existing Up view across schema, load info, or minimum_handoff_data_version changes. Non-positive values skip report waits.

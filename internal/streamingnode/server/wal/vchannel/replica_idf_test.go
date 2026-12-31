@@ -126,9 +126,9 @@ func TestReplicaIDFDoesNotWaitForFutureShardSeal(t *testing.T) {
 			}, nil).Build()
 			t.Cleanup(func() { loadPatch.UnPatch() })
 			// Inspect the actual binding prepared by the manager, without building a second snapshot.
-			var bind func(*idf.Runtime, *viewpb.QueryViewMeta) queryresource.QueryViewResource
+			var bind func(*idf.StatsManager, *viewpb.QueryViewMeta) queryresource.QueryViewResource
 			var binding queryresource.QueryViewResource
-			patch := mockey.Mock((*idf.Runtime).BindView).Origin(&bind).To(func(r *idf.Runtime, meta *viewpb.QueryViewMeta) queryresource.QueryViewResource {
+			patch := mockey.Mock((*idf.StatsManager).BindView).Origin(&bind).To(func(r *idf.StatsManager, meta *viewpb.QueryViewMeta) queryresource.QueryViewResource {
 				binding = bind(r, meta)
 				return binding
 			}).Build()

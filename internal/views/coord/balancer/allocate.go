@@ -203,7 +203,7 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		stats[partition.PartitionID] = partition.PartitionStatsVersion
 	}
 	dataVersion, _ := p.DataVersionForCollection(r.collectionID)
-	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
+	builder := qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
 		CollectionID: r.collectionID, DataVersion: dataVersion,
 		MinimumHandoffDataVersion:   p.MinimumHandoffDataVersionForCollection(r.collectionID),
 		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
@@ -213,6 +213,13 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
 	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
 		SetPreparationPriority(p.preparationPriority(shardID))
+	if p.recovery == nil || p.recovery.shardID != shardID {
+		builder.SetGlobalStats(r.shard.GlobalStats)
+		if err := builder.SelectGlobalStats(p.ConfigForShard(shardID).RequiredFields, r.shard.InitializedGlobalFields); err != nil {
+			return nil
+		}
+	}
+	return builder
 }
 
 // currentSegmentNodes returns the selected intended placement, preferring a
@@ -260,6 +267,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 		return nil
 	}
 	protoShard := &viewpb.DataViewOfShard{
+		GlobalStats:                          shard.GlobalStats,
 		Vchannel:                             shard.VChannel,
 		RequiredStreamingVersion:             shard.RequiredStreamingVersion,
 		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,

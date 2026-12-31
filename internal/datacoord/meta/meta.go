@@ -93,6 +93,8 @@ type CompactionMeta interface {
 
 var _ CompactionMeta = (*Meta)(nil)
 
+type PreparationSchemaFunc func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
+
 type Meta struct {
 	Ctx     context.Context
 	Catalog metastore.GenericCatalog
@@ -100,9 +102,8 @@ type Meta struct {
 	// metaStore is the shared MetaStore — the backbone for segments, collections,
 	// channel checkpoints, file resources, and catalog persistence.
 	MetaStore metacache.MetaStore
-	// Installed by Coordinator before background planning starts. Standalone
-	// metadata users can continue using their supplied collection snapshots.
-	PreparationSchema func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error)
+	// Recovery and background planning must see the same pending ALTER.
+	PreparationSchema PreparationSchemaFunc
 
 	Segments *SegmentsInfo // segment id to segment info
 	// segmentLocks are the segment writer locks (see segment_locks.go). The
@@ -192,11 +193,11 @@ func (m *Meta) CloseManifestCommitExecutor() {
 
 // NewMeta creates meta from provided `kv.TxnKV`
 func NewMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader) (*Meta, error) {
-	return NewMetaWithPrefetch(ctx, catalog, chunkManager, metaStore, broker, loadDomainMetas, nil)
+	return NewMetaWithPrefetch(ctx, catalog, chunkManager, metaStore, broker, loadDomainMetas, nil, nil)
 }
 
 // NewMetaWithPrefetch accepts catalog records read before DataCoord initialization.
-func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead) (*Meta, error) {
+func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead, prepare PreparationSchemaFunc) (*Meta, error) {
 	// RootCoord has loaded the collection view before DataCoord starts, so
 	// its IDs (Dropping included) drive per-collection loading in both
 	// MetaStore.LoadFromCatalog and indexMeta.
@@ -213,8 +214,8 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 		ManifestCommitExecutor:   NewManifestCommitExecutor(commitConcurrency),
 		Ctx:                      ctx,
 		Catalog:                  catalog,
-		globalStats:              newGlobalStatsMeta(),
 		MetaStore:                metaStore,
+		PreparationSchema:        prepare,
 		Segments:                 NewSegmentsInfo(metaStore),
 		segmentLocks:             lock.NewKeyLock[int64](),
 		segmentManifestLocks:     lock.NewKeyLock[int64](),
@@ -301,6 +302,13 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
 	mt.rebuildSegmentChangeSuccessorsLocked()
+	if err := mt.RecoverGlobalStats(ctx); err != nil {
+		return nil, err
+	}
+	if err := mt.restoreGlobalCoverage(); err != nil {
+		return nil, err
+	}
+
 	initialized = true
 	return mt, nil
 }

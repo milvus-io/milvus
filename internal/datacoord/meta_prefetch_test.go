@@ -46,6 +46,8 @@ func TestMetaPrefetchReplacesRecoveryScans(t *testing.T) {
 	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, []string(nil), metastore.ListOptions{}).Return(catalogmocks.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{"ch-1": {Timestamp: 1000}}), nil).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.AnalyzeTaskType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
+	catalog.EXPECT().List(mock.Anything, metastore.GlobalStatsType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportGlobalStatsType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
@@ -62,7 +64,7 @@ func TestMetaPrefetchReplacesRecoveryScans(t *testing.T) {
 	indexMeta, err := prefetched.index.Await()
 	require.NoError(t, err)
 	dm := &domainMetas{}
-	recovered, err := meta.NewMetaWithPrefetch(ctx, catalog, nil, store, broker.NewMockBroker(t), loadDomainMetas(catalog, nil, dm, prefetched.index), prefetched.segments)
+	recovered, err := meta.NewMetaWithPrefetch(ctx, catalog, nil, store, broker.NewMockBroker(t), loadDomainMetas(catalog, nil, dm, prefetched.index), prefetched.segments, nil)
 	require.NoError(t, err)
 	defer recovered.CloseManifestCommitExecutor()
 	defer dm.snapshotMeta.Close()

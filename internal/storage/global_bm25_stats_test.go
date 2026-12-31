@@ -107,6 +107,14 @@ func TestBM25MainAndDiffWidths(t *testing.T) {
 		loaded, err := DecodeGlobalBM25Stats(data)
 		require.NoError(t, err)
 		require.IsType(t, (*BM25StatsSum)(nil), loaded)
+		query := NewBM25QuerySum([]uint32{7, 7})
+		query.AccumulateSelected(loaded, subtract)
+		require.NoError(t, query.ValidateSnapshot())
+		require.Equal(t, 2*maxDF, query.DocumentFrequency(7))
+		require.Equal(t, 2*maxDF, query.NumRow())
+		require.Equal(t, 1.0, query.GetAvgdl())
+		row := typeutil.CreateSparseFloatRow([]uint32{7}, []float32{1})
+		require.InDelta(t, math.Log1p(0.5/(float64(2*maxDF)+0.5)), typeutil.SparseFloatRowValueAt(query.BuildIDF(row), 0), 1e-16)
 		_, err = main.SignedStats()
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 		_, err = DecodeBM25StatsMap(data)
@@ -116,6 +124,15 @@ func TestBM25MainAndDiffWidths(t *testing.T) {
 			require.ErrorIs(t, err, merr.ErrDataIntegrity)
 		}
 	}
+}
+
+func TestBM25MainIDFNearInt64Limit(t *testing.T) {
+	var main BM25StatsSum
+	main.rows.SetInt64(math.MaxInt64)
+	main.frequencies = map[uint32]int64{7: math.MaxInt64 - 1}
+	row := typeutil.CreateSparseFloatRow([]uint32{7}, []float32{1})
+	idf := typeutil.SparseFloatRowValueAt(main.BuildIDF(row), 0)
+	require.Equal(t, float32(math.Log1p(1.5/float64(math.MaxInt64))), idf)
 }
 
 func TestGlobalBM25SignedConsolidation(t *testing.T) {
@@ -157,6 +174,26 @@ func TestGlobalBM25AccumulateRowKeepsWideCounts(t *testing.T) {
 		require.True(t, diff.IsZero())
 		require.Empty(t, sum.frequencies)
 	}
+}
+
+func TestGlobalBM25SelectTerms(t *testing.T) {
+	stats := NewBM25Stats()
+	stats.Append(map[uint32]float32{1: 2, 7: 3}, map[uint32]float32{7: 1})
+	sum := NewBM25QuerySum([]uint32{7, 7, 99})
+	sum.AccumulateSelected(stats, false)
+	selected, err := sum.SegmentStats()
+	require.NoError(t, err)
+	require.Equal(t, stats.NumRow(), selected.NumRow())
+	require.Equal(t, stats.NumToken(), selected.NumToken())
+	require.Equal(t, int32(2), selected.rowsWithToken[shardOf(7)][7])
+	require.Equal(t, 1, selected.rowsWithToken.len())
+	selected.Minus(oneTokenStatsForSelection())
+	require.Equal(t, int32(2), stats.rowsWithToken[shardOf(7)][7], "selection must own its counts")
+	negative := NewBM25QuerySum([]uint32{7})
+	negative.AccumulateSelected(stats, true)
+	diff, err := negative.SignedStats()
+	require.NoError(t, err)
+	require.Equal(t, int32(-2), diff.rowsWithToken[shardOf(7)][7])
 }
 
 func TestGlobalBM25RangeCheckedOnFinalSum(t *testing.T) {
@@ -209,6 +246,8 @@ func TestGlobalBM25RangeCheckedOnFinalSum(t *testing.T) {
 	corpus.Accumulate(maxCounts, false)
 	corpus.Accumulate(&BM25Stats{numRow: 3, numToken: 3}, false)
 	require.ErrorIs(t, corpus.ValidateSnapshot(), merr.ErrDataIntegrity)
+	_, err = corpus.NormalizeForQuery()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func oneTokenStatsForSelection() *BM25Stats {

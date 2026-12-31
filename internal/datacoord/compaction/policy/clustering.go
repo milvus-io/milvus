@@ -136,6 +136,9 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		log.Warn(ctx, "collection not exist")
 		return nil, 0, nil
 	}
+	if err := clustering.ValidateSchema(collection.Schema); err != nil {
+		return nil, 0, err
+	}
 	if collection.IsExternal() {
 		log.Info(ctx, "skip clustering compaction for external collection")
 		return nil, 0, nil

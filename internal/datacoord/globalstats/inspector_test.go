@@ -112,7 +112,6 @@ func TestGlobalStatsInspector(t *testing.T) {
 			store.PutCollection(&meta.CollectionInfo{ID: 10, Partitions: []int64{20, 21}})
 			mt, err := meta.NewMeta(ctx, catalog, nil, store, nil, meta.NoDomainMetas)
 			require.NoError(t, err)
-			require.NoError(t, mt.RecoverGlobalStats(ctx))
 			t.Cleanup(mt.CloseManifestCommitExecutor)
 			mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 10, State: etcdpb.CollectionState_CollectionCreated, Partitions: []int64{20, 21}})
 			require.NoError(t, catalog.Update(ctx, metastore.SaveCompactionTask(&datapb.CompactionTask{

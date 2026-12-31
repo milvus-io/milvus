@@ -25,21 +25,20 @@ import (
 // growingSegment wraps the queryable segcore state and lifecycle metadata for
 // one growing segment.
 type growingSegment struct {
-	mu                     sync.Mutex
-	collection             *segcore.CCollection
-	encodingSchema         *schemapb.CollectionSchema
-	encodingIndexMeta      *segcorepb.CollectionIndexMeta
-	ownsCollection         bool
-	segmentID              int64
-	partitionID            int64
-	segment                segcore.CSegment
-	replaySkipThrough      uint64
-	flushed                bool
-	flushTimeTick          uint64
-	sealedAtDataVersion    qviews.DataVersion
-	hasSealedAtDataVersion bool
-	released               bool
-	refs                   int
+	mu                  sync.Mutex
+	collection          *segcore.CCollection
+	encodingSchema      *schemapb.CollectionSchema
+	encodingIndexMeta   *segcorepb.CollectionIndexMeta
+	ownsCollection      bool
+	segmentID           int64
+	partitionID         int64
+	segment             segcore.CSegment
+	replaySkipThrough   uint64
+	flushed             bool
+	flushTimeTick       uint64
+	sealedAtDataVersion *qviews.DataVersion
+	released            bool
+	refs                int
 }
 
 func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partitionID int64) *growingSegment {
@@ -71,7 +70,7 @@ func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CColl
 	}
 	if visible.SealedAtDataVersion != nil {
 		segment.markFlushed(visible.Assignment.GetCheckpointTimeTick())
-		segment.markSealed(qviews.FromProtoDataVersion(visible.SealedAtDataVersion))
+		segment.sealedAtDataVersion = visible.SealedAtDataVersion
 	}
 	return segment, nil
 }
@@ -117,8 +116,7 @@ func (s *growingSegment) pinIfVisible(dataVersion qviews.DataVersion) (segcore.C
 // segment on QueryNode, even while an older view keeps its SN resource alive.
 // Caller must hold s.mu.
 func (s *growingSegment) queryableAtLocked(dataVersion qviews.DataVersion) bool {
-	return !s.released && s.segment != nil &&
-		(!s.hasSealedAtDataVersion || s.sealedAtDataVersion.GT(dataVersion))
+	return !s.released && s.segment != nil && walview.IsGrowingAt(s.sealedAtDataVersion, dataVersion)
 }
 
 func (s *growingSegment) unpin() {
@@ -352,11 +350,10 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hasSealedAtDataVersion && !s.sealedAtDataVersion.EQ(sealedAt) {
+	if s.sealedAtDataVersion != nil && !s.sealedAtDataVersion.EQ(sealedAt) {
 		panic("conflicting sealed data version for growing segment")
 	}
-	s.sealedAtDataVersion = sealedAt
-	s.hasSealedAtDataVersion = true
+	s.sealedAtDataVersion = &sealedAt
 }
 
 // releaseAt distinguishes segments waiting only for replay from segments
@@ -364,7 +361,7 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64) (ready, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.hasSealedAtDataVersion || !truncateTo.GTE(s.sealedAtDataVersion) {
+	if walview.IsGrowingAt(s.sealedAtDataVersion, truncateTo) {
 		return false, false
 	}
 	ready = s.safeToReleaseForReplayLocked(growing)

@@ -164,6 +164,7 @@ message QueryViewMeta {
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
     SplitSource split_source = 12; // Parent anchor for dual-source TransformLog & shadow growing.
+    repeated FieldGlobalStatsRef global_stats = 13;
 }
 
 message FieldGlobalStatsRef {

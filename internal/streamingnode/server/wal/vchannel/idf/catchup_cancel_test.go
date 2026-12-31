@@ -23,7 +23,7 @@ func (b *blockingRowsReader) ReadRows(ctx context.Context, _ *schemapb.Collectio
 }
 
 func TestIDFCatchupCancellationDoesNotPublishGrowingStats(t *testing.T) {
-	r, _ := newTestOracle(t)
+	r := newTestGrowing(t)
 	source := bm25Insert(t, 20, 2)
 	msg := message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: message.MustAsImmutableInsertMessageV1(source).Header().Partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(source.MessageID())
 	// Exercise a resident body as well: cancellation must not become a panic.
@@ -34,8 +34,8 @@ func TestIDFCatchupCancellationDoesNotPublishGrowingStats(t *testing.T) {
 	require.Empty(t, r.growingStore.segments)
 }
 
-func TestIDFOracleCollectInsertStatsRespectsCallerCancellation(t *testing.T) {
-	r, _ := newTestOracle(t)
+func TestGrowingCollectInsertStatsRespectsCallerCancellation(t *testing.T) {
+	r := newTestGrowing(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	reader := &blockingRowsReader{started: make(chan struct{})}
 	done := make(chan error, 1)
@@ -48,8 +48,8 @@ func TestIDFOracleCollectInsertStatsRespectsCallerCancellation(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 }
 
-func TestIDFOracleSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T) {
-	r, _ := newTestOracle(t)
+func TestGrowingSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T) {
+	r := newTestGrowing(t)
 	r.partitionIDs = []int64{10}
 
 	makeCorruptV2 := func(partitionID int64) message.ImmutableMessage {

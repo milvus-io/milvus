@@ -159,6 +159,8 @@ func (kv *globalStatsFaultKV) MultiSave(ctx context.Context, values map[string]s
 
 func newGlobalStatsTestMeta(t *testing.T, ctx context.Context, kv *globalStatsFaultKV, extraFields ...int64) *Meta {
 	t.Helper()
+	previousGate := Params.DataCoordCfg.EnableGlobalStats.SwapTempValue("true")
+	t.Cleanup(func() { Params.DataCoordCfg.EnableGlobalStats.SwapTempValue(previousGate) })
 	catalog := datacoord.NewCatalog(kv, "")
 	store := NewMetaStoreWithCollections(catalog, 10)
 	var partitions, dropping []int64
@@ -180,9 +182,7 @@ func newGlobalStatsTestMeta(t *testing.T, ctx context.Context, kv *globalStatsFa
 	})
 	m, err := NewMeta(ctx, catalog, nil, store, nil, NoDomainMetas)
 	require.NoError(t, err)
-	require.NoError(t, m.RecoverGlobalStats(ctx))
 	t.Cleanup(m.CloseManifestCommitExecutor)
-	require.NoError(t, m.restoreGlobalCoverage())
 	kv.attempts = nil
 	return m
 }
@@ -1012,6 +1012,8 @@ func TestGlobalStatsViewLoadSnapshotsUseFileIDs(t *testing.T) {
 	require.Greater(t, proto.Size(view), loadBytes, "DataView owns the complete load snapshots")
 	for _, shard := range view.Shards {
 		require.Len(t, shard.GlobalStats, 2)
+		query := &viewpb.QueryViewMeta{CollectionId: view.CollectionId, Vchannel: shard.Vchannel, GlobalStats: shard.GlobalStats}
+		require.Less(t, proto.Size(query), 1024, "QueryView only carries resource identities")
 	}
 }
 

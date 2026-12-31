@@ -52,7 +52,6 @@ func TestGlobalStatsGCRecoversReceiptWithoutGlobal(t *testing.T) {
 	require.NoError(t, catalog.Update(ctx, metastore.UpdateImportGlobalStats(201, model.ImportGlobalStats{100: {"map": {801}}})))
 	m, err := NewMeta(ctx, catalog, nil, NewMetaStoreWithCollections(catalog), nil, NoDomainMetas)
 	require.NoError(t, err)
-	require.NoError(t, m.RecoverGlobalStats(ctx))
 	t.Cleanup(m.CloseManifestCommitExecutor)
 	require.Zero(t, m.globalStats.byCollection.Len())
 	require.True(t, m.globalStats.imports.Contain(201))

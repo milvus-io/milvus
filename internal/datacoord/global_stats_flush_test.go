@@ -54,6 +54,8 @@ func (k *flushStatsKV) MultiSaveAndRemove(ctx context.Context, saves map[string]
 }
 
 func TestSaveBinlogPathsAdoptsGlobalStatsAtomically(t *testing.T) {
+	previousGate := Params.DataCoordCfg.EnableGlobalStats.SwapTempValue("true")
+	t.Cleanup(func() { Params.DataCoordCfg.EnableGlobalStats.SwapTempValue(previousGate) })
 	ctx := context.Background()
 	paramtable.Init()
 	owner := mockey.Mock((*snmanager.StreamingNodeManager).GetLatestWALLocated).Return(int64(0), nil).Build()
@@ -66,11 +68,7 @@ func TestSaveBinlogPathsAdoptsGlobalStatsAtomically(t *testing.T) {
 			collections.PutCollection(&meta.CollectionInfo{ID: 100, Partitions: []int64{10}, VChannelNames: []string{"ch1"}, Schema: meta.GlobalStatsTestSchema(102, 103)})
 			m, err := meta.NewMeta(ctx, catalog, nil, collections, nil, meta.NoDomainMetas)
 			require.NoError(t, err)
-			require.NoError(t, m.RecoverGlobalStats(ctx))
 			t.Cleanup(m.CloseManifestCommitExecutor)
-			require.False(t, m.HasGlobalStats(100, "ch1"))
-			_, err = m.EnsureGlobalStats(100, []string{"ch1"}, meta.GlobalStatsTestSchema(102, 103))
-			require.NoError(t, err)
 			// Registration is durable before a writer can flush. Fault only the first flush.
 			store.publications = nil
 			store.loseResponse = true
@@ -180,7 +178,6 @@ func TestSaveBinlogPathsAdoptsGlobalStatsAtomically(t *testing.T) {
 			before := len(store.publications)
 			recovered, err := meta.NewMeta(ctx, catalog, nil, collections, nil, meta.NoDomainMetas)
 			require.NoError(t, err)
-			require.NoError(t, recovered.RecoverGlobalStats(ctx))
 			t.Cleanup(recovered.CloseManifestCommitExecutor)
 			s.meta = recovered
 			flush(first)

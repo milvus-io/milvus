@@ -163,6 +163,8 @@ func TestCommitBumpV3MaterializationHappyPath(t *testing.T) {
 }
 
 func TestCommitBumpV3MaterializationWithGlobalDiff(t *testing.T) {
+	previousGate := Params.DataCoordCfg.EnableGlobalStats.SwapTempValue("true")
+	t.Cleanup(func() { Params.DataCoordCfg.EnableGlobalStats.SwapTempValue(previousGate) })
 	ctx := t.Context()
 	mt, dm, err := newMemoryMetaWithCompactionTask(t)
 	require.NoError(t, err)

@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
-	"maps"
 	"math"
 	"path"
 	"unsafe"
@@ -421,53 +420,6 @@ func (m *BM25Stats) Minus(meta *BM25Stats) {
 	m.numToken -= meta.numToken
 }
 
-// ValidateDelta checks a complete replacement before the caller publishes it.
-func (m *BM25Stats) ValidateDelta(add, remove *BM25Stats) error {
-	rows := m.numRow + add.numRow - remove.numRow
-	tokens := m.numToken + add.numToken - remove.numToken
-	if rows < 0 || tokens < 0 {
-		return merr.WrapErrDataIntegrityMsg("negative BM25 aggregate counts after replacement")
-	}
-	for _, delta := range []*BM25Stats{remove, add} {
-		for i, shard := range delta.rowsWithToken {
-			for key := range shard {
-				count := int64(m.rowsWithToken[i][key]) + int64(add.rowsWithToken[i][key]) - int64(remove.rowsWithToken[i][key])
-				if count < 0 || count > rows || count > math.MaxInt32 {
-					return merr.WrapErrDataIntegrityMsg("invalid BM25 document frequency for token %d", key)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// ApplyDelta applies a previously validated delta under the owner's write lock.
-// Remove zero-frequency keys and compact maps after a large vocabulary reduction.
-func (m *BM25Stats) ApplyDelta(add, remove *BM25Stats) {
-	previousSize := m.rowsWithToken.len()
-	m.Minus(remove)
-	m.Merge(add)
-	for i, shard := range remove.rowsWithToken {
-		for key := range shard {
-			if m.rowsWithToken[i][key] == 0 {
-				delete(m.rowsWithToken[i], key)
-			}
-		}
-	}
-	if previousSize > 1024 && m.rowsWithToken.len()*2 < previousSize {
-		applyBM25StatsShards(m.rowsWithToken.len(), func(i int) {
-			shard := m.rowsWithToken[i]
-			if len(shard) == 0 {
-				m.rowsWithToken[i] = nil
-				return
-			}
-			compact := make(map[uint32]int32, len(shard))
-			maps.Copy(compact, shard)
-			m.rowsWithToken[i] = compact
-		})
-	}
-}
-
 func (m *BM25Stats) Clone() *BM25Stats {
 	return &BM25Stats{
 		rowsWithToken: m.rowsWithToken.clone(),
@@ -570,27 +522,36 @@ func (m *BM25Stats) Deserialize(bs []byte) error {
 	return nil
 }
 
-func (m *BM25Stats) BuildIDF(tf []byte) (idf []byte) {
+func (m *BM25Stats) BuildIDF(tf []byte) []byte {
+	return buildBM25IDF(tf, m.numRow, m.rowsWithToken.get)
+}
+
+func buildBM25IDF[T int32 | int64](tf []byte, rows int64, df func(uint32) T) (idf []byte) {
 	numElements := typeutil.SparseFloatRowElementCount(tf)
 	idf = make([]byte, len(tf))
 	for idx := 0; idx < numElements; idx++ {
 		key := typeutil.SparseFloatRowIndexAt(tf, idx)
 		value := typeutil.SparseFloatRowValueAt(tf, idx)
-		typeutil.SparseFloatRowSetAt(idf, idx, key, bm25TermIDF(value, m.numRow, m.rowsWithToken.get(key)))
+		typeutil.SparseFloatRowSetAt(idf, idx, key, bm25TermIDF(value, rows, df(key)))
 	}
 	return idf
 }
 
 // bm25TermIDF weights a query term by its IDF given the total row count and the rows containing the term.
-func bm25TermIDF(value float32, numRow int64, nq int32) float32 {
-	return value * float32(math.Log(1+(float64(numRow)-float64(nq)+0.5)/(float64(nq)+0.5)))
+func bm25TermIDF[T int32 | int64](value float32, numRow int64, nq T) float32 {
+	// Subtract before converting to float64 so adjacent large document counts remain distinct.
+	return value * float32(math.Log1p((float64(numRow-int64(nq))+0.5)/(float64(nq)+0.5)))
 }
 
 func (m *BM25Stats) GetAvgdl() float64 {
-	if m.numRow == 0 || m.numToken == 0 {
+	return bm25Avgdl(m.numRow, m.numToken)
+}
+
+func bm25Avgdl(rows, tokens int64) float64 {
+	if rows == 0 || tokens == 0 {
 		return 0
 	}
-	return float64(m.numToken) / float64(m.numRow)
+	return float64(tokens) / float64(rows)
 }
 
 // DeserializeBloomFilterStats auto-detects compound vs default stats format

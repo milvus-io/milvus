@@ -41,15 +41,25 @@ func (s *Server) CreateCollectionDataView(ctx context.Context, collectionID int6
 // each business channel's frontier from the same committed creation result.
 func (s *Server) CreateCollectionDataViewWithTransformStarts(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1) (*viewpb.DataVersion, error) {
 	body := result.Message.MustBody()
+	collectionID := result.Message.Header().CollectionId
+	heads, err := s.meta.EnsureGlobalStats(collectionID, body.VirtualChannelNames, body.CollectionSchema)
+	if err != nil {
+		return nil, err
+	}
+	var globals []*viewpb.GlobalStatsInfo
+	for _, head := range heads {
+		globals = append(globals, head.IntoProto())
+	}
 	starts := make(map[string]uint64, len(body.VirtualChannelNames))
 	for _, vchannel := range body.VirtualChannelNames {
 		starts[vchannel] = result.Results[vchannel].TimeTick
 	}
 	return s.createCollectionDataView(ctx, dataview.CreateCollectionDataViewEvent{
 		SchemaVersion:   body.CollectionSchema.GetVersion(),
-		CollectionID:    result.Message.Header().CollectionId,
+		CollectionID:    collectionID,
 		VChannels:       body.VirtualChannelNames,
 		TransformStarts: starts,
+		GlobalStats:     globals,
 	})
 }
 
