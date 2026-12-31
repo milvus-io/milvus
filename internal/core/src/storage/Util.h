@@ -632,7 +632,8 @@ SortByPath(std::vector<T>& paths) {
 
 std::vector<FieldDataPtr>
 CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
-                           const Config& config);
+                           const Config& config,
+                           bool* filled_missing = nullptr);
 
 // used only for test
 inline std::shared_ptr<ArrowDataWrapper>

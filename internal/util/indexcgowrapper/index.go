@@ -222,6 +222,7 @@ func (index *CgoIndex) Build() error {
 }
 
 type JSONKeyStatsResult struct {
+	VoeFiles []string
 	// MemSize is the actual memory size when loaded
 	MemSize int64
 	// Files maps file name to file size on disk
@@ -257,8 +258,9 @@ func CreateJSONKeyStats(ctx context.Context, buildIndexInfo *indexcgopb.BuildInd
 	}
 
 	return &JSONKeyStatsResult{
-		MemSize: indexStats.GetMemSize(),
-		Files:   files,
+		VoeFiles: indexStats.GetVoeFiles(),
+		MemSize:  indexStats.GetMemSize(),
+		Files:    files,
 	}, nil
 }
 

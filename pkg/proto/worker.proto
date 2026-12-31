@@ -289,6 +289,8 @@ message StatsResult {
   map<int64, data.JsonKeyStats> json_key_stats_logs = 13;
   string manifest = 14;
   string base_manifest = 15;
+  // Each JSON field replaces its previous VOE coverage in the stats commit.
+  repeated data.ManifestVoeGroup json_voe_groups = 16;
 }
 
 message StatsResults {

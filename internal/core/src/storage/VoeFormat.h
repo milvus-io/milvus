@@ -47,6 +47,11 @@ VoeStreamKey(int64_t field_id, size_t depth, bool offsets) {
     return key;
 }
 
+inline std::string
+VoeJsonKey(int64_t field_id, const std::string& column, bool offsets) {
+    return VoeStreamKey(field_id, 0, offsets) + "/json" + column;
+}
+
 inline bool
 IsVoeDataEntry(std::string_view name) {
     return !name.empty() && name != MILVUS_V3_META_ENTRY_NAME;

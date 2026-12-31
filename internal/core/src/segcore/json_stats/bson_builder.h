@@ -91,7 +91,8 @@ class BsonDocument {
 // BSON array bytes (length-prefixed, including terminator). The returned
 // vector's data() can be used directly with bson_view.
 std::vector<uint8_t>
-BuildBsonArrayBytesFromJsonString(const std::string& json_array);
+BuildBsonArrayBytesFromJsonString(const std::string& json_array,
+                                  int64_t* length = nullptr);
 
 class BsonBuilder {
  public:
