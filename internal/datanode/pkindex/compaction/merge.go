@@ -23,6 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Source is one input table. *sst.Reader is one.
@@ -76,6 +77,16 @@ func (h *mergeHeap) Pop() any {
 	return x
 }
 
+// MergeOptions configures duplicate-key and tombstone handling during MergeWithOptions.
+type MergeOptions struct {
+	// DropTombstones drops a kept entry whose value is a tombstone.
+	DropTombstones bool
+	// RejectDuplicates causes MergeWithOptions to fail fast with
+	// merr.ErrDuplicatePrimaryKey (704) when the same key appears in more than
+	// one source (used by Backfill range merge and external sort spill merge).
+	RejectDuplicates bool
+}
+
 // Merge writes the entries of sources, newest source first, to out in key
 // order. For one key only the entry of the newest source is kept. The kept
 // entry goes through ops in order; an operator that returns keep=false drops
@@ -84,6 +95,14 @@ func (h *mergeHeap) Pop() any {
 // and one copied key; nothing else is kept in memory. It stops with the
 // error of ctx when ctx ends.
 func Merge(ctx context.Context, sources []Source, ops []Operator, dropTombstones bool, out Output, progress *atomic.Int64) (Stats, error) {
+	return MergeWithOptions(ctx, sources, ops, MergeOptions{DropTombstones: dropTombstones}, out, progress)
+}
+
+// MergeWithOptions writes the entries of sources, newest source first, to out
+// in key order according to opts. When opts.RejectDuplicates is true, encountering
+// any duplicate key across sources immediately aborts with
+// merr.ErrDuplicatePrimaryKey (704).
+func MergeWithOptions(ctx context.Context, sources []Source, ops []Operator, opts MergeOptions, out Output, progress *atomic.Int64) (Stats, error) {
 	var stats Stats
 	iters := make([]*sst.Iter, 0, len(sources))
 	defer func() {
@@ -124,9 +143,11 @@ func Merge(ctx context.Context, sources []Source, ops []Operator, dropTombstones
 		if !haveCur || sst.Comparer.Compare(key, cur) != 0 {
 			cur = append(cur[:0], key...)
 			haveCur = true
-			if err := emit(key, value, ops, dropTombstones, out, &stats); err != nil {
+			if err := emit(key, value, ops, opts.DropTombstones, out, &stats); err != nil {
 				return stats, err
 			}
+		} else if opts.RejectDuplicates {
+			return stats, merr.WrapErrDuplicatePrimaryKeyMsg("duplicate primary key detected during backfill merge")
 		} else {
 			stats.Dropped++
 		}

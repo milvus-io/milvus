@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // writeTable writes one table with the given key/value pairs, in key order,
@@ -285,4 +286,64 @@ func TestUploaderEnqueueAfterFinishAndOnCancel(t *testing.T) {
 	close(store.block)
 	require.ErrorIs(t, u.finish(), context.Canceled)
 	require.Len(t, store.uploaded, 1, "do not start the queued upload after cancellation")
+}
+
+func TestMergeWithOptionsRejectDuplicates(t *testing.T) {
+	dir := t.TempDir()
+	// Distinct keys across sources succeed with RejectDuplicates=true.
+	a := writeTable(t, dir, 1, "a", "va", "c", "vc")
+	b := writeTable(t, dir, 2, "b", "vb", "d", "vd")
+	out := &memOutput{}
+	stats, err := MergeWithOptions(context.Background(), []Source{a, b}, nil, MergeOptions{RejectDuplicates: true}, out, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][2]string{{"a", "va"}, {"b", "vb"}, {"c", "vc"}, {"d", "vd"}}, out.kv)
+	require.Equal(t, Stats{Read: 4, Dropped: 0, Written: 4}, stats)
+
+	// Duplicate key across sources fails fast with ErrDuplicatePrimaryKey (704).
+	dupA := writeTable(t, dir, 3, "a", "va", "b", "vb1", "z", "vz")
+	dupB := writeTable(t, dir, 4, "b", "vb2", "c", "vc")
+	out = &memOutput{}
+	stats, err = MergeWithOptions(context.Background(), []Source{dupA, dupB}, nil, MergeOptions{RejectDuplicates: true}, out, nil)
+	require.Error(t, err)
+	require.True(t, cerrors.Is(err, merr.ErrDuplicatePrimaryKey), "got %v", err)
+	require.Equal(t, int32(704), merr.Code(err))
+	require.Equal(t, merr.InputError, merr.GetErrorType(err))
+	require.False(t, merr.IsRetryableErr(err))
+	// Must fail fast upon hitting the duplicate "b", before reading "c" or "z".
+	require.Equal(t, [][2]string{{"a", "va"}, {"b", "vb1"}}, out.kv)
+	require.Equal(t, Stats{Read: 3, Dropped: 0, Written: 2}, stats)
+}
+
+func TestSplitOutputAbortRemovesClosedAndTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	o := NewSplitOutput(dir, 10, 20, 4<<10, nil)
+	rng := rand.New(rand.NewSource(7))
+	val := make([]byte, 1024)
+	for i := 0; i < 12; i++ {
+		rng.Read(val)
+		require.NoError(t, o.Add([]byte(fmt.Sprintf("k%04d", i)), val))
+	}
+	// At least one SST should already be closed and another open as temp.
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+
+	o.Abort()
+	_, err = o.Finish()
+	require.Error(t, err)
+
+	entries, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "Abort without onClose uploader must clean up both closed and temp SSTs")
+}
+
+func TestExportedUploaderRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	p1 := touchTable(t, dir, 11)
+	store := &fakeStore{}
+	u := StartUploader(context.Background(), store, "base", dir)
+	require.NoError(t, u.Enqueue(sst.Info{ID: 11}))
+	require.NoError(t, u.Finish())
+	require.Equal(t, []string{pkindex.SSTKey("base", 11)}, store.uploaded)
+	require.NoFileExists(t, p1)
 }

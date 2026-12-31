@@ -763,6 +763,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		importV3Used                     = node.importV3Scheduler.Slots()
 		queueUsed                        = node.importV3Scheduler.QueuedSlots()
 		pkindexCompactUsed               = node.pkindexCompactionSlots()
+		pkUniqueUsed                     = node.pkUniqueSlots()
 	)
 	importUsed := importV2Used + importV3Used
 
@@ -770,7 +771,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	if node.snapshotExportExecutor != nil {
 		exportUsed = node.snapshotExportExecutor.slots()
 	}
-	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - pkindexCompactUsed - exportUsed
+	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - pkindexCompactUsed - pkUniqueUsed - exportUsed
 	// Queue capacity limits new intake; it does not reserve execution resources
 	// or gate tasks that have already been dispatched.
 	availableSlots = min(availableSlots, totalSlots-indexStatsQueued)
@@ -784,7 +785,8 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		Add(node.importScheduler.Resource()).
 		Add(node.importV3Scheduler.Resource()).
 		Add(node.externalCollectionManager.Resource()).
-		Add(node.pkindexCompactionResource())
+		Add(node.pkindexCompactionResource()).
+		Add(node.pkUniqueResource())
 	if node.snapshotExportExecutor != nil {
 		used = used.Add(node.snapshotExportExecutor.resource())
 	}
@@ -800,6 +802,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		mlog.Int64("importV3Used", importV3Used),
 		mlog.Int64("importV3QueuedSlots", queueUsed),
 		mlog.Int64("pkindexCompactionUsed", pkindexCompactUsed),
+		mlog.Int64("pkUniqueUsed", pkUniqueUsed),
 		mlog.Stringer("totalResource", total),
 		mlog.Stringer("usedResource", used),
 		mlog.Stringer("availableResource", available),
@@ -814,6 +817,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "compactionUsed").Set(float64(compactionUsed))
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "importUsed").Set(float64(importUsed))
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "pkindexCompactionUsed").Set(float64(pkindexCompactUsed))
+	metrics.DataNodeSlot.WithLabelValues(nodeID, "pkUniqueUsed").Set(float64(pkUniqueUsed))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "total").Set(float64(total.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "available").Set(float64(available.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "memory", "total").Set(float64(total.Memory))
@@ -1044,6 +1048,54 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 			return merr.Status(merr.WrapErrServiceInternalErr(slotErr, "invalid pkindex compaction task slot")), nil
 		}
 		return node.createPKIndexCompaction(ctx, clusterID, req, slot, resource)
+	case taskcommon.PKScanSort:
+		if len(request.GetPayload()) == 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("empty %s task payload", taskType)), nil
+		}
+		req := &pkindexpb.PKScanSortRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex scan sort request")), nil
+		}
+		if err := registerPKUniqueCipherContext(req.GetCipherContext()); err != nil {
+			return merr.Status(err), nil
+		}
+		clusterID, slot, _, err := parsePKUniqueCreateProps(properties, taskType, req.GetTaskId())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.createPKScanSort(ctx, clusterID, req, slot, resource)
+	case taskcommon.PKPlanSplit:
+		if len(request.GetPayload()) == 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("empty %s task payload", taskType)), nil
+		}
+		req := &pkindexpb.PKPlanSplitRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex plan split request")), nil
+		}
+		if err := registerPKUniqueCipherContext(req.GetCipherContext()); err != nil {
+			return merr.Status(err), nil
+		}
+		clusterID, slot, runID, err := parsePKUniqueCreateProps(properties, taskType, req.GetTaskId())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.createPKPlanSplit(ctx, clusterID, req, runID, slot, resource)
+	case taskcommon.PKRangeMerge:
+		if len(request.GetPayload()) == 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("empty %s task payload", taskType)), nil
+		}
+		req := &pkindexpb.PKRangeMergeRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex range merge request")), nil
+		}
+		if err := registerPKUniqueCipherContext(req.GetCipherContext()); err != nil {
+			return merr.Status(err), nil
+		}
+		clusterID, slot, _, err := parsePKUniqueCreateProps(properties, taskType, req.GetTaskId())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.createPKRangeMerge(ctx, clusterID, req, slot, resource)
 
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
@@ -1238,6 +1290,12 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		return wrapQueryTaskResult(resp, resProperties)
 	case taskcommon.PKIndexCompaction:
 		return node.queryPKIndexCompaction(ctx, clusterID, taskID)
+	case taskcommon.PKScanSort:
+		return node.queryPKScanSort(ctx, clusterID, taskID)
+	case taskcommon.PKPlanSplit:
+		return node.queryPKPlanSplit(ctx, clusterID, taskID)
+	case taskcommon.PKRangeMerge:
+		return node.queryPKRangeMerge(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
@@ -1328,6 +1386,12 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
 		}
 		return node.dropPKIndexCompaction(ctx, clusterID, taskID)
+	case taskcommon.PKScanSort, taskcommon.PKPlanSplit, taskcommon.PKRangeMerge:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrapf(err, "read %s cluster ID", taskType)), nil
+		}
+		return node.dropPKUniqueTask(ctx, clusterID, taskID, taskType)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())

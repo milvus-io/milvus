@@ -146,17 +146,28 @@ leftovers. Reclamation of those leftovers is not guaranteed during that process'
 lifetime. Cache files are never restored across
 restarts and are not manifests or DataCoord GC objects.
 
-## Primary key compaction scratch
+## Primary key compaction and unique-job scratch
 
 DataNode compaction scratch files live under
 `<localStorage.path>/pk_index/_compaction/<hex(clusterID)>-<taskID>-<outputIdBegin>/`.
+DataNode primary key unique-job (`PKScanSort`, `PKPlanSplit`, `PKRangeMerge`)
+scratch files live under the sibling directory
+`<localStorage.path>/pk_index/_unique/<hex(clusterID)>-<taskID>-<runID>/`,
+kept strictly separate from `_compaction` and `_streaming` so each executor's
+startup reset cannot delete the other's live task directories.
 The cluster ID is hex-encoded to keep tenant identities distinct without path
 separators. Each task uses the submitting cluster's storage configuration for
-remote inputs and outputs. The executor clears only `pk_index/_compaction` before its first task and
-removes individual task directories on Drop/reaping. Ordinary local import
-sources cannot use the reserved `pk_index` namespace. `_compaction` is outside
-the numeric collection directories scanned by PK-index GC and outside the
-`cache/` tree removed by QueryNode on non-POSIX startup. The former top-level
+remote inputs and outputs. The compaction executor clears only
+`pk_index/_compaction` before its first task and removes individual task
+directories on Drop/reaping. The unique-job executor clears only
+`pk_index/_unique` before its first task, deletes each task's local scratch
+directory immediately upon reaching a terminal state (`Finished` or `Failed`,
+without waiting for `DropTask` so pooled Hummer workers do not retain local
+disk), and evicts in-memory terminal task results after `TerminalTaskTTL`.
+Ordinary local import sources cannot use the reserved `pk_index` namespace.
+Both `_compaction` and `_unique` are outside the numeric collection directories
+scanned by PK-index GC and outside the `cache/` tree removed by QueryNode on
+non-POSIX startup. The former top-level
 `<localStorage.path>/pkindex_compaction` was not reserved against caller staging;
 leave it untouched, including during upgrades. Any leftovers from development
 builds require operator inspection before manual cleanup.
