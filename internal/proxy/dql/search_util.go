@@ -376,7 +376,7 @@ func parseOrderByFieldSpec(fieldSpec string, fieldSchemaMap map[string]*schemapb
 			isDynamicField = false
 			// Validate sortable type
 			if !orderby.IsSortableType(field.GetDataType()) {
-				return "", 0, "", "", false, merr.WrapErrParameterInvalidMsg("order_by field '%s' has unsortable type %s; supported types: bool, int8/16/32/64, float, double, string, varchar, timestamptz; for JSON fields use path syntax like field[\"key\"]",
+				return "", 0, "", "", false, merr.WrapErrParameterInvalidMsg("order_by field '%s' has unsortable type %s; for JSON fields use path syntax like field[\"key\"]",
 					fieldSpec, field.GetDataType().String())
 			}
 		} else if dynamicField != nil {
