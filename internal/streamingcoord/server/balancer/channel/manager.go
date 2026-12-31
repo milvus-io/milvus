@@ -41,7 +41,9 @@ type (
 		Num          int
 		// A split cannot share a PChannel with any existing shard of the collection.
 		ExcludePChannels []string
-		FirstIndex       uint32
+		// RequireReadyRW skips channels that are unassigned or not in AccessModeRW.
+		RequireReadyRW bool
+		FirstIndex     uint32
 	}
 
 	WatchChannelAssignmentsCallbackParam struct {
@@ -342,11 +344,17 @@ func (cm *ChannelManager) AllocVirtualChannels(ctx context.Context, param AllocV
 	defer cm.cond.L.Unlock()
 
 	availableChannels := cm.sortAvailableChannelsByVChannelCount()
-	if len(param.ExcludePChannels) > 0 {
+	if len(param.ExcludePChannels) > 0 || param.RequireReadyRW {
 		excluded := typeutil.NewSet(param.ExcludePChannels...)
 		availableChannels = slices.DeleteFunc(availableChannels, func(candidate withVChannelCount) bool {
-			meta := cm.channels[candidate.id]
-			return excluded.Contain(candidate.id.Name) || !meta.IsAssigned() || meta.ChannelInfo().AccessMode != types.AccessModeRW
+			if excluded.Contain(candidate.id.Name) {
+				return true
+			}
+			if param.RequireReadyRW {
+				meta := cm.channels[candidate.id]
+				return !meta.IsAssigned() || meta.ChannelInfo().AccessMode != types.AccessModeRW
+			}
+			return false
 		})
 	}
 	if len(availableChannels) < param.Num {

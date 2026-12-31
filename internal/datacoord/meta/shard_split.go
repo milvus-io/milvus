@@ -50,31 +50,77 @@ func (m *Meta) LockShardSplit(collection int64) func() {
 
 // ActiveShardSplits returns the published roots rebuilt by RecoverShardSplits.
 func (m *Meta) ActiveShardSplits() []*datapb.ShardSplitTaskInfo {
-	var tasks []*datapb.ShardSplitTaskInfo
-	m.activeShardSplits.Range(func(_, value any) bool {
-		tasks = append(tasks, proto.CloneOf(value.(*datapb.ShardSplitTaskInfo)))
-		return true
-	})
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+	tasks := make([]*datapb.ShardSplitTaskInfo, 0, len(m.activeShardSplits))
+	for _, t := range m.activeShardSplits {
+		tasks = append(tasks, proto.CloneOf(t))
+	}
 	return tasks
 }
 
+// ActionableShardSplits returns clones of active split tasks that match match
+// without cloning parked tasks.
+func (m *Meta) ActionableShardSplits(match func(*datapb.ShardSplitTaskInfo) bool) []*datapb.ShardSplitTaskInfo {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+	if len(m.activeShardSplits) == 0 {
+		return nil
+	}
+	var tasks []*datapb.ShardSplitTaskInfo
+	for _, t := range m.activeShardSplits {
+		if match(t) {
+			tasks = append(tasks, proto.CloneOf(t))
+		}
+	}
+	return tasks
+}
+
+// IsShardSplitSource reports whether (collectionID, vchannel) is the source
+// shard of an active or quarantined shard split.
+func (m *Meta) IsShardSplitSource(collectionID int64, vchannel string) bool {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+	if _, quarantined := m.quarantinedShardSplits[collectionID]; quarantined {
+		return true
+	}
+	t := m.activeShardSplits[collectionID]
+	return t != nil && t.GetSourceVchannel() == vchannel
+}
+
+// QuarantinedShardSplits returns collection IDs whose in-memory split state
+// requires catalog reconciliation after an ambiguous persistence error.
+func (m *Meta) QuarantinedShardSplits() []int64 {
+	m.splitMu.RLock()
+	defer m.splitMu.RUnlock()
+	if len(m.quarantinedShardSplits) == 0 {
+		return nil
+	}
+	colls := make([]int64, 0, len(m.quarantinedShardSplits))
+	for collID := range m.quarantinedShardSplits {
+		colls = append(colls, collID)
+	}
+	return colls
+}
+
 func (m *Meta) HasActiveOrHistoricalShardSplit(collectionID int64) bool {
-	if _, ok := m.activeShardSplits.Load(collectionID); ok {
+	m.splitMu.RLock()
+	_, active := m.activeShardSplits[collectionID]
+	_, quarantined := m.quarantinedShardSplits[collectionID]
+	m.splitMu.RUnlock()
+	if active || quarantined {
 		return true
 	}
-	if _, ok := m.quarantinedShardSplits.Load(collectionID); ok {
-		return true
-	}
-	if c := m.GetCollection(collectionID); c != nil && (c.ShardModulus > 0 || len(c.ShardInfos) > 0) {
+	if c := m.GetCollection(collectionID); c != nil && c.ShardModulus > 0 {
 		return true
 	}
 	return false
 }
 
 // IncomingShardSplitTarget validates segment allocation/flush split-target
-// metadata under the collection lifecycle lock.
+// metadata while the caller holds LockShardSplit(collectionID).
 func (m *Meta) IncomingShardSplitTarget(ctx context.Context, collectionID int64, source, target string) (string, error) {
-	task, err := m.ActiveShardSplit(ctx, collectionID)
+	task, err := m.activeShardSplitLocked(ctx, collectionID)
 	if err != nil {
 		return "", err
 	}
@@ -93,10 +139,14 @@ func (m *Meta) IncomingShardSplitTarget(ctx context.Context, collectionID int64,
 		return "", err
 	}
 	for i, ch := range c.VChannelNames {
-		if ch != source || len(c.ShardInfos) == 0 {
+		if ch != source {
 			continue
 		}
-		switch c.ShardInfos[i].GetState() {
+		var state etcdpb.ShardState
+		if i < len(c.ShardInfos) {
+			state = c.ShardInfos[i].GetState()
+		}
+		switch state {
 		case etcdpb.ShardState_ShardRetired:
 			return "", merr.WrapErrDataIntegrityMsg("new segment on retired split source %s", source)
 		case etcdpb.ShardState_ShardFenced:
@@ -105,10 +155,17 @@ func (m *Meta) IncomingShardSplitTarget(ctx context.Context, collectionID int64,
 			}
 		case etcdpb.ShardState_ShardSplitSourcePreparing:
 			// Local routing publication may precede replica task installation.
-			if slices.Contains(c.VChannelNames, target) {
+			if target != "" && slices.Contains(c.VChannelNames, target) {
+				return "", merr.WrapErrServiceNotReadyMsg("awaiting PrepareShardSplit acknowledgement on %s", source)
+			}
+		case etcdpb.ShardState_ShardNormal:
+			if target != "" {
 				return "", merr.WrapErrServiceNotReadyMsg("awaiting PrepareShardSplit acknowledgement on %s", source)
 			}
 		}
+	}
+	if target != "" {
+		return "", merr.WrapErrDataIntegrityMsg("unexpected split target %s for source %s", target, source)
 	}
 	return "", nil
 }
@@ -123,7 +180,7 @@ func (m *Meta) CheckShardSplitOperation(ctx context.Context, collection int64, o
 	}
 	if !t.GetCollectionDropping() {
 		switch op {
-		case "CreatePartition", "CreateIndex", "DropIndex", "AlterIndex", "Import":
+		case "CreatePartition", "CreateIndex", "DropIndex", "AlterIndex":
 			if t.GetState() != datapb.ShardSplitTaskState_ShardSplitSwitching {
 				return nil
 			}
@@ -145,25 +202,43 @@ func (m *Meta) BeginDroppedShardSplit(ctx context.Context, collection int64) err
 }
 
 func (m *Meta) ActiveShardSplit(ctx context.Context, collection int64) (*datapb.ShardSplitTaskInfo, error) {
-	if _, quarantined := m.quarantinedShardSplits.Load(collection); quarantined {
-		sc, err := m.requireSplitCatalog()
-		if err != nil {
-			return nil, err
-		}
-		persisted, err := m.reconcileActiveShardSplitLocked(ctx, sc, collection)
-		if err != nil {
-			return nil, err
-		}
-		m.quarantinedShardSplits.Delete(collection)
-		if persisted == nil || persisted.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-			return nil, nil
-		}
-		return proto.CloneOf(persisted), nil
+	m.splitMu.RLock()
+	_, quarantined := m.quarantinedShardSplits[collection]
+	if !quarantined {
+		t := m.activeShardSplits[collection]
+		m.splitMu.RUnlock()
+		return proto.CloneOf(t), nil
 	}
-	if value, ok := m.activeShardSplits.Load(collection); ok {
-		return proto.CloneOf(value.(*datapb.ShardSplitTaskInfo)), nil
+	m.splitMu.RUnlock()
+
+	defer m.LockShardSplit(collection)()
+	return m.activeShardSplitLocked(ctx, collection)
+}
+
+// activeShardSplitLocked returns the active split task for collection while
+// the caller already holds LockShardSplit(collection).
+func (m *Meta) activeShardSplitLocked(ctx context.Context, collection int64) (*datapb.ShardSplitTaskInfo, error) {
+	m.splitMu.RLock()
+	_, quarantined := m.quarantinedShardSplits[collection]
+	if !quarantined {
+		t := m.activeShardSplits[collection]
+		m.splitMu.RUnlock()
+		return proto.CloneOf(t), nil
 	}
-	return nil, nil
+	m.splitMu.RUnlock()
+
+	sc, err := m.requireSplitCatalog()
+	if err != nil {
+		return nil, err
+	}
+	persisted, err := m.reconcileActiveShardSplitLocked(ctx, sc, collection)
+	if err != nil {
+		return nil, err
+	}
+	if persisted == nil || persisted.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
+		return nil, nil
+	}
+	return proto.CloneOf(persisted), nil
 }
 
 func (m *Meta) GetShardSplitTask(ctx context.Context, collection, taskID int64) (*datapb.ShardSplitTaskInfo, error) {
@@ -185,6 +260,7 @@ func (m *Meta) RecoverShardSplits(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	recovered := make(map[int64]*datapb.ShardSplitTaskInfo)
 	for _, t := range tasks {
 		if t.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
 			continue
@@ -196,17 +272,13 @@ func (m *Meta) RecoverShardSplits(ctx context.Context) error {
 		if !proto.Equal(active, t) {
 			return merr.WrapErrDataIntegrityMsg("active split pointer differs from task %d", t.GetTaskId())
 		}
-		m.activeShardSplits.Store(t.GetCollectionId(), t)
+		recovered[t.GetCollectionId()] = t
 	}
+	m.splitMu.Lock()
+	m.activeShardSplits = recovered
+	m.quarantinedShardSplits = nil
+	m.splitMu.Unlock()
 	return nil
-}
-
-func (m *Meta) ListShardSplitTasks(ctx context.Context) ([]*datapb.ShardSplitTaskInfo, error) {
-	sc, ok := m.SplitCatalog()
-	if !ok {
-		return nil, nil
-	}
-	return sc.ListShardSplitTasks(ctx)
 }
 
 func (m *Meta) reconcileActiveShardSplitLocked(ctx context.Context, sc metastore.ShardSplitCatalog, collection int64) (*datapb.ShardSplitTaskInfo, error) {
@@ -214,137 +286,115 @@ func (m *Meta) reconcileActiveShardSplitLocked(ctx context.Context, sc metastore
 	if err != nil {
 		return nil, err
 	}
+	m.splitMu.Lock()
 	if persisted == nil || persisted.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-		m.activeShardSplits.Delete(collection)
-		return persisted, nil
+		delete(m.activeShardSplits, collection)
+	} else {
+		if m.activeShardSplits == nil {
+			m.activeShardSplits = make(map[int64]*datapb.ShardSplitTaskInfo)
+		}
+		m.activeShardSplits[collection] = proto.CloneOf(persisted)
 	}
-	m.activeShardSplits.Store(collection, proto.CloneOf(persisted))
+	delete(m.quarantinedShardSplits, collection)
+	m.splitMu.Unlock()
 	return persisted, nil
 }
 
 func (m *Meta) reconcileAfterSaveErrorLocked(ctx context.Context, sc metastore.ShardSplitCatalog, collection int64) (*datapb.ShardSplitTaskInfo, error) {
 	persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, collection)
 	if loadErr != nil {
-		m.quarantinedShardSplits.Store(collection, struct{}{})
+		m.splitMu.Lock()
+		if m.quarantinedShardSplits == nil {
+			m.quarantinedShardSplits = make(map[int64]struct{})
+		}
+		m.quarantinedShardSplits[collection] = struct{}{}
+		m.splitMu.Unlock()
 		return nil, loadErr
 	}
-	m.quarantinedShardSplits.Delete(collection)
 	return persisted, nil
 }
 
-func (m *Meta) priorSplitTaskForTransitionLocked(ctx context.Context, sc metastore.ShardSplitCatalog, collection, taskID int64) (*datapb.ShardSplitTaskInfo, bool) {
-	if val, ok := m.activeShardSplits.Load(collection); ok {
-		return val.(*datapb.ShardSplitTaskInfo), true
-	}
-	if active, err := sc.ActiveShardSplit(ctx, collection); err == nil && active != nil {
-		return active, true
-	}
-	if taskID != 0 {
-		if existing, err := sc.GetShardSplitTask(ctx, collection, taskID); err == nil && existing != nil {
-			return existing, false
-		}
-	}
-	return nil, false
-}
-
-func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSplitTaskInfo) error {
-	_, err := m.TrySaveShardSplitTask(ctx, old, next)
-	return err
-}
-
-// saveSplitTaskLocked persists a CAS split-task transition, reconciling memory
+// SaveShardSplitTask persists a CAS split-task transition, reconciling memory
 // state and quarantining on ambiguous I/O.
-func (m *Meta) saveSplitTaskLocked(
-	ctx context.Context,
-	sc metastore.ShardSplitCatalog,
-	old, next *datapb.ShardSplitTaskInfo,
-	alreadyApplied bool,
-) (bool, error) {
+func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSplitTaskInfo) error {
+	sc, err := m.requireSplitCatalog()
+	if err != nil {
+		return err
+	}
 	collID := next.GetCollectionId()
+	defer m.LockShardSplit(collID)()
 	if err := sc.SaveShardSplitTask(ctx, old, next); err != nil {
 		persisted, loadErr := m.reconcileAfterSaveErrorLocked(ctx, sc, collID)
 		if loadErr == nil && ((next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone && persisted == nil) || proto.Equal(persisted, next)) {
-			return !alreadyApplied, nil
+			return nil
 		}
-		return false, err
+		return err
 	}
-	m.quarantinedShardSplits.Delete(collID)
+	m.splitMu.Lock()
+	delete(m.quarantinedShardSplits, collID)
 	if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-		m.activeShardSplits.Delete(collID)
-	} else if !proto.Equal(old, next) {
-		m.activeShardSplits.Store(collID, proto.CloneOf(next))
-	}
-	return !alreadyApplied, nil
-}
-
-func (m *Meta) TrySaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSplitTaskInfo) (bool, error) {
-	sc, err := m.requireSplitCatalog()
-	if err != nil {
-		return false, err
-	}
-	collID := next.GetCollectionId()
-	defer m.LockShardSplit(collID)()
-	prev, hadActive := m.priorSplitTaskForTransitionLocked(ctx, sc, collID, next.GetTaskId())
-	alreadyApplied := false
-	if old == nil {
-		alreadyApplied = prev != nil && prev.GetTaskId() == next.GetTaskId()
-	} else if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-		alreadyApplied = !hadActive || prev.GetTaskId() != next.GetTaskId() || prev.GetState() == datapb.ShardSplitTaskState_ShardSplitDone
+		delete(m.activeShardSplits, collID)
 	} else {
-		alreadyApplied = proto.Equal(prev, next) || (prev != nil && prev.GetTaskId() == next.GetTaskId() && prev.GetState() == next.GetState() && old.GetState() != next.GetState())
+		if m.activeShardSplits == nil {
+			m.activeShardSplits = make(map[int64]*datapb.ShardSplitTaskInfo)
+		}
+		m.activeShardSplits[collID] = proto.CloneOf(next)
 	}
-	return m.saveSplitTaskLocked(ctx, sc, old, next, alreadyApplied)
+	m.splitMu.Unlock()
+	return nil
 }
 
-// TryDropUnbroadcastShardSplit removes a local Preparing task that was never
+// DropUnbroadcastShardSplit removes a local Preparing task that was never
 // broadcast to the WAL (e.g., after primary demotion or superseded by a new
 // primary's committed PrepareShardSplit).
-func (m *Meta) TryDropUnbroadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
+func (m *Meta) DropUnbroadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
 	if t == nil || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing {
-		return false, nil
+		return nil
 	}
 	sc, err := m.requireSplitCatalog()
 	if err != nil {
-		return false, err
+		return err
 	}
 	collID := t.GetCollectionId()
 	defer m.LockShardSplit(collID)()
-	prev, hadActive := m.priorSplitTaskForTransitionLocked(ctx, sc, collID, t.GetTaskId())
-	existed := hadActive && prev != nil && prev.GetTaskId() == t.GetTaskId()
 	if err := sc.DropShardSplitTask(ctx, t); err != nil {
 		_, _ = m.reconcileAfterSaveErrorLocked(ctx, sc, collID)
-		return false, err
+		return err
 	}
-	m.activeShardSplits.Delete(collID)
-	m.quarantinedShardSplits.Delete(collID)
-	return existed, nil
+	m.splitMu.Lock()
+	delete(m.activeShardSplits, collID)
+	delete(m.quarantinedShardSplits, collID)
+	m.splitMu.Unlock()
+	return nil
 }
 
-// CompleteDroppedShardSplit removes the active split task after DropCollection
-// has finished acknowledging on the WAL, returning the dropped active task ID
-// (or 0 if no active task existed).
-func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64) (int64, error) {
+// CompleteDroppedShardSplit removes the active split task and historical
+// records after DropCollection has finished acknowledging on the WAL.
+func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64) error {
 	sc, ok := m.SplitCatalog()
 	if !ok {
-		m.activeShardSplits.Delete(collection)
-		return 0, nil
+		m.splitMu.Lock()
+		delete(m.activeShardSplits, collection)
+		delete(m.quarantinedShardSplits, collection)
+		m.splitMu.Unlock()
+		return nil
 	}
 	defer m.LockShardSplit(collection)()
 	t, err := sc.ActiveShardSplit(ctx, collection)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	var droppedTaskID int64
 	if t != nil {
-		droppedTaskID = t.GetTaskId()
 		if err := sc.DropShardSplitTask(ctx, t); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if err := sc.DropCollectionShardSplitTasks(ctx, collection); err != nil {
-		return 0, err
+		return err
 	}
-	m.activeShardSplits.Delete(collection)
-	m.quarantinedShardSplits.Delete(collection)
-	return droppedTaskID, nil
+	m.splitMu.Lock()
+	delete(m.activeShardSplits, collection)
+	delete(m.quarantinedShardSplits, collection)
+	m.splitMu.Unlock()
+	return nil
 }

@@ -17,40 +17,27 @@
 package datacoord
 
 import (
-	"math"
 	"slices"
 
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func nextSplitChannelIndex(vchannels []string) (uint32, error) {
-	first, err := routing.NextVChannelIndex(vchannels)
-	if err != nil {
-		return 0, err
-	}
-	if first > math.MaxUint32-2 {
-		return 0, merr.WrapErrParameterInvalidMsg("split virtual channel index exhausted")
-	}
-	return first, nil
-}
-
 func newSplitTask(id, collection int64, source string, targets []string, c *metacache.CollectionInfo) (*datapb.ShardSplitTaskInfo, error) {
-	if len(targets) != 2 || len(c.VChannelNames) != len(c.PChannelNames) {
-		return nil, merr.WrapErrDataIntegrityMsg("split %d has inconsistent physical channels", id)
+	if len(targets) != 2 {
+		return nil, merr.WrapErrDataIntegrityMsg("split %d has no target pair", id)
 	}
-	if funcutil.ToPhysicalChannel(targets[0]) == funcutil.ToPhysicalChannel(targets[1]) {
-		return nil, merr.WrapErrServiceNotReadyMsg("split requires distinct ready target pchannels")
-	}
-	rt, err := routing.Compile(c.VChannelNames, c.ShardInfos, c.ShardModulus)
+	_, _, _, _, changed, err := routing.ApplyPrepare(
+		c.VChannelNames, c.PChannelNames, c.ShardInfos, c.ShardModulus,
+		source, [2]string{targets[0], targets[1]},
+	)
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := rt.SplitResidues(source, [2]string{targets[0], targets[1]}); err != nil {
-		return nil, err
+	if !changed {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d already prepared targets %v", collection, targets)
 	}
 	return &datapb.ShardSplitTaskInfo{
 		TaskId:          id,
@@ -66,13 +53,12 @@ func validateSplitRouting(c *metacache.CollectionInfo, t *datapb.ShardSplitTaskI
 	if len(targets) != 2 {
 		return merr.WrapErrDataIntegrityMsg("split %d has no target pair", t.GetTaskId())
 	}
-	pair := [2]string{targets[0], targets[1]}
 	vcs, pcs, infos, mod := c.VChannelNames, c.PChannelNames, c.ShardInfos, c.ShardModulus
 	if !slices.Contains(vcs, targets[0]) && !slices.Contains(vcs, targets[1]) {
-		if _, err := nextSplitChannelIndex(vcs); err != nil {
+		if _, err := routing.NextVChannelIndex(vcs); err != nil {
 			return err
 		}
 	}
-	_, _, _, _, _, err := routing.ApplyPrepare(vcs, pcs, infos, mod, t.GetSourceVchannel(), pair)
+	_, _, _, _, _, err := routing.ApplyPrepare(vcs, pcs, infos, mod, t.GetSourceVchannel(), [2]string{targets[0], targets[1]})
 	return err
 }

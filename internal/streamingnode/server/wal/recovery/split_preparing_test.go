@@ -28,6 +28,7 @@ import (
 func TestValidateRecoveredViewMetaAllowsPreparingSplitStates(t *testing.T) {
 	schema := &streamingpb.CollectionSchemaOfVChannel{
 		Schema:             &schemapb.CollectionSchema{Name: "split"},
+		State:              streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL,
 		CheckpointTimeTick: 10,
 	}
 	for _, state := range []streamingpb.VChannelState{

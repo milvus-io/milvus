@@ -108,8 +108,9 @@ type Meta struct {
 	// newMeta.
 	splitLocks               *lock.KeyLock[int64]
 	splitLocksOnce           sync.Once
-	activeShardSplits        sync.Map // collection ID -> immutable task root
-	quarantinedShardSplits   sync.Map // collection ID -> struct{} when cache reconciliation failed
+	splitMu                  sync.RWMutex
+	activeShardSplits        map[int64]*datapb.ShardSplitTaskInfo // collection ID -> immutable task root
+	quarantinedShardSplits   map[int64]struct{}                   // collection ID -> set when cache reconciliation failed
 	segmentLocks             *lock.KeyLock[int64]
 	segmentLocksOnce         sync.Once
 	segmentManifestLocksOnce sync.Once
@@ -3079,7 +3080,9 @@ func compactionSegmentIDs(t *datapb.CompactionTask, result *datapb.CompactionPla
 }
 
 func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (newSegments []*SegmentInfo, retErr error) {
-	defer m.LockShardSplit(t.GetCollectionID())()
+	if m.HasActiveOrHistoricalShardSplit(t.GetCollectionID()) {
+		defer m.LockShardSplit(t.GetCollectionID())()
+	}
 	if err := m.checkCompactionSchemaPublication(ctx, t.GetCollectionID(), t.GetSchema()); err != nil {
 		return nil, err
 	}

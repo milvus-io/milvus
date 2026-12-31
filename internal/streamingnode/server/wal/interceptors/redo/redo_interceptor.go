@@ -166,8 +166,8 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 		return nil
 	}
 	for _, partition := range partitions {
-		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId, SplitTargetVchannel: splitTarget}
-		ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey)
+		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId}
+		ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey, splitTarget)
 		if err != nil {
 			if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {
 				return status.NewUnrecoverableError("fail to wait growing segment ready, %s", err.Error())

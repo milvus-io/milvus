@@ -112,17 +112,7 @@ func (c *CollectionInfo) PublishedReadVChannels() []string {
 
 // DDLChannels includes quiet preparation targets until their source is retired.
 func (c *CollectionInfo) DDLChannels() []string {
-	if len(c.ShardInfos) == 0 {
-		return c.VChannelNames
-	}
-	live := make([]string, 0, len(c.VChannelNames))
-	for i, ch := range c.VChannelNames {
-		if i < len(c.ShardInfos) && c.ShardInfos[i].GetState() == etcdpb.ShardState_ShardRetired {
-			continue
-		}
-		live = append(live, ch)
-	}
-	return live
+	return routing.ActiveDDLChannels(c.VChannelNames, c.ShardInfos)
 }
 
 func (c *CollectionInfo) IsRestoring() bool {

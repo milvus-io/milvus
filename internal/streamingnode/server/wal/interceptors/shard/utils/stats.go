@@ -10,12 +10,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
-// PartitionUniqueKey identifies a partition. SplitTargetVchannel further selects
-// an allocation slot when waiting for a growing segment.
+// PartitionUniqueKey is the unique key of a partition.
 type PartitionUniqueKey struct {
-	CollectionID        int64
-	PartitionID         int64 // -1 means all partitions, see common.AllPartitionsID.
-	SplitTargetVchannel string
+	CollectionID int64
+	PartitionID  int64 // -1 means all partitions, see common.AllPartitionsID.
 }
 
 // IsAllPartitions returns true if the partition is all partitions.

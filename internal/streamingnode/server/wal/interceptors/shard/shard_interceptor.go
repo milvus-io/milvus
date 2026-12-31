@@ -502,7 +502,7 @@ func (impl *shardInterceptor) handleAlterCollection(ctx context.Context, msg mes
 func (impl *shardInterceptor) handleCreateSegment(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	createSegmentMsg := message.MustAsMutableCreateSegmentMessageV2(msg)
 	h := createSegmentMsg.Header()
-	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId(), SplitTargetVchannel: message.SplitTargetOf(msg).GetVchannel()}, h.GetSegmentId()); err != nil {
+	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId()}, h.GetSegmentId(), message.SplitTargetOf(msg).GetVchannel()); err != nil {
 		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
 			return nil, err
 		}

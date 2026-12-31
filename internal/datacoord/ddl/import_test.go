@@ -20,12 +20,19 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -292,6 +299,61 @@ func TestJobIDFromDuplicatedBroadcast_RejectsADifferentCollection(t *testing.T) 
 	_, err := jobIDFromDuplicatedBroadcast(context.Background(), msg, 101)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, merr.ErrServiceInternal))
+}
+
+func TestBroadcastImportRejectsActiveSplitAndSplitRouting(t *testing.T) {
+	ctx := t.Context()
+	mt := meta.NewEmptyTestMeta()
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            100,
+		DatabaseName:  "default",
+		Schema:        &schemapb.CollectionSchema{Name: "c1"},
+		State:         etcdpb.CollectionState_CollectionCreated,
+		VChannelNames: []string{"p0_100v0"},
+	})
+	cb := &Callbacks{Deps: Deps{Meta: mt, IndexMeta: &index.IndexMeta{}}}
+
+	bc := mock_broadcaster.NewMockBroadcastAPI(t)
+	bc.EXPECT().Close().Return().Times(2)
+	pValidate := mockey.Mock((*Callbacks).ValidateImportRequest).Return(nil).Build()
+	defer pValidate.UnPatch()
+	pLock := mockey.Mock((*Callbacks).StartBroadcastWithCollectionID).Return(bc, nil).Build()
+	defer pLock.UnPatch()
+	pRepl := mockey.Mock((*Callbacks).ValidateImportReplication).Return(nil).Build()
+	defer pRepl.UnPatch()
+	pSnap := mockey.Mock((*Callbacks).ValidateSnapshotPartitionTargets).Return(nil).Build()
+	defer pSnap.UnPatch()
+	pPK := mockey.Mock(index.HasLivePKIndex).Return(false).Build()
+	defer pPK.UnPatch()
+
+	// 1. Active shard split rejects Import with ErrServiceNotReady.
+	var activeTask *datapb.ShardSplitTaskInfo = &datapb.ShardSplitTaskInfo{
+		TaskId:          11,
+		CollectionId:    100,
+		SourceVchannel:  "p0_100v0",
+		TargetVchannels: []string{"p1_100v1", "p2_100v2"},
+		State:           datapb.ShardSplitTaskState_ShardSplitPreparing,
+	}
+	pActive := mockey.Mock((*meta.Meta).ActiveShardSplit).To(func(*meta.Meta, context.Context, int64) (*datapb.ShardSplitTaskInfo, error) {
+		return activeTask, nil
+	}).Build()
+	defer pActive.UnPatch()
+
+	_, _, err := cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 1, []string{"p0_100v0"}, "k1", internalpb.ImportVersion_ImportVersionV2)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// 2. Historically split collection (ShardModulus > 0) rejects Import with ErrParameterInvalid.
+	activeTask = nil
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            100,
+		DatabaseName:  "default",
+		Schema:        &schemapb.CollectionSchema{Name: "c1"},
+		State:         etcdpb.CollectionState_CollectionCreated,
+		VChannelNames: []string{"p0_100v0", "p1_100v1", "p2_100v2"},
+		ShardModulus:  2,
+	})
+	_, _, err = cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 2, []string{"p1_100v1", "p2_100v2"}, "k2", internalpb.ImportVersion_ImportVersionV2)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
 // --------------------------------

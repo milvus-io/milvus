@@ -256,15 +256,12 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	var seq, upper uint64
 	switch msg.MessageType() {
 	case message.MessageTypePrepareShardSplit:
-		control := splitstate.Immutable(msg)
-		if m.vchannelView == nil && msg.VChannel() != control.GetSourceVchannel() {
+		control := splitstate.PrepareFromImmutable(msg)
+		if m.vchannelView == nil && msg.VChannel() != control.SourceVChannel {
 			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
 		}
-		if m.vchannelView != nil {
-			m.vchannelView.observeSplit(msg, control)
-			if msg.VChannel() == control.GetSourceVchannel() {
-				m.flushAllSegmentsCreatedBefore(ctx, retained)
-			}
+		if m.vchannelView != nil && m.vchannelView.observeSplit(ctx, msg, control) && msg.VChannel() == control.SourceVChannel {
+			m.flushAllSegmentsCreatedBefore(ctx, retained)
 		}
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))

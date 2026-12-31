@@ -295,6 +295,9 @@ func TestDerivedPublishedTopologyAndTransitions(t *testing.T) {
 	if _, _, _, _, _, err := ApplyPrepare(vcs, pcs, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p2_10v3"}); err == nil {
 		t.Fatal("expected same-pchannel target rejection")
 	}
+	if _, _, _, _, _, err := ApplyPrepare(vcs, pcs, nil, 0, "p0_10v0", [2]string{"p1_10v2", "p2_10v3"}); err == nil {
+		t.Fatal("expected overlapping existing-pchannel target rejection")
+	}
 	if _, _, err := ApplySwitch(vcs, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"}); err == nil {
 		t.Fatal("expected uninitialized switch rejection")
 	}
@@ -467,5 +470,29 @@ func TestWriteRouteHashBucketsAndIndexes(t *testing.T) {
 	}
 	if _, err := route.HashIndexes(&schemapb.IDs{}, legacy); !errors.Is(err, merr.ErrServiceInternal) {
 		t.Fatalf("expected ErrServiceInternal on empty IDs, got %v", err)
+	}
+}
+
+func TestActiveDDLChannelsAndFlushableVChannels(t *testing.T) {
+	channels := []string{"norm", "src_prep", "tgt_prep", "fenced", "retired"}
+	infos := []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardNormal},
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing},
+		{State: etcdpb.ShardState_ShardFenced},
+		{State: etcdpb.ShardState_ShardRetired},
+	}
+
+	if got := ActiveDDLChannels(channels, nil); strings.Join(got, ",") != strings.Join(channels, ",") {
+		t.Fatalf("ActiveDDLChannels(nil)=%v, want %v", got, channels)
+	}
+	if got := ActiveDDLChannels(channels, infos); strings.Join(got, ",") != "norm,src_prep,tgt_prep,fenced" {
+		t.Fatalf("ActiveDDLChannels=%v", got)
+	}
+	if got := FlushableVChannels(channels, nil); strings.Join(got, ",") != strings.Join(channels, ",") {
+		t.Fatalf("FlushableVChannels(nil)=%v, want %v", got, channels)
+	}
+	if got := FlushableVChannels(channels, infos); strings.Join(got, ",") != "norm,src_prep,fenced" {
+		t.Fatalf("FlushableVChannels=%v", got)
 	}
 }

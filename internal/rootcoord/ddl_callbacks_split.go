@@ -27,17 +27,14 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/routing"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-const shardSplitRoutingPrepare = datapb.ShardSplitTaskState_ShardSplitPreparing
-
 type SplitCoordinator interface {
-	ObserveShardSplitAck(ctx context.Context, msg message.BasicMessage, tick uint64) error
+	ObserveShardSplitAck(ctx context.Context, msg message.BasicMessage) error
 	CheckShardSplitOperation(context.Context, int64, string) error
 	BeginDroppedShardSplit(context.Context, int64) error
 	CompleteDroppedShardSplit(context.Context, int64) error
@@ -72,16 +69,16 @@ func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.Bro
 	return b.BroadcastAPI.Broadcast(ctx, msg)
 }
 
-// ApplySplitRouting deterministically transitions only the routing projection of
-// a collection from (op, source, targets). DDL broadcast locks serialize
-// overlapping splits; concurrent schema/property fields on the collection are
-// preserved without carrying a full routing post-image in WAL message bodies.
-func (mt *MetaTable) ApplySplitRouting(
+// ApplyPrepareShardSplit deterministically transitions only the routing
+// projection of a collection for PrepareShardSplit. DDL broadcast locks
+// serialize overlapping splits; concurrent schema/property fields on the
+// collection are preserved without carrying a full routing post-image in WAL
+// message bodies.
+func (mt *MetaTable) ApplyPrepareShardSplit(
 	ctx context.Context,
 	collectionID int64,
-	op datapb.ShardSplitTaskState,
 	source string,
-	targets []string,
+	targets [2]string,
 	ts uint64,
 ) (*metacache.CollectionInfo, error) {
 	var oldView, newView *metacache.CollectionInfo
@@ -97,42 +94,33 @@ func (mt *MetaTable) ApplySplitRouting(
 		return nil, nil
 	}
 	previous, _ := mt.collViews.Get(collectionID)
-	next := coll.Clone()
-
-	switch op {
-	case shardSplitRoutingPrepare:
-		if len(targets) != 2 {
-			return nil, merr.WrapErrDataIntegrityMsg("PrepareShardSplit requires 2 target channels, got %d", len(targets))
-		}
-		nextChannels, nextPChannels, nextInfos, nextModulus, changed, err := routing.ApplyPrepare(
-			coll.VirtualChannelNames,
-			coll.PhysicalChannelNames,
-			coll.MarshalShardInfos(),
-			coll.ShardModulus,
-			source,
-			[2]string{targets[0], targets[1]},
-		)
-		if err != nil {
-			return nil, err
-		}
-		if !changed {
-			return previous, nil
-		}
-		next.VirtualChannelNames = nextChannels
-		next.PhysicalChannelNames = nextPChannels
-		next.ShardModulus = nextModulus
-		next.ShardInfos = model.UnmarshalShardInfos(nextChannels, nextPChannels, nextInfos)
-		next.ShardsNum = int32(len(routing.PublishedReadVChannels(nextChannels, nextInfos)))
-	default:
-		return nil, merr.WrapErrDataIntegrityMsg("unknown split routing operation %d", op)
+	nextChannels, nextPChannels, nextInfos, nextModulus, changed, err := routing.ApplyPrepare(
+		coll.VirtualChannelNames,
+		coll.PhysicalChannelNames,
+		coll.MarshalShardInfos(),
+		coll.ShardModulus,
+		source,
+		targets,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return previous, nil
 	}
 
+	next := coll.Clone()
+	next.VirtualChannelNames = nextChannels
+	next.PhysicalChannelNames = nextPChannels
+	next.ShardModulus = nextModulus
+	next.ShardInfos = model.UnmarshalShardInfos(nextChannels, nextPChannels, nextInfos)
+	next.ShardsNum = int32(len(routing.PublishedReadVChannels(nextChannels, nextInfos)))
 	next.UpdateTimestamp = max(ts, coll.UpdateTimestamp)
 	ctx = contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx, coll, next, metastore.MODIFY, next.UpdateTimestamp, false); err != nil {
 		return nil, err
 	}
-	if delta := int(next.ShardsNum) - int(coll.ShardsNum); delta != 0 && coll.Available() {
+	if delta := int(next.ShardsNum) - int(coll.ShardsNum); delta != 0 {
 		mt.generalCnt += coll.GetPartitionNum(true) * delta
 	}
 	stats := channel.StaticPChannelStatsManager.MustGet()
@@ -145,28 +133,6 @@ func (mt *MetaTable) ApplySplitRouting(
 	return newView, nil
 }
 
-func (c *DDLCallback) applySplitRoutingAndExpire(
-	ctx context.Context,
-	id int64,
-	op datapb.ShardSplitTaskState,
-	source string,
-	targets []string,
-	ts uint64,
-) (*metacache.CollectionInfo, error) {
-	coll, err := c.meta.ApplySplitRouting(ctx, id, op, source, targets, ts)
-	if err != nil || coll == nil {
-		return nil, err
-	}
-	expirations, err := c.getCacheExpireForCollection(ctx, coll.DatabaseName, coll.Schema.GetName())
-	if err != nil {
-		return nil, err
-	}
-	if err = c.expireCaches(ctx, expirations, max(ts, coll.UpdateTimestamp)); err != nil {
-		return nil, err
-	}
-	return coll, nil
-}
-
 func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultPrepareShardSplitMessageV2) error {
 	h := r.Message.Header()
 	if len(h.TargetVchannels) != 2 || r.Results[h.SourceVchannel] == nil {
@@ -175,10 +141,20 @@ func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r mess
 	if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
 		return err
 	}
-	coll, err := c.applySplitRoutingAndExpire(ctx, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick())
+	ts := r.GetMaxTimeTick()
+	coll, err := c.meta.ApplyPrepareShardSplit(ctx, h.CollectionId, h.SourceVchannel, [2]string{h.TargetVchannels[0], h.TargetVchannels[1]}, ts)
 	if err != nil || coll == nil {
 		return err
 	}
-	tick := r.Results[h.SourceVchannel].TimeTick
-	return c.splitCoordinator.ObserveShardSplitAck(ctx, r.Message, tick)
+	expirations, err := c.getCacheExpireForCollection(ctx, coll.DatabaseName, coll.Schema.GetName())
+	if err != nil {
+		return err
+	}
+	if err = c.expireCaches(ctx, expirations, max(ts, coll.UpdateTimestamp)); err != nil {
+		return err
+	}
+	if c.splitCoordinator == nil {
+		return nil
+	}
+	return c.splitCoordinator.ObserveShardSplitAck(ctx, r.Message)
 }

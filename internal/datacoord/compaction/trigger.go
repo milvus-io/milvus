@@ -878,7 +878,8 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 	// default filter, select segments which could be compacted
 	filters := []meta.SegmentFilter{
 		meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-			return policy.IsNormalManualCompactionCandidate(t.meta, segment)
+			return policy.IsNormalManualCompactionCandidate(t.meta, segment) &&
+				!t.meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
 		}),
 	}
 
@@ -916,12 +917,14 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 		collectionID int64
 		partitionID  int64
 		channelName  string
+		splitTarget  string
 	}
 	groups := lo.GroupBy(segments, func(segment *meta.SegmentInfo) category {
 		return category{
 			collectionID: segment.CollectionID,
 			partitionID:  segment.PartitionID,
 			channelName:  segment.InsertChannel,
+			splitTarget:  segment.GetSplitTargetVchannel(),
 		}
 	})
 

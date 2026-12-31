@@ -1064,7 +1064,7 @@ func TestSplitAllocatesDistinctReadyPChannels(t *testing.T) {
 		}
 		m.channels[ch.ChannelID()] = ch
 	}
-	params := AllocVChannelParam{CollectionID: 90, Num: 2, FirstIndex: 7, ExcludePChannels: []string{"busy"}}
+	params := AllocVChannelParam{CollectionID: 90, Num: 2, FirstIndex: 7, ExcludePChannels: []string{"busy"}, RequireReadyRW: true}
 	got, err := m.AllocVirtualChannels(t.Context(), params)
 	require.NoError(t, err)
 	require.Equal(t, []string{"spare-a_90v7", "spare-b_90v8"}, got)
@@ -1072,4 +1072,9 @@ func TestSplitAllocatesDistinctReadyPChannels(t *testing.T) {
 	got, err = m.AllocVirtualChannels(t.Context(), params)
 	require.Error(t, err)
 	require.Empty(t, got)
+
+	// RequireReadyRW works independently without ExcludePChannels.
+	got, err = m.AllocVirtualChannels(t.Context(), AllocVChannelParam{CollectionID: 91, Num: 3, RequireReadyRW: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{"busy_91v0", "spare-a_91v1", "spare-b_91v2"}, got)
 }

@@ -807,47 +807,39 @@ func (info *VChannelView) SegmentDataVersionSummaryPersisted(version qviews.Data
 	return info.persistedSegmentDataVersion.GTE(version)
 }
 
-func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control splitstate.Control) {
+func (info *VChannelView) observeSplit(ctx context.Context, msg message.ImmutableMessage, control splitstate.PrepareControl) bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	// Target creation installs the preparation record at this same tick.
-	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.GetSourceVchannel() && info.meta.CheckpointTimeTick == msg.TimeTick()
+	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.SourceVChannel && info.meta.CheckpointTimeTick == msg.TimeTick()
 	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
-		return
+		return false
 	}
-	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), splitstate.State{
+	old := splitstate.State{
 		VChannelState: info.meta.GetState(),
 		Split:         info.meta.Split,
-	})
+	}
+	next, err := control.NextPrepare(msg.VChannel(), msg.TimeTick(), old)
 	if err != nil {
-		mlog.Error(context.TODO(), "invalid split transition on vchannel",
+		mlog.Error(ctx, "invalid split transition on vchannel",
 			mlog.FieldVChannel(msg.VChannel()),
 			mlog.String("messageType", msg.MessageType().String()),
 			mlog.Uint64("timeTick", msg.TimeTick()),
 			mlog.String("state", info.meta.GetState().String()),
 			mlog.Any("persistedSplit", info.meta.Split),
-			mlog.FieldCollectionID(control.GetCollectionId()),
-			mlog.Int64("splitTaskID", control.GetSplitTaskId()),
-			mlog.String("sourceVChannel", control.GetSourceVchannel()),
+			mlog.FieldCollectionID(control.CollectionID),
+			mlog.Int64("splitTaskID", control.SplitTaskID),
+			mlog.String("sourceVChannel", control.SourceVChannel),
 			mlog.Strings("targetVChannels", control.Targets),
 			mlog.Err(err))
-		return
+		return false
+	}
+	if old.Equal(next) {
+		return false
 	}
 	info.meta.State = next.VChannelState
 	info.meta.Split = next.Split
 	info.meta.CheckpointTimeTick = msg.TimeTick()
 	info.dirty = true
-}
-
-// IsPreparingSplitTarget also reads the restored split state after reassignment.
-func (m *VChannelRecoveryModule) IsPreparingSplitTarget() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	view := m.vchannelView
-	if m.removed || view == nil {
-		return false
-	}
-	view.mu.Lock()
-	defer view.mu.Unlock()
-	return view.meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
+	return true
 }

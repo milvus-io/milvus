@@ -764,14 +764,14 @@ func TestShardInterceptor(t *testing.T) {
 		}).
 		WithBody(&messagespb.CreateSegmentMessageBody{}).
 		MustBuildMutable()
-	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything).Return(nil)
+	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	shardManager.EXPECT().CreateSegment(mock.Anything).Return()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.NoError(t, err)
 	assert.NotNil(t, msgID)
 
-	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything).Unset()
-	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything).Return(mockErr)
+	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything, mock.Anything).Unset()
+	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything, mock.Anything).Return(mockErr)
 	shardManager.EXPECT().CreateSegment(mock.Anything).Return()
 	msgID, err = i.DoAppend(ctx, msg, appender)
 	assert.Error(t, err)
@@ -1181,9 +1181,7 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 			},
 		},
 	})
-	defer srcMgr.Close()
 	srcInterceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: srcMgr})
-	defer srcInterceptor.Close()
 
 	prepSrc := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(source).
 		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets}).
@@ -1205,6 +1203,8 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 		WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(21)
 	_, err = srcInterceptor.DoAppend(t.Context(), staleCreateSeg, appendOK)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
+	srcInterceptor.Close()
+	srcMgr.Close()
 
 	// 2. Target PrepareShardSplit validates schema, creates target collection, and sets SPLIT_TARGET_PREPARING.
 	tgtMgr := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{

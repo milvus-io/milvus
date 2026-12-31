@@ -23,6 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -77,14 +78,10 @@ type ShardInfo struct {
 // DDLChannels includes both sides of a split until source retirement. A
 // retired source retains a WAL tombstone and has no collection/partition runtime.
 func (c *Collection) DDLChannels() []string {
-	channels := make([]string, 0, len(c.VirtualChannelNames))
-	for _, name := range c.VirtualChannelNames {
-		if shard := c.ShardInfos[name]; shard != nil && shard.State == pb.ShardState_ShardRetired {
-			continue
-		}
-		channels = append(channels, name)
+	if len(c.ShardInfos) == 0 {
+		return slices.Clone(c.VirtualChannelNames)
 	}
-	return channels
+	return routing.ActiveDDLChannels(c.VirtualChannelNames, c.MarshalShardInfos())
 }
 
 func (c *Collection) Available() bool {
@@ -299,20 +296,7 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 			PartitionCreatedTimestamp: coll.PartitionCreatedTimestamps[idx],
 		}
 	}
-	shardInfos := make(map[string]*ShardInfo, len(coll.VirtualChannelNames))
-	for idx, channelName := range coll.VirtualChannelNames {
-		var info *pb.CollectionShardInfo
-		if len(coll.ShardInfos) > 0 {
-			info = coll.ShardInfos[idx]
-		}
-		shardInfos[channelName] = &ShardInfo{
-			VChannelName:         channelName,
-			PChannelName:         coll.PhysicalChannelNames[idx],
-			LastTruncateTimeTick: info.GetLastTruncateTimeTick(),
-			State:                info.GetState(),
-			Residues:             slices.Clone(info.GetResidues()),
-		}
-	}
+	shardInfos := UnmarshalShardInfos(coll.VirtualChannelNames, coll.PhysicalChannelNames, coll.ShardInfos)
 
 	return &Collection{
 		CollectionID:         coll.ID,
@@ -465,7 +449,7 @@ func UnmarshalShardInfos(vchannels, pchannels []string, infos []*pb.CollectionSh
 	shardInfos := make(map[string]*ShardInfo, len(vchannels))
 	for idx, channelName := range vchannels {
 		var info *pb.CollectionShardInfo
-		if len(infos) > 0 {
+		if idx < len(infos) {
 			info = infos[idx]
 		}
 		shardInfos[channelName] = &ShardInfo{

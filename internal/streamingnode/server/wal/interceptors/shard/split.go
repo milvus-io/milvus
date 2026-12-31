@@ -30,33 +30,33 @@ import (
 // new split state. Sealing happens before append so the WAL record carries the
 // exact sealed segment set, even on replicated replay where local IDs differ.
 func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	control := splitstate.Mutable(msg)
+	control := splitstate.PrepareFromMutable(msg)
 	current := impl.shardManager.SplitState(msg.VChannel())
-	next, err := control.Next(msg.MessageType(), msg.VChannel(), msg.TimeTick(), current)
+	next, err := control.NextPrepare(msg.VChannel(), msg.TimeTick(), current)
 	if err != nil {
 		return nil, err
 	}
-	if next == current {
+	if next.Equal(current) {
 		return appendOp(ctx, msg)
 	}
-	isSource := msg.VChannel() == control.GetSourceVchannel()
+	isSource := msg.VChannel() == control.SourceVChannel
 	creating := !isSource
 	if creating {
 		body := message.MustAsMutablePrepareShardSplitMessageV2(msg).MustBody()
 		if body.GetSchema() == nil {
 			return nil, status.NewInvalidArgument("prepare split on target %s missing schema", msg.VChannel())
 		}
-		if err := impl.shardManager.CheckIfCollectionCanBeCreated(control.GetCollectionId()); err != nil {
+		if err := impl.shardManager.CheckIfCollectionCanBeCreated(control.CollectionID); err != nil {
 			if msg.ReplicateHeader() == nil {
 				return nil, status.NewUnrecoverableError(err.Error())
 			}
 			creating = false
 		}
-	} else if err := impl.shardManager.CheckIfCollectionExists(control.GetCollectionId()); err != nil {
+	} else if err := impl.shardManager.CheckIfCollectionExists(control.CollectionID); err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 	if isSource {
-		ids, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(control.GetCollectionId(), msg.TimeTick())
+		ids, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(control.CollectionID, msg.TimeTick())
 		if err != nil {
 			return nil, err
 		}
@@ -75,9 +75,9 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 	if creating {
 		created := splitstate.TargetGenesis(msg.IntoImmutableMessage(id))
 		impl.shardManager.CreateCollection(created)
-		impl.allocFunctionRunners(control.GetCollectionId(), msg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(control.GetCollectionId()))
+		impl.allocFunctionRunners(control.CollectionID, msg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(control.CollectionID))
 	}
-	impl.shardManager.SetSplitState(control.GetCollectionId(), next)
+	impl.shardManager.SetSplitState(control.CollectionID, next)
 	return id, nil
 }
 

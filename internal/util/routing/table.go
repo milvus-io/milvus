@@ -66,6 +66,45 @@ func PublishedReadVChannels(channels []string, infos []*etcdpb.CollectionShardIn
 	return read
 }
 
+// ActiveDDLChannels returns every collection VChannel that still participates in
+// DDL broadcasts (including quiet preparation targets and fenced sources, excluding
+// retired tombstones).
+func ActiveDDLChannels(channels []string, infos []*etcdpb.CollectionShardInfo) []string {
+	if len(infos) == 0 {
+		return slices.Clone(channels)
+	}
+	live := make([]string, 0, len(channels))
+	for i, name := range channels {
+		if i < len(infos) && infos[i].GetState() == etcdpb.ShardState_ShardRetired {
+			continue
+		}
+		live = append(live, name)
+	}
+	return live
+}
+
+// FlushableVChannels returns the collection VChannels that currently accept or
+// hold unflushed DML data. Quiet preparing targets carry no DMLs, fenced split
+// sources may still drain residual tail segments, and retired sources are tombstones.
+func FlushableVChannels(channels []string, infos []*etcdpb.CollectionShardInfo) []string {
+	if len(infos) == 0 {
+		return slices.Clone(channels)
+	}
+	flushable := make([]string, 0, len(channels))
+	for i, name := range channels {
+		var state etcdpb.ShardState
+		if i < len(infos) {
+			state = infos[i].GetState()
+		}
+		if state == etcdpb.ShardState_ShardNormal ||
+			state == etcdpb.ShardState_ShardSplitSourcePreparing ||
+			state == etcdpb.ShardState_ShardFenced {
+			flushable = append(flushable, name)
+		}
+	}
+	return flushable
+}
+
 // PublishedReadShardEpoch derives the monotonic read-topology generation as the
 // count of completed split cutovers (shards in Fenced or Retired state).
 func PublishedReadShardEpoch(infos []*etcdpb.CollectionShardInfo) uint64 {
@@ -230,6 +269,9 @@ func ApplyPrepare(
 	p0, p1 := funcutil.ToPhysicalChannel(targets[0]), funcutil.ToPhysicalChannel(targets[1])
 	if p0 == "" || p1 == "" || p0 == p1 {
 		return nil, nil, nil, 0, false, merr.WrapErrDataIntegrityMsg("split requires distinct target physical channels, got %q and %q", p0, p1)
+	}
+	if slices.Contains(pchannels, p0) || slices.Contains(pchannels, p1) {
+		return nil, nil, nil, 0, false, merr.WrapErrDataIntegrityMsg("split target physical channels %q, %q must be disjoint from existing channels %v", p0, p1, pchannels)
 	}
 	table, err := Compile(channels, infos, modulus)
 	if err != nil {

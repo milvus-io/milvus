@@ -39,7 +39,7 @@ type ShardManager interface {
 
 	DropPartition(msg message.ImmutableDropPartitionMessageV1)
 
-	CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64) error
+	CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64, splitTarget string) error
 
 	CheckIfSegmentCanBeFlushed(uniquePartitionKey PartitionUniqueKey, segmentID int64) error
 
@@ -57,7 +57,7 @@ type ShardManager interface {
 
 	RecordDelete(vchannel string, timeTick, rows, binarySize uint64)
 
-	WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey) (<-chan struct{}, error)
+	WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey, splitTarget string) (<-chan struct{}, error)
 
 	FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64) ([]int64, error)
 

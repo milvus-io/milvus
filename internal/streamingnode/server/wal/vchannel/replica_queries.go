@@ -728,7 +728,7 @@ func forEachInsertAssignment(msg message.ImmutableMessage, visit func(segmentID 
 //
 // A nil segment map requests only schema history. Replay the same lifecycle
 // and schema DDL and enforce the same admission floor as a full capture.
-func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
+func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
 	var empty walview.VChannelWALView
 	version := qviews.FromProtoDataVersion(meta.Version.DataVersion)
 	inserts := make(map[int64][]message.ImmutableMessage)
@@ -738,12 +738,12 @@ func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChanne
 		}
 		switch msg.MessageType() {
 		case message.MessageTypePrepareShardSplit:
-			control := splitstate.Immutable(msg)
-			if vc == nil && msg.VChannel() != control.GetSourceVchannel() {
+			control := splitstate.PrepareFromImmutable(msg)
+			if vc == nil && msg.VChannel() != control.SourceVChannel {
 				vc = NewVChannelViewFromCreateCollectionMessage(splitstate.TargetGenesis(msg))
 			}
 			if vc != nil {
-				vc.observeSplit(msg, control)
+				vc.observeSplit(ctx, msg, control)
 			}
 		case message.MessageTypeRestoreSnapshot:
 			msg = messageutil.RestoreCollectionMessage(msg)

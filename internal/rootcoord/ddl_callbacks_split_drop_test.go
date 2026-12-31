@@ -20,17 +20,20 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -129,29 +132,42 @@ func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
 	require.EqualValues(t, 42, checker.checkedColl)
 	require.Equal(t, "AlterCollection", checker.checkedOp)
 
-	// RenameCollection via AlterCollection message is also rejected.
-	renameMsg := message.NewAlterCollectionMessageBuilderV2().
-		WithHeader(&message.AlterCollectionMessageHeader{
-			CollectionId: 43,
-			UpdateMask:   &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionName}},
-		}).
-		WithBody(&message.AlterCollectionMessageBody{}).
-		WithBroadcast([]string{"p_43v0"}).MustBuildBroadcast()
-	_, err = api.Broadcast(t.Context(), renameMsg)
+	// RenameCollection bypasses startBroadcastWithCollectionLock and checks CheckShardSplitOperation directly.
+	catalog := mocks.NewRootCoordCatalog(t)
+	mt := newViewTestMetaTable(t, catalog)
+	coll := newViewTestCollection()
+	coll.State = etcdpb.CollectionState_CollectionCreated
+	mt.names.createDbIfNotExist(viewTestDBName)
+	mt.aliases.createDbIfNotExist(viewTestDBName)
+	mt.names.insert(viewTestDBName, coll.Name, viewTestCollID)
+	mt.setCollectionLocked(coll)
+
+	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)), withMeta(mt))
+	core.SetSplitCoordinator(checker)
+	renameTransport := mock_broadcaster.NewMockBroadcastAPI(t)
+	renameTransport.EXPECT().Close().Return().Once()
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(renameTransport, nil).Build()
+	defer patch.UnPatch()
+
+	err = core.broadcastAlterCollectionForRenameCollection(t.Context(), &milvuspb.RenameCollectionRequest{
+		DbName:    viewTestDBName,
+		OldName:   coll.Name,
+		NewDBName: viewTestDBName,
+		NewName:   coll.Name + "_renamed",
+	})
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	require.True(t, errors.Is(err, broadcaster.ErrBroadcastTaskNotCreated))
-	require.EqualValues(t, 43, checker.checkedColl)
-	require.Equal(t, "AlterCollection", checker.checkedOp)
+	require.EqualValues(t, viewTestCollID, checker.checkedColl)
+	require.Equal(t, "RenameCollection", checker.checkedOp)
 }
 
 type prepareAckRecorder struct {
 	SplitCoordinator
-	observedTick uint64
+	observeCalls int
 	observeErr   error
 }
 
-func (r *prepareAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage, tick uint64) error {
-	r.observedTick = tick
+func (r *prepareAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage) error {
+	r.observeCalls++
 	return r.observeErr
 }
 
@@ -213,9 +229,9 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 		Results: map[string]*message.AppendResult{t1: {TimeTick: 130}},
 	}), merr.ErrDataIntegrity)
 
-	// Prepare applies routing, keeps ShardsNum == 1 (generalCnt unchanged), and invokes ObserveShardSplitAck with source tick.
+	// Prepare applies routing, keeps ShardsNum == 1 (generalCnt unchanged), and invokes ObserveShardSplitAck.
 	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
-	require.EqualValues(t, 120, rec.observedTick)
+	require.Equal(t, 1, rec.observeCalls)
 	require.Equal(t, partCount, mt.GetGeneralCount(ctx))
 	require.Len(t, mt.GetPChannelInfo(ctx, "p0").GetCollections(), 1)
 	require.Len(t, mt.GetPChannelInfo(ctx, "p1").GetCollections(), 1)
@@ -229,6 +245,12 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 
 	// Idempotent replay succeeds without extra AlterCollection calls.
 	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
+	require.Equal(t, 2, rec.observeCalls)
+
+	// Nil splitCoordinator is guarded cleanly without panicking.
+	core.SetSplitCoordinator(nil)
+	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
+	core.SetSplitCoordinator(rec)
 
 	// Restoring collection returns ErrServiceNotReady; RestoreFailed/Dropping short-circuit cleanly.
 	restoringColl := mt.collID2Meta[viewTestCollID].Clone()

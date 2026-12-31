@@ -43,63 +43,55 @@ func (s State) EffectiveState() streamingpb.VChannelState {
 	return s.VChannelState
 }
 
-type Header interface {
-	GetCollectionId() int64
-	GetSplitTaskId() int64
-	GetSourceVchannel() string
+// Equal reports whether two states represent the same lifecycle state and split
+// metadata by value.
+func (s State) Equal(other State) bool {
+	return s.VChannelState == other.VChannelState && proto.Equal(s.Split, other.Split)
 }
 
-type Control struct {
-	Header
+// PrepareControl carries the validated header fields of PrepareShardSplitMessageV2.
+type PrepareControl struct {
+	CollectionID                  int64
+	SplitTaskID                   int64
+	SourceVChannel                string
 	Targets                       []string
 	PrepareLastConfirmedMessageID *commonpb.MessageID
 }
 
-func control(h Header) Control {
-	c := Control{Header: h}
-	if targets, ok := h.(interface{ GetTargetVchannels() []string }); ok {
-		c.Targets = targets.GetTargetVchannels()
+func prepareFromHeader(h *message.PrepareShardSplitMessageHeader) PrepareControl {
+	return PrepareControl{
+		CollectionID:   h.GetCollectionId(),
+		SplitTaskID:    h.GetSplitTaskId(),
+		SourceVChannel: h.GetSourceVchannel(),
+		Targets:        h.GetTargetVchannels(),
+	}
+}
+
+func PrepareFromMutable(msg message.MutableMessage) PrepareControl {
+	return prepareFromHeader(message.MustAsMutablePrepareShardSplitMessageV2(msg).Header())
+}
+
+func PrepareFromImmutable(msg message.ImmutableMessage) PrepareControl {
+	c := prepareFromHeader(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
+	if id := msg.LastConfirmedMessageID(); id != nil {
+		c.PrepareLastConfirmedMessageID = id.IntoProto()
 	}
 	return c
 }
 
-func Mutable(msg message.MutableMessage) Control {
-	switch msg.MessageType() {
-	case message.MessageTypePrepareShardSplit:
-		return control(message.MustAsMutablePrepareShardSplitMessageV2(msg).Header())
-	default:
-		panic("expected split control message")
-	}
-}
-
-func Immutable(msg message.ImmutableMessage) Control {
-	switch msg.MessageType() {
-	case message.MessageTypePrepareShardSplit:
-		c := control(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
-		if id := msg.LastConfirmedMessageID(); id != nil {
-			c.PrepareLastConfirmedMessageID = id.IntoProto()
-		}
-		return c
-	default:
-		panic("expected split control message")
-	}
-}
-
-// Next computes a local transition under the VChannel's exclusive lock. It is
-// used by both append admission and checkpoint replay. Redelivery keeps the
-// first durable time tick of the preparation phase.
-func (c Control) Next(kind message.MessageType, local string, tt uint64, old State) (State, error) {
-	if kind != message.MessageTypePrepareShardSplit {
-		return State{}, status.NewInvalidArgument("unsupported split control %s for local shard %s", kind, local)
-	}
-	source := local == c.GetSourceVchannel()
-	if c.GetSplitTaskId() <= 0 || c.GetCollectionId() <= 0 || c.GetSourceVchannel() == "" ||
+// NextPrepare computes the local PrepareShardSplit transition under the
+// VChannel's exclusive lock. It is used by both append admission and
+// checkpoint replay. Redelivery keeps the first durable time tick of the
+// preparation phase.
+func (c PrepareControl) NextPrepare(local string, tt uint64, old State) (State, error) {
+	source := local == c.SourceVChannel
+	if c.SplitTaskID <= 0 || c.CollectionID <= 0 || c.SourceVChannel == "" ||
 		len(c.Targets) != 2 || c.Targets[0] == "" || c.Targets[1] == "" ||
-		c.Targets[0] == c.Targets[1] || slices.Contains(c.Targets, c.GetSourceVchannel()) ||
+		c.Targets[0] == c.Targets[1] || slices.Contains(c.Targets, c.SourceVChannel) ||
 		(!source && !slices.Contains(c.Targets, local)) {
-		return State{}, status.NewInvalidArgument("invalid %s for local shard %s", kind, local)
+		return State{}, status.NewInvalidArgument("invalid PrepareShardSplit for local shard %s", local)
 	}
-	if old.Split != nil && old.Split.SplitTaskId == c.GetSplitTaskId() {
+	if old.Split != nil && old.Split.SplitTaskId == c.SplitTaskID {
 		return old, nil
 	}
 	if old.EffectiveState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
@@ -107,8 +99,8 @@ func (c Control) Next(kind message.MessageType, local string, tt uint64, old Sta
 	}
 	nextState := streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
 	split := &streamingpb.VChannelSplitState{
-		SplitTaskId:     c.GetSplitTaskId(),
-		SourceVchannel:  c.GetSourceVchannel(),
+		SplitTaskId:     c.SplitTaskID,
+		SourceVchannel:  c.SourceVChannel,
 		TargetVchannels: slices.Clone(c.Targets),
 	}
 	if source {

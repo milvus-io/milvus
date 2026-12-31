@@ -138,13 +138,13 @@ func TestShardManager(t *testing.T) {
 	err = m.CheckIfPartitionExists(PartitionUniqueKey{CollectionID: 1, PartitionID: 2})
 	assert.NoError(t, err)
 
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1001)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1001, "")
 	assert.ErrorIs(t, err, ErrSegmentExists)
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 3, PartitionID: 2}, 1001)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 3, PartitionID: 2}, 1001, "")
 	assert.ErrorIs(t, err, ErrCollectionNotFound)
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 4}, 1001)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 4}, 1001, "")
 	assert.ErrorIs(t, err, ErrPartitionNotFound)
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1003)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1003, "")
 	assert.NoError(t, err)
 
 	err = m.CheckIfSegmentCanBeFlushed(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1001)
@@ -203,7 +203,7 @@ func TestShardManager(t *testing.T) {
 		WithLastConfirmedUseMessageID().
 		IntoImmutableMessage(rmq.NewRmqID(3))
 	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating[""] = make(chan struct{})
-	ch, err := m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10})
+	ch, err := m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10}, "")
 	assert.NoError(t, err)
 	select {
 	case <-time.After(10 * time.Millisecond):
@@ -213,7 +213,7 @@ func TestShardManager(t *testing.T) {
 	m.CreateSegment(message.MustAsImmutableCreateSegmentMessageV2(createSegmentMsg))
 	assert.ErrorIs(t, m.CheckIfSegmentCanBeFlushed(PartitionUniqueKey{CollectionID: 7, PartitionID: 10}, 1003), ErrSegmentOnGrowing)
 	<-ch
-	ch, err = m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10})
+	ch, err = m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10}, "")
 	assert.NoError(t, err)
 	<-ch
 
@@ -1141,18 +1141,18 @@ func TestShardManagerPreparingSplitStateAndDropCollection(t *testing.T) {
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, mgr.SplitState(src).VChannelState)
 
 	// CheckIfSegmentCanBeCreated rejects missing partition, stale allocation, and succeeds when onAllocating matches target.
-	assert.ErrorIs(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 99, SplitTargetVchannel: t1}, 1), ErrPartitionNotFound)
-	err := mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20, SplitTargetVchannel: t1}, 1)
+	assert.ErrorIs(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 99}, 1, t1), ErrPartitionNotFound)
+	err := mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	pm := mgr.partitionManagers[PartitionUniqueKey{CollectionID: 10, PartitionID: 20}]
 	pm.onAllocating[t1] = make(chan struct{})
-	require.NoError(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20, SplitTargetVchannel: t1}, 1))
+	require.NoError(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1))
 
-	// SetSplitState cancels pending allocations.
+	// SetSplitState cancels pending allocations and fences subsequent allocations on target-preparing shard.
 	pending := pm.WaitPendingGrowingSegmentReady(t1)
 	mgr.SetSplitState(10, splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: split})
 	<-pending
-	err = mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20, SplitTargetVchannel: t1}, 1)
+	err = mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
 
 	// DropCollection clears split entry.

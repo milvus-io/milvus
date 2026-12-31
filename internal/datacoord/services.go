@@ -54,13 +54,13 @@ import (
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -127,25 +127,6 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 	}, nil
 }
 
-// flushChannels returns the collection VChannels that currently accept or hold
-// unflushed DML data. Inactive preparing targets carry no DMLs, fenced split
-// sources may still drain residual tail segments, and retired sources are tombstones.
-func flushChannels(coll *meta.CollectionInfo) []string {
-	if len(coll.ShardInfos) == 0 {
-		return coll.VChannelNames
-	}
-	channels := make([]string, 0, len(coll.VChannelNames))
-	for i, ch := range coll.VChannelNames {
-		state := coll.ShardInfos[i].GetState()
-		if state == etcdpb.ShardState_ShardNormal ||
-			state == etcdpb.ShardState_ShardSplitSourcePreparing ||
-			state == etcdpb.ShardState_ShardFenced {
-			channels = append(channels, ch)
-		}
-	}
-	return channels
-}
-
 // broadcastManualFlush waits for L1 and L0 completion on every active DML VChannel.
 func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo, msgID int64) error {
 	// Proxy assigns one ID per Flush task. Direct calls without an ID must
@@ -159,7 +140,7 @@ func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.Broadc
 		WithIdempotencyKey(key).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
 		WithBody(&message.ManualFlushMessageBody{}).
-		WithBroadcast(flushChannels(coll), message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(routing.FlushableVChannels(coll.VChannelNames, coll.ShardInfos), message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
 	// Without a key, retry only if the broadcaster never registered the task.
@@ -182,7 +163,7 @@ func (s *Server) flushCollection(ctx context.Context, req *datapb.FlushRequest, 
 		return nil, merr.WrapErrCollectionNotFound(collectionID)
 	}
 	// channel checkpoints must be gotten before sealSegment, make sure checkpoints is earlier than segment's endts
-	for _, vchannel := range flushChannels(coll) {
+	for _, vchannel := range routing.FlushableVChannels(coll.VChannelNames, coll.ShardInfos) {
 		cp := s.meta.GetChannelCheckpoint(vchannel)
 		channelCPs[vchannel] = cp
 	}
@@ -1651,7 +1632,7 @@ func (s *Server) GetFlushState(ctx context.Context, req *datapb.GetFlushStateReq
 			Status: merr.Status(err),
 		}, nil
 	}
-	channels := flushChannels(coll)
+	channels := routing.FlushableVChannels(coll.VChannelNames, coll.ShardInfos)
 	if len(channels) == 0 { // For compatibility with old client
 		resp.Flushed = true
 

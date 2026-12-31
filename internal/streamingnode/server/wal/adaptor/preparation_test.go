@@ -38,7 +38,7 @@ func (*preparationTestRunner) Close() { panic("unpatched") }
 
 type preparationTestShardManager struct{ shards.ShardManager }
 
-func (*preparationTestShardManager) WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey) (<-chan struct{}, error) {
+func (*preparationTestShardManager) WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey, string) (<-chan struct{}, error) {
 	panic("unpatched")
 }
 

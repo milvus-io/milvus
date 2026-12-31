@@ -51,7 +51,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 		// serving on every expected shard/replica, including on a repeated release.
 		return loadstatus.Wait(ctx, s.qviewsRuntime.loadConfigStore,
 			s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges,
-			req.GetCollectionID(), coll.VChannelNames, 0, qviews.DataVersion{})
+			req.GetCollectionID(), coll.PublishedReadVChannels(), 0, qviews.DataVersion{})
 	}
 
 	// remove the partitions that should be released.

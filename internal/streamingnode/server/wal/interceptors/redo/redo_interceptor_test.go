@@ -287,10 +287,9 @@ func TestRedoInterceptorResolvesReplicatedSplitTargetAndAdmitsFlush(t *testing.T
 
 	allocReady := make(chan struct{})
 	shardMgr.EXPECT().WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey{
-		CollectionID:        10,
-		PartitionID:         20,
-		SplitTargetVchannel: localT1,
-	}).Return(allocReady, nil).Once()
+		CollectionID: 10,
+		PartitionID:  20,
+	}, localT1).Return(allocReady, nil).Once()
 
 	interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 		ShardManager: shardMgr,

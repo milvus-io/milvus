@@ -38,22 +38,19 @@ func (r *AssignSegmentResult) Ack() {
 }
 
 // CheckIfSegmentCanBeCreated checks if a segment can be created for the specified collection and partition.
-func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64) error {
+func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64, splitTarget string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	target := uniquePartitionKey.SplitTargetVchannel
-	uniquePartitionKey.SplitTargetVchannel = ""
+	if err := m.checkIfSegmentCanBeCreated(uniquePartitionKey, segmentID); err != nil {
+		return err
+	}
 	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil {
 		split := m.splits[info.VChannel]
-		if split.Split != nil || split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || target != "" {
+		if split.Split != nil || split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || splitTarget != "" {
 			switch split.EffectiveState() {
 			case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
-				pm := m.partitionManagers[uniquePartitionKey]
-				if pm == nil {
-					return ErrPartitionNotFound
-				}
-				if pm.onAllocating[target] == nil {
+				if m.partitionManagers[uniquePartitionKey].onAllocating[splitTarget] == nil {
 					return status.NewRoutingStale("segment allocation predates split transition")
 				}
 			default:
@@ -61,7 +58,7 @@ func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey Partiti
 			}
 		}
 	}
-	return m.checkIfSegmentCanBeCreated(uniquePartitionKey, segmentID)
+	return nil
 }
 
 // checkIfSegmentCanBeCreated checks if a segment can be created for the specified collection and partition.
@@ -165,16 +162,14 @@ func (m *shardManagerImpl) RecordDelete(vchannel string, timeTick, rows, binaryS
 }
 
 // WaitUntilGrowingSegmentReady waits until the growing segment is ready.
-func (m *shardManagerImpl) WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey) (<-chan struct{}, error) {
+func (m *shardManagerImpl) WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey, splitTarget string) (<-chan struct{}, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	target := uniquePartitionKey.SplitTargetVchannel
-	uniquePartitionKey.SplitTargetVchannel = ""
 	if err := m.checkIfPartitionExists(uniquePartitionKey); err != nil {
 		return nil, err
 	}
-	return m.partitionManagers[uniquePartitionKey].WaitPendingGrowingSegmentReady(target), nil
+	return m.partitionManagers[uniquePartitionKey].WaitPendingGrowingSegmentReady(splitTarget), nil
 }
 
 // FlushAndFenceSegmentAllocUntil flush all segment that contains the message which timetick is less than the incoming timetick.

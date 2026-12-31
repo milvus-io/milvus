@@ -31,13 +31,13 @@ import (
 )
 
 func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
-	c := control(&message.PrepareShardSplitMessageHeader{
-		CollectionId:    4,
-		SplitTaskId:     7,
-		SourceVchannel:  "s",
-		TargetVchannels: []string{"a", "b"},
-	})
-	source, err := c.Next(message.MessageTypePrepareShardSplit, "s", 10, State{})
+	c := PrepareControl{
+		CollectionID:   4,
+		SplitTaskID:    7,
+		SourceVChannel: "s",
+		Targets:        []string{"a", "b"},
+	}
+	source, err := c.NextPrepare("s", 10, State{})
 	require.NoError(t, err)
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, source.VChannelState)
 	require.EqualValues(t, 10, source.Split.GetPrepareTimeTick())
@@ -53,23 +53,25 @@ func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 	require.Equal(t, "a", tag)
 
 	// Redelivery of the same task is idempotent and preserves the first PrepareTimeTick.
-	replay, err := c.Next(message.MessageTypePrepareShardSplit, "s", 15, source)
+	replay, err := c.NextPrepare("s", 15, source)
 	require.NoError(t, err)
 	require.Equal(t, source.VChannelState, replay.VChannelState)
 	require.True(t, proto.Equal(source.Split, replay.Split))
+	require.True(t, source.Equal(State{VChannelState: replay.VChannelState, Split: proto.CloneOf(replay.Split)}))
+	require.False(t, source.Equal(State{}))
 
 	// A different task cannot overwrite an active split source.
-	other := control(&message.PrepareShardSplitMessageHeader{
-		CollectionId:    4,
-		SplitTaskId:     8,
-		SourceVchannel:  "s",
-		TargetVchannels: []string{"c", "d"},
-	})
-	_, err = other.Next(message.MessageTypePrepareShardSplit, "s", 12, source)
+	other := PrepareControl{
+		CollectionID:   4,
+		SplitTaskID:    8,
+		SourceVChannel: "s",
+		Targets:        []string{"c", "d"},
+	}
+	_, err = other.NextPrepare("s", 12, source)
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 
 	// Target transitions into SPLIT_TARGET_PREPARING and fences writes.
-	target, err := c.Next(message.MessageTypePrepareShardSplit, "a", 12, State{})
+	target, err := c.NextPrepare("a", 12, State{})
 	require.NoError(t, err)
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, target.VChannelState)
 	require.Zero(t, target.Split.GetPrepareTimeTick())
@@ -84,10 +86,10 @@ func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 	_, err = Target(State{}, "u", &message.SplitTarget{Ordinal: 0, Vchannel: "a"}, false)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 
-	// Invalid local channel, invalid headers, and unsupported control kind are rejected.
-	_, err = c.Next(message.MessageTypePrepareShardSplit, "other", 10, State{})
+	// Invalid local channel and invalid headers are rejected.
+	_, err = c.NextPrepare("other", 10, State{})
 	require.Error(t, err)
-	_, err = c.Next(message.MessageTypeSwitchShardSplit, "s", 20, source)
+	_, err = (PrepareControl{SplitTaskID: 0, SourceVChannel: "s", Targets: []string{"a", "b"}}).NextPrepare("s", 10, State{})
 	require.Error(t, err)
 }
 
@@ -105,14 +107,14 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{100}}).
 		MustBuildMutable().WithTimeTick(10).WithLastConfirmed(lcmID)
 
-	mc := Mutable(prepMut)
+	mc := PrepareFromMutable(prepMut)
 	prepImm := prepMut.IntoImmutableMessage(id)
-	ic := Immutable(prepImm)
-	require.EqualValues(t, 7, mc.GetSplitTaskId())
-	require.EqualValues(t, 7, ic.GetSplitTaskId())
+	ic := PrepareFromImmutable(prepImm)
+	require.EqualValues(t, 7, mc.SplitTaskID)
+	require.EqualValues(t, 7, ic.SplitTaskID)
 	require.True(t, proto.Equal(lcmID.IntoProto(), ic.PrepareLastConfirmedMessageID))
 
-	srcState, err := ic.Next(message.MessageTypePrepareShardSplit, "s", 10, State{})
+	srcState, err := ic.NextPrepare("s", 10, State{})
 	require.NoError(t, err)
 	require.EqualValues(t, 10, srcState.Split.GetPrepareTimeTick())
 	require.True(t, proto.Equal(lcmID.IntoProto(), srcState.Split.GetPrepareLastConfirmedMessageId()))
@@ -126,8 +128,8 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 	nonSplit := message.NewManualFlushMessageBuilderV2().WithVChannel("s").
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 4}).
 		WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithTimeTick(11).WithLastConfirmed(id)
-	require.Panics(t, func() { Mutable(nonSplit) })
-	require.Panics(t, func() { Immutable(nonSplit.IntoImmutableMessage(id)) })
+	require.Panics(t, func() { PrepareFromMutable(nonSplit) })
+	require.Panics(t, func() { PrepareFromImmutable(nonSplit.IntoImmutableMessage(id)) })
 }
 
 func TestValidateAdmission(t *testing.T) {

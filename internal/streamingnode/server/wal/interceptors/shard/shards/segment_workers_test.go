@@ -1106,13 +1106,6 @@ func TestSegmentFlushWorker_AttachesSplitTargetWhenPresent(t *testing.T) {
 		w.SetLogger(mlog.With())
 		assert.NoError(t, w.doOnce())
 		assert.NotNil(t, appendedMsg)
-		if target == "" {
-			assert.Nil(t, message.SplitTargetOf(appendedMsg))
-		} else {
-			st := message.SplitTargetOf(appendedMsg)
-			if assert.NotNil(t, st) {
-				assert.Equal(t, target, st.GetVchannel())
-			}
-		}
+		assert.Nil(t, message.SplitTargetOf(appendedMsg))
 	}
 }

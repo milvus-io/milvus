@@ -65,10 +65,11 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Name: "c"}
 	// Create source shard then observe PrepareShardSplit on both source and target.
 	id10 := walimplstest.NewTestMessageID(10)
-	observe(message.NewCreateCollectionMessageBuilderV1().WithVChannel(src).
+	createSrc := message.NewCreateCollectionMessageBuilderV1().WithVChannel(src).
 		WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1, PartitionIds: []int64{1}}).
 		WithBody(&msgpb.CreateCollectionRequest{CollectionID: 1, CollectionSchema: schema}).
-		MustBuildMutable().WithLastConfirmed(id10).WithTimeTick(10).IntoImmutableMessage(id10))
+		MustBuildMutable().WithLastConfirmed(id10).WithTimeTick(10).IntoImmutableMessage(id10)
+	observe(createSrc)
 
 	id20 := walimplstest.NewTestMessageID(20)
 	prepSrc := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
@@ -81,9 +82,13 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, srcState.State)
 	require.EqualValues(t, 20, srcState.CheckpointTimeTick)
 	require.EqualValues(t, 20, srcState.Split.GetPrepareTimeTick())
-	require.False(t, manager.Module(src).IsPreparingSplitTarget())
 	require.True(t, manager.Module(src).vchannelView.IsActive())
 	require.True(t, manager.Module(src).vchannelView.RetainsSplitTargetSegments())
+
+	// GetSchemaVersion succeeds on a SPLIT_SOURCE_PREPARING source serving live reads.
+	srcSchema, err := manager.Module(src).GetSchemaVersion(1, 0)
+	require.NoError(t, err)
+	require.Equal(t, "c", srcSchema.GetSchema().GetName())
 
 	// Target creation via PrepareShardSplit installs SPLIT_TARGET_PREPARING.
 	prepTgt := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(target).
@@ -95,7 +100,11 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 	got := manager.RecoverySnapshot().VChannels[target]
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, got.State)
 	require.Equal(t, "c", got.Schema.Name)
-	require.True(t, manager.Module(target).IsPreparingSplitTarget())
+
+	// GetSchemaVersion also succeeds on a SPLIT_TARGET_PREPARING vchannel.
+	tgtSchema, err := manager.Module(target).GetSchemaVersion(1, 0)
+	require.NoError(t, err)
+	require.Equal(t, "c", tgtSchema.GetSchema().GetName())
 
 	// CreatePartition and TruncateCollection remain observable on open preparing vchannels.
 	id25 := walimplstest.NewTestMessageID(25)
@@ -111,18 +120,28 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer recovered.Close()
-	require.True(t, recovered.Module(target).IsPreparingSplitTarget())
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, recovered.RecoverySnapshot().VChannels[target].State)
 
-	// buildReplicaView handles PrepareShardSplit on target genesis and source replay without panicking.
-	qvMeta := &viewpb.QueryViewMeta{
+	// buildReplicaView handles PrepareShardSplit on both target genesis and preparing source replay.
+	tgtQVMeta := &viewpb.QueryViewMeta{
 		CollectionId: 1,
 		Vchannel:     target,
 		Version:      &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
 	}
-	walView, err := buildReplicaView(t.Context(), qvMeta, nil, nil, []message.ImmutableMessage{prepTgt}, 20)
+	walView, err := buildReplicaView(t.Context(), tgtQVMeta, nil, nil, []message.ImmutableMessage{prepTgt}, 20)
 	require.NoError(t, err)
 	require.Equal(t, target, walView.VChannel)
 	require.Equal(t, "c", walView.Schema.GetName())
+
+	srcQVMeta := &viewpb.QueryViewMeta{
+		CollectionId: 1,
+		Vchannel:     src,
+		Version:      &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
+	}
+	srcWalView, err := buildReplicaView(t.Context(), srcQVMeta, nil, nil, []message.ImmutableMessage{createSrc, prepSrc}, 20)
+	require.NoError(t, err)
+	require.Equal(t, src, srcWalView.VChannel)
+	require.Equal(t, "c", srcWalView.Schema.GetName())
 
 	// Segment created with _st preserves SplitTargetVchannel and is retained on preparing source.
 	id30 := walimplstest.NewTestMessageID(30)
@@ -138,6 +157,34 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 	wpSeg, ok := segView.WritePathRecoveryState()
 	require.True(t, ok)
 	require.Equal(t, target, wpSeg.SplitTargetVchannel)
+
+	// Attach growing segment to preparing source, then send:
+	// 1) a duplicate PrepareShardSplit with the same task ID at a later tick, and
+	// 2) an invalid conflicting PrepareShardSplit with a different task ID.
+	// In both cases observeSplit returns false and module must NOT flush existing segments.
+	srcMod := manager.Module(src)
+	srcMod.mu.Lock()
+	srcMod.segments[500] = segView
+	srcMod.mu.Unlock()
+	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, segView.AssignmentMeta().GetState())
+
+	id35 := walimplstest.NewTestMessageID(35)
+	dupPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{1}}).
+		MustBuildMutable().WithLastConfirmed(id35).WithTimeTick(35).IntoImmutableMessage(id35)
+	observe(dupPrep)
+	require.EqualValues(t, 20, manager.Module(src).vchannelView.AssignmentMeta().GetCheckpointTimeTick())
+	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, segView.AssignmentMeta().GetState())
+
+	id40 := walimplstest.NewTestMessageID(40)
+	otherPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 99, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id40).WithTimeTick(40).IntoImmutableMessage(id40)
+	observe(otherPrep)
+	require.EqualValues(t, 2, manager.Module(src).vchannelView.AssignmentMeta().GetSplit().GetSplitTaskId())
+	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, segView.AssignmentMeta().GetState())
 
 	// TransformLog subscription syncs on prepared target.
 	stream, err := manager.AcquireStream(t.Context(), "p")
@@ -155,7 +202,7 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 		t.Fatal("prepared target subscription did not sync")
 	}
 
-	// Invalid split transition logs error without panicking or mutating state.
+	// Out-of-order and invalid observeSplit calls return false without mutating state.
 	view := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
 		Vchannel:           src,
 		State:              streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
@@ -163,11 +210,13 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 		CollectionInfo:     &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
 		Split:              &streamingpb.VChannelSplitState{SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}},
 	})
-	id40 := walimplstest.NewTestMessageID(40)
-	otherPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 99, SourceVchannel: src, TargetVchannels: []string{target, other}}).
-		WithBody(&message.PrepareShardSplitMessageBody{}).
-		MustBuildMutable().WithLastConfirmed(id40).WithTimeTick(40).IntoImmutableMessage(id40)
-	view.observeSplit(otherPrep, splitstate.Immutable(otherPrep))
+	require.False(t, view.observeSplit(t.Context(), otherPrep, splitstate.PrepareFromImmutable(otherPrep)))
 	require.EqualValues(t, 2, view.AssignmentMeta().GetSplit().GetSplitTaskId())
+
+	id15 := walimplstest.NewTestMessageID(15)
+	stalePrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id15).WithTimeTick(15).IntoImmutableMessage(id15)
+	require.False(t, view.observeSplit(t.Context(), stalePrep, splitstate.PrepareFromImmutable(stalePrep)))
 }

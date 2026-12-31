@@ -40,7 +40,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -789,17 +788,15 @@ func TestApplySplitRoutingPreparePersistsAndPreservesCollection(t *testing.T) {
 
 	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Once()
 
-	// Unknown collection, unknown op, and invalid target count are handled safely.
-	nilView, err := mt.ApplySplitRouting(t.Context(), 99999, shardSplitRoutingPrepare, src, []string{t1, t2}, 105)
+	// Unknown collection and invalid targets are handled safely.
+	nilView, err := mt.ApplyPrepareShardSplit(t.Context(), 99999, src, [2]string{t1, t2}, 105)
 	require.NoError(t, err)
 	require.Nil(t, nilView)
-	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, datapb.ShardSplitTaskState(99), src, []string{t1, t2}, 106)
-	require.ErrorContains(t, err, "unknown split routing operation")
-	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingPrepare, src, []string{t1}, 107)
-	require.ErrorContains(t, err, "requires 2 target channels")
+	_, err = mt.ApplyPrepareShardSplit(t.Context(), viewTestCollID, src, [2]string{t1, ""}, 107)
+	require.Error(t, err)
 
 	// Prepare registers targets in PChannelStatsManager and keeps published read epoch at 0 (reading src).
-	view, err := mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 110)
+	view, err := mt.ApplyPrepareShardSplit(t.Context(), viewTestCollID, src, [2]string{t1, t2}, 110)
 	require.NoError(t, err)
 	require.Equal(t, viewTestDBName, view.DatabaseName)
 	require.ElementsMatch(t, []string{"p0", "p1", "p2"}, stats.PChannels())
@@ -812,7 +809,7 @@ func TestApplySplitRoutingPreparePersistsAndPreservesCollection(t *testing.T) {
 	require.Equal(t, pb.ShardState_ShardSplitTargetPreparing, now.ShardInfos[t2].State)
 
 	// Replaying Prepare is idempotent and does not write catalog again.
-	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 111)
+	_, err = mt.ApplyPrepareShardSplit(t.Context(), viewTestCollID, src, [2]string{t1, t2}, 111)
 	require.NoError(t, err)
 }
 

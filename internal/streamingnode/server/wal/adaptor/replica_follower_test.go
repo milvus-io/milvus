@@ -329,7 +329,7 @@ func TestSealHandoffDrainsInsertWaitingForSegment(t *testing.T) {
 	waiting, ready := make(chan struct{}), make(chan struct{})
 	// Keep the allocating worker from completing CreateSegment before Seal.
 	defer close(ready)
-	defer mockey.Mock(mockey.GetMethod(w.param.ShardManager, "WaitUntilGrowingSegmentReady")).To(func(shards.PartitionUniqueKey) (<-chan struct{}, error) {
+	defer mockey.Mock(mockey.GetMethod(w.param.ShardManager, "WaitUntilGrowingSegmentReady")).To(func(shards.PartitionUniqueKey, string) (<-chan struct{}, error) {
 		close(waiting)
 		return ready, nil
 	}).Build().UnPatch()
