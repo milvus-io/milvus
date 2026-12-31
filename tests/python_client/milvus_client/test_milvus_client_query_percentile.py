@@ -165,13 +165,12 @@ def check_groups(
                 if not timestamp:
                     # Require exact conversion of observed samples and integer medians.
                     exact = (p * (len(values) - 1)).is_integer() or (p == 0.5 and isinstance(values[0], int))
-                    tolerance = 0 if exact else math.ulp(expected)
-                    assert v is not None and math.isfinite(v) and abs(v - expected) <= tolerance, (
-                        group,
-                        expr,
-                        v,
-                        expected,
-                    )
+                    assert v is not None and math.isfinite(v), (group, expr, v, expected)
+                    if exact:
+                        # Subtraction can round a REST integer above 2**53 to the expected Double.
+                        assert v == expected, (group, expr, v, expected)
+                    else:
+                        assert abs(v - expected) <= math.ulp(expected), (group, expr, v, expected)
                     continue
             else:
                 expected = {"sum": sum, "avg": lambda xs: sum(xs) / len(xs), "min": min, "max": max}[fn](values)
@@ -429,15 +428,16 @@ class TestPercentileQuery(_PercentileBase):
     @STATES
     def test_composite_keys(self, sealed):
         """06. Distinguish NULL from zero and tuples with identical concatenations."""
-        rows = [
-            row(i, i * 10, s, region, tag=tag)
-            for i, (s, region, tag) in enumerate(
-                [("", None, ""), ("", 0, ""), ("東京", -1, "雪"), ("ab", 0, "c"), ("a", 0, "bc"), ("ab", 0, "c")]
-            )
-        ]
+        keys = [("", None, ""), ("", 0, ""), ("東京", -1, "雪")] + [("ab", 0, "c"), ("a", 0, "bc")] * 3
+        rows = [row(i, i * 10, s, region, tag=tag) for i, (s, region, tag) in enumerate(keys)]
         with self._population(rows, sealed, extra=[("tag", DataType.VARCHAR, {"max_length": 32})]) as (client, name):
             for groups in [["region"], ["service", "region"], ["service", "tag"]]:
                 self._check(client, name, rows, STATS, groups)
+            # Both keys concatenate to "abc". The rescan must recover distinct interior medians, 50 and 60.
+            coarse = "approx_percentile(x,.5,1)"
+            result = self._check(client, name, rows, [*P50[:2], coarse], ["service", "tag"])
+            estimates = {(r["service"], r["tag"]): r[coarse] for r in result}
+            assert (estimates["ab", "c"], estimates["a", "bc"]) == (30, 40)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_ordered_pages(self):
@@ -804,9 +804,15 @@ class TestPercentileBoundaries(_PercentileBase):
             + batch([n + 1, n + 2], 3, "positive")
             + batch([-n - 2, -n - 1], 5, "negative")
             + [row(7, n + 1, "singleton")]
+            + batch([n - 2, n + 1, n + 4], 8, "interior")
         )
         with self._population(rows, sealed) as (client, name):
             self._check(client, name, rows, percentiles(ps=("0", ".5", "1")), ["service"])
+            # The rescan must preserve n + 1 until the continuous result is converted to Double.
+            coarse = "approx_percentile(x,.5,1)"
+            result = self._check(client, name, rows, [*P50[:2], coarse], ["service"])
+            interior = next(r for r in result if r["service"] == "interior")
+            assert (interior[P50[1]], interior[P50[0]], interior[coarse]) == (n + 1, float(n), n - 2)
 
     @pytest.mark.tags(CaseLabel.L2)
     @STATES
