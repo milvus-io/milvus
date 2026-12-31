@@ -308,6 +308,8 @@ func TestUpdateRgWithTransfer(t *testing.T) {
 	rg1 := common.GenRandomString("rg1", 6)
 	rg1Requests := newRgNode + 1
 	errCreate = mc.CreateResourceGroup(ctx, client.NewCreateResourceGroupOption(rg1).WithNodeLimit(configQnNodes).WithNodeRequest(rg1Requests))
+	common.CheckErr(t, errCreate, true)
+
 	// Note: default Requests & Limits of ResourceGroupConfig struct is 0
 	errUpdate := mc.UpdateResourceGroup(ctx, client.NewUpdateResourceGroupOption(rg1, &entity.ResourceGroupConfig{
 		Requests: entity.ResourceGroupLimit{NodeNum: int32(rg1Requests)},
