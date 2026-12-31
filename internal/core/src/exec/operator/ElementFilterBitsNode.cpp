@@ -272,6 +272,10 @@ PhyElementFilterBitsNode::EvaluateElementExpression(
         }
 
         TargetBitmap eval_bitset;
+        // Appending past capacity reallocates to the exact new size and
+        // copies the whole prefix; the loop ends at total_elements bits.
+        eval_bitset.reserve(
+            static_cast<size_t>(std::max<int64_t>(total_elements, 0)));
         int64_t num_processed_elements = 0;
         int64_t num_processed_rows = 0;
         std::vector<VectorPtr> results;
