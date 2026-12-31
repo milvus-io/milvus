@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -87,7 +89,7 @@ func TestQueryViewLoadErrorConfirmsPartitionNotLoaded(t *testing.T) {
 	}
 }
 
-func TestQueryViewLoadErrorNormalizesStreamErrors(t *testing.T) {
+func TestQueryViewLoadErrorAfterStreamNormalization(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		response *querypb.GetQueryViewLoadInfoResponse
@@ -106,7 +108,7 @@ func TestQueryViewLoadErrorNormalizesStreamErrors(t *testing.T) {
 				source := viewerror.NewViewNotFound("worker view missing")
 				wire := viewerror.NewGRPCStatusFromError(source).Err()
 				for _, input := range []error{source, wire, viewerror.ConvertViewError("QueryOnViewStream", wire)} {
-					got := QueryViewLoadError(t.Context(), &namespaceRequeryMockNode{}, 1, []int64{20}, merr.Wrap(input, "child stream"))
+					got := QueryViewLoadError(t.Context(), &namespaceRequeryMockNode{}, 1, []int64{20}, queryclient.ToMilvusError(merr.Wrap(input, "child stream")))
 					require.ErrorIs(t, got, tc.want)
 					require.Equal(t, merr.Status(tc.want).GetCode(), merr.Status(got).GetCode())
 					require.NotContains(t, got.Error(), "VIEW_CODE_")
@@ -123,28 +125,28 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 			name     string
 			failure  error
 			want     error
-			attempts int
 			lookups  int
 			closeErr error
 		}{
-			{"missing view", viewerror.NewGRPCStatusFromError(viewerror.NewViewNotFound("missing")).Err(), merr.ErrQueryViewNotReady, 2, 1, nil},
-			{"invalidated view", viewerror.NewGRPCStatusFromError(viewerror.NewViewInvalidated("retired")).Err(), merr.ErrQueryViewNotReady, 2, 1, nil},
-			{"shutdown", viewerror.NewGRPCStatusFromError(viewerror.NewOnShutdownError("closing")).Err(), merr.ErrServiceUnavailable, 2, 1, nil},
-			{"not primary", viewerror.NewGRPCStatusFromError(viewerror.NewNotPrimaryError("moved")).Err(), merr.ErrServiceUnavailable, 2, 1, nil},
-			{"unavailable", status.Error(codes.Unavailable, "disconnected"), merr.ErrServiceUnavailable, 2, 1, nil},
-			{"business error", viewerror.NewGRPCStatusFromError(merr.SegcoreError(2042, "invalid ef")).Err(), merr.SegcoreError(2042, "invalid ef"), 1, 0, nil},
-			{"unknown", viewerror.NewGRPCStatusFromError(viewerror.NewUnknownError("unexpected")).Err(), merr.ErrServiceInternal, 1, 0, nil},
-			{"canceled", status.Error(codes.Canceled, "canceled"), context.Canceled, 1, 0, nil},
-			{"deadline", status.Error(codes.DeadlineExceeded, "timeout"), context.DeadlineExceeded, 1, 0, nil},
-			{"missing view and close failure", viewerror.NewGRPCStatusFromError(viewerror.NewViewNotFound("missing")).Err(), merr.ErrQueryViewNotReady, 2, 1, io.ErrClosedPipe},
-			{"unavailable and close failure", status.Error(codes.Unavailable, "disconnected"), merr.ErrServiceUnavailable, 2, 1, io.ErrClosedPipe},
+			{"all excluded", viewerror.NewGRPCStatusFromError(viewerror.NewAllCandidatesExcluded()).Err(), merr.ErrServiceUnavailable, 0, nil},
+			{"missing view", viewerror.NewGRPCStatusFromError(viewerror.NewViewNotFound("missing")).Err(), merr.ErrQueryViewNotReady, 1, nil},
+			{"invalidated view", viewerror.NewGRPCStatusFromError(viewerror.NewViewInvalidated("retired")).Err(), merr.ErrQueryViewNotReady, 1, nil},
+			{"shutdown", viewerror.NewGRPCStatusFromError(viewerror.NewOnShutdownError("closing")).Err(), merr.ErrServiceUnavailable, 1, nil},
+			{"not primary", viewerror.NewGRPCStatusFromError(viewerror.NewNotPrimaryError("moved")).Err(), merr.ErrServiceUnavailable, 1, nil},
+			{"unavailable", status.Error(codes.Unavailable, "disconnected"), merr.ErrServiceUnavailable, 1, nil},
+			{"business error", viewerror.NewGRPCStatusFromError(merr.SegcoreError(2042, "invalid ef")).Err(), merr.SegcoreError(2042, "invalid ef"), 0, nil},
+			{"unknown", viewerror.NewGRPCStatusFromError(viewerror.NewUnknownError("unexpected")).Err(), merr.ErrServiceInternal, 0, nil},
+			{"canceled", status.Error(codes.Canceled, "canceled"), context.Canceled, 0, nil},
+			{"deadline", status.Error(codes.DeadlineExceeded, "timeout"), context.DeadlineExceeded, 0, nil},
+			{"missing view and close failure", viewerror.NewGRPCStatusFromError(viewerror.NewViewNotFound("missing")).Err(), merr.ErrQueryViewNotReady, 1, io.ErrClosedPipe},
+			{"unavailable and close failure", status.Error(codes.Unavailable, "disconnected"), merr.ErrServiceUnavailable, 1, io.ErrClosedPipe},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
-				mockey.PatchConvey("normalize only after retry decisions", t, func() {
+				mockey.PatchConvey("unattributed stream failures never restart", t, func() {
 					mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
 					lookup := mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(
 						&querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil).Build()
-					failure := merr.Wrap(viewerror.ConvertViewError("stream Recv", tc.failure), "child stream")
+					failure := queryclient.ToMilvusError(merr.Wrap(viewerror.ConvertViewError("stream Recv", tc.failure), "child stream"))
 					legacy := &fakeLegacyQueryClient{maxRetries: 2}
 					var queryStreams []*fakeLegacyQueryStream
 					var searchStreams []*fakeLegacySearchStream
@@ -168,12 +170,10 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 						return &queryclient.LegacySearchResult{Stream: stream}, nil
 					}
 					var err error
-					var retryErrors []error
 					if mode == "Query" {
 						task := newQueryViewQueryTask(t, legacy, 2)
 						task.node = &namespaceRequeryMockNode{}
 						err = task.Execute(t.Context())
-						retryErrors = legacy.lastQueryRequest.RetryErrors
 						require.Empty(t, task.resultBuf.Collect())
 					} else {
 						task := newQueryViewSearchTask(t, legacy, 2)
@@ -187,7 +187,6 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 							}
 						}
 						err = task.Execute(t.Context())
-						retryErrors = legacy.lastSearchRequest.RetryErrors
 						require.Nil(t, task.reducedResult)
 						require.Empty(t, task.reducedSubResults)
 						require.Empty(t, task.queryChannelsTs)
@@ -201,15 +200,8 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 					if merr.IsCanceledOrTimeout(tc.want) {
 						require.True(t, errors.Is(err, tc.want))
 					}
-					require.Equal(t, tc.attempts, legacy.queryCalled+legacy.searchCalled)
+					require.Equal(t, 1, legacy.queryCalled+legacy.searchCalled)
 					require.EqualValues(t, tc.lookups, lookup.Times())
-					if tc.attempts > 1 {
-						require.NotEmpty(t, retryErrors)
-						for _, retryErr := range retryErrors {
-							require.Equal(t, status.Code(failure), status.Code(retryErr))
-							require.Equal(t, viewerror.AsViewError(failure).Code, viewerror.AsViewError(retryErr).Code)
-						}
-					}
 					for _, stream := range queryStreams {
 						require.Equal(t, 1, stream.closeCalls)
 					}
@@ -220,4 +212,80 @@ func TestQueryViewStreamTerminalError(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestExcludedCandidatesSkipLegacyRetryAndLoadInfo(t *testing.T) {
+	mockey.PatchConvey("initial errors keep the routing decision", t, func() {
+		lookup := mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
+		raw := viewerror.NewAllCandidatesExcluded()
+		for _, failure := range []error{queryclient.ToMilvusError(raw), merr.Wrap(queryclient.ToMilvusError(raw), "routing")} {
+			legacy := &fakeLegacyQueryClient{maxRetries: 3, err: failure}
+			query := newQueryViewQueryTask(t, legacy, 2)
+			query.node = &namespaceRequeryMockNode{}
+			require.True(t, errors.Is(query.Execute(t.Context()), merr.ErrServiceUnavailable))
+			require.Equal(t, 1, legacy.queryCalled)
+			search := newQueryViewSearchTask(t, legacy, 2)
+			search.node = &namespaceRequeryMockNode{}
+			require.True(t, errors.Is(search.Execute(t.Context()), merr.ErrServiceUnavailable))
+			require.Equal(t, 1, legacy.searchCalled)
+		}
+		require.Zero(t, lookup.Times())
+	})
+}
+
+func TestStreamReceiveRetryAdmission(t *testing.T) {
+	mockWorkerFailure(t)
+	synctest.Test(t, func(t *testing.T) {
+		r := queryclient.NewQueryRetryContext()
+		ctx := queryclient.WithQueryRetryContext(t.Context(), r)
+		start := time.Now()
+		for _, err := range []error{merr.ErrServiceTooManyRequests, merr.WrapErrAsInputError(merr.ErrServiceUnavailable), queryclient.ToMilvusError(viewerror.NewAllCandidatesExcluded()), merr.ErrParameterInvalid} {
+			require.False(t, retryStreamReceive(ctx, 1, err, nil))
+		}
+		require.Equal(t, time.Duration(0), time.Since(start))
+		require.True(t, r.TryBeginWholeRetry(1, nil))
+		require.True(t, retryStreamReceive(ctx, 1, merr.ErrQueryViewNotReady, nil))
+		require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
+		require.LessOrEqual(t, time.Since(start), 150*time.Millisecond)
+		require.False(t, retryStreamReceive(ctx, 1, merr.ErrServiceUnavailable, nil))
+		ctx, cancel := context.WithTimeout(queryclient.EnsureQueryRetryContext(t.Context()), 5*time.Millisecond)
+		defer cancel()
+		start = time.Now()
+		require.False(t, retryStreamReceive(ctx, 1, merr.ErrServiceUnavailable, nil))
+		require.Equal(t, 5*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestHybridReceiveAdmissionAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: merr.ErrServiceTooManyRequests}}}
+		sibling := &fakeLegacySearchStream{}
+		first := &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{failed, sibling}}
+		legacy := &fakeLegacyQueryClient{maxRetries: 2}
+		legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
+			if attempt == 1 {
+				return first, nil
+			}
+			return &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{&fakeLegacySearchStream{}, &fakeLegacySearchStream{}}}, nil
+		}
+		task := newQueryViewSearchTask(t, legacy, 2)
+		task.IsIterator, task.IsAdvanced = false, true
+		task.rerankMeta = &legacyRerankMeta{}
+		task.SubReqs = []*internalpb.SubSearchRequest{
+			{Nq: 1, Topk: 2, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER},
+			{Nq: 1, Topk: 2, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER},
+		}
+		admission := mockey.Mock((*queryclient.QueryRetryContext).AdmitStreamReceiveRetry).To(func(_ *queryclient.QueryRetryContext, id int64, result *queryclient.LegacySearchResult, err error) bool {
+			require.Equal(t, task.GetCollectionID(), id)
+			require.Same(t, first, result)
+			require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+			require.Equal(t, 1, failed.closeCalls)
+			require.Equal(t, 1, sibling.closeCalls)
+			return true
+		}).Build()
+		defer admission.UnPatch()
+		require.NoError(t, task.Execute(t.Context()))
+		require.Equal(t, 1, admission.Times())
+		require.Equal(t, 2, legacy.searchCalled)
+	})
 }

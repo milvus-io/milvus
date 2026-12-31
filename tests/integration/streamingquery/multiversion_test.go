@@ -21,7 +21,7 @@ import (
 // Drive SN resources directly; Coord's planning order is tested separately.
 // The returned check must run after the caller drops oldView. It retains the
 // newer view and another old-base reference until then.
-func verifyConcurrentSNViews(t *testing.T, ctx, rpcctx context.Context, proxy milvuspb.MilvusServiceClient, sn *grpc.ClientConn, etcd *clientv3.Client, namespace, name string, oldView *viewpb.QueryViewOfShard, oldPlan *viewpb.QueryPlan, searchReq *internalpb.SearchRequest) func() {
+func verifyConcurrentSNViews(t *testing.T, ctx, rpcctx context.Context, proxy milvuspb.MilvusServiceClient, sn *grpc.ClientConn, etcd *clientv3.Client, namespace, name string, coordReplicas []int64, oldView *viewpb.QueryViewOfShard, oldPlan *boundRoute, searchReq *internalpb.SearchRequest) func() {
 	t.Helper()
 	flushed, err := proxy.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
 	require.NoError(t, err)
@@ -76,12 +76,13 @@ func verifyConcurrentSNViews(t *testing.T, ctx, rpcctx context.Context, proxy mi
 	await(viewpb.QueryViewState_QueryViewStateUp)
 	plans := viewpb.NewQueryPlanServiceClient(sn)
 	queries := viewpb.NewViewQueryServiceClient(sn)
-	nextShard := &viewpb.ShardID{ReplicaId: next.Meta.ReplicaId, Vchannel: next.Meta.Vchannel}
-	response := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{CollectionId: next.Meta.CollectionId, ShardId: nextShard, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: oldPlan.GetLegacyRetrieveRequest()}})
-	newPlan := response.GetPrimary().GetPlan()
-	require.True(t, proto.Equal(next.Meta.Version, newPlan.GetVersion()))
+	nextOnly := &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: append([]int64{oldView.Meta.ReplicaId}, coordReplicas...)}
+	response := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{RoutingConstraints: nextOnly, CollectionId: next.Meta.CollectionId, Vchannel: next.Meta.Vchannel, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: oldPlan.GetLegacyRetrieveRequest()}})
+	newPlan := response
+	require.Equal(t, next.Meta.ReplicaId, newPlan.ShardId.GetReplicaId())
+	require.True(t, proto.Equal(next.Meta.Version, newPlan.Version))
 	require.Empty(t, newPlan.GetWorkNodes(), "Ready must already fence sealed handoff; do not poll away an early Ready")
-	require.True(t, qviews.FromProtoDataVersion(newer).GT(qviews.FromProtoDataVersion(oldPlan.GetVersion().GetDataVersion())))
+	require.True(t, qviews.FromProtoDataVersion(newer).GT(qviews.FromProtoDataVersion(oldPlan.Version.GetDataVersion())))
 	for i := 0; i < 3; i++ {
 		// Use the same post-flush MVCC for both views: only DataVersion differs.
 		for _, tc := range []struct {
@@ -137,7 +138,7 @@ func verifyConcurrentSNViews(t *testing.T, ctx, rpcctx context.Context, proxy mi
 
 // Existing references protect their exact base across replicas. Once the last
 // old reference is released, a new acquisition cannot rewind reclamation.
-func verifyCrossReplicaRetention(t *testing.T, ctx context.Context, sn *grpc.ClientConn, oldView, newView *viewpb.QueryViewOfShard, newerPlan *viewpb.QueryPlan, retrieve *internalpb.RetrieveRequest) func() {
+func verifyCrossReplicaRetention(t *testing.T, ctx context.Context, sn *grpc.ClientConn, oldView, newView *viewpb.QueryViewOfShard, newerPlan *boundRoute, retrieve *internalpb.RetrieveRequest) func() {
 	t.Helper()
 	stream, err := viewpb.NewViewSyncServiceClient(sn).SyncQueryView(ctx)
 	require.NoError(t, err)

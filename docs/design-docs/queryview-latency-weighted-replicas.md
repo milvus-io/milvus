@@ -214,7 +214,7 @@ requests:
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum selection share per eligible replica, capped by replica count. |
 | `proxy.hedging.enabled` | `true` | Enable hedged Search/Query attempts across replicas, independent of `replicaSelectionPolicy`. |
 | `proxy.hedging.minDelay` | `200ms` | Lower bound of the p99-based hedge trigger delay. |
-| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Share of remaining deadline a read task may wait in the QueryNode queue (`0` disables). |
+| `queryNode.scheduler.maxQueueWaitRatio` | `0.2` | Share of remaining deadline a read task may wait in the QueryNode queue (`0` disables). |
 | `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait for any read task (and limit when without deadline). |
 
 `milvus_proxy_replica_hedge_total` uses only proxy node ID and decision labels:
@@ -260,7 +260,7 @@ After warmup, p99 is cached for 250 ms and recomputed with shard-local scratch.
 ## Default behavior and streaming boundary
 
 Latency-weighted selection, hedging, and queue wait limiting are enabled by
-default (`maxQueueWaitRatio=0.15`). Explicit configuration overrides continue
+default (`maxQueueWaitRatio=0.2`). Explicit configuration overrides continue
 to apply. Setting `maxQueueWaitRatio=0` disables the queue wait limit, and
 `proxy.hedging.enabled=false` disables hedging. Overload propagation and bounded
 serial failover remain active independently of those switches, including for

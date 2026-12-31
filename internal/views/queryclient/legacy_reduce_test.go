@@ -39,7 +39,6 @@ func shardTestPercentileField(rows ...[]int64) *schemapb.FieldData {
 }
 
 func TestLegacyShardQueryReduction(t *testing.T) {
-	setupTestReplicaRouting(t)
 	paramtable.Init()
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
@@ -95,7 +94,6 @@ func TestMeteredQueryRequiresWorkerUsage(t *testing.T) {
 }
 
 func TestLegacyShardPercentileReductionAppliesGroupTopK(t *testing.T) {
-	setupTestReplicaRouting(t)
 	paramtable.Init()
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
@@ -129,7 +127,6 @@ func TestLegacyShardPercentileReductionAppliesGroupTopK(t *testing.T) {
 }
 
 func TestLegacyShardSearchReduction(t *testing.T) {
-	setupTestReplicaRouting(t)
 	paramtable.Init()
 	for _, advanced := range []bool{false, true} {
 		t.Run(map[bool]string{false: "plain", true: "hybrid"}[advanced], func(t *testing.T) {
@@ -216,7 +213,6 @@ func TestLegacyShardSearchReduction(t *testing.T) {
 }
 
 func TestLegacyShardSearchReductionPreservesEmptyWorkerFeatureBits(t *testing.T) {
-	setupTestReplicaRouting(t)
 	paramtable.Init()
 	req := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"}
 	data := &schemapb.SearchResultData{NumQueries: 1, TopK: 3, Topks: []int64{1}, Ids: shardTestIDs(1), Scores: []float32{1}}
@@ -232,7 +228,6 @@ func TestLegacyShardSearchReductionPreservesEmptyWorkerFeatureBits(t *testing.T)
 }
 
 func TestLegacyShardSearchCollectorMaxOutputSizeWorkerSplitParity(t *testing.T) {
-	setupTestReplicaRouting(t)
 	paramtable.Init()
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}}
@@ -377,7 +372,7 @@ func TestIsEmptySuccessfulQueryResponsePreservesAccounting(t *testing.T) {
 	}))
 
 	// Verify 0-row worker accounting survives collector reduction alongside a non-empty worker.
-	setupTestReplicaRouting(t)
+
 	paramtable.Init()
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}}
@@ -413,7 +408,6 @@ func TestIsEmptySuccessfulQueryResponsePreservesAccounting(t *testing.T) {
 }
 
 func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
-	setupTestReplicaRouting(t)
 	mockey.PatchConvey("explicit read frontiers survive failed attempts on both worker types", t, func() {
 		id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 		fixed := &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}
@@ -422,13 +416,14 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 		fail.Store(true)
 		planClient := &fakeQueryPlanClient{}
 		service := &fakeViewQueryServiceClient{}
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			attempts.Add(1)
 			require.True(t, proto.Equal(fixed, req.GetQueryPlanMvcc()))
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
+			plan.Version.QueryVersion = int64(attempts.Load())
 			plan.Mvcc = proto.Clone(req.GetQueryPlanMvcc()).(*viewpb.QueryPlanMVCC)
 			plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+			return testResponse(plan), nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			require.True(t, proto.Equal(fixed, req.Mvcc))
@@ -438,7 +433,7 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 			}
 			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 		}).Build()
-		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
+		client := newLegacyTestClient(Config{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
 		req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, MVCC: fixed}
 		result, err := client.Legacy().Query(t.Context(), req)
 		require.NoError(t, err)
@@ -449,7 +444,6 @@ func TestLegacyExplicitMVCCSurvivesShardRetry(t *testing.T) {
 }
 
 func TestLegacyCostsPreserveZeroLatencyAndDoNotMutateInputs(t *testing.T) {
-	setupTestReplicaRouting(t)
 	first := &internalpb.CostAggregation{ServiceTime: 7, TotalNQ: 3, TotalRelatedDataSize: 10}
 	result := mergeLegacyCosts([]*internalpb.CostAggregation{nil, first, {TotalRelatedDataSize: 20}})
 	require.EqualValues(t, 7, result.ServiceTime)
@@ -459,7 +453,6 @@ func TestLegacyCostsPreserveZeroLatencyAndDoNotMutateInputs(t *testing.T) {
 }
 
 func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
-	setupTestReplicaRouting(t)
 	mockey.PatchConvey("explicit read frontiers survive failed attempts on both worker types", t, func() {
 		id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 		fixed := &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 100}
@@ -468,13 +461,14 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 		fail.Store(true)
 		planClient := &fakeQueryPlanClient{}
 		service := &fakeViewQueryServiceClient{}
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			attempts.Add(1)
 			require.EqualValues(t, 100, req.GetBarrierMvcc())
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
+			plan.Version.QueryVersion = int64(attempts.Load())
 			plan.Mvcc = proto.Clone(fixed).(*viewpb.QueryPlanMVCC)
 			plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
-			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+			return testResponse(plan), nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, _ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			require.True(t, proto.Equal(fixed, req.Mvcc))
@@ -484,7 +478,7 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 			}
 			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 		}).Build()
-		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
+		client := newLegacyTestClient(Config{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
 		req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, BarrierMVCC: 100}
 		result, err := client.Legacy().Query(t.Context(), req)
 		require.NoError(t, err)
@@ -495,25 +489,25 @@ func TestLegacyBarrierMVCCSurvivesShardRetry(t *testing.T) {
 }
 
 func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T) {
-	setupTestReplicaRouting(t)
 	mockey.PatchConvey("a failed shard is drained before replanning and only the successful snapshot survives", t, func() {
 		id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
 		var attempts atomic.Int32
 		started := make(chan struct{})
 		planClient := &fakeQueryPlanClient{}
 		service := &fakeViewQueryServiceClient{}
-		mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		mockey.Mock((*fakeQueryPlanClient).getPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			attempt := attempts.Add(1)
 			require.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetConsistencyLevel())
 			require.EqualValues(t, 3, req.GetLegacyRetrieveRequest().GetSchemaVersion())
 			plan := legacyQueryPlan(id, qviews.NewQueryNode(1))
+			plan.Version.QueryVersion = int64(attempts.Load())
 			plan.Mvcc = &viewpb.QueryPlanMVCC{
 				GrowingTimetick: uint64(attempt+1) * 100, TransformingTimetick: 90,
 			}
 			if attempt == 1 {
 				plan.WorkNodes = append(plan.WorkNodes, &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}})
 			}
-			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+			return testResponse(plan), nil
 		}).Build()
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 			if attempts.Load() == 1 {
@@ -530,7 +524,7 @@ func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T
 			}
 			return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
 		}).Build()
-		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 2}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
+		client := newLegacyTestClient(Config{MaxRetries: 2}, planClient, service, &legacyResolver{vchannels: []string{id.VChannel}})
 		result, err := client.Legacy().Query(t.Context(), &LegacyQueryRequest{
 			Req: &internalpb.RetrieveRequest{CollectionID: 1, SchemaVersion: 3, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
 		})

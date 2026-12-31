@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/candidate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -216,17 +217,17 @@ func TestSNHandler_RecoveryWaitDoesNotMissStateChanges(t *testing.T) {
 		mgr := newMockResourceManager()
 		h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, []*viewpb.QueryViewOfShard{view.IntoProto()})
 		recovery, _ := mgr.getAcquired(view.QueryViewKey())
-		var original func(*snShardView, context.Context, *int32, PlanningOptions) (*QueryViewLease, *planningWait, error)
+		var original func(*SNQueryViewHandler, context.Context, qviews.ShardID, candidate.RouteRequest) (candidate.Candidate, error)
 		attempts := 0
-		mockey.Mock((*snShardView).tryAcquireUpViewForSchema).Origin(&original).To(func(s *snShardView, ctx context.Context, schema *int32, opts PlanningOptions) (*QueryViewLease, *planningWait, error) {
-			lease, changed, err := original(s, ctx, schema, opts)
+		mockey.Mock((*SNQueryViewHandler).InspectCandidate).Origin(&original).To(func(handler *SNQueryViewHandler, ctx context.Context, id qviews.ShardID, req candidate.RouteRequest) (candidate.Candidate, error) {
+			candidate, err := original(handler, ctx, id, req)
 			attempts++
 			if attempts == 1 {
 				// Recovery completes after the scan released the shard lock but
 				// before the caller waits on the returned notification.
 				recovery.OnReady()
 			}
-			return lease, changed, err
+			return candidate, err
 		}).Build()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

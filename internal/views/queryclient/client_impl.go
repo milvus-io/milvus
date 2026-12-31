@@ -3,9 +3,6 @@ package queryclient
 import (
 	"context"
 
-	"golang.org/x/sync/errgroup"
-
-	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/queryclient/renderer"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reranker"
@@ -14,29 +11,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-const defaultMaxRetries = 3
-
-// ViewQueryClientConfig holds configuration for the ViewQueryClient.
-type ViewQueryClientConfig struct {
-	// ReplicaSelection supplies live settings; nil preserves round-robin routing.
-	ReplicaSelection func() ReplicaSelectionConfig
-	// QueryHook is initialized and owned by the hosting process.
-	QueryHook optimizers.QueryHook
-	// LoadInfoClient confirms current load state when an initialized directory is empty.
-	LoadInfoClient LoadInfoClient
-	MaxRetries     int // Maximum per-shard attempts; zero defaults to 3. At least one full candidate pass is allowed.
-}
-
 // viewQueryClientImpl implements ViewQueryClient.
 //
 // It orchestrates collection-level concerns (shard resolution, reranker/renderer
 // construction, field fetch planning, cross-shard reduce, requery, rerank, render)
-// and delegates shard-level Phase 1 + Phase 2 execution to shardViewQueryClient.
+// and delegates shard-level Phase 1 + Phase 2 execution to shardExecutor.
 //
 // Execution stages for Search: Plan → Search → [RerankQuery] → [Rerank] → [Requery] → Render
 // Execution stages for Query:  Plan → Search → [Requery] → Render
 type viewQueryClientImpl struct {
-	shardClient            *shardViewQueryClient
+	shardClient            *shardExecutor
 	legacyClient           *legacyClient
 	shardResolver          resolver.ShardResolver
 	fieldFetchPlanner      FieldFetchPlanner
@@ -49,9 +33,9 @@ type viewQueryClientImpl struct {
 
 // NewViewQueryClient creates a new ViewQueryClient with the given dependencies.
 func NewViewQueryClient(
-	cfg ViewQueryClientConfig,
-	queryPlanClient QueryPlanClient,
-	queryServiceClient ViewQueryServiceClient,
+	cfg Config,
+	sn StreamingNodeTransport,
+	qn QueryNodeTransport,
 	shardResolver resolver.ShardResolver,
 	fieldFetchPlanner FieldFetchPlanner,
 	rerankerBuilder reranker.Builder,
@@ -60,7 +44,7 @@ func NewViewQueryClient(
 	retrieveReducerBuilder reducer.RetrieveResultReducerBuilder,
 	requeryRunner RequeryRunner,
 ) ViewQueryClient {
-	legacy := newLegacyClient(cfg, queryPlanClient, queryServiceClient, shardResolver)
+	legacy := newLegacyClient(cfg, sn, qn, shardResolver)
 	return &viewQueryClientImpl{
 		shardClient:            legacy.shardClient,
 		legacyClient:           legacy,
@@ -80,7 +64,8 @@ func (c *viewQueryClientImpl) Legacy() LegacyClient {
 
 // Search implements ViewQueryClient.Search.
 func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (result *SearchResult, err error) {
-	defer func() { err = ToMilvusError(err) }()
+	ctx = c.shardClient.withRetryContext(ctx)
+	defer func() { err = QueryRetryContextFromContext(ctx).publicError(err) }()
 	// === Stage: Plan ===
 
 	// Resolve vchannels first — the provider reports the collection's shard layout;
@@ -180,7 +165,8 @@ func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (r
 
 // Query implements ViewQueryClient.Query.
 func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (result *QueryResult, err error) {
-	defer func() { err = ToMilvusError(err) }()
+	ctx = c.shardClient.withRetryContext(ctx)
+	defer func() { err = QueryRetryContextFromContext(ctx).publicError(err) }()
 	// === Stage: Plan ===
 
 	// Resolve vchannels first — the provider reports the collection's shard layout;
@@ -242,7 +228,7 @@ func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (res
 	return &QueryResult{Results: retrieveResults}, nil
 }
 
-// searchAllShards dispatches Search to all shards concurrently via shardViewQueryClient.
+// searchAllShards dispatches Search to all shards concurrently via shardExecutor.
 func (c *viewQueryClientImpl) searchAllShards(
 	ctx context.Context,
 	vchannels []string,
@@ -252,32 +238,27 @@ func (c *viewQueryClientImpl) searchAllShards(
 	searchReducer reducer.SearchResultReducer,
 ) ([]ShardPlan, error) {
 	shardPlans := make([]ShardPlan, len(vchannels))
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range vchannels {
-		i := i
-		g.Go(func() error {
-			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req,
-				MVCC:            mvcc,
-				BarrierMVCC:     barrierMVCC,
-				Reducer:         searchReducer,
-			})
-			if err != nil {
-				return err
-			}
-			shardPlans[i] = *plan
-			return nil
+	if err := fanOut(ctx, len(vchannels), func(gCtx context.Context, i int) error {
+		plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
+			TotalChannelNum: int32(len(vchannels)),
+			VChannel:        vchannels[i],
+			Req:             req,
+			MVCC:            mvcc,
+			BarrierMVCC:     barrierMVCC,
+			Reducer:         searchReducer,
 		})
-	}
-	if err := g.Wait(); err != nil {
+		if err != nil {
+			return err
+		}
+		shardPlans[i] = *plan
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return shardPlans, nil
 }
 
-// queryAllShards dispatches Query to all shards concurrently via shardViewQueryClient.
+// queryAllShards dispatches Query to all shards concurrently via shardExecutor.
 func (c *viewQueryClientImpl) queryAllShards(
 	ctx context.Context,
 	vchannels []string,
@@ -287,30 +268,25 @@ func (c *viewQueryClientImpl) queryAllShards(
 	retrieveReducer reducer.RetrieveResultReducer,
 ) ([]ShardPlan, error) {
 	shardPlans := make([]ShardPlan, len(vchannels))
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range vchannels {
-		i := i
-		g.Go(func() error {
-			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
-				VChannel:    vchannels[i],
-				Req:         req,
-				MVCC:        mvcc,
-				BarrierMVCC: barrierMVCC,
-				Reducer:     retrieveReducer,
-			})
-			if err != nil {
-				return err
-			}
-			shardPlans[i] = *plan
-			return nil
+	if err := fanOut(ctx, len(vchannels), func(gCtx context.Context, i int) error {
+		plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
+			VChannel:    vchannels[i],
+			Req:         req,
+			MVCC:        mvcc,
+			BarrierMVCC: barrierMVCC,
+			Reducer:     retrieveReducer,
 		})
-	}
-	if err := g.Wait(); err != nil {
+		if err != nil {
+			return err
+		}
+		shardPlans[i] = *plan
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return shardPlans, nil
 }
 
 func (c *viewQueryClientImpl) Close() {
-	c.shardClient.replicas.Close()
+	c.shardClient.Close()
 }

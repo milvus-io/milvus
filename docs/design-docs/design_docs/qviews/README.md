@@ -31,15 +31,17 @@ per-worker/subquery selection, and empty-shard MVCC/result normalization.
 
 For the detailed query-path flow, service boundary, client orchestration, and
 shard discovery design, see [Query Client Design](query/query_client.md).
-For VChannel replica discovery from StreamingNode, see
-[Replica Discovery](query/replica_discovery.md).
+For VChannel-scoped replica selection on StreamingNode, see
+[Replica Selection](query/replica_discovery.md).
+For Proxy-owned node and View exclusions, see
+[QueryView Circuit Breaker](query/query_view_circuit_breaker.md).
 For node-side Phase 1 planning and Phase 2 execution, see
 [Query Plan Node-Side Design](query/query_plan.md) and
 [Query Execution Node-Side Design](query/query_execution.md).
 The [SQScheduler design](query/sq_scheduler.md) covers Phase 2 RPC admission,
 segment concurrency, queue budgets, Search batching and pinned-read lifetime on both workers.
 
-1. **Phase One**: Proxy generates a Shard-level query plan from StreamingNode using the highest Up QueryView matching the request schema:
+1. **Phase One**: Proxy generates a Shard-level query plan from StreamingNode using an eligible Up QueryView matching the request schema under the handoff policy:
    - Includes MVCC
    - Query optimization (BM25, Segment filtering, etc.)
    - Query view version
@@ -50,16 +52,16 @@ segment concurrency, queue budgets, Search batching and pinned-read lifetime on 
 
 ### Current SN implementation
 
-- **Phase 1:** `GetQueryPlan` acquires the highest available Up view at the exact request
+- **Phase 1:** `GetQueryPlan` acquires an eligible Up view at the exact request
   SchemaVersion, resolves
   query MVCC, performs request/BM25 optimization and selects the plan's workers.
   `GetMVCCTimestamp` exposes primary-WAL query frontiers. See the
   [consistency-level discussion](#13-consistency-implementation-consistency-level)
   for the current routing limits.
-- **Phase 2:** `SearchOnView` and `QueryOnView` acquire the explicit Up version,
+- **Phase 2:** `SearchOnView` and `QueryOnView` acquire the explicit Ready or Up version,
   wait for Growing/Transform MVCC, and pin segments selected by DataVersion and
-  partition scope. The [serving lease](query_view_lease.md) protects the view
-  during acquisition; handles retain resources during execution.
+  partition scope. A [call reference](query_view_lease.md) protects the View
+  during acquisition. Only Up renews timed retention. Handles retain resources during execution.
 - **Execution dependency:** SN and QN share the QueryView framework and the
   segment stages in `internal/views/sqscheduler`. The scheduler dispatches
   ready work to `internal/views/execution` using the segments pinned by each
@@ -311,7 +313,7 @@ For detailed per-node, per-state analysis (entry conditions, automatic behavior,
 
 Key constraints:
 - Workflows across multiple view versions are completely independent, but through Coord state machine constraints, each node has at most one view in Preparing state.
-- QueryNode loss is handled only for active QN-targeted syncs: in Preparing it makes the view Unrecoverable, and in Dropping it counts that QN cleanup as complete. StreamingNode unavailability is handled by channel assignment, not by the QueryView per-view state machine.
+- QueryNode loss fails Preparing and completes that node's Dropping cleanup. The [Coord promotion barrier](shard_view_management.md#bounded-replica-promotion) also tracks QNs while Ready promotions wait. StreamingNode unavailability is handled by channel assignment, not by the QueryView per-view state machine.
 
 The SN renewable serving lease delays local Up → Down during active use; see
 [StreamingNode QueryView Serving Lease](query_view_lease.md).
@@ -466,12 +468,23 @@ For detailed per-node state machine analysis (entry conditions, automatic behavi
 
 ### StreamingNode session routing
 
-The query client watches StreamingNode sessions for the physical WAL replicas of each PChannel.
-It subscribes to the writer's [directory](query/replica_discovery.md) for locally Up logical QueryView replicas.
-Strong sampling and `GetMVCCTimestamp` use the advertised writer and its term.
-Bounded sampling also goes to the writer. Routing queries to RO replicas is deferred.
-The selected endpoint must cover the guarantee timestamp. Growing-segment execution and requery
-stay on the WAL replica that supplied the plan's MVCC. The next shard plan can select a new endpoint after handoff.
+The query client requests a plan by VChannel with request-local routing constraints. The selected
+WAL replica performs [replica selection](query/replica_discovery.md) and returns
+the actual ShardID and View version.
+Strong Phase 1 planning and `GetMVCCTimestamp` use the advertised writer and its term.
+Non-Strong planning, explicit snapshots and barriers can use eligible RW and RO
+replicas. The default `latency_weighted` policy accounts for latency, penalties
+and in-flight work. Other policies use round robin for WAL ordering.
+Phase 2 growing-segment execution and retained requery use the same selection
+policy for Strong and non-Strong plans, with the planning WAL (`sourceWAL`)
+as authoritative fallback. On RO, bounded `OpenScope` waits return `NotPrimary` on lag or
+missing View so failover stays inside the SN branch without canceling sibling QN work.
+
+For batch and streaming Search, HybridSearch and Query, the
+[query client](query/query_client.md) can hedge planning across WAL replicas
+and execution across QueryView replicas independently. A streaming race
+publishes one plan and its first reduced output for the whole shard. Hybrid
+sub-searches stay together through execution and receive-time recovery.
 
 Explicit executor MVCC and scalar BarrierMVCC have distinct contracts; see
 [Query plan](query/query_plan.md). CAS uses the ordinary Strong snapshot with
@@ -565,7 +578,8 @@ It publishes copy-on-write Replica snapshots containing LastAccess and
 RequestRates averaged over all collection shards, including silent shards.
 Global rates sum the normalized Replica rates and update on contribution changes.
 Readers receive immutable snapshot pointers without copying.
-Feedback does not drive QueryView state machines or preparation priority.
+Feedback does not drive QueryView state machines; Balancer consumes it for
+preparation priority.
 
 ## Partition statistics and pruning
 

@@ -17,6 +17,7 @@ import (
 	transformlogclient "github.com/milvus-io/milvus/internal/streamingnode/client/handler/transformlog"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
@@ -35,6 +36,7 @@ var (
 )
 
 type handlerClientImpl struct {
+	availability               *balancer.NodeAvailability
 	queryViewSyncClient        QueryViewSyncClient
 	queryViewClient            QueryViewClient
 	newTransformLogEventStream func(context.Context, *transformlogclient.EventStreamOptions, streamingpb.StreamingNodeHandlerServiceClient) (*transformlogclient.EventStream, error)
@@ -281,7 +283,7 @@ func (hc *handlerClientImpl) createHandlerAfterStreamingNodeReady(ctx context.Co
 			// View services have their own protocol. Only ownership/readiness and
 			// transport-unavailable errors belong in this assignment retry loop.
 			var viewStatus *viewerror.ViewClientStatus
-			if errors.As(err, &viewStatus) && !queryViewRPCNeedsWaitForReady(err) {
+			if errors.As(err, &viewStatus) && !viewerror.NeedsWaitForReady(err) {
 				return nil, err
 			}
 

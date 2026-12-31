@@ -16,7 +16,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	serviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -26,39 +25,35 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Each plan changes the pinned version, its segment selection and the MVCC.
 type retryPlanFixture struct {
-	queryclient.QueryPlanClient
+	queryclient.StreamingNodeTransport
 	calls atomic.Int64
 }
+
+func (*retryPlanFixture) WALReplicas(channel string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
+	return []types.PChannelInfoAssigned{{Channel: types.PChannelInfo{Name: channel, AccessMode: types.AccessModeRW}}}, nil
+}
+func (*retryPlanFixture) UnavailableNodes() ([]int64, <-chan struct{}) { return nil, nil }
 
 func (*retryPlanFixture) ResolveVChannels(context.Context, int64) ([]string, error) {
 	return []string{"p_1v0"}, nil
 }
 
-type fixedSubscription struct{ qviews.ReplicaSnapshot }
-
-func (f fixedSubscription) Snapshot() qviews.ReplicaSnapshot { return f.ReplicaSnapshot }
-func (fixedSubscription) Close() error                       { return nil }
-
-func (*retryPlanFixture) SubscribeReplicas(_ string, handler wal.ReplicaWatchHandler) (wal.ReplicaWatchSubscription, error) {
-	sub := fixedSubscription{qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}}
-	handler(sub.Snapshot())
-	return sub, nil
-}
-
-func (p *retryPlanFixture) GetQueryPlan(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func (p *retryPlanFixture) GetQueryPlan(_ context.Context, _ types.PChannelInfoAssigned, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	shard := qviews.ShardID{VChannel: req.Vchannel, ReplicaID: 1}
 	version := p.calls.Add(1)
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{
-		ShardId: shard.IntoProto(), Version: qviews.QueryViewVersion{QueryVersion: version}.IntoProto(),
-		Mvcc:      &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(version + 1), TransformingTimetick: uint64(version + 1)},
-		Request:   &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
-		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 705}}}},
-	}}}, nil
+	return &viewpb.GetQueryPlanResponse{Groups: []*viewpb.QueryPlanGroup{{
+		DataVersion: &viewpb.DataVersion{},
+
+		Request: &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
+		Routes:  []*viewpb.ReplicaRoute{{ReplicaId: shard.ReplicaID, QueryVersion: version, WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 705}}}}}},
+	}}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: uint64(version + 1), TransformingTimetick: uint64(version + 1)}}, nil
 }
 
 type retryScopeProvider struct {
@@ -79,11 +74,13 @@ func (p retryScopeProvider) OpenScope(_ context.Context, scope sharedviewquery.R
 }
 
 type retrySearchRPC struct {
-	queryclient.ViewQueryServiceClient
+	queryclient.QueryNodeTransport
 	rpc viewpb.ViewQueryServiceClient
 }
 
-func (r retrySearchRPC) SearchOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+func (retrySearchRPC) UnavailableNodes() ([]int64, <-chan struct{}) { return nil, nil }
+
+func (r retrySearchRPC) SearchOnView(ctx context.Context, _ int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	return r.rpc.SearchOnView(ctx, req)
 }
 
@@ -114,7 +111,7 @@ func testScheduledShardRetry(t *testing.T, scheduler *sqscheduler.SQScheduler, h
 		grpc.WithUnaryInterceptor(serviceinterceptor.NewServiceUnaryClientInterceptor(typeutil.QueryNodeRole)))
 	require.NoError(t, err)
 	defer conn.Close()
-	client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{MaxRetries: 2}, plans, retrySearchRPC{rpc: viewpb.NewViewQueryServiceClient(conn)}, plans)
+	client := queryclient.New(queryclient.Config{MaxRetries: 2}, plans, retrySearchRPC{rpc: viewpb.NewViewQueryServiceClient(conn)}, plans)
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

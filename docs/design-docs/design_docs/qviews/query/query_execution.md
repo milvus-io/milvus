@@ -5,15 +5,35 @@ This branch combines the StreamingNode query path, the injectable
 Production Proxy routing and Coordinator runtime activation are wired. Scoped WAL
 barrier production and ordered delivery are provided by master. The plan's QN
 workers use the existing ViewQueryService protocol through the client's injected
-ViewQueryServiceClient.
+`QueryNodeTransport`.
+
+## Worker transport and first chunk
+
+The SN and QN `QueryViewClient` transports issue one RPC per explicit
+destination. Policy resides in `internal/views/queryclient`. The SN executor
+uses the plan source as a fallback and primes the first stream chunk before
+committing to a replica. Once a Search returns offsets, physical reads stay
+on the worker that produced them.
+
+Batch and streaming QN hedges share `ha.RaceHedge` with SN planning.
+The stream race commits at the first chunk or clean EOF. The QN latency
+sample adds time spent opening that QN stream and receiving its first chunk.
+Waiting for peers to open, including SN priming, contributes no QN latency.
+The winner keeps its stream lifetime and losing streams are closed.
+
+After all streams close, ordinary receive retries require worker attribution
+on the terminal error itself. HybridSearch checks every independent failure
+against `canRestartStream` before admitting the round. A successful but
+truncated optimized Search or HybridSearch gets one unoptimized correctness
+pass under the [request budget rules](query_client.md#layered-retries-and-hedging).
 
 ## StreamingNode task acquisition
 
-`SNQueryViewHandler` acquires the exact plan version in Up state. UpRecovering
-waits for local state-change notifications with the caller context; missing or
-invalidated views return the established View error. An accessed Up view renews
-its [serving lease](../query_view_lease.md). Phase 2 borrows metadata without
-copying a topology it does not use.
+`SNQueryViewHandler` acquires the exact plan version in Ready or Up.
+Ready grants a call reference without timed retention. Up renews the
+[serving lease](../query_view_lease.md). UpRecovering waits for local state
+changes under the role-specific deadline. Missing or invalidated Views return
+the established View error. Phase 2 copies only the metadata.
 
 The handler validates the request's schema version against the leased View,
 waits for the fixed Growing/Transform frontiers, and resolves the View's partition
@@ -75,10 +95,33 @@ RPC.
 ## Error and validation boundary
 
 View lifecycle errors retain their ViewCode and retry semantics. The query RPC
-adapters attach common.Status details for business errors, preserving their
-Milvus code/classification. The ViewError detail also retains the cause rendered
-by the current client error formatter. Caller cancellation and deadlines retain
-their existing meaning.
+adapters already attach `common.Status` details via `viewerror/rpc_error.go`
+(`NewGRPCStatusFromError`) for non-`ViewError` business errors, and
+`ViewClientStatus.Unwrap()` restores the original Milvus code, input/system
+classification, and retryability without changing wire projection. The query
+client's shared internal classifier consumes these preserved details to identify
+Q4 single-node retryable system errors (`merr.GetErrorType == SystemError &&
+merr.IsRetryableErr`, strictly excluding rate-limit codes such as
+`ErrServiceRateLimit`/`ErrIoTooManyRequests`, unattributed errors, and bare
+`VIEW_CODE_UNKNOWN` without details). The ViewError detail also retains the
+cause rendered by the current client error formatter. Caller cancellation and
+deadlines retain their existing meaning.
+
+On an RO WAL replica, Phase 2 `roWALAdaptorImpl.OpenScope` (covering Strong,
+non-Strong, and retained-plan requery) bounds local View readiness,
+`WaitThrough(max(G, T))`, and `WaitMVCCVisible(G, T)` under one
+[RO readiness deadline](query_plan.md#ro-readiness-budget). RW entry uses the
+caller context even when delegating to the physical reader. `Pin` and native
+execution keep the caller context. If an RO lacks an eligible Ready or Up
+View or the budget expires while the caller is live, RO returns
+`VIEW_CODE_NOT_PRIMARY`,
+allowing Layer 1-A `wal.Router` to jump directly to `sourceWAL` without
+canceling sibling QueryNode workers. Reader shutdown preserves
+`VIEW_CODE_ON_SHUTDOWN`, and schema mismatches use `VIEW_CODE_STALE_QUERY_SCHEMA`.
+
+Server-side `SQScheduler` load shedding (`enterRPC`, `admit`, `checkExpiredLocked`)
+remains autonomous and returns `merr.ErrServiceTooManyRequests` without any
+client-side bypass flag.
 
 The [plan contract](query_plan.md) describes View-based schema identity,
 fixed snapshots, Strong snapshots for CAS and payload reuse. Component tests
@@ -373,7 +416,7 @@ WAL state:
 
 ```text
 SNQueryViewHandler
-  -> selected Up QueryView ref
+  -> exact Ready or Up QueryView ref
   -> PChannelRecoveryManager / VChannelRecoveryModule / QueryRuntime
   -> growing runtime visibility
   -> concrete SN segment tasks
@@ -562,12 +605,20 @@ execution. The task refs keep selected segment resources alive until
 
 ## 11. Requery
 
-Requery sends `QueryOnView` requests for the reduced PKs to the original plan's
-work nodes, retaining its QueryView version, exact Schema and MVCC. Requery may
-add output/render fields supported by that View and its LoadScope without declaring
-them during Phase 1. Field errors fail the operation without replanning only the
-refill, which would mix snapshots. There is no separate requery
-RPC or node-side stub. Existing local PK pruning and Query reduction apply.
+Requery sends `QueryOnView` requests for the reduced PKs (Search/HybridSearch
+refill) or percentile candidate scans to the original plan's QN work nodes
+(Layer 1-B, carrying `workNodeFailure` and request routing observation) and
+routes its `StreamingWorkNode` through Layer 1-A `wal.Router` (with
+direct fallback to `sourceWAL`), retaining its QueryView version, exact Schema
+and MVCC. Requery may add output/render fields supported by that View and its
+LoadScope without declaring them during Phase 1. Field errors fail the operation
+without retrying. Retained QN availability failures update the applicable
+request or shared exclusions. SN WAL-group exhaustion preserves worker
+attribution without excluding QNs or Views. Eligible failures trigger a
+Layer 3 whole-request retry of the parent operation (Search for Search refill;
+Query for percentile) rather than replanning only the refill (which would mix
+snapshots). There is no separate requery RPC or node-side stub. Existing local
+PK pruning and Query reduction apply.
 
 ## 12. Error Semantics
 
@@ -592,12 +643,9 @@ observe QueryView invalidation.
 
 The query client should not interact with raw RPC plumbing directly.
 
-Client-side dependencies should be:
-
-- StreamingNode client for `QueryPlanService` and StreamingNode
-  `ViewQueryService`;
-- QueryNode client for QueryNode `ViewQueryService`;
-- a composite `ViewQueryServiceClient` that dispatches based on `WorkNode`.
+The `workerDispatcher` sends a `wal.Target` through `wal.Router` and a
+`qviews.QueryNode` directly through `QueryNodeTransport`. The router uses
+`StreamingNodeTransport` for both planning and execution.
 
 This keeps `internal/views/queryclient` independent from transport details and
 matches the existing component-client pattern.

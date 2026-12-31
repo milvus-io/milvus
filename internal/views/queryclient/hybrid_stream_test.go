@@ -31,7 +31,6 @@ func hybridStreamRequest() *internalpb.SearchRequest {
 }
 
 func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, skipped := range []bool{false, true} {
 		t.Run(map[bool]string{false: "both", true: "skipped"}[skipped], func(t *testing.T) {
 			request := hybridStreamRequest()
@@ -44,16 +43,16 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 			firstPlan := annPlan(t, 101, &planpb.QueryInfo{Topk: 3})
 			planned.SubReqs[0].SerializedExprPlan = firstPlan
 			planned.SubReqs[1].Skip = skipped
-			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: planned}
+			plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: planned}
 			planClient := &fakeQueryPlanClient{plan: plan}
 			var opened []*fakeSearchStream
 			var mu sync.Mutex
 			service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 				require.False(t, req.GetLegacyReq().GetIsAdvanced())
 				require.Empty(t, req.GetLegacyReq().GetSubReqs())
-				require.True(t, proto.Equal(plan.GetMvcc(), req.GetMvcc()))
-				require.True(t, proto.Equal(plan.GetVersion(), req.GetVersion()))
-				require.Equal(t, legacyMVCCForNode(plan.GetMvcc(), node), req.GetLegacyReq().GetMvccTimestamp())
+				require.True(t, proto.Equal(plan.Mvcc, req.GetMvcc()))
+				require.True(t, proto.Equal(plan.Version, req.GetVersion()))
+				require.Equal(t, legacyMVCCForNode(plan.Mvcc, node), req.GetLegacyReq().GetMvccTimestamp())
 				require.EqualValues(t, 20, req.GetStreamChunkBytes())
 				if req.GetLegacyReq().GetFieldId() == 101 {
 					require.Equal(t, firstPlan, req.GetLegacyReq().GetSerializedExprPlan())
@@ -68,7 +67,7 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 				mu.Unlock()
 				return stream, nil
 			}}
-			streams, retainedPlan, err := newShardViewQueryClient(1, planClient, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+			streams, retainedPlan, err := newTestShard(1, planClient, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 			require.NoError(t, err)
 			require.Len(t, streams, 2)
 			require.Equal(t, 1, planClient.planReqCount)
@@ -89,11 +88,10 @@ func TestHybridStreamsShareOptimizedShardPlan(t *testing.T) {
 }
 
 func TestHybridStreamSetupFailureClosesEarlierSubSearches(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: request}
 	child := &fakeSearchStream{}
 	failure := errors.New("second sub-search failed to open")
 	service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -102,18 +100,17 @@ func TestHybridStreamSetupFailureClosesEarlierSubSearches(t *testing.T) {
 		}
 		return child, nil
 	}}
-	streams, _, err := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+	streams, _, err := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, streams)
 	require.Equal(t, 1, child.closeCount())
 }
 
 func TestLegacyHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: request}
 	var workerContexts []context.Context
 	service := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 		workerContexts = append(workerContexts, ctx)
@@ -121,7 +118,7 @@ func TestLegacyHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*viewpb.QueryPlan{shard.VChannel: plan}}, service, &legacyResolver{vchannels: []string{shard.VChannel}})
+	client := newLegacyTestClient(Config{MaxRetries: 1}, &legacyPlanClient{plans: map[string]*fixturePlan{shard.VChannel: plan}}, service, &legacyResolver{vchannels: []string{shard.VChannel}})
 	result, err := client.Legacy().Search(t.Context(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 128})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {
@@ -139,7 +136,6 @@ func TestLegacyHybridClosingOneStreamKeepsSiblingAlive(t *testing.T) {
 }
 
 func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	for index, kind := range []commonpb.PlaceholderType{commonpb.PlaceholderType_FloatVector, commonpb.PlaceholderType_EmbListFloatVector} {
 		var err error
@@ -151,7 +147,7 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 	}
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 	var opened int
 	service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 		index := int(req.GetLegacyReq().GetFieldId() - 101)
@@ -160,7 +156,7 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 		opened++
 		return &fakeSearchStream{}, nil
 	}}
-	streams, _, err := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+	streams, _, err := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 	require.NoError(t, err)
 	require.Equal(t, 2, opened)
 	for _, stream := range streams {
@@ -169,7 +165,6 @@ func TestHybridStreamsPreserveElementAndEmbeddingListRequests(t *testing.T) {
 }
 
 func TestSearchStreamsPreserveRangePlans(t *testing.T) {
-	setupTestReplicaRouting(t)
 	for _, hybrid := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "hybrid"}[hybrid], func(t *testing.T) {
 			request := hybridStreamRequest()
@@ -191,7 +186,7 @@ func TestSearchStreamsPreserveRangePlans(t *testing.T) {
 			}
 			shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
-			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
+			plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: request}
 			calls := 0
 			service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 				actual := &planpb.PlanNode{}
@@ -201,7 +196,7 @@ func TestSearchStreamsPreserveRangePlans(t *testing.T) {
 				calls++
 				return &fakeSearchStream{}, nil
 			}}
-			streams, _, err := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
+			streams, _, err := newTestShard(1, &fakeQueryPlanClient{plan: plan}, service).SearchStreams(context.Background(), &ShardSearchRequest{Req: request, VChannel: shard.VChannel}, 20)
 			require.NoError(t, err)
 			require.Equal(t, map[bool]int{false: 1, true: 2}[hybrid], calls)
 			for _, stream := range streams {
@@ -212,14 +207,13 @@ func TestSearchStreamsPreserveRangePlans(t *testing.T) {
 }
 
 func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
-	plans := make(map[string]*viewpb.QueryPlan)
+	plans := make(map[string]*fixturePlan)
 	channels := []string{"by-dev-rootcoord-dml_0_100v0", "by-dev-rootcoord-dml_1_100v1"}
 	for _, channel := range channels {
 		shard := qviews.ShardID{ReplicaID: 1, VChannel: channel}
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
-		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+		plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 		plans[channel] = plan
 	}
 	var calls atomic.Int64
@@ -254,7 +248,7 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 		}
 		return stream, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
+	client := newLegacyTestClient(Config{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
 	result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 20})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {
@@ -281,18 +275,17 @@ func TestLegacyHybridStreamsReduceEachSubSearchAcrossVChannels(t *testing.T) {
 }
 
 func TestLegacyHybridGroupStreamsPreserveVChannelCandidates(t *testing.T) {
-	setupTestReplicaRouting(t)
 	request := hybridStreamRequest()
 	request.GroupByFieldIds = []int64{200}
 	for _, sub := range request.SubReqs {
 		sub.Topk, sub.Offset, sub.GroupByFieldId, sub.GroupSize = 1, 0, 200, 1
 	}
 	channels := []string{"grouped-hybrid-v0", "grouped-hybrid-v1"}
-	plans := make(map[string]*viewpb.QueryPlan)
+	plans := make(map[string]*fixturePlan)
 	for _, channel := range channels {
 		shard := qviews.ShardID{ReplicaID: 1, VChannel: channel}
 		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
-		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+		plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 		plans[channel] = plan
 	}
 	service := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -311,7 +304,7 @@ func TestLegacyHybridGroupStreamsPreserveVChannelCandidates(t *testing.T) {
 		}}
 		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 	}}
-	client := NewLegacyViewQueryClient(ViewQueryClientConfig{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
+	client := newLegacyTestClient(Config{}, &legacyPlanClient{plans: plans}, service, &legacyResolver{vchannels: channels})
 	result, err := client.Legacy().Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 1})
 	require.NoError(t, err)
 	for _, stream := range result.SubStreams {

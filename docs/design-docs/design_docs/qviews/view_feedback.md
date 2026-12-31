@@ -16,12 +16,14 @@ persistent access history, loading priority, or scheduling scores.
 ## 1. Measurement and identities
 
 `qviews.ShardID = (ReplicaID, VChannel)` has no QueryView version.
-`GetQueryPlan` records one access after acquiring a serving View lease and
-validating the schema and collection, before MVCC waiting and plan construction.
-When the request does not name a Replica, the acquired lease supplies its actual
-ReplicaID. Search, Retrieve, and Statistics planning attempts each count once.
-A later failure does not undo the access; retries count again. Phase 2 does not
-record another planning access. Counts are neither successful queries nor NQ.
+`GetQueryPlan` records one access when `finalizeCandidates` publishes a
+Search, Retrieve or Statistics plan. After completing all groups and
+checking cancellation and snapshot validity, the planner samples uniformly
+from the distinct ReplicaIDs in the final response. A handoff pair for one
+ReplicaID gets one chance. Failed builds and discarded snapshots contribute
+nothing. Each successfully published retry counts again. Phase 2 adds no
+planning access. Counts measure published shard plans, independently of NQ
+and the eventual client result.
 
 Each raw shard sample contains a window request count and the SN's latest access
 Unix timestamp in nanoseconds. All samples in a report share the Node's window

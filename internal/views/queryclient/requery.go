@@ -12,21 +12,21 @@ import (
 // ShardPlan holds the Phase 1 result for a shard, retained for use
 // in Requery stages that dispatch QueryOnView using the same view version and MVCC.
 type ShardPlan struct {
-	walReplica       *types.PChannelInfoAssigned
-	plannedRetrieve  *internalpb.RetrieveRequest // effective first-pass request for percentile
-	Selections       []*viewpb.QueryPlanWorkNode
-	ExecutionSummary *viewpb.ExecutionSummary
-	ShardID          qviews.ShardID
-	Version          *viewpb.QueryViewVersion
-	Mvcc             *viewpb.QueryPlanMVCC
-	WorkNodes        []qviews.WorkNode
+	walReplica          *types.PChannelInfoAssigned
+	hasDifferentReplica bool                        // Availability of a distinct replica for a later refill failure.
+	plannedRetrieve     *internalpb.RetrieveRequest // effective first-pass request for percentile
+	Selections          []*viewpb.QueryPlanWorkNode
+	ExecutionSummary    *viewpb.ExecutionSummary
+	ShardID             qviews.ShardID
+	Version             *viewpb.QueryViewVersion
+	Mvcc                *viewpb.QueryPlanMVCC
+	WorkNodes           []qviews.WorkNode
 }
 
 // RequeryRunner handles the Requery stage of the query pipeline.
 // It extracts PKs from results, dispatches QueryOnView to the original
 // query plan's work nodes, and merges the fetched fields back into results.
 //
-// The implementation holds a ViewQueryServiceClient internally for dispatch.
 // PK extraction and result merging are Milvus-internal format operations
 // encapsulated within the implementation.
 type RequeryRunner interface {

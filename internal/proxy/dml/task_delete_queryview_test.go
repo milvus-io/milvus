@@ -72,7 +72,7 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 			if scenario == "incomplete" {
 				response.Results[1].HasMoreResult = true
 			}
-			client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, nil, nil, nil)
+			client := queryclient.New(queryclient.Config{}, nil, nil, nil)
 			var captured *internalpb.RetrieveRequest
 			query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 				captured = proto.Clone(req.Req).(*internalpb.RetrieveRequest)
@@ -229,7 +229,7 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 		CollID: 10, VChannels: []string{"v-current"}, Schema: current,
 	}, nil).Once()
 
-	client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, nil, nil, nil)
+	client := queryclient.New(queryclient.Config{}, nil, nil, nil)
 	var reads []*queryclient.LegacyQueryRequest
 	query := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 		reads = append(reads, req)

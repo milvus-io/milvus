@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/candidate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -24,25 +25,57 @@ func (h *SNQueryViewHandler) AcquireUpView(ctx context.Context, shardID qviews.S
 	return h.acquireView(ctx, time.Time{}, shardID, version, snapshotLease)
 }
 
-// A Phase 2 scope binds a known version and needs only the prepared metadata.
-// Public snapshot acquisition still requires a published Up topology.
-func (h *SNQueryViewHandler) acquireView(ctx context.Context, waitDeadline time.Time, shardID qviews.ShardID, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
+func (h *SNQueryViewHandler) queryShard(ctx context.Context, id qviews.ShardID) (*snShardView, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	default:
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.queriesStopped {
-		h.mu.Unlock()
 		return nil, viewerror.NewOnShutdownError("query view handler is shutting down")
 	}
-	shard := h.shards[shardID]
-	h.mu.Unlock()
+	return h.shards[id], nil
+}
+
+// A Phase 2 scope binds a known version and needs only the prepared metadata.
+// Public snapshot acquisition still requires a published Up topology.
+func (h *SNQueryViewHandler) acquireView(ctx context.Context, waitDeadline time.Time, shardID qviews.ShardID, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
+	shard, err := h.queryShard(ctx, shardID)
+	if err != nil {
+		return nil, err
+	}
 	if shard == nil {
 		return nil, viewerror.NewViewNotFound("query view %s is not found", shardID.String())
 	}
 	return shard.acquireView(ctx, waitDeadline, version, purpose)
+}
+
+// PinView takes a planning reference without waiting for recovery. A retired
+// snapshot must be re-evaluated across replicas before any wait or renewal.
+func (h *SNQueryViewHandler) PinView(ctx context.Context, id qviews.ShardID, version qviews.QueryViewVersion, mode candidate.PinLeaseMode) (*QueryViewLease, error) {
+	shard, err := h.queryShard(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if shard == nil {
+		return nil, viewerror.NewViewNotFound("query view %s is not found", id.String())
+	}
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if shard.queriesStopped {
+		return nil, viewerror.NewOnShutdownError("query view %s is shutting down", id.String())
+	}
+	entry := shard.views[version]
+	if entry == nil {
+		return nil, viewerror.NewViewNotFound("query view %s is not found", version.String())
+	}
+	shard.advancePendingDownLocked(version, entry)
+	if entry.servingView == nil || entry.leaseDisabled {
+		return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
+	}
+	return shard.newQueryViewLeaseLocked(version, entry, snapshotLease, mode == candidate.RenewOnAcquire), nil
 }
 
 // StopQueryAcquisition wakes recovery waiters without releasing resources used
@@ -95,7 +128,7 @@ func (s *snShardView) acquireView(ctx context.Context, waitDeadline time.Time, v
 			s.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
 		}
-		lease := s.newQueryViewLeaseLocked(version, entry, purpose)
+		lease := s.newQueryViewLeaseLocked(version, entry, purpose, !ready && ctx.Value(inlineStatisticsKey{}) == nil)
 		s.mu.Unlock()
 		return lease, nil
 	}
@@ -126,11 +159,13 @@ func waitForRecovery(ctx context.Context, deadline time.Time, changed <-chan str
 }
 
 // Caller holds the shard mutex.
-func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, purpose leasePurpose) *QueryViewLease {
+func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, purpose leasePurpose, renew bool) *QueryViewLease {
 	entry.queryRefs++
 	var meta *viewpb.QueryViewMeta
 	if entry.servingView != nil {
-		s.renewServingLeaseLocked(entry)
+		if renew {
+			s.renewServingLeaseLocked(entry)
+		}
 		meta = proto.CloneOf(entry.servingView.Meta)
 	} else {
 		// Ready scopes hold only a call reference. Meta already returns a clone.

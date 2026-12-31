@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/redact"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -42,6 +43,10 @@ func (e *ViewError) IsViewNotFound() bool {
 	return e.Code == viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND
 }
 
+func (e *ViewError) IsSchemaMismatch() bool {
+	return e.Code == viewpb.ViewCode_VIEW_CODE_STALE_QUERY_SCHEMA
+}
+
 // IsOnShutdown returns true if the node is shutting down.
 func (e *ViewError) IsOnShutdown() bool {
 	return e.Code == viewpb.ViewCode_VIEW_CODE_ON_SHUTDOWN
@@ -52,9 +57,21 @@ func (e *ViewError) IsNotPrimary() bool {
 	return e.Code == viewpb.ViewCode_VIEW_CODE_NOT_PRIMARY
 }
 
+func (e *ViewError) IsAllCandidatesExcluded() bool {
+	return e.Code == viewpb.ViewCode_VIEW_CODE_ALL_CANDIDATES_EXCLUDED
+}
+
 // IsRetryable returns true if the error should trigger a retry from Phase 1.
 func (e *ViewError) IsRetryable() bool {
-	return e.IsViewInvalidated() || e.IsViewNotFound() || e.IsOnShutdown() || e.IsNotPrimary()
+	return e.IsViewInvalidated() || e.IsViewNotFound() || e.IsOnShutdown() || e.IsNotPrimary() || e.IsAllCandidatesExcluded()
+}
+
+func NewAllCandidatesExcluded() *ViewError {
+	return New(viewpb.ViewCode_VIEW_CODE_ALL_CANDIDATES_EXCLUDED, "all serving query view candidates are excluded")
+}
+
+func NewSchemaMismatch(format string, args ...interface{}) *ViewError {
+	return New(viewpb.ViewCode_VIEW_CODE_STALE_QUERY_SCHEMA, format, args...)
 }
 
 // NewViewInvalidated creates a ViewError with VIEW_CODE_VIEW_INVALIDATED.
@@ -126,4 +143,13 @@ func AsViewError(err error) *ViewError {
 		Code:  viewpb.ViewCode_VIEW_CODE_UNKNOWN,
 		Cause: err.Error(),
 	}
+}
+
+// NeedsWaitForReady reports whether a view RPC can recover on a new assignment or connection.
+func NeedsWaitForReady(err error) bool {
+	if err == nil {
+		return false
+	}
+	viewErr := AsViewError(err)
+	return viewErr.IsOnShutdown() || viewErr.IsNotPrimary() || status.Code(err) == codes.Unavailable
 }

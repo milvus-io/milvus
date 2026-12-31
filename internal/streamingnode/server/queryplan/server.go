@@ -24,7 +24,7 @@ func NewServer(walManager provider.WALManager) *Server {
 func (s *Server) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	level, selectsMVCC := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel)
 	strong := selectsMVCC && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong
-	p, err := s.providerForVChannel(ctx, req.GetShardId().GetVchannel(), strong)
+	p, err := s.providerForVChannel(ctx, req.GetVchannel(), strong)
 	if err != nil {
 		return nil, normalizeQueryPlanError(err)
 	}

@@ -90,19 +90,14 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 	shardResolver := resolver.NewShardResolverImpl(vchannelProvider)
 	queryNodeClient := querynodehandler.NewClient(etcdCli)
 
-	queryPlanClient := streaming.WAL().QueryViewClient()
-	queryServiceClient := queryclient.NewCompositeViewQueryServiceClient(
-		queryPlanClient,
-		queryNodeClient.QueryViewClient(),
-	)
-	client := queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{
-			LoadInfoClient:   loadInfoClient,
-			QueryHook:        hook,
-			ReplicaSelection: proxyReplicaSelectionConfig(),
+	client := queryclient.New(
+		queryclient.Config{
+			LoadInfoClient:  loadInfoClient,
+			SelectionConfig: proxySelectionConfig,
+			QueryHook:       hook,
 		},
-		queryPlanClient,
-		queryServiceClient,
+		streaming.WAL().QueryViewClient(),
+		queryNodeClient.QueryViewClient(),
 		shardResolver,
 	)
 	closeFunc := func() {
@@ -114,18 +109,13 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 	return client, closeFunc, nil
 }
 
-// proxyReplicaSelectionConfig samples live replica-selection and hedging
-// settings once per shard request, keeping outstanding attempts on their
-// captured mode.
-func proxyReplicaSelectionConfig() func() queryclient.ReplicaSelectionConfig {
+func proxySelectionConfig() queryclient.SelectionConfig {
 	p := &paramtable.Get().ProxyCfg
-	return func() queryclient.ReplicaSelectionConfig {
-		return queryclient.ReplicaSelectionConfig{
-			LatencyWeighted: p.ReplicaSelectionPolicy.GetValue() == "latency_weighted",
-			Decay:           p.LatencyWeightedDecay.GetAsDurationByParse(),
-			MinShare:        p.LatencyWeightedMinShare.GetAsFloat(),
-			HedgeEnabled:    p.HedgingEnabled.GetAsBool(),
-			HedgeMinDelay:   p.HedgingMinDelay.GetAsDurationByParse(),
-		}
+	return queryclient.SelectionConfig{
+		LatencyWeighted: p.ReplicaSelectionPolicy.GetValue() == "latency_weighted",
+		Decay:           p.LatencyWeightedDecay.GetAsDurationByParse(),
+		MinShare:        p.LatencyWeightedMinShare.GetAsFloat(),
+		HedgeEnabled:    p.HedgingEnabled.GetAsBool(),
+		HedgeMinDelay:   p.HedgingMinDelay.GetAsDurationByParse(),
 	}
 }

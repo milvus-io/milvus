@@ -1,7 +1,9 @@
 package assignment
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
@@ -18,6 +20,7 @@ func NewWatcher(r resolver.Resolver) Watcher {
 		cancel:      cancel,
 		r:           r,
 		cond:        *syncutil.NewContextCond(&sync.Mutex{}),
+		changed:     make(chan struct{}),
 		assignments: make(map[string]types.PChannelInfoAssigned),
 	}
 	go w.execute()
@@ -31,6 +34,8 @@ type watcherImpl struct {
 	cancel      context.CancelFunc
 	r           resolver.Resolver
 	cond        syncutil.ContextCond
+	changed     chan struct{}
+	replicas    map[string][]types.PChannelInfoAssigned
 	assignments map[string]types.PChannelInfoAssigned // map pchannel to node.
 }
 
@@ -41,6 +46,7 @@ func (w *watcherImpl) execute() {
 	defer func() {
 		w.cond.LockAndBroadcast()
 		w.closed = true
+		close(w.changed)
 		w.cond.L.Unlock()
 		mlog.Info(w.ctx, "assignment watcher close", mlog.Err(err))
 	}()
@@ -56,15 +62,28 @@ func (w *watcherImpl) execute() {
 // updateAssignment updates the assignment.
 func (w *watcherImpl) updateAssignment(state discoverer.VersionedState) {
 	newAssignments := make(map[string]types.PChannelInfoAssigned)
+	replicas := make(map[string][]types.PChannelInfoAssigned)
 	for _, assignments := range state.ChannelAssignmentInfo() {
 		for _, pChannelInfo := range assignments.Channels {
 			newAssignments[pChannelInfo.Name] = types.PChannelInfoAssigned{
 				Channel: pChannelInfo,
 				Node:    assignments.NodeInfo,
 			}
+			replicas[pChannelInfo.Name] = append(replicas[pChannelInfo.Name], newAssignments[pChannelInfo.Name])
+		}
+		for name, ch := range assignments.ReadOnlyChannels {
+			replicas[name] = append(replicas[name], types.PChannelInfoAssigned{Channel: ch, Node: assignments.NodeInfo})
 		}
 	}
+	for _, routes := range replicas {
+		slices.SortFunc(routes, func(a, b types.PChannelInfoAssigned) int {
+			return cmp.Compare(a.Node.ServerID, b.Node.ServerID)
+		})
+	}
 	w.cond.LockAndBroadcast()
+	close(w.changed)
+	w.changed = make(chan struct{})
+	w.replicas = replicas
 	w.assignments = newAssignments
 	w.cond.L.Unlock()
 }
@@ -78,6 +97,15 @@ func (w *watcherImpl) Get(ctx context.Context, channel string) *types.PChannelIn
 		return &info
 	}
 	return nil
+}
+
+func (w *watcherImpl) Replicas(channel string) ([]types.PChannelInfoAssigned, <-chan struct{}) {
+	w.cond.L.Lock()
+	defer w.cond.L.Unlock()
+	if w.closed {
+		return nil, nil
+	}
+	return slices.Clone(w.replicas[channel]), w.changed
 }
 
 // Watch watches the channel assignment.

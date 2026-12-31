@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -9064,8 +9065,19 @@ func TestPartialUpdateReadCrossesShardPublication(t *testing.T) {
 		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
 	}).Build()
 	defer query.UnPatch()
+	var firstReadErr error
+	retryPatch := mockey.Mock((*mockUpsertNode).RetryRead).To(func(_ *mockUpsertNode, ctx context.Context, _, _ string, read func(context.Context) error) error {
+		firstReadErr = read(ctx)
+		if taskmodel.IsDMLTopologyReread(firstReadErr) {
+			return read(ctx)
+		}
+		return firstReadErr
+	}).Build()
+	defer retryPatch.UnPatch()
 	_, _, err = retrieveByPKs(ctx, task, partialUpdateCASIDs([]int64{10, 20}), []string{"*"})
 	require.NoError(t, err)
+	require.True(t, taskmodel.IsDMLTopologyReread(firstReadErr))
+	require.ErrorIs(t, firstReadErr, merr.ErrQueryViewNotReady)
 	require.Equal(t, 2, count)
 	require.NotContains(t, task.partialUpdateCASGroups, "source")
 	for _, proof := range task.partialUpdateCASGroups {

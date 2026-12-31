@@ -1,0 +1,182 @@
+package queryclient
+
+import (
+	"context"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/milvus-io/milvus/internal/views/queryclient/ha"
+	"github.com/milvus-io/milvus/internal/views/queryclient/routing"
+	"github.com/milvus-io/milvus/internal/views/qviews"
+)
+
+type overtakenCall struct {
+	nodeID int64
+	start  time.Time
+}
+
+type pendingQNCall struct {
+	overtakenCall
+	overtaken bool
+}
+
+// Hybrid filters can have several outstanding RPCs to the same node.
+type pendingQNTracker struct {
+	mu    sync.Mutex
+	calls map[*pendingQNCall]struct{}
+}
+
+func (t *pendingQNTracker) begin(id int64, start time.Time) *pendingQNCall {
+	call := &pendingQNCall{overtakenCall: overtakenCall{id, start}}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.calls == nil {
+		t.calls = make(map[*pendingQNCall]struct{})
+	}
+	t.calls[call] = struct{}{}
+	return call
+}
+
+func (t *pendingQNTracker) finish(call *pendingQNCall) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.calls, call)
+	return call.overtaken
+}
+
+func (t *pendingQNTracker) PendingNodeIDs() map[int64]struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ids := make(map[int64]struct{}, len(t.calls))
+	for call := range t.calls {
+		ids[call.nodeID] = struct{}{}
+	}
+	return ids
+}
+
+func (t *pendingQNTracker) MarkPendingOvertaken() []overtakenCall {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	calls := make([]overtakenCall, 0, len(t.calls))
+	for call := range t.calls {
+		call.overtaken = true
+		calls = append(calls, call.overtakenCall)
+	}
+	clear(t.calls)
+	return calls
+}
+
+// Only the foreground coordinator selects and registers routes. Recheck
+// completion after selection before spending a token or cloning another plan.
+func (s *shardExecutor) selectHedge(ctx context.Context, r *shardRetryState, cfg SelectionConfig, tracker *pendingQNTracker, finished func() bool) *plannedShard {
+	now := time.Now()
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || ok && deadline.Sub(now) <= 20*time.Millisecond {
+		return nil
+	}
+	if !s.qnStats.AllowHedge(r.key.collectionID, now, rand.Float64()) {
+		ha.CountHedge("skipped_low_win_rate")
+		return nil
+	}
+	unavailable, changed := s.qn.UnavailableNodes()
+	attempt := beginRoutingAttempt(ctx, s.breaker, r.key.vchannel, unavailable, changed)
+	pick, ok := s.selector.Select(ctx, r.resolved, routing.RouteFilter{
+		Selection:        cfg,
+		Exclusions:       qviews.NewQueryRoutingExclusions(r.key.vchannel, attempt.constraints),
+		FailedQueryNodes: tracker.PendingNodeIDs(),
+		TriedRoutes:      r.tried, TriedReplicas: r.replicas,
+		BypassHandoff: true, RequireNewReplica: true,
+	})
+	if !ok {
+		ha.CountHedge("skipped_no_replica")
+		return nil
+	}
+	if ctx.Err() != nil || finished() {
+		return nil
+	}
+	if !s.retryBudget.TryConsume(now) {
+		ha.CountHedge("skipped_budget")
+		return nil
+	}
+	if !r.retry.TryClaimExecHedge(r.key) {
+		return nil
+	}
+	r.tried[pick.Primary.Key()] = struct{}{}
+	r.replicas[pick.Primary.ShardID.ReplicaID] = struct{}{}
+	ha.CountHedge("sent")
+	return prepareAttempt(pick.Primary, attempt, qnScope{r.key.collectionID, cfg.Decay}, true)
+}
+
+func (s *shardExecutor) recordOvertaken(ctx context.Context, id int64, tracker *pendingQNTracker, now time.Time, decay time.Duration) {
+	seen := make(map[int64]bool)
+	for _, call := range tracker.MarkPendingOvertaken() {
+		if !seen[call.nodeID] {
+			seen[call.nodeID] = true
+			s.qnStats.RecordFailure(ctx, routing.QNKey{CollectionID: id, NodeID: call.nodeID}, call.start, now, decay)
+		}
+	}
+	ha.CountHedge("won")
+}
+
+// Batch and stream setup share selection, failure arbitration and accounting.
+func raceQN[T any](ctx context.Context, s *shardExecutor, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
+	prepare func(context.Context, int, *plannedShard) func() (T, error), discard func(int),
+) (T, *plannedShard, int, bool, error) {
+	id := r.key.collectionID
+	p99, _ := s.qnStats.P99(id, time.Now())
+	tracker := &pendingQNTracker{}
+	shards := [2]*plannedShard{primary}
+	var failure error
+	value, winner, errs := ha.RaceHedge(ctx, ha.Hedge[T]{
+		Delay: max(cfg.HedgeMinDelay, p99),
+		Prepare: func(branch context.Context, i int) func() (T, error) {
+			if i == 0 {
+				primary.opts.pending = tracker
+			}
+			shards[i].opts.clonePayload = true
+			return prepare(branch, i, shards[i])
+		},
+		Admit: func(finished func() bool) bool {
+			shards[1] = s.selectHedge(ctx, r, cfg, tracker, finished)
+			return shards[1] != nil
+		},
+		Discard:       discard,
+		Overtaken:     func(now time.Time) { s.recordOvertaken(ctx, id, tracker, now, cfg.Decay) },
+		RecordOutcome: func(now time.Time, won bool) { s.qnStats.RecordHedge(id, now, won, cfg.Decay) },
+		CountFailures: func(errs [2]error) bool {
+			failure = selectFailure(ctx, errs[:])
+			if classifyQueryError(failure) == queryQNOverload {
+				primary.hasDifferentReplica = false
+				r.retry.markOverloadSwitched(r.key)
+			}
+			return !ha.IsInputError(failure)
+		},
+	})
+	if winner < 0 {
+		if failure == nil {
+			failure = errs[0]
+		}
+		return value, primary, winner, shards[1] != nil, failure
+	}
+	return value, shards[winner], winner, shards[1] != nil, nil
+}
+
+func runHedge[T any](ctx context.Context, s *shardExecutor, r *shardRetryState, cfg SelectionConfig, primary *plannedShard,
+	run func(context.Context, *plannedShard, *batchResponses[T]) error,
+) attemptResult[*batchResponses[T]] {
+	var responses [2]*batchResponses[T]
+	var gates [2]failureGate
+	value, shard, winner, _, err := raceQN(ctx, s, r, cfg, primary, func(branch context.Context, i int, shard *plannedShard) func() (*batchResponses[T], error) {
+		buffer := &batchResponses[T]{values: make([]*T, 0, len(shard.plan.WorkNodes))}
+		responses[i] = buffer
+		shard.opts.gate = &gates[i]
+		return func() (*batchResponses[T], error) { return buffer, run(branch, shard, buffer) }
+	}, func(i int) {
+		gates[i].freezeAndReplay(ctx, primary.opts.observation, s.breaker)
+		responses[i].discard()
+	})
+	if winner >= 0 {
+		gates[winner].freezeAndReplay(ctx, primary.opts.observation, s.breaker)
+	}
+	return attemptResult[*batchResponses[T]]{plan: shard.plan, value: value, err: err}
+}

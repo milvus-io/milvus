@@ -4,13 +4,13 @@ import (
 	"context"
 	"sync"
 
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
+	"github.com/milvus-io/milvus/internal/views/queryclient/wal"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -45,8 +45,8 @@ func effectiveSealedSegmentNum(hook optimizers.QueryHook, info *viewpb.SearchOpt
 
 // Each attempt owns its filter results. Streams keep the expanded requests so
 // each child retains its own recall and TopK flags, which the parent aggregates.
-func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID, channelNum int32, stage *searchOptimization, streams []*internalpb.SearchRequest) error {
-	plan := response.GetPlan()
+func (s workerDispatcher) prepareSearchOptimization(ctx context.Context, response *executionPlan, shardID qviews.ShardID, channelNum int32, stage *searchOptimization, streams []*internalpb.SearchRequest) error {
+	plan := response
 	req := plan.GetLegacySearchRequest()
 	if req == nil {
 		return nil
@@ -60,7 +60,7 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 			return err
 		}
 		stage.options = stage.stages[0].options
-		plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: optimized}
+		plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: optimized}
 		if streams != nil {
 			streams[0] = optimized
 		}
@@ -80,24 +80,21 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 		return merr.WrapErrServiceInternalMsg("hybrid optimization inputs do not match subrequests")
 	}
 	stage.stages = make([]twoStageSearch, len(requests))
-	group, groupCtx := errgroup.WithContext(ctx)
-	for i, sub := range requests {
+	if err := fanOut(ctx, len(requests), func(groupCtx context.Context, i int) error {
 		if req.SubReqs[i].GetSkip() {
-			continue
+			return nil
 		}
-		group.Go(func() error {
-			var subInfo *viewpb.SearchOptimizationInfo
-			if len(infos) != 0 {
-				subInfo = infos[i]
-			}
-			optimized, err := s.optimizeSearch(groupCtx, plan, shardID, channelNum, sub, subInfo, i, &stage.stages[i])
-			if err == nil {
-				requests[i] = optimized
-			}
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
+		sub := requests[i]
+		var subInfo *viewpb.SearchOptimizationInfo
+		if len(infos) != 0 {
+			subInfo = infos[i]
+		}
+		optimized, err := s.optimizeSearch(groupCtx, plan, shardID, channelNum, sub, subInfo, i, &stage.stages[i])
+		if err == nil {
+			requests[i] = optimized
+		}
+		return err
+	}); err != nil {
 		return err
 	}
 	if streams != nil {
@@ -133,8 +130,8 @@ func supportsFilterOnly(serializedPlan []byte) bool {
 	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
 }
 
-func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
-	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
+func (s workerDispatcher) optimizeSearch(ctx context.Context, plan *executionPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
+	if len(plan.WorkNodes) == 0 || req.GetSerializedExprPlan() == nil {
 		return req, nil
 	}
 	candidate := shallowcopy.Message(req)
@@ -148,7 +145,7 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 		skipTwoStage, err = optimizers.ResolveSearchFilterStrategy(
 			ctx,
 			&querypb.SearchRequest{Req: candidate},
-			s.queryHook,
+			s.owner.queryHook,
 			info.GetIndexType(),
 			func(fid int64) []string { return info.GetFieldIndexTypes()[fid].GetIndexTypes() },
 		)
@@ -156,7 +153,7 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 			return nil, err
 		}
 	}
-	effective := effectiveSealedSegmentNum(s.queryHook, info, candidate.GetTopk())
+	effective := effectiveSealedSegmentNum(s.owner.queryHook, info, candidate.GetTopk())
 	if !skipTwoStage && info.GetSealedSegmentCount() > 0 &&
 		optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: candidate}, effective) &&
 		supportsFilterOnly(candidate.GetSerializedExprPlan()) {
@@ -165,14 +162,14 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 			return nil, err
 		}
 		if len(counts) == int(info.GetSealedSegmentCount()) {
-			effective = optimizers.CalculateEffectiveSegmentNum(s.queryHook, counts, candidate.GetTopk())
+			effective = optimizers.CalculateEffectiveSegmentNum(s.owner.queryHook, counts, candidate.GetTopk())
 			stage.options = &viewpb.SearchExecutionOptions{EnableExprCache: true}
 		}
 	}
 	// Tuning replaces the serialized plan and flags. The vector payload stays read-only.
 	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
 		Req: candidate, TotalChannelNum: max(1, channelNum),
-	}, s.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
+	}, s.owner.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
 	if err != nil {
 		return nil, err
 	}
@@ -182,10 +179,10 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 	return optimized.Req, nil
 }
 
-func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, req *internalpb.SearchRequest, subIndex int, stage *twoStageSearch) ([]int64, error) {
+func (s workerDispatcher) filterSearch(ctx context.Context, plan *executionPlan, shardID qviews.ShardID, req *internalpb.SearchRequest, subIndex int, stage *twoStageSearch) ([]int64, error) {
 	selections := make(map[int64]*viewpb.SegmentSelection)
-	nodes := make([]qviews.WorkNode, 0, len(plan.GetWorkNodes()))
-	for _, worker := range plan.GetWorkNodes() {
+	nodes := make([]qviews.WorkNode, 0, len(plan.WorkNodes))
+	for _, worker := range plan.WorkNodes {
 		if worker.GetQueryNode() == nil {
 			continue
 		}
@@ -206,16 +203,16 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.Qu
 	// A mirrored worker must not mutate payloads borrowed by the other
 	// branch or by a subsequent ANN round.
 	copyRequest := shallowcopy.Message[*internalpb.SearchRequest]
-	if ctx.Value(mirrorRaceKey{}) != nil {
+	if s.opts.clonePayload {
 		copyRequest = proto.CloneOf[*internalpb.SearchRequest]
 	}
 	var mu sync.Mutex
-	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
+	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *executionPlan, shardID qviews.ShardID) error {
 		workerReq := copyRequest(req)
-		workerReq.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
-		response, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
+		workerReq.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
+		response, err := s.SearchOnView(ctx, wal.WrapNode(node, plan.source), &viewpb.SearchOnViewRequest{
 			LegacyReq: workerReq,
-			ShardId:   shardID.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
+			ShardId:   shardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 			SegmentSelection: selections[node.(qviews.QueryNode).ID],
 			ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: true, EnableExprCache: true},
 		})
@@ -225,9 +222,6 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.Qu
 		result := response.GetLegacyResults()
 		if result == nil {
 			return merr.WrapErrServiceInternalMsg("filter-only search returned no result")
-		}
-		if err := merr.Error(result.GetStatus()); err != nil {
-			return err
 		}
 		mu.Lock()
 		stage.filters[node.(qviews.QueryNode).ID] = result

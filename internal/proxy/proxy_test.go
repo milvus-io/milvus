@@ -1040,12 +1040,11 @@ func TestProxy(t *testing.T) {
 
 	// This test constructs the Proxy component directly, bypassing the gRPC
 	// server bootstrap which normally installs the QueryView client.
-	viewSN := streaming.WAL().QueryViewClient()
 	viewQN := querynodehandler.NewClient(etcdcli)
 	viewResolver := resolver.NewShardResolverImpl(proxy)
-	proxy.SetViewQueryClient(queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{LoadInfoClient: rootCoordClient}, viewSN,
-		queryclient.NewCompositeViewQueryServiceClient(viewSN, viewQN.QueryViewClient()), viewResolver))
+	proxy.SetViewQueryClient(queryclient.New(
+		queryclient.Config{LoadInfoClient: rootCoordClient},
+		streaming.WAL().QueryViewClient(), viewQN.QueryViewClient(), viewResolver))
 
 	err = proxy.Start()
 	assert.NoError(t, err)

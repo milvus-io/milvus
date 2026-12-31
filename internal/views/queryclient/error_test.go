@@ -63,9 +63,11 @@ func TestToMilvusErrorProtocolMapping(t *testing.T) {
 		want   error
 	}{
 		{viewerror.NewViewInvalidated("retired"), merr.ErrQueryViewNotReady},
+		{viewerror.NewSchemaMismatch("retired schema"), merr.ErrQueryViewSchemaMismatch},
 		{viewerror.NewViewNotFound("missing"), merr.ErrQueryViewNotReady},
 		{viewerror.NewOnShutdownError("stopping"), merr.ErrServiceUnavailable},
 		{viewerror.NewNotPrimaryError("moved"), merr.ErrServiceUnavailable},
+		{viewerror.NewAllCandidatesExcluded(), merr.ErrServiceUnavailable},
 		{viewerror.NewUnknownError("unexpected"), merr.ErrServiceInternal},
 	} {
 		for _, source := range []error{tc.source, viewerror.ConvertViewError("QueryOnView", viewerror.NewGRPCStatusFromViewError(tc.source).Err())} {
@@ -146,8 +148,8 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
 		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
-		legacy := &legacyClient{shardResolver: &legacyResolver{}}
-		generic := &viewQueryClientImpl{shardResolver: &legacyResolver{}}
+		legacy := &legacyClient{shardClient: newTestShard(1, nil, nil), shardResolver: &legacyResolver{}}
+		generic := &viewQueryClientImpl{shardClient: legacy.shardClient, shardResolver: &legacyResolver{}}
 		calls := []func() error{
 			func() error {
 				_, err := legacy.Search(t.Context(), &LegacySearchRequest{Req: &internalpb.SearchRequest{}})
@@ -259,4 +261,23 @@ func TestToMilvusErrorPreservesStreamingContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAllCandidatesExcludedMarker(t *testing.T) {
+	source := viewerror.NewAllCandidatesExcluded()
+	public := merr.Wrap(merr.ErrServiceUnavailable, source.Cause)
+	for _, err := range []error{source, viewerror.NewGRPCStatusFromError(source).Err()} {
+		require.True(t, IsAllCandidatesExcluded(err))
+		got := ToMilvusError(err)
+		requireBusinessError(t, got)
+		require.True(t, IsAllCandidatesExcluded(merr.Wrap(got, "legacy")))
+		require.True(t, errors.Is(got, merr.ErrServiceUnavailable))
+		require.Equal(t, merr.SystemError, merr.GetErrorType(got))
+		require.True(t, merr.IsRetryableErr(got))
+		require.Equal(t, merr.Status(public), merr.Status(got))
+		require.NotContains(t, got.Error(), "VIEW_CODE_")
+		require.False(t, IsAllCandidatesExcluded(merr.Error(merr.Status(got))))
+	}
+	require.False(t, IsAllCandidatesExcluded(nil))
+	require.False(t, IsAllCandidatesExcluded(public))
 }

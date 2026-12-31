@@ -42,7 +42,7 @@ type fakeProviderWAL struct {
 	wal.WAL
 	channel        types.PChannelInfo
 	inlineResponse *viewpb.GrowingInlineResponse
-	plan           *viewpb.QueryPlan
+	plan           *viewpb.GetQueryPlanResponse
 	err            error
 	mvcc           *viewpb.QueryPlanMVCC
 }
@@ -50,7 +50,7 @@ type fakeProviderWAL struct {
 func (w *fakeProviderWAL) Channel() types.PChannelInfo { return w.channel }
 
 func (w *fakeProviderWAL) GetQueryPlan(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: w.plan, GrowingInlineResponse: w.inlineResponse}}, w.err
+	return &viewpb.GetQueryPlanResponse{Mvcc: w.plan.GetMvcc(), Groups: []*viewpb.QueryPlanGroup{{GrowingInlineResponse: w.inlineResponse}}}, w.err
 }
 
 func (w *fakeProviderWAL) GetMVCCTimestamp(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -70,22 +70,22 @@ func (w wrappedProviderWAL) UnwrapWAL() wal.WAL {
 }
 
 func TestServerGetQueryPlanDelegatesToLocalWALProvider(t *testing.T) {
-	manager := &fakeWALManager{wal: &fakeProviderWAL{plan: &viewpb.QueryPlan{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 99}}}}
+	manager := &fakeWALManager{wal: &fakeProviderWAL{plan: &viewpb.GetQueryPlanResponse{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 99}}}}
 	server := NewServer(manager)
 
 	resp, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, uint64(100), resp.GetPrimary().GetPlan().GetMvcc().GetGrowingTimetick())
-	assert.Equal(t, uint64(99), resp.GetPrimary().GetPlan().GetMvcc().GetTransformingTimetick())
+	assert.Equal(t, uint64(100), resp.GetMvcc().GetGrowingTimetick())
+	assert.Equal(t, uint64(99), resp.GetMvcc().GetTransformingTimetick())
 	assert.Equal(t, types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", Term: 7, AccessMode: types.AccessModeRW}, manager.channel)
 }
 
 func TestServerGetQueryPlanDelegatesToWrappedLocalWALProvider(t *testing.T) {
 	raw := &fakeProviderWAL{
-		plan: &viewpb.QueryPlan{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 99}},
+		plan: &viewpb.GetQueryPlanResponse{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 99}},
 		inlineResponse: &viewpb.GrowingInlineResponse{Response: &viewpb.GrowingInlineResponse_StatisticsResponse{
 			StatisticsResponse: &viewpb.StatisticsOnViewResponse{},
 		}},
@@ -94,14 +94,14 @@ func TestServerGetQueryPlanDelegatesToWrappedLocalWALProvider(t *testing.T) {
 	server := NewServer(manager)
 
 	resp, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.NoError(t, err)
-	require.Same(t, raw.inlineResponse, resp.GetPrimary().GetGrowingInlineResponse())
-	require.NotNil(t, resp.GetPrimary().GetGrowingInlineResponse().GetStatisticsResponse())
-	assert.Equal(t, uint64(100), resp.GetPrimary().GetPlan().GetMvcc().GetGrowingTimetick())
-	assert.Equal(t, uint64(99), resp.GetPrimary().GetPlan().GetMvcc().GetTransformingTimetick())
+	require.Same(t, raw.inlineResponse, resp.Groups[0].GetGrowingInlineResponse())
+	require.NotNil(t, resp.Groups[0].GetGrowingInlineResponse().GetStatisticsResponse())
+	assert.Equal(t, uint64(100), resp.GetMvcc().GetGrowingTimetick())
+	assert.Equal(t, uint64(99), resp.GetMvcc().GetTransformingTimetick())
 	assert.Equal(t, types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", Term: 7, AccessMode: types.AccessModeRW}, manager.channel)
 }
 
@@ -124,7 +124,7 @@ func TestServerGetQueryPlanPreservesViewError(t *testing.T) {
 	server := NewServer(manager)
 
 	_, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.Error(t, err)
@@ -139,7 +139,7 @@ func TestServerGetQueryPlanProjectsReleasedLoadInfoAsViewInvalidated(t *testing.
 	server := NewServer(manager)
 
 	_, err := server.GetQueryPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.Error(t, err)
@@ -157,11 +157,11 @@ func TestNormalizeQueryPlanErrorPreservesBusinessError(t *testing.T) {
 }
 
 func TestServerGetQueryPlanRejectsMismatchedPChannelMetadata(t *testing.T) {
-	manager := &fakeWALManager{wal: &fakeProviderWAL{plan: &viewpb.QueryPlan{}}}
+	manager := &fakeWALManager{wal: &fakeProviderWAL{plan: &viewpb.GetQueryPlanResponse{}}}
 	server := NewServer(manager)
 
 	_, err := server.GetQueryPlan(newIncomingPChannelContext("other-pchannel"), &viewpb.GetQueryPlanRequest{
-		ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel},
+		Vchannel: testVChannel,
 	})
 
 	require.Error(t, err)
@@ -207,13 +207,13 @@ func TestQueryPlanServiceRejectsUnavailableInputs(t *testing.T) {
 }
 
 func TestQueryPlanReplicaTermAdmission(t *testing.T) {
-	manager := &fakeWALManager{wal: &fakeProviderWAL{plan: &viewpb.QueryPlan{}}}
+	manager := &fakeWALManager{wal: &fakeProviderWAL{plan: &viewpb.GetQueryPlanResponse{}}}
 	server := NewServer(manager)
 	route := types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", WALReplicaID: 42, AccessMode: types.AccessModeRO}
 	out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(t.Context(), route)
 	md, _ := metadata.FromOutgoingContext(out)
 	ctx := metadata.NewIncomingContext(t.Context(), md)
-	req := &viewpb.GetQueryPlanRequest{ShardId: &viewpb.ShardID{Vchannel: testVChannel}}
+	req := &viewpb.GetQueryPlanRequest{Vchannel: testVChannel}
 	for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Session, commonpb.ConsistencyLevel_Eventually, commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Customized} {
 		req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: level}
 		_, err := server.GetQueryPlan(ctx, req)
@@ -241,7 +241,7 @@ func TestBarrierUsesAdvertisedWriterInstance(t *testing.T) {
 	out := worknodehandler.EncodeQueryViewPChannelToOutgoingContext(t.Context(), route)
 	md, _ := metadata.FromOutgoingContext(out)
 	ctx := metadata.NewIncomingContext(t.Context(), md)
-	req := &viewpb.GetQueryPlanRequest{ShardId: &viewpb.ShardID{Vchannel: testVChannel}, Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 100}}
+	req := &viewpb.GetQueryPlanRequest{Vchannel: testVChannel, Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 100}}
 	_, err := server.GetQueryPlan(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, route.Name, manager.pchannel)
