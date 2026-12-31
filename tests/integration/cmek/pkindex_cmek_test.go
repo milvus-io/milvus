@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"maps"
 	"path"
 	"strconv"
@@ -570,21 +571,49 @@ func (s *pkindexCMEKSuite) inspectPKIndexSSTs(ctx context.Context, target pkinde
 			continue
 		}
 
-		// Encrypted DB: verify PKSSTENC V1 header, authentic EDEK, matching
-		// plaintext size on manifest-referenced SSTs, and zero plaintext sentinel bytes.
-		s.Require().GreaterOrEqual(len(raw), 30, "encrypted SST %s too short for V1 header", objKey)
+		// Encrypted DB: verify Seekable PKSSTENC V1 header, authentic EDEK,
+		// FrameIndex, SeekFooter + IndexCRC32C, matching plaintext size on
+		// manifest-referenced SSTs, and zero plaintext sentinel bytes.
+		s.Require().GreaterOrEqual(len(raw), pkindex.SSTEnvelopeFixedHeaderSize+pkindex.SSTEnvelopeSeekFooterSize,
+			"encrypted SST %s too short for Seekable V1 envelope", objKey)
 		s.Require().Equal(pkindex.SSTEnvelopeMagic, string(raw[0:8]), "SST %s must start with PKSSTENC magic", objKey)
 		s.Require().Equal(pkindex.SSTEnvelopeVersion, binary.BigEndian.Uint16(raw[8:10]), "unexpected PKSSTENC version in %s", objKey)
 		s.Require().Equal(uint16(0), binary.BigEndian.Uint16(raw[10:12]), "unexpected PKSSTENC flags in %s", objKey)
 		s.Require().Equal(target.ezID, int64(binary.BigEndian.Uint64(raw[12:20])), "unexpected ezID in %s", objKey)
 		plainSize := int64(binary.BigEndian.Uint64(raw[20:28]))
 		s.Require().Positive(plainSize, "non-positive PlainFileSize in %s", objKey)
-		edekLen := int(binary.BigEndian.Uint16(raw[28:30]))
+		chunkSize := int64(binary.BigEndian.Uint32(raw[28:32]))
+		s.Require().Equal(int64(pkindex.SSTEnvelopeChunkSize), chunkSize, "unexpected ChunkSize in %s", objKey)
+		edekLen := int(binary.BigEndian.Uint16(raw[32:34]))
 		s.Require().Positive(edekLen, "empty EDEK in %s", objKey)
-		s.Require().GreaterOrEqual(len(raw), 30+edekLen, "truncated EDEK in %s", objKey)
+		headerEnd := pkindex.SSTEnvelopeFixedHeaderSize + edekLen
+		s.Require().GreaterOrEqual(len(raw), headerEnd+pkindex.SSTEnvelopeSeekFooterSize, "truncated EDEK in %s", objKey)
 
-		edek := string(raw[30 : 30+edekLen])
+		edek := string(raw[pkindex.SSTEnvelopeFixedHeaderSize:headerEnd])
 		_ = fixtureDataKey(s.T(), edek, target.ezID, target.collectionID)
+
+		footerStart := len(raw) - pkindex.SSTEnvelopeSeekFooterSize
+		footer := raw[footerStart:]
+		frameIndexOffset := binary.BigEndian.Uint64(footer[0:8])
+		frameCount := binary.BigEndian.Uint32(footer[8:12])
+		wantFrames := uint32(1 + (plainSize-1)/chunkSize)
+		s.Require().Equal(wantFrames, frameCount, "unexpected SeekFooter FrameCount in %s", objKey)
+		s.Require().Equal(pkindex.SSTEnvelopeFooterVersion, binary.BigEndian.Uint16(footer[12:14]), "unexpected FooterVersion in %s", objKey)
+		s.Require().Equal(uint16(0), binary.BigEndian.Uint16(footer[14:16]), "unexpected FooterFlags in %s", objKey)
+		s.Require().Equal(pkindex.SSTEnvelopeFooterMagic, string(footer[20:28]), "unexpected FooterMagic in %s", objKey)
+		s.Require().Equal(uint64(footerStart)-uint64(frameCount)*8, frameIndexOffset, "SeekFooter geometry mismatch in %s", objKey)
+		wantCRC := crc32.Checksum(raw[frameIndexOffset:len(raw)-12], crc32.MakeTable(crc32.Castagnoli))
+		s.Require().Equal(wantCRC, binary.BigEndian.Uint32(footer[16:20]), "SeekFooter IndexCRC32C mismatch in %s", objKey)
+		prevOff := uint64(0)
+		for i := uint32(0); i < frameCount; i++ {
+			off := binary.BigEndian.Uint64(raw[frameIndexOffset+uint64(i)*8 : frameIndexOffset+uint64(i+1)*8])
+			if i == 0 {
+				s.Require().Equal(uint64(headerEnd), off, "FrameIndex[0] must equal headerEnd in %s", objKey)
+			} else {
+				s.Require().Greater(off, prevOff, "FrameIndex must be strictly increasing in %s", objKey)
+			}
+			prevOff = off
+		}
 
 		if ref, ok := refByKey[objKey]; ok {
 			s.Require().Equal(ref.GetSize(), plainSize,

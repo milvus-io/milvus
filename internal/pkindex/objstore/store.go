@@ -202,7 +202,7 @@ func (s *Store) uploadEncrypted(ctx context.Context, key, path string) error {
 
 	if plainSize <= inMemoryEncryptThreshold {
 		var buf bytes.Buffer
-		buf.Grow(int(plainSize) + 4096)
+		buf.Grow(int(plainSize + pkindex.EstimateSSTEnvelopeOverhead(plainSize)))
 		src := &recordingReader{r: f}
 		if err := pkindex.EncryptSST(src, plainSize, &buf, cipher, s.scope); err != nil {
 			if src.err != nil {

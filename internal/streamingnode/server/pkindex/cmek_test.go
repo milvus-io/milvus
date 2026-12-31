@@ -872,70 +872,98 @@ func TestCMEKOpenWiresHookutilCipherProviderLazily(t *testing.T) {
 }
 
 func TestCMEKCorruptedCiphertextTriggersOnFatalAndWipe(t *testing.T) {
-	ctx := context.Background()
-	localRoot := t.TempDir()
-	cm, _ := newLocalCM(t)
-	committer := NewFakeCommitter()
-	committer.assign(1)
-	c := newAESGCMCMEKTestCipher()
-
-	mgr1 := newCMEKTestManager(t, localRoot, cm, func() pkroot.Cipher { return c }, committer, neverScheduler{})
-	ch1 := mgr1.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "p-corrupt", Term: 1}})
-	ch1.start(false)
-	idx1, _, err := ch1.OpenIndex(ctx, IndexSpec{
-		VChannel: "v-enc", CollectionID: 4001, IndexID: testIndexID, EzID: 66, PKDataType: schemapb.DataType_VarChar,
-	})
-	require.NoError(t, err)
-	require.NoError(t, ch1.Apply(ctx, "v-enc", Write{
-		Puts:     []Put{{PK: dedup.VarCharPK("tamper-target-pk")}},
-		TimeTick: 10,
-	}))
-	ch1.ObserveTimeTick(20, WALTailSnapshot{})
-	committed, err := idx1.Handover(ctx)
-	require.NoError(t, err)
-	require.True(t, committed)
-
-	view := committer.manifest("v-enc")
-	require.Len(t, view.SSTs, 1)
-	key := pkroot.SSTKey(view.SSTBasePath, int64(view.SSTs[0].ID))
-	raw, err := cm.Read(ctx, key)
-	require.NoError(t, err)
-	// Flip a byte in the ciphertext payload to break AEAD authentication.
-	raw[len(raw)-1] ^= 0xff
-	require.NoError(t, cm.Write(ctx, key, raw))
-
-	sstDir := idx1.sstStore.dir
-	ch1.Close()
-	require.NoError(t, os.RemoveAll(sstDir))
-
-	sched := &recordingScheduler{}
-	var fatalErr error
-	mgr2 := newCMEKTestManager(t, localRoot, cm, func() pkroot.Cipher { return c }, committer, neverScheduler{})
-	rec, err := Recover(ctx, mgr2, RecoveryParam{
-		PChannelConfig: PChannelConfig{
-			PChannel: types.PChannelInfo{Name: "p-corrupt", Term: 2},
-			Seed:     20,
-			OnFatal:  func(e error) { fatalErr = e },
+	cases := []struct {
+		name   string
+		tamper func(t *testing.T, raw []byte)
+	}{
+		{
+			name: "ciphertext_payload",
+			tamper: func(t *testing.T, raw []byte) {
+				require.GreaterOrEqual(t, len(raw), pkroot.SSTEnvelopeFixedHeaderSize+pkroot.SSTEnvelopeSeekFooterSize)
+				edekLen := int(binary.BigEndian.Uint16(raw[32:34]))
+				cipherPayloadByte := pkroot.SSTEnvelopeFixedHeaderSize + edekLen + 4
+				require.Less(t, cipherPayloadByte, len(raw)-pkroot.SSTEnvelopeSeekFooterSize)
+				// Flip a byte inside the first ciphertext frame payload to break AEAD authentication.
+				raw[cipherPayloadByte] ^= 0xff
+			},
 		},
-		Metas: map[string]*streamingpb.VChannelMeta{
-			"v-enc": encryptedTestMeta("v-enc", 4001, 66, schemapb.DataType_VarChar),
+		{
+			name: "seek_footer_magic",
+			tamper: func(t *testing.T, raw []byte) {
+				require.NotEmpty(t, raw)
+				// Flip a byte in the trailing SeekFooter magic.
+				raw[len(raw)-1] ^= 0xff
+			},
 		},
-		Sched: sched,
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { rec.Close(ctx) })
-	require.NoError(t, rec.Run(ctx))
+	}
 
-	tasks := sched.installTasksByVChannel()
-	require.Contains(t, tasks, "v-enc")
-	// Tampered ciphertext returns ErrCorrupted -> fatal -> triggers OnFatal and markWipe.
-	require.NoError(t, tasks["v-enc"].Execute(ctx))
-	require.Error(t, fatalErr)
-	assert.True(t, errors.Is(fatalErr, pkroot.ErrCorrupted), "expected ErrCorrupted, got %v", fatalErr)
-	rec.mu.Lock()
-	_, wiped := rec.wipe["v-enc"]
-	rec.mu.Unlock()
-	assert.True(t, wiped, "tampered ciphertext must mark vchannel for wipe")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			localRoot := t.TempDir()
+			cm, _ := newLocalCM(t)
+			committer := NewFakeCommitter()
+			committer.assign(1)
+			c := newAESGCMCMEKTestCipher()
+
+			mgr1 := newCMEKTestManager(t, localRoot, cm, func() pkroot.Cipher { return c }, committer, neverScheduler{})
+			ch1 := mgr1.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "p-corrupt", Term: 1}})
+			ch1.start(false)
+			idx1, _, err := ch1.OpenIndex(ctx, IndexSpec{
+				VChannel: "v-enc", CollectionID: 4001, IndexID: testIndexID, EzID: 66, PKDataType: schemapb.DataType_VarChar,
+			})
+			require.NoError(t, err)
+			require.NoError(t, ch1.Apply(ctx, "v-enc", Write{
+				Puts:     []Put{{PK: dedup.VarCharPK("tamper-target-pk")}},
+				TimeTick: 10,
+			}))
+			ch1.ObserveTimeTick(20, WALTailSnapshot{})
+			committed, err := idx1.Handover(ctx)
+			require.NoError(t, err)
+			require.True(t, committed)
+
+			view := committer.manifest("v-enc")
+			require.Len(t, view.SSTs, 1)
+			key := pkroot.SSTKey(view.SSTBasePath, int64(view.SSTs[0].ID))
+			raw, err := cm.Read(ctx, key)
+			require.NoError(t, err)
+			tc.tamper(t, raw)
+			require.NoError(t, cm.Write(ctx, key, raw))
+
+			sstDir := idx1.sstStore.dir
+			ch1.Close()
+			require.NoError(t, os.RemoveAll(sstDir))
+
+			sched := &recordingScheduler{}
+			var fatalErr error
+			mgr2 := newCMEKTestManager(t, localRoot, cm, func() pkroot.Cipher { return c }, committer, neverScheduler{})
+			rec, err := Recover(ctx, mgr2, RecoveryParam{
+				PChannelConfig: PChannelConfig{
+					PChannel: types.PChannelInfo{Name: "p-corrupt", Term: 2},
+					Seed:     20,
+					OnFatal:  func(e error) { fatalErr = e },
+				},
+				Metas: map[string]*streamingpb.VChannelMeta{
+					"v-enc": encryptedTestMeta("v-enc", 4001, 66, schemapb.DataType_VarChar),
+				},
+				Sched: sched,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { rec.Close(ctx) })
+			require.NoError(t, rec.Run(ctx))
+
+			tasks := sched.installTasksByVChannel()
+			require.Contains(t, tasks, "v-enc")
+			// Tampered envelope returns ErrCorrupted -> fatal -> triggers OnFatal and markWipe.
+			require.NoError(t, tasks["v-enc"].Execute(ctx))
+			require.Error(t, fatalErr)
+			assert.True(t, errors.Is(fatalErr, pkroot.ErrCorrupted), "expected ErrCorrupted, got %v", fatalErr)
+			rec.mu.Lock()
+			_, wiped := rec.wipe["v-enc"]
+			rec.mu.Unlock()
+			assert.True(t, wiped, "tampered envelope must mark vchannel for wipe")
+		})
+	}
 }
 
 func TestCMEKRejectsMalformedOrDuplicateEzID(t *testing.T) {

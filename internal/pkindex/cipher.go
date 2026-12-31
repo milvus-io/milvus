@@ -18,6 +18,7 @@ package pkindex
 
 import (
 	"encoding/binary"
+	"hash/crc32"
 	"io"
 	"math"
 
@@ -36,30 +37,98 @@ const (
 	// sstEnvelopeFlags is the reserved flags value for PKSSTENC V1.
 	sstEnvelopeFlags uint16 = 0
 
-	// SSTEnvelopeChunkSize is the plaintext chunk size (1 MiB) encrypted per frame.
+	// SSTEnvelopeChunkSize is the default plaintext chunk size (1 MiB) written per frame.
 	SSTEnvelopeChunkSize = 1 << 20
 
-	// sstEnvelopeFixedHeaderSize is Magic(8) + Version(2) + Flags(2) + EzID(8) + PlainFileSize(8) + EDEKLen(2).
-	sstEnvelopeFixedHeaderSize = 30
+	// minSSTEnvelopeChunkSize and maxSSTEnvelopeChunkSize bound valid Header.ChunkSize
+	// values accepted by readers so future writers can tune chunk granularity without
+	// bumping the envelope format version.
+	minSSTEnvelopeChunkSize = 4 << 10
+	maxSSTEnvelopeChunkSize = 1 << 20
+
+	// SSTEnvelopeFixedHeaderSize is Magic(8) + Version(2) + Flags(2) + EzID(8) +
+	// PlainFileSize(8) + ChunkSize(4) + EDEKLen(2).
+	SSTEnvelopeFixedHeaderSize = 34
+
+	// SSTEnvelopeFooterMagic identifies the fixed 28-byte SeekFooter at EOF.
+	SSTEnvelopeFooterMagic = "PKSSTFTR"
+
+	// SSTEnvelopeFooterVersion is the current SeekFooter wire format version.
+	SSTEnvelopeFooterVersion uint16 = 1
+
+	// sstEnvelopeFooterFlags is the reserved flags value for SeekFooter V1.
+	sstEnvelopeFooterFlags uint16 = 0
+
+	// SSTEnvelopeSeekFooterSize is FrameIndexOffset(8) + FrameCount(4) +
+	// FooterVersion(2) + FooterFlags(2) + IndexCRC32C(4) + FooterMagic(8).
+	SSTEnvelopeSeekFooterSize = 28
+
+	// sstFrameIndexEntrySize is the byte size of one uint64 BE FrameIndex entry.
+	sstFrameIndexEntrySize = 8
 
 	// maxCipherChunkSize bounds a single ciphertext frame to guard against OOM
 	// on corrupted CipherLen fields while allowing arbitrary AEAD/envelope overhead.
-	maxCipherChunkSize = SSTEnvelopeChunkSize + (3 << 20)
+	maxCipherChunkSize = maxSSTEnvelopeChunkSize + (3 << 20)
+
+	// maxConsecutiveEmptyReads caps zero-byte non-error reads before returning io.ErrNoProgress.
+	maxConsecutiveEmptyReads = 100
 )
 
-// EstimateSSTEnvelopeOverhead returns a conservative upper bound on the
-// PKSSTENC V1 header and per-chunk framing/AEAD overhead for a plaintext SST
-// of plainSize bytes, used by disk admission before encrypted upload.
-func EstimateSSTEnvelopeOverhead(plainSize int64) int64 {
+var sstIndexCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
+// expectedFrameCount returns the exact number of chunk frames required to encode
+// plainSize bytes with chunkSize-byte plaintext chunks. It returns 0 for plainSize <= 0
+// and is overflow-safe for all positive int64 values.
+func expectedFrameCount(plainSize, chunkSize int64) int64 {
 	if plainSize <= 0 {
-		return 4 << 10
+		return 0
 	}
+	return 1 + (plainSize-1)/chunkSize
+}
+
+// readFullOrCorrupted reads exactly len(buf) bytes from r. Genuine stream
+// truncation (io.EOF before len(buf) bytes) is marked ErrCorrupted, while any
+// non-EOF error (including transport io.ErrUnexpectedEOF) is returned unwrapped
+// so callers can classify transient transport errors as ErrUnavailable.
+func readFullOrCorrupted(r io.Reader, buf []byte, format string, args ...any) error {
+	var emptyReads int
+	for len(buf) > 0 {
+		n, err := r.Read(buf)
+		if n > 0 {
+			buf = buf[n:]
+			emptyReads = 0
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if len(buf) == 0 {
+					return nil
+				}
+				return errors.Mark(errors.Wrapf(io.ErrUnexpectedEOF, format, args...), ErrCorrupted)
+			}
+			return err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return io.ErrNoProgress
+			}
+		}
+	}
+	return nil
+}
+
+// EstimateSSTEnvelopeOverhead returns a conservative upper bound on the
+// Seekable PKSSTENC V1 header, per-chunk framing/AEAD, FrameIndex, and
+// SeekFooter overhead for a plaintext SST of plainSize bytes, used by disk
+// admission and in-memory buffer sizing before encrypted upload.
+func EstimateSSTEnvelopeOverhead(plainSize int64) int64 {
 	const (
-		maxHeaderBytes      = 4 << 10
-		perChunkOverheadMax = 256
+		maxHeaderBytes            = 4 << 10 // covers 34B fixed header + typical KMS EDEK
+		perChunkCipherOverheadMax = 256
+		perChunkOverheadMax       = perChunkCipherOverheadMax + sstFrameIndexEntrySize
 	)
-	chunks := (plainSize + SSTEnvelopeChunkSize - 1) / SSTEnvelopeChunkSize
-	return maxHeaderBytes + chunks*perChunkOverheadMax
+	chunks := expectedFrameCount(plainSize, SSTEnvelopeChunkSize)
+	return maxHeaderBytes + SSTEnvelopeSeekFooterSize + chunks*perChunkOverheadMax
 }
 
 // Encryptor encrypts plaintext chunks using a single data encryption key (DEK).
@@ -112,22 +181,32 @@ func AdaptHookCipher(c hook.Cipher) Cipher {
 }
 
 // EncryptSST streams plaintext from r (whose exact length must be plainSize) into
-// w using the PKSSTENC V1 streaming chunked envelope format.
+// w in a single pass (without requiring io.Seeker) using the Seekable PKSSTENC V1
+// chunked envelope format:
+//   - Header (34 + EDEKLen B): Magic("PKSSTENC", 8B) | Version(u16 BE = 1) |
+//     Flags(u16 BE = 0) | EzID(i64 BE) | PlainFileSize(i64 BE) |
+//     ChunkSize(u32 BE = 1 MiB) | EDEKLen(u16 BE) | EDEK(EDEKLen B)
+//   - Frames 0..FrameCount-1: [CipherLen(u32 BE)][CipherBytes]
+//   - FrameIndex (FrameCount * 8 B): absolute u64 BE byte offsets of each frame's CipherLen
+//   - SeekFooter (28 B): FrameIndexOffset(u64 BE) | FrameCount(u32 BE) |
+//     FooterVersion(u16 BE = 1) | FooterFlags(u16 BE = 0) |
+//     IndexCRC32C(u32 BE, Castagnoli over FrameIndex || SeekFooter[0:16]) |
+//     FooterMagic("PKSSTFTR", 8B)
 //
-// Format:
-//   - Header: Magic("PKSSTENC", 8B) | Version(u16 BE = 1) | Flags(u16 BE = 0) |
-//     EzID(i64 BE) | PlainFileSize(i64 BE) | EDEKLen(u16 BE) | EDEK(EDEKLen B)
-//   - Chunk frames (1 MiB plaintext chunks): [CipherLen(u32 BE)][CipherBytes]
-//
-// Cipher/KMS errors (including nil cipher) are marked ErrUnavailable. Source
-// read and sink write errors are returned unwrapped so callers can classify I/O
-// vs object-store failures accurately.
+// Cipher/KMS errors (including nil cipher) are marked ErrUnavailable. Invalid
+// scope, negative size, or frame count exceeding uint32 are marked ErrCorrupted.
+// Source read and sink write errors are returned unwrapped so callers can
+// classify I/O vs object-store failures accurately.
 func EncryptSST(r io.Reader, plainSize int64, w io.Writer, cipher Cipher, scope CipherScope) error {
 	if !scope.Enabled() {
 		return errors.Mark(errors.Newf("invalid encryption scope ezID=%d collectionID=%d", scope.EzID, scope.CollectionID), ErrCorrupted)
 	}
 	if plainSize < 0 {
 		return errors.Mark(errors.Newf("invalid negative plaintext size %d", plainSize), ErrCorrupted)
+	}
+	wantFrames := expectedFrameCount(plainSize, SSTEnvelopeChunkSize)
+	if wantFrames > math.MaxUint32 {
+		return errors.Mark(errors.Newf("encrypted SST frame count %d exceeds max uint32 (plainSize=%d)", wantFrames, plainSize), ErrCorrupted)
 	}
 	if cipher == nil {
 		return errors.Mark(errors.Newf("cipher unavailable for ezID=%d collectionID=%d", scope.EzID, scope.CollectionID), ErrUnavailable)
@@ -144,13 +223,14 @@ func EncryptSST(r io.Reader, plainSize int64, w io.Writer, cipher Cipher, scope 
 		return errors.Mark(errors.Newf("invalid EDEK length %d for ezID=%d collectionID=%d", len(edek), scope.EzID, scope.CollectionID), ErrUnavailable)
 	}
 
-	var fixed [sstEnvelopeFixedHeaderSize]byte
+	var fixed [SSTEnvelopeFixedHeaderSize]byte
 	copy(fixed[0:8], SSTEnvelopeMagic)
 	binary.BigEndian.PutUint16(fixed[8:10], SSTEnvelopeVersion)
 	binary.BigEndian.PutUint16(fixed[10:12], sstEnvelopeFlags)
 	binary.BigEndian.PutUint64(fixed[12:20], uint64(scope.EzID))
 	binary.BigEndian.PutUint64(fixed[20:28], uint64(plainSize))
-	binary.BigEndian.PutUint16(fixed[28:30], uint16(len(edek)))
+	binary.BigEndian.PutUint32(fixed[28:32], uint32(SSTEnvelopeChunkSize))
+	binary.BigEndian.PutUint16(fixed[32:34], uint16(len(edek)))
 
 	if _, err := w.Write(fixed[:]); err != nil {
 		return err
@@ -158,6 +238,13 @@ func EncryptSST(r io.Reader, plainSize int64, w io.Writer, cipher Cipher, scope 
 	if _, err := w.Write(edek); err != nil {
 		return err
 	}
+
+	curOff := uint64(SSTEnvelopeFixedHeaderSize) + uint64(len(edek))
+	preallocFrames := wantFrames
+	if preallocFrames > 1024 {
+		preallocFrames = 1024
+	}
+	frameOffsets := make([]uint64, 0, preallocFrames)
 
 	var plainBuf []byte
 	if plainSize > 0 {
@@ -185,9 +272,10 @@ func EncryptSST(r io.Reader, plainSize int64, w io.Writer, cipher Cipher, scope 
 			if err != nil {
 				return errors.Mark(errors.Wrapf(err, "encrypt SST chunk for ezID=%d collectionID=%d", scope.EzID, scope.CollectionID), ErrUnavailable)
 			}
-			if len(cipherChunk) == 0 || uint64(len(cipherChunk)) > math.MaxUint32 {
+			if len(cipherChunk) == 0 || len(cipherChunk) > maxCipherChunkSize {
 				return errors.Mark(errors.Newf("invalid ciphertext chunk length %d for ezID=%d collectionID=%d", len(cipherChunk), scope.EzID, scope.CollectionID), ErrUnavailable)
 			}
+			frameOffsets = append(frameOffsets, curOff)
 			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(cipherChunk)))
 			if _, err := w.Write(lenBuf[:]); err != nil {
 				return err
@@ -195,6 +283,7 @@ func EncryptSST(r io.Reader, plainSize int64, w io.Writer, cipher Cipher, scope 
 			if _, err := w.Write(cipherChunk); err != nil {
 				return err
 			}
+			curOff += 4 + uint64(len(cipherChunk))
 			totalRead += int64(n)
 		}
 		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -205,17 +294,42 @@ func EncryptSST(r io.Reader, plainSize int64, w io.Writer, cipher Cipher, scope 
 	if totalRead != plainSize {
 		return MarkIO(errors.Newf("source size %d does not match declared %d bytes", totalRead, plainSize), "encrypt SST")
 	}
+
+	frameIndexOffset := curOff
+	crcHash := crc32.New(sstIndexCRC32CTable)
+	var offBuf [sstFrameIndexEntrySize]byte
+	for _, off := range frameOffsets {
+		binary.BigEndian.PutUint64(offBuf[:], off)
+		_, _ = crcHash.Write(offBuf[:])
+		if _, err := w.Write(offBuf[:]); err != nil {
+			return err
+		}
+	}
+
+	var footer [SSTEnvelopeSeekFooterSize]byte
+	binary.BigEndian.PutUint64(footer[0:8], frameIndexOffset)
+	binary.BigEndian.PutUint32(footer[8:12], uint32(len(frameOffsets)))
+	binary.BigEndian.PutUint16(footer[12:14], SSTEnvelopeFooterVersion)
+	binary.BigEndian.PutUint16(footer[14:16], sstEnvelopeFooterFlags)
+	_, _ = crcHash.Write(footer[0:16])
+	binary.BigEndian.PutUint32(footer[16:20], crcHash.Sum32())
+	copy(footer[20:28], SSTEnvelopeFooterMagic)
+	if _, err := w.Write(footer[:]); err != nil {
+		return err
+	}
 	return nil
 }
 
-// DecryptSST reads a PKSSTENC V1 envelope from r, validates its header against
-// scope, decrypts every chunk frame sequentially using cipher, writes plaintext
-// to w, and verifies both the exact plaintext size and exact EOF.
+// DecryptSST reads a Seekable PKSSTENC V1 envelope from r, validates its header
+// against scope, decrypts every chunk frame sequentially using cipher, enforces
+// exact per-frame plaintext length, stream-verifies FrameIndex, SeekFooter, and
+// IndexCRC32C, writes plaintext to w, and checks exact EOF.
 //
 // Cipher/KMS acquisition errors (including nil cipher) are marked ErrUnavailable.
-// Format, header, authentication/decryption, truncation, size mismatch, and
-// trailing-byte errors are marked ErrCorrupted. Underlying reader/writer errors
-// (other than EOF/ErrUnexpectedEOF) are returned unwrapped for caller classification.
+// Format, header, authentication/decryption, truncation, size mismatch,
+// FrameIndex/SeekFooter mismatch, and trailing-byte errors are marked ErrCorrupted.
+// Underlying non-EOF reader/writer errors (including transport io.ErrUnexpectedEOF)
+// are returned unwrapped for caller classification.
 func DecryptSST(r io.Reader, w io.Writer, cipher Cipher, scope CipherScope) error {
 	if !scope.Enabled() {
 		return errors.Mark(errors.Newf("invalid decryption scope ezID=%d collectionID=%d", scope.EzID, scope.CollectionID), ErrCorrupted)
@@ -224,11 +338,8 @@ func DecryptSST(r io.Reader, w io.Writer, cipher Cipher, scope CipherScope) erro
 		return errors.Mark(errors.Newf("cipher unavailable for ezID=%d collectionID=%d", scope.EzID, scope.CollectionID), ErrUnavailable)
 	}
 
-	var fixed [sstEnvelopeFixedHeaderSize]byte
-	if _, err := io.ReadFull(r, fixed[:]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.Mark(errors.Wrap(err, "truncated encrypted SST header"), ErrCorrupted)
-		}
+	var fixed [SSTEnvelopeFixedHeaderSize]byte
+	if err := readFullOrCorrupted(r, fixed[:], "truncated encrypted SST header"); err != nil {
 		return err
 	}
 
@@ -251,16 +362,20 @@ func DecryptSST(r io.Reader, w io.Writer, cipher Cipher, scope CipherScope) erro
 	if plainSize < 0 {
 		return errors.Mark(errors.Newf("invalid encrypted SST plaintext size %d", plainSize), ErrCorrupted)
 	}
-	edekLen := binary.BigEndian.Uint16(fixed[28:30])
+	chunkSize := int64(binary.BigEndian.Uint32(fixed[28:32]))
+	if chunkSize < minSSTEnvelopeChunkSize || chunkSize > maxSSTEnvelopeChunkSize {
+		return errors.Mark(errors.Newf("unsupported encrypted SST chunk size %d", chunkSize), ErrCorrupted)
+	}
+	if expectedFrameCount(plainSize, chunkSize) > math.MaxUint32 {
+		return errors.Mark(errors.Newf("encrypted SST frame count exceeds max uint32 (plainSize=%d chunkSize=%d)", plainSize, chunkSize), ErrCorrupted)
+	}
+	edekLen := binary.BigEndian.Uint16(fixed[32:34])
 	if edekLen == 0 {
 		return errors.Mark(errors.Newf("encrypted SST has empty EDEK"), ErrCorrupted)
 	}
 
 	edek := make([]byte, edekLen)
-	if _, err := io.ReadFull(r, edek); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.Mark(errors.Wrap(err, "truncated encrypted SST EDEK"), ErrCorrupted)
-		}
+	if err := readFullOrCorrupted(r, edek, "truncated encrypted SST EDEK"); err != nil {
 		return err
 	}
 
@@ -273,17 +388,16 @@ func DecryptSST(r io.Reader, w io.Writer, cipher Cipher, scope CipherScope) erro
 	}
 
 	var (
-		totalPlain int64
-		lenBuf     [4]byte
-		cipherBuf  []byte
+		totalPlain    int64
+		curOff        = uint64(SSTEnvelopeFixedHeaderSize) + uint64(edekLen)
+		actualOffsets []uint64 // never preallocate from untrusted Header.PlainFileSize
+		lenBuf        [4]byte
+		cipherBuf     []byte
 	)
-	const reusableBufCap = SSTEnvelopeChunkSize + 4096
+	const reusableBufCap = maxSSTEnvelopeChunkSize + 4096
 
 	for totalPlain < plainSize {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return errors.Mark(errors.Wrapf(err, "truncated encrypted SST at plaintext offset %d/%d", totalPlain, plainSize), ErrCorrupted)
-			}
+		if err := readFullOrCorrupted(r, lenBuf[:], "truncated encrypted SST at plaintext offset %d/%d", totalPlain, plainSize); err != nil {
 			return err
 		}
 
@@ -298,10 +412,7 @@ func DecryptSST(r io.Reader, w io.Writer, cipher Cipher, scope CipherScope) erro
 				cipherBuf = make([]byte, cipherLen)
 			}
 			chunkCipher = cipherBuf[:cipherLen]
-			if _, err := io.ReadFull(r, chunkCipher); err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					return errors.Mark(errors.Wrapf(err, "truncated encrypted SST chunk at plaintext offset %d/%d", totalPlain, plainSize), ErrCorrupted)
-				}
+			if err := readFullOrCorrupted(r, chunkCipher, "truncated encrypted SST chunk at plaintext offset %d/%d", totalPlain, plainSize); err != nil {
 				return err
 			}
 		} else {
@@ -318,25 +429,78 @@ func DecryptSST(r io.Reader, w io.Writer, cipher Cipher, scope CipherScope) erro
 		if err != nil {
 			return errors.Mark(errors.Wrapf(err, "decrypt SST chunk at plaintext offset %d", totalPlain), ErrCorrupted)
 		}
-		if len(plainChunk) == 0 {
-			return errors.Mark(errors.Newf("empty decrypted SST chunk at plaintext offset %d", totalPlain), ErrCorrupted)
+		wantPlain := chunkSize
+		if rem := plainSize - totalPlain; rem < wantPlain {
+			wantPlain = rem
 		}
-		if int64(len(plainChunk)) > plainSize-totalPlain {
-			return errors.Mark(errors.Newf("decrypted SST size exceeds declared plaintext size %d", plainSize), ErrCorrupted)
+		if int64(len(plainChunk)) != wantPlain {
+			return errors.Mark(errors.Newf("decrypted SST chunk length %d does not match expected %d at plaintext offset %d", len(plainChunk), wantPlain, totalPlain), ErrCorrupted)
 		}
 		if _, err := w.Write(plainChunk); err != nil {
 			return err
 		}
-		totalPlain += int64(len(plainChunk))
+		actualOffsets = append(actualOffsets, curOff)
+		curOff += 4 + uint64(cipherLen)
+		totalPlain += wantPlain
+	}
+
+	crcHash := crc32.New(sstIndexCRC32CTable)
+	var offBuf [sstFrameIndexEntrySize]byte
+	for i, wantOff := range actualOffsets {
+		if err := readFullOrCorrupted(r, offBuf[:], "truncated encrypted SST frame index at entry %d/%d", i, len(actualOffsets)); err != nil {
+			return err
+		}
+		gotOff := binary.BigEndian.Uint64(offBuf[:])
+		if gotOff != wantOff {
+			return errors.Mark(errors.Newf("encrypted SST frame index mismatch at entry %d: got %d want %d", i, gotOff, wantOff), ErrCorrupted)
+		}
+		_, _ = crcHash.Write(offBuf[:])
+	}
+
+	var footer [SSTEnvelopeSeekFooterSize]byte
+	if err := readFullOrCorrupted(r, footer[:], "truncated encrypted SST seek footer"); err != nil {
+		return err
+	}
+	if string(footer[20:28]) != SSTEnvelopeFooterMagic {
+		return errors.Mark(errors.Newf("invalid encrypted SST seek footer magic"), ErrCorrupted)
+	}
+	footerVersion := binary.BigEndian.Uint16(footer[12:14])
+	if footerVersion != SSTEnvelopeFooterVersion {
+		return errors.Mark(errors.Newf("unsupported encrypted SST seek footer version %d", footerVersion), ErrCorrupted)
+	}
+	footerFlags := binary.BigEndian.Uint16(footer[14:16])
+	if footerFlags != sstEnvelopeFooterFlags {
+		return errors.Mark(errors.Newf("unsupported encrypted SST seek footer flags %d", footerFlags), ErrCorrupted)
+	}
+	frameCount := binary.BigEndian.Uint32(footer[8:12])
+	if uint64(frameCount) != uint64(len(actualOffsets)) {
+		return errors.Mark(errors.Newf("encrypted SST seek footer frame count mismatch: footer=%d actual=%d", frameCount, len(actualOffsets)), ErrCorrupted)
+	}
+	frameIndexOffset := binary.BigEndian.Uint64(footer[0:8])
+	if frameIndexOffset != curOff {
+		return errors.Mark(errors.Newf("encrypted SST seek footer index offset mismatch: footer=%d actual=%d", frameIndexOffset, curOff), ErrCorrupted)
+	}
+	_, _ = crcHash.Write(footer[0:16])
+	if gotCRC, wantCRC := binary.BigEndian.Uint32(footer[16:20]), crcHash.Sum32(); gotCRC != wantCRC {
+		return errors.Mark(errors.Newf("encrypted SST seek footer CRC mismatch: got 0x%08x want 0x%08x", gotCRC, wantCRC), ErrCorrupted)
 	}
 
 	var trail [1]byte
-	_, err = io.ReadFull(r, trail[:])
-	if errors.Is(err, io.EOF) {
-		return nil
+	var emptyReads int
+	for {
+		n, err := r.Read(trail[:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if n > 0 {
+			return errors.Mark(errors.Newf("unexpected trailing bytes after encrypted SST seek footer (plainSize=%d)", plainSize), ErrCorrupted)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		emptyReads++
+		if emptyReads >= maxConsecutiveEmptyReads {
+			return io.ErrNoProgress
+		}
 	}
-	if err == nil {
-		return errors.Mark(errors.Newf("unexpected trailing bytes after encrypted SST payload (plainSize=%d)", plainSize), ErrCorrupted)
-	}
-	return err
 }

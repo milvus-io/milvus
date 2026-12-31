@@ -190,9 +190,11 @@ interfaces and helpers:
   `ScopedStore.ForScope`; for stores that do not implement `ScopedStore`,
   passes through when `EzID == 0` and returns a fail-closed store returning
   `ErrUnavailable` (`EzID > 0`) or `ErrCorrupted` (`EzID < 0`)
-- `EncryptSST` / `DecryptSST`: pure-Go streaming `PKSSTENC` V1 envelope
-  encoder and decoder (`SSTEnvelopeMagic = "PKSSTENC"`,
-  `SSTEnvelopeVersion = 1`, `SSTEnvelopeChunkSize = 1 << 20`)
+- `EncryptSST` / `DecryptSST`: pure-Go single-pass streaming Seekable
+  `PKSSTENC` V1 envelope encoder and decoder (`SSTEnvelopeMagic = "PKSSTENC"`,
+  `SSTEnvelopeVersion = 1`, `SSTEnvelopeChunkSize = 1 << 20`,
+  `SSTEnvelopeFixedHeaderSize = 34`, `SSTEnvelopeFooterMagic = "PKSSTFTR"`,
+  `SSTEnvelopeSeekFooterSize = 28`)
 
 `objstore.Store` implements both `pkindex.Store` and `pkindex.ScopedStore` and
 is immutable after construction: `New(cm, opts...)` accepts `WithCipher`,
@@ -202,24 +204,35 @@ and DataNode bind `hookutil.GetCipher()` via `AdaptHookCipher` and derive
 per-index or per-task scoped stores without exposing cipher internals to
 callers.
 
-### Envelope Binary Layout
+### Envelope Binary Layout (Seekable `PKSSTENC` V1)
 
-An encrypted SST object consists of a variable-length header (typically ~130
-bytes) followed by zero or more sequential chunk frames:
+An encrypted SST object is written in a single streaming pass (no `io.Seeker`
+required) and is natively seekable via its trailing `FrameIndex` and fixed
+28-byte `SeekFooter`:
 
 ```text
-+-----------------------------------------------------------------------------+
-| Header                                                                      |
-|  Magic (8B) | Version (2B) | Flags (2B) | EzID (8B) | PlainFileSize (8B) |  |
-|  "PKSSTENC" |   uint16=1   |  uint16=0  |  int64 BE |     int64 BE       |  |
-|  EDEKLen (2B BE) | EDEK (EDEKLen bytes)                                     |
-+-----------------------------------------------------------------------------+
-| Chunk 0: CipherLen (4B uint32 BE) | CipherBytes (CipherLen bytes)           |
-+-----------------------------------------------------------------------------+
-| Chunk 1: CipherLen (4B uint32 BE) | CipherBytes (CipherLen bytes)           |
-+-----------------------------------------------------------------------------+
-| ... (each chunk encrypts up to 1 MiB of plaintext; 0 chunks if empty)       |
-+-----------------------------------------------------------------------------+
++-------------------------------------------------------------------------------+
+| Header (34 + EDEKLen bytes; headerEnd = 34 + uint64(EDEKLen))                 |
+|  [0:8]   Magic ("PKSSTENC")  | [8:10]  Version (u16 BE = 1)                   |
+|  [10:12] Flags (u16 BE = 0)  | [12:20] EzID (i64 BE)                          |
+|  [20:28] PlainFileSize (i64) | [28:32] ChunkSize (u32 BE, writer = 1 MiB)     |
+|  [32:34] EDEKLen (u16 BE)    | [34:34+EDEKLen] EDEK (EDEKLen bytes)           |
++-------------------------------------------------------------------------------+
+| Frame 0: CipherLen (4B u32 BE) | CipherBytes (CipherLen bytes)                |
++-------------------------------------------------------------------------------+
+| Frame 1: CipherLen (4B u32 BE) | CipherBytes (CipherLen bytes)                |
++-------------------------------------------------------------------------------+
+| ... (FrameCount frames; 0 frames if PlainFileSize == 0)                       |
++-------------------------------------------------------------------------------+
+| FrameIndex (FrameCount * 8 bytes, at offset FrameIndexOffset):                |
+|  FrameOffset[0] (8B u64 BE) | ... | FrameOffset[FrameCount-1] (8B u64 BE)     |
++-------------------------------------------------------------------------------+
+| SeekFooter (fixed 28 bytes, at [objSize - 28 : objSize]):                     |
+|  [0:8]   FrameIndexOffset (u64 BE) | [8:12]  FrameCount (u32 BE)              |
+|  [12:14] FooterVersion (u16 BE=1)  | [14:16] FooterFlags (u16 BE=0)           |
+|  [16:20] IndexCRC32C (u32 BE, Castagnoli over FrameIndex || SeekFooter[0:16]) |
+|  [20:28] FooterMagic ("PKSSTFTR", 8B)                                         |
++-------------------------------------------------------------------------------+
 ```
 
 | Field | Size | Encoding | Meaning & Validation |
@@ -229,16 +242,28 @@ bytes) followed by zero or more sequential chunk frames:
 | `Flags` | 2 bytes | `uint16` big-endian | Reserved feature flags. Must equal `0` in V1. |
 | `EzID` | 8 bytes | `int64` big-endian | Encryption zone ID used to encrypt the file. Must equal `scope.EzID` on download. |
 | `PlainFileSize` | 8 bytes | `int64` big-endian | Exact byte length of the plaintext SST (`>= 0`). Verified against cumulative decrypted bytes on download. |
+| `ChunkSize` | 4 bytes | `uint32` big-endian | Plaintext chunk size per non-final frame. Writers emit `1 MiB` (`1 << 20`); readers accept `[4 KiB, 1 MiB]` so future workloads can tune chunk granularity without a V2 format break. |
 | `EDEKLen` | 2 bytes | `uint16` big-endian | Byte length of `EDEK` (`> 0`). |
 | `EDEK` | `EDEKLen` bytes | opaque bytes | Encrypted Data Encryption Key (`safeKey`) returned by `GetEncryptor`. |
-| `CipherLen` | 4 bytes | `uint32` big-endian | Byte length of the following ciphertext chunk (`> 0`, bounded to `SSTEnvelopeChunkSize + 3 MiB` to guard against OOM on corrupted lengths). |
-| `CipherBytes` | `CipherLen` bytes | opaque bytes | Output of `Encryptor.Encrypt(plainChunk)` for one plaintext chunk of at most 1 MiB (`1 << 20` bytes). |
+| `CipherLen` | 4 bytes | `uint32` big-endian | Byte length of the following ciphertext frame (`> 0`, bounded to `maxSSTEnvelopeChunkSize + 3 MiB` = `4 MiB` to guard against OOM on corrupted lengths). |
+| `CipherBytes` | `CipherLen` bytes | opaque bytes | Output of `Encryptor.Encrypt(plainChunk)`. Every non-final frame MUST decrypt to exact `ChunkSize` bytes and the final frame to `PlainFileSize - i*ChunkSize` bytes. |
+| `FrameIndex` | `FrameCount * 8` bytes | `uint64` big-endian array | Absolute file offset of each frame's 4-byte `CipherLen` prefix (`FrameOffset[0] == 34 + EDEKLen` when `FrameCount > 0`; empty when `PlainFileSize == 0`). Frame `i`'s byte span is `nextOff - FrameOffset[i]`. |
+| `FrameIndexOffset` | 8 bytes | `uint64` big-endian | Absolute file offset where `FrameIndex` begins (`== 34 + EDEKLen` when `PlainFileSize == 0`). |
+| `FrameCount` | 4 bytes | `uint32` big-endian | Total frame count (`0` if `PlainFileSize == 0`, else `1 + (PlainFileSize - 1) / ChunkSize`, bounded to `<= math.MaxUint32`). |
+| `FooterVersion` / `FooterFlags` | 2 + 2 bytes | `uint16` big-endian | Must equal `1` and `0` in V1. |
+| `IndexCRC32C` | 4 bytes | `uint32` big-endian | Castagnoli CRC-32C over the contiguous slice `FrameIndex \|\| SeekFooter[0:16]`. Detects accidental corruption, bit-rot, and truncation of seek metadata (not a cryptographic MAC; per-frame confidentiality and authenticity come from `hook.Encryptor` AEAD). |
+| `FooterMagic` | 8 bytes | ASCII `"PKSSTFTR"` | Identifies the trailing 28-byte `SeekFooter`. |
 
 Key format properties:
 
-- **One DEK per SST.** Upload calls `GetEncryptor(scope.EzID,
-  scope.CollectionID)` once per SST file and reuses the returned `Encryptor`
-  across all chunks. Each SST receives its own `EDEK` in its header.
+- **One DEK per SST, single-pass streaming write.** Upload calls
+  `GetEncryptor(scope.EzID, scope.CollectionID)` once per SST file, reuses the
+  returned `Encryptor` across all chunks while tracking each frame offset, and
+  streams `FrameIndex` + `SeekFooter` at the end without requiring `io.Seeker`.
+- **Empty SST (`PlainFileSize == 0`) layout.** Emits the `34 + EDEKLen`-byte
+  Header, 0 frames, an empty `FrameIndex`, and the 28-byte `SeekFooter` with
+  `FrameCount == 0` and `FrameIndexOffset == 34 + EDEKLen` (total `62 + EDEKLen`
+  bytes).
 - **No fixed ciphertext overhead assumption.** Framing each chunk with
   `CipherLen` accommodates any authenticated encryption expansion (nonce, tag,
   or test cipher framing) without hardcoding AES-GCM overhead.
@@ -246,10 +271,15 @@ Key format properties:
   continue recording the local plaintext SST's byte size in `SSTRef.size`. Warm
   start reuse (`sstStore.resolveLocal`) and `sst.OpenReader(...,
   sst.ExpectSize(ref.Size))` continue working with no changes.
-- **Forward evolution (`Version=2`).** The `Version` and `Flags` fields reserve
-  clean backward-compatible extension points—for example, a future `Version=2`
-  could append a chunk offset index and footer `EDEK` to support remote Range
-  GET without reading the entire SST.
+- **Native seekability without a V2 migration.** Because `ChunkSize`,
+  `FrameIndex`, and `SeekFooter` are part of V1 from day one, future remote
+  `OpenReadable` readers (for backfill/dedup range scans and lazy recovery) can
+  open V1 SSTs directly via concurrent Head `[0, 4 KiB)` + Tail
+  `[objSize - 64 KiB, objSize)` `ReadAt` calls (with fallback reads when
+  `34 + EDEKLen > 4 KiB` or `FrameIndex > 64 KiB`, strict geometry/span bounds
+  `5 <= nextOff - off[i] <= 4 + maxCipherChunkSize`, and mapping
+  `RemoteChunkManager.ReadAt` short reads `len(buf) != requestedLen` to
+  `ErrCorrupted`).
 
 ### Streaming Upload (`objstore.Store.UploadFile`)
 
@@ -258,20 +288,23 @@ Key format properties:
 - **`EzID > 0` (encrypted):**
   1. Fail closed with `pkindex.ErrUnavailable` if the configured `Cipher` is
      nil.
-  2. Stat the local plaintext SST to obtain `PlainFileSize` and call
+  2. Stat the local plaintext SST to obtain `PlainFileSize`, validate
+     `expectedFrameCount <= math.MaxUint32`, and call
      `GetEncryptor(scope.EzID, scope.CollectionID)` once.
   3. Read the plaintext SST sequentially in 1 MiB (`1 << 20`) chunks and emit
-     the `PKSSTENC` V1 header followed by `[CipherLen][CipherBytes]` frames:
-     - **Small files (`PlainFileSize <= 16 MiB`):** Assemble the encrypted
-       stream in memory and upload with exact byte length via `PutObject` (or
-       `cm.Write` on non-remote chunk managers).
-     - **Large files (`PlainFileSize > 16 MiB`):** Stream encrypted frames to a
-       sibling temporary file (`<basename>.*.enc.tmp`) in the same directory as
-       the source SST (which resides under `<localStorage.path>/pk_index/` and
-       is already covered by local disk encryption), `defer os.Remove` on every
-       exit path, stat the exact ciphertext size, and stream via `PutObject` so
-       all object storage backends (S3/MinIO, GCS, Azure) receive an exact
-       content length.
+     the `34 + EDEKLen`-byte Header, `[CipherLen][CipherBytes]` frames,
+     `FrameIndex`, and 28-byte `SeekFooter`:
+     - **Small files (`PlainFileSize <= 16 MiB`):** Pre-size an in-memory
+       buffer with `plainSize + EstimateSSTEnvelopeOverhead(plainSize)` and
+       upload with exact byte length via `PutObject` (or `cm.Write` on
+       non-remote chunk managers).
+     - **Large files (`PlainFileSize > 16 MiB`):** Stream encrypted frames and
+       trailer to a sibling temporary file (`<basename>.*.enc.tmp`) in the same
+       directory as the source SST (which resides under
+       `<localStorage.path>/pk_index/` and is already covered by local disk
+       encryption), `defer os.Remove` on every exit path, stat the exact
+       ciphertext size, and stream via `PutObject` so all object storage
+       backends (S3/MinIO, GCS, Azure) receive an exact content length.
 
 ### Streaming Download (`objstore.Store.DownloadFile`)
 
@@ -283,14 +316,23 @@ Key format properties:
   1. Fail closed with `pkindex.ErrUnavailable` if the configured `Cipher` is
      nil.
   2. Open a single object stream (`cm.Reader`), parse and strictly validate the
-     header: `Magic == "PKSSTENC"`, `Version == 1`, `Flags == 0`,
-     `header.EzID == scope.EzID`, `PlainFileSize >= 0`, `EDEKLen > 0`.
+     34-byte Header (`Magic == "PKSSTENC"`, `Version == 1`, `Flags == 0`,
+     `header.EzID == scope.EzID`, `PlainFileSize >= 0`,
+     `4 KiB <= ChunkSize <= 1 MiB`, `expectedFrameCount <= math.MaxUint32`,
+     `EDEKLen > 0`) and `EDEK`.
   3. Call `GetDecryptor(scope.EzID, scope.CollectionID, header.EDEK)`.
-  4. Loop reading `[CipherLen][CipherBytes]`, decrypting each chunk, and
-     writing plaintext directly into the `.download-*` temporary file until
-     `totalPlain == PlainFileSize` (or EOF).
-  5. Verify that `totalPlain == PlainFileSize` and the stream has reached exact
-     `io.EOF` with zero trailing bytes.
+  4. Loop reading `[CipherLen][CipherBytes]`, decrypting each chunk, verifying
+     exact plaintext length `min(ChunkSize, PlainFileSize - totalPlain)`,
+     writing plaintext directly into the `.download-*` temporary file, and
+     appending the authenticated frame's offset to `actualOffsets` (never
+     preallocating from untrusted header/footer counts).
+  5. Stream-verify `FrameIndex` (8 bytes at a time against `actualOffsets[i]`)
+     and the 28-byte `SeekFooter` (`FooterMagic`, `FooterVersion`,
+     `FooterFlags`, `FrameCount`, `FrameIndexOffset`, and contiguous Castagnoli
+     `IndexCRC32C`), then probe for exact `io.EOF` with zero trailing bytes.
+     `readFullOrCorrupted` ensures genuine `io.EOF` truncation maps to
+     `ErrCorrupted`, while transport errors (including `io.ErrUnexpectedEOF`)
+     remain unwrapped for `DownloadFile` to classify as `ErrUnavailable`.
   6. `Sync`, close, and atomically `Rename` the temporary file to the target
      local path, then `syncDir`. Any error removes the temporary file via
      `defer os.Remove`.
@@ -384,10 +426,10 @@ StreamingNode and DataNode wire `hookutil.GetCipher()` lazily through
 - **Encrypting object storage manifests.** Manifests remain plaintext
   control-plane metadata to preserve multi-tenant pchannel recovery isolation,
   pre-commit `checkRunEdit` validation, and KMS-independent GC.
-- **Remote Range GET on encrypted SSTs.** Current streaming node recovery and
-  compaction download whole SSTs. Supporting partial/on-demand remote reads on
-  encrypted SSTs is deferred to a future format version (`Version=2` with a
-  chunk offset index).
+- **Remote `OpenReadable` / Range GET reader.** While `PKSSTENC` V1 natively
+  includes `ChunkSize`, `FrameIndex`, and `SeekFooter` on disk so no V2 format
+  migration is needed, the remote `objstore.OpenReadable` reader itself is
+  deferred to the follow-up remote `sst.Reader` / backfill PR.
 - **Changes to the `hook.Cipher` plugin interface or C++ cipher plugin.** This
   design reuses the existing Go `hook.Cipher` interface as-is.
 - **Local disk encryption.** Local Pebble files under

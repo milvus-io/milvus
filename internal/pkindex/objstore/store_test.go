@@ -867,6 +867,94 @@ func TestStoreImmutabilityLazyProviderAndPlaintextReadObject(t *testing.T) {
 	assert.Equal(t, int32(1), providerCalls.Load())
 }
 
+type failingTailChunkManager struct {
+	storage.ChunkManager
+	data   []byte
+	cutAt  int
+	cutErr error
+}
+
+func (m *failingTailChunkManager) Reader(_ context.Context, _ string) (storage.FileReader, error) {
+	return &failingTailFileReader{data: m.data[:m.cutAt], err: m.cutErr}, nil
+}
+
+type failingTailFileReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failingTailFileReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *failingTailFileReader) Close() error                      { return nil }
+func (r *failingTailFileReader) ReadAt([]byte, int64) (int, error) { return 0, io.EOF }
+func (r *failingTailFileReader) Seek(int64, int) (int64, error)    { return 0, nil }
+func (r *failingTailFileReader) Size() (int64, error)              { return int64(len(r.data)), nil }
+
+func TestDownloadFileEncryptedTailTransportVsTruncation(t *testing.T) {
+	ctx := context.Background()
+	cm, root := newLocal(t)
+	c := &testAESGCMCipher{}
+	scope := pkindex.CipherScope{EzID: 42, CollectionID: 1001}
+
+	plain := bytes.Repeat([]byte("tail-check-"), 120000) // ~1.3 MiB -> 2 frames
+	src := filepath.Join(t.TempDir(), "1.sst")
+	require.NoError(t, os.WriteFile(src, plain, 0o600))
+	key := filepath.Join(root, "pkindex", "1.sst")
+	require.NoError(t, New(cm, WithCipher(c)).ForScope(scope).UploadFile(ctx, key, src))
+
+	raw, err := cm.Read(ctx, key)
+	require.NoError(t, err)
+	assert.True(t, bytes.HasSuffix(raw, []byte(pkindex.SSTEnvelopeFooterMagic)))
+
+	footerStart := len(raw) - pkindex.SSTEnvelopeSeekFooterSize
+	frameIndexStart := footerStart - 2*8 // 2 frames
+
+	// Genuine io.EOF truncation in FrameIndex or SeekFooter must be ErrCorrupted.
+	for _, tc := range []struct {
+		name string
+		cut  int
+	}{
+		{"truncated_frame_index", frameIndexStart + 4},
+		{"truncated_seek_footer", footerStart + 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcm := &failingTailChunkManager{ChunkManager: cm, data: raw, cutAt: tc.cut, cutErr: io.EOF}
+			dst := filepath.Join(t.TempDir(), "out.sst")
+			err := New(fcm, WithCipher(c)).ForScope(scope).DownloadFile(ctx, key, dst)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, pkindex.ErrCorrupted), "expected ErrCorrupted, got %v", err)
+			assert.False(t, errors.Is(err, pkindex.ErrUnavailable))
+		})
+	}
+
+	// Transport io.ErrUnexpectedEOF or SlowDown during FrameIndex/SeekFooter/EOF probe must be ErrUnavailable.
+	for _, tc := range []struct {
+		name   string
+		cut    int
+		cutErr error
+	}{
+		{"transport_unexpected_eof_frame_index", frameIndexStart + 4, io.ErrUnexpectedEOF},
+		{"transport_unexpected_eof_seek_footer", footerStart + 10, io.ErrUnexpectedEOF},
+		{"transport_slowdown_eof_probe", len(raw), errors.New("SlowDown: please reduce your request rate")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcm := &failingTailChunkManager{ChunkManager: cm, data: raw, cutAt: tc.cut, cutErr: tc.cutErr}
+			dst := filepath.Join(t.TempDir(), "out.sst")
+			err := New(fcm, WithCipher(c)).ForScope(scope).DownloadFile(ctx, key, dst)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, pkindex.ErrUnavailable), "expected ErrUnavailable, got %v", err)
+			assert.False(t, errors.Is(err, pkindex.ErrCorrupted))
+		})
+	}
+}
+
 // decodeAWSChunked strips AWS SigV4 chunked payload framing sent by minio-go.
 func decodeAWSChunked(t *testing.T, raw []byte) []byte {
 	t.Helper()

@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"sync"
@@ -120,16 +121,35 @@ func (x xorCrypto) Decrypt(cipher []byte) ([]byte, error) {
 
 func parseEnvelopeHeader(t *testing.T, raw []byte) (ezID int64, plainSize int64, edek []byte) {
 	t.Helper()
-	require.GreaterOrEqual(t, len(raw), 30)
+	require.GreaterOrEqual(t, len(raw), pkindex.SSTEnvelopeFixedHeaderSize+pkindex.SSTEnvelopeSeekFooterSize)
 	require.Equal(t, pkindex.SSTEnvelopeMagic, string(raw[:8]))
 	require.Equal(t, pkindex.SSTEnvelopeVersion, binary.BigEndian.Uint16(raw[8:10]))
 	require.Equal(t, uint16(0), binary.BigEndian.Uint16(raw[10:12]))
 	ezID = int64(binary.BigEndian.Uint64(raw[12:20]))
 	plainSize = int64(binary.BigEndian.Uint64(raw[20:28]))
-	edekLen := int(binary.BigEndian.Uint16(raw[28:30]))
+	chunkSize := binary.BigEndian.Uint32(raw[28:32])
+	require.Equal(t, uint32(pkindex.SSTEnvelopeChunkSize), chunkSize)
+	edekLen := int(binary.BigEndian.Uint16(raw[32:34]))
 	require.Greater(t, edekLen, 0)
-	require.GreaterOrEqual(t, len(raw), 30+edekLen)
-	edek = append([]byte(nil), raw[30:30+edekLen]...)
+	headerEnd := pkindex.SSTEnvelopeFixedHeaderSize + edekLen
+	require.GreaterOrEqual(t, len(raw), headerEnd+pkindex.SSTEnvelopeSeekFooterSize)
+	edek = append([]byte(nil), raw[pkindex.SSTEnvelopeFixedHeaderSize:headerEnd]...)
+
+	footerStart := len(raw) - pkindex.SSTEnvelopeSeekFooterSize
+	footer := raw[footerStart:]
+	idxOff := binary.BigEndian.Uint64(footer[0:8])
+	frameCount := binary.BigEndian.Uint32(footer[8:12])
+	require.Equal(t, pkindex.SSTEnvelopeFooterVersion, binary.BigEndian.Uint16(footer[12:14]))
+	require.Equal(t, uint16(0), binary.BigEndian.Uint16(footer[14:16]))
+	require.Equal(t, pkindex.SSTEnvelopeFooterMagic, string(footer[20:28]))
+	require.Equal(t, uint64(footerStart)-uint64(frameCount)*8, idxOff)
+	wantCRC := crc32.Checksum(raw[idxOff:len(raw)-12], crc32.MakeTable(crc32.Castagnoli))
+	require.Equal(t, wantCRC, binary.BigEndian.Uint32(footer[16:20]))
+	if frameCount > 0 {
+		require.Equal(t, uint64(headerEnd), binary.BigEndian.Uint64(raw[idxOff:idxOff+8]))
+	} else {
+		require.Equal(t, uint64(headerEnd), idxOff)
+	}
 	return ezID, plainSize, edek
 }
 
