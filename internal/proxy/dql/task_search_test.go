@@ -8683,6 +8683,7 @@ func TestSearchTask_OrderBySkipsOutputFieldsInFirstSearch(t *testing.T) {
 		require.Subset(t, planOf(task).GetOutputFieldIds(), []int64{pkFieldID, tsFieldID})
 	})
 }
+
 func TestSearchTaskPreExecuteEntityTtlPhysicalTime(t *testing.T) {
 	const (
 		collectionID   = int64(100)
