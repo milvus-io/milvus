@@ -131,7 +131,7 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	if optional && ctx.config.OptimizationEnabled && !p.deferOptimization {
 		before := ctx.score()
 		baseline := maps.Clone(ctx.assignments)
-		ctx.optimize(entries)
+		ctx.optimize(entries, baseline)
 		after := ctx.score()
 		if after.global > before.global+scoreEpsilon || before.energy(ctx.config)-after.energy(ctx.config)-ctx.migrationCost(baseline) <= ctx.config.MinScoreGain {
 			ctx.assignments = baseline

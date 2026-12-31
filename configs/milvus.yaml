@@ -1926,6 +1926,8 @@ queryView:
     shardBatchSize: 100 # Maximum number of queued shards selected for one serial placement and apply pass.
     optimization:
       enabled: true # Enables optional placement optimization. Disable to stop optional movement; mandatory recovery, version updates and releases continue independently of queryCoord.autoBalance.
+      moveShareLimit:
+        enabled: true # Limits how much one shard moves in one optional pass to its share of each node's surplus or gap, so a scale-out does not overfill new nodes and move data back. Mandatory placement, including node removal, is never limited. Disable to restore unlimited optional moves.
       minScoreGain: 1 # Positive minimum net weighted score gain after movement and loading costs for optional optimization. Increase to reject marginal moves; decrease to accept smaller improvements.
     scoring:
       targetLogicalSizePerNode: 100000 # Positive concentration scale in logical size units for preferred shard fanout and the collection concentration floor. Increase to favor fewer participants; decrease to favor spreading. Not a capacity limit.

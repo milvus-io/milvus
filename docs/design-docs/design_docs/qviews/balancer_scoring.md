@@ -182,6 +182,7 @@ The following keys are relative to `queryView.balancer`. The definitions in
 |---|---:|---|
 | `reconcileInterval` | `1m` | Positive duration with a unit; controls periodic reconciliation independently of events |
 | `optimization.enabled` | `true` | Enables optional optimization; mandatory recovery and version updates remain active |
+| `optimization.moveShareLimit.enabled` | `true` | Limits one shard's optional moves per pass to its share of each node's surplus or gap |
 | `optimization.minScoreGain` | `1` | Higher values suppress small net improvements |
 | `scoring.targetLogicalSizePerNode` | `100000` | Concentration scale Q in logical-size units; higher values favor fewer participants |
 | `scoring.resourceGroup.weight` | `1` | Higher values favor reducing RG logical-size skew |
@@ -272,6 +273,33 @@ then individual segments, with sorted destination IDs. Segment order is descendi
 rows, then ascending SegmentID. It accepts strictly positive net gains in this
 deterministic order; it does not globally rank all possible moves. Movement and
 loading prices discourage expensive candidates.
+
+Shards are planned one after another against the same nodes. Right after a
+scale-out the first shards see empty nodes and a large RG gain, so without a
+bound they fill the new nodes alone and later passes move the excess back. For
+shard s with preferred fanout above one, limit each optional pass per node n:
+
+```text
+In(s,n)  <= max(0, mu - L[n]) * R_s / (mu * N_s)
+Out(s,n) <= max(0, L[n] - mu) * ShardRows[s,n] / L[n]
+```
+
+L[n] is the projected load when the pass starts, and N_s is the number of
+eligible nodes. Both sides are needed: a bound on In alone can still drain one
+source far below the mean. Count only the net displacement of the pass, not
+nodes that the search visits in between. One segment per node always fits, so
+indivisible large segments still progress. Two moves of everything the shard has
+on one node are exempt because they only pay off when complete: emptying a node
+beyond K_s, and, once K_s nodes are open, replacing one node by an empty one. A
+single segment cannot start the latter, since it would open an excess node. Allow
+one replacement per pass. Exempt moves still count toward the bounds. Must
+placement, including node removal, is never limited.
+
+These bounds follow node totals, so they are near zero when totals are even.
+When a shard or its collection exceeds U_s or U_c on a node, raise them to the
+shard's share of that skew: rows above the untolerated target on the source and
+rows below it on the destination. Otherwise a concentrated shard would spread
+one segment per pass.
 
 Keep Must before Optional, descending shard rows within the selected classes,
 and shared projected loads. Merge accepted changes into one final QueryView per

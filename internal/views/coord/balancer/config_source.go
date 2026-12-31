@@ -62,11 +62,19 @@ func readBalanceConfig(params *paramtable.ComponentParam) (*BalanceConfig, bool)
 	if value.ReconcileInterval != interval {
 		return nil, false
 	}
-	enabled, err := strconv.ParseBool(p.BalancerOptimizationEnabled.GetValue())
-	if err != nil {
-		return nil, false
+	for _, field := range []struct {
+		item *paramtable.ParamItem
+		dest *bool
+	}{
+		{&p.BalancerOptimizationEnabled, &value.OptimizationEnabled},
+		{&p.BalancerMoveShareLimitEnabled, &value.MoveShareLimitEnabled},
+	} {
+		parsed, err := strconv.ParseBool(field.item.GetValue())
+		if err != nil {
+			return nil, false
+		}
+		*field.dest = parsed
 	}
-	value.OptimizationEnabled = enabled
 	return value, value.Valid()
 }
 
@@ -80,6 +88,7 @@ func (b *DefaultBalancer) watchBalanceConfig(ctx context.Context, params *paramt
 	p := &params.QueryViewCfg
 	keys := []string{
 		p.BalancerOptimizationEnabled.Key,
+		p.BalancerMoveShareLimitEnabled.Key,
 		p.BalancerReconcileInterval.Key,
 		p.BalancerShardBatchSize.Key,
 		p.BalancerResourceGroupWeight.Key,
