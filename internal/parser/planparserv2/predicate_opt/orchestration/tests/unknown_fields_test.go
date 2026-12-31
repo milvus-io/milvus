@@ -70,6 +70,7 @@ func unknownFieldFixtures() map[string]unknownFixture {
 		"match_expr":                      {source: &planpb.Expr{Expr: &planpb.Expr_MatchExpr{MatchExpr: &planpb.MatchExpr{StructName: "items", Predicate: vectorNull(), MatchType: planpb.MatchType_MatchAny}}}, retained: []string{"match_expr"}},
 		"bloom_filter_expr":               {source: &planpb.Expr{Expr: &planpb.Expr_BloomFilterExpr{BloomFilterExpr: &planpb.BloomFilterExpr{ColumnInfo: column(100), FilterBlob: []byte("opaque fixture")}}}, retained: []string{"bloom_filter_expr"}},
 		"roaring_filter_expr":             {source: &planpb.Expr{Expr: &planpb.Expr_RoaringFilterExpr{RoaringFilterExpr: &planpb.RoaringFilterExpr{ColumnInfo: column(100), BitmapBlob: []byte("opaque fixture")}}}, retained: []string{"roaring_filter_expr"}},
+		"value_set_expr":                  {source: &planpb.Expr{Expr: &planpb.Expr_ValueSetExpr{ValueSetExpr: &planpb.ValueSetExpr{ColumnInfo: column(100), ValueBlob: []byte("opaque fixture")}}}, retained: []string{"value_set_expr"}},
 	}
 	return fixtures
 }
