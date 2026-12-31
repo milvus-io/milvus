@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -49,6 +50,33 @@ func WithDeltalogReadAt(readAt func(context.Context, string, int64, int64) ([]by
 // Path-only consumers can omit it. Historical explicit L0s use zero for unknown.
 func WithDeltalogEntries(entries int64) RwOption {
 	return func(o *rwOptions) { o.deltalogEntries = entries }
+}
+
+// WithExternalDeltalogSource binds the probe and both decoders to the same
+// resolved external source. The destination chunk manager cannot read these
+// objects on the source's behalf.
+func WithExternalDeltalogSource(cfg *indexpb.StorageConfig, extfs packed.ExternalSpecContext) RwOption {
+	return func(o *rwOptions) {
+		o.storageConfig = cfg
+		o.externalReader = extfs
+		o.deltalogReadAt = func(ctx context.Context, path string, off, length int64) ([]byte, error) {
+			return packed.ReadFileRangeWithExternalSpec(ctx, cfg, path, extfs, off, length)
+		}
+		o.downloader = func(ctx context.Context, paths []string) ([][]byte, error) {
+			files := make([][]byte, len(paths))
+			for i, path := range paths {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				data, err := packed.ReadFileWithExternalSpec(cfg, path, extfs)
+				if err != nil {
+					return nil, err
+				}
+				files[i] = data
+			}
+			return files, nil
+		}
+	}
 }
 
 // NewL0DeltalogReader opens one explicit file. The write settings, segment

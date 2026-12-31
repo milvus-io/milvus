@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -52,7 +53,11 @@ func (loader *Loader) loadDeltalogs(ctx context.Context, segment *segments.Local
 	for _, group := range deltaLogs {
 		for _, log := range group.GetBinlogs() {
 			if loadresource.DeltaLogPending(log, watermark) {
-				rowNums += log.GetEntriesNum()
+				n := log.GetEntriesNum()
+				if n < 0 || n > math.MaxInt64-rowNums {
+					return merr.WrapErrDataIntegrityMsg("invalid deltalog entry count %d", n)
+				}
+				rowNums += n
 			}
 		}
 	}
@@ -63,8 +68,12 @@ func (loader *Loader) loadDeltalogs(ctx context.Context, segment *segments.Local
 		return err
 	}
 
-	readDeltaRecords := func(reader storage.RecordReader) error {
-		defer reader.Close()
+	readDeltaRecords := func(reader storage.RecordReader) (err error) {
+		defer func() {
+			if closeErr := reader.Close(); err == nil {
+				err = closeErr
+			}
+		}()
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -100,7 +109,9 @@ func (loader *Loader) loadDeltalogs(ctx context.Context, segment *segments.Local
 		return nil
 	}
 	isMilvusTableRealPK := metadata.MilvusTableRealPK
-	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
+	// Pathless V3 summaries still require resolving the owning manifest.
+	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0 &&
+		(loadInfo.GetManifestPath() == "" || len(milvusTableDeltalogPaths(deltaLogs)) > 0)
 	readPaths := func(paths []string, opts ...storage.RwOption) error {
 		if err := ctx.Err(); err != nil || len(paths) == 0 {
 			return err
@@ -112,95 +123,92 @@ func (loader *Loader) loadDeltalogs(ctx context.Context, segment *segments.Local
 		return readDeltaRecords(reader)
 	}
 
-	// Manifest-backed delta loading is shared by the parent segment and by
-	// compact-to child manifests carried as a load-time delete overlay.
-	readManifestDeltas := func(manifestPath string) error {
-		// Manifest lookups do not accept a context. Stop between lookups.
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if isMilvusTableRealPK {
-			// Real-PK milvus-table manifests keep source deltalogs. Target-owned
-			// deltalogs are only valid for virtual-PK translation.
-			extfs := packed.ExternalSpecContext{
-				CollectionID: segment.Collection(),
-				Source:       metadata.Source,
-				Spec:         metadata.Spec,
-			}
-			sourceDeltalogs, err := packed.GetDeltaLogsFromManifestWithExtfs(
-				manifestPath,
-				packed.CreateStorageConfig(),
-				extfs,
-				common.TalonStageManifest,
-			)
+	// A real-PK table can carry the same source references on the load
+	// request or in a manifest. In either case use the source filesystem.
+	readSourceDeltas := func(manifestPath string, fields []*datapb.FieldBinlog, mark uint64) error {
+		cfg := packed.CreateStorageConfig()
+		extfs := packed.ExternalSpecContext{CollectionID: segment.Collection(), Source: metadata.Source, Spec: metadata.Spec}
+		if fields == nil {
+			var err error
+			fields, err = packed.GetDeltaLogsFromManifestWithExtfs(manifestPath, cfg, extfs, common.TalonStageManifest)
 			if err != nil {
 				return err
 			}
-			if err := validateMilvusTableRealPKDeltalogPaths(manifestPath, milvusTableDeltalogPaths(sourceDeltalogs)); err != nil {
+			mark = segment.LastDeltaTimestamp()
+		}
+		if err := validateMilvusTableRealPKDeltalogPaths(manifestPath, milvusTableDeltalogPaths(fields)); err != nil {
+			return err
+		}
+		var native []string
+		var overlays []*datapb.Binlog
+		for _, field := range fields {
+			for _, file := range field.GetBinlogs() {
+				if !loadresource.DeltaLogPending(file, mark) {
+					continue
+				}
+				if file.GetLogPath() == "" {
+					if file.GetEntriesNum() > 0 {
+						return merr.WrapErrDataIntegrityMsg("missing milvus-table source deltalog path")
+					}
+					continue
+				}
+				if packed.IsMilvusTableStorageV3DeltalogPath(file.GetLogPath()) {
+					native = append(native, file.GetLogPath())
+				} else {
+					overlays = append(overlays, file)
+				}
+			}
+		}
+		if err := readPaths(native, storage.WithVersion(storage.StorageV3),
+			storage.WithStorageConfig(cfg), storage.WithExternalReaderContext(extfs)); err != nil {
+			return err
+		}
+		for _, file := range overlays {
+			reader, err := storage.NewL0DeltalogReader(ctx, metadata.PrimaryKeyType, file.GetLogPath(),
+				storage.WithDeltalogEntries(file.GetEntriesNum()), storage.WithExternalDeltalogSource(cfg, extfs))
+			if err != nil {
 				return err
 			}
-			if len(sourceDeltalogs) > 0 {
-				storageV3Paths := make([]string, 0)
-				legacyPaths := make([]string, 0)
-				// Manifest files are resolved separately, after admission.
-				sourceWatermark := segment.LastDeltaTimestamp()
-				for _, deltalog := range sourceDeltalogs {
-					for _, binlog := range deltalog.GetBinlogs() {
-						if !loadresource.DeltaLogPending(binlog, sourceWatermark) {
-							continue
-						}
-						if packed.IsMilvusTableStorageV3DeltalogPath(binlog.GetLogPath()) {
-							storageV3Paths = append(storageV3Paths, binlog.GetLogPath())
-						} else {
-							legacyPaths = append(legacyPaths, binlog.GetLogPath())
-						}
-					}
-				}
-				if len(storageV3Paths) > 0 {
-					if err := readPaths(
-						storageV3Paths,
-						storage.WithVersion(storage.StorageV3),
-						storage.WithStorageConfig(packed.CreateStorageConfig()),
-						storage.WithExternalReaderContext(extfs),
-					); err != nil {
-						return err
-					}
-				}
-				if len(legacyPaths) > 0 {
-					if err := readPaths(
-						legacyPaths,
-						storage.WithVersion(storage.StorageV1),
-						storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
-							return readExternalFiles(ctx, packed.CreateStorageConfig(), extfs, paths)
-						}),
-					); err != nil {
-						return err
-					}
-				}
-			}
-		} else {
-			// V3: delta data lives in manifest.
-			var paths []string
-			if manifest := packed.LoadManifestFromContext(ctx, manifestPath); manifest != nil {
-				paths = manifest.DeltaPaths()
-			} else {
-				var err error
-				paths, err = packed.GetDeltaLogPathsFromManifest(manifestPath, packed.CreateStorageConfig(), common.TalonStageManifest)
-				if err != nil {
-					return err
-				}
-			}
-			if err := readPaths(paths,
-				storage.WithStorageConfig(packed.CreateStorageConfig()),
-				storage.WithVersion(storage.StorageV3),
-			); err != nil {
+			if err := readDeltaRecords(reader); err != nil {
 				return err
 			}
 		}
 		return ctx.Err()
 	}
 
-	if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" && !useExplicitDeltalogs {
+	// Child manifests carry a load-time delete overlay for the same segment.
+	readManifestDeltas := func(manifestPath string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if isMilvusTableRealPK {
+			return readSourceDeltas(manifestPath, nil, 0)
+		}
+		// V3: delta data lives in manifest.
+		var paths []string
+		if manifest := packed.LoadManifestFromContext(ctx, manifestPath); manifest != nil {
+			paths = manifest.DeltaPaths()
+		} else {
+			var err error
+			paths, err = packed.GetDeltaLogPathsFromManifest(manifestPath, packed.CreateStorageConfig(), common.TalonStageManifest)
+			if err != nil {
+				return err
+			}
+		}
+		if err := readPaths(paths,
+			storage.WithStorageConfig(packed.CreateStorageConfig()),
+			storage.WithVersion(storage.StorageV3),
+		); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+
+	if useExplicitDeltalogs {
+		if err := readSourceDeltas(loadInfo.GetManifestPath(), deltaLogs, watermark); err != nil {
+			return err
+		}
+	} else if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" {
 		if err := readManifestDeltas(manifestPath); err != nil {
 			return err
 		}
@@ -262,19 +270,22 @@ func milvusTableDeltalogPaths(deltaLogs []*datapb.FieldBinlog) []string {
 
 // validateMilvusTableRealPKDeltalogPaths rejects target-owned deltalogs from a
 // real-PK milvus-table manifest. Real-PK load may consume source StorageV3
-// deltas and legacy snapshot L0 deltas; target-owned deltas are reserved for
+// deltas and explicit snapshot L0 files. Target-owned deltas are reserved for
 // virtual-PK translation.
 func validateMilvusTableRealPKDeltalogPaths(manifestPath string, deltaPaths []string) error {
-	basePath, _, err := packed.UnmarshalManifestPath(manifestPath)
-	if err != nil {
-		return merr.WrapErrServiceInternalErr(err, "parse milvus-table manifest path")
+	var targetDeltaPrefix string
+	if manifestPath != "" {
+		basePath, _, err := packed.UnmarshalManifestPath(manifestPath)
+		if err != nil {
+			return merr.Wrap(err, "parse milvus-table manifest path")
+		}
+		targetDeltaPrefix = strings.TrimRight(basePath, "/") + "/_delta/"
 	}
-	targetDeltaPrefix := strings.TrimRight(basePath, "/") + "/_delta/"
 	for _, deltaPath := range deltaPaths {
 		if deltaPath == "" {
 			continue
 		}
-		if strings.HasPrefix(deltaPath, targetDeltaPrefix) {
+		if targetDeltaPrefix != "" && strings.HasPrefix(deltaPath, targetDeltaPrefix) {
 			return merr.WrapErrServiceInternalMsg("milvus-table real-PK manifest must not contain target-owned deltalog %s", deltaPath)
 		}
 		if err := packed.ValidateMilvusTableSourceDeltalogPath(deltaPath); err != nil {

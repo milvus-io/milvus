@@ -57,11 +57,18 @@ func isMilvusTableFormat(format string) bool {
 // IsMilvusTableStorageV3DeltalogPath reports whether the path points to a
 // StorageV3 packed deltalog under a segment manifest base path.
 func IsMilvusTableStorageV3DeltalogPath(sourcePath string) bool {
-	return strings.Contains(sourcePath, "/_delta/") || strings.HasPrefix(sourcePath, "_delta/")
+	// An external root can itself contain "_delta". Only the immediate
+	// parent of the log ID identifies a native manifest delta.
+	slash := strings.LastIndexByte(sourcePath, '/')
+	if slash < 0 || slash == len(sourcePath)-1 {
+		return false
+	}
+	parent := sourcePath[:slash]
+	return parent == "_delta" || strings.HasSuffix(parent, "/_delta")
 }
 
 // IsMilvusTableLegacyL0DeltalogPath reports whether the path points to a
-// legacy L0 deltalog produced by the streaming delete flush path.
+// snapshot L0 overlay. The historical path is shared by both encodings.
 func IsMilvusTableLegacyL0DeltalogPath(sourcePath string) bool {
 	return strings.Contains(sourcePath, "/delta_log/") || strings.HasPrefix(sourcePath, "delta_log/")
 }
@@ -77,12 +84,12 @@ func ValidateMilvusTableStorageV3DeltalogPath(sourcePath string) error {
 
 // ValidateMilvusTableSourceDeltalogPath accepts the two deltalog shapes a
 // StorageV3 milvus-table snapshot can currently expose: StorageV3 segment
-// deltas under _delta and legacy L0 delete overlays under delta_log.
+// deltas under _delta and explicit L0 delete overlays under delta_log.
 func ValidateMilvusTableSourceDeltalogPath(sourcePath string) error {
 	if IsMilvusTableStorageV3DeltalogPath(sourcePath) || IsMilvusTableLegacyL0DeltalogPath(sourcePath) {
 		return nil
 	}
-	return merr.WrapErrServiceInternalMsg("milvus-table only supports StorageV3 source deltalogs under _delta or legacy L0 deltalogs under delta_log, got %s", sourcePath)
+	return merr.WrapErrServiceInternalMsg("milvus-table only supports StorageV3 source deltalogs under _delta or explicit L0 deltalogs under delta_log, got %s", sourcePath)
 }
 
 // resolveMilvusTableSnapshotMetadataPath validates the milvus-table external

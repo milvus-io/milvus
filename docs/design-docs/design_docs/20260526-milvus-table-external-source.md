@@ -329,11 +329,10 @@ For real primary key segments:
   stats, so QueryNode can use normal PK pruning.
 - Source segment delta logs are imported into the target manifest as external
   StorageV3 delta paths.
-- Snapshot L0 delta overlays are copied into target-owned StorageV3 deltalogs
-  under the target segment base path.
-- QueryNode splits source external deltalogs from target-owned deltalogs at
-  load time. Source deltas are decoded with the external StorageV3 reader,
-  target deltas are decoded with normal target storage config.
+- Snapshot L0 overlays retain their source references in the target manifest.
+- QueryNode reads native source segment deltas directly as packed files and
+  identifies each explicit L0 overlay by its leading bytes. Both readers use
+  the source filesystem. Real-PK manifests reject target-owned deltalogs.
 - Segcore loads the source insert timestamp column eagerly so a source
   delete-before-reinsert sequence keeps the same visibility semantics after the
   snapshot is used as an external table.
@@ -370,16 +369,17 @@ Real primary key targets keep delete semantics in source PK space:
 
 1. The Loon FFI manifest builder imports source segment deltalogs from source
    manifests when the target has an external primary key.
-2. DataNode copies snapshot L0 overlays into target-owned StorageV3 deltalogs.
-3. QueryNode loads source deltas through the external StorageV3 deltalog reader
-   and target-owned deltas through the normal StorageV3 deltalog reader.
+2. DataNode validates and registers the source references for snapshot L0 overlays.
+3. QueryNode uses the external filesystem for the header probe and the chosen
+   [L0 decoder](20261229-packed-l0-deltalogs.md). Native manifest entries under
+   `_delta/` retain their direct packed reader.
 4. Segcore uses source insert timestamps for real-PK `milvus-table` rows so
    delete timestamps are compared against the original insert timestamps.
 
 Virtual primary key targets must convert delete semantics:
 
 1. Combine snapshot L0 overlays with source segment deltalogs.
-2. Read source deltalogs and collect deleted source PKs.
+2. Read each explicit L0 by content and each native manifest delta directly as packed, then collect deleted source PKs.
 3. Scan source PK and timestamp columns for affected fragments only.
 4. Map each matching source row offset to the target virtual PK.
 5. Write target-owned virtual-PK deltalogs.
