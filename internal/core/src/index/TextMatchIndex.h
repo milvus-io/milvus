@@ -101,6 +101,9 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     CreateReader(SetBitsetFn set_bitset);
 
     void
+    CreateGrowingReader();
+
+    void
     RegisterAnalyzer(const char* analyzer_name, const char* analyzer_params);
 
     TargetBitmap
