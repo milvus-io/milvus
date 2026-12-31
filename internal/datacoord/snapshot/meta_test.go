@@ -5366,3 +5366,27 @@ func TestSnapshotMeta_SaveSnapshotRetriesDetachedLock(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStateCommitted)
 }
+
+func TestSnapshotMeta_PendingGCProtection(t *testing.T) {
+	sm := CreateTestSnapshotMetaLoaded(t)
+	sm.SetSnapshotPending(100)
+	for _, collection := range []int64{100, -1} {
+		assert.True(t, sm.IsSegmentGCBlocked(collection, 1000))
+		assert.True(t, sm.IsBuildIDGCBlocked(collection, 5000))
+	}
+	assert.False(t, sm.IsSegmentGCBlocked(200, 2000))
+	assert.False(t, sm.IsBuildIDGCBlocked(200, 6000))
+	sm.registerSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 100}, []int64{1000}, []int64{5000})
+	sm.ClearSnapshotPending(100)
+	assert.True(t, sm.IsSegmentGCBlocked(100, 1000))
+	assert.True(t, sm.IsBuildIDGCBlocked(100, 5000))
+	assert.False(t, sm.IsSegmentGCBlocked(-1, 2000))
+	assert.False(t, sm.IsBuildIDGCBlocked(-1, 6000))
+
+	// Unloaded RefIndex collections also block orphan GC globally.
+	sm.SegmentProtectionMu.Lock()
+	sm.gcBlockedCollections.Insert(300)
+	sm.SegmentProtectionMu.Unlock()
+	assert.True(t, sm.IsBuildIDGCBlocked(-1, 6000))
+	assert.True(t, sm.IsSegmentGCBlocked(-1, 2000))
+}
