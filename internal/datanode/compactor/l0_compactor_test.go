@@ -199,6 +199,8 @@ func (s *LevelZeroCompactionTaskSuite) TestProcessUploadByCheckFail() {
 	s.NoError(err)
 	cm := mocks.NewChunkManager(s.T())
 	cm.EXPECT().MultiRead(mock.Anything, mock.Anything).Return([][]byte{sw.GetBuffer()}, nil)
+	cm.EXPECT().ReadAt(mock.Anything, mock.Anything, int64(0), int64(4)).
+		Return(common.Endian.AppendUint32(nil, uint32(storage.MagicNumber)), nil)
 	s.task.cm = cm
 
 	mockAlloc := allocator.NewMockAllocator(s.T())
@@ -301,6 +303,8 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactLinear() {
 	s.NoError(err)
 	cm := mocks.NewChunkManager(s.T())
 	cm.EXPECT().MultiRead(mock.Anything, mock.Anything).Return([][]byte{sw.GetBuffer()}, nil)
+	cm.EXPECT().ReadAt(mock.Anything, mock.Anything, int64(0), int64(4)).
+		Return(common.Endian.AppendUint32(nil, uint32(storage.MagicNumber)), nil)
 	s.task.cm = cm
 
 	s.Require().Equal(plan.GetPlanID(), s.task.GetPlanID())
@@ -396,6 +400,8 @@ func (s *LevelZeroCompactionTaskSuite) TestCompactBatch() {
 	s.NoError(err)
 	cm := mocks.NewChunkManager(s.T())
 	cm.EXPECT().MultiRead(mock.Anything, mock.Anything).Return([][]byte{sw.GetBuffer()}, nil)
+	cm.EXPECT().ReadAt(mock.Anything, mock.Anything, int64(0), int64(4)).
+		Return(common.Endian.AppendUint32(nil, uint32(storage.MagicNumber)), nil)
 	s.task.cm = cm
 
 	l0Segments := lo.Filter(s.task.plan.GetSegmentBinlogs(), func(s *datapb.CompactionSegmentBinlogs, _ int) bool {

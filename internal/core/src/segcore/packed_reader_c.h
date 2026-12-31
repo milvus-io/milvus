@@ -73,6 +73,10 @@ NewPackedReader(char** paths,
                 CPackedReader* c_packed_reader,
                 CPluginContext* c_plugin_context);
 
+// Validate the original single-file deltalog layout before projection.
+CStatus
+ValidatePackedDeltalog(CPackedReader c_packed_reader);
+
 /**
  * @brief Read the next record batch from the packed reader.
  *        By default, the maximum return batch is 1024 rows.

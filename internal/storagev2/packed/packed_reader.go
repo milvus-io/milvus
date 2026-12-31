@@ -51,7 +51,14 @@ import (
 type ReaderOption func(*readerOptions)
 
 type readerOptions struct {
-	eagerPrebuffer bool
+	eagerPrebuffer   bool
+	validateDeltalog bool
+}
+
+// WithDeltalogValidation checks the source file before the packed reader can
+// synthesize missing fields, project away extra fields or return an empty scan.
+func WithDeltalogValidation() ReaderOption {
+	return func(o *readerOptions) { o.validateDeltalog = true }
 }
 
 // WithEagerPrebuffer makes every read round fetch all of its byte ranges at
@@ -207,7 +214,15 @@ func NewPackedReaderWithExtfs(
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, err
 	}
-	return &PackedReader{cPackedReader: cPackedReader, schema: schema}, nil
+	reader := &PackedReader{cPackedReader: cPackedReader, schema: schema}
+	if options.validateDeltalog {
+		status = C.ValidatePackedDeltalog(cPackedReader)
+		if err := ConsumeCStatusIntoError(&status); err != nil {
+			_ = reader.Close()
+			return nil, err
+		}
+	}
+	return reader, nil
 }
 
 func (pr *PackedReader) ReadNext() (arrow.Record, error) {

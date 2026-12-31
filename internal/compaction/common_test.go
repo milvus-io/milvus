@@ -531,6 +531,12 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 			Binlogs: []*datapb.Binlog{{LogPath: blob.Key, EntriesNum: 2}},
 		}},
 	}
+	probes := 0
+	probe := storage.WithDeltalogReadAt(func(_ context.Context, path string, off, length int64) ([]byte, error) {
+		probes++
+		s.Require().Equal(blob.Key, path, "manifest files have a known encoding")
+		return blob.Value[off : off+length], nil
+	})
 	download := storage.WithDownloader(func(_ context.Context, paths []string) ([][]byte, error) {
 		s.Require().Equal([]string{blob.Key}, paths)
 		return [][]byte{blob.Value}, nil
@@ -561,8 +567,9 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 	segments := []*datapb.CompactionSegmentBinlogs{first, legacy, empty, second}
 
 	s.Run("preserves every PK and timestamp across formats", func() {
-		data, err := collect(ctx, segments, config, download)
+		data, err := collect(ctx, segments, config, download, probe)
 		s.Require().NoError(err)
+		s.Require().Equal(1, probes)
 		s.Require().EqualValues(6, data.RowCount)
 		s.Require().Len(data.Pks, 6)
 		s.Require().Len(data.Tss, 6)
@@ -579,7 +586,67 @@ func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 		}, got)
 	})
 
-	s.Run("skips zero-entry files without opening them", func() {
+	s.Run("one explicit list can interleave encodings", func() {
+		path := filepath.Join(cfg.RootPath, "delta_log/1/2/7/101")
+		s.writeV2DeltaLog(ctx, pkType, []int64{30}, []int64{300}, path, cfg)
+		field := &datapb.FieldBinlog{Binlogs: []*datapb.Binlog{
+			{LogPath: blob.Key, EntriesNum: 2}, {LogPath: path, EntriesNum: 1},
+		}}
+		cm := storage.NewLocalChunkManager()
+		var opened []string
+		readAt := storage.WithDeltalogReadAt(func(ctx context.Context, name string, off, size int64) ([]byte, error) {
+			opened = append(opened, name)
+			if name == blob.Key {
+				return blob.Value[off : off+size], nil
+			}
+			return cm.ReadAt(ctx, name, off, size)
+		})
+		input := []*datapb.CompactionSegmentBinlogs{{Deltalogs: []*datapb.FieldBinlog{field}}}
+		for _, expected := range [][]uint64{{100, 200, 300}, {300, 100, 200}} {
+			opened = nil
+			data, err := collect(ctx, input, config, download, readAt)
+			s.Require().NoError(err)
+			s.Equal(expected, data.Tss)
+			s.Equal([]string{field.Binlogs[0].LogPath, field.Binlogs[1].LogPath}, opened)
+			field.Binlogs[0], field.Binlogs[1] = field.Binlogs[1], field.Binlogs[0]
+		}
+	})
+
+	s.Run("a zero count in an explicit list still reads the file", func() {
+		first := filepath.Join(cfg.RootPath, "delta_log/1/2/8/201")
+		second := filepath.Join(cfg.RootPath, "delta_log/1/2/8/202")
+		s.writeV2DeltaLog(ctx, pkType, []int64{42, 42}, []int64{100, 120}, first, cfg)
+		s.writeV2DeltaLog(ctx, pkType, []int64{43}, []int64{140}, second, cfg)
+		field := &datapb.FieldBinlog{Binlogs: []*datapb.Binlog{
+			{LogPath: first, EntriesNum: 2}, {LogPath: second},
+		}}
+		input := []*datapb.CompactionSegmentBinlogs{{Deltalogs: []*datapb.FieldBinlog{field}}}
+		cm := storage.NewLocalChunkManager()
+		var opened []string
+		readAt := storage.WithDeltalogReadAt(func(ctx context.Context, name string, off, size int64) ([]byte, error) {
+			opened = append(opened, name)
+			return cm.ReadAt(ctx, name, off, size)
+		})
+		data, err := collect(ctx, input, config, readAt)
+		s.Require().NoError(err)
+		s.Equal([]uint64{100, 120, 140}, data.Tss)
+		s.Equal([]string{first, second}, opened)
+
+		opened = nil
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		calls := 0
+		err = VisitDeleteBatches(cancelCtx, pkType, input, func(*storage.DeleteBatch) error {
+			calls++
+			cancel()
+			return nil
+		}, config, readAt)
+		s.ErrorIs(err, context.Canceled)
+		s.Equal(1, calls)
+		s.Equal([]string{first}, opened)
+	})
+
+	s.Run("skips zero-entry manifest files without opening them", func() {
 		data, err := collect(ctx, []*datapb.CompactionSegmentBinlogs{empty, {}}, config, download)
 		s.Require().NoError(err)
 		s.Zero(data.RowCount)

@@ -101,7 +101,11 @@ func newEventReader(datatype schemapb.DataType, buffer *bytes.Buffer, nullable b
 		return nil, err
 	}
 
-	next := int(reader.EventLength - reader.GetMemoryUsageInBytes() - reader.GetEventDataFixPartSize())
+	headerSize := reader.GetMemoryUsageInBytes() + reader.GetEventDataFixPartSize()
+	if reader.EventLength < headerSize || int(reader.EventLength-headerSize) > buffer.Len() {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid binlog event length %d", reader.EventLength)
+	}
+	next := int(reader.EventLength - headerSize)
 	payloadBuffer := buffer.Next(next)
 	payloadReader, err := NewPayloadReader(datatype, payloadBuffer, nullable)
 	if err != nil {
