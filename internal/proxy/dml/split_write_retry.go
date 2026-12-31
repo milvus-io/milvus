@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -111,6 +112,26 @@ func isSplitRefusal(err error) bool {
 // via SDK schema-cache invalidation retry on ErrCollectionSchemaMismatch).
 func triggersAutomaticClientReplay(err error) bool {
 	return merr.IsRetryableErr(err) || errors.Is(err, merr.ErrCollectionSchemaMismatch)
+}
+
+// shouldProjectPartialCommitOutcomeUnknown reports whether an error returned
+// after at least one sibling shard already committed should be projected to
+// ErrServiceWriteOutcomeUnknown on non-idempotent Insert/Upsert writes.
+// Replay-triggering errors and unrecoverable per-shard rejections (including
+// permanent WAL-boundary KMS/cipher failures) become
+// ErrServiceWriteOutcomeUnknown, while an already-projected
+// ErrServiceWriteOutcomeUnknown, InputErrors (e.g. ErrDuplicatePrimaryKey,
+// ErrParameterInvalid), and other non-unrecoverable streaming codes pass
+// through untouched.
+func shouldProjectPartialCommitOutcomeUnknown(err error) bool {
+	if err == nil || errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+		return false
+	}
+	if triggersAutomaticClientReplay(err) || message.IsKmsKeyInvalidError(err) {
+		return true
+	}
+	se := status.AsStreamingError(err)
+	return se != nil && se.Code == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE
 }
 
 func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName string, collID int64, colInfo *collectionInfo) (*collectionInfo, *schemaInfo, error) {

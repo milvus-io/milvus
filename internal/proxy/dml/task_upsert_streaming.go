@@ -89,7 +89,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context) erro
 				if ut.req.GetWriteCondition() != nil {
 					return conditionalExecutionError(err)
 				}
-				if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+				if len(ut.partialState.written) > 0 && shouldProjectPartialCommitOutcomeUnknown(err) {
 					mlog.Warn(ctx, "partial upsert retry preparation failed after earlier shards committed",
 						mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 					return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert retry preparation failed after partial shard commit")
@@ -109,7 +109,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context) erro
 			if ut.req.GetWriteCondition() != nil && ut.partialState.appendAttempted {
 				return conditionalExecutionError(err)
 			}
-			if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+			if len(ut.partialState.written) > 0 && shouldProjectPartialCommitOutcomeUnknown(err) {
 				mlog.Warn(ctx, "partial upsert failed after earlier shards committed",
 					mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert failed after partial shard commit")
@@ -191,7 +191,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, allowCASRetry boo
 	committedAny := false
 	var maxTimeTick uint64
 	projectFullUpsertPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
-		if ut.partialState == nil && (committedAny || sameRoundCommitted) && triggersAutomaticClientReplay(err) {
+		if ut.partialState == nil && (committedAny || sameRoundCommitted) && shouldProjectPartialCommitOutcomeUnknown(err) {
 			logger.Warn(ctx, msg, mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
 		}

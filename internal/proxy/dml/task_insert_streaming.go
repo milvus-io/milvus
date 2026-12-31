@@ -42,7 +42,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	routeRetry := newSplitRouteRetry(it.routeUpdateTS)
 	var committedResps types.AppendResponses
 	projectPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
-		if (len(committedResps.Responses) > 0 || sameRoundCommitted) && !it.idempotencyEnabled && triggersAutomaticClientReplay(err) {
+		if (len(committedResps.Responses) > 0 || sameRoundCommitted) && !it.idempotencyEnabled && shouldProjectPartialCommitOutcomeUnknown(err) {
 			mlog.Warn(ctx, msg, mlog.FieldCollectionID(collID), mlog.Err(err))
 			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
 		}

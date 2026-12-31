@@ -371,6 +371,26 @@ func TestProxyInsertCipherErrorRetriabilityEndToEnd(t *testing.T) {
 			wantRetriable:      false,
 			wantKmsInvalid:     true,
 		},
+		{
+			name:               "multi_shard_partial_commit_revoked_kms_no_idempotency_outcome_unknown",
+			vChannels:          []string{"p0_100v0", "p1_100v1"},
+			failVChannel:       "p1_100v1",
+			idempotencyEnabled: false,
+			kmsErr:             errors.Wrap(message.ErrKmsKeyInvalid, "revoked"),
+			walBoundaryErr:     status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: revoked"),
+			wantRetriable:      false,
+			wantCodeErr:        merr.ErrServiceWriteOutcomeUnknown,
+		},
+		{
+			name:               "multi_shard_partial_commit_revoked_kms_with_idempotency_preserves_kms_error",
+			vChannels:          []string{"p0_100v0", "p1_100v1"},
+			failVChannel:       "p1_100v1",
+			idempotencyEnabled: true,
+			kmsErr:             errors.Wrap(message.ErrKmsKeyInvalid, "revoked"),
+			walBoundaryErr:     status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: revoked"),
+			wantRetriable:      false,
+			wantKmsInvalid:     true,
+		},
 	}
 
 	for _, path := range paths {
