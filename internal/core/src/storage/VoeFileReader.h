@@ -60,6 +60,11 @@ class VoeFileReader {
     const IndexEntryDirectory&
     Directory() const&& = delete;
 
+    bool
+    IsAsync() const {
+        return async_;
+    }
+
     size_t
     MemoryUsage() const;
 

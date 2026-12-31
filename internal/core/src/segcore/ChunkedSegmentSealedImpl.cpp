@@ -1391,6 +1391,7 @@ ChunkedSegmentSealedImpl::StagedStateCommitter::BindColumnLocked(
             "field {} column already exists",
             id.get());
         runtime_->ReleaseColumnMemory(id);
+        runtime_->voe_columns.erase(id);
         runtime_->fields.insert_or_assign(id, column);
         return true;
     }
@@ -1984,6 +1985,13 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
         auto column = get_column(state_->runtime, field_id);
         auto view = ColumnSkipMetrics(column);
         return {std::move(column), std::move(view)};
+    }
+
+    const VoeColumn*
+    GetVoeColumn(FieldId field_id) const override {
+        const auto& columns = state_->runtime->voe_columns;
+        auto it = columns.find(field_id);
+        return it == columns.end() ? nullptr : it->second.get();
     }
 
     // Hot-loop column accessor: borrowed pointer straight out of the frozen
@@ -5040,6 +5048,7 @@ ChunkedSegmentSealedImpl::DropFieldData(
         target.ReleaseColumnMemory(field_id);
         target.fields.erase(it);
     }
+    target.voe_columns.erase(field_id);
     target.geometry_caches.erase(field_id);
     target.struct_element_offsets_map.erase(field_id);
     std::unordered_set<std::string> active_structs;
@@ -10534,6 +10543,12 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                            diff.binlog_policies);
     }
 
+    auto* staged = committer.runtime();
+    VoeColumn::Bind(op_ctx,
+                    segment_load_info,
+                    *schema_snapshot,
+                    staged->fields,
+                    staged->voe_columns);
     if (!diff.struct_offsets_to_build.empty()) {
         std::unordered_set<FieldId> excluded_fields(
             diff.fields_to_fill_default.begin(),
