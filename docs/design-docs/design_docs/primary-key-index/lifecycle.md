@@ -42,7 +42,7 @@ live rows.
     and physically purges matching keys during bottommost compaction before
     retiring the marker (see [DropPartition cleanup](#droppartition-cleanup)).
   - Collection TTL (`collection.ttl.seconds > 0` or a `TIMESTAMPTZ` `ttl_field`)
-    encodes per-row expirations in `17`-byte `0x02` entries, filters expired
+    encodes per-row expirations in `17`-byte `0x03` entries, filters expired
     keys conservatively against the observed WAL clock in `Decider`, and
     physically purges expired keys during compaction (see
     [Native TTL expiration](#native-ttl-expiration)). While a live
@@ -293,8 +293,9 @@ are supported natively without mutating the primary key index DDL flow:
   and RootCoord reject any `AlterCollection` that changes the effective TTL and
   any `DropField` targeting the active `ttl_field` while a live `KV(unique=true)`
   index exists.
-- **Encoding**: Keys with a finite expiration are stored as `17`-byte `0x02`
-  entries (`[0x02][PartitionID][ExpireAtUs]`, UTC microseconds). Keys without
+- **Encoding**: Keys with a finite expiration are stored as `17`-byte `0x03`
+  entries (`[0x03][PartitionID][ExpireAtUs]`, `flagLive | flagExpireAt`, UTC
+  microseconds). Keys without
   expiration (including `NULL` `ttl_field` values) remain `9`-byte `0x01`
   entries (`[0x01][PartitionID]`). For `collection.ttl.seconds`, `ExpireAtUs` is
   derived deterministically from the message's WAL `TimeTick`
@@ -316,10 +317,10 @@ are supported natively without mutating the primary key index DDL flow:
   after `makePlan` as `min(physical_ms(manifest.checkpoint_time_tick), physical_ms(nowTSO)) * 1000 - 7d`
   (returning `0` to disable TTL purge when the timestamp is zero/non-positive or
   `<= 7d`; never falling back to local wall clock). DataNode's `ttlPurgeOperator`
-  rewrites expired `0x02` entries whose `ExpireAtUs <= expire_before_us` to
+  rewrites expired `0x03` entries whose `ExpireAtUs <= expire_before_us` to
   `0x00` tombstones (dropped outright on bottommost compaction), while leaving
   `9`-byte `0x01` entries (including `NULL` `ttl_field`) untouched.
-  - **7-day grace contract**: Retaining expired `0x02` entries in the primary
+  - **7-day grace contract**: Retaining expired `0x03` entries in the primary
     key index for 7 days past expiry guarantees that re-inserts (`Insert`
     upgraded to `Upsert V2`), `Upsert`, and `Delete` continue emitting
     `AllPartitions` companion deletes across non-iterator `BeginTs`/`ReadTimestamp`

@@ -26,51 +26,38 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
-// CurrentVersion is the codec format version recorded in Manifest.codec_version
-// for newly created and flushed manifests.
+// Byte 0 of a stored value is a 1-byte flags bitmask selecting the fixed-order
+// optional fixed-width fields that follow:
 //
-// Version 1 encodes:
-//   - valueKindTombstone  (0x00): [0x00] (1 byte)
-//   - valueKindPKEntry    (0x01): [0x01][PartitionID 8B BE] (9 bytes)
-//   - valueKindPKEntryTTL (0x02): [0x02][PartitionID 8B BE][ExpireAtUs 8B BE] (17 bytes)
+//	| flags | bits                  | layout                                      | meaning                                           |
+//	|-------|-----------------------|---------------------------------------------|---------------------------------------------------|
+//	| 0x00  | tombstone             | [0x00]                                      | PK is deleted                                     |
+//	| 0x01  | flagLive              | [0x01][PartitionID 8B BE]                   | PK's live row without TTL (or ttl_field IS NULL)  |
+//	| 0x03  | flagLive|flagExpireAt | [0x03][PartitionID 8B BE][ExpireAtUs 8B BE] | PK's live row with active UTC microsecond expiry  |
 //
-// Version 0 (proto3 default / unspecified) is accepted as version 1 when
-// reading pre-versioning manifests.
-const CurrentVersion uint32 = 1
-
-// IsSupportedVersion reports whether a Manifest.codec_version value can be
-// decoded by this binary. Version 0 (unspecified/legacy) is accepted as v1.
-func IsSupportedVersion(v uint32) bool {
-	return v <= CurrentVersion
-}
-
-// valueKind is the first byte of a stored value and selects its layout:
-//
-//	| kind | name                | layout                                      | meaning                                           |
-//	|------|---------------------|---------------------------------------------|---------------------------------------------------|
-//	| 0x00 | valueKindTombstone  | [0x00]                                      | PK is deleted                                     |
-//	| 0x01 | valueKindPKEntry    | [0x01][PartitionID 8B BE]                   | PK's live row without TTL (or ttl_field IS NULL)  |
-//	| 0x02 | valueKindPKEntryTTL | [0x02][PartitionID 8B BE][ExpireAtUs 8B BE] | PK's live row with active UTC microsecond expiry  |
+// Bit 7 (0x80) is reserved for a future continuation/extension byte. Unknown
+// bits or a missing flagLive bit on non-tombstone values are rejected as
+// pkindex.ErrCorrupted.
 //
 // These layouts are hand-encoded, not protobuf, because they sit on the probe
 // path; value_test.go pins their exact bytes. PartitionID sits at b[1:9] in
-// both 0x01 and 0x02, with zero heap allocation and zero protobuf decoding.
+// every live entry, with zero heap allocation and zero protobuf decoding.
 //
-// Deletes are stored as valueKindTombstone values rather than as engine-native
+// Deletes are stored as 0x00 tombstone values rather than as engine-native
 // tombstones, so that a recent delete in the generation layer masks an older
 // entry in the read-only baseline layer, and survives a memtable flush into
 // an SST. Bottommost merge (LWW) physically drops tombstoned keys.
-type valueKind byte
-
 const (
-	valueKindTombstone  valueKind = 0x00
-	valueKindPKEntry    valueKind = 0x01
-	valueKindPKEntryTTL valueKind = 0x02
+	tombstoneByte byte = 0x00
+	flagLive      byte = 0x01
+	flagExpireAt  byte = 0x02
+	// Bit 7 (0x80) is reserved for future flag continuation/extension.
+	knownFlags = flagLive | flagExpireAt
 )
 
-// Encoded byte sizes of live PK value kinds:
-//   - valueKindPKEntry    (0x01): 1B kind + 8B big-endian PartitionID = 9 bytes
-//   - valueKindPKEntryTTL (0x02): 1B kind + 8B big-endian PartitionID + 8B big-endian ExpireAtUs = 17 bytes
+// Encoded byte sizes of live PK value layouts:
+//   - 0x01 (flagLive):              1B flags + 8B big-endian PartitionID = 9 bytes
+//   - 0x03 (flagLive|flagExpireAt): 1B flags + 8B big-endian PartitionID + 8B big-endian ExpireAtUs = 17 bytes
 const (
 	pkEntrySize    = 1 + 8
 	pkEntryTTLSize = 1 + 8 + 8
@@ -80,7 +67,7 @@ const (
 // the live row for that PK, plus an optional UTC microsecond expiration time.
 type PKEntry struct {
 	PartitionID int64
-	HasExpireAt bool  // false -> 9B 0x01; true -> 17B 0x02
+	HasExpireAt bool  // false -> 9B flags=0x01; true -> 17B flags=0x03
 	ExpireAtUs  int64 // UTC microseconds; full int64 range valid when HasExpireAt is true
 }
 
@@ -113,17 +100,18 @@ func ExpireAtUsFromTimeTick(tt uint64, ttlSeconds int64) int64 {
 	return physUs + ttlSeconds*1_000_000
 }
 
-// EncodePKEntry encodes a PKEntry as either a 9-byte valueKindPKEntry (0x01)
-// when !e.HasExpireAt or a 17-byte valueKindPKEntryTTL (0x02) when e.HasExpireAt.
+// EncodePKEntry encodes a PKEntry as either a 9-byte entry (flags=0x01) when
+// !e.HasExpireAt or a 17-byte entry (flags=0x03 = flagLive|flagExpireAt) when
+// e.HasExpireAt.
 func EncodePKEntry(e PKEntry) []byte {
 	if !e.HasExpireAt {
 		b := make([]byte, pkEntrySize)
-		b[0] = byte(valueKindPKEntry)
+		b[0] = flagLive
 		binary.BigEndian.PutUint64(b[1:9], uint64(e.PartitionID))
 		return b
 	}
 	b := make([]byte, pkEntryTTLSize)
-	b[0] = byte(valueKindPKEntryTTL)
+	b[0] = flagLive | flagExpireAt
 	binary.BigEndian.PutUint64(b[1:9], uint64(e.PartitionID))
 	binary.BigEndian.PutUint64(b[9:17], uint64(e.ExpireAtUs))
 	return b
@@ -131,49 +119,56 @@ func EncodePKEntry(e PKEntry) []byte {
 
 // EncodeTombstone returns the value marking a deleted PK.
 func EncodeTombstone() []byte {
-	return []byte{byte(valueKindTombstone)}
+	return []byte{tombstoneByte}
 }
 
 // IsTombstone reports whether a stored value is the delete marker.
 func IsTombstone(b []byte) bool {
-	return len(b) == 1 && valueKind(b[0]) == valueKindTombstone
+	return len(b) == 1 && b[0] == tombstoneByte
 }
 
-// DecodePKEntry decodes a value produced by EncodePKEntry (0x01 or 0x02).
+// DecodePKEntry decodes a live value produced by EncodePKEntry (flags 0x01 or 0x03).
 func DecodePKEntry(b []byte) (PKEntry, error) {
 	if len(b) == 0 {
 		return PKEntry{}, errors.Mark(
 			errors.New("invalid pk entry: empty value"),
 			pkindex.ErrCorrupted)
 	}
-	switch valueKind(b[0]) {
-	case valueKindPKEntry:
-		if len(b) != pkEntrySize {
-			return PKEntry{}, errors.Mark(
-				errors.Newf("invalid pk entry length %d, want %d", len(b), pkEntrySize),
-				pkindex.ErrCorrupted)
-		}
-		return PKEntry{
-			PartitionID: int64(binary.BigEndian.Uint64(b[1:9])),
-		}, nil
-	case valueKindPKEntryTTL:
-		if len(b) != pkEntryTTLSize {
-			return PKEntry{}, errors.Mark(
-				errors.Newf("invalid ttl pk entry length %d, want %d", len(b), pkEntryTTLSize),
-				pkindex.ErrCorrupted)
-		}
-		return PKEntry{
-			PartitionID: int64(binary.BigEndian.Uint64(b[1:9])),
-			HasExpireAt: true,
-			ExpireAtUs:  int64(binary.BigEndian.Uint64(b[9:17])),
-		}, nil
-	case valueKindTombstone:
+	flags := b[0]
+	if flags == tombstoneByte {
 		return PKEntry{}, errors.Mark(
 			errors.New("tombstone is not a PKEntry"),
 			pkindex.ErrCorrupted)
-	default:
+	}
+	if flags&flagLive == 0 || flags&^knownFlags != 0 {
 		return PKEntry{}, errors.Mark(
-			errors.Newf("unknown pk value kind %d", b[0]),
+			errors.Newf("invalid pk value flags 0x%02x", flags),
 			pkindex.ErrCorrupted)
 	}
+	off := 1
+	if len(b)-off < 8 {
+		return PKEntry{}, errors.Mark(
+			errors.Newf("truncated pk entry partition_id: len=%d", len(b)),
+			pkindex.ErrCorrupted)
+	}
+	entry := PKEntry{
+		PartitionID: int64(binary.BigEndian.Uint64(b[off : off+8])),
+	}
+	off += 8
+	if flags&flagExpireAt != 0 {
+		if len(b)-off < 8 {
+			return PKEntry{}, errors.Mark(
+				errors.Newf("truncated pk entry expire_at: len=%d", len(b)),
+				pkindex.ErrCorrupted)
+		}
+		entry.HasExpireAt = true
+		entry.ExpireAtUs = int64(binary.BigEndian.Uint64(b[off : off+8]))
+		off += 8
+	}
+	if off != len(b) {
+		return PKEntry{}, errors.Mark(
+			errors.Newf("invalid pk entry length %d, want %d for flags 0x%02x", len(b), off, flags),
+			pkindex.ErrCorrupted)
+	}
+	return entry, nil
 }

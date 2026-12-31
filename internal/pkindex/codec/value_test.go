@@ -116,45 +116,56 @@ func TestTombstone(t *testing.T) {
 }
 
 func TestDecodePKEntryInvalid(t *testing.T) {
-	// empty, short, and over-long 0x01 and 0x02 buffers
+	// Empty, truncated, and oversized 0x01 (flagLive) and 0x03 (flagLive|flagExpireAt) buffers.
 	short8 := make([]byte, 8)
-	short8[0] = byte(valueKindPKEntry)
+	short8[0] = flagLive
 	long10 := make([]byte, 10)
-	long10[0] = byte(valueKindPKEntry)
+	long10[0] = flagLive
 	legacy17 := make([]byte, 17)
-	legacy17[0] = byte(valueKindPKEntry)
+	legacy17[0] = flagLive
 
 	ttlShort9 := make([]byte, 9)
-	ttlShort9[0] = byte(valueKindPKEntryTTL)
+	ttlShort9[0] = flagLive | flagExpireAt
 	ttlShort16 := make([]byte, 16)
-	ttlShort16[0] = byte(valueKindPKEntryTTL)
+	ttlShort16[0] = flagLive | flagExpireAt
 	ttlLong18 := make([]byte, 18)
-	ttlLong18[0] = byte(valueKindPKEntryTTL)
+	ttlLong18[0] = flagLive | flagExpireAt
 
-	for _, b := range [][]byte{nil, {}, {byte(valueKindPKEntry)}, short8, long10, legacy17, ttlShort9, ttlShort16, ttlLong18} {
+	for _, b := range [][]byte{
+		nil, {}, {flagLive}, {flagLive | flagExpireAt},
+		short8, long10, legacy17,
+		ttlShort9, ttlShort16, ttlLong18,
+	} {
 		_, err := DecodePKEntry(b)
 		assert.Error(t, err)
 		assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
 	}
-	// tombstone and unknown/reserved kinds
-	for _, kind := range []byte{0x00, 0x03, 0x7f} {
-		bad := EncodePKEntry(PKEntry{PartitionID: 2})
-		bad[0] = kind
-		_, err := DecodePKEntry(bad)
-		assert.Error(t, err)
-		assert.True(t, errors.Is(err, pkindex.ErrCorrupted))
+
+	// Tombstone (0x00), missing flagLive (0x02), and unknown/reserved bits (0x04, 0x05, 0x07, 0x81, 0x83, 0xff)
+	// must all be rejected across both 9-byte and 17-byte payload sizes.
+	for _, flags := range []byte{0x00, 0x02, 0x04, 0x05, 0x07, 0x7f, 0x80, 0x81, 0x83, 0xff} {
+		for _, base := range [][]byte{
+			EncodePKEntry(PKEntry{PartitionID: 2}),
+			EncodePKEntry(PKEntry{PartitionID: 2, HasExpireAt: true, ExpireAtUs: 100}),
+		} {
+			bad := append([]byte(nil), base...)
+			bad[0] = flags
+			_, err := DecodePKEntry(bad)
+			assert.Error(t, err, "flags=0x%02x len=%d", flags, len(bad))
+			assert.True(t, errors.Is(err, pkindex.ErrCorrupted), "flags=0x%02x len=%d", flags, len(bad))
+		}
 	}
 }
 
-// The kind byte and the fixed part are the on-disk format; pinning them keeps
-// a later kind from silently shifting PartitionID or ExpireAtUs.
+// The flags byte and fixed-order optional fields are the on-disk format; pinning
+// them keeps a later flag from silently shifting PartitionID or ExpireAtUs.
 func TestValueGoldenBytes(t *testing.T) {
 	assert.Equal(t, "00", hex.EncodeToString(EncodeTombstone()))
 	assert.Equal(t, "011112131415161718",
 		hex.EncodeToString(EncodePKEntry(PKEntry{
 			PartitionID: 0x1112131415161718,
 		})))
-	assert.Equal(t, "0211121314151617180102030405060708",
+	assert.Equal(t, "0311121314151617180102030405060708",
 		hex.EncodeToString(EncodePKEntry(PKEntry{
 			PartitionID: 0x1112131415161718,
 			HasExpireAt: true,

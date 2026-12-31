@@ -56,8 +56,7 @@ message Manifest {
   repeated SSTRef ssts = 6;        // newest first
   string sst_base_path = 7;        // object key prefix of the SST files
   int64 index_id = 8;              // ID of the primary key index
-  uint32 codec_version = 9;        // key/value codec format version (1; 0 accepted as v1)
-  repeated DroppedPartition dropped_partitions = 10; // active DropPartition markers, sorted by partition_id
+  repeated DroppedPartition dropped_partitions = 9; // active DropPartition markers, sorted by partition_id
 }
 
 message DroppedPartition {

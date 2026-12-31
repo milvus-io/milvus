@@ -117,6 +117,11 @@ func TestSafeExpireBeforeUs(t *testing.T) {
 }
 
 func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) {
+	newInspectorWithTS := func(committer *fakeCommitter, sched *task.MockGlobalScheduler, allocTS TimestampAllocator) *Inspector {
+		cfg := testConfig()
+		return New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, allocTS, committer, sched)
+	}
+
 	t.Run("idle manifest does not burn TSO RPC", func(t *testing.T) {
 		idle := &pkindexpb.Manifest{
 			CollectionId: 1, IndexId: 2, Vchannel: "v", Version: 1, SstBasePath: "base",
@@ -125,9 +130,8 @@ func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) 
 		}
 		committer := &fakeCommitter{current: idle}
 		sched := task.NewMockGlobalScheduler(t)
-		insp := newTestInspector(t, testConfig(), committer, sched)
 		var tsCalls atomic.Int32
-		insp.SetTimestampAllocator(func(context.Context) (uint64, error) {
+		insp := newInspectorWithTS(committer, sched, func(context.Context) (uint64, error) {
 			tsCalls.Add(1)
 			return tsoutil.ComposeTS(12_000, 0), nil
 		})
@@ -142,9 +146,8 @@ func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) 
 		m.CheckpointTimeTick = tsoutil.ComposeTS(baseMs, 0)
 		committer := &fakeCommitter{current: m}
 		sched := task.NewMockGlobalScheduler(t)
-		insp := newTestInspector(t, testConfig(), committer, sched)
 		var tsCalls atomic.Int32
-		insp.SetTimestampAllocator(func(context.Context) (uint64, error) {
+		insp := newInspectorWithTS(committer, sched, func(context.Context) (uint64, error) {
 			tsCalls.Add(1)
 			return tsoutil.ComposeTS(baseMs-1_000, 0), nil
 		})
@@ -162,8 +165,7 @@ func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) 
 		m.CheckpointTimeTick = tsoutil.ComposeTS(10_000, 0)
 		committer := &fakeCommitter{current: m}
 		sched := task.NewMockGlobalScheduler(t)
-		insp := newTestInspector(t, testConfig(), committer, sched)
-		insp.SetTimestampAllocator(func(context.Context) (uint64, error) {
+		insp := newInspectorWithTS(committer, sched, func(context.Context) (uint64, error) {
 			return tsoutil.ComposeTS(9_000, 0), nil
 		})
 		var enqueued *Task
@@ -179,8 +181,7 @@ func TestInspectorAllocTSCalledOnlyAfterMakePlanAndHandlesFailure(t *testing.T) 
 		m.CheckpointTimeTick = tsoutil.ComposeTS(10_000, 0)
 		committer := &fakeCommitter{current: m}
 		sched := task.NewMockGlobalScheduler(t)
-		insp := newTestInspector(t, testConfig(), committer, sched)
-		insp.SetTimestampAllocator(func(context.Context) (uint64, error) {
+		insp := newInspectorWithTS(committer, sched, func(context.Context) (uint64, error) {
 			return 0, errors.New("tso unavailable")
 		})
 		insp.ManifestChanged(context.Background(), m)

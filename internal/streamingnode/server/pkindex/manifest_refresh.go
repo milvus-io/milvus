@@ -23,7 +23,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -415,12 +414,6 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 
 	if idxCtx.Err() != nil {
 		return idx.ctx.Err() == nil
-	}
-	if !codec.IsSupportedVersion(m.CodecVersion) {
-		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-		idx.logger.Warn(idxCtx, "periodic primary key index manifest has unsupported codec version, skipping refresh",
-			mlog.Uint32("codecVersion", m.CodecVersion), mlog.Uint32("maxSupported", codec.CurrentVersion))
-		return false
 	}
 
 	if err := idx.sstStore.installIfNewer(idxCtx, idx.eng, m, nil, installGuard{

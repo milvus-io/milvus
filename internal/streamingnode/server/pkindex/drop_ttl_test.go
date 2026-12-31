@@ -203,7 +203,6 @@ func TestDropPartitionIdleFlushAndDualWatermarkRetirement(t *testing.T) {
 			Version:            3,
 			SSTBasePath:        v1.SSTBasePath,
 			CheckpointTimeTick: 20,
-			CodecVersion:       codec.CurrentVersion,
 			SSTs:               nil,
 			DroppedPartitions:  nil,
 		}
@@ -222,7 +221,6 @@ func TestDropPartitionIdleFlushAndDualWatermarkRetirement(t *testing.T) {
 			Version:            2,
 			SSTBasePath:        v1.SSTBasePath,
 			CheckpointTimeTick: 20,
-			CodecVersion:       codec.CurrentVersion,
 			SSTs:               v1.SSTs,
 			DroppedPartitions:  []DroppedPartition{{PartitionID: 10, DropTimeTick: 20}},
 		}
@@ -258,7 +256,6 @@ func TestDropPartitionIdleFlushAndDualWatermarkRetirement(t *testing.T) {
 			Version:            3,
 			SSTBasePath:        v1.SSTBasePath,
 			CheckpointTimeTick: 20,
-			CodecVersion:       codec.CurrentVersion,
 		}
 		require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, v3, nil, installGuard{}))
 
@@ -323,7 +320,6 @@ func TestColdRecoverySeedsDroppedAndClock(t *testing.T) {
 		Version:            1,
 		SSTBasePath:        idx.sstStore.sstBasePath,
 		CheckpointTimeTick: cpTT,
-		CodecVersion:       codec.CurrentVersion,
 		DroppedPartitions:  []DroppedPartition{{PartitionID: 10, DropTimeTick: tsoutil.ComposeTS(15_000, 0)}},
 	})
 	idx.MarkReady(ctx)

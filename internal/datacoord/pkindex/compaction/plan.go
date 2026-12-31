@@ -100,7 +100,7 @@ func collectDroppedPartitionIDs(dps []*pkindexpb.DroppedPartition) []int64 {
 
 // defaultTTLPurgeGrace is the conservative grace period subtracted from
 // min(checkpointTT, currentTSO) before DataNode compaction physically purges
-// expired 17-byte 0x02 TTL entries. A 7-day retention window keeps expired keys
+// expired 17-byte 0x03 TTL entries. A 7-day retention window keeps expired keys
 // in the index across non-iterator BeginTs/ReadTimestamp read windows, Bounded
 // staleness, cross-cluster clock skew, and CDC replication lag (including
 // SwitchOver, assuming CDC lag remains below 7 days), so Insert/Upsert/Delete

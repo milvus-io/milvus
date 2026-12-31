@@ -32,7 +32,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
-	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -99,9 +98,6 @@ var (
 	// SST ID that is not above the reclaimed SST ID of the pointer: garbage
 	// collection may have deleted that SST. The edit did not take effect.
 	ErrSSTReclaimed = errors.New("sst ID is not above the reclaimed sst ID")
-	// ErrUnsupportedCodecVersion reports a manifest whose codec_version is
-	// newer than this binary supports.
-	ErrUnsupportedCodecVersion = errors.New("unsupported primary key index codec version")
 )
 
 var marshal = proto.MarshalOptions{Deterministic: true}
@@ -660,12 +656,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 			IndexId:      req.GetIndexId(),
 			Vchannel:     req.GetVchannel(),
 			SstBasePath:  sstBasePath,
-			CodecVersion: codec.CurrentVersion,
 		}
-	}
-	if !codec.IsSupportedVersion(base.GetCodecVersion()) {
-		return nil, errors.Wrapf(ErrUnsupportedCodecVersion, "vchannel %s: manifest codec version %d (max supported %d)",
-			base.GetVchannel(), base.GetCodecVersion(), codec.CurrentVersion)
 	}
 	if req.GetCheckpointTimeTick() <= base.GetCheckpointTimeTick() {
 		if req.GetPchannelTerm() != base.GetLastFlushTerm() {
@@ -689,9 +680,6 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	next := nextVersion(base)
 	next.LastFlushTerm = req.GetPchannelTerm()
 	next.CheckpointTimeTick = req.GetCheckpointTimeTick()
-	if next.CodecVersion == 0 {
-		next.CodecVersion = codec.CurrentVersion
-	}
 	added := cloneSSTs(req.GetAddSsts())
 	for _, s := range added {
 		s.SortedRunId = 0 // a flush always creates L0 tables
@@ -723,10 +711,6 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 func applyCompaction(cur *pkindexpb.Manifest, c Compaction) (*pkindexpb.Manifest, error) {
 	if cur == nil {
 		return nil, ErrNoManifest
-	}
-	if !codec.IsSupportedVersion(cur.GetCodecVersion()) {
-		return nil, errors.Wrapf(ErrUnsupportedCodecVersion, "vchannel %s: manifest codec version %d (max supported %d)",
-			cur.GetVchannel(), cur.GetCodecVersion(), codec.CurrentVersion)
 	}
 	list := cur.GetSsts()
 	if isAppliedCompaction(cur, c) {

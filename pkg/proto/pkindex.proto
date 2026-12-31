@@ -43,17 +43,11 @@ message Manifest {
   string sst_base_path = 7;
   // The ID of the primary key index.
   int64 index_id = 8;
-  // Format version of the key/value encoding stored in the SSTs of this
-  // manifest. 0 means legacy/unspecified (treated as v1 when reading
-  // pre-versioning manifests). Newly created and flushed manifests set
-  // codec_version = 1 (valueKindPKEntry = [0x01][PartitionID 8B BE],
-  // valueKindPKEntryTTL = [0x02][PartitionID 8B BE][ExpireAtUs 8B BE]).
-  uint32 codec_version = 9;
   // DropPartition markers observed by this vchannel whose entries have not
   // yet been purged from all committed SSTs by a full compaction.
   // Deduplicated by partition_id (keeping max drop_time_tick) and sorted
   // ascending by partition_id for deterministic marshaling.
-  repeated DroppedPartition dropped_partitions = 10;
+  repeated DroppedPartition dropped_partitions = 9;
 }
 
 // DroppedPartition records a DropPartition message observed by a vchannel's

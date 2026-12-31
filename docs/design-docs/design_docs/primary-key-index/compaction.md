@@ -418,7 +418,7 @@ message CompactionResult {
      `dropped_partition_ids` to a `0x00` tombstone.
    - `ttlPurgeOperator` (when `expire_before_us > 0`): decodes each
      non-tombstone `PKEntry` and rewrites entries with `IsExpired(expire_before_us)`
-     (17-byte `0x02` entries whose `ExpireAtUs <= expire_before_us`) to a `0x00`
+     (17-byte `0x03` entries whose `ExpireAtUs <= expire_before_us`) to a `0x00`
      tombstone. Non-TTL 9-byte `0x01` entries (including `ttl_field IS NULL`)
      pass through untouched.
    On non-bottommost compaction (`drop_tombstones = false`), `emit` preserves

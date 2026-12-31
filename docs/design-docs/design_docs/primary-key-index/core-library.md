@@ -73,18 +73,21 @@ primary key field of a fixed type.
 Order preservation is what lets an SST's min/max key prune point lookups
 without decoding.
 
-A value starts with a kind byte that selects its layout under `codec_version = 1`:
+Byte 0 of a value is a 1-byte `flags` bitmask selecting the fixed-order optional
+fixed-width fields that follow (`bit7 = 0x80` is reserved for future
+continuation/extension; unknown bits or a missing `flagLive` bit on non-tombstone
+values are rejected as corrupted):
 
-- `0x00` (`valueKindTombstone`, 1 byte): `[0x00]` — PK is deleted.
-- `0x01` (`valueKindPKEntry`, 9 bytes): `[0x01][PartitionID 8B BE]` — live row
+- `0x00` (tombstone, 1 byte): `[0x00]` — PK is deleted.
+- `0x01` (`flagLive`, 9 bytes): `[0x01][PartitionID 8B BE]` — live row
   with no expiration (all non-TTL collections, and rows where `ttl_field IS NULL`).
-- `0x02` (`valueKindPKEntryTTL`, 17 bytes): `[0x02][PartitionID 8B BE][ExpireAtUs 8B BE]` —
+- `0x03` (`flagLive | flagExpireAt`, 17 bytes): `[0x03][PartitionID 8B BE][ExpireAtUs 8B BE]` —
   live row with an active UTC microsecond expiration timestamp (`int64`, full
   signed 64-bit range valid including `<= 0`).
 
-`PartitionID` sits at `b[1:9]` in both `0x01` and `0x02`, so hot-path lookups
-decode fixed big-endian fields with zero protobuf overhead and zero heap
-allocations. All three value kinds are hand-encoded; golden tests in
+`PartitionID` sits at `b[1:9]` in every live entry (`0x01` and `0x03`), so
+hot-path lookups decode fixed big-endian fields with zero protobuf overhead and
+zero heap allocations. All value layouts are hand-encoded; golden tests in
 `internal/pkindex/codec/value_test.go` pin their exact bytes.
 
 `PKEntry.IsExpired(nowUs)` reports `HasExpireAt && nowUs >= ExpireAtUs`,

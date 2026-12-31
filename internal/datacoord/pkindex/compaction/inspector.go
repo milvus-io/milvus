@@ -65,10 +65,10 @@ type Inspector struct {
 }
 
 // New returns an inspector that is not running. Call Start.
-func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
+func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, allocTS TimestampAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
 	loopCtx, cancel := context.WithCancel(ctx)
 	return &Inspector{
-		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched,
+		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, allocTS: allocTS, committer: committer, sched: sched,
 		summaries: map[manifest.Target]*summary{},
 		dirty:     map[manifest.Target]struct{}{},
 		cooldown:  map[manifest.Target]time.Time{},
@@ -77,10 +77,6 @@ func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, commi
 }
 
 func (i *Inspector) config() Config { return i.loadConfig().normalized() }
-
-// SetTimestampAllocator configures the TSO allocator used to compute safe
-// expire_before_us watermarks for compaction plans. Call before Start.
-func (i *Inspector) SetTimestampAllocator(allocTS TimestampAllocator) { i.allocTS = allocTS }
 
 // Start runs one inspection every inspectInterval until Close.
 func (i *Inspector) Start() {

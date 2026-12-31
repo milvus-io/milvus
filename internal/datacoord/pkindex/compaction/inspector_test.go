@@ -48,7 +48,7 @@ func fourL0() *pkindexpb.Manifest {
 
 func newTestInspector(t *testing.T, cfg Config, committer *fakeCommitter, sched *task.MockGlobalScheduler) *Inspector {
 	t.Helper()
-	return New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, committer, sched)
+	return New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, nil, committer, sched)
 }
 
 func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
@@ -262,7 +262,7 @@ func TestInspectorRefreshesManagerBehindObservedManifest(t *testing.T) {
 	require.NoError(t, err)
 	sched := task.NewMockGlobalScheduler(t)
 	cfg := testConfig()
-	insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched)
+	insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, nil, mgr, sched)
 	var planned *Task
 	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
 	insp.ManifestChanged(ctx, newer)
@@ -333,7 +333,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 				}
 				sched := task.NewMockGlobalScheduler(t)
 				cfg := testConfig()
-				insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched)
+				insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, nil, mgr, sched)
 				now := time.Now()
 				insp.observe(manifests[0], now)
 				insp.observe(manifests[1], now.Add(time.Second)) // same score, first channel runs first
@@ -397,7 +397,7 @@ func TestInspectorLaunchFailures(t *testing.T) {
 	})
 	t.Run("alloc fails", func(t *testing.T) {
 		committer := &fakeCommitter{current: fourL0()}
-		insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{err: errors.New("alloc")}).AllocN, committer, task.NewMockGlobalScheduler(t))
+		insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{err: errors.New("alloc")}).AllocN, nil, committer, task.NewMockGlobalScheduler(t))
 		insp.ManifestChanged(context.Background(), fourL0())
 		insp.inspect(time.Now())
 		_, dirty := insp.dirty[target]
@@ -423,7 +423,7 @@ func TestInspectorCloseCancelsIDAllocation(t *testing.T) {
 			close(entered)
 			<-ctx.Done()
 			return 0, 0, ctx.Err()
-		}, committer, sched)
+		}, nil, committer, sched)
 		insp.ManifestChanged(context.Background(), first)
 		insp.ManifestChanged(context.Background(), second)
 		insp.Start()
@@ -443,7 +443,7 @@ func TestInspectorDoesNotEnqueueAfterAllocationCancellation(t *testing.T) {
 	insp = New(context.Background(), func() Config { return cfg }, func(context.Context, int64) (int64, int64, error) {
 		insp.cancel() // Allocation may succeed concurrently with Close.
 		return 100, 102, nil
-	}, &fakeCommitter{current: fourL0()}, sched)
+	}, nil, &fakeCommitter{current: fourL0()}, sched)
 	insp.ManifestChanged(context.Background(), fourL0())
 	insp.inspect(time.Now())
 	require.Zero(t, insp.table.len())
@@ -469,7 +469,7 @@ func TestOversizedReservationReleasesCapacityAndReplans(t *testing.T) {
 			allocCalls++
 			require.LessOrEqual(t, n, int64(math.MaxUint32), "oversized reservation must fail before allocation")
 			return alloc.AllocN(ctx, n)
-		}, &fakeCommitter{current: m}, sched)
+		}, nil, &fakeCommitter{current: m}, sched)
 		insp.ManifestChanged(context.Background(), m)
 		insp.inspect(time.Now())
 		require.Len(t, queued, 1)
