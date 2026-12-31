@@ -42,8 +42,7 @@ func collectionLoadInfoVersionKey(collectionID int64, version uint64) string {
 	return fmt.Sprintf("%s/%d/%d", VersionedLoadInfoPrefix, collectionID, version)
 }
 
-// List reads only the independent QueryView records. Migration from legacy load
-// metadata and broader crash-recovery integration are deliberately deferred.
+// List reads versioned records first so recovery never replaces them with legacy intent.
 func (c *collectionLoadInfoCatalog) List(ctx context.Context) ([]*viewpb.CollectionLoadConfig, error) {
 	var records []*viewpb.CollectionLoadConfig
 	err := c.storage.WalkWithPrefix(ctx, VersionedLoadInfoPrefix+"/", c.pageSize, func(key, value []byte) error {

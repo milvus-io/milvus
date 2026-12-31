@@ -70,6 +70,7 @@ type LoadConfigEntry struct {
 // Indexes resolves exact selected IDs for reads as well as current IDs for
 // publication. Field scopes are already explicit at this boundary.
 type LoadConfigStoreDependencies struct {
+	LegacyMigration *LegacyMigrationDependencies
 	Catalog         queryview.CollectionLoadInfoCatalog
 	AllocateVersion func(context.Context) (uint64, error)
 	Indexes         func(int64, ...int64) []*indexpb.IndexInfo
@@ -102,6 +103,11 @@ func RecoverLoadConfigStore(ctx context.Context, deps LoadConfigStoreDependencie
 		versions[cfg.Version] = cfg
 		if cfg.Version > s.versions[cfg.CollectionID] {
 			s.configs[cfg.CollectionID], s.versions[cfg.CollectionID] = cfg, cfg.Version
+		}
+	}
+	if deps.LegacyMigration != nil {
+		if err := s.migrateLegacyLoadInfo(ctx, deps.LegacyMigration); err != nil {
+			return nil, err
 		}
 	}
 	// Durable DDL callbacks replay after startup. Release withdraws this
