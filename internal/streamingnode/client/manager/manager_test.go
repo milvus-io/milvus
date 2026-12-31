@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -201,6 +202,7 @@ func newVersionedStateWithRG(version int64, servers map[uint64]serverInfo) disco
 	for serverID, info := range servers {
 		session := &sessionutil.SessionRaw{
 			ServerID: int64(serverID),
+			Version:  "3.1.0-beta",
 			Stopping: info.stopping,
 		}
 		if info.resourceGroup != "" {
@@ -793,11 +795,11 @@ func (b *testManagerResolverBuilder) Watch(ctx context.Context, _ func(discovere
 	return ctx.Err()
 }
 
-func (b *testManagerResolverBuilder) UpdateServers(servers map[uint64]struct {
-	addr          string
-	resourceGroup string
-},
-) {
+type managerTestServer struct {
+	addr, resourceGroup, version string
+}
+
+func (b *testManagerResolverBuilder) UpdateServers(servers map[uint64]managerTestServer) {
 	b.mu.Lock()
 	b.version++
 	addrs := make([]resolver.Address, 0, len(servers))
@@ -805,6 +807,7 @@ func (b *testManagerResolverBuilder) UpdateServers(servers map[uint64]struct {
 		session := &sessionutil.SessionRaw{
 			ServerID: int64(serverID),
 			Address:  info.addr,
+			Version:  info.version,
 			ServerLabels: map[string]string{
 				sessionutil.LabelResourceGroup: info.resourceGroup,
 			},
@@ -856,7 +859,8 @@ func newClosedTCPAddr(t *testing.T) string {
 	return addr
 }
 
-func TestCollectAllStatusAndRemoveRealGRPC(t *testing.T) {
+func newGRPCManager(t *testing.T) (*managerClientImpl, *testManagerResolverBuilder, lazygrpc.Conn) {
+	t.Helper()
 	paramtable.Init()
 
 	rb := &testManagerResolverBuilder{}
@@ -874,17 +878,114 @@ func TestCollectAllStatusAndRemoveRealGRPC(t *testing.T) {
 		service:      lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingNodeManagerServiceClient),
 		probeTimeout: 150 * time.Millisecond,
 	}
-	defer m.Close()
+	t.Cleanup(m.Close)
 
+	return m, rb, conn
+}
+
+func TestCollectAllStatusMixedVersionFallback(t *testing.T) {
+	m, rb, _ := newGRPCManager(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	servers := map[uint64]managerTestServer{}
+	for id, group := range map[uint64]string{1: "primary", 2: "blue", 3: "blue", 4: "green"} {
+		addr, _ := startTestSNManagerServer(t, int64(id))
+		version := "3.1.0-beta"
+		if group == "blue" {
+			version = "3.0.8"
+		}
+		servers[id] = managerTestServer{addr: addr, resourceGroup: group, version: version}
+	}
+	rb.UpdateServers(servers)
+	check := func(hint string, ids ...int64) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			nodes, err := m.CollectAllStatus(ctx, hint)
+			if err != nil || len(nodes) != len(ids) {
+				return false
+			}
+			for _, id := range ids {
+				if nodes[id] == nil || !nodes[id].IsHealthy() {
+					return false
+				}
+			}
+			return true
+		}, 3*time.Second, 20*time.Millisecond)
+	}
+	check("", 1, 2, 3, 4)
+	check("primary", 1)
+	check("blue", 2, 3)
+	delete(servers, 1)
+	rb.UpdateServers(servers)
+	check("primary", 4)
+	nodes, err := m.GetAllStreamingNodes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "3.0.8", nodes[2].Version)
+	require.Equal(t, "3.1.0-beta", nodes[4].Version)
+	delete(servers, 4)
+	rb.UpdateServers(servers)
+	check("primary", 2, 3)
+}
+
+func TestCollectAllStatusRechecksFallback(t *testing.T) {
+	m, rb, _ := newGRPCManager(t)
+	addr, _ := startTestSNManagerServer(t, 1)
+	rb.UpdateServers(map[uint64]managerTestServer{
+		1: {addr: addr, resourceGroup: "backup", version: "3.1.0-beta"},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.Eventually(t, func() bool {
+		nodes, err := m.CollectAllStatus(ctx, "primary")
+		return err == nil && len(nodes) == 1
+	}, 3*time.Second, 20*time.Millisecond)
+
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	_, err := m.CollectAllStatus(canceled, "primary")
+	require.ErrorIs(t, err, context.Canceled)
+
+	// A primary joins during the backup probe. By the time it is probed,
+	// both registrations are stopping. Do not return the stale healthy backup.
+	initial := newVersionedStateWithRG(1, map[uint64]serverInfo{1: {resourceGroup: "backup"}})
+	joined := newVersionedStateWithRG(2, map[uint64]serverInfo{1: {resourceGroup: "backup"}, 2: {resourceGroup: "primary"}})
+	stopping := newVersionedStateWithRG(3, map[uint64]serverInfo{
+		1: {resourceGroup: "backup", stopping: true}, 2: {resourceGroup: "primary", stopping: true},
+	})
+	primary, _ := startTestSNManagerServer(t, 2)
+	rb.UpdateServers(map[uint64]managerTestServer{
+		1: {addr: addr, resourceGroup: "backup", version: "3.1.0-beta"},
+		2: {addr: primary, resourceGroup: "primary", version: "3.1.0-beta"},
+	})
+	for _, failAt := range []int{0, 1, 2, 3} {
+		t.Run(fmt.Sprintf("resolver failure at read %d", failAt), func(t *testing.T) {
+			reads := 0
+			defer mockey.Mock((*testManagerResolverBuilder).GetLatestState).To(func(*testManagerResolverBuilder, context.Context) (discoverer.VersionedState, error) {
+				reads++
+				if reads == failAt {
+					return discoverer.VersionedState{}, context.DeadlineExceeded
+				}
+				return []discoverer.VersionedState{initial, joined, stopping}[reads-1], nil
+			}).Build().UnPatch()
+			nodes, err := m.CollectAllStatus(ctx, "primary")
+			if failAt != 0 {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				return
+			}
+			require.NoError(t, err)
+			require.ErrorIs(t, nodes[1].Err, types.ErrStopping)
+		})
+	}
+}
+
+func TestCollectAllStatusAndRemoveRealGRPC(t *testing.T) {
+	m, rb, conn := newGRPCManager(t)
 	rg2Addr, rg2Svc := startTestSNManagerServer(t, 6)
 	deadAddr := newClosedTCPAddr(t)
 
 	// 1. Stale primary RG1 registration pointing to an unreachable port while RG2 is healthy:
 	// CollectAllStatus must fail over to RG2 after probeTimeout without blocking indefinitely.
-	rb.UpdateServers(map[uint64]struct {
-		addr          string
-		resourceGroup string
-	}{
+	rb.UpdateServers(map[uint64]managerTestServer{
 		7: {addr: deadAddr, resourceGroup: "rg1"},
 		6: {addr: rg2Addr, resourceGroup: "rg2"},
 	})
@@ -910,10 +1011,7 @@ func TestCollectAllStatusAndRemoveRealGRPC(t *testing.T) {
 	// 2. Stale primary RG1 registration whose pod IP now serves a restarted StreamingNode (serverID=10):
 	// CollectStatus hits ErrNodeNotMatch and must immediately fall back to RG2.
 	restartedRG1Addr, restartedRG1Svc := startTestSNManagerServer(t, 10)
-	rb.UpdateServers(map[uint64]struct {
-		addr          string
-		resourceGroup string
-	}{
+	rb.UpdateServers(map[uint64]managerTestServer{
 		7: {addr: restartedRG1Addr, resourceGroup: "rg1"},
 		6: {addr: rg2Addr, resourceGroup: "rg2"},
 	})

@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -57,6 +58,9 @@ type balanceNodes struct {
 	mu           sync.Mutex
 	unreachable  atomic.Int64
 	groups       map[int64]string
+	legacy       map[int64]bool
+	holdWriter   atomic.Bool
+	preparing    atomic.Int64
 	firstWriter  *streamingpb.WALAdvertisement
 	allowReports chan struct{}
 	firstSync    chan struct{}
@@ -70,12 +74,19 @@ func (n *balanceNodes) WatchNodeChanged(context.Context) (<-chan struct{}, error
 	return n.notify, nil
 }
 
+func (n *balanceNodes) version(id int64) string {
+	if n.legacy[id] {
+		return "3.0.8"
+	}
+	return "3.1.0-beta"
+}
+
 func (n *balanceNodes) GetAllStreamingNodes(context.Context) (map[int64]*types.StreamingNodeInfoWithResourceGroup, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{}
 	for id, rg := range n.groups {
-		nodes[id] = &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: id}, ResourceGroup: rg}
+		nodes[id] = &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: id}, ResourceGroup: rg, Version: n.version(id)}
 	}
 	return nodes, nil
 }
@@ -83,18 +94,38 @@ func (n *balanceNodes) GetAllStreamingNodes(context.Context) (map[int64]*types.S
 func (n *balanceNodes) CollectAllStatus(ctx context.Context, rg string) (map[int64]*types.StreamingNodeStatus, error) {
 	nodes, _ := n.GetAllStreamingNodes(ctx)
 	delete(nodes, n.unreachable.Load())
-	selected := map[int64]*types.StreamingNodeStatus{}
+	// Probe one group at a time, preferring larger groups and then higher IDs.
+	byGroup := make(map[string]map[int64]*types.StreamingNodeStatus)
+	maxID := make(map[string]int64)
+	capable := make(map[string]bool)
 	for id, node := range nodes {
-		if node.ResourceGroup == rg {
-			selected[id] = &types.StreamingNodeStatus{StreamingNodeInfo: node.StreamingNodeInfo}
+		group := node.ResourceGroup
+		if rg == "" {
+			group = ""
+		}
+		if byGroup[group] == nil {
+			byGroup[group] = make(map[int64]*types.StreamingNodeStatus)
+		}
+		byGroup[group][id] = &types.StreamingNodeStatus{StreamingNodeInfo: node.StreamingNodeInfo}
+		maxID[group] = max(maxID[group], id)
+		capable[group] = capable[group] || util.IsWALReplicaCapableVersion(node.Version)
+	}
+	if selected := byGroup[rg]; len(selected) != 0 {
+		return selected, nil
+	}
+	var best string
+	for group, members := range byGroup {
+		if capable[group] != capable[best] {
+			if capable[group] {
+				best = group
+			}
+			continue
+		}
+		if len(members) > len(byGroup[best]) || len(members) == len(byGroup[best]) && maxID[group] > maxID[best] {
+			best = group
 		}
 	}
-	if len(selected) == 0 {
-		for id, node := range nodes {
-			selected[id] = &types.StreamingNodeStatus{StreamingNodeInfo: node.StreamingNodeInfo}
-		}
-	}
-	return selected, nil
+	return byGroup[best], nil
 }
 
 func (n *balanceNodes) sessions() map[string]*sessionutil.Session {
@@ -102,7 +133,7 @@ func (n *balanceNodes) sessions() map[string]*sessionutil.Session {
 	defer n.mu.Unlock()
 	out := map[string]*sessionutil.Session{}
 	for id, group := range n.groups {
-		out[fmt.Sprint(id)] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{Version: "3.1.0-beta", ServerID: id, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: group}}}
+		out[fmt.Sprint(id)] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{Version: n.version(id), ServerID: id, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: group}}}
 		if id == 1 && n.firstWriter != nil {
 			out[fmt.Sprint(id)].WALReplicas = []*streamingpb.WALAdvertisement{n.firstWriter}
 		}
@@ -132,6 +163,10 @@ func (s *balanceStream) Send(req *streamingpb.SyncWALReplicasRequest) error {
 			local := &streamingpb.LocalWALReplica{Pchannel: t.Pchannel, WalReplicaId: m.WalReplicaId, State: streamingpb.LocalWALReplica_RO}
 			if m.WalReplicaId == t.WriterReplicaId {
 				local.State, local.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(t.WriterTerm)
+				if t.Pchannel == "p0" && s.nodes.holdWriter.Load() {
+					local.State, local.WriterTerm = streamingpb.LocalWALReplica_PREPARING, nil
+					s.nodes.preparing.Add(1)
+				}
 			}
 			response.Replicas = append(response.Replicas, local)
 		}
@@ -319,11 +354,23 @@ func TestBalanceReplicatedWALSessions(t *testing.T) {
 		restored := wait("p", 4)
 		require.Equal(t, second.WriterTerm+2, restored.WriterTerm)
 		require.Equal(t, first.WriterReplicaId, restored.Members[0].WalReplicaId)
+		// RG A (reader) loses its writer. RG B has two healthy legacy SNs,
+		// but only RG C (primary) can promote its existing RO.
+		require.Eventually(t, func() bool {
+			return nodes.confirmed.Load() >= restored.Revision
+		}, 10*time.Second, 20*time.Millisecond)
+		nodes.mu.Lock()
+		nodes.legacy = map[int64]bool{5: true, 6: true}
+		nodes.groups[5], nodes.groups[6] = "blue", "blue"
+		nodes.mu.Unlock()
+		require.Equal(t, restored.WriterTerm, wait("p", 4).WriterTerm)
 		nodes.mu.Lock()
 		delete(nodes.groups, 4)
 		nodes.mu.Unlock()
 		third := wait("p", 1)
-		require.Greater(t, third.WriterTerm, restored.WriterTerm)
+		require.Equal(t, restored.WriterTerm+1, third.WriterTerm)
+		require.Equal(t, restored.Members[0].WalReplicaId, third.WriterReplicaId)
+		require.Len(t, third.Members, 1)
 		require.Equal(t, first.WriterReplicaId, third.WriterReplicaId)
 
 		// The destination confirms a manual transfer even while the source advertisement is stale.
@@ -534,7 +581,7 @@ func setupMixedVersionBalancer(t *testing.T, ctx context.Context, names ...strin
 	ids.next.Store(100)
 	require.NoError(t, topologies.MigrateLegacyPChannels(ctx))
 	nodes := &upgradeNodes{
-		balanceNodes:  &balanceNodes{groups: map[int64]string{1: "blue"}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})},
+		balanceNodes:  &balanceNodes{groups: map[int64]string{1: "blue"}, legacy: map[int64]bool{1: true}, allowReports: make(chan struct{}), firstSync: make(chan struct{}), notify: make(chan struct{})},
 		removeStarted: make(chan types.PChannelInfoAssigned, 1), release: make(chan struct{}),
 	}
 	close(nodes.allowReports)
@@ -547,11 +594,6 @@ func setupMixedVersionBalancer(t *testing.T, ctx context.Context, names ...strin
 			}
 		}
 	}
-	sessions := func() map[string]*sessionutil.Session {
-		result := nodes.sessions()
-		result["1"].SessionRaw.Version = "3.0.9"
-		return result
-	}
 	mockey.Mock(idalloc.NewIDAllocator).Return(ids).Build()
 	mockey.Mock((*manager.WALReplicaClient).Sync).To(func(_ *manager.WALReplicaClient, ctx context.Context, id int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error) {
 		if id == 1 {
@@ -560,7 +602,7 @@ func setupMixedVersionBalancer(t *testing.T, ctx context.Context, names ...strin
 		}
 		return &balanceStream{ctx: ctx, id: id, nodes: nodes.balanceNodes, report: make(chan *streamingpb.SyncWALReplicasResponse, 1)}, nil
 	}).Build()
-	resource.InitForTest(resource.OptETCD(client), resource.OptSession(&registeredSession{&balanceTestSession{list: sessions}}),
+	resource.InitForTest(resource.OptETCD(client), resource.OptSession(&registeredSession{&balanceTestSession{list: nodes.sessions}}),
 		resource.OptStreamingCatalog(catalog), resource.OptTopologyCatalog(topologies), resource.OptMixCoordClient(syncutil.NewFuture[coretypes.MixCoordClient]()), resource.OptStreamingManagerClient(nodes))
 	b, err := balancer.RecoverBalancer(ctx, newStaticChannelProvider(names...))
 	require.NoError(t, err)
@@ -569,6 +611,11 @@ func setupMixedVersionBalancer(t *testing.T, ctx context.Context, names ...strin
 }
 
 func TestManualTransferAllLegacyChannels(t *testing.T) {
+	t.Run("wait for RW", func(t *testing.T) { transferLegacyChannels(t, false) })
+	t.Run("source exits while queued", func(t *testing.T) { transferLegacyChannels(t, true) })
+}
+
+func transferLegacyChannels(t *testing.T, sourceLeaves bool) {
 	mockey.PatchConvey("queued and draining writers retain their explicit target", t, func() {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
@@ -586,12 +633,32 @@ func TestManualTransferAllLegacyChannels(t *testing.T) {
 			return err == nil && len(state.Relations) == len(names)
 		}, 5*time.Second, 10*time.Millisecond)
 
+		nodes.holdWriter.Store(!sourceLeaves)
 		result := make(chan error, 1)
 		go func() {
 			result <- b.TransferChannels(context.WithValue(ctx, switchPrimaryKey{}, true),
 				balancer.TransferChannelsRequest{SourceNodeID: 1, TargetNodeID: 3})
 		}()
 		for i, name := range names {
+			if i == 1 {
+				// Repeated Sync attempts report PREPARING for p0. The next
+				// legacy writer must retain both its grant and serving route.
+				require.Eventually(t, func() bool {
+					if b.Trigger(ctx) != nil || nodes.preparing.Load() < 2 {
+						return false
+					}
+					state, err := b.GetLatestChannelAssignment()
+					return err == nil && len(state.Relations) == 2 && slices.ContainsFunc(state.Relations, func(r types.PChannelInfoAssigned) bool {
+						return r.Channel.Name == "p1" && r.Node.ServerID == 1 && r.Channel.Term == 7
+					})
+				}, 5*time.Second, 10*time.Millisecond)
+				queued, err := catalog.Get(ctx, "p1")
+				require.NoError(t, err)
+				require.EqualValues(t, 1, queued.Revision)
+				require.Empty(t, nodes.removeStarted)
+				nodes.holdWriter.Store(false)
+				require.NoError(t, b.Trigger(ctx))
+			}
 			select {
 			case route := <-nodes.removeStarted:
 				require.Equal(t, name, route.Channel.Name)
@@ -618,6 +685,15 @@ func TestManualTransferAllLegacyChannels(t *testing.T) {
 					require.EqualValues(t, 1, top.Members[0].NodeId)
 					require.EqualValues(t, 1, top.Revision)
 				}
+			}
+			if sourceLeaves {
+				// p0 is draining and p1/p2 are still queued on the old source.
+				// Without their pins, normal balancing splits them between 2 and 3.
+				nodes.mu.Lock()
+				delete(nodes.groups, 1)
+				nodes.mu.Unlock()
+				require.NoError(t, b.Trigger(ctx))
+				break
 			}
 			select {
 			case nodes.release <- struct{}{}:

@@ -117,16 +117,22 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		return err
 	}
 	load := map[int64]int{}
-	emptyCount := 0
-	for _, t := range c.desired {
+	observed := c.observe(live, reports)
+	emptyCount, unreadyV2Count := 0, 0
+	countPending := func(t *streamingpb.WALReplicaTopology, delta int) {
 		if t.Revision != 0 && len(t.Members) == 0 {
-			emptyCount++
+			emptyCount += delta
 		}
+		if writer := writerNodeID(t); writer != 0 && !legacy[writer] && !observed.writerReady(t) {
+			unreadyV2Count += delta
+		}
+	}
+	for _, t := range c.desired {
+		countPending(t, 1)
 		for _, m := range t.Members {
 			load[m.NodeId]++
 		}
 	}
-	observed := c.observe(live, reports)
 	for _, name := range slices.Sorted(maps.Keys(writers)) {
 		current := c.desired[name]
 		if current == nil {
@@ -146,11 +152,9 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 			(!observed.complete || observed.retiring[name]) {
 			continue
 		}
-		result := observed.members[current.WriterReplicaId]
-		writerResult := result.GetState()
+		writerResult := observed.members[current.WriterReplicaId].GetState()
 		writerEnded := writerResult == streamingpb.LocalWALReplica_CLOSED || writerResult == streamingpb.LocalWALReplica_RO
-		writerReady := writerResult == streamingpb.LocalWALReplica_RW && result.GetWriterTerm() == current.WriterTerm
-		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !writerReady {
+		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !observed.writerReady(current) {
 			continue
 		}
 		retrying := writerNode != 0 && (writerEnded || observed.closed[name])
@@ -165,8 +169,8 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		// A legacy writer cannot participate in Seal. Persist a close first
 		// so every live peer must acknowledge the drain before reopening.
 		if legacy[currentNode] && live[currentNode] != nil && writerNode != currentNode {
-			// Keep other legacy routes serving until the last close reopens.
-			if emptyCount > 0 {
+			// A new grant alone does not restore writes. Wait for RW at its term.
+			if emptyCount > 0 || unreadyV2Count > 0 {
 				continue
 			}
 			writerNode = 0
@@ -189,12 +193,8 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		} else {
 			delete(c.retryAfter, name)
 		}
-		if current.Revision != 0 && len(current.Members) == 0 {
-			emptyCount--
-		}
-		if len(next.Members) == 0 {
-			emptyCount++
-		}
+		countPending(current, -1)
+		countPending(next, 1)
 		c.desired[name] = next
 		for _, m := range current.Members {
 			load[m.NodeId]--
@@ -249,6 +249,11 @@ type inventory struct {
 	members  map[int64]*streamingpb.LocalWALReplica
 	retiring map[string]bool
 	closed   map[string]bool
+}
+
+func (i inventory) writerReady(t *streamingpb.WALReplicaTopology) bool {
+	r := i.members[t.WriterReplicaId]
+	return r.GetState() == streamingpb.LocalWALReplica_RW && r.GetWriterTerm() == t.WriterTerm
 }
 
 func (i inventory) converged(topologies []*streamingpb.WALReplicaTopology) bool {

@@ -584,8 +584,33 @@ func TestPlanDrainsOneLegacyWriterAtATime(t *testing.T) {
 	require.Len(t, serving, 2)
 	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
 	plan()
-	require.Equal(t, map[string]int64{"p0": 2, "p2": 1}, c.DesiredWriters())
+	require.Equal(t, map[string]int64{"p0": 2, "p1": 1, "p2": 1}, c.DesiredWriters())
 	require.EqualValues(t, 8, c.desired["p0"].WriterTerm)
+
+	ackLegacy()
+	writer := &streamingpb.LocalWALReplica{Pchannel: "p0", WalReplicaId: c.desired["p0"].WriterReplicaId, State: streamingpb.LocalWALReplica_PREPARING}
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision(), Replicas: []*streamingpb.LocalWALReplica{writer}}
+	plan()
+	require.EqualValues(t, 1, c.desired["p1"].Revision)
+	writer.State, writer.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(7)
+	plan()
+	require.EqualValues(t, 1, c.desired["p1"].Revision)
+
+	// Losing the opening writer must not block its own failover.
+	delete(live, 2)
+	delete(eligible, 2)
+	eligible[3] = &types.StreamingNodeInfoWithResourceGroup{ResourceGroup: "green"}
+	live[3] = eligible[3]
+	targets["p0"], targets["p1"], targets["p2"] = 3, 3, 3
+	plan()
+	require.Equal(t, map[string]int64{"p0": 3, "p1": 1, "p2": 1}, c.DesiredWriters())
+	require.EqualValues(t, 9, c.desired["p0"].WriterTerm)
+	ackLegacy()
+	reports[3] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision(), Replicas: []*streamingpb.LocalWALReplica{{
+		Pchannel: "p0", WalReplicaId: c.desired["p0"].WriterReplicaId, State: streamingpb.LocalWALReplica_RW, WriterTerm: proto.Int64(9),
+	}}}
+	plan()
+	require.Equal(t, map[string]int64{"p0": 3, "p2": 1}, c.DesiredWriters())
 	require.Empty(t, c.desired["p1"].Members)
 	require.EqualValues(t, 1, c.desired["p2"].Revision)
 }

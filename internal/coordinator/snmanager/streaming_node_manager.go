@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -103,6 +104,18 @@ func (s *StreamingNodeManager) GetLatestWALLocated(ctx context.Context, vchannel
 		return -1, merr.WrapErrChannelNotAvailable(vchannel)
 	}
 	return serverID, nil
+}
+
+// IsLegacyStreamingNode requires a known version in the local session cache.
+// An unknown publisher must retain the recovery writer's retry semantics.
+func (s *StreamingNodeManager) IsLegacyStreamingNode(ctx context.Context, nodeID int64) bool {
+	b, err := balance.GetWithContext(ctx)
+	if err != nil {
+		return false
+	}
+	nodes, err := b.GetAllStreamingNodes(ctx)
+	node := nodes[nodeID]
+	return err == nil && node != nil && node.Version != "" && !util.IsWALReplicaCapableVersion(node.Version)
 }
 
 // CheckIfStreamingServiceReady checks if the streaming service is ready.

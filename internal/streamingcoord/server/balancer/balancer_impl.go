@@ -537,7 +537,7 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		return false, err
 	}
 	for name, target := range b.pendingTransfers {
-		if nodeStatus[target] == nil || (desired[name] != 0 && !nodes.legacy[desired[name]]) {
+		if id := desired[name]; nodeStatus[target] == nil || (nodes.live[id] != nil && !nodes.legacy[id]) {
 			delete(b.pendingTransfers, name)
 		}
 	}
@@ -584,9 +584,9 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 	if len(confirmed) != before {
 		b.channelMetaManager.ObserveWriters(confirmed)
 	}
-	// Keep manual destinations for both queued legacy writers and draining channels.
+	// Keep queued destinations across source session loss and empty grants.
 	for name := range pinned {
-		if after[name] != 0 && !nodes.legacy[after[name]] {
+		if id := after[name]; nodes.live[id] != nil && !nodes.legacy[id] {
 			delete(b.pendingTransfers, name)
 		} else {
 			b.pendingTransfers[name] = targets[name]

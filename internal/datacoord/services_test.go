@@ -235,6 +235,7 @@ func (s *ServerSuite) TestSaveBinlogPath_ClosedServer() {
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_ChannelNotMatch() {
+	defer mockey.Mock((*snmanager.StreamingNodeManager).IsLegacyStreamingNode).Return(false).Build().UnPatch()
 	resp, err := s.testServer.SaveBinlogPaths(context.Background(), &datapb.SaveBinlogPathsRequest{
 		Base: &commonpb.MsgBase{
 			SourceID: 1,
