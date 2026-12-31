@@ -43,6 +43,7 @@ const CurrentVersion uint32 = 1
 func IsSupportedVersion(v uint32) bool {
 	return v <= CurrentVersion
 }
+
 // valueKind is the first byte of a stored value and selects its layout:
 //
 //	| kind | name                | layout                                      | meaning                                           |

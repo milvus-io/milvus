@@ -429,7 +429,7 @@ func TestPKIndexChainCollectionTTLSeconds(t *testing.T) {
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{99}))
 	require.NoError(t, err)
 
-	persisted := readWALMessages(t, ctx, w, vchannel, 4)
+	persisted := readWALMessages(t, ctx, w, vchannel)
 	require.Len(t, persisted, 4)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "initial Insert")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType(), "Insert of expired pk=10 must upgrade to Upsert V2")

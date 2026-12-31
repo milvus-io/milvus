@@ -99,7 +99,7 @@ func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 1}, matchedAllWithRaw)
 
-	matchedRaw, err := d.probeDeleteMatch(ctx, int64PKs(4, 5), common.AllPartitionsID)
+	matchedRaw, err := d.probeDeleteMatch(ctx, int64PKs(4, 5), common.AllPartitionsID, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, matchedRaw)
 }
