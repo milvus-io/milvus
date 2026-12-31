@@ -3178,6 +3178,26 @@ func reorderFieldData(field *schemapb.FieldData, indices []int) error {
 			}
 			vectors.Data = &schemapb.VectorField_Int8Vector{Int8Vector: newData}
 		}
+	case schemapb.DataType_ArrayOfVector:
+		// Unlike the compact nullable vectors above, ArrayOfVector is row-dense:
+		// a null row keeps an empty placeholder, so the payload is indexed by
+		// logical row. Rows move whole, along with their element validity.
+		vectorArray := field.GetVectors().GetVectorArray()
+		if vectorArray == nil {
+			return merr.WrapErrServiceInternalMsg("reorderFieldData: ArrayOfVector field %s has no payload", field.GetFieldName())
+		}
+		rows := vectorArray.GetData()
+		if numRows := len(typeutil.GetFieldDataValidData(field)); numRows > 0 && len(rows) != numRows {
+			return merr.WrapErrServiceInternalMsg("reorderFieldData: nullable ArrayOfVector field %s has %d rows, expected row-dense %d", field.GetFieldName(), len(rows), numRows)
+		}
+		newRows := make([]*schemapb.VectorField, n)
+		for newIdx, oldIdx := range indices {
+			if err := validateReorderIndex(oldIdx, len(rows), field); err != nil {
+				return err
+			}
+			newRows[newIdx] = rows[oldIdx]
+		}
+		vectorArray.Data = newRows
 	default:
 		return merr.WrapErrServiceInternalMsg("reorderFieldData: unhandled data type %s", field.GetType().String())
 	}
