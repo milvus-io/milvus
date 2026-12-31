@@ -171,6 +171,34 @@ func NewBM25FunctionRunner(coll *schemapb.CollectionSchema, schema *schemapb.Fun
 	}, nil
 }
 
+// Native streams lend token text only for the duration of the callback.
+type tokenTextVisitor interface {
+	VisitTokenTexts(visit func(string)) error
+}
+
+func bm25TermFrequencies(tokenizer analyzer.Analyzer, text string) (map[uint32]float32, error) {
+	stream, err := tokenizer.NewTokenStream(text)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Destroy()
+
+	tf := make(map[uint32]float32)
+	count := func(token string) {
+		tf[typeutil.HashString2LessUint32(token)]++
+	}
+	if batch, ok := stream.(tokenTextVisitor); ok {
+		if err := batch.VisitTokenTexts(count); err != nil {
+			return nil, err
+		}
+	} else {
+		for stream.Advance() {
+			count(stream.Token())
+		}
+	}
+	return tf, nil
+}
+
 func (v *BM25FunctionRunner) run(data []string, dst []map[uint32]float32) error {
 	tokenizer, err := v.tokenizer.Clone()
 	if err != nil {
@@ -187,18 +215,10 @@ func (v *BM25FunctionRunner) run(data []string, dst []map[uint32]float32) error 
 		if !typeutil.IsUTF8(data[i]) {
 			return merr.WrapErrParameterInvalidMsg("string data must be utf8 format: %v", data[i])
 		}
-		embeddingMap := map[uint32]float32{}
-		tokenStream, err := tokenizer.NewTokenStream(data[i])
+		embeddingMap, err := bm25TermFrequencies(tokenizer, data[i])
 		if err != nil {
 			return err
 		}
-		for tokenStream.Advance() {
-			token := tokenStream.Token()
-			// TODO More Hash Option
-			hash := typeutil.HashString2LessUint32(token)
-			embeddingMap[hash] += 1
-		}
-		tokenStream.Destroy()
 		dst[i] = embeddingMap
 	}
 	return nil
