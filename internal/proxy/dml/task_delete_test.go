@@ -163,7 +163,7 @@ func TestRepackDeleteMsgByHashPulsarReserve(t *testing.T) {
 	pack := func(keys ...string) (map[uint32][]*msgstream.DeleteMsg, int64, error) {
 		ids := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: keys}}}
 		return repackDeleteMsgByHash(t.Context(), ids, []string{"v0"}, allocator.NewLocalAllocator(100, 102),
-			1000, 1, "collection", 2, "partition", "default", nil, nil)
+			1000, 1, "collection", 2, "partition", "default", nil, nil, currentDMLPackingLimits())
 	}
 	keys := []string{strings.Repeat("a", 20<<10), strings.Repeat("b", 20<<10)}
 	got, rows, err := pack(keys...)

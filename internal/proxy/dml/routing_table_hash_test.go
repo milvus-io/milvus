@@ -86,6 +86,7 @@ func TestRepackDeleteMsgByHashPreservesModuloRouting(t *testing.T) {
 		"default",
 		nil,
 		nil,
+		currentDMLPackingLimits(),
 	)
 
 	assert.NoError(t, err)
@@ -129,6 +130,7 @@ func TestRepackDeleteMsgByHashReturnsRoutingErrorWithoutChannels(t *testing.T) {
 		"default",
 		nil,
 		nil,
+		currentDMLPackingLimits(),
 	)
 
 	assert.ErrorIs(t, err, common.ErrRoutingTableNoValues)

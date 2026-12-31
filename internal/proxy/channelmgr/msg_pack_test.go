@@ -39,7 +39,7 @@ func TestGenInsertMsgsByPartitionRejectsSingleOversizedRow(t *testing.T) {
 
 	t.Run("only row", func(t *testing.T) {
 		insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 1024))
-		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, message.WALNamePulsar)
+		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, GetDMLMessageSizeLimit(message.WALNamePulsar))
 		assert.Nil(t, msgs)
 		assert.ErrorIs(t, err, merr.ErrParameterTooLarge)
 		assert.Contains(t, err.Error(), "single row at offset 0")
@@ -48,14 +48,14 @@ func TestGenInsertMsgsByPartitionRejectsSingleOversizedRow(t *testing.T) {
 
 	t.Run("row at limit", func(t *testing.T) {
 		insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 64))
-		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, message.WALNamePulsar)
+		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, GetDMLMessageSizeLimit(message.WALNamePulsar))
 		assert.Nil(t, msgs)
 		assert.ErrorIs(t, err, merr.ErrParameterTooLarge)
 	})
 
 	t.Run("later row", func(t *testing.T) {
 		insertMsg := newVarCharInsertMsgForPackTest("small", strings.Repeat("x", 1024))
-		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0, 1}, "test_channel", insertMsg, message.WALNamePulsar)
+		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0, 1}, "test_channel", insertMsg, GetDMLMessageSizeLimit(message.WALNamePulsar))
 		assert.Nil(t, msgs)
 		assert.ErrorIs(t, err, merr.ErrParameterTooLarge)
 		assert.Contains(t, err.Error(), "single row at offset 1")
@@ -70,14 +70,14 @@ func TestGenInsertMsgsByPartitionUsesWALSpecificSingleRowLimit(t *testing.T) {
 
 	t.Run("kafka allows row above pulsar split threshold", func(t *testing.T) {
 		insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 1024))
-		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, message.WALNameKafka)
+		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, GetDMLMessageSizeLimit(message.WALNameKafka))
 		assert.NoError(t, err)
 		assert.Len(t, msgs, 1)
 	})
 
 	t.Run("kafka rejects row at its own limit", func(t *testing.T) {
 		insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 2048))
-		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, message.WALNameKafka)
+		msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, GetDMLMessageSizeLimit(message.WALNameKafka))
 		assert.Nil(t, msgs)
 		assert.ErrorIs(t, err, merr.ErrParameterTooLarge)
 	})
@@ -85,7 +85,7 @@ func TestGenInsertMsgsByPartitionUsesWALSpecificSingleRowLimit(t *testing.T) {
 	for _, walName := range []message.WALName{message.WALNameRocksmq, message.WALNameWoodpecker} {
 		t.Run(walName.String()+" has no single row limit", func(t *testing.T) {
 			insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 1024))
-			msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, walName)
+			msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, GetDMLMessageSizeLimit(walName))
 			assert.NoError(t, err)
 			assert.Len(t, msgs, 1)
 		})
@@ -97,7 +97,7 @@ func TestGenInsertMsgsByPartitionSplitsMultipleRows(t *testing.T) {
 	defer paramtable.Get().Reset(paramtable.Get().PulsarCfg.MaxMessageSize.Key)
 
 	insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 300), strings.Repeat("y", 300))
-	msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0, 1}, "test_channel", insertMsg, message.WALNamePulsar)
+	msgs, err := GenInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0, 1}, "test_channel", insertMsg, GetDMLMessageSizeLimit(message.WALNamePulsar))
 	assert.NoError(t, err)
 	assert.Len(t, msgs, 2)
 	for _, msg := range msgs {
@@ -175,12 +175,12 @@ func TestDMLMessageSizeLimit(t *testing.T) {
 			cfg.ProducerCompressionType.SwapTempValue(tc.codec)
 			cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(tc.limit))
 			cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(tc.reserve))
-			got, reserved := GetDMLMessageSizeLimit(message.WALNamePulsar)
-			assert.Equal(t, tc.limit-tc.wantReserve, got)
-			assert.Equal(t, tc.wantReserve > 0, reserved)
-			got, reserved = GetDMLMessageSizeLimit(message.WALNameKafka)
-			assert.Equal(t, tc.limit, got)
-			assert.False(t, reserved)
+			got := GetDMLMessageSizeLimit(message.WALNamePulsar)
+			assert.Equal(t, tc.limit-tc.wantReserve, got.MaxMessageSize)
+			assert.Equal(t, tc.wantReserve > 0, got.Reserved)
+			got = GetDMLMessageSizeLimit(message.WALNameKafka)
+			assert.Equal(t, tc.limit, got.MaxMessageSize)
+			assert.False(t, got.Reserved)
 		})
 	}
 }
@@ -194,7 +194,7 @@ func TestCompressedPulsarPackingReservesRoom(t *testing.T) {
 	row := strings.Repeat("x", (limit-paramtable.DefaultPulsarMessageReserveSize)/2+1)
 	insertMsg := newVarCharInsertMsgForPackTest(row, row)
 	pack := func(walName message.WALName) []msgstream.TsMsg {
-		msgs, err := GenInsertMsgsByPartition(t.Context(), 0, 1, "p", []int{0, 1}, "v", insertMsg, walName)
+		msgs, err := GenInsertMsgsByPartition(t.Context(), 0, 1, "p", []int{0, 1}, "v", insertMsg, GetDMLMessageSizeLimit(walName))
 		assert.NoError(t, err)
 		return msgs
 	}
@@ -202,4 +202,33 @@ func TestCompressedPulsarPackingReservesRoom(t *testing.T) {
 	assert.Equal(t, 1, len(pack(message.WALNameWoodpecker)))
 	cfg.ProducerCompressionType.SwapTempValue("none")
 	assert.Equal(t, 1, len(pack(message.WALNamePulsar)))
+}
+
+func TestPackingLimitsStayFixedUntilNextAttempt(t *testing.T) {
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.MaxMessageSize.SwapTempValue(cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(256 << 10)))
+	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(64 << 10)))
+	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue("zstd"))
+
+	row := strings.Repeat("x", 80<<10)
+	insert := newVarCharInsertMsgForPackTest(row, row)
+	pack := func(limits DMLPackingLimits) ([]msgstream.TsMsg, error) {
+		return GenInsertMsgsByPartition(t.Context(), 0, 1, "p", []int{0, 1}, "v", insert, limits)
+	}
+
+	limits := GetDMLMessageSizeLimit(message.WALNamePulsar)
+	cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(128 << 10))
+	msgs, err := pack(limits)
+	assert.NoError(t, err)
+	assert.Len(t, msgs, 1)
+	msgs, err = pack(GetDMLMessageSizeLimit(message.WALNamePulsar))
+	assert.NoError(t, err)
+	assert.Len(t, msgs, 2)
+
+	cfg.MaxMessageSize.SwapTempValue(strconv.Itoa(64 << 10))
+	msgs, err = pack(limits)
+	assert.NoError(t, err)
+	assert.Len(t, msgs, 1)
+	_, err = pack(GetDMLMessageSizeLimit(message.WALNamePulsar))
+	assert.ErrorIs(t, err, merr.ErrParameterTooLarge)
 }

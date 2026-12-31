@@ -150,12 +150,13 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig) error {
 	logger := mlog.With(mlog.FieldCollectionName(ut.req.CollectionName))
 
-	insertMsgs, err := ut.packInsertMessage(ctx, ez)
+	limits := currentDMLPackingLimits()
+	insertMsgs, err := ut.packInsertMessage(ctx, ez, limits)
 	if err != nil {
 		logger.Warn(ctx, "pack insert message failed", mlog.Err(err))
 		return err
 	}
-	deleteMsgs, err := ut.packDeleteMessage(ctx, ez)
+	deleteMsgs, err := ut.packDeleteMessage(ctx, ez, limits)
 	if err != nil {
 		logger.Warn(ctx, "pack delete message failed", mlog.Err(err))
 		return err
@@ -163,7 +164,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 
 	messages := append(insertMsgs, deleteMsgs...)
 	if ut.req.GetPartialUpdate() {
-		if err := ut.attachPartialUpdateCAS(messages); err != nil {
+		if err := ut.attachPartialUpdateCAS(messages, limits.MaxMessageSize); err != nil {
 			logger.Warn(ctx, "attach partial update CAS metadata failed", mlog.Err(err))
 			return err
 		}
@@ -200,7 +201,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	return nil
 }
 
-func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
+func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherConfig, limits channelmgr.DMLPackingLimits) ([]message.MutableMessage, error) {
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy insertExecute upsert %d", ut.ID()))
 	defer tr.Elapse("insert execute done when insertExecute")
 
@@ -229,9 +230,9 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 	// start to repack insert data
 	var msgs []message.MutableMessage
 	if ut.partitionKeys == nil {
-		msgs, err = repackInsertDataForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ez, ut.schemaVersion, ut.partialUpdateCASGroups)
+		msgs, err = repackInsertDataForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ez, ut.schemaVersion, ut.partialUpdateCASGroups, limits)
 	} else {
-		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ut.partitionKeys, ez, ut.schema.CollectionSchema, ut.schemaVersion, ut.partialUpdateCASGroups)
+		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ut.partitionKeys, ez, ut.schema.CollectionSchema, ut.schemaVersion, ut.partialUpdateCASGroups, limits)
 	}
 	if err != nil {
 		log.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
@@ -255,7 +256,7 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 	return msgs, nil
 }
 
-func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
+func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherConfig, limits channelmgr.DMLPackingLimits) ([]message.MutableMessage, error) {
 	if ut.upsertMsg.DeleteMsg.PrimaryKeys == nil {
 		// Fall back only when no delete subset was prepared; an empty subset
 		// means no lookup IDs should be deleted.
@@ -285,6 +286,7 @@ func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherC
 		ut.upsertMsg.DeleteMsg.GetDbName(),
 		ut.req.Namespace,
 		ut.schema.CollectionSchema,
+		limits,
 	)
 	if err != nil {
 		return nil, err
@@ -320,13 +322,12 @@ func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherC
 	return msgs, nil
 }
 
-func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) error {
+func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage, maxMessageSize int) error {
 	groups := ut.partialUpdateCASGroups
 	if len(groups) == 0 {
 		return merr.WrapErrServiceInternalMsg("partial update CAS metadata snapshot is empty")
 	}
 
-	maxMessageSize, _ := channelmgr.GetDMLMessageSizeLimit(channelmgr.GetActiveWALName())
 	attached := make(map[string]struct{}, len(groups))
 	for _, msg := range messages {
 		if msg.MessageType() != message.MessageTypeInsert {

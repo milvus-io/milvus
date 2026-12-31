@@ -42,6 +42,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		dt.req.GetDbName(),
 		dt.req.Namespace,
 		collectionSchema,
+		currentDMLPackingLimits(),
 	)
 	if err != nil {
 		return err

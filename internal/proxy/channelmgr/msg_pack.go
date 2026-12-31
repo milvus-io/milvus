@@ -37,40 +37,42 @@ func GetActiveWALName() message.WALName {
 	return streamingutil.MustSelectWALName()
 }
 
-// GetDMLMessageSizeLimit returns the packing threshold and whether it includes
-// the configured reserve for compressed Pulsar writes.
-func GetDMLMessageSizeLimit(walName message.WALName) (int, bool) {
+// DMLPackingLimits is captured once per packing attempt, including all partitions
+// and both the insert and delete parts of an upsert.
+type DMLPackingLimits struct {
+	MaxMessageSize int
+	Reserved       bool
+	singleRowLimit int // Raw backend limit before reservation. Zero means no limit.
+}
+
+// GetDMLMessageSizeLimit resolves the shared packing threshold and the WAL-specific row limit.
+func GetDMLMessageSizeLimit(walName message.WALName) DMLPackingLimits {
 	const (
 		minPayload = 16 << 10
 		minReserve = 8 << 10
 	)
 	cfg := &paramtable.Get().PulsarCfg
 	limit := cfg.MaxMessageSize.GetAsInt()
-	if walName != message.WALNamePulsar || limit <= minPayload || cfg.ProducerCompressionType.GetValue() == "none" {
-		return limit, false
+	limits := DMLPackingLimits{MaxMessageSize: limit}
+	switch walName {
+	case message.WALNamePulsar:
+		limits.singleRowLimit = limit
+	case message.WALNameKafka:
+		limits.singleRowLimit = paramtable.Get().KafkaCfg.ProducerMessageMaxBytes.GetAsInt()
+		return limits
+	default:
+		return limits
+	}
+	if limit <= minPayload || cfg.ProducerCompressionType.GetValue() == "none" {
+		return limits
 	}
 	reserve := cfg.MessageReserveSize.GetAsInt()
 	if reserve < minReserve || reserve > limit-minPayload {
 		reserve = paramtable.DefaultPulsarMessageReserveSize
 	}
-	return max(minPayload, limit-reserve), true
-}
-
-func getMaxSingleRowSize(walName message.WALName) (int, bool) {
-	switch walName {
-	case message.WALNamePulsar:
-		limit := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
-		return limit, limit > 0
-	case message.WALNameKafka:
-		limit := paramtable.Get().KafkaCfg.ProducerMessageMaxBytes.GetAsInt()
-		return limit, limit > 0
-	case message.WALNameRocksmq, message.WALNameWoodpecker:
-		// RocksMQ page size and Woodpecker batch size are not hard limits
-		// on an individual WAL entry.
-		return 0, false
-	default:
-		return 0, false
-	}
+	limits.MaxMessageSize = max(minPayload, limit-reserve)
+	limits.Reserved = true
+	return limits
 }
 
 // GenInsertMsgsByPartition splits the insert payload of a partition into
@@ -82,13 +84,8 @@ func GenInsertMsgsByPartition(ctx context.Context,
 	rowOffsets []int,
 	channelName string,
 	insertMsg *msgstream.InsertMsg,
-	walName message.WALName,
+	limits DMLPackingLimits,
 ) ([]msgstream.TsMsg, error) {
-	// Field estimates can exceed the encoded size. Keep the backend's single-row
-	// limit here and check the reduced Pulsar budget on the packed estimate.
-	splitThreshold, _ := GetDMLMessageSizeLimit(walName)
-	singleRowLimit, hasSingleRowLimit := getMaxSingleRowSize(walName)
-
 	// create empty insert message
 	createInsertMsg := func(segmentID typeutil.UniqueID, channelName string) *msgstream.InsertMsg {
 		insertReq := &msgpb.InsertRequest{
@@ -129,16 +126,18 @@ func GenInsertMsgsByPartition(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		if hasSingleRowLimit && curRowMessageSize >= singleRowLimit {
+		// A field estimate may exceed the encoded size. Only the packed
+		// message is checked against the reduced Pulsar limit.
+		if limits.singleRowLimit > 0 && curRowMessageSize >= limits.singleRowLimit {
 			return nil, merr.WrapErrParameterTooLarge(fmt.Sprintf(
 				"single row at offset %d is too large to fit in one WAL message: estimated size=%d bytes, limit=%d bytes",
-				offset, curRowMessageSize, singleRowLimit,
+				offset, curRowMessageSize, limits.singleRowLimit,
 			))
 		}
 
 		// If the insert message size exceeds the threshold, flush the current
 		// message first.
-		if msg.NumRows > 0 && requestSize+curRowMessageSize >= splitThreshold {
+		if msg.NumRows > 0 && requestSize+curRowMessageSize >= limits.MaxMessageSize {
 			repackedMsgs = append(repackedMsgs, msg)
 			msg = createInsertMsg(segmentID, channelName)
 			requestSize = 0
