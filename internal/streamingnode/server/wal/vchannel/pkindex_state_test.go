@@ -385,13 +385,27 @@ func pkStatePrepareBackfill(tt uint64, indexID int64, lastConfirmedID int64) mes
 }
 
 func TestObservePrepareAndActivatePKIndex(t *testing.T) {
-	t.Run("prepare persists cut_message_id and activate preserves T_cut", func(t *testing.T) {
+	t.Run("ObserveMessage alone flushes without persisting BACKFILLING when PKIndex is disabled", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)
 		observePKState(t, manager,
 			pkStateCreateCollection(t, 1),
 			pkStateInsert(3),
 			pkStatePrepareBackfill(10, pkStateIndexID, 9),
 		)
+		state, ok := manager.PKIndexState(pkStateVChannel)
+		require.True(t, ok)
+		require.Nil(t, state.PKIndex, "ObserveMessage must not install BACKFILLING when ObservePreparePKIndexBackfill is not called")
+	})
+
+	t.Run("prepare persists cut_message_id and activate preserves T_cut", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep1 := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStateInsert(3),
+			prep1,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep1)))
 		state, ok := manager.PKIndexState(pkStateVChannel)
 		require.True(t, ok)
 		require.Equal(t, uint64(10), state.VChannelCheckpointTimeTick)
@@ -410,7 +424,9 @@ func TestObservePrepareAndActivatePKIndex(t *testing.T) {
 		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, meta.GetCollectionInfo().GetPkIndex().GetState())
 
 		// Second PreparePKIndexBackfill does not overwrite existing BACKFILLING entry.
-		observePKState(t, manager, pkStatePrepareBackfill(12, pkStateIndexID+1, 11))
+		prep2 := pkStatePrepareBackfill(12, pkStateIndexID+1, 11)
+		observePKState(t, manager, prep2)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep2)))
 		state, _ = manager.PKIndexState(pkStateVChannel)
 		require.Equal(t, pkStateIndexID, state.PKIndex.GetIndexId())
 		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
@@ -443,10 +459,12 @@ func TestObservePrepareAndActivatePKIndex(t *testing.T) {
 
 	t.Run("primary failure clears PkIndex cleanly", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
 		observePKState(t, manager,
 			pkStateCreateCollection(t, 1),
-			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+			prep,
 		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
 		persistPKState(manager)
 
 		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, false, "duplicate pk")
@@ -461,10 +479,12 @@ func TestObservePrepareAndActivatePKIndex(t *testing.T) {
 
 	t.Run("deferred CDC secondary activation persists ActivateTimeTick and completes via MarkBackfillActivated", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
 		observePKState(t, manager,
 			pkStateCreateCollection(t, 1),
-			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+			prep,
 		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
 		persistPKState(manager)
 
 		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, true, "")
@@ -492,10 +512,12 @@ func TestObservePrepareAndActivatePKIndex(t *testing.T) {
 
 	t.Run("MarkBackfillActivated no-ops after DropIndex during BACKFILLING", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
 		observePKState(t, manager,
 			pkStateCreateCollection(t, 1),
-			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+			prep,
 		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
 		require.True(t, manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, true, ""))
 		observePKState(t, manager, pkStateDropIndex(25, common.KVIndexType, pkStateIndexID))
 		state, _ := manager.PKIndexState(pkStateVChannel)

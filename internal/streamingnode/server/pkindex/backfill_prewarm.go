@@ -135,6 +135,9 @@ func (r *Recovery) StartBackfillPrewarm(
 			if sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED &&
 				sess.failKind == streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_TRANSIENT {
 				// Allow idempotent restart after a transient prewarm failure.
+				oldIdx := sess.idx
+				sess.idx = nil
+				r.m.DetachBackfillIndexInstance(vchannel, oldIdx)
 				delete(r.prewarms, vchannel)
 				sess.cancel()
 				r.mu.Unlock()
@@ -143,7 +146,7 @@ func (r *Recovery) StartBackfillPrewarm(
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
-				_ = r.m.CloseBackfillIndex(ctx, vchannel, indexID)
+				_ = r.m.CloseDetachedBackfillIndex(ctx, oldIdx)
 				continue
 			}
 			resp := &streamingpb.StartBackfillPrewarmResponse{
@@ -213,8 +216,12 @@ func (r *Recovery) StartBackfillPrewarm(
 
 		// Cancel any stale prewarm left from a different index ID.
 		var oldSess *backfillPrewarmSession
+		var oldIdx *Index
 		if prev := r.prewarms[vchannel]; prev != nil {
 			oldSess = prev
+			oldIdx = prev.idx
+			prev.idx = nil
+			r.m.DetachBackfillIndexInstance(vchannel, oldIdx)
 			delete(r.prewarms, vchannel)
 			oldSess.cancel()
 		}
@@ -225,7 +232,7 @@ func (r *Recovery) StartBackfillPrewarm(
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			_ = r.m.CloseBackfillIndex(ctx, vchannel, oldSess.indexID)
+			_ = r.m.CloseDetachedBackfillIndex(ctx, oldIdx)
 			continue
 		}
 
@@ -340,16 +347,30 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 
 	ctx := sess.ctx
 	cleanupCtx := context.WithoutCancel(ctx)
+	var (
+		openedIdx    *Index
+		attachedLive bool
+	)
+	defer func() {
+		if !attachedLive && openedIdx != nil {
+			r.mu.Lock()
+			if sess.idx == openedIdx {
+				sess.idx = nil
+			}
+			r.m.DetachBackfillIndexInstance(sess.vchannel, openedIdx)
+			r.mu.Unlock()
+			_ = r.m.CloseDetachedBackfillIndex(cleanupCtx, openedIdx)
+		}
+	}()
+
 	failAndClose := func(err error) {
 		if ctx.Err() != nil {
-			_ = r.m.CloseBackfillIndex(cleanupCtx, sess.vchannel, sess.indexID)
 			return
 		}
 		kind, reason := classifyBackfillErr(err)
 		r.mu.Lock()
 		r.failPrewarmLocked(sess, kind, reason)
 		r.mu.Unlock()
-		_ = r.m.CloseBackfillIndex(cleanupCtx, sess.vchannel, sess.indexID)
 		r.logger.Warn(ctx, "backfill prewarm failed",
 			mlog.FieldVChannel(sess.vchannel),
 			mlog.FieldCollectionID(sess.collectionID),
@@ -381,10 +402,10 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 		failAndClose(err)
 		return
 	}
+	openedIdx = idx
 	r.mu.Lock()
 	if r.closed || r.prewarms[sess.vchannel] != sess || ctx.Err() != nil {
 		r.mu.Unlock()
-		_ = r.m.CloseBackfillIndex(cleanupCtx, sess.vchannel, sess.indexID)
 		return
 	}
 	sess.idx = idx
@@ -399,7 +420,6 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 	r.mu.Lock()
 	if r.closed || r.prewarms[sess.vchannel] != sess || sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE {
 		r.mu.Unlock()
-		_ = r.m.CloseBackfillIndex(cleanupCtx, sess.vchannel, sess.indexID)
 		return
 	}
 	sess.replayedTT = replayedTT
@@ -537,11 +557,7 @@ phase2:
 	r.mu.Lock()
 	if r.closed || r.prewarms[sess.vchannel] != sess ||
 		sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING || ctx.Err() != nil {
-		failed := r.prewarms[sess.vchannel] == sess && sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED
 		r.mu.Unlock()
-		if failed {
-			_ = r.m.CloseBackfillIndex(cleanupCtx, sess.vchannel, sess.indexID)
-		}
 		return
 	}
 	sess.replayedTT = max(replayedTT, handoffTT)
@@ -555,12 +571,12 @@ phase2:
 			kind, reason := classifyBackfillErr(err)
 			r.failPrewarmLocked(sess, kind, reason)
 			r.mu.Unlock()
-			_ = r.m.CloseBackfillIndex(cleanupCtx, sess.vchannel, sess.indexID)
 			return
 		}
 		sess.replayedTT = m.TimeTick()
 	}
 	sess.attachedLive = true
+	attachedLive = true
 	sess.state = streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP
 	r.logger.Info(ctx, "backfill prewarm caught up and attached to live observe",
 		mlog.FieldVChannel(sess.vchannel),
@@ -685,10 +701,12 @@ func (r *Recovery) observeBackfillMessageLocked(ctx context.Context, msg message
 	}
 	if err := r.applyBackfillMessage(ctx, sess, msg); err != nil {
 		kind, reason := classifyBackfillErr(err)
+		oldIdx := sess.idx
+		sess.idx = nil
+		r.m.DetachBackfillIndexInstance(sess.vchannel, oldIdx)
 		r.failPrewarmLocked(sess, kind, reason)
-		vch, indexID := sess.vchannel, sess.indexID
 		return func(afterCtx context.Context) {
-			_ = r.m.CloseBackfillIndex(afterCtx, vch, indexID)
+			_ = r.m.CloseDetachedBackfillIndex(afterCtx, oldIdx)
 		}
 	}
 	sess.replayedTT = msg.TimeTick()
@@ -811,6 +829,10 @@ func (r *Recovery) observeActivatePKIndex(
 			vchState.PKIndex.GetState() == streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING &&
 			vchState.PKIndex.GetActivateTimeTick() == activateTT {
 			// Replaying an already-persisted deferred CDC secondary activation.
+			if sess := r.prewarms[vchannel]; sess != nil && sess.indexID == indexID &&
+				sess.attachedLive && sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP {
+				r.maybePromoteDeferredSecondaryLocked(ctx, sess)
+			}
 			r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, "")
 			return nil, nil
 		}
@@ -915,6 +937,44 @@ func (r *Recovery) applyBackfillMessage(ctx context.Context, sess *backfillPrewa
 	}
 }
 
+// filterPartitionMatchedDeletes returns the subset of pks whose current
+// PKEntry in eng belongs to partID. Used whenever a single-partition Delete or
+// partition-scoped UpsertDeleteEffect was admitted to the WAL without
+// Decider(KindDelete) filtering (both during backfill prewarm and when
+// crash-replaying (T_cut, T_activate) before the first post-activation handover).
+func filterPartitionMatchedDeletes(
+	ctx context.Context,
+	eng *engine.Engine,
+	partID int64,
+	pks []dedup.PK,
+) ([]dedup.PK, error) {
+	if len(pks) == 0 {
+		return nil, nil
+	}
+	encKeys := make([][]byte, len(pks))
+	for i, pk := range pks {
+		encKeys[i] = pk.Encode()
+	}
+	vals, err := eng.MultiGet(ctx, encKeys)
+	if err != nil {
+		return nil, err
+	}
+	var matched []dedup.PK
+	for i, val := range vals {
+		if val == nil {
+			continue
+		}
+		entry, err := codec.DecodePKEntry(val)
+		if err != nil {
+			return nil, err
+		}
+		if entry.PartitionID == partID {
+			matched = append(matched, pks[i])
+		}
+	}
+	return matched, nil
+}
+
 func (r *Recovery) applyBackfillDelete(ctx context.Context, sess *backfillPrewarmSession, msg message.ImmutableMessage) error {
 	del := message.MustAsImmutableDeleteMessageV1(msg)
 	body, err := del.Body(ctx)
@@ -936,38 +996,18 @@ func (r *Recovery) applyBackfillDelete(ctx context.Context, sess *backfillPrewar
 		return nil
 	}
 
-	if body.GetPartitionID() == common.AllPartitionsID {
-		muts := make([]engine.Mutation, len(pks))
-		for i, pk := range pks {
-			muts[i] = engine.Mutation{Key: pk.Encode(), Delete: true}
-		}
-		return sess.idx.write(ctx, muts)
-	}
-
-	partID := body.GetPartitionID()
-	encKeys := make([][]byte, len(pks))
-	for i, pk := range pks {
-		encKeys[i] = pk.Encode()
-	}
-	vals, err := sess.idx.eng.MultiGet(ctx, encKeys)
-	if err != nil {
-		return err
-	}
-	var muts []engine.Mutation
-	for i, val := range vals {
-		if val == nil {
-			continue
-		}
-		entry, err := codec.DecodePKEntry(val)
+	if body.GetPartitionID() != common.AllPartitionsID {
+		pks, err = filterPartitionMatchedDeletes(ctx, sess.idx.eng, body.GetPartitionID(), pks)
 		if err != nil {
 			return err
 		}
-		if entry.PartitionID == partID {
-			muts = append(muts, engine.Mutation{Key: encKeys[i], Delete: true})
+		if len(pks) == 0 {
+			return nil
 		}
 	}
-	if len(muts) == 0 {
-		return nil
+	muts := make([]engine.Mutation, len(pks))
+	for i, pk := range pks {
+		muts[i] = engine.Mutation{Key: pk.Encode(), Delete: true}
 	}
 	return sess.idx.write(ctx, muts)
 }
@@ -1082,26 +1122,14 @@ func (r *Recovery) applyBackfillInsertOrUpsert(ctx context.Context, sess *backfi
 		deletedInBatch[string(k)] = struct{}{}
 	}
 	for _, pd := range partScopedDeletes {
-		encKeys := make([][]byte, len(pd.pks))
-		for i, pk := range pd.pks {
-			encKeys[i] = pk.Encode()
-		}
-		vals, err := sess.idx.eng.MultiGet(ctx, encKeys)
+		matched, err := filterPartitionMatchedDeletes(ctx, sess.idx.eng, pd.partitionID, pd.pks)
 		if err != nil {
 			return err
 		}
-		for i, val := range vals {
-			if val == nil {
-				continue
-			}
-			entry, err := codec.DecodePKEntry(val)
-			if err != nil {
-				return err
-			}
-			if entry.PartitionID == pd.partitionID {
-				muts = append(muts, engine.Mutation{Key: encKeys[i], Delete: true})
-				deletedInBatch[string(encKeys[i])] = struct{}{}
-			}
+		for _, pk := range matched {
+			k := pk.Encode()
+			muts = append(muts, engine.Mutation{Key: k, Delete: true})
+			deletedInBatch[string(k)] = struct{}{}
 		}
 	}
 

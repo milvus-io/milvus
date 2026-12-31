@@ -341,6 +341,25 @@ func (r *Recovery) readManifests(ctx context.Context, committer Committer, found
 				return struct{}{}, errors.Wrapf(err, "read the manifest of vchannel %s", vchannel)
 			}
 			t.idx.setCommitted(view)
+			// A backfilled index that activated before its first post-activation
+			// handover must mount R_base before WAL replay so single-partition
+			// Deletes and partition-scoped Upserts in (T_cut, T_activate) can
+			// verify PKEntry.PartitionID against R_base via eng.MultiGet.
+			if actTT := t.idx.ActivateTimeTick(); actTT > 0 && view.CheckpointTimeTick < actTT {
+				if err := retry.Do(readCtx, func() error {
+					err := t.idx.installBaseForBackfill(readCtx, view)
+					if errors.Is(err, pkroot.ErrCorrupted) {
+						r.markWipe(vchannel)
+					}
+					if err != nil {
+						return unrecoverableIfFatal(err)
+					}
+					return nil
+				}, opts...); err != nil {
+					cancelReads()
+					return struct{}{}, errors.Wrapf(err, "install base manifest of backfilled vchannel %s", vchannel)
+				}
+			}
 			return struct{}{}, nil
 		}))
 	}

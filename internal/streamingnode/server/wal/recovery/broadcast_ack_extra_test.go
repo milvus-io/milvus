@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -187,10 +188,22 @@ func TestBroadcastAckExtraPKIndexBackfill(t *testing.T) {
 	paramtable.Init()
 	ctx := context.Background()
 
-	t.Run("disabled when pkindex recovery module is nil", func(t *testing.T) {
+	t.Run("disabled when pkindex recovery module is nil leaves PKIndex nil and allows WAL reopen", func(t *testing.T) {
 		prep := newAckExtraPrepareBackfill(t, "v1", 7, 10)
 		act := newAckExtraActivatePKIndex(t, "v1", 7, 20)
-		r := newAckExtraStorage(t, prep)
+		r := newAckExtraStorage(t)
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		for _, m := range []message.ImmutableMessage{prep, act} {
+			owner := tracker.Track(m)
+			dispatch := owner.Clone()
+			after, err := r.observeModulesMessage(ctx, dispatch)
+			dispatch.Release()
+			owner.Release()
+			require.NoError(t, err)
+			if after != nil {
+				after(ctx)
+			}
+		}
 
 		extra := r.broadcastAckExtraLocked(prep)
 		require.NotNil(t, extra)
@@ -204,6 +217,20 @@ func TestBroadcastAckExtraPKIndexBackfill(t *testing.T) {
 		require.NoError(t, extra.UnmarshalTo(actRes))
 		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_DISABLED, actRes.GetOutcome())
 
+		// Verify VChannelMeta did NOT persist a BACKFILLING PKIndex and passes WAL reopen guard.
+		st, ok := r.vchannelManager.PKIndexState("v1")
+		require.True(t, ok)
+		require.Nil(t, st.PKIndex)
+		persisted := map[string]*streamingpb.VChannelMeta{}
+		for _, snap := range r.vchannelManager.ConsumeDirtySnapshots() {
+			if snap.ModuleName() == moduleapi.ModuleNameVChannel {
+				meta := proto.Clone(snap.Payload()).(*streamingpb.VChannelMeta)
+				persisted[meta.GetVchannel()] = meta
+			}
+			snap.MarkPersisted()
+		}
+		require.NoError(t, checkNoActivePKIndexWhenManagerNil(persisted))
+
 		// Control channel messages produce no extra.
 		require.Nil(t, r.broadcastAckExtraLocked(newAckExtraPrepareBackfill(t, "p1_vcchan", 7, 10)))
 		require.Nil(t, r.broadcastAckExtraLocked(newAckExtraActivatePKIndex(t, "p1_vcchan", 7, 20)))
@@ -214,7 +241,7 @@ func TestBroadcastAckExtraPKIndexBackfill(t *testing.T) {
 		prep2 := newAckExtraPrepareBackfill(t, "v1", 8, 12)
 		act := newAckExtraActivatePKIndex(t, "v1", 7, 20)
 
-		r := newAckExtraStorage(t, prep1)
+		r := newAckExtraStorage(t)
 		env := snpkindex.NewFakeEnv(t, t.TempDir())
 		rec, err := snpkindex.Recover(ctx, env.Manager, snpkindex.RecoveryParam{
 			PChannelConfig: snpkindex.PChannelConfig{
@@ -241,20 +268,32 @@ func TestBroadcastAckExtraPKIndexBackfill(t *testing.T) {
 		t.Cleanup(func() { rec.Close(ctx) })
 		r.pkindex = rec
 
-		rec.ObserveMessage(ctx, prep1)
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		observeThroughModules := func(m message.ImmutableMessage) {
+			owner := tracker.Track(m)
+			dispatch := owner.Clone()
+			after, err := r.observeModulesMessage(ctx, dispatch)
+			dispatch.Release()
+			owner.Release()
+			require.NoError(t, err)
+			if after != nil {
+				after(ctx)
+			}
+		}
+
+		observeThroughModules(prep1)
 		prepRes := &pkindexpb.PreparePKIndexBackfillAckResult{}
 		require.NoError(t, r.broadcastAckExtraLocked(prep1).UnmarshalTo(prepRes))
 		require.Equal(t, pkindexpb.PreparePKIndexBackfillAckResult_PREPARED, prepRes.GetOutcome())
 
 		// Second prepare sees existing BACKFILLING entry -> ALREADY_EXISTS.
+		observeThroughModules(prep2)
 		prepRes2 := &pkindexpb.PreparePKIndexBackfillAckResult{}
 		require.NoError(t, r.broadcastAckExtraLocked(prep2).UnmarshalTo(prepRes2))
 		require.Equal(t, pkindexpb.PreparePKIndexBackfillAckResult_ALREADY_EXISTS, prepRes2.GetOutcome())
 
 		// Activate without prewarm -> NOT_PREWARMED with non-empty reason.
-		if after := rec.ObserveMessage(ctx, act); after != nil {
-			after(ctx)
-		}
+		observeThroughModules(act)
 		actRes := &pkindexpb.ActivatePKIndexAckResult{}
 		require.NoError(t, r.broadcastAckExtraLocked(act).UnmarshalTo(actRes))
 		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_NOT_PREWARMED, actRes.GetOutcome())

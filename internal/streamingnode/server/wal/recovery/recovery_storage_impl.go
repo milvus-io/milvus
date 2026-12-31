@@ -931,6 +931,11 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 		return nil, err
 	}
 	if r.pkindex != nil {
+		if msg.MessageType() == message.MessageTypePreparePKIndexBackfill && !funcutil.IsControlChannel(msg.VChannel()) {
+			if r.vchannelManager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(msg)) {
+				r.notifyPersist()
+			}
+		}
 		// Before and after the barrier: the index applies live messages
 		// through the same call as startup replay.
 		return r.pkindex.ObserveMessage(ctx, msg), nil

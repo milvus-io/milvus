@@ -292,12 +292,9 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		m.handleCreateIndexMessage(message.MustAsImmutableCreateIndexMessageV2(msg))
 	case message.MessageTypeDropIndex:
 		m.handleDropIndexMessage(message.MustAsImmutableDropIndexMessageV2(msg))
-	case message.MessageTypePreparePKIndexBackfill:
-		m.handlePreparePKIndexBackfillMessage(message.MustAsImmutablePreparePKIndexBackfillMessageV2(msg))
-		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	case message.MessageTypeFlush:
 		m.handleFlushMessage(ctx, retained)
-	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot, message.MessageTypePreparePKIndexBackfill:
 		m.flushAllSegmentsCreatedBefore(ctx, retained)
 	}
 	m.queryObservedTimeTick = max(m.queryObservedTimeTick, msg.TimeTick())

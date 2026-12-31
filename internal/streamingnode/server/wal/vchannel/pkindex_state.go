@@ -130,7 +130,8 @@ func (info *VChannelView) ObserveDropIndexMessageV2(msg message.ImmutableDropInd
 // ObservePreparePKIndexBackfillMessageV2 transitions a vchannel with no
 // existing PK index into PK_INDEX_VCHANNEL_STATE_BACKFILLING at T_cut,
 // persisting cut_message_id = msg.LastConfirmedMessageID() for restart recovery.
-// Returns true if this message established the BACKFILLING entry.
+// Returns true when VChannelView was mutated (must be called only when PK
+// indexing is enabled on the node).
 func (info *VChannelView) ObservePreparePKIndexBackfillMessageV2(
 	msg message.ImmutablePreparePKIndexBackfillMessageV2,
 ) bool {
@@ -140,7 +141,6 @@ func (info *VChannelView) ObservePreparePKIndexBackfillMessageV2(
 	if !info.shouldObserveLocked(msg.TimeTick()) || !info.isNormalLocked() {
 		return false
 	}
-	created := false
 	if info.meta.CollectionInfo.GetPkIndex() == nil {
 		var cutMsgID *commonpb.MessageID
 		if lcm := msg.LastConfirmedMessageID(); lcm != nil {
@@ -153,11 +153,10 @@ func (info *VChannelView) ObservePreparePKIndexBackfillMessageV2(
 			State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING,
 			CutMessageId:       cutMsgID,
 		}
-		created = true
 	}
 	info.meta.CheckpointTimeTick = msg.TimeTick()
 	info.dirty = true
-	return created
+	return true
 }
 
 // ApplyActivatePKIndexOutcome records activation (or failure/deferral) of
@@ -298,10 +297,19 @@ func (m *VChannelRecoveryModule) handleDropIndexMessage(msg message.ImmutableDro
 	}
 }
 
-func (m *VChannelRecoveryModule) handlePreparePKIndexBackfillMessage(msg message.ImmutablePreparePKIndexBackfillMessageV2) {
-	if m.vchannelView != nil {
-		m.vchannelView.ObservePreparePKIndexBackfillMessageV2(msg)
+// ObservePreparePKIndexBackfill records PreparePKIndexBackfill on the
+// vchannel view under m.mu. Called by recovery storage only when PK indexing
+// is enabled on the node so disabled nodes never persist a BACKFILLING entry.
+func (m *VChannelRecoveryModule) ObservePreparePKIndexBackfill(msg message.ImmutablePreparePKIndexBackfillMessageV2) bool {
+	if m == nil {
+		return false
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.removed || m.vchannelView == nil {
+		return false
+	}
+	return m.vchannelView.ObservePreparePKIndexBackfillMessageV2(msg)
 }
 
 // ApplyActivatePKIndexOutcome records the ActivatePKIndex outcome on the
@@ -358,6 +366,23 @@ func (m *PChannelRecoveryManager) PKIndexState(vchannel string) (PKIndexState, b
 		return PKIndexState{}, false
 	}
 	return m.Module(vchannel).PKIndexState()
+}
+
+// ObservePreparePKIndexBackfill records PreparePKIndexBackfill on msg.VChannel()
+// and marks the module dirty when mutated.
+func (m *PChannelRecoveryManager) ObservePreparePKIndexBackfill(msg message.ImmutablePreparePKIndexBackfillMessageV2) bool {
+	if m == nil {
+		return false
+	}
+	mod := m.Module(msg.VChannel())
+	if mod == nil {
+		return false
+	}
+	changed := mod.ObservePreparePKIndexBackfill(msg)
+	if changed {
+		m.markModuleUpdated(mod)
+	}
+	return changed
 }
 
 // ApplyActivatePKIndexOutcome applies the ActivatePKIndex decision to vchannel

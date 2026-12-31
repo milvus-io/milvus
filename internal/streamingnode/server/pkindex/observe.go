@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -74,6 +75,7 @@ func (r *Recovery) ObserveVolatileTimeTick(tt uint64) {
 		r.mu.Unlock()
 		return
 	}
+	r.advanceLivePrewarmsLocked(r.m.ctx, tt)
 	r.mu.Unlock()
 	r.m.observeVolatileTimeTick(tt)
 }
@@ -420,7 +422,15 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		if err != nil {
 			panic(fmt.Sprintf("the primary keys of a persisted delete of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
 		}
-		return Write{Deletes: pksOf(keys)}, nil
+		pks := pksOf(keys)
+		if body.GetPartitionID() != common.AllPartitionsID &&
+			t.idx.ActivateTimeTick() > 0 && msg.TimeTick() < t.idx.ActivateTimeTick() {
+			pks, err = filterPartitionMatchedDeletes(ctx, t.idx.eng, body.GetPartitionID(), pks)
+			if err != nil {
+				return Write{}, err
+			}
+		}
+		return Write{Deletes: pks}, nil
 	default:
 		return Write{}, nil
 	}
@@ -471,20 +481,34 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 
 	var deletes []dedup.PK
 	if msg.MessageType() == message.MessageTypeUpsert {
+		preActivate := t.idx.ActivateTimeTick() > 0 && msg.TimeTick() < t.idx.ActivateTimeTick()
 		for _, effect := range proj.GetDeleteEffects() {
-			if effect.GetAllPartitions() == nil {
-				// Partition-scoped delete effect: skip to preserve the superset invariant.
-				continue
-			}
 			keys := effect.GetPrimaryKeys()
 			if effect.GetAllInsertedKeys() != nil {
 				keys = rows.GetPrimaryKeys()
 			}
-			delPKs, err := pksFromProtoIDs(keys, t.pkDataType)
-			if err != nil {
-				panic(fmt.Sprintf("the delete keys of a persisted upsert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+			switch scope := effect.GetScope().(type) {
+			case *messagespb.UpsertDeleteEffect_AllPartitions:
+				delPKs, err := pksFromProtoIDs(keys, t.pkDataType)
+				if err != nil {
+					panic(fmt.Sprintf("the delete keys of a persisted upsert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+				}
+				deletes = append(deletes, delPKs...)
+			case *messagespb.UpsertDeleteEffect_PartitionId:
+				if !preActivate {
+					// Partition-scoped delete effect after activation: skip to preserve the superset invariant.
+					continue
+				}
+				delPKs, err := pksFromProtoIDs(keys, t.pkDataType)
+				if err != nil {
+					panic(fmt.Sprintf("the delete keys of a persisted upsert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+				}
+				matched, err := filterPartitionMatchedDeletes(ctx, t.idx.eng, scope.PartitionId, delPKs)
+				if err != nil {
+					return Write{}, err
+				}
+				deletes = append(deletes, matched...)
 			}
-			deletes = append(deletes, delPKs...)
 		}
 	}
 	return Write{Deletes: deletes, Puts: puts}, nil

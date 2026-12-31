@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -446,5 +448,23 @@ func TestTTLCompactionFence_BlocksExpiryAndL0(t *testing.T) {
 		for _, task := range submitted {
 			assert.True(t, task.GetDisableTtlFilter(), "task type %s must inherit DisableTtlFilter=true", task.GetType())
 		}
+	})
+
+	t.Run("saveManualRewriteCompactionTarget distinguishes snapshot vs PKUniqueJob block reason", func(t *testing.T) {
+		mt := &meta.Meta{
+			CompactionProtection: testSnapshotProtection{blocked: map[int64]bool{snapCollID: true}},
+		}
+		mt.SetPKUniqueJobFence(testPKUniqueJobFence{
+			blocked: map[int64]bool{blockedCollID: true},
+		})
+		mgr := &CompactionTriggerManager{meta: mt}
+
+		_, err := mgr.saveManualRewriteCompactionTarget(ctx, &milvuspb.ManualCompactionRequest{CollectionID: blockedCollID})
+		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+		assert.Contains(t, err.Error(), "active primary key unique job")
+
+		_, err = mgr.saveManualRewriteCompactionTarget(ctx, &milvuspb.ManualCompactionRequest{CollectionID: snapCollID})
+		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+		assert.Contains(t, err.Error(), "pending snapshot or unloaded snapshot RefIndex")
 	})
 }

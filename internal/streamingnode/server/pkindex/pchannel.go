@@ -403,7 +403,7 @@ func (c *PChannelIndexManager) OpenBackfillIndex(ctx context.Context, spec Index
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
-	var stale *Index
+	var stale []*Index
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -416,11 +416,21 @@ func (c *PChannelIndexManager) OpenBackfillIndex(ctx context.Context, spec Index
 	}
 	if prev := c.backfilling[spec.VChannel]; prev != nil {
 		delete(c.backfilling, spec.VChannel)
-		stale = prev
+		stale = append(stale, prev)
+	}
+	for det := range c.detached {
+		if det.vchannel == spec.VChannel && det.indexID == spec.IndexID {
+			delete(c.detached, det)
+			stale = append(stale, det)
+		}
 	}
 	c.mu.Unlock()
-	if stale != nil {
-		stale.Close(ctx)
+	for _, s := range stale {
+		s.Close(ctx)
+		dir := indexDir(c.m.cfg.Root, s.vchannel, s.indexID)
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, pkroot.MarkIO(err, "remove stale backfill dir %s", dir)
+		}
 	}
 
 	idx, err := openIndex(ctx, c, spec)
@@ -482,11 +492,75 @@ func (c *PChannelIndexManager) DetachBackfillIndex(vchannel string, indexID int6
 	return true
 }
 
-// CloseBackfillIndex closes any prewarming/detached backfill Index matching
-// indexID and removes its local directory while keeping backfillPins intact
-// (used when prewarm fails transiently or awaits ActivatePKIndex/DropIndex).
-func (c *PChannelIndexManager) CloseBackfillIndex(ctx context.Context, vchannel string, indexID int64) error {
-	return c.cleanupBackfillIndex(ctx, vchannel, indexID, false)
+// DetachBackfillIndexInstance removes target from c.backfilling if and only if
+// c.backfilling[vchannel] == target, moving it into c.detached so a delayed
+// CloseDetachedBackfillIndex can close only that exact instance without
+// affecting a concurrently opened replacement prewarm index.
+func (c *PChannelIndexManager) DetachBackfillIndexInstance(vchannel string, target *Index) bool {
+	if target == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.backfilling[vchannel] != target {
+		return false
+	}
+	delete(c.backfilling, vchannel)
+	c.detached[target] = struct{}{}
+	return true
+}
+
+// CloseDetachedBackfillIndex closes target (if still present in c.detached or
+// c.backfilling) and removes its local directory only when no active,
+// backfilling, or other detached Index currently holds (vchannel, indexID).
+func (c *PChannelIndexManager) CloseDetachedBackfillIndex(ctx context.Context, target *Index) error {
+	if target == nil {
+		return nil
+	}
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return errClosed("pchannel " + c.info.Name)
+	}
+	defer c.lifetime.Done()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	vchannel, indexID := target.vchannel, target.indexID
+	var needClose bool
+	var stillInUse bool
+	c.mu.Lock()
+	if c.backfilling[vchannel] == target {
+		delete(c.backfilling, vchannel)
+		needClose = true
+	}
+	if _, ok := c.detached[target]; ok {
+		delete(c.detached, target)
+		needClose = true
+	}
+	if active := c.indexes[vchannel]; active != nil && active.indexID == indexID {
+		stillInUse = true
+	}
+	if cur := c.backfilling[vchannel]; cur != nil && cur.indexID == indexID {
+		stillInUse = true
+	}
+	for other := range c.detached {
+		if other.vchannel == vchannel && other.indexID == indexID {
+			stillInUse = true
+			break
+		}
+	}
+	c.mu.Unlock()
+
+	if needClose {
+		target.Close(ctx)
+	}
+	if stillInUse {
+		return nil
+	}
+	dir := indexDir(c.m.cfg.Root, vchannel, indexID)
+	if err := os.RemoveAll(dir); err != nil {
+		return pkroot.MarkIO(err, "remove dir %s", dir)
+	}
+	return nil
 }
 
 // DropBackfillIndex clears the backfill pin, closes any matching prewarming or
