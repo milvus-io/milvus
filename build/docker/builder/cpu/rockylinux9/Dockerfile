@@ -26,16 +26,22 @@ RUN dnf install -y dnf-plugins-core epel-release && \
         libasan tzdata libtool && \
     rm -rf /var/cache/dnf/*
 
-# Install gcc-15 (gcc-toolset-15) alongside the gcc-11 default; select it per
-# build via `make ... WITH_COMPILER=gcc-15` (scripts/select_compiler.sh
-# resolves it). The toolset ships its own runtime under /opt/rh and does not
-# upgrade the system libstdc++, so the default toolchain is unaffected. Link
-# the versioned binaries into /usr/bin so select_compiler.sh can find them.
+# Install gcc-toolset-15 and make it the default compiler (the gcc-11 default
+# is kept installed as a fallback for `WITH_COMPILER=gcc-11` opt-outs). The
+# toolset ships its own runtime under /opt/rh and does not upgrade the system
+# libstdc++. Link the versioned binaries into /usr/bin so
+# scripts/select_compiler.sh can find them, then point the unversioned
+# `gcc`/`g++` at the toolset. Rocky 9's /usr/bin/gcc is a plain file (not an
+# update-alternatives symlink), so `alternatives --install` cannot manage it;
+# replace it with a symlink like the ubuntu images do.
 RUN dnf install -y gcc-toolset-15-15.0-9.el9 \
         gcc-toolset-15-gcc-15.2.1-7.4.el9_9 \
         gcc-toolset-15-gcc-c++-15.2.1-7.4.el9_9 && \
     ln -sf /opt/rh/gcc-toolset-15/root/usr/bin/gcc /usr/bin/gcc-15 && \
     ln -sf /opt/rh/gcc-toolset-15/root/usr/bin/g++ /usr/bin/g++-15 && \
+    cd /usr/bin && \
+    rm -f gcc && ln -s gcc-15 gcc && \
+    rm -f g++ && ln -s g++-15 g++ && \
     rm -rf /var/cache/dnf/*
 
 COPY --from=uv /uv /usr/local/bin/uv
