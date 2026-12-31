@@ -25,7 +25,9 @@
 #include "expr/ITypeExpr.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
+#include "query/PlanProto.h"
 #include "common/TypesPlanPb.h"
+#include "test_utils/DataGen.h"
 
 using namespace milvus;
 
@@ -421,6 +423,79 @@ TEST(JsonProjectedExpressionTest, StringToDoubleCastReachesExpression) {
         EXPECT_EQ(result.count(), expect_result.size());
         for (auto& id : expect_result) {
             EXPECT_TRUE(result[id]);
+        }
+    }
+}
+
+// simdjson rejects a whole document because of an integer above 64 bits, a number
+// that does not fit a double, or half of an emoji. One such row must not fail
+// the build of its segment, wherever the value is.
+TEST(JsonProjectedExpressionTest, UnusualValuesDoNotFailTheBuild) {
+    const std::vector<std::string> rows = {
+        R"({"k": 1, "s": "a", "t": [1, "a"]})",
+        R"({"k": 2, "s": "b", "t": [2, "b"], "x": 123456789012345678901234567890})",
+        R"({"k": 3, "s": "c", "t": [3, "c"], "x": 1e400})",
+        R"({"k": 4, "s": "d", "t": [4, "d"], "x": "\ud83d"})",
+        R"({"k": 123456789012345678901234567890, "s": 1e400, "t": ["\ud83d", 5, "e"]})",
+        R"({"k": "\ud83d", "s": "\ud83d", "t": [1e400, 6, "f"]})",
+    };
+    const std::string number_filter = "json['k'] >= 4";
+    const std::vector<std::tuple<Config, std::string, std::vector<bool>>>
+        cases = {
+            {{{JSON_PATH, "/k"}, {JSON_CAST_TYPE, "DOUBLE"}},
+             number_filter,
+             {0, 0, 0, 1, 1, 0}},
+            {{{JSON_PATH, "/k"},
+              {JSON_CAST_TYPE, "DOUBLE"},
+              {JSON_CAST_FUNCTION, "STRING_TO_DOUBLE"}},
+             number_filter,
+             {0, 0, 0, 1, 1, 0}},
+            {{{JSON_PATH, "/s"}, {JSON_CAST_TYPE, "VARCHAR"}},
+             "json['s'] >= 'b'",
+             {0, 1, 1, 1, 0, 0}},
+            {{{JSON_PATH, "/t"}, {JSON_CAST_TYPE, "ARRAY_DOUBLE"}},
+             "json_contains_any(json['t'], [4, 5, 6])",
+             {0, 0, 0, 1, 1, 1}},
+            {{{JSON_PATH, "/t"}, {JSON_CAST_TYPE, "ARRAY_VARCHAR"}},
+             "json_contains_any(json['t'], ['d', 'e', 'f'])",
+             {0, 0, 0, 1, 1, 1}},
+        };
+
+    auto schema = std::make_shared<Schema>();
+    const auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    const auto field = test::expr_index::JsonField(rows);
+    segcore::ScopedSchemaHandle parser(*schema);
+    test::expr_index::RawFieldFiles files;
+    for (const auto& [params, filter, expected] : cases) {
+        auto raw = segcore::CreateSealedSegment(schema);
+        auto indexed = segcore::CreateSealedSegment(schema);
+        raw->LoadFieldData(files.Prepare(json_fid, {field}));
+        indexed->LoadFieldData(files.Prepare(json_fid, {field}));
+        test::expr_index::InstallIndex(
+            *indexed,
+            json_fid,
+            DataType::JSON,
+            test::expr_index::BuildIndex(json_fid,
+                                         DataType::JSON,
+                                         index::INVERTED_INDEX_TYPE,
+                                         {field},
+                                         params));
+
+        const auto bytes = parser.Parse(filter);
+        proto::plan::PlanNode node;
+        ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+        const auto plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID,
+            query::ProtoParser(schema).ParseExprs(node.query().predicates()));
+        const auto from_raw = query::ExecuteQueryExpr(
+            plan, raw.get(), rows.size(), MAX_TIMESTAMP);
+        const auto from_index = query::ExecuteQueryExpr(
+            plan, indexed.get(), rows.size(), MAX_TIMESTAMP);
+        for (size_t row = 0; row < rows.size(); ++row) {
+            EXPECT_EQ(from_raw[row], expected[row])
+                << params.dump() << " row " << row;
+            EXPECT_EQ(from_index[row], expected[row])
+                << params.dump() << " row " << row;
         }
     }
 }

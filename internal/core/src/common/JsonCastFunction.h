@@ -67,10 +67,6 @@ JsonCastFunction::cast<double, std::string>(const std::string& t) const;
 
 template <>
 std::optional<double>
-JsonCastFunction::cast<double, int64_t>(const int64_t& t) const;
-
-template <>
-std::optional<double>
 JsonCastFunction::cast<double, double>(const double& t) const;
 
 template <>

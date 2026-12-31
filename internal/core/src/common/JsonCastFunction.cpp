@@ -39,12 +39,6 @@ JsonCastFunction::cast<double, std::string>(const std::string& t) const {
 
 template <>
 std::optional<double>
-JsonCastFunction::cast<double, int64_t>(const int64_t& t) const {
-    return static_cast<double>(t);
-}
-
-template <>
-std::optional<double>
 JsonCastFunction::cast<double, double>(const double& t) const {
     return t;
 }
@@ -68,19 +62,18 @@ JsonCastFunction::CastJsonValue(const JsonCastFunction& cast_function,
     switch (json_type.value()) {
         case simdjson::ondemand::json_type::string: {
             auto json_value = json.at<std::string_view>(pointer);
-            res = cast_function.cast<T, std::string>(
-                std::string(json_value.value()));
+            if (json_value.error() == simdjson::SUCCESS) {
+                res = cast_function.cast<T, std::string>(
+                    std::string(json_value.value()));
+            }
             break;
         }
 
         case simdjson::ondemand::json_type::number: {
-            if (json.get_number_type(pointer) ==
-                simdjson::ondemand::number_type::floating_point_number) {
-                auto json_value = json.at<double>(pointer);
+            // Also reads integers that do not fit in int64_t.
+            auto json_value = json.at<double>(pointer);
+            if (json_value.error() == simdjson::SUCCESS) {
                 res = cast_function.cast<T, double>(json_value.value());
-            } else {
-                auto json_value = json.at<int64_t>(pointer);
-                res = cast_function.cast<T, int64_t>(json_value.value());
             }
             break;
         }

@@ -1582,7 +1582,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
                         case proto::plan::GenericValue::kInt64Val: {
                             auto val = it.template get<int64_t>();
                             if (val.error()) {
-                                auto double_val = it.template get<double>();
+                                auto double_val = GetJsonDouble(it);
                                 if (!double_val.error() &&
                                     double_val.value() == element.int64_val()) {
                                     tmp_elements_index.erase(i);
@@ -1595,7 +1595,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
                             break;
                         }
                         case proto::plan::GenericValue::kFloatVal: {
-                            auto val = it.template get<double>();
+                            auto val = GetJsonDouble(it);
                             if (val.error()) {
                                 continue;
                             }
@@ -2172,7 +2172,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
                         case proto::plan::GenericValue::kInt64Val: {
                             auto val = it.template get<int64_t>();
                             if (val.error()) {
-                                auto double_val = it.template get<double>();
+                                auto double_val = GetJsonDouble(it);
                                 if (!double_val.error() &&
                                     double_val.value() == element.int64_val()) {
                                     return std::make_pair(true, true);
@@ -2185,7 +2185,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
                             break;
                         }
                         case proto::plan::GenericValue::kFloatVal: {
-                            auto val = it.template get<double>();
+                            auto val = GetJsonDouble(it);
                             if (val.error()) {
                                 continue;
                             }

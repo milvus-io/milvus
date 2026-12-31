@@ -69,6 +69,16 @@ AppendJsonElementToBson(simdjson::dom::element elem,
         case element_type::DOUBLE:
             bson_append_double(out, key, key_len, double(elem.get_double()));
             break;
+        case element_type::BIGINT: {
+            // Stored as double, like a scalar above 64 bits.
+            const auto number = GetJsonDouble(elem);
+            if (number.error() == simdjson::SUCCESS) {
+                bson_append_double(out, key, key_len, number.value_unsafe());
+            } else {
+                bson_append_null(out, key, key_len);
+            }
+            break;
+        }
         case element_type::BOOL:
             bson_append_bool(out, key, key_len, bool(elem.get_bool()));
             break;
@@ -120,6 +130,7 @@ std::vector<uint8_t>
 BuildBsonArrayBytesFromJsonString(const std::string& json_array) {
     try {
         simdjson::dom::parser parser;
+        parser.number_as_string(true);
         simdjson::dom::element root = parser.parse(json_array);
         if (root.type() != simdjson::dom::element_type::ARRAY) {
             ThrowInfo(ErrorCode::UnexpectedError,

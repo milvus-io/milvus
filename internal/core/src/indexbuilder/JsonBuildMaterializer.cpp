@@ -35,7 +35,6 @@
 #include "common/Json.h"
 #include "common/JsonCastFunction.h"
 #include "common/JsonCastType.h"
-#include "common/JsonUtils.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
@@ -43,8 +42,6 @@
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/scalar/json/JsonProjectedIndexArtifact.h"
 #include "index/scalar/ngram/JsonProjectedString.h"
-#include "simdjson/dom/array.h"
-#include "simdjson/dom/element.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -56,7 +53,6 @@ using ProjectionValidityVersion =
 
 struct ProjectionParams {
     std::string json_path;
-    std::vector<std::string> path_tokens;
     JsonCastType cast_type;
     JsonCastFunction cast_function;
     bool emit_legacy_non_exist_sidecar{true};
@@ -167,7 +163,6 @@ ParseProjectionParams(DataType value_type,
                "typed JSON json_path and nested_path disagree");
     auto path = has_json_path ? json_path : nested_path;
     static_cast<void>(index::JsonProjectedIndexSpec(path, cast_type, 0));
-    auto path_tokens = parse_json_pointer(path);
 
     // An unknown or inapplicable json_cast_function is ignored, as the legacy
     // builder did: FromString maps an unknown name to kUnknown, and
@@ -177,7 +172,6 @@ ParseProjectionParams(DataType value_type,
     // INVERTED checker validated the key when they were created;
     // indexparamcheck rejects these combinations for new indexes.
     return {std::move(path),
-            std::move(path_tokens),
             cast_type,
             JsonCastFunction::FromString(
                 ReadString(params, JSON_CAST_FUNCTION, false)),
@@ -240,26 +234,14 @@ class JsonBatch {
 };
 
 RowPresence
-Locate(const JsonBatch& batch,
-       size_t row,
-       const ProjectionParams& params,
-       value_result<simdjson::dom::element>& root) {
+Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
     if (!batch.IsValid(row))
         return RowPresence::FieldNull;
-    const auto& document = batch.Document(row);
+    // This reads only the path. Parsing the whole row would fail the build
+    // because of values that the index does not need.
     // A valid row with empty bytes has no document, so no path exists in it.
-    root = document.dom_doc();
-    if (!path_exists(root, params.path_tokens) ||
-        !document.exist(params.json_path)) {
-        return RowPresence::NoValue;
-    }
-    return RowPresence::Present;
-}
-
-RowPresence
-Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
-    value_result<simdjson::dom::element> root;
-    return Locate(batch, row, params, root);
+    return batch.Document(row).exist(params.json_path) ? RowPresence::Present
+                                                       : RowPresence::NoValue;
 }
 
 template <typename T>
@@ -636,12 +618,8 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
                     continue;
                 }
                 const auto& json = source.Document(row);
-                const bool has_path =
-                    path_exists(json.dom_doc(), Params().path_tokens);
                 auto doc = json.doc();
-                const bool exists =
-                    has_path && json.exist(Params().json_path, &doc);
-                if (!exists)
+                if (!json.exist(Params().json_path, &doc))
                     non_exist.push_back(i);
                 // Empty arrays are valid for CONTAINS even when EXISTS is false.
                 batch->validity[i] = ExtractArray(doc, batch->rows[i]);

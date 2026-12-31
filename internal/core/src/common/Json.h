@@ -19,12 +19,14 @@
 #include <algorithm>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/replace.hpp>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "common/EasyAssert.h"
 #include "simdjson.h"
@@ -145,6 +147,26 @@ using document = simdjson::ondemand::document;
 template <typename T>
 using value_result = simdjson::simdjson_result<T>;
 
+// A JSON number as double. Json::dom_doc() keeps an integer above 64 bits as its
+// digits, while the on-demand API reads it as double. Read both the same way.
+template <typename Value>
+value_result<double>
+GetJsonDouble(Value&& value) {
+    if constexpr (std::is_same_v<std::remove_cvref_t<Value>,
+                                 simdjson::dom::element>) {
+        const auto digits = value.get_bigint();
+        if (digits.error() == simdjson::SUCCESS) {
+            // simdjson terminates them with a null character.
+            double number = std::strtod(digits.value_unsafe().data(), nullptr);
+            if (!std::isfinite(number)) {
+                return simdjson::NUMBER_ERROR;
+            }
+            return number;
+        }
+    }
+    return value.template get<double>();
+}
+
 struct JsonStringOrInt64 {
     enum class Kind : uint8_t {
         NoProbeValue,
@@ -263,6 +285,8 @@ class Json {
             return {};
         }
         thread_local simdjson::dom::parser parser;
+        // Otherwise one integer above 64 bits makes the whole row unreadable.
+        parser.number_as_string(true);
 
         // it's always safe to add the padding,
         // as we have allocated the memory with this padding
@@ -314,12 +338,6 @@ class Json {
     type(const std::string& pointer) const {
         return pointer.empty() ? doc().type()
                                : doc().at_pointer(pointer).type();
-    }
-
-    auto
-    get_number_type(const std::string& pointer) const {
-        return pointer.empty() ? doc().get_number_type()
-                               : doc().at_pointer(pointer).get_number_type();
     }
 
     template <typename T>

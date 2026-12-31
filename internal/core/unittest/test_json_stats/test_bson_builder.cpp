@@ -200,6 +200,22 @@ TEST_F(BsonBuilderTest, MalformedJsonArrayIsDataFormatBroken) {
     EXPECT_EQ(code_of("[1, \"a\", null]"), ErrorCode::Success);
 }
 
+// An integer above 64 bits must not fail the array. It is stored as double, or
+// as null if it does not fit a double either.
+TEST_F(BsonBuilderTest, IntegersAbove64BitsInArrayAreDoubles) {
+    const auto bytes = BuildBsonArrayBytesFromJsonString(
+        "[3, 123456789012345678901234567890, 1" + std::string(400, '0') + "]");
+    const milvus::bson::array_view array(bytes.data(), bytes.size());
+    ASSERT_EQ(std::distance(array.begin(), array.end()), 3);
+    auto element = array.begin();
+    EXPECT_EQ(element->get_int64().value, 3);
+    ++element;
+    ASSERT_EQ(element->type(), milvus::bson::type::k_double);
+    EXPECT_EQ(element->get_double().value, 123456789012345678901234567890.0);
+    ++element;
+    EXPECT_EQ(element->type(), milvus::bson::type::k_null);
+}
+
 TEST_F(BsonBuilderTest, UnescapeJsonStringIsDataFormatBroken) {
     try {
         // A backslash escape that does not decode to a JSON string.
