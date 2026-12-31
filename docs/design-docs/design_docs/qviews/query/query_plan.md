@@ -48,11 +48,22 @@ serialized sync operator applies successful ACK messages in TimeTick order and
 atomically publishes both frontiers with the complete ACK-prefix position. A pair
 is never assembled from append-time maxima sampled at different stages.
 
-For ordinary Strong, Bounded, Session and Eventually queries the writer fixes
+For ordinary Strong and Session queries the writer fixes
 its minimum once from completed query-relevant writes of this VChannel and
 global publication operations. Later appends do not move the attempt's target.
 A sufficient published snapshot returns immediately on an idle channel. Pending
 writes trigger TimeTick sync. Writer seal and caller cancellation interrupt waits.
+
+Bounded and Eventually use the snapshot that the writer's local reader has
+already applied, as on an [RO replica](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports).
+They start no TimeTick sync and may omit writes acknowledged just before the
+read. Bounded first requires coverage of its guarantee timestamp: the reader has
+passed it, or the writer has confirmed it and the reader has passed the writer's
+persisted prefix. Planning acquires the View before sampling. A View becomes
+ready only after this reader passes the flushes it contains, so the snapshot
+covers the rows they moved to sealed segments. If the reader has failed, has no
+baseline for the channel or trails the guarantee, or the WAL has no replica
+reader, planning falls back to the latest writer snapshot.
 
 ACK publication can precede the deferred append callback. Callbacks at or below
 the published prefix are ignored; newer callbacks retain only a pending bound.
@@ -113,14 +124,19 @@ pair. Explicit QueryPlanMVCC and retained requery still preserve their exact pai
 
 Explicit MVCC and BarrierMVCC are mutually exclusive. A barrier is useful for
 Iterator snapshot continuation; an ACK published later than B does not change
-the query's snapshot. Master supplies scoped barrier production and its ordered
-TransformLog/query-resource delivery. If the complete prefix does not cover B,
-planning first waits for `TSOAllocator.BarrierUntil` under the caller and WAL-owner
-contexts, then calls `TimeTickSyncInspector.EnsureBarrier`. An unallocated future
-timestamp cannot occupy shared TimeTick sync work. The inspector certifies
-publication; planning separately waits for the selected runtime to apply the
-required frontiers before executing. This slow path retains the conservative
-(B,B) execution pair after establishing coverage.
+the query's snapshot. When the complete ACK prefix falls short of B, planning
+first calls `TSOAllocator.BarrierUntil` under the caller and WAL-owner contexts.
+This keeps an unallocated future timestamp out of the shared sync queue.
+`TimeTickSyncInspector.EnsureBarrier` then coalesces requests and confirms the
+complete prefix.
+
+A writer with a nonzero WAL replica ID uses a regular TimeTick for this sync.
+Pending writes and forced syncs retain their existing persistence rules.
+An idle read alone advances the confirmed prefix in memory. Planning samples
+`SnapshotAt(B)` again and waits for the resulting data frontiers on the
+selected runtime. The legacy WAB path still delivers a scoped barrier and
+uses (B,B) once the slow path completes.
+
 Proxy Iterator uses this scalar barrier for snapshot continuation. Historical
 retention is unchanged.
 

@@ -187,7 +187,7 @@ func (impl *timeTickSyncOperator) sendTsMsg(ctx context.Context, appender func(c
 	// Construct time tick message.
 	ts := impl.ackDetails.LastAllAcknowledgedTimestamp()
 	lastConfirmedMessageID := impl.ackDetails.EarliestLastConfirmedMessageID()
-	req.persist = !impl.ackDetails.IsNoPersistedMessage() || req.persist || (len(req.barriers) > 0 && impl.Channel().WALReplicaID != 0)
+	req.persist = !impl.ackDetails.IsNoPersistedMessage() || req.persist
 
 	return impl.sendTsMsgToWAL(ctx, ts, lastConfirmedMessageID, req, appender)
 }
@@ -200,7 +200,14 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 	appender func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error),
 ) error {
 	persist := req.persist
-	channels := slices.Sorted(maps.Keys(req.barriers))
+	// Legacy readers consume scoped barriers from WAB, and every reader advances
+	// at a durable RecoveryBarrier. Otherwise replica readers follow persisted
+	// data only, so publish the ACK prefix and its actual data frontiers. An idle
+	// read then needs no WAL record.
+	var channels []string
+	if req.recovery || impl.Channel().WALReplicaID == 0 {
+		channels = slices.Sorted(maps.Keys(req.barriers))
+	}
 	var msg message.MutableMessage
 	switch {
 	case req.recovery:

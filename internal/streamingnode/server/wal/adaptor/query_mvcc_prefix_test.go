@@ -149,6 +149,79 @@ func TestQueryMVCCConsistencySelectsCompleteSnapshots(t *testing.T) {
 	})
 }
 
+func TestQueryMVCCBoundedReadsAppliedSnapshot(t *testing.T) {
+	resource.InitForTest(t)
+	tick := func(ts uint64, persisted bool) message.MutableMessage {
+		b := message.NewTimeTickMessageBuilderV1().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&message.TimeTickMsg{}).WithAllVChannel()
+		if !persisted {
+			b.WithNotPersisted()
+		}
+		return b.MustBuildMutable().WithTimeTick(ts)
+	}
+	for _, tc := range []struct {
+		name      string
+		level     commonpb.ConsistencyLevel
+		guarantee uint64
+		persisted uint64 // durable confirmation the local reader has yet to apply
+		confirmed uint64 // volatile confirmation past the applied prefix
+		noHistory bool   // the local reader has not established a baseline
+		stopped   bool   // the local reader failed and no longer advances
+		growing   uint64
+		syncs     int
+	}{
+		{name: "eventually", level: commonpb.ConsistencyLevel_Eventually, guarantee: 1, growing: 150},
+		{name: "bounded within the applied prefix", level: commonpb.ConsistencyLevel_Bounded, guarantee: 160, growing: 150},
+		{name: "bounded on an idle channel", level: commonpb.ConsistencyLevel_Bounded, guarantee: 180, confirmed: 190, growing: 150},
+		{name: "bounded beyond the allowed staleness", level: commonpb.ConsistencyLevel_Bounded, guarantee: 180, growing: 200, syncs: 1},
+		{name: "bounded while trailing the durable prefix", level: commonpb.ConsistencyLevel_Bounded, guarantee: 180, persisted: 170, confirmed: 190, growing: 200, syncs: 1},
+		{name: "eventually without a baseline", level: commonpb.ConsistencyLevel_Eventually, guarantee: 1, noHistory: true, growing: 200, syncs: 1},
+		{name: "eventually after the local reader failed", level: commonpb.ConsistencyLevel_Eventually, guarantee: 1, stopped: true, growing: 200, syncs: 1},
+		{name: "session", level: commonpb.ConsistencyLevel_Session, guarantee: 160, growing: 200, syncs: 1},
+		{name: "strong", level: commonpb.ConsistencyLevel_Strong, guarantee: 160, growing: 200, syncs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("a completed write at 200 is still unconfirmed", t, func() {
+				manager := mvcc.NewMVCCManager(100)
+				manager.ApplyRecoveryBarrier(replicaVC, 100)
+				reader := newQueryReader(t, 90)
+				if !tc.noHistory {
+					reader.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 100, "", message.MessageTypeRecoveryBarrier, true)}, 100)
+					reader.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 150, replicaVC, message.MessageTypeInsert, true)}, 160)
+				}
+				if tc.stopped {
+					reader.availableCancel()
+				}
+				manager.UpdateMVCC(tick(max(160, tc.persisted), true))
+				if tc.confirmed != 0 {
+					manager.UpdateMVCC(tick(tc.confirmed, false))
+				}
+				insert := message.NewMutableMessageBeforeAppend(nil, map[string]string{"_t": strconv.FormatInt(int64(message.MessageTypeInsert), 10), "_vc": replicaVC}).WithTimeTick(200)
+				manager.UpdateMVCC(insert)
+				mockey.Mock((*roWALAdaptorImpl).Channel).Return(types.PChannelInfo{WALReplicaID: 42, AccessMode: types.AccessModeRW}).Build()
+				syncs := mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "TriggerSync")).To(func(types.PChannelInfo, bool) {
+					manager.QueryMVCC().Publish(queryMVCCMessages([]message.ImmutableMessage{insert.IntoImmutableMessage(nil)}), 200, nil)
+				}).Build()
+				w := &walAdaptorImpl{
+					readSide:         reader,
+					roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()},
+					param:            &interceptors.InterceptorBuildParam{MVCCManager: manager},
+				}
+				for _, req := range []*viewpb.GetQueryPlanRequest{
+					{Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{GuaranteeTimestamp: tc.guarantee}}},
+					{Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: tc.guarantee}}},
+				} {
+					req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: tc.level}
+					got, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC)
+					require.NoError(t, err)
+					require.EqualValues(t, tc.growing, got.GrowingTimetick)
+					require.EqualValues(t, 100, got.TransformingTimetick)
+				}
+				require.Equal(t, tc.syncs, syncs.Times())
+			})
+		})
+	}
+}
+
 func queryMVCCMessages(messages []message.ImmutableMessage) func(func(message.ImmutableMessage, bool) bool) {
 	return func(yield func(message.ImmutableMessage, bool) bool) {
 		for _, msg := range messages {

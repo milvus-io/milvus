@@ -237,12 +237,11 @@ Nil preserves ordinary consistency-based sampling. `Plans` takes precedence
 for retained-plan requery and preserves its original MVCC.
 
 `BarrierMVCC` accepts a fixed scalar query timestamp, mutually exclusive with
-`MVCC`. SN actively establishes ordered WAL coverage through that timestamp,
-using Inspector-driven `MVCCBarrier` and scoped VChannel progress. Its common
-`_vc` remains empty; Header lists affected VChannels and the message TimeTick
-is the confirmed frontier. It uses the regular sync persistence policy. Both returned executor
-frontiers equal the requested timestamp; subsequent WAL progress never changes
-the query's snapshot. Query/Search Iterator chooses this timestamp before its
+`MVCC`. The primary WAL confirms that its complete ACK prefix covers this
+timestamp. The [query plan](query_plan.md#three-distinct-timestamp-contracts)
+can return lower Growing and Transform frontiers when the prefix proves
+there are no intervening changes. The original timestamp stays fixed across
+pages and retries. Query/Search Iterator chooses this timestamp before its
 first execution, returns it as SessionTs and reuses it on subsequent requests.
 Complex Delete uses its allocated query timestamp. TTL uses the same fixed time.
 `Plans` continues to take precedence for requery.

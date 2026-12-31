@@ -65,7 +65,8 @@ unsubscribes and wakes waiters before the underlying handler clients shut down.
 TODO: reclaim idle route subscriptions together with Proxy metadata GC.
 
 Phase 1 resolves the current writer through StreamingNode session discovery.
-Strong, Bounded, Session and Eventually sample completed writes on that writer.
+Strong and Session sample completed writes on that writer. Bounded and Eventually
+use the snapshot its local reader has [already applied](query_plan.md#three-distinct-timestamp-contracts).
 Strong also validates the advertised writer term. Customized queries with an
 effective timestamp B use the same fixed `barrier_mvcc=B` input as iterator
 snapshots. The writer selects the highest Up View matching the request schema
