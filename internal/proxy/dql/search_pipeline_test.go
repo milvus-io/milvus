@@ -7628,6 +7628,38 @@ func (s *SearchPipelineSuite) TestOrderByOperatorWithGroupByTimestamptz() {
 		sortedResult.Results.GroupByFieldValues[0].GetScalars().GetTimestamptzData().Data)
 }
 
+func (s *SearchPipelineSuite) TestOrderByOperatorSeparatesNullAndEpochTimestamptzGroups() {
+	ids := []int64{1, 2, 6, 7}
+	result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+		Ids:        makeTestIntIDs(ids),
+		Scores:     []float32{0.9, 0.8, 0.7, 0.6},
+		Topks:      []int64{4},
+		FieldsData: []*schemapb.FieldData{makeTestInt64Field(101, "id", ids)},
+		GroupByFieldValues: []*schemapb.FieldData{{
+			FieldId: 100,
+			Type:    schemapb.DataType_Timestamptz,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				ValidData: []bool{false, false, true, true},
+				Data: &schemapb.ScalarField_TimestamptzData{
+					TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{0, 0, 0, 0}},
+				},
+			}},
+		}},
+	}}
+	op := &orderByOperator{
+		orderByFields:  []OrderByField{{FieldName: "id", Ascending: false}},
+		groupByFieldId: 100,
+		groupSize:      2,
+	}
+	outputs, err := op.run(context.Background(), s.span, result)
+	s.Require().NoError(err)
+	sorted := outputs[0].(*milvuspb.SearchResults).GetResults()
+	// The epoch group sorts before the NULL group. Both keep their hit order.
+	s.Equal([]int64{6, 7, 1, 2}, sorted.GetIds().GetIntId().GetData())
+	s.Require().Len(sorted.GetGroupByFieldValues(), 1)
+	s.Equal([]bool{true, true, false, false}, typeutil.GetFieldDataValidData(sorted.GetGroupByFieldValues()[0]))
+}
+
 // Test reorderFieldData returns error for unhandled data type
 func (s *SearchPipelineSuite) TestReorderFieldDataUnhandledType() {
 	// Create a field with an unhandled type (None type is not handled)
