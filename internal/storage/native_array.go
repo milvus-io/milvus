@@ -262,6 +262,9 @@ func appendNativeLeaf(b array.Builder, row *schemapb.ScalarField, leaf schemapb.
 		return err
 	}
 	valid := typeutil.GetArrayElementValidData(row)
+	if err := checkArrowOffset(b.Len(), max(n, len(valid))); err != nil {
+		return err
+	}
 	if nullable && n == 0 && len(valid) > 0 {
 		for _, isValid := range valid {
 			if isValid {
@@ -295,7 +298,12 @@ func appendNativeLeaf(b array.Builder, row *schemapb.ScalarField, leaf schemapb.
 		case schemapb.DataType_Double:
 			b.(*array.Float64Builder).Append(row.GetDoubleData().GetData()[i])
 		case schemapb.DataType_VarChar:
-			b.(*array.StringBuilder).Append(row.GetStringData().GetData()[i])
+			builder := b.(*array.StringBuilder)
+			value := row.GetStringData().GetData()[i]
+			if err := checkArrowOffset(builder.DataLen(), len(value)); err != nil {
+				return err
+			}
+			builder.Append(value)
 		}
 	}
 	return nil
@@ -341,6 +349,9 @@ func SerializeNativeArrayRow(b array.Builder, value any, field *schemapb.FieldSc
 	}
 	list.Append(true)
 	inner := list.ValueBuilder().(*array.ListBuilder)
+	if err := checkArrowOffset(inner.Len(), len(children)); err != nil {
+		return err
+	}
 	for i, child := range children {
 		if field.GetElementNullable() && !valid[i] {
 			if n, err := nativeArrayLength(child, leaf); err != nil || n != 0 || len(typeutil.GetArrayElementValidData(child)) != 0 {

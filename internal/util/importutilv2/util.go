@@ -17,11 +17,14 @@
 package importutilv2
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -71,6 +74,34 @@ func (t FileType) String() string {
 
 func isJSONLinesType(ft string) bool {
 	return ft == JSONLFileExt || ft == NDJSONFileExt
+}
+
+// GetImportFileSize sums the source objects without reading their contents.
+// Backup and L0 requests contain prefixes, while ordinary imports name objects.
+// Snapshot files carry manifest references instead of paths; their size is unknown here.
+func GetImportFileSize(ctx context.Context, cm storage.ChunkManager, file *internalpb.ImportFile, options Options) (int64, error) {
+	if file.GetSnapshotSource() != nil {
+		return 0, nil
+	}
+	paths := file.GetPaths()
+	switch {
+	case IsL0Import(options):
+		if len(paths) != 1 {
+			return 0, merr.WrapErrImportFailedMsg("there should be one L0 prefix, but got %d paths", len(paths))
+		}
+		var err error
+		paths, _, err = storage.ListAllChunkWithPrefix(ctx, cm, paths[0], true)
+		if err != nil {
+			return 0, err
+		}
+	case IsBackup(options):
+		insertLogs, deltaLogs, err := binlog.ExpandObjects(ctx, cm, paths)
+		if err != nil {
+			return 0, err
+		}
+		paths = append(lo.Flatten(lo.Values(insertLogs)), deltaLogs...)
+	}
+	return storage.GetFilesSize(ctx, paths, cm)
 }
 
 // PreImportV3Metadata identifies tasks that need no row scan and whether

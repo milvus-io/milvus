@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
@@ -93,7 +95,12 @@ func (p *PreImportTask) GetTaskState() taskcommon.State {
 // Ordinary V2 files are scanned for per-channel and partition statistics.
 func (p *PreImportTask) GetTaskResource() taskcommon.Resource {
 	job := p.ImportMeta.GetJob(context.TODO(), p.GetJobID())
-	return taskresource.PreImportV2(p.Task.Load().GetSegmentTargetBytes(), snapshotDeleteBytes(p, job))
+	return taskresource.PreImportV2(p.ioBasis(), snapshotDeleteBytes(p, job))
+}
+
+func (p *PreImportTask) ioBasis() int64 {
+	record := p.Task.Load()
+	return taskresource.BoundedSegmentBasis(sumKnownBytes(record.GetFileStats(), (*datapb.ImportFileStats).GetFileSize), record.GetSegmentTargetBytes())
 }
 
 // NodeMemoryShare implements task.NodeMemoryBounded. Only a snapshot-source
@@ -167,7 +174,7 @@ func (p *PreImportTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster
 		}
 		return
 	}
-	req.ReadBasisBytes = taskresource.BoundedSegmentBasis(0, p.Task.Load().GetSegmentTargetBytes())
+	req.ReadBasisBytes = p.ioBasis()
 	err = cluster.CreatePreImport(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "preimport failed", WrapTaskLog(p, mlog.Err(err))...)
@@ -211,10 +218,21 @@ func (p *PreImportTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	actions := []UpdateAction{}
 	if resp.GetState() == datapb.ImportTaskStateV2_InProgress {
-		if resp.GetFileStats() == nil {
+		stats := resp.GetFileStats()
+		if stats == nil {
 			return
 		}
-		actions = append(actions, UpdateFileStats(resp.GetFileStats()))
+		// A reader that has not finished yet has no reported file size. Keep
+		// the coordinator's estimate so a later retry uses the same basis.
+		knownSizes := lo.SliceToMap(p.GetFileStats(), func(file *datapb.ImportFileStats) (int64, int64) {
+			return file.GetImportFile().GetId(), file.GetFileSize()
+		})
+		for _, file := range stats {
+			if file != nil && file.GetFileSize() == 0 {
+				file.FileSize = knownSizes[file.GetImportFile().GetId()]
+			}
+		}
+		actions = append(actions, UpdateFileStats(stats))
 	}
 	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
 		actions = append(actions, UpdateFileStats(resp.GetFileStats()))

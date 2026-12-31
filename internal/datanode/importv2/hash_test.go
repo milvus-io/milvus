@@ -104,11 +104,12 @@ func TestRowBatchSelect(t *testing.T) {
 		{32, []int{3, 1, 2, 0}},
 		{4, []int{3}},
 	} {
-		selected, size := src.Select([]int{3, 1, 2, 0}, tc.limit)
+		selected, size := src.Select([]int{3, 1, 2, 0}, tc.limit, nil)
 		require.Equal(t, tc.want, selected)
-		require.EqualValues(t, len(tc.want)*8, size)
+		require.EqualValues(t, len(tc.want)*8, size.Logical)
+		require.Equal(t, size.Logical, size.Buffered)
 	}
-	rows, size := src.Select(nil, 1)
+	rows, size := src.Select(nil, 1, nil)
 	require.Empty(t, rows)
 	require.Zero(t, size)
 }
@@ -1216,4 +1217,18 @@ func BenchmarkRouteHashRows(b *testing.B) {
 			require.Equal(b, rowCount, totalRows)
 		})
 	}
+}
+
+func TestRowBatchAccountsForEncodedArray(t *testing.T) {
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "values", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int8}
+	row := &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{-1, -2}}}}
+	data := &storage.ArrayFieldData{ElementType: field.ElementType, Data: []*schemapb.ScalarField{row, row}}
+	batch := NewRowBatch(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}, &storage.InsertData{Data: map[int64]storage.FieldData{100: data}})
+	limit := int64(proto.Size(row) + 4)
+	rows, size := batch.Select([]int{0, 1}, limit, nil)
+	require.Equal(t, []int{0}, rows)
+	require.Equal(t, RowSize{Logical: 2, Buffered: limit}, size)
+	rows, size = batch.Select([]int{0, 1}, 2*limit, nil)
+	require.Len(t, rows, 2)
+	require.Equal(t, RowSize{Logical: 4, Buffered: 2 * limit}, size)
 }

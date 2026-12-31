@@ -7,6 +7,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -71,11 +72,27 @@ func (r *materializerTestReader) Close() error {
 	return nil
 }
 
+func materializeTestRecord(t *testing.T, m *RecordMaterializer, rec storage.Record, selection *recordSelection) (storage.Record, error) {
+	t.Helper()
+	next := func() (storage.Record, error) {
+		if rec == nil {
+			return nil, errors.New("no more records")
+		}
+		current := rec
+		rec = nil
+		return current, nil
+	}
+	batches := newMaterializedBatches(next, m, 0)
+	t.Cleanup(batches.release)
+	batches.selectRows = func(storage.Record) (*recordSelection, error) { return selection, nil }
+	return batches.Next()
+}
+
 type selectedColumnMaterializer struct {
 	fieldID int64
 }
 
-func (m selectedColumnMaterializer) Materialize(rec storage.Record) (map[int64]arrow.Array, error) {
+func (m selectedColumnMaterializer) Materialize(rec storage.Record) (map[int64]storage.FieldData, error) {
 	rec.Column(m.fieldID)
 	return nil, nil
 }
@@ -86,13 +103,13 @@ type inputViewMaterializer struct {
 	inputFieldID  int64
 	hiddenFieldID int64
 	outputFieldID int64
-	output        arrow.Array
+	output        storage.FieldData
 	view          storage.Record
 	input         arrow.Array
 	hidden        arrow.Array
 }
 
-func (m *inputViewMaterializer) Materialize(rec storage.Record) (map[int64]arrow.Array, error) {
+func (m *inputViewMaterializer) Materialize(rec storage.Record) (map[int64]storage.FieldData, error) {
 	m.view = rec
 	m.input = rec.Column(m.inputFieldID)
 	if m.input == nil {
@@ -104,7 +121,7 @@ func (m *inputViewMaterializer) Materialize(rec storage.Record) (map[int64]arrow
 	if m.output == nil {
 		return nil, nil
 	}
-	return map[int64]arrow.Array{m.outputFieldID: m.output}, nil
+	return map[int64]storage.FieldData{m.outputFieldID: m.output}, nil
 }
 
 func (m *inputViewMaterializer) Close() {}
@@ -152,14 +169,14 @@ func TestRecordMaterializerWrapNoOpWhenAllFieldsExist(t *testing.T) {
 	defer materializer.Close()
 
 	record := &materializerTestRecord{len: 2}
-	wrapped, err := materializer.Wrap(record)
+	wrapped, err := materializeTestRecord(t, materializer, record, nil)
 	require.NoError(t, err)
 	require.Same(t, record, wrapped)
 }
 
 func TestRecordMaterializerWrapLeavesAbsentOrdinaryToReader(t *testing.T) {
 	// Contract pin: absent ordinary fields are reader-filled before records
-	// reach the materializer, so with no functions to run Wrap must hand the
+	// reach the materializer, so with no functions to run the reader must hand the
 	// record back untouched even when the schema lists fields the record does
 	// not carry.
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
@@ -171,7 +188,7 @@ func TestRecordMaterializerWrapLeavesAbsentOrdinaryToReader(t *testing.T) {
 	defer materializer.Close()
 
 	record := &materializerTestRecord{len: 3}
-	wrapped, err := materializer.Wrap(record)
+	wrapped, err := materializeTestRecord(t, materializer, record, nil)
 	require.NoError(t, err)
 	require.Same(t, record, wrapped)
 	require.Equal(t, 0, record.releaseCount)
@@ -196,7 +213,7 @@ func TestRecordMaterializerWrapWithSelectionMaterializesKeptRowsOnly(t *testing.
 	record := &materializerTestRecord{len: 4, columns: map[storage.FieldID]arrow.Array{100: input, 101: added}}
 	selection := &recordSelection{ranges: []rowRange{{start: 1, end: 2}, {start: 3, end: 4}}, length: 2}
 
-	wrapped, err := materializer.WrapWithSelection(record, selection)
+	wrapped, err := materializeTestRecord(t, materializer, record, selection)
 	require.NoError(t, err)
 	require.Equal(t, 2, wrapped.Len())
 
@@ -225,7 +242,7 @@ func TestRecordMaterializerWrapWithSelectionReturnsColumnBuildError(t *testing.T
 	record := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{100: input}}
 	selection := &recordSelection{ranges: []rowRange{{start: 0, end: 1}}, length: 1}
 
-	wrapped, err := materializer.WrapWithSelection(record, selection)
+	wrapped, err := materializeTestRecord(t, materializer, record, selection)
 	require.Nil(t, wrapped)
 	require.ErrorContains(t, err, "failed to append value")
 	require.Equal(t, 0, record.releaseCount)
@@ -248,7 +265,7 @@ func TestRecordMaterializerSelectionColumnsFixedBeforeTimestampOverwrite(t *test
 	record := &materializerTestRecord{len: 4, columns: map[storage.FieldID]arrow.Array{100: input, 101: added}}
 	selection := &recordSelection{ranges: []rowRange{{start: 1, end: 2}, {start: 3, end: 4}}, length: 2}
 
-	wrapped, err := materializer.WrapWithSelection(record, selection)
+	wrapped, err := materializeTestRecord(t, materializer, record, selection)
 	require.NoError(t, err)
 
 	// commit-ts wrapper snapshots refcounts via Retain; a writer only pulls
@@ -296,7 +313,7 @@ func TestRecordMaterializerSelectionColumnLifecycleExact(t *testing.T) {
 		record := &materializerTestRecord{len: 4, columns: map[storage.FieldID]arrow.Array{100: input, 101: added}}
 		selection := &recordSelection{ranges: []rowRange{{start: 1, end: 2}, {start: 3, end: 4}}, length: 2}
 
-		wrapped, err := materializer.WrapWithSelection(record, selection)
+		wrapped, err := materializeTestRecord(t, materializer, record, selection)
 		require.NoError(t, err)
 		out := overwriteRecordTimestamps(wrapped, 12345)
 		require.NotNil(t, out.Column(100))
@@ -318,7 +335,7 @@ func TestRecordMaterializerSelectionColumnLifecycleExact(t *testing.T) {
 		record := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{100: input}}
 		selection := &recordSelection{ranges: []rowRange{{start: 0, end: 1}}, length: 1}
 
-		wrapped, err := materializer.WrapWithSelection(record, selection)
+		wrapped, err := materializeTestRecord(t, materializer, record, selection)
 		require.Error(t, err)
 		require.Nil(t, wrapped)
 	}()
@@ -357,7 +374,7 @@ func TestRecordMaterializerSelectionPartialBuildFailureReleasesBuiltColumns(t *t
 
 		// field 100 builds, field 101 fails: the already built column must be
 		// released by the eager constructor's error path
-		wrapped, err := materializer.WrapWithSelection(record, selection)
+		wrapped, err := materializeTestRecord(t, materializer, record, selection)
 		require.Error(t, err)
 		require.Nil(t, wrapped)
 	}()
@@ -375,7 +392,7 @@ func TestRecordMaterializerWrapSkipsMissingSystemFields(t *testing.T) {
 	defer materializer.Close()
 
 	record := &materializerTestRecord{len: 3}
-	wrapped, err := materializer.Wrap(record)
+	wrapped, err := materializeTestRecord(t, materializer, record, nil)
 	require.NoError(t, err)
 	require.Same(t, record, wrapped)
 }
@@ -385,7 +402,7 @@ func TestRecordMaterializerFunctionsShareOrdinaryInputView(t *testing.T) {
 		FieldID: 101, Name: "added_input", DataType: schemapb.DataType_VarChar,
 		Nullable: true,
 	}
-	output := newInt64Array(t, []int64{10, 20})
+	output := &storage.Int64FieldData{Data: []int64{10, 20}}
 	first := &inputViewMaterializer{
 		inputFieldID:  ordinaryField.GetFieldID(),
 		outputFieldID: 102,
@@ -396,6 +413,7 @@ func TestRecordMaterializerFunctionsShareOrdinaryInputView(t *testing.T) {
 		hiddenFieldID: first.outputFieldID,
 	}
 	materializer := &RecordMaterializer{
+		schema:        &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Int64}}},
 		materializers: []FunctionMaterializer{first, second},
 	}
 
@@ -405,7 +423,7 @@ func TestRecordMaterializerFunctionsShareOrdinaryInputView(t *testing.T) {
 	require.NoError(t, err)
 	defer input.Release()
 	record := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{ordinaryField.GetFieldID(): input}}
-	wrapped, err := materializer.Wrap(record)
+	wrapped, err := materializeTestRecord(t, materializer, record, nil)
 	require.NoError(t, err)
 	defer cleanupMaterializedRecord(wrapped)
 
@@ -418,7 +436,7 @@ func TestRecordMaterializerFunctionsShareOrdinaryInputView(t *testing.T) {
 		require.Equal(t, 2, column.NullN(), "null-filled absent input stays null")
 	}
 	require.Nil(t, first.view.Column(first.outputFieldID), "the function input view must remain output-free")
-	require.Same(t, output, wrapped.Column(first.outputFieldID))
+	require.Equal(t, output.Data, wrapped.Column(first.outputFieldID).(*array.Int64).Int64Values())
 }
 
 func TestRecordMaterializerFunctionOutputLifecycleExact(t *testing.T) {
@@ -428,10 +446,7 @@ func TestRecordMaterializerFunctionOutputLifecycleExact(t *testing.T) {
 	defer func() { memory.DefaultAllocator = original }()
 
 	func() {
-		builder := array.NewInt64Builder(alloc)
-		builder.AppendValues([]int64{10, 20}, nil)
-		output := builder.NewArray()
-		builder.Release()
+		output := &storage.Int64FieldData{Data: []int64{10, 20}}
 
 		ordinaryField := &schemapb.FieldSchema{
 			FieldID: 101, Name: "added_input", DataType: schemapb.DataType_VarChar,
@@ -443,6 +458,7 @@ func TestRecordMaterializerFunctionOutputLifecycleExact(t *testing.T) {
 			output:        output,
 		}
 		materializer := &RecordMaterializer{
+			schema:        &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Int64}}},
 			materializers: []FunctionMaterializer{functionMaterializer},
 		}
 		// Reader-null-filled ordinary input lives on the base record.
@@ -451,7 +467,7 @@ func TestRecordMaterializerFunctionOutputLifecycleExact(t *testing.T) {
 		defer input.Release()
 		record := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{ordinaryField.GetFieldID(): input}}
 
-		wrapped, err := materializer.Wrap(record)
+		wrapped, err := materializeTestRecord(t, materializer, record, nil)
 		require.NoError(t, err)
 		wrapped.Retain()
 		cleanupMaterializedRecord(wrapped)
@@ -490,11 +506,11 @@ func TestBM25FunctionMaterializerMaterializesSparseOutput(t *testing.T) {
 	defer input.Release()
 	record := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{100: input}}
 
-	arrays, err := materializer.Materialize(record)
+	wrapped, err := materializeTestRecord(t, &RecordMaterializer{schema: schema, materializers: []FunctionMaterializer{materializer}}, record, nil)
 	require.NoError(t, err)
-	defer releaseArrowArrays(arrays)
-	require.Contains(t, arrays, int64(101))
-	require.Equal(t, 2, arrays[101].Len())
+	defer cleanupMaterializedRecord(wrapped)
+	require.NotNil(t, wrapped.Column(101))
+	require.Equal(t, 2, wrapped.Column(101).Len())
 	require.Equal(t, []any{[]string{"hello", "world"}}, runner.inputs)
 }
 
@@ -548,10 +564,10 @@ func TestBM25FunctionMaterializerMaterializesNullableInputAsNonNullableOutput(t 
 	defer input.Release()
 	record := &materializerTestRecord{len: 3, columns: map[storage.FieldID]arrow.Array{100: input}}
 
-	arrays, err := materializer.Materialize(record)
+	wrapped, err := materializeTestRecord(t, &RecordMaterializer{schema: schema, materializers: []FunctionMaterializer{materializer}}, record, nil)
 	require.NoError(t, err)
-	defer releaseArrowArrays(arrays)
-	output := arrays[101]
+	defer cleanupMaterializedRecord(wrapped)
+	output := wrapped.Column(101)
 	require.Equal(t, 3, output.Len())
 	require.Zero(t, output.NullN())
 	require.True(t, output.IsValid(0))
@@ -692,7 +708,7 @@ func TestMaterializedRecordReaderReleasesPreviousRecordOnNextAndClose(t *testing
 	first := &materializerTestRecord{len: 1}
 	second := &materializerTestRecord{len: 1}
 	base := &materializerTestReader{records: []*materializerTestRecord{first, second}}
-	reader := newMaterializedRecordReader(base, materializer)
+	reader := newMaterializedRecordReader(base, materializer, 0)
 
 	_, err = reader.Next()
 	require.NoError(t, err)
@@ -713,15 +729,14 @@ func TestMaterializedRecordReaderReleasesPreviousRecordOnNextAndClose(t *testing
 // reference and the wrapper cleans its derived arrays, and every reference
 // balances to zero at the end.
 // freshOutputMaterializer emits a newly-allocated output column per call, so the
-// materialized record's function output is what makes Wrap return a
+// materialized record's function output is what makes the reader return a
 // materializedRecord and no arrow array is shared between successive records.
 type freshOutputMaterializer struct {
-	t             *testing.T
 	outputFieldID int64
 }
 
-func (m freshOutputMaterializer) Materialize(storage.Record) (map[int64]arrow.Array, error) {
-	return map[int64]arrow.Array{m.outputFieldID: newInt64Array(m.t, []int64{7})}, nil
+func (m freshOutputMaterializer) Materialize(storage.Record) (map[int64]storage.FieldData, error) {
+	return map[int64]storage.FieldData{m.outputFieldID: &storage.Int64FieldData{Data: []int64{7}}}, nil
 }
 
 func (m freshOutputMaterializer) Close() {}
@@ -733,13 +748,14 @@ func TestMaterializedRecordReaderRetainedRecordSurvivesAdvance(t *testing.T) {
 	// reader advancing (its base ref is kept until the retained record is
 	// released).
 	materializer := &RecordMaterializer{
-		materializers: []FunctionMaterializer{freshOutputMaterializer{t: t, outputFieldID: 101}},
+		schema:        &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_Int64}}},
+		materializers: []FunctionMaterializer{freshOutputMaterializer{outputFieldID: 101}},
 	}
 
 	first := &materializerTestRecord{len: 1}
 	second := &materializerTestRecord{len: 1}
 	base := &materializerTestReader{records: []*materializerTestRecord{first, second}}
-	reader := newMaterializedRecordReader(base, materializer)
+	reader := newMaterializedRecordReader(base, materializer, 0)
 
 	retained, err := reader.Next()
 	require.NoError(t, err)
@@ -826,12 +842,11 @@ func TestMinHashFunctionMaterializerMaterializesBinaryOutput(t *testing.T) {
 	defer input.Release()
 	record := &materializerTestRecord{len: 2, columns: map[storage.FieldID]arrow.Array{100: input}}
 
-	arrays, err := materializer.Materialize(record)
+	wrapped, err := materializeTestRecord(t, &RecordMaterializer{schema: schema, materializers: []FunctionMaterializer{materializer}}, record, nil)
 	require.NoError(t, err)
-	require.Len(t, arrays, 1)
-	defer releaseArrowArrays(arrays)
+	defer cleanupMaterializedRecord(wrapped)
 
-	output := arrays[101]
+	output := wrapped.Column(101)
 	require.NotNil(t, output)
 	require.Equal(t, 2, output.Len())
 	binary, ok := output.(*array.FixedSizeBinary)
@@ -949,7 +964,7 @@ func TestRecordMaterializerMaterializesBM25AndMinHashOutputs(t *testing.T) {
 	}
 	defer materializer.Close()
 
-	wrapped, err := materializer.Wrap(record)
+	wrapped, err := materializeTestRecord(t, materializer, record, nil)
 	require.NoError(t, err)
 	defer cleanupMaterializedRecord(wrapped)
 
@@ -984,4 +999,174 @@ func newInt64Array(t *testing.T, values []int64) *array.Int64 {
 	t.Cleanup(builder.Release)
 	builder.AppendValues(values, nil)
 	return builder.NewInt64Array()
+}
+
+func TestMaterializedBatchesSplitGeneratedSparseColumn(t *testing.T) {
+	schema, fn, in, out := materializerBM25Schema()
+	values := [][]byte{typeutil.CreateSparseFloatRow([]uint32{1, 2}, []float32{1, 2}), {}, {}}
+	runner := &materializerTestFunctionRunner{
+		schema:       fn,
+		inputFields:  []*schemapb.FieldSchema{in},
+		outputFields: []*schemapb.FieldSchema{out},
+		outputs:      []any{&schemapb.SparseFloatArray{Dim: 16, Contents: values}},
+	}
+	m, err := newBM25FunctionMaterializer(schema, runner, []int{0}, false)
+	require.NoError(t, err)
+	input := newStringArray(t, []string{"a", "b", "c"})
+	defer input.Release()
+	base := &materializerTestReader{records: []*materializerTestRecord{{len: 3, columns: map[storage.FieldID]arrow.Array{100: input}}}}
+	reader := newMaterializedRecordReader(base, &RecordMaterializer{schema: schema, materializers: []FunctionMaterializer{m}}, 18)
+	defer reader.Close()
+	// The first row exceeds this tiny budget. The remaining two fit together.
+	first, err := reader.Next()
+	require.NoError(t, err)
+	require.Equal(t, 1, first.Len())
+	first.Retain()
+	defer first.Release()
+	second, err := reader.Next()
+	require.NoError(t, err)
+	require.Equal(t, 2, second.Len())
+	require.Equal(t, "b", second.Column(100).(*array.String).Value(0))
+	require.Equal(t, 2, second.Column(101).Len())
+	require.Equal(t, values[0], first.Column(101).(*array.Binary).Value(0))
+	require.Equal(t, []any{[]string{"a", "b", "c"}}, runner.inputs)
+}
+
+func TestMaterializedBatchesPreserveSelectionAndLifetime(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar},
+	}}
+	for _, filter := range []bool{false, true} {
+		input := newStringArray(t, []string{"a", "drop", "b"})
+		base := &materializerTestRecord{len: 3, columns: map[int64]arrow.Array{100: input}}
+		reader := &materializerTestReader{records: []*materializerTestRecord{base}}
+		batches := newMaterializedBatches(reader.Next, &RecordMaterializer{schema: schema}, 5)
+		want := []string{"a", "drop", "b"}
+		if filter {
+			want = []string{"a", "b"}
+			batches.selectRows = func(storage.Record) (*recordSelection, error) {
+				return &recordSelection{length: 2, ranges: []rowRange{{start: 0, end: 1}, {start: 2, end: 3}}}, nil
+			}
+		}
+		var retained []storage.Record
+		for range want {
+			row, err := batches.Next()
+			require.NoError(t, err)
+			require.Equal(t, 1, row.Len())
+			row.Retain()
+			retained = append(retained, row)
+		}
+		batches.release()
+		require.NoError(t, reader.Close())
+		input.Release()
+		for i, row := range retained {
+			require.Equal(t, want[i], row.Column(100).(*array.String).Value(0))
+			row.Release()
+		}
+		require.Equal(t, base.retainCount+1, base.releaseCount)
+	}
+}
+
+type sparseWindowMaterializer struct {
+	inputs [][]string
+}
+
+func (m *sparseWindowMaterializer) Materialize(rec storage.Record) (map[int64]storage.FieldData, error) {
+	values, err := stringInputsFromRecord(rec, 100)
+	if err != nil {
+		return nil, err
+	}
+	m.inputs = append(m.inputs, values)
+	return map[int64]storage.FieldData{101: &storage.SparseFloatVectorFieldData{
+		SparseFloatArray: schemapb.SparseFloatArray{Contents: make([][]byte, len(values))},
+	}}, nil
+}
+
+func (*sparseWindowMaterializer) Close() {}
+
+func TestMaterializedBatchesLimitRunnerInput(t *testing.T) {
+	schema, _, _, _ := materializerBM25Schema()
+	input := newStringArray(t, []string{"a", "b", "c", "d", "e"})
+	defer input.Release()
+	base := &materializerTestReader{records: []*materializerTestRecord{{len: 5, columns: map[int64]arrow.Array{100: input}}}}
+	runner := &sparseWindowMaterializer{}
+	m := &RecordMaterializer{schema: schema, pendingOutputs: map[int64]struct{}{101: {}}, materializers: []FunctionMaterializer{runner}}
+	// Eight bytes fit two binary offsets, but only one complete output row.
+	reader := newMaterializedRecordReader(base, m, 8)
+	defer reader.Close()
+	for _, want := range []string{"a", "b", "c", "d", "e"} {
+		got, err := reader.Next()
+		require.NoError(t, err)
+		require.Equal(t, 1, got.Len())
+		require.Equal(t, want, got.Column(100).(*array.String).Value(0))
+		require.Equal(t, 1, got.Column(101).Len())
+	}
+	require.Equal(t, [][]string{{"a", "b"}, {"c", "d"}, {"e"}}, runner.inputs)
+}
+
+func TestStringInputsFromRecordRejectsMismatchedLength(t *testing.T) {
+	input := newStringArray(t, []string{"a", "b"})
+	defer input.Release()
+	rec := &materializerTestRecord{len: 1, columns: map[int64]arrow.Array{100: input}}
+	_, err := stringInputsFromRecord(rec, 100)
+	require.ErrorContains(t, err, "input field 100 row count mismatch")
+}
+
+func TestMaterializedBatchesAdditiveFunctionWindows(t *testing.T) {
+	schema, bm25, in, sparse := materializerBM25Schema()
+	_, minHash, _, binary := materializerMinHashSchema()
+	binary.FieldID = 102
+	minHash.OutputFieldIds = []int64{binary.FieldID}
+	schema.Fields = append(schema.Fields, binary)
+	schema.Functions = append(schema.Functions, minHash)
+
+	texts := []string{"first text alpha", "second text bravo", "third text charlie", "fourth text delta", "last text echo"}
+	input := newStringArray(t, texts)
+	defer input.Release()
+	record := &materializerTestRecord{len: len(texts), columns: map[int64]arrow.Array{in.FieldID: input}}
+	reader := &materializerTestReader{records: []*materializerTestRecord{record}}
+	defer reader.Close()
+	m, err := NewRecordMaterializer(schema, schema.Functions, map[int64]struct{}{in.FieldID: {}})
+	require.NoError(t, err)
+	defer m.Close()
+
+	batches := newMaterializedBatches(reader.Next, m, 0)
+	defer batches.release()
+	// The existing text column is read for both functions but is not rewritten.
+	batches.inputSchema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{in}}
+	batches.outputSchema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{sparse, binary}}
+	batches.computeRows = 2
+	wantSparse := expectedBM25SparseRows(t, schema, bm25, texts)
+	wantBinary := expectedMinHashRows(t, schema, minHash, texts)
+	stats := storage.NewBM25Stats()
+	for start := 0; start < len(texts); start += batches.computeRows {
+		rec, err := batches.Next()
+		require.NoError(t, err)
+		require.Equal(t, min(batches.computeRows, len(texts)-start), rec.Len())
+		col := rec.Column(sparse.FieldID)
+		_, err = appendBM25StatsFromArrowArray(stats, col)
+		require.NoError(t, err)
+		for i := 0; i < rec.Len(); i++ {
+			assert.Equal(t, wantSparse[start+i], col.(*array.Binary).Value(i), "BM25 row %d", start+i)
+			assert.Equal(t, wantBinary[start+i], rec.Column(binary.FieldID).(*array.FixedSizeBinary).Value(i), "MinHash row %d", start+i)
+		}
+	}
+	wantStats := storage.NewBM25Stats()
+	wantStats.AppendBytes(wantSparse...)
+	require.Equal(t, wantStats, stats)
+}
+
+func TestFunctionBatchRowsFixedVectors(t *testing.T) {
+	for _, tc := range []struct {
+		dtype schemapb.DataType
+		dim   string
+		width uint64
+	}{
+		{schemapb.DataType_BinaryVector, "4096", 512},
+		{schemapb.DataType_FloatVector, "1536", 6144},
+	} {
+		fields := []*schemapb.FieldSchema{{DataType: tc.dtype, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: tc.dim}}}}
+		require.Equal(t, 2, storage.FunctionBatchRows(fields, 2*tc.width+1))
+		require.Equal(t, 1, storage.FunctionBatchRows(fields, 1))
+	}
 }

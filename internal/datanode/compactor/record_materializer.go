@@ -21,7 +21,6 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -31,7 +30,7 @@ import (
 )
 
 type FunctionMaterializer interface {
-	Materialize(rec storage.Record) (map[int64]arrow.Array, error)
+	Materialize(rec storage.Record) (map[int64]storage.FieldData, error)
 	Close()
 }
 
@@ -113,48 +112,26 @@ func NewRecordMaterializer(schema *schemapb.CollectionSchema, functions []*schem
 	return materializer, nil
 }
 
-func (m *RecordMaterializer) Wrap(rec storage.Record) (storage.Record, error) {
-	return m.WrapWithSelection(rec, nil)
-}
-
-// WrapWithSelection wraps rec — optionally filtered to selection — filling
-// absent function outputs. Ordinary fields, including reader-filled defaults
-// and nulls for fields absent from storage, arrive complete on rec per the
-// reader contract, so functions read their inputs from it directly. rec stays
-// borrowed from its reader and is valid until the reader's next Next/Close;
-// the caller must clean up only the derived arrays owned by the returned
-// record (cleanupMaterializedRecord), never the input record itself. Callers
-// that keep the returned record across a reader advance must Retain/Release
-// it explicitly (see storage.Sort).
-func (m *RecordMaterializer) WrapWithSelection(rec storage.Record, selection *recordSelection) (storage.Record, error) {
-	base := rec
-	if selection != nil {
-		selected, err := newSelectedRecord(rec, m.schema, m.pendingOutputs, selection)
-		if err != nil {
-			return nil, err
-		}
-		base = selected
-	}
+// Run functions once per input window. Keep their native row data until we
+// know the actual output widths, before constructing any Arrow value buffers.
+func (m *RecordMaterializer) compute(rec storage.Record) (map[int64]storage.FieldData, error) {
 	if !m.hasMaterialization() {
-		return base, nil
+		return nil, nil
 	}
-
-	functionOutputs := make(map[int64]arrow.Array)
+	if len(m.materializers) == 1 {
+		return m.materializers[0].Materialize(rec)
+	}
+	outputs := make(map[int64]storage.FieldData)
 	for _, materializer := range m.materializers {
-		arrays, err := materializer.Materialize(base)
+		fields, err := materializer.Materialize(rec)
 		if err != nil {
-			releaseArrowArrays(functionOutputs)
-			cleanupMaterializedRecord(base)
 			return nil, err
 		}
-		for fieldID, arr := range arrays {
-			functionOutputs[fieldID] = arr
+		for id, field := range fields {
+			outputs[id] = field
 		}
 	}
-	if len(functionOutputs) == 0 {
-		return base, nil
-	}
-	return &materializedRecord{base: base, computed: functionOutputs}, nil
+	return outputs, nil
 }
 
 func (m *RecordMaterializer) Close() {
@@ -171,6 +148,7 @@ func (m *RecordMaterializer) hasMaterialization() bool {
 }
 
 type materializedRecord struct {
+	rows        int
 	base        storage.Record
 	computed    map[int64]arrow.Array
 	cleanupOnce sync.Once
@@ -193,7 +171,7 @@ func (r *materializedRecord) TryColumn(fieldID storage.FieldID) (arrow.Array, bo
 }
 
 func (r *materializedRecord) Len() int {
-	return r.base.Len()
+	return r.rows
 }
 
 func (r *materializedRecord) Retain() {
@@ -213,7 +191,6 @@ func (r *materializedRecord) Release() {
 func (r *materializedRecord) cleanupDerived() {
 	r.cleanupOnce.Do(func() {
 		releaseArrowArrays(r.computed)
-		cleanupMaterializedRecord(r.base)
 	})
 }
 
@@ -300,44 +277,203 @@ func (r *selectedRecord) cleanupDerived() {
 }
 
 type materializedRecordReader struct {
-	base         storage.RecordReader
+	base storage.RecordReader
+	materializedBatches
+}
+
+// Keep each borrowed input alive until its last batch. The iterator owns the
+// source record. We own only the selection, slices and function outputs.
+type materializedBatches struct {
+	next         func() (storage.Record, error)
+	inputSchema  *schemapb.CollectionSchema
+	outputSchema *schemapb.CollectionSchema
 	materializer *RecordMaterializer
+	limit        uint64
+	selectRows   func(storage.Record) (*recordSelection, error)
+
+	source       storage.Record
+	sourceOffset int
+	computeRows  int
+	window       *materializedRecord
+	input        storage.Record
+	selected     *selectedRecord
+	outputs      map[int64]storage.FieldData
+	offset       int
 	current      storage.Record
 }
 
-var _ storage.RecordReader = (*materializedRecordReader)(nil)
-
-func newMaterializedRecordReader(base storage.RecordReader, materializer *RecordMaterializer) storage.RecordReader {
+func newMaterializedRecordReader(base storage.RecordReader, materializer *RecordMaterializer, limit uint64) storage.RecordReader {
 	if !materializer.hasMaterialization() {
 		return base
 	}
-	return &materializedRecordReader{base: base, materializer: materializer}
+	return &materializedRecordReader{
+		base:                base,
+		materializedBatches: newMaterializedBatches(base.Next, materializer, limit),
+	}
 }
 
-func (r *materializedRecordReader) Next() (storage.Record, error) {
-	if r.current != nil {
-		cleanupMaterializedRecord(r.current)
-		r.current = nil
+func newMaterializedBatches(next func() (storage.Record, error), m *RecordMaterializer, limit uint64) materializedBatches {
+	var outputs []*schemapb.FieldSchema
+	for _, field := range typeutil.GetAllFieldSchemas(m.schema) {
+		if _, pending := m.pendingOutputs[field.GetFieldID()]; pending {
+			outputs = append(outputs, field)
+		}
 	}
-	rec, err := r.base.Next()
+	return materializedBatches{
+		next:         next,
+		materializer: m,
+		inputSchema:  m.schema,
+		outputSchema: m.schema,
+		limit:        limit,
+		computeRows:  storage.FunctionBatchRows(outputs, limit),
+	}
+}
+
+// Apply the row filter once per source. Each computation window borrows
+// the selected record until all of its output batches have been consumed.
+func (r *materializedBatches) nextSource() error {
+	for {
+		rec, err := r.next()
+		if err != nil {
+			return err
+		}
+		if rec.Len() == 0 {
+			continue
+		}
+		if r.selectRows != nil {
+			selection, err := r.selectRows(rec)
+			if err != nil {
+				return err
+			}
+			if selection != nil {
+				if selection.Len() == 0 {
+					continue
+				}
+				r.selected, err = newSelectedRecord(rec, r.inputSchema, r.materializer.pendingOutputs, selection)
+				if err != nil {
+					return err
+				}
+				rec = r.selected
+			}
+		}
+		r.source = rec
+		return nil
+	}
+}
+
+func (r *materializedBatches) nextWindow() error {
+	if r.source == nil || r.sourceOffset == r.source.Len() {
+		r.releaseInput()
+		if err := r.nextSource(); err != nil {
+			return err
+		}
+	} else {
+		r.releaseWindow()
+	}
+	start := r.sourceOffset
+	end := start + min(r.computeRows, r.source.Len()-start)
+	r.input = r.source
+	var err error
+	if start != 0 || end != r.source.Len() {
+		r.window, err = r.batch(r.source, r.inputSchema, nil, start, end)
+		if err != nil {
+			return err
+		}
+		r.input = r.window
+	}
+	r.sourceOffset = end
+	r.outputs, err = r.materializer.compute(r.input)
+	return err
+}
+
+func (r *materializedBatches) Next() (storage.Record, error) {
+	cleanupMaterializedRecord(r.current)
+	r.current = nil
+	if r.input == nil || r.offset == r.input.Len() {
+		if err := r.nextWindow(); err != nil {
+			r.releaseInput()
+			return nil, err
+		}
+	}
+	end := r.input.Len()
+	if r.limit != 0 {
+		var err error
+		end, err = storage.OutputBatchEnd(r.input, r.outputSchema, r.outputs, r.offset, end, r.limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.offset == 0 && end == r.input.Len() && len(r.outputs) == 0 {
+		r.offset = end
+		return r.input, nil
+	}
+	out, err := r.batch(r.input, r.outputSchema, r.outputs, r.offset, end)
 	if err != nil {
 		return nil, err
 	}
-	wrapped, err := r.materializer.Wrap(rec)
-	if err != nil {
-		// rec stays owned by the base reader; it is released on its next
-		// Next/Close, never here.
-		return nil, err
+	if end == r.input.Len() {
+		// The Arrow arrays now own the last slice of the runner results.
+		r.outputs = nil
 	}
-	r.current = wrapped
-	return wrapped, nil
+	r.current, r.offset = out, end
+	return out, nil
+}
+
+// A split batch shares the source buffers. All columns are sliced at the
+// same row boundaries so stats, timestamps and function results stay aligned.
+func (r *materializedBatches) batch(input storage.Record, schema *schemapb.CollectionSchema, outputs map[int64]storage.FieldData, start, end int) (*materializedRecord, error) {
+	full := start == 0 && end == input.Len()
+	columns := make(map[int64]arrow.Array)
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		id := field.GetFieldID()
+		if data, ok := outputs[id]; ok {
+			col, err := buildArrowArrayFromFieldData(field, data, start, end)
+			if err != nil {
+				releaseArrowArrays(columns)
+				return nil, err
+			}
+			columns[id] = col
+		} else if !full {
+			// Pending columns do not exist on the runner's input.
+			if _, pending := r.materializer.pendingOutputs[id]; pending {
+				continue
+			}
+			col, ok := storage.TryRecordColumn(input, id)
+			if !ok {
+				releaseArrowArrays(columns)
+				return nil, merr.WrapErrDataIntegrityMsg("missing source column for field %d", id)
+			}
+			columns[id] = array.NewSlice(col, int64(start), int64(end))
+		}
+	}
+	return &materializedRecord{base: input, computed: columns, rows: end - start}, nil
+}
+
+func (r *materializedBatches) releaseWindow() {
+	if r.window != nil {
+		r.window.cleanupDerived()
+		r.window = nil
+	}
+	r.input, r.outputs, r.offset = nil, nil, 0
+}
+
+func (r *materializedBatches) releaseInput() {
+	r.releaseWindow()
+	if r.selected != nil {
+		r.selected.cleanupDerived()
+		r.selected = nil
+	}
+	r.source, r.sourceOffset = nil, 0
+}
+
+func (r *materializedBatches) release() {
+	cleanupMaterializedRecord(r.current)
+	r.current = nil
+	r.releaseInput()
 }
 
 func (r *materializedRecordReader) Close() error {
-	if r.current != nil {
-		cleanupMaterializedRecord(r.current)
-		r.current = nil
-	}
+	r.release()
 	r.materializer.Close()
 	return r.base.Close()
 }
@@ -347,7 +483,6 @@ type bm25FunctionMaterializer struct {
 	inputFieldIDs        []int64
 	outputFieldIDs       []int64
 	missingOutputIndexes []int
-	outputFields         map[int64]*schemapb.FieldSchema
 	ownRunner            bool
 }
 
@@ -356,7 +491,6 @@ type minHashFunctionMaterializer struct {
 	inputFieldIDs        []int64
 	outputFieldIDs       []int64
 	missingOutputIndexes []int
-	outputFields         map[int64]*schemapb.FieldSchema
 	ownRunner            bool
 }
 
@@ -399,7 +533,6 @@ func newMinHashFunctionMaterializer(schema *schemapb.CollectionSchema, runner fu
 		return nil, merr.WrapErrFunctionFailedMsg("minhash function should have output fields")
 	}
 
-	outputFields := make(map[int64]*schemapb.FieldSchema, len(outputFieldIDs))
 	for _, outputFieldID := range outputFieldIDs {
 		outputField := typeutil.GetField(schema, outputFieldID)
 		if outputField == nil {
@@ -411,7 +544,6 @@ func newMinHashFunctionMaterializer(schema *schemapb.CollectionSchema, runner fu
 		if outputField.GetNullable() {
 			return nil, merr.WrapErrFunctionFailedMsg("function output field cannot be nullable: function %s, field %s", functionSchema.GetName(), outputField.GetName())
 		}
-		outputFields[outputFieldID] = outputField
 	}
 
 	return &minHashFunctionMaterializer{
@@ -419,7 +551,6 @@ func newMinHashFunctionMaterializer(schema *schemapb.CollectionSchema, runner fu
 		inputFieldIDs:        inputFieldIDs,
 		outputFieldIDs:       outputFieldIDs,
 		missingOutputIndexes: missingOutputIndexes,
-		outputFields:         outputFields,
 		ownRunner:            ownRunner,
 	}, nil
 }
@@ -446,7 +577,6 @@ func newBM25FunctionMaterializer(schema *schemapb.CollectionSchema, runner funct
 		return nil, merr.WrapErrParameterInvalidMsg("bm25 function should have output fields")
 	}
 
-	outputFields := make(map[int64]*schemapb.FieldSchema, len(outputFieldIDs))
 	for _, outputFieldID := range outputFieldIDs {
 		outputField := typeutil.GetField(schema, outputFieldID)
 		if outputField == nil {
@@ -458,7 +588,6 @@ func newBM25FunctionMaterializer(schema *schemapb.CollectionSchema, runner funct
 		if outputField.GetNullable() {
 			return nil, merr.WrapErrParameterInvalidMsg("function output field cannot be nullable: function %s, field %s", functionSchema.GetName(), outputField.GetName())
 		}
-		outputFields[outputFieldID] = outputField
 	}
 
 	return &bm25FunctionMaterializer{
@@ -466,12 +595,11 @@ func newBM25FunctionMaterializer(schema *schemapb.CollectionSchema, runner funct
 		inputFieldIDs:        inputFieldIDs,
 		outputFieldIDs:       outputFieldIDs,
 		missingOutputIndexes: missingOutputIndexes,
-		outputFields:         outputFields,
 		ownRunner:            ownRunner,
 	}, nil
 }
 
-func (m *bm25FunctionMaterializer) Materialize(rec storage.Record) (map[int64]arrow.Array, error) {
+func (m *bm25FunctionMaterializer) Materialize(rec storage.Record) (map[int64]storage.FieldData, error) {
 	inputs := make([]any, 0, len(m.inputFieldIDs))
 	for _, inputFieldID := range m.inputFieldIDs {
 		input, err := stringInputsFromRecord(rec, inputFieldID)
@@ -488,20 +616,19 @@ func (m *bm25FunctionMaterializer) Materialize(rec storage.Record) (map[int64]ar
 		return nil, merr.WrapErrFunctionFailedMsg("bm25 function materialization expects %d outputs, got %d", len(m.outputFieldIDs), len(outputs))
 	}
 
-	result := make(map[int64]arrow.Array, len(m.missingOutputIndexes))
+	result := make(map[int64]storage.FieldData, len(m.missingOutputIndexes))
 	for _, outputIndex := range m.missingOutputIndexes {
 		outputFieldID := m.outputFieldIDs[outputIndex]
 		outputSparseArray, ok := outputs[outputIndex].(*schemapb.SparseFloatArray)
 		if !ok {
-			releaseArrowArrays(result)
 			return nil, merr.WrapErrFunctionFailedMsg("unexpected output type from BM25 function runner, expected SparseFloatArray, got %T", outputs[outputIndex])
 		}
-		arr, err := buildSparseFloatVectorArrowArray(m.outputFields[outputFieldID], outputSparseArray, rec.Len())
-		if err != nil {
-			releaseArrowArrays(result)
-			return nil, err
+		if len(outputSparseArray.GetContents()) != rec.Len() {
+			return nil, merr.WrapErrFunctionFailedMsg("bm25 function output row count mismatch, expected %d, got %d", rec.Len(), len(outputSparseArray.GetContents()))
 		}
-		result[outputFieldID] = arr
+		result[outputFieldID] = &storage.SparseFloatVectorFieldData{
+			SparseFloatArray: schemapb.SparseFloatArray{Contents: outputSparseArray.GetContents(), Dim: outputSparseArray.GetDim()},
+		}
 	}
 	return result, nil
 }
@@ -512,7 +639,7 @@ func (m *bm25FunctionMaterializer) Close() {
 	}
 }
 
-func (m *minHashFunctionMaterializer) Materialize(rec storage.Record) (map[int64]arrow.Array, error) {
+func (m *minHashFunctionMaterializer) Materialize(rec storage.Record) (map[int64]storage.FieldData, error) {
 	inputs := make([]any, 0, len(m.inputFieldIDs))
 	for _, inputFieldID := range m.inputFieldIDs {
 		input, err := stringInputsFromRecord(rec, inputFieldID)
@@ -529,17 +656,15 @@ func (m *minHashFunctionMaterializer) Materialize(rec storage.Record) (map[int64
 		return nil, merr.WrapErrFunctionFailedMsg("minhash function materialization expects %d outputs, got %d", len(m.outputFieldIDs), len(outputs))
 	}
 
-	result := make(map[int64]arrow.Array, len(m.missingOutputIndexes))
+	result := make(map[int64]storage.FieldData, len(m.missingOutputIndexes))
 	for _, outputIndex := range m.missingOutputIndexes {
 		outputFieldID := m.outputFieldIDs[outputIndex]
 		outputFieldData, ok := outputs[outputIndex].(*schemapb.FieldData)
 		if !ok {
-			releaseArrowArrays(result)
 			return nil, merr.WrapErrFunctionFailedMsg("unexpected output type from MinHash function runner, expected FieldData, got %T", outputs[outputIndex])
 		}
 		vectorField := outputFieldData.GetVectors()
 		if vectorField == nil || vectorField.GetBinaryVector() == nil {
-			releaseArrowArrays(result)
 			return nil, merr.WrapErrFunctionFailedMsg("unexpected output from MinHash function runner, expected binary vector field data")
 		}
 		fieldData := &storage.BinaryVectorFieldData{
@@ -547,15 +672,9 @@ func (m *minHashFunctionMaterializer) Materialize(rec storage.Record) (map[int64
 			Dim:  int(vectorField.GetDim()),
 		}
 		if fieldData.RowNum() != rec.Len() {
-			releaseArrowArrays(result)
 			return nil, merr.WrapErrFunctionFailedMsg("minhash function output row count mismatch, expected %d, got %d", rec.Len(), fieldData.RowNum())
 		}
-		arr, err := buildArrowArrayFromFieldData(m.outputFields[outputFieldID], fieldData, rec.Len())
-		if err != nil {
-			releaseArrowArrays(result)
-			return nil, err
-		}
-		result[outputFieldID] = arr
+		result[outputFieldID] = fieldData
 	}
 	return result, nil
 }
@@ -599,6 +718,9 @@ func stringInputsFromRecord(rec storage.Record, fieldID int64) ([]string, error)
 	if col == nil {
 		return nil, merr.WrapErrFunctionFailedMsg("input field %d not found in record", fieldID)
 	}
+	if col.Len() != rec.Len() {
+		return nil, merr.WrapErrFunctionFailedMsg("input field %d row count mismatch, expected %d, got %d", fieldID, rec.Len(), col.Len())
+	}
 	inputs := make([]string, rec.Len())
 	switch values := col.(type) {
 	case *array.String:
@@ -615,44 +737,19 @@ func stringInputsFromRecord(rec storage.Record, fieldID int64) ([]string, error)
 	return inputs, nil
 }
 
-func buildSparseFloatVectorArrowArray(field *schemapb.FieldSchema, outputSparseArray *schemapb.SparseFloatArray, rowCount int) (arrow.Array, error) {
-	if len(outputSparseArray.GetContents()) != rowCount {
-		return nil, merr.WrapErrFunctionFailedMsg("bm25 function output row count mismatch, expected %d, got %d", rowCount, len(outputSparseArray.GetContents()))
-	}
-
-	fieldData := &storage.SparseFloatVectorFieldData{
-		SparseFloatArray: schemapb.SparseFloatArray{
-			Contents: outputSparseArray.GetContents(),
-			Dim:      outputSparseArray.GetDim(),
-		},
-	}
-
-	return buildArrowArrayFromFieldData(field, fieldData, rowCount)
-}
-
-func buildArrowArrayFromFieldData(field *schemapb.FieldSchema, fieldData storage.FieldData, rowCount int) (arrow.Array, error) {
-	if fieldData.RowNum() != rowCount {
-		return nil, merr.WrapErrFunctionFailedMsg("function output row count mismatch for field %d, expected %d, got %d", field.GetFieldID(), rowCount, fieldData.RowNum())
-	}
-
-	outputSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
-	arrowSchema, err := storage.ConvertToArrowSchema(outputSchema, true)
+func buildArrowArrayFromFieldData(field *schemapb.FieldSchema, data storage.FieldData, start, end int) (arrow.Array, error) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	view, err := storage.FunctionOutputRange(field, data, start, end)
 	if err != nil {
 		return nil, err
 	}
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
-	defer builder.Release()
-
-	insertData := &storage.InsertData{Data: map[int64]storage.FieldData{
-		field.GetFieldID(): fieldData,
-	}}
-	if err := storage.BuildRecord(builder, insertData, outputSchema); err != nil {
+	insert := &storage.InsertData{Data: map[int64]storage.FieldData{field.GetFieldID(): view}}
+	record, err := storage.NewSelectedRecord(insert, schema, nil, true)
+	if err != nil {
 		return nil, err
 	}
-	record := builder.NewRecord()
 	defer record.Release()
-
-	col := record.Column(0)
+	col := record.Column(field.GetFieldID())
 	col.Retain()
 	return col, nil
 }

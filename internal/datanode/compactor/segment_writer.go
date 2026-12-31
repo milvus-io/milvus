@@ -67,12 +67,9 @@ type MultiSegmentWriter struct {
 	binLogMaxSize uint64
 	batchBytes    uint64
 
-	// Replay owns one live segment writer through Close, including rotations.
-	syncClose   bool
 	textIndexes *compactionTextIndexes
 
-	commits storage.OutputCommits[*datapb.CompactionSegment]
-	res     []*datapb.CompactionSegment
+	res []*datapb.CompactionSegment
 
 	storageVersion int64
 	params         compaction.Params
@@ -233,48 +230,30 @@ func (w *MultiSegmentWriter) sealWriter() error {
 		_ = w.Abort()
 		return err
 	}
-	storageConfig := w.params.StorageConfig
-	writer, id := w.writer, w.currentSegmentID
-	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
-	finish := func() (*datapb.CompactionSegment, error) {
-		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
-		if err != nil {
-			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
-			return nil, err
-		}
-		if len(files) > 0 {
-			// GenerateJSONParams selects V3 for TEXT. Reuse requires its manifest.
-			if result.GetManifest() == "" {
-				return nil, merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", id)
-			}
-			result.Manifest, err = compaction.WriteLobFilesToManifest(result.GetManifest(), files, storageConfig)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return result, nil
-	}
-	// Replay reuses the current writer slot. Resident text indexes need
-	// the current segment's columns until the index build completes.
-	if w.textIndexes == nil && !w.syncClose {
-		if err := w.commits.Seal(finish); err != nil {
-			_ = w.Abort()
-			return err
-		}
-		w.writer = nil
-		return nil
-	}
+	// Finalize before opening the next segment. RecordOutput already
+	// overlaps writes with processing and owns the asynchronous handoff.
+	writer := w.writer
 	w.writer = nil
-	if err := ctx.Err(); err != nil {
+	if err := w.ctx.Err(); err != nil {
 		storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 		return err
 	}
-	result, err := finish()
+	result, err := finalizeCompactionWriter(w.ctx, writer, w.currentSegmentID, w.channel, w.segmentSize, w.storageVersion)
 	if err != nil {
+		storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 		return err
 	}
+	if len(files) > 0 {
+		if result.GetManifest() == "" {
+			return merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", w.currentSegmentID)
+		}
+		result.Manifest, err = compaction.WriteLobFilesToManifest(result.GetManifest(), files, w.params.StorageConfig)
+		if err != nil {
+			return err
+		}
+	}
 	if w.textIndexes != nil {
-		if err := w.textIndexes.buildResident(ctx, result); err != nil {
+		if err := w.textIndexes.buildResident(w.ctx, result); err != nil {
 			return err
 		}
 	}
@@ -294,13 +273,7 @@ func (w *MultiSegmentWriter) rotateWriter() error {
 	if err := w.sealWriter(); err != nil {
 		return err
 	}
-	if err := w.openWriter(newSegmentID); err != nil {
-		if _, prior := w.commits.Wait(); prior != nil {
-			return prior
-		}
-		return err
-	}
-	return nil
+	return w.openWriter(newSegmentID)
 }
 
 func (w *MultiSegmentWriter) openWriter(segmentID typeutil.UniqueID) error {
@@ -505,36 +478,20 @@ func (w *MultiSegmentWriter) FlushChunk() error {
 }
 
 func (w *MultiSegmentWriter) Close() error {
-	if err := w.sealWriter(); err != nil {
-		return err
-	}
-	results, err := w.commits.Wait()
-	if err != nil {
-		return err
-	}
-	w.res = append(w.res, results...)
-	return nil
+	return w.sealWriter()
 }
 
-// Abort discards the active writer and drains any outputs already sealed.
+// Abort discards the active writer.
 func (w *MultiSegmentWriter) Abort() error {
-	if w == nil {
+	if w == nil || w.writer == nil {
 		return nil
-	}
-	_, err := w.commits.Wait()
-	if w.writer == nil {
-		return err
 	}
 	writer := w.writer
 	w.writer = nil
 	if aborter, ok := writer.BinlogRecordWriter.(interface{ Abort() }); ok {
 		aborter.Abort()
-		return err
+		return nil
 	}
 	// Legacy writers require Close for cleanup.
-	closeErr := writer.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return writer.Close()
 }

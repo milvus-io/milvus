@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"math"
 	"strconv"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -76,6 +77,15 @@ func newAppendValueDefault(field *schemapb.FieldSchema) (appendValueDefault, err
 		ret.arrayOfVectorByteWidth = byteWidth
 	}
 	return ret, nil
+}
+
+// Binary and String builders narrow their offsets to int32 without checking.
+// Test the remaining space before appending, including for nested values.
+func checkArrowOffset(used, extra int) error {
+	if used < 0 || extra < 0 || extra > math.MaxInt32-used {
+		return merr.WrapErrDataIntegrityMsg("Arrow offset exceeds int32: current %d, additional %d", used, extra)
+	}
+	return nil
 }
 
 func appendValueAt(builder array.Builder, a arrow.Array, idx int, field *schemapb.FieldSchema, appendDefault appendValueDefault) (uint64, error) {
@@ -212,42 +222,41 @@ func appendValueAt(builder array.Builder, a arrow.Array, idx int, field *schemap
 		if !ok {
 			return 0, merr.WrapErrServiceInternalMsg("invalid value type %T, expect %T", a.DataType(), builder.Type())
 		}
-		if sa.IsNull(idx) {
-			if defaultValue != nil {
-				val := defaultValue.GetStringData()
-				b.Append(val)
-				return uint64(len(val)), nil
-			}
+		var value string
+		if !sa.IsNull(idx) {
+			value = sa.Value(idx)
+		} else if defaultValue != nil {
+			value = defaultValue.GetStringData()
+		} else {
 			b.AppendNull()
 			return 0, nil
-		} else {
-			val := sa.Value(idx)
-			b.Append(val)
-			return uint64(len(val)), nil
 		}
+		if err := checkArrowOffset(b.DataLen(), len(value)); err != nil {
+			return 0, err
+		}
+		b.Append(value)
+		return uint64(len(value)), nil
 	case *array.BinaryBuilder:
 		ba, ok := a.(*array.Binary)
 		if !ok {
 			return 0, merr.WrapErrServiceInternalMsg("invalid value type %T, expect %T", a.DataType(), builder.Type())
 		}
-		if ba.IsNull(idx) {
-			// could be internal $meta json
-			if defaultValue != nil {
-				if field.GetDataType() == schemapb.DataType_Geometry {
-					b.Append(appendDefault.geometryWKB)
-					return uint64(len(appendDefault.geometryWKB)), nil
-				}
-				val := defaultValue.GetBytesData()
-				b.Append(val)
-				return uint64(len(val)), nil
-			}
+		var value []byte
+		if !ba.IsNull(idx) {
+			value = ba.Value(idx)
+		} else if defaultValue == nil {
 			b.AppendNull()
 			return 0, nil
+		} else if field.GetDataType() == schemapb.DataType_Geometry {
+			value = appendDefault.geometryWKB
 		} else {
-			val := ba.Value(idx)
-			b.Append(val)
-			return uint64(len(val)), nil
+			value = defaultValue.GetBytesData()
 		}
+		if err := checkArrowOffset(b.DataLen(), len(value)); err != nil {
+			return 0, err
+		}
+		b.Append(value)
+		return uint64(len(value)), nil
 	case *array.FixedSizeBinaryBuilder:
 		ba, ok := a.(*array.FixedSizeBinary)
 		if !ok {
@@ -297,8 +306,11 @@ func appendValueAt(builder array.Builder, a arrow.Array, idx int, field *schemap
 				}
 			}
 		}
-		b.Append(true)
 		childBuilder := b.ValueBuilder()
+		if err := checkArrowOffset(childBuilder.Len(), int(end-start)); err != nil {
+			return 0, err
+		}
+		b.Append(true)
 		childBuilder.Reserve(int(end - start))
 		size := uint64(arrow.Int32SizeBytes)
 		for i := start; i < end; i++ {
@@ -339,6 +351,7 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 		arrowType = arrow.BinaryTypes.Binary
 	}
 	builder := array.NewBuilder(memory.DefaultAllocator, arrowType)
+	defer builder.Release()
 	if schema.GetDefaultValue() != nil {
 		switch schema.GetDataType() {
 		case schemapb.DataType_Bool:
@@ -385,11 +398,17 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 
 		case schemapb.DataType_VarChar, schemapb.DataType_String:
 			bd := builder.(*array.StringBuilder)
+			if err := checkArrowOffset(0, numRows*len(schema.GetDefaultValue().GetStringData())); err != nil {
+				return nil, err
+			}
 			bd.AppendValues(
 				lo.RepeatBy(numRows, func(_ int) string { return schema.GetDefaultValue().GetStringData() }),
 				nil)
 		case schemapb.DataType_JSON:
 			bd := builder.(*array.BinaryBuilder)
+			if err := checkArrowOffset(0, numRows*len(schema.GetDefaultValue().GetBytesData())); err != nil {
+				return nil, err
+			}
 			bd.AppendValues(
 				lo.RepeatBy(numRows, func(_ int) []byte { return schema.GetDefaultValue().GetBytesData() }),
 				nil)
@@ -398,6 +417,9 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 			defaultValue, err := common.ConvertWKTToWKB(schema.GetDefaultValue().GetStringData())
 			if err != nil {
 				return nil, merr.WrapErrServiceInternalErr(err, "invalid default value for geometry field %s", schema.GetName())
+			}
+			if err := checkArrowOffset(0, numRows*len(defaultValue)); err != nil {
+				return nil, err
 			}
 			bd.AppendValues(
 				lo.RepeatBy(numRows, func(_ int) []byte { return defaultValue }),
@@ -518,55 +540,194 @@ func appendSelectedPrimitive[T any, B interface {
 	}
 }
 
+// List offsets count children, not bytes. A bit-packed column can reach
+// the offset limit well before the byte budget. Keep half the int32 range
+// in reserve, independently for each output column.
+const maxListElements = math.MaxInt32 / 2
+
+type listLevel struct {
+	field, depth int
+}
+
+type listElements map[listLevel]int64
+
+func (counts *listElements) add(field, depth int, n int64) bool {
+	if *counts == nil {
+		*counts = make(listElements)
+	}
+	key := listLevel{field, depth}
+	(*counts)[key] += n
+	return (*counts)[key] <= maxListElements
+}
+
+// measure includes offsets and any default that replaces a null.
+func (counts *listElements) measure(field int, col arrow.Array, row int, defaults appendValueDefault) (uint64, bool) {
+	switch a := col.(type) {
+	case *array.String:
+		if a.IsNull(row) {
+			return 4 + uint64(len(defaults.value.GetStringData())), true
+		}
+		return 4 + uint64(a.ValueLen(row)), true
+	case *array.Binary:
+		if a.IsNull(row) {
+			return 4 + uint64(len(defaults.value.GetBytesData())+len(defaults.geometryWKB)), true
+		}
+		return 4 + uint64(a.ValueLen(row)), true
+	case *array.List:
+		start, end := a.ValueOffsets(row)
+		// Every ListBuilder has an independent child offset, including
+		// inner lists whose child counts can dwarf the outer count.
+		lo, hi := start, end
+		for depth, current := 0, a; lo < hi; depth++ {
+			if !counts.add(field, depth, hi-lo) {
+				return 0, false
+			}
+			child, ok := current.ListValues().(*array.List)
+			if !ok {
+				break
+			}
+			lo, _ = child.ValueOffsets(int(lo))
+			_, hi = child.ValueOffsets(int(hi - 1))
+			current = child
+		}
+		return 4 + arrayRangeBytes(a.ListValues().Data(), int(start), int(end-start)), true
+	}
+	return 0, true
+}
+
+// FunctionBatchRows bounds the work sent to a runner before its outputs
+// exist. Fixed vectors have a known stride. For sparse outputs only the
+// offset is known, so also cap the number of rows materialized at once.
+// OutputBatchEnd applies actual widths before building Arrow buffers.
+func FunctionBatchRows(fields []*schemapb.FieldSchema, limit uint64) int {
+	const maxSparseRows = 4096
+	rows := math.MaxInt
+	var width uint64
+	for _, field := range fields {
+		if field.GetDataType() == schemapb.DataType_SparseFloatVector {
+			rows = maxSparseRows
+			width += 4
+		} else if typeutil.IsFixDimVectorType(field.GetDataType()) {
+			dim, err := typeutil.GetDim(field)
+			if err == nil && dim > 0 {
+				width += uint64(math.Ceil(float64(dim) * typeutil.VectorTypeSize(field.GetDataType())))
+			}
+		}
+	}
+	if limit > 0 && width > 0 {
+		return int(min(uint64(rows), max(1, limit/width)))
+	}
+	return rows
+}
+
+// OutputBatchEnd bounds a contiguous batch before computed fields become
+// Arrow arrays. Include the actual widths of the generated columns.
+func OutputBatchEnd(rec Record, schema *schemapb.CollectionSchema, outputs map[FieldID]FieldData, start, end int, limit uint64) (int, error) {
+	var fixed uint64
+	var variable []arrow.Array
+	var defaults []appendValueDefault
+	var generated []FieldData
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		id := field.GetFieldID()
+		if data, ok := outputs[id]; ok {
+			if data == nil || data.RowNum() != end {
+				return 0, merr.WrapErrDataIntegrityMsg("unexpected row count for output field %d", id)
+			}
+			generated = append(generated, data)
+			if _, sparse := data.(*SparseFloatVectorFieldData); sparse {
+				fixed += 4 // Binary offset
+			}
+			continue
+		}
+		col, ok := TryRecordColumn(rec, id)
+		if !ok {
+			return 0, merr.WrapErrDataIntegrityMsg("missing source column for field %d", id)
+		}
+		if dt, ok := col.DataType().(arrow.FixedWidthDataType); ok {
+			fixed += uint64(max(dt.Bytes(), 1))
+			continue
+		}
+		d, err := newAppendValueDefault(field)
+		if err != nil {
+			return 0, err
+		}
+		variable = append(variable, col)
+		defaults = append(defaults, d)
+	}
+	var counts listElements
+	for row := start; row < end; row++ {
+		size := fixed
+		for j, col := range variable {
+			width, fits := counts.measure(j, col, row, defaults[j])
+			if !fits {
+				return max(row, start+1), nil
+			}
+			size += width
+		}
+		for _, data := range generated {
+			size += uint64(data.GetRowSize(row))
+		}
+		if size > limit {
+			return max(row, start+1), nil
+		}
+		limit -= size
+	}
+	return end, nil
+}
+
 // SelectedRowsWithin returns the prefix that fits in the remaining output
 // budget. Count variable payloads at the selected offsets, including defaults.
 // A single oversized row must still make progress in an empty builder.
 func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64) (int, error) {
-	if err := b.prepareAppendDefaults(); err != nil {
-		return 0, err
-	}
 	if b.columns == nil {
 		b.columns = make([]arrow.Array, len(b.fields))
 	}
 	defer clear(b.columns)
-	var fixed uint64
+	if err := b.resolveSelectedColumns(rec, b.columns); err != nil {
+		return 0, err
+	}
+	return b.selectedRowsWithin(b.columns, rows, limit)
+}
+
+func (b *RecordBuilder) resolveSelectedColumns(rec Record, columns []arrow.Array) error {
 	for i, field := range b.fields {
 		col, ok := TryRecordColumn(rec, field.GetFieldID())
 		if !ok {
-			return 0, merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
+			return merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
+		}
+		columns[i] = col
+	}
+	return nil
+}
+
+func (b *RecordBuilder) selectedRowsWithin(columns []arrow.Array, rows []int, limit uint64) (int, error) {
+	if err := b.prepareAppendDefaults(); err != nil {
+		return 0, err
+	}
+	var fixed uint64
+	var counts listElements
+	for j, col := range columns {
+		list, ok := b.builders[j].(*array.ListBuilder)
+		for depth := 0; ok; depth++ {
+			counts.add(j, depth, int64(list.ValueBuilder().Len()))
+			list, ok = list.ValueBuilder().(*array.ListBuilder)
 		}
 		if dt, ok := col.DataType().(arrow.FixedWidthDataType); ok {
-			fixed += uint64(dt.Bytes())
-		} else {
-			b.columns[i] = col
+			fixed += uint64(max(dt.Bytes(), 1))
 		}
 	}
 	for i, row := range rows {
 		size := fixed
-		for j, col := range b.columns {
-			switch a := col.(type) {
-			case *array.String:
-				size += 4
-				if a.IsNull(row) {
-					size += uint64(len(b.defaults[j].value.GetStringData()))
-				} else {
-					size += uint64(a.ValueLen(row))
-				}
-			case *array.Binary:
-				size += 4
-				if a.IsNull(row) {
-					size += uint64(len(b.defaults[j].value.GetBytesData()) + len(b.defaults[j].geometryWKB))
-				} else {
-					size += uint64(a.ValueLen(row))
-				}
-			case *array.List:
-				start, end := a.ValueOffsets(row)
-				values := array.NewSliceData(a.ListValues().Data(), start, end)
-				size += 4 + ActualSizeInBytes(values)
-				values.Release()
+		fits := true
+		for j, col := range columns {
+			width, ok := counts.measure(j, col, row, b.defaults[j])
+			if !ok {
+				fits = false
+				break
 			}
+			size += width
 		}
-		if size > limit {
+		if !fits || size > limit {
 			if i == 0 && b.nRows == 0 {
 				return 1, nil
 			}
@@ -580,14 +741,22 @@ func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64)
 // AppendSelected appends selected rows in column order. The caller provides
 // valid source row positions and a common physical representation for TEXT.
 func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
+	if b.columns == nil {
+		b.columns = make([]arrow.Array, len(b.fields))
+	}
+	defer clear(b.columns)
+	if err := b.resolveSelectedColumns(rec, b.columns); err != nil {
+		return err
+	}
+	return b.appendSelectedColumns(b.columns, rows)
+}
+
+func (b *RecordBuilder) appendSelectedColumns(columns []arrow.Array, rows []int) error {
 	if err := b.prepareAppendDefaults(); err != nil {
 		return err
 	}
 	for i, field := range b.fields {
-		col, ok := TryRecordColumn(rec, field.GetFieldID())
-		if !ok {
-			return merr.WrapErrDataIntegrityMsg("missing source column for field %d", field.GetFieldID())
-		}
+		col := columns[i]
 		builder, mismatchNonEmpty := b.syncTextBuilder(i, col)
 		if col.NullN() == 0 && arrow.TypeEqual(col.DataType(), builder.Type()) {
 			switch dst := builder.(type) {
@@ -625,6 +794,9 @@ func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
 				src := col.(*array.String)
 				dst.Reserve(len(rows))
 				for _, row := range rows {
+					if err := checkArrowOffset(dst.DataLen(), src.ValueLen(row)); err != nil {
+						return err
+					}
 					dst.Append(src.Value(row))
 				}
 				continue
@@ -632,6 +804,9 @@ func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
 				src := col.(*array.Binary)
 				dst.Reserve(len(rows))
 				for _, row := range rows {
+					if err := checkArrowOffset(dst.DataLen(), src.ValueLen(row)); err != nil {
+						return err
+					}
 					dst.Append(src.Value(row))
 				}
 				continue

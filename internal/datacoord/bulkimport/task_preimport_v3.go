@@ -123,7 +123,7 @@ func (p *preImportV3Task) GetTaskSlot() int64 {
 	return 1
 }
 
-// A pending scan has no decoded measurement. All files share one task budget.
+// A pending scan uses the physical input sizes. All files share one task budget.
 func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
 	if metadataOnly, hasParquet := p.metadataMode(); metadataOnly {
 		if hasParquet {
@@ -132,7 +132,12 @@ func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
 		}
 		return taskresource.PreImportV3Metadata(0)
 	}
-	return taskresource.PreImportV3Scan(p.task.Load().GetSegmentTargetBytes())
+	return taskresource.PreImportV3Scan(p.ioBasis())
+}
+
+func (p *preImportV3Task) ioBasis() int64 {
+	record := p.task.Load()
+	return taskresource.BoundedSegmentBasis(sumKnownBytes(record.GetFileStats(), (*datapb.ImportV3FileStats).GetFileSize), record.GetSegmentTargetBytes())
 }
 
 type preImportMode struct {
@@ -220,7 +225,7 @@ func (p *preImportV3Task) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		p.Fail(err.Error())
 		return
 	}
-	req.ReadBasisBytes = taskresource.BoundedSegmentBasis(0, p.task.Load().GetSegmentTargetBytes())
+	req.ReadBasisBytes = p.ioBasis()
 	err = cluster.CreatePreImportV3(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "preimport v3 failed", WrapTaskLog(p, mlog.Err(err))...)
@@ -273,31 +278,21 @@ func (p *preImportV3Task) QueryTaskOnWorker(cluster session.Cluster) {
 		mlog.Warn(context.TODO(), "preimport v3 failed", WrapTaskLog(p, mlog.String("reason", resp.GetReason()))...)
 		return
 	}
-	actions := []UpdateAction{}
-	if resp.GetState() == datapb.ImportTaskStateV2_InProgress {
-		if resp.GetFileStats() == nil {
-			return
-		}
-		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
+	// The worker publishes file statistics together with completion.
+	if resp.GetState() != datapb.ImportTaskStateV2_Completed {
+		return
 	}
-	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
-		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
-		actions = append(actions, UpdateState(datapb.ImportTaskStateV2_Completed))
-	}
-	if len(actions) > 0 {
-		err = p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(), actions...)
-		if err != nil {
-			mlog.Warn(context.TODO(), "update preimport v3 task failed", WrapTaskLog(p, mlog.Err(err))...)
-			return
-		}
+	err = p.importMeta.UpdateTask(context.TODO(), p.GetTaskID(),
+		UpdateV3FileStats(resp.GetFileStats()), UpdateState(datapb.ImportTaskStateV2_Completed))
+	if err != nil {
+		mlog.Warn(context.TODO(), "update preimport v3 task failed", WrapTaskLog(p, mlog.Err(err))...)
+		return
 	}
 	mlog.Info(context.TODO(), "query preimport v3", WrapTaskLog(p, mlog.String("respState", resp.GetState().String()),
 		mlog.Any("fileStats", resp.GetFileStats()))...)
-	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
-		preimportDuration := p.GetTR().RecordSpan()
-		metrics.ImportTaskLatency.WithLabelValues(metrics.ImportStagePreImport, p.GetType().String()).Observe(float64(preimportDuration.Milliseconds()))
-		mlog.Info(context.TODO(), "preimport v3 done", WrapTaskLog(p, mlog.Duration("taskTimeCost/preimport", preimportDuration))...)
-	}
+	preimportDuration := p.GetTR().RecordSpan()
+	metrics.ImportTaskLatency.WithLabelValues(metrics.ImportStagePreImport, p.GetType().String()).Observe(float64(preimportDuration.Milliseconds()))
+	mlog.Info(context.TODO(), "preimport v3 done", WrapTaskLog(p, mlog.Duration("taskTimeCost/preimport", preimportDuration))...)
 }
 
 func (p *preImportV3Task) DropTaskOnWorker(cluster session.Cluster) {

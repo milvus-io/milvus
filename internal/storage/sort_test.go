@@ -493,15 +493,15 @@ func TestMergeSortClearsOutputColumnsOnReaderError(t *testing.T) {
 					require.Nil(t, column, "finished reader must not keep borrowed output columns")
 				}
 			}
-			var appendColumns func(*RecordBuilder, []arrow.Array, int, int) error
-			mock := mockey.Mock((*RecordBuilder).appendColumns).To(func(b *RecordBuilder, columns []arrow.Array, start, end int) error {
+			var appendColumns func(*RecordBuilder, []arrow.Array, []int) error
+			mock := mockey.Mock((*RecordBuilder).appendSelectedColumns).To(func(b *RecordBuilder, columns []arrow.Array, rows []int) error {
 				if finishedColumns == nil {
 					finishedColumns = columns
 				} else {
 					// Reader 0 is already at EOF while reader 1 still has rows.
 					assertCleared()
 				}
-				return appendColumns(b, columns, start, end)
+				return appendColumns(b, columns, rows)
 			}).Origin(&appendColumns).Build()
 			defer mock.UnPatch()
 
@@ -1206,4 +1206,73 @@ func TestSortColumnsTextStringAndEmptyChunks(t *testing.T) {
 	require.Equal(t, []int64{10, 20, 30}, gotPK)
 	require.Equal(t, []string{"<NULL>", "twenty", "thirty"}, gotTxt)
 	require.Equal(t, []string{"a", "<NULL>", "c"}, gotStr)
+}
+
+func TestSortChunksBeforeGather(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "s", DataType: schemapb.DataType_VarChar},
+	}}
+	rec := mergeSortTestRec(t, map[FieldID][]int64{100: {3, 1, 4, 2}}, map[FieldID][]string{101: {"x", "abcdefgh", "y", "abcdefgh"}})
+	defer rec.Release()
+	var batches []int
+	var keys []int64
+	var values []string
+	writer := &MockRecordWriter{writefn: func(r Record) error {
+		batches = append(batches, r.Len())
+		for i := 0; i < r.Len(); i++ {
+			keys = append(keys, r.Column(100).(*array.Int64).Value(i))
+			values = append(values, strings.Clone(r.Column(101).(*array.String).Value(i)))
+		}
+		return nil
+	}}
+	var chunks []int
+	_, _, err := Sort(26, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, writer, nil, []int64{100}, func(tbl arrow.Table, _ map[FieldID]int) {
+		for _, chunk := range tbl.Column(1).Data().Chunks() {
+			chunks = append(chunks, chunk.Len())
+		}
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{1, 1, 2}, chunks)
+	require.Equal(t, chunks, batches)
+	require.Equal(t, []int64{1, 2, 3, 4}, keys)
+	require.Equal(t, []string{"abcdefgh", "abcdefgh", "x", "y"}, values)
+}
+
+func TestListElementBudget(t *testing.T) {
+	var counts listElements
+	require.True(t, counts.add(0, 0, maxListElements-1))
+	require.True(t, counts.add(1, 0, maxListElements))
+	require.True(t, counts.add(0, 0, 1))
+	require.False(t, counts.add(0, 0, 1))
+	require.False(t, counts.add(1, 0, 1))
+	clear(counts)
+	require.True(t, counts.add(1, 0, 1))
+}
+
+func TestNestedListElementBudget(t *testing.T) {
+	builder := array.NewListBuilder(memory.DefaultAllocator, arrow.ListOf(arrow.FixedWidthTypes.Boolean))
+	defer builder.Release()
+	inner := builder.ValueBuilder().(*array.ListBuilder)
+	builder.Append(true)
+	inner.Append(true)
+	inner.ValueBuilder().(*array.BooleanBuilder).AppendValues([]bool{true, false}, nil)
+	col := builder.NewArray()
+	defer col.Release()
+
+	var counts listElements
+	require.True(t, counts.add(0, 1, maxListElements-1))
+	_, fits := counts.measure(0, col, 0, appendValueDefault{})
+	require.False(t, fits)
+	clear(counts)
+	size, fits := counts.measure(0, col, 0, appendValueDefault{})
+	require.True(t, fits)
+	require.Equal(t, 4+ActualSizeInBytes(col.(*array.List).ListValues().Data()), size)
+}
+
+func TestArrowOffsetBoundary(t *testing.T) {
+	const limit = 1<<31 - 1
+	require.NoError(t, checkArrowOffset(limit-1, 1))
+	require.Error(t, checkArrowOffset(limit-1, 2))
+	require.Error(t, checkArrowOffset(0, limit+1))
 }

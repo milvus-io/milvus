@@ -374,8 +374,15 @@ func NewImportMeta(ctx context.Context, catalog metastore.GenericCatalog, alloc 
 	importMeta.jobIndex = make(map[jobIndexKey]typeutil.UniqueSet)
 	importMeta.jobMu = lock.NewKeyLock[int64]()
 	importMeta.taskMu = lock.NewKeyLock[int64]()
+	// Restore sizing before publishing tasks to the scheduler. All jobs share
+	// one probe deadline so startup does not wait a full interval per job.
+	sizingCtx, cancel := context.WithTimeout(ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
+	defer cancel()
 	for _, job := range jobs {
 		importMeta.indexJob(nil, job)
+		if job.GetState() != internalpb.ImportJobState_Completed && job.GetState() != internalpb.ImportJobState_Failed {
+			restoreImportTaskSizes(sizingCtx, mt, job, tasks.listTasksByJob(job.GetJobID()))
+		}
 	}
 	return importMeta, nil
 }

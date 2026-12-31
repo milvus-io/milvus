@@ -136,7 +136,7 @@ func TestImportCheckerPendingUpdateFailure(t *testing.T) {
 	defer add.UnPatch()
 	update := mockey.Mock((*pendingMeta).UpdateJob).Return(merr.ErrServiceNotReady).Build()
 	defer update.UnPatch()
-	checker.CheckPendingJob(job)
+	checker.CheckPendingJob(context.Background(), job)
 	require.Equal(t, 1, add.Times())
 	require.Equal(t, 1, update.Times())
 	require.Equal(t, internalpb.ImportJobState_Pending, job.GetState())
@@ -552,6 +552,8 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 		return nil, ctx.Err()
 	}).Build()
 	defer read.UnPatch()
+	size := mockey.Mock((*sourceCM).Size).Return(int64(1<<20), nil).Build()
+	defer size.UnPatch()
 	options := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
 		&commonpb.KeyValuePair{Key: importutilv2.SnapshotLayout, Value: "referenced"})
 	m := NewMetaForTest(nil)
@@ -565,8 +567,8 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 			}}},
 		}}
 		m.SetJobForTest(job)
-		checker.CheckPendingJob(job)
-		checker.CheckPendingJob(job) // Repeated ticks cannot duplicate an attempt.
+		checker.CheckPendingJob(context.Background(), job)
+		checker.CheckPendingJob(context.Background(), job) // Repeated ticks cannot duplicate an attempt.
 	}
 	for i := 0; i < 4; i++ {
 		select {
@@ -583,7 +585,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 	// ordinary imports. Stop at the task-creation dependency, before catalog I/O.
 	create := mockey.Mock(NewPreImportTasks).Return(nil, merr.ErrIoFailed).Build()
 	defer create.UnPatch()
-	checker.CheckPendingJob(&Job{ImportJob: &datapb.ImportJob{
+	checker.CheckPendingJob(context.Background(), &Job{ImportJob: &datapb.ImportJob{
 		JobID: 6,
 		Files: []*internalpb.ImportFile{{Paths: []string{"ordinary.parquet"}}},
 	}})
@@ -1400,7 +1402,7 @@ func TestSnapshotSharedL0PlanAndTasks(t *testing.T) {
 	defer getJob.UnPatch()
 	groups := groupPreImportFiles(reloaded.Files, 7)
 	require.Len(t, groups, 43)
-	preTasks, err := NewPreImportTasks(groups, job, alloc, tm, 128<<20)
+	preTasks, err := NewPreImportTasks(groups, job, alloc, tm, 128<<20, nil)
 	require.NoError(t, err)
 	var stats []*datapb.ImportFileStats
 	check := func(taskFiles []*internalpb.ImportFile, shared *internalpb.SnapshotImportL0Source) {
@@ -1566,7 +1568,7 @@ func TestSnapshotPartitionMappingTasksAndRecovery(t *testing.T) {
 	tm := &mappingMeta{}
 	getJob := mockey.Mock((*mappingMeta).GetJob).Return(job).Build()
 	defer getJob.UnPatch()
-	preTasks, err := NewPreImportTasks([][]*internalpb.ImportFile{reloaded.Files}, job, alloc, tm, 128<<20)
+	preTasks, err := NewPreImportTasks([][]*internalpb.ImportFile{reloaded.Files}, job, alloc, tm, 128<<20, nil)
 	require.NoError(t, err)
 	require.Len(t, preTasks, 3)
 	stats := make([]*datapb.ImportFileStats, 0, 3)

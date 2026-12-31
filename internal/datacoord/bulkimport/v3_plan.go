@@ -132,9 +132,14 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 			}
 		}
 	}
-	fragmentSize, err := importFragmentSizeBytes(cfg)
-	if err != nil {
-		return nil, err
+	fragmentSize := p.GetFragmentSizeBytes()
+	if fragmentSize == 0 {
+		// Tasks persisted before the target was recorded use the configured size.
+		var err error
+		fragmentSize, err = importFragmentSizeBytes(cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &importv3pb.ReshardTaskPlan{
 		CollectionId:     job.GetCollectionID(),

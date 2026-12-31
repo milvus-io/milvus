@@ -839,6 +839,7 @@ func (s *MultiSegmentWriterSuite) TestRotateAllocFailureKeepsCurrentWriterOpen()
 
 func (s *MultiSegmentWriterSuite) TestSealedWriterLogIDExhaustionReturnsError() {
 	writer := &MultiSegmentWriter{
+		ctx: context.Background(),
 		writer: &storage.BinlogValueWriter{
 			BinlogRecordWriter: closeErrBinlogRecordWriter{writtenUncompressed: 2},
 			SerializeWriter:    closeErrSerializeWriter{err: allocator.NewIDExhaustedError(0, 0, 1)},
@@ -850,14 +851,11 @@ func (s *MultiSegmentWriterSuite) TestSealedWriterLogIDExhaustionReturnsError() 
 		channel:          s.channel,
 	}
 
-	var err error
-	s.NotPanics(func() {
-		s.Require().NoError(writer.sealWriter())
-		err = writer.Close()
-	})
+	err := writer.sealWriter()
 	s.True(allocator.IsIDExhausted(err))
 	s.Nil(writer.writer)
 	s.Empty(writer.GetCompactionSegments())
+	s.NoError(writer.Close())
 }
 
 func (s *MultiSegmentWriterSuite) TestTextIndexRequiresSuccessfulClose() {
@@ -892,6 +890,7 @@ func (s *MultiSegmentWriterSuite) TestTextIndexRequiresSuccessfulClose() {
 func (s *MultiSegmentWriterSuite) TestCloseFailureClearsWriter() {
 	closeErr := errors.New("close failed")
 	writer := &MultiSegmentWriter{
+		ctx: context.Background(),
 		writer: &storage.BinlogValueWriter{
 			SerializeWriter: closeErrSerializeWriter{err: closeErr},
 		},

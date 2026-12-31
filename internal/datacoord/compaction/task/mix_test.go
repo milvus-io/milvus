@@ -90,8 +90,8 @@ func (s *MixCompactionTaskSuite) TestBuildCompactionRequestPKPolicy() {
 	key := &cfg.DataCoordCfg.SegmentPKReadyPolicy
 	previous := key.SwapTempValue("auto")
 	s.T().Cleanup(func() { key.SwapTempValue(previous) })
-	// Distinct factors make the admission decision observable for one input.
-	factor := &cfg.DataCoordCfg.TaskResourceMergeSortMemoryFactor
+	// Both compaction paths share the configured factor.
+	factor := &cfg.DataCoordCfg.TaskResourceCompactionMemoryFactor
 	oldFactor := factor.SwapTempValue("3")
 	s.T().Cleanup(func() { factor.SwapTempValue(oldFactor) })
 	for _, tc := range []struct {
@@ -122,11 +122,7 @@ func (s *MixCompactionTaskSuite) TestBuildCompactionRequestPKPolicy() {
 				}},
 			}, alloc, mt, nil, index.NewTestVersionManager())
 			resource := task.GetTaskResource()
-			wantMemory := 2 * 128 * mib
-			if tc.merge {
-				wantMemory = 3 * 128 * mib
-			}
-			s.Equal(wantMemory, resource.Memory)
+			s.Equal(3*128*mib, resource.Memory)
 			// A config change after admission must not increase the priced reader count.
 			key.SwapTempValue("sorted")
 			plan, err := task.BuildCompactionRequest()
