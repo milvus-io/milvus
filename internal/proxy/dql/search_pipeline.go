@@ -185,6 +185,7 @@ func newSearchScoreInfo(metricType string, rewritten bool) searchScoreInfo {
 
 type searchReduceOperator struct {
 	scoreRewritten      bool
+	chargePrimaryKey    bool
 	traceCtx            context.Context
 	primaryFieldSchema  *schemapb.FieldSchema
 	nq                  int64
@@ -210,6 +211,7 @@ func newSearchReduceOperator(t *SearchTask, params map[string]any) (operator, er
 	}
 	return &searchReduceOperator{
 		scoreRewritten:      chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()),
+		chargePrimaryKey:    t.omittedPkFromPlan,
 		traceCtx:            t.TraceCtx(),
 		primaryFieldSchema:  pkField,
 		nq:                  t.GetNq(),
@@ -228,9 +230,9 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 	defer sp.End()
 	toReduceResults := inputs[0].([]*internalpb.SearchResults)
 	metricType := getMetricType(toReduceResults)
-	result, err := reduceResults(
+	result, err := reduceResultsWithPKQuota(
 		op.traceCtx, toReduceResults, op.nq, op.topK, op.offset,
-		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten)
+		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten, op.chargePrimaryKey)
 	if err != nil {
 		return nil, err
 	}
@@ -240,6 +242,7 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 
 type hybridSearchReduceOperator struct {
 	scoresRewritten    []bool
+	chargePrimaryKey   bool
 	traceCtx           context.Context
 	subReqs            []*internalpb.SubSearchRequest
 	primaryFieldSchema *schemapb.FieldSchema
@@ -256,6 +259,7 @@ func newHybridSearchReduceOperator(t *SearchTask, _ map[string]any) (operator, e
 	}
 	return &hybridSearchReduceOperator{
 		scoresRewritten:    t.subSearchScoresRewritten(),
+		chargePrimaryKey:   t.omittedPkFromPlan,
 		traceCtx:           t.TraceCtx(),
 		subReqs:            t.GetSubReqs(),
 		primaryFieldSchema: pkField,
@@ -301,9 +305,9 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 		subReq := op.subReqs[index]
 		// Since the metrictype in the request may be empty, it can only be obtained from the result
 		subMetricType := getMetricType(internalResults)
-		result, err := reduceResults(
+		result, err := reduceResultsWithPKQuota(
 			op.traceCtx, internalResults, subReq.GetNq(), subReq.GetTopk(), subReq.GetOffset(), subMetricType,
-			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index))
+			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index), op.chargePrimaryKey)
 		if err != nil {
 			return nil, err
 		}

@@ -93,6 +93,7 @@ type SearchTask struct {
 	translatedOutputFields []string
 	userOutputFields       []string
 	userDynamicFields      []string
+	omittedPkFromPlan      bool
 	highlighter            Highlighter
 	resultBuf              *typeutil.ConcurrentSet[*internalpb.SearchResults]
 
@@ -759,6 +760,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 		}
 		if t.needRequery {
+			t.omittedPkFromPlan = false
 			plan.OutputFieldIds = rerankInputFieldIDs
 		} else {
 			primaryFieldSchema, err := t.schema.GetPkField()
@@ -767,7 +769,12 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			}
 			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
 			allFieldIDs.Insert(rerankInputFieldIDs...)
-			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			if allFieldIDs.Len() > 0 {
+				t.omittedPkFromPlan = false
+				allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			} else {
+				t.omittedPkFromPlan = true
+			}
 			plan.OutputFieldIds = allFieldIDs.Collect()
 			plan.DynamicFields = t.userDynamicFields
 		}
@@ -1098,6 +1105,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
 	}
 	if t.needRequery {
+		t.omittedPkFromPlan = false
 		plan.OutputFieldIds = rerankInputFieldIDs
 	} else {
 		primaryFieldSchema, err := t.schema.GetPkField()
@@ -1106,7 +1114,12 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		}
 		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
 		allFieldIDs.Insert(rerankInputFieldIDs...)
-		allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		if allFieldIDs.Len() > 0 {
+			t.omittedPkFromPlan = false
+			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		} else {
+			t.omittedPkFromPlan = true
+		}
 		plan.OutputFieldIds = allFieldIDs.Collect()
 		plan.DynamicFields = t.userDynamicFields
 		// Merge highlight dynamic fields into plan.DynamicFields
@@ -1589,6 +1602,15 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 			},
 		}
 		t.result.Results.FieldsData = append(t.result.Results.FieldsData, pkFieldData)
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if searchFieldsPayloadSize(t.result.Results.FieldsData)+searchGroupByFieldsSize(t.result.Results) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+	} else if t.omittedPkFromPlan {
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if searchIDsByteSize(t.result.Results.GetIds())+searchGroupByFieldsSize(t.result.Results) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
 	}
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {

@@ -122,9 +122,9 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			require.NoError(t, task.initAdvancedSearchRequest(ctx))
 			require.False(t, task.needRequery)
 
-			// QueryNode returns requested output columns, including the PK even
-			// when the client did not request any output fields. Put an empty
-			// shard first and vary per-query hit counts to exercise row offsets.
+			// QueryNode returns requested output columns (plus PK whenever at least
+			// one non-PK output column is planned). Put an empty shard first and vary
+			// per-query hit counts to exercise row offsets.
 			shards := []*schemapb.SearchResultData{
 				{NumQueries: 2, TopK: 3, Topks: []int64{0, 0}, Ids: testSearchResultIDs()},
 				{NumQueries: 2, TopK: 3, Topks: []int64{2, 1}, Ids: testSearchResultIDs(10, 20, 30), Scores: []float32{.9, .8, .7}},
@@ -144,7 +144,10 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 			for reqIdx, subReq := range task.SubReqs {
 				plan := &planpb.PlanNode{}
 				require.NoError(t, proto.Unmarshal(subReq.GetSerializedExprPlan(), plan))
-				expectedFields := append([]int64{100}, task.OutputFieldsId...)
+				var expectedFields []int64
+				if len(task.OutputFieldsId) > 0 {
+					expectedFields = append([]int64{100}, task.OutputFieldsId...)
+				}
 				require.ElementsMatch(t, expectedFields, plan.GetOutputFieldIds())
 				require.Equal(t, int64(101), task.queryInfos[reqIdx].GetGroupByFieldId())
 				for shardIdx, shard := range shards {
@@ -256,7 +259,11 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 				fromSecond = fromSecond || id > 100
 			}
 			require.True(t, fromFirst && fromSecond, "assembly must read field rows from both ANN subrequests")
-			require.Equal(t, ids, reduce.FindFieldDataByID(result.FieldsData, 100).GetScalars().GetLongData().GetData())
+			if len(task.OutputFieldsId) == 0 {
+				require.Empty(t, result.FieldsData)
+			} else {
+				require.Equal(t, ids, reduce.FindFieldDataByID(result.FieldsData, 100).GetScalars().GetLongData().GetData())
+			}
 			if tc.namespace {
 				value := reduce.FindFieldDataByID(result.FieldsData, 103)
 				require.Equal(t, ids, value.GetScalars().GetLongData().GetData())

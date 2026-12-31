@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"go.opentelemetry.io/otel"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -47,10 +48,127 @@ func selectReduceMode(r *reduce.ResultInfo) reduceMode {
 	}
 }
 
+func searchPKRowByteSize(ids *schemapb.IDs, row int64) int64 {
+	if ids == nil || row < 0 {
+		return 0
+	}
+	switch idField := ids.GetIdField().(type) {
+	case *schemapb.IDs_IntId:
+		if data := idField.IntId.GetData(); int(row) < len(data) {
+			return 8
+		}
+	case *schemapb.IDs_StrId:
+		if data := idField.StrId.GetData(); int(row) < len(data) {
+			return int64(len(data[row]))
+		}
+	}
+	return 0
+}
+
+func searchIDsByteSize(ids *schemapb.IDs) int64 {
+	if ids == nil {
+		return 0
+	}
+	switch idField := ids.GetIdField().(type) {
+	case *schemapb.IDs_IntId:
+		return int64(len(idField.IntId.GetData())) * 8
+	case *schemapb.IDs_StrId:
+		var total int64
+		for _, s := range idField.StrId.GetData() {
+			total += int64(len(s))
+		}
+		return total
+	}
+	return 0
+}
+
+func searchFieldsPayloadSize(fields []*schemapb.FieldData) int64 {
+	var total int64
+	for _, fd := range fields {
+		if fd == nil {
+			continue
+		}
+		switch field := fd.Field.(type) {
+		case *schemapb.FieldData_Scalars:
+			if field.Scalars == nil {
+				continue
+			}
+			switch data := field.Scalars.Data.(type) {
+			case *schemapb.ScalarField_BoolData:
+				total += int64(len(data.BoolData.GetData()))
+			case *schemapb.ScalarField_IntData:
+				total += int64(len(data.IntData.GetData())) * 4
+			case *schemapb.ScalarField_LongData:
+				total += int64(len(data.LongData.GetData())) * 8
+			case *schemapb.ScalarField_FloatData:
+				total += int64(len(data.FloatData.GetData())) * 4
+			case *schemapb.ScalarField_DoubleData:
+				total += int64(len(data.DoubleData.GetData())) * 8
+			case *schemapb.ScalarField_TimestamptzData:
+				total += int64(len(data.TimestamptzData.GetData())) * 8
+			case *schemapb.ScalarField_StringData:
+				for _, s := range data.StringData.GetData() {
+					total += int64(len(s))
+				}
+			case *schemapb.ScalarField_ArrayData:
+				for _, elem := range data.ArrayData.GetData() {
+					total += int64(proto.Size(elem))
+				}
+			case *schemapb.ScalarField_JsonData:
+				for _, b := range data.JsonData.GetData() {
+					total += int64(len(b))
+				}
+			case *schemapb.ScalarField_GeometryData:
+				for _, b := range data.GeometryData.GetData() {
+					total += int64(len(b))
+				}
+			case *schemapb.ScalarField_GeometryWktData:
+				for _, s := range data.GeometryWktData.GetData() {
+					total += int64(len(s))
+				}
+			}
+		case *schemapb.FieldData_Vectors:
+			if field.Vectors == nil {
+				continue
+			}
+			switch data := field.Vectors.Data.(type) {
+			case *schemapb.VectorField_BinaryVector:
+				total += int64(len(data.BinaryVector))
+			case *schemapb.VectorField_FloatVector:
+				total += int64(len(data.FloatVector.GetData())) * 4
+			case *schemapb.VectorField_Float16Vector:
+				total += int64(len(data.Float16Vector))
+			case *schemapb.VectorField_Bfloat16Vector:
+				total += int64(len(data.Bfloat16Vector))
+			case *schemapb.VectorField_Int8Vector:
+				total += int64(len(data.Int8Vector))
+			case *schemapb.VectorField_SparseFloatVector:
+				for _, b := range data.SparseFloatVector.GetContents() {
+					total += int64(len(b))
+				}
+			}
+		}
+	}
+	return total
+}
+
+func searchGroupByFieldsSize(res *schemapb.SearchResultData) int64 {
+	if res == nil {
+		return 0
+	}
+	if groups := res.GetGroupByFieldValues(); len(groups) > 0 {
+		return searchFieldsPayloadSize(groups)
+	}
+	if group := res.GetGroupByFieldValue(); group != nil {
+		return searchFieldsPayloadSize([]*schemapb.FieldData{group})
+	}
+	return 0
+}
+
 func reduceSearchResult(ctx context.Context, subSearchResultData []*schemapb.SearchResultData, reduceInfo *reduce.ResultInfo, scoreRewritten bool) (*milvuspb.SearchResults, error) {
 	switch selectReduceMode(reduceInfo) {
 	case reduceModeGroupBy:
-		return reduceSearchResultDataWithGroupBy(ctx,
+		return reduceSearchResultDataWithGroupByWithPKQuota(ctx,
 			subSearchResultData,
 			reduceInfo.GetNq(),
 			reduceInfo.GetTopK(),
@@ -59,7 +177,9 @@ func reduceSearchResult(ctx context.Context, subSearchResultData []*schemapb.Sea
 			reduceInfo.EffectiveOffset(),
 			reduceInfo.GetGroupSize(),
 			reduceInfo.GetGroupByFieldIds(),
-			reduceInfo.GetIsSearchAggregation(), scoreRewritten)
+			reduceInfo.GetIsSearchAggregation(),
+			scoreRewritten,
+			reduceInfo.GetChargePrimaryKey())
 	case reduceModeAdvanceGroupBy:
 		return reduceAdvanceGroupBy(ctx,
 			subSearchResultData,
@@ -69,13 +189,15 @@ func reduceSearchResult(ctx context.Context, subSearchResultData []*schemapb.Sea
 			reduceInfo.GetMetricType(),
 			reduceInfo.GetGroupByFieldIds(), scoreRewritten)
 	default:
-		return reduceSearchResultDataNoGroupBy(ctx,
+		return reduceSearchResultDataNoGroupByWithPKQuota(ctx,
 			subSearchResultData,
 			reduceInfo.GetNq(),
 			reduceInfo.GetTopK(),
 			reduceInfo.GetMetricType(),
 			reduceInfo.GetPkType(),
-			reduceInfo.GetOffset(), scoreRewritten)
+			reduceInfo.GetOffset(),
+			scoreRewritten,
+			reduceInfo.GetChargePrimaryKey())
 	}
 }
 
@@ -95,6 +217,34 @@ func reduceSearchResultDataWithGroupBy(
 	groupByFieldIDs []int64,
 	isSearchAggregation bool,
 	scoreRewritten bool,
+) (*milvuspb.SearchResults, error) {
+	return reduceSearchResultDataWithGroupByWithPKQuota(
+		ctx,
+		subSearchResultData,
+		nq, topk,
+		metricType,
+		pkType,
+		offset,
+		groupSize,
+		groupByFieldIDs,
+		isSearchAggregation,
+		scoreRewritten,
+		false,
+	)
+}
+
+func reduceSearchResultDataWithGroupByWithPKQuota(
+	ctx context.Context,
+	subSearchResultData []*schemapb.SearchResultData,
+	nq, topk int64,
+	metricType string,
+	pkType schemapb.DataType,
+	offset int64,
+	groupSize int64,
+	groupByFieldIDs []int64,
+	isSearchAggregation bool,
+	scoreRewritten bool,
+	chargePrimaryKey bool,
 ) (*milvuspb.SearchResults, error) {
 	tr := timerecord.NewTimeRecorder("reduceSearchResultDataWithGroupBy")
 	defer func() { tr.CtxElapse(ctx, "done") }()
@@ -164,12 +314,13 @@ func reduceSearchResultDataWithGroupBy(
 	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 
 	var acceptedRows []reduce.RowRef
+	var retSize int64
 	if len(groupByFieldIDs) == 1 {
-		acceptedRows, err = runSingleFieldGroupByHotLoop(ctx, ret, subSearchResultData, subSearchNqOffset, idxComputers,
-			nq, offset, groupSize, limit, groupBound, groupByFieldIDs[0], maxOutputSize)
+		acceptedRows, retSize, err = runSingleFieldGroupByHotLoop(ctx, ret, subSearchResultData, subSearchNqOffset, idxComputers,
+			nq, offset, groupSize, limit, groupBound, groupByFieldIDs[0], maxOutputSize, chargePrimaryKey)
 	} else {
-		acceptedRows, err = runMultiFieldGroupByHotLoop(ctx, ret, subSearchResultData, subSearchNqOffset, idxComputers,
-			nq, offset, groupSize, limit, groupBound, groupByFieldIDs, maxOutputSize, isSearchAggregation)
+		acceptedRows, retSize, err = runMultiFieldGroupByHotLoop(ctx, ret, subSearchResultData, subSearchNqOffset, idxComputers,
+			nq, offset, groupSize, limit, groupBound, groupByFieldIDs, maxOutputSize, isSearchAggregation, chargePrimaryKey)
 	}
 	if err != nil {
 		return nil, err
@@ -177,6 +328,9 @@ func reduceSearchResultDataWithGroupBy(
 
 	if err := reduce.WriteGroupByFieldValues(ret.Results, acceptedRows, subSearchResultData, groupByFieldIDs); err != nil {
 		return ret, merr.Wrap(err, "failed to construct group by field data builder")
+	}
+	if chargePrimaryKey && retSize+searchGroupByFieldsSize(ret.Results) > maxOutputSize {
+		return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
 	}
 
 	if shouldRestoreDistance(metricType, scoreRewritten) {
@@ -200,7 +354,8 @@ func runSingleFieldGroupByHotLoop(
 	nq, offset, groupSize, limit, groupBound int64,
 	groupByFieldID int64,
 	maxOutputSize int64,
-) ([]reduce.RowRef, error) {
+	chargePrimaryKey bool,
+) ([]reduce.RowRef, int64, error) {
 	subSearchNum := len(subSearchResultData)
 	subSearchGroupByValIterator := make([]func(int) any, subSearchNum)
 	for i := range subSearchResultData {
@@ -253,6 +408,11 @@ func runSingleFieldGroupByHotLoop(
 				if len(ret.Results.FieldsData) > 0 {
 					fieldIdxs := idxComputers[ref.ResultIdx].Compute(ref.RowIdx)
 					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+				} else if chargePrimaryKey {
+					retSize += searchPKRowByteSize(subResData.GetIds(), ref.RowIdx)
+					if retSize > maxOutputSize {
+						return nil, 0, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 				}
 				typeutil.AppendPKs(ret.Results.Ids, typeutil.GetPK(subResData.GetIds(), ref.RowIdx))
 				ret.Results.Scores = append(ret.Results.Scores, subResData.GetScores()[ref.RowIdx])
@@ -273,12 +433,12 @@ func runSingleFieldGroupByHotLoop(
 		ret.Results.Topks = append(ret.Results.Topks, realTopK)
 
 		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			return nil, 0, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
 		}
 	}
 
 	ret.Results.TopK = realTopK
-	return acceptedRows, nil
+	return acceptedRows, retSize, nil
 }
 
 // runMultiFieldGroupByHotLoop handles N>=2 group-by. Non-agg regroups by
@@ -293,7 +453,8 @@ func runMultiFieldGroupByHotLoop(
 	groupByFieldIDs []int64,
 	maxOutputSize int64,
 	isSearchAggregation bool,
-) ([]reduce.RowRef, error) {
+	chargePrimaryKey bool,
+) ([]reduce.RowRef, int64, error) {
 	subSearchNum := len(subSearchResultData)
 	subSearchKeyExtractors := make([]multiGroupKeyExtractor, subSearchNum)
 	for i := range subSearchResultData {
@@ -377,6 +538,11 @@ func runMultiFieldGroupByHotLoop(
 			if len(ret.Results.FieldsData) > 0 {
 				fieldIdxs := idxComputers[ref.ResultIdx].Compute(ref.RowIdx)
 				retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+			} else if chargePrimaryKey {
+				retSize += searchPKRowByteSize(subResData.GetIds(), ref.RowIdx)
+				if retSize > maxOutputSize {
+					return nil, 0, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
 			}
 			typeutil.AppendPKs(ret.Results.Ids, typeutil.GetPK(subResData.GetIds(), ref.RowIdx))
 			ret.Results.Scores = append(ret.Results.Scores, subResData.GetScores()[ref.RowIdx])
@@ -396,12 +562,12 @@ func runMultiFieldGroupByHotLoop(
 		ret.Results.Topks = append(ret.Results.Topks, realTopK)
 
 		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			return nil, 0, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
 		}
 	}
 
 	ret.Results.TopK = realTopK
-	return acceptedRows, nil
+	return acceptedRows, retSize, nil
 }
 
 func checkResultDatas(ctx context.Context, subSearchResultData []*schemapb.SearchResultData,
@@ -618,6 +784,10 @@ func buildMultiGroupKeyExtractor(data *schemapb.SearchResultData, groupByFieldID
 }
 
 func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []*schemapb.SearchResultData, nq int64, topk int64, metricType string, pkType schemapb.DataType, offset int64, scoreRewritten bool) (*milvuspb.SearchResults, error) {
+	return reduceSearchResultDataNoGroupByWithPKQuota(ctx, subSearchResultData, nq, topk, metricType, pkType, offset, scoreRewritten, false)
+}
+
+func reduceSearchResultDataNoGroupByWithPKQuota(ctx context.Context, subSearchResultData []*schemapb.SearchResultData, nq int64, topk int64, metricType string, pkType schemapb.DataType, offset int64, scoreRewritten bool, chargePrimaryKey bool) (*milvuspb.SearchResults, error) {
 	tr := timerecord.NewTimeRecorder("reduceSearchResultData")
 	defer func() {
 		tr.CtxElapse(ctx, "done")
@@ -664,6 +834,12 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 
 	subSearchNum := len(subSearchResultData)
 	if subSearchNum == 1 && offset == 0 {
+		if chargePrimaryKey && len(subSearchResultData[0].GetFieldsData()) == 0 {
+			maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+			if searchIDsByteSize(subSearchResultData[0].GetIds()) > maxOutputSize {
+				return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			}
+		}
 		// sorting is not needed if there is only one shard and no offset, assigning the result directly.
 		//  we still need to adjust the scores later.
 		ret.Results = subSearchResultData[0]
@@ -725,6 +901,11 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 					fieldsData := subSearchResultData[subSearchIdx].FieldsData
 					fieldIdxs := idxComputers[subSearchIdx].Compute(resultDataIdx)
 					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, fieldsData, resultDataIdx, fieldIdxs...)
+				} else if chargePrimaryKey {
+					retSize += searchPKRowByteSize(subSearchResultData[subSearchIdx].GetIds(), resultDataIdx)
+					if retSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 				}
 				typeutil.CopyPk(ret.Results.Ids, subSearchResultData[subSearchIdx].GetIds(), int(resultDataIdx))
 				ret.Results.Scores = append(ret.Results.Scores, score)
@@ -810,6 +991,10 @@ func shouldRestoreDistance(metricType string, scoreRewritten bool) bool {
 }
 
 func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResults, nq, topK, offset int64, metricType string, pkType schemapb.DataType, queryInfo *planpb.QueryInfo, isAdvance bool, isSearchAggregation bool, collectionID int64, partitionIDs []int64, scoreRewritten bool) (*milvuspb.SearchResults, error) {
+	return reduceResultsWithPKQuota(ctx, toReduceResults, nq, topK, offset, metricType, pkType, queryInfo, isAdvance, isSearchAggregation, collectionID, partitionIDs, scoreRewritten, false)
+}
+
+func reduceResultsWithPKQuota(ctx context.Context, toReduceResults []*internalpb.SearchResults, nq, topK, offset int64, metricType string, pkType schemapb.DataType, queryInfo *planpb.QueryInfo, isAdvance bool, isSearchAggregation bool, collectionID int64, partitionIDs []int64, scoreRewritten bool, chargePrimaryKey bool) (*milvuspb.SearchResults, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "reduceResults")
 	defer sp.End()
 
@@ -835,7 +1020,7 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 	result, err = reduceSearchResult(ctx, validSearchResults, reduce.NewReduceSearchResultInfo(nq, topK).WithMetricType(metricType).WithPkType(pkType).
 		WithOffset(offset).WithGroupSize(queryInfo.GetGroupSize()).
 		WithGroupByFieldIdsFromProto(queryInfo.GetGroupByFieldId(), queryInfo.GetGroupByFieldIds()).
-		WithAdvance(isAdvance).WithSearchAggregation(isSearchAggregation), scoreRewritten)
+		WithAdvance(isAdvance).WithSearchAggregation(isSearchAggregation).WithChargePrimaryKey(chargePrimaryKey), scoreRewritten)
 	if err != nil {
 		log.Warn(ctx, "failed to reduce search results", mlog.Err(err))
 		return nil, err

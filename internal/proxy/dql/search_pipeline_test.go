@@ -285,17 +285,17 @@ func (s *SearchPipelineSuite) TestSearchReduceOp() {
 	}
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "intField", 102, false)
 	op := searchReduceOperator{
-		false,
-		context.Background(),
-		pk,
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		scoreRewritten:      false,
+		traceCtx:            context.Background(),
+		primaryFieldSchema:  pk,
+		nq:                  nq,
+		topK:                topk,
+		offset:              0,
+		collectionID:        1,
+		partitionIDs:        []int64{1},
+		queryInfos:          []*planpb.QueryInfo{{}},
+		collSchema:          nil,
+		isSearchAggregation: false,
 	}
 	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data})
 	s.NoError(err)
@@ -330,14 +330,14 @@ func (s *SearchPipelineSuite) TestHybridSearchReduceOp() {
 	}
 
 	op := hybridSearchReduceOperator{
-		nil,
-		context.Background(),
-		subReqs,
-		pk,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}, {}},
-		nil,
+		scoresRewritten:    nil,
+		traceCtx:           context.Background(),
+		subReqs:            subReqs,
+		primaryFieldSchema: pk,
+		collectionID:       1,
+		partitionIDs:       []int64{1},
+		queryInfos:         []*planpb.QueryInfo{{}, {}},
+		collSchema:         nil,
 	}
 	_, err := op.run(context.Background(), s.span, []*internalpb.SearchResults{data1, data2})
 	s.NoError(err)
@@ -377,17 +377,17 @@ func (s *SearchPipelineSuite) TestRerankOp() {
 	offset := int64(0)
 
 	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		offset,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		scoreRewritten:      false,
+		traceCtx:            context.Background(),
+		primaryFieldSchema:  schema.Fields[0],
+		nq:                  nq,
+		topK:                topk,
+		offset:              offset,
+		collectionID:        1,
+		partitionIDs:        []int64{1},
+		queryInfos:          []*planpb.QueryInfo{{}},
+		collSchema:          nil,
+		isSearchAggregation: false,
 	}
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 103, false)
@@ -517,17 +517,17 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	limit := int64(3)
 
 	reduceOp := searchReduceOperator{
-		false,
-		context.Background(),
-		schema.Fields[0],
-		nq,
-		topk,
-		0,
-		1,
-		[]int64{1},
-		[]*planpb.QueryInfo{{}},
-		nil,
-		false,
+		scoreRewritten:      false,
+		traceCtx:            context.Background(),
+		primaryFieldSchema:  schema.Fields[0],
+		nq:                  nq,
+		topK:                topk,
+		offset:              0,
+		collectionID:        1,
+		partitionIDs:        []int64{1},
+		queryInfos:          []*planpb.QueryInfo{{}},
+		collSchema:          nil,
+		isSearchAggregation: false,
 	}
 
 	data := genTestSearchResultData(nq, topk, schemapb.DataType_Int64, "ts", 101, false)
@@ -1628,8 +1628,8 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsEmptyMetricForEle
 //
 // In current proxy flow this state is unreachable: task_search.go sets
 // identical plan.OutputFieldIds for every sub-request and the hybridSearchPipe
-// is only chosen when needRequery=false, where plan.OutputFieldIds always
-// contains at least the PK. Any deviation means an upstream invariant has
+// is only chosen when needRequery=false, where plan.OutputFieldIds is either
+// empty for every sub-request or contains the same planned fields plus PK. Any deviation means an upstream invariant has
 // been broken — silently corrupting the result (the previous code did
 // `continue`, leaving fewer FieldsData rows than reranked IDs and causing PK
 // ↔ field misalignment downstream) is strictly worse than returning an error.

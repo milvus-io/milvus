@@ -17,6 +17,7 @@ type ResultInfo struct {
 	isAdvance           bool
 	groupByFieldIds     []int64
 	isSearchAggregation bool
+	chargePrimaryKey    bool
 }
 
 func NewReduceSearchResultInfo(
@@ -83,6 +84,14 @@ func (r *ResultInfo) WithSearchAggregation(v bool) *ResultInfo {
 	return r
 }
 
+// WithChargePrimaryKey instructs search reducers to charge accepted primary
+// key IDs against maxOutputSize when the query plan omitted the redundant PK
+// column from FieldsData.
+func (r *ResultInfo) WithChargePrimaryKey(v bool) *ResultInfo {
+	r.chargePrimaryKey = v
+	return r
+}
+
 func (r *ResultInfo) GetNq() int64 {
 	return r.nq
 }
@@ -124,6 +133,10 @@ func (r *ResultInfo) GetGroupByFieldIds() []int64 {
 
 func (r *ResultInfo) GetIsSearchAggregation() bool {
 	return r.isSearchAggregation
+}
+
+func (r *ResultInfo) GetChargePrimaryKey() bool {
+	return r.chargePrimaryKey
 }
 
 // EffectiveOffset returns offset the reducer should apply; zero under

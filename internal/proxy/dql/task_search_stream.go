@@ -107,7 +107,7 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 			if req.GetGroupByFieldId() > 0 || len(req.GetGroupByFieldIds()) > 0 {
 				newReducer = searchreducestream.NewHybridGroupReduceStream
 			}
-			chunk, err := consumeSearchResultStream(ctx, newReducer(req, inputs, pkType, maxOutput, int(chunkBytes)))
+			chunk, err := consumeSearchResultStream(ctx, newReducer(req, inputs, pkType, maxOutput, int(chunkBytes)).WithChargePrimaryKey(t.omittedPkFromPlan))
 			if err != nil {
 				return nil, err
 			}
@@ -133,7 +133,7 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 		}
 		return true, nil
 	}
-	result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes)))
+	result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes)).WithChargePrimaryKey(t.omittedPkFromPlan))
 	if err == nil && t.resultBuf != nil {
 		// The pipeline receives the bounded candidates in merge order. For
 		// grouped Search it applies the group offset, output order and aggregation.
