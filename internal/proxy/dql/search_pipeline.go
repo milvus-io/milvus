@@ -2317,6 +2317,10 @@ func isSameGroupByValue(field *schemapb.FieldData, i, j int) bool {
 		}
 		return data[i] == data[j]
 	case schemapb.DataType_Timestamptz:
+		// A NULL timestamp and the Unix epoch can both have a payload of zero.
+		if cmp, handled := compareNulls(typeutil.GetFieldDataValidData(field), i, j, false); handled {
+			return cmp == 0
+		}
 		data := field.GetScalars().GetTimestamptzData().GetData()
 		if i >= len(data) || j >= len(data) {
 			return false
