@@ -64,15 +64,18 @@ func TestHandleSearchResultWithAliasAndVirtualColumns(t *testing.T) {
 	c := &Client{}
 	str := func(name string, id int64, values ...string) *schemapb.FieldData {
 		return &schemapb.FieldData{Type: schemapb.DataType_VarChar, FieldName: name, FieldId: id, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-			Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: values}}}}}
+			Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: values}},
+		}}}
 	}
 	flt := func(name string, id int64, valid []bool, values ...float32) *schemapb.FieldData {
 		return &schemapb.FieldData{Type: schemapb.DataType_Float, FieldName: name, FieldId: id, ValidData: valid, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-			Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: values}}}}}
+			Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: values}},
+		}}}
 	}
 	lng := func(name string, id int64, values ...int64) *schemapb.FieldData {
 		return &schemapb.FieldData{Type: schemapb.DataType_Int64, FieldName: name, FieldId: id, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}}}
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}},
+		}}}
 	}
 	resp := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
 		NumQueries: 1, TopK: 2, Topks: []int64{2}, Scores: []float32{0.1, 0.2},

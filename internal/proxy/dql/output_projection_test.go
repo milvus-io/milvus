@@ -23,13 +23,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -79,30 +78,123 @@ func TestBindOutputFields_Aliases(t *testing.T) {
 		aliases    []outputAlias
 		keepSource []string
 	}{
-		{"plain", []string{"title", "price"}, false,
-			[]string{"price", "title"}, []string{"price", "title"}, nil, nil, []string{"price", "title"}},
-		{"alias", []string{"title AS t"}, false,
-			[]string{"title"}, []string{"t"}, nil, []outputAlias{{"title", "t"}}, nil},
-		{"alias and plain", []string{"title AS t", "title"}, false,
-			[]string{"title"}, []string{"t", "title"}, nil, []outputAlias{{"title", "t"}}, []string{"title"}},
-		{"two aliases of one field", []string{"title AS t1", "title as t2"}, false,
-			[]string{"title"}, []string{"t1", "t2"}, nil, []outputAlias{{"title", "t1"}, {"title", "t2"}}, nil},
-		{"same alias item twice", []string{"title AS t", " title  AS  t "}, false,
-			[]string{"title"}, []string{"t"}, nil, []outputAlias{{"title", "t"}}, nil},
-		{"keyword names", []string{"as AS as2", "count AS iso"}, false,
-			[]string{"as", "count"}, []string{"as2", "iso"}, nil, []outputAlias{{"as", "as2"}, {"count", "iso"}}, nil},
-		{"vector alias", []string{"vec AS embedding"}, false,
-			[]string{"vec"}, []string{"embedding"}, nil, []outputAlias{{"vec", "embedding"}}, nil},
-		{"dynamic key forms share one output name", []string{"color", `$meta["color"]`}, false,
-			[]string{"$meta"}, []string{"color"}, []string{"color"}, nil, nil},
-		{"explicit dynamic key is named by the key", []string{`$meta["color"]`}, false,
-			[]string{"$meta"}, []string{"color"}, []string{"color"}, nil, nil},
-		{"search drops pk from stored list", []string{"id", "title AS t"}, true,
-			[]string{"title"}, []string{"t"}, nil, []outputAlias{{"title", "t"}}, []string{"id"}},
-		{"search pk alias", []string{"id AS pk"}, true,
-			nil, []string{"pk"}, nil, []outputAlias{{"id", "pk"}}, nil},
-		{"query pk alias", []string{"id AS pk"}, false,
-			[]string{"id"}, []string{"pk"}, nil, []outputAlias{{"id", "pk"}}, nil},
+		{
+			"plain",
+			[]string{"title", "price"},
+			false,
+			[]string{"price", "title"},
+			[]string{"price", "title"},
+			nil, nil,
+			[]string{"price", "title"},
+		},
+		{
+			"alias",
+			[]string{"title AS t"},
+			false,
+			[]string{"title"},
+			[]string{"t"},
+			nil,
+			[]outputAlias{{"title", "t"}},
+			nil,
+		},
+		{
+			"alias and plain",
+			[]string{"title AS t", "title"},
+			false,
+			[]string{"title"},
+			[]string{"t", "title"},
+			nil,
+			[]outputAlias{{"title", "t"}},
+			[]string{"title"},
+		},
+		{
+			"two aliases of one field",
+			[]string{"title AS t1", "title as t2"},
+			false,
+			[]string{"title"},
+			[]string{"t1", "t2"},
+			nil,
+			[]outputAlias{{"title", "t1"}, {"title", "t2"}},
+			nil,
+		},
+		{
+			"same alias item twice",
+			[]string{"title AS t", " title  AS  t "},
+			false,
+			[]string{"title"},
+			[]string{"t"},
+			nil,
+			[]outputAlias{{"title", "t"}},
+			nil,
+		},
+		{
+			"keyword names",
+			[]string{"as AS as2", "count AS iso"},
+			false,
+			[]string{"as", "count"},
+			[]string{"as2", "iso"},
+			nil,
+			[]outputAlias{{"as", "as2"}, {"count", "iso"}},
+			nil,
+		},
+		{
+			"vector alias",
+			[]string{"vec AS embedding"},
+			false,
+			[]string{"vec"},
+			[]string{"embedding"},
+			nil,
+			[]outputAlias{{"vec", "embedding"}},
+			nil,
+		},
+		{
+			"dynamic key forms share one output name",
+			[]string{"color", `$meta["color"]`},
+			false,
+			[]string{"$meta"},
+			[]string{"color"},
+			[]string{"color"},
+			nil, nil,
+		},
+		{
+			"explicit dynamic key is named by the key",
+			[]string{`$meta["color"]`},
+			false,
+			[]string{"$meta"},
+			[]string{"color"},
+			[]string{"color"},
+			nil, nil,
+		},
+		{
+			"search drops pk from stored list",
+			[]string{"id", "title AS t"},
+			true,
+			[]string{"title"},
+			[]string{"t"},
+			nil,
+			[]outputAlias{{"title", "t"}},
+			[]string{"id"},
+		},
+		{
+			"search pk alias",
+			[]string{"id AS pk"},
+			true,
+			nil,
+			[]string{"pk"},
+			nil,
+			[]outputAlias{{"id", "pk"}},
+			nil,
+		},
+		{
+			"query pk alias",
+			[]string{"id AS pk"},
+			false,
+			[]string{"id"},
+			[]string{"pk"},
+			nil,
+			[]outputAlias{{"id", "pk"}},
+			nil,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, err := bindOutputFields(tc.in, schema, tc.search)
@@ -219,7 +311,7 @@ func TestBindOutputFields_AliasNameChecks(t *testing.T) {
 	withStruct := projectionTestSchema(true)
 	noStruct := mustNewSchemaInfo(&schemapb.CollectionSchema{
 		Name:   "projection_test_flat",
-		Fields: withStruct.CollectionSchema.GetFields(),
+		Fields: withStruct.GetFields(),
 	})
 
 	// The length limit of field names applies: 255 by default.
@@ -968,7 +1060,7 @@ func TestSubRequestColumnsWithGroupBy(t *testing.T) {
 	}
 	reranker := func(params ...string) rerankMeta {
 		fn := &schemapb.FunctionSchema{Type: schemapb.FunctionType_Rerank}
-		for i := 0; i < len(params); i += 2 {
+		for i := 0; i+1 < len(params); i += 2 {
 			fn.Params = append(fn.Params, &commonpb.KeyValuePair{Key: params[i], Value: params[i+1]})
 		}
 		return &funcScoreRerankMeta{funcScore: &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{fn}}}

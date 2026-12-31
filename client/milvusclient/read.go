@@ -90,13 +90,10 @@ func resolveOutputFields(schema *entity.Schema, requested, served []string) []st
 	wildcard, unknown := false, false
 	for _, name := range requested {
 		name = strings.TrimSpace(name)
-		switch {
-		case name == "*":
+		if name == "*" {
 			wildcard = true
-		default:
-			if _, ok := known[name]; !ok {
-				unknown = true
-			}
+		} else if _, ok := known[name]; !ok {
+			unknown = true
 		}
 	}
 	if !unknown {

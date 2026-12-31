@@ -584,13 +584,14 @@ func (p *outputProjection) apply(fieldsData []*schemapb.FieldData) []*schemapb.F
 			out = append(out, fd)
 		}
 		for _, alias := range aliases {
-			out = append(out, &schemapb.FieldData{
+			aliased := &schemapb.FieldData{
 				Type:      fd.GetType(),
 				FieldName: alias,
 				Field:     fd.GetField(),
 				FieldId:   fd.GetFieldId(),
-				ValidData: fd.GetValidData(),
-			})
+			}
+			typeutil.SetFieldDataValidData(aliased, typeutil.GetFieldDataValidData(fd))
+			out = append(out, aliased)
 		}
 	}
 	return out
@@ -1307,7 +1308,7 @@ func (p *outputProjection) appendSubRequestColumns(result *schemapb.SearchResult
 		sub := stash.subResults[v.subRequest]
 		rows := sub.rowIndex()
 		valid := make([]bool, len(rowKeys))
-		fd := &schemapb.FieldData{Type: v.dataType, FieldName: v.name, FieldId: v.id, ValidData: valid}
+		fd := &schemapb.FieldData{Type: v.dataType, FieldName: v.name, FieldId: v.id}
 		if v.column == planparserv2.VirtualColumnRank {
 			values := make([]int64, len(rowKeys))
 			for i, key := range rowKeys {
@@ -1339,6 +1340,7 @@ func (p *outputProjection) appendSubRequestColumns(result *schemapb.SearchResult
 				Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: values}},
 			}}
 		}
+		typeutil.SetFieldDataValidData(fd, valid)
 		result.FieldsData = append(result.FieldsData, fd)
 	}
 	return nil
