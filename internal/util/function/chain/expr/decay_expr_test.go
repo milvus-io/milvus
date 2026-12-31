@@ -379,7 +379,7 @@ func (s *DecayExprTestSuite) TestExecute_GaussDecay_Int64() {
 	expr, err := NewDecayExpr(GaussFunction, 100, 50, 0, 0.5)
 	s.Require().NoError(err)
 
-	inputs := []*arrow.Chunked{distanceCol}
+	inputs := types.ColumnInputs(distanceCol)
 
 	ctx := types.NewFuncContext(s.pool)
 	outputs, err := expr.Execute(ctx, inputs)
@@ -415,7 +415,7 @@ func (s *DecayExprTestSuite) TestExecute_ExpDecay_Float() {
 	expr, err := NewDecayExpr(ExpFunction, 100, 50, 0, 0.5)
 	s.Require().NoError(err)
 
-	inputs := []*arrow.Chunked{distanceCol}
+	inputs := types.ColumnInputs(distanceCol)
 
 	ctx := types.NewFuncContext(s.pool)
 	outputs, err := expr.Execute(ctx, inputs)
@@ -433,7 +433,7 @@ func (s *DecayExprTestSuite) TestExecute_LinearDecay_Double() {
 	expr, err := NewDecayExpr(LinearFunction, 100, 50, 0, 0.5)
 	s.Require().NoError(err)
 
-	inputs := []*arrow.Chunked{distanceCol}
+	inputs := types.ColumnInputs(distanceCol)
 
 	ctx := types.NewFuncContext(s.pool)
 	outputs, err := expr.Execute(ctx, inputs)
@@ -451,7 +451,7 @@ func (s *DecayExprTestSuite) TestExecute_Int32Input() {
 	expr, err := NewDecayExpr(GaussFunction, 100, 50, 0, 0.5)
 	s.Require().NoError(err)
 
-	inputs := []*arrow.Chunked{distanceCol}
+	inputs := types.ColumnInputs(distanceCol)
 
 	ctx := types.NewFuncContext(s.pool)
 	outputs, err := expr.Execute(ctx, inputs)
@@ -467,7 +467,7 @@ func (s *DecayExprTestSuite) TestExecute_WrongInputCount() {
 	ctx := types.NewFuncContext(s.pool)
 
 	// Test with wrong number of inputs
-	_, err = expr.Execute(ctx, []*arrow.Chunked{})
+	_, err = expr.Execute(ctx, types.ColumnInputs())
 	s.Error(err)
 	s.Contains(err.Error(), "expected 1 input column")
 }
@@ -483,7 +483,7 @@ func (s *DecayExprTestSuite) TestMemoryLeak_DecayExecution() {
 		expr, err := NewDecayExpr(GaussFunction, 100, 50, 0, 0.5)
 		s.Require().NoError(err)
 
-		inputs := []*arrow.Chunked{distanceCol}
+		inputs := types.ColumnInputs(distanceCol)
 
 		ctx := types.NewFuncContext(s.pool)
 		outputs, err := expr.Execute(ctx, inputs)

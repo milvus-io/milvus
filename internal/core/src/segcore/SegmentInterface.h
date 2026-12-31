@@ -40,7 +40,6 @@
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
 #include "common/FieldMeta.h"
-#include "common/Geometry.h"
 #include "common/Json.h"
 #include "common/LoadInfo.h"
 #include "common/OpContext.h"
@@ -57,7 +56,6 @@
 #include "common/type_c.h"
 #include "folly/CancellationToken.h"
 #include "folly/FBVector.h"
-#include "geos_c.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/SkipIndex.h"
@@ -343,8 +341,11 @@ class SegmentInterface {
 
     // Growing publication is independent from sealed reader creation. One pin
     // binds an immutable reader generation to its contiguous covered row end.
+    // Rows below required_row_end do not wait for a commit interval.
     virtual index::GrowingIndexSnapshotPin
-    PinGrowingIndex(milvus::OpContext* op_ctx, FieldId field_id) const = 0;
+    PinGrowingIndex(milvus::OpContext* op_ctx,
+                    FieldId field_id,
+                    int64_t required_row_end = 0) const = 0;
 
     virtual void
     BulkGetJsonData(milvus::OpContext* op_ctx,
@@ -481,7 +482,9 @@ class SegmentInternalInterface : public SegmentInterface {
     GetGeometryCache(FieldId field_id) const;
 
     virtual void
-    PrefetchTimestamps(milvus::OpContext* op_ctx) const {
+    PrefetchTimestamps(
+        milvus::OpContext* op_ctx,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const {
     }
 
     virtual void
@@ -889,9 +892,11 @@ class SegmentInternalInterface : public SegmentInterface {
 
     // bitset 1 means not hit. 0 means hit.
     virtual void
-    mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                         Timestamp timestamp,
-                         Timestamp collection_ttl) const = 0;
+    mask_with_timestamps(
+        BitsetTypeView& bitset_chunk,
+        Timestamp timestamp,
+        Timestamp collection_ttl,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     // count of chunks
     virtual int64_t
@@ -923,7 +928,8 @@ class SegmentInternalInterface : public SegmentInterface {
     get_active_count(Timestamp ts) const = 0;
 
     virtual Timestamp
-    get_max_timestamp() const = 0;
+    get_max_timestamp(
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     /**
      * search offset by possible pk values and mvcc timestamp

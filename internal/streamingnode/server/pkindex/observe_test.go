@@ -56,23 +56,23 @@ func at(msg message.MutableMessage, tt uint64) message.ImmutableMessage {
 	return msg.WithTimeTick(tt).WithLastConfirmed(id).IntoImmutableMessage(id)
 }
 
-// newInsert builds an insert of pks into segment segmentID of vchannel.
-func newInsert(vchannel string, segmentID int64, pks ...int64) message.MutableMessage {
+// newInsert builds an insert of pks into partition partitionID of vchannel.
+func newInsert(vchannel string, partitionID int64, pks ...int64) message.MutableMessage {
 	return message.NewInsertMessageBuilderV1().
 		WithVChannel(vchannel).
 		WithHeader(&message.InsertMessageHeader{
 			CollectionId: 1,
 			Partitions: []*message.PartitionSegmentAssignment{{
-				PartitionId:       2,
+				PartitionId:       partitionID,
 				Rows:              uint64(len(pks)),
 				BinarySize:        1024,
-				SegmentAssignment: &message.SegmentAssignment{SegmentId: segmentID},
+				SegmentAssignment: &message.SegmentAssignment{SegmentId: partitionID},
 			}},
 		}).
 		WithBody(&msgpb.InsertRequest{
 			Base:         &commonpb.MsgBase{MsgType: commonpb.MsgType_Insert},
 			CollectionID: 1,
-			PartitionID:  2,
+			PartitionID:  partitionID,
 			NumRows:      uint64(len(pks)),
 			FieldsData: []*schemapb.FieldData{{
 				Type:    schemapb.DataType_Int64,
@@ -85,24 +85,24 @@ func newInsert(vchannel string, segmentID int64, pks ...int64) message.MutableMe
 		MustBuildMutable()
 }
 
-// newVarCharInsert builds an insert of varchar pks into segment segmentID of
+// newVarCharInsert builds an insert of varchar pks into partition partitionID of
 // vchannel.
-func newVarCharInsert(vchannel string, segmentID int64, pks ...string) message.MutableMessage {
+func newVarCharInsert(vchannel string, partitionID int64, pks ...string) message.MutableMessage {
 	return message.NewInsertMessageBuilderV1().
 		WithVChannel(vchannel).
 		WithHeader(&message.InsertMessageHeader{
 			CollectionId: 1,
 			Partitions: []*message.PartitionSegmentAssignment{{
-				PartitionId:       2,
+				PartitionId:       partitionID,
 				Rows:              uint64(len(pks)),
 				BinarySize:        1024,
-				SegmentAssignment: &message.SegmentAssignment{SegmentId: segmentID},
+				SegmentAssignment: &message.SegmentAssignment{SegmentId: partitionID},
 			}},
 		}).
 		WithBody(&msgpb.InsertRequest{
 			Base:         &commonpb.MsgBase{MsgType: commonpb.MsgType_Insert},
 			CollectionID: 1,
-			PartitionID:  2,
+			PartitionID:  partitionID,
 			NumRows:      uint64(len(pks)),
 			FieldsData: []*schemapb.FieldData{{
 				Type:    schemapb.DataType_VarChar,
@@ -135,8 +135,8 @@ func newDeleteWithPartition(vchannel string, partitionID int64, pks ...int64) me
 		MustBuildMutable()
 }
 
-func insertMsg(vchannel string, tt uint64, segmentID int64, pks ...int64) message.ImmutableMessage {
-	return at(newInsert(vchannel, segmentID, pks...), tt)
+func insertMsg(vchannel string, tt uint64, partitionID int64, pks ...int64) message.ImmutableMessage {
+	return at(newInsert(vchannel, partitionID, pks...), tt)
 }
 
 func deleteMsg(vchannel string, tt uint64, pks ...int64) message.ImmutableMessage {
@@ -310,10 +310,10 @@ func TestObserveReplaysLikeTheAppendPath(t *testing.T) {
 	m := env.Manager.GetForTest("p")
 	idx := m.get("v1")
 	assert.Equal(t, []dedup.PK{dedup.Int64PK(3), dedup.Int64PK(4)}, present(t, idx, 1, 2, 3, 4))
-	assert.Equal(t, int64(0), segmentOf(t, idx, 1))
-	assert.Equal(t, int64(0), segmentOf(t, idx, 2))
-	assert.Equal(t, int64(8), segmentOf(t, idx, 3), "the insert of the transaction replaces the segment")
-	assert.Equal(t, int64(9), segmentOf(t, idx, 4))
+	assert.Equal(t, int64(0), partitionOf(t, idx, 1))
+	assert.Equal(t, int64(0), partitionOf(t, idx, 2))
+	assert.Equal(t, int64(8), partitionOf(t, idx, 3), "the insert of the transaction replaces the partition")
+	assert.Equal(t, int64(9), partitionOf(t, idx, 4))
 	assert.Equal(t, uint64(15), m.LastObserved())
 }
 
@@ -477,7 +477,7 @@ func TestObserveClosesADroppedIndexAfterTheWritesBeforeTheDrop(t *testing.T) {
 	// the interceptor appended the insert and then the drop; the observe sees
 	// the insert first and the index is still open
 	rec.ObserveMessage(ctx, insertMsg("v1", 11, 7, 1))
-	assert.Equal(t, int64(7), segmentOf(t, idx, 1))
+	assert.Equal(t, int64(7), partitionOf(t, idx, 1))
 	after := rec.ObserveMessage(ctx, dropCollectionMsg("v1", 1, 12))
 	require.NotNil(t, after)
 	after(ctx)
@@ -517,8 +517,8 @@ func TestObserveAppliesATransactionInOneBatch(t *testing.T) {
 	rec.ObserveMessage(ctx, txnMsg(t, "v1", 12, 100, newInsert("v1", 8, 2), newDelete("v1", 1)))
 	assert.Equal(t, 1, batches, "one batch for the whole transaction")
 	assert.Equal(t, 0, dedup.InflightLenForTest(a), "both entries left after the batch")
-	assert.Equal(t, int64(8), segmentOf(t, idx, 2))
-	assert.Equal(t, int64(0), segmentOf(t, idx, 1))
+	assert.Equal(t, int64(8), partitionOf(t, idx, 2))
+	assert.Equal(t, int64(0), partitionOf(t, idx, 1))
 }
 
 func TestObserveKeepsTheFirstErrorAndRunReturnsIt(t *testing.T) {
@@ -549,8 +549,8 @@ func TestObserveAppliesBeforeAndAfterRun(t *testing.T) {
 	rec.ObserveMessage(ctx, timeTickMsg(13))
 	m := env.Manager.GetForTest("p")
 	idx := m.get("v1")
-	assert.Equal(t, int64(7), segmentOf(t, idx, 1))
-	assert.Equal(t, int64(8), segmentOf(t, idx, 2), "the live message is applied by the same observe")
+	assert.Equal(t, int64(7), partitionOf(t, idx, 1))
+	assert.Equal(t, int64(8), partitionOf(t, idx, 2), "the live message is applied by the same observe")
 	assert.Equal(t, uint64(13), m.LastObserved())
 }
 
@@ -567,9 +567,9 @@ func TestObserveAppliesTheDeleteOfATransactionBeforeItsPut(t *testing.T) {
 	require.NoError(t, rec.Run(ctx))
 
 	idx := env.Manager.GetForTest("p").get("v1")
-	assert.Equal(t, int64(8), segmentOf(t, idx, 1), "the put of the transaction survives its delete")
-	assert.Equal(t, int64(9), segmentOf(t, idx, 2), "each insert keeps its own segment")
-	assert.Equal(t, int64(10), segmentOf(t, idx, 3))
+	assert.Equal(t, int64(8), partitionOf(t, idx, 1), "the put of the transaction survives its delete")
+	assert.Equal(t, int64(9), partitionOf(t, idx, 2), "each insert keeps its own partition")
+	assert.Equal(t, int64(10), partitionOf(t, idx, 3))
 }
 
 // TestObserveRetiresTheInFlightEntriesOfTheWrite checks rule A of the
@@ -594,10 +594,10 @@ func TestObserveRetiresTheInFlightEntriesOfTheWrite(t *testing.T) {
 
 	rec.ObserveMessage(ctx, insertMsg("v1", 11, 7, 1))
 	assert.Equal(t, 1, dedup.InflightLenForTest(a), "the insert at 11 is applied, the insert at 12 is still in flight")
-	assert.Equal(t, int64(7), segmentOf(t, idx, 1))
+	assert.Equal(t, int64(7), partitionOf(t, idx, 1))
 	rec.ObserveMessage(ctx, insertMsg("v1", 12, 8, 2))
 	assert.Equal(t, 0, dedup.InflightLenForTest(a))
-	assert.Equal(t, int64(8), segmentOf(t, idx, 2))
+	assert.Equal(t, int64(8), partitionOf(t, idx, 2))
 }
 
 // TestObserveWritesTheEngineBeforeItMovesTheObservedTimeTick checks the
@@ -613,7 +613,7 @@ func TestObserveWritesTheEngineBeforeItMovesTheObservedTimeTick(t *testing.T) {
 
 	rec.ObserveMessage(ctx, insertMsg("v1", 11, 7, 1))
 	assert.Equal(t, uint64(10), m.LastObserved(), "a write does not move the observed time tick")
-	assert.Equal(t, int64(7), segmentOf(t, idx, 1), "but it is in the engine")
+	assert.Equal(t, int64(7), partitionOf(t, idx, 1), "but it is in the engine")
 	rec.ObserveMessage(ctx, timeTickMsg(12))
 	assert.Equal(t, uint64(12), m.LastObserved())
 	p, err := idx.prepare(ctx)
@@ -856,7 +856,7 @@ func TestObserveCallsOnFatalOnAnEngineError(t *testing.T) {
 	idx.failWrites.Store(nil)
 	rec.ObserveMessage(ctx, insertMsg("v1", 12, 7, 2))
 	rec.ObserveMessage(ctx, timeTickMsg(13))
-	assert.Equal(t, int64(0), segmentOf(t, idx, 2), "the observe stopped")
+	assert.Equal(t, int64(0), partitionOf(t, idx, 2), "the observe stopped")
 	assert.Equal(t, uint64(10), m.LastObserved())
 	assert.Len(t, fatals, 1, "one fatal per WAL")
 }
@@ -1013,11 +1013,8 @@ func TestObserveInsertV2MultiPartition(t *testing.T) {
 	}
 	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, parts, []uint32{0, 1, 0}, 10, 20, 30))
 
-	assert.Equal(t, int64(101), segmentOf(t, idx, 10))
 	assert.Equal(t, int64(2), partitionOf(t, idx, 10))
-	assert.Equal(t, int64(202), segmentOf(t, idx, 20))
 	assert.Equal(t, int64(3), partitionOf(t, idx, 20))
-	assert.Equal(t, int64(101), segmentOf(t, idx, 30))
 	assert.Equal(t, int64(2), partitionOf(t, idx, 30))
 }
 
@@ -1032,21 +1029,20 @@ func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
 		{PartitionId: 2, Rows: 4, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 10}},
 	}
 	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, singlePart, nil, 1, 2, 3, 4))
-	require.Equal(t, int64(10), segmentOf(t, idx, 1))
 	require.Equal(t, int64(2), partitionOf(t, idx, 1))
-	require.Equal(t, int64(10), segmentOf(t, idx, 2))
-	require.Equal(t, int64(10), segmentOf(t, idx, 3))
-	require.Equal(t, int64(10), segmentOf(t, idx, 4))
+	require.Equal(t, int64(2), partitionOf(t, idx, 2))
+	require.Equal(t, int64(2), partitionOf(t, idx, 3))
+	require.Equal(t, int64(2), partitionOf(t, idx, 4))
 
 	// D14: single-partition standalone Delete in WAL is already verified by
 	// primary Decider(KindDelete), so observe blind-writes tombstones for it.
 	rec.ObserveMessage(ctx, at(newDeleteWithPartition("v1", 2, 4), 12))
-	assert.Equal(t, int64(0), segmentOf(t, idx, 4), "single-partition delete in WAL writes tombstone")
+	assert.Equal(t, int64(0), partitionOf(t, idx, 4), "single-partition delete in WAL writes tombstone")
 
 	// Upsert V2 with:
 	// - AllPartitions delete of pk 2 (deleted, not re-inserted -> gone)
-	// - AllPartitions delete of pk 3 (re-inserted into seg 20, part 5 -> survives at seg 20, part 5)
-	// - Partition-scoped delete of pk 1 (must still be ignored -> pk 1 stays at seg 10, part 2)
+	// - AllPartitions delete of pk 3 (re-inserted into part 5 -> survives at part 5)
+	// - Partition-scoped delete of pk 1 (must still be ignored -> pk 1 stays at part 2)
 	upsertPart := []*messagespb.PartitionSegmentAssignment{
 		{PartitionId: 5, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 20}},
 	}
@@ -1062,11 +1058,9 @@ func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
 	}
 	rec.ObserveMessage(ctx, newUpsertV2Msg("v1", 13, upsertPart, nil, effects, 3))
 
-	assert.Equal(t, int64(10), segmentOf(t, idx, 1), "partition-scoped upsert delete effect must not write tombstone")
-	assert.Equal(t, int64(2), partitionOf(t, idx, 1))
-	assert.Equal(t, int64(0), segmentOf(t, idx, 2), "AllPartitions upsert delete effect without put removes key")
-	assert.Equal(t, int64(20), segmentOf(t, idx, 3), "Upsert put overwrites AllPartitions tombstone in same batch")
-	assert.Equal(t, int64(5), partitionOf(t, idx, 3))
+	assert.Equal(t, int64(2), partitionOf(t, idx, 1), "partition-scoped upsert delete effect must not write tombstone")
+	assert.Equal(t, int64(0), partitionOf(t, idx, 2), "AllPartitions upsert delete effect without put removes key")
+	assert.Equal(t, int64(5), partitionOf(t, idx, 3), "Upsert put overwrites AllPartitions tombstone in same batch")
 }
 
 func TestObserveSkipsPreEnableSerializedExprPlanDelete(t *testing.T) {

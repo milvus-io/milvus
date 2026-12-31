@@ -26,7 +26,8 @@
 #include "common/OffsetMapping.h"
 #include "common/QueryResult.h"
 #include "common/QueryInfo.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
+#include "common/TypesPlanPb.h"
 #include "common/Utils.h"
 #include "common/VectorArray.h"
 #include "knowhere/array_store.h"
@@ -156,7 +157,6 @@ StrictGroupSearchInfo(const SearchInfo& original, int64_t remaining_topk) {
     info.group_size_ = 1;
     info.max_group_size_ = 0;
     info.strict_group_size_ = false;
-    info.iterative_filter_execution = false;
     info.iterator_v2_info_.reset();
     // Group-by consumes unrounded iterator distances; preserve that here.
     info.round_decimal_ = -1;

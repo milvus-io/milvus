@@ -84,6 +84,16 @@ type Index struct {
 	recoveredMu sync.Mutex
 	recovered   *ManifestView
 
+	// refreshMu guards refreshCancel and refreshCanceled without contending
+	// with sstStore.mu (which is held across Engine.InstallCommitted).
+	// refreshCancel cancels an in-flight periodic manifest refresh when Reset
+	// or an urgent handover preempts it; refreshCanceled catches a preemption
+	// that arrives after scheduleRefresh is claimed and before refreshCancel is
+	// registered.
+	refreshMu       sync.Mutex
+	refreshCancel   context.CancelFunc
+	refreshCanceled bool
+
 	// failWrites, when set, makes every engine write of Apply fail with it.
 	// Only the tests set it.
 	failWrites atomic.Pointer[error]
@@ -142,7 +152,7 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 		pkDataType:     spec.PKDataType,
 		enableTimeTick: spec.EnableTimeTick,
 		eng:            eng,
-		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, logger),
+		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, ch.m.downloadPool, logger),
 		logger:         logger,
 		ctx:            idxCtx,
 		cancel:         cancel,
@@ -271,3 +281,7 @@ func (idx *Index) hasPending() bool { return idx.pending.Load() != nil }
 // activeBytes returns the bytes that the active generation of the engine holds,
 // the size that triggers a handover.
 func (idx *Index) activeBytes() uint64 { return idx.eng.Stats().ActiveBytes }
+
+// activeL0Files returns the number of L0 SST files in the active generation of
+// the engine.
+func (idx *Index) activeL0Files() int { return idx.eng.Stats().ActiveL0Files }

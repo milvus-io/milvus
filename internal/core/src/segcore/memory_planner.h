@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "folly/CancellationToken.h"
 #include "folly/coro/Task.h"
 #include "common/Channel.h"
 #include "common/FieldData.h"
@@ -38,6 +39,29 @@ namespace milvus::segcore {
 
 using PreparedParquetFiles =
     std::vector<std::shared_ptr<milvus_storage::PreparedParquetFile>>;
+
+// Preserve binlog order so row groups stay aligned across columns.
+PreparedParquetFiles
+PrepareGrowingParquetFiles(const std::vector<std::string>& files,
+                           const milvus_storage::ArrowFileSystemPtr& fs,
+                           proto::common::LoadPriority priority,
+                           OpContext* ctx,
+                           int64_t segment_id,
+                           int64_t column_group_id);
+
+// For small single-row-group files, consume each table under its load lease.
+// Calls may overlap. Each index has a single writer. The token includes
+// sibling and caller cancellation. Both the table and token are borrowed
+// only for the call. False selects the existing reader without issuing any I/O.
+bool
+TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t,
+                             const arrow::Table&,
+                             const folly::CancellationToken&)>& consume);
 
 struct RowGroupBlock {
     int64_t offset;  // Start offset of the row group block

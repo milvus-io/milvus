@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -179,7 +180,7 @@ func (p *NativeLoad) loadSegment(ctx context.Context, cm storage.ChunkManager) e
 	if err != nil {
 		p.pinned.ReleaseSegmentData()
 	} else {
-		recordLoadedSegmentSize(p.pinned)
+		recordLoadedSegmentSize(ctx, p.pinned)
 	}
 	p.guard.Done(err)
 	p.guard = nil
@@ -270,12 +271,17 @@ func (segment *LocalSegment) loadSealed(ctx context.Context, loadInfo *querypb.S
 	})
 }
 
-func recordLoadedSegmentSize(local *LocalSegment) {
-	relatedDataSize := calculateSegmentLogSize(local.LoadInfo())
-	local.relatedDataSize.Store(relatedDataSize)
-	binlogSize := calculateSegmentMemorySize(local.LoadInfo())
-	local.manager.AddLoadedBinlogSize(binlogSize)
-	local.binlogSize.Store(binlogSize)
+func recordLoadedSegmentSize(ctx context.Context, local *LocalSegment) {
+	loadInfo := local.LoadInfo()
+	var manifest *packed.LoadManifest
+	if ctx != nil && loadInfo.GetManifestPath() != "" {
+		manifest = packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath())
+	}
+	relatedDataSize := calculateSegmentLogSizeWithManifest(loadInfo, manifest)
+	if local.relatedDataSize != nil {
+		local.relatedDataSize.Store(relatedDataSize)
+	}
+	local.updateLoadedBinlogSize(calculateSegmentMemorySize(loadInfo))
 }
 
 func (segment *LocalSegment) patchEntryNumber(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, cm storage.ChunkManager) error {

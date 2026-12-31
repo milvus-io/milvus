@@ -38,14 +38,16 @@ RUN uv python install 3.12.13 && \
     uv tool install --python python3.12 conan==2.33.0
 
 
-# Upgrade GCC to 11 (focal default is 9, which folly 2024.08.12.00 rejects)
+# Upgrade GCC to 11 (focal default is 9, which folly 2024.08.12.00 rejects); also
+# install gcc-15 for `WITH_COMPILER=gcc-15` builds (gcc-11 stays the default)
 RUN add-apt-repository ppa:ubuntu-toolchain-r/test -y && \
-    apt-get update && apt-get install -y gcc-11 g++-11 && \
+    apt-get update && apt-get install -y gcc-11 g++-11 \
+        gcc-15=15.2.0-15ubuntu1~20~ppa2 g++-15=15.2.0-15ubuntu1~20~ppa2 && \
     cd /usr/bin && \
     unlink gcc && ln -s gcc-11 gcc && \
     unlink g++ && ln -s g++-11 g++ && \
     unlink gcov && ln -s gcov-11 gcov && \
-    rm -rf /var/lib/apt/lists/*
+    apt-get clean && rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 
 RUN echo "target arch $TARGETARCH"

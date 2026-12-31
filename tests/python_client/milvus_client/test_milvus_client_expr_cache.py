@@ -700,7 +700,6 @@ class ExprCacheTestBase(TestMilvusClientV2Base):
         vectors=None,
         limit=10,
         output_fields=("n",),
-        iterative=False,
         oracle=None,
         timeout=TIMEOUT,
         **kwargs,
@@ -709,8 +708,6 @@ class ExprCacheTestBase(TestMilvusClientV2Base):
         params = dict(case.params)
         params.update(kwargs.pop("filter_params", {}))
         search_params = {"metric_type": "L2", "params": {}}
-        if iterative:
-            search_params["hints"] = "iterative_filter"
         # The shared search wrapper currently consumes timeout without forwarding
         # it. Call the SDK here to retain a bounded RPC without changing it.
         results = client.search(
@@ -1518,26 +1515,6 @@ class TestExprCacheIndependent(ExprCacheTestBase):
         # The same correctness cases also run with OFF and raw disk storage.
         for case in (sparse, dense):
             self.repeat_case(ec_client, data, case)
-
-    @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.parametrize("iterative_first", [False, True], ids=["full_first", "offset_first"])
-    def test_iterative_filter_interleaving(self, ec_client, make_dataset, iterative_first):
-        """target: full/offset reuse; method: alternate execution modes; expected: exact filtered top-K."""
-        data = make_dataset()
-        case = FilterCase("raw_arithmetic", "n + 2 > 5", lambda r: r["n"] is not None and r["n"] + 2 > 5)
-        oracle = ExpectedResult(case.expected(data.rows))
-        for mode in [iterative_first, not iterative_first, iterative_first, not iterative_first]:
-            for limit in (1, 10, 100):
-                self.verify_search(
-                    ec_client,
-                    data,
-                    case,
-                    vectors=[vector_for_id(23), vector_for_id(1800)],
-                    limit=limit,
-                    iterative=mode,
-                    oracle=oracle,
-                )
-        self.repeat_case(ec_client, data, case)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_request_shape_changes(self, ec_client, make_dataset):

@@ -200,16 +200,13 @@ func applyManifestUpdates(handle C.LoonTransactionHandle, updates *ManifestUpdat
 	}
 
 	for _, entry := range updates.DeltaLogs {
-		cPath := C.CString(entry.Path)
-		err := HandleLoonFFIResult(C.loon_transaction_add_delta_log(handle, cPath, C.int64_t(entry.NumEntries)))
-		C.free(unsafe.Pointer(cPath))
-		if err != nil {
+		if err := entry.addTo(handle); err != nil {
 			return merr.WrapErrStorage(err, "commit manifest add_delta_log")
 		}
 	}
 
 	for _, entry := range updates.Stats {
-		if err := UpdateTransactionStat(handle, entry.Key, entry.Files, entry.Metadata); err != nil {
+		if err := UpdateTransactionStat(handle, entry); err != nil {
 			return merr.WrapErrStorage(err, "commit manifest update_stat")
 		}
 	}

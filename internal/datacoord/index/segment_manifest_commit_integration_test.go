@@ -1153,22 +1153,102 @@ func TestIndexPublicationDoesNotBlockCompactionQuery(t *testing.T) {
 	require.EqualValues(t, 2, attempts.Load())
 }
 
-func TestPKLookupManifestPublicationRetry(t *testing.T) {
+func newPKLookupManifestSegment(t *testing.T, root string) (*meta.Meta, *IndexMeta, string) {
+	t.Helper()
 	ctx := t.Context()
 	meta.WithSegmentIndexManifestWrites(t, true)
-	store := meta.NewFakeManifestStore(t)
 	mt, dm, err := NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
 	im := dm.IndexMeta
-	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/milvus"))
+	mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	mt.AddCollection(&meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 	}}})
-	original := packed.MarshalManifestPath("/tmp/milvus/insert_log/1/10/210", 1)
+	original := packed.MarshalManifestPath(filepath.Join(root, "insert_log", "1", "10", "210"), 1)
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 210, CollectionID: 1, PartitionID: 10, InsertChannel: "pk-ch", NumOfRows: 1, State: commonpb.SegmentState_Flushed,
 		Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3, ManifestPath: original,
 	})))
+	return mt, im, original
+}
+
+func newPKLookupPublication(t *testing.T, mt *meta.Meta, im *IndexMeta) (*indexBuildTask, *workerpb.IndexTaskInfo) {
+	t.Helper()
+	row := &model.SegmentIndex{
+		CollectionID: 1, PartitionID: 10, SegmentID: 210, NumRows: 1, IndexID: -100, IndexType: "STL_SORT",
+		BuildID: 102, IndexVersion: 1, IndexState: commonpb.IndexState_InProgress,
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}
+	require.NoError(t, im.AddSegmentIndex(t.Context(), row))
+	task := NewIndexBuildTask(row, 1, mt, im, nil, nil, nil)
+	result := &workerpb.IndexTaskInfo{BuildID: 102, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"}, SerializedSize: 1024, IndexStorePathVersion: row.IndexStorePathVersion}
+	return task, result
+}
+
+// Simulate the batch-update ACK advancing the pointer while the PK writer
+// prepares a new revision. The stale result must be retriable with the same
+// BuildID. Only the retry against the winning revision may advertise readiness.
+func TestPKLookupManifestStaleRevision(t *testing.T) {
+	ctx := t.Context()
+	mt, im, original := newPKLookupManifestSegment(t, t.TempDir())
+	task, result := newPKLookupPublication(t, mt, im)
+	winner, err := meta.AdvanceManifest(original, 1)
+	require.NoError(t, err)
+	var bases []string
+	var artifacts []packed.ManifestIndexInfo
+	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
+		func(ctx context.Context, _ *packed.ManifestIOContext, base string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
+			bases = append(bases, base)
+			artifacts = append(artifacts, updates.Indexes...)
+			if len(bases) == 1 {
+				if err := mt.UpdateSegmentsInfo(ctx, meta.UpdateManifestVersion(210, 2)); err != nil {
+					return packed.ManifestUpdateResult{}, err
+				}
+			}
+			path, err := meta.AdvanceManifest(original, int64(len(bases)+1))
+			return meta.MockManifestUpdateResult(path, updates), err
+		}).Build()
+	defer commit.UnPatch()
+
+	err = task.SetJobInfo(result)
+	require.ErrorIs(t, err, meta.ErrSegmentManifestStale)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, []string{original}, bases)
+	seg := mt.GetSegment(ctx, 210)
+	require.Equal(t, winner, seg.GetManifestPath())
+	require.Empty(t, seg.GetIndexSummaries())
+	require.False(t, im.GetPKLookupIndexReady(1, 210, 100))
+	pending, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, result.GetBuildID(), pending[0].BuildID)
+	require.Equal(t, commonpb.IndexState_InProgress, pending[0].IndexState)
+
+	require.NoError(t, task.SetJobInfo(result))
+	require.Equal(t, []string{original, winner}, bases)
+	require.Len(t, artifacts, 2)
+	require.Equal(t, artifacts[0], artifacts[1])
+	require.EqualValues(t, -100, artifacts[1].IndexID)
+	require.Equal(t, result.GetBuildID(), artifacts[1].BuildID)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
+	require.NoError(t, err)
+	require.Len(t, persisted, 1)
+	final, err := meta.AdvanceManifest(original, 3)
+	require.NoError(t, err)
+	require.Equal(t, final, persisted[0].GetManifestPath())
+	require.Equal(t, final, mt.GetSegment(ctx, 210).GetManifestPath())
+	require.Len(t, persisted[0].GetIndexSummaries(), 1)
+	require.Equal(t, result.GetBuildID(), persisted[0].GetIndexSummaries()[0].GetBuildId())
+	require.True(t, im.GetPKLookupIndexReady(1, 210, 100))
+	pending, err = metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+}
+
+func TestPKLookupManifestPublicationRetry(t *testing.T) {
+	ctx := t.Context()
+	mt, im, original := newPKLookupManifestSegment(t, t.TempDir())
+	store := meta.NewFakeManifestStore(t)
 	// Ordinary flush is already visible before the lookup finishes.
 	manager, err := dataview.RecoverManager(ctx, mt.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, mt.LoadableProjection, nil, nil)
 	require.NoError(t, err)
@@ -1181,14 +1261,7 @@ func TestPKLookupManifestPublicationRetry(t *testing.T) {
 	previous, err := manager.Latest(ctx, 1)
 	require.NoError(t, err)
 	defer previous.Deref()
-	row := &model.SegmentIndex{
-		CollectionID: 1, PartitionID: 10, SegmentID: 210, NumRows: 1, IndexID: -100, IndexType: "STL_SORT",
-		BuildID: 102, IndexVersion: 1, IndexState: commonpb.IndexState_InProgress,
-		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-	}
-	require.NoError(t, im.AddSegmentIndex(ctx, row))
-	task := NewIndexBuildTask(row, 1, mt, im, nil, nil, nil)
-	result := &workerpb.IndexTaskInfo{BuildID: 102, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"0"}, SerializedSize: 1024, IndexStorePathVersion: row.IndexStorePathVersion}
+	task, result := newPKLookupPublication(t, mt, im)
 	fail := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	defer fail.UnPatch()
 	require.ErrorIs(t, task.SetJobInfo(result), merr.ErrServiceUnavailable)
@@ -1225,4 +1298,92 @@ func TestPKLookupManifestPublicationRetry(t *testing.T) {
 	require.Empty(t, records[-100].IndexFileKeys)
 	inspector := &IndexInspector{meta: mt, indexMeta: im}
 	require.Empty(t, inspector.getUnIndexTaskSegments(ctx))
+}
+
+// Race two callers at the segment writer lock. Both commits use real local
+// manifest IO. A stats producer that inspected an older revision must retry
+// without losing the system index published in the meantime.
+func TestPKLookupManifestConcurrentStats(t *testing.T) {
+	t.Run("race", func(t *testing.T) { runPKLookupManifestStats(t, false) })
+	t.Run("pk_first", func(t *testing.T) { runPKLookupManifestStats(t, true) })
+}
+
+func runPKLookupManifestStats(t *testing.T, pkFirst bool) {
+	ctx := t.Context()
+	root := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	config := mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build()
+	defer config.UnPatch()
+	mt, im, original := newPKLookupManifestSegment(t, root)
+	base, _, err := packed.UnmarshalManifestPath(original)
+	require.NoError(t, err)
+	seed, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"100"}, Format: "parquet",
+			Files: []packed.ColumnGroupFileEntry{{Path: filepath.Join(base, "_data", "id.parquet"), EndIndex: 1}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, original, seed)
+	task, result := newPKLookupPublication(t, mt, im)
+	statPath := filepath.Join(base, "_stats", "bloom_filter.100", "1")
+	payload := []byte("stats-before-publication")
+	require.NoError(t, mt.ChunkManager.Write(ctx, statPath, payload))
+	stat := packed.StatEntry{Key: "bloom_filter.100", Files: []string{statPath}}
+	writeStats := func(inspected string) error {
+		return mt.CommitSegmentManifest(ctx, meta.SegmentManifestCommit{
+			SegmentID: 210, StorageConfig: cfg, InspectedManifest: inspected,
+			Mutation: meta.ManifestMutation{Type: meta.ManifestMutationCommitUpdates, Updates: &packed.ManifestUpdates{
+				Stats: []packed.StatEntry{stat},
+			}},
+		})
+	}
+	var statsErr error
+	if pkFirst {
+		require.NoError(t, task.SetJobInfo(result))
+		statsErr = writeStats(seed)
+	} else {
+		start := make(chan struct{})
+		pkDone, statsDone := make(chan error, 1), make(chan error, 1)
+		go func() { <-start; pkDone <- task.SetJobInfo(result) }()
+		go func() { <-start; statsDone <- writeStats(seed) }()
+		close(start)
+		pkErr := <-pkDone
+		statsErr = <-statsDone
+		require.NoError(t, pkErr)
+	}
+	if pkFirst || statsErr != nil {
+		require.ErrorIs(t, statsErr, meta.ErrSegmentManifestStale)
+		// The rejected stats write must leave both pointers at the PK revision.
+		published, err := meta.AdvanceManifest(seed, 1)
+		require.NoError(t, err)
+		require.Equal(t, published, mt.GetSegment(ctx, 210).GetManifestPath())
+		current, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
+		require.NoError(t, err)
+		require.Len(t, current, 1)
+		require.Equal(t, published, current[0].GetManifestPath())
+		require.NoError(t, writeStats(published))
+	}
+	final, err := meta.AdvanceManifest(seed, 2)
+	require.NoError(t, err)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
+	require.NoError(t, err)
+	require.Len(t, persisted, 1)
+	require.Equal(t, final, persisted[0].GetManifestPath())
+	require.Equal(t, final, mt.GetSegment(ctx, 210).GetManifestPath())
+	require.Len(t, persisted[0].GetIndexSummaries(), 1)
+	require.Equal(t, result.GetBuildID(), persisted[0].GetIndexSummaries()[0].GetBuildId())
+	require.True(t, im.GetPKLookupIndexReady(1, 210, 100))
+	indexes, err := packed.GetManifestIndexInfos(final, cfg)
+	require.NoError(t, err)
+	require.Len(t, indexes, 1)
+	require.EqualValues(t, -100, indexes[0].IndexID)
+	require.Equal(t, result.GetBuildID(), indexes[0].BuildID)
+	require.Equal(t, result.GetIndexFileKeys(), indexes[0].IndexFileKeys)
+	stats, err := packed.GetManifestStats(final, cfg)
+	require.NoError(t, err)
+	require.Equal(t, stat.Files, stats[stat.Key].Paths)
+	got, err := mt.ChunkManager.Read(ctx, stats[stat.Key].Paths[0])
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
 }

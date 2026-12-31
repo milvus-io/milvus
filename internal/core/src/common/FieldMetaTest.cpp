@@ -23,6 +23,7 @@
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "common/TypesArrow.h"
 #include "gtest/gtest.h"
 #include "pb/schema.pb.h"
 #include "storage/Util.h"

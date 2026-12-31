@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
@@ -31,5 +32,20 @@ import (
 func TestScalarIndexParamsAreOfficialFeatureKeys(t *testing.T) {
 	for _, key := range []string{MinGramKey, MaxGramKey, FmSaSampleRateKey, FmBlockBytesKey} {
 		assert.True(t, common.IsOfficialFeatureKey(key), key)
+	}
+}
+
+// The feature usage report names a metric_type only if featureusage recognizes
+// it; anything else is reported as _other, because a scalar index stores the
+// key unchecked. The lists below are what the create-index path accepts on a
+// vector field; this keeps the two in step.
+func TestVectorMetricsAreKnownFeatureMetricTypes(t *testing.T) {
+	for _, metrics := range [][]string{
+		FloatVectorMetrics, SparseFloatVectorMetrics, BinaryVectorMetrics, IntVectorMetrics, EmbListMetrics,
+		ArrayOfVectorFloatMetrics, ArrayOfVectorBinaryMetrics, ArrayOfVectorIntMetrics,
+	} {
+		for _, m := range metrics {
+			assert.Equal(t, m, featureusage.MetricTypeEntryName(m), m)
+		}
 	}
 }

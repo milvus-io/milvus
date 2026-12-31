@@ -26,6 +26,7 @@
 #include "arrow/array/builder_base.h"
 #include "milvus-storage/packed/writer.h"
 #include "storage/StatusToErrorCode.h"
+#include "common/TypesArrow.h"
 
 namespace milvus::index {
 
@@ -63,12 +64,19 @@ JsonStatsParquetWriter::Close() {
     if (!packed_writer_) {
         return arrow::Status::OK();
     }
-    auto flush_status = Flush();
-    if (!flush_status.ok()) {
-        return flush_status;
-    }
+    ARROW_RETURN_NOT_OK(Flush());
     auto writer = std::move(packed_writer_);
-    return writer->Close();
+    ARROW_RETURN_NOT_OK(writer->Close());
+    if (written_batch_count_ == 0) {
+        return arrow::Status::OK();
+    }
+
+    // Tell includes the Parquet footer only after Close.
+    ARROW_ASSIGN_OR_RAISE(const auto sizes, writer->Tell());
+    for (size_t i = 0; i < file_paths_.size(); ++i) {
+        path_size_map_[file_paths_[i]] = static_cast<int64_t>(sizes[i]);
+    }
+    return arrow::Status::OK();
 }
 
 arrow::Status
@@ -81,17 +89,12 @@ JsonStatsParquetWriter::Flush() {
 }
 
 void
-JsonStatsParquetWriter::UpdatePathSizeMap(
+JsonStatsParquetWriter::AccumulateMemorySize(
     const std::vector<std::shared_ptr<arrow::Array>>& arrays) {
-    auto index = 0;
     for (const auto& group : column_groups_) {
-        const auto& path = file_paths_[index];
-        for (const auto& column_index : group) {
-            size_t size = GetArrowArrayMemorySize(arrays[column_index]);
-            path_size_map_[path] += size;
-            total_size_ += size;
+        for (const auto column_index : group) {
+            total_size_ += GetArrowArrayMemorySize(arrays[column_index]);
         }
-        index++;
     }
 }
 
@@ -113,7 +116,7 @@ JsonStatsParquetWriter::WriteCurrentBatch() {
         builder->Reset();
     }
 
-    UpdatePathSizeMap(arrays);
+    AccumulateMemorySize(arrays);
 
     auto batch = arrow::RecordBatch::Make(
         schema_, unflushed_row_count_, std::move(arrays));
@@ -297,7 +300,7 @@ JsonStatsParquetWriter::AppendRecordBatch(
 
     // Account for the original arrays once. Multiple zero-copy slices share
     // these buffers, so accounting each slice would overstate their size.
-    UpdatePathSizeMap(batch->columns());
+    AccumulateMemorySize(batch->columns());
     all_row_count_ += static_cast<size_t>(batch->num_rows());
     return arrow::Status::OK();
 }

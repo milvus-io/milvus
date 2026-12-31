@@ -19,6 +19,7 @@ package parquet
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -37,9 +38,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// columnReader is where a FieldReader gets the data of its column from: a
+// pqarrow.ColumnReader for a Parquet file, or an arrowColumn.
+type columnReader interface {
+	NextBatch(size int64) (*arrow.Chunked, error)
+	Field() *arrow.Field
+	Release()
+}
+
 type FieldReader struct {
 	columnIndex  int
-	columnReader *pqarrow.ColumnReader
+	columnReader columnReader
 
 	dim            int
 	field          *schemapb.FieldSchema
@@ -60,12 +69,20 @@ func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex
 	if err != nil {
 		return nil, err
 	}
+	cr, err := newFieldReader(columnReader, columnIndex, field, timezone)
+	if err != nil {
+		columnReader.Release()
+		return nil, err
+	}
+	return cr, nil
+}
 
+func newFieldReader(column columnReader, columnIndex int, field *schemapb.FieldSchema, timezone string) (*FieldReader, error) {
 	var dim int64 = 1
 	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+		var err error
 		dim, err = typeutil.GetDim(field)
 		if err != nil {
-			columnReader.Release()
 			return nil, err
 		}
 	}
@@ -74,12 +91,12 @@ func NewFieldReader(ctx context.Context, reader *pqarrow.FileReader, columnIndex
 	// because we don't intend to check it every time the Next() is called
 	sparseIsString := true
 	if field.GetDataType() == schemapb.DataType_SparseFloatVector {
-		_, sparseIsString = IsValidSparseVectorSchema(columnReader.Field().Type)
+		_, sparseIsString = IsValidSparseVectorSchema(column.Field().Type)
 	}
 
 	cr := &FieldReader{
 		columnIndex:    columnIndex,
-		columnReader:   columnReader,
+		columnReader:   column,
 		dim:            int(dim),
 		field:          field,
 		sparseIsString: sparseIsString,
@@ -103,7 +120,7 @@ func wrapParquetErr(err error) error {
 	if merr.IsMilvusError(err) {
 		return err
 	}
-	return common.WrapDecodeErr(err, "read parquet column data")
+	return common.WrapDecodeErr(err, "read column data")
 }
 
 // appendNext lets column decoders fill the unused tail of the destination.
@@ -244,25 +261,15 @@ func (c *FieldReader) next(count int64) (any, any, error) {
 		data, err := ReadTimestamptzData(c, count)
 		return data, nil, err
 	case schemapb.DataType_BinaryVector:
-		// vector not support default_value
-		if c.field.GetNullable() {
-			return ReadNullableBinaryData(c, count)
-		}
-		data, err := ReadBinaryData(c, count)
-		return data, nil, err
+		return c.readByteVectors(count)
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
-		// vector not support default_value
+		if !isFP16BF16FloatArrowType(c.columnReader.Field().Type) {
+			return c.readByteVectors(count)
+		}
 		if c.field.GetNullable() {
-			if isFP16BF16FloatArrowType(c.columnReader.Field().Type) {
-				return ReadNullableFP16BF16FloatVectorData(c, count)
-			}
-			return ReadNullableBinaryData(c, count)
+			return ReadNullableFP16BF16FloatVectorData(c, count)
 		}
-		if isFP16BF16FloatArrowType(c.columnReader.Field().Type) {
-			data, err := ReadFP16BF16FloatVectorData(c, count)
-			return data, nil, err
-		}
-		data, err := ReadBinaryData(c, count)
+		data, err := ReadFP16BF16FloatVectorData(c, count)
 		return data, nil, err
 	case schemapb.DataType_FloatVector:
 		if c.field.GetNullable() {
@@ -395,14 +402,12 @@ func ReadNullableBoolData(pcr *FieldReader, count int64) (any, []bool, error) {
 			validData = append(validData, make([]bool, dataNums)...)
 			data = append(data, make([]bool, dataNums)...)
 		} else {
-			validData = append(validData, bytesToValidData(dataNums, boolReader.NullBitmapBytes())...)
 			for i := 0; i < dataNums; i++ {
-				data = append(data, boolReader.Value(i))
+				valid := boolReader.IsValid(i)
+				validData = append(validData, valid)
+				data = append(data, valid && boolReader.Value(i))
 			}
 		}
-	}
-	if len(data) != len(validData) {
-		return nil, nil, merr.WrapErrParameterInvalid(len(data), len(validData), "length of data is not equal to length of valid_data")
 	}
 	if len(data) == 0 {
 		return nil, nil, nil
@@ -467,6 +472,20 @@ func ReadIntegerOrFloatData[T constraints.Integer | constraints.Float](pcr *Fiel
 	return data, nil
 }
 
+// appendNullableNumbers appends the values of a column, with 0 for a null row. What the
+// column holds for a null row can be anything, such as the NaN of a pandas table.
+func appendNullableNumbers[T, V constraints.Integer | constraints.Float](data []T, validData []bool, column arrow.Array, values []V) ([]T, []bool) {
+	for i, value := range values {
+		valid := column.IsValid(i)
+		validData = append(validData, valid)
+		if !valid {
+			value = 0
+		}
+		data = append(data, T(value))
+	}
+	return data, validData
+}
+
 func ReadNullableIntegerOrFloatData[T constraints.Integer | constraints.Float](pcr *FieldReader, count int64) (any, []bool, error) {
 	chunked, err := pcr.columnReader.NextBatch(count)
 	if err != nil {
@@ -476,54 +495,26 @@ func ReadNullableIntegerOrFloatData[T constraints.Integer | constraints.Float](p
 	data := columnValues[T](pcr, int(count))
 	validData := columnValidity(pcr, count)
 	for _, chunk := range chunked.Chunks() {
-		dataNums := chunk.Data().Len()
-		switch chunk.DataType().ID() {
-		case arrow.INT8:
-			int8Reader := chunk.(*array.Int8)
-			validData = append(validData, bytesToValidData(dataNums, int8Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int8Reader.Value(i)))
-			}
-		case arrow.INT16:
-			int16Reader := chunk.(*array.Int16)
-			validData = append(validData, bytesToValidData(dataNums, int16Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int16Reader.Value(i)))
-			}
-		case arrow.INT32:
-			int32Reader := chunk.(*array.Int32)
-			validData = append(validData, bytesToValidData(dataNums, int32Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int32Reader.Value(i)))
-			}
-		case arrow.INT64:
-			int64Reader := chunk.(*array.Int64)
-			validData = append(validData, bytesToValidData(dataNums, int64Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(int64Reader.Value(i)))
-			}
-		case arrow.FLOAT32:
-			float32Reader := chunk.(*array.Float32)
-			validData = append(validData, bytesToValidData(dataNums, float32Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(float32Reader.Value(i)))
-			}
-		case arrow.FLOAT64:
-			float64Reader := chunk.(*array.Float64)
-			validData = append(validData, bytesToValidData(dataNums, float64Reader.NullBitmapBytes())...)
-			for i := 0; i < dataNums; i++ {
-				data = append(data, T(float64Reader.Value(i)))
-			}
-		case arrow.NULL:
+		switch column := chunk.(type) {
+		case *array.Int8:
+			data, validData = appendNullableNumbers(data, validData, column, column.Int8Values())
+		case *array.Int16:
+			data, validData = appendNullableNumbers(data, validData, column, column.Int16Values())
+		case *array.Int32:
+			data, validData = appendNullableNumbers(data, validData, column, column.Int32Values())
+		case *array.Int64:
+			data, validData = appendNullableNumbers(data, validData, column, column.Int64Values())
+		case *array.Float32:
+			data, validData = appendNullableNumbers(data, validData, column, column.Float32Values())
+		case *array.Float64:
+			data, validData = appendNullableNumbers(data, validData, column, column.Float64Values())
+		case *array.Null:
 			// the chunk type may be *array.Null if the data in chunk is all null
-			validData = append(validData, make([]bool, dataNums)...)
-			data = append(data, make([]T, dataNums)...)
+			validData = append(validData, make([]bool, column.Len())...)
+			data = append(data, make([]T, column.Len())...)
 		default:
 			return nil, nil, WrapTypeErr(pcr.field, chunk.DataType().Name())
 		}
-	}
-	if len(data) != len(validData) {
-		return nil, nil, merr.WrapErrParameterInvalid(len(data), len(validData), "length of data is not equal to length of valid_data")
 	}
 	if len(data) == 0 {
 		return nil, nil, nil
@@ -950,144 +941,123 @@ func ReadGeometryData(pcr *FieldReader, count int64) (any, error) {
 	return wkbValues, nil
 }
 
-func ReadBinaryData(pcr *FieldReader, count int64) (any, error) {
-	dataType := pcr.field.GetDataType()
-	chunked, err := pcr.columnReader.NextBatch(count)
+// Binary vectors and packed FP16/BF16 share the same byte layout. Null
+// rows contribute a validity bit but no bytes.
+func (c *FieldReader) readByteVectors(count int64) (any, any, error) {
+	width, err := expectedVectorListLength(c.dim, c.field.GetDataType(), arrow.UINT8)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer chunked.Release()
-	data := make([]byte, 0, count)
-	for _, chunk := range chunked.Chunks() {
-		rows := chunk.Data().Len()
-		switch chunk.DataType().ID() {
-		case arrow.BINARY:
-			binaryReader := chunk.(*array.Binary)
-			for i := 0; i < rows; i++ {
-				data = append(data, binaryReader.Value(i)...)
-			}
-		case arrow.LIST, arrow.FIXED_SIZE_LIST:
-			if chunk.NullN() > 0 {
-				return nil, WrapNullRowErr(pcr.field)
-			}
-			listReader, err := newListLikeArray(chunk, pcr.field)
-			if err != nil {
-				return nil, err
-			}
-			if err = checkListLikeVectorAligned(listReader, pcr.dim, dataType); err != nil {
-				return nil, merr.WrapErrImportFailedMsg("length of vector is not aligned: %s, data type: %s", err.Error(), dataType.String())
-			}
-			uint8Reader, ok := listReader.ListValues().(*array.Uint8)
-			if !ok {
-				return nil, WrapTypeErr(pcr.field, listReader.ListValues().DataType().Name())
-			}
-			if canBulkCopyUint8ListValues(listReader, uint8Reader) {
-				data = append(data, uint8Reader.Uint8Values()...)
-				continue
-			}
-			for i := 0; i < listReader.Len(); i++ {
-				start, end := listReader.ValueOffsets(i)
-				for j := start; j < end; j++ {
-					if uint8Reader.IsNull(int(j)) {
-						return nil, WrapNullElementErr(pcr.field)
-					}
-					data = append(data, uint8Reader.Value(int(j)))
-				}
-			}
-		default:
-			return nil, WrapTypeErr(pcr.field, chunk.DataType().Name())
-		}
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	return data, nil
-}
-
-func ReadNullableBinaryData(pcr *FieldReader, count int64) (any, []bool, error) {
-	dataType := pcr.field.GetDataType()
-	chunked, err := pcr.columnReader.NextBatch(count)
+	chunked, err := c.columnReader.NextBatch(count)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer chunked.Release()
-	data := make([]byte, 0, count)
-	validData := columnValidity(pcr, count)
-
-	// Sparse storage: only store valid rows' data
-	for _, chunk := range chunked.Chunks() {
-		rows := chunk.Data().Len()
-		switch chunk.DataType().ID() {
-		case arrow.NULL:
-			for i := 0; i < rows; i++ {
-				validData = append(validData, false)
-			}
-		case arrow.BINARY:
-			binaryReader := chunk.(*array.Binary)
-			expectedRowWidth, err := expectedVectorListLength(pcr.dim, dataType)
-			if err != nil {
-				return nil, nil, err
-			}
-			for i := 0; i < rows; i++ {
-				if binaryReader.IsNull(i) {
-					validData = append(validData, false)
-				} else {
-					value := binaryReader.Value(i)
-					if len(value) != int(expectedRowWidth) {
-						return nil, nil, merr.WrapErrImportFailedMsg("vector row width mismatch: field %s, row %d, expected %d bytes but got %d bytes, data type: %s",
-							pcr.field.GetName(), len(validData), expectedRowWidth, len(value), dataType.String())
-					}
-					data = append(data, value...)
-					validData = append(validData, true)
-				}
-			}
-		case arrow.LIST, arrow.FIXED_SIZE_LIST:
-			listReader, err := newListLikeArray(chunk, pcr.field)
-			if err != nil {
-				return nil, nil, err
-			}
-			if err = checkNullableListLikeVectorAligned(listReader, pcr.dim, dataType); err != nil {
-				return nil, nil, merr.WrapErrImportFailedMsg("length of vector is not aligned: %s, data type: %s", err.Error(), dataType.String())
-			}
-			uint8Reader, ok := listReader.ListValues().(*array.Uint8)
-			if !ok {
-				return nil, nil, WrapTypeErr(pcr.field, listReader.ListValues().DataType().Name())
-			}
-			if canBulkCopyUint8ListValues(listReader, uint8Reader) {
-				values := uint8Reader.Uint8Values()
-				for i := 0; i < rows; i++ {
-					if listReader.IsNull(i) {
-						validData = append(validData, false)
-					} else {
-						start, end := listReader.ValueOffsets(i)
-						data = append(data, values[int(start):int(end)]...)
-						validData = append(validData, true)
-					}
-				}
-				continue
-			}
-			for i := 0; i < rows; i++ {
-				if listReader.IsNull(i) {
-					validData = append(validData, false)
-				} else {
-					start, end := listReader.ValueOffsets(i)
-					for j := start; j < end; j++ {
-						if uint8Reader.IsNull(int(j)) {
-							return nil, nil, WrapNullElementErr(pcr.field)
-						}
-						data = append(data, uint8Reader.Value(int(j)))
-					}
-					validData = append(validData, true)
-				}
-			}
-		default:
-			return nil, nil, WrapTypeErr(pcr.field, chunk.DataType().Name())
-		}
+	// A fixed width is part of the type, even for an empty or all-null batch.
+	if fixed, ok := chunked.DataType().(*arrow.FixedSizeListType); ok && fixed.Len() != width {
+		return nil, nil, merr.WrapErrImportFailedMsg("vector row width mismatch: field %s, expected %d bytes but got %d bytes", c.field.GetName(), width, fixed.Len())
 	}
-	if len(data) == 0 && len(validData) == 0 {
+	if chunked.Len() == 0 {
 		return nil, nil, nil
 	}
-	return data, validData, nil
+
+	nullable := c.field.GetNullable()
+	if !nullable && chunked.NullN() > 0 {
+		return nil, nil, WrapNullRowErr(c.field)
+	}
+	// Only non-null vectors occupy bytes. Bound the reservation by the input
+	// buffers in case the rows are shorter than the schema declares.
+	packedBytes := uint64(chunked.Len()-chunked.NullN()) * uint64(width)
+	var inputBytes uint64
+	for _, chunk := range chunked.Chunks() {
+		inputBytes += chunk.Data().SizeInBytes()
+	}
+	data := columnValues[byte](c, int(min(packedBytes, inputBytes)))
+	var valid []bool
+	if nullable {
+		valid = columnValidity(c, int64(chunked.Len()))
+	}
+	widthMismatch := func(row int, got int64) error {
+		return merr.WrapErrImportFailedMsg("vector row width mismatch: field %s, row %d, expected %d bytes but got %d bytes", c.field.GetName(), row, width, got)
+	}
+	nextRow := 0
+	for _, chunk := range chunked.Chunks() {
+		firstRow := nextRow
+		nextRow += chunk.Len()
+		if chunk.Len() == 0 {
+			continue
+		}
+		if chunk.DataType().ID() == arrow.NULL {
+			valid = append(valid, make([]bool, chunk.Len())...)
+			continue
+		}
+
+		binary, ok := chunk.(*array.Binary)
+		var list *listLikeArray
+		var values *array.Uint8
+		if !ok {
+			list, err = newListLikeArray(chunk, c.field)
+			if err != nil {
+				return nil, nil, err
+			}
+			values, ok = list.ListValues().(*array.Uint8)
+			if !ok {
+				return nil, nil, WrapTypeErr(c.field, list.ListValues().DataType().Name())
+			}
+			if !nullable && canBulkCopyUint8ListValues(list, values) {
+				if i, got := list.firstWidthMismatch(width); i >= 0 {
+					return nil, nil, widthMismatch(firstRow+i, got)
+				}
+				start, _ := list.ValueOffsets(0)
+				_, end := list.ValueOffsets(list.Len() - 1)
+				data = append(data, values.Uint8Values()[start:end]...)
+				continue
+			}
+		}
+		for i := range chunk.Len() {
+			if nullable {
+				present := chunk.IsValid(i)
+				valid = append(valid, present)
+				if !present {
+					continue
+				}
+			}
+			var row []byte
+			if binary != nil {
+				row = binary.Value(i)
+				if len(row) != int(width) {
+					return nil, nil, widthMismatch(firstRow+i, int64(len(row)))
+				}
+			} else {
+				start, end := list.ValueOffsets(i)
+				if end-start != int64(width) {
+					return nil, nil, widthMismatch(firstRow+i, end-start)
+				}
+				if hasNullInRange(values, start, end) {
+					return nil, nil, WrapNullElementErr(c.field)
+				}
+				row = values.Uint8Values()[start:end]
+			}
+			data = append(data, row...)
+		}
+	}
+	if !nullable {
+		return data, nil, nil
+	}
+	return data, valid, nil
+}
+
+// Only inspect children of the current row. A null parent may hide arbitrary values.
+func hasNullInRange(values arrow.Array, start, end int64) bool {
+	if values.NullN() == 0 {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if values.IsNull(int(i)) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseSparseFloatRowVector(str string) ([]byte, uint32, error) {
@@ -1095,22 +1065,31 @@ func parseSparseFloatRowVector(str string) ([]byte, uint32, error) {
 	if err != nil {
 		return nil, 0, merr.WrapErrImportFailedMsg("Invalid JSON string for SparseFloatVector: '%s', err = %v", str, err)
 	}
-	elemCount := len(rowVec) / 8
-	maxIdx := uint32(0)
-
-	if elemCount > 0 {
-		maxIdx = typeutil.SparseFloatRowIndexAt(rowVec, elemCount-1) + 1
-	}
-
-	return rowVec, maxIdx, nil
+	return rowVec, uint32(typeutil.SparseFloatRowDim(rowVec)), nil
 }
 
-// This method accepts input from ReadStructData()
-// For sparse vector, the map[string]arrow.Array is like {"indices": array.List, "values": array.List}
-// Although "indices" and "values" is two-dim list, the array.List provides ListValues() and ValueOffsets()
-// to return one-dim list. We use the start/end position of ValueOffsets() to get the correct sparse vector
-// from ListValues().
-// Note that arrow.Uint32.Value(int i) accepts an int32 value, the max length of indices/values is max value of int32
+// Validate the original index before narrowing. MaxUint32 is reserved
+// because the sparse dimension is the largest index plus one.
+func sparseRowIndices[T constraints.Integer](src []T, row int) ([]uint32, error) {
+	// SortSparseFloatRow leaves its inputs intact, so uint32 indices can stay in Arrow.
+	indices, borrowed := any(src).([]uint32)
+	if !borrowed {
+		indices = make([]uint32, len(src))
+	}
+	for i, idx := range src {
+		if idx < 0 || uint64(idx) >= math.MaxUint32 {
+			return nil, merr.WrapErrImportFailedMsg(
+				"invalid sparse vector index %d at row %d, element %d: expected 0 <= index < %d",
+				idx, row, i, uint64(math.MaxUint32))
+		}
+		if !borrowed {
+			indices[i] = uint32(idx)
+		}
+	}
+	return indices, nil
+}
+
+// parseSparseFloatVectorStructRow reads a non-null struct with two list children.
 func parseSparseFloatVectorStructRow(st map[string]arrow.Array, row int) ([]byte, uint32, error) {
 	indices, ok1 := st[sparseVectorIndice]
 	values, ok2 := st[sparseVectorValues]
@@ -1137,81 +1116,59 @@ func parseSparseFloatVectorStructRow(st map[string]arrow.Array, row int) ([]byte
 		return nil, 0, merr.WrapErrImportFailed("Invalid parquet struct for SparseFloatVector: 'indices' or 'values' is null for a valid sparse row")
 	}
 
-	// technically, DataType() of array.List must be arrow.ListType, but we still check here to ensure safety
-	indicesListType, ok1 := indicesList.DataType().(*arrow.ListType)
-	valuesListType, ok2 := valuesList.DataType().(*arrow.ListType)
-	if !ok1 || !ok2 {
-		return nil, 0, merr.WrapErrImportFailed("Invalid parquet struct for SparseFloatVector: incorrect arrow type of 'indices' or 'values'")
+	// A skipped null row can leave the two lists at different offsets.
+	indexStart, indexEnd := indicesList.ValueOffsets(row)
+	valueStart, valueEnd := valuesList.ValueOffsets(row)
+	if indexEnd-indexStart != valueEnd-valueStart {
+		return nil, 0, merr.WrapErrImportFailedMsg(
+			"Invalid parquet struct for SparseFloatVector: number of elements of 'indices' and 'values' mismatched, '%d' vs '%d'",
+			indexEnd-indexStart, valueEnd-valueStart)
 	}
 
-	indexDataType := indicesListType.Elem().ID()
-	valueDataType := valuesListType.Elem().ID()
+	indexData, valueData := indicesList.ListValues(), valuesList.ListValues()
+	if hasNullInRange(indexData, indexStart, indexEnd) {
+		return nil, 0, merr.WrapErrImportFailedMsg("null index in sparse vector at row %d", row)
+	}
+	if hasNullInRange(valueData, valueStart, valueEnd) {
+		return nil, 0, merr.WrapErrImportFailedMsg("null value in sparse vector at row %d", row)
+	}
 
-	// The array.Uint32/array.Int64/array.Float32/array.Float64 are derived from arrow.Array
-	// The ListValues() returns arrow.Array interface, but the arrow.Array doesn't have Value(int) interface
-	// To call array.Uint32.Value(int), we need to explicitly cast the ListValues() to array.Uint32
-	// So, we declare two methods here to avoid type casting in the "for" loop
-	type GetIndex func(position int) uint32
-	type GetValue func(position int) float32
+	var rowIndices []uint32
+	var err error
+	switch a := indexData.(type) {
+	case *array.Int32:
+		rowIndices, err = sparseRowIndices(a.Int32Values()[indexStart:indexEnd], row)
+	case *array.Uint32:
+		rowIndices, err = sparseRowIndices(a.Uint32Values()[indexStart:indexEnd], row)
+	case *array.Int64:
+		rowIndices, err = sparseRowIndices(a.Int64Values()[indexStart:indexEnd], row)
+	case *array.Uint64:
+		rowIndices, err = sparseRowIndices(a.Uint64Values()[indexStart:indexEnd], row)
+	default:
+		return nil, 0, merr.WrapErrImportFailedMsg("Invalid parquet struct for SparseFloatVector: index type must be uint32/int32/uint64/int64 but actual type is '%s'", indexData.DataType().Name())
+	}
+	if err != nil {
+		return nil, 0, err
+	}
 
-	var getIndexFunc GetIndex
-	switch indexDataType {
-	case arrow.INT32:
-		indicesList := indicesList.ListValues().(*array.Int32)
-		getIndexFunc = func(position int) uint32 {
-			return (uint32)(indicesList.Value(position))
-		}
-	case arrow.UINT32:
-		indicesList := indicesList.ListValues().(*array.Uint32)
-		getIndexFunc = func(position int) uint32 {
-			return indicesList.Value(position)
-		}
-	case arrow.INT64:
-		indicesList := indicesList.ListValues().(*array.Int64)
-		getIndexFunc = func(position int) uint32 {
-			return (uint32)(indicesList.Value(position))
-		}
-	case arrow.UINT64:
-		indicesList := indicesList.ListValues().(*array.Uint64)
-		getIndexFunc = func(position int) uint32 {
-			return (uint32)(indicesList.Value(position))
+	var rowValues []float32
+	switch a := valueData.(type) {
+	case *array.Float32:
+		rowValues = a.Float32Values()[valueStart:valueEnd]
+	case *array.Float64:
+		rowValues = make([]float32, len(rowIndices))
+		for i, v := range a.Float64Values()[valueStart:valueEnd] {
+			// Narrowing can round an out-of-range weight to zero or MaxFloat32.
+			if v < 0 {
+				return nil, 0, merr.WrapErrImportFailedMsg("negative value in sparse vector at row %d, element %d", row, i)
+			}
+			if v > math.MaxFloat32 {
+				return nil, 0, merr.WrapErrImportFailedMsg("value exceeds float32 range in sparse vector at row %d, element %d", row, i)
+			}
+			rowValues[i] = float32(v)
 		}
 	default:
-		msg := fmt.Sprintf("Invalid parquet struct for SparseFloatVector: index type must be uint32/int32/uint64/int64 but actual type is '%s'", indicesListType.Elem().Name())
-		return nil, 0, merr.WrapErrImportFailed(msg)
-	}
-
-	var getValueFunc GetValue
-	switch valueDataType {
-	case arrow.FLOAT32:
-		valuesList := valuesList.ListValues().(*array.Float32)
-		getValueFunc = func(position int) float32 {
-			return valuesList.Value(position)
-		}
-	case arrow.FLOAT64:
-		valuesList := valuesList.ListValues().(*array.Float64)
-		getValueFunc = func(position int) float32 {
-			return (float32)(valuesList.Value(position))
-		}
-	default:
-		msg := fmt.Sprintf("Invalid parquet struct for SparseFloatVector: value type must be float32 or float64 but actual type is '%s'", valuesListType.Elem().Name())
-		return nil, 0, merr.WrapErrImportFailed(msg)
-	}
-
-	start, end := indicesList.ValueOffsets(row)
-	start2, end2 := valuesList.ValueOffsets(row)
-	rowLen := (int)(end - start)
-	rowLenValues := (int)(end2 - start2)
-	if rowLenValues != rowLen {
-		msg := fmt.Sprintf("Invalid parquet struct for SparseFloatVector: number of elements of 'indices' and 'values' mismatched, '%d' vs '%d'", rowLen, rowLenValues)
-		return nil, 0, merr.WrapErrImportFailed(msg)
-	}
-
-	rowIndices := make([]uint32, rowLen)
-	rowValues := make([]float32, rowLen)
-	for i := start; i < end; i++ {
-		rowIndices[i-start] = getIndexFunc((int)(i))
-		rowValues[i-start] = getValueFunc((int)(i))
+		return nil, 0, merr.WrapErrImportFailedMsg("Invalid parquet struct for SparseFloatVector: value type must be float32 or float64 but actual type is '%s'", valueData.DataType().Name())
 	}
 
 	// ensure the indices is sorted
@@ -1221,12 +1178,7 @@ func parseSparseFloatVectorStructRow(st map[string]arrow.Array, row int) ([]byte
 		return nil, 0, err
 	}
 
-	maxDim := uint32(0)
-	// Sparse vector dim is the largest index plus one.
-	if len(sortedIndices) > 0 {
-		maxDim = sortedIndices[len(sortedIndices)-1] + 1
-	}
-	return rowVec, maxDim, nil // rowVec could be an empty sparse
+	return rowVec, uint32(typeutil.SparseFloatRowDim(rowVec)), nil
 }
 
 func parseSparseFloatVectorStructs(structs []map[string]arrow.Array) ([][]byte, uint32, error) {
@@ -1407,36 +1359,6 @@ func ReadNullableSparseFloatVectorData(pcr *FieldReader, count int64) (any, []bo
 	}, validData, nil
 }
 
-func checkVectorAlignWithDim(offsets []int32, dim int32) error {
-	for i := 1; i < len(offsets); i++ {
-		if offsets[i]-offsets[i-1] != dim {
-			return merr.WrapErrParameterInvalidMsg("expected %d but got %d", dim, offsets[i]-offsets[i-1])
-		}
-	}
-	return nil
-}
-
-func checkVectorAligned(offsets []int32, dim int, dataType schemapb.DataType) error {
-	if len(offsets) < 1 {
-		return merr.WrapErrParameterInvalidMsg("empty offsets")
-	}
-	switch dataType {
-	case schemapb.DataType_BinaryVector:
-		return checkVectorAlignWithDim(offsets, int32(dim/8))
-	case schemapb.DataType_FloatVector:
-		return checkVectorAlignWithDim(offsets, int32(dim))
-	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
-		return checkVectorAlignWithDim(offsets, int32(dim*2))
-	case schemapb.DataType_SparseFloatVector:
-		// JSON format, skip alignment check
-		return nil
-	case schemapb.DataType_Int8Vector:
-		return checkVectorAlignWithDim(offsets, int32(dim))
-	default:
-		return merr.WrapErrParameterInvalidMsg("unexpected vector data type %s", dataType.String())
-	}
-}
-
 func ReadBoolArrayData(pcr *FieldReader, count int64) (any, error) {
 	chunked, err := pcr.columnReader.NextBatch(count)
 	if err != nil {
@@ -1538,6 +1460,21 @@ func ReadIntegerOrFloatArrayData[T constraints.Integer | constraints.Float](pcr 
 	return data, nil
 }
 
+// denseVectorCapacity counts elements, not bytes: Arrow may store a narrower
+// numeric type. Cap each reservation by the available values until the row
+// widths are checked. Null rows only need a validity bit.
+func denseVectorCapacity(chunked *arrow.Chunked, dim int) int {
+	var elements int
+	for _, chunk := range chunked.Chunks() {
+		list, ok := chunk.(array.ListLike)
+		if !ok || !isArrowArithmeticType(list.ListValues().DataType().ID()) {
+			continue
+		}
+		elements += min((list.Len()-list.NullN())*dim, list.ListValues().Len())
+	}
+	return elements
+}
+
 // ReadIntegerOrFloatFlatData reads list-like vector columns directly into one
 // flat slice, avoiding the per-row slices and the flatten pass.
 func ReadIntegerOrFloatFlatData[T constraints.Integer | constraints.Float](pcr *FieldReader, count int64) ([]T, error) {
@@ -1546,7 +1483,7 @@ func ReadIntegerOrFloatFlatData[T constraints.Integer | constraints.Float](pcr *
 		return nil, err
 	}
 	defer chunked.Release()
-	data := columnValues[T](pcr, int(count)*pcr.dim)
+	data := columnValues[T](pcr, denseVectorCapacity(chunked, pcr.dim))
 
 	for _, chunk := range chunked.Chunks() {
 		if chunk.NullN() > 0 {
@@ -1621,8 +1558,8 @@ func ReadNullableFloatVectorData(pcr *FieldReader, count int64) (any, []bool, er
 		return nil, nil, err
 	}
 	defer chunked.Release()
-	data := columnValues[float32](pcr, int(count)*pcr.dim)
-	validData := columnValidity(pcr, count)
+	data := columnValues[float32](pcr, denseVectorCapacity(chunked, pcr.dim))
+	validData := columnValidity(pcr, int64(chunked.Len()))
 
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
@@ -1637,28 +1574,38 @@ func ReadNullableFloatVectorData(pcr *FieldReader, count int64) (any, []bool, er
 		}
 
 		dataType := pcr.field.GetDataType()
-		if err = checkNullableListLikeVectorAligned(listReader, pcr.dim, dataType); err != nil {
+		if err = checkListLikeVectorAligned(listReader, pcr.dim, dataType); err != nil {
 			return nil, nil, merr.WrapErrImportFailedMsg("length of vector is not aligned: %s, data type: %s", err.Error(), dataType.String())
 		}
 
-		valueReader := listReader.ListValues()
-		rows := listReader.Len()
-
-		// Sparse storage: only store valid rows' data
-		float32Reader, ok := valueReader.(*array.Float32)
-		if !ok {
-			return nil, nil, WrapTypeErr(pcr.field, valueReader.DataType().Name())
+		// Use the same numeric conversions as required vectors, skipping null rows.
+		values := listReader.ListValues()
+		floats, native := values.(*array.Float32)
+		bulk := native && values.NullN() == 0
+		var getElement func(int) (float32, error)
+		if !bulk {
+			getElement, err = integerOrFloatElementGetter[float32](pcr.field, values)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
-		for i := 0; i < rows; i++ {
-			validData = append(validData, !listReader.IsNull(i))
-			if !listReader.IsNull(i) {
-				start, end := listReader.ValueOffsets(i)
-				for j := start; j < end; j++ {
-					if float32Reader.IsNull(int(j)) {
-						return nil, nil, WrapNullElementErr(pcr.field)
-					}
-					data = append(data, float32Reader.Value(int(j)))
+		for i := range listReader.Len() {
+			valid := !listReader.IsNull(i)
+			validData = append(validData, valid)
+			if !valid {
+				continue
+			}
+			start, end := listReader.ValueOffsets(i)
+			if bulk {
+				data = append(data, floats.Float32Values()[start:end]...)
+				continue
+			}
+			for j := start; j < end; j++ {
+				value, err := getElement(int(j))
+				if err != nil {
+					return nil, nil, err
 				}
+				data = append(data, value)
 			}
 		}
 	}
@@ -1687,7 +1634,7 @@ func ReadFP16BF16FloatVectorData(pcr *FieldReader, count int64) (any, error) {
 		return nil, err
 	}
 	defer chunked.Release()
-	data := columnValues[byte](pcr, int(count)*pcr.dim*2)
+	data := columnValues[byte](pcr, denseVectorCapacity(chunked, pcr.dim)*2)
 	for _, chunk := range chunked.Chunks() {
 		if chunk.NullN() > 0 {
 			return nil, WrapNullRowErr(pcr.field)
@@ -1696,7 +1643,7 @@ func ReadFP16BF16FloatVectorData(pcr *FieldReader, count int64) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = checkListLikeVectorAlignedWithExpected(listReader, int32(pcr.dim)); err != nil {
+		if err = listReader.checkWidth(int32(pcr.dim)); err != nil {
 			return nil, merr.WrapErrImportFailedMsg("length of vector is not aligned: %s, data type: %s", err.Error(), pcr.field.GetDataType().String())
 		}
 		floatFlat := make([]float32, 0, listReader.Len()*pcr.dim)
@@ -1721,8 +1668,8 @@ func ReadNullableFP16BF16FloatVectorData(pcr *FieldReader, count int64) (any, []
 		return nil, nil, err
 	}
 	defer chunked.Release()
-	data := columnValues[byte](pcr, int(count)*pcr.dim*2)
-	validData := columnValidity(pcr, count)
+	data := columnValues[byte](pcr, denseVectorCapacity(chunked, pcr.dim)*2)
+	validData := columnValidity(pcr, int64(chunked.Len()))
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
 			rows := chunk.Data().Len()
@@ -1733,10 +1680,10 @@ func ReadNullableFP16BF16FloatVectorData(pcr *FieldReader, count int64) (any, []
 		if err != nil {
 			return nil, nil, err
 		}
-		if err = checkNullableListLikeVectorAlignedWithExpected(listReader, int32(pcr.dim)); err != nil {
+		if err = listReader.checkWidth(int32(pcr.dim)); err != nil {
 			return nil, nil, merr.WrapErrImportFailedMsg("length of vector is not aligned: %s, data type: %s", err.Error(), pcr.field.GetDataType().String())
 		}
-		floatFlat := make([]float32, 0, listReader.Len()*pcr.dim)
+		floatFlat := make([]float32, 0, (chunk.Len()-chunk.NullN())*pcr.dim)
 		if floatFlat, validData, err = appendFlatNullableFloatListLikeDataAsFloat32(pcr.field, listReader, floatFlat, validData); err != nil {
 			return nil, nil, err
 		}
@@ -1758,8 +1705,8 @@ func ReadNullableInt8VectorData(pcr *FieldReader, count int64) (any, []bool, err
 		return nil, nil, err
 	}
 	defer chunked.Release()
-	data := columnValues[int8](pcr, int(count)*pcr.dim)
-	validData := columnValidity(pcr, count)
+	data := columnValues[int8](pcr, denseVectorCapacity(chunked, pcr.dim))
+	validData := columnValidity(pcr, int64(chunked.Len()))
 
 	for _, chunk := range chunked.Chunks() {
 		if _, ok := chunk.(*array.Null); ok {
@@ -1774,7 +1721,7 @@ func ReadNullableInt8VectorData(pcr *FieldReader, count int64) (any, []bool, err
 		}
 
 		dataType := pcr.field.GetDataType()
-		if err = checkNullableListLikeVectorAligned(listReader, pcr.dim, dataType); err != nil {
+		if err = checkListLikeVectorAligned(listReader, pcr.dim, dataType); err != nil {
 			return nil, nil, merr.WrapErrImportFailedMsg("length of vector is not aligned: %s, data type: %s", err.Error(), dataType.String())
 		}
 
@@ -2209,6 +2156,9 @@ func ReadNullableArrayData(pcr *FieldReader, count int64) (any, []bool, error) {
 			return nil, nil, nil
 		}
 		for _, elementArray := range float32Array.([][]float32) {
+			if err := typeutil.VerifyFloats32(elementArray); err != nil {
+				return nil, nil, merr.Wrap(err, "float32 verification failed")
+			}
 			if err = common.CheckArrayCapacity(len(elementArray), maxCapacity, pcr.field); err != nil {
 				return nil, nil, err
 			}
@@ -2230,6 +2180,9 @@ func ReadNullableArrayData(pcr *FieldReader, count int64) (any, []bool, error) {
 			return nil, nil, nil
 		}
 		for _, elementArray := range float64Array.([][]float64) {
+			if err := typeutil.VerifyFloats64(elementArray); err != nil {
+				return nil, nil, merr.Wrap(err, "float64 verification failed")
+			}
 			if err = common.CheckArrayCapacity(len(elementArray), maxCapacity, pcr.field); err != nil {
 				return nil, nil, err
 			}

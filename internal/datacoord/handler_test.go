@@ -2,6 +2,7 @@ package datacoord
 
 import (
 	"context"
+	"math"
 	"path"
 	"testing"
 	"time"
@@ -2384,20 +2385,7 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	assert.Equal(t, int64(2001), snapshotData.Segments[0].GetSegmentId())
 	assert.NotEmpty(t, snapshotData.Segments[0].GetManifestPath())
 	assert.EqualValues(t, 700, snapshotData.Segments[0].GetCommitTimestamp())
-	counts := snapshotData.Segments[0].GetFieldLogicalSizes()
-	require.Equal(t, sizes.RowCount, counts.GetRowCount())
-	require.NotNil(t, counts.GetFields()[fieldID])
-
-	manifestSeg.FieldLogicalSizesManifest = packed.MarshalManifestPath("/data/segments/2001", 2)
-	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
-	require.NoError(t, err)
-	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
-
-	manifestSeg.FieldLogicalSizesManifest = manifestSeg.ManifestPath
-	schema.Fields[0].ExternalField = "source_column"
-	snapshotData, err = handler.GenSnapshot(context.Background(), 200, positions)
-	require.NoError(t, err)
-	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes())
+	require.Nil(t, snapshotData.Segments[0].GetFieldLogicalSizes()) //nolint:staticcheck
 	staged.UnPatch()
 
 	candidates = []*meta.SegmentInfo{meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -2415,6 +2403,15 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	assert.Nil(t, snapshotData)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	assert.Contains(t, err.Error(), "invalid manifest path for segment 2004")
+}
+
+func TestMergeSnapshotDeltaStatsCapsCombinedCount(t *testing.T) {
+	stats := &datapb.Statistics{DeleteNumRows: 1, UpdateNumRows: math.MaxInt64 - 2}
+	mergeSnapshotDeltaStats(stats, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1, UpdateKeys: 10}}}})
+	require.EqualValues(t, math.MaxInt64-1, stats.UpdateNumRows)
+	mergeSnapshotDeltaStats(stats, []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 2}}}})
+	require.EqualValues(t, 3, stats.DeleteNumRows)
+	require.EqualValues(t, math.MaxInt64-3, stats.UpdateNumRows)
 }
 
 func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
@@ -2453,6 +2450,7 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 		StatsBinlogSize:    8192,
 		DeltaBinlogSize:    1024,
 		DeleteNumRows:      10,
+		UpdateNumRows:      7,
 		InsertBinlogCount:  2,
 		DeltaBinlogCount:   1,
 		TimestampQuantiles: []int64{10, 20, 30, 40, 50},
@@ -2628,6 +2626,9 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 					MemorySize:    512,
 					TimestampFrom: 55,
 					TimestampTo:   95,
+				}, {
+					LogPath:    "files/delta_log/200/10/3000/100",
+					EntriesNum: 2, UpdateKeys: 100, MemorySize: 256, TimestampFrom: 60, TimestampTo: 90,
 				}},
 			}}, nil
 		}
@@ -2646,15 +2647,16 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 	require.NotNil(t, got3001)
 	assert.Equal(t, int64(256*1024*1024), got3001.GetInsertBinlogSize())
 	assert.Equal(t, int64(8192), got3001.GetStatsBinlogSize())
-	assert.Equal(t, int64(1024+512), got3001.GetDeltaBinlogSize())
+	assert.Equal(t, int64(1024+512+256), got3001.GetDeltaBinlogSize())
 	assert.Equal(t, int64(10+5), got3001.GetDeleteNumRows())
-	assert.Equal(t, int64(2), got3001.GetDeltaBinlogCount())
+	assert.Equal(t, int64(7+100), got3001.GetUpdateNumRows())
+	assert.Equal(t, int64(3), got3001.GetDeltaBinlogCount())
 	assert.Equal(t, uint64(55), got3001.GetDeltaTimestampFrom())
 	assert.Equal(t, uint64(95), got3001.GetDeltaTimestampTo())
 	assert.Equal(t, []string{"parquet"}, got3001.GetFormats())
 	assert.Len(t, got3001.GetLoadResource().GetColumnGroups(), 1)
-	assert.Nil(t, got3001.GetFieldLogicalSizes())
-	assert.NotNil(t, snap.Segments[0].GetFieldLogicalSizes())
+	assert.Nil(t, got3001.GetFieldLogicalSizes())          //nolint:staticcheck
+	assert.Nil(t, snap.Segments[0].GetFieldLogicalSizes()) //nolint:staticcheck
 
 	// 3002: nonempty non-L0 V3 with all-zero stats emits nil Stats.
 	assert.Nil(t, snap.Segments[1].GetStats())
@@ -3175,7 +3177,8 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
-			require.False(t, sm.IsBuildIDGCBlocked(-1, buildID), "the build is not pinned until SaveSnapshot")
+			require.False(t, sm.IsBuildIDGCBlocked(collectionID+1, buildID), "the build is not pinned until SaveSnapshot")
+			require.True(t, sm.IsBuildIDGCBlocked(-1, buildID), "orphan GC checks fail closed while a snapshot is pending")
 
 			collector.RecycleUnusedIndexFilesV0(ctx)
 			require.FileExists(t, legacy, "GC must keep the captured file while the snapshot is pending")

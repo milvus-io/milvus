@@ -92,6 +92,8 @@ ToOptions(const MatchOptions& options) {
     out.max_count = options.max_count.value_or(0);
     out.before_context = options.before_context;
     out.after_context = options.after_context;
+    out.only_matching = options.only_matching;
+    out.max_columns = options.max_columns;
     switch (options.result_mode) {
         case ResultMode::Details:
             out.result_mode = MG_GREP_RESULT_DETAILS;

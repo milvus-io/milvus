@@ -678,6 +678,8 @@ IsBloomFilterStatKey(const std::string& key) {
 }
 
 struct StatData {
+    int64_t file_size = 0;
+    int64_t memory_size = 0;
     std::vector<std::string> paths;
     std::map<std::string, std::string> metadata;
 };
@@ -748,6 +750,8 @@ CollectBloomFilterStats(
     if (source_stats.stat_keys == nullptr ||
         source_stats.stat_files == nullptr ||
         source_stats.stat_file_counts == nullptr ||
+        source_stats.file_sizes == nullptr ||
+        source_stats.memory_sizes == nullptr ||
         source_stats.stat_metadata_counts == nullptr) {
         ThrowInfo(milvus::ErrorCode::UnexpectedError,
                   "{}",
@@ -782,7 +786,7 @@ CollectBloomFilterStats(
 
         auto metadata = ReadStatMetadata(source_stats, i);
         auto& target = imported_stats[key];
-        bool added_path = false;
+        const auto previous_count = target.paths.size();
         for (uint32_t j = 0; j < file_count; ++j) {
             if (source_stats.stat_files[i][j] == nullptr) {
                 ThrowInfo(milvus::ErrorCode::UnexpectedError,
@@ -794,12 +798,28 @@ CollectBloomFilterStats(
             auto dedupe_key = key + "\n" + normalized_path;
             if (added_stat_paths.insert(dedupe_key).second) {
                 target.paths.push_back(std::move(normalized_path));
-                added_path = true;
             }
         }
-        if (added_path) {
-            MergeStatMetadata(target.metadata, metadata);
+        const auto added = target.paths.size() - previous_count;
+        if (added == 0) {
+            continue;
         }
+        // Source sizes cover a whole key. A partial overlap cannot be
+        // apportioned across individual files, so keep that total unknown.
+        const auto merge_size = [&](int64_t& total, int64_t bytes) {
+            if (added != file_count || bytes == 0 ||
+                (previous_count != 0 && total == 0)) {
+                total = 0;
+            } else {
+                AssertInfo(bytes <= std::numeric_limits<int64_t>::max() - total,
+                           "Overflow merging stat sizes for {}",
+                           key);
+                total += bytes;
+            }
+        };
+        merge_size(target.file_size, source_stats.file_sizes[i]);
+        merge_size(target.memory_size, source_stats.memory_sizes[i]);
+        MergeStatMetadata(target.metadata, metadata);
     }
 }
 
@@ -832,6 +852,8 @@ AppendImportedStats(LoonTransactionHandle transaction,
                 key.c_str(),
                 files.empty() ? nullptr : files.data(),
                 files.size(),
+                stat.file_size,
+                stat.memory_size,
                 metadata_keys.empty() ? nullptr : metadata_keys.data(),
                 metadata_values.empty() ? nullptr : metadata_values.data(),
                 metadata_keys.size()),
@@ -849,7 +871,9 @@ AppendSourceDeltalogs(LoonTransactionHandle transaction,
         return;
     }
     if (delta_logs.delta_log_paths == nullptr ||
-        delta_logs.delta_log_num_entries == nullptr) {
+        delta_logs.delta_log_num_entries == nullptr ||
+        delta_logs.file_sizes == nullptr ||
+        delta_logs.memory_sizes == nullptr) {
         ThrowInfo(milvus::ErrorCode::UnexpectedError,
                   "{}",
                   std::string("manifest has malformed delta logs"));
@@ -869,7 +893,10 @@ AppendSourceDeltalogs(LoonTransactionHandle transaction,
             loon_transaction_add_delta_log(
                 transaction,
                 normalized_path.c_str(),
-                static_cast<int64_t>(delta_logs.delta_log_num_entries[i])),
+                static_cast<int64_t>(delta_logs.delta_log_num_entries[i]),
+                delta_logs.file_sizes[i],
+                delta_logs.memory_sizes[i],
+                delta_logs.properties ? &delta_logs.properties[i] : nullptr),
             "add milvus-table source deltalog " + normalized_path);
     }
 }

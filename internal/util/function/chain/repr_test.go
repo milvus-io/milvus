@@ -21,6 +21,7 @@ package chain
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -115,8 +116,8 @@ func (m *MockFunctionExpr) IsRunnable(stage string) bool {
 	return true
 }
 
-func (m *MockFunctionExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	return inputs, nil
+func (m *MockFunctionExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	return types.RequireColumns(m.name, inputs)
 }
 
 // MockBooleanFunctionExpr is a mock implementation that returns boolean type.
@@ -136,8 +137,8 @@ func (m *MockBooleanFunctionExpr) IsRunnable(stage string) bool {
 	return true
 }
 
-func (m *MockBooleanFunctionExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
-	return inputs, nil
+func (m *MockBooleanFunctionExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
+	return types.RequireColumns(m.name, inputs)
 }
 
 func init() {
@@ -335,6 +336,39 @@ func TestParseFuncChainProto_RoundDecimalFunction(t *testing.T) {
 	require.NotNil(t, chain)
 	assert.Len(t, chain.operators, 1)
 	assert.IsType(t, &MapOp{}, chain.operators[0])
+}
+
+func TestParseFuncChainProtoPyUDFRejectsMixedLiteralArgs(t *testing.T) {
+	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer pool.AssertSize(t, 0)
+
+	for _, tc := range []struct {
+		name    string
+		args    []*schemapb.FunctionChainExprArg
+		message string
+	}{
+		{"column and integer", []*schemapb.FunctionChainExprArg{columnArg("$score"), literalArg(intParam(1))}, "py_udf: literal expr arg[1] is not supported"},
+		{"double and column", []*schemapb.FunctionChainExprArg{literalArg(doubleParam(0.5)), columnArg("$score")}, "py_udf: literal expr arg[0] is not supported"},
+		{"column and string", []*schemapb.FunctionChainExprArg{columnArg("$score"), literalArg(stringParam("const"))}, "py_udf: literal expr arg[1] is not supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseFuncChainProto(&schemapb.FunctionChain{
+				Stage: schemapb.FunctionChainStage_FunctionChainStageL2Rerank,
+				Ops: []*schemapb.FunctionChainOp{{
+					Op:      types.OpTypeMap,
+					Outputs: []string{"$score"},
+					Expr: &schemapb.FunctionChainExpr{
+						Name:   chainexpr.PyUDFFuncName,
+						Args:   tc.args,
+						Params: map[string]*schemapb.FunctionParamValue{"resource_name": stringParam("rank_udf")},
+					},
+				}},
+			}, pool)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Equal(t, merr.InputError, merr.GetErrorType(err))
+			require.ErrorContains(t, err, tc.message)
+		})
+	}
 }
 
 func TestRoundDecimalRejectsInvalidArgsAtConstruction(t *testing.T) {
@@ -667,14 +701,175 @@ func TestFunctionFromReprWithContextPassesTypedConfigAndContext(t *testing.T) {
 
 func TestFunctionFromReprWithContextRejectsLiteralArgsByDefault(t *testing.T) {
 	_, err := FunctionFromReprWithContext(&FunctionRepr{
-		Name: chainexpr.NumCombineFuncName,
-		Args: []*schemapb.FunctionChainExprArg{
-			columnArg("score"),
-			literalArg(intParam(10)),
-		},
+		Name:   chainexpr.RoundDecimalFuncName,
+		Params: map[string]*schemapb.FunctionParamValue{"decimal": intParam(2)},
+		Args:   []*schemapb.FunctionChainExprArg{literalArg(intParam(10))},
 	}, types.FunctionBuildContext{})
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "num_combine: literal expr arg[1] is not supported")
+	require.ErrorContains(t, err, "round_decimal: literal expr arg[0] is not supported")
+}
+
+func TestNumCombineLiteralArgs(t *testing.T) {
+	repr := &FunctionRepr{
+		Name: chainexpr.NumCombineFuncName,
+		Args: []*schemapb.FunctionChainExprArg{columnArg("score"), literalArg(intParam(10)), literalArg(doubleParam(0.5))},
+	}
+	_, err := FunctionFromReprWithContext(repr, types.FunctionBuildContext{})
+	require.NoError(t, err)
+	for _, arg := range []*schemapb.FunctionChainExprArg{
+		{},
+		literalArg(nil),
+		literalArg(&schemapb.FunctionParamValue{}),
+		literalArg(stringParam("1")),
+		literalArg(boolParam(true)),
+		literalArg(doubleParam(math.NaN())),
+		literalArg(doubleParam(math.Inf(-1))),
+	} {
+		repr.Args[1] = arg
+		_, err := FunctionFromReprWithContext(repr, types.FunctionBuildContext{})
+		require.ErrorContains(t, err, "finite numeric literal")
+	}
+}
+
+func TestParseFuncChainProtoNumCombineMixedArgsAndClamp(t *testing.T) {
+	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer pool.AssertSize(t, 0)
+
+	pb := &schemapb.FunctionChain{
+		Stage: schemapb.FunctionChainStage_FunctionChainStageL2Rerank,
+		Ops: []*schemapb.FunctionChainOp{
+			{
+				Op:      types.OpTypeMap,
+				Outputs: []string{"mixed"},
+				Expr: &schemapb.FunctionChainExpr{
+					Name: chainexpr.NumCombineFuncName,
+					Args: []*schemapb.FunctionChainExprArg{
+						literalArg(intParam(2)),
+						columnArg(types.ScoreFieldName),
+						literalArg(doubleParam(10)),
+					},
+					Params: map[string]*schemapb.FunctionParamValue{
+						types.NumCombineParamMode:       stringParam(types.NumCombineModeWeightedAvg),
+						types.NumCombineParamWeights:    arrayParam(doubleParam(1), doubleParam(2), doubleParam(1)),
+						types.NumCombineParamNullPolicy: stringParam("skip"),
+						types.NumCombineParamMaxValue:   doubleParam(5),
+					},
+				},
+			},
+			{
+				Op:      types.OpTypeMap,
+				Outputs: []string{"first_skip"},
+				Expr: &schemapb.FunctionChainExpr{
+					Name: chainexpr.NumCombineFuncName,
+					Args: []*schemapb.FunctionChainExprArg{
+						columnArg(types.ScoreFieldName),
+						literalArg(doubleParam(7)),
+						columnArg(types.ScoreFieldName),
+					},
+					Params: map[string]*schemapb.FunctionParamValue{
+						types.NumCombineParamMode:       stringParam(types.NumCombineModeFirst),
+						types.NumCombineParamNullPolicy: stringParam("skip"),
+					},
+				},
+			},
+			{
+				Op:      types.OpTypeMap,
+				Outputs: []string{"first_zero"},
+				Expr: &schemapb.FunctionChainExpr{
+					Name: chainexpr.NumCombineFuncName,
+					Args: []*schemapb.FunctionChainExprArg{
+						columnArg(types.ScoreFieldName),
+						literalArg(doubleParam(7)),
+					},
+					Params: map[string]*schemapb.FunctionParamValue{
+						types.NumCombineParamMode:       stringParam(types.NumCombineModeFirst),
+						types.NumCombineParamNullPolicy: stringParam("as_zero"),
+					},
+				},
+			},
+			{
+				Op:      types.OpTypeMap,
+				Outputs: []string{"first_prop"},
+				Expr: &schemapb.FunctionChainExpr{
+					Name: chainexpr.NumCombineFuncName,
+					Args: []*schemapb.FunctionChainExprArg{
+						columnArg(types.ScoreFieldName),
+						literalArg(doubleParam(7)),
+					},
+					Params: map[string]*schemapb.FunctionParamValue{
+						types.NumCombineParamMode:       stringParam(types.NumCombineModeFirst),
+						types.NumCombineParamNullPolicy: stringParam("propagate"),
+					},
+				},
+			},
+			{
+				Op:      types.OpTypeMap,
+				Outputs: []string{"clamped"},
+				Expr: &schemapb.FunctionChainExpr{
+					Name: chainexpr.NumCombineFuncName,
+					Args: []*schemapb.FunctionChainExprArg{columnArg(types.ScoreFieldName)},
+					Params: map[string]*schemapb.FunctionParamValue{
+						types.NumCombineParamMinValue: doubleParam(0.5),
+						types.NumCombineParamMaxValue: doubleParam(3),
+					},
+				},
+			},
+		},
+	}
+
+	fc, err := ParseFuncChainProto(pb, pool)
+	require.NoError(t, err)
+
+	b0 := array.NewFloat32Builder(pool)
+	b0.AppendValues([]float32{-1, 4, 0}, []bool{true, true, false})
+	chunk0 := b0.NewArray()
+	b0.Release()
+	b1 := array.NewFloat32Builder(pool)
+	chunk1 := b1.NewArray()
+	b1.Release()
+	dfBuilder := NewDataFrameBuilder().SetChunkSizes([]int64{3, 0})
+	require.NoError(t, dfBuilder.AddColumnFromChunks(types.ScoreFieldName, []arrow.Array{chunk0, chunk1}))
+	df := dfBuilder.Build()
+	defer df.Release()
+
+	result, err := fc.ExecuteWithContext(context.Background(), df)
+	require.NoError(t, err)
+	defer result.Release()
+
+	// Multi-chunk shape including an empty chunk is preserved.
+	mixedCol := result.Column("mixed")
+	require.Len(t, mixedCol.Chunks(), 2)
+	require.Zero(t, mixedCol.Chunk(1).Len())
+	mixed := mixedCol.Chunk(0).(*array.Float32)
+	require.Equal(t, []float32{2.5, 5, 5}, mixed.Float32Values())
+
+	firstSkip := result.Column("first_skip").Chunk(0).(*array.Float32)
+	require.Equal(t, []float32{-1, 4, 7}, firstSkip.Float32Values())
+
+	firstZero := result.Column("first_zero").Chunk(0).(*array.Float32)
+	require.Equal(t, []float32{-1, 4, 0}, firstZero.Float32Values())
+
+	firstProp := result.Column("first_prop").Chunk(0).(*array.Float32)
+	require.Equal(t, []float32{-1, 4}, firstProp.Float32Values()[:2])
+	require.True(t, firstProp.IsNull(2))
+
+	clamped := result.Column("clamped").Chunk(0).(*array.Float32)
+	require.Equal(t, []float32{0.5, 3}, clamped.Float32Values()[:2])
+	require.True(t, clamped.IsNull(2))
+
+	// num_combine rejects all-literal arguments during expression construction.
+	_, err = ParseFuncChainProto(&schemapb.FunctionChain{
+		Stage: schemapb.FunctionChainStage_FunctionChainStageL2Rerank,
+		Ops: []*schemapb.FunctionChainOp{{
+			Op:      types.OpTypeMap,
+			Outputs: []string{"only_lit"},
+			Expr: &schemapb.FunctionChainExpr{
+				Name: chainexpr.NumCombineFuncName,
+				Args: []*schemapb.FunctionChainExprArg{literalArg(intParam(1)), literalArg(doubleParam(2))},
+			},
+		}},
+	}, pool)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "num_combine: at least one input column is required")
 }
 
 func TestFunctionFromReprWithContextErrors(t *testing.T) {
@@ -852,7 +1047,7 @@ func TestFunctionPreparationErrors(t *testing.T) {
 	require.Nil(t, repr.Prepared)
 }
 
-// builtinInputExpr exercises Map binding without preparation or registry metadata.
+// builtinInputExpr exercises Map and Filter binding without preparation or registry metadata.
 type builtinInputExpr struct{ types.FunctionExpr }
 
 func (*builtinInputExpr) InternalInputs() []string { return []string{types.ScoreFieldName} }
@@ -937,4 +1132,38 @@ func TestRerankModelEmptyQueriesPreservesMissingParameterCode(t *testing.T) {
 	require.Contains(t, status.Reason, "queries must not be empty")
 	require.Equal(t, "true", status.ExtraInfo[merr.InputErrorFlagKey])
 	require.False(t, status.Retriable)
+}
+
+func TestMapMixedArgsWithInternalInputsAndPruning(t *testing.T) {
+	pool := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	defer pool.AssertSize(t, 0)
+	df := buildPruningTestDataFrame(t, pool)
+	defer df.Release()
+	name := "test_map_mixed_builtin_binding"
+	types.MustRegisterFunction(name, types.FunctionDefinition{Factory: func(types.FunctionBuildContext, types.FunctionConfig) (types.FunctionExpr, error) {
+		fn, err := chainexpr.NewNumCombineExpr(chainexpr.ModeWeighted, []float64{1, 2, 3, 10})
+		return &builtinInputExpr{FunctionExpr: fn}, err
+	}})
+	mixed, err := NewMapOpFromRepr(&OperatorRepr{
+		Type: types.OpTypeMap, Inputs: []string{"keep", "keep"}, Outputs: []string{"tmp"},
+		Function: &FunctionRepr{Name: name, Args: []*schemapb.FunctionChainExprArg{columnArg("keep"), literalArg(intParam(5)), columnArg("keep")}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"keep", "keep", types.ScoreFieldName}, mixed.Inputs())
+	final, err := NewMapOpFromRepr(&OperatorRepr{
+		Type: types.OpTypeMap, Inputs: []string{"tmp"}, Outputs: []string{"result"},
+		Function: &FunctionRepr{Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{literalArg(doubleParam(0.5)), columnArg("tmp")}},
+	})
+	require.NoError(t, err)
+	fc := NewFuncChainWithAllocator(pool).SetStage(types.StageL2Rerank).Add(mixed).Add(final)
+	result, err := fc.ExecuteWithOptions(context.Background(), ExecuteOptions{
+		EnableColumnPruning: true, Downstream: DownstreamSpec{RequiredColumns: []string{"result"}},
+	}, df)
+	require.NoError(t, err)
+	defer result.Release()
+	// (keep + 2*5 + 3*keep + 10*score) * 0.5
+	require.Equal(t, []float32{7.5, 10, 12.5}, result.Column("result").Chunk(0).(*array.Float32).Float32Values())
+	for _, name := range []string{"keep", "drop", "tmp"} {
+		require.False(t, result.HasColumn(name))
+	}
 }

@@ -182,7 +182,7 @@ func TestFFISegmentWriterTextBuffersReleased(t *testing.T) {
 				assert.Zero(t, otherMemory.CurrentAlloc())
 				manifest, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{NewFiles: output})
 				require.NoError(t, err)
-				reader, err := NewFFISegmentReader(manifest, schema, []string{"100", "101", "102", "103", "104", "105"}, 4<<20, cfg, textColumns)
+				reader, err := NewFFISegmentReader(manifest, schema, []string{"100", "101", "102", "103", "104", "105"}, 4<<20, cfg, textColumns, nil)
 				require.NoError(t, err)
 				defer reader.Close()
 				// A new allocation prevents the expected values from retaining input.

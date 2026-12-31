@@ -19,7 +19,7 @@
 
 #include "common/FieldMeta.h"
 #include "common/QueryResult.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 
 namespace milvus::segcore {
 

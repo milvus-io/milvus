@@ -1,15 +1,12 @@
-# Summary L0 Materializer Design (Retained for QueryView)
+# Summary L0 Materializer Design
 
 - Feature DRI: @chyezh
 - Primary Approver: @czs007
 - Independent Approver: @weiliu1031
 - Design Review: 2026-07-29
 
-**Status:** Implemented and tested in `vchannel/l0materializer/window.go`, but
-not connected to the current RecoveryStorage runtime. This is the target
-materializer after QueryView replaces legacy channel-checkpoint recovery.
-The currently wired consumer is [WAL L0 Materializer](l0_materializer.md).
-The no-age-timer and L1-final-commit rules below apply to this retained implementation.
+RecoveryStorage runs one Summary-backed consumer per VChannel. See the
+[integration contract](l0_materializer.md) for publication and recovery.
 
 ## 1. Ownership
 
@@ -58,8 +55,8 @@ There is no pending Delete-entry list, recovery-loaded payload window, or
 read/materialization batch holds Delete payloads. Explicit completion requests
 add an ordered list of retained WAL handles until their boundaries are covered.
 Coalescing targets does not discard the individual handles. When several
-requests are blocked, schedule the largest request boundary within the current
-safe range; a later blocked request must not hold back an earlier ready one.
+requests are blocked, serve the first safe boundary. Adjacent boundaries
+may share a task when Summary proves there are no intervening Deletes.
 
 ## 3. ObserveMessage
 
@@ -67,9 +64,9 @@ Observation classifies each valid, ordered, routed WAL message:
 
 | Kind | Message | Window effect |
 |---|---|---|
-| DeleteEntry | Delete, or committed Txn containing Delete | Advance W to the outer message TimeTick. |
-| None | Insert, or nonempty committed Txn containing only Inserts | No change. |
-| BarrierEntry | Every other message, including empty or mixed non-Delete Txn | Advance W to the message TimeTick. |
+| DeleteEntry | Delete, delete-bearing Upsert, or committed Txn with either effect | Advance W to the outer message TimeTick. |
+| None | Insert, row-only Upsert, empty Txn or Txn containing only row writes | No change. |
+| BarrierEntry | Every other message, including mixed non-Delete Txn with non-row effects | Advance W to the message TimeTick. |
 
 Delete takes precedence inside a Txn. ObserveMessage performs no I/O, copies no
 payload, and retains no Delete or ordinary Barrier handle. It monotonically
@@ -78,14 +75,15 @@ relevant state changes. The owner separately calls `RequestFlush` with a
 retained message for explicit completion operations before dispatch returns.
 BarrierEntry is a classification, not an allocated queue entry or stored record.
 
-PChannel-level messages, including persisted TimeTicks and RecoveryBarrier,
-reach every affected VChannel. Non-persisted heartbeats remain filtered by
-RecoveryStorage. Messages belonging only to another VChannel do not advance W.
+RecoveryStorage fans out RecoveryBarrier and persisted MVCCBarrier to all
+affected VChannels. Ordinary persisted TimeTicks update PChannel progress
+without shard fanout. Empty transactions also skip VChannel dispatch.
+Non-persisted heartbeats do not enter persistence observation.
 
 Observation order is part of the integration contract:
 
 ```text
-Summary.ObserveMessage
+Summary.ObserveForRecovery
   -> install records and complete readable coverage in memory
 VChannel.ObserveMessage
   -> update VChannel / Segment state and L1 upper bound
@@ -120,7 +118,21 @@ An explicit API flush waits for its related L1 Segment flushes to complete,
 including output durability and final DataCoord commit, before L0 executes
 through its requested boundary. Merely enqueuing a flush or marking a Segment
 sealed is insufficient. All work still respects W and the VChannel-wide L.
-Completion notifications must wake eligible requests without another WAL message.
+The owner captures L with an increasing sequence under its mutex and publishes
+the pair after unlocking. The consumer ignores stale snapshots. Final commit
+can wake eligible work without further WAL traffic.
+
+### FlushBarrier isolation
+
+The scheduler admits work against W and L. Each attempt additionally clamps
+both its capacity probe and its read to the minimum active PChannel and
+VChannel fence. A cut is inclusive. Completing the prefix releases covered
+Flush handles so consuming ACK can release its fence. If the cut blocks all
+progress or makes a capacity probe inconclusive for the full target, the task
+returns `nodescheduler.ErrDelay` and retries without a release callback.
+The task drops its execution lock before submitting another bounded batch.
+Recovery-tail pressure promotes admitted tasks and queued explicit requests
+without creating new materialization requests.
 
 ## 5. Read And Materialize
 
@@ -287,7 +299,12 @@ Coordinator Ack until L0 completion. This is intentional.
 
 After restoring Summary and VChannel/Segment metadata:
 
-1. Set M from the durable VChannel materialization field and initialize W = M.
+1. Initialize M to the maximum of persisted M, collection creation and
+   `InitialCoverageFloor()`, then set W = M. The floor is the initial replay
+   boundary before the first chunk, or `Coverage.StartTimeTick - 1` once
+   coverage exists. A newer global checkpoint cannot replace this floor.
+   GC preserves the start of coverage and records retired Deletes separately.
+   A per-channel fast-forward beyond M remains an integrity error.
 2. Derive L from the restored Segment state before scheduling work.
 3. Replay WAL once from the global checkpoint using the same Observe path as
    live consumption; Delete/Barrier messages advance W monotonically.

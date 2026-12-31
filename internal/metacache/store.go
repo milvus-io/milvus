@@ -61,8 +61,8 @@ import (
 type CollectionInfo struct {
 	ID     int64
 	Schema *schemapb.CollectionSchema
-	// State is Created or Dropping. A Dropping collection stays visible
-	// until RootCoord removes it.
+	// State distinguishes live collections, both unavailable restore states
+	// and tombstones awaiting removal.
 	State etcdpb.CollectionState
 	// Partitions lists Created partitions only; DroppingPartitions lists
 	// the ones dropped but not yet removed.
@@ -74,6 +74,8 @@ type CollectionInfo struct {
 	// partition may share it with a Dropping one; the live one wins.
 	PartitionIDsByName map[string]int64
 	VChannelNames      []string
+	// LastTruncateTimeTicks holds the most recent completed local cut per shard.
+	LastTruncateTimeTicks map[string]uint64
 	// Properties holds the collection properties in RootCoord's order,
 	// as describe reports them.
 	Properties     []*commonpb.KeyValuePair
@@ -95,9 +97,23 @@ type DatabaseInfo struct {
 	Properties []*commonpb.KeyValuePair
 }
 
-// IsCreated reports whether the collection is live, i.e. not being dropped.
+// IsCreated reports whether the collection is publicly visible.
 func (c *CollectionInfo) IsCreated() bool {
 	return c != nil && c.State == etcdpb.CollectionState_CollectionCreated
+}
+
+func (c *CollectionInfo) IsRestoring() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoring
+}
+
+func (c *CollectionInfo) IsRestoreFailed() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoreFailed
+}
+
+// IsDropped is the GC predicate for an authoritative collection view.
+// An unpublished restore still owns its checkpoints and local data.
+func (c *CollectionInfo) IsDropped() bool {
+	return c == nil || c.State == etcdpb.CollectionState_CollectionDropping || c.State == etcdpb.CollectionState_CollectionDropped
 }
 
 // LivePartitionID returns the ID of the Created partition named name. It
@@ -372,6 +388,9 @@ func segFormatLabel(seg *datapb.SegmentInfo) string {
 	}
 	if len(formats) > 1 {
 		return segFormatMixed
+	}
+	if formats[0] == "" || formats[0] == storage.FormatUnknown {
+		return segFormatUnknown
 	}
 	return formats[0]
 }
@@ -891,6 +910,8 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 	vchannels := vchannelsOf(coll)
 	var prunable map[int64]struct{}
 	prunableLoaded := false
+	var preserveCollBinlogs bool
+	preserveLoaded := false
 	for j, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -906,7 +927,14 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 		if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
 			prunable, prunableLoaded = s.prunableFieldsOf(collectionID, coll), true
 		}
-		normalizeWith(segment, vchannels, prunable, false)
+		preserveBinlogs := true
+		if qualifiesForV3BinlogClear(segment) {
+			if !preserveLoaded {
+				preserveCollBinlogs, preserveLoaded = preserveCollectionV3Binlogs(coll), true
+			}
+			preserveBinlogs = preserveCollBinlogs
+		}
+		normalizeWith(segment, vchannels, prunable, preserveBinlogs, false)
 	}
 	return segments, nil
 }

@@ -20,7 +20,7 @@
 #include <string_view>
 
 #include "common/EasyAssert.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "nlohmann/json.hpp"
 #include "index/ParamUtils.h"
 

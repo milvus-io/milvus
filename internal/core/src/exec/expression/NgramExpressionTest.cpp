@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/Schema.h"
+#include "exec/expression/ExprBatchTestUtils.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
 #include "exec/expression/ConjunctExpr.h"
 #include "exec/expression/LikeConjunctExpr.h"
@@ -30,6 +31,7 @@
 #include "test_utils/GenExprProto.h"
 #include "exec/QueryContext.h"
 #include <algorithm>
+#include "common/TypesPlanPb.h"
 
 using namespace milvus;
 using namespace milvus::query;
@@ -317,6 +319,72 @@ TEST(NgramExpressionTest, NonPatternOperatorsUseTheirOrdinaryExpressionPaths) {
         // All should match
         for (size_t i = 0; i < nb; i++) {
             ASSERT_TRUE(final[i]) << "Expected true at index " << i;
+        }
+    }
+}
+
+// NOT LIKE must exclude missing, null and non-string JSON values but retain
+// nonmatching strings, even those too short to produce an n-gram.
+TEST(NgramExpressionTest, JsonLikePreservesStringValidityUnderNot) {
+    const std::vector<std::string> rows = {R"({"a":"hello"})",
+                                           R"({"a":"say hello"})",
+                                           R"({"a":"bye"})",
+                                           R"({"a":""})",
+                                           R"({"a":"x"})",
+                                           R"({})",
+                                           R"({"a":null})",
+                                           R"({"a":123})",
+                                           R"({"a":["hello"]})",
+                                           R"({"a":{"b":"hello"}})",
+                                           R"({"a":true})",
+                                           R"({"a":"unused"})"};
+    const uint8_t validity[] = {0xff, 0x07};  // Last row is field NULL.
+    auto schema = std::make_shared<Schema>();
+    const auto id = schema->AddDebugField("json", DataType::JSON, true);
+    auto field = test::expr_index::JsonField(rows, true, validity);
+    test::expr_index::RawFieldFiles files;
+    auto raw = CreateSealedSegment(schema);
+    auto indexed = CreateSealedSegment(schema);
+    raw->LoadFieldData(files.Prepare(id, {field}));
+    indexed->LoadFieldData(files.Prepare(id, {field}));
+    auto opened = test::expr_index::BuildIndex(id,
+                                               DataType::JSON,
+                                               index::NGRAM_INDEX_TYPE,
+                                               {field},
+                                               {{index::MIN_GRAM, 2},
+                                                {index::MAX_GRAM, 4},
+                                                {JSON_PATH, "/a"},
+                                                {JSON_CAST_TYPE, "VARCHAR"}});
+    test::expr_index::InstallIndex(
+        *indexed, id, DataType::JSON, std::move(opened));
+
+    // "h" is shorter than min_gram and exercises the raw fallback.
+    for (const auto& [op, literal] :
+         {std::pair{proto::plan::InnerMatch, "hello"},
+          std::pair{proto::plan::PrefixMatch, "hello"},
+          std::pair{proto::plan::InnerMatch, "h"}}) {
+        SCOPED_TRACE(literal);
+        proto::plan::GenericValue value;
+        value.set_string_val(literal);
+        auto like = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(id, DataType::JSON, {"a"}, true), op, value);
+        auto negated = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, like);
+        for (const auto& predicate :
+             std::vector<expr::TypedExprPtr>{like, negated}) {
+            auto reference =
+                test::EvalExprInBatches(predicate, raw.get(), rows.size());
+            auto actual =
+                test::EvalExprInBatches(predicate, indexed.get(), rows.size());
+            const BitsetTypeView expected(reference.result->GetRawData(),
+                                          rows.size());
+            const BitsetTypeView hits(actual.result->GetRawData(), rows.size());
+            const BitsetTypeView valid(actual.result->GetValidRawData(),
+                                       rows.size());
+            for (size_t i = 0; i < rows.size(); ++i) {
+                EXPECT_EQ(valid[i], i < 5) << i;
+                EXPECT_EQ(hits[i], expected[i]) << i;
+            }
         }
     }
 }

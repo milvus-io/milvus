@@ -65,14 +65,11 @@ func SampleExternalFieldSizes(
 		return nil, merr.WrapErrStorageMsg("manifest_path is empty for SampleExternalFieldSizes")
 	}
 
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+	cProperties, err := makeReadProperties(storageConfig, ExternalSpecContext{CollectionID: collectionID, Source: externalSource, Spec: externalSpec})
 	if err != nil {
-		return nil, merr.Wrap(err, "failed to create properties")
+		return nil, err
 	}
 	defer C.loon_properties_free(cProperties)
-	if err := injectExternalSpecProperties(cProperties, collectionID, externalSource, externalSpec); err != nil {
-		return nil, merr.Wrap(err, "inject extfs")
-	}
 
 	cManifestPath := C.CString(manifestPath)
 	defer C.free(unsafe.Pointer(cManifestPath))
@@ -228,14 +225,11 @@ func ValidateExternalStructFiles(
 		return merr.WrapErrStorageMsg("collection schema is empty for ValidateExternalStructFiles")
 	}
 
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+	cProperties, err := makeReadProperties(storageConfig, ExternalSpecContext{CollectionID: collectionID, Source: externalSource, Spec: externalSpec})
 	if err != nil {
-		return merr.Wrap(err, "failed to create properties")
+		return err
 	}
 	defer C.loon_properties_free(cProperties)
-	if err := injectExternalSpecProperties(cProperties, collectionID, externalSource, externalSpec); err != nil {
-		return merr.Wrap(err, "inject extfs")
-	}
 
 	validateOne := func(callCtx context.Context, fragment Fragment) error {
 		if err := callCtx.Err(); err != nil {

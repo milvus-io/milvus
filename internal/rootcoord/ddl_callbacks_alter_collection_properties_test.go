@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	imocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
@@ -42,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -310,6 +312,7 @@ func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
@@ -348,6 +351,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testin
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigNonRGNotFoundError(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
@@ -387,6 +391,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigNonRGNotFoundE
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_StopRetryOnResourceGroupNotFound(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
@@ -780,6 +785,115 @@ func assertExternalSpec(t *testing.T, ctx context.Context, core *Core, dbName st
 	require.Equal(t, expectedSpec, coll.ExternalSpec)
 }
 
+func TestDDLCallbacksAlterCollectionProperties_TTLMutualExclusionWithPKIndex(t *testing.T) {
+	ctx := context.Background()
+
+	setupCollection := func(t *testing.T, core *Core) (string, string) {
+		t.Helper()
+		dbName := "testDB" + funcutil.RandomString(8)
+		collName := "testColPKTTL" + funcutil.RandomString(8)
+		resp, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		schema := &schemapb.CollectionSchema{
+			Name: collName,
+			Fields: []*schemapb.FieldSchema{
+				{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+			},
+		}
+		schemaBytes, err := proto.Marshal(schema)
+		require.NoError(t, err)
+		resp, err = core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+			DbName:           dbName,
+			CollectionName:   collName,
+			Schema:           schemaBytes,
+			ConsistencyLevel: commonpb.ConsistencyLevel_Bounded,
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+		return dbName, collName
+	}
+
+	t.Run("live KV(unique=true) blocks ttl > 0 and ttl_field but allows ttl=0/-1 and delete", func(t *testing.T) {
+		for _, state := range []commonpb.IndexState{commonpb.IndexState_Finished, commonpb.IndexState_Failed} {
+			t.Run(state.String(), func(t *testing.T) {
+				core := initStreamingSystemAndCore(t)
+				dbName, collName := setupCollection(t, core)
+
+				mixc := imocks.NewMixCoord(t)
+				mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+					Status: merr.Success(),
+					IndexInfos: []*indexpb.IndexInfo{{
+						IndexName: "pk_idx",
+						State:     state,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: common.KVIndexType},
+							{Key: common.IndexUniqueKey, Value: "true"},
+						},
+					}},
+				}, nil).Maybe()
+				core.mixCoord = mixc
+
+				resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+					DbName:         dbName,
+					CollectionName: collName,
+					Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}},
+				})
+				require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+				resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+					DbName:         dbName,
+					CollectionName: collName,
+					Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}},
+				})
+				require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrParameterInvalid)
+
+				// Disabling TTL (0, -1) is allowed even when KV(unique=true) exists.
+				for _, disabled := range []string{"0", "-1"} {
+					resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+						DbName:         dbName,
+						CollectionName: collName,
+						Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: disabled}},
+					})
+					require.NoError(t, merr.CheckRPCCall(resp, err))
+				}
+			})
+		}
+	})
+
+	t.Run("non-unique KV or INVERTED index does not block enabling TTL", func(t *testing.T) {
+		core := initStreamingSystemAndCore(t)
+		dbName, collName := setupCollection(t, core)
+
+		mixc := imocks.NewMixCoord(t)
+		mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexInfos: []*indexpb.IndexInfo{
+				{
+					IndexName: "kv_non_unique",
+					IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: common.KVIndexType},
+						{Key: common.IndexUniqueKey, Value: "false"},
+					},
+				},
+				{
+					IndexName: "inverted_idx",
+					IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: "INVERTED"},
+					},
+				},
+			},
+		}, nil).Maybe()
+		core.mixCoord = mixc
+
+		resp, err := core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+			DbName:         dbName,
+			CollectionName: collName,
+			Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}},
+		})
+		require.NoError(t, merr.CheckRPCCall(resp, err))
+	})
+}
+
 // TestDDLCallbacksAlterCollectionProperties_AcceptExternalSourceSpec verifies
 // rootcoord accepts external_source/external_spec updates via AlterCollection.
 // User-facing rejection lives in the proxy layer (see issue #49335); rootcoord
@@ -1040,4 +1154,10 @@ func assertDynamicSchema(t *testing.T, ctx context.Context, core *Core, dbName s
 	}
 	require.True(t, coll.Fields[len(coll.Fields)-1].IsDynamic)
 	require.Equal(t, coll.Fields[len(coll.Fields)-1].DataType, schemapb.DataType_JSON)
+}
+
+func patchCreatedCollectionForDDL(t *testing.T) {
+	t.Helper()
+	patch := mockey.Mock((*mockrootcoord.IMetaTable).GetCollectionByID).Return(&model.Collection{}, nil).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 }

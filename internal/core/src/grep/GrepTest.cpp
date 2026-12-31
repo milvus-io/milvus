@@ -69,6 +69,20 @@ TEST(Grep, DetailsViewSerializesSelectedInputAndOwnsJSON) {
     ]})"));
 }
 
+TEST(Grep, OnlyMatchingCapsEachOccurrenceBeforeSerialization) {
+    MatchOptions options;
+    options.only_matching = true;
+    options.max_columns = 5;
+    auto session = Compile("errors?", options).CreateSession();
+    auto native = session.ExecuteBatch({"skip\nerror errors\n"}, Budget());
+    const GrepResult result{GrepDetailsView{native, 0}};
+    EXPECT_EQ(nlohmann::json::parse(result.Serialize([](uint64_t) {})),
+              nlohmann::json::parse(R"({"items":[
+        {"type":"match","text":"error","line_number":2,"absolute_offset":5,"starts":[0],"ends":[5]},
+        {"type":"match","text":"","line_number":2,"absolute_offset":11,"starts":[],"ends":[]}
+    ]})"));
+}
+
 TEST(Grep, CountAndExistenceUseTheUnifiedJSONInterface) {
     const GrepResult lines{GrepCount{3}};
     EXPECT_EQ(nlohmann::json::parse(lines.Serialize([](uint64_t) {})),

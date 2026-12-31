@@ -84,15 +84,19 @@ func (s *grepSegment) ScanGrep(ctx context.Context, input arrow.Record, req nati
 		pattern_kind: C.uint32_t(req.Spec.PatternKind()), case_mode: C.uint32_t(req.Spec.CaseMode()), boundary: C.uint32_t(req.Spec.Boundary()),
 		max_regex_bytes: C.uint64_t(c.MaxRegexBytes), max_dfa_cache_bytes: C.uint64_t(c.MaxDFACacheBytes),
 		max_result_bytes: C.uint64_t(e.MaxResultBytes),
+		max_columns:      C.uint64_t(req.Spec.MaxColumns()),
 		max_scan_rows:    C.int64_t(e.MaxScanRows),
 		before_context:   C.uint64_t(req.Spec.BeforeContext()), after_context: C.uint64_t(req.Spec.AfterContext()),
+	}
+	if req.Spec.OnlyMatching() {
+		options.only_matching = 1
 	}
 	if count, present := req.Spec.MaxCount(); present {
 		options.has_max_count = 1
 		options.max_count = C.uint64_t(count)
 	}
 	var patterns *C.uint8_t
-	// The request contains Go pointers, so pin both backing buffers throughout
+	// The request contains Go pointers, so pin all backing buffers throughout
 	// the synchronous native call. No native handle retains the request.
 	var pins runtime.Pinner
 	defer pins.Unpin()
@@ -104,6 +108,12 @@ func (s *grepSegment) ScanGrep(ctx context.Context, input arrow.Record, req nati
 	request := C.CGrepScanRequest{
 		options: options, patterns: patterns, pattern_bytes: C.uint64_t(len(blob)),
 		lengths: &lengths[0], pattern_count: C.uint32_t(patternCount),
+	}
+	jsonPointerBytes := []byte(req.JSONPointer)
+	if len(jsonPointerBytes) > 0 {
+		pins.Pin(&jsonPointerBytes[0])
+		request.json_pointer = (*C.uint8_t)(unsafe.Pointer(&jsonPointerBytes[0]))
+		request.json_pointer_bytes = C.uint64_t(len(jsonPointerBytes))
 	}
 	var inputSchema C.struct_ArrowSchema
 	var inputArray C.struct_ArrowArray
@@ -124,6 +134,7 @@ func (s *grepSegment) ScanGrep(ctx context.Context, input arrow.Record, req nati
 	runtime.KeepAlive(input)
 	runtime.KeepAlive(blob)
 	runtime.KeepAlive(lengths)
+	runtime.KeepAlive(jsonPointerBytes)
 	err := ConsumeCStatusIntoError(&status)
 	if err != nil {
 		return nil, merr.Wrap(err, "scan grep segment")

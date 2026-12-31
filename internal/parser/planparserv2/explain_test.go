@@ -891,27 +891,34 @@ func TestExplainPlan_OptionalChildren(t *testing.T) {
 	})
 }
 
-func TestExplainPlan_SummarizesRoaringBlob(t *testing.T) {
+func TestExplainPlan_SummarizesExactMembershipBlobs(t *testing.T) {
 	helper := newTestSchemaHelper(t)
-	tv, _ := roaringBytesTemplate(t, 1, 2, 3)
-	plan, err := CreateRetrievePlan(helper, "membership_match(Int64Field, {ids}, type=roaring)",
-		map[string]*schemapb.TemplateValue{"ids": tv})
-	require.NoError(t, err)
-	blob := plan.GetQuery().GetPredicates().GetRoaringFilterExpr().GetBitmapBlob()
-	require.NotEmpty(t, blob)
+	_, roaring := roaringBytesTemplate(t, 1, 2, 3)
+	for typeName, tc := range map[string]struct {
+		blob []byte
+		node string
+	}{
+		"roaring":   {roaring, "roaring_filter"},
+		"value_set": {int64Set(t, 1, 2, 3).Blob(), "value_set"},
+	} {
+		t.Run(typeName, func(t *testing.T) {
+			plan, err := CreateRetrievePlan(helper, "membership_match(Int64Field, {ids}, type="+typeName+")", idsTemplate(tc.blob))
+			require.NoError(t, err)
 
-	got, err := ExplainPlan(plan, helper, nil)
-	require.NoError(t, err)
-	require.NotNil(t, got.Predicates)
-	assert.Equal(t, NodeRoaringFilter, got.Predicates.Node)
-	assert.Equal(t, "Int64Field", got.Predicates.Field.Name)
-	require.NotNil(t, got.Predicates.Blob)
-	assert.Equal(t, len(blob), got.Predicates.Blob.Bytes)
-	assert.Equal(t, 0, got.UnknownNodeCount)
+			got, err := ExplainPlan(plan, helper, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got.Predicates)
+			assert.Equal(t, tc.node, got.Predicates.Node)
+			assert.Equal(t, "Int64Field", got.Predicates.Field.Name)
+			require.NotNil(t, got.Predicates.Blob)
+			assert.Equal(t, len(tc.blob), got.Predicates.Blob.Bytes)
+			assert.Equal(t, 0, got.UnknownNodeCount)
 
-	js, err := got.JSON()
-	require.NoError(t, err)
-	assert.NotContains(t, string(js), base64.StdEncoding.EncodeToString(blob))
+			js, err := got.JSON()
+			require.NoError(t, err)
+			assert.NotContains(t, string(js), base64.StdEncoding.EncodeToString(tc.blob))
+		})
+	}
 }
 
 // ValueExpr and ColumnExpr occur only as children (for example the parameters
@@ -1053,7 +1060,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 		JsonPath:             "/a/b",
 		JsonType:             schemapb.DataType_Float,
 		StrictCast:           true,
-		Hints:                "iterative_filter",
+		Hints:                "in_filter",
 	})
 	vs := got.VectorSearch
 	require.NotNil(t, vs)
@@ -1069,7 +1076,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 	assert.InDelta(t, 0.5, float64(*vs.Iterator.LastBound), 1e-6)
 	require.NotNil(t, vs.JSONPath)
 	assert.Equal(t, JSONPathExplanation{Path: "/a/b", Type: "Float", StrictCast: true}, *vs.JSONPath)
-	assert.Equal(t, "iterative_filter", vs.Hints)
+	assert.Equal(t, "in_filter", vs.Hints)
 
 	js, err := got.JSON()
 	require.NoError(t, err)
@@ -1080,7 +1087,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 	assert.Contains(t, text, "group_by: Int64Field group_size=3 strict=true max_group_size=9\n")
 	assert.Contains(t, string(js), `"max_group_size":9`)
 	assert.Contains(t, text, "iterator: batch_size=100 last_bound=0.5\n")
-	assert.Contains(t, text, "hints: iterative_filter\n")
+	assert.Contains(t, text, "hints: in_filter\n")
 
 	t.Run("legacy single group_by field", func(t *testing.T) {
 		got := explainSearch(t, helper, "", &planpb.QueryInfo{Topk: 10, GroupByFieldId: intID})

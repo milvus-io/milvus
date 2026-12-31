@@ -123,6 +123,7 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 		allocator.NewLocalAllocator(1000, 1<<20),
 		1024, 0, 0, nil, cfg, nil, nil, "", nil)
 	require.NoError(t, err)
+	w.collectFieldLogicalSizes = true
 
 	value := &Value{
 		PK:        NewVarCharPrimaryKey("0"),
@@ -156,6 +157,8 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	bfMemorySize, err := strconv.ParseInt(bfStat.Metadata["memory_size"], 10, 64)
 	require.NoError(t, err)
 	require.Positive(t, bfMemorySize)
+	assert.Equal(t, bfMemorySize, bfStat.FileSize)
+	assert.Equal(t, bfMemorySize, bfStat.MemorySize)
 	assert.True(t, strings.Contains(bfStat.Paths[0], "/_stats/bloom_filter.100/"))
 	assert.NotContains(t, bfStat.Paths[0], "stats_log")
 
@@ -163,6 +166,10 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	bm25Stat, ok := stats[bm25Key]
 	require.True(t, ok, "TEXT manifest writer must register BM25 stats under %q", bm25Key)
 	require.NotEmpty(t, bm25Stat.Paths)
+	bm25Bytes, err := packed.ReadFile(cfg, bm25Stat.Paths[0])
+	require.NoError(t, err)
+	assert.EqualValues(t, len(bm25Bytes), bm25Stat.FileSize)
+	assert.EqualValues(t, len(bm25Bytes), bm25Stat.MemorySize)
 	assert.True(t, strings.Contains(bm25Stat.Paths[0], "/_stats/bm25.102/"))
 	assert.NotContains(t, bm25Stat.Paths[0], "stats_log")
 
@@ -181,6 +188,7 @@ func TestPackedManifestRecordWriter_FailedCloseFieldLogicalSizes(t *testing.T) {
 			w, err := newPackedManifestRecordWriter(1, 2, 3, schema, nil, allocator.NewLocalAllocator(1, 1<<20),
 				1024, 0, 0, nil, cfg, nil, false, "parquet", nil)
 			require.NoError(t, err)
+			w.collectFieldLogicalSizes = true
 			require.NoError(t, w.Write(rec))
 			requireLogicalSize(t, w.writer.GetFieldLogicalSizes().Fields[102], 8, 0)
 			if stage == "write_stats" {
@@ -415,9 +423,7 @@ func TestPackedTextManifestRecordWriter_FillsV3ColumnGroupFormats(t *testing.T) 
 	assert.Equal(t, "vortex", gotColumnGroups[0].Format)
 	assert.Equal(t, "parquet", gotColumnGroups[1].Format)
 	assert.Equal(t, gotColumnGroups, w.columnGroups)
-	// TODO: restore to assert.Same(t, pluginContext, gotPluginContext) once the
-	// TEXT read chain supports decryption.
-	assert.Nil(t, gotPluginContext)
+	assert.Same(t, pluginContext, gotPluginContext)
 	assert.Same(t, pluginContext, w.storagePluginContext)
 }
 
@@ -554,7 +560,7 @@ func TestManifestRecordReader_ResolvesOutOfLineTextLob(t *testing.T) {
 				WithVersion(StorageV3), WithStorageConfig(config), WithResolveTextLob())
 		}},
 		{"explicit source LOB paths", func() (RecordReader, error) {
-			return NewTextDecodedManifestReader(manifest, schema, 1024, config, textConfig)
+			return NewTextDecodedManifestReader(manifest, schema, 1024, config, textConfig, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -575,7 +581,7 @@ func TestManifestRecordReader_ResolvesOutOfLineTextLob(t *testing.T) {
 	}
 }
 
-func TestManifestRecordReader_RejectsCMEKTextLob(t *testing.T) {
+func TestManifestRecordReader_ForwardsPluginContextToSegmentReader(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text},
@@ -585,6 +591,22 @@ func TestManifestRecordReader_RejectsCMEKTextLob(t *testing.T) {
 		CollectionId:     2,
 		EncryptionKey:    "key",
 	}
+
+	presentPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(map[int64]struct{}{100: {}, 101: {}}, nil).Build()
+	defer presentPatch.UnPatch()
+
+	var capturedPlugin *indexcgopb.StoragePluginContext
+	var capturedTextCols []packed.TextColumnConfig
+	openPatch := mockey.Mock(packed.NewFFISegmentReader).To(
+		func(_ string, _ *arrow.Schema, _ []string, _ int64, _ *indexpb.StorageConfig,
+			textColumns []packed.TextColumnConfig, gotPlugin *indexcgopb.StoragePluginContext,
+		) (*packed.FFISegmentReader, error) {
+			capturedTextCols = textColumns
+			capturedPlugin = gotPlugin
+			return nil, merr.ErrIoKeyNotFound
+		},
+	).Build()
+	defer openPatch.UnPatch()
 
 	reader, err := NewManifestRecordReader(
 		context.Background(),
@@ -596,6 +618,144 @@ func TestManifestRecordReader_RejectsCMEKTextLob(t *testing.T) {
 		WithResolveTextLob(),
 	)
 	require.Nil(t, reader)
-	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
-	require.Contains(t, err.Error(), "CMEK-protected StorageV3 import does not support TEXT/LOB fields")
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	assert.Same(t, pluginContext, capturedPlugin)
+	require.Len(t, capturedTextCols, 1)
+	assert.Equal(t, int64(101), capturedTextCols[0].FieldID)
+}
+
+func TestPackedTextManifestRecordWriter_PreservesRetryableError(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.TimeStampField, Name: "ts", DataType: schemapb.DataType_Int64},
+		{FieldID: common.RowIDField, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "doc", DataType: schemapb.DataType_Text},
+	}}
+	columnGroups := []storagecommon.ColumnGroup{
+		{GroupID: 0, Columns: []int{0, 1, 2}, Fields: []int64{common.TimeStampField, common.RowIDField, 101}},
+	}
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	transientErr := merr.WrapErrServiceUnavailable("kms timeout")
+	require.True(t, merr.IsRetryableErr(transientErr))
+
+	segPatch := mockey.Mock(packed.NewFFISegmentWriter).Return(nil, transientErr).Build()
+	defer segPatch.UnPatch()
+
+	w, err := NewPackedTextManifestRecordWriter(
+		1, 2, 3, schema,
+		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
+		allocator.NewLocalAllocator(1, 1<<20),
+		1024, 0, 0, columnGroups, cfg,
+		[]packed.TextColumnConfig{{FieldID: 101, LobBasePath: path.Join(cfg.RootPath, "lobs/101")}},
+		&indexcgopb.StoragePluginContext{EncryptionZoneId: 1, CollectionId: 1, EncryptionKey: "k"},
+		"", nil,
+	)
+	require.NoError(t, err)
+	err = w.initWriters(nil)
+	require.Error(t, err)
+	assert.True(t, merr.IsRetryableErr(err), "transient KMS error must stay retriable: %v", err)
+	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+
+	packedPatch := mockey.Mock(packed.NewFFIPackedWriter).Return(nil, transientErr).Build()
+	defer packedPatch.UnPatch()
+
+	pw, err := newPackedManifestRecordWriter(
+		1, 2, 3, schema,
+		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
+		allocator.NewLocalAllocator(1, 1<<20),
+		1024, 0, 0, columnGroups, cfg,
+		&indexcgopb.StoragePluginContext{EncryptionZoneId: 1, CollectionId: 1, EncryptionKey: "k"},
+		true, "", nil,
+	)
+	require.NoError(t, err)
+	err = pw.initWriters(nil)
+	require.Error(t, err)
+	assert.True(t, merr.IsRetryableErr(err), "transient KMS error must stay retriable: %v", err)
+	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+}
+
+func TestPackedTextManifestRecordWriter_WritePreservesTransientAndPermanentClassification(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.TimeStampField, Name: "ts", DataType: schemapb.DataType_Int64},
+		{FieldID: common.RowIDField, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "doc", DataType: schemapb.DataType_Text},
+	}}
+	columnGroups := []storagecommon.ColumnGroup{
+		{GroupID: 0, Columns: []int{0, 1, 2}, Fields: []int64{common.TimeStampField, common.RowIDField, 101}},
+	}
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+
+	buildRecord := func() Record {
+		tsBuilder := array.NewInt64Builder(memory.DefaultAllocator)
+		defer tsBuilder.Release()
+		tsBuilder.AppendValues([]int64{100}, nil)
+
+		pkBuilder := array.NewInt64Builder(memory.DefaultAllocator)
+		defer pkBuilder.Release()
+		pkBuilder.AppendValues([]int64{1}, nil)
+
+		docBuilder := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+		defer docBuilder.Release()
+		docBuilder.Append([]byte("lob-ref"))
+
+		return NewSimpleArrowRecord(
+			array.NewRecord(
+				arrow.NewSchema([]arrow.Field{
+					{Name: "ts", Type: arrow.PrimitiveTypes.Int64},
+					{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+					{Name: "doc", Type: arrow.BinaryTypes.Binary},
+				}, nil),
+				[]arrow.Array{tsBuilder.NewArray(), pkBuilder.NewArray(), docBuilder.NewArray()},
+				1,
+			),
+			map[FieldID]int{common.TimeStampField: 0, common.RowIDField: 1, 101: 2},
+		)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		writeErr      error
+		wantSentinel  error
+		wantRetryable bool
+	}{
+		{
+			name:          "transient_kms_error_during_rewrite",
+			writeErr:      merr.WrapErrServiceUnavailableErr(packed.ErrLoonTransient, "write segment batch failed with transient error"),
+			wantSentinel:  packed.ErrLoonTransient,
+			wantRetryable: true,
+		},
+		{
+			name:          "permanent_kms_error_during_rewrite",
+			writeErr:      merr.WrapErrStorage(packed.ErrLoonPermanent, "write segment batch failed"),
+			wantSentinel:  packed.ErrLoonPermanent,
+			wantRetryable: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := buildRecord()
+			defer rec.Release()
+
+			newPatch := mockey.Mock(packed.NewFFISegmentWriter).Return(&packed.FFISegmentWriter{}, nil).Build()
+			defer newPatch.UnPatch()
+			writePatch := mockey.Mock((*packed.FFISegmentWriter).Write).Return(tc.writeErr).Build()
+			defer writePatch.UnPatch()
+
+			w, err := NewPackedTextManifestRecordWriter(
+				1, 2, 3, schema,
+				ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
+				allocator.NewLocalAllocator(1, 1<<20),
+				1024, 0, 0, columnGroups, cfg,
+				[]packed.TextColumnConfig{{FieldID: 101, LobBasePath: path.Join(cfg.RootPath, "lobs/101"), RewriteMode: true}},
+				&indexcgopb.StoragePluginContext{EncryptionZoneId: 1, CollectionId: 1, EncryptionKey: "k"},
+				"", nil,
+			)
+			require.NoError(t, err)
+
+			err = w.Write(rec)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.wantSentinel)
+			assert.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			wireErr := merr.Error(merr.Status(err))
+			assert.Equal(t, tc.wantRetryable, merr.IsRetryableErr(wireErr), "wire projection mismatch: %v", wireErr)
+		})
+	}
 }

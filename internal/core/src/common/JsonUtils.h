@@ -11,11 +11,18 @@
 
 #pragma once
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "simdjson/dom/element.h"
 
 namespace milvus {
+
+// Validate RFC 6901 JSON Pointer syntax: empty selects the whole document;
+// nonempty pointers require a leading '/', no embedded NUL, and only ~0/~1
+// escapes (preserving empty-key segments such as "/" and "/a/").
+bool
+IsValidJsonPointer(std::string_view pointer);
 
 // Parse a JSON Pointer into unescaped path segments
 std::vector<std::string>

@@ -879,10 +879,8 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		// stats footprint from the writer's tracked counter. V3 writers
 		// leave statsLog/bm25StatsLogs nil because stats live in the
 		// manifest — the counter is the only correct source.
-		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer, writtenRows),
+		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer),
 	}
-
-	inheritSingleSourceText(resultSegment, segment, readRows, existingFields, t.plan.GetSchema(), t.lobContext)
 
 	// The text reader resolves out-of-line values through the output manifest.
 	// Attach reused LOB files before opening that reader.
@@ -891,7 +889,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	}
 
 	if writtenRows > 0 {
-		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID())
+		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID(), alloc)
 		if err := indexes.finish(t.ctx, resultSegment, nil); err != nil {
 			return nil, err
 		}
@@ -1117,10 +1115,6 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 	if err != nil {
 		return nil, err
 	}
-	if err := writer.SetFieldLogicalSizeSchema(t.plan.GetSchema()); err != nil {
-		writer.Abort()
-		return nil, err
-	}
 	mlog.Info(t.ctx, "schema bump partial manifest writer created",
 		mlog.String("baseManifest", segment.GetManifest()),
 		mlog.Int("schemaFieldCount", len(schema.GetFields())),
@@ -1168,6 +1162,7 @@ func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int6
 		FieldID: fieldID,
 		Binlogs: []*datapb.Binlog{{
 			LogPath:    absStatsPath,
+			LogSize:    int64(len(bytes)),
 			MemorySize: memorySize,
 		}},
 	}))
@@ -1439,7 +1434,6 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		fieldNullCountByField,
 		fieldValidElementsByField,
 		writerResult.statsBlobSize,
-		writerFieldLogicalSizes(writerResult.writer, totalRows),
 	)
 	// InsertLogs uses a single synthetic binlog per group. The closed writer
 	// also describes each physical file, including files created by rollover.
@@ -1455,15 +1449,14 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		State:  datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{
 			{
-				SegmentID:                 segmentID,
-				NumOfRows:                 totalRows,
-				InsertLogs:                newInsertLogs,
-				Channel:                   segment.GetInsertChannel(),
-				StorageVersion:            writerResult.storageVersion,
-				Manifest:                  manifestPath,
-				ManifestDelta:             manifestDelta,
-				BaseManifest:              segment.GetManifest(),
-				FieldLogicalSizeUpdateIds: materializationLogicalFieldIDs(t.plan.GetSchema(), outputFieldIDs),
+				SegmentID:      segmentID,
+				NumOfRows:      totalRows,
+				InsertLogs:     newInsertLogs,
+				Channel:        segment.GetInsertChannel(),
+				StorageVersion: writerResult.storageVersion,
+				Manifest:       manifestPath,
+				ManifestDelta:  manifestDelta,
+				BaseManifest:   segment.GetManifest(),
 				// In-place materialization ships an INCREMENT, not an absolute
 				// footprint: DataCoord adds it onto the segment's existing
 				// Stats. Field2StatslogPaths and Deltalogs are deliberately

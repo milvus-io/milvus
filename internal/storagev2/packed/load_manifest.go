@@ -22,6 +22,8 @@ import "C"
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"sync"
 	"unsafe"
 
@@ -30,6 +32,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+const columnGroupFileSizeProperty = "file_size"
 
 // LoadManifest owns the manifest and its Go projections for a physical load.
 // It is shared only by operations using one segment's primary storage.
@@ -120,6 +124,80 @@ func (m *LoadManifest) FieldUncompressedSizes(schema *schemapb.CollectionSchema,
 		return nil, false
 	}
 	return fieldUncompressedSizes(schema, groups, lobEntries, numRows)
+}
+
+// PhysicalFileSize returns the deduplicated on-disk byte size of the manifest's
+// column-group data files ("file_size" property) and external LOB files
+// (file_size_bytes). It reads only the already-open native manifest without
+// issuing object-storage I/O.
+func (m *LoadManifest) PhysicalFileSize() int64 {
+	if m == nil || m.native == nil {
+		return 0
+	}
+	seen := make(map[string]int64)
+	var total int64
+	if m.native.column_groups.num_of_column_groups > 0 && m.native.column_groups.column_group_array != nil {
+		cgArray := unsafe.Slice(m.native.column_groups.column_group_array, int(m.native.column_groups.num_of_column_groups))
+		for i := range cgArray {
+			cg := &cgArray[i]
+			if cg.num_of_files == 0 || cg.files == nil {
+				continue
+			}
+			fileArray := unsafe.Slice(cg.files, int(cg.num_of_files))
+			for j := range fileArray {
+				file := &fileArray[j]
+				raw := columnGroupFileProperty(file, columnGroupFileSizeProperty)
+				if raw == "" {
+					continue
+				}
+				size, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil || size <= 0 {
+					continue
+				}
+				var filePath string
+				if file.path != nil {
+					filePath = C.GoString(file.path)
+				}
+				if filePath == "" {
+					total = addSaturatedInt64(total, size)
+					continue
+				}
+				// Multiple slices can reference the same physical file; match
+				// segcore's per-path max accounting to avoid double counting.
+				if prev, ok := seen[filePath]; !ok || size > prev {
+					seen[filePath] = size
+				}
+			}
+		}
+	}
+	if lobEntries, ok := lobFileSizeEntriesFromC(&m.native.lob_files); ok {
+		for _, entry := range lobEntries {
+			if entry.FileSizeBytes <= 0 {
+				continue
+			}
+			if entry.Path == "" {
+				total = addSaturatedInt64(total, entry.FileSizeBytes)
+				continue
+			}
+			if prev, exists := seen[entry.Path]; !exists || entry.FileSizeBytes > prev {
+				seen[entry.Path] = entry.FileSizeBytes
+			}
+		}
+	}
+	for _, size := range seen {
+		total = addSaturatedInt64(total, size)
+	}
+	return total
+}
+
+func addSaturatedInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 func lobFileSizeEntriesFromC(cLobFiles *C.LoonLobFiles) ([]lobFileSizeEntry, bool) {

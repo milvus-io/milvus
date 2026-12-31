@@ -712,6 +712,10 @@ func WrapErrCollectionPartialUpdateConflictErr(err error, format string, args ..
 	return wrapInner(ErrCollectionPartialUpdateConflict, formatMsg(format, args...), err)
 }
 
+func WrapErrDuplicatePrimaryKeyMsg(format string, args ...any) error {
+	return wrapMsg(ErrDuplicatePrimaryKey, format, args...)
+}
+
 func WrapErrAliasNotFound(db any, alias any, msg ...string) error {
 	err := wrapFields(ErrAliasNotFound,
 		value("database", db),

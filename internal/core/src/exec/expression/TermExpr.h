@@ -23,6 +23,7 @@
 
 #include "common/EasyAssert.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
 #include "common/Vector.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/Element.h"
@@ -92,6 +93,13 @@ class PhyTermFilterExpr : public SegmentExpr {
         EnsureExecPathDetermined();
         return expr_->column_.element_level_ &&
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
+    }
+
+    bool
+    ConsumesBitmapInput() const override {
+        return ScalarDispatchConsumesBitmapInput(
+            expr_->column_.element_level_ ? expr_->column_.element_type_
+                                          : expr_->column_.data_type_);
     }
 
     std::optional<ExprIndexRequirement>

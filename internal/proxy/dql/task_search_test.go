@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
@@ -115,7 +117,7 @@ func TestAppendFinalSearchChunkPreservesOrderAndAppliesOffset(t *testing.T) {
 	}
 
 	for _, chunk := range chunks {
-		_, err := appendFinalSearchChunk(output, chunk, seenPerQuery, 1, 2, newSearchScoreInfo(metric.L2, false), false)
+		_, err := appendFinalSearchChunk(output, chunk, seenPerQuery, 1, 2, 2, newSearchScoreInfo(metric.L2, false), false, 0, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 		require.NoError(t, err)
 	}
 
@@ -148,7 +150,7 @@ func TestAppendFinalSearchChunkRejectsMalformedShape(t *testing.T) {
 			case "hit_count":
 				chunk.Topks[0] = 2
 			}
-			_, err := appendFinalSearchChunk(output, chunk, seen, 0, 1, newSearchScoreInfo(metric.IP, false), false)
+			_, err := appendFinalSearchChunk(output, chunk, seen, 0, 1, 1, newSearchScoreInfo(metric.IP, false), false, 0, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 			require.ErrorIs(t, err, merr.ErrServiceInternal)
 			require.Empty(t, output.GetScores())
 		})
@@ -200,6 +202,29 @@ func TestSearchHitStreamChecksLaterChunks(t *testing.T) {
 	}
 }
 
+func TestSearchStreamInitialCapacityAcrossNQ(t *testing.T) {
+	request := &internalpb.SearchRequest{Nq: 2, Topk: 4000}
+	chunk := newFinalSearchChunk([]int64{7}, []float32{1}, "v1")
+	chunk.ResultData.NumQueries, chunk.ResultData.Topks = 2, []int64{0, 1}
+	chunk.ResultData.FieldsData = newFinalQueryChunk([]int64{7}, 1).FieldsData
+	chunk.ResultData.GroupByFieldValues = newFinalQueryChunk([]int64{3}, 1).FieldsData
+	chunk.ResultData.ElementIndices = &schemapb.LongArray{Data: []int64{9}}
+	for _, tc := range []struct {
+		factor float64
+		want   int
+	}{{1, 8000}, {0.5, 4000}, {0.1, 800}} {
+		stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{chunk}}
+		result, _, err := (&SearchTask{preAllocFactor: tc.factor}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
+		require.NoError(t, err)
+		data := result.Results
+		require.Equal(t, []int64{7}, data.GetIds().GetIntId().GetData())
+		require.Equal(t, tc.want, cap(data.Scores))
+		require.Equal(t, tc.want, cap(data.FieldsData[0].GetScalars().GetLongData().Data))
+		require.Equal(t, tc.want, cap(data.GroupByFieldValues[0].GetScalars().GetLongData().Data))
+		require.Equal(t, tc.want, cap(data.GetElementIndices().Data))
+	}
+}
+
 func TestConsumeResultStreamStopsAtLastVectorWindow(t *testing.T) {
 	request := &internalpb.SearchRequest{Nq: 2, Topk: 3, Offset: 1}
 	first := newFinalSearchChunk([]int64{10, 11, 20}, []float32{9, 8, 7}, "v1")
@@ -213,6 +238,92 @@ func TestConsumeResultStreamStopsAtLastVectorWindow(t *testing.T) {
 	require.Equal(t, []int64{1, 2}, result.Results.Topks)
 	require.Equal(t, []int64{11, 21, 22}, result.Results.Ids.GetIntId().GetData())
 	require.Len(t, stream.chunks, 1, "Proxy must not pull again to fill the exhausted first vector")
+}
+
+func TestSearchStreamGrowsForAcceptedHits(t *testing.T) {
+	makeChunk := func(ids []int64, topks []int64) *internalpb.SearchResults {
+		vectors := make([]float32, 0, 2*len(ids))
+		for _, id := range ids {
+			vectors = append(vectors, float32(id), -float32(id))
+		}
+		chunk := newFinalSearchChunk(ids, make([]float32, len(ids)), "v1")
+		chunk.ResultData.NumQueries, chunk.ResultData.Topks = 2, topks
+		chunk.ResultData.FieldsData = []*schemapb.FieldData{testFloatVectorFieldData("v", vectors, 2)}
+		return chunk
+	}
+	first := makeChunk([]int64{1, 2, 3, 4, 5, 6, 7}, []int64{5, 2})
+	last := makeChunk([]int64{8}, []int64{0, 1})
+	for _, hybrid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("groupedHybrid=%t", hybrid), func(t *testing.T) {
+			req := &internalpb.SearchRequest{Nq: 2, Topk: 3, Offset: 1}
+			task := &SearchTask{SearchRequest: &internalpb.SearchRequest{IsAdvanced: hybrid}}
+			stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{first}}
+			wantIDs, wantTopks, wantCap := []int64{2, 3, 7}, []int64{2, 1}, 3
+			if hybrid {
+				req.GroupByFieldId = 101
+				stream.chunks = append(stream.chunks, last)
+				wantIDs, wantTopks, wantCap = []int64{1, 2, 3, 4, 5, 6, 7, 8}, []int64{5, 3}, 14
+			}
+			result, _, err := task.consumeSearchResultStream(stream, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
+			require.NoError(t, err)
+			require.Equal(t, wantIDs, result.Results.Ids.GetIntId().Data)
+			require.Equal(t, wantTopks, result.Results.Topks)
+			var want []float32
+			for _, id := range wantIDs {
+				want = append(want, float32(id), -float32(id))
+			}
+			got := result.Results.FieldsData[0].GetVectors().GetFloatVector().Data
+			require.Equal(t, want, got)
+			require.Equal(t, wantCap*2, cap(got))
+		})
+	}
+}
+
+func BenchmarkConsumeSearchResultStreamFloatVector(b *testing.B) {
+	const nq, topK, dim, chunkRows = 8, 2048, 1536, 42
+	req := &internalpb.SearchRequest{Nq: nq, Topk: topK}
+	for _, hits := range []int{1, topK} {
+		ids := make([]int64, nq*hits)
+		vectors := make([]float32, len(ids)*dim)
+		for i := range ids {
+			ids[i] = int64(i)
+		}
+		for i := range vectors {
+			vectors[i] = float32(i % 8191)
+		}
+		var chunks []*internalpb.SearchResults
+		for start := 0; start < len(ids); start += chunkRows {
+			end := min(start+chunkRows, len(ids))
+			chunk := newFinalSearchChunk(ids[start:end], make([]float32, end-start), "v1")
+			chunk.ResultData.NumQueries, chunk.ResultData.Topks = nq, make([]int64, nq)
+			for row := start; row < end; row++ {
+				chunk.ResultData.Topks[row/hits]++
+			}
+			chunk.ResultData.FieldsData = []*schemapb.FieldData{testFloatVectorFieldData("v", vectors[start*dim:end*dim], dim)}
+			chunks = append(chunks, chunk)
+		}
+		for _, factor := range []float64{0, 0.0625, 0.1, 0.5, 1} {
+			b.Run(fmt.Sprintf("hitsPerQuery=%d/factor=%g", hits, factor), func(b *testing.B) {
+				task := &SearchTask{SearchRequest: req, preAllocFactor: factor}
+				var result *milvuspb.SearchResults
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					var err error
+					result, _, err = task.consumeSearchResultStream(&searchTaskReduceStream{chunks: chunks}, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				require.True(b, slices.Equal(ids, result.Results.Ids.GetIntId().Data))
+				require.True(b, slices.Equal(vectors, result.Results.FieldsData[0].GetVectors().GetFloatVector().Data))
+				for _, count := range result.Results.Topks {
+					require.EqualValues(b, hits, count)
+				}
+			})
+		}
+	}
 }
 
 func TestConsumeResultStreamPreservesOrderByCandidateWindow(t *testing.T) {
@@ -1446,10 +1557,10 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		assert.NotNil(t, st.rerankMeta)
 		assert.Equal(t, false, st.GetIsAdvanced())
 
-		// Verify EntityTtlPhysicalTime is set (issue #47413)
+		// Verify EntityTtlPhysicalTime is set from BeginTs (issue #47413)
 		assert.NotZero(t, st.GetEntityTtlPhysicalTime(),
-			"EntityTtlPhysicalTime should be set from GuaranteeTimestamp")
-		expectedPhysicalMs, _ := tsoutil.ParseHybridTs(st.GetGuaranteeTimestamp())
+			"EntityTtlPhysicalTime should be set from BeginTs")
+		expectedPhysicalMs, _ := tsoutil.ParseHybridTs(st.BeginTs())
 		assert.Equal(t, uint64(expectedPhysicalMs*1000), st.GetEntityTtlPhysicalTime(),
 			"EntityTtlPhysicalTime should equal physical time in microseconds")
 	})
@@ -5121,6 +5232,76 @@ func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolat
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestMvEnabledWithIsolationRejectsIterativeFilterHint() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	schemaInfo := mustNewSchemaInfo(schema)
+	s.collectionInfo.Schema = schemaInfo
+	s.collectionInfo.PartitionKeyIsolation = true
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	wasEnabled := featureusage.Enabled()
+	s.T().Cleanup(func() { featureusage.SetEnabled(wasEnabled) })
+	featureusage.SetEnabled(true)
+
+	setParam := func(params []*commonpb.KeyValuePair, key, val string) []*commonpb.KeyValuePair {
+		for _, kv := range params {
+			if kv.GetKey() == key {
+				kv.Value = val
+				return params
+			}
+		}
+		return append(params, &commonpb.KeyValuePair{Key: key, Value: val})
+	}
+
+	dsl := testVarCharField + " == \"a\""
+	for _, topLevel := range []bool{true, false} {
+		// Plain search on isolated MV collection
+		plainTask := s.getSearchTask()
+		plainTask.enableMaterializedView = true
+		plainTask.SetCountFeatures(true)
+		plainTask.request.Dsl = dsl
+		if topLevel {
+			plainTask.request.SearchParams = setParam(plainTask.request.SearchParams, common.HintsKey, "iterative_filter")
+		} else {
+			plainTask.request.SearchParams = setParam(plainTask.request.SearchParams, ParamsKey, `{"nprobe": 10, "hints": "iterative_filter"}`)
+		}
+		before := counterSnapshot()
+		err := plainTask.PreExecute(s.ctx)
+		s.ErrorContains(err, "hints: iterative_filter not supported")
+		s.Equal(int64(1), counterSnapshot()["hints=_other"]-before["hints=_other"])
+
+		// Hybrid search sub-request on isolated MV collection
+		hybridTask := s.getHybridSearchTask(dsl)
+		hybridTask.enableMaterializedView = true
+		hybridTask.SetCountFeatures(true)
+		if topLevel {
+			hybridTask.request.SubReqs[0].SearchParams = setParam(hybridTask.request.SubReqs[0].SearchParams, common.HintsKey, "iterative_filter")
+		} else {
+			hybridTask.request.SubReqs[0].SearchParams = setParam(hybridTask.request.SubReqs[0].SearchParams, ParamsKey, `{"nprobe": 10, "hints": "iterative_filter"}`)
+		}
+		before = counterSnapshot()
+		err = hybridTask.PreExecute(s.ctx)
+		s.ErrorContains(err, "hints: iterative_filter not supported")
+		s.Equal(int64(1), counterSnapshot()["hints=_other"]-before["hints=_other"])
+
+		// Supported in_filter hint (top-level and JSON-nested) increments hints=in_filter
+		plainInFilter := s.getSearchTask()
+		plainInFilter.enableMaterializedView = true
+		plainInFilter.SetCountFeatures(true)
+		plainInFilter.request.Dsl = dsl
+		if topLevel {
+			plainInFilter.request.SearchParams = setParam(plainInFilter.request.SearchParams, common.HintsKey, "in_filter")
+		} else {
+			plainInFilter.request.SearchParams = setParam(plainInFilter.request.SearchParams, ParamsKey, `{"nprobe": 10, "hints": "in_filter"}`)
+		}
+		before = counterSnapshot()
+		s.NoError(plainInFilter.PreExecute(s.ctx))
+		s.Equal(int64(1), counterSnapshot()["hints=in_filter"]-before["hints=in_filter"])
+		s.Equal(int64(0), counterSnapshot()["hints=_other"]-before["hints=_other"])
+	}
+}
+
 func TestMaterializedView(t *testing.T) {
 	suite.Run(t, new(MaterializedViewTestSuite))
 }
@@ -5576,7 +5757,11 @@ func TestSearchTask_FunctionChainRerankMeta(t *testing.T) {
 				if enable {
 					children := make([]searchreducestream.ReduceStream, 0, len(inputs))
 					for _, input := range inputs {
-						chunks, err := searchreducestream.SplitSearchResult(input, 1)
+						var chunks []*internalpb.SearchResults
+						err := searchreducestream.SplitSearchResult(input, 1, func(chunk *internalpb.SearchResults) error {
+							chunks = append(chunks, chunk)
+							return nil
+						})
 						require.NoError(t, err)
 						children = append(children, &searchTaskReduceStream{chunks: chunks})
 					}
@@ -6120,7 +6305,11 @@ func TestSearchTask_HybridSubSearchFunctionChains(t *testing.T) {
 				request.GetNq(), request.GetTopk(), request.GetMetricType(), schemapb.DataType_Int64, request.GetOffset(), false)
 			require.NoError(t, err)
 			expected = append(expected, result)
-			chunks, err := searchreducestream.SplitSearchResult(input, 1)
+			var chunks []*internalpb.SearchResults
+			err = searchreducestream.SplitSearchResult(input, 1, func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			stream, err := searchreducestream.NewReduceStream(request, []searchreducestream.ReduceStream{&searchTaskReduceStream{chunks: chunks}}, 1)
 			require.NoError(t, err)
@@ -8493,4 +8682,143 @@ func TestSearchTask_OrderBySkipsOutputFieldsInFirstSearch(t *testing.T) {
 		require.False(t, task.pipelineDef.hasRequery())
 		require.Subset(t, planOf(task).GetOutputFieldIds(), []int64{pkFieldID, tsFieldID})
 	})
+}
+func TestSearchTaskPreExecuteEntityTtlPhysicalTime(t *testing.T) {
+	const (
+		collectionID   = int64(100)
+		partitionID    = int64(200)
+		collectionName = "test_search_entity_ttl"
+	)
+	beginTime := time.Unix(1_700_000_000, 0)
+	beginTS := tsoutil.ComposeTSByTime(beginTime)
+	olderUpdateTime := beginTime.Add(-10 * time.Minute)
+	olderUpdateTS := tsoutil.ComposeTSByTime(olderUpdateTime)
+	newerUpdateTime := beginTime.Add(5 * time.Second)
+	newerUpdateTS := tsoutil.ComposeTSByTime(newerUpdateTime)
+	sessionTime := beginTime.Add(-5 * time.Minute)
+	sessionTS := tsoutil.ComposeTSByTime(sessionTime)
+	iterSnapshotTime := beginTime.Add(-2 * time.Minute)
+	iterSnapshotTS := tsoutil.ComposeTSByTime(iterSnapshotTime)
+	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+	boundedTS := tsoutil.ComposeTSByTime(beginTime.Add(-gracefulTime))
+	collectionTTL := time.Hour
+
+	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, collectionName))
+	info := &collectionInfo{
+		CollID:        collectionID,
+		Schema:        schema,
+		CollectionTTL: uint64(collectionTTL),
+	}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, collectionID, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionSchema, schema, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]UniqueID{
+		paramtable.Get().CommonCfg.DefaultPartitionName.GetValue(): partitionID,
+	}, nil)
+
+	for _, tc := range []struct {
+		name          string
+		level         commonpb.ConsistencyLevel
+		updateTS      uint64
+		reqGuarantee  uint64
+		isIterator    bool
+		wantGuarantee uint64
+		wantMvcc      uint64
+		wantTTLTime   time.Time
+	}{
+		{
+			name:          "strong",
+			level:         commonpb.ConsistencyLevel_Strong,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: beginTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "strong_newer_schema",
+			level:         commonpb.ConsistencyLevel_Strong,
+			updateTS:      newerUpdateTS,
+			wantGuarantee: newerUpdateTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "bounded",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: boundedTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "session",
+			level:         commonpb.ConsistencyLevel_Session,
+			updateTS:      olderUpdateTS,
+			reqGuarantee:  sessionTS,
+			wantGuarantee: sessionTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "eventually",
+			level:         commonpb.ConsistencyLevel_Eventually,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: olderUpdateTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "eventually_zero_update_ts",
+			level:         commonpb.ConsistencyLevel_Eventually,
+			updateTS:      0,
+			wantGuarantee: 1,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "iterator_first_page",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			isIterator:    true,
+			wantGuarantee: beginTS,
+			wantMvcc:      beginTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "iterator_subsequent_page",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			reqGuarantee:  iterSnapshotTS,
+			isIterator:    true,
+			wantGuarantee: iterSnapshotTS,
+			wantMvcc:      iterSnapshotTS,
+			wantTTLTime:   iterSnapshotTime,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info.UpdateTimestamp = tc.updateTS
+			ctx := context.Background()
+			searchParams := getValidSearchParams()
+			if tc.isIterator {
+				searchParams = append(searchParams, &commonpb.KeyValuePair{Key: IteratorField, Value: "True"})
+			}
+			task := &SearchTask{
+				baseTask:       baseTask{MetaCache: newTestCache()},
+				ctx:            ctx,
+				collectionName: collectionName,
+				SearchRequest:  &internalpb.SearchRequest{},
+				request: &milvuspb.SearchRequest{
+					CollectionName:     collectionName,
+					Nq:                 1,
+					DslType:            commonpb.DslType_BoolExprV1,
+					SearchParams:       searchParams,
+					ConsistencyLevel:   tc.level,
+					GuaranteeTimestamp: tc.reqGuarantee,
+				},
+				tr: timerecord.NewTimeRecorder("test-search"),
+			}
+			require.NoError(t, task.OnEnqueue())
+			task.SetTs(beginTS)
+
+			require.NoError(t, task.PreExecute(ctx))
+			require.Equal(t, tc.wantGuarantee, task.GetGuaranteeTimestamp())
+			require.Equal(t, tc.wantMvcc, task.GetMvccTimestamp())
+			require.Equal(t, uint64(tc.wantTTLTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.wantTTLTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
+		})
+	}
 }

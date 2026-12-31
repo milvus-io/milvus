@@ -17,7 +17,7 @@
 #pragma once
 
 #include <stdint.h>
-#include "Types.h"
+#include "common/Types_fwd.h"
 
 #include "knowhere/comp/index_param.h"
 
@@ -62,7 +62,6 @@ const char KMEANS_CLUSTER[] = "KMEANS";
 const char VEC_OPT_FIELDS[] = "opt_fields";
 const char PAGE_RETAIN_ORDER[] = "page_retain_order";
 const char TEXT_LOG_ROOT_PATH[] = "text_log";
-const char ITERATIVE_FILTER[] = "iterative_filter";
 const char IN_FILTER[] = "in_filter";
 const char HINTS[] = "hints";
 // json stats related

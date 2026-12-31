@@ -4,96 +4,38 @@
 - Primary Approver: @czs007
 - Independent Approver: @weiliu1031
 
-## 1. Current Integration
+## 1. Integration
 
-Until QueryView is enabled, VChannelRecoveryModule owns one `WALMaterializer`.
-It observes retained WAL messages and holds Delete handles until L0 output and
-DataCoord registration succeed. Together with SegmentView's temporary growing
-SaveBinlogPaths publication, this protects the recoverability of the WAL
-prefix covered by the published global checkpoint.
+`VChannelRecoveryModule` owns one [Summary-backed materializer](summary_l0_materializer.md).
+WALSummary copies Delete effects from Delete, Upsert and committed transactions
+before VChannel observation. A transaction is one cursor unit at its commit
+TimeTick. The consumer holds only window positions, explicit completion
+handles and a bounded working batch. SegmentView still publishes growing packs
+and the first StartPosition required by QueryView.
 
-The [Summary reader materializer](summary_l0_materializer.md) remains in the
-same package with its tests, but is not instantiated by the current manager.
-The implementations are mutually exclusive. There is no user enable switch.
-After QueryView is enabled, remove WALMaterializer and the growing
-publication bridge, and reconnect the Summary consumer.
+## 2. Completion and isolation
 
-## 2. Observation and Ownership
+ManualFlush, FlushAll, DropCollection, DropPartition, TruncateCollection,
+AlterWAL and CreateSnapshot require L0 completion through their own TimeTicks.
+Each affected VChannel clones the request until registration has succeeded
+and the owner has installed dirty materialization metadata. A single-Segment
+Flush drives L1 only. Ordinary Deletes and delete-bearing Upserts or transactions
+can complete in the tracker independently of L0. Summary confirmation bounds
+checkpoint publication and protects those effects across restart.
 
-`ObserveMessage(ctx, RetainedImmutableMessage)` runs after Segment observation.
+Each batch respects explicit cuts and active FlushBarrier fences. Deletes on
+opposite sides of an explicit cut use separate outputs even for SYNC_UP.
+Within each partition, all blocks at one TimeTick stay together. The first
+and last Delete timestamps of each output supply its StartPosition and
+DmlPosition. The consumer reads no physical WAL IDs from Summary.
 
-- Delete and committed Txn containing Delete retain one outer-message clone.
-- Pure Insert, ordinary TimeTick, RecoveryBarrier and generic DDL retain no L0
-  handle and do not force output.
-- ManualFlush, FlushAll, DropCollection, DropPartition, TruncateCollection,
-  CreateSnapshot and AlterWAL retain a clone and force completion through their message boundary.
-- Ordinary single-Segment Flush only flushes that Segment, matching master.
+## 3. Admission
 
-Each VChannel has an ordered pending buffer and at most one active serial task.
-The buffer holds immutable WAL handles and their admission byte charges, not
-another durable record store. Scheduling sums those charges without decoding
-messages again. Admission read errors poison and release queued clones and
-return to the recovery dispatcher, stopping startup or the live scanner. The
-failed message remains an incomplete checkpoint blocker. An earlier active
-batch retains its task ownership and may complete its preceding prefix.
-Admission projection/decryption uses the observation context. Cancellation
-returns that context error without advancing the observed position, setting a
-terminal error or poisoning pending handles; it is not payload corruption.
-Mixed transactions count only their Delete payloads for capacity admission;
-all Delete children use the outer commit TimeTick and complete together.
-
-The WAL consumer passes runtime-only positions to the output writer. Each
-physical L0 group's StartPosition comes from its first Delete's TimeTick and
-LastConfirmedMessageID; its checkpoint/DmlPosition comes from its own last
-Delete's complete position. The materialization batch boundary remains separate
-and never substitutes for a Segment's last Delete. Transaction positions come
-from the outer Txn, never an individual child or the raw Commit message ID.
-Positions include the consumer VChannel and WAL name.
-Summary storage gains no MessageID fields. Its retained consumer still supplies
-only timestamps for future Summary-reader materialization.
-
-Within each partition, all Delete blocks at one TimeTick form an indivisible
-output unit. Row/byte limits are checked against the whole unit before admitting
-it to the current L0. If necessary, close that L0 before the unit; an oversized
-unit may exceed the soft limits but cannot be split. Different partitions still
-produce separate L0s, even when their Deletes share a transaction TimeTick.
-
-Snapshot replay filters against the materialized cursor, independently of the
-VChannel metadata checkpoint. Observed positions suppress duplicate pending work.
-
-## 3. Triggers
-
-| Trigger | Rule |
-|---|---|
-| Capacity | Pending Delete bytes reach `dataNode.segment.deleteBufBytes`. |
-| Age | The oldest pending buffer exceeds `dataNode.segment.syncPeriod`. |
-| Explicit completion | A Flush/lifecycle message requires the preceding Delete prefix. |
-| Recovery tail | `RequestPersistThrough` requests stalled or pressure-blocking data. |
-
-The production config sources are `DataNodeCfg.FlushDeleteBufferBytes` and
-`DataNodeCfg.SyncPeriod`, as in master's writebuffer policies. Shard-layer
-`FlushL0MaxLifetime/MaxSize` are not this consumer's age/size admission policy.
-`FlushL0MaxRowNum` continues to bound physical output groups.
-
-One periodic worker per PChannel checks all VChannels once per second. It runs
-independently of WAL traffic because idle non-persisted TimeTicks are filtered
-by RecoveryStorage. New arrivals do not reset the oldest buffer age.
-
-Admission freezes a finite batch. Messages arriving during execution accumulate
-in the next buffer; completion schedules that buffer only when capacity or a
-captured force request permits it. Every explicit WAL flush/lifecycle message
-is a hard batch boundary: even if queued behind an active task, select only the prefix through the first
-pending ManualFlush, FlushAll, DropCollection, DropPartition, TruncateCollection,
-AlterWAL or CreateSnapshot, retaining later messages and their byte accounting
-for the next batch. Whole L0 files must not mix deletes across these boundaries.
-Capacity, age and RequestPersistThrough keep their existing trigger policies;
-they do not introduce additional batch boundaries.
-Empty explicit batches advance metadata without writing an empty L0. TimeTick progress alone does not write metadata or
-create empty output merely to match the global checkpoint.
-
-Summary remains permanently enabled, with independent persistence/backlog and
-LastAcked gating. Its materialization-request callback is disconnected for this
-consumer; it does not add a competing materialization policy.
+Capacity uses `StreamingCfg.FlushL0MaxSize`. Explicit completion and Summary
+backlog can drain smaller tails. Summary checks age against
+`StreamingCfg.SummaryMaxRetentionDuration` and requests progress on its oldest
+blocking chunk under retention pressure. Recovery-tail pressure only promotes
+existing dependencies. See [batching and retry](summary_l0_materializer.md#5-read-and-materialize).
 
 ## 4. Final L1 Publication Before Materialization
 
@@ -104,34 +46,31 @@ The owner checks final-commit state, including recovered `sealed_at_data_version
 concurrent final Flush RPCs remain blockers until acknowledged. A later
 CreateSegment cannot invalidate the captured earlier batch.
 
-A blocked task returns scheduler delay, releasing its worker. L1 tasks run
-independently and never wait for L0; L0 retries after L1 publication. Explicit
-Flush message handles join both completions before acknowledging the request.
-Capacity/idle materialization also observes this prerequisite, so open earlier
-L1 can delay it until the ordinary segment seal/Flush path completes.
+Final publication wakes the waiting window. L1 tasks run independently.
+DropPartition flushes earlier Segments across the VChannel and logically
+drops only the requested partition.
 
-The shard manager's DropPartition API fences allocation for every earlier
-Segment in the Collection after successful WAL append while the VChannel
-exclusive append lock is held, matching its VChannel-wide persistence scope.
-Only the requested partition is logically dropped; surviving partitions allocate
-new Segments for later Inserts.
+## 5. Recovery and GC
 
-## 5. Completion and Recovery
+RecoveryBarrier exposes Summary history through the replayed boundary.
+WAL replay rebuilds unfinished explicit requests. Restored M can trail the
+global checkpoint. Successful full and base-only snapshot commits report
+their captured M. Summary retires a Transform section only when both that
+durable cursor and the DataView retention frontier cover its end.
 
-The sequence is:
+### Proposed shared consumption after registration
 
-```
-write all L0 outputs and register them with DataCoord
-  -> install dirty VChannelMeta.transform_materialized_time_tick
-  -> release covered Delete/Flush handles
-  -> publish component snapshots before the global WAL checkpoint
-```
+[Non-exclusive compaction](../20261223-nonexclusive-compaction.md#planning-a-complete-interval)
+uses the persisted `transform_materialized_time_tick` as M. DataCoord reads
+M before selecting registered files. A dirty in-memory update or the largest
+registered delete alone cannot certify a complete interval. The L1 gate and
+the handle-release sequence above stay unchanged.
 
-Retries keep handles and the fixed batch; unfinished cancellation never means
-successful completion. The reused output writer may repeat physical output
-following a partial failure or crash, as with the Summary consumer; this is not
-physical exactly-once object creation. The logical cursor advances only after
-all partition/output groups succeed.
+L0 compaction and Mix compaction can independently pin and read the same
+immutable output.
+Releasing a WAL handle, finishing a worker or observing M alone cannot retire
+an L0. DataCoord checks the whole L0 against the Delta watermark and active
+readers. Summary retention continues to protect TransformLog separately.
 
 ### Registration errors and WAL ownership
 
@@ -149,47 +88,9 @@ to the same NodeID.
 On `ChannelMisrouted`, L0 and L1 return `nodescheduler.ErrDelay`. The scheduler
 retries the pending batch with backoff while ownership converges. Demotion
 cancels the writer context. Only a successful registration or confirmed
-lifecycle retirement releases the handles as complete. An unreadable WAL
-payload poisons the affected handles and prevents the checkpoint from passing
-the failed prefix.
-
-The RecoveryStorage MetaWriter makes one registration attempt per task execution.
-The coordinator client's internal RPC retries are also bounded.
-
-Restart restores the materialized cursor and rebuilds remaining Delete/Flush
-handles from the single WAL replay. Unmaterialized Delete messages cannot be
-behind the global checkpoint in this runtime. There is no new persisted request
-position, physical cursor, or intermediate branch-format compatibility path.
-
-Both full and base-only VChannel snapshot callbacks continue to report their
-captured durable materialized position to Summary for backlog accounting.
-The active consumer uses retained WAL handles rather than Summary reads, so
-this position does not gate Summary GC. Summary uses Coord DataView retention.
-WAL checkpoint safety still requires durable metadata ordering. Tombstones
-remain until Summary has durably retired the relevant history.
-
-## 6. Checkpoint And Flush Completion
-
-RecoveryStorage persists the global checkpoint after its covered component
-snapshots. Insert registration and L0 completion are required by the retained
-message handles before publication. No additional requirement forces an L0
-cursor to equal checkpoint TimeTick across a range containing no Deletes.
-
-There is no periodic per-VChannel checkpoint reporting to DataCoord. Explicit
-Flush completion joins L1/L0 work through message handles and consuming-side
-acknowledgements; unrelated VChannels holding the global checkpoint cannot
-prevent that Flush from completing. WAL replay and truncation continue to use
-the durable global checkpoint.
-
-## 7. Validation
-
-Cover size/age/explicit/stall triggers, complete mixed Txns, frozen batches,
-retry and cancellation, replay before/after materialized metadata persistence,
-L0 retry before final L1 publication, registration-insufficient and cross-partition gates,
-empty Flush, durable checkpoint publication, and Drop/Summary retirement.
-Live validation must include growing Inserts plus Deletes, reload, SN/QN crash
-recovery, and enabled L0 compaction. WAL physical Truncate integration remains
-the separately deferred work.
+lifecycle retirement releases covered explicit handles. Partial output may
+repeat after retry or crash. The recovery metadata writer makes one registration
+attempt per task execution.
 
 ## Runtime Closing And Tombstone Publication
 

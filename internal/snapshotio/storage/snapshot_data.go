@@ -22,6 +22,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
@@ -43,7 +44,68 @@ const (
 	SnapshotManifestsSubPath = "manifests"
 	SnapshotStagingSubPath   = "_staging"
 	SnapshotFormatVersion    = snapshotio.SnapshotFormatVersion
+
+	maxInlineManifestVerifyConcurrency = 16
 )
+
+type inlineV3VerifyCacheKey struct{}
+
+type inlineManifestVerifyKey struct {
+	segmentID    int64
+	manifestPath string
+}
+
+type inlineManifestVerifyEntry struct {
+	textFields map[int64]struct{}
+	jsonFields map[int64]struct{}
+}
+
+type inlineV3VerifyCache struct {
+	mu      sync.Mutex
+	entries map[inlineManifestVerifyKey]inlineManifestVerifyEntry
+}
+
+func (c *inlineV3VerifyCache) get(key inlineManifestVerifyKey) (inlineManifestVerifyEntry, bool) {
+	if c == nil {
+		return inlineManifestVerifyEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	return entry, ok
+}
+
+func (c *inlineV3VerifyCache) set(key inlineManifestVerifyKey, entry inlineManifestVerifyEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.entries[key] = entry
+	c.mu.Unlock()
+}
+
+// WithInlineV3VerifyCache attaches a single-operation verification cache to ctx
+// so a MetaKV payload attempt and its object-storage fallback verify each
+// normalized V3 manifest at most once without retaining cross-snapshot state.
+func WithInlineV3VerifyCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if inlineV3VerifyCacheFromContext(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, inlineV3VerifyCacheKey{}, &inlineV3VerifyCache{
+		entries: make(map[inlineManifestVerifyKey]inlineManifestVerifyEntry),
+	})
+}
+
+func inlineV3VerifyCacheFromContext(ctx context.Context) *inlineV3VerifyCache {
+	if ctx == nil {
+		return nil
+	}
+	cache, _ := ctx.Value(inlineV3VerifyCacheKey{}).(*inlineV3VerifyCache)
+	return cache
+}
 
 // SnapshotData is the in-memory form of a stored snapshot.
 type SnapshotData struct {
@@ -80,10 +142,19 @@ func (s *SnapshotData) InlineV3Segments() map[int64]*datapb.SnapshotSegmentMeta 
 	return snapshotio.InlineV3Segments(s.StorageManifests)
 }
 
+// ManifestStatsPlaceholderReader reads TEXT and JSON stats placeholders from a
+// pinned native manifest revision.
+type ManifestStatsPlaceholderReader func(
+	context.Context,
+	string,
+	*indexpb.StorageConfig,
+) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error)
+
 // SnapshotWriter writes snapshot metadata and segment manifests.
 type SnapshotWriter struct {
-	chunkManager     milvusstorage.ChunkManager
-	inlineV3Metadata func() bool
+	chunkManager        milvusstorage.ChunkManager
+	inlineV3Metadata    func() bool
+	manifestStatsReader ManifestStatsPlaceholderReader
 }
 
 type SnapshotWriterOption func(*SnapshotWriter)
@@ -96,6 +167,12 @@ func WithInlineV3Metadata(enabled bool) SnapshotWriterOption {
 // WithInlineV3MetadataProvider evaluates the current write policy once per snapshot.
 func WithInlineV3MetadataProvider(enabled func() bool) SnapshotWriterOption {
 	return func(w *SnapshotWriter) { w.inlineV3Metadata = enabled }
+}
+
+// WithInlineV3ManifestStatsReader overrides how SnapshotWriter verifies
+// normalized inline stats against a pinned native manifest.
+func WithInlineV3ManifestStatsReader(reader ManifestStatsPlaceholderReader) SnapshotWriterOption {
+	return func(w *SnapshotWriter) { w.manifestStatsReader = reader }
 }
 
 // NewSnapshotWriter creates a snapshot writer. By default every segment uses Avro.
@@ -297,14 +374,22 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 		}
 	}
 
+	verifyCache, err := w.prefetchInlineV3NormalizedStats(ctx, snapshot.Segments, inline)
+	if err != nil {
+		return "", nil, 0, err
+	}
+
 	var manifestPaths []string
 	var storagev2Manifests []*datapb.StorageV2SegmentManifest
 	var totalBytes int64
 	for _, segment := range snapshot.Segments {
+		if err := ctx.Err(); err != nil {
+			return "", nil, 0, err
+		}
 		if segment.GetManifestPath() != "" {
 			mapping := &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()}
 			storagev2Manifests = append(storagev2Manifests, mapping)
-			if inline && snapshotio.CanInlineV3Segment(segment) {
+			if inline && snapshotio.CanInlineV3Segment(segment) && checkInlineV3NormalizedStats(ctx, segment, verifyCache) {
 				mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
 				continue
 			}
@@ -326,7 +411,163 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 	if err != nil {
 		return "", nil, 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, 0, err
+	}
 	return metadataPath, metadataData, totalBytes, nil
+}
+
+func (w *SnapshotWriter) manifestStorageConfig() *indexpb.StorageConfig {
+	if _, isLocal := w.chunkManager.(*milvusstorage.LocalChunkManager); isLocal {
+		return &indexpb.StorageConfig{
+			StorageType: "local",
+			RootPath:    w.chunkManager.RootPath(),
+		}
+	}
+	return packed.CreateStorageConfig()
+}
+
+func hasNormalizedInlineStats(segment *datapb.SegmentDescription) bool {
+	for _, stats := range segment.GetTextIndexFiles() {
+		if stats != nil && len(stats.GetFiles()) == 0 && stats.GetBuildID() > 0 {
+			return true
+		}
+	}
+	for _, stats := range segment.GetJsonKeyIndexFiles() {
+		if stats != nil && len(stats.GetFiles()) == 0 && stats.GetBuildID() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// prefetchInlineV3NormalizedStats concurrently reads pinned native manifests for
+// all eligible segments with normalized empty-Files stats that are not already in
+// the current operation's verification cache. Real manifest read errors cancel the
+// batch and propagate immediately.
+func (w *SnapshotWriter) prefetchInlineV3NormalizedStats(
+	ctx context.Context,
+	segments []*datapb.SegmentDescription,
+	inline bool,
+) (*inlineV3VerifyCache, error) {
+	if !inline {
+		return nil, nil
+	}
+	cache := inlineV3VerifyCacheFromContext(ctx)
+	if cache == nil {
+		cache = &inlineV3VerifyCache{
+			entries: make(map[inlineManifestVerifyKey]inlineManifestVerifyEntry),
+		}
+	}
+
+	seen := make(map[inlineManifestVerifyKey]struct{})
+	var targets []inlineManifestVerifyKey
+	for _, segment := range segments {
+		if segment.GetManifestPath() == "" || !snapshotio.CanInlineV3Segment(segment) || !hasNormalizedInlineStats(segment) {
+			continue
+		}
+		key := inlineManifestVerifyKey{
+			segmentID:    segment.GetSegmentId(),
+			manifestPath: segment.GetManifestPath(),
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if _, cached := cache.get(key); cached {
+			continue
+		}
+		targets = append(targets, key)
+	}
+	if len(targets) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return cache, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	reader := w.manifestStatsReader
+	if reader == nil {
+		reader = packed.ReadManifestStatsPlaceholders
+	}
+	cfg := w.manifestStorageConfig()
+
+	eg, gctx := errgroup.WithContext(ctx)
+	eg.SetLimit(maxInlineManifestVerifyConcurrency)
+	for _, target := range targets {
+		if gctx.Err() != nil {
+			break
+		}
+		target := target
+		eg.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			textStats, jsonStats, err := reader(gctx, target.manifestPath, cfg)
+			if err != nil {
+				return merr.Wrapf(err, "failed to verify inline manifest stats for segment %d", target.segmentID)
+			}
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			entry := inlineManifestVerifyEntry{
+				textFields: make(map[int64]struct{}, len(textStats)),
+				jsonFields: make(map[int64]struct{}, len(jsonStats)),
+			}
+			for fieldID, stats := range textStats {
+				if stats != nil {
+					entry.textFields[fieldID] = struct{}{}
+				}
+			}
+			for fieldID, stats := range jsonStats {
+				if stats != nil {
+					entry.jsonFields[fieldID] = struct{}{}
+				}
+			}
+			cache.set(target, entry)
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return cache, nil
+}
+
+func checkInlineV3NormalizedStats(ctx context.Context, segment *datapb.SegmentDescription, cache *inlineV3VerifyCache) bool {
+	if !hasNormalizedInlineStats(segment) {
+		return true
+	}
+	entry, ok := cache.get(inlineManifestVerifyKey{
+		segmentID:    segment.GetSegmentId(),
+		manifestPath: segment.GetManifestPath(),
+	})
+	if !ok {
+		return false
+	}
+	for fieldID := range segment.GetTextIndexFiles() {
+		if _, exists := entry.textFields[fieldID]; !exists {
+			mlog.Warn(ctx, "pinned manifest missing declared text index stat; falling back to Avro snapshot manifest",
+				mlog.Int64("segmentID", segment.GetSegmentId()),
+				mlog.Int64("fieldID", fieldID))
+			return false
+		}
+	}
+	for fieldID := range segment.GetJsonKeyIndexFiles() {
+		if _, exists := entry.jsonFields[fieldID]; !exists {
+			mlog.Warn(ctx, "pinned manifest missing declared json key stat; falling back to Avro snapshot manifest",
+				mlog.Int64("segmentID", segment.GetSegmentId()),
+				mlog.Int64("fieldID", fieldID))
+			return false
+		}
+	}
+	return true
 }
 
 func (w *SnapshotWriter) writeSegmentManifest(ctx context.Context, manifestPath string, segment *datapb.SegmentDescription) (int64, error) {

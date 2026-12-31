@@ -336,13 +336,20 @@ func AllSealed(infos []*milvuspb.QuerySegmentInfo, expected []int64) bool {
 
 // AwaitPinned verifies a request known to have acquired its handles before
 // publication. It cannot lower the watermark used by fresh requests.
-func (c *Collector) AwaitPinned(ctx context.Context, trace string, want Read) error {
-	got, err := c.await(ctx, trace, want.Segment)
-	if err != nil {
-		return err
+func (c *Collector) AwaitPinned(ctx context.Context, trace string, want ...Read) error {
+	ids := make([]int64, 0, len(want))
+	for _, expected := range want {
+		if slices.Contains(ids, expected.Segment) {
+			return merr.WrapErrServiceInternalMsg("pinned trace %s: duplicate expected segment %d", trace, expected.Segment)
+		}
+		got, err := c.await(ctx, trace, expected.Segment)
+		if err != nil {
+			return err
+		}
+		if got != expected {
+			return merr.WrapErrServiceInternalMsg("pinned trace %s: expected %+v, observed %+v", trace, expected, got)
+		}
+		ids = append(ids, expected.Segment)
 	}
-	if got != want {
-		return merr.WrapErrServiceInternalMsg("pinned trace %s: expected %+v, observed %+v", trace, want, got)
-	}
-	return c.confirm(trace, []int64{want.Segment})
+	return c.confirm(trace, ids)
 }

@@ -47,6 +47,7 @@
 #include "segcore/retrieve_result_export_c.h"
 #include "segcore/search_result_export_c.h"
 #include "storage/ThreadPools.h"
+#include "common/TypesArrow.h"
 
 namespace {
 

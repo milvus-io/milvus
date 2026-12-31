@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"go.uber.org/atomic"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
@@ -398,6 +399,31 @@ func TestClientBase_CheckGrpcError(t *testing.T) {
 	assert.True(t, retry)
 	assert.True(t, reset)
 	assert.False(t, forceReset)
+}
+
+func TestClientBase_MixCoordRecovering(t *testing.T) {
+	for _, tc := range []struct {
+		role, domain, reason string
+		reset                bool
+	}{
+		{typeutil.MixCoordRole, milvusErrorDomain, mixCoordRecovering, false},
+		{typeutil.MixCoordRole, "other.example", mixCoordRecovering, true},
+		{typeutil.MixCoordRole, milvusErrorDomain, "OTHER_REASON", true},
+		{typeutil.DataCoordRole, milvusErrorDomain, mixCoordRecovering, true},
+	} {
+		base := ClientBase[*mockClient]{}
+		base.SetRole(tc.role)
+		st, err := status.New(codes.Unavailable, "another message").WithDetails(&errdetails.ErrorInfo{
+			Domain: tc.domain, Reason: tc.reason,
+		})
+		if !assert.NoError(t, err) {
+			continue
+		}
+		retry, reset, forceReset, _ := base.checkGrpcErr(t.Context(), st.Err())
+		assert.True(t, retry)
+		assert.Equal(t, tc.reset, reset, tc)
+		assert.Equal(t, tc.reset, forceReset, tc)
+	}
 }
 
 type mockRootCoordRetryServer struct {

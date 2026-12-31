@@ -161,6 +161,7 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 				successors[shard.GetVchannel()] = shard
 			}
 			entry.view = restored
+			populateVersionIndexes(entry)
 		}
 		for _, shard := range entry.view.GetShards() {
 			if bounds != nil {

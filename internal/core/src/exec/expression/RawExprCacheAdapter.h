@@ -54,6 +54,11 @@ class RawExprCacheAdapter final : public Expr {
     void
     SetExecuteAllAtOnce() override;
 
+    // The adapter reads the mask only to give up capturing a masked
+    // evaluation, so the wrapped expression decides.
+    bool
+    ConsumesBitmapInput() const override;
+
     bool
     IsSource() const override;
 

@@ -85,6 +85,16 @@ type PChannelIndexManager struct {
 	wake chan struct{}
 	// steps counts the driver steps, for the tests.
 	steps atomic.Int64
+	// refreshRunning ensures at most one periodic manifest refresh task is
+	// in flight on this pchannel at a time.
+	refreshRunning atomic.Bool
+	// nextRefreshAt is the next instant the driver should submit a periodic
+	// manifest refresh pass. Owned exclusively by the driver goroutine.
+	nextRefreshAt time.Time
+	// metricsMu serializes updateMetrics sampling and gauge publication so
+	// concurrent callers (e.g. parallel recovery installTask completions) cannot
+	// overwrite a newer snapshot with an older one. Lock order: metricsMu -> mu.
+	metricsMu sync.Mutex
 
 	// opMu serializes OpenIndex, DropIndex and Close, so that the engine IO
 	// of an open happens outside mu.
@@ -523,43 +533,64 @@ func (c *PChannelIndexManager) checkpointLag() time.Duration {
 	return lag
 }
 
-// updateMetrics publishes the per-pchannel handover backlog and checkpoint
-// stall/lag gauges. It is read-only and checks c.closed under c.mu when
-// writing gauges so it never recreates label series deleted by Close.
+// updateMetrics publishes the per-pchannel handover backlog, storage shape,
+// checkpoint stall/lag gauges, and node-level shared block cache metrics. It
+// is read-only and checks c.closed under c.mu when writing per-pchannel gauges
+// so it never recreates label series deleted by Close.
 func (c *PChannelIndexManager) updateMetrics() {
+	c.metricsMu.Lock()
+	defer c.metricsMu.Unlock()
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
 	dirty := c.dirty.members()
+	indexes := make([]*Index, 0, len(c.indexes))
+	for _, idx := range c.indexes {
+		indexes = append(indexes, idx)
+	}
 	c.mu.Unlock()
 
-	var pending, frozen int
-	var activeBytes uint64
+	var pending int
 	for _, idx := range dirty {
 		if idx.hasPending() {
 			pending++
 		}
+	}
+	var frozen, activeL0Files, committedRuns int
+	var activeBytes, localDiskBytes uint64
+	for _, idx := range indexes {
 		stats := idx.eng.Stats()
 		frozen += stats.FrozenGenerations
 		activeBytes += stats.ActiveBytes
+		activeL0Files += stats.ActiveL0Files
+		committedRuns += stats.CommittedRuns
+		localDiskBytes += stats.ActiveL0Bytes + stats.FrozenL0Bytes + stats.StagedBytes + stats.CommittedBytes
 	}
 	stallSec := c.stalledFor().Seconds()
 	lagSec := c.checkpointLag().Seconds()
 
 	c.mu.Lock()
-	if !c.closed {
+	closed := c.closed
+	if !closed {
 		nodeID := paramtable.GetStringNodeID()
 		ch := c.info.Name
 		metrics.StreamingNodePKIndexDirtyIndexes.WithLabelValues(nodeID, ch).Set(float64(len(dirty)))
 		metrics.StreamingNodePKIndexPendingHandovers.WithLabelValues(nodeID, ch).Set(float64(pending))
 		metrics.StreamingNodePKIndexFrozenGenerations.WithLabelValues(nodeID, ch).Set(float64(frozen))
 		metrics.StreamingNodePKIndexActiveBytes.WithLabelValues(nodeID, ch).Set(float64(activeBytes))
+		metrics.StreamingNodePKIndexActiveL0Files.WithLabelValues(nodeID, ch).Set(float64(activeL0Files))
+		metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch).Set(float64(committedRuns))
+		metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch).Set(float64(localDiskBytes))
 		metrics.StreamingNodePKIndexCheckpointStallSeconds.WithLabelValues(nodeID, ch).Set(stallSec)
 		metrics.StreamingNodePKIndexCheckpointLagSeconds.WithLabelValues(nodeID, ch).Set(lagSec)
 	}
 	c.mu.Unlock()
+	if !closed {
+		c.m.updateCacheMetrics()
+	}
 }
 
 // deleteMetrics removes the per-pchannel gauge label series on Close.
@@ -570,6 +601,9 @@ func (c *PChannelIndexManager) deleteMetrics() {
 	metrics.StreamingNodePKIndexPendingHandovers.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexFrozenGenerations.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexActiveBytes.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexActiveL0Files.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexCommittedRuns.DeleteLabelValues(nodeID, ch)
+	metrics.StreamingNodePKIndexLocalDiskBytes.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexCheckpointStallSeconds.DeleteLabelValues(nodeID, ch)
 	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
 }

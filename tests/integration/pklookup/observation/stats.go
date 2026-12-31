@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -73,7 +74,9 @@ func CheckStats(seg *datapb.SegmentInfo, prefix string, field int64, metadata ma
 		return merr.WrapErrServiceInternalMsg("segment %d %s log_size=%d object bytes=%d", seg.GetID(), key, stat.GetLogSize(), size)
 	}
 	// Segment persistence strips text filenames to basenames, but preserves
-	// nested JSON paths relative to the field. Check ownership before stripping.
+	// nested JSON paths relative to the field. Committed StorageV3 segments
+	// clear manifest-owned catalog Files slices and rely on the manifest's
+	// _stats/<key>/ paths as the source of truth. Check ownership before stripping.
 	manifest, err := storagev2.ParseManifestPath(seg.GetManifestPath())
 	if err != nil {
 		return err
@@ -90,8 +93,14 @@ func CheckStats(seg *datapb.SegmentInfo, prefix string, field int64, metadata ma
 		}
 		files = append(files, rel)
 	}
+	if len(files) == 0 {
+		return merr.WrapErrServiceInternalMsg("segment %d %s files: catalog=%v manifest=%v", seg.GetID(), key, stat.GetFiles(), paths)
+	}
+	if len(stat.GetFiles()) == 0 && seg.GetStorageVersion() == storagecommon.StorageV3 && storagev2.HasCommittedManifestPath(seg.GetManifestPath()) {
+		return nil
+	}
 	slices.Sort(files)
-	if len(files) == 0 || !slices.Equal(files, slices.Sorted(slices.Values(stat.GetFiles()))) {
+	if !slices.Equal(files, slices.Sorted(slices.Values(stat.GetFiles()))) {
 		return merr.WrapErrServiceInternalMsg("segment %d %s files: catalog=%v manifest=%v", seg.GetID(), key, stat.GetFiles(), paths)
 	}
 	return nil

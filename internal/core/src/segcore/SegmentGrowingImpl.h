@@ -221,7 +221,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     Timestamp
-    get_max_timestamp() const override {
+    get_max_timestamp(const SegmentReadSnapshot* = nullptr) const override {
         return insert_record_.timestamp_index_.get_max_timestamp();
     }
 
@@ -463,9 +463,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     void
-    mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                         Timestamp timestamp,
-                         Timestamp ttl = 0) const override;
+    mask_with_timestamps(
+        BitsetTypeView& bitset_chunk,
+        Timestamp timestamp,
+        Timestamp ttl = 0,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
     vector_search(SearchInfo& search_info,
@@ -545,8 +547,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     index::GrowingIndexSnapshotPin
     PinGrowingIndex(milvus::OpContext* op_ctx,
-                    FieldId field_id) const override {
-        return growing_indexes_.PinSnapshot(op_ctx, field_id);
+                    FieldId field_id,
+                    int64_t required_row_end = 0) const override {
+        return growing_indexes_.PinSnapshot(op_ctx, field_id, required_row_end);
     }
 
     std::shared_ptr<ColumnInterface>

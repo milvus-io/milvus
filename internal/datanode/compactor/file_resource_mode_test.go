@@ -23,6 +23,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
@@ -88,7 +89,7 @@ func TestCreateTextIndexUsesActualFileResourceMode(t *testing.T) {
 				FileResources: []*internalpb.FileResourceInfo{
 					{Id: 7, Name: "dict", Path: "dict.jieba"},
 				},
-			}, params, 1, 2)
+			}, params, 1, 2, allocator.NewLocalAllocator(100, 200))
 			_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 			require.NoError(t, err)
 			require.NotNil(t, captured)

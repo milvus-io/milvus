@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
 
@@ -75,6 +76,7 @@ func TestManagerGCReleaseAndDataViewFloorTransform(t *testing.T) {
 	// Advance the GC position through 200 (Coord DataView retention):
 	// chunks 0 (end 100) and 1 (end 200) are fully consumed and released;
 	// chunk 2 (end 300) still holds records past the position and stays.
+	manager.AdvanceGCTimeTick("v1", 200)
 	manager.SetDataViewRetention("v1", 200)
 	require.NoError(t, gcSummary(ctx, manager))
 	chunks := manager.Manifest().GetChunks()
@@ -85,6 +87,7 @@ func TestManagerGCReleaseAndDataViewFloorTransform(t *testing.T) {
 	assert.Error(t, err)
 
 	// Advance past everything: all chunks are released.
+	manager.AdvanceGCTimeTick("v1", 400)
 	manager.SetDataViewRetention("v1", 400)
 	require.NoError(t, gcSummary(ctx, manager))
 	assert.Empty(t, manager.Manifest().GetChunks())
@@ -103,8 +106,8 @@ func TestDataViewRetentionAllowsGCReleaseTransform(t *testing.T) {
 	require.NoError(t, gcSummary(ctx, manager))
 	require.Len(t, manager.Manifest().GetChunks(), 1)
 
-	// A DataView frontier beyond the retained history makes it releasable
-	// regardless of materialization.
+	// Both frontiers cover the retained history.
+	manager.AdvanceGCTimeTick("v1", 100)
 	manager.SetDataViewRetention("v1", 100)
 	require.NoError(t, gcSummary(ctx, manager))
 	assert.Empty(t, manager.Manifest().GetChunks())
@@ -175,6 +178,7 @@ func TestMixedSummaryConsumersPersistRecoverAndGC(t *testing.T) {
 	require.Equal(t, []int64{2}, keys.Inserts[0].GetIds().GetIntId().GetData())
 	require.NoError(t, recovered.GCOnce(ctx))
 	require.Len(t, recovered.Manifest().GetChunks(), 1, "unknown transform frontier pins its chunk")
+	recovered.AdvanceGCTimeTick("mixed", 100)
 	recovered.SetDataViewRetention("mixed", 100)
 	require.NoError(t, recovered.GCOnce(ctx))
 	require.Empty(t, recovered.Manifest().GetChunks(), "later inserts and insert-only vchannels do not pin consumed transforms")
@@ -197,6 +201,7 @@ func TestMixedSummaryDDLPreservesRequestHistory(t *testing.T) {
 	manager.cfg.MaxRetentionBytes = 0
 	require.NoError(t, gcSummary(ctx, manager))
 	require.Len(t, manager.Manifest().GetChunks(), 1, "DDL observation is not durable transform materialization")
+	manager.AdvanceGCTimeTick("v1", 100)
 	manager.SetDataViewRetention("v1", 100)
 	require.NoError(t, gcSummary(ctx, manager))
 	require.Empty(t, manager.Manifest().GetChunks())
@@ -205,16 +210,16 @@ func TestMixedSummaryDDLPreservesRequestHistory(t *testing.T) {
 func TestTransformSectionsRoundTripAndRetry(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
-	record := func(tt uint64, pk int64) *streamingpb.VChannelSummaryTransformRecord {
-		return &streamingpb.VChannelSummaryTransformRecord{TimeTick: tt, Delete: &streamingpb.TransformDeleteEntry{
+	record := func(tt uint64, pk int64) *streamingpb.TransformLogEntry {
+		return &streamingpb.TransformLogEntry{TimeTick: tt, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{
 			Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 10, PrimaryKeys: &schemapb.IDs{
 				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{pk}}},
 			}}},
-		}}
+		}}}
 	}
 	sections := writeSections(map[string][]uint64{"v1": {200}})
-	sections["v1"].Transform = []*streamingpb.VChannelSummaryTransformRecord{record(110, 2), record(100, 1)}
-	sections["delete-only"] = &ChunkSections{Transform: []*streamingpb.VChannelSummaryTransformRecord{record(90, 3)}}
+	sections["v1"].Transform = []*streamingpb.TransformLogEntry{record(110, 2), record(100, 1)}
+	sections["delete-only"] = &ChunkSections{Transform: []*streamingpb.TransformLogEntry{record(90, 3)}}
 	footer, _, err := store.WriteChunk(ctx, 0, sections, testRecordCoverage(sections))
 	require.NoError(t, err)
 	require.Equal(t, uint64(90), footer.GetStartTimeTick())
@@ -232,10 +237,17 @@ func TestTransformSectionsRoundTripAndRetry(t *testing.T) {
 }
 
 func TestTransformSectionRejectsCorruptRefs(t *testing.T) {
-	sections := &streamingpb.VChannelSummaryTransformSection{Records: []*streamingpb.VChannelSummaryTransformRecord{{TimeTick: 10}}}
+	entry := messageutil.BuildTransformLogEntry(newTestDeleteMessage(t, "v1", 10, 10, 1), messageutil.TransformEntryOption{})
+	sections := &streamingpb.VChannelSummaryTransformSection{Records: []*streamingpb.TransformLogEntry{entry}}
 	buf := bytes.NewBuffer(newChunkHeader())
 	ref, err := appendSection(buf, sections, 1)
 	require.NoError(t, err)
+	decode := func(ref *streamingpb.VChannelSummarySectionRef) error {
+		index := &streamingpb.VChannelSummaryChunkIndex{Vchannel: "v1", Transform: &streamingpb.VChannelSummaryTransformIndex{Ref: ref}}
+		_, err := unmarshalTransformSection(buf.Bytes(), uint64(buf.Len()), index)
+		return err
+	}
+	require.NoError(t, decode(ref))
 	for name, alter := range map[string]func(*streamingpb.VChannelSummarySectionRef){
 		"offset":   func(r *streamingpb.VChannelSummarySectionRef) { r.Offset = 0 },
 		"length":   func(r *streamingpb.VChannelSummarySectionRef) { r.Length++ },
@@ -245,8 +257,34 @@ func TestTransformSectionRejectsCorruptRefs(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			bad := proto.Clone(ref).(*streamingpb.VChannelSummarySectionRef)
 			alter(bad)
-			_, err := unmarshalTransformSection(buf.Bytes(), uint64(buf.Len()), &streamingpb.VChannelSummaryChunkIndex{Vchannel: "v1", Transform: &streamingpb.VChannelSummaryTransformIndex{Ref: bad}})
+			require.ErrorIs(t, decode(bad), ErrStoreCorrupted)
+		})
+	}
+}
+
+func TestTransformSectionRejectsMissingMutation(t *testing.T) {
+	unknown := &streamingpb.TransformLogEntry{TimeTick: 20}
+	// An unknown oneof field survives protobuf decoding without setting Entry.
+	unknown.ProtoReflect().SetUnknown([]byte{0x22, 0x00})
+	for name, entry := range map[string]*streamingpb.TransformLogEntry{
+		"unknown":      unknown,
+		"missing":      {TimeTick: 20},
+		"empty delete": {TimeTick: 20, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{}}},
+		"empty update": {TimeTick: 20, Entry: &streamingpb.TransformLogEntry_Update{Update: &streamingpb.TransformUpdateEntry{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, store := newTransformTestManagerWithStore(t)
+			m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "v1", 10, 10, 1))
+			m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "v1", 20, 10, 2))
+			require.Len(t, m.pending, 2)
+			m.pending[1].entry = entry
+			require.NoError(t, persistSummary(t.Context(), m))
+			restored := newTestManager(t, store, 1<<30)
+			require.NoError(t, restored.Restore(t.Context()))
+			batch, err := restored.ReadTransform(t.Context(), "v1", 0, 20, ReadLimits{})
 			require.ErrorIs(t, err, ErrStoreCorrupted)
+			require.Empty(t, batch.Entries)
+			require.Zero(t, batch.CoveredThrough)
 		})
 	}
 }
@@ -260,6 +298,7 @@ func TestTransformReadBoundsAndMissingObject(t *testing.T) {
 	records, err := manager.ReadTransformEntries(ctx, "v1", 0, 99)
 	require.NoError(t, err)
 	require.Empty(t, records)
+	manager.AdvanceGCTimeTick("v1", 100)
 	manager.SetDataViewRetention("v1", 100)
 	require.True(t, manager.chunkReleasedLocked(manager.manifest.Chunks[0]))
 	require.NoError(t, store.DeleteChunk(ctx, 0, store.Term()))

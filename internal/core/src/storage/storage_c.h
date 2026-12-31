@@ -43,6 +43,9 @@ GetS3CrtQueueSizes();
 CStatus
 InitAzureForceFlatNamespace(bool enabled);
 
+void
+SetMmapWriteback(bool enabled);
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
@@ -62,6 +65,12 @@ InitStorageRuntime(int cpu_threads, int io_threads);
 
 CStatus
 InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config);
+
+CStatus
+InitParquetReaderBackend(const char* reader, const char* external_reader);
+
+const char*
+GetParquetReaderBackend(bool external);
 
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled);

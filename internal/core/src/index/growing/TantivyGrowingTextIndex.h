@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "index/contracts/growing/IGrowingIndex.h"
 #include "index/growing/GrowingCommitPolicy.h"
 #include "index/scalar/text/TextIndexReader.h"
@@ -48,7 +48,7 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
     ~TantivyGrowingTextIndex() override = default;
 
     void
-    CommitIfNeeded() override;
+    CommitIfNeeded(int64_t required_row_end = 0) override;
 
     void
     Flush() override;

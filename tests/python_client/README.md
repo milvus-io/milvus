@@ -265,11 +265,10 @@ instance with its existing MinIO service and bucket.
 Each pytest run generates real Paimon tables and snapshots locally, then
 reads the selected snapshots through the independent Paimon Java batch reader
 to produce ground truth. Writer input rows and Milvus output are not used as
-the oracle. The generation configuration and pinned JAR hashes live in
-`scripts/paimon/build_fixtures.py`; the Java writer/reader and Vortex physical
-converter live beside it. The format-library versions are pinned in
-`requirements.txt`. Vortex conversion verifies Arrow equality for every
-physical file and retains the Java reader's logical ground truth.
+the oracle. The generator lives in `scripts/paimon/build_fixtures.py` alongside
+the Java writer/reader and Vortex physical converter. The format libraries
+are pinned in `requirements.txt`. Vortex conversion verifies Arrow equality
+for every physical file and retains the Java reader's logical ground truth.
 
 The runner needs JDK17, including `javac`. The Python-client test Dockerfiles
 install it. `PAIMON_JAVA_HOME` can select an existing JDK17. Linux x86_64 and
@@ -277,6 +276,32 @@ aarch64 runners without a suitable JDK automatically provision a fixed,
 SHA256-verified Corretto JDK dependency. JDK/JAR downloads are cached under
 `~/.cache/milvus-paimon-dependencies`; `PAIMON_DEPENDENCY_CACHE` overrides that
 location for a prewarmed or offline runner. Cached JAR hashes are revalidated.
+
+[`requirements-maven.json`](requirements-maven.json) lists Maven artifacts in Java
+classpath order. Each entry pins a repository-relative `path` and its
+`sha256` digest. JAR filenames must be unique because the cache stores them
+in one directory. Set `PAIMON_MAVEN_REPOSITORY` to use a Maven Central mirror.
+
+To prepare JDK17 and the JARs without installing Python format packages or
+generating tables, run this from `tests/python_client` with Python 3.12:
+
+```sh
+export PAIMON_DEPENDENCY_CACHE="$HOME/.cache/milvus-paimon-dependencies"
+python3 scripts/paimon/build_fixtures.py --dependencies-only
+```
+
+For a cached image layer, include the manifest and generator in the build
+inputs. Set the same absolute `PAIMON_DEPENDENCY_CACHE` path at build and
+test time. Prewarm as the test user or transfer ownership of the entire
+cache tree to that user. The JARs are private to the creating user and the
+test process needs write access to `.dependencies.lock`.
+
+The L1 dependency tests use local files. Run them independently from
+`tests/python_client` after installing the Python test requirements:
+
+```sh
+python -m pytest --noconftest -q common/test_paimon_dependencies.py
+```
 
 The session fixture generates once in a fresh pytest run-owned temporary
 workspace. Local xdist workers synchronize on a file lock and only read the

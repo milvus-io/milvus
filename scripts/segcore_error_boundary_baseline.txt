@@ -11,12 +11,12 @@ knowhere	internal/core/src/common/IndexMeta.h
 knowhere	internal/core/src/common/QueryInfo.h
 knowhere	internal/core/src/common/QueryResult.h
 knowhere	internal/core/src/common/Schema.h
-knowhere	internal/core/src/common/Types.h
+knowhere	internal/core/src/common/Types.cpp
+knowhere	internal/core/src/common/TypesKnowhere.h
+knowhere	internal/core/src/common/Types_fwd.h
 knowhere	internal/core/src/common/TypeTraits.h
 knowhere	internal/core/src/common/Utils.h
 knowhere	internal/core/src/config/ConfigKnowhere.cpp
-knowhere	internal/core/src/exec/operator/IterativeElementFilterNode.cpp
-knowhere	internal/core/src/exec/operator/IterativeFilterNode.cpp
 knowhere	internal/core/src/exec/operator/RescoresNode.cpp
 knowhere	internal/core/src/exec/operator/search-groupby/StrictGroupFilteredSearch.cpp
 knowhere	internal/core/src/exec/operator/Utils.h
@@ -96,12 +96,13 @@ arrow	internal/core/src/common/ColumnarArrayChunkBuilder.h
 arrow	internal/core/src/common/FieldData.cpp
 arrow	internal/core/src/common/FieldData.h
 arrow	internal/core/src/common/FieldDataInterface.h
+arrow	internal/core/src/common/FieldDataJson.h
 arrow	internal/core/src/common/FieldMeta.cpp
 arrow	internal/core/src/common/FieldMeta.h
 arrow	internal/core/src/common/init_c.cpp
 arrow	internal/core/src/common/Schema.cpp
 arrow	internal/core/src/common/Schema.h
-arrow	internal/core/src/common/Types.h
+arrow	internal/core/src/common/TypesArrow.h
 arrow	internal/core/src/grep/SegmentGrep.cpp
 arrow	internal/core/src/indexbuilder/BuildInputMaterializer.cpp
 arrow	internal/core/src/indexbuilder/BuildInputMaterializer.h
@@ -156,6 +157,7 @@ arrow	internal/core/src/storage/artifact/FileSink.cpp
 arrow	internal/core/src/storage/artifact/FileSink.h
 arrow	internal/core/src/storage/KeyRetriever.cpp
 arrow	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp
+arrow	internal/core/src/storage/loon_ffi/ffi_segment_c.cpp
 arrow	internal/core/src/storage/loon_ffi/ffi_writer_c.cpp
 arrow	internal/core/src/storage/loon_ffi/util.cpp
 arrow	internal/core/src/storage/loon_ffi/util.h
@@ -229,6 +231,7 @@ milvus_storage	internal/core/src/storage/KeyRetriever.h
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.cpp
 milvus_storage	internal/core/src/storage/LegacyIndexFileIO.h
 milvus_storage	internal/core/src/storage/loon_ffi/ffi_reader_c.cpp
+milvus_storage	internal/core/src/storage/loon_ffi/ffi_segment_c.cpp
 milvus_storage	internal/core/src/storage/loon_ffi/loon_error_code.h
 milvus_storage	internal/core/src/storage/loon_ffi/milvus_table_c.cpp
 milvus_storage	internal/core/src/storage/loon_ffi/property_singleton.cpp

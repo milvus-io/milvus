@@ -97,6 +97,7 @@ var (
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
+	PropertyReaderParquetBackend     = C.GoString(C.loon_properties_reader_parquet_backend)
 
 	// CMEK (Customer Managed Encryption Keys) writer properties
 	PropertyWriterEncEnable = C.GoString(C.loon_properties_writer_enc_enable)    // Enable encryption for written data
@@ -168,6 +169,24 @@ func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
 // Optional stage bits select a private filesystem policy for that operation;
 // callers must not reuse manifest properties for data or index reads.
 func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extraKVs map[string]string, talonStages ...uint32) (*C.LoonProperties, error) {
+	return makePropertiesFromStorageConfig(storageConfig, extraKVs, false, talonStages...)
+}
+
+// makeReadProperties creates LoonProperties for a read path and binds both the
+// reader backend and external filesystem from the same ExternalSpecContext.
+func makeReadProperties(storageConfig *indexpb.StorageConfig, extfs ExternalSpecContext) (*C.LoonProperties, error) {
+	properties, err := makePropertiesFromStorageConfig(storageConfig, nil, extfs.Source != "")
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to create properties")
+	}
+	if err := injectExternalSpecProperties(properties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
+		FreeProperties(properties)
+		return nil, merr.Wrap(err, "inject extfs")
+	}
+	return properties, nil
+}
+
+func makePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extraKVs map[string]string, external bool, talonStages ...uint32) (*C.LoonProperties, error) {
 	if storageConfig == nil {
 		return nil, merr.WrapErrStorageMsg("storageConfig is required")
 	}
@@ -282,6 +301,17 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
 
+	internalReader, externalReader, err := paramtable.Get().CommonCfg.ParquetReaderBackends()
+	if err != nil {
+		return nil, err
+	}
+	readerBackend := internalReader
+	if external {
+		readerBackend = externalReader
+	}
+	keys = append(keys, PropertyReaderParquetBackend)
+	values = append(values, readerBackend)
+
 	// Store the External Table mode in the same properties map; it is consumed
 	// by InjectExternalSpecProperties once the collection is known.
 	// Unscoped callers only enable Talon under the unrestricted policy.
@@ -336,6 +366,12 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	// Add extra kvs (override existing keys if present)
 	for k, v := range extraKVs {
+		if k == PropertyReaderParquetBackend {
+			return nil, merr.WrapErrParameterInvalidMsg(
+				"%s is configured via %s and cannot be overridden via extraKVs",
+				PropertyReaderParquetBackend,
+				paramtable.Get().CommonCfg.StorageParquetReaderBackend.Key)
+		}
 		found := false
 		for i, existingKey := range keys {
 			if existingKey == k {
@@ -381,8 +417,7 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 		properties,
 	)
 
-	err := HandleLoonFFIResult(result)
-	if err != nil {
+	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, merr.WrapErrStorage(err, "loon properties_create failed")
 	}
 	return properties, nil

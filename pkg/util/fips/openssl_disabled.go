@@ -21,6 +21,11 @@ package fips
 // Enabled reports whether Milvus was built with MILVUS_FIPS_ENABLED=ON.
 const Enabled = false
 
+// ReexecWithConfig has nothing to load outside a MILVUS_FIPS_ENABLED=ON build.
+func ReexecWithConfig() error {
+	return nil
+}
+
 // MaybeEnableOpenSSLFIPS reports false: this is not a MILVUS_FIPS_ENABLED=ON build.
 func MaybeEnableOpenSSLFIPS() bool {
 	return false

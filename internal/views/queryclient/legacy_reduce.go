@@ -5,6 +5,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
@@ -14,6 +15,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Reduce runs after all shard attempts finish. A retry has already discarded
@@ -94,8 +97,36 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 	return results, nil
 }
 
+func checkSingleSearchResultMaxOutputSize(result *internalpb.SearchResults) error {
+	if result == nil {
+		return nil
+	}
+	check := func(rd *schemapb.SearchResultData) error {
+		if rd == nil || len(rd.GetFieldsData()) == 0 {
+			return nil
+		}
+		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+		if typeutil.CalcFieldDataPayloadSize(rd.GetFieldsData()...) > maxOutputSize {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
+		return nil
+	}
+	if err := check(result.GetResultData()); err != nil {
+		return err
+	}
+	for _, sub := range result.GetSubResults() {
+		if err := check(sub.GetResultData()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest, inputs []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
 	if len(inputs) == 1 {
+		if err := checkSingleSearchResultMaxOutputSize(inputs[0]); err != nil {
+			return nil, err
+		}
 		return inputs[0], nil
 	}
 	costs := make([]*internalpb.CostAggregation, 0, len(inputs))

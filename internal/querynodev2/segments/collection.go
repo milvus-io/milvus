@@ -18,7 +18,6 @@ package segments
 
 import (
 	"context"
-	"encoding/base64"
 	"sync"
 
 	"github.com/samber/lo"
@@ -27,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -148,7 +146,8 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 	}
 	mlog.Debug(context.TODO(), "new collection created", mlog.Int64("collectionID", collectionID))
 
-	collection.Ref(1)
+	// newCollection already refreshed the cipher context for this binding.
+	collection.refCount.Inc()
 	m.collections[collectionID] = collection
 	m.updateMetric()
 	return nil
@@ -297,6 +296,8 @@ type Collection struct {
 	metricType atomic.String // deprecated
 	schema     atomic.Pointer[collectionSchemaSnapshot]
 	isGpuIndex bool
+	// Load scope is immutable after construction. Readers share the set and
+	// the hints' backing array without holding mu.
 	loadFields typeutil.Set[int64]
 	fieldHints []int64
 
@@ -371,6 +372,35 @@ func (c *Collection) NewRetrievePlan(req *querypb.QueryRequest) (*segcore.Retrie
 }
 
 func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+	createReq := *req
+	createReq.LoadFields = c.loadFields.Collect()
+	createReq.FieldHints = c.fieldHints
+	createReq.ExplicitLoadScope = c.schemaOwner != nil
+	// Native sealed creation combines the view's fields with the hints in the borrowed blob.
+	if createReq.Prepared != nil && createReq.LoadInfo != nil &&
+		createReq.ExplicitLoadScope && createReq.SegmentType == SegmentTypeSealed &&
+		!createReq.Prepared.MatchesFieldHints(createReq.FieldHints) {
+		return nil, merr.WrapErrServiceInternalMsg("prepared field hints do not match the load scope for segment %d", createReq.SegmentID)
+	}
+	if createReq.LoadInfo != nil && createReq.Prepared == nil {
+		// Fail before manifest I/O and capture the schema applied to segcore.
+		// QueryView pins an immutable schema binding throughout preparation.
+		c.mu.RLock()
+		if c.ccollection == nil {
+			c.mu.RUnlock()
+			return nil, merr.WrapErrServiceInternal("create segment on released collection")
+		}
+		schema := c.ccollection.Schema()
+		c.mu.RUnlock()
+
+		prepared, err := segcore.PrepareSegmentCreate(ctx, &createReq, schema)
+		if err != nil {
+			return nil, err
+		}
+		defer prepared.Close()
+		createReq.Prepared = prepared
+	}
+
 	lockTimer := createCollectionLock.Begin()
 	c.mu.RLock()
 	lockTimer.End(nil)
@@ -378,14 +408,12 @@ func (c *Collection) CreateCSegment(ctx context.Context, req *segcore.CreateCSeg
 	holdTimer := createCollectionHold.Begin()
 	defer holdTimer.End(nil)
 
+	// The collection may have been released while preparing the load info.
 	if c.ccollection == nil {
 		return nil, merr.WrapErrServiceInternal("create segment on released collection")
 	}
-	req.Collection = c.ccollection
-	req.LoadFields = c.loadFields.Collect()
-	req.FieldHints = c.fieldHints
-	req.ExplicitLoadScope = c.schemaOwner != nil
-	return segcore.CreateCSegmentWithContext(ctx, req)
+	createReq.Collection = c.ccollection
+	return segcore.CreateCSegmentWithContext(ctx, &createReq)
 }
 
 func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta) error {
@@ -405,25 +433,29 @@ func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta) error 
 	return c.ccollection.UpdateIndexMeta(meta)
 }
 
+func (c *Collection) isIndexMetaUnchanged(meta *segcorepb.CollectionIndexMeta) (bool, error) {
+	if meta == nil {
+		return true, nil
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.ccollection == nil {
+		return false, merr.WrapErrServiceInternal("update index meta on released collection")
+	}
+	return proto.Equal(c.ccollection.IndexMeta(), meta), nil
+}
+
 // UpdateIndexMeta updates the native collection index metadata while keeping
 // it in the same transition epoch as schema changes.
 func (c *Collection) UpdateIndexMeta(meta *segcorepb.CollectionIndexMeta) error {
 	if c.schemaOwner != nil {
 		return c.schemaOwner.updateScopedIndexMeta(meta, c.loadFields)
 	}
-	if meta == nil {
-		return nil
-	}
-
-	c.mu.RLock()
-	if c.ccollection == nil {
-		c.mu.RUnlock()
-		return merr.WrapErrServiceInternal("update index meta on released collection")
-	}
-	unchanged := proto.Equal(c.ccollection.IndexMeta(), meta)
-	c.mu.RUnlock()
-	if unchanged {
-		return nil
+	unchanged, err := c.isIndexMetaUnchanged(meta)
+	if err != nil || unchanged {
+		return err
 	}
 
 	c.lockSchemaTransitionForUpdate()
@@ -475,6 +507,17 @@ func (c *Collection) updateSchema(schema *schemapb.CollectionSchema, version uin
 }
 
 func (c *Collection) applyLoadUpdate(schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, logicalSchemaVersion uint64, schemaBarrierTs uint64) (collectionSchemaUpdatePlan, bool, error) {
+	if _, shouldUpdate := prepareCollectionSchemaUpdate(c, logicalSchemaVersion, schemaBarrierTs); !shouldUpdate {
+		unchanged, err := c.isIndexMetaUnchanged(meta)
+		if err != nil {
+			return collectionSchemaUpdatePlan{}, false, err
+		}
+		if unchanged {
+			c.Ref(1)
+			return collectionSchemaUpdatePlan{}, false, nil
+		}
+	}
+
 	c.lockSchemaTransitionForUpdate()
 	defer c.unlockSchemaTransitionForUpdate()
 
@@ -595,9 +638,12 @@ func (c *Collection) GetLoadType() querypb.LoadType {
 }
 
 func (c *Collection) Ref(count uint32) uint32 {
-	refCount := c.refCount.Add(count)
-	putOrUpdateStorageContext(c.Schema().GetProperties(), c.ID())
-	return refCount
+	refs := c.refCount.Add(count)
+	if err := segcore.RefreshCollectionCipherContext(c.Schema().GetProperties(), c.ID()); err != nil {
+		mlog.Error(context.TODO(), "failed to refresh collection cipher context",
+			mlog.FieldCollectionID(c.ID()), mlog.Err(err))
+	}
+	return refs
 }
 
 func (c *Collection) Unref(count uint32) uint32 {
@@ -682,6 +728,7 @@ func newCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 // retain the owning collection for this wrapper's entire lifetime. It owns no
 // native resource and must not be passed to DeleteCollection or a manager.
 // Schema and index metadata stay shared; field and partition scope do not.
+// The wrapper's field selection and preload hints must remain immutable.
 func (c *Collection) WithLoadScope(partitions, fields []int64, hints ...[]int64) *Collection {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -740,33 +787,11 @@ func DeleteCollection(collection *Collection) {
 	collection.mu.Lock()
 	defer collection.mu.Unlock()
 
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez := hookutil.GetEzByCollProperties(collection.Schema().GetProperties(), collection.ID())
-		if ez != nil {
-			if err := segcore.UnRefPluginContext(ez); err != nil {
-				mlog.Error(context.TODO(), "failed to unref plugin context", mlog.Int64("collectionID", collection.ID()), mlog.Err(err))
-			}
-		}
-	}
-
 	if collection.ccollection == nil {
 		return
 	}
 	collection.ccollection.Release()
 	collection.ccollection = nil
-}
-
-func putOrUpdateStorageContext(properties []*commonpb.KeyValuePair, collectionID int64) {
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez := hookutil.GetEzByCollProperties(properties, collectionID)
-		if ez != nil {
-			key := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-			err := segcore.PutOrRefPluginContext(ez, base64.StdEncoding.EncodeToString(key))
-			if err != nil {
-				mlog.Error(context.TODO(), "failed to put or update plugin context", mlog.Int64("collectionID", collectionID), mlog.Err(err))
-			}
-		}
-	}
 }
 
 var (

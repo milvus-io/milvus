@@ -31,6 +31,7 @@
 #include "index/scalar/ScalarIndexUtils.h"
 #include "indexbuilder/test_utils/SourceBuildTestUtils.h"
 #include "simdjson/padded_string.h"
+#include "common/FieldDataJson.h"
 
 namespace milvus::indexbuilder::test {
 namespace {

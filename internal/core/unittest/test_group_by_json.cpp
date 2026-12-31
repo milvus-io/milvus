@@ -17,6 +17,7 @@
 #include "common/Schema.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
+#include "common/GroupByTypes.h"
 #include "common/common_type_c.h"
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"

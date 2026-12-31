@@ -54,9 +54,9 @@ func newTestEngine(t *testing.T, opts ...func(*Config)) *Engine {
 
 func pk(i int64) []byte { return codec.EncodeInt64PK(i) }
 
-func entry(seg int64) []byte { return codec.EncodePKEntry(codec.PKEntry{SegmentID: seg}) }
+func entry(part int64) []byte { return codec.EncodePKEntry(codec.PKEntry{PartitionID: part}) }
 
-func put(key []byte, seg int64) Mutation { return Mutation{Key: key, Value: entry(seg)} }
+func put(key []byte, part int64) Mutation { return Mutation{Key: key, Value: entry(part)} }
 
 func del(key []byte) Mutation { return Mutation{Key: key, Delete: true} }
 
@@ -73,7 +73,7 @@ func requireSegment(t *testing.T, e *Engine, key []byte, want int64) {
 	require.NotNil(t, v)
 	got, err := codec.DecodePKEntry(v)
 	require.NoError(t, err)
-	require.Equal(t, want, got.SegmentID)
+	require.Equal(t, want, got.PartitionID)
 }
 
 // buildCommitted writes one SST from (pk, value) pairs into dir and returns it

@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "cachinglayer/Translator.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "pb/index_cgo_msg.pb.h"
@@ -34,6 +34,7 @@ struct JsonStatsLoadInfo {
     uint64_t segment_instance_uid;
     int64_t segment_id;
     std::string shard;
+    bool is_external_collection = false;
 };
 
 // The outer JSON-stats slot owns initialization metadata only. Shredding data

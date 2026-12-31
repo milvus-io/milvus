@@ -106,19 +106,7 @@ func (m *Manager) GCOnce(ctx context.Context) error {
 		m.mu.Unlock()
 		return nil
 	}
-	for _, chunk := range m.manifest.Chunks[:len(released)] {
-		for _, index := range chunk.GetVchannels() {
-			if index.GetTransform() == nil {
-				continue
-			}
-			if m.manifest.TransformFastForwardTimeTick == nil {
-				m.manifest.TransformFastForwardTimeTick = make(map[string]uint64)
-			}
-			vc := index.GetVchannel()
-			m.manifest.TransformFastForwardTimeTick[vc] = max(m.manifest.TransformFastForwardTimeTick[vc], index.GetTransform().GetEndTimeTick())
-			m.notifyTransformLocked(vc)
-		}
-	}
+	m.removeDurableTransformsPrefixLocked(m.manifest.Chunks[:len(released)])
 	m.manifest.Chunks = slices.Delete(m.manifest.Chunks, 0, len(released))
 	m.chunkIndex.removePrefix(len(released))
 	m.manifestVersion++
@@ -335,14 +323,11 @@ func (m *Manager) chunkReleasedLocked(chunk *streamingpb.PChannelSummaryChunkInd
 		if index.GetTransform() == nil {
 			continue
 		}
-		floor := m.dataViewRetention[index.GetVchannel()]
-		if floor == 0 {
-			// No GC position yet: nothing of this vchannel may be released.
-			return false
-		}
-		end := index.GetTransform().GetEndTimeTick()
-		if end > floor {
-			// The chunk still holds records past the GC position.
+		// Both the oldest retained DataView and the catalog-confirmed L0
+		// cursor must cover this section. Missing pins protect all history.
+		vc := index.GetVchannel()
+		floor := min(m.dataViewRetention[vc], m.gcFrontiers[vc])
+		if floor == 0 || index.GetTransform().GetEndTimeTick() > floor {
 			return false
 		}
 	}
@@ -358,14 +343,7 @@ func (m *Manager) CanCleanupVChannel(vchannel string, through uint64) bool {
 	if m.terminalErr != nil || m.lastAcked < through || m.manifestVersion != m.publishedVersion {
 		return false
 	}
-	for _, chunk := range m.manifest.GetChunks() {
-		for _, index := range chunk.GetVchannels() {
-			if index.GetVchannel() == vchannel && index.GetTransform() != nil {
-				return false
-			}
-		}
-	}
-	return true
+	return len(m.durableTransforms[vchannel]) == 0
 }
 
 // SetDataViewRetention initializes protection at recovery or collection creation,

@@ -212,9 +212,10 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 		out.log.LogSize = int64(len(kvs[path]))
 		return t.Upload(ctx, kvs)
 	}
+	// Match flush so packed deltalogs remain readable without the plan's plugin context.
 	writer, err := storage.NewDeltalogWriter(ctx, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(),
 		logID, pkType, path, storage.WithUploader(upload), storage.WithStorageConfig(t.compactionParams.StorageConfig),
-		storage.WithVersion(version), storage.WithBufferSize(budget), storage.WithPluginContext(t.pluginContext))
+		storage.WithVersion(version), storage.WithBufferSize(budget))
 	if err != nil {
 		return nil, err
 	}
@@ -246,11 +247,8 @@ func (target *l0Target) finish() error {
 	}
 	target.result.NumOfRows = out.log.EntriesNum
 	out.log.MemorySize = int64(out.writer.GetWrittenUncompressed())
-	// Packed deltalogs have one column group. Close records its file size.
-	if packed, ok := out.writer.(interface {
-		GetColumnGroupWrittenCompressed(typeutil.UniqueID) uint64
-	}); ok {
-		out.log.LogSize = int64(packed.GetColumnGroupWrittenCompressed(0))
+	if size := storage.PackedDeltalogFileSize(out.writer); size > 0 {
+		out.log.LogSize = size
 	}
 	return nil
 }
@@ -414,7 +412,7 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 		return nil, err
 	}
 	for _, segment := range results {
-		segment.Stats = buildCompactionOutputStats(nil, segment.Deltalogs, nil, 0)
+		segment.Stats = buildCompactionOutputStats(nil, segment.Deltalogs, nil)
 	}
 	completed = true
 	return results, nil

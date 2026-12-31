@@ -40,15 +40,21 @@ func TestLegacySortFieldLogicalSizes(t *testing.T) {
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 231, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
 		NumOfRows: 3, ManifestPath: before, FieldLogicalSizesManifest: before,
-		Stats: &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3, Fields: map[int64]*datapb.FieldLogicalSize{100: {}}}},
+		Stats: &datapb.Statistics{
+			Formats:           []string{"vortex"},
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3, Fields: map[int64]*datapb.FieldLogicalSize{100: {}}},
+		},
 	})))
 	st := &StatsTask{Meta: mt, StatsTask: &indexpb.StatsTask{TaskID: 8, CollectionID: 1, TargetSegmentID: 231, SubJobType: indexpb.StatsSubJob_Sort}}
 	require.NoError(t, st.SetJobInfo(ctx, &workerpb.StatsResult{Manifest: before}))
-	require.NotNil(t, meta.SegmentFieldLogicalSizes(mt.GetSegment(ctx, 231).SegmentInfo).GetFields()[100])
+	require.Nil(t, mt.GetSegment(ctx, 231).GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Empty(t, mt.GetSegment(ctx, 231).GetFieldLogicalSizesManifest())  //nolint:staticcheck
+	require.Equal(t, []string{"vortex"}, mt.GetSegment(ctx, 231).GetStats().GetFormats())
 	require.NoError(t, st.SetJobInfo(ctx, &workerpb.StatsResult{BaseManifest: before, Manifest: after}))
 	updated := mt.GetSegment(ctx, 231)
 	require.Equal(t, after, updated.GetManifestPath())
-	require.Nil(t, updated.GetStats().GetFieldLogicalSizes())
+	require.Nil(t, updated.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Equal(t, []string{storage.FormatUnknown, "vortex"}, updated.GetStats().GetFormats())
 }
 
 // shouldPublishPreparedManifest is the guard that keeps a dropped segment from

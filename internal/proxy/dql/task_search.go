@@ -64,10 +64,9 @@ const (
 	// If the number of estimated search results exceeds this threshold,
 	// a second query request will be initiated to retrieve output fields data.
 	// In this case, the first search will not return any output field from QueryNodes.
-	requeryThreshold   = 0.5 * 1024 * 1024
-	radiusKey          = "radius"
-	rangeFilterKey     = "range_filter"
-	iterativeFilterKey = "iterative_filter"
+	requeryThreshold = 0.5 * 1024 * 1024
+	radiusKey        = "radius"
+	rangeFilterKey   = "range_filter"
 )
 
 // type requery func(span trace.Span, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, error)
@@ -77,6 +76,7 @@ type SearchTask struct {
 	Condition
 	ctx context.Context
 	*internalpb.SearchRequest
+	preAllocFactor float64 // Shared by retries and Hybrid sub-searches for this request.
 
 	result  *milvuspb.SearchResults
 	request *milvuspb.SearchRequest
@@ -340,7 +340,7 @@ func (t *SearchTask) IsRecallEvaluation() bool {
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
 	guarantee := t.request.GetGuaranteeTimestamp()
-	if isSearchIteratorRequest(t.request) {
+	if IsSearchIteratorRequest(t.request) {
 		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
 		return guarantee != 0
 	}
@@ -350,14 +350,10 @@ func (t *SearchTask) CanSkipAllocTimestamp() bool {
 	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }
 
-func isSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
+// IsSearchIteratorRequest identifies searches that need a fixed iterator snapshot.
+func IsSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
 	// Hybrid searches use the top-level parameters for ranking.
-	if len(req.GetSubReqs()) > 0 {
-		return false
-	}
-	value, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetSearchParams())
-	// Match parseSearchInfo's accepted iterator values.
-	return value == "True" || value == "true"
+	return len(req.GetSubReqs()) == 0 && isSearchIterator(req.GetSearchParams())
 }
 
 func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
@@ -550,9 +546,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	}
 
 	t.GuaranteeTimestamp = guaranteeTs
-	// Extract physical time for entity-level TTL (issue #47413)
-	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
-	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 	t.ConsistencyLevel = consistencyLevel
 	if t.isIterator {
 		if t.request.GetGuaranteeTimestamp() > 0 {
@@ -564,8 +557,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 		if t.MvccTimestamp != 0 {
 			t.GuaranteeTimestamp = t.MvccTimestamp
-			physicalTimeMs, _ = tsoutil.ParseHybridTs(t.MvccTimestamp)
-			t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 		}
 	}
 	t.IsIterator = t.isIterator
@@ -579,17 +570,21 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		t.Username = username
 	}
 
+	ttlTimestamp := t.BeginTs()
+	if t.isIterator && t.MvccTimestamp != 0 {
+		ttlTimestamp = t.MvccTimestamp
+	}
+	// Extract physical time for entity-level TTL (issue #47413)
+	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
+	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+
 	if collectionInfo.CollectionTTL != 0 {
-		ttlTimestamp := t.GetBase().GetTimestamp()
-		if t.isIterator && t.MvccTimestamp != 0 {
-			ttlTimestamp = t.MvccTimestamp
-		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
 		expireTime := physicalTime.Add(-time.Duration(collectionInfo.CollectionTTL))
 		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
 		// preventing overflow, abort
 		if t.CollectionTtlTimestamps > ttlTimestamp {
-			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", t.GetBase().GetTimestamp(), collectionInfo.CollectionTTL)
+			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", ttlTimestamp, collectionInfo.CollectionTTL)
 		}
 	}
 
@@ -612,7 +607,8 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		mlog.Bool("use_default_consistency", useDefaultConsistency),
 		mlog.Any("consistency level", consistencyLevel),
 		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
-		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps),
+		mlog.Uint64("entity_ttl_physical_time", t.EntityTtlPhysicalTime))
 	return nil
 }
 
@@ -1542,13 +1538,16 @@ func (t *SearchTask) tryGeneratePlan(
 	}
 	collectSearchInfoFeatures(searchInfo.isIterator, searchInfo.isRangeSearch,
 		searchInfo.planInfo.GetGroupByFieldId(), searchInfo.planInfo.GetSearchIteratorV2Info() != nil,
-		searchInfo.iterativeFilter, t.featureSink())
+		t.featureSink())
 	collectSearchParamUnits(searchInfo.planInfo.GetSearchParams(), searchInfo.requestedLimit, t.unitSink())
 	// Only the sub-request's own keys here; PreExecute already scanned the
 	// request-level list. On the plain path params is that same list, so this
 	// would be a second scan of it for nothing.
 	if t.IsAdvanced {
 		collectSearchParamKeyFeatures(params, scopeHybridSub, t.featureSink())
+	}
+	if err := validateSearchHints(searchInfo.planInfo, t.featureSink()); err != nil {
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
 	}
 	if searchInfo.collectionID > 0 && searchInfo.collectionID != t.GetCollectionID() {
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg("collection id:%d in the request is not consistent to that in the search context,"+
@@ -1650,6 +1649,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
 	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
 		(t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0) {
@@ -1799,8 +1799,11 @@ func appendFinalSearchChunk(
 	seenPerQuery []int64,
 	offset int64,
 	limit int64,
+	initialRows int64,
 	scoreInfo searchScoreInfo,
 	preserveCandidates bool,
+	currentSize int64,
+	maxOutputSize int64,
 ) (int64, error) {
 	if chunk.GetNumQueries() != output.GetNumQueries() {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK nq %d does not match final result nq %d", chunk.GetNumQueries(), output.GetNumQueries())
@@ -1818,12 +1821,17 @@ func appendFinalSearchChunk(
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK element index count %d does not match hit count %d", len(chunk.GetElementIndices().GetData()), hitCount)
 	}
 
-	totalTopK := int64(0)
-	for _, count := range chunkTopks {
+	var totalTopK, acceptedHits int64
+	for q, count := range chunkTopks {
 		if count < 0 {
 			return 0, merr.WrapErrServiceInternalMsg("Search CHUNK contains a negative per-query hit count %d", count)
 		}
 		totalTopK += count
+		if !preserveCandidates {
+			// Only the overlap with this query's remaining page will be copied.
+			skip := min(count, max(0, offset-seenPerQuery[q])) // #nosec G602 -- chunkTopks and seenPerQuery lengths are checked above.
+			acceptedHits += min(count-skip, limit-output.Topks[q])
+		}
 	}
 	if totalTopK != int64(hitCount) {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK Topks total %d does not match hit count %d", totalTopK, hitCount)
@@ -1840,11 +1848,17 @@ func appendFinalSearchChunk(
 	var fieldIndexComputer *typeutil.FieldDataIdxComputer
 	if len(chunk.GetFieldsData()) > 0 {
 		if len(output.GetFieldsData()) == 0 {
-			output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), output.GetNumQueries()*limit)
+			output.FieldsData = typeutil.PrepareResultFieldData(chunk.GetFieldsData(), initialRows)
 		}
 		if len(output.GetFieldsData()) != len(chunk.GetFieldsData()) {
 			return 0, merr.WrapErrServiceInternalMsg("Search CHUNK field count %d does not match final result field count %d", len(chunk.GetFieldsData()), len(output.GetFieldsData()))
 		}
+		maxRows := output.GetNumQueries() * limit
+		if preserveCandidates {
+			// Grouped Hybrid needs every candidate for fusion; TopK is not a bound here.
+			acceptedHits, maxRows = totalTopK, math.MaxInt64
+		}
+		growStreamDenseVectors(output.FieldsData, chunk.GetFieldsData(), acceptedHits, maxRows)
 		fieldIndexComputer = typeutil.NewFieldDataIdxComputer(chunk.GetFieldsData())
 	} else if len(output.GetFieldsData()) > 0 && hitCount > 0 {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK is missing fields present in earlier CHUNKs")
@@ -1856,7 +1870,7 @@ func appendFinalSearchChunk(
 	var groupIndexComputer *typeutil.FieldDataIdxComputer
 	if len(chunkGroups) > 0 {
 		if len(output.GetGroupByFieldValues()) == 0 {
-			output.GroupByFieldValues = typeutil.PrepareResultFieldData(chunkGroups, output.GetNumQueries()*limit)
+			output.GroupByFieldValues = typeutil.PrepareResultFieldData(chunkGroups, initialRows)
 		}
 		if len(output.GetGroupByFieldValues()) != len(chunkGroups) {
 			return 0, merr.WrapErrServiceInternalMsg("Search Chunk group-by field count changed")
@@ -1904,6 +1918,10 @@ func appendFinalSearchChunk(
 				fieldIndexes := groupIndexComputer.Compute(rowIndex)
 				appendedSize += typeutil.AppendFieldData(output.GroupByFieldValues, chunkGroups, rowIndex, fieldIndexes...)
 			}
+			if currentSize+appendedSize > maxOutputSize {
+				return appendedSize, merr.WrapErrParameterInvalidMsg(
+					"search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			}
 			typeutil.AppendPKs(output.Ids, typeutil.GetPK(chunk.GetIds(), rowIndex))
 			score := chunk.GetScores()[rowIndex]
 			if negateScore {
@@ -1912,7 +1930,7 @@ func appendFinalSearchChunk(
 			output.Scores = append(output.Scores, score)
 			if chunk.GetElementIndices() != nil {
 				if output.ElementIndices == nil {
-					output.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, output.GetNumQueries()*limit)}
+					output.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, initialRows)}
 				}
 				output.ElementIndices.Data = append(output.ElementIndices.Data, chunk.GetElementIndices().GetData()[rowIndex])
 			}
@@ -1950,15 +1968,17 @@ func (t *SearchTask) consumeSearchResultStream(
 		return nil, scoreInfo, merr.WrapErrServiceInternalMsg("invalid final Search limit %d", limit)
 	}
 
+	initialRows := initialStreamResultRows(request.GetNq()*limit, t.preAllocFactor)
 	data := &schemapb.SearchResultData{
 		NumQueries: request.GetNq(),
 		TopK:       limit,
 		Ids:        &schemapb.IDs{},
-		Scores:     make([]float32, 0, request.GetNq()*limit),
+		Scores:     make([]float32, 0, initialRows),
 		Topks:      make([]int64, request.GetNq()),
 	}
 	var tags queryclient.HitRowTags
 	seenPerQuery := make([]int64, request.GetNq())
+	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	var resultSize int64
 	for {
 		chunk, recvErr := stream.Recv()
@@ -1989,8 +2009,11 @@ func (t *SearchTask) consumeSearchResultStream(
 			seenPerQuery,
 			offset,
 			limit,
+			initialRows,
 			scoreInfo,
 			preserveCandidates,
+			resultSize,
+			maxOutputSize,
 		)
 		if restore != nil {
 			restore()
@@ -1999,10 +2022,6 @@ func (t *SearchTask) consumeSearchResultStream(
 			return nil, scoreInfo, appendErr
 		}
 		resultSize += appendedSize
-		if resultSize > paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64() {
-			return nil, scoreInfo, merr.WrapErrParameterInvalidMsg(
-				"search results exceed the maxOutputSize Limit %d", paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
-		}
 
 		// Hits arrive in query order: earlier vectors are complete even if they had fewer hits.
 		if !preserveCandidates && (len(data.Topks) == 0 || data.Topks[len(data.Topks)-1] == limit) {

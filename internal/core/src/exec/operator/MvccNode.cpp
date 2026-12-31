@@ -37,10 +37,11 @@ PhyMvccNode::PhyMvccNode(int32_t operator_id,
                mvcc_node->output_type(),
                operator_id,
                mvcc_node->id(),
-               "PhyIterativeFilterNode") {
+               "PhyMvccNode") {
     ExecContext* exec_context = operator_context_->get_exec_context();
     QueryContext* query_context = exec_context->get_query_context();
     segment_ = query_context->get_segment();
+    snapshot_ = query_context->get_read_snapshot();
     query_timestamp_ = query_context->get_query_timestamp();
     active_count_ = query_context->get_active_count();
     is_source_node_ = mvcc_node->sources().size() == 0;
@@ -84,7 +85,7 @@ PhyMvccNode::GetOutput() {
     // get_deleted_count() check.
     if (is_source_node_ && segment_->type() == SegmentType::Sealed &&
         collection_ttl_timestamp_ == 0 &&
-        query_timestamp_ >= segment_->get_max_timestamp()) {
+        query_timestamp_ >= segment_->get_max_timestamp(snapshot_.get())) {
         auto col_input = std::make_shared<ColumnVector>(
             TargetBitmap(active_count_), TargetBitmap(active_count_));
         TargetBitmapView data(col_input->GetRawData(), col_input->size());
@@ -108,7 +109,7 @@ PhyMvccNode::GetOutput() {
 
     TargetBitmapView data(col_input->GetRawData(), col_input->size());
     segment_->mask_with_timestamps(
-        data, query_timestamp_, collection_ttl_timestamp_);
+        data, query_timestamp_, collection_ttl_timestamp_, snapshot_.get());
     segment_->mask_with_delete(data, active_count_, query_timestamp_);
     is_finished_ = true;
 

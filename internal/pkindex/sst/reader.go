@@ -182,6 +182,97 @@ func (r *Reader) Get(key []byte) (value []byte, ok bool, err error) {
 	return v, true, nil
 }
 
+// errPointProbeClosed marks a lookup on a PointProbe that has already been closed.
+var errPointProbeClosed = errors.New("sst point probe is closed")
+
+// PointProbe reuses one sstable iterator across multiple point lookups on a
+// Reader. It is not safe for concurrent use. Always call Close before closing
+// the owning Reader.
+type PointProbe struct {
+	name   string
+	reader *Reader
+	it     sstable.Iterator
+	seeked bool
+}
+
+// NewPointProbe returns a reusable point-lookup probe backed by a single
+// sstable iterator. Close every PointProbe before its Reader.
+func (r *Reader) NewPointProbe() (*PointProbe, error) {
+	it, err := r.r.NewIter(nil, nil)
+	if err != nil {
+		return nil, MarkPebbleErr(errors.Wrapf(err, "scan sst %s", r.name))
+	}
+	r.openIters.Add(1)
+	return &PointProbe{name: r.name, reader: r, it: it}, nil
+}
+
+// Get returns the value stored for key, or ok=false if the key is absent.
+// Keys may be queried in any order.
+func (p *PointProbe) Get(key []byte) ([]byte, bool, error) {
+	p.seeked = false
+	return p.get(key, 0)
+}
+
+// GetSorted returns the value stored for key, or ok=false if the key is
+// absent. Callers must pass keys in non-decreasing Comparer order across calls
+// on the same PointProbe so pebble can reuse iterator position across seeks
+// within the same index partition and data block.
+func (p *PointProbe) GetSorted(key []byte) ([]byte, bool, error) {
+	var flags sstable.SeekGEFlags
+	if p.seeked {
+		flags = flags.EnableTrySeekUsingNext()
+	}
+	v, ok, err := p.get(key, flags)
+	if err == nil {
+		p.seeked = true
+	}
+	return v, ok, err
+}
+
+func (p *PointProbe) get(key []byte, flags sstable.SeekGEFlags) ([]byte, bool, error) {
+	if p.it == nil {
+		return nil, false, errors.Wrapf(errPointProbeClosed, "sst %s", p.name)
+	}
+	// The prefix argument is what gets checked against the bloom filter; the
+	// filter holds whole keys, so the prefix is the key itself.
+	ik, lv := p.it.SeekPrefixGE(key, key, flags)
+	if ik == nil {
+		// A nil key is also how the iterator reports a block it could not read,
+		// so skipping Error here would report a corrupt file as a missing key
+		// and silently defeat deduplication.
+		if err := p.reader.iterErr(p.it.Error(), "read sst %s"); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	if Comparer.Compare(ik.UserKey, key) != 0 {
+		return nil, false, nil
+	}
+	v, callerOwned, err := lv.Value(nil)
+	if err != nil {
+		return nil, false, MarkPebbleErr(errors.Wrapf(err, "read sst value in %s", p.name))
+	}
+	if !callerOwned {
+		v = append([]byte{}, v...)
+	}
+	return v, true, nil
+}
+
+// Close releases the underlying sstable iterator. Closing it again is a no-op.
+func (p *PointProbe) Close() error {
+	if p.it == nil {
+		return nil
+	}
+	err := p.it.Close()
+	p.it = nil
+	p.seeked = false
+	p.reader.openIters.Add(-1)
+	if err != nil {
+		return MarkPebbleErr(errors.Wrapf(err, "close sst point probe of %s", p.name))
+	}
+	return nil
+}
+
 // Iter iterates all entries in key order, invoking fn per entry; iteration
 // stops at the first error. The key/value slices are only valid within fn.
 func (r *Reader) Iter(fn func(key, value []byte) error) error {

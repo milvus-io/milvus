@@ -30,6 +30,8 @@ func prepareFunctionChainCollection(t *testing.T, ctx context.Context, mc *base.
 		WithField(entity.NewField().WithName("vector").WithDataType(entity.FieldTypeFloatVector).WithDim(2)).
 		WithField(entity.NewField().WithName("a").WithDataType(entity.FieldTypeDouble)).
 		WithField(entity.NewField().WithName("b").WithDataType(entity.FieldTypeDouble)).
+		WithField(entity.NewField().WithName("c").WithDataType(entity.FieldTypeDouble).WithNullable(true)).
+		WithField(entity.NewField().WithName("d").WithDataType(entity.FieldTypeDouble).WithNullable(true)).
 		WithField(entity.NewField().WithName("text").WithDataType(entity.FieldTypeVarChar).WithMaxLength(256))
 	require.NoError(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).WithConsistencyLevel(entity.ClStrong)))
 	t.Cleanup(func() {
@@ -37,11 +39,17 @@ func prepareFunctionChainCollection(t *testing.T, ctx context.Context, mc *base.
 		defer cancel()
 		require.NoError(t, mc.DropCollection(cleanup, client.NewDropCollectionOption(name)))
 	})
-	_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(name).WithColumns(
+	c, err := column.NewNullableColumnDouble("c", []float64{8, -4}, []bool{true, false, true, false})
+	require.NoError(t, err)
+	d, err := column.NewNullableColumnDouble("d", []float64{2, 6}, []bool{true, true, false, false})
+	require.NoError(t, err)
+	_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(name).WithColumns(
 		column.NewColumnInt64("id", []int64{1, 2, 3, 4}),
 		column.NewColumnFloatVector("vector", 2, [][]float32{{1, 1}, {2, 1}, {3, 1}, {4, 1}}),
 		column.NewColumnDouble("a", []float64{8, -4, 0, 1.5}),
 		column.NewColumnDouble("b", []float64{2, 6, -2, 0.5}),
+		c,
+		d,
 		column.NewColumnVarChar("text", []string{"前言\nTIMEOUT timeout", "healthy", "timeout", "no match"}),
 	))
 	require.NoError(t, err)
@@ -83,57 +91,105 @@ func TestFunctionChainSearchIntegration(t *testing.T) {
 	search := func(c *fc.FunctionChain) ([]client.ResultSet, error) {
 		return mc.Search(ctx, client.NewSearchOption(name, 4, []entity.Vector{entity.FloatVector{1, 0}, entity.FloatVector{0, 1}}).WithANNSField("vector").WithOutputFields("text").WithFunctionChains(c))
 	}
-	modes := map[string][]float64{"sum": {10, 2, -2, 2}, "multiply": {16, -24, 0, 0.75}, "min": {2, -4, -2, 0.5}, "max": {8, 6, 0, 1.5}, "avg": {5, 1, -1, 1}, "weighted": {15, -11, 1, 2.75}}
-	for _, stage := range []fc.Stage{fc.L0Rerank, fc.L1Rerank, fc.L2Rerank} {
-		for mode, values := range modes {
-			t.Run(fmt.Sprintf("%s/%s", stage, mode), func(t *testing.T) {
-				expr := fc.NumCombine(fc.Col("a"), fc.Col("b")).WithParam("mode", mode)
-				if mode == "weighted" {
-					expr.WithParam("weights", []float64{2, -0.5})
+	assertStageScores := func(t *testing.T, stage fc.Stage, result []client.ResultSet, values []float64) {
+		t.Helper()
+		ids := []int64{1, 2, 3, 4}
+		sort.Slice(ids, func(i, j int) bool {
+			a, b := values[ids[i]-1], values[ids[j]-1]
+			if a == b {
+				return ids[i] < ids[j]
+			}
+			return a > b
+		})
+		scores := map[int64]float64{}
+		for i, v := range values {
+			scores[int64(i+1)] = v
+		}
+		// L0 ties have no explicit tie-break contract; verify scores by ID.
+		if stage == fc.L0Rerank {
+			require.Len(t, result, 2)
+			for _, r := range result {
+				require.NoError(t, r.Err)
+				require.Equal(t, 4, r.ResultCount)
+				require.Len(t, r.Scores, 4)
+				gotIDs := []int64{}
+				for i := range r.Scores {
+					id, err := r.IDs.GetAsInt64(i)
+					require.NoError(t, err)
+					gotIDs = append(gotIDs, id)
+					require.InDelta(t, scores[id], r.Scores[i], 1e-5)
+					if i > 0 {
+						require.GreaterOrEqual(t, r.Scores[i-1], r.Scores[i])
+					}
 				}
-				c := fc.NewFunctionChain(stage).Map("$score", expr)
+				require.ElementsMatch(t, ids, gotIDs)
+			}
+		} else {
+			requireFunctionChainHits(t, result, 2, ids, scores)
+		}
+	}
+
+	modes := map[string][]float64{
+		"sum":          {10, 2, -2, 2},
+		"multiply":     {16, -24, 0, 0.75},
+		"min":          {2, -4, -2, 0.5},
+		"max":          {8, 6, 0, 1.5},
+		"avg":          {5, 1, -1, 1},
+		"weighted":     {15, -11, 1, 2.75},
+		"first":        {8, -4, 0, 1.5},
+		"weighted_avg": {6.5, -1.5, -0.5, 1.25},
+	}
+	for _, stage := range []fc.Stage{fc.L0Rerank, fc.L1Rerank, fc.L2Rerank} {
+		runCase := func(name string, chain *fc.FunctionChain, values []float64) {
+			t.Run(fmt.Sprintf("%s/%s", stage, name), func(t *testing.T) {
 				// L0 is a per-row stage; sorting belongs to L1/L2.
 				if stage != fc.L0Rerank {
-					c.SortBy("$score", true, "$id")
+					chain.SortBy("$score", true, "$id")
 				}
-				result, err := search(c)
+				result, err := search(chain)
 				require.NoError(t, err)
-				ids := []int64{1, 2, 3, 4}
-				sort.Slice(ids, func(i, j int) bool {
-					a, b := values[ids[i]-1], values[ids[j]-1]
-					if a == b {
-						return ids[i] < ids[j]
-					}
-					return a > b
-				})
-				scores := map[int64]float64{}
-				for i, v := range values {
-					scores[int64(i+1)] = v
-				}
-				// L0 ties have no explicit tie-break contract; verify scores by ID.
-				if stage == fc.L0Rerank {
-					require.Len(t, result, 2)
-					for _, r := range result {
-						require.NoError(t, r.Err)
-						require.Equal(t, 4, r.ResultCount)
-						require.Len(t, r.Scores, 4)
-						gotIDs := []int64{}
-						for i := range r.Scores {
-							id, err := r.IDs.GetAsInt64(i)
-							require.NoError(t, err)
-							gotIDs = append(gotIDs, id)
-							require.InDelta(t, scores[id], r.Scores[i], 1e-5)
-							if i > 0 {
-								require.GreaterOrEqual(t, r.Scores[i-1], r.Scores[i])
-							}
-						}
-						require.ElementsMatch(t, ids, gotIDs)
-					}
-				} else {
-					requireFunctionChainHits(t, result, 2, ids, scores)
-				}
+				assertStageScores(t, stage, result, values)
 			})
 		}
+		for mode, values := range modes {
+			expr := fc.NumCombine(fc.Col("a"), fc.Col("b")).WithParam("mode", mode)
+			switch mode {
+			case "weighted":
+				expr.WithParam("weights", []float64{2, -0.5})
+			case "weighted_avg":
+				expr.WithParam("weights", []float64{3, 1})
+			}
+			runCase(mode, fc.NewFunctionChain(stage).Map("$score", expr), values)
+		}
+
+		filled := fc.NumCombine(fc.Col("c"), fc.Col("d"), 0.5).
+			WithParam("mode", "first")
+		runCase("first_default_skip_literal", fc.NewFunctionChain(stage).Map("$score", filled), []float64{8, 6, -4, 0.5})
+
+		clamped := fc.NumCombine(fc.Col("filled")).WithParam("min_value", -1.0).WithParam("max_value", 7.0)
+		runCase("single_col_clamp", fc.NewFunctionChain(stage).Map("filled", filled).Map("$score", clamped), []float64{7, 6, -1, 0.5})
+
+		mixed := fc.NumCombine(2, fc.Col("c"), fc.Col("d"), 4.0).
+			WithParam("mode", "weighted_avg").
+			WithParam("weights", []float64{1, 2, 1, 1}).
+			WithParam("null_policy", "skip")
+		runCase("mixed_literals_weighted_avg", fc.NewFunctionChain(stage).Map("$score", mixed), []float64{4.8, 4, -0.5, 3})
+
+		zero := fc.NumCombine(fc.Col("c"), fc.Col("d"), 1.0).
+			WithParam("mode", "weighted_avg").
+			WithParam("weights", []float64{0, 1, 0}).
+			WithParam("null_policy", "skip")
+		t.Run(fmt.Sprintf("%s/zero_effective_weight_null_score", stage), func(t *testing.T) {
+			_, err := search(fc.NewFunctionChain(stage).Map("$score", zero))
+			require.ErrorContains(t, err, "$score contains null")
+		})
+		fallback := fc.NumCombine(fc.Col("combined"), 0.5).WithParam("mode", "first")
+		runCase("zero_effective_weight", fc.NewFunctionChain(stage).Map("combined", zero).Map("$score", fallback), []float64{2, 6, 0.5, 0.5})
+
+		extreme := fc.NumCombine(fc.Col("filled"), 2.0).
+			WithParam("mode", "weighted_avg").
+			WithParam("weights", []float64{1e308, 1e308})
+		runCase("extreme_weights", fc.NewFunctionChain(stage).Map("filled", filled).Map("$score", extreme), []float64{5, 4, -1, 1.25})
 	}
 	t.Run("decay_round_sort_limit", func(t *testing.T) {
 		c := fc.NewFunctionChain(fc.L2Rerank).Map("freshness", fc.Decay(fc.Col("id"), "linear", 1, 2)).Map("$score", fc.RoundDecimal(fc.Col("freshness"), 3)).Sort("$score").Limit(2, 1)
@@ -143,9 +199,18 @@ func TestFunctionChainSearchIntegration(t *testing.T) {
 	})
 	t.Run("server_rejection_and_recovery", func(t *testing.T) {
 		// Generic expressions deliberately pass SDK validation and reach the server.
-		_, err := search(fc.NewFunctionChain(fc.L2Rerank).Map("$score", fc.NewExpr("gosdk_nonexistent_function", fc.Col("a"))))
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "gosdk_nonexistent_function")
+		assertRejected := func(expr *fc.Expr, message string) {
+			t.Helper()
+			_, err := search(fc.NewFunctionChain(fc.L2Rerank).Map("$score", expr))
+			require.ErrorContains(t, err, message)
+		}
+		assertRejected(fc.NewExpr("gosdk_nonexistent_function", fc.Col("a")), "gosdk_nonexistent_function")
+		assertRejected(fc.NewExpr("num_combine", 1, 2.5).WithParam("mode", "sum"), "at least one input column is required")
+		assertRejected(fc.NewExpr("num_combine", fc.Col("a"), fc.Col("b")).
+			WithParam("mode", "weighted_avg").WithParam("weights", []float64{1, -0.5}), "non-negative")
+		assertRejected(fc.NewExpr("num_combine", fc.Col("a"), fc.Col("b")).
+			WithParam("mode", "sum").WithParam("min_value", 5.0).WithParam("max_value", 1.0), "min_value must not exceed max_value")
+
 		r, err := search(fc.NewFunctionChain(fc.L2Rerank).Map("$score", fc.NumCombine(fc.Col("a"), fc.Col("b"))).SortBy("$score", true, "$id"))
 		require.NoError(t, err)
 		requireFunctionChainHits(t, r, 2, []int64{1, 2, 4, 3}, map[int64]float64{1: 10, 2: 2, 3: -2, 4: 2})

@@ -365,3 +365,96 @@ func (s *dispatchSuite) checkDeltas(ctx context.Context, name string, r *readCas
 	s.Require().Len(live, 2)
 	return live, deletes
 }
+
+// Force both storage transactions to start from the same physical revision.
+// Use an isolated prefix: DataCoord serializes its own per-segment commits,
+// and writing directly to a live segment would bypass its catalog protocol.
+func (s *pipelineSuite) TestConcurrentPKManifestWriters() {
+	ctx := s.T().Context()
+	cfg := compaction.CreateStorageConfig()
+	cfg.RootPath = s.Cluster.RootPath()
+	base := path.Join(cfg.RootPath, "pk-writers", s.T().Name())
+	cm := s.Cluster.ChunkManager
+	defer func() { s.NoError(cm.RemoveWithPrefix(ctx, base+"/")) }()
+	seedPath := path.Join(base, "_stats", "bloom_filter.100", "1")
+	s.Require().NoError(cm.Write(ctx, seedPath, []byte("seed")))
+	seed, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+		Stats: []packed.StatEntry{{Key: "bloom_filter.100", Files: []string{seedPath}}},
+	})
+	s.Require().NoError(err)
+	index := func(id, build int64, kind string) packed.ManifestIndexInfo {
+		prefix := path.Join(base, "_index", strconv.FormatInt(build, 10), "1")
+		relative, err := packed.ManifestIndexRelativePath(base, prefix)
+		s.Require().NoError(err)
+		s.Require().NoError(cm.Write(ctx, path.Join(prefix, "0"), []byte(kind)))
+		return packed.ManifestIndexInfo{
+			ColumnName: "100", FieldID: 100, IndexName: kind, IndexType: kind, IndexID: id, BuildID: build,
+			Path: relative, IndexVersion: 1, IndexFileKeys: []string{"0"}, NumRows: 1, SerializedSize: int64(len(kind)),
+			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		}
+	}
+	pk, user := index(-100, 500, common.PKIndexTypeSTLSort), index(10, 501, "INVERTED")
+	type result struct {
+		manifest string
+		writer   int64
+		err      error
+	}
+	start := make(chan struct{})
+	done := make(chan result, 2)
+	for _, entry := range []packed.ManifestIndexInfo{pk, user} {
+		go func(entry packed.ManifestIndexInfo) {
+			<-start
+			m, err := packed.CommitManifestUpdates(seed, cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
+			done <- result{m, entry.IndexID, err}
+		}(entry)
+	}
+	close(start)
+	first, second := <-done, <-done
+	branches := make(map[int64]string)
+	var versions []int64
+	for _, r := range []result{first, second} {
+		s.Require().NoError(r.err)
+		root, version, err := packed.UnmarshalManifestPath(r.manifest)
+		s.Require().NoError(err)
+		s.Require().Equal(base, root)
+		versions = append(versions, version)
+		branches[r.writer] = r.manifest
+	}
+	s.Require().ElementsMatch([]int64{2, 3}, versions)
+
+	// OVERWRITE applies changes to the exact revision read by each writer.
+	// Model a catalog that accepted the user index first. Retry the same PK
+	// build against that pointer, regardless of which version is numerically higher.
+	final, err := packed.CommitManifestUpdates(branches[user.IndexID], cfg, &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{pk}})
+	s.Require().NoError(err)
+	verify := func(manifest string, want ...packed.ManifestIndexInfo) {
+		s.T().Helper()
+		indexes, err := packed.GetManifestIndexInfos(manifest, cfg)
+		s.Require().NoError(err)
+		s.Require().Len(indexes, len(want))
+		byID := make(map[int64]packed.ManifestIndexInfo)
+		for _, actual := range indexes {
+			byID[actual.IndexID] = actual
+		}
+		for _, expected := range want {
+			actual, ok := byID[expected.IndexID]
+			s.Require().True(ok, "missing index %d in %s", expected.IndexID, manifest)
+			s.Require().Equal(expected.BuildID, actual.BuildID)
+			s.Require().Equal(expected.IndexType, actual.IndexType)
+			s.Require().Equal(expected.IndexFileKeys, actual.IndexFileKeys)
+			data, err := cm.Read(ctx, path.Join(actual.Path, actual.IndexFileKeys[0]))
+			s.Require().NoError(err)
+			s.Require().Equal([]byte(expected.IndexType), data)
+		}
+		stats, err := packed.GetManifestStats(manifest, cfg)
+		s.Require().NoError(err)
+		s.Require().Equal([]string{seedPath}, stats["bloom_filter.100"].Paths)
+		data, err := cm.Read(ctx, stats["bloom_filter.100"].Paths[0])
+		s.Require().NoError(err)
+		s.Require().Equal([]byte("seed"), data)
+	}
+	verify(seed)
+	verify(branches[pk.IndexID], pk)
+	verify(branches[user.IndexID], user)
+	verify(final, pk, user)
+}

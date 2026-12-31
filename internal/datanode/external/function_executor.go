@@ -472,8 +472,10 @@ func appendBM25Stats(
 			return merr.Wrapf(err, "write bm25 stats file %s", fullPath)
 		}
 		entries = append(entries, packed.StatEntry{
-			Key:   fmt.Sprintf("bm25.%d", outID),
-			Files: []string{fullPath},
+			Key:        fmt.Sprintf("bm25.%d", outID),
+			FileSize:   int64(len(blob)),
+			MemorySize: int64(len(blob)),
+			Files:      []string{fullPath},
 			Metadata: map[string]string{
 				"memory_size": strconv.FormatInt(int64(len(blob)), 10),
 			},

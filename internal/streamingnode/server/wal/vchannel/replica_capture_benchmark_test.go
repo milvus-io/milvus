@@ -254,11 +254,11 @@ func newCaptureFixture(b *testing.B) *captureFixture {
 			Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 2}},
 		})
 		keys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{id}}}}
-		sections[name] = &walsummary.ChunkSections{Transform: []*streamingpb.VChannelSummaryTransformRecord{{
+		sections[name] = &walsummary.ChunkSections{Transform: []*streamingpb.TransformLogEntry{{
 			TimeTick: 100 + uint64(id),
-			Delete: &streamingpb.TransformDeleteEntry{
+			Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{
 				Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: id * 10, PrimaryKeys: keys}},
-			},
+			}},
 		}}}
 		tick := floor + uint64(id)
 		msg := message.NewDeleteMessageBuilderV1().WithVChannel(name).

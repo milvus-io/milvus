@@ -26,6 +26,18 @@ RUN dnf install -y dnf-plugins-core epel-release && \
         libasan tzdata libtool && \
     rm -rf /var/cache/dnf/*
 
+# Install gcc-15 (gcc-toolset-15) alongside the gcc-11 default; select it per
+# build via `make ... WITH_COMPILER=gcc-15` (scripts/select_compiler.sh
+# resolves it). The toolset ships its own runtime under /opt/rh and does not
+# upgrade the system libstdc++, so the default toolchain is unaffected. Link
+# the versioned binaries into /usr/bin so select_compiler.sh can find them.
+RUN dnf install -y gcc-toolset-15-15.0-9.el9 \
+        gcc-toolset-15-gcc-15.2.1-7.4.el9_9 \
+        gcc-toolset-15-gcc-c++-15.2.1-7.4.el9_9 && \
+    ln -sf /opt/rh/gcc-toolset-15/root/usr/bin/gcc /usr/bin/gcc-15 && \
+    ln -sf /opt/rh/gcc-toolset-15/root/usr/bin/g++ /usr/bin/g++-15 && \
+    rm -rf /var/cache/dnf/*
+
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 ENV UV_PYTHON_BIN_DIR=/usr/local/bin

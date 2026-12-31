@@ -754,14 +754,8 @@ func (s *ElementNullableSuite) vsCheckFilters(ctx context.Context, name string, 
 	}
 	for _, tc := range cases {
 		want := model.hits(tc.field, tc.row, tc.elem)
-		for _, hint := range []string{"", "iterative_filter"} {
-			var extra []*commonpb.KeyValuePair
-			if hint != "" {
-				extra = append(extra, kv(common.HintsKey, hint))
-			}
-			result := s.vsSearch(ctx, vsSearchRequest(name, vsAnns(tc.field), tc.expr, true, vsLimit, nil, extra...))
-			s.vsAssertHits(want, vsHits(result.GetResults()), fmt.Sprintf("%s on %s hints=%q", tc.expr, tc.field, hint))
-		}
+		result := s.vsSearch(ctx, vsSearchRequest(name, vsAnns(tc.field), tc.expr, true, vsLimit, nil))
+		s.vsAssertHits(want, vsHits(result.GetResults()), fmt.Sprintf("%s on %s", tc.expr, tc.field))
 	}
 }
 

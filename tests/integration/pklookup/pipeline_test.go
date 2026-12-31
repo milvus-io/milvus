@@ -49,8 +49,12 @@ type pipelineTable struct {
 }
 
 func (s *dispatchSuite) newPipeline(ctx context.Context, stats bool) pipelineTable {
+	return s.newTypedPipeline(ctx, stats, schemapb.DataType_Int64)
+}
+
+func (s *dispatchSuite) newTypedPipeline(ctx context.Context, stats bool, pk schemapb.DataType) pipelineTable {
 	c := s.Cluster.MilvusClient
-	table := pipelineTable{name: "pipeline_" + funcutil.GenRandomStr(), reader: &readCase{rows: 4096, pk: schemapb.DataType_Int64}}
+	table := pipelineTable{name: "pipeline_" + funcutil.GenRandomStr(), reader: &readCase{rows: 4096, pk: pk}}
 	schema := table.reader.schema(table.name)
 	for _, field := range schema.Fields {
 		if field.Name == "color" {
@@ -323,20 +327,24 @@ func (s *pipelineSuite) TestMixPublication() {
 			s.Require().Equal(mode == "staged", output.GetIsInvisible())
 			initial := s.verifyL1(ctx, table.reader, table.pk, output, table.reader.orderedIDs(), &hit)
 			s.verifyProbe(ctx, table.name, table.reader, "MixHeld", want, fullReadLimit)
+			// Hold a real pre-delete query across the parent-to-output handoff.
+			// Both parent readers and their original rows must survive it.
+			var finishPinned func()
+			if mode == "ordinary" {
+				finishPinned = s.startPinned(ctx, table.name, table.reader, parents[ids[0]], want...)
+			}
 			// Keep the original sealed-only variant for sorted parents.
 			verifyLive := func() { s.queryRows(ctx, table.name, table.reader, fullReadLimit) }
 			if mode != "sorted_inputs" {
 				live := *table.reader
 				s.checkFilters(ctx, table.name, &live)
-				removed, err := c.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: table.name, Expr: live.predicate(10)})
-				s.Require().NoError(merr.CheckRPCCall(removed, err))
-				s.Require().EqualValues(1, removed.GetDeleteCnt())
+				removedAt := s.deleteMixed(ctx, table.name, &live, 10)
 				table.reader.omitTen = true
 				s.queryRows(ctx, table.name, table.reader, fullReadLimit)
 				inserted, err := c.Insert(ctx, &milvuspb.InsertRequest{CollectionName: table.name, FieldsData: live.updatedFields(), NumRows: 1, HashKeys: integration.GenerateHashKeys(1)})
 				s.Require().NoError(merr.CheckRPCCall(inserted, err))
 				s.Require().EqualValues(1, inserted.GetInsertCnt())
-				s.Require().Greater(inserted.GetTimestamp(), removed.GetTimestamp())
+				s.Require().Greater(inserted.GetTimestamp(), removedAt)
 				live.stage = updated
 				verifyLive = func() {
 					s.queryRows(ctx, table.name, &live, fullReadLimit)
@@ -375,6 +383,12 @@ func (s *pipelineSuite) TestMixPublication() {
 			table.reader.growingID = hit.SegmentID
 			verifyLive()
 			s.verifyRead(ctx, table.name, table.reader, after, "I", "system_reader")
+			if finishPinned != nil {
+				for _, parent := range parents {
+					s.verifyManifest(ctx, parent)
+				}
+				finishPinned()
+			}
 			s.verifyStaticReload(ctx, table.name, table.reader, table.pk, after, table.reader.orderedIDs(), published)
 			verifyLive()
 		})
@@ -671,5 +685,27 @@ func (s *dispatchSuite) waitForMix(ctx context.Context, verify func(), ready fun
 			s.FailNow("mix did not replace its parents")
 		case <-time.After(250 * time.Millisecond):
 		}
+	}
+}
+
+func (s *pipelineSuite) TestPublicPKSegmentIndex() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 3*time.Minute)
+	defer cancel()
+	table := s.newPipeline(ctx, false)
+	// Reload both sealed segments and prove that their negative system
+	// indexes are actually serving reads before checking the public API.
+	_, ids, _ := s.prepareMix(ctx, table, false)
+	s.Require().Less(table.vector, table.scalar)
+	for range 32 {
+		info, err := s.Cluster.MilvusClient.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: table.name})
+		s.Require().NoError(merr.CheckRPCCall(info, err))
+		var seen []int64
+		for _, segment := range info.GetInfos() {
+			seen = append(seen, segment.GetSegmentID())
+			s.Require().Equal(table.vector, segment.GetIndexID())
+			// QueryView reports the artifact type for a materialized index.
+			s.Require().Equal(integration.IndexHNSW, segment.GetIndexName())
+		}
+		s.Require().ElementsMatch(ids, seen)
 	}
 }

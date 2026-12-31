@@ -79,7 +79,18 @@ func (e *Engine) StageFrozen(ctx context.Context, gen Generation) ([]StagedTable
 			return nil, err
 		}
 	}
-	return e.describeStaged(ctx, g, ids)
+	tables, err := e.describeStaged(ctx, g, ids)
+	if err != nil {
+		return nil, err
+	}
+	var stagedBytes uint64
+	for _, t := range tables {
+		if t.Info.Size > 0 {
+			stagedBytes += uint64(t.Info.Size)
+		}
+	}
+	g.stagedBytes.Store(stagedBytes)
+	return tables, nil
 }
 
 func (e *Engine) FrozenGenerations() []Generation {
@@ -130,7 +141,7 @@ func (e *Engine) InstallCommitted(ctx context.Context, tables []CommittedTable, 
 			readers = append(readers, installedTable{info: t.Info, reader: r})
 			continue
 		}
-		r, err := sst.OpenReader(t.Path, e.cfg.Shared.cache, sst.ExpectSize(t.Info.Size))
+		r, err := sst.OpenReader(t.Path, e.cfg.Shared.blockCache, sst.ExpectSize(t.Info.Size))
 		if err != nil {
 			closeAll(opened)
 			return err
@@ -145,12 +156,22 @@ func (e *Engine) InstallCommitted(ctx context.Context, tables []CommittedTable, 
 		readers = append(readers, installedTable{info: t.Info, reader: r})
 	}
 
+	runs := buildCommittedRuns(readers)
+	var committedBytes uint64
+	for _, cr := range readers {
+		if cr.info.Size > 0 {
+			committedBytes += uint64(cr.info.Size)
+		}
+	}
+
 	// one critical section: a reader holds both locks for its whole call, so
 	// it never sees the generations already gone and the tables not yet in
 	e.mu.Lock()
 	e.commitMu.Lock()
 	old := e.committed
 	e.committed = readers
+	e.committedRuns = runs
+	e.committedBytes = committedBytes
 	if len(retiring) > 0 {
 		e.frozen = withoutGenerations(e.frozen, retiring)
 	}
@@ -231,6 +252,8 @@ func (e *Engine) Reset(ctx context.Context) error {
 	e.active = g
 	e.frozen = nil
 	e.committed = nil
+	e.committedRuns = nil
+	e.committedBytes = 0
 	e.commitMu.Unlock()
 	e.mu.Unlock()
 
@@ -314,4 +337,42 @@ func closeAll(readers []*sst.Reader) {
 	for _, r := range readers {
 		r.Close()
 	}
+}
+
+// buildCommittedRuns partitions tables (ordered newest-first) into maximal
+// contiguous runs of non-empty tables whose [MinKey, MaxKey] bounds are valid
+// and strictly ascending without overlap (prev.MaxKey < curr.MinKey).
+//
+// Within each multi-table run, at most one table can contain any key, so
+// MultiGet can binary-search for the single candidate table in O(log T) while
+// preserving exact newest-first precedence across runs. Overlapping tables
+// (such as L0 flushes) never satisfy prev.MaxKey < curr.MinKey and stay
+// separate runs probed in newest-first order. Empty tables are omitted.
+func buildCommittedRuns(tables []installedTable) [][]installedTable {
+	if len(tables) == 0 {
+		return nil
+	}
+	nonEmpty := make([]installedTable, 0, len(tables))
+	for _, t := range tables {
+		if t.info.NumEntries > 0 {
+			nonEmpty = append(nonEmpty, t)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil
+	}
+	var runs [][]installedTable
+	runStart := 0
+	prevValid := sst.Comparer.Compare(nonEmpty[0].info.MinKey, nonEmpty[0].info.MaxKey) <= 0
+	for i := 1; i < len(nonEmpty); i++ {
+		currValid := sst.Comparer.Compare(nonEmpty[i].info.MinKey, nonEmpty[i].info.MaxKey) <= 0
+		if prevValid && currValid && sst.Comparer.Compare(nonEmpty[i-1].info.MaxKey, nonEmpty[i].info.MinKey) < 0 {
+			continue
+		}
+		runs = append(runs, nonEmpty[runStart:i:i])
+		runStart = i
+		prevValid = currValid
+	}
+	runs = append(runs, nonEmpty[runStart:len(nonEmpty):len(nonEmpty)])
+	return runs
 }

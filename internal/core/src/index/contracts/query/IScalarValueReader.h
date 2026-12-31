@@ -22,7 +22,7 @@
 #include <string>
 #include <string_view>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 
 // Reverse lookup, exposed independently of predicate support. ReaderCaps reports
 // whether lookup is cheap; the consumer chooses between it and the raw column.

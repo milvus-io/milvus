@@ -29,14 +29,21 @@ func TestFieldBinlogStatEntry(t *testing.T) {
 		fb := &datapb.FieldBinlog{
 			FieldID: 100,
 			Binlogs: []*datapb.Binlog{
-				{LogPath: "path/a", MemorySize: 1024},
-				{LogPath: "path/b", MemorySize: 2048},
+				{LogPath: "path/a", LogSize: 123, MemorySize: 1024},
+				{LogPath: "path/b", LogSize: 456, MemorySize: 2048},
 			},
 		}
 		entry := FieldBinlogStatEntry("bloom_filter", 100, fb)
 		assert.Equal(t, "bloom_filter.100", entry.Key)
 		assert.Equal(t, []string{"path/a", "path/b"}, entry.Files)
 		assert.Equal(t, "3072", entry.Metadata["memory_size"])
+		assert.EqualValues(t, 579, entry.FileSize)
+		assert.EqualValues(t, 3072, entry.MemorySize)
+
+		fb.Binlogs[1].LogSize = 0
+		entry = FieldBinlogStatEntry("bloom_filter", 100, fb)
+		assert.Zero(t, entry.FileSize)
+		assert.EqualValues(t, 3072, entry.MemorySize)
 	})
 
 	t.Run("bm25 prefix", func(t *testing.T) {
@@ -90,6 +97,8 @@ func TestTextIndexStatEntries(t *testing.T) {
 	assert.Equal(t, []string{"file1", "file2"}, e.Files)
 	assert.Equal(t, "5", e.Metadata["version"])
 	assert.Equal(t, "42", e.Metadata["build_id"])
+	assert.EqualValues(t, 1000, e.FileSize)
+	assert.EqualValues(t, 2000, e.MemorySize)
 	assert.Equal(t, "1000", e.Metadata["log_size"])
 	assert.Equal(t, "2000", e.Metadata["memory_size"])
 	assert.Equal(t, "3", e.Metadata["current_scalar_index_version"])
@@ -114,6 +123,8 @@ func TestJSONKeyStatEntries(t *testing.T) {
 	assert.Equal(t, []string{"json1"}, e.Files)
 	assert.Equal(t, "1", e.Metadata["version"])
 	assert.Equal(t, "99", e.Metadata["build_id"])
+	assert.EqualValues(t, 500, e.FileSize)
+	assert.EqualValues(t, 800, e.MemorySize)
 	assert.Equal(t, "500", e.Metadata["log_size"])
 	assert.Equal(t, "800", e.Metadata["memory_size"])
 	assert.Equal(t, "2", e.Metadata["json_key_stats_data_format"])

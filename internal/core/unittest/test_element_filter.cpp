@@ -40,12 +40,12 @@
 #include "common/VectorArray.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
+#include "common/TypesPlanPb.h"
+#include "common/TypesSchemaPb.h"
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "exec/Task.h"
-#include "common/ElementFilterIterator.h"
 #include "exec/expression/ConjunctExpr.h"
-#include "exec/operator/IterativeElementFilterNode.h"
 #include "exec/operator/ElementFilterBitsNode.h"
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "exec/expression/UnaryExpr.h"
@@ -84,9 +84,8 @@ using namespace milvus;
 using namespace milvus::query;
 using namespace milvus::segcore;
 
-// Test parameter: <use_hints, load_index, element_type, metric_type, dim>
-using ElementFilterSealedParam =
-    std::tuple<bool, bool, DataType, std::string, int>;
+// Test parameter: <load_index, element_type, metric_type, dim>
+using ElementFilterSealedParam = std::tuple<bool, DataType, std::string, int>;
 
 class ElementFilterSealed
     : public ::testing::TestWithParam<ElementFilterSealedParam> {
@@ -102,24 +101,20 @@ class ElementFilterSealed
     }
 
     bool
-    use_hints() const {
-        return std::get<0>(GetParam());
-    }
-    bool
     load_index() const {
-        return std::get<1>(GetParam());
+        return std::get<0>(GetParam());
     }
     DataType
     element_type() const {
-        return std::get<2>(GetParam());
+        return std::get<1>(GetParam());
     }
     std::string
     metric_type() const {
-        return std::get<3>(GetParam());
+        return std::get<2>(GetParam());
     }
     int
     vec_dim() const {
-        return std::get<4>(GetParam());
+        return std::get<3>(GetParam());
     }
 
     // Create placeholder group with element_level = true for element-level search
@@ -150,7 +145,6 @@ class ElementFilterSealed
 };
 
 TEST_P(ElementFilterSealed, RangeExpr) {
-    bool with_hints = use_hints();
     bool with_load_index = load_index();
     DataType elem_type = element_type();
     std::string metric = metric_type();
@@ -303,10 +297,7 @@ TEST_P(ElementFilterSealed, RangeExpr) {
     for (bool with_predicate : {false, true}) {
         ScopedSchemaHandle handle(*schema);
 
-        // Build search params with optional hints
-        std::string search_params =
-            with_hints ? R"({"ef": 50, "hints": "iterative_filter"})"
-                       : R"({"ef": 50})";
+        std::string search_params = R"({"ef": 50})";
 
         std::string base_filter =
             "element_filter(structA, 400 > $[price_array] > 100)";
@@ -376,7 +367,6 @@ TEST_P(ElementFilterSealed, RangeExpr) {
 }
 
 TEST_P(ElementFilterSealed, UnaryExpr) {
-    bool with_hints = use_hints();
     bool with_load_index = load_index();
     DataType elem_type = element_type();
     std::string metric = metric_type();
@@ -529,10 +519,7 @@ TEST_P(ElementFilterSealed, UnaryExpr) {
     for (bool with_predicate : {false, true}) {
         ScopedSchemaHandle handle(*schema);
 
-        // Build search params with optional hints
-        std::string search_params =
-            with_hints ? R"({"ef": 50, "hints": "iterative_filter"})"
-                       : R"({"ef": 50})";
+        std::string search_params = R"({"ef": 50})";
 
         std::string base_filter =
             "element_filter(structA, $[price_array] > 10)";
@@ -584,26 +571,20 @@ INSTANTIATE_TEST_SUITE_P(
     ElementFilterSealed,
     ::testing::Values(
         // FloatVector with L2
-        std::make_tuple(false, false, DataType::VECTOR_FLOAT, "L2", 4),
-        std::make_tuple(false, true, DataType::VECTOR_FLOAT, "L2", 4),
-        std::make_tuple(true, false, DataType::VECTOR_FLOAT, "L2", 4),
-        std::make_tuple(true, true, DataType::VECTOR_FLOAT, "L2", 4),
+        std::make_tuple(false, DataType::VECTOR_FLOAT, "L2", 4),
+        std::make_tuple(true, DataType::VECTOR_FLOAT, "L2", 4),
         // Float16Vector with L2
-        std::make_tuple(false, true, DataType::VECTOR_FLOAT16, "L2", 4),
-        std::make_tuple(true, true, DataType::VECTOR_FLOAT16, "L2", 4),
+        std::make_tuple(true, DataType::VECTOR_FLOAT16, "L2", 4),
         // BFloat16Vector with L2
-        std::make_tuple(false, true, DataType::VECTOR_BFLOAT16, "L2", 4),
-        std::make_tuple(true, true, DataType::VECTOR_BFLOAT16, "L2", 4),
+        std::make_tuple(true, DataType::VECTOR_BFLOAT16, "L2", 4),
         // Int8Vector with L2
-        std::make_tuple(false, true, DataType::VECTOR_INT8, "L2", 4),
-        std::make_tuple(true, true, DataType::VECTOR_INT8, "L2", 4),
-        // BinaryVector with HAMMING (no hints - BIN_FLAT doesn't support iterative filter)
-        std::make_tuple(false, true, DataType::VECTOR_BINARY, "HAMMING", 32)),
+        std::make_tuple(true, DataType::VECTOR_INT8, "L2", 4),
+        // BinaryVector with HAMMING
+        std::make_tuple(true, DataType::VECTOR_BINARY, "HAMMING", 32)),
     [](const ::testing::TestParamInfo<ElementFilterSealedParam>& info) {
-        bool with_hints = std::get<0>(info.param);
-        bool with_load_index = std::get<1>(info.param);
-        DataType elem_type = std::get<2>(info.param);
-        std::string metric = std::get<3>(info.param);
+        bool with_load_index = std::get<0>(info.param);
+        DataType elem_type = std::get<1>(info.param);
+        std::string metric = std::get<2>(info.param);
 
         std::string type_name;
         switch (elem_type) {
@@ -627,7 +608,6 @@ INSTANTIATE_TEST_SUITE_P(
         }
 
         std::string name = type_name + "_" + metric;
-        name += with_hints ? "_WithHints" : "_NoHints";
         name += with_load_index ? "_WithIndex" : "_NoIndex";
         return name;
     });
@@ -897,9 +877,9 @@ TEST(ElementFilter, MultiQueryCollectResults) {
     int topK = 5;
     int num_queries = 3;
 
-    // Test with_predicate=false to exercise CollectResults with nq > 1
+    // Test with_predicate=false with nq > 1
     ScopedSchemaHandle handle(*schema);
-    std::string search_params = R"({"ef": 50, "hints": "iterative_filter"})";
+    std::string search_params = R"({"ef": 50})";
     std::string expr = "element_filter(structA, 400 > $[price_array] > 100)";
 
     auto plan_bytes = handle.ParseSearch(
@@ -1034,9 +1014,9 @@ TEST(ElementFilter, CollectResultsWithCosineMetric) {
 
     int topK = 5;
 
-    // with_predicate=false to exercise CollectResults path
+    // with_predicate=false with COSINE metric
     ScopedSchemaHandle handle(*schema);
-    std::string search_params = R"({"ef": 50, "hints": "iterative_filter"})";
+    std::string search_params = R"({"ef": 50})";
     std::string expr = "element_filter(structA, 400 > $[price_array] > 100)";
 
     auto plan_bytes = handle.ParseSearch(
@@ -1080,8 +1060,8 @@ TEST(ElementFilter, CollectResultsWithCosineMetric) {
     }
 }
 
-// Test parameter for Growing: <use_hints, element_type, metric_type, dim>
-using ElementFilterGrowingParam = std::tuple<bool, DataType, std::string, int>;
+// Test parameter for Growing: <element_type, metric_type, dim>
+using ElementFilterGrowingParam = std::tuple<DataType, std::string, int>;
 
 class ElementFilterGrowing
     : public ::testing::TestWithParam<ElementFilterGrowingParam> {
@@ -1096,21 +1076,17 @@ class ElementFilterGrowing
         EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_batch_size_);
     }
 
-    bool
-    use_hints() const {
-        return std::get<0>(GetParam());
-    }
     DataType
     element_type() const {
-        return std::get<1>(GetParam());
+        return std::get<0>(GetParam());
     }
     std::string
     metric_type() const {
-        return std::get<2>(GetParam());
+        return std::get<1>(GetParam());
     }
     int
     vec_dim() const {
-        return std::get<3>(GetParam());
+        return std::get<2>(GetParam());
     }
 
     // Create placeholder group with element_level = true for element-level search
@@ -1141,7 +1117,6 @@ class ElementFilterGrowing
 };
 
 TEST_P(ElementFilterGrowing, RangeExpr) {
-    bool with_hints = use_hints();
     DataType elem_type = element_type();
     std::string metric = metric_type();
     int dim = vec_dim();
@@ -1204,16 +1179,13 @@ TEST_P(ElementFilterGrowing, RangeExpr) {
 
     int topK = 5;
 
-    // Execute element-level search with iterative filter
+    // Execute element-level search
     // Query: Search array elements where price_array element in range
     // (100, 400)
     for (bool with_predicate : {false, true}) {
         ScopedSchemaHandle handle(*schema);
 
-        // Build search params with optional hints
-        std::string search_params =
-            with_hints ? R"({"ef": 50, "hints": "iterative_filter"})"
-                       : R"({"ef": 50})";
+        std::string search_params = R"({"ef": 50})";
 
         std::string base_filter =
             "element_filter(structA, 400 > $[price_array] > 100)";
@@ -1291,23 +1263,18 @@ INSTANTIATE_TEST_SUITE_P(
     ElementFilterGrowing,
     ::testing::Values(
         // FloatVector with L2
-        std::make_tuple(false, DataType::VECTOR_FLOAT, "L2", 4),
-        std::make_tuple(true, DataType::VECTOR_FLOAT, "L2", 4),
+        std::make_tuple(DataType::VECTOR_FLOAT, "L2", 4),
         // Float16Vector with L2
-        std::make_tuple(false, DataType::VECTOR_FLOAT16, "L2", 4),
-        std::make_tuple(true, DataType::VECTOR_FLOAT16, "L2", 4),
+        std::make_tuple(DataType::VECTOR_FLOAT16, "L2", 4),
         // BFloat16Vector with L2
-        std::make_tuple(false, DataType::VECTOR_BFLOAT16, "L2", 4),
-        std::make_tuple(true, DataType::VECTOR_BFLOAT16, "L2", 4),
+        std::make_tuple(DataType::VECTOR_BFLOAT16, "L2", 4),
         // Int8Vector with L2
-        std::make_tuple(false, DataType::VECTOR_INT8, "L2", 4),
-        std::make_tuple(true, DataType::VECTOR_INT8, "L2", 4),
-        // BinaryVector with HAMMING (no hints - brute force doesn't support iterative filter for binary)
-        std::make_tuple(false, DataType::VECTOR_BINARY, "HAMMING", 32)),
+        std::make_tuple(DataType::VECTOR_INT8, "L2", 4),
+        // BinaryVector with HAMMING
+        std::make_tuple(DataType::VECTOR_BINARY, "HAMMING", 32)),
     [](const ::testing::TestParamInfo<ElementFilterGrowingParam>& info) {
-        bool with_hints = std::get<0>(info.param);
-        DataType elem_type = std::get<1>(info.param);
-        std::string metric = std::get<2>(info.param);
+        DataType elem_type = std::get<0>(info.param);
+        std::string metric = std::get<1>(info.param);
 
         std::string type_name;
         switch (elem_type) {
@@ -1330,9 +1297,7 @@ INSTANTIATE_TEST_SUITE_P(
                 type_name = "Unknown";
         }
 
-        std::string name = type_name + "_" + metric;
-        name += with_hints ? "_WithHints" : "_NoHints";
-        return name;
+        return type_name + "_" + metric;
     });
 
 class ElementFilterRetrieve
@@ -5334,34 +5299,23 @@ TEST(ElementFilterSealed, NonNativeFilterOnElementLevelSearch) {
         return segment->Search(plan.get(), ph_group.get(), 1L << 63);
     };
 
-    // Before the fix this threw SegcoreError from Assert(!element_level) in
-    // PhyIterativeFilterNode's non-native branch.
-    auto iterative = run(R"({"ef": 50, "hints": "iterative_filter"})");
-    ASSERT_NE(iterative, nullptr);
-    ASSERT_TRUE(iterative->element_level_);
-    ASSERT_FALSE(iterative->seg_offsets_.empty());
-    ASSERT_EQ(iterative->element_indices_.size(),
-              iterative->seg_offsets_.size());
+    auto ordinary = run(R"({"ef": 50})");
+    ASSERT_NE(ordinary, nullptr);
+    ASSERT_TRUE(ordinary->element_level_);
+    ASSERT_FALSE(ordinary->seg_offsets_.empty());
+    ASSERT_EQ(ordinary->element_indices_.size(), ordinary->seg_offsets_.size());
 
     // Every returned doc must actually satisfy the filter, and the element
     // index must stay inside the array.
-    auto ids = raw_data.get_col<int64_t>(int64_fid);
-    for (size_t i = 0; i < iterative->seg_offsets_.size(); i++) {
-        auto doc = iterative->seg_offsets_[i];
+    for (size_t i = 0; i < ordinary->seg_offsets_.size(); i++) {
+        auto doc = ordinary->seg_offsets_[i];
         if (doc == INVALID_SEG_OFFSET) {
             continue;
         }
         EXPECT_EQ(doc % 2, 0) << "doc " << doc << " does not match 'football'";
-        EXPECT_GE(iterative->element_indices_[i], 0);
-        EXPECT_LT(iterative->element_indices_[i], array_len);
+        EXPECT_GE(ordinary->element_indices_[i], 0);
+        EXPECT_LT(ordinary->element_indices_[i], array_len);
     }
-
-    // The iterative-filter plan must agree with the ordinary plan.
-    auto ordinary = run(R"({"ef": 50})");
-    ASSERT_NE(ordinary, nullptr);
-    ASSERT_TRUE(ordinary->element_level_);
-    EXPECT_EQ(iterative->seg_offsets_, ordinary->seg_offsets_);
-    EXPECT_EQ(iterative->element_indices_, ordinary->element_indices_);
 }
 
 // Nullable embedding-list regression. Null rows exist logically (as empty
@@ -6405,24 +6359,20 @@ CheckElementNullableFilteredSearches(SegmentInterface* segment,
          }},
     };
     for (const auto& c : cases) {
-        for (const auto& hints :
-             {std::string{}, std::string{ITERATIVE_FILTER}}) {
-            const auto label = tag + " " + c.expr +
-                               (hints.empty() ? "" : " [iterative filter]");
-            std::vector<EnHit> accepted;
-            if (c.expr.find("$[vec] IS NULL") == std::string::npos) {
-                accepted = EnOracle(layout, c.accept);
-            }
-            auto sr = EnFilterSearch(segment, s, c.expr, hints, search_params);
-            ASSERT_NE(sr, nullptr) << label;
-            if (exact) {
-                ExpectEnHits(EnCollect(*sr),
-                             EnTop(std::move(accepted), kEnTopK),
-                             layout,
-                             label);
-            } else {
-                ExpectEnHitsAccepted(EnCollect(*sr), accepted, layout, label);
-            }
+        const auto label = tag + " " + c.expr;
+        std::vector<EnHit> accepted;
+        if (c.expr.find("$[vec] IS NULL") == std::string::npos) {
+            accepted = EnOracle(layout, c.accept);
+        }
+        auto sr = EnFilterSearch(segment, s, c.expr, "", search_params);
+        ASSERT_NE(sr, nullptr) << label;
+        if (exact) {
+            ExpectEnHits(EnCollect(*sr),
+                         EnTop(std::move(accepted), kEnTopK),
+                         layout,
+                         label);
+        } else {
+            ExpectEnHitsAccepted(EnCollect(*sr), accepted, layout, label);
         }
     }
 }
@@ -7295,54 +7245,6 @@ class UnknownOffsetExprSet : public ExprSet {
     std::vector<int32_t> valid_ids_;
 };
 
-class OrderedElementIterator : public VectorIterator {
- public:
-    explicit OrderedElementIterator(int64_t count) : count_(count) {
-    }
-    bool
-    HasNext() override {
-        return position_ < count_;
-    }
-    std::optional<std::pair<int64_t, float>>
-    Next() override {
-        if (!HasNext())
-            return std::nullopt;
-        const auto id = position_++;
-        return std::make_pair(id, static_cast<float>(id) / 4);
-    }
-
- private:
-    int64_t count_;
-    int64_t position_ = 0;
-};
-
-TEST(ElementFilterUnknown, IterativeConsumerRejectsSetDataOnUnknownElements) {
-    auto schema = std::make_shared<Schema>();
-    const auto pk = schema->AddDebugField("id", DataType::INT64);
-    schema->set_primary_field_id(pk);
-    auto segment = CreateGrowingSegment(schema, empty_index_meta);
-    QueryContext query("iterative_unknown", segment.get(), 0, MAX_TIMESTAMP);
-    ExecContext exec(&query);
-    UnknownOffsetExprSet expressions(&exec, {1024, 1026});
-    auto base = std::make_shared<OrderedElementIterator>(1027);
-    ElementFilterIterator iterator(base, &exec, &expressions);
-    EXPECT_TRUE(iterator.HasNext());
-    EXPECT_TRUE(iterator.HasNext());
-    auto first = iterator.Next();
-    ASSERT_TRUE(first.has_value());
-    EXPECT_EQ(first->first, 1024);
-    EXPECT_FLOAT_EQ(first->second, 256.0f);
-    auto second = iterator.Next();
-    ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(second->first, 1026);
-    EXPECT_FLOAT_EQ(second->second, 256.5f);
-    EXPECT_FALSE(iterator.HasNext());
-    EXPECT_FALSE(iterator.Next().has_value());
-    ASSERT_EQ(expressions.inputs.size(), 2);
-    EXPECT_EQ(expressions.inputs[0].size(), 1024);
-    EXPECT_EQ(expressions.inputs[1], (OffsetVector{1024, 1025, 1026}));
-}
-
 }  // namespace
 
 class SelectionExpansionRecorder : public StructElementOffsetsSealed {
@@ -7596,19 +7498,6 @@ class ElementFilterBitsNodeCandidateTest : public ::testing::Test {
             DriverContext full_driver(full_task, 0, 0, 0, 0);
             PhyElementFilterBitsNode full_node(0, &full_driver, full_logical);
             check(*full_node.element_exprs_);
-
-            auto iterative_logical =
-                std::make_shared<plan::IterativeElementFilterNode>(
-                    "iterative",
-                    root,
-                    "struct_array",
-                    std::vector<plan::PlanNodePtr>{});
-            auto iterative_task = Task::Create(
-                "iterative", plan::PlanFragment(iterative_logical), 0, query);
-            DriverContext iterative_driver(iterative_task, 0, 0, 0, 0);
-            PhyIterativeElementFilterNode iterative_node(
-                0, &iterative_driver, iterative_logical);
-            check(*iterative_node.element_exprs_);
         }
     }
 

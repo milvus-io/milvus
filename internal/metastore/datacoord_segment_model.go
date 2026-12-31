@@ -25,8 +25,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
@@ -53,13 +55,31 @@ var SegmentType = RegisterModelType(ModelType{
 		segment := v.(*datapb.SegmentInfo)
 		record := proto.Clone(segment).(*datapb.SegmentInfo)
 		record.Binlogs, record.Deltalogs, record.Statslogs, record.Bm25Statslogs = nil, nil, nil, nil
-		// Row-count reconciliation from the binlogs is V2-only: a V3
-		// segment's arrays may be empty and its row count is authoritative.
+		if record.Stats != nil {
+			record.Stats.FieldLogicalSizes = nil //nolint:staticcheck // strip deprecated field on write for lazy etcd scrubbing
+		}
+		record.FieldLogicalSizesManifest = "" //nolint:staticcheck // strip deprecated field on write for lazy etcd scrubbing
+		// Row-count reconciliation is V2-only (any segment with a manifest
+		// carries an authoritative row count). Clearing stats file-path slices
+		// and skipping V2 stats path transforms requires both StorageV3 and a
+		// non-empty ManifestPath, matching metacache and GC ownership checks.
 		if !isV3Segment(segment) {
 			segmentutil.ReCalcRowCount(segment, record)
 		}
-		metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
-		metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+		hasTextFiles := hasTextStatsFiles(record.GetTextStatsLogs())
+		hasJSONFiles := hasJSONKeyStatsFiles(record.GetJsonKeyStats())
+		if hasTextFiles || hasJSONFiles {
+			if basePath, ok := committedV3ManifestBasePath(segment); ok {
+				clearV3ManifestOwnedStatsFiles(record, basePath)
+			} else {
+				if hasTextFiles {
+					metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
+				}
+				if hasJSONFiles {
+					metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+				}
+			}
+		}
 		value, err := proto.Marshal(record)
 		if err != nil {
 			return nil, merr.WrapErrSerializationFailed(err, "marshal segment: %d", segment.GetID())
@@ -71,16 +91,81 @@ var SegmentType = RegisterModelType(ModelType{
 		if err := proto.Unmarshal(value, segment); err != nil {
 			return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal datapb.SegmentInfo")
 		}
-		// JsonKeyStats.Files stay relative; callers rebuild full paths with
-		// the segment's base path. Text log paths need the chunk manager
-		// root: ListSegments rebuilds them.
-		metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+		if segment.Stats != nil {
+			segment.Stats.FieldLogicalSizes = nil //nolint:staticcheck // drop deprecated field on load to avoid retaining heap
+		}
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // drop deprecated field on load to avoid retaining heap
+		if hasTextStatsFiles(segment.GetTextStatsLogs()) || hasJSONKeyStatsFiles(segment.GetJsonKeyStats()) {
+			if basePath, ok := committedV3ManifestBasePath(segment); ok {
+				clearV3ManifestOwnedStatsFiles(segment, basePath)
+			} else {
+				// JsonKeyStats.Files stay relative; callers rebuild full paths with
+				// the segment's base path. Text log paths need the chunk manager
+				// root: ListSegments rebuilds them.
+				metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+			}
+		}
 		return segment, nil
 	},
 })
 
 func isV3Segment(segment *datapb.SegmentInfo) bool {
 	return segment.GetManifestPath() != ""
+}
+
+// committedV3ManifestBasePath returns the committed V3 manifest base path when
+// segment carries StorageV3 and a valid committed revision (non-blank base_path
+// and ver > ManifestEarliest), matching metacache and GC ownership checks.
+func committedV3ManifestBasePath(segment *datapb.SegmentInfo) (string, bool) {
+	if segment.GetStorageVersion() != storage.StorageV3 {
+		return "", false
+	}
+	return storagev2.CommittedManifestBasePath(segment.GetManifestPath())
+}
+
+// isV3ManifestSegment reports whether segment carries a committed V3 manifest
+// revision (non-blank base_path and ver > ManifestEarliest) whose stats files
+// are manifest-owned and cleaned by V3 prefix GC (matching metacache and GC).
+func isV3ManifestSegment(segment *datapb.SegmentInfo) bool {
+	_, ok := committedV3ManifestBasePath(segment)
+	return ok
+}
+
+func hasTextStatsFiles(logs map[int64]*datapb.TextIndexStats) bool {
+	for _, stats := range logs {
+		if len(stats.GetFiles()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasJSONKeyStatsFiles(logs map[int64]*datapb.JsonKeyStats) bool {
+	for _, stats := range logs {
+		if len(stats.GetFiles()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// clearV3ManifestOwnedStatsFiles drops unused file-path slices from V3
+// TextStatsLogs and JsonKeyStats entries whose paths are manifest-owned (under
+// <basePath>/_stats/, clean bare text filenames from older v3.0.x KV records,
+// or clean V3-relative JSON names), while preserving explicit external
+// non-manifest paths so snapshot writers fall back to Avro instead of dropping
+// external references.
+func clearV3ManifestOwnedStatsFiles(segment *datapb.SegmentInfo, basePath string) {
+	for fieldID, stats := range segment.GetTextStatsLogs() {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, stats.GetFiles()) {
+			stats.Files = nil
+		}
+	}
+	for fieldID, stats := range segment.GetJsonKeyStats() {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.JSONKeyStatPrefix, fieldID, stats.GetFiles()) {
+			stats.Files = nil
+		}
+	}
 }
 
 // SegmentBinlog is the binlogs of one field of a V2 segment, of one kind.
@@ -360,10 +445,12 @@ func ListSegments(ctx context.Context, c GenericCatalog, collectionID int64, roo
 				return nil, err
 			}
 		}
-		// Restore full paths for text index logs (compatible with old
-		// versions).
-		metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-			segment.GetTextStatsLogs())
+		if hasTextStatsFiles(segment.GetTextStatsLogs()) && !isV3ManifestSegment(segment) {
+			// Restore full paths for text index logs (compatible with old
+			// versions).
+			metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
+				segment.GetTextStatsLogs())
+		}
 	}
 	return segments, nil
 }

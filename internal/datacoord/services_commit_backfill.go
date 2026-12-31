@@ -655,9 +655,6 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 					Type:    meta.ManifestMutationCommitUpdates,
 					Updates: updates,
 				},
-				CatalogMutation: meta.SegmentCatalogMutation{Operators: []meta.UpdateOperator{
-					meta.InvalidateExternalFieldSizes(segID, updates.ColumnGroups),
-				}},
 			},
 		}
 		if projection != nil {
@@ -683,9 +680,13 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 					updates.DropColumns = append(updates.DropColumns, op.Columns...)
 				}
 			}
-		} else if len(updates.DropColumns) > 0 {
+		} else {
 			unit.commit.CatalogMutation.Operators = append(unit.commit.CatalogMutation.Operators,
-				meta.InvalidateReplacedFieldCounts(segID, updates.DropColumns))
+				meta.MarkFormatsUnknown(segID))
+			if len(updates.DropColumns) > 0 {
+				unit.commit.CatalogMutation.Operators = append(unit.commit.CatalogMutation.Operators,
+					meta.InvalidateReplacedFieldCounts(segID, updates.DropColumns))
+			}
 		}
 		if omitted || projection != nil {
 			unit.commit.InspectedManifest = segInfo.GetManifestPath()
@@ -756,7 +757,7 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 				ManifestPath: manifest,
 			},
 			CatalogMutation: meta.SegmentCatalogMutation{Operators: []meta.UpdateOperator{
-				meta.InvalidateReplacedManifestFieldSizes(segID, manifest),
+				meta.MarkReplacedManifestFormatsUnknown(segID, manifest),
 			}},
 		},
 	}}

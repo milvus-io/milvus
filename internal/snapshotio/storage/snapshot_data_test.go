@@ -4221,7 +4221,7 @@ func TestSnapshotExportNativeManifestInventory(t *testing.T) {
 					require.NoError(t, err, file)
 				}
 				reader, err := packed.NewFFISegmentReader(got.Segments[0].GetManifestPath(), schema, []string{"100"}, 1024, cfg,
-					[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(moved, "files/insert_log/100/1/lobs/100")}})
+					[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(moved, "files/insert_log/100/1/lobs/100")}}, nil)
 				require.NoError(t, err)
 				read, err := reader.ReadNext()
 				require.NoError(t, err)
@@ -5133,7 +5133,7 @@ func verifyPublicSnapshotCopy(t *testing.T, cm storage.ChunkManager, cfg *indexp
 		}
 		// Read actual column and LOB data through the copied target manifest.
 		reader, err := packed.NewFFISegmentReader(publicData.Segments[0].ManifestPath, schema, []string{"100"}, 1024, cfg,
-			[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(target, "files/insert_log/100/1/lobs/100")}})
+			[]packed.TextColumnConfig{{FieldID: 100, LobBasePath: path.Join(target, "files/insert_log/100/1/lobs/100")}}, nil)
 		require.NoError(t, err)
 		record, err := reader.ReadNext()
 		require.NoError(t, err)
@@ -5591,6 +5591,501 @@ func TestSnapshotWriterInlineV3MixedRoundTrip(t *testing.T) {
 	require.Nil(t, (*snapshotstorage.SnapshotData)(nil).InlineV3Segments())
 }
 
+func TestSnapshotWriterInlineV3NormalizedEmptyStatsFiles(t *testing.T) {
+	ctx := context.Background()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	localCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: cm.RootPath()}
+	data := createTestSnapshotData()
+	data.Collection.VirtualChannelNames = []string{"v0"}
+	base := path.Join(cm.RootPath(), "insert_log/100/2/44")
+	manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, 0), localCfg, &packed.ManifestUpdates{
+		Stats: []packed.StatEntry{
+			{
+				Key:      "text_index.11",
+				Files:    []string{path.Join(base, "_stats/text_index.11/index.v3")},
+				Metadata: map[string]string{"build_id": "501", "version": "1"},
+			},
+			{
+				Key:      "json_stats.9",
+				Files:    []string{path.Join(base, "_stats/json_stats.9/meta.json")},
+				Metadata: map[string]string{"build_id": "502", "version": "1", "json_key_stats_data_format": "3"},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	normalized := &datapb.SegmentDescription{
+		SegmentId: 44, PartitionId: 2, SegmentLevel: datapb.SegmentLevel_L2,
+		ChannelName: "v0", NumOfRows: 256, CommitTimestamp: 5000, IsSorted: true,
+		StartPosition:    &msgpb.MsgPosition{ChannelName: "v0", Timestamp: 22},
+		DmlPosition:      &msgpb.MsgPosition{ChannelName: "v0", Timestamp: 30},
+		StorageVersion:   storage.StorageV3,
+		ManifestPath:     manifestPath,
+		ManifestHasIndex: proto.Bool(true),
+		TextIndexFiles: map[int64]*datapb.TextIndexStats{
+			11: {FieldID: 11, BuildID: 501, Version: 1},
+		},
+		JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{
+			9: {FieldID: 9, BuildID: 502, Version: 1, JsonKeyStatsDataFormat: 3},
+		},
+	}
+	data.Segments = []*datapb.SegmentDescription{normalized}
+	data.SegmentIDs = []int64{44}
+
+	metadataPath, err := snapshotstorage.NewSnapshotWriter(cm, snapshotstorage.WithInlineV3Metadata(true)).Save(ctx, data)
+	require.NoError(t, err)
+
+	metadata := readSnapshotMetadataForTest(t, cm, metadataPath)
+	require.EqualValues(t, 6, metadata.GetFormatVersion())
+	require.Empty(t, metadata.GetManifestList(), "normalized committed V3 segment must inline without emitting external Avro manifests")
+	require.Len(t, metadata.GetStoragev2ManifestList(), 1)
+	entry := metadata.GetStoragev2ManifestList()[0]
+	require.NotNil(t, entry.GetSegmentMeta())
+	require.Equal(t, map[int64]int64{11: 501}, entry.GetSegmentMeta().GetTextIndexBuildIds())
+	require.Equal(t, map[int64]int64{9: 502}, entry.GetSegmentMeta().GetJsonKeyIndexBuildIds())
+
+	dir, _ := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 1)
+	exists, err := cm.Exist(ctx, snapshotstorage.GetSegmentManifestPath(dir, 44))
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	got, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadataPath, true)
+	require.NoError(t, err)
+	require.Empty(t, got.SegmentManifestPaths)
+	require.Len(t, got.Segments, 1)
+	require.EqualValues(t, 501, got.Segments[0].GetTextIndexFiles()[11].GetBuildID())
+	require.Empty(t, got.Segments[0].GetTextIndexFiles()[11].GetFiles())
+	require.EqualValues(t, 502, got.Segments[0].GetJsonKeyIndexFiles()[9].GetBuildID())
+	require.Empty(t, got.Segments[0].GetJsonKeyIndexFiles()[9].GetFiles())
+}
+
+func TestSnapshotWriterInlineV3NormalizedStatsVerification(t *testing.T) {
+	ctx := context.Background()
+
+	runExport := func(t *testing.T, source storage.ChunkManager, metadataPath string) (*snapshotShardChunkManager, *datapb.SnapshotMetadata) {
+		t.Helper()
+		target := &snapshotShardChunkManager{objects: make(map[string][]byte)}
+		mockSnapshotLocalCopy(t, source, target)
+		sourceCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: source.RootPath()}
+		targetCfg := &indexpb.StorageConfig{
+			Address: "s3.us-west-2.amazonaws.com", BucketName: "dst",
+			CloudProvider: objectstorage.CloudProviderAWS, Region: "us-west-2", UseSSL: true,
+		}
+		req := &datapb.SnapshotExportCopyRequest{
+			JobId: 1, TaskId: 1, SnapshotId: 1, CollectionId: 100,
+			SegmentStart: 0, SegmentEnd: 1,
+			SnapshotMetadataPath: metadataPath,
+			TargetUri:            target.RootPath(),
+			SourceStorageConfig:  sourceCfg,
+		}
+		resolved := &snapshotstorage.ResolvedForeignStorage{
+			ForeignCM: target, ForeignStorageConfig: targetCfg,
+			ForeignBucket: targetCfg.GetBucketName(), TargetStore: &snapshotPlanStore{},
+		}
+		result, err := snapshotstorage.ExecuteSnapshotExport(ctx, req, source, resolved, make(chan struct{}, 2), nil)
+		require.NoError(t, err)
+		tasks := []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentStart: 0, SegmentEnd: 1, Result: result}}
+		_, err = snapshotstorage.FinalizeSnapshotExport(ctx, req, tasks, source, resolved)
+		require.NoError(t, err)
+		raw, err := target.Read(ctx, snapshotstorage.GetSnapshotStagingMetadataPath(target.RootPath()))
+		require.NoError(t, err)
+		var top datapb.SnapshotMetadata
+		require.NoError(t, protojson.Unmarshal(raw, &top))
+		return target, &top
+	}
+
+	buildNormalizedSnapshot := func(manifestPath string, textStats map[int64]*datapb.TextIndexStats, jsonStats map[int64]*datapb.JsonKeyStats) *snapshotstorage.SnapshotData {
+		data := createTestSnapshotData()
+		data.Collection.VirtualChannelNames = []string{"v0"}
+		data.SegmentIDs = []int64{44}
+		data.Segments = []*datapb.SegmentDescription{{
+			SegmentId: 44, PartitionId: 2, SegmentLevel: datapb.SegmentLevel_L1,
+			ChannelName: "v0", NumOfRows: 256, CommitTimestamp: 5000,
+			StorageVersion:    storage.StorageV3,
+			ManifestPath:      manifestPath,
+			ManifestHasIndex:  proto.Bool(false),
+			TextIndexFiles:    textStats,
+			JsonKeyIndexFiles: jsonStats,
+		}}
+		return data
+	}
+
+	for _, tc := range []struct {
+		name      string
+		textStats map[int64]*datapb.TextIndexStats
+		jsonStats map[int64]*datapb.JsonKeyStats
+	}{
+		{
+			name: "missing_text_stat_falls_back_to_avro",
+			textStats: map[int64]*datapb.TextIndexStats{
+				11: {FieldID: 11, BuildID: 501, Version: 1},
+			},
+		},
+		{
+			name: "missing_json_stat_falls_back_to_avro",
+			jsonStats: map[int64]*datapb.JsonKeyStats{
+				9: {FieldID: 9, BuildID: 502, Version: 1, JsonKeyStatsDataFormat: 3},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("object_storage", func(t *testing.T) {
+				source := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+				localCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: source.RootPath()}
+				base := path.Join(source.RootPath(), "insert_log/100/2/44")
+				// Commit a pinned manifest with no text_index.11 / json_stats.9 entries,
+				// matching a pre-upgrade segment whose PB retained BuildID + bare filename.
+				manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, 0), localCfg, &packed.ManifestUpdates{
+					Stats: []packed.StatEntry{
+						{Key: "bloom_filter.1", Files: []string{path.Join(base, "_stats/bloom_filter.1/bf")}},
+					},
+				})
+				require.NoError(t, err)
+				require.NoError(t, source.Write(ctx, path.Join(base, "_stats/bloom_filter.1/bf"), []byte("bf")))
+
+				writer := snapshotstorage.NewSnapshotWriter(source, snapshotstorage.WithInlineV3Metadata(true))
+				data := buildNormalizedSnapshot(manifestPath, tc.textStats, tc.jsonStats)
+				metadataPath, _, err := writer.SaveToRootWithSize(ctx, data, source.RootPath(), datapb.SnapshotLayout_SnapshotLayoutReferenced)
+				require.NoError(t, err)
+				metadata := readSnapshotMetadataForTest(t, source, metadataPath)
+				require.Len(t, metadata.GetManifestList(), 1, "missing manifest stat must fall back to Avro manifest")
+				require.Len(t, metadata.GetStoragev2ManifestList(), 1)
+				require.Nil(t, metadata.GetStoragev2ManifestList()[0].GetSegmentMeta())
+
+				_, exported := runExport(t, source, metadataPath)
+				require.Len(t, exported.GetManifestList(), 1)
+			})
+
+			t.Run("metakv_payload", func(t *testing.T) {
+				payloadSource := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+				payloadCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: payloadSource.RootPath()}
+				payloadBase := path.Join(payloadSource.RootPath(), "insert_log/100/2/44")
+				payloadManifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(payloadBase, 0), payloadCfg, &packed.ManifestUpdates{
+					Stats: []packed.StatEntry{
+						{Key: "bloom_filter.1", Files: []string{path.Join(payloadBase, "_stats/bloom_filter.1/bf")}},
+					},
+				})
+				require.NoError(t, err)
+				require.NoError(t, payloadSource.Write(ctx, path.Join(payloadBase, "_stats/bloom_filter.1/bf"), []byte("bf")))
+
+				payloadWriter := snapshotstorage.NewSnapshotWriter(payloadSource, snapshotstorage.WithInlineV3Metadata(true))
+				payloadData := buildNormalizedSnapshot(payloadManifest, tc.textStats, tc.jsonStats)
+				payload, fits, err := payloadWriter.PrepareSnapshotPayload(ctx, payloadData, 1<<20)
+				require.NoError(t, err)
+				require.True(t, fits)
+				require.Len(t, payload.GetManifests(), 1, "MetaKV payload must embed Avro manifest on missing manifest stat")
+				payloadMeta, err := snapshotio.ParseSnapshotMetadata(payload.GetMetadataJson())
+				require.NoError(t, err)
+				require.Len(t, payloadMeta.GetManifestList(), 1)
+				require.Nil(t, payloadMeta.GetStoragev2ManifestList()[0].GetSegmentMeta())
+
+				roundTrip, err := snapshotstorage.NewSnapshotReader(payloadSource).ReadSnapshotFromPayload(ctx, payload, true)
+				require.NoError(t, err)
+				require.Empty(t, roundTrip.InlineV3Segments())
+				require.Len(t, roundTrip.Segments, 1)
+
+				publishedPath, err := payloadWriter.PublishSnapshotPayload(ctx, payload)
+				require.NoError(t, err)
+				_, exportedFromPayload := runExport(t, payloadSource, publishedPath)
+				require.Len(t, exportedFromPayload.GetManifestList(), 1)
+			})
+		})
+	}
+
+	t.Run("present_text_stat_inlines_and_exports_both_paths", func(t *testing.T) {
+		source := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		localCfg := &indexpb.StorageConfig{StorageType: "local", RootPath: source.RootPath()}
+		base := path.Join(source.RootPath(), "insert_log/100/2/44")
+		textFile := path.Join(base, "_stats/text_index.11/index.v3")
+		require.NoError(t, source.Write(ctx, textFile, []byte("text-index-bytes")))
+		manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, 0), localCfg, &packed.ManifestUpdates{
+			Stats: []packed.StatEntry{
+				{
+					Key:      "text_index.11",
+					Files:    []string{textFile},
+					Metadata: map[string]string{"build_id": "999", "version": "2", "log_size": "16", "memory_size": "32"},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		writer := snapshotstorage.NewSnapshotWriter(source, snapshotstorage.WithInlineV3Metadata(true))
+		textStats := map[int64]*datapb.TextIndexStats{
+			11: {FieldID: 11, BuildID: 501, Version: 2},
+		}
+
+		// Path 1: Object-storage inline + export populates stats from manifest while preserving snapshot BuildID.
+		data := buildNormalizedSnapshot(manifestPath, textStats, nil)
+		metadataPath, _, err := writer.SaveToRootWithSize(ctx, data, source.RootPath(), datapb.SnapshotLayout_SnapshotLayoutReferenced)
+		require.NoError(t, err)
+		metadata := readSnapshotMetadataForTest(t, source, metadataPath)
+		require.Empty(t, metadata.GetManifestList())
+		require.NotNil(t, metadata.GetStoragev2ManifestList()[0].GetSegmentMeta())
+		require.Equal(t, map[int64]int64{11: 501}, metadata.GetStoragev2ManifestList()[0].GetSegmentMeta().GetTextIndexBuildIds())
+
+		target, exported := runExport(t, source, metadataPath)
+		require.Len(t, exported.GetManifestList(), 1)
+		seg44AvroKey := "export/snapshots/100/manifests/1/44.avro"
+		require.Contains(t, target.objects, seg44AvroKey)
+		seg44, err := snapshotio.ParseSegmentManifest(target.objects[seg44AvroKey], snapshotio.SnapshotFormatVersion)
+		require.NoError(t, err)
+		require.Contains(t, seg44.GetTextIndexFiles(), int64(11))
+		require.EqualValues(t, 501, seg44.GetTextIndexFiles()[11].GetBuildID(), "snapshot BuildID must be preserved on export")
+		require.Equal(t, []string{"export/files/insert_log/100/2/44/_stats/text_index.11/index.v3"}, seg44.GetTextIndexFiles()[11].GetFiles())
+		require.Contains(t, target.objects, "export/files/insert_log/100/2/44/_stats/text_index.11/index.v3")
+
+		// Path 2: MetaKV payload also inlines cleanly and round-trips through ReadSnapshotFromPayload.
+		payloadData := buildNormalizedSnapshot(manifestPath, textStats, nil)
+		payload, fits, err := writer.PrepareSnapshotPayload(ctx, payloadData, 1<<20)
+		require.NoError(t, err)
+		require.True(t, fits)
+		require.Empty(t, payload.GetManifests())
+		roundTrip, err := snapshotstorage.NewSnapshotReader(source).ReadSnapshotFromPayload(ctx, payload, true)
+		require.NoError(t, err)
+		require.Contains(t, roundTrip.InlineV3Segments(), int64(44))
+		require.EqualValues(t, 501, roundTrip.Segments[0].GetTextIndexFiles()[11].GetBuildID())
+	})
+
+	t.Run("real_manifest_read_error_not_swallowed", func(t *testing.T) {
+		source := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		base := path.Join(source.RootPath(), "insert_log/100/2/44")
+		missingManifestPath := packed.MarshalManifestPath(base, 5)
+		textStats := map[int64]*datapb.TextIndexStats{
+			11: {FieldID: 11, BuildID: 501, Version: 1},
+		}
+
+		// Injected I/O error via custom reader must propagate on both paths.
+		ioErr := errors.New("simulated object store read timeout")
+		errWriter := snapshotstorage.NewSnapshotWriter(
+			source,
+			snapshotstorage.WithInlineV3Metadata(true),
+			snapshotstorage.WithInlineV3ManifestStatsReader(func(context.Context, string, *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+				return nil, nil, ioErr
+			}),
+		)
+		_, err := errWriter.Save(ctx, buildNormalizedSnapshot(missingManifestPath, textStats, nil))
+		require.ErrorIs(t, err, ioErr, "object-storage save must not swallow real manifest read errors")
+
+		_, _, err = errWriter.PrepareSnapshotPayload(ctx, buildNormalizedSnapshot(missingManifestPath, textStats, nil), 1<<20)
+		require.ErrorIs(t, err, ioErr, "MetaKV payload prepare must not swallow real manifest read errors")
+
+		// Default reader against a genuinely missing manifest file must also return an error rather than falling back to Avro.
+		defaultWriter := snapshotstorage.NewSnapshotWriter(source, snapshotstorage.WithInlineV3Metadata(true))
+		_, err = defaultWriter.Save(ctx, buildNormalizedSnapshot(missingManifestPath, textStats, nil))
+		require.Error(t, err, "unreadable manifest on object-storage save must return an error")
+
+		_, _, err = defaultWriter.PrepareSnapshotPayload(ctx, buildNormalizedSnapshot(missingManifestPath, textStats, nil), 1<<20)
+		require.Error(t, err, "unreadable manifest on MetaKV payload prepare must return an error")
+	})
+}
+
+func TestSnapshotWriterInlineV3VerifyBoundedConcurrencyAndSingleSaveCache(t *testing.T) {
+	buildBatch := func(count int) *snapshotstorage.SnapshotData {
+		data := createTestSnapshotData()
+		data.Collection.VirtualChannelNames = []string{"v0"}
+		data.Segments = make([]*datapb.SegmentDescription, 0, count)
+		data.SegmentIDs = make([]int64, 0, count)
+		for i := 0; i < count; i++ {
+			segID := int64(1000 + i)
+			base := fmt.Sprintf("v3/seg-%04d", segID)
+			data.SegmentIDs = append(data.SegmentIDs, segID)
+			data.Segments = append(data.Segments, &datapb.SegmentDescription{
+				SegmentId: segID, PartitionId: 2, SegmentLevel: datapb.SegmentLevel_L1,
+				ChannelName: "v0", NumOfRows: 100, CommitTimestamp: 5000,
+				StorageVersion:   storage.StorageV3,
+				ManifestPath:     packed.MarshalManifestPath(base, 1),
+				ManifestHasIndex: proto.Bool(false),
+				TextIndexFiles: map[int64]*datapb.TextIndexStats{
+					11: {FieldID: 11, BuildID: 5000 + int64(i), Version: 1},
+				},
+			})
+		}
+		return data
+	}
+
+	t.Run("oversize_fallback_zero_duplicate_reads_and_bounded_concurrency", func(t *testing.T) {
+		const totalSegments = 64
+		const missingEvery = 8 // 8 missing-stat segments, 56 normal segments
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		data := buildBatch(totalSegments)
+
+		var totalReads atomic.Int64
+		var inFlight atomic.Int64
+		var maxInFlight atomic.Int64
+		recordMax := func(v int64) {
+			for {
+				cur := maxInFlight.Load()
+				if v <= cur || maxInFlight.CompareAndSwap(cur, v) {
+					return
+				}
+			}
+		}
+
+		writer := snapshotstorage.NewSnapshotWriter(
+			cm,
+			snapshotstorage.WithInlineV3Metadata(true),
+			snapshotstorage.WithInlineV3ManifestStatsReader(func(_ context.Context, manifestPath string, _ *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+				totalReads.Add(1)
+				cur := inFlight.Add(1)
+				recordMax(cur)
+				defer inFlight.Add(-1)
+				time.Sleep(2 * time.Millisecond)
+
+				base, _, err := packed.UnmarshalManifestPath(manifestPath)
+				if err != nil {
+					return nil, nil, err
+				}
+				var segID int64
+				if _, scanErr := fmt.Sscanf(path.Base(base), "seg-%d", &segID); scanErr == nil && (segID-1000)%missingEvery == 0 {
+					return map[int64]*datapb.TextIndexStats{}, nil, nil
+				}
+				return map[int64]*datapb.TextIndexStats{
+					11: {FieldID: 11, BuildID: 1, Version: 1},
+				}, nil, nil
+			}),
+		)
+
+		// Fixed logical manifest paths keep the static lower bound (~4.4 KB) well
+		// below maxBytes=10000 regardless of GOTMPDIR length, while final marshaled
+		// payload size exceeds 10000 and triggers object-storage fallback.
+		cachedCtx := snapshotstorage.WithInlineV3VerifyCache(context.Background())
+		payload, fits, err := writer.PrepareSnapshotPayload(cachedCtx, data, 10000)
+		require.NoError(t, err)
+		require.False(t, fits)
+		require.Nil(t, payload)
+		require.EqualValues(t, totalSegments, totalReads.Load(), "each eligible segment must be verified once during PrepareSnapshotPayload")
+		require.Greater(t, maxInFlight.Load(), int64(1), "manifest verification must execute concurrently")
+		require.LessOrEqual(t, maxInFlight.Load(), int64(16), "manifest verification concurrency must stay bounded by 16")
+
+		// Fallback Save with the same cachedCtx must reuse all verification results (zero extra reads).
+		metadataPath, err := writer.Save(cachedCtx, data)
+		require.NoError(t, err)
+		require.EqualValues(t, totalSegments, totalReads.Load(), "fallback Save in the same save context must perform zero duplicate manifest reads")
+
+		metadata := readSnapshotMetadataForTest(t, cm, metadataPath)
+		require.Len(t, metadata.GetManifestList(), totalSegments/missingEvery, "only missing-stat segments must fall back to Avro")
+		var inlineCount, avroCount int
+		for _, entry := range metadata.GetStoragev2ManifestList() {
+			if (entry.GetSegmentId()-1000)%missingEvery == 0 {
+				require.Nil(t, entry.GetSegmentMeta())
+				avroCount++
+			} else {
+				require.NotNil(t, entry.GetSegmentMeta())
+				inlineCount++
+			}
+		}
+		require.Equal(t, totalSegments-totalSegments/missingEvery, inlineCount)
+		require.Equal(t, totalSegments/missingEvery, avroCount)
+
+		// A fresh snapshot context must NOT reuse the previous operation's cache.
+		dataNext := buildBatch(totalSegments)
+		dataNext.SnapshotInfo.Id = 2
+		_, err = writer.Save(context.Background(), dataNext)
+		require.NoError(t, err)
+		require.EqualValues(t, 2*totalSegments, totalReads.Load(), "fresh snapshot context must not reuse prior save cache")
+	})
+
+	t.Run("static_budget_reject_skips_manifest_reads", func(t *testing.T) {
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		data := buildBatch(16)
+		var reads atomic.Int64
+		writer := snapshotstorage.NewSnapshotWriter(
+			cm,
+			snapshotstorage.WithInlineV3Metadata(true),
+			snapshotstorage.WithInlineV3ManifestStatsReader(func(_ context.Context, _ string, _ *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+				reads.Add(1)
+				return map[int64]*datapb.TextIndexStats{11: {FieldID: 11, BuildID: 1}}, nil, nil
+			}),
+		)
+		payload, fits, err := writer.PrepareSnapshotPayload(snapshotstorage.WithInlineV3VerifyCache(context.Background()), data, 64)
+		require.NoError(t, err)
+		require.False(t, fits)
+		require.Nil(t, payload)
+		require.Zero(t, reads.Load(), "static budget rejection must skip manifest verification reads")
+	})
+
+	t.Run("concurrent_read_error_cancels_and_propagates", func(t *testing.T) {
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		data := buildBatch(32)
+		ioErr := errors.New("simulated concurrent s3 failure")
+		newCancelWriter := func() (*snapshotstorage.SnapshotWriter, *atomic.Bool) {
+			siblingStarted := make(chan struct{})
+			var startOnce sync.Once
+			var observedCancel atomic.Bool
+			w := snapshotstorage.NewSnapshotWriter(
+				cm,
+				snapshotstorage.WithInlineV3Metadata(true),
+				snapshotstorage.WithInlineV3ManifestStatsReader(func(readCtx context.Context, manifestPath string, _ *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+					base, _, err := packed.UnmarshalManifestPath(manifestPath)
+					if err != nil {
+						return nil, nil, err
+					}
+					if path.Base(base) == "seg-1000" {
+						select {
+						case <-siblingStarted:
+						case <-readCtx.Done():
+						case <-time.After(5 * time.Second):
+						}
+						return nil, nil, ioErr
+					}
+					startOnce.Do(func() { close(siblingStarted) })
+					select {
+					case <-readCtx.Done():
+						observedCancel.Store(true)
+						return nil, nil, readCtx.Err()
+					case <-time.After(5 * time.Second):
+						return map[int64]*datapb.TextIndexStats{11: {FieldID: 11, BuildID: 1}}, nil, nil
+					}
+				}),
+			)
+			return w, &observedCancel
+		}
+
+		payloadWriter, payloadCancel := newCancelWriter()
+		_, _, err := payloadWriter.PrepareSnapshotPayload(context.Background(), data, 1<<20)
+		require.ErrorIs(t, err, ioErr)
+		require.True(t, payloadCancel.Load(), "sibling manifest verifications must observe cancellation on error")
+
+		saveWriter, saveCancel := newCancelWriter()
+		_, err = saveWriter.Save(context.Background(), data)
+		require.ErrorIs(t, err, ioErr)
+		require.True(t, saveCancel.Load(), "sibling manifest verifications on Save must observe cancellation on error")
+	})
+
+	t.Run("cancel_during_last_reader_returns_canceled", func(t *testing.T) {
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		data := buildBatch(1)
+
+		// PrepareSnapshotPayload must return context.Canceled, never fits=true, nil.
+		pctx, cancelPayload := context.WithCancel(context.Background())
+		payloadWriter := snapshotstorage.NewSnapshotWriter(
+			cm,
+			snapshotstorage.WithInlineV3Metadata(true),
+			snapshotstorage.WithInlineV3ManifestStatsReader(func(_ context.Context, _ string, _ *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+				cancelPayload()
+				return map[int64]*datapb.TextIndexStats{11: {FieldID: 11, BuildID: 1}}, nil, nil
+			}),
+		)
+		payload, fits, err := payloadWriter.PrepareSnapshotPayload(pctx, data, 1<<20)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, fits)
+		require.Nil(t, payload)
+
+		// Save must also return context.Canceled when ctx is canceled during the final reader call.
+		sctx, cancelSave := context.WithCancel(context.Background())
+		saveWriter := snapshotstorage.NewSnapshotWriter(
+			cm,
+			snapshotstorage.WithInlineV3Metadata(true),
+			snapshotstorage.WithInlineV3ManifestStatsReader(func(_ context.Context, _ string, _ *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+				cancelSave()
+				return map[int64]*datapb.TextIndexStats{11: {FieldID: 11, BuildID: 1}}, nil, nil
+			}),
+		)
+		_, err = saveWriter.Save(sctx, data)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
 func TestSnapshotWriterInlineV3Fallback(t *testing.T) {
 	const base = "files/insert_log/100/1/42"
 	cases := []struct {
@@ -5614,16 +6109,25 @@ func TestSnapshotWriterInlineV3Fallback(t *testing.T) {
 			s.IndexFiles = []*indexpb.IndexFilePathInfo{{BuildID: 77, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}}
 		}},
 		{"legacy text stats", true, func(s *datapb.SegmentDescription) {
-			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {Files: []string{"files/text_log/index"}}}
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {BuildID: 99, Files: []string{"files/text_log/index"}}}
 		}},
-		{"empty text stats files", true, func(s *datapb.SegmentDescription) {
-			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {FieldID: 1, BuildID: 99}}
+		{"empty text stats files without build id", true, func(s *datapb.SegmentDescription) {
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {FieldID: 1}}
+		}},
+		{"blank text stats file entry", true, func(s *datapb.SegmentDescription) {
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {FieldID: 1, BuildID: 99, Files: []string{""}}}
 		}},
 		{"legacy json stats", true, func(s *datapb.SegmentDescription) {
-			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {Files: []string{"files/json_stats/keys"}}}
+			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {BuildID: 99, Files: []string{"files/json_stats/keys"}}}
+		}},
+		{"empty json stats files without build id", true, func(s *datapb.SegmentDescription) {
+			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {FieldID: 2}}
 		}},
 		{"stats from other segment", true, func(s *datapb.SegmentDescription) {
-			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {Files: []string{base + "0/_stats/text_index.1/key"}}}
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {BuildID: 99, Files: []string{base + "0/_stats/text_index.1/key"}}}
+		}},
+		{"json stats from other segment", true, func(s *datapb.SegmentDescription) {
+			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {BuildID: 99, Files: []string{base + "0/_stats/json_stats.2/key"}}}
 		}},
 		{"compactTo deltas", true, func(s *datapb.SegmentDescription) { s.Deltalogs = []*datapb.FieldBinlog{{FieldID: 2}} }},
 		{"explicit statslogs", true, func(s *datapb.SegmentDescription) { s.Statslogs = []*datapb.FieldBinlog{{FieldID: 2}} }},

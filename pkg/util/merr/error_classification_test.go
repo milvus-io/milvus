@@ -119,6 +119,7 @@ func TestSentinelErrorTypeClassification(t *testing.T) {
 		"InvalidInsertData":         ErrInvalidInsertData,
 		"FieldInvalidName":          ErrFieldInvalidName,
 		"RequestNotFound":           ErrRequestNotFound,
+		"DuplicatePrimaryKey":       ErrDuplicatePrimaryKey,
 	}
 	for name, err := range inputSentinels {
 		assert.Equal(t, InputError, GetErrorType(err), "%s should be InputError", name)
@@ -149,7 +150,7 @@ func TestSentinelErrorTypeClassification(t *testing.T) {
 	// cannot under-cover — adding or removing an InputError mark anywhere in
 	// errors.go fails here until the expected set is updated deliberately.
 	wantInputCodes := []int32{
-		102, 104, 105, 107, 108, 109, // Collection: num limit / loaded / illegal schema / vector clustering key / replicate mode / schema mismatch
+		102, 104, 105, 107, 108, 109, 113, // Collection: num limit / loaded / illegal schema / vector clustering key / replicate mode / schema mismatch / duplicate primary key
 		300, 301, 302, 303, // ResourceGroup
 		702,      // IndexDuplicate
 		801, 802, // Database: num limit / invalid name
@@ -213,4 +214,24 @@ func TestRelabelAsMatchTarget(t *testing.T) {
 	assert.Equal(t, ErrServiceInternal.code(), Code(relabeled),
 		"the relabel's code wins for the wire")
 	assert.NotErrorIs(t, WrapErrDatabaseNotFound("db"), relabeled)
+}
+
+func TestErrDuplicatePrimaryKey(t *testing.T) {
+	err := WrapErrDuplicatePrimaryKeyMsg("duplicate primary key on vchannel %s: %d conflicting row(s)", "v1", 2)
+	assert.ErrorIs(t, err, ErrDuplicatePrimaryKey)
+	assert.Equal(t, int32(113), Code(err))
+	assert.Equal(t, InputError, GetErrorType(err))
+	assert.False(t, IsRetryableErr(err))
+
+	st := Status(err)
+	assert.Equal(t, int32(113), st.GetCode())
+	assert.Equal(t, "true", st.GetExtraInfo()[InputErrorFlagKey])
+	assert.False(t, st.GetRetriable())
+	assert.Contains(t, st.GetReason(), "v1")
+
+	roundtrip := Error(st)
+	assert.ErrorIs(t, roundtrip, ErrDuplicatePrimaryKey)
+	assert.Equal(t, int32(113), Code(roundtrip))
+	assert.Equal(t, InputError, GetErrorType(roundtrip))
+	assert.False(t, IsRetryableErr(roundtrip))
 }

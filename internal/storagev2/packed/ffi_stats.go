@@ -36,8 +36,10 @@ const ExternalStructBindingsStatKey = "external.struct_bindings"
 
 // ManifestStat represents a stat entry from the manifest.
 type ManifestStat struct {
-	Paths    []string
-	Metadata map[string]string
+	Paths      []string
+	FileSize   int64
+	MemorySize int64
+	Metadata   map[string]string
 }
 
 func hasMissingStructBindings(stats map[string]ManifestStat, expected map[string]string, hasAddedChild bool) bool {
@@ -84,15 +86,9 @@ func StatsBinlogSizeFromManifest(manifestPath string, storageConfig *indexpb.Sto
 }
 
 // UpdateTransactionStat writes a stat entry to a manifest transaction.
-// key is "type.fieldID" (e.g. "bloom_filter.100"), files are relative
-// paths, metadata is arbitrary key-value pairs (may be nil).
-func UpdateTransactionStat(
-	handle C.LoonTransactionHandle,
-	key string,
-	files []string,
-	metadata map[string]string,
-) error {
-	cKey := C.CString(key)
+func UpdateTransactionStat(handle C.LoonTransactionHandle, stat StatEntry) error {
+	files, metadata := stat.Files, stat.Metadata
+	cKey := C.CString(stat.Key)
 	defer C.free(unsafe.Pointer(cKey))
 
 	// Build files array
@@ -133,6 +129,7 @@ func UpdateTransactionStat(
 		cKey,
 		&cFiles[0],
 		C.size_t(len(files)),
+		C.int64_t(stat.FileSize), C.int64_t(stat.MemorySize),
 		(**C.char)(unsafe.Pointer(cMetaKeysPtr)),
 		(**C.char)(unsafe.Pointer(cMetaValuesPtr)),
 		C.size_t(len(metadata)),
@@ -182,6 +179,7 @@ func decodeManifestStats(cManifest *C.LoonManifest, manifestPath string) (map[st
 	// arrays before unsafe.Slice so a malformed manifest becomes a regular
 	// data-integrity error instead of crashing the DataNode process.
 	if stats.stat_keys == nil || stats.stat_files == nil || stats.stat_file_counts == nil ||
+		stats.file_sizes == nil || stats.memory_sizes == nil ||
 		stats.stat_metadata_keys == nil || stats.stat_metadata_values == nil || stats.stat_metadata_counts == nil {
 		return nil, merr.WrapErrDataIntegrityMsg(
 			"manifest %s has %d stats but incomplete top-level stat arrays",
@@ -193,6 +191,8 @@ func decodeManifestStats(cManifest *C.LoonManifest, manifestPath string) (map[st
 	statKeys := unsafe.Slice(stats.stat_keys, numStats)
 	statFiles := unsafe.Slice(stats.stat_files, numStats)
 	statFileCounts := unsafe.Slice(stats.stat_file_counts, numStats)
+	fileSizes := unsafe.Slice(stats.file_sizes, numStats)
+	memorySizes := unsafe.Slice(stats.memory_sizes, numStats)
 	statMetaKeys := unsafe.Slice(stats.stat_metadata_keys, numStats)
 	statMetaValues := unsafe.Slice(stats.stat_metadata_values, numStats)
 	statMetaCounts := unsafe.Slice(stats.stat_metadata_counts, numStats)
@@ -257,8 +257,10 @@ func decodeManifestStats(cManifest *C.LoonManifest, manifestPath string) (map[st
 		}
 
 		result[key] = ManifestStat{
-			Paths:    paths,
-			Metadata: metadata,
+			Paths:      paths,
+			FileSize:   int64(fileSizes[i]),
+			MemorySize: int64(memorySizes[i]),
+			Metadata:   metadata,
 		}
 	}
 

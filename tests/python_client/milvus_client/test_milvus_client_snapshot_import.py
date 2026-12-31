@@ -3869,11 +3869,11 @@ class TestSnapshotImportBoundaries(SnapshotBatchBase):
         batch.reload_assert(target, rows)
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_batch_sec03_cmke_text_admission(self, batch):
+    def test_batch_sec03_cmek_text_requires_source_ezk(self, batch):
         """
-        target: SI-SEC-03, encrypted-source metadata with TEXT is rejected at admission
-        method: 1. private exported TEXT fixture 2. declare EZ identity and matching key 3. require TEXT-specific rejection
-        expected: nonzero create code/no job and TEXT-specific reason; synthetic fixture does not prove actual KMS
+        target: SI-SEC-03, a TEXT snapshot declaring an encryption zone requires the source EZK
+        method: mark a private export with an EZ, keep the manifest intact and omit the EZK
+        expected: admission rejects the missing key before creating a job, preserving the target
         """
         extra = [("text", DataType.TEXT, {})]
         source, target = batch.create("source", extra), batch.create("target", extra)
@@ -3885,28 +3885,17 @@ class TestSnapshotImportBoundaries(SnapshotBatchBase):
         metadata["collection"]["schema"].setdefault("properties", []).append({"key": "cipher.ezID", "value": "42"})
         key = urlsplit(uri).path.split("/" + batch.bucket + "/", 1)[1]
         batch.put(key, metadata)
-        base, version = next(iter(snapshot_manifest_versions(metadata).values()))
-        base = _snapshot_read_path(base, metadata, key, batch.bucket, "self_contained")
-        physical_manifest = base + f"/_metadata/manifest-{version}.avro"
-        assert physical_manifest.startswith(batch.prefix)
-        assert batch.store.stat_object(batch.bucket, physical_manifest).size > 0
-        batch.store.remove_object(batch.bucket, physical_manifest)
         sentinel = [{**row, "text": "sentinel"} for row in plain_rows([-1])]
         batch.client.insert(target, sentinel)
         response = batch.request(
             target,
             uri,
-            options={
-                "backup": "true",
-                "source_type": "snapshot",
-                "auto_commit": "true",
-                "ezk": base64.b64encode(b'{"ez_id":42}').decode(),
-            },
-            label="SI-SEC-03/CMEK_TEXT_admission",
+            options={"backup": "true", "source_type": "snapshot", "auto_commit": "true"},
+            label="SI-SEC-03/CMEK_TEXT_missing_ezk",
         )
         assert response["code"] != 0 and not response.get("data", {}).get("jobId"), response
-        assert "does not support TEXT/LOB" in response["message"], response
-        batch.record("admission_only", real_encrypted_data=False, kms_tested=False, expected_guard="CMEK+TEXT")
+        assert "requires ezk" in response["message"], response
+        batch.record("admission_only", real_encrypted_data=False, kms_tested=False, expected_guard="missing_ezk")
         batch.reload_assert(target, sentinel)
 
 
@@ -3957,8 +3946,17 @@ OBJECT_FAILURES = {
     "corrupt_descriptor": ("job", r"failed to read manifest file.*invalid snapshot segment manifest"),
     "escape_descriptor": ("create", r"outside (?:snapshot|source) root|invalid snapshot object path"),
     "foreign_descriptor": ("create", r"outside snapshot root|does not match configured bucket"),
-    "missing_physical_manifest": ("job", r"File not found.*(?:Path does not exist|No such file or directory)"),
-    "corrupt_physical_manifest": ("job", r"Failed to deserialize Manifest.*(?:Invalid MILV magic|Invalid Avro)"),
+    "missing_physical_manifest": (
+        "job",
+        r"(?:File not found.*(?:Path does not exist|No such file or directory)|"
+        r"(?:AwsErrorNotFound|RESOURCE_NOT_FOUND|NO_SUCH_KEY|NoSuchKey).*loon FFI permanent error)",
+    ),
+    "corrupt_physical_manifest": (
+        "job",
+        r"(?:Failed to deserialize Manifest.*(?:Invalid MILV magic|Invalid Avro)|"
+        rf"Failed to read the complete file,\s*expected size=\d+,\s*actual size={len(CORRUPT_OBJECT_BYTES)}\b"
+        r".*loon FFI permanent error)",
+    ),
     "missing_data": (
         "job",
         r"failed to get reader stream.*(?:RESOURCE_NOT_FOUND|NO_SUCH_KEY|NoSuchKey|Path does not exist)",
@@ -4473,13 +4471,12 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
             "missing_metadata",
             "missing_descriptor",
             "corrupt_descriptor",
-            "missing_physical_manifest",
             "missing_l0",
             "corrupt_l0",
             "missing_lob",
         ):
             pattern = rf"(?=[\s\S]*{re.escape(damaged)})[\s\S]*{pattern}"
-        elif variant in ("missing_data", "corrupt_data", "corrupt_lob"):
+        elif variant in ("missing_physical_manifest", "missing_data", "corrupt_data", "corrupt_lob"):
             # Loon names the source segment in these messages rather than its individual object.
             pattern = rf"(?=[\s\S]*{re.escape(base)})[\s\S]*{pattern}"
         batch.import_rejected(

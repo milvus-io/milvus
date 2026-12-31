@@ -44,7 +44,7 @@ const DroppedVChannelTimeTick = math.MaxUint64
 // contiguous dense span of the pchannel log kept in two forms:
 //
 //   - in memory: the records of the span not yet sealed into a chunk.
-//     ObserveMessage builds records for committed Inserts and Deletes
+//     ObserveMessage builds records for committed Inserts, Deletes and Updates
 //     immediately and copies them into the pending buffer; the
 //     WAL message itself is never retained.
 //   - in object storage: sealed chunks, an append-only time-ordered log of
@@ -95,6 +95,7 @@ type Manager struct {
 	terminalErr           error
 	gcFrontiers           map[string]uint64
 	durableFrontiers      map[string]uint64
+	durableTransforms     map[string][]*streamingpb.VChannelSummaryTransformIndex // immutable manifest sections in chunk order
 	pendingTransforms     map[string]*streamingpb.VChannelSummaryTransformIndex
 	materializedFrontiers map[string]uint64
 }
@@ -132,6 +133,7 @@ func NewManager(config ManagerConfig) *Manager {
 	return &Manager{
 		chunkIndex:            newChunkIndex(config.CacheMaxBytes),
 		gcFrontiers:           make(map[string]uint64),
+		durableTransforms:     make(map[string][]*streamingpb.VChannelSummaryTransformIndex),
 		pendingTransforms:     make(map[string]*streamingpb.VChannelSummaryTransformIndex),
 		materializedFrontiers: make(map[string]uint64),
 		cfg:                   config,
@@ -145,16 +147,26 @@ func NewManager(config ManagerConfig) *Manager {
 // asynchronous writes.
 // DDL messages preserve the history of previously committed requests.
 func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessage) {
+	_ = m.observeMessage(ctx, msg, m.reportTerminalError)
+}
+
+// ObserveForRecovery propagates projection failures to the ordered dispatcher
+// so it can poison the WAL handle and stop before advertising new coverage.
+func (m *Manager) ObserveForRecovery(ctx context.Context, msg message.ImmutableMessage) error {
+	return m.observeMessage(ctx, msg, nil)
+}
+
+func (m *Manager) observeMessage(ctx context.Context, msg message.ImmutableMessage, onFailure func(context.Context, error)) error {
 	if msg == nil {
-		return
+		return nil
 	}
 
 	// Inspect coverage before decrypting anything. Persistence may advance the
 	// frontiers while decoding, so recheck under the lock before consuming errors.
 	m.mu.Lock()
-	if m.terminalErr != nil {
+	if err := m.terminalErr; err != nil {
 		m.mu.Unlock()
-		return
+		return err
 	}
 	stage := m.needsStagingLocked(msg)
 	dispatch := msg.TimeTick() > m.readableThrough
@@ -167,14 +179,29 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		idempotency, insert, resultErr = insertSummaryOf(ctx, msg)
 	}
 	var entry *streamingpb.TransformLogEntry
-	if (stage || dispatch) && messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete {
+	var entryBytes int
+	if (stage || dispatch) && messageutil.ClassifyTransformLogMessage(msg).IsMutation() {
 		entry, entryErr = messageutil.ReadTransformLogEntry(ctx, msg, messageutil.TransformEntryOption{})
+		// Staging and live dispatch share this size even if coverage changes under the lock.
+		entryBytes = proto.Size(entry)
+	}
+	var record stagedRecord
+	var recordBytes uint64
+	if stage && (idempotency != nil || entry != nil) {
+		record = stagedRecord{
+			entry:       entry,
+			vchannel:    msg.VChannel(),
+			timeTick:    msg.TimeTick(),
+			idempotency: idempotency,
+			insert:      insert,
+		}
+		recordBytes = stagedRecordSize(msg, &record, entryBytes)
 	}
 
 	m.mu.Lock()
-	if m.terminalErr != nil {
+	if err := m.terminalErr; err != nil {
 		m.mu.Unlock()
-		return
+		return err
 	}
 	stage = m.needsStagingLocked(msg)
 	dispatch = msg.TimeTick() > m.readableThrough
@@ -186,21 +213,29 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		payloadErr = entryErr
 	}
 	if payloadErr != nil {
-		failed := m.setTerminalErrorLocked(payloadErr)
-		m.mu.Unlock()
-		if failed {
-			m.reportTerminalError(ctx, payloadErr)
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return err
 		}
-		return
+		m.setTerminalErrorLocked(payloadErr)
+		m.mu.Unlock()
+		if onFailure != nil {
+			onFailure(ctx, payloadErr)
+		}
+		return payloadErr
 	}
 	m.lastObserved = max(m.lastObserved, msg.TimeTick())
 	if stage && (idempotency != nil || entry != nil) {
-		m.stageRecordLocked(msg, idempotency, insert, entry)
+		if entry != nil {
+			addTransformSize(m.pendingTransforms, record.vchannel, entry.GetTimeTick(), uint64(entryBytes))
+		}
+		m.pending = append(m.pending, record)
+		m.pendingBytes += recordBytes
 	}
 	if dispatch {
 		m.advanceReadableLocked(msg.TimeTick())
 		m.notifyTransformMessageLocked(msg)
-		m.dispatchTransformMessageLocked(msg, entry)
+		m.dispatchTransformMessageLocked(msg, entry, entryBytes)
 	}
 	typ := msg.MessageType()
 	flush := typ == message.MessageTypeAlterWAL || typ == message.MessageTypeFlushAll
@@ -224,34 +259,12 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	} else if overThreshold {
 		m.requestSeal()
 	}
+	return nil
 }
 
 func (m *Manager) needsStagingLocked(msg message.ImmutableMessage) bool {
 	return msg.VChannel() != "" && !funcutil.IsControlChannel(msg.VChannel()) &&
 		msg.TimeTick() > m.restoredTimeTick && msg.TimeTick() > m.durableFrontiers[msg.VChannel()]
-}
-
-// stageRecordLocked appends one record to the pending span. Caller
-// holds m.mu. The entry is built here — the message payload is not retained,
-// so it must be copied before the message is released.
-func (m *Manager) stageRecordLocked(
-	msg message.ImmutableMessage,
-	idempotency *streamingpb.VChannelSummaryIdempotencyRecord,
-	insert *streamingpb.VChannelSummaryInsertRecord,
-	entry *streamingpb.TransformLogEntry,
-) {
-	record := stagedRecord{
-		entry:       entry,
-		vchannel:    msg.VChannel(),
-		timeTick:    msg.TimeTick(),
-		idempotency: idempotency,
-		insert:      insert,
-	}
-	if entry != nil {
-		addTransformSize(m.pendingTransforms, msg.VChannel(), entry)
-	}
-	m.pending = append(m.pending, record)
-	m.pendingBytes += stagedRecordSize(msg, &record)
 }
 
 // stagedRecordSize estimates what the record will cost in a chunk. It is what
@@ -263,12 +276,11 @@ func (m *Manager) stageRecordLocked(
 // only the client key, the row offsets and the primary keys. Charging the
 // message would seal chunks orders of magnitude too early and turn every large
 // insert into its own chunk.
-func stagedRecordSize(msg message.ImmutableMessage, record *stagedRecord) uint64 {
+func stagedRecordSize(msg message.ImmutableMessage, record *stagedRecord, entryBytes int) uint64 {
 	if record.insert == nil {
 		return uint64(msg.EstimateSize())
 	}
-	size := uint64(proto.Size(record.insert)) + uint64(proto.Size(record.idempotency)) + uint64(proto.Size(record.entry))
-	return size
+	return uint64(proto.Size(record.insert)) + uint64(proto.Size(record.idempotency)) + uint64(entryBytes)
 }
 
 // insertSummaryOf records every committed insert unit. Keyless writes retain
@@ -472,12 +484,10 @@ func buildSealedChunk(generation uint64, pending []stagedRecord) *SealedChunk {
 func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 	sections := make(map[string]*ChunkSections, len(sc.RecordsByVChannel))
 	for vchannel, staged := range sc.RecordsByVChannel {
-		cs := &ChunkSections{}
+		cs := &ChunkSections{transformBytes: sc.Transforms[vchannel].GetTotalSize()}
 		for _, record := range staged {
 			if record.entry != nil {
-				cs.Transform = append(cs.Transform, &streamingpb.VChannelSummaryTransformRecord{
-					TimeTick: record.timeTick, Delete: record.entry.GetDelete(),
-				})
+				cs.Transform = append(cs.Transform, record.entry)
 			}
 			if record.insert != nil {
 				cs.Inserts = append(cs.Inserts, record.insert)
@@ -497,6 +507,7 @@ func (m *Manager) writeChunk(ctx context.Context, sc *SealedChunk) error {
 		head := m.pendingSealed[0]
 		recordChunk(m.manifest, head.index.PChannelSummaryChunkIndexEntry)
 		m.chunkIndex.chunks = append(m.chunkIndex.chunks, head.index)
+		m.indexChunkTransformsLocked(head.index.PChannelSummaryChunkIndexEntry)
 		for vchannel, records := range head.RecordsByVChannel {
 			for _, record := range records {
 				m.durableFrontiers[vchannel] = max(m.durableFrontiers[vchannel], record.timeTick)
@@ -798,18 +809,17 @@ func (m *Manager) ReadTransformEntries(ctx context.Context, vchannel string, fro
 	return batch.Entries, err
 }
 
-// AdvanceGCTimeTick reports durable materialization for backlog accounting,
-// and removes query barriers and retention after durable VChannelMeta deletion.
-// Despite the historical name, it does not authorize Summary GC; the retention
-// pin must already have been released before final VChannel cleanup.
+// AdvanceGCTimeTick releases the durable L0 pin through a persisted snapshot.
+// Final catalog deletion follows retirement of all Transform history.
 func (m *Manager) AdvanceGCTimeTick(vchannel string, timetick uint64) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if timetick == DroppedVChannelTimeTick {
 		delete(m.queryBarriers, vchannel)
 		delete(m.dataViewRetention, vchannel)
+		delete(m.gcFrontiers, vchannel)
+		delete(m.materializedFrontiers, vchannel)
+		return
 	}
-	if timetick > m.gcFrontiers[vchannel] {
-		m.gcFrontiers[vchannel] = timetick
-	}
-	m.mu.Unlock()
+	m.gcFrontiers[vchannel] = max(m.gcFrontiers[vchannel], timetick)
 }

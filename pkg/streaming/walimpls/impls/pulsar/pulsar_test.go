@@ -1,9 +1,12 @@
 package pulsar
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
@@ -47,6 +51,139 @@ func TestRegistry(t *testing.T) {
 
 func TestPulsar(t *testing.T) {
 	walimpls.NewWALImplsTestFramework(t, 100, &builderImpl{}).Run()
+}
+
+func TestPulsarMixedProducerCompression(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	opener, err := (&builderImpl{}).Build()
+	require.NoError(t, err)
+	defer opener.Close()
+
+	channel := types.PChannelInfo{
+		Name:       fmt.Sprintf("mixed-compression-%d", time.Now().UnixNano()),
+		AccessMode: types.AccessModeRW,
+	}
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(""))
+	defer cfg.ProducerCompressionLevel.SwapTempValue(cfg.ProducerCompressionLevel.SwapTempValue(""))
+	// Simulate an upgrade, changes of codec and level, and a rollback.
+	settings := []struct{ codec, level string }{
+		{"none", "default"},
+		{"zstd", "default"},
+		{"lz4", "default"},
+		{"zstd", "faster"},
+		{"zstd", "better"},
+		{"none", "default"},
+	}
+	var ids []message.MessageID
+	for i, setting := range settings {
+		cfg.ProducerCompressionType.SwapTempValue(setting.codec)
+		cfg.ProducerCompressionLevel.SwapTempValue(setting.level)
+		channel.Term = int64(i + 1)
+		w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: channel})
+		require.NoError(t, err)
+		preset := setting.codec + "/" + setting.level
+		payload := bytes.Repeat([]byte(preset), 16384)
+		id, err := w.Append(ctx, message.NewMutableMessageBeforeAppend(payload, map[string]string{"preset": preset}))
+		w.Close()
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+
+	channel.AccessMode = types.AccessModeRO
+	w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	defer w.Close()
+	scanner, err := w.Read(ctx, walimpls.ReadOption{
+		Name:          "mixed-compression",
+		DeliverPolicy: options.DeliverPolicyAll(),
+	})
+	require.NoError(t, err)
+	defer scanner.Close()
+	for i, setting := range settings {
+		preset := setting.codec + "/" + setting.level
+		select {
+		case msg, ok := <-scanner.Chan():
+			require.True(t, ok)
+			require.True(t, ids[i].EQ(msg.MessageID()))
+			require.Equal(t, bytes.Repeat([]byte(preset), 16384), msg.Payload())
+			require.Equal(t, map[string]string{"preset": preset}, msg.Properties().ToRawMap())
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+// Exercise the manual reserves documented for a 2 MiB Pulsar limit.
+func TestPulsarIncompressibleChunk(t *testing.T) {
+	for _, tc := range []struct {
+		codec   string
+		reserve int
+	}{
+		{"lz4", 16432},
+		{"zstd", 16384},
+	} {
+		t.Run(tc.codec, func(t *testing.T) {
+			testPulsarIncompressibleChunk(t, tc.codec, tc.reserve)
+		})
+	}
+}
+
+func testPulsarIncompressibleChunk(t *testing.T, codec string, reserve int) {
+	const limit = 2 << 20
+	cfg := &paramtable.Get().PulsarCfg
+	defer cfg.MessageReserveSize.SwapTempValue(cfg.MessageReserveSize.SwapTempValue(strconv.Itoa(reserve)))
+	defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(codec))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	opener, err := (&builderImpl{}).Build()
+	require.NoError(t, err)
+	defer opener.Close()
+	w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: types.PChannelInfo{
+		Name:       fmt.Sprintf("incompressible-%d", time.Now().UnixNano()),
+		Term:       1,
+		AccessMode: types.AccessModeRW,
+	}})
+	require.NoError(t, err)
+	defer w.Close()
+
+	_, headroom := cfg.GetMessageSizeLimitsFor(limit)
+	require.Equal(t, reserve, headroom)
+	payload := make([]byte, limit)
+	rand.New(rand.NewSource(42)).Read(payload)
+	msg := message.NewMutableMessageBeforeAppend(payload, map[string]string{}).WithTimeTick(1)
+	chunks := message.SplitIntoChunks(msg, limit-headroom)
+	require.Len(t, chunks, 2)
+	// Append directly to the physical WAL so a size error cannot retry forever.
+	for _, chunk := range chunks {
+		_, err := w.Append(ctx, chunk)
+		require.NoError(t, err)
+	}
+
+	scanner, err := w.Read(ctx, walimpls.ReadOption{
+		Name:          "incompressible",
+		DeliverPolicy: options.DeliverPolicyAll(),
+	})
+	require.NoError(t, err)
+	defer scanner.Close()
+	var assembler message.ChunkAssembler
+	var assembled message.ImmutableMessage
+	for range chunks {
+		select {
+		case chunk, ok := <-scanner.Chan():
+			require.True(t, ok)
+			var handled bool
+			assembled, handled, err = assembler.Push(chunk)
+			require.NoError(t, err)
+			require.True(t, handled)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	require.NotNil(t, assembled)
+	require.True(t, bytes.Equal(payload, assembled.Payload()))
 }
 
 func TestPulsarExclusiveProducer(t *testing.T) {

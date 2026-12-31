@@ -27,7 +27,7 @@ from pymilvus.function_chain import col, fn
 from pymilvus.function_chain.chain import FunctionChainExpr
 
 STAGES = [FunctionChainStage.L0_RERANK, FunctionChainStage.L1_RERANK, FunctionChainStage.L2_RERANK]
-MODES = ["sum", "multiply", "min", "max", "avg", "weighted"]
+MODES = ["sum", "multiply", "min", "max", "avg", "weighted", "first", "weighted_avg"]
 
 L2_QUERIES = [[1.0, 0.0], [5.0, 0.0]]
 L0 = FunctionChainStage.L0_RERANK
@@ -50,6 +50,8 @@ COMBINED = {
     "max": [8, 6, 0, 1.5],
     "avg": [5, 1, -1, 1],
     "weighted": [15, -11, 1, 2.75],
+    "first": [8, -4, 0, 1.5],
+    "weighted_avg": [6.5, -1.5, -0.5, 1.25],
 }
 # Rows: (8, 2), (NULL, 6), (-4, NULL), (NULL, NULL).
 NULL_COMBINED = {
@@ -59,6 +61,8 @@ NULL_COMBINED = {
     "max": ([8, 6, 0, 0], [8, 6, -4, None]),
     "avg": ([5, 3, -2, 0], [5, 6, -4, None]),
     "weighted": ([15, -3, -8, 0], [15, -3, -8, None]),
+    "first": ([8, 0, -4, 0], [8, 6, -4, None]),
+    "weighted_avg": ([6.5, 1.5, -3.0, 0], [6.5, 6.0, -4.0, None]),
 }
 
 
@@ -97,6 +101,8 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
         params = {"mode": mode}
         if mode == "weighted":
             params["weights"] = [2.0, -0.5]
+        elif mode == "weighted_avg":
+            params["weights"] = [3.0, 1.0]
         if policy is not None:
             params["null_policy"] = policy
         return FunctionChainExpr("num_combine", args=tuple(col(c) for c in columns), params=params)
@@ -149,7 +155,7 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
     @pytest.mark.parametrize("stage", STAGES, ids=["l0", "l1", "l2"])
     @pytest.mark.parametrize("mode", MODES)
     def test_function_chain_num_combine_modes_match_oracle(self, stage, mode):
-        """target: six modes; method: explicit signed inputs; expected: exact IDs and scores."""
+        """target: all numeric modes; method: explicit signed inputs; expected: exact IDs and scores."""
         client = self._client()
         name, rows = self._collection(client)
         chain = self._finish(FunctionChain(stage).map("$score", self._combine(mode)))
@@ -209,6 +215,14 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
             ({"mode": "sum", "null_policy": "bad"}, "invalid null_policy"),
             ({"mode": "sum", "null_policy": ""}, "null_policy"),
             ({"mode": "sum", "null_policy": 1}, "null_policy"),
+            ({"mode": "sum", "weights": [1.0, 2.0]}, "weights are only allowed"),
+            ({"mode": "first", "weights": []}, "weights are only allowed"),
+            ({"mode": "weighted_avg"}, "requires weights"),
+            ({"mode": "weighted_avg", "weights": [1.0, -0.5]}, "non-negative"),
+            ({"mode": "sum", "min_value": 5.0, "max_value": 1.0}, "min_value must not exceed max_value"),
+            ({"mode": "sum", "min_value": math.nan}, "min_value must be finite"),
+            ({"mode": "sum", "max_value": math.inf}, "max_value must be finite"),
+            ({"mode": "sum", "min_value": "0"}, "must be a number"),
         ],
         ids=[
             "mode",
@@ -222,6 +236,14 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
             "policy",
             "empty_policy",
             "numeric_policy",
+            "sum_weights",
+            "first_empty_weights",
+            "wavg_missing_weights",
+            "wavg_negative_weight",
+            "inverted_clamp",
+            "nan_min_value",
+            "inf_max_value",
+            "string_min_value",
         ],
     )
     def test_function_chain_num_combine_server_rejects_invalid_params(self, stage, params, message):
@@ -231,6 +253,80 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
         chain = FunctionChain(stage).map(
             "$score", FunctionChainExpr("num_combine", args=(col("a"), col("b")), params=params)
         )
+        self._search(
+            client,
+            name,
+            chain,
+            len(rows),
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100, "err_msg": message},
+        )
+        self._recover(client, name, rows, stage)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("stage", STAGES, ids=["l0", "l1", "l2"])
+    def test_function_chain_num_combine_literals_clamp_and_weights(self, stage):
+        """target: literals and clamp; method: nullable inputs and varied weights; expected: exact IDs and scores."""
+        client = self._client()
+        name, rows = self._collection(client, [(8, 2), (None, 6), (-4, None), (None, None)])
+        filled = FunctionChainExpr(
+            "num_combine", args=(col("a"), col("b"), 0.5), params={"mode": "first", "null_policy": "skip"}
+        )
+        chain = self._finish(FunctionChain(stage).map("$score", filled))
+        self._assert_scores(self._search(client, name, chain, len(rows)), rows, [8.0, 6.0, -4.0, 0.5])
+
+        clamp = FunctionChainExpr("num_combine", args=(col("filled"),), params={"min_value": -1.0, "max_value": 7.0})
+        chain = self._finish(FunctionChain(stage).map("filled", filled).map("$score", clamp))
+        self._assert_scores(self._search(client, name, chain, len(rows)), rows, [7.0, 6.0, -1.0, 0.5])
+
+        mixed = FunctionChainExpr(
+            "num_combine",
+            args=(2, col("a"), col("b"), 4.0),
+            params={"mode": "weighted_avg", "weights": [1, 2, 1, 1], "null_policy": "skip"},
+        )
+        chain = self._finish(FunctionChain(stage).map("$score", mixed))
+        self._assert_scores(self._search(client, name, chain, len(rows)), rows, [4.8, 4.0, -0.5, 3.0])
+
+        zero_weight = FunctionChainExpr(
+            "num_combine",
+            args=(col("a"), col("b"), 1.0),
+            params={"mode": "weighted_avg", "weights": [0.0, 1.0, 0.0], "null_policy": "skip"},
+        )
+        self._search(
+            client,
+            name,
+            self._finish(FunctionChain(stage).map("$score", zero_weight)),
+            len(rows),
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 2400, "err_msg": "$score contains null"},
+        )
+        fallback = FunctionChainExpr("num_combine", args=(col("combined"), 0.5), params={"mode": "first"})
+        chain = self._finish(FunctionChain(stage).map("combined", zero_weight).map("$score", fallback))
+        self._assert_scores(self._search(client, name, chain, len(rows)), rows, [2.0, 6.0, 0.5, 0.5])
+
+        extreme = FunctionChainExpr(
+            "num_combine", args=(col("filled"), 2.0), params={"mode": "weighted_avg", "weights": [1e308, 1e308]}
+        )
+        chain = self._finish(FunctionChain(stage).map("filled", filled).map("$score", extreme))
+        self._assert_scores(self._search(client, name, chain, len(rows)), rows, [5.0, 4.0, -1.0, 1.25])
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("stage", STAGES, ids=["l0", "l1", "l2"])
+    @pytest.mark.parametrize(
+        "args,message",
+        [
+            ((1, 2.5), "at least one input column is required"),
+            ((col("a"), "2"), "finite numeric literal"),
+            ((col("a"), math.nan), "finite numeric literal"),
+            ((col("a"), math.inf), "finite numeric literal"),
+        ],
+        ids=["all_literals", "string_literal", "nan_literal", "inf_literal"],
+    )
+    def test_function_chain_num_combine_rejects_invalid_literals(self, stage, args, message):
+        """target: literal validation; method: missing column or invalid literal; expected: server rejection and recovery."""
+        client = self._client()
+        name, rows = self._collection(client)
+        chain = FunctionChain(stage).map("$score", FunctionChainExpr("num_combine", args=args, params={"mode": "sum"}))
         self._search(
             client,
             name,
@@ -601,12 +697,16 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
     @pytest.mark.parametrize("stage", STAGES, ids=["l0", "l1", "l2"])
     @pytest.mark.parametrize("mode", MODES)
     def test_function_chain_num_combine_default_null_policy(self, stage, mode):
-        """target: omitted NULL policy; method: mixed NULL plus finite rows; expected: propagation and legal recovery."""
+        """target: omitted NULL policy; method: mixed NULL plus finite rows; expected: first skips NULLs, other modes propagate them."""
         client = self._client()
-        name, rows = self._collection(client, [(None, 2), (8, 2)])
+        name, rows = self._collection(client, [(None, 2), (8, 2), (-4, None)])
+        if mode == "first":
+            chain = self._finish(FunctionChain(stage).map("$score", self._combine(mode)))
+            self._assert_scores(self._search(client, name, chain, len(rows)), rows, [2, 8, -4])
+            return
         chain = FunctionChain(stage).map("combined", self._combine(mode))
         chain.map("$score", self._combine("avg", "as_zero", ("combined", "combined")))
-        self._assert_scores(self._search(client, name, self._finish(chain), len(rows)), rows, [0, COMBINED[mode][0]])
+        self._assert_scores(self._search(client, name, self._finish(chain), len(rows)), rows, [0, COMBINED[mode][0], 0])
         self._search(
             client,
             name,
@@ -621,7 +721,7 @@ class TestMilvusClientFunctionChainBuiltinIndependent(TestMilvusClientV2Base):
     @pytest.mark.parametrize("stage", STAGES, ids=["l0", "l1", "l2"])
     @pytest.mark.parametrize(
         "columns,message",
-        [(("a",), "expected at least 2 input columns"), (("a", "label"), "expected numeric type")],
+        [(("a",), "expected at least 2 input arguments"), (("a", "label"), "expected numeric type")],
         ids=["arity", "varchar"],
     )
     def test_function_chain_num_combine_rejects_input_shape(self, stage, columns, message):

@@ -391,14 +391,14 @@ TEST_F(VectorArrayBuildSessionTest, HnswAllNullParentsFromBinlog) {
     search.metric_type_ = knowhere::metric::MAX_SIM;
     search.search_params_ =
         Config{{knowhere::meta::METRIC_TYPE, search.metric_type_}};
-    search.iterative_filter_execution = true;
-    SearchResult iterative;
+    search.group_by_field_ids_ = {FieldId(101)};
+    SearchResult grouped_iterators;
     EXPECT_TRUE(exec::PrepareVectorIteratorsFromIndex(
-        search, 4, queries, iterative, nullptr, *reader));
-    EXPECT_EQ(iterative.total_nq_, 4);
-    EXPECT_EQ(iterative.unity_topK_, search.topk_);
+        search, 4, queries, grouped_iterators, nullptr, *reader));
+    EXPECT_EQ(grouped_iterators.total_nq_, 4);
+    EXPECT_EQ(grouped_iterators.unity_topK_, search.topk_);
 
-    search.iterative_filter_execution = false;
+    search.group_by_field_ids_.clear();
     search.iterator_v2_info_ = SearchIteratorV2Info{"", 2};
     const std::vector<size_t> cached_offsets{0, 3};
     const auto cached_queries = EmbeddingQueries(values, cached_offsets);

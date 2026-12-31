@@ -32,7 +32,9 @@ type ReadLimits struct{ MaxRows, MaxBytes uint64 }
 // belong to the caller and include whole transactions only. Changed is captured
 // atomically with coverage: a reader waiting at the tail cannot lose a wakeup.
 type TransformBatch struct {
-	Entries         []*streamingpb.TransformLogEntry
+	Entries []*streamingpb.TransformLogEntry
+	// Bytes is the total protobuf size of Entries.
+	Bytes           uint64
 	CoveredThrough  uint64
 	ReadableThrough uint64
 	// FastForwardTimeTick explicitly identifies retired history skipped by this read.
@@ -73,6 +75,25 @@ func (m *Manager) notifyReadersLocked() {
 	}
 }
 
+// InitialCoverageFloor returns the replay floor before Summary's first chunk.
+// GC advances per-channel fast-forward positions but never changes this floor.
+func (m *Manager) InitialCoverageFloor() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.initialCoverageFloorLocked()
+}
+
+func (m *Manager) initialCoverageFloorLocked() uint64 {
+	coverage := m.manifest.GetCoverage()
+	if coverage == nil {
+		return m.restoredTimeTick
+	}
+	if start := coverage.GetStartTimeTick(); start > 0 {
+		return start - 1
+	}
+	return 0
+}
+
 // ReadTransform reads a complete, bounded prefix of (after, through]. The
 // snapshot includes durable chunks, sealed records and the pending tail exactly
 // once, even if a writer moves records between these states during the read.
@@ -92,14 +113,7 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 		batch.TransformChanged = notifier.changed
 	}
 	terminal := m.terminalErr
-	fastForward := m.manifest.GetTransformFastForwardTimeTick()[vchannel]
-	// The initial checkpoint is a replay floor, not readable stored history.
-	// Once published, coverage preserves that lower boundary across restarts.
-	if coverage := m.manifest.GetCoverage(); coverage == nil {
-		fastForward = max(fastForward, m.restoredTimeTick)
-	} else if coverage.GetStartTimeTick() > 0 {
-		fastForward = max(fastForward, coverage.GetStartTimeTick()-1)
-	}
+	fastForward := max(m.manifest.GetTransformFastForwardTimeTick()[vchannel], m.initialCoverageFloorLocked())
 	chunks := m.chunkIndex.snapshot(after, min(through, batch.ReadableThrough))
 	// Only copy slice descriptors, never the unmaterialized payload window.
 	sealed := make([][]*stagedRecord, 0, len(m.pendingSealed))
@@ -121,13 +135,13 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 	after = min(target, max(after, fastForward))
 	batch.CoveredThrough = after
 
-	var rows, bytes uint64
+	var rows uint64
 	appendEntry := func(entry *streamingpb.TransformLogEntry, shared bool) bool {
 		if entry == nil || entry.GetTimeTick() <= after || entry.GetTimeTick() > target {
 			return true
 		}
 		n, size := transformEntrySize(entry)
-		if len(batch.Entries) > 0 && ((limits.MaxRows > 0 && rows+n > limits.MaxRows) || (limits.MaxBytes > 0 && bytes+size > limits.MaxBytes)) {
+		if len(batch.Entries) > 0 && ((limits.MaxRows > 0 && rows+n > limits.MaxRows) || (limits.MaxBytes > 0 && batch.Bytes+size > limits.MaxBytes)) {
 			return false
 		}
 		if shared {
@@ -136,7 +150,7 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 		batch.Entries = append(batch.Entries, entry)
 		batch.CoveredThrough = entry.GetTimeTick()
 		rows += n
-		bytes += size
+		batch.Bytes += size
 		return true
 	}
 	for _, chunk := range chunks {
@@ -155,7 +169,7 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 		}
 		// Once a batch is full, do not fetch the next object just to reject
 		// its first entry. Coverage remains at the last complete entry.
-		if len(batch.Entries) > 0 && ((limits.MaxRows > 0 && rows >= limits.MaxRows) || (limits.MaxBytes > 0 && bytes >= limits.MaxBytes)) {
+		if len(batch.Entries) > 0 && ((limits.MaxRows > 0 && rows >= limits.MaxRows) || (limits.MaxBytes > 0 && batch.Bytes >= limits.MaxBytes)) {
 			return batch, nil
 		}
 		payload, err := m.chunkIndex.cache.read(ctx, m.cfg.Store, chunk)
@@ -167,7 +181,7 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 			return TransformBatch{}, err
 		}
 		for _, record := range records {
-			if !appendEntry(&streamingpb.TransformLogEntry{TimeTick: record.GetTimeTick(), Entry: &streamingpb.TransformLogEntry_Delete{Delete: record.GetDelete()}}, false) {
+			if !appendEntry(record, false) {
 				return batch, nil
 			}
 		}
@@ -186,7 +200,10 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 		if err := ctx.Err(); err != nil {
 			return TransformBatch{}, err
 		}
-		if record.vchannel == vchannel && !appendEntry(record.entry, true) {
+		if record.vchannel != vchannel {
+			continue
+		}
+		if !appendEntry(record.entry, true) {
 			return batch, nil
 		}
 	}

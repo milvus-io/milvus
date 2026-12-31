@@ -70,7 +70,10 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
-		autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+		autoInFilter, autoSampleRows, explicitInFilter, err := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+		if err != nil {
+			return nil, err
+		}
 		if explicitInFilter && queryInfo.GetHints() == "" {
 			queryInfo.Hints = inFilterHint
 		}

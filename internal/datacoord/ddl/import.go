@@ -53,6 +53,9 @@ import (
 
 // importV1AckCallback handles the ack callback for import messages.
 func (c *Callbacks) ImportV1AckCallback(ctx context.Context, result message.BroadcastResultImportMessageV1) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.MustBody().GetCollectionID(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	// Call createImportJobFromAck directly instead of ImportV2
 	// ImportV2 is only for proxy broadcast, not for ack callback
 	importResp, err := c.CreateImportJobFromAck(ctx, result)
@@ -467,6 +470,9 @@ func updateImportCommitFences(results map[string]*message.AppendResult) bulkimpo
 // Concurrency safety is guaranteed by the broadcaster framework's resource key lock
 // (exclusive collection-level lock), so no CAS is needed here.
 func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result message.BroadcastResultCommitImportMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	jobID := header.GetJobId()
 	mlog.Info(ctx, "CommitImport broadcast ack received", mlog.FieldJobID(jobID))
@@ -674,6 +680,9 @@ func (c *Callbacks) publishImportDataView(ctx context.Context, collectionID int6
 // (exclusive collection-level lock), so no CAS is needed here.
 // Segment cleanup is handled by the import inspector (processFailed), not here.
 func (c *Callbacks) RollbackImportV2AckCallback(ctx context.Context, result message.BroadcastResultRollbackImportMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	jobID := header.GetJobId()
 	mlog.Info(ctx, "RollbackImport broadcast ack received", mlog.FieldJobID(jobID))
@@ -707,6 +716,9 @@ func (c *Callbacks) RollbackImportV2AckCallback(ctx context.Context, result mess
 // guaranteed by the broadcaster framework's resource-key lock (exclusive collection-level
 // lock), so no CAS is needed here.
 func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.BroadcastResultUpdateImportMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	jobID := header.GetJobId()
 	body := result.Message.MustBody()

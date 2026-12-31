@@ -23,7 +23,7 @@
 
 #include "StructElementOffsets.h"
 #include "common/Tracer.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "nlohmann/json.hpp"
 
 // SearchInfo is the execution layer's aggregate. Vector callers project its
@@ -83,7 +83,6 @@ struct SearchInfo {
         group_by_field_ids_;  // Group by field IDs (single or multi-field)
     tracer::TraceContext trace_ctx_;
     bool materialized_view_involved = false;
-    bool iterative_filter_execution = false;
     bool in_filter_execution = false;
     int32_t auto_in_filter_sample_rows = 0;
     std::optional<SearchIteratorV2Info> iterator_v2_info_ = std::nullopt;

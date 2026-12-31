@@ -22,11 +22,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -485,7 +488,7 @@ func TestDriverClearsATaskThatNeverRan(t *testing.T) {
 	insert(t, ch, idx, 1, 1)
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
 	ch.step(farFuture)
-	assert.True(t, idx.schedule.running.Load())
+	assert.True(t, idx.schedule.isRunning())
 	// the next step sees the finished handle and picks the Index again
 	assert.Equal(t, []*Index{idx}, picks(ch, farFuture))
 }
@@ -537,7 +540,7 @@ func TestCoveredIsAtMostLastObservedAtTheRotate(t *testing.T) {
 	assert.LessOrEqual(t, p.covered, ch.LastObserved())
 	assert.Equal(t, 1, idx.eng.Stats().FrozenGenerations)
 	assert.Zero(t, idx.eng.Stats().ActiveBytes, "the write above covered sits in the frozen generation")
-	assert.EqualValues(t, 2, segmentOf(t, idx, 2))
+	assert.EqualValues(t, 2, partitionOf(t, idx, 2))
 	uploaded, err := idx.upload(ctx, p)
 	require.NoError(t, err)
 	require.NoError(t, idx.commit(ctx, uploaded))
@@ -546,7 +549,7 @@ func TestCoveredIsAtMostLastObservedAtTheRotate(t *testing.T) {
 	// covered is applied again: same key, same value
 	idx.lastCommitted.Store(10)
 	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(2, 2), TimeTick: 15}))
-	assert.EqualValues(t, 2, segmentOf(t, idx, 2))
+	assert.EqualValues(t, 2, partitionOf(t, idx, 2))
 }
 
 // TestASlowStageDoesNotBlockTheObserve: StageFrozen writes the whole
@@ -637,6 +640,74 @@ func TestSizeTriggerRetriesAfterStageFrozenFailureWithoutExtraRotate(t *testing.
 	assert.False(t, idx.hasPending())
 	assert.Empty(t, idx.eng.FrozenGenerations(), "only the single rotated generation existed and retired")
 	assert.EqualValues(t, 10, idx.LastCommittedTimeTick())
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 	assert.Len(t, env.client.requestList(), 1)
+}
+
+func TestActiveL0FilesTrigger(t *testing.T) {
+	env := newTestEnv(t, syncScheduler{})
+	env.setParams(func(p *Params) {
+		p.MemTableSize = 4 << 10
+		p.ActiveBytes = math.MaxUint64
+		p.MaxActiveL0Files = 3
+		p.TailBytes = math.MaxUint64
+		p.SoftWatermark = math.MaxUint64
+	})
+	ch := env.channel(0)
+	a := env.add(ch, "va")
+	b := env.add(ch, "vb")
+
+	// Small write on b stays in memtable (0 L0 files) and must not trigger.
+	insert(t, ch, b, 1, 1)
+
+	// Sustained small-key writes on a spill multiple L0 SSTs while ActiveBytes
+	// remains far below math.MaxUint64.
+	var nextPK int64 = 1
+	require.Eventually(t, func() bool {
+		batch := make([]int64, 400)
+		for i := range batch {
+			batch[i] = nextPK
+			nextPK++
+		}
+		insert(t, ch, a, 1, batch...)
+		return a.activeL0Files() >= 3
+	}, waitTimeout, time.Millisecond)
+
+	assert.Zero(t, b.activeL0Files())
+	picked, _ := ch.pickHandovers(farFuture)
+	require.Equal(t, []flushPick{{idx: a, trigger: flushTriggerActiveL0}}, picked)
+
+	nodeID := paramtable.GetStringNodeID()
+	before := testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverTotal.WithLabelValues(nodeID, string(flushTriggerActiveL0)))
+	ch.ObserveTimeTick(100, WALTailSnapshot{})
+	ch.step(farFuture)
+
+	assert.Equal(t, before+1, testutil.ToFloat64(metrics.StreamingNodePKIndexHandoverTotal.WithLabelValues(nodeID, string(flushTriggerActiveL0))))
+	assert.EqualValues(t, 100, a.LastCommittedTimeTick())
+	assert.Zero(t, a.activeL0Files(), "handover rotated active generation and cleared active L0 count")
+	assert.Zero(t, b.LastCommittedTimeTick())
+}
+
+func TestActiveL0TriggerDoesNotPreemptRefreshOnCASLoss(t *testing.T) {
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	// Simulate a periodic manifest refresh winning the schedule CAS between
+	// evaluate() and submitHandoverPicks().
+	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
+	t.Cleanup(func() { idx.schedule.running.Store(scheduleIdle) })
+
+	canceled := false
+	idx.refreshMu.Lock()
+	idx.refreshCancel = func() { canceled = true }
+	idx.refreshMu.Unlock()
+
+	// Non-urgent active_l0 pick without walUrgent must yield and NOT cancel refresh.
+	ch.submitHandoverPicks([]flushPick{{idx: idx, trigger: flushTriggerActiveL0}}, nil)
+	assert.False(t, canceled, "active_l0 trigger must not preempt refresh when not WAL-urgent")
+
+	// When the same index is also WAL-urgent, submitHandoverPicks must preempt refresh.
+	ch.submitHandoverPicks([]flushPick{{idx: idx, trigger: flushTriggerActiveL0}}, idx)
+	assert.True(t, canceled, "active_l0 trigger must preempt refresh when index is WAL-urgent")
 }

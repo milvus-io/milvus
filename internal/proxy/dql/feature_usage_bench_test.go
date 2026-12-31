@@ -69,7 +69,7 @@ func BenchmarkFeatureUsageSearchFlush(b *testing.B) {
 		featureusage.FeatureOutputVectorField,
 		featureusage.FeatureIgnoreGrowing,
 		featureusage.FeatureLike,
-		featureusage.FeatureHints,
+		featureusage.FeatureHintsInFilter,
 	}
 
 	b.Run("marked_and_flushed", func(b *testing.B) {

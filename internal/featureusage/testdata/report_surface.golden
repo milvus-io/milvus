@@ -28,7 +28,7 @@ counter	proxy	strict_group_size
 counter	proxy	rank_group_scorer
 counter	proxy	group_by_fields
 counter	proxy	ignore_growing
-counter	proxy	hints=iterative_filter
+counter	proxy	hints=in_filter
 counter	proxy	hints=_other
 counter	proxy	query_iterator
 counter	proxy	analyzer_name
@@ -206,3 +206,6 @@ counter	proxy	schema_change=alter_schema
 counter	proxy	schema_change=alter_function
 counter	proxy	query_function_chains
 counter	proxy	calc_distance
+counter	proxy	query_aggregation=variance
+counter	proxy	query_aggregation=stddev
+counter	proxy	execute_dql

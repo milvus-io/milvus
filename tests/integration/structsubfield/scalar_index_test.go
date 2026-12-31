@@ -507,15 +507,10 @@ func (s *StructSubFieldSuite) checkScalarSearch(ctx context.Context, name string
 	// Only row 3 and row 4 have a 7 in the first five rows of the new segment.
 	first := scalarPK(afterIndex, 0)
 	expr := fmt.Sprintf("pk >= %d && pk < %d && MATCH_ANY(S, $[late] == 7)", first, first+5)
-	for _, hint := range []string{"", "iterative_filter"} {
-		req := integration.ConstructSearchRequest("", name, expr, "embedding", schemapb.DataType_FloatVector, nil, metric.L2, map[string]any{"ef": 64}, 1, dim, 5, -1)
-		if hint != "" {
-			req.SearchParams = append(req.SearchParams, param(common.HintsKey, hint))
-		}
-		res, err := s.Cluster.MilvusClient.Search(ctx, req)
-		s.Require().NoError(merr.CheckRPCCall(res, err))
-		s.ElementsMatch([]int64{first + 3, first + 4}, res.GetResults().GetIds().GetIntId().GetData(), hint)
-	}
+	req := integration.ConstructSearchRequest("", name, expr, "embedding", schemapb.DataType_FloatVector, nil, metric.L2, map[string]any{"ef": 64}, 1, dim, 5, -1)
+	res, err := s.Cluster.MilvusClient.Search(ctx, req)
+	s.Require().NoError(merr.CheckRPCCall(res, err))
+	s.ElementsMatch([]int64{first + 3, first + 4}, res.GetResults().GetIds().GetIntId().GetData())
 }
 
 func (s *StructSubFieldSuite) mutateScalarRows(ctx context.Context, name string, rows []scalarIndexRow) []scalarIndexRow {

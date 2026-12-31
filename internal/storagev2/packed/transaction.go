@@ -56,6 +56,22 @@ func getRetryLimit() C.uint32_t {
 type DeltaLogEntry struct {
 	Path       string // Full path to the deltalog file
 	NumEntries int64  // Number of entries in the deltalog
+	FileSize   int64  // Stored bytes, zero if unknown
+	MemorySize int64  // Uncompressed bytes, zero if unknown
+}
+
+func DeltaLogEntryFromBinlog(binlog *datapb.Binlog) DeltaLogEntry {
+	return DeltaLogEntry{
+		Path: binlog.GetLogPath(), NumEntries: binlog.GetEntriesNum(),
+		FileSize: binlog.GetLogSize(), MemorySize: binlog.GetMemorySize(),
+	}
+}
+
+func (entry DeltaLogEntry) addTo(handle C.LoonTransactionHandle) error {
+	path := C.CString(entry.Path)
+	defer C.free(unsafe.Pointer(path))
+	return HandleLoonFFIResult(C.loon_transaction_add_delta_log(
+		handle, path, C.int64_t(entry.NumEntries), C.int64_t(entry.FileSize), C.int64_t(entry.MemorySize), nil))
 }
 
 // AddDeltaLogsToManifest adds delta logs to an existing manifest and returns the new manifest path.
@@ -117,11 +133,7 @@ func addDeltaLogsToManifest(
 	// Add each delta log to the transaction.
 	// The C++ loon library converts absolute paths to relative at commit time
 	for _, deltaLog := range deltaLogs {
-		cPath := C.CString(deltaLog.Path)
-		result := C.loon_transaction_add_delta_log(transactionHandle, cPath, C.int64_t(deltaLog.NumEntries))
-		C.free(unsafe.Pointer(cPath))
-
-		if err := HandleLoonFFIResult(result); err != nil {
+		if err := deltaLog.addTo(transactionHandle); err != nil {
 			return "", merr.WrapErrStorage(err, "failed to add delta log %s", deltaLog.Path)
 		}
 
@@ -264,65 +276,41 @@ func getDeltaLogsFromManifest(
 		}
 	}
 
-	numDeltaLogs := int(cManifest.delta_logs.num_delta_logs)
-	if numDeltaLogs == 0 {
-		return nil, nil
+	logs, err := deltaLogsFromManifest(manifestPath, cManifest)
+	if err != nil || len(logs) == 0 {
+		return nil, err
 	}
-
-	// The C loon library resolves relative paths to absolute via ToAbsolute
-	// (prepending basePath/_delta/ and normalizing). The returned paths are
-	// already absolute and can be used directly.
-	if cManifest.delta_logs.delta_log_paths == nil || cManifest.delta_logs.delta_log_num_entries == nil {
-		return nil, merr.WrapErrDataIntegrityMsg("manifest %s has malformed delta log metadata", manifestPath)
-	}
-	cPaths := unsafe.Slice(cManifest.delta_logs.delta_log_paths, numDeltaLogs)
-	cNumEntries := unsafe.Slice(cManifest.delta_logs.delta_log_num_entries, numDeltaLogs)
-	binlogs := make([]*datapb.Binlog, 0, numDeltaLogs)
-	pathsForLog := make([]string, 0, numDeltaLogs)
-	for i, cPath := range cPaths {
-		entriesNum := int64(cNumEntries[i])
-		path := ""
-		if cPath != nil {
-			path = C.GoString(cPath)
-		}
-		if err := validateDeltaLogMetadata(manifestPath, path, entriesNum); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(path) == "" {
-			// Only a zero-entry marker may reach this branch. It has no file
-			// identity to preserve and no deltalog that a caller can open.
-			continue
-		}
+	binlogs := logs[0].GetBinlogs()
+	pathsForLog := make([]string, 0, len(binlogs))
+	for _, binlog := range binlogs {
 		if extfs.Source != "" {
-			var err error
-			path, err = externalFilesystemFilePath(path, cProperties, extfs)
+			path, err := externalFilesystemFilePath(binlog.GetLogPath(), cProperties, extfs)
 			if err != nil {
 				return nil, err
 			}
-			if err := validateDeltaLogMetadata(manifestPath, path, entriesNum); err != nil {
+			if err := validateDeltaLogMetadata(manifestPath, path, binlog.GetEntriesNum()); err != nil {
 				return nil, err
 			}
+			binlog.LogPath = path
 		}
-		pathsForLog = append(pathsForLog, path)
-		binlogs = append(binlogs, &datapb.Binlog{
-			LogPath:    path,
-			EntriesNum: entriesNum,
-		})
+		pathsForLog = append(pathsForLog, binlog.GetLogPath())
 	}
 
 	mlog.Debug(context.TODO(), "GetDeltaLogPathsFromManifest",
 		mlog.String("manifestPath", manifestPath),
-		mlog.Int("numDeltaLogs", numDeltaLogs),
+		mlog.Int("numDeltaLogs", len(binlogs)),
 		mlog.Strings("paths", pathsForLog))
 
-	return []*datapb.FieldBinlog{{Binlogs: binlogs}}, nil
+	return logs, nil
 }
 
 // StatEntry represents a stat entry to be added to the manifest.
 type StatEntry struct {
-	Key      string            // Manifest stat key, e.g. "bloom_filter.100"
-	Files    []string          // Relative file paths under manifest base path
-	Metadata map[string]string // Optional key-value metadata
+	Key        string            // Manifest stat key, e.g. "bloom_filter.100"
+	Files      []string          // Relative file paths under manifest base path
+	FileSize   int64             // Stored bytes across all files for this key
+	MemorySize int64             // Uncompressed bytes across all files for this key
+	Metadata   map[string]string // Optional key-value metadata
 }
 
 // AddStatsToManifest adds stats to an existing manifest and returns the new manifest path.
@@ -359,7 +347,7 @@ func AddStatsToManifest(
 
 	// The C++ loon library converts absolute paths to relative at commit time
 	for _, stat := range stats {
-		if err := UpdateTransactionStat(transactionHandle, stat.Key, stat.Files, stat.Metadata); err != nil {
+		if err := UpdateTransactionStat(transactionHandle, stat); err != nil {
 			return "", merr.WrapErrStorage(err, "failed to update stat %s", stat.Key)
 		}
 		mlog.Debug(context.TODO(), "Added stat to transaction",

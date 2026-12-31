@@ -22,7 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, indexes *compactionTextIndexes) ([]*datapb.CompactionSegment, error) {
+func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, indexes *compactionTextIndexes, logIDAlloc allocator.Interface) ([]*datapb.CompactionSegment, error) {
 	_ = t.tr.RecordSpan()
 	plan, compactionParams, lobContext := t.plan, t.compactionParams, t.lobContext
 	binlogs := plan.GetSegmentBinlogs()
@@ -37,7 +37,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	writerSchema := plan.GetSchema()
 
 	segIDAlloc := allocator.NewLocalAllocator(plan.GetPreAllocatedSegmentIDs().GetBegin(), plan.GetPreAllocatedSegmentIDs().GetEnd())
-	logIDAlloc := allocator.NewLocalAllocator(plan.GetPreAllocatedLogIDs().GetBegin(), plan.GetPreAllocatedLogIDs().GetEnd())
 	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
 	writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, compAlloc, plan.GetMaxSize(), writerSchema, compactionParams, t.maxRows, partitionID, collectionID, plan.GetChannel(), 4096,
 		t.buildWriterOptions(ctx)...)
@@ -68,7 +67,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		}
 	}()
 
-	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
 	mergeBudget := budget.ReadBatchBytes(len(binlogs))
 	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
 	loadSegment := func(i int, s *datapb.CompactionSegmentBinlogs) error {
@@ -92,9 +90,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 			return err
 		}
 		reader = newMaterializedRecordReader(reader, materializer)
-		if lineage != nil {
-			lineage.sources[i].present = existingFields
-		}
 		reader = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
 		segmentReaders[i] = reader
 		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
@@ -122,7 +117,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:
 		predicate = func(r storage.Record, ri, i int) bool {
-			lineage.recordRead(ri, 1)
 			pk := r.Column(pkField.FieldID).(*array.Int64).Value(i)
 			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
 			expireTs := int64(-1)
@@ -136,7 +130,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		}
 	case schemapb.DataType_VarChar:
 		predicate = func(r storage.Record, ri, i int) bool {
-			lineage.recordRead(ri, 1)
 			pk := r.Column(pkField.FieldID).(*array.String).Value(i)
 			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
 			expireTs := int64(-1)
@@ -152,16 +145,12 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		log.Warn(ctx, "compaction only support int64 and varchar pk field")
 	}
 
-	var output storage.RecordWriter = writer
-	if lineage != nil {
-		output = &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
-	}
 	if len(indexes.reusable) > 0 {
 		indexes.columns = make(util.SortedTextColumns)
 		defer indexes.columns.Release()
 		writer.textIndexes = indexes
 	}
-	if _, err = storage.MergeSort(writer.batchBytes, writerSchema, segmentReaders, output, predicate, sortByFields); err != nil {
+	if _, err = storage.MergeSort(writer.batchBytes, writerSchema, segmentReaders, writer, predicate, sortByFields); err != nil {
 		// segmentReaders[i] is built from binlogs[i], so the reader index the
 		// error names, when it names one, indexes into this list.
 		segmentIDs := make([]int64, len(binlogs))
@@ -188,7 +177,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	for _, seg := range res {
 		seg.IsSorted = true
 	}
-	lineage.finish(res)
 
 	var (
 		deletedRowCount            int

@@ -29,6 +29,7 @@
 #include "common/ColumnarArrayChunk.h"
 #include "common/EasyAssert.h"
 #include "storage/Util.h"
+#include "common/TypesArrow.h"
 
 namespace milvus {
 namespace {

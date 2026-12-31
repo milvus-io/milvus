@@ -205,6 +205,7 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 
 func (t *mixCompactionTask) mergeSplit(
 	ctx context.Context,
+	logIDAlloc allocator.Interface,
 ) ([]*datapb.CompactionSegment, error) {
 	_ = t.tr.RecordSpan()
 
@@ -216,7 +217,6 @@ func (t *mixCompactionTask) mergeSplit(
 	}
 
 	segIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedSegmentIDs().GetBegin(), t.plan.GetPreAllocatedSegmentIDs().GetEnd())
-	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
 	compAlloc := NewCompactionAllocator(segIDAlloc, logIDAlloc)
 
 	writerSchema := t.plan.GetSchema()
@@ -243,7 +243,6 @@ func (t *mixCompactionTask) mergeSplit(
 		return nil, err
 	}
 
-	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
 	readBasis := compactionReadBasis(t.plan)
 	budget := taskcost.NewBudget(readBasis)
 	mWriter.setWriteBudget(budget.WriteBufferBytes(1))
@@ -254,13 +253,13 @@ func (t *mixCompactionTask) mergeSplit(
 		}
 	}
 	readBufferSize := budget.ReadBatchBytes(1)
-	for i, seg := range t.plan.GetSegmentBinlogs() {
+	for _, seg := range t.plan.GetSegmentBinlogs() {
 		input, err := t.prepareMixSegment(ctx, seg, pkField, readBufferSize)
 		if err != nil {
 			abort()
 			return nil, err
 		}
-		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema, lineage, i)
+		del, exp, err := t.writeSegment(ctx, seg, input, mWriter, pkField, writerSchema)
 		input.close()
 		if err != nil {
 			abort()
@@ -274,7 +273,6 @@ func (t *mixCompactionTask) mergeSplit(
 		return nil, err
 	}
 	res := mWriter.GetCompactionSegments()
-	lineage.finish(res)
 	if len(res) == 0 {
 		// append an empty segment
 		id, err := segIDAlloc.AllocOne()
@@ -347,7 +345,7 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
-	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
+	writerSchema *schemapb.CollectionSchema,
 ) (deletedRowCount, expiredRowCount int64, err error) {
 	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
@@ -358,13 +356,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	defer materializer.Close()
 
-	var onWritten onSegmentWrite
-	if lineage != nil {
-		lineage.sources[source].present = input.existingFields
-		onWritten = func(segmentID int64, r storage.Record, _ int) {
-			lineage.recordRange(segmentID, source, r, 0, r.Len())
-		}
-	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 
 	records := storage.NewRecordIterator(input.reader)
@@ -388,8 +379,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			mlog.Warn(ctx, "compact wrong, failed to materialize record", mlog.Err(err))
 			return
 		}
-
-		lineage.recordRead(source, r.Len())
 
 		var (
 			pkArray = r.Column(pkField.FieldID)
@@ -460,7 +449,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.write(out, onWritten)
+					return mWriter.Write(out)
 				}()
 				if err != nil {
 					rb.Release()
@@ -471,7 +460,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.write(out, onWritten)
+			err := mWriter.Write(out)
 			if out != r {
 				out.Release()
 			}
@@ -529,10 +518,11 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 
 	var res []*datapb.CompactionSegment
 	var err error
-	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID)
+	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
+	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID, logIDAlloc)
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
-		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes)
+		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes, logIDAlloc)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -545,7 +535,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			return nil, err
 		}
 	} else {
-		res, err = t.mergeSplit(ctxTimeout)
+		res, err = t.mergeSplit(ctxTimeout, logIDAlloc)
 		if err != nil {
 			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
 			return nil, err

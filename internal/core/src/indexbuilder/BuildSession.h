@@ -24,7 +24,7 @@
 #include <variant>
 #include <vector>
 
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/OpContext.h"
 #include "index/contracts/Registry.h"
 #include "storage/FileManager.h"

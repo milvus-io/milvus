@@ -173,13 +173,13 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 			return nil
 		}
 
-		// 1. Whitelist hit overrides explicit "disable" / "iterative_filter" hint -> runs auto in_filter
+		// 1. Whitelist hit overrides explicit "disable" hint -> runs auto in_filter
 		hitHook := &fakePolicyQueryHook{allowAutoInFilter: true}
 		hitReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
 			VectorType: planpb.VectorType_FloatVector,
 			FieldId:    101,
 			Predicates: pred,
-			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "iterative_filter", SearchParams: `{"level":1,"hints":"disable"}`},
+			QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, Hints: "disable", SearchParams: `{"level":1,"hints":"disable"}`},
 		})
 		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), hitReq, hitHook, "HNSW", scalarFn)
 		require.NoError(t, err)
@@ -199,6 +199,32 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		assert.Equal(t, float64(24), hitParams[common.AutoInFilterSampleRowsKey])
 		assert.NotContains(t, hitParams, "hints")
 		assert.Equal(t, float64(120), hitParams["ef"])
+
+		// Removed "iterative_filter" (top-level or JSON-nested) and non-string JSON hints stay untouched
+		// in ResolveSearchFilterStrategy and are rejected by OptimizeSearchParams before queryHook.Run can erase them.
+		for _, badInfo := range []*planpb.QueryInfo{
+			{Topk: 100, GroupByFieldId: -1, Hints: "iterative_filter", SearchParams: `{"level":1}`},
+			{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"hints":"iterative_filter"}`},
+			{Topk: 100, GroupByFieldId: -1, SearchParams: `{"level":1,"hints":123}`},
+		} {
+			removedReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				Predicates: pred,
+				QueryInfo:  badInfo,
+			})
+			skipRemoved, err := ResolveSearchFilterStrategy(context.Background(), removedReq, hitHook, "HNSW", scalarFn)
+			require.NoError(t, err)
+			assert.False(t, skipRemoved)
+			var removedPlan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(removedReq.GetReq().GetSerializedExprPlan(), &removedPlan))
+			assert.Equal(t, badInfo.GetHints(), removedPlan.GetVectorAnns().GetQueryInfo().GetHints())
+			assert.Equal(t, badInfo.GetSearchParams(), removedPlan.GetVectorAnns().GetQueryInfo().GetSearchParams())
+
+			_, optErr := OptimizeSearchParams(context.Background(), removedReq, hitHook, 8, false, func(int64) int64 { return 768 }, "HNSW")
+			require.Error(t, optErr)
+			assert.ErrorContains(t, optErr, "not supported")
+		}
 
 		// 2. Whitelist miss overrides explicit "in_filter" hint -> clears hint and runs Pre
 		missHook := &fakePolicyQueryHook{allowAutoInFilter: false}

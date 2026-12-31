@@ -110,6 +110,17 @@ func segmentIndexParams(indexParams, typeParams []*commonpb.KeyValuePair, indexT
 	return params
 }
 
+func createIndexSuccessStatus(indexName string, isJSON bool, indexParams []*commonpb.KeyValuePair) *commonpb.Status {
+	status := merr.Success()
+	if indexName != "" {
+		status.ExtraInfo = map[string]string{common.IndexNameKey: indexName}
+	}
+	if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, indexParams) {
+		status.Reason = indexparams.JSONFlatIndexDeprecationReason
+	}
+	return status
+}
+
 // CreateIndex create an index on collection.
 // Index building is asynchronous, so when an index building request comes, an IndexID is assigned to the task and
 // will get all flushed segments from DataCoord and record tasks with these segments. The background process
@@ -300,11 +311,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 				mlog.FieldFieldID(req.GetFieldID()),
 				mlog.String("indexName", resolvedName))
 			metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-			status := merr.Success()
-			if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
-				status.Reason = indexparams.JSONFlatIndexDeprecationReason
-			}
-			return status, nil
+			return createIndexSuccessStatus(resolvedName, isJSON, req.GetIndexParams()), nil
 		}
 		mlog.Warn(ctx, "plan create index failed",
 			mlog.FieldCollectionID(req.GetCollectionID()),
@@ -317,11 +324,11 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	req.IndexName = resolvedName
 	idx.IndexName = resolvedName
 
-	// Run creation preconditions (switch, streaming node versions, empty
-	// collection) AFTER PlanCreateIndex so idempotent re-sends of an already
-	// existing KV index succeed even after data has been written.
+	// Run creation preconditions (switch, TTL mutual exclusion, streaming node
+	// versions, empty collection) AFTER PlanCreateIndex so idempotent re-sends
+	// of an already existing KV index succeed even after data has been written.
 	if isPKIndexType {
-		if err := s.checkPKIndexCreatePreconditions(ctx, req); err != nil {
+		if err := s.checkPKIndexCreatePreconditions(ctx, coll, req); err != nil {
 			mlog.Warn(ctx, "primary key index can not be created", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
 			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 			return merr.Status(err), nil
@@ -385,11 +392,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		mlog.String("IndexName", idx.IndexName), mlog.Int64("fieldID", idx.FieldID),
 		mlog.Int64("IndexID", idx.IndexID))
 	metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-	status := merr.Success()
-	if isJSON && indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, req.GetIndexParams()) {
-		status.Reason = indexparams.JSONFlatIndexDeprecationReason
-	}
-	return status, nil
+	return createIndexSuccessStatus(idx.IndexName, isJSON, req.GetIndexParams()), nil
 }
 
 // sortParamsByKey sorts each of lists by key in place. AlterIndex rebuilds

@@ -408,6 +408,7 @@ const (
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
 	IndexUniqueKey = "unique"
+	IndexNameKey   = "index_name"
 	MetricTypeKey  = "metric_type"
 	DimKey         = "dim"
 	MaxLengthKey   = "max_length"
@@ -664,6 +665,16 @@ func IsIndexUnique(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// IsUniqueKVIndexParams reports whether indexParams describe a KV(unique=true)
+// primary key index.
+func IsUniqueKVIndexParams(indexParams []*commonpb.KeyValuePair) bool {
+	if GetIndexType(indexParams) != KVIndexType {
+		return false
+	}
+	unique, ok := IsIndexUnique(indexParams...)
+	return ok && unique
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs
@@ -1129,6 +1140,19 @@ func GetCollectionTTL(kvs []*commonpb.KeyValuePair) (time.Duration, error) {
 	}
 
 	return time.Duration(value) * time.Second, nil
+}
+
+// IsCollectionTTLEnabled reports whether collection-level TTL is enabled via
+// collection.ttl.seconds (> 0) or a non-empty ttl_field.
+// Values <= 0 (0, -1) or unset mean TTL is disabled.
+func IsCollectionTTLEnabled(props []*commonpb.KeyValuePair) bool {
+	if secs, parseErr, exist := GetInt64Value(props, CollectionTTLConfigKey); exist && parseErr == nil && secs > 0 {
+		return true
+	}
+	if ttlField, ok := GetStringValue(props, CollectionTTLFieldKey); ok && ttlField != "" {
+		return true
+	}
+	return false
 }
 
 func ConvertWKTToWKB(wktStr string) ([]byte, error) {

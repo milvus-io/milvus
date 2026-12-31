@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -38,6 +39,7 @@ type Serializer interface {
 // SyncPack is the struct contains buffer sync data.
 type SyncPack struct {
 	pluginContext *indexcgopb.StoragePluginContext
+	mutationDelta *storage.MutationDelta
 	metacache     metacache.MetaCache
 	metawriter    MetaWriter
 	// data
@@ -183,7 +185,26 @@ func (p *SyncPack) WithDataSource(source string) *SyncPack {
 	return p
 }
 
+func (p *SyncPack) WithMutationDelta(delta *storage.MutationDelta) *SyncPack {
+	p.mutationDelta = delta
+	return p
+}
+
+func (p *SyncPack) validateMutationDelta(version int64) error {
+	if p.mutationDelta == nil {
+		return nil
+	}
+	if version != storage.StorageV2 || p.level != datapb.SegmentLevel_L0 {
+		return merr.WrapErrServiceInternalMsg("UPDATE delta requires a V2 L0 sync pack, got version %d level %s", version, p.level)
+	}
+	if p.deltaData != nil || p.deltaBatch.Rows != 0 || len(p.deltaBatch.Records) != 0 || p.hasInserts() {
+		return merr.WrapErrServiceInternalMsg("UPDATE delta cannot share a sync pack with DELETE or INSERT data")
+	}
+	return nil
+}
+
 func (p *SyncPack) ReleaseData() {
+	p.mutationDelta = nil
 	p.insertData = nil
 	p.insertRecords = nil
 	p.deltaBatch = storage.OutputBatch{}

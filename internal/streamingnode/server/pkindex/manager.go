@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -51,6 +52,9 @@ type Params struct {
 	ReuploadAfter time.Duration
 	// ActiveBytes starts a handover when the active generation holds this many bytes.
 	ActiveBytes uint64
+	// MaxActiveL0Files starts a handover when the active generation accumulates
+	// this many L0 SST files. Zero or negative disables the trigger.
+	MaxActiveL0Files int
 	// TailBytes starts a handover when the WAL recovery tail reaches this size.
 	TailBytes uint64
 	// SoftWatermark is the WAL recovery tail size at which the WAL slows appends.
@@ -62,6 +66,9 @@ type Params struct {
 	// StallTimeout is how long, by observed time, the index may hold the WAL
 	// checkpoint back before the driver hands over the oldest dirty Index.
 	StallTimeout time.Duration
+	// ManifestRefreshInterval is how often the streaming node checks DataCoord
+	// for newer (compacted) manifests of ready vchannels. Zero or negative disables it.
+	ManifestRefreshInterval time.Duration
 }
 
 // ParamsFromConfig reads the params from paramtable. ReuploadAfter is half
@@ -72,14 +79,16 @@ func ParamsFromConfig() Params {
 	cfg := &paramtable.Get().StreamingCfg
 	grace := paramtable.Get().DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second)
 	return Params{
-		MemTableSize:  nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
-		ReuploadAfter: grace / 2,
-		ActiveBytes:   nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
-		TailBytes:     nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
-		SoftWatermark: nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
-		BackoffBase:   defaultBackoffBase,
-		MaxBackoff:    cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
-		StallTimeout:  paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
+		MemTableSize:            nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
+		ReuploadAfter:           grace / 2,
+		ActiveBytes:             nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
+		MaxActiveL0Files:        nonNegativeInt(cfg.PKIndexHandoverMaxActiveL0Files.GetAsInt()),
+		TailBytes:               nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
+		SoftWatermark:           nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
+		BackoffBase:             defaultBackoffBase,
+		MaxBackoff:              cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
+		StallTimeout:            paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
+		ManifestRefreshInterval: cfg.PKIndexManifestRefreshInterval.GetAsDurationByParse(),
 	}
 }
 
@@ -88,6 +97,13 @@ func nonNegativeUint64(v int64) uint64 {
 		return 0
 	}
 	return uint64(v)
+}
+
+func nonNegativeInt(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 // WALTailSnapshot is what the WAL recovery storage knows about its tail when
@@ -127,6 +143,9 @@ type ManagerConfig struct {
 	// Params returns the current params. The primary key index calls it on every
 	// use, because some params are refreshable.
 	Params func() Params
+	// DownloadConcurrency bounds node-wide concurrent SST downloads across all
+	// vchannels. Non-positive values default to clamp(4 * GOMAXPROCS, 8, 64).
+	DownloadConcurrency int
 }
 
 // Manager owns the primary key indexes of one streaming node. It opens one
@@ -136,12 +155,18 @@ type ManagerConfig struct {
 // and the caller releases it after Close returns. When created via Open, the
 // Manager owns its SharedResources and releases them in Close.
 type Manager struct {
-	cfg       ManagerConfig
-	ownShared bool
-	lifetime  *typeutil.Lifetime
+	cfg          ManagerConfig
+	ownShared    bool
+	downloadPool *downloadPool
+	lifetime     *typeutil.Lifetime
 
 	mu       sync.Mutex
 	channels map[string]*PChannelIndexManager // by pchannel name
+
+	cacheMetricsMu     sync.Mutex
+	cacheMetricsClosed bool
+	lastCacheHits      int64
+	lastCacheMisses    int64
 }
 
 // NewManager creates a Manager. It panics when cfg.Committer is nil: an
@@ -151,10 +176,19 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.Committer == nil {
 		panic("the primary key index manager needs a Committer")
 	}
+	var initialHits, initialMisses int64
+	if cfg.Shared != nil {
+		cs := cfg.Shared.CacheStats()
+		initialHits = cs.Hits
+		initialMisses = cs.Misses
+	}
 	return &Manager{
-		cfg:      cfg,
-		lifetime: typeutil.NewLifetime(),
-		channels: make(map[string]*PChannelIndexManager),
+		cfg:             cfg,
+		downloadPool:    newDownloadPool(cfg.DownloadConcurrency),
+		lifetime:        typeutil.NewLifetime(),
+		channels:        make(map[string]*PChannelIndexManager),
+		lastCacheHits:   initialHits,
+		lastCacheMisses: initialMisses,
 	}
 }
 
@@ -210,6 +244,57 @@ func (m *Manager) forget(c *PChannelIndexManager) {
 	}
 }
 
+// updateCacheMetrics publishes the node-level shared block cache hit/miss
+// counter deltas and current byte usage.
+func (m *Manager) updateCacheMetrics() {
+	if m.cfg.Shared == nil {
+		return
+	}
+	m.cacheMetricsMu.Lock()
+	defer m.cacheMetricsMu.Unlock()
+	if m.cacheMetricsClosed {
+		return
+	}
+	cs := m.cfg.Shared.CacheStats()
+	nodeID := paramtable.GetStringNodeID()
+	if delta := cs.Hits - m.lastCacheHits; delta > 0 {
+		metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID).Add(float64(delta))
+		m.lastCacheHits = cs.Hits
+	}
+	if delta := cs.Misses - m.lastCacheMisses; delta > 0 {
+		metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID).Add(float64(delta))
+		m.lastCacheMisses = cs.Misses
+	}
+	metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID).Set(float64(cs.Bytes))
+}
+
+// closeCacheMetrics flushes final block cache hit/miss deltas, resets the
+// cache bytes gauge when the Manager owns its SharedResources, and blocks any
+// subsequent CacheStats reads before Shared.Release runs.
+func (m *Manager) closeCacheMetrics() {
+	m.cacheMetricsMu.Lock()
+	defer m.cacheMetricsMu.Unlock()
+	if m.cacheMetricsClosed {
+		return
+	}
+	nodeID := paramtable.GetStringNodeID()
+	if m.cfg.Shared != nil {
+		cs := m.cfg.Shared.CacheStats()
+		if delta := cs.Hits - m.lastCacheHits; delta > 0 {
+			metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID).Add(float64(delta))
+			m.lastCacheHits = cs.Hits
+		}
+		if delta := cs.Misses - m.lastCacheMisses; delta > 0 {
+			metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID).Add(float64(delta))
+			m.lastCacheMisses = cs.Misses
+		}
+	}
+	if m.ownShared {
+		metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID).Set(0)
+	}
+	m.cacheMetricsClosed = true
+}
+
 // Close closes every open PChannelIndexManager and releases the shared engine
 // resources if the Manager owns them (created via Open).
 func (m *Manager) Close() {
@@ -225,6 +310,8 @@ func (m *Manager) Close() {
 	for _, c := range channels {
 		c.Close()
 	}
+	m.downloadPool.close()
+	m.closeCacheMetrics()
 	if m.ownShared && m.cfg.Shared != nil {
 		m.cfg.Shared.Release()
 	}

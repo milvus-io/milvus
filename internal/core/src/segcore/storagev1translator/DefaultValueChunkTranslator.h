@@ -24,7 +24,7 @@
 #include "common/Chunk.h"
 #include "common/ChunkWriter.h"
 #include "common/StructElementOffsets.h"
-#include "common/Types.h"
+#include "common/Types_fwd.h"
 #include "common/FieldMeta.h"
 #include "common/OpContext.h"
 #include "mmap/Types.h"
@@ -46,7 +46,6 @@ class DefaultValueChunkTranslator
         bool use_mmap,
         bool mmap_populate,
         const std::string& warmup_policy,
-        MmapChunkWritebackMode writeback_mode,
         std::shared_ptr<const IStructElementOffsets> struct_offsets = nullptr);
     ~DefaultValueChunkTranslator() override;
     size_t
@@ -122,7 +121,6 @@ class DefaultValueChunkTranslator
     std::string key_;
     bool use_mmap_;
     bool mmap_populate_;
-    MmapChunkWritebackMode writeback_mode_;
     std::string mmap_dir_path_;
     CTMeta meta_;
     milvus::FieldMeta field_meta_;
