@@ -45,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -418,6 +419,53 @@ func (suite *IndexBuildTaskSuite) newIndexBuildParams() *paramtable.ComponentPar
 	suite.Require().NoError(base.Save("localStorage.path", suite.T().TempDir()))
 	params.Init(base)
 	return params
+}
+
+func (suite *IndexBuildTaskSuite) TestPartitionKeyGroupingParamsReachIndexBuilder() {
+	const key = "partition_key_isolation_min_rows"
+	var captured *indexcgopb.BuildIndexInfo
+	patch := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build()
+	defer patch.UnPatch()
+	for _, value := range []string{"", "1", "128"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req := &workerpb.CreateJobRequest{
+			BuildID:      1,
+			CollectionID: suite.collectionID,
+			PartitionID:  suite.partitionID,
+			SegmentID:    suite.segmentID,
+			Dim:          int64(suite.dim),
+			NumRows:      int64(suite.numRows),
+			DataPaths:    []string{suite.dataPath},
+			Field:        &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+			// Field metadata must neither activate the option nor override the validated index value.
+			TypeParams:            []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}, {Key: key, Value: "0"}},
+			PartitionKeyIsolation: true,
+			StorageConfig:         &indexpb.StorageConfig{StorageType: "local", RootPath: suite.rootPath},
+		}
+		if value != "" {
+			req.IndexParams = append(req.IndexParams, &commonpb.KeyValuePair{Key: key, Value: value})
+		}
+		task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+		suite.Require().NoError(task.PreExecute(ctx))
+		captured = nil
+		suite.Require().NoError(task.LoadData(ctx))
+		suite.Require().NoError(task.Execute(ctx))
+		suite.Require().NotNil(captured)
+		suite.True(captured.GetPartitionKeyIsolation())
+		suite.NotContains(funcutil.KeyValuePair2Map(captured.GetTypeParams()), key)
+		params := funcutil.KeyValuePair2Map(captured.GetIndexParams())
+		if value == "" {
+			suite.NotContains(params, key)
+		} else {
+			suite.Equal(value, params[key])
+		}
+	}
 }
 
 func (suite *IndexBuildTaskSuite) TestFieldSizeReachesCreateIndex() {
