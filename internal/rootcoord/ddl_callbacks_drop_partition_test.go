@@ -1,0 +1,964 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package rootcoord
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
+	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	rootcoordmocks "github.com/milvus-io/milvus/internal/rootcoord/mocks"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func registerRootCoordTestBroadcaster(t *testing.T, b broadcaster.Broadcaster) {
+	t.Helper()
+	bal := mock_balancer.NewMockBalancer(t)
+	bal.EXPECT().Close().Return().Maybe()
+	balance.ResetBalancer()
+	balance.Register(bal)
+	broadcast.ResetBroadcaster()
+	broadcast.Register(b)
+	t.Cleanup(func() {
+		broadcast.ResetBroadcaster()
+		balance.ResetBalancer()
+	})
+}
+
+func TestBroadcastDropPartitionLoadStateCheck(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbID          int64 = 1
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		p2ID          int64 = 1002
+		dbName              = "default"
+		collName            = "test_coll"
+	)
+
+	newTestCollection := func() *model.Collection {
+		return &model.Collection{
+			DBID:                dbID,
+			DBName:              dbName,
+			CollectionID:        collID,
+			Name:                collName,
+			ShardsNum:           1,
+			VirtualChannelNames: []string{"by-dev-rootcoord-dml_0_100v0"},
+			Partitions: []*model.Partition{
+				{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+				{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+				{PartitionID: p2ID, PartitionName: "p2", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+			},
+		}
+	}
+
+	setupCore := func(t *testing.T, reqDB string, expectBroadcast bool) (*Core, *loadmgr.LoadConfigStore, *mock_broadcaster.MockBroadcastAPI, *message.BroadcastMutableMessage) {
+		t.Helper()
+		store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+		require.NoError(t, err)
+		previous := qvresource.Resource()
+		qvresource.Init(&qvresource.Resources{LoadConfigs: store})
+		t.Cleanup(func() { qvresource.Init(previous) })
+
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
+		metaMock.EXPECT().GetCollectionByName(mock.Anything, reqDB, collName, mock.Anything, mock.Anything).
+			Return(newTestCollection(), nil).Maybe()
+
+		var captured message.BroadcastMutableMessage
+		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		bapi.EXPECT().Close().Return().Maybe()
+		if expectBroadcast {
+			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+					captured = msg
+					return &types.BroadcastAppendResult{}, nil
+				},
+			)
+		}
+
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().WithResourceKeys(
+			mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, collName),
+		).Return(bapi, nil).Maybe()
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+
+		return &Core{meta: metaMock}, store, bapi, &captured
+	}
+
+	dropReq := func(reqDB, partName string) *milvuspb.DropPartitionRequest {
+		return &milvuspb.DropPartitionRequest{
+			DbName:         reqDB,
+			CollectionName: collName,
+			PartitionName:  partName,
+		}
+	}
+
+	t.Run("rejected_when_loaded_via_load_partitions", func(t *testing.T) {
+		core, store, bapi, _ := setupCore(t, dbName, false)
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         dbID,
+			CollectionID: collID,
+			PartitionIDs: []int64{p1ID},
+		}))
+
+		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(err))
+		require.ErrorContains(t, err, "partition cannot be dropped, partition is loaded, please release it first")
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	})
+
+	t.Run("rejected_when_loaded_via_load_collection", func(t *testing.T) {
+		core, store, bapi, _ := setupCore(t, dbName, false)
+		// LoadCollection populates LoadConfig.PartitionIDs with all active partitions.
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         dbID,
+			CollectionID: collID,
+			PartitionIDs: []int64{defaultPartID, p1ID, p2ID},
+		}))
+
+		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "partition cannot be dropped, partition is loaded, please release it first")
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+	})
+
+	t.Run("succeeds_when_only_other_partition_loaded", func(t *testing.T) {
+		core, store, bapi, captured := setupCore(t, "", true)
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         dbID,
+			CollectionID: collID,
+			PartitionIDs: []int64{p2ID},
+		}))
+
+		// Empty DbName normalizes to "default" in both lock keys and broadcast message body.
+		err := core.broadcastDropPartition(context.Background(), dropReq("", "p1"))
+		require.NoError(t, err)
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+		require.NotNil(t, *captured)
+		dropMsg := message.MustAsBroadcastDropPartitionMessageV1(*captured)
+		require.Equal(t, dbName, dropMsg.MustBody().GetDbName())
+		require.Equal(t, collName, dropMsg.MustBody().GetCollectionName())
+	})
+
+	t.Run("succeeds_after_full_release", func(t *testing.T) {
+		core, store, bapi, _ := setupCore(t, dbName, true)
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         dbID,
+			CollectionID: collID,
+			PartitionIDs: []int64{p1ID},
+		}))
+
+		// Rejected while loaded.
+		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+
+		// Release collection: StopPlanning + Remove removes LoadConfig.
+		store.StopPlanning(collID)
+		require.NoError(t, store.Remove(t.Context(), collID))
+
+		err = core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.NoError(t, err)
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+	})
+
+	t.Run("succeeds_after_partial_release_removes_partition", func(t *testing.T) {
+		core, store, bapi, _ := setupCore(t, dbName, true)
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         dbID,
+			CollectionID: collID,
+			PartitionIDs: []int64{p1ID, p2ID},
+		}))
+
+		// Rejected while p1 is still in LoadConfig.
+		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+
+		// Partial release updates LoadConfig to keep only p2.
+		require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+			DbID:         dbID,
+			CollectionID: collID,
+			PartitionIDs: []int64{p2ID},
+		}))
+
+		err = core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.NoError(t, err)
+		bapi.AssertNumberOfCalls(t, "Broadcast", 1)
+	})
+
+	t.Run("fails_closed_when_qvresource_nil_before_target_resolution", func(t *testing.T) {
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+		previous := qvresource.Resource()
+		qvresource.Init(nil)
+		t.Cleanup(func() { qvresource.Init(previous) })
+
+		core := &Core{meta: metaMock}
+		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mb.AssertNotCalled(t, "WithResourceKeys", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("fails_closed_when_load_configs_nil_before_target_resolution", func(t *testing.T) {
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+		previous := qvresource.Resource()
+		qvresource.Init(&qvresource.Resources{})
+		t.Cleanup(func() { qvresource.Init(previous) })
+
+		core := &Core{meta: metaMock}
+		err := core.broadcastDropPartition(context.Background(), dropReq(dbName, "p1"))
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		metaMock.AssertNotCalled(t, "GetCollectionByName", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mb.AssertNotCalled(t, "WithResourceKeys", mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+func TestBroadcastDropPartitionAliasAndRenameRaces(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbID          int64 = 1
+		collAID       int64 = 100
+		collBID       int64 = 200
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		dbName              = "default"
+		aliasName           = "my_alias"
+	)
+
+	makeColl := func(id int64, name string) *model.Collection {
+		return &model.Collection{
+			DBID:                dbID,
+			DBName:              dbName,
+			CollectionID:        id,
+			Name:                name,
+			ShardsNum:           1,
+			VirtualChannelNames: []string{fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", id)},
+			Partitions: []*model.Partition{
+				{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: id, State: pb.PartitionState_PartitionCreated},
+				{PartitionID: p1ID, PartitionName: "p1", CollectionID: id, State: pb.PartitionState_PartitionCreated},
+			},
+		}
+	}
+
+	initStore := func(t *testing.T) {
+		t.Helper()
+		store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+		require.NoError(t, err)
+		previous := qvresource.Resource()
+		qvresource.Init(&qvresource.Resources{LoadConfigs: store})
+		t.Cleanup(func() { qvresource.Init(previous) })
+	}
+
+	hasPartition := func(coll *model.Collection, partName string) bool {
+		for _, p := range coll.Partitions {
+			if p.PartitionName == partName {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Mirror Core.DropPartition -> mixcoord/client.DropPartition -> grpcclient.ReCall
+	// (internal/util/grpcclient/client.go:666-674): retry only when the wire status
+	// or decoded merr error is retriable.
+	runWithGrpcRetry := func(maxAttempts int, call func() error) (int, *commonpb.Status, error) {
+		var (
+			attempts int
+			status   *commonpb.Status
+			wireErr  error
+		)
+		for attempts = 1; attempts <= maxAttempts; attempts++ {
+			status = merr.Status(call())
+			wireErr = merr.Error(status)
+			if wireErr != nil && (status.GetRetriable() || merr.IsRetryableErr(wireErr)) {
+				continue
+			}
+			return attempts, status, wireErr
+		}
+		return attempts - 1, status, wireErr
+	}
+
+	t.Run("alter_alias_changes_collection_id_aborts_without_touching_new_target", func(t *testing.T) {
+		initStore(t)
+		var mu sync.Mutex
+		currentTarget := makeColl(collAID, "coll_a")
+
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
+		metaMock.EXPECT().GetCollectionByName(mock.Anything, "", aliasName, mock.Anything, mock.Anything).
+			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentTarget, nil
+			})
+
+		staleBapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		staleBapi.EXPECT().Close().Return().Once()
+
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().WithResourceKeys(
+			mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, "coll_a"),
+		).RunAndReturn(func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			// Simulate concurrent AlterAlias switching alias from coll_a (100) to coll_b (200),
+			// where both coll_a and coll_b have an unloaded p1.
+			mu.Lock()
+			currentTarget = makeColl(collBID, "coll_b")
+			mu.Unlock()
+			return staleBapi, nil
+		}).Once()
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+
+		core := &Core{meta: metaMock}
+		attempts, status, err := runWithGrpcRetry(3, func() error {
+			return core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+				DbName:         "",
+				CollectionName: aliasName,
+				PartitionName:  "p1",
+			})
+		})
+		require.Equal(t, 1, attempts)
+		require.False(t, status.GetRetriable())
+		require.False(t, merr.IsRetryableErr(merr.Error(status)))
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.Code(merr.ErrCollectionDDLConflict), status.GetCode())
+		staleBapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		staleBapi.AssertNumberOfCalls(t, "Close", 1)
+		mb.AssertNumberOfCalls(t, "WithResourceKeys", 1)
+		mb.AssertNotCalled(t, "WithResourceKeys", mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, "coll_b"),
+		)
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, collBID, currentTarget.CollectionID)
+		require.True(t, hasPartition(currentTarget, "p1"))
+	})
+
+	t.Run("drop_and_recreate_same_collection_name_aborts_without_touching_recreated", func(t *testing.T) {
+		initStore(t)
+		var mu sync.Mutex
+		currentTarget := makeColl(collAID, "coll_a")
+
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
+		metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, "coll_a", mock.Anything, mock.Anything).
+			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentTarget, nil
+			})
+
+		staleBapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		staleBapi.EXPECT().Close().Return().Once()
+
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().WithResourceKeys(
+			mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, "coll_a"),
+		).RunAndReturn(func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			// Simulate concurrent DropCollection("coll_a") + CreateCollection("coll_a")
+			// replacing coll_a (100) with recreated coll_a (200), both having unloaded p1.
+			mu.Lock()
+			currentTarget = makeColl(collBID, "coll_a")
+			mu.Unlock()
+			return staleBapi, nil
+		}).Once()
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+
+		core := &Core{meta: metaMock}
+		attempts, status, err := runWithGrpcRetry(3, func() error {
+			return core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+				DbName:         dbName,
+				CollectionName: "coll_a",
+				PartitionName:  "p1",
+			})
+		})
+		require.Equal(t, 1, attempts)
+		require.False(t, status.GetRetriable())
+		require.False(t, merr.IsRetryableErr(merr.Error(status)))
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.Code(merr.ErrCollectionDDLConflict), status.GetCode())
+		staleBapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		staleBapi.AssertNumberOfCalls(t, "Close", 1)
+		mb.AssertNumberOfCalls(t, "WithResourceKeys", 1)
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, collBID, currentTarget.CollectionID)
+		require.True(t, hasPartition(currentTarget, "p1"))
+	})
+
+	t.Run("rename_collection_same_id_via_alias_relocks_new_name", func(t *testing.T) {
+		initStore(t)
+		var mu sync.Mutex
+		currentTarget := makeColl(collAID, "coll_a")
+
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
+		metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, aliasName, mock.Anything, mock.Anything).
+			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentTarget, nil
+			})
+
+		staleBapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		staleBapi.EXPECT().Close().Return().Once()
+
+		var captured message.BroadcastMutableMessage
+		freshBapi := mock_broadcaster.NewMockBroadcastAPI(t)
+		freshBapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+				captured = msg
+				return &types.BroadcastAppendResult{}, nil
+			},
+		).Once()
+		freshBapi.EXPECT().Close().Return().Once()
+
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().WithResourceKeys(
+			mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, "coll_a"),
+		).RunAndReturn(func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			// Simulate concurrent RenameCollection(coll_a -> coll_c, same collectionID=100).
+			mu.Lock()
+			currentTarget = makeColl(collAID, "coll_c")
+			mu.Unlock()
+			return staleBapi, nil
+		}).Once()
+		mb.EXPECT().WithResourceKeys(
+			mock.Anything,
+			message.NewSharedDBNameResourceKey(dbName),
+			message.NewExclusiveCollectionNameResourceKey(dbName, "coll_c"),
+		).Return(freshBapi, nil).Once()
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+
+		core := &Core{meta: metaMock}
+		err := core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+			DbName:         dbName,
+			CollectionName: aliasName,
+			PartitionName:  "p1",
+		})
+		require.NoError(t, err)
+		staleBapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+		staleBapi.AssertNumberOfCalls(t, "Close", 1)
+		freshBapi.AssertNumberOfCalls(t, "Broadcast", 1)
+		require.NotNil(t, captured)
+		dropMsg := message.MustAsBroadcastDropPartitionMessageV1(captured)
+		require.Equal(t, dbName, dropMsg.MustBody().GetDbName())
+		require.Equal(t, "coll_c", dropMsg.MustBody().GetCollectionName())
+		require.Equal(t, collAID, dropMsg.Header().GetCollectionId())
+		require.Equal(t, p1ID, dropMsg.Header().GetPartitionId())
+	})
+
+	t.Run("rename_collection_retry_exhaustion_aborts_cleanly", func(t *testing.T) {
+		initStore(t)
+		var mu sync.Mutex
+		gen := 0
+		currentTarget := makeColl(collAID, "coll_0")
+
+		metaMock := rootcoordmocks.NewIMetaTable(t)
+		metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+			Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
+		metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, aliasName, mock.Anything, mock.Anything).
+			RunAndReturn(func(context.Context, string, string, uint64, bool) (*model.Collection, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentTarget, nil
+			})
+
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		staleAPIs := make([]*mock_broadcaster.MockBroadcastAPI, maxCollectionLockRetries)
+		for i := 0; i < maxCollectionLockRetries; i++ {
+			bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+			bapi.EXPECT().Close().Return().Once()
+			staleAPIs[i] = bapi
+			expectedName := fmt.Sprintf("coll_%d", i)
+			mb.EXPECT().WithResourceKeys(
+				mock.Anything,
+				message.NewSharedDBNameResourceKey(dbName),
+				message.NewExclusiveCollectionNameResourceKey(dbName, expectedName),
+			).RunAndReturn(func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				mu.Lock()
+				gen++
+				currentTarget = makeColl(collAID, fmt.Sprintf("coll_%d", gen))
+				mu.Unlock()
+				return bapi, nil
+			}).Once()
+		}
+		mb.EXPECT().Close().Return().Maybe()
+		registerRootCoordTestBroadcaster(t, mb)
+
+		core := &Core{meta: metaMock}
+		attempts, status, err := runWithGrpcRetry(3, func() error {
+			return core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+				DbName:         dbName,
+				CollectionName: aliasName,
+				PartitionName:  "p1",
+			})
+		})
+		require.Equal(t, 1, attempts)
+		require.False(t, status.GetRetriable())
+		require.False(t, merr.IsRetryableErr(merr.Error(status)))
+		require.ErrorIs(t, err, merr.ErrCollectionDDLConflict)
+		require.NotErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.Code(merr.ErrCollectionDDLConflict), status.GetCode())
+		for _, bapi := range staleAPIs {
+			bapi.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
+			bapi.AssertNumberOfCalls(t, "Close", 1)
+		}
+	})
+}
+
+// serializedTestBroadcaster enforces real per-ResourceKey RWMutex exclusion across
+// Broadcast and async ACK completion, matching StreamingCoord's broadcaster contract.
+type serializedTestBroadcaster struct {
+	broadcaster.Broadcaster
+	mu              sync.Mutex
+	locks           map[string]*sync.RWMutex
+	onBroadcast     func(ctx context.Context, msg message.BroadcastMutableMessage)
+	onLockContended func(rk message.ResourceKey)
+}
+
+func newSerializedTestBroadcaster(
+	onBroadcast func(ctx context.Context, msg message.BroadcastMutableMessage),
+	onLockContended func(rk message.ResourceKey),
+) *serializedTestBroadcaster {
+	return &serializedTestBroadcaster{
+		locks:           make(map[string]*sync.RWMutex),
+		onBroadcast:     onBroadcast,
+		onLockContended: onLockContended,
+	}
+}
+
+func (b *serializedTestBroadcaster) getLock(key string) *sync.RWMutex {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	l, ok := b.locks[key]
+	if !ok {
+		l = &sync.RWMutex{}
+		b.locks[key] = l
+	}
+	return l
+}
+
+func (b *serializedTestBroadcaster) WithResourceKeys(_ context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+	sorted := append([]message.ResourceKey(nil), resourceKeys...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Domain != sorted[j].Domain {
+			return sorted[i].Domain < sorted[j].Domain
+		}
+		return sorted[i].Key < sorted[j].Key
+	})
+	acquired := make([]struct {
+		mu     *sync.RWMutex
+		shared bool
+	}, 0, len(sorted))
+	for _, rk := range sorted {
+		lockKey := fmt.Sprintf("%d:%s", rk.Domain, rk.Key)
+		mu := b.getLock(lockKey)
+		if rk.Shared {
+			if !mu.TryRLock() {
+				if b.onLockContended != nil {
+					b.onLockContended(rk)
+				}
+				mu.RLock()
+			}
+		} else {
+			if !mu.TryLock() {
+				if b.onLockContended != nil {
+					b.onLockContended(rk)
+				}
+				mu.Lock()
+			}
+		}
+		acquired = append(acquired, struct {
+			mu     *sync.RWMutex
+			shared bool
+		}{mu: mu, shared: rk.Shared})
+	}
+	return &serializedTestBroadcastAPI{
+		owner:    b,
+		acquired: acquired,
+	}, nil
+}
+
+func (b *serializedTestBroadcaster) Close() {}
+
+type serializedTestBroadcastAPI struct {
+	owner    *serializedTestBroadcaster
+	mu       sync.Mutex
+	taken    bool
+	acquired []struct {
+		mu     *sync.RWMutex
+		shared bool
+	}
+}
+
+func (a *serializedTestBroadcastAPI) unlock() {
+	for i := len(a.acquired) - 1; i >= 0; i-- {
+		if a.acquired[i].shared {
+			a.acquired[i].mu.RUnlock()
+		} else {
+			a.acquired[i].mu.Unlock()
+		}
+	}
+}
+
+func (a *serializedTestBroadcastAPI) Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+	a.mu.Lock()
+	a.taken = true
+	a.mu.Unlock()
+	// Mirror real broadcaster: ACK runs holding the resource keys and unlocks only when done.
+	go func() {
+		defer a.unlock()
+		if a.owner.onBroadcast != nil {
+			a.owner.onBroadcast(ctx, msg)
+		}
+	}()
+	return &types.BroadcastAppendResult{}, nil
+}
+
+func (a *serializedTestBroadcastAPI) Close() {
+	a.mu.Lock()
+	alreadyTaken := a.taken
+	a.taken = true
+	a.mu.Unlock()
+	if !alreadyTaken {
+		a.unlock()
+	}
+}
+
+func TestConcurrentLoadAndDropPartitionOrderASerialized(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		dbID          int64 = 1
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		p2ID          int64 = 1002
+		dbName              = "default"
+		collName            = "test_coll"
+		waitTimeout         = 5 * time.Second
+	)
+
+	cases := []struct {
+		name           string
+		loadPartitions []int64
+	}{
+		{name: "order_a_load_partitions_then_drop_partition", loadPartitions: []int64{p1ID}},
+		{name: "order_a_load_collection_then_drop_partition", loadPartitions: []int64{defaultPartID, p1ID, p2ID}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			loadManager := loadmgr.NewCollectionLoadManager(store, nil, nil)
+			previous := qvresource.Resource()
+			qvresource.Init(&qvresource.Resources{LoadConfigs: store, LoadManager: loadManager})
+			t.Cleanup(func() { qvresource.Init(previous) })
+
+			ackPaused := make(chan struct{})
+			releaseAck := make(chan struct{})
+			ackExited := make(chan struct{})
+			var ackStarted atomic.Bool
+			var releaseAckOnce sync.Once
+			unblockAck := func() {
+				releaseAckOnce.Do(func() { close(releaseAck) })
+			}
+
+			ackDone := make(chan error, 1)
+			waitingOnLock := make(chan message.ResourceKey, 1)
+			var notifyWaitOnce sync.Once
+			var dropBroadcasts atomic.Int32
+
+			sb := newSerializedTestBroadcaster(
+				func(ctx context.Context, msg message.BroadcastMutableMessage) {
+					if msg.MessageType() == message.MessageTypeDropPartition {
+						dropBroadcasts.Add(1)
+						return
+					}
+					ackStarted.Store(true)
+					defer close(ackExited)
+					close(ackPaused)
+					<-releaseAck
+					alterMsg := message.MustAsBroadcastAlterLoadConfigMessageV2(msg)
+					ackDone <- loadManager.ApplyLoadConfig(ctx, alterMsg.Header())
+				},
+				func(rk message.ResourceKey) {
+					notifyWaitOnce.Do(func() {
+						waitingOnLock <- rk
+					})
+				},
+			)
+			registerRootCoordTestBroadcaster(t, sb)
+			// Register cleanup after broadcaster/qvresource cleanups so LIFO unblocks
+			// and drains the ACK goroutine before restoring shared test state.
+			t.Cleanup(func() {
+				unblockAck()
+				if ackStarted.Load() {
+					select {
+					case <-ackExited:
+					case <-time.After(waitTimeout):
+					}
+				}
+			})
+
+			metaMock := rootcoordmocks.NewIMetaTable(t)
+			metaMock.EXPECT().GetDatabaseByID(mock.Anything, dbID, mock.Anything).
+				Return(&model.Database{ID: dbID, Name: dbName}, nil).Maybe()
+			metaMock.EXPECT().GetCollectionByName(mock.Anything, dbName, collName, mock.Anything, mock.Anything).
+				Return(&model.Collection{
+					DBID:                dbID,
+					DBName:              dbName,
+					CollectionID:        collID,
+					Name:                collName,
+					ShardsNum:           1,
+					VirtualChannelNames: []string{"by-dev-rootcoord-dml_0_100v0"},
+					Partitions: []*model.Partition{
+						{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+						{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+						{PartitionID: p2ID, PartitionName: "p2", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+					},
+				}, nil)
+			core := &Core{meta: metaMock}
+
+			// Step 1: LoadPartitions / LoadCollection acquires the shared ExclusiveCollectionName lock and pauses mid-ACK.
+			loadBapi, err := broadcast.StartBroadcastWithResourceKeys(context.Background(),
+				message.NewSharedDBNameResourceKey(dbName),
+				message.NewExclusiveCollectionNameResourceKey(dbName, collName),
+			)
+			require.NoError(t, err)
+			alterMsg := message.NewAlterLoadConfigMessageBuilderV2().
+				WithHeader(&messagespb.AlterLoadConfigMessageHeader{
+					DbId:         dbID,
+					CollectionId: collID,
+					PartitionIds: tc.loadPartitions,
+					Replicas: []*messagespb.LoadReplicaConfig{
+						{ReplicaId: 1000, ResourceGroupName: "__default_resource_group", Priority: commonpb.LoadPriority_HIGH},
+					},
+				}).
+				WithBody(&messagespb.AlterLoadConfigMessageBody{}).
+				WithControlChannelBroadcast().
+				MustBuildBroadcast()
+			_, err = loadBapi.Broadcast(context.Background(), alterMsg)
+			require.NoError(t, err)
+			loadBapi.Close() // no-op after Broadcast; ACK holds the lock.
+			select {
+			case <-ackPaused:
+			case <-time.After(waitTimeout):
+				t.Fatalf("timed out waiting for Load ACK to pause while holding ExclusiveCollectionName")
+			}
+
+			// Step 2: Launch concurrent DropPartition("p1"); wait deterministically until it blocks on ExclusiveCollectionName.
+			dropDone := make(chan error, 1)
+			go func() {
+				dropDone <- core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+					DbName:         dbName,
+					CollectionName: collName,
+					PartitionName:  "p1",
+				})
+			}()
+
+			select {
+			case err := <-dropDone:
+				t.Fatalf("DropPartition must block while Load ACK holds ExclusiveCollectionName, returned early: %v", err)
+			case rk := <-waitingOnLock:
+				require.Equal(t, message.NewExclusiveCollectionNameResourceKey(dbName, collName), rk)
+			case <-time.After(waitTimeout):
+				t.Fatalf("timed out waiting for DropPartition to contend on ExclusiveCollectionName")
+			}
+			select {
+			case err := <-dropDone:
+				t.Fatalf("DropPartition must remain blocked until Load ACK releases ExclusiveCollectionName, returned early: %v", err)
+			default:
+			}
+
+			// Step 3: Release Load ACK -> commits LoadConfigStore -> releases ExclusiveCollectionName.
+			unblockAck()
+			select {
+			case ackErr := <-ackDone:
+				require.NoError(t, ackErr)
+			case <-time.After(waitTimeout):
+				t.Fatalf("timed out waiting for Load ACK to complete")
+			}
+
+			// Step 4: DropPartition unblocks and observes committed LoadConfig -> rejected with code=1100.
+			var dropErr error
+			select {
+			case dropErr = <-dropDone:
+			case <-time.After(waitTimeout):
+				t.Fatalf("timed out waiting for DropPartition to finish after Load ACK released lock")
+			}
+			require.ErrorIs(t, dropErr, merr.ErrParameterInvalid)
+			require.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(dropErr))
+			require.ErrorContains(t, dropErr, "partition cannot be dropped, partition is loaded, please release it first")
+			require.Zero(t, dropBroadcasts.Load())
+		})
+	}
+}
+
+func TestBroadcastDropPartitionAuthoritativeDBName(t *testing.T) {
+	paramtable.Init()
+
+	const (
+		collID        int64 = 100
+		defaultPartID int64 = 1000
+		p1ID          int64 = 1001
+		collName            = "test_coll"
+	)
+
+	cases := []struct {
+		name            string
+		collDBID        int64
+		staleCollDBName string
+		reqDBName       string
+		lookupDBID      int64
+		authoritativeDB string
+	}{
+		{
+			name:            "stale_model_dbname_overridden_by_dbid_lookup",
+			collDBID:        10,
+			staleCollDBName: "stale_db",
+			reqDBName:       "stale_db",
+			lookupDBID:      10,
+			authoritativeDB: "authoritative_db",
+		},
+		{
+			name:            "legacy_non_dbid_resolves_to_default_db",
+			collDBID:        util.NonDBID,
+			staleCollDBName: "legacy_stale_db",
+			reqDBName:       "",
+			lookupDBID:      util.DefaultDBID,
+			authoritativeDB: util.DefaultDBName,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgrtest.Dependencies(t))
+			require.NoError(t, err)
+			previous := qvresource.Resource()
+			qvresource.Init(&qvresource.Resources{LoadConfigs: store})
+			t.Cleanup(func() { qvresource.Init(previous) })
+
+			coll := &model.Collection{
+				DBID:                tc.collDBID,
+				DBName:              tc.staleCollDBName,
+				CollectionID:        collID,
+				Name:                collName,
+				ShardsNum:           1,
+				VirtualChannelNames: []string{"by-dev-rootcoord-dml_0_100v0"},
+				Partitions: []*model.Partition{
+					{PartitionID: defaultPartID, PartitionName: "_default", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+					{PartitionID: p1ID, PartitionName: "p1", CollectionID: collID, State: pb.PartitionState_PartitionCreated},
+				},
+			}
+
+			metaMock := rootcoordmocks.NewIMetaTable(t)
+			metaMock.EXPECT().GetCollectionByName(mock.Anything, tc.reqDBName, collName, mock.Anything, mock.Anything).
+				Return(coll, nil)
+			metaMock.EXPECT().GetDatabaseByID(mock.Anything, tc.lookupDBID, uint64(0)).
+				Return(&model.Database{ID: tc.lookupDBID, Name: tc.authoritativeDB}, nil)
+
+			var captured message.BroadcastMutableMessage
+			bapi := mock_broadcaster.NewMockBroadcastAPI(t)
+			bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+					captured = msg
+					return &types.BroadcastAppendResult{}, nil
+				},
+			).Once()
+			bapi.EXPECT().Close().Return().Once()
+
+			mb := mock_broadcaster.NewMockBroadcaster(t)
+			mb.EXPECT().WithResourceKeys(
+				mock.Anything,
+				message.NewSharedDBNameResourceKey(tc.authoritativeDB),
+				message.NewExclusiveCollectionNameResourceKey(tc.authoritativeDB, collName),
+			).Return(bapi, nil).Once()
+			mb.EXPECT().Close().Return().Maybe()
+			registerRootCoordTestBroadcaster(t, mb)
+
+			core := &Core{meta: metaMock}
+			err = core.broadcastDropPartition(context.Background(), &milvuspb.DropPartitionRequest{
+				DbName:         tc.reqDBName,
+				CollectionName: collName,
+				PartitionName:  "p1",
+			})
+			require.NoError(t, err)
+			require.NotNil(t, captured)
+			dropMsg := message.MustAsBroadcastDropPartitionMessageV1(captured)
+			require.Equal(t, tc.authoritativeDB, dropMsg.MustBody().GetDbName())
+			require.Equal(t, collName, dropMsg.MustBody().GetCollectionName())
+			mb.AssertExpectations(t)
+		})
+	}
+}

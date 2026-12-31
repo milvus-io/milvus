@@ -9,6 +9,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -32,7 +33,7 @@ func TestQueryViewUpdateLoadConfig(t *testing.T) {
 	cfg.UserSpecifiedReplicaMode = true
 	require.NoError(t, store.Put(t.Context(), cfg))
 	for _, p := range []*mockey.Mocker{
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build(),
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil, nil).Build(),
 		mockey.Mock((*meta.ResourceManager).ContainResourceGroup).Return(true).Build(),
 	} {
 		t.Cleanup(func() { p.UnPatch() })
@@ -169,7 +170,7 @@ func TestQueryViewLoadConfigWatcherRechecksAfterLock(t *testing.T) {
 				require.NoError(t, params.Save(key, value))
 				t.Cleanup(func() { require.NoError(t, params.Save(key, old)) })
 			}
-			guard := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).To(func(_ *Server, ctx context.Context, _ int64) (broadcaster.BroadcastAPI, error) {
+			guard := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).To(func(_ *Server, ctx context.Context, _ int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
 				// Simulate a release or explicit load winning the lock before the
 				// watcher. Its earlier snapshot must not overwrite either one.
 				if release {
@@ -180,7 +181,7 @@ func TestQueryViewLoadConfigWatcherRechecksAfterLock(t *testing.T) {
 					cfg.UserSpecifiedReplicaMode = true
 					require.NoError(t, store.Put(ctx, cfg))
 				}
-				return stubBroadcaster{}, nil
+				return stubBroadcaster{}, nil, nil
 			}).Build()
 			defer guard.UnPatch()
 			watcher := &LoadConfigWatcher{s: s, notifier: syncutil.NewAsyncTaskNotifier[struct{}]()}

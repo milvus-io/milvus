@@ -829,10 +829,10 @@ func TestCollectionUsageChecksLoadOriginAfterAcquiringReleaseLock(t *testing.T) 
 	b := mock_broadcaster.NewMockBroadcastAPI(t)
 	b.EXPECT().Close().Once()
 	lock := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).To(
-		func(_ *Server, ctx context.Context, _ int64) (broadcaster.BroadcastAPI, error) {
+		func(_ *Server, ctx context.Context, _ int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
 			// A manual load finishes before the release acquires the lock.
 			require.NoError(t, store.Put(ctx, manual))
-			return b, nil
+			return b, nil, nil
 		},
 	).Build()
 	defer lock.UnPatch()
@@ -865,7 +865,7 @@ func TestCollectionUsageReleaseLogs(t *testing.T) {
 			broadcaster.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(nil, merr.ErrServiceUnavailable).Once()
 			broadcaster.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(nil, nil).Once()
 			broadcaster.EXPECT().Close().Twice()
-			lock := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(broadcaster, nil).Build()
+			lock := mockStartBroadcastWithCollectionIDLock(broadcaster)
 			defer lock.UnPatch()
 			memoryMock.Return(map[string]collectionMemoryUsage{"pool": {used: tc.used, total: 100}})
 			setActivityTime(manager, 100, time.Now().Add(-tc.idle))

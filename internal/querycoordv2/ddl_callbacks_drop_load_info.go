@@ -30,7 +30,7 @@ var errReleaseCollectionNotLoaded = errors.New("release collection not loaded")
 
 // broadcastDropLoadConfigCollectionV2ForReleaseCollection broadcasts the drop load config message for release collection.
 func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx context.Context, req *querypb.ReleaseCollectionRequest, onlyIfAutoLoaded bool) (released bool, err error) {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return false, err
 	}
@@ -40,12 +40,6 @@ func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx con
 	cfg := s.qviewsRuntime.loadConfigStore.GetConfig(req.GetCollectionID())
 	if onlyIfAutoLoaded && (cfg == nil || !cfg.AutoLoad) {
 		return false, nil
-	}
-
-	// double check if the collection is already dropped.
-	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
-	if err != nil {
-		return false, err
 	}
 
 	if cfg == nil {

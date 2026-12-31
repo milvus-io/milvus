@@ -154,7 +154,7 @@ func (f *admissionFixture) loadCollection(t *testing.T, req *querypb.LoadCollect
 	s.qviewsRuntime = &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}
 	defer mockey.Mock((*loadmgr.LoadConfigStore).GetConfig).Return(f.current).Build().UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
-	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	broadcast := mockStartBroadcastWithCollectionIDLock(stubBroadcaster{})
 	defer broadcast.UnPatch()
 	admission := mockey.Mock(utils.AssignReplica).To(
 		func(ctx context.Context, m *meta.Meta, resourceGroups []string, replicaNumber int32, checkNodeNum bool) (map[string]int, error) {
@@ -175,7 +175,7 @@ func (f *admissionFixture) loadPartitions(t *testing.T, req *querypb.LoadPartiti
 	s := &Server{meta: f.meta, broker: f.broker, qviewsRuntime: &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}}
 	defer mockey.Mock((*loadmgr.LoadConfigStore).GetConfig).Return(f.current).Build().UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
-	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	broadcast := mockStartBroadcastWithCollectionIDLock(stubBroadcaster{})
 	defer broadcast.UnPatch()
 	admission := mockey.Mock(utils.AssignReplica).To(
 		func(ctx context.Context, m *meta.Meta, resourceGroups []string, replicaNumber int32, checkNodeNum bool) (map[string]int, error) {

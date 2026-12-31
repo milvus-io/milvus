@@ -19,9 +19,11 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
@@ -33,6 +35,14 @@ import (
 func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPartitionRequest) error {
 	if in.GetPartitionName() == Params.CommonCfg.DefaultPartitionName.GetValue() {
 		return merr.WrapErrParameterInvalidMsg("default partition cannot be deleted")
+	}
+
+	// Validate QueryView coordinator resources before resolving the target
+	// collection or acquiring the broadcast lock so a retriable ErrServiceNotReady
+	// is never returned after name/alias resolution.
+	resources := qvresource.Resource()
+	if resources == nil || resources.LoadConfigs == nil {
+		return merr.WrapErrServiceNotReadyMsg("QueryView resources are not initialized")
 	}
 
 	broadcaster, err := c.startBroadcastWithAliasOrCollectionLock(ctx, in.GetDbName(), in.GetCollectionName())
@@ -58,11 +68,16 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return errIgnoredDropPartition
 	}
 
+	if cfg := resources.LoadConfigs.GetConfig(collMeta.CollectionID); cfg != nil && slices.Contains(cfg.PartitionIDs, partID) {
+		return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first")
+	}
+
 	channels := make([]string, 0, collMeta.ShardsNum)
 	for i := 0; i < int(collMeta.ShardsNum); i++ {
 		channels = append(channels, collMeta.VirtualChannelNames[i])
 	}
 
+	lockedDB := c.resolveBroadcastDBName(ctx, in.GetDbName(), collMeta)
 	msg := message.NewDropPartitionMessageBuilderV1().
 		WithHeader(&message.DropPartitionMessageHeader{
 			CollectionId: collMeta.CollectionID,
@@ -72,8 +87,8 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			Base: &commonpb.MsgBase{
 				MsgType: commonpb.MsgType_DropPartition,
 			},
-			DbName:         in.GetDbName(),
-			CollectionName: in.GetCollectionName(),
+			DbName:         lockedDB,
+			CollectionName: collMeta.Name,
 			PartitionName:  in.GetPartitionName(),
 			DbID:           collMeta.DBID,
 			CollectionID:   collMeta.CollectionID,

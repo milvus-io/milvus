@@ -239,7 +239,7 @@ func TestQueryViewRepeatedReleaseWaitsWithoutLoadConfig(t *testing.T) {
 	s.meta = newViewMeta(&metacache.CollectionInfo{ID: 100})
 	s.qviewsRuntime.loadConfigStore = &loadmgr.LoadConfigStore{}
 	manager := s.qviewsRuntime.shardViewRegistry.Ensure(qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"})
-	lock := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	lock := mockStartBroadcastWithCollectionIDLock(stubBroadcaster{})
 	t.Cleanup(func() { lock.UnPatch() })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

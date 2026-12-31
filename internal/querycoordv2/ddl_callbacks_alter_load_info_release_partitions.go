@@ -29,17 +29,11 @@ import (
 )
 
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx context.Context, req *querypb.ReleasePartitionsRequest) (collectionReleased bool, err error) {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return false, err
 	}
 	defer broadcaster.Close()
-
-	// double check if the collection is already dropped
-	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
-	if err != nil {
-		return false, err
-	}
 
 	currentLoadConfig := s.getCurrentLoadConfig(ctx, req.GetCollectionID())
 	if currentLoadConfig.Collection == nil {

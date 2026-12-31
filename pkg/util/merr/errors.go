@@ -96,6 +96,13 @@ var (
 	// ErrCollectionConditionalUpsertExecution means the request may have partially committed.
 	ErrCollectionConditionalUpsertExecution = newMilvusError("conditional upsert execution failed", 112, false)
 
+	// ErrCollectionDDLConflict indicates a concurrent DDL changed the target
+	// collection or alias identity while acquiring the broadcast lock, or
+	// retry exhaustion occurred due to repeated concurrent DDL changes.
+	// Keep it non-retriable so RPC clients (e.g. grpcclient.ReCall) never
+	// replay a name-based DDL against a different collection.
+	ErrCollectionDDLConflict = newMilvusError("collection DDL conflict", 113, false)
+
 	// Partition related
 	ErrPartitionNotFound       = newMilvusError("partition not found", 200, false) // SystemError by default; the proxy GetPartitionInfo name chokepoint stamps InputError for user-supplied partition names, while id-based lookups stay system.
 	ErrPartitionNotLoaded      = newMilvusError("partition not loaded", 201, false)
