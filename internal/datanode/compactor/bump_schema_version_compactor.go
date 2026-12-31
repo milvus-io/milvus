@@ -889,7 +889,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	}
 
 	if writtenRows > 0 {
-		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID())
+		indexes := newCompactionTextIndexes(t.chunkManager, t.plan, t.compactionParams, collectionID, segment.GetPartitionID(), alloc)
 		if err := indexes.finish(t.ctx, resultSegment, nil); err != nil {
 			return nil, err
 		}

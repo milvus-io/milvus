@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
@@ -94,7 +95,7 @@ func TestCompactionTextIndexBuildsStoredAndMissingChildren(t *testing.T) {
 			}).Build()
 			defer build.UnPatch()
 			segment := &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV3, NumOfRows: 2, Manifest: packed.MarshalManifestPath("files/insert_log/1/2/3", 1)}
-			indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, compaction.GenParams(), 1, 2)
+			indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, compaction.GenParams(), 1, 2, allocator.NewLocalAllocator(100, 200))
 			stats, err := indexes.build(context.Background(), segment, indexes.fields, nil)
 			require.NoError(t, err)
 			require.Zero(t, read.Times())
@@ -153,10 +154,28 @@ func TestMergeSortReusesTextPerOutput(t *testing.T) {
 			require.Equal(t, []int64{19531, 19532}, ids)
 			require.Equal(t, []int64{2, 1}, rows)
 			require.Len(t, result.GetSegments(), 2)
+			// Text builds and log files must draw from one allocator, or IDs repeat.
+			logIDs, used := task.plan.GetPreAllocatedLogIDs(), make(map[int64]struct{})
+			claim := func(id int64) {
+				require.True(t, id >= logIDs.GetBegin() && id < logIDs.GetEnd(), "ID %d is outside the plan's log IDs", id)
+				require.NotContains(t, used, id)
+				used[id] = struct{}{}
+			}
 			for i, seg := range result.GetSegments() {
 				require.Equal(t, ids[i], seg.GetSegmentID())
 				require.Equal(t, rows[i], seg.GetNumOfRows())
 				require.Contains(t, seg.GetTextStatsLogs(), int64(101))
+				claim(seg.GetTextStatsLogs()[101].GetBuildID())
+				require.NotEmpty(t, seg.GetInsertLogs())
+				for _, logs := range [][]*datapb.FieldBinlog{seg.GetInsertLogs(), seg.GetField2StatslogPaths()} {
+					for _, field := range logs {
+						for _, log := range field.GetBinlogs() {
+							id, err := binlog.GetLogIDFromBingLogPath(log.GetLogPath())
+							require.NoError(t, err)
+							claim(id)
+						}
+					}
+				}
 				require.NotEmpty(t, paths[i])
 				require.Contains(t, paths[i][0], fmt.Sprintf("/%d/101/", seg.GetSegmentID()))
 			}
@@ -182,7 +201,7 @@ func TestMergeTextFallbackKeepsPreviouslyBuiltFields(t *testing.T) {
 		return fakeTextIndex{}, nil
 	}).Build()
 	defer build.UnPatch()
-	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, params, 1, 2)
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, params, 1, 2, allocator.NewLocalAllocator(100, 200))
 	resident := mockey.Mock(indexcgowrapper.CreateTextIndexFromArrow).To(
 		func(_ context.Context, _ *indexcgopb.BuildIndexInfo, reader array.RecordReader) (indexcgowrapper.CodecIndex, error) {
 			defer reader.Release()
@@ -222,7 +241,7 @@ func TestTextIndexSmallGrantStopsAfterFirstFailure(t *testing.T) {
 	build := mockey.Mock(indexcgowrapper.CreateIndex).Return(nil, assert.AnError).Build()
 	defer build.UnPatch()
 
-	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema, ReadBasisBytes: 8 << 30}, params, 1, 2)
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema, ReadBasisBytes: 8 << 30}, params, 1, 2, allocator.NewLocalAllocator(100, 200))
 	_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 	require.ErrorIs(t, err, assert.AnError)
 	require.EqualValues(t, 1, build.Times())
@@ -272,7 +291,7 @@ func TestCreateTextIndexPropagatesPluginContext(t *testing.T) {
 		PlanID:        1,
 		Schema:        textMatchSchema(fieldID),
 		PluginContext: requestContext,
-	}, params, collectionID, partitionID)
+	}, params, collectionID, partitionID, allocator.NewLocalAllocator(100, 200))
 	got, err := indexes.build(context.Background(), segment, indexes.fields, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, got)
@@ -301,7 +320,7 @@ func TestCreateTextIndexPropagatesPluginContextError(t *testing.T) {
 		PlanID:        1,
 		Schema:        textMatchSchema(101),
 		PluginContext: []*commonpb.KeyValuePair{{Key: "cipher-context", Value: "opaque"}},
-	}, params, 1, 2)
+	}, params, 1, 2, allocator.NewLocalAllocator(100, 200))
 	_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 	require.ErrorIs(t, err, assert.AnError)
 	require.False(t, buildCalled)
@@ -323,7 +342,7 @@ func TestCreateTextIndexWithoutPluginContext(t *testing.T) {
 
 	params := compaction.GenParams()
 	params.StorageConfig = &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
-	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 1, Schema: textMatchSchema(101)}, params, 1, 2)
+	indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{PlanID: 1, Schema: textMatchSchema(101)}, params, 1, 2, allocator.NewLocalAllocator(100, 200))
 	_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 	require.NoError(t, err)
 	require.NotNil(t, captured)
