@@ -512,7 +512,7 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
         milvus::ScopedTimer timer("json_contains_by_stats", [this](double us) {
             json_filter_stats_latency_us_ += us;
         });
-        return ExecJsonContainsByStats<ExprValueType>();
+        return ExecJsonContainsByStats<ExprValueType>(context);
     }
 
     milvus::ScopedTimer timer("json_contains_bruteforce", [this](double us) {
@@ -629,7 +629,7 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
 
 template <typename ExprValueType>
 VectorPtr
-PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
+PhyJsonContainsFilterExpr::ExecJsonContainsByStats(EvalCtx& context) {
     using GetType =
         std::conditional_t<std::is_same_v<ExprValueType, std::string>,
                            std::string_view,
@@ -651,6 +651,11 @@ PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
             TargetBitmap(real_batch_size, true));
     }
 
+    if (auto result = EvalRowsLeftByJsonStats(context, real_batch_size, [&] {
+            return ShreddingArrayBsonContainsAnyExecutor<GetType>(arg_set_);
+        })) {
+        return result;
+    }
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {
         // Cache hit — skip Stats computation.
     } else if (cached_index_chunk_id_ != 0 &&
@@ -755,7 +760,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
         milvus::ScopedTimer timer(
             "json_contains_array_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
-        return ExecJsonContainsArrayByStats();
+        return ExecJsonContainsArrayByStats(context);
     }
 
     milvus::ScopedTimer timer(
@@ -876,7 +881,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
 }
 
 VectorPtr
-PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
+PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats(EvalCtx& context) {
     auto real_batch_size = GetNextBatchSize();
     if (real_batch_size == 0) {
         return nullptr;
@@ -894,6 +899,11 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
             TargetBitmap(real_batch_size, true));
     }
 
+    if (auto result = EvalRowsLeftByJsonStats(context, real_batch_size, [&] {
+            return ShreddingArrayBsonContainsArrayExecutor(elements);
+        })) {
+        return result;
+    }
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {
         // Cache hit — skip Stats computation.
     } else if (cached_index_chunk_id_ != 0 &&
@@ -1183,7 +1193,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
         milvus::ScopedTimer timer(
             "json_contains_all_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
-        return ExecJsonContainsAllByStats<ExprValueType>();
+        return ExecJsonContainsAllByStats<ExprValueType>(context);
     }
 
     milvus::ScopedTimer timer(
@@ -1342,7 +1352,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
 
 template <typename ExprValueType>
 VectorPtr
-PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
+PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats(EvalCtx& context) {
     using GetType =
         std::conditional_t<std::is_same_v<ExprValueType, std::string>,
                            std::string_view,
@@ -1370,6 +1380,11 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
             TargetBitmap(real_batch_size, true));
     }
 
+    if (auto result = EvalRowsLeftByJsonStats(context, real_batch_size, [&] {
+            return ShreddingArrayBsonContainsAllExecutor<GetType>(*elements);
+        })) {
+        return result;
+    }
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {
         // Cache hit — skip Stats computation.
     } else if (cached_index_chunk_id_ != 0 &&
@@ -1511,7 +1526,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
         milvus::ScopedTimer timer(
             "json_contains_all_difftype_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
-        return ExecJsonContainsAllWithDiffTypeByStats();
+        return ExecJsonContainsAllWithDiffTypeByStats(context);
     }
 
     milvus::ScopedTimer timer(
@@ -1687,7 +1702,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
 }
 
 VectorPtr
-PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
+PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats(
+    EvalCtx& context) {
     auto real_batch_size = GetNextBatchSize();
     if (real_batch_size == 0) {
         return nullptr;
@@ -1705,6 +1721,12 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
             TargetBitmap(real_batch_size, true));
     }
 
+    if (auto result = EvalRowsLeftByJsonStats(context, real_batch_size, [&] {
+            return ShreddingArrayBsonContainsAllWithDiffTypeExecutor(
+                elements, elements_index);
+        })) {
+        return result;
+    }
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {
         // Cache hit — skip Stats computation.
     } else if (cached_index_chunk_id_ != 0 &&
@@ -1864,7 +1886,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
         milvus::ScopedTimer timer(
             "json_contains_all_array_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
-        return ExecJsonContainsAllArrayByStats();
+        return ExecJsonContainsAllArrayByStats(context);
     }
 
     milvus::ScopedTimer timer(
@@ -1986,7 +2008,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
 }
 
 VectorPtr
-PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
+PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats(EvalCtx& context) {
     auto real_batch_size = GetNextBatchSize();
     if (real_batch_size == 0) {
         return nullptr;
@@ -2004,6 +2026,11 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
             TargetBitmap(real_batch_size, true));
     }
 
+    if (auto result = EvalRowsLeftByJsonStats(context, real_batch_size, [&] {
+            return ShreddingArrayBsonContainsAllArrayExecutor(elements);
+        })) {
+        return result;
+    }
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {
         // Cache hit — skip Stats computation.
     } else if (cached_index_chunk_id_ != 0 &&
@@ -2107,7 +2134,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
         milvus::ScopedTimer timer(
             "json_contains_difftype_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
-        return ExecJsonContainsWithDiffTypeByStats();
+        return ExecJsonContainsWithDiffTypeByStats(context);
     }
 
     milvus::ScopedTimer timer(
@@ -2269,7 +2296,8 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
 }
 
 VectorPtr
-PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
+PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats(
+    EvalCtx& context) {
     auto real_batch_size = GetNextBatchSize();
     if (real_batch_size == 0) {
         return nullptr;
@@ -2283,6 +2311,11 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
             TargetBitmap(real_batch_size, true));
     }
 
+    if (auto result = EvalRowsLeftByJsonStats(context, real_batch_size, [&] {
+            return ShreddingArrayBsonContainsAnyWithDiffTypeExecutor(elements);
+        })) {
+        return result;
+    }
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {
         // Cache hit — skip Stats computation.
     } else if (cached_index_chunk_id_ != 0 &&

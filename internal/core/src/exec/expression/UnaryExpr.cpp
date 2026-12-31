@@ -802,7 +802,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
         milvus::ScopedTimer timer(
             "unary_range_json_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
-        return ExecRangeVisitorImplJsonByStats<ExprValueType>();
+        return ExecRangeVisitorImplJsonByStats<ExprValueType>(context);
     }
 
     milvus::ScopedTimer timer("unary_range_json_bruteforce", [this](double us) {
@@ -1027,7 +1027,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
 
 template <typename ExprValueType>
 VectorPtr
-PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
+PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats(EvalCtx& context) {
     using GetType =
         std::conditional_t<std::is_same_v<ExprValueType, std::string>,
                            std::string_view,
@@ -1035,6 +1035,33 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
     auto real_batch_size = GetNextBatchSize();
     if (real_batch_size == 0) {
         return nullptr;
+    }
+
+    if constexpr (std::is_same_v<GetType, std::string_view>) {
+        // The other operators need only a few nanoseconds per row.
+        if (IsPatternMatchOpType(expr_->op_type_)) {
+            const auto pattern = GetValueFromProto<std::string>(expr_->val_);
+            const UnaryCompareContext matchers{cached_like_matcher_.get(),
+                                               cached_regex_matcher_.get()};
+            const auto executor = [&](const std::string_view* values,
+                                      ValidityView valid,
+                                      size_t size,
+                                      TargetBitmapView res,
+                                      TargetBitmapView valid_res) {
+                for (size_t i = 0; i < size; ++i) {
+                    if (valid[i]) {
+                        res[i] = UnaryCompare(
+                            values[i], pattern, expr_->op_type_, &matchers);
+                    } else {
+                        valid_res[i] = false;
+                    }
+                }
+            };
+            if (auto result = EvalRowsLeftByJsonStats(
+                    context, real_batch_size, [&] { return executor; })) {
+                return result;
+            }
+        }
     }
 
     if (cached_index_chunk_id_ != 0 && TryCacheGet()) {

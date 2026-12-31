@@ -22,6 +22,7 @@
 #include <future>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 
 #include "common/Chunk.h"
@@ -586,6 +587,89 @@ TEST(JsonKeyStatsScanTest, ResolvedCellsNeverPinPayloadOrValidity) {
                 EXPECT_EQ(result[i],
                           !resolved[i] && (!nullable || ValidRow(i)));
                 EXPECT_EQ(valid[i], resolved[i] || !nullable || ValidRow(i));
+            }
+        }
+    }
+}
+
+TEST(JsonKeyStatsScanTest, OnlySelectedRowsAreEvaluated) {
+    const int64_t first_rows = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 300;
+    const std::vector<int64_t> chunk_rows{first_rows, 5, 700};
+    const int64_t rows = first_rows + 5 + 700;
+    std::vector<std::string> values(rows);
+    for (int64_t i = 0; i < rows; ++i) {
+        values[i] = std::to_string(i);
+    }
+    for (bool nullable : {false, true}) {
+        for (int64_t start : {int64_t{0}, int64_t{67}, first_rows + 2}) {
+            // 0: no row, 1: all, otherwise one row in `step`.
+            for (int64_t step : {0, 1, 3, 97, 8200}) {
+                SCOPED_TRACE(testing::Message()
+                             << "nullable=" << nullable << " start=" << start
+                             << " step=" << step);
+                auto fixture =
+                    MakeColumn(chunk_rows, values, DataType::STRING, nullable);
+                auto stats = MakeStats(fixture.column);
+                const auto size = rows - start;
+                // The bitmap does not start at the beginning of a word.
+                TargetBitmap bits(size + 5, true);
+                auto selected = bits.view(5);
+                std::vector<int64_t> expected;
+                for (int64_t i = 0; i < size; ++i) {
+                    selected[i] = step != 0 && i % step == 0;
+                    if (selected[i] && (!nullable || ValidRow(start + i))) {
+                        expected.push_back(start + i);
+                    }
+                }
+                const auto original = bits.clone();
+                TargetBitmap result(size, false), valid(size, true);
+                std::vector<int64_t> evaluated;
+                stats->ExecutorForSelectedShreddingData<std::string_view>(
+                    nullptr,
+                    "test_path",
+                    [&](const std::string_view* data,
+                        ValidityView validity,
+                        size_t count,
+                        TargetBitmapView res,
+                        TargetBitmapView valid_res) {
+                        for (size_t i = 0; i < count; ++i) {
+                            valid_res[i] = validity[i];
+                            if (validity[i]) {
+                                evaluated.push_back(
+                                    std::stoll(std::string(data[i])));
+                                res[i] = true;
+                            }
+                        }
+                    },
+                    start,
+                    selected,
+                    result.view(),
+                    valid.view());
+                EXPECT_EQ(evaluated, expected);
+                EXPECT_EQ(result.count(), expected.size());
+                for (int64_t i = 0; i < size; ++i) {
+                    if (selected[i]) {
+                        const auto is_valid = !nullable || ValidRow(start + i);
+                        EXPECT_EQ(result[i], is_valid) << i;
+                        EXPECT_EQ(valid[i], is_valid) << i;
+                    }
+                }
+                EXPECT_TRUE(bits == original);
+                // Chunks without a selected row are not read.
+                std::set<int64_t> chunks;
+                for (int64_t i = 0; i < size; ++i) {
+                    if (selected[i]) {
+                        const auto row = start + i;
+                        chunks.insert(row < first_rows       ? 0
+                                      : row < first_rows + 5 ? 1
+                                                             : 2);
+                    }
+                }
+                const auto& pinned = fixture.trace->pinned_chunks;
+                EXPECT_EQ(std::set<int64_t>(pinned.begin(), pinned.end()),
+                          chunks);
+                EXPECT_LE(fixture.trace->largest_batch,
+                          DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
             }
         }
     }

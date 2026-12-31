@@ -153,6 +153,67 @@ SegmentExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
     }
 }
 
+VectorPtr
+SegmentExpr::EvalRowsLeftByJsonStats(
+    EvalCtx& context,
+    int64_t batch_size,
+    const std::function<JsonStatsExecutor()>& make_executor) {
+    const auto& rows_left = context.get_bitmap_input();
+    if (rows_left.empty() || cached_index_chunk_id_ == 0 ||
+        (rows_left_us_ == 0 && TryCacheGet())) {
+        return nullptr;
+    }
+    AssertInfo(rows_left.size() == static_cast<size_t>(batch_size),
+               "bitmap input has {} rows for a batch of {}",
+               rows_left.size(),
+               batch_size);
+    auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
+    AssertInfo(stats != nullptr, "no JSON stats for field {}", field_id_.get());
+    const auto column = stats->GetShreddingField(
+        milvus::Json::pointer(nested_path_),
+        is_json_contains_ ? index::JSONType::ARRAY : index::JSONType::STRING);
+    if (column.empty()) {
+        // The shared data is found by path, not by row.
+        return nullptr;
+    }
+
+    const auto begin = CacheClock::now();
+    TargetBitmap res(batch_size, false);
+    TargetBitmap valid_res(batch_size, true);
+    stats->ExecutorForSelectedShreddingData<std::string_view>(
+        op_ctx_,
+        column,
+        make_executor(),
+        current_data_global_pos_,
+        rows_left,
+        res.view(),
+        valid_res.view());
+    const auto elapsed_us = CacheElapsedUs(begin);
+    rows_left_us_ += elapsed_us;
+    json_stats_shredding_latency_us_ += elapsed_us;
+
+    // This result is not complete, so it cannot be cached. If the condition
+    // comes back often enough and is slow enough, compute and cache the full one.
+    if (!rows_left_observed_ && ExprResCacheManager::IsEnabled() &&
+        HasExprCacheIdentity()) {
+        ExprResCacheManager::AdmissionTicket ticket;
+        RunExprCacheBestEffort([&]() {
+            ticket = ExprResCacheManager::Instance().ObserveMiss(
+                MakeExprCacheKey(CacheSignature()),
+                active_count_,
+                segment_->type(),
+                rows_left_us_);
+        });
+        // Too fast so far: ask again after the next batch.
+        rows_left_observed_ = ticket.config_epoch != 0;
+        if (ticket.admitted) {
+            return nullptr;
+        }
+    }
+    MoveCursor();
+    return std::make_shared<ColumnVector>(std::move(res), std::move(valid_res));
+}
+
 SegmentExpr::~SegmentExpr() {
     // record accumulated json filter latencies as segment-level metrics.
     // latencies are accumulated in microseconds and converted to milliseconds for Observe.

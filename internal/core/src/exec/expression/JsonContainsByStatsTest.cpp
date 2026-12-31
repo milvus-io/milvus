@@ -77,6 +77,7 @@
 #include "parquet/arrow/writer.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
+#include "query/PlanProto.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Utils.h"
@@ -92,6 +93,7 @@
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "test_utils/Constants.h"
+#include "test_utils/DataGen.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/skip_metrics_test_utils.h"
@@ -4409,5 +4411,270 @@ TEST(JsonStatsNumericPrecisionTest, SealedJsonStatsPreciseNumericUnaryAndTerm) {
         EXPECT_EQ(not_int_term_res[5], !is_mixed);
         EXPECT_EQ(not_int_term_res[6], !is_mixed);
         EXPECT_FALSE(not_int_term_res[7]);
+    }
+}
+
+// After other conditions, json_contains and LIKE on a shredded column evaluate
+// only the rows that are left.
+class JsonStatsRowsLeftTest : public ::testing::Test {
+ protected:
+    static constexpr int64_t kRows = 5011;
+
+    void
+    SetUp() override {
+        std::vector<std::string> rows;
+        std::vector<uint8_t> valid((kRows + 7) / 8, 0);
+        for (int64_t i = 0; i < kRows; ++i) {
+            using nlohmann::json;
+            const auto x = i % 5;
+            const auto text = std::to_string(x);
+            json row = {{"numbers", json::array({x, x + 1, 1.5})},
+                        {"strings", json::array({text, std::to_string(x + 1)})},
+                        {"mixed", json::array({x, text, x % 2 == 0})},
+                        {"nested",
+                         json::array({json::array({x, 1}), json::array({x})})},
+                        {"text", "ab" + std::to_string(i) + "cd"}};
+            for (auto& [path, value] : row.items()) {
+                if (i % 7 == 1) {
+                    value = 5;
+                } else if (i % 7 == 2) {
+                    value = nullptr;
+                } else if (i % 7 == 3) {
+                    value = path == "text" ? json("") : json::array();
+                }
+            }
+            if (i % 7 == 4) {
+                row.clear();
+            }
+            row["row"] = i;
+            row["kind"] = i % 100;
+            rows.push_back(row.dump());
+            if (i % 11 != 5) {
+                valid[i / 8] |= 1 << (i % 8);
+            }
+        }
+        fixture_ = MakeJsonStatsReadFixture(rows, rows, valid, false);
+        ASSERT_EQ(fixture_.fid, schema_->get_field_id(FieldName("json")));
+    }
+
+    expr::TypedExprPtr
+    Parse(const std::string& filter) {
+        const auto bytes = parser_.Parse(filter);
+        proto::plan::PlanNode node;
+        EXPECT_TRUE(node.ParseFromArray(bytes.data(), bytes.size())) << filter;
+        return query::ProtoParser(schema_).ParseExprs(
+            node.query().predicates());
+    }
+
+    // The parser moves ranges behind other conditions. Joined here, they run in
+    // the given order.
+    using Op = expr::LogicalBinaryExpr::OpType;
+    static expr::TypedExprPtr
+    Join(Op op, const std::vector<expr::TypedExprPtr>& conditions) {
+        auto filter = conditions.at(0);
+        for (size_t i = 1; i < conditions.size(); ++i) {
+            filter = std::make_shared<expr::LogicalBinaryExpr>(
+                op, filter, conditions[i]);
+        }
+        return filter;
+    }
+
+    static expr::TypedExprPtr
+    Not(const expr::TypedExprPtr& condition) {
+        return std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, condition);
+    }
+
+    // Compares the evaluation in batches with raw JSON.
+    void
+    ExpectSameInBatches(const expr::TypedExprPtr& parsed) {
+        const auto eval = [&](const segcore::SegmentSealedUPtr& segment) {
+            return milvus::test::EvalExprInBatches(parsed, segment.get(), kRows)
+                .result;
+        };
+        const auto expected = eval(fixture_.raw_segment);
+        const auto actual = eval(fixture_.segment);
+        TargetBitmap valid(TargetBitmapView(actual->GetValidRawData(), kRows));
+        TargetBitmap expected_valid(
+            TargetBitmapView(expected->GetValidRawData(), kRows));
+        EXPECT_TRUE(valid == expected_valid);
+        TargetBitmap hits(TargetBitmapView(actual->GetRawData(), kRows));
+        TargetBitmap expected_hits(
+            TargetBitmapView(expected->GetRawData(), kRows));
+        hits &= valid;
+        expected_hits &= valid;
+        EXPECT_TRUE(hits == expected_hits);
+    }
+
+    void
+    ExpectSameAsRawJson(const expr::TypedExprPtr& filter) {
+        SCOPED_TRACE(filter->ToString());
+        ExpectSameInBatches(filter);
+
+        // Here the filter runs over the whole segment at once.
+        const auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, filter);
+        EXPECT_TRUE(
+            query::ExecuteQueryExpr(
+                plan, fixture_.segment.get(), kRows, MAX_TIMESTAMP) ==
+            query::ExecuteQueryExpr(
+                plan, fixture_.raw_segment.get(), kRows, MAX_TIMESTAMP));
+    }
+
+    // How often an AND of these conditions opens a shredded column of
+    // json_contains or LIKE. Also checks the result.
+    int64_t
+    Scans(const std::vector<std::string>& conditions) {
+        if (columns_.empty()) {
+            for (const auto* path : {"/numbers", "/mixed", "/nested"}) {
+                columns_.push_back(CountScans(path, JSONType::ARRAY));
+            }
+            columns_.push_back(CountScans("/text", JSONType::STRING));
+        }
+        int64_t before = 0;
+        for (const auto& column : columns_) {
+            before += column->array_scans;
+        }
+        std::vector<expr::TypedExprPtr> parsed;
+        for (const auto& condition : conditions) {
+            parsed.push_back(Parse(condition));
+        }
+        ExpectSameInBatches(Join(Op::And, parsed));
+        int64_t after = 0;
+        for (const auto& column : columns_) {
+            after += column->array_scans;
+        }
+        return after - before;
+    }
+
+    std::shared_ptr<CountingExistsColumn>
+    CountScans(const std::string& pointer, JSONType type) {
+        const auto stats =
+            fixture_.segment->GetJsonStats(nullptr, fixture_.fid);
+        auto& column = JsonStatsProjectionTestAccessor::ShreddingColumn(
+            *stats, stats->GetShreddingField(pointer, type));
+        // Only the wrapped column is read.
+        const auto& meta = (*schema_)[fixture_.fid];
+        arrow::BinaryBuilder builder;
+        EXPECT_TRUE(builder.AppendNulls(kRows).ok());
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        chunks.push_back(
+            create_chunk(meta, {builder.Finish().ValueOrDie()}, false));
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::make_unique<TestChunkTranslator>(std::vector<int64_t>{kRows},
+                                                  "rows_left_" + pointer,
+                                                  std::move(chunks)),
+            nullptr);
+        auto counting = std::make_shared<CountingExistsColumn>(
+            std::move(slot), meta, column);
+        column = counting;
+        return counting;
+    }
+
+    const SchemaPtr schema_ = [] {
+        auto schema = std::make_shared<Schema>();
+        schema->AddDebugField("json", DataType::JSON, true);
+        return schema;
+    }();
+    const segcore::ScopedSchemaHandle parser_{*schema_};
+    // Six batches, the last one with 11 rows.
+    milvus::test::ExprBatchSizeGuard batch_size_{1000};
+    JsonStatsReadFixture fixture_;
+    std::vector<std::shared_ptr<CountingExistsColumn>> columns_;
+};
+
+TEST_F(JsonStatsRowsLeftTest, SameAsRawJson) {
+    DisableExprCache disable_cache;
+    for (const std::string condition : {
+             "json_contains(json['numbers'], 3)",
+             "json_contains(json['numbers'], 1.5)",
+             "json_contains_any(json['numbers'], [1, 3])",
+             "json_contains_all(json['numbers'], [1, 2])",
+             "json_contains_any(json['strings'], ['1', '3'])",
+             "json_contains_all(json['strings'], ['1', '2'])",
+             "json_contains_any(json['mixed'], [1, '3', true])",
+             "json_contains_all(json['mixed'], [2, '2', true])",
+             "json_contains_any(json['nested'], [[1, 1], [3]])",
+             "json_contains_all(json['nested'], [[2, 1], [2]])",
+             "json['text'] like 'ab1%'",
+             "json['text'] like '%9cd'",
+             "json['text'] like '%99%'",
+             "json['text'] like 'ab%9_cd'",
+             "json['text'] =~ 'b[0-9]{3}c'",
+         }) {
+        for (const std::string other : {
+                 "json['kind'] == 3",
+                 "json['kind'] < 90",
+                 "json['row'] > 3990",
+                 "json['row'] < 0",
+                 "json['row'] >= 0",
+             }) {
+            const auto first = Parse(other);
+            const auto second = Parse(condition);
+            ExpectSameAsRawJson(Join(Op::And, {first, second}));
+            ExpectSameAsRawJson(Join(Op::And, {Not(first), Not(second)}));
+            ExpectSameAsRawJson(Join(Op::Or, {first, second}));
+            ExpectSameAsRawJson(Not(Join(Op::And, {first, second})));
+            ExpectSameAsRawJson(Join(
+                Op::And,
+                {Join(Op::Or, {first, second}), Parse("json['kind'] != 50")}));
+        }
+    }
+}
+
+TEST_F(JsonStatsRowsLeftTest, BatchesWithoutRowsAreNotRead) {
+    DisableExprCache disable_cache;
+    for (const std::string condition : {
+             "json_contains(json['numbers'], 3)",
+             "json_contains_all(json['numbers'], [1, 2])",
+             "json_contains_any(json['mixed'], [1, '3', true])",
+             "json_contains_all(json['mixed'], [2, '2', true])",
+             "json_contains_any(json['nested'], [[1, 1], [3]])",
+             "json_contains_all(json['nested'], [[2, 1], [2]])",
+             "json['text'] like 'ab1%'",
+         }) {
+        SCOPED_TRACE(condition);
+        // The first batch computes the whole segment.
+        EXPECT_EQ(Scans({condition}), 1);
+        // Every batch computes its own rows.
+        EXPECT_EQ(Scans({"json['row'] >= 0", condition}), 6);
+        // A row whose JSON is NULL is still undecided: it is in every batch.
+        EXPECT_EQ(Scans({"json['row'] > 3990", condition}), 6);
+        EXPECT_EQ(Scans({"json is not null", "json['row'] > 3990", condition}),
+                  3);
+    }
+}
+
+TEST_F(JsonStatsRowsLeftTest, RepeatedConditionIsCachedInFull) {
+    auto& cache = exec::ExprResCacheManager::Instance();
+    auto reset_cache = folly::makeGuard([&, was_enabled = cache.IsEnabled()] {
+        cache.Clear();
+        EXPECT_TRUE(cache.SetConfig({}));
+        cache.SetEnabled(was_enabled);
+    });
+    cache.SetEnabled(true);
+    for (const std::string condition :
+         {"json_contains(json['numbers'], 3)", "json['text'] like 'ab1%'"}) {
+        SCOPED_TRACE(condition);
+        const std::vector<std::string> filter{
+            "json is not null", "json['row'] > 3990", condition};
+        for (int64_t threshold : {1, 2}) {
+            exec::CacheConfig config;
+            config.mode = exec::CacheMode::Memory;
+            config.admission_threshold = threshold;
+            config.mem_min_eval_duration_us = 0;
+            ASSERT_TRUE(cache.SetConfig(config));
+            cache.Clear();
+            if (threshold == 2) {
+                // The first query evaluates three batches and caches nothing.
+                EXPECT_EQ(Scans(filter), 3);
+            }
+            // The next one computes the full result after its first batch.
+            EXPECT_EQ(Scans(filter), 2);
+            // Then it is cached, also for other filters.
+            EXPECT_EQ(Scans(filter), 0);
+            EXPECT_EQ(Scans({"json['kind'] == 3", condition}), 0);
+            EXPECT_EQ(Scans({condition}), 0);
+        }
     }
 }

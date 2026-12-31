@@ -579,7 +579,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
 
     template <typename ExprValueType>
     VectorPtr
-    ExecJsonContainsByStats();
+    ExecJsonContainsByStats(EvalCtx& context);
 
     template <typename ExprValueType>
     VectorPtr
@@ -618,7 +618,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
 
     template <typename ExprValueType>
     VectorPtr
-    ExecJsonContainsAllByStats();
+    ExecJsonContainsAllByStats(EvalCtx& context);
 
     template <typename ExprValueType>
     VectorPtr
@@ -632,25 +632,25 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
     ExecJsonContainsArray(EvalCtx& context);
 
     VectorPtr
-    ExecJsonContainsArrayByStats();
+    ExecJsonContainsArrayByStats(EvalCtx& context);
 
     VectorPtr
     ExecJsonContainsAllArray(EvalCtx& context);
 
     VectorPtr
-    ExecJsonContainsAllArrayByStats();
+    ExecJsonContainsAllArrayByStats(EvalCtx& context);
 
     VectorPtr
     ExecJsonContainsAllWithDiffType(EvalCtx& context);
 
     VectorPtr
-    ExecJsonContainsAllWithDiffTypeByStats();
+    ExecJsonContainsAllWithDiffTypeByStats(EvalCtx& context);
 
     VectorPtr
     ExecJsonContainsWithDiffType(EvalCtx& context);
 
     VectorPtr
-    ExecJsonContainsWithDiffTypeByStats();
+    ExecJsonContainsWithDiffTypeByStats(EvalCtx& context);
 
     VectorPtr
     EvalArrayContainsForIndexSegment(DataType data_type);

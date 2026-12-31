@@ -64,6 +64,12 @@ To accelerate BSON parsing, an inverted index stores BSON keys along with their 
 
 The column key index is optional, and can be configured at table creation time or modified later through field properties.
 
+### 4.3 Filters
+
+A condition on a dense field scans its column. In an AND or OR, `json_contains` and `LIKE` evaluate only the rows that the earlier conditions left, because they can take 100 ns per row. Comparisons and `IN` on numbers, booleans and strings take a few nanoseconds per row and always scan the whole column. Comparisons with an array do so as well, although they are slower.
+
+A condition on a sparse field reads all rows that the key index lists for its path. It computes the whole segment, no matter how many rows are left.
+
 ## 5. Example Data
 
 ### 5.1 Example JSON Records

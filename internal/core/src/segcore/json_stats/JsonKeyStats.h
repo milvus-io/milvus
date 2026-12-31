@@ -334,6 +334,52 @@ class JsonKeyStats {
             op_ctx, path, func, nullptr, &resolved, res, valid_res, resolved);
     }
 
+    // Evaluates only the rows of [start, start + rows.size()) that are set in
+    // rows. The result of the others has no meaning. func gets them as NULL, so
+    // it must not read the value of a NULL row.
+    template <typename T, typename FUNC>
+    void
+    ExecutorForSelectedShreddingData(milvus::OpContext* op_ctx,
+                                     const std::string& path,
+                                     FUNC func,
+                                     int64_t start,
+                                     const TargetBitmapView& rows,
+                                     TargetBitmapView res,
+                                     TargetBitmapView valid_res) const {
+        const auto& column = shredding_columns_.at(path);
+        auto cursor = column->Scan(
+            op_ctx, ScanOptions::ForData(start, TargetTypeOf<T>()));
+        AssertInfo(cursor != nullptr,
+                   "Shredding column {} does not support data scan",
+                   path);
+        const int64_t size = rows.size();
+        TargetBitmap selected;
+        selected.append(rows, 0, size);
+        const auto valid = ValidityView::FromPacked(
+            reinterpret_cast<const uint8_t*>(selected.data()));
+        ScanBatch batch;
+        for (auto next = selected.find_first(); next.has_value();
+             next = selected.find_next(*next + batch.size - 1)) {
+            const int64_t pos = *next;
+            cursor->Seek(start + pos);
+            const auto length = std::min<int64_t>(
+                size - pos, DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+            AssertInfo(
+                cursor->Next(length, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == start + pos && batch.size > 0 &&
+                    batch.size <= length,
+                "Incomplete scan of shredding column {} at {}",
+                path,
+                start + pos);
+            batch.validity.ApplyMask(selected.view(pos), batch.size);
+            func(batch.values.template data_as<T>(),
+                 valid.Subview(pos),
+                 batch.size,
+                 res + pos,
+                 valid_res + pos);
+        }
+    }
+
  private:
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t

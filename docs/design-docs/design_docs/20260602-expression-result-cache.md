@@ -604,6 +604,12 @@ Most offset-input/iterative branches bypass the sub-expression cache because
 they evaluate only the supplied candidates. `BinaryRangeExpr` has explicit
 full-bitmap-and-gather exceptions for JSON statistics.
 
+`JsonContainsExpr` and `LIKE` on a shredded JSON column read the cache first. On
+a miss behind other predicates they evaluate only the rows that are left and
+write no entry. The time this takes is subject to the latency and frequency
+rules above. A query that passes both computes and stores the full bitmap as
+well.
+
 #### Effective segment support by backend
 
 The backend capability and the execution paths currently exposed by a segment
