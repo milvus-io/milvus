@@ -46,7 +46,6 @@ type TaskQueue interface {
 	utChan() <-chan int
 	utEmpty() bool
 	utFull() bool
-	addUnissuedTask(t taskmodel.Task) (*list.Element, error)
 	FrontUnissuedTask() taskmodel.Task
 	PopUnissuedTask() taskmodel.Task
 	AddActiveTask(t taskmodel.Task)
@@ -233,16 +232,8 @@ func (queue *BaseTaskQueue) getTaskByReqID(reqID taskmodel.UniqueID) taskmodel.T
 }
 
 func (queue *BaseTaskQueue) Enqueue(t taskmodel.Task) error {
-	element, err := queue.enqueue(t)
-	if err != nil {
-		return err
-	}
-	if remover, ok := t.(interface{ SetOnContextDone(func()) }); ok {
-		remover.SetOnContextDone(func() {
-			queue.removeUnissuedTask(element)
-		})
-	}
-	return nil
+	_, err := queue.enqueue(t)
+	return err
 }
 
 func (queue *BaseTaskQueue) enqueue(t taskmodel.Task) (*list.Element, error) {
@@ -502,7 +493,7 @@ func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 	if t.IsSubTask() {
 		lane = queue.subTasks
 	}
-	err := lane.Enqueue(t)
+	element, err := lane.enqueue(t)
 	if err != nil {
 		if lane == queue.BaseTaskQueue && isDQLAdmissionTask(t) && IsAdmissionQueueFull(err) {
 			if rejected, ok := t.TraceCtx().Value(dqlAdmissionKey{}).(*atomic.Bool); ok {
@@ -511,6 +502,10 @@ func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 		}
 		return err
 	}
+
+	t.SetOnContextDone(func() {
+		lane.removeUnissuedTask(element)
+	})
 	return nil
 }
 
@@ -798,6 +793,11 @@ func (sched *TaskScheduler) queryLoop(queue *BaseTaskQueue) {
 			for t := queue.PopUnissuedTask(); t != nil; t = queue.PopUnissuedTask() {
 				task := t
 				pool.Submit(func() (struct{}, error) {
+					// Submit may wait for a worker after the task has left the queue.
+					if err := task.TraceCtx().Err(); err != nil {
+						task.Notify(err)
+						return struct{}{}, nil
+					}
 					sched.processTask(task, queue)
 					return struct{}{}, nil
 				})
