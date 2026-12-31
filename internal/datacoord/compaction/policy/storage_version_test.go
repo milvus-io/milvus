@@ -19,6 +19,7 @@ package policy
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -442,6 +443,28 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		s.True(strings.Contains(logs.String(), substr), logs.String())
 	}
 
+	for _, tc := range []struct {
+		formats []string
+		binlogs []*datapb.FieldBinlog
+		match   bool
+	}{
+		{[]string{"vortex"}, nil, true},
+		{[]string{"parquet"}, nil, false},
+		{[]string{"parquet", "vortex"}, nil, false},
+		{[]string{""}, nil, false},
+		{[]string{"parquet", "vortex"}, []*datapb.FieldBinlog{{Format: "vortex"}}, false},
+		{[]string{"vortex"}, []*datapb.FieldBinlog{{Format: "parquet"}}, false},
+		{[]string{"vortex"}, []*datapb.FieldBinlog{{Format: "vortex"}}, true},
+	} {
+		segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			StorageVersion: storage.StorageV3,
+			Stats:          &datapb.Statistics{Formats: tc.formats},
+			Binlogs:        tc.binlogs,
+		}}
+		s.Equal(tc.match, segmentColumnGroupFormatsAllEqual(segment, "vortex"), "formats=%v binlogs=%v", tc.formats, tc.binlogs)
+	}
+	s.NotContains(logs.String(), "unexpected empty binlogs")
+
 	s.True(segmentColumnGroupFormatsAllEqual(
 		newStorageVersionPolicyTestSegment(collID, 101, storage.StorageV3, "vortex"),
 		"vortex",
@@ -489,6 +512,29 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		},
 		"vortex",
 	))
+}
+
+func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsConcurrentReads() {
+	recovered := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		StorageVersion: storage.StorageV3,
+		Stats:          &datapb.Statistics{Formats: []string{"vortex"}},
+	}}
+	legacy := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		StorageVersion: storage.StorageV3,
+		Binlogs:        []*datapb.FieldBinlog{{Format: "vortex"}},
+	}}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			if !segmentColumnGroupFormatsAllEqual(recovered, "vortex") || !segmentColumnGroupFormatsAllEqual(legacy, "vortex") {
+				s.T().Error("expected both V3 segments to match")
+			}
+		})
+	}
+	wg.Wait()
+	s.Nil(legacy.GetStats())
+	s.Empty(recovered.GetBinlogs())
+	s.Equal([]string{"vortex"}, recovered.GetStats().GetFormats())
 }
 
 func (s *StorageVersionUpgradePolicySuite) TestTriggerWithCompactingSegment() {

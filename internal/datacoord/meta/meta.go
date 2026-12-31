@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -3303,6 +3304,31 @@ func (m *Meta) CompleteSortCompactionMutation(
 	return []*SegmentInfo{segment}, metricMutation, nil
 }
 
+// synthesizeColumnGroupBinlogs restores pathless group descriptors for a
+// recovered V3 segment. The merge owns and may filter the child field IDs.
+func synthesizeColumnGroupBinlogs(segment *datapb.SegmentInfo) []*datapb.FieldBinlog {
+	if segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" {
+		return nil
+	}
+	groups := segment.GetStats().GetLoadResource().GetColumnGroups()
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]*datapb.FieldBinlog, 0, len(groups))
+	for _, group := range groups {
+		out = append(out, &datapb.FieldBinlog{
+			FieldID:     group.GetGroupId(),
+			ChildFields: slices.Clone(group.GetFieldIds()),
+			Binlogs: []*datapb.Binlog{{
+				EntriesNum: segment.GetNumOfRows(),
+				MemorySize: group.GetMemorySize(),
+				LogSize:    group.GetMemorySize(),
+			}},
+		})
+	}
+	return out
+}
+
 func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	t *datapb.CompactionTask,
 	result *datapb.CompactionPlanResult,
@@ -3412,7 +3438,11 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	// replayed result cannot double-count.
 	var droppedBinlogFieldIDs []int64
 	if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
-		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(cloned.GetBinlogs(),
+		existingGroups := cloned.GetBinlogs()
+		if len(existingGroups) == 0 {
+			existingGroups = synthesizeColumnGroupBinlogs(cloned.SegmentInfo)
+		}
+		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(existingGroups,
 			lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 	}
 

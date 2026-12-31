@@ -39,11 +39,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -527,6 +529,61 @@ func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 				suite.Equal(incomingMode, req.GetStorageConfig().GetTalonMode())
 				suite.Equal(tc.mask, req.GetStorageConfig().GetTalonEnabledStages())
 			}
+		})
+	}
+}
+
+func (suite *IndexBuildTaskSuite) TestArrayOfVectorDiskANNBudgets() {
+	defer mockey.Mock(paramtable.Get).Return(suite.newIndexBuildParams()).Build().UnPatch()
+	var pq, cache string
+	defer mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			pq = indexparams.GetIndexParams(info.GetIndexParams(), indexparams.PQCodeBudgetKey)
+			cache = indexparams.GetIndexParams(info.GetIndexParams(), indexparams.SearchCacheBudgetKey)
+			return &emptyIndex{}, nil
+		}).Build().UnPatch()
+
+	const fieldID = 102
+	logs := []*datapb.FieldBinlog{{
+		FieldID: fieldID,
+		Binlogs: []*datapb.Binlog{{MemorySize: 128 << 20}, {MemorySize: 64 << 20}},
+	}}
+	for _, tc := range []struct {
+		name              string
+		logs              []*datapb.FieldBinlog
+		basis, fieldSize  int64
+		wantPQ, wantCache string
+	}{
+		{"read basis", nil, 256 << 20, 1 << 30, "0.031250", "0.025000"},
+		{"field size", nil, 0, 512 << 20, "0.062500", "0.050000"},
+		{"negative basis", nil, -1, 512 << 20, "0.062500", "0.050000"},
+		{"insert logs first", logs, 256 << 20, 1 << 30, "0.023438", "0.018750"},
+		{"zero sizes", nil, 0, 0, "0.000000", "0.000000"},
+		{"negative sizes", nil, -1, -1, "0.000000", "0.000000"},
+	} {
+		suite.Run(tc.name, func() {
+			pq, cache = "", ""
+			task := &indexBuildTask{
+				req: &workerpb.CreateJobRequest{
+					Field: &schemapb.FieldSchema{
+						FieldID: fieldID, DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
+					},
+					StorageVersion: storage.StorageV3,
+					Manifest:       `{"ver":1,"base_path":"segment"}`,
+					InsertLogs:     tc.logs,
+					ReadBasisBytes: tc.basis,
+					FieldSize:      tc.fieldSize,
+				},
+				newIndexParams: map[string]string{
+					common.IndexTypeKey:                   "DISKANN",
+					indexparams.PQCodeBudgetRatioKey:      "0.125",
+					indexparams.NumBuildThreadRatioKey:    "1",
+					indexparams.SearchCacheBudgetRatioKey: "0.1",
+				},
+			}
+			suite.Require().NoError(task.createBuilder(context.Background()))
+			suite.Equal(tc.wantPQ, pq)
+			suite.Equal(tc.wantCache, cache)
 		})
 	}
 }

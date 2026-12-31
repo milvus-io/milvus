@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -569,12 +571,20 @@ func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, s
 	if err == nil {
 		return vectorArrayElementCountEstimate{vectorCount: count}, nil
 	}
+	manifestBacked := errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != ""
+	if manifestBacked {
+		// A recovered segment can retain an exact count (including zero)
+		// even for fields without element nullability.
+		if cnt, ok := segment.GetStats().GetValidElementCounts()[field.GetFieldID()]; ok && cnt >= 0 {
+			return vectorArrayElementCountEstimate{vectorCount: cnt}, nil
+		}
+	}
 	if isMissingVectorArrayFieldOnStaleSchema(err, segment, schema, field) {
 		// An added sub-field has no binlog in an older segment even when its
 		// parent struct is non-nullable. It contributes zero indexed vectors.
 		return vectorArrayElementCountEstimate{emptyOnStaleSchema: true}, nil
 	}
-	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != "" {
+	if manifestBacked {
 		// A recovered StorageV3 segment reloads with empty in-memory binlog arrays
 		// (per-field KVs are not persisted), so the element count is unknowable
 		// here — but the manifest is authoritative and the worker build reads it.
@@ -636,6 +646,10 @@ func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentIn
 	if typeutil.IsExternalCollection(schema) {
 		return false
 	}
+	// An unrelated schema bump must not hide an existing field after V3 recovery.
+	if segmentHasPersistedFieldMetadata(segment, field.GetFieldID()) {
+		return false
+	}
 	for _, structField := range schema.GetStructArrayFields() {
 		for _, subField := range structField.GetFields() {
 			if subField.GetFieldID() == field.GetFieldID() {
@@ -649,6 +663,23 @@ func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentIn
 		}
 	}
 	return field.GetNullable()
+}
+
+func segmentHasPersistedFieldMetadata(segment *datapb.SegmentInfo, fieldID int64) bool {
+	stats := segment.GetStats()
+	if _, ok := stats.GetNullCounts()[fieldID]; ok {
+		return true
+	}
+	if _, ok := stats.GetValidElementCounts()[fieldID]; ok {
+		return true
+	}
+	for _, group := range stats.GetLoadResource().GetColumnGroups() {
+		ids := group.GetFieldIds()
+		if slices.Contains(ids, fieldID) || (len(ids) == 0 && group.GetGroupId() == fieldID) {
+			return true
+		}
+	}
+	return false
 }
 
 func fieldBinlogContainsField(fieldBinlog *datapb.FieldBinlog, fieldID int64) bool {
@@ -779,6 +810,27 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
+	insertLogs := segment.GetBinlogs()
+	if len(insertLogs) == 0 && field.GetDataType() == schemapb.DataType_ArrayOfVector &&
+		segment.GetStorageVersion() == storage.StorageV3 && segment.GetManifestPath() != "" {
+		// Older DataNodes size ArrayOfVector DISKANN budgets solely from
+		// InsertLogs. Only send a size hint when the manifest supplies the data.
+		base, version, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
+		if err != nil {
+			log.Warn(ctx, "failed to check committed manifest for array of vector insert logs", mlog.Err(err))
+		} else if base != "" && version > packed.ManifestEarliest {
+			syntheticSize := readBasis
+			if syntheticSize <= 0 {
+				syntheticSize = fieldSize
+			}
+			if syntheticSize > 0 {
+				insertLogs = []*datapb.FieldBinlog{{
+					FieldID: fieldID,
+					Binlogs: []*datapb.Binlog{{MemorySize: syntheticSize}},
+				}}
+			}
+		}
+	}
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -806,7 +858,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		StorageVersion:            segment.GetStorageVersion(),
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
-		InsertLogs:                segment.GetBinlogs(),
+		InsertLogs:                insertLogs,
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),

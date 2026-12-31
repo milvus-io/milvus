@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -762,6 +764,50 @@ func (s *indexTaskSuite) TestEstimateVectorArrayElementCountForIndexBuild_Manife
 	s.False(estimate.emptyOnStaleSchema)
 }
 
+func (s *indexTaskSuite) TestVectorArrayStaleSchemaWithPersistedMetadata() {
+	child := &schemapb.FieldSchema{
+		FieldID: s.fieldID, Name: "events[embedding]", DataType: schemapb.DataType_ArrayOfVector,
+		ElementType: schemapb.DataType_FloatVector, ElementNullable: true,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+	}
+	schema := &schemapb.CollectionSchema{
+		Version: 2,
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			Name: "events", Fields: []*schemapb.FieldSchema{child},
+		}},
+	}
+	withGroup := func(id int64, fields ...int64) *datapb.Statistics {
+		return &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: id, FieldIds: fields}},
+		}}
+	}
+	existing := vectorArrayElementCountEstimate{manifestBacked: true}
+	added := vectorArrayElementCountEstimate{emptyOnStaleSchema: true}
+	for _, tc := range []struct {
+		name  string
+		stats *datapb.Statistics
+		want  vectorArrayElementCountEstimate
+	}{
+		{"zero nulls", &datapb.Statistics{NullCounts: map[int64]int64{s.fieldID: 0}}, existing},
+		{"unknown count", &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: -1}}, existing},
+		{"zero elements", &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 0}}, vectorArrayElementCountEstimate{}},
+		{"group member", withGroup(10, 11, s.fieldID), existing},
+		{"implicit single field", withGroup(s.fieldID), existing},
+		{"group id collision", withGroup(s.fieldID, 11), added},
+		{"new child", nil, added},
+	} {
+		s.Run(tc.name, func() {
+			segment := &datapb.SegmentInfo{
+				StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("segment", 1),
+				SchemaVersion: 1, Stats: tc.stats,
+			}
+			got, err := estimateVectorArrayElementCountForIndexBuild(segment, schema, child)
+			s.Require().NoError(err)
+			s.Equal(tc.want, got)
+		})
+	}
+}
+
 func (s *indexTaskSuite) TestFieldSchemaForIndexBuildFollowsStructNullability() {
 	for _, parentNullable := range []bool{false, true} {
 		child := &schemapb.FieldSchema{
@@ -970,6 +1016,55 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 	s.True(req.GetField().GetNullable())
 	s.False(childField.GetNullable())
 	s.NotSame(childField, req.GetField())
+}
+
+func (s *indexTaskSuite) TestPrepareJobRequestRecoveredVectorArray() {
+	mt := &meta.Meta{Collections: typeutil.NewConcurrentMap[int64, *meta.CollectionInfo]()}
+	field := &schemapb.FieldSchema{
+		FieldID: s.fieldID, DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+	}
+	mt.Collections.Insert(s.collID, &meta.CollectionInfo{
+		ID: s.collID, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}},
+	})
+	job := &model.SegmentIndex{CollectionID: s.collID, IndexID: s.indexID, NumRows: 100}
+	it := newIndexBuildTask(job, 1, mt, s.im, meta.NewMockHandlerWithMeta(mt), storage.NewLocalChunkManager(), NewIndexEngineVersionManager())
+	params := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}
+	committed := packed.MarshalManifestPath("segment", 1)
+	for _, tc := range []struct {
+		name, manifest                 string
+		fieldSize, readBasis, wantSize int64
+	}{
+		{"read basis first", committed, 4096, 1024, 1024},
+		{"field size fallback", committed, 4096, 0, 4096},
+		{"no positive size", committed, 0, -1, 0},
+		{"uncommitted", packed.MarshalManifestPath("segment", packed.ManifestEarliest), 4096, 1024, 0},
+		{"empty base", packed.MarshalManifestPath("", 1), 4096, 1024, 0},
+		{"malformed", "invalid", 4096, 1024, 0},
+	} {
+		s.Run(tc.name, func() {
+			defer mockey.Mock(taskresource.IndexFieldSizes).Return(tc.fieldSize, tc.readBasis).Build().UnPatch()
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+				ID: s.segID, CollectionID: s.collID, StorageVersion: storage.StorageV3,
+				ManifestPath: tc.manifest, NumOfRows: job.NumRows,
+			}}
+			req, err := it.prepareJobRequest(context.Background(), segment, job, params, "DISKANN")
+			s.Require().NoError(err)
+			s.Empty(segment.GetBinlogs())
+			s.Empty(req.GetDataIds())
+			s.Equal(tc.manifest, req.GetManifest())
+			s.Equal(tc.readBasis, req.GetReadBasisBytes())
+			s.Equal(tc.fieldSize, req.GetFieldSize())
+			if tc.wantSize == 0 {
+				s.Empty(req.GetInsertLogs())
+				return
+			}
+			s.Require().Len(req.GetInsertLogs(), 1)
+			log := req.GetInsertLogs()[0]
+			s.Equal(s.fieldID, log.GetFieldID())
+			s.Equal([]*datapb.Binlog{{MemorySize: tc.wantSize}}, log.GetBinlogs())
+		})
+	}
 }
 
 func (s *indexTaskSuite) TestQueryTaskOnWorker() {
@@ -1441,6 +1536,17 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 			stats: &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 10}},
 		},
 		{
+			name:          "recovered non element-nullable field below threshold",
+			binlogVectors: -1, manifest: true,
+			stats: &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 10}},
+		},
+		{
+			name:          "recovered non element-nullable field above threshold",
+			binlogVectors: -1, manifest: true,
+			stats:             &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 4096}},
+			expectCreateIndex: true,
+		},
+		{
 			name:            "non element-nullable field keeps the estimate",
 			elementNullable: false, binlogVectors: 4096,
 			stats:             &datapb.Statistics{ValidElementCounts: map[int64]int64{s.fieldID: 10}},
@@ -1473,7 +1579,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 			}
 			if tc.manifest {
 				info.StorageVersion = storage.StorageV3
-				info.ManifestPath = "files/manifest/1/1"
+				info.ManifestPath = packed.MarshalManifestPath("segment", 1)
 			}
 			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
 			mt := &meta.Meta{
