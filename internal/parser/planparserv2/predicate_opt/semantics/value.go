@@ -329,6 +329,9 @@ func ValueFromGenericValue(typ *Type, source *planpb.GenericValue) *Value {
 	}
 }
 
+// HasGenericValue reports whether a native payload exists, not whether its strings are valid UTF-8.
+func (v *Value) HasGenericValue() bool { return v.value != nil }
+
 // GetGenericValue returns the borrowed native payload, without wrapper-only Type declarations.
 // The returned message and its descendants must not be mutated.
 // Requires native content; callers ensure UTF-8 and consumer compatibility before serialization.

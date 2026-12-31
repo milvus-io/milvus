@@ -116,7 +116,7 @@ func TestNullBooleanExport(t *testing.T) {
 	}
 }
 
-// Verify composite constants remain leaves and unsupported content is refused before native export.
+// Verify composite constants remain leaves and missing native payloads cannot be exported.
 func TestLiteralEncoding(t *testing.T) {
 	arrayType := semantics.NewArrayType(semantics.Int64TypeNullable, false)
 	array := semantics.NewArray(arrayType, []*semantics.Value{semantics.NewInteger(semantics.Int64TypeNullable, 1)})
@@ -129,11 +129,19 @@ func TestLiteralEncoding(t *testing.T) {
 		semantics.NewNull(semantics.Int64TypeNullable),
 		semantics.NewStruct(semantics.NewStructType(nil, false), nil),
 		semantics.NewArray(arrayType, []*semantics.Value{semantics.NewNull(semantics.Int64TypeNullable)}),
-		semantics.NewVarChar(semantics.NewVarCharType(nil, false), string([]byte{0xff})),
 	} {
 		require.False(t, LiteralEncodable(value))
 		if assertions.Enabled {
 			require.Panics(t, func() { NewLiteralExpression(value) })
+		} else {
+			exported, err := NewLiteralExpression(value).ToExpr()
+			require.Nil(t, exported)
+			require.Error(t, err)
 		}
+	}
+	invalid := semantics.NewVarChar(semantics.NewVarCharType(nil, false), "\xff")
+	require.False(t, LiteralEncodable(invalid))
+	if assertions.Enabled {
+		require.Panics(t, func() { NewLiteralExpression(invalid) })
 	}
 }

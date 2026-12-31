@@ -24,8 +24,7 @@ type LiteralExpression struct {
 
 var _ Expression = (*LiteralExpression)(nil)
 
-// Shares a constructed Value without building its native carrier; encoding is produced on export.
-// NULL, structs, composites containing either, and invalid UTF-8 strings have no supported encoding here.
+// NewLiteralExpression shares an immutable Value. Callers must ensure LiteralEncodable(value).
 func NewLiteralExpression(value *semantics.Value) *LiteralExpression {
 	return newLiteralExpression(value, "")
 }
@@ -112,7 +111,9 @@ func (e *LiteralExpression) String() string {
 
 // Encodes Boolean constants as predicates and borrows native values for other literals.
 func (e *LiteralExpression) ToExpr() (*planpb.Expr, error) {
-	if !LiteralEncodable(e.value) {
+	// Encodability is asserted at construction. Reject missing payloads in constant
+	// time so a NULL Boolean cannot be exported as false in release builds.
+	if !e.value.HasGenericValue() {
 		return nil, unsupportedLiteral("literal has no supported native encoding")
 	}
 	if e.typ.Kind() == schemapb.DataType_Bool {
