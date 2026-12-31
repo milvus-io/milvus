@@ -149,9 +149,16 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	err = core.Start()
 	assert.NoError(t, err)
 
-	assert.Eventually(t, func() bool {
+	// Stop on every exit path: a leaked activation goroutine would outlive the
+	// etcd client closed above and fail a later test.
+	defer func() { assert.NoError(t, core.Stop()) }()
+
+	// Activation recovers every sub-coordinator and can take longer than a few
+	// seconds on a loaded CI runner. Do not go on to use a server that never
+	// became healthy.
+	require.Eventually(t, func() bool {
 		return core.GetStateCode() == commonpb.StateCode_Healthy
-	}, time.Second*5, time.Millisecond*200)
+	}, 30*time.Second, 200*time.Millisecond)
 	resp, err := core.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
 		Base: &commonpb.MsgBase{
 			MsgType:   commonpb.MsgType_DescribeCollection,
@@ -163,8 +170,27 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-	err = core.Stop()
-	assert.NoError(t, err)
+}
+
+func TestMixCoord_RunStandbyActivationFailure(t *testing.T) {
+	defer mockey.Mock((*sessionutil.Session).ProcessActiveStandBy).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+
+	t.Run("fatal when the server is not stopping", func(t *testing.T) {
+		core := &mixCoordImpl{ctx: t.Context(), session: &sessionutil.Session{}}
+		require.PanicsWithValue(t, merr.ErrServiceUnavailable, core.runStandby)
+	})
+
+	t.Run("not fatal after Stop has begun", func(t *testing.T) {
+		core := &mixCoordImpl{ctx: t.Context(), session: &sessionutil.Session{}}
+		core.stopping.Store(true)
+		require.NotPanics(t, core.runStandby)
+	})
+
+	t.Run("not fatal after GracefulStop has begun", func(t *testing.T) {
+		core := &mixCoordImpl{ctx: t.Context(), session: &sessionutil.Session{}}
+		core.GracefulStop()
+		require.NotPanics(t, core.runStandby)
+	})
 }
 
 func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {

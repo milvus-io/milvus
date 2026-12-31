@@ -75,6 +75,9 @@ type mixCoordImpl struct {
 	// replica only; see startTiKVGCWorker.
 	stopTiKVGC func()
 	stateCode  atomic.Int32
+	// stopping is set as soon as Stop or GracefulStop begins. An activation
+	// that fails after that point is a shutdown, not a startup failure.
+	stopping atomic.Bool
 
 	// onActive holds callbacks to run once this replica becomes ACTIVE -
 	// after initInternal has built the sub-coordinators and the state moved
@@ -138,22 +141,29 @@ func (s *mixCoordImpl) Register() error {
 	if err := s.session.Register(); err != nil {
 		return err
 	}
-	afterRegister := func() {
-		metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
-		mlog.Info(s.ctx, "MixCoord Register Finished")
-	}
-	go func() {
-		if err := s.session.ProcessActiveStandBy(s.activateFunc); err != nil {
-			if s.ctx.Err() == context.Canceled {
-				mlog.Info(s.ctx, "standby process canceled due to server shutdown")
-				return
-			}
-			mlog.Error(s.ctx, "failed to activate standby server", mlog.Err(err))
-			panic(err)
-		}
-		afterRegister()
-	}()
+	go s.runStandby()
 	return nil
+}
+
+// runStandby waits for the ACTIVE lease and activates this replica.
+func (s *mixCoordImpl) runStandby() {
+	if err := s.session.ProcessActiveStandBy(s.activateFunc); err != nil {
+		if s.ctx.Err() == context.Canceled {
+			mlog.Info(s.ctx, "standby process canceled due to server shutdown")
+			return
+		}
+		// Stop tears the sub-coordinators down while an activation may still
+		// be running, so the activation can fail with a shutdown error before
+		// s.ctx is canceled. That is not a startup failure.
+		if s.stopping.Load() {
+			mlog.Warn(s.ctx, "standby activation aborted by server shutdown", mlog.Err(err))
+			return
+		}
+		mlog.Error(s.ctx, "failed to activate standby server", mlog.Err(err))
+		panic(err)
+	}
+	metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
+	mlog.Info(s.ctx, "MixCoord Register Finished")
 }
 
 func (s *mixCoordImpl) Init() error {
@@ -497,6 +507,7 @@ func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 }
 
 func (s *mixCoordImpl) Stop() error {
+	s.stopping.Store(true)
 	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	mlog.Info(s.ctx, "graceful stop")
 	// Deferred, not done first: /management/* is how an operator drives a
@@ -611,6 +622,7 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 }
 
 func (s *mixCoordImpl) GracefulStop() {
+	s.stopping.Store(true)
 	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	if s.streamingCoord != nil {
 		s.streamingCoord.Stop()
