@@ -72,10 +72,14 @@ class LoonFFIPropertiesSingleton {
     // immutable snapshot from a 128-entry LRU; unchanged settings reuse the base.
     // Base-config updates invalidate the cache; existing readers retain their
     // snapshots. Copy before injecting caller-specific values.
-    // LoadOpen selects the open-only file policy; Manifest selects Talon for the
-    // whole manifest. The stage mask is consumed here, not by storage.
+    // LoadOpen selects the open-only file policy. Manifest and Take allow
+    // content reads. The stage mask is consumed here, not by storage.
     std::shared_ptr<const milvus_storage::api::Properties>
     GetProperties(const PropertiesOptions& options) const;
+
+    // Null means take() can reuse the load reader and its metadata cache.
+    std::shared_ptr<const milvus_storage::api::Properties>
+    GetTakeReaderProperties() const;
 
     void
     SetS3CrtQueueSizes(uint32_t crt_queue_sizes);

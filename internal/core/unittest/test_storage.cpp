@@ -1057,6 +1057,10 @@ TEST(StorageTalonConfig, StageMaskTestsRequestedBits) {
     // The mask produced by the Go "manifest" config must select this stage.
     EXPECT_TRUE(TalonStageEnabled(2, kTalonStageManifest));
     EXPECT_FALSE(TalonStageEnabled(1, kTalonStageManifest));
+    EXPECT_TRUE(TalonStageEnabled(4, kTalonStageTake));
+    EXPECT_FALSE(TalonStageEnabled(3, kTalonStageTake));
+    EXPECT_FALSE(TalonStageEnabled(4, kTalonStageLoadOpen));
+    EXPECT_FALSE(TalonStageEnabled(4, kTalonStageManifest));
     EXPECT_TRUE(TalonStageEnabled(kTalonStagesAll, kTalonStageLoadOpen));
     EXPECT_TRUE(TalonStageEnabled(kTalonStageLoadOpen, kTalonStageLoadOpen));
     EXPECT_FALSE(TalonStageEnabled(1U << 1, kTalonStageLoadOpen));
@@ -1074,8 +1078,13 @@ TEST(StorageTalonConfig, OrdinaryFilesystemUsesConfiguredStages) {
     // A non-AWS provider disables AWS instance metadata during client construction.
     config.cloud_provider = "aliyun";
     config.talon_coordinator = "127.0.0.1:7000";
-    for (const uint32_t stages :
-         {uint32_t{0}, uint32_t{1}, uint32_t{2}, uint32_t{3}, UINT32_MAX}) {
+    for (const uint32_t stages : {uint32_t{0},
+                                  uint32_t{1},
+                                  uint32_t{2},
+                                  uint32_t{3},
+                                  uint32_t{4},
+                                  uint32_t{7},
+                                  UINT32_MAX}) {
         for (const uint32_t mode : {0, 1, 2}) {
             config.talon_mode = mode;
             config.talon_enabled_stages = stages;
@@ -1101,20 +1110,29 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
         bool ordinary;
         bool load_open;
         bool manifest;
+        bool take;
     };
-    const StageCase cases[] = {{0, true, true, true},
-                               {1, false, true, false},
-                               {2, false, false, true},
-                               {3, false, true, true},
-                               {4, false, false, false},
-                               {UINT32_MAX, true, true, true}};
+    const StageCase cases[] = {{0, true, true, true, true},
+                               {1, false, true, false, false},
+                               {2, false, false, true, false},
+                               {3, false, true, true, false},
+                               {4, false, false, false, true},
+                               {5, false, true, false, true},
+                               {6, false, false, true, true},
+                               {7, false, true, true, true},
+                               {8, false, false, false, false},
+                               {UINT32_MAX, true, true, true, true}};
     struct RequestCase {
         uint32_t stage;
         bool load_open;
         bool manifest;
+        bool take;
     };
-    const RequestCase requests[] = {
-        {0, false, false}, {1, true, false}, {2, false, true}, {3, true, true}};
+    const RequestCase requests[] = {{0, false, false, false},
+                                    {1, true, false, false},
+                                    {2, false, true, false},
+                                    {3, true, true, false},
+                                    {4, false, false, true}};
     for (const auto& request : requests) {
         for (const auto* storage_type : {"local", "remote"}) {
             for (const auto& stage : cases) {
@@ -1149,9 +1167,18 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
                                 .get());
                         const bool is_local =
                             std::string_view(storage_type) == "local";
+                        if (request.take) {
+                            // load_open alone must not create a second reader.
+                            const bool separate =
+                                stage.take && !stage.ordinary && mode != 0 &&
+                                (!is_local || external);
+                            EXPECT_EQ(singleton.GetTakeReaderProperties(),
+                                      separate ? properties : nullptr);
+                        }
                         const bool selected =
                             (request.load_open && stage.load_open) ||
-                            (request.manifest && stage.manifest);
+                            (request.manifest && stage.manifest) ||
+                            (request.take && stage.take);
                         const uint32_t reader_mode =
                             stage.ordinary || selected ? mode : 0;
                         const bool open_only = request.load_open &&

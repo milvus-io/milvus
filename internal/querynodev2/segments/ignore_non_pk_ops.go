@@ -239,11 +239,13 @@ func NewFetchFieldsDataOperator(
 			return nil, err
 		}
 
-		// Find a non-empty result to initialize FieldsData layout
+		// Each segment reports the cost of its entire offset batch, even
+		// when multiple selected rows refer to the same segment.
 		for _, r := range segmentResults {
-			if r != nil && len(r.GetFieldsData()) != 0 {
+			ret.ScannedRemoteBytes += r.GetScannedRemoteBytes()
+			ret.ScannedTotalBytes += r.GetScannedTotalBytes()
+			if ret.FieldsData == nil && len(r.GetFieldsData()) != 0 {
 				ret.FieldsData = typeutil.PrepareResultFieldData(r.GetFieldsData(), int64(len(merged.Selections)))
-				break
 			}
 		}
 

@@ -18,6 +18,7 @@ import (
 
 	client "github.com/milvus-io/milvus/client/v3/milvusclient"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/tests/go_client/base"
 	"github.com/milvus-io/milvus/tests/go_client/common"
 )
@@ -218,52 +219,109 @@ func managementBaseURL() string {
 func AlterServerConfig(key, value string) (string, error) {
 	// Get current value first
 	prev, _ := GetServerConfig(key)
-
-	body, _ := json.Marshal(map[string]string{"key": key, "value": value})
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Post(managementBaseURL()+"/management/config/alter",
-		"application/json", bytes.NewReader(body))
-	if err != nil {
-		return "", fmt.Errorf("management API unreachable: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("alter config failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	if err := writeServerConfig(key, &value); err != nil {
+		return "", err
 	}
 	mlog.Info(context.TODO(), "AlterServerConfig", mlog.String("key", key), mlog.String("value", value), mlog.String("prev", prev))
 	return prev, nil
 }
 
+// OverrideServerConfig restores the original etcd override when the test ends.
+// A nil value deletes the override so file and environment changes remain visible.
+func OverrideServerConfig(t *testing.T, key, value string) error {
+	t.Helper()
+	prev, err := readServerConfig(key)
+	if err != nil {
+		return err
+	}
+	var restore *string
+	switch {
+	case prev.Error == "key not found", prev.Error == key+": key not found":
+		// Registered key without a configured value.
+	case prev.Error != "":
+		return merr.WrapErrServiceInternalMsg("get config %q failed: %s", key, prev.Error)
+	case prev.Source == "EtcdSource":
+		restore = &prev.Value
+	case prev.Source == "FileSource", prev.Source == "EnvironmentSource":
+		// No etcd override to restore.
+	default:
+		return merr.WrapErrServiceInternalMsg("unknown config source %q for %q", prev.Source, key)
+	}
+	// The server can commit the write and then fail to refresh its local view.
+	// Register cleanup before the POST so that case also restores the key.
+	t.Cleanup(func() {
+		if err := writeServerConfig(key, restore); err != nil {
+			t.Errorf("restore server config %q: %v", key, err)
+		}
+	})
+	return writeServerConfig(key, &value)
+}
+
+func writeServerConfig(key string, value *string) error {
+	body, err := json.Marshal(struct {
+		Key   string  `json:"key"`
+		Value *string `json:"value,omitempty"`
+	}{key, value})
+	if err != nil {
+		return err
+	}
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Post(managementBaseURL()+"/management/config/alter",
+		"application/json", bytes.NewReader(body))
+	if err != nil {
+		return merr.Wrap(err, "management API unreachable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return merr.WrapErrServiceInternalMsg("alter config failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
 // GetServerConfig reads a config value from the management API.
 func GetServerConfig(key string) (string, error) {
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Get(managementBaseURL() + "/management/config/get?keys=" + url.QueryEscape(key))
+	config, err := readServerConfig(key)
 	if err != nil {
 		return "", err
 	}
+	if config.Error != "" {
+		return "", merr.WrapErrServiceInternalMsg("get config %q failed: %s", key, config.Error)
+	}
+	return config.Value, nil
+}
+
+type serverConfig struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Source string `json:"source"`
+	Error  string `json:"error"`
+}
+
+func readServerConfig(key string) (serverConfig, error) {
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Get(managementBaseURL() + "/management/config/get?keys=" + url.QueryEscape(key))
+	if err != nil {
+		return serverConfig{}, err
+	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return serverConfig{}, err
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("get config failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+		return serverConfig{}, merr.WrapErrServiceInternalMsg("get config failed (HTTP %d): %s", resp.StatusCode, string(respBody))
 	}
 	var result struct {
-		Configs []struct {
-			Key   string `json:"key"`
-			Value string `json:"value"`
-			Error string `json:"error"`
-		} `json:"configs"`
+		Configs []serverConfig `json:"configs"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return "", fmt.Errorf("decode config response: %w", err)
+		return serverConfig{}, merr.Wrap(err, "decode config response")
 	}
-	if len(result.Configs) == 0 {
-		return "", fmt.Errorf("config %q not found", key)
+	if len(result.Configs) != 1 || result.Configs[0].Key != key {
+		return serverConfig{}, merr.WrapErrServiceInternalMsg("config %q not found", key)
 	}
-	if result.Configs[0].Error != "" {
-		return "", fmt.Errorf("get config %q failed: %s", key, result.Configs[0].Error)
-	}
-	return result.Configs[0].Value, nil
+	return result.Configs[0], nil
 }
 
 func RunTests(m *testing.M) int {

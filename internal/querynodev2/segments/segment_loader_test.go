@@ -72,6 +72,8 @@ func TestCreateStorageConfigTalonStages(t *testing.T) {
 		{name: "small_reads", mode: "2", stages: "all", want: 2, mask: ^uint32(0)},
 		{name: "load_open_only", mode: "1", stages: "load_open", want: 1, mask: 1},
 		{name: "load_open_small_reads", mode: "2", stages: "load_open", want: 2, mask: 1},
+		{name: "take_only", mode: "1", stages: "take", want: 1, mask: 4},
+		{name: "take_and_metadata", mode: "2", stages: "load_open,manifest,take", want: 2, mask: 7},
 		{name: "disabled", mode: "0", stages: "all", want: 0, mask: ^uint32(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2739,11 +2741,14 @@ func TestSegmentLoaderPrepareLoadsWhenSegmentIsNotActive(t *testing.T) {
 
 func TestConfigureUseTakeForOutput(t *testing.T) {
 	paramtable.Init()
-	internalKey := paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.Key
+	scalarKey := paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutputScalar.Key
+	vectorKey := paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutputVector.Key
 	externalKey := paramtable.Get().QueryNodeCfg.ExternalCollectionUseTakeForOutput.Key
-	paramtable.Get().Reset(internalKey)
+	paramtable.Get().Reset(scalarKey)
+	paramtable.Get().Reset(vectorKey)
 	paramtable.Get().Reset(externalKey)
-	defer paramtable.Get().Reset(internalKey)
+	defer paramtable.Get().Reset(scalarKey)
+	defer paramtable.Get().Reset(vectorKey)
 	defer paramtable.Get().Reset(externalKey)
 
 	t.Run("nil load info", func(t *testing.T) {
@@ -2758,27 +2763,49 @@ func TestConfigureUseTakeForOutput(t *testing.T) {
 			Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64}},
 		})
 		assert.False(t, loadInfo.GetUseTakeForOutput())
+		assert.False(t, loadInfo.GetUseTakeForOutputVector())
 	})
 
-	t.Run("internal collection uses internal switch", func(t *testing.T) {
-		paramtable.Get().Save(internalKey, "true")
-		defer paramtable.Get().Reset(internalKey)
+	t.Run("internal scalar switch is independent of vectors", func(t *testing.T) {
+		paramtable.Get().Save(scalarKey, "true")
+		defer paramtable.Get().Reset(scalarKey)
 
 		loadInfo := &querypb.SegmentLoadInfo{}
 		configureUseTakeForOutput(loadInfo, &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64}},
 		})
 		assert.True(t, loadInfo.GetUseTakeForOutput())
+		assert.False(t, loadInfo.GetUseTakeForOutputVector())
+	})
+
+	t.Run("internal vector switch is independent of scalars", func(t *testing.T) {
+		paramtable.Get().Save(vectorKey, "true")
+		defer paramtable.Get().Reset(vectorKey)
+		info := &querypb.SegmentLoadInfo{}
+		schema := &schemapb.CollectionSchema{}
+		configureUseTakeForOutput(info, schema)
+		assert.False(t, info.GetUseTakeForOutput())
+		assert.True(t, info.GetUseTakeForOutputVector())
+
+		paramtable.Get().Save(scalarKey, "true")
+		defer paramtable.Get().Reset(scalarKey)
+		configureUseTakeForOutput(info, schema)
+		assert.True(t, info.GetUseTakeForOutput())
+		assert.True(t, info.GetUseTakeForOutputVector())
 	})
 
 	t.Run("external collection uses external switch", func(t *testing.T) {
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, ExternalField: "id"}},
+		}
+		loadInfo := &querypb.SegmentLoadInfo{UseTakeForOutputVector: true}
+		configureUseTakeForOutput(loadInfo, schema)
+		assert.True(t, loadInfo.GetUseTakeForOutput())
+		assert.False(t, loadInfo.GetUseTakeForOutputVector())
+
 		paramtable.Get().Save(externalKey, "false")
 		defer paramtable.Get().Reset(externalKey)
-
-		loadInfo := &querypb.SegmentLoadInfo{}
-		configureUseTakeForOutput(loadInfo, &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, ExternalField: "id"}},
-		})
+		configureUseTakeForOutput(loadInfo, schema)
 		assert.False(t, loadInfo.GetUseTakeForOutput())
 	})
 }

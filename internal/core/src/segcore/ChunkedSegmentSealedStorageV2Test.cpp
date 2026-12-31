@@ -2303,6 +2303,93 @@ TEST_P(TestLazyManifest, LazyManifestReopenInvalidatesExpressionCache) {
     }
 }
 
+TEST_P(TestLazyManifest, TakeTracksLocalManifestVectorBytes) {
+    auto& config = cachinglayer::TieredStorageConfig::GetInstance();
+    const auto previous = config.storage_usage_tracking_enabled();
+    config.SetStorageUsageTrackingEnabled(true);
+    auto restore = folly::makeGuard([&config, previous] {
+        config.SetStorageUsageTrackingEnabled(previous);
+    });
+    constexpr int64_t dim = 4;
+    auto vec = schema_->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+    const auto path = UniqueManifestTestPath("take_storage_usage");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(schema_,
+                                         1,
+                                         64,
+                                         dim,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema_));
+    auto info = MakeV3ManifestLoadInfo(data, 3194);
+    info.set_use_take_for_output_vector(true);
+    auto segment = CreateSegmentByLoadInfo(info, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    query::RetrievePlan plan(schema_);
+    plan.field_ids_ = {vec};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    const int64_t offsets[] = {7, 2, 7};
+    ASSERT_TRUE(sealed->TryTakeForRetrieve(
+        &plan, result, offsets, std::size(offsets), false, false));
+    ASSERT_EQ(result->fields_data_size(), 1);
+    EXPECT_EQ(result->fields_data(0).vectors().float_vector().data_size(),
+              3 * dim);
+    EXPECT_EQ(result->scanned_remote_bytes(), 0);
+    EXPECT_EQ(result->scanned_total_bytes(), 2 * dim * sizeof(float));
+}
+
+TEST_P(TestLazyManifest, TakeReaderFollowsManifestWithoutColumnReload) {
+    const auto path = UniqueManifestTestPath("take_reopen");
+    StorageV2TempDirGuard cleanup(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(schema_,
+                                         1,
+                                         64,
+                                         128,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema_));
+    auto info = MakeV3ManifestLoadInfo(data, 3193);
+    info.set_use_take_for_output_vector(true);
+    auto segment = CreateSegmentByLoadInfo(info, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    const auto old = sealed->TestGetPublishedStateSnapshot();
+    const auto old_reader = old->runtime->TakeReader();
+    ASSERT_NE(old_reader, nullptr);
+
+    OpContext ctx;
+    sealed->Reopen(&ctx, info);
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot()->runtime->TakeReader(),
+              old_reader);
+
+    // Supply a new revision with the same files. No column needs loading,
+    // but the reader must bind the new groups without mutating the old view.
+    auto txn = milvus_storage::api::transaction::Transaction::Open(
+                   GetDefaultArrowFileSystem(), data.BasePath(), data.Version())
+                   .ValueOrDie();
+    milvus_storage::api::Statistics stats;
+    stats.metadata = {{"revision", "2"}};
+    txn->UpdateStat("take_reopen", stats);
+    auto version = txn->Commit().ValueOrDie();
+    ASSERT_GT(version, data.Version());
+    info.set_manifest_path(fmt::format(
+        R"({{"base_path":"{}","ver":{}}})", data.BasePath(), version));
+    sealed->Reopen(&ctx, info);
+    const auto current = sealed->TestGetPublishedStateSnapshot();
+    const auto reader = current->runtime->TakeReader();
+    ASSERT_NE(reader, nullptr);
+    EXPECT_NE(reader, old_reader);
+    EXPECT_EQ(reader->get_column_groups(),
+              current->load_info->GetColumnGroups());
+    EXPECT_EQ(old_reader->get_column_groups(),
+              old->load_info->GetColumnGroups());
+    EXPECT_EQ(current->runtime->fields.at(fields.at("int64")),
+              old->runtime->fields.at(fields.at("int64")));
+}
+
 TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     LazyColumnGroupGuard lazy_group_guard(true);
     auto warmup_policies =

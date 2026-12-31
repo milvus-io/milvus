@@ -177,6 +177,20 @@ LoonFFIPropertiesSingleton::GetProperties(
     return properties;
 }
 
+std::shared_ptr<const milvus_storage::api::Properties>
+LoonFFIPropertiesSingleton::GetTakeReaderProperties() const {
+    // load_open changes only open-time reads. Data reads on the load
+    // reader already use the base policy, including for unrestricted Talon.
+    const PropertiesOptions take{.talon_stage = kTalonStageTake};
+    {
+        std::shared_lock lck(mutex_);
+        if (!PropertiesCache::Resolve(*properties_, talon_config_, take)) {
+            return nullptr;
+        }
+    }
+    return GetProperties(take);
+}
+
 void
 LoonFFIPropertiesSingleton::SetS3CrtQueueSizes(uint32_t crt_queue_sizes) {
     std::unique_lock cfg_lck(config_mutex_);

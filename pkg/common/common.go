@@ -353,6 +353,8 @@ const (
 	TalonStageLoadOpen uint32 = 1 << 0
 	// TalonStageManifest selects QueryNode segment-manifest reads during load.
 	TalonStageManifest uint32 = 1 << 1
+	// TalonStageTake selects QueryNode take() reads for output fields.
+	TalonStageTake uint32 = 1 << 2
 	// TalonStagesAll enables every Talon read stage.
 	TalonStagesAll uint32 = math.MaxUint32
 )
@@ -373,6 +375,8 @@ func ParseTalonEnabledStages(value string) (uint32, bool) {
 			mask |= TalonStageLoadOpen
 		case "manifest":
 			mask |= TalonStageManifest
+		case "take":
+			mask |= TalonStageTake
 		default:
 			return 0, false
 		}

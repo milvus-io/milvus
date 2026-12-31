@@ -340,6 +340,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>>>
             json_stats;
         std::shared_ptr<milvus_storage::api::Reader> reader;
+        // Only present when take() needs a different routing policy.
+        std::shared_ptr<milvus_storage::api::Reader> take_reader;
+        // External source fields use their own remote filesystem alias.
+        bool internal_storage_remote{false};
+
+        const std::shared_ptr<milvus_storage::api::Reader>&
+        TakeReader() const {
+            return take_reader ? take_reader : reader;
+        }
         std::shared_ptr<TimestampData> timestamps;
         std::shared_ptr<const TimestampIndex> timestamp_index;
         std::shared_ptr<CacheSlot<storagev2translator::TimestampIndexCell>>
@@ -536,7 +545,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         int64_t size,
         bool ignore_non_pk,
         bool fill_ids,
-        std::shared_ptr<const PublishedSegmentState> snapshot = nullptr,
+        SegmentReadSnapshotPtr read_snapshot = nullptr,
         milvus::OpContext* op_ctx = nullptr) const;
 
     // Result-fill reads through a request-pinned snapshot instead of
@@ -2211,6 +2220,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     SynthesizeExternalSystemFields(RuntimeResourceState* runtime);
 
     void
+    StageColumnGroupReaders(
+        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+        const SegmentLoadInfo& segment_load_info,
+        const SchemaPtr& schema_snapshot,
+        StagedStateCommitter& committer);
+
+    void
     LoadColumnGroups(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::vector<std::pair<int, std::vector<FieldId>>>& cg_field_ids,
@@ -2481,11 +2497,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     // Test-only: inject a mock Reader for unit testing take() paths.
     void
-    SetReaderForTesting(std::unique_ptr<milvus_storage::api::Reader> r) {
+    SetReaderForTesting(
+        std::unique_ptr<milvus_storage::api::Reader> r,
+        std::unique_ptr<milvus_storage::api::Reader> take_reader = nullptr,
+        bool internal_storage_remote = false) {
         std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
         auto runtime = CloneMutableRuntimeResourceState();
-        runtime->reader =
-            std::shared_ptr<milvus_storage::api::Reader>(std::move(r));
+        runtime->reader = std::move(r);
+        runtime->take_reader = std::move(take_reader);
+        runtime->internal_storage_remote = internal_storage_remote;
         PublishRuntimeStateLocked(ToConstRuntimeState(std::move(runtime)));
     }
 

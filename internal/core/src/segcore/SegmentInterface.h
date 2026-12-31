@@ -1029,6 +1029,19 @@ class SegmentInternalInterface : public SegmentInterface {
                                    int64_t count) const;
 
  protected:
+    // Non-null entries in taken are already materialized, in plan order.
+    void
+    FillRetrieveFields(
+        const SegmentReadSnapshotPtr& snapshot,
+        const query::RetrievePlan* plan,
+        proto::segcore::RetrieveResults& results,
+        const int64_t* offsets,
+        int64_t size,
+        bool ignore_non_pk,
+        bool fill_ids,
+        milvus::OpContext* op_ctx,
+        std::vector<std::unique_ptr<DataArray>> taken = {}) const;
+
     // todo: use an Unified struct for all type in growing/seal segment to store data and valid_data.
     // internal API: return chunk_data in span
     virtual PinWrapper<SpanBase>
