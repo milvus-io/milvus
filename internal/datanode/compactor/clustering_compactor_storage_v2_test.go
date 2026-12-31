@@ -159,27 +159,6 @@ func (s *ClusteringCompactionTaskStorageV2Suite) TestScalarCompactionNormal_V2To
 	)
 }
 
-func (s *ClusteringCompactionTaskStorageV2Suite) TestCompactionWithBM25Function() {
-	// 8 + 8 + 8 + 7 + 8 = 39
-	// 39*1024 = 39936
-	// plus buffer on null bitsets etc., let's make it 45000
-	// writer will automatically flush after 1024 rows.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key, "45000")
-	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key)
-	s.task.compactionParams = compaction.GenParams()
-	s.prepareCompactionWithBM25FunctionTask()
-	compactionResult, err := s.task.Compact()
-	s.Require().NoError(err)
-
-	s.Equal(5, len(compactionResult.GetSegments()))
-
-	for i := 0; i < len(compactionResult.GetSegments()); i++ {
-		seg := compactionResult.GetSegments()[i]
-		s.Equal(3, len(seg.InsertLogs))
-		s.Equal(1, len(seg.Bm25Logs))
-	}
-}
-
 func (s *ClusteringCompactionTaskStorageV2Suite) TestScalarCompactionWithSmallTarget() {
 	s.prepareScalarCompactionWithSmallTarget()
 	// 8+8+8+4+7+4*4=51

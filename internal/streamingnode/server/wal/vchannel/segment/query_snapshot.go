@@ -29,7 +29,7 @@ func (info *SegmentView) VisibleSnapshot(vchannel string, dataVersion qviews.Dat
 		PartitionID:         meta.GetPartitionId(),
 		Schema:              schema,
 		Assignment:          meta,
-		SealedAtDataVersion: meta.GetSealedAtDataVersion(),
+		SealedAtDataVersion: SealedDataVersion(meta),
 		Data: walview.SegmentSnapshotData{
 			PersistedStorage: meta.GetPersistedStorage(),
 			InsertMessages:   insertMessages,
@@ -41,17 +41,17 @@ func (info *SegmentView) VisibleSnapshot(vchannel string, dataVersion qviews.Dat
 func (info *SegmentView) FlushedSegmentSnapshot(vchannel string, dataVersion qviews.DataVersion) (walview.FlushedSegment, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
+	sealedAt := SealedDataVersion(info.meta)
 	if info.meta.GetVchannel() != vchannel ||
 		info.meta.GetState() != streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED ||
-		info.meta.GetSealedAtDataVersion() == nil ||
-		qviews.FromProtoDataVersion(info.meta.GetSealedAtDataVersion()).GT(dataVersion) {
+		walview.IsGrowingAt(sealedAt, dataVersion) {
 		return walview.FlushedSegment{}, false
 	}
 	return walview.FlushedSegment{
 		SegmentID:           info.meta.GetSegmentId(),
 		PartitionID:         info.meta.GetPartitionId(),
 		FlushTimeTick:       info.meta.GetCheckpointTimeTick(),
-		SealedAtDataVersion: qviews.FromProtoDataVersion(info.meta.GetSealedAtDataVersion()),
+		SealedAtDataVersion: *sealedAt,
 	}, true
 }
 
@@ -60,13 +60,19 @@ func (info *SegmentView) visibleAtDataVersionLocked(dataVersion qviews.DataVersi
 	case streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING:
 		return true
 	case streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED:
-		if info.meta.GetSealedAtDataVersion() == nil {
-			return false
-		}
-		return qviews.FromProtoDataVersion(info.meta.GetSealedAtDataVersion()).GT(dataVersion)
+		sealedAt := SealedDataVersion(info.meta)
+		return sealedAt != nil && walview.IsGrowingAt(sealedAt, dataVersion)
 	default:
 		return false
 	}
+}
+
+func SealedDataVersion(meta *streamingpb.SegmentAssignmentMeta) *qviews.DataVersion {
+	if meta.GetSealedAtDataVersion() == nil {
+		return nil
+	}
+	version := qviews.FromProtoDataVersion(meta.GetSealedAtDataVersion())
+	return &version
 }
 
 func (info *SegmentView) SealedDataVersion(vchannel string) (qviews.DataVersion, bool) {

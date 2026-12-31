@@ -87,7 +87,6 @@ func TestGlobalStatsTaskRetriesStateSave(t *testing.T) {
 			store.PutCollection(&meta.CollectionInfo{ID: 10, Partitions: []int64{20}})
 			mt, err := meta.NewMeta(ctx, catalog, nil, store, nil, meta.NoDomainMetas)
 			require.NoError(t, err)
-			require.NoError(t, mt.RecoverGlobalStats(ctx))
 			t.Cleanup(mt.CloseManifestCommitExecutor)
 			taskCatalog := mocks.NewGenericCatalog(t)
 			failed := false

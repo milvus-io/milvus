@@ -20,15 +20,21 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -70,7 +76,6 @@ func TestGlobalStatsDiffDoesNotRetainTask(t *testing.T) {
 			store.PutCollection(&meta.CollectionInfo{ID: 10, Partitions: []int64{20, 21}})
 			mt, err := meta.NewMeta(ctx, catalog, nil, store, nil, meta.NoDomainMetas)
 			require.NoError(t, err)
-			require.NoError(t, mt.RecoverGlobalStats(ctx))
 			t.Cleanup(mt.CloseManifestCommitExecutor)
 			mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 10, State: etcdpb.CollectionState_CollectionCreated, Partitions: []int64{20}})
 			tasks, err := ctask.NewCompactionTaskMeta(ctx, catalog)
@@ -118,4 +123,45 @@ func TestGlobalStatsDiffDoesNotRetainTask(t *testing.T) {
 			require.Empty(t, heads[0].Partitions[0].Diffs)
 		})
 	}
+}
+
+func TestClusteringRejectsGlobalStats(t *testing.T) {
+	ctx := t.Context()
+	collection := &meta.CollectionInfo{ID: 10, Schema: &schemapb.CollectionSchema{
+		Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25}},
+	}}
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, int64(10)).Return(collection, nil)
+	clusteringPolicy := policy.NewClusteringCompactionPolicy(nil, nil, nil, nil, handler)
+	// No Global head, clustering key, allocator or scheduler is needed to reject.
+	views, id, err := clusteringPolicy.TriggerOneCollection(ctx, 10, false)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	require.Empty(t, views)
+	require.Zero(t, id)
+	manager := &CompactionTriggerManager{handler: handler, clusteringPolicy: clusteringPolicy}
+	id, err = manager.ManualTrigger(ctx, &milvuspb.ManualCompactionRequest{CollectionID: 10, MajorCompaction: true})
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	require.Zero(t, id)
+	require.Equal(t, merr.Code(merr.ErrServiceUnimplemented), merr.Status(err).GetCode())
+	require.False(t, merr.Status(err).GetRetriable())
+	// A queued view must recheck the schema before allocating IDs or creating a task.
+	manager.SubmitClusteringViewToScheduler(ctx, &policy.ClusteringSegmentsView{
+		Label: &view.CompactionGroupLabel{CollectionID: 10},
+	})
+	// New admission rejects BM25. Recovery must still reconcile a pre-upgrade group.
+	mt := ctask.NewMockCompactionMeta(t)
+	inspector := &Inspector{meta: mt}
+	plan := &datapb.CompactionTask{
+		Type: datapb.CompactionType_ClusteringCompaction, Schema: collection.Schema,
+		PlanID: 10, InputSegments: []int64{1}, State: datapb.CompactionTaskState_executing,
+	}
+	task, err := inspector.admitCompactionTask(plan)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	require.Nil(t, task)
+	mt.EXPECT().GetCompactionChangeGroup(plan).Return(&model.SegmentChangeGroup{GroupID: 10, NewSegmentIDs: []int64{2}}, nil).Once()
+	mt.EXPECT().SetSegmentsCompacting(mock.Anything, plan.InputSegments, true).Once()
+	task, err = inspector.recoverCompactionTask(plan)
+	require.NoError(t, err)
+	require.Equal(t, datapb.CompactionTaskState_indexing, task.GetTaskProto().GetState())
+	require.Equal(t, []int64{2}, task.GetTaskProto().GetResultSegments())
 }

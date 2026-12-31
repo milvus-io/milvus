@@ -240,6 +240,7 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
+		&p.DataCoordCfg.EnableGlobalStats,
 	}
 }
 
@@ -7029,6 +7030,7 @@ type dataCoordConfig struct {
 	TargetVecIndexVersion          ParamItem `refreshable:"true"`
 	ForceRebuildScalarSegmentIndex ParamItem `refreshable:"true"`
 	TargetScalarIndexVersion       ParamItem `refreshable:"true"`
+	EnableGlobalStats              ParamItem `refreshable:"true"`
 	KeepSegmentStats               ParamItem `refreshable:"true"`
 	EnableArraySortIndex           ParamItem `refreshable:"true"`
 	SegmentFlushInterval           ParamItem `refreshable:"true"`
@@ -8893,6 +8895,22 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 		Export: true,
 	}
 	p.TargetScalarIndexVersion.Init(base.mgr)
+
+	p.EnableGlobalStats = ParamItem{
+		Key:          "dataCoord.globalStats.enabled",
+		Version:      "3.1.0",
+		DefaultValue: "auto",
+		Doc:          "Enable BM25 Global Stats for new registrations. In auto mode, wait until all online components have reached 3.1.0 for one minute. Set false to defer activation or true to bypass the version check on a fully upgraded cluster. Existing Global Stats remain active.",
+		Export:       true,
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto",
+			PreSwitchValue:        "false",
+			GateVersion:           "3.1.0",
+			TargetValue:           "true",
+			SwitchDelay:           time.Minute,
+		},
+	}
+	p.EnableGlobalStats.Init(base.mgr)
 
 	p.KeepSegmentStats = ParamItem{
 		Key:          "dataCoord.globalStats.keepSegmentStats",

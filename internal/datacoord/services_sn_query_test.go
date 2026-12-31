@@ -23,6 +23,68 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestStreamingNodeGlobalResourcesUseRetainedDataView(t *testing.T) {
+	ctx := t.Context()
+	info := &model.GlobalStatsInfo{
+		Key:     model.GlobalStatsKey{CollectionID: 1, VChannel: "v1", FieldID: 102, GlobalID: 1},
+		Version: 1, Format: model.GlobalStatsFormatMap, Main: 101,
+	}
+	old := &viewpb.DataViewOfCollection{
+		CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1},
+		Shards: []*viewpb.DataViewOfShard{{Vchannel: "v1", Partitions: []*viewpb.DataViewOfPartition{
+			{PartitionId: 2, SegmentIds: []int64{3, 4}, SegmentManifestVersions: []int64{7, 9}},
+		}}, {Vchannel: "v2"}},
+	}
+	first := info.IntoProto()
+	first.LegacyPartitions = []*viewpb.GlobalStatsLegacyPartition{{PartitionId: 2, SegmentIds: []int64{3}}}
+	other := info.Clone()
+	other.Key.VChannel, other.Main = "v2", 999
+	dataview.BindGlobalStats(old, []*viewpb.GlobalStatsInfo{first, other.IntoProto()})
+	current := &viewpb.DataViewOfCollection{
+		CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 2},
+		Shards: []*viewpb.DataViewOfShard{{Vchannel: "v1"}, {Vchannel: "v2"}},
+	}
+	info.Version, info.Main = 2, 102
+	empty := other.Clone()
+	empty.Key.FieldID, empty.Version, empty.Main = 202, 0, 0
+	pending := info.IntoProto()
+	pending.Ref.Field.FieldId = 103
+	pending.HasUnresolvedSegments = true
+	dataview.BindGlobalStats(current, []*viewpb.GlobalStatsInfo{info.IntoProto(), other.IntoProto(), empty.IntoProto(), pending})
+	manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil },
+		nil, nil, nil, dataview.WithListedDataViews([]*viewpb.DataViewOfCollection{old, current}))
+	require.NoError(t, err)
+	// No segment metadata is needed to resolve descriptors, including legacy manifest revisions.
+	s := &Server{dataViewManager: manager}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+	req := &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1, Vchannel: "v1", DataVersion: old.DataVersion, GlobalStats: old.Shards[0].GlobalStats,
+	}
+	resp, err := s.GetStreamingNodeQueryViewResources(ctx, req)
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	require.Len(t, resp.GlobalStats, 1)
+	require.EqualValues(t, 101, resp.GlobalStats[0].Main)
+	require.Equal(t, map[int64]int64{3: 7}, resp.LegacyManifestVersions)
+	require.Empty(t, resp.Bm25Resources)
+
+	req.DataVersion = current.DataVersion
+	resp, err = s.GetStreamingNodeQueryViewResources(ctx, req)
+	require.Error(t, merr.CheckRPCCall(resp, err), "must not serve another version of the same Global")
+	req.GlobalStats = []*viewpb.FieldGlobalStatsRef{pending.Ref.Field}
+	resp, err = s.GetStreamingNodeQueryViewResources(ctx, req)
+	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
+	require.Empty(t, resp.GlobalStats)
+	req.Vchannel, req.GlobalStats = "v2", current.Shards[1].GlobalStats[1:]
+	resp, err = s.GetStreamingNodeQueryViewResources(ctx, req)
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	require.Len(t, resp.GlobalStats, 1)
+	require.Zero(t, resp.GlobalStats[0].Ref.Field.Version)
+	require.Empty(t, resp.LegacyManifestVersions)
+	req.DataVersion = &viewpb.DataVersion{StreamingVersion: 100}
+	resp, err = s.GetStreamingNodeQueryViewResources(ctx, req)
+	require.Error(t, merr.CheckRPCCall(resp, err))
+}
+
 func TestStreamingNodeResourcesRespectDataViewManifest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -86,6 +148,32 @@ func TestStreamingNodeResourcesExpandBM25LogIDs(t *testing.T) {
 	require.NoError(t, merr.Error(resp.GetStatus()))
 	require.Empty(t, resp.Bm25Resources[0].GetBm25Binlogs())
 	require.Equal(t, packed.MarshalManifestPath("segments", 9), resp.Bm25Resources[0].GetManifestPath())
+}
+
+func TestLegacyGlobalResourcesResolveRetainedSegmentIDs(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	s := &Server{meta: &meta.Meta{Segments: meta.NewSegmentsInfo(store), MetaStore: store}}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+	s.meta.Segments.SetSegment(3, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, PartitionID: 2,
+		InsertChannel: "v1", State: commonpb.SegmentState_Dropped, StorageVersion: storage.StorageV3,
+		ManifestPath: packed.MarshalManifestPath("segments/3", 9),
+	}))
+	s.meta.Segments.SetSegment(4, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 4, CollectionID: 1, PartitionID: 7,
+		InsertChannel: "v1", Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 42}}}},
+	}))
+	req := &datapb.GetStreamingNodeQueryViewResourcesRequest{CollectionId: 1, Vchannel: "v1", LegacySegmentVersions: map[int64]int64{3: 7, 4: 0}}
+	resp, err := s.GetStreamingNodeQueryViewResources(t.Context(), req)
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	require.Len(t, resp.Bm25Resources, 2)
+	require.Equal(t, packed.MarshalManifestPath("segments/3", 7), resp.Bm25Resources[0].GetManifestPath())
+	file, err := binlog.BuildLogPath(storage.BM25Binlog, 1, 7, 4, 100, 42)
+	require.NoError(t, err)
+	require.Equal(t, file, resp.Bm25Resources[1].GetBm25Binlogs()[0].GetBinlogs()[0].GetLogPath())
+	req.LegacySegmentVersions = map[int64]int64{5: 0}
+	resp, err = s.GetStreamingNodeQueryViewResources(t.Context(), req)
+	require.ErrorIs(t, merr.CheckRPCCall(resp, err), merr.ErrSegmentNotFound)
 }
 
 func TestQueryViewCollectionIndexInfosResolveExactIDs(t *testing.T) {

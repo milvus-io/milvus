@@ -189,6 +189,15 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 		rows[destination] += info.LogicalSize
 	}
 	priorities := b.preparationPriorities()
+	if b.schemaVersion != nil {
+		version, err := b.schemaVersion(ctx, cfg.CollectionID)
+		if err != nil {
+			return nil, err
+		}
+		if version != data.SchemaVersion {
+			return nil, merr.WrapErrServiceNotReadyMsg("collection %d is changing schema during manual balance", cfg.CollectionID)
+		}
+	}
 	builders := make(map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder, len(moves))
 	for id, move := range moves {
 		stat := pl.Shards[id]
@@ -210,9 +219,13 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 			}
 			assignments[node][info.PartitionID] = append(assignments[node][info.PartitionID], segment)
 		}
-		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(data, data.Shard(id.VChannel)), id.VChannel).
+		shard := data.Shard(id.VChannel)
+		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(data, shard), id.VChannel).
 			SetSegmentRowCounts(rowCounts).SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
 			SetPreparationPriority(priorities.preparationPriority(id))
+		if err := builders[id].SelectGlobalStats(cfg.RequiredFields, shard.InitializedGlobalFields); err != nil {
+			return nil, err
+		}
 	}
 	for id, builder := range builders {
 		// A concurrent data/schema change is handled by normal reconciliation;

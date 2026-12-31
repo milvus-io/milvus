@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -881,6 +882,11 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 			}
 		}
 	}
+	if t.GetType() == datapb.CompactionType_ClusteringCompaction {
+		if err := clustering.ValidateSchema(t.GetSchema()); err != nil {
+			return nil, err
+		}
+	}
 	task, err := c.newCompactionTask(t)
 	if err != nil {
 		return nil, err
@@ -906,6 +912,15 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
 		return err
+	}
+	// A pending ALTER can reach compaction before its DataView callback.
+	if mt, ok := c.meta.(*meta.Meta); ok && !ctask.IsL0Compaction(t.GetType()) && typeutil.HasBM25Function(t.GetSchema()) {
+		collection := mt.GetCollection(t.GetCollectionID())
+		if collection.IsCreated() && t.GetSchema().GetVersion() > collection.Schema.GetVersion() {
+			if _, err := mt.EnsureGlobalStats(collection.ID, []string{t.GetChannel()}, t.GetSchema()); err != nil {
+				return err
+			}
+		}
 	}
 	if c.meta.ReserveGroupSort(t) {
 		return nil

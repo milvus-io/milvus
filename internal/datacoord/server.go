@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	globalIDAllocator "github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
@@ -45,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
 	"github.com/milvus-io/milvus/internal/datacoord/gc"
+	"github.com/milvus-io/milvus/internal/datacoord/globalstats"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
@@ -68,14 +71,17 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -939,10 +945,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			prefetched = nil
 		}
 		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
-			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
+			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads, coordinatorPreparationSchema)
 		recoveredDomainMetas = dm
 		if err == nil {
-			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
 			recoveredMeta.StreamingNodeCatalog = kvstreamingnode.NewCataLog(s.kv)
 		}
 		return err
@@ -1101,6 +1106,18 @@ func (s *Server) watchCollectionAlters() {
 			meta.NotifyCollectionIndexBuild(s.notifyIndexChan, updated.ID)
 		}
 		meta.NotifyCollectionStatsBuild(s.notifyStatsChan, updated.ID)
+		// A logical DROP can clone the previous DataView without another index or segment event.
+		for _, fn := range old.Schema.GetFunctions() {
+			if fn.GetType() != schemapb.FunctionType_BM25 {
+				continue
+			}
+			for _, field := range fn.GetOutputFieldIds() {
+				if typeutil.GetField(updated.Schema, field) == nil {
+					s.meta.RecomputeDataView(s.ctx, updated.ID)
+					return
+				}
+			}
+		}
 	})
 }
 
@@ -1200,7 +1217,11 @@ func (s *Server) startServerLoop() {
 	s.serverLoopWg.Add(2)
 	s.startWatchService(s.serverLoopCtx)
 	s.startFlushLoop(s.serverLoopCtx)
+	s.serverLoopWg.Go(func() { s.activateGlobalStats(s.serverLoopCtx) })
 	s.globalScheduler.Start()
+	s.serverLoopWg.Go(func() {
+		globalstats.NewInspector(s.meta, s.compactionTaskMeta, s.allocator, s.globalScheduler).Run(s.serverLoopCtx)
+	})
 	go s.importInspector.Start()
 	go s.importChecker.Start()
 	go s.importCheckerV3.Start()
@@ -1227,6 +1248,132 @@ func (s *Server) startServerLoop() {
 	}
 
 	s.statsTaskMeta.StartCleanupDeprecatedSortTasks(s.serverLoopCtx, &s.serverLoopWg)
+}
+
+// DDL callbacks hold the collection lock. Reconcile after publication so
+// registration retries and recovered collections use the same path.
+func (s *Server) activateGlobalStats(ctx context.Context) {
+	defer logutil.LogPanic()
+	pending := typeutil.NewConcurrentSet[int64]()
+	wake := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	enqueue := func(id int64) {
+		pending.Insert(id)
+		notify()
+	}
+	s.metaStore.OnCollectionAdded(enqueue)
+	s.metaStore.OnCollectionAltered(func(old, current *meta.CollectionInfo) {
+		if old.Schema.GetVersion() != current.Schema.GetVersion() && typeutil.HasBM25Function(current.Schema) {
+			enqueue(current.ID)
+		}
+	})
+
+	// Only initialization interprets the gate. A config change also wakes idle collections.
+	var rescan atomic.Bool
+	scan := func() {
+		rescan.Store(true)
+		notify()
+	}
+	key := Params.DataCoordCfg.EnableGlobalStats.Key
+	handler := config.NewHandler("datacoord.globalStats", func(*config.Event) { scan() })
+	Params.Watch(key, handler)
+	defer Params.Unwatch(key, handler)
+	scan()
+
+	// A collection can wait on its own DDL lock or WAL acknowledgement.
+	// Keep one attempt per collection across wakes and retry ticks.
+	running := typeutil.NewConcurrentSet[int64]()
+	var workers errgroup.Group
+	workers.SetLimit(max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()))
+	defer workers.Wait()
+	retryTicker := time.NewTicker(10 * time.Second)
+	defer retryTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		case <-retryTicker.C:
+		}
+		if rescan.Swap(false) {
+			for _, coll := range s.meta.GetCollections() {
+				if typeutil.HasBM25Function(coll.Schema) {
+					pending.Insert(coll.ID)
+				}
+			}
+		}
+		for _, id := range pending.Collect() {
+			if ctx.Err() != nil {
+				return
+			}
+			if !running.Insert(id) {
+				continue
+			}
+			pending.Remove(id)
+			workers.Go(func() error {
+				defer logutil.LogPanic()
+				defer running.Remove(id)
+				coll := s.meta.GetCollection(id)
+				if ctx.Err() != nil || !coll.IsCreated() || !typeutil.HasBM25Function(coll.Schema) {
+					return nil
+				}
+				if err := s.registerGlobalStats(ctx, coll); err != nil {
+					mlog.Warn(ctx, "retry Global Stats initialization", mlog.FieldCollectionID(id), mlog.Err(err))
+					pending.Insert(id)
+				}
+				return nil
+			})
+		}
+	}
+}
+
+func (s *Server) registerGlobalStats(ctx context.Context, coll *meta.CollectionInfo) error {
+	heads, err := s.meta.EnsureGlobalStats(coll.ID, coll.VChannelNames, coll.Schema)
+	if err != nil || len(heads) == 0 {
+		return err
+	}
+	// Publishing can fail after registration. Retry only the missing projection.
+	if !s.dataViewManager.HasGlobalStats(coll.ID, heads) {
+		if _, err := s.dataViewManager.RecomputeNow(ctx, coll.ID, s.meta.LoadableProjection); err != nil {
+			return err
+		}
+	}
+	targets, err := s.meta.GlobalStatsWriteTargets(coll.ID, coll.VChannelNames, coll.Schema)
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	// The local VChannel record proves that the format was observed. It does
+	// not certify completion of the flush or coverage of historical segments.
+	for _, channel := range coll.VChannelNames {
+		base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
+		if err != nil {
+			return err
+		}
+		for _, target := range targets {
+			if slices.ContainsFunc(base.GetGlobalStatsStarts(), func(start *streamingpb.GlobalStatsStart) bool {
+				return start.FieldId == target.FieldId && start.Format == target.Format
+			}) {
+				continue
+			}
+			bc, err := s.ddl.StartLocalFlushBroadcast(ctx, coll.ID)
+			if err != nil {
+				return err
+			}
+			defer bc.Close()
+			// A concurrent schema change will enqueue its own reconciliation.
+			current := s.meta.GetCollection(coll.ID)
+			if !current.IsCreated() || current.Schema.GetVersion() != coll.Schema.GetVersion() {
+				return nil
+			}
+			return s.broadcastManualFlush(ctx, bc, current, 0, targets...)
+		}
+	}
+	return nil
 }
 
 func (s *Server) startCollectMetaMetrics(ctx context.Context) {

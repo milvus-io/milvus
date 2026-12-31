@@ -112,8 +112,9 @@ func (b *DefaultBalancer) recoverPublishedSchemas(ctx context.Context, p *planni
 		if allocation == nil {
 			err = merr.WrapErrServiceUnavailableMsg("published schema placement for shard %s is not ready", id.String())
 		} else {
+			builder := allocation.materialize(&retained, id).SetGlobalStats(recovery.View.GetMeta().GetGlobalStats())
 			source := qviews.FromProtoQueryViewVersion(recovery.View.GetMeta().GetVersion())
-			err = manager.AddPublishedRecovery(ctx, allocation.materialize(&retained, id), source)
+			err = manager.AddPublishedRecovery(ctx, builder, source)
 		}
 		if err != nil {
 			result = errors.CombineErrors(result, err)

@@ -126,7 +126,7 @@ func TestParseStatKey(t *testing.T) {
 	})
 }
 
-func TestBM25StatsFragmentPaths(t *testing.T) {
+func TestBM25CompoundForSealedAndFragmentsForGrowing(t *testing.T) {
 	const root = "/root"
 	oldFragment := metautil.BuildBm25LogPath(root, 1, 2, 3, 103, 12)
 	logs := []*datapb.FieldBinlog{
@@ -142,6 +142,10 @@ func TestBM25StatsFragmentPaths(t *testing.T) {
 		"bm25.103": {Paths: []string{oldFragment, "/old/1"}},
 	}
 	for _, resolver := range []*StatsResolver{legacy, manifest} {
+		paths, err := resolver.BM25StatsPaths()
+		require.NoError(t, err)
+		require.Equal(t, []string{"/stats/1"}, paths[102])
+		require.Equal(t, []string{"/old/1"}, paths[103])
 		fragments, err := resolver.BM25StatsFragmentPaths(1, 2, 3)
 		require.NoError(t, err)
 		require.Equal(t, []string{"/stats/10", "/stats/11"}, fragments[102])
@@ -220,29 +224,34 @@ func TestFilterBM25Stats(t *testing.T) {
 				},
 			},
 		}
-		result := filterBM25Stats(binlogs)
+		result, err := NewStatsResolver("", nil).WithBM25Logs(binlogs).BM25StatsPaths()
+		require.NoError(t, err)
 		assert.Len(t, result, 2)
 		assert.Equal(t, []string{"bm25/10/100", "bm25/10/200"}, result[10])
 		assert.Equal(t, []string{"bm25/20/100"}, result[20])
 	})
 
-	t.Run("CompoundStatsType in BM25", func(t *testing.T) {
+	t.Run("legacy compound covers unresolved fragments on a sealed read", func(t *testing.T) {
 		binlogs := []*datapb.FieldBinlog{
 			{
 				FieldID: 10,
 				Binlogs: []*datapb.Binlog{
-					{LogPath: "bm25/10/100"},
+					{},
 					{LogPath: "bm25/10/" + compoundStatsLogIdx},
 				},
 			},
 		}
-		result := filterBM25Stats(binlogs)
-		assert.Len(t, result[10], 1)
-		assert.Contains(t, result[10][0], compoundStatsLogIdx)
+		resolver := NewStatsResolver("", nil).WithBM25Logs(binlogs)
+		result, err := resolver.BM25StatsPaths()
+		require.NoError(t, err)
+		require.Equal(t, []string{"bm25/10/" + compoundStatsLogIdx}, result[10])
+		_, err = resolver.BM25StatsFragmentPaths(1, 2, 3)
+		require.Error(t, err)
 	})
 
 	t.Run("empty input", func(t *testing.T) {
-		result := filterBM25Stats(nil)
+		result, err := NewStatsResolver("", nil).BM25StatsPaths()
+		require.NoError(t, err)
 		assert.Empty(t, result)
 	})
 }

@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -272,6 +273,7 @@ func (m *Meta) EnsureGlobalStats(collectionID int64, vchannels []string, schema 
 	return m.initGlobalStats(collectionID, vchannels, schema, false)
 }
 
+// The gate controls first registration only. Persisted instances always recover.
 func (m *Meta) initGlobalStats(collectionID int64, vchannels []string, schema *schemapb.CollectionSchema, recovering bool) ([]*model.GlobalStatsInfo, error) {
 	fields, err := typeutil.BM25OutputFieldIDs(schema)
 	// External refresh replaces segments without publishing Global contributions.
@@ -286,6 +288,8 @@ func (m *Meta) initGlobalStats(collectionID int64, vchannels []string, schema *s
 	if m.MetaStore != nil {
 		collection = m.GetCollection(collectionID)
 	}
+	// A config event can wake registration before the typed cache is evicted.
+	enabled, _ := strconv.ParseBool(Params.DataCoordCfg.EnableGlobalStats.GetValue())
 	// Truncate advances existing heads before publishing the new channel cutoff.
 	truncating := collection != nil && IsCollectionTruncating(collection.Properties)
 	var heads, created []*model.GlobalStatsInfo
@@ -295,7 +299,7 @@ func (m *Meta) initGlobalStats(collectionID int64, vchannels []string, schema *s
 				heads = append(heads, instances.serving())
 				continue
 			}
-			if recovering && truncating {
+			if !enabled || (recovering && truncating) {
 				continue
 			}
 			if truncating {

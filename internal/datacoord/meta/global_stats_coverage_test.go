@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,6 +34,111 @@ func projectedGlobal(t *testing.T, m *Meta, key model.GlobalStatsKey) *viewpb.Gl
 	}
 	t.Fatalf("missing Global %v", key)
 	return nil
+}
+
+func TestGlobalStatsRegistrationGate(t *testing.T) {
+	ctx, kv := t.Context(), newGlobalStatsTestKV()
+	gate := &Params.DataCoordCfg.EnableGlobalStats
+	previous := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(previous) })
+	catalog := datacoord.NewCatalog(kv, "")
+	store := NewMetaStoreWithCollections(catalog, 10)
+	key := globalStatsTestKey
+	schema := GlobalStatsTestSchema(key.FieldID)
+	coll := &CollectionInfo{ID: 10, VChannelNames: []string{key.VChannel}, Partitions: []int64{20}, Schema: schema}
+	store.PutCollection(coll)
+	recoverMeta := func() *Meta {
+		mt, err := NewMeta(ctx, catalog, nil, store, nil, NoDomainMetas)
+		require.NoError(t, err)
+		t.Cleanup(mt.CloseManifestCommitExecutor)
+		return mt
+	}
+	mt := recoverMeta()
+	heads, err := mt.EnsureGlobalStats(10, coll.VChannelNames, schema)
+	require.NoError(t, err)
+	require.Empty(t, heads)
+	require.Empty(t, mt.GlobalStatsDiffTargets(10, key.VChannel, []int64{key.FieldID}, []int64{11}))
+	targets, err := mt.GlobalStatsWriteTargets(10, coll.VChannelNames, schema)
+	require.NoError(t, err)
+	require.Empty(t, targets)
+	require.NoError(t, mt.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 11, CollectionID: 10, PartitionID: 20, InsertChannel: key.VChannel,
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 1,
+		Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: key.FieldID, Binlogs: []*datapb.Binlog{{LogID: 211}}}},
+	})))
+	gate.SwapTempValue("true")
+	heads, err = mt.EnsureGlobalStats(10, coll.VChannelNames, schema)
+	require.NoError(t, err)
+	require.Len(t, heads, 1)
+	require.Equal(t, []int64{11}, projectedGlobal(t, mt, key).LegacyPartitions[0].SegmentIds)
+	targets, err = mt.GlobalStatsWriteTargets(10, coll.VChannelNames, schema)
+	require.NoError(t, err)
+	require.Equal(t, []*datapb.GlobalStatsDiffTarget{{FieldId: key.FieldID, Format: model.GlobalStatsFormatMap}}, targets)
+	targets, err = mt.GlobalStatsWriteTargets(10, []string{key.VChannel, "pending"}, schema)
+	require.NoError(t, err)
+	require.Empty(t, targets, "a shared Import plan must work on every output channel")
+	other := key
+	other.VChannel = "other"
+	mt.globalStats.put(&model.GlobalStatsInfo{Key: other, Format: "other"})
+	targets, err = mt.GlobalStatsWriteTargets(10, []string{other.VChannel}, schema)
+	require.NoError(t, err)
+	require.Empty(t, targets, "an unsupported format cannot request a map")
+
+	gate.SwapTempValue("false")
+	recovered := recoverMeta()
+	require.Equal(t, []int64{11}, projectedGlobal(t, recovered, key).LegacyPartitions[0].SegmentIds)
+	heads, err = recovered.EnsureGlobalStats(10, coll.VChannelNames, GlobalStatsTestSchema(key.FieldID, 101))
+	require.NoError(t, err)
+	require.Len(t, heads, 1, "only the previously persisted field stays active")
+	require.Equal(t, key, heads[0].Key)
+}
+
+func TestEmptyGlobalStatsRegistrationSurvivesClosedGate(t *testing.T) {
+	ctx, kv := t.Context(), newGlobalStatsTestKV()
+	gate := &Params.DataCoordCfg.EnableGlobalStats
+	previous := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(previous) })
+	catalog := datacoord.NewCatalog(kv, "")
+	store := NewMetaStoreWithCollections(catalog, 10)
+	key := globalStatsTestKey
+	coll := &CollectionInfo{ID: 10, VChannelNames: []string{key.VChannel}, Partitions: []int64{20}, Schema: GlobalStatsTestSchema(key.FieldID)}
+	store.PutCollection(coll)
+	mt, err := NewMeta(ctx, catalog, nil, store, nil, NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(mt.CloseManifestCommitExecutor)
+	seedGlobalStatsSegment(t, mt, 11)
+	// A writer can only receive a target after registration has committed.
+	_, applied, err := flushGlobalStats(ctx, mt, 11)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.False(t, applied)
+	gate.SwapTempValue("true")
+	kv.failBefore = 1
+	_, err = mt.EnsureGlobalStats(10, coll.VChannelNames, coll.Schema)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Nil(t, mt.globalStats.get(key))
+	heads, err := mt.EnsureGlobalStats(10, coll.VChannelNames, coll.Schema)
+	require.NoError(t, err)
+	require.Len(t, heads, 1)
+	require.Zero(t, heads[0].Version)
+	keys, _, err := kv.LoadWithPrefix(ctx, "datacoord-meta/global-stats/instances/")
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.True(t, strings.HasSuffix(keys[0], "/info"))
+
+	// No DataView or diff was published before restart.
+	gate.SwapTempValue("false")
+	recovered, err := NewMeta(ctx, catalog, nil, store, nil, NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(recovered.CloseManifestCommitExecutor)
+	require.Equal(t, heads[0], recovered.globalStats.get(key))
+	refs, applied, err := flushGlobalStats(ctx, recovered, 11)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Equal(t, []model.GlobalStatsRef{{Key: key, Version: 1}}, refs)
+	// Missing version is valid only for a registered, empty instance.
+	require.NoError(t, kv.Remove(ctx, strings.TrimSuffix(keys[0], "info")+"version"))
+	_, err = metastore.ListGlobalStats(ctx, catalog)
+	require.Error(t, err)
 }
 
 func TestGlobalStatsRegistrationWaitsForTruncate(t *testing.T) {
@@ -86,13 +192,15 @@ func TestGlobalStatsExternalCollectionKeepsSegmentStats(t *testing.T) {
 
 func TestGlobalStatsRegistrationDuringEmptyGroupPublish(t *testing.T) {
 	ctx := t.Context()
+	gate := &Params.DataCoordCfg.EnableGlobalStats
+	prev := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(prev) })
 	catalog := datacoord.NewCatalog(newGlobalStatsTestKV(), "")
 	store := NewMetaStoreWithCollections(catalog, 10)
 	coll := &CollectionInfo{ID: 10, Partitions: []int64{20}, VChannelNames: []string{"ch"}, Schema: GlobalStatsTestSchema(100)}
 	store.PutCollection(coll)
 	m, err := NewMeta(ctx, catalog, nil, store, nil, NoDomainMetas)
 	require.NoError(t, err)
-	require.NoError(t, m.RecoverGlobalStats(ctx))
 	t.Cleanup(m.CloseManifestCommitExecutor)
 	dv, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) {
 		return true, nil
@@ -114,6 +222,7 @@ func TestGlobalStatsRegistrationDuringEmptyGroupPublish(t *testing.T) {
 	group.State = model.SegmentChangeStateReady
 	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, group))
 	// Force first registration between Prepare and the group visibility write.
+	gate.SwapTempValue("true")
 	alloc := NewMockAllocator(t)
 	err = m.PublishGroup(ctx, group, alloc, func(*UpdateSegmentPack) bool {
 		_, err := m.EnsureGlobalStats(10, coll.VChannelNames, coll.Schema)
@@ -157,10 +266,8 @@ func TestGlobalStatsPendingFieldAcrossSealRecoveryAndView(t *testing.T) {
 	key.FieldID = 101
 	require.Equal(t, []int64{11}, projectedGlobal(t, m, key).LegacyPartitions[0].SegmentIds)
 
-	recovered, err := NewMeta(ctx, m.Catalog, nil, m.MetaStore, nil, NoDomainMetas)
+	recovered, err := NewMetaWithPrefetch(ctx, m.Catalog, nil, m.MetaStore, nil, NoDomainMetas, nil, prepare)
 	require.NoError(t, err)
-	recovered.PreparationSchema = prepare
-	require.NoError(t, recovered.RecoverGlobalStats(ctx))
 	t.Cleanup(recovered.CloseManifestCommitExecutor)
 	require.Equal(t, projectedGlobal(t, m, key), projectedGlobal(t, recovered, key))
 	segments := func() []*SegmentInfo { return recovered.unstagedProjectionSegments(10) }
@@ -220,6 +327,9 @@ func TestOldCompactionMovesPendingFieldGapToOutput(t *testing.T) {
 
 func TestFirstGlobalRegisteredDuringOldCompactionCommit(t *testing.T) {
 	ctx, kv := t.Context(), newGlobalStatsTestKV()
+	gate := &Params.DataCoordCfg.EnableGlobalStats
+	previous := gate.SwapTempValue("true")
+	t.Cleanup(func() { gate.SwapTempValue(previous) })
 	key := globalStatsTestKey
 	catalog := datacoord.NewCatalog(kv, "")
 	store := NewMetaStoreWithCollections(catalog, 10)
@@ -227,7 +337,6 @@ func TestFirstGlobalRegisteredDuringOldCompactionCommit(t *testing.T) {
 	store.PutCollection(coll)
 	m, err := NewMeta(ctx, catalog, nil, store, nil, NoDomainMetas)
 	require.NoError(t, err)
-	require.NoError(t, m.RecoverGlobalStats(ctx))
 	t.Cleanup(m.CloseManifestCommitExecutor)
 	task := &datapb.CompactionTask{
 		Type: datapb.CompactionType_MixCompaction, PlanID: 42, CollectionID: 10,

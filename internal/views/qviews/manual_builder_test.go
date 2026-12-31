@@ -18,6 +18,7 @@ func TestPlacementBuilderPreservesSource(t *testing.T) {
 			RequiredStreamingVersion:  3,
 			SchemaVersion:             6, LoadInfoVersion: 7, TransformStartAfterTimetick: 8,
 			State:       viewpb.QueryViewState_QueryViewStatePreparing,
+			GlobalStats: []*viewpb.FieldGlobalStatsRef{{FieldId: 100, GlobalId: 1, Version: 3}},
 			Control:     &viewpb.QueryViewControl{PreparationPriority: 4},
 			SplitSource: &viewpb.SplitSource{ParentVchannel: "s0", GrowingStartAfterTimetick: 9, SwitchTimetick: 10},
 		},
@@ -38,10 +39,11 @@ func TestPlacementBuilderPreservesSource(t *testing.T) {
 	// the existing ownership contract for assignments.
 	source.Meta.SplitSource.ParentVchannel = "mutated"
 	source.Meta.SplitSource.SwitchTimetick = 999
+	source.Meta.GlobalStats[0].Version = 999
 	source.QueryNode[0].Partitions[0].SegmentIds[0] = 999
 	source.StreamingNode.PartitionStats[0].Version = 999
 	rebuilt := builder.Build()
-	require.True(t, proto.Equal(original.Meta.SplitSource, rebuilt.Meta.SplitSource))
+	require.True(t, proto.Equal(original.Meta, rebuilt.Meta))
 	require.Equal(t, int64(101), rebuilt.QueryNode[0].Partitions[0].SegmentIds[0])
 	require.Equal(t, int64(13), rebuilt.StreamingNode.PartitionStats[0].Version)
 }
@@ -63,6 +65,7 @@ func TestQueryViewMetaBuilderFieldGuard(t *testing.T) {
 		"required_streaming_version",
 		"minimum_handoff_data_version",
 		"split_source",
+		"global_stats",
 	}
 	fields := (&viewpb.QueryViewMeta{}).ProtoReflect().Descriptor().Fields()
 	actualFields := make([]string, 0, fields.Len())
@@ -72,7 +75,8 @@ func TestQueryViewMetaBuilderFieldGuard(t *testing.T) {
 	require.ElementsMatch(t, expectedFields, actualFields,
 		"QueryViewMeta fields changed; update QueryViewAtCoordBuilder and this guard test")
 
-	// Verify every builder constructor preserves and detaches SplitSource.
+	// Verify every builder constructor preserves and detaches SplitSource and GlobalStats.
+	wantRef := &viewpb.FieldGlobalStatsRef{FieldId: 100, GlobalId: 1, Version: 3}
 	wantSplit := &viewpb.SplitSource{
 		ParentVchannel:            "s0",
 		GrowingStartAfterTimetick: 100,
@@ -80,28 +84,38 @@ func TestQueryViewMetaBuilderFieldGuard(t *testing.T) {
 	}
 
 	dvSplit := proto.CloneOf(wantSplit)
+	dvRef := proto.CloneOf(wantRef)
 	fromDV := NewQueryViewAtCoordBuilder(1, &viewpb.DataViewOfCollection{
 		CollectionId: 10,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
 		Shards: []*viewpb.DataViewOfShard{{
 			Vchannel:    "t1",
 			SplitSource: dvSplit,
+			GlobalStats: []*viewpb.FieldGlobalStatsRef{dvRef},
 		}},
 	}, "t1")
 	dvSplit.ParentVchannel = "mutated"
+	dvRef.Version = 999
+	require.True(t, proto.Equal(wantRef, fromDV.Build().Meta.GlobalStats[0]))
 	require.True(t, proto.Equal(wantSplit, fromDV.Build().GetMeta().GetSplitSource()))
 
 	metaSplit := proto.CloneOf(wantSplit)
+	metaRef := proto.CloneOf(wantRef)
 	fromMeta := NewQueryViewAtCoordBuilderFromMetadata(ShardID{ReplicaID: 1, VChannel: "t1"}, QueryViewBuilderMetadata{
 		CollectionID: 10,
 		DataVersion:  DataVersion{StreamingVersion: 2, CompactVersion: 1},
 		SplitSource:  metaSplit,
+		GlobalStats:  []*viewpb.FieldGlobalStatsRef{metaRef},
 	})
 	metaSplit.SwitchTimetick = 999
+	metaRef.Version = 999
 	builtMeta := fromMeta.Build()
+	require.True(t, proto.Equal(wantRef, builtMeta.Meta.GlobalStats[0]))
 	require.True(t, proto.Equal(wantSplit, builtMeta.GetMeta().GetSplitSource()))
 
-	// Mutating a built view's SplitSource must not mutate the builder's copy.
+	// Mutating a built view must not mutate the builder's copy.
 	builtMeta.Meta.SplitSource.GrowingStartAfterTimetick = 888
+	builtMeta.Meta.GlobalStats[0].Version = 888
+	require.True(t, proto.Equal(wantRef, fromMeta.Build().Meta.GlobalStats[0]))
 	require.True(t, proto.Equal(wantSplit, fromMeta.Build().GetMeta().GetSplitSource()))
 }
