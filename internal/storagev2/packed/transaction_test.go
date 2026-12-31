@@ -641,7 +641,7 @@ func TestCreateMilvusTableManifestFromSegmentManifests_ImportsSourceDeltalogs(t 
 	sourceManifest := createBaseManifest(t, sourceBasePath, storageConfig)
 	sourceDeltaPath := filepath.Join(sourceBasePath, "_delta/701")
 	sourceManifest, err := AddDeltaLogsToManifest(sourceManifest, storageConfig, []DeltaLogEntry{
-		{Path: sourceDeltaPath, NumEntries: 7},
+		{Path: sourceDeltaPath, NumEntries: 7, FileSize: 84, MemorySize: 112},
 	})
 	require.NoError(t, err)
 
@@ -659,6 +659,10 @@ func TestCreateMilvusTableManifestFromSegmentManifests_ImportsSourceDeltalogs(t 
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
 	assert.Equal(t, sourceDeltaPath, paths[0])
+	logs, err := GetDeltaLogsFromManifestWithExtfs(targetManifest, storageConfig, ExternalSpecContext{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 84, logs[0].Binlogs[0].GetLogSize())
+	assert.EqualValues(t, 112, logs[0].Binlogs[0].GetMemorySize())
 }
 
 func TestGetDeltaLogsFromManifestWithExtfsResolvesRelativeSourceDeltalogs(t *testing.T) {
@@ -901,9 +905,11 @@ func TestCreateMilvusTableManifestFromSegmentManifests_ImportsSourceBloomFilterS
 	sourceBFPath := filepath.Join(sourceBasePath, "_stats/bloom_filter.100/1001")
 	sourceManifest, err := AddStatsToManifest(sourceManifest, storageConfig, []StatEntry{
 		{
-			Key:      "bloom_filter.100",
-			Files:    []string{sourceBFPath},
-			Metadata: map[string]string{"memory_size": "4096"},
+			Key:        "bloom_filter.100",
+			Files:      []string{sourceBFPath},
+			FileSize:   2048,
+			MemorySize: 4096,
+			Metadata:   map[string]string{"memory_size": "4096"},
 		},
 	})
 	require.NoError(t, err)
@@ -918,6 +924,10 @@ func TestCreateMilvusTableManifestFromSegmentManifests_ImportsSourceBloomFilterS
 	)
 	require.NoError(t, err)
 
+	stats, err := GetManifestStats(targetManifest, storageConfig)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2048, stats["bloom_filter.100"].FileSize)
+	assert.EqualValues(t, 4096, stats["bloom_filter.100"].MemorySize)
 	resolver := NewStatsResolver(targetManifest, storageConfig)
 	paths, err := resolver.BloomFilterPaths(t.Context(), 100)
 	require.NoError(t, err)

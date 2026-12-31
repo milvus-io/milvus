@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -506,6 +507,17 @@ func (s *PackWriterV3Suite) TestWriteWithDeleteData() {
 	s.EqualValues(int64(rows), gotDeletes.GetBinlogs()[0].GetEntriesNum())
 	s.NotZero(gotDeletes.GetBinlogs()[0].GetLogID())
 	s.Empty(gotDeletes.GetBinlogs()[0].GetLogPath())
+	logs, err := packed.GetDeltaLogsFromManifestWithExtfs(writtenManifestPath, s.storageConfig, packed.ExternalSpecContext{})
+	s.Require().NoError(err)
+	s.Require().Len(logs, 1)
+	s.Require().Len(logs[0].GetBinlogs(), 1)
+	delta := logs[0].GetBinlogs()[0]
+	data, err := packed.ReadFile(s.storageConfig, delta.GetLogPath())
+	s.Require().NoError(err)
+	s.EqualValues(len(data), delta.GetLogSize())
+	s.Equal(delta.GetLogSize(), gotDeletes.GetBinlogs()[0].GetLogSize())
+	s.Positive(delta.GetMemorySize())
+	s.Equal(gotDeletes.GetBinlogs()[0].GetMemorySize(), delta.GetMemorySize())
 	// Verify manifest was updated (version should be > -1)
 	_, revision, err := packed.UnmarshalManifestPath(writtenManifestPath)
 	s.NoError(err)
@@ -655,6 +667,7 @@ func (s *PackWriterV3Suite) TestMultiBatchStatsAccumulation() {
 	count3 := len(stats3[bfKey].Paths)
 	s.Greater(count3, count2, "batch 3 should accumulate more bloom filter files than batch 2")
 	s.NotEmpty(stats3[bfKey].Metadata["memory_size"], "memory_size metadata should be set")
+	s.assertRawStatSizes(stats3[bfKey])
 }
 
 // TestWrite_PropagatesPriorStatsReadError guards against silently committing a
@@ -742,6 +755,8 @@ func (s *PackWriterV3Suite) TestPerBatchStatPathsExcludesCompound() {
 // TestMultiBatchBM25StatsAccumulation verifies that BM25 stat files from
 // multiple batches accumulate in the manifest.
 func (s *PackWriterV3Suite) TestMultiBatchBM25StatsAccumulation() {
+	// Keep batch IDs distinct from the reserved compound file name.
+	s.logIDAlloc = allocator.NewLocalAllocator(100, math.MaxInt64)
 	collectionID := int64(123)
 	partitionID := int64(456)
 	segmentID := int64(10002) // unique ID to avoid manifest collision with other tests
@@ -815,6 +830,80 @@ func (s *PackWriterV3Suite) TestMultiBatchBM25StatsAccumulation() {
 	count2 := len(stats2[bm25Key].Paths)
 	s.Greater(count2, count1, "batch 2 should accumulate more bm25 files than batch 1")
 	s.NotEmpty(stats2[bm25Key].Metadata["memory_size"], "memory_size metadata should be set")
+	s.assertRawStatSizes(stats2[bm25Key])
+
+	// Simulate a legacy manifest without typed sizes. Only BM25 has a
+	// metadata total. Bloom starts accumulating metadata on the next write.
+	const bloomKey = "bloom_filter.100"
+	manifest, err := packed.AddStatsToManifest(manifest2, s.storageConfig, []packed.StatEntry{
+		{Key: bloomKey, Files: stats2[bloomKey].Paths},
+		{Key: bm25Key, Files: stats2[bm25Key].Paths, Metadata: stats2[bm25Key].Metadata},
+	})
+	s.Require().NoError(err)
+	metadataSizes := map[string]int64{bm25Key: stats2[bm25Key].MemorySize}
+
+	// Two appends must keep both totals unknown across commits. Subsequent
+	// flushes measure all batches and count the current compound file once.
+	s.schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{bm25FieldID}}}
+	for batch := 2; batch < 6; batch++ {
+		pack := new(SyncPack).WithCollectionID(collectionID).WithPartitionID(partitionID).
+			WithSegmentID(segmentID).WithChannelName(channelName).
+			WithInsertData(genInsertDataWithPKOffset(batchRows, batchRows*batch, s.schema)).
+			WithBatchRows(int64(batchRows)).WithBM25Stats(makeBM25Stats())
+		flush := batch >= 4
+		if flush {
+			pack.WithFlush()
+		}
+		bw := NewBulkPackWriterV3(mc, s.schema, s.cm, s.logIDAlloc, packed.DefaultWriteBufferSize, 0, s.storageConfig, currentSplit, manifest)
+		_, _, _, _, manifest, _, _, err = bw.Write(s.ctx, pack)
+		s.Require().NoError(err)
+		stats, err := packed.GetManifestStats(manifest, s.storageConfig)
+		s.Require().NoError(err)
+		for _, key := range []string{bm25Key, bloomKey} {
+			stat := stats[key]
+			if flush {
+				s.Require().Len(stat.Paths, batch+2)
+				s.assertRawStatSizes(stat)
+				if key == bm25Key {
+					s.Equal(strconv.FormatInt(stat.MemorySize, 10), stat.Metadata["memory_size"])
+				}
+				continue
+			}
+			s.Require().Len(stat.Paths, batch+1)
+			s.Zero(stat.FileSize, key)
+			s.Zero(stat.MemorySize, key)
+			blob, err := packed.ReadFile(s.storageConfig, stat.Paths[batch])
+			s.Require().NoError(err)
+			metadataSizes[key] += int64(len(blob))
+			s.Equal(strconv.FormatInt(metadataSizes[key], 10), stat.Metadata["memory_size"], key)
+		}
+	}
+}
+
+func TestAppendRawStatBlobPreservesUnknownSizes(t *testing.T) {
+	for _, tc := range []struct{ file, memory, wantFile, wantMemory int64 }{
+		{0, 12, 0, 19},
+		{40, 0, 47, 0},
+		{40, 12, 47, 19},
+	} {
+		entry := packed.StatEntry{Files: []string{"old"}, FileSize: tc.file, MemorySize: tc.memory}
+		appendRawStatBlob(&entry, "new", 7)
+		require.Equal(t, tc.wantFile, entry.FileSize)
+		require.Equal(t, tc.wantMemory, entry.MemorySize)
+	}
+}
+
+func (s *PackWriterV3Suite) assertRawStatSizes(stat packed.ManifestStat) {
+	s.T().Helper()
+	var size int64
+	for _, file := range stat.Paths {
+		data, err := packed.ReadFile(s.storageConfig, file)
+		s.Require().NoError(err)
+		size += int64(len(data))
+	}
+	s.Positive(size)
+	s.Equal(size, stat.FileSize)
+	s.Equal(size, stat.MemorySize)
 }
 
 // TestWrite_SingleVersionBumpAcrossSections verifies that one Write call

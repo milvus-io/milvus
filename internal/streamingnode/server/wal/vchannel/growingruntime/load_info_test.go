@@ -128,7 +128,7 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 	require.NoError(t, err)
 	props["column_uncompressed_sizes"] = `{"101":18446744073709551615}`
 	_, err = packed.CommitManifestUpdates(zero, config, updates)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "Invalid uncompressed size")
 
 	schema := &schemapb.CollectionSchema{Name: "growing_read_bytes", Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
