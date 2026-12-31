@@ -19,17 +19,27 @@ segments that already reached the target version.
 | `false` (default) | Remove the group | Remove the column names, keep the same files | Reuse |
 | `true` | Remove the group | Write the surviving columns into a new group | Reuse |
 
-Both modes preserve segment ID, row count, offsets and delete logs. TTL and
-delete filtering remain the job of row compactions. All physical children of
+Both in-place modes preserve segment ID, row count, offsets and delete logs.
+TTL and delete filtering remain the job of row compactions. All physical children of
 a dropped array of structs participate in the diff. A segment several DDLs
 behind can also need new columns or function outputs. DataNode materializes
 those in the same pass. A pure metadata drop needs no record reader or writer.
 
+If a dropped TEXT field owns external LOB files, the storage transaction
+cannot remove their references. Both settings use the existing full rewrite
+in this case, with a new segment ID and the usual delete and TTL filtering.
+The replacement keeps LOB references only for surviving fields. Inline-only
+TEXT and LOBs belonging to other fields do not require this fallback.
+
 ## Publication and recovery
 
 DataNode returns dropped physical field IDs, descriptors for any new groups
-and statistics for newly written files. DataCoord checks the drop against the
-target schema and the input layout. It can rebase on a concurrent index or L0
+and statistics for newly written files. A DataView can reach the target
+version while RootCoord still publishes the old read schema. DataCoord
+defers the in-place commit until no dropped field ID remains in the public
+schema, including children of an array of structs. It checks the target
+schema and the current manifest, rejecting stale plans that would leave
+LOB references for a dropped field. It can rebase on a concurrent index or L0
 commit when the data groups are unchanged. An intervening data rewrite requires
 a new plan. The inspected revision is checked again under the manifest lock.
 
@@ -61,7 +71,9 @@ and adds 15 MiB. Retiring the last column deducts the whole group in both
 modes. The calculation uses uncompressed group measurements. Null counts and
 vector element counts are tracked separately.
 Legacy segments with only an aggregate retain that estimate until refreshed
-by a measured compaction. Rewritten survivors are never added twice.
+by a measured compaction. After an additive bump, cached binlogs may describe
+only the new groups. They cannot establish a complete layout. Only genuinely
+new fields increase the estimate. Rewritten survivors are never added twice.
 
 A smaller active layout does not imply immediate reclamation in object
 storage. Old revisions and snapshots can still reference retired files.

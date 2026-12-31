@@ -58,8 +58,8 @@ func TestSchemaDropRejectsInvalidResult(t *testing.T) {
 }
 
 func TestSchemaDropLegacyAccounting(t *testing.T) {
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100}, {FieldID: 101}}}
-	groups := []packed.ColumnGroupEntry{{Columns: []string{"100", "102"}}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100}, {FieldID: 101}, {FieldID: 103}}}
+	groups := []packed.ColumnGroupEntry{{Columns: []string{"100", "102"}}, {Columns: []string{"103"}}}
 	result := &datapb.CompactionSegment{NumOfRows: 3, ManifestDelta: &datapb.SegmentManifestDelta{
 		DroppedFieldIds: []int64{102},
 		ColumnGroups: []*datapb.ManifestColumnGroup{
@@ -75,9 +75,24 @@ func TestSchemaDropLegacyAccounting(t *testing.T) {
 	}}
 	change, err := planSchemaDrop(groups, schema, result)
 	require.NoError(t, err)
-	segment := NewSegmentInfo(&datapb.SegmentInfo{ID: 1, StorageVersion: storage.StorageV3, NumOfRows: 3, Stats: &datapb.Statistics{InsertBinlogSize: 55}})
-	require.NoError(t, change.projectStats(t.Context(), segment, result))
-	// Keep the old aggregate and add only field 101.
-	require.EqualValues(t, 65, segment.GetStats().GetInsertBinlogSize())
-	require.Nil(t, segment.GetStats().GetLoadResource())
+	for _, tc := range []struct {
+		name    string
+		binlogs []*datapb.FieldBinlog
+	}{
+		{name: "after restart"},
+		{name: "after additive bump", binlogs: []*datapb.FieldBinlog{
+			{FieldID: 103, ChildFields: []int64{103}, Binlogs: []*datapb.Binlog{{MemorySize: 5, EntriesNum: 3}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			segment := NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 1, StorageVersion: storage.StorageV3, NumOfRows: 3,
+				Binlogs: tc.binlogs, Stats: &datapb.Statistics{InsertBinlogSize: 55},
+			})
+			require.NoError(t, change.projectStats(t.Context(), segment, result))
+			// Keep the old aggregate (including 103) and add only the new field 101.
+			require.EqualValues(t, 65, segment.GetStats().GetInsertBinlogSize())
+			require.Nil(t, segment.GetStats().GetLoadResource())
+		})
+	}
 }

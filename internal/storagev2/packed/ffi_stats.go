@@ -137,26 +137,36 @@ func UpdateTransactionStat(handle C.LoonTransactionHandle, stat StatEntry) error
 	return HandleLoonFFIResult(result)
 }
 
-// ReadManifestGroupsAndStats reads a schema drop's input layout and field
-// statistics from the same revision without a second object-store read.
-func ReadManifestGroupsAndStats(path string, config *indexpb.StorageConfig) ([]ColumnGroupEntry, map[string]ManifestStat, error) {
+// SchemaDropManifest contains the parts of one revision needed to validate
+// and commit an in-place field removal.
+type SchemaDropManifest struct {
+	Groups    []ColumnGroupEntry
+	Stats     map[string]ManifestStat
+	LOBFields map[int64]struct{}
+}
+
+func ReadSchemaDropManifest(path string, config *indexpb.StorageConfig) (*SchemaDropManifest, error) {
 	manifest, err := GetManifestHandle(path, config)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if manifest == nil {
-		return nil, nil, merr.WrapErrDataIntegrityMsg("nil manifest for %s", path)
+		return nil, merr.WrapErrDataIntegrityMsg("nil manifest for %s", path)
 	}
 	defer C.loon_manifest_destroy(manifest)
 	groups, err := columnGroupEntriesFromC(&manifest.column_groups)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	stats, err := decodeManifestStats(manifest, path)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return groups, stats, nil
+	lobFields, err := manifestLOBFieldIDs(manifest)
+	if err != nil {
+		return nil, err
+	}
+	return &SchemaDropManifest{Groups: groups, Stats: stats, LOBFields: lobFields}, nil
 }
 
 // GetManifestStats reads all stats from a manifest.

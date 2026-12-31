@@ -73,6 +73,7 @@ type bumpSchemaVersionCompactionTask struct {
 type schemaBumpPhysicalDiff struct {
 	existingFields       map[int64]struct{}
 	droppedFieldIDs      []int64
+	dropsLOB             bool
 	rewriteGroups        [][]*schemapb.FieldSchema
 	absentOrdinaryFields []*schemapb.FieldSchema
 	missingOutputFields  []*schemapb.FieldSchema
@@ -122,8 +123,9 @@ func (t *bumpSchemaVersionCompactionTask) Compact() (*datapb.CompactionPlanResul
 	)
 
 	var result *datapb.CompactionPlanResult
-	// Older coordinators cannot publish a drop delta.
-	if len(diff.droppedFieldIDs) > 0 && t.plan.GetEnableManifestDelta() && t.plan.RewriteDroppedFieldGroups != nil {
+	// Loon's drop_column leaves external TEXT references in the manifest.
+	// A replacement carries forward only the surviving fields' LOB files.
+	if len(diff.droppedFieldIDs) > 0 && !diff.dropsLOB && t.plan.GetEnableManifestDelta() && t.plan.RewriteDroppedFieldGroups != nil {
 		result, err = t.runSchemaDrop(ctx, diff)
 	} else if len(diff.droppedFieldIDs) > 0 {
 		result, err = t.runFullSchemaRewrite(diff.existingFields)
@@ -397,7 +399,7 @@ func (t *bumpSchemaVersionCompactionTask) openRecordReader(segment *datapb.Compa
 func (t *bumpSchemaVersionCompactionTask) schemaBumpDecision() (*schemaBumpPhysicalDiff, error) {
 	segment := t.plan.GetSegmentBinlogs()[0]
 	schema := t.plan.GetSchema()
-	existingFields, err := compactionSegmentStorageFields(t.ctx, segment, schema, t.compactionParams.StorageConfig)
+	existingFields, lobFields, err := packed.GetSchemaBumpFields(segment.GetManifest(), t.compactionParams.StorageConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -411,9 +413,14 @@ func (t *bumpSchemaVersionCompactionTask) schemaBumpDecision() (*schemaBumpPhysi
 		return nil, err
 	}
 
+	dropped := droppedSchemaFieldIDs(schema, existingFields)
 	return &schemaBumpPhysicalDiff{
-		existingFields:       existingFields,
-		droppedFieldIDs:      droppedSchemaFieldIDs(schema, existingFields),
+		existingFields:  existingFields,
+		droppedFieldIDs: dropped,
+		dropsLOB: lo.SomeBy(dropped, func(id int64) bool {
+			_, ok := lobFields[id]
+			return ok
+		}),
 		absentOrdinaryFields: absentOrdinarySchemaFields(schema, existingFields, functionOutputFields),
 		missingOutputFields:  missingOutputFields,
 		missingFunctions:     missingFunctions,

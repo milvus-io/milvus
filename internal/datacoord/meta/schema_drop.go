@@ -24,7 +24,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -40,28 +39,50 @@ func (m *Meta) CommitSchemaDrop(ctx context.Context, current *SegmentInfo, schem
 	if err := m.checkCompactionSchemaPublication(ctx, current.GetCollectionID(), schema); err != nil {
 		return err
 	}
+	// PrepareSchema advances the DataView before RootCoord publishes the read
+	// schema. A preparing view can still fetch this segment by its unchanged ID.
+	// Only the published schema tells us which fields it may still need.
+	public := m.GetCollection(current.GetCollectionID())
+	if public == nil || public.Schema == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection %d has no published schema", current.GetCollectionID())
+	}
+	dropped := result.GetManifestDelta().GetDroppedFieldIds()
+	for _, id := range dropped {
+		// A field also present in the target is an invalid plan. Leave it to
+		// planSchemaDrop to reject instead of retrying publication forever.
+		if typeutil.GetField(public.Schema, id) != nil && typeutil.GetField(schema, id) == nil {
+			return merr.WrapErrServiceNotReadyMsg("collection %d still publishes field %d", current.GetCollectionID(), id)
+		}
+	}
 	path := current.GetManifestPath()
 	if result.GetSegmentID() != current.GetID() || result.GetBaseManifest() == "" || result.GetNumOfRows() != current.GetNumOfRows() {
 		return merr.WrapErrIllegalCompactionPlan("schema drop requires the source manifest and unchanged row count")
 	}
-	groups, stats, err := packed.ReadManifestGroupsAndStats(path, config)
+	manifest, err := packed.ReadSchemaDropManifest(path, config)
 	if err != nil {
 		return err
 	}
+	// The worker inspected its plan-time revision. Even with identical
+	// column groups, the current revision may have gained LOB references.
+	for _, id := range dropped {
+		if _, ok := manifest.LOBFields[id]; ok {
+			return merr.WrapErrIllegalCompactionPlanMsg("dropping field %d with external LOBs requires a full rewrite", id)
+		}
+	}
 	if !packed.SameManifestPath(path, result.GetBaseManifest()) {
-		source, _, err := packed.ReadManifestGroupsAndStats(result.GetBaseManifest(), config)
+		source, err := packed.ReadSchemaDropManifest(result.GetBaseManifest(), config)
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(groups, source) {
+		if !reflect.DeepEqual(manifest.Groups, source.Groups) {
 			return merr.WrapErrIllegalCompactionPlan("schema drop input column groups changed")
 		}
 	}
-	change, err := planSchemaDrop(groups, schema, result)
+	change, err := planSchemaDrop(manifest.Groups, schema, result)
 	if err != nil {
 		return err
 	}
-	change.retireFieldStats(stats, result.GetManifestDelta().GetDroppedFieldIds())
+	change.retireFieldStats(manifest.Stats, dropped)
 	if len(change.updates.RewrittenColumns) > 0 {
 		if err := change.preserveIndexes(path, config); err != nil {
 			return err
@@ -256,11 +277,9 @@ func (d *schemaDrop) projectStats(ctx context.Context, segment *SegmentInfo, res
 	}
 	// A partially visible file still occupies its original bytes. Only
 	// subtract a group when its last reference leaves the active layout.
+	// After an additive bump, the V3 binlog cache may contain only the new
+	// groups. Never promote it to a full layout for an aggregate-only segment.
 	layout := stats.GetLoadResource()
-	if len(layout.GetColumnGroups()) == 0 && len(segment.GetBinlogs()) > 0 {
-		layout = storage.BuildLoadResourceStatistics(segment.GetBinlogs())
-		stats.LoadResource = layout
-	}
 	hasLayout := len(layout.GetColumnGroups()) > 0
 	if hasLayout {
 		layout.ColumnGroups = slices.DeleteFunc(layout.ColumnGroups, func(group *datapb.ColumnGroupStatistics) bool {

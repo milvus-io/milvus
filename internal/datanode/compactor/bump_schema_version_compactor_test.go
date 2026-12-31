@@ -1573,7 +1573,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestEmptySegmentWithMissingFieldU
 		100:                   {},
 		101:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	additiveCalled := false
@@ -1606,7 +1606,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestEmptySegmentWithDroppedFieldS
 		102:                   {},
 		droppedFieldID:        {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	fullRewriteCalled := false
@@ -2020,7 +2020,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpPhysicalDiffInclude
 		100:                   {},
 		101:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	diff, err := s.task.schemaBumpDecision()
@@ -2048,7 +2048,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpPhysicalDiffSkipsPr
 	existingFields := map[int64]struct{}{
 		common.RowIDField: {}, common.TimeStampField: {}, 100: {}, 101: {}, 102: {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	diff, err := s.task.schemaBumpDecision()
@@ -2176,7 +2176,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpPhysicalDiffRejects
 		100:                   {},
 		101:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	_, err := s.task.schemaBumpDecision()
@@ -2200,7 +2200,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpRejectsDuplicateFun
 		101:                   {},
 		102:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	result, err := s.task.Compact()

@@ -28,6 +28,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
+	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -354,7 +356,7 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 	pt.Save(pt.LocalStorageCfg.Path.Key, dir)
 	t.Cleanup(func() { pt.Reset(pt.CommonCfg.StorageType.Key); pt.Reset(pt.LocalStorageCfg.Path.Key) })
 	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
-	for _, mode := range []string{"metadata", "rewrite"} {
+	for _, mode := range []string{"metadata", "rewrite", "late LOB"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			mt, dm, err := newMemoryMetaWithCompactionTask(t)
@@ -385,6 +387,12 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 			original, err := packed.GetManifestIndexInfos(manifest, cfg)
 			require.NoError(t, err)
 			require.Len(t, original, 2)
+			if mode == "late LOB" {
+				manifest, err = packed.AddLobFilesToTransaction(manifest, cfg, []packed.LobFileInfo{{
+					Path: path.Join(path.Dir(base), "lobs/102/_data/text.vortex"), FieldID: 102, TotalRows: 3, ValidRows: 3, TotalBytes: 512,
+				}})
+				require.NoError(t, err)
+			}
 			addMaterializationSegment(t, mt, manifest, 3, func(info *datapb.SegmentInfo) {
 				info.NumOfRows = 3
 				info.DataVersion = 4
@@ -400,7 +408,7 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 				}
 			})
 			task := newMaterializationTask(mt, dm.compactionTaskMeta, 7)
-			task.GetTaskProto().Schema.Fields = []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}, {FieldID: 101}}
+			task.GetTaskProto().Schema.Fields = []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}, {FieldID: 101, Nullable: true}}
 			delta := &datapb.SegmentManifestDelta{DroppedFieldIds: []int64{102, 103}}
 			seg := &datapb.CompactionSegment{SegmentID: materializationSegmentID, NumOfRows: 3, BaseManifest: source, ManifestDelta: delta}
 			wantSize := int64(60)
@@ -415,6 +423,30 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 				wantSize = 35
 			}
 			result := &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{seg}}
+			// A prepared DataView alone cannot retire a publicly readable field.
+			// Exercise both top-level fields and children of an array of structs.
+			mt.DataViewManager = dataview.NewManager(datacoordkv.NewCatalog(meta.NewMetaMemoryKV(), ""), nil)
+			_, err = mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, SchemaVersion: 7, VChannels: []string{"v1"}})
+			require.NoError(t, err)
+			public := &schemapb.CollectionSchema{Version: 6, Fields: task.GetTaskProto().GetSchema().GetFields()}
+			if mode == "rewrite" {
+				public.StructArrayFields = []*schemapb.StructArrayFieldSchema{{Fields: []*schemapb.FieldSchema{{FieldID: 103}}}}
+			} else {
+				public.Fields = append(public.Fields, &schemapb.FieldSchema{FieldID: 102, Nullable: true})
+			}
+			mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 1, Schema: public})
+			_, err = task.commitBumpV3Materialization(ctx, result)
+			require.ErrorIs(t, err, merr.ErrServiceNotReady)
+			require.Equal(t, manifest, mt.GetSegment(ctx, materializationSegmentID).GetManifestPath())
+			require.EqualValues(t, 3, mt.GetSegment(ctx, materializationSegmentID).GetSchemaVersion())
+			mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 1, Schema: task.GetTaskProto().GetSchema()})
+			if mode == "late LOB" {
+				_, err = task.commitBumpV3Materialization(ctx, result)
+				require.ErrorIs(t, err, merr.ErrIllegalCompactionPlan)
+				require.ErrorContains(t, err, "external LOBs")
+				require.Equal(t, manifest, mt.GetSegment(ctx, materializationSegmentID).GetManifestPath())
+				return
+			}
 			for range 2 {
 				ids, err := task.commitBumpV3Materialization(ctx, result)
 				require.NoError(t, err)
