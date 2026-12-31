@@ -94,6 +94,11 @@ class PhyLogicalUnaryExpr : public Expr {
         inputs_[0]->SetExecuteAllAtOnce();
     }
 
+    bool
+    ConsumesBitmapInput() const override {
+        return AnyInputConsumesBitmapInput();
+    }
+
  private:
     std::shared_ptr<const milvus::expr::LogicalUnaryExpr> expr_;
 };

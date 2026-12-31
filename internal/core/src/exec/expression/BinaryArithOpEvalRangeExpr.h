@@ -842,6 +842,14 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
         return UseArrayChunkLengths() || SegmentExpr::CanExecuteAllAtOnce();
     }
 
+    // Eval never reads the mask, but it can throw on a row's value
+    // (INT64_MIN / -1). The caller must keep the mask so that it still skips
+    // a batch in which an earlier clause left no row.
+    bool
+    ConsumesBitmapInput() const override {
+        return true;
+    }
+
  private:
     std::shared_ptr<const milvus::expr::BinaryArithOpEvalRangeExpr> expr_;
     SingleElement right_operand_arg_;
