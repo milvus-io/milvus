@@ -89,3 +89,31 @@ func checkCoverageResult(t *datapb.CompactionTask, r *datapb.CompactionPlanResul
 	}
 	return nil
 }
+
+// HasReservations also guards the transition back to legacy admission.
+func (m *CompactionTaskMeta) HasReservations(channel string) bool {
+	if m == nil {
+		return false
+	}
+	m.RLock()
+	defer m.RUnlock()
+	for _, t := range m.reservations {
+		if t.GetChannel() == channel {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *CompactionTaskMeta) HasLegacyWriter(channel string) bool {
+	m.RLock()
+	defer m.RUnlock()
+	for _, tasks := range m.CompactionTasks {
+		for _, t := range tasks {
+			if t.GetChannel() == channel && t.GetState() != datapb.CompactionTaskState_cleaned && t.GetCoverage() == nil && (IsL0Compaction(t.GetType()) || t.GetType() == datapb.CompactionType_MixCompaction) {
+				return true
+			}
+		}
+	}
+	return false
+}
