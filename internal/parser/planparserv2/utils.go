@@ -1116,15 +1116,17 @@ func convertHanToASCII(s string) string {
 	// parser (no Unquote / decodeUnicode pass downstream), so its CJK content must
 	// NOT be rewritten to \uXXXX here — otherwise the escape leaks all the way to
 	// the matcher and `LIKE r"中%"` / `=~ r"中"` silently fail (issue #43864).
+	// The operand of =~ / !~ is copied verbatim for the same reason, raw or not:
+	// extractRegexPattern keeps escapes as they are, and RE2 has no \u escape.
 	// Normal strings and bare identifiers keep the Han->\uXXXX rewrite, which the
 	// parser reverses via Unquote (strings) or decodeUnicode (identifiers/keys).
 	var quote rune        // current string delimiter; 0 when outside any string
-	rawString := false    // whether the current string literal is a raw string
-	rawSkip := false      // a backslash inside a raw string escapes the next byte
+	rawString := false    // whether the current string is a raw string or a regex pattern
+	rawSkip := false      // a backslash inside such a string escapes the next byte
 	var prev1, prev2 rune // previous two input runes, for raw-prefix detection
 	n := len(s)
 	for i, r := range s {
-		// Inside a raw string: copy verbatim, no Han rewrite, no escape bail.
+		// Inside such a string: copy verbatim, no Han rewrite, no escape bail.
 		if rawString {
 			builder.WriteRune(r)
 			switch {
@@ -1158,9 +1160,11 @@ func convertHanToASCII(s string) string {
 		if r == '"' || r == '\'' {
 			if quote == 0 {
 				// Opening a string. It is raw iff preceded by an r/R prefix that is
-				// itself at a token boundary (not the tail of an identifier).
+				// itself at a token boundary (not the tail of an identifier). A regex
+				// pattern is copied the same way.
 				quote = r
-				rawString = (prev1 == 'r' || prev1 == 'R') && !isIdentContinue(prev2)
+				rawString = ((prev1 == 'r' || prev1 == 'R') && !isIdentContinue(prev2)) ||
+					endsWithRegexOp(s[:i])
 			} else if r == quote {
 				quote = 0 // closing a normal string
 			}
@@ -1180,6 +1184,13 @@ func convertHanToASCII(s string) string {
 	}
 
 	return builder.String()
+}
+
+// endsWithRegexOp reports whether the last token of s is =~ or !~, i.e. whether
+// a string that starts right after s is a regex pattern.
+func endsWithRegexOp(s string) bool {
+	s = strings.TrimRight(s, " \t\r\n")
+	return strings.HasSuffix(s, "=~") || strings.HasSuffix(s, "!~")
 }
 
 // isIdentContinue reports whether r can appear inside an identifier token
