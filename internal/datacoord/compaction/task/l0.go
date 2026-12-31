@@ -149,10 +149,10 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 	// Check if this is a fast finish case (no target segments to compact with)
 	// Fast finish plan only contains L0 input segments, no target L1/L2 segments
 	if len(plan.SegmentBinlogs) == len(t.GetTaskProto().GetInputSegments()) {
-		log.Info(context.TODO(), "l0CompactionTask fast finish: no target segments, directly marking L0 segments as dropped",
+		log.Info(context.TODO(), "l0CompactionTask fast finish: no target segments",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()))
 
-		// Save segment meta with empty output segments (marks L0 input segments as dropped)
+		// Only legacy tasks retire their inputs on completion.
 		if err = t.SaveSegmentMeta([]*datapb.CompactionSegment{}); err != nil {
 			log.Warn(context.TODO(), "l0CompactionTask fast finish failed to save segment meta", mlog.Err(err))
 			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
@@ -372,6 +372,15 @@ func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
 	if taskProto.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction {
 		return t.restoreTargets()
 	}
+	if c := taskProto.GetCoverage(); c != nil {
+		var targets []*meta.SegmentInfo
+		for id := range c.GetStarts() {
+			if s := t.meta.GetHealthySegment(t.context(), id); matchesL0Target(taskProto, s) {
+				targets = append(targets, s)
+			}
+		}
+		return targets, nil
+	}
 	excluded := t.meta.UnpublishedSegmentMembers(t.context(), taskProto.GetCollectionID())
 	// Ordinary L0 compaction selects published bases older than the trigger position.
 	return t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
@@ -416,6 +425,7 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
 	plan := &datapb.CompactionPlan{
+		Coverage:      taskProto.GetCoverage(),
 		PlanID:        taskProto.GetPlanID(),
 		StartTime:     taskProto.GetStartTime(),
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
@@ -534,6 +544,9 @@ func (t *L0CompactionTask) saveTaskMeta(task *datapb.CompactionTask) error {
 }
 
 func (t *L0CompactionTask) SaveSegmentMeta(outputSegs []*datapb.CompactionSegment) error {
+	if t.GetTaskProto().GetCoverage() != nil {
+		return t.saveCoveredTargets(outputSegs)
+	}
 	ctx := t.context()
 	cursorUpdates, err := t.transformCursorUpdates(ctx, outputSegs)
 	if err != nil {
