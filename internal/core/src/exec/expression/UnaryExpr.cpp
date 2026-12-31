@@ -35,6 +35,7 @@
 
 #include "boost/container/vector.hpp"
 #include "boost/cstdint.hpp"
+#include "common/Common.h"
 #include "common/bson_view.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -1547,7 +1548,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImpl(EvalCtx& context) {
                 OpTypeInvalid,
                 fmt::format("match query does not support iterative filter"));
         }
-        return ExecTextMatch(context.get_offset_input());
+        return ExecTextMatch(context);
     } else if (CanUseNgramIndex()) {
         auto res = ExecNgramMatch(context);
         // If nullopt is returned, it means the query cannot be
@@ -2258,19 +2259,16 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
 }
 
 VectorPtr
-PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
-    if (!arg_inited_) {
-        value_arg_.SetValue<std::string>(expr_->val_);
-        arg_inited_ = true;
-    }
-    const auto& query = value_arg_.GetValue<std::string>();
-
-    int64_t slop = 0;
+PhyUnaryRangeFilterExpr::ExecTextMatch(EvalCtx& context) {
+    const OffsetVector* offsets = context.get_offset_input();
+    using Kind = index::TextQueryKind;
+    const auto text = GetValueFromProto<std::string_view>(expr_->val_);
+    auto kind = Kind::Match;
+    uint32_t parameter = 1;
+    const auto& args = expr_->extra_values_;
     if (expr_->op_type_ == proto::plan::PhraseMatch) {
-        // It should be larger than 0 in normal cases. Check it incase of receiving old version proto.
-        if (expr_->extra_values_.size() > 0) {
-            slop = GetValueFromProto<int64_t>(expr_->extra_values_[0]);
-        }
+        const auto slop =
+            args.empty() ? 0 : GetValueFromProto<int64_t>(args[0]);
         if (slop < 0 || slop > std::numeric_limits<uint32_t>::max()) {
             throw SegcoreError(
                 ErrorCode::InvalidParameter,
@@ -2279,29 +2277,15 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
                     "within [0, UINT32_MAX].",
                     slop));
         }
-    }
-    auto op_type = expr_->op_type_;
-
-    uint32_t min_should_match = 1;  // default value
-    if (op_type == proto::plan::OpType::TextMatch &&
-        expr_->extra_values_.size() > 0) {
-        // min_should_match is stored in the first extra value
-        min_should_match = static_cast<uint32_t>(
-            GetValueFromProto<int64_t>(expr_->extra_values_[0]));
-    }
-
-    uint32_t max_edit_distance = 0;
-    if (op_type == proto::plan::OpType::TextMatchFuzzy) {
-        // max_edit_distance is required for text_match_fuzzy and rides in the
-        // first extra value; a missing value means a malformed plan.
-        if (expr_->extra_values_.empty()) {
+        kind = Kind::Phrase;
+        parameter = static_cast<uint32_t>(slop);
+    } else if (expr_->op_type_ == proto::plan::TextMatchFuzzy) {
+        if (args.empty()) {
             throw SegcoreError(
                 ErrorCode::InvalidParameter,
                 "max_edit_distance is required for text_match_fuzzy");
         }
-        int64_t distance = GetValueFromProto<int64_t>(expr_->extra_values_[0]);
-        // tantivy's fuzzy automaton only supports an edit distance of 0, 1 or 2.
-        // The parser already enforces this; re-check here in case of a raw proto.
+        const auto distance = GetValueFromProto<int64_t>(args[0]);
         if (distance < 0 || distance > 2) {
             throw SegcoreError(
                 ErrorCode::InvalidParameter,
@@ -2309,7 +2293,17 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
                             "query. Should be within [0, 2].",
                             distance));
         }
-        max_edit_distance = static_cast<uint32_t>(distance);
+        kind = Kind::Fuzzy;
+        parameter = static_cast<uint32_t>(distance);
+    } else if (expr_->op_type_ == proto::plan::TextMatch) {
+        if (!args.empty()) {
+            parameter =
+                static_cast<uint32_t>(GetValueFromProto<int64_t>(args[0]));
+        }
+    } else {
+        ThrowInfo(UnexpectedError,
+                  "unsupported operator type for match query: {}",
+                  expr_->op_type_);
     }
 
     const bool elements = expr_->column_.element_level_;
@@ -2331,14 +2325,92 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
         return mapping ? mapping->ElementIDRangeOfRow(row).first : row;
     };
 
-    // Cache lookup + full-bitset compute via helper
-    if (cached_match_res_ == nullptr) {
-        // Shared cache and flights contain segment-row bitmaps. Element-level
-        // results stay on this expression, and growing text visibility can
-        // change after commit/reload without changing the active row count.
-        const auto visible_count = position(active_count_);
+    const auto visible = position(active_count_);
+    // A cache hit needs neither a query object nor a storage pin.
+    const auto match = [&](const index::TextMatchInput& input) {
+        if (!text_match_) {
+            auto pin = snapshot_ ? snapshot_->GetTextIndex(op_ctx_, field_id_)
+                                 : segment_->GetTextIndex(op_ctx_, field_id_);
+            // Only relaxed reads can treat documents not yet published by a
+            // growing index as NULL. Publish before binding the query snapshot.
+            if (segment_->type() == SegmentType::Growing &&
+                consistency_level_ !=
+                    proto::common::ConsistencyLevel::Bounded &&
+                consistency_level_ !=
+                    proto::common::ConsistencyLevel::Eventually) {
+                pin.get()->EnsureAddedDocumentsVisible();
+            }
+            if (elements && segment_->type() == SegmentType::Sealed) {
+                AssertInfo(
+                    pin.get()->Count() == mapping->GetTotalElementCount(),
+                    "text index document count differs from array "
+                    "element count");
+            }
+            text_match_ = std::make_unique<TextMatchState>(
+                std::move(pin), kind, text, parameter);
+        }
+        auto result =
+            text_match_->reader.get()->Match(text_match_->query, input);
+        if (result && segment_->type() == SegmentType::Growing) {
+            // The published prefix belongs to this query's reader snapshot.
+            // MATCH_* needs its parent-row boundary even on partial results.
+            const auto covered = result->covered;
+            if (covered >= visible) {
+                growing_text_covered_row_end_ = active_count_;
+            } else if (elements) {
+                growing_text_covered_row_end_ =
+                    mapping->ElementIDToRowID(static_cast<int32_t>(covered))
+                        .first;
+            } else {
+                growing_text_covered_row_end_ = covered;
+            }
+        }
+        return result;
+    };
+    const auto mask = context.get_bitmap_input();
+    const bool filtered = kind != Kind::Fuzzy && OPTIMIZE_EXPR_ENABLED.load() &&
+                          (offsets || !mask.empty());
+    if (filtered && !cached_match_res_ && !text_match_) {
+        if (!mask.empty() &&
+            mask.size() == static_cast<size_t>(real_batch_size) &&
+            mask.none()) {
+            if (!offsets) {
+                MoveCursor();
+            }
+            return std::make_shared<ColumnVector>(
+                TargetBitmap(real_batch_size, false),
+                TargetBitmap(real_batch_size, true));
+        }
+        if (!elements && TryCacheGet()) {
+            cached_match_res_ = std::move(cached_index_chunk_res_);
+        }
+    }
+    if (!cached_match_res_) {
+        const index::TextMatchInput full{visible, visible};
+        if (filtered) {
+            AssertInfo(mask.empty() ||
+                           mask.size() == static_cast<size_t>(real_batch_size),
+                       "text match mask does not match the input size");
+            auto input = full;
+            input.start = position(current_data_global_pos_);
+            if (offsets) {
+                input.offsets = *offsets;
+            }
+            input.mask = mask;
+            if (auto result = match(input)) {
+                if (!offsets) {
+                    MoveCursor();
+                }
+                return std::make_shared<ColumnVector>(std::move(result->hits),
+                                                      std::move(result->valid));
+            }
+        }
+
+        // Shared cache slots contain segment-row bitmaps. The element bitmap
+        // lives on this expression so every batch uses the same pinned result.
+        // A growing text reader may also publish at a fixed active row count.
         const auto* cache_segment =
-            IsResultCacheAllowed() && !elements &&
+            !elements && IsResultCacheAllowed() &&
                     segment_->type() == SegmentType::Sealed
                 ? segment_
                 : nullptr;
@@ -2350,68 +2422,12 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
             [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
-                auto pw = snapshot_
-                              ? snapshot_->GetTextIndex(op_ctx_, field_id_)
-                              : segment_->GetTextIndex(op_ctx_, field_id_);
-                auto index = pw.get();
-                // A document missing from the growing reader is treated as
-                // NULL, even under NOT. Only relaxed reads may use that view.
-                if (segment_->type() == SegmentType::Growing &&
-                    consistency_level_ !=
-                        proto::common::ConsistencyLevel::Bounded &&
-                    consistency_level_ !=
-                        proto::common::ConsistencyLevel::Eventually) {
-                    index->EnsureAddedDocumentsVisible();
-                }
-                TargetBitmap res;
-                if (op_type == proto::plan::OpType::TextMatch) {
-                    res = index->MatchQuery(query, min_should_match);
-                } else if (op_type == proto::plan::OpType::PhraseMatch) {
-                    res = index->PhraseMatchQuery(query, slop);
-                } else if (op_type == proto::plan::OpType::TextMatchFuzzy) {
-                    res = index->FuzzyMatchQuery(query, max_edit_distance);
-                } else {
-                    ThrowInfo(UnexpectedError,
-                              "unsupported operator type for match query: {}",
-                              op_type);
-                }
-                auto valid_res = index->IsNotNull();
-                if (elements && segment_->type() == SegmentType::Sealed) {
-                    AssertInfo(res.size() == mapping->GetTotalElementCount(),
-                               "text index document count differs from array "
-                               "element count");
-                }
-                // A growing reader can publish more documents between the
-                // hits and validity reads. Only expose positions covered by both.
-                const auto covered =
-                    std::min({res.size(),
-                              valid_res.size(),
-                              static_cast<size_t>(visible_count)});
-                res.resize(covered);
-                valid_res.resize(covered);
-                if (covered < static_cast<size_t>(visible_count)) {
-                    TargetBitmap tail(visible_count - covered);
-                    res.append(tail);
-                    valid_res.append(tail);
-                }
-                if (segment_->type() == SegmentType::Growing) {
-                    if (covered < static_cast<size_t>(visible_count)) {
-                        growing_text_covered_row_end_ =
-                            elements
-                                ? static_cast<int64_t>(
-                                      mapping
-                                          ->ElementIDToRowID(
-                                              static_cast<int32_t>(covered))
-                                          .first)
-                                : static_cast<int64_t>(covered);
-                    } else {
-                        growing_text_covered_row_end_ = active_count_;
-                    }
-                }
-                return {std::move(res), std::move(valid_res)};
+                auto result = match(full).value();
+                return {std::move(result.hits), std::move(result.valid)};
             },
             enable_sub_expr_cache_write_,
             &flight_options);
+        text_match_.reset();
         cached_match_res_ = cached.result;
         cached_index_chunk_valid_res_ = cached.valid;
     }
