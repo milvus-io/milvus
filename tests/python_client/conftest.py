@@ -28,7 +28,7 @@ from common.common_func import param_info
 from common.milvus_sys import MilvusSys
 from common.minio_comm import file_resource_path
 from config.log_config import log_config
-from pymilvus import connections
+from pymilvus import MilvusClient
 from pymilvus.orm.types import CONSISTENCY_STRONG
 from utils.util_log import test_log as log
 from utils.util_pymilvus import gen_binary_default_fields, gen_default_fields, gen_unique_str, get_milvus
@@ -400,32 +400,33 @@ def pytest_configure(config):
 
 
 @pytest.fixture(scope="session")
-def resolved_scalar_index_version(request, initialize_env):
-    alias = "resolved_scalar_index_version_probe"
+def scalar_index_version_probe(request, initialize_env):
     uri = request.config.getoption("--uri")
     if not uri:
         host = request.config.getoption("--host")
         port = request.config.getoption("--port")
         uri = f"http://{host}:{port}"
 
-    connections.connect(
-        alias=alias,
-        uri=uri,
-        token=request.config.getoption("--token"),
-        secure=request.config.getoption("--secure"),
-    )
-    try:
-        version = MilvusSys(alias=alias).resolved_scalar_index_version
-    finally:
-        connections.disconnect(alias)
+    # Pytest caches session fixture exceptions. Cache the result of a lazy
+    # probe instead so a failed connection can be retried on the next setup.
+    @functools.cache
+    def probe():
+        client = MilvusClient(
+            uri=uri,
+            token=request.config.getoption("--token"),
+            secure=uri.lower().startswith("https://") or request.config.getoption("--secure"),
+            dedicated=True,
+        )
+        try:
+            return MilvusSys(client=client).resolved_scalar_index_version
+        finally:
+            client.close()
 
-    if version is None:
-        pytest.skip("server does not report resolved scalar index engine version")
-    return version
+    return probe
 
 
 @pytest.fixture(autouse=True)
-def skip_for_unsupported_scalar_index_version(request):
+def skip_for_unsupported_scalar_index_version(request, scalar_index_version_probe):
     marker = request.node.get_closest_marker("requires_scalar_index_version")
     if marker is None:
         return
@@ -433,7 +434,9 @@ def skip_for_unsupported_scalar_index_version(request):
         pytest.fail("requires_scalar_index_version expects exactly one version")
 
     required = int(marker.args[0])
-    resolved = request.getfixturevalue("resolved_scalar_index_version")
+    resolved = scalar_index_version_probe()
+    if resolved is None:
+        pytest.skip("server does not report resolved scalar index engine version")
     if resolved < required:
         pytest.skip(f"requires resolved scalar index version >= {required}, got {resolved}")
 
