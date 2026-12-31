@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/internal/rowutil"
 )
@@ -197,6 +198,28 @@ func (s *RowsSuite) TestDynamicSchema() {
 	})
 }
 
+func (s *RowsSuite) TestUnexportedFieldsIgnored() {
+	type row struct {
+		ID     int64
+		Extra  string
+		secret string
+		hidden *int64
+	}
+	schema := entity.NewSchema().WithDynamicFieldEnabled(true).
+		WithField(entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+		WithField(entity.NewField().WithName("$meta").WithDataType(entity.FieldTypeJSON).WithIsDynamic(true))
+	hidden := int64(3)
+
+	var cols []column.Column
+	s.Require().NotPanics(func() {
+		var err error
+		cols, err = AnyToColumns([]any{&row{ID: 1, Extra: "a", secret: "x", hidden: &hidden}, row{ID: 2, Extra: "b"}}, true, schema)
+		s.Require().NoError(err)
+	})
+	s.Require().Len(cols, 2)
+	s.Equal([][]byte{[]byte(`{"Extra":"a"}`), []byte(`{"Extra":"b"}`)}, cols[1].FieldData().GetScalars().GetJsonData().GetData())
+}
+
 func (s *RowsSuite) TestOmittedFields() {
 	structSchema := entity.NewStructSchema().WithField(entity.NewField().WithName("age").WithDataType(entity.FieldTypeInt64))
 	schema := entity.NewSchema().
@@ -384,6 +407,18 @@ func (s *RowsSuite) TestParseFields() {
 			expect: map[string]any{
 				"A": "abc",
 				"B": int64(16),
+			},
+			expectErr: false,
+		},
+		{
+			tag: "StructRow_UnexportedFields",
+			v: reflect.ValueOf(struct {
+				A      string
+				hidden string
+				named  int64 `milvus:"name:named"`
+			}{A: "abc", hidden: "x", named: 1}),
+			expect: map[string]any{
+				"A": "abc",
 			},
 			expectErr: false,
 		},
