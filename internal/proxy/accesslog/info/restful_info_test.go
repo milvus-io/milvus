@@ -211,6 +211,13 @@ func (s *RestfulAccessInfoSuite) TestConsistencyLevel() {
 	s.info.InitReq()
 	result = Get(s.info, "$consistency_level")
 	s.Equal(commonpb.ConsistencyLevel_Bounded.String(), result[0])
+
+	s.ctx.Set(ContextRequest, &milvuspb.QueryRequest{ConsistencyLevel: -1})
+	s.info.InitReq()
+	s.Equal(Unknown, Get(s.info, "$consistency_level")[0])
+
+	s.info.SetActualConsistencyLevel(commonpb.ConsistencyLevel_Strong)
+	s.Equal("Strong", Get(s.info, "$consistency_level")[0])
 }
 
 func (s *RestfulAccessInfoSuite) TestClusterPrefix() {

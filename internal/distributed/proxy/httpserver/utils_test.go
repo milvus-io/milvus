@@ -3022,8 +3022,10 @@ func TestConvertConsistencyLevel(t *testing.T) {
 	assert.Equal(t, nil, err)
 	assert.Equal(t, consistencyLevel, commonpb.ConsistencyLevel_Strong)
 	assert.Equal(t, false, useDefaultConsistency)
-	_, _, err = convertConsistencyLevel("test")
-	assert.NotNil(t, err)
+	consistencyLevel, useDefaultConsistency, err = convertConsistencyLevel("test")
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Equal(t, commonpb.ConsistencyLevel(-1), consistencyLevel)
+	assert.False(t, useDefaultConsistency)
 }
 
 func TestConvertToExtraParams(t *testing.T) {

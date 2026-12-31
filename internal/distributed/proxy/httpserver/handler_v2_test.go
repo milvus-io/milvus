@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -45,14 +46,17 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/util"
 	"github.com/milvus-io/milvus/pkg/v2/util/crypto"
+	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
 const (
@@ -2074,12 +2078,13 @@ func versionalV2(category string, action string) string {
 	return "/v2/vectordb" + category + action
 }
 
-func initHTTPServerV2(proxy types.ProxyComponent, needAuth bool) *gin.Engine {
+func initHTTPServerV2(proxy types.ProxyComponent, needAuth bool, middleware ...gin.HandlerFunc) *gin.Engine {
 	h := NewHandlersV2(proxy)
 	ginHandler := gin.Default()
 	// Mirror the middleware the real server installs, so tests exercise the same
 	// chain rather than a handler-only subset of it.
 	ginHandler.Use(IdempotencyKeyHandlerFunc)
+	ginHandler.Use(middleware...)
 	appV2 := ginHandler.Group("/v2/vectordb", genAuthMiddleWare(needAuth))
 	h.RegisterRoutesToV2(appV2)
 
@@ -2801,6 +2806,145 @@ func validateTestCases(t *testing.T, testEngine *gin.Engine, queryTestCases []re
 				assert.Contains(t, returnBody.Message, testcase.errMsg, "case: %d, request body: %s", i, string(testcase.requestBody))
 			}
 			fmt.Println(w.Body.String())
+		})
+	}
+}
+
+func TestRESTV2EntitySchemaAuthorization(t *testing.T) {
+	setStrictValidationForTest(t, true)
+	params := paramtable.Get()
+	for _, key := range []string{params.CommonCfg.AuthorizationEnabled.Key, params.ProxyCfg.ResolveAliasForPrivilege.Key} {
+		require.NoError(t, params.Save(key, "true"))
+		t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	}
+
+	const (
+		username = "entity_user"
+		role     = "entity_role"
+		db       = "allowed"
+		row      = `"data":[{"id":8,"score":8,"emb":[8,0]}]`
+		missing  = `"data":[{"id":8}]`
+		hybrid   = `"search":[{"data":[[1,0]],"annsField":"%s"}],"rerank":{"strategy":"rrf","params":{"k":1}},"limit":3`
+	)
+	schema := &schemapb.CollectionSchema{
+		Name: DefaultCollectionName,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "score", DataType: schemapb.DataType_Int32},
+			{FieldID: 102, Name: "emb", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}},
+		},
+	}
+	for _, tc := range []struct {
+		name, action   string
+		priv           commonpb.ObjectPrivilege
+		valid, invalid string
+		code           int32
+	}{
+		{"insert", InsertAction, commonpb.ObjectPrivilege_PrivilegeInsert, row, missing, merr.Code(merr.ErrInvalidInsertData)},
+		{"upsert", UpsertAction, commonpb.ObjectPrivilege_PrivilegeUpsert, row, missing, merr.Code(merr.ErrInvalidInsertData)},
+		{"get", GetAction, commonpb.ObjectPrivilege_PrivilegeQuery, `"id":[7]`, `"id":["abc"]`, merr.Code(merr.ErrCheckPrimaryKey)},
+		{"query", QueryAction, commonpb.ObjectPrivilege_PrivilegeQuery, `"filter":"id == 7"`, "", 0},
+		{"delete", DeleteAction, commonpb.ObjectPrivilege_PrivilegeDelete, `"filter":"id == 7"`, "", 0},
+		{"search", SearchAction, commonpb.ObjectPrivilege_PrivilegeSearch, `"data":[[1,0]]`, `"data":[[1,0]],"annsField":"absent"`, merr.Code(merr.ErrIncorrectParameterFormat)},
+		{"search by ids", SearchAction, commonpb.ObjectPrivilege_PrivilegeSearch, `"ids":[7]`, `"ids":["abc"]`, merr.Code(merr.ErrParameterInvalid)},
+		{"hybrid search", HybridSearchAction, commonpb.ObjectPrivilege_PrivilegeSearch, fmt.Sprintf(hybrid, "emb"), fmt.Sprintf(hybrid, "absent"), merr.Code(merr.ErrIncorrectParameterFormat)},
+		{"advanced search", AdvancedSearchAction, commonpb.ObjectPrivilege_PrivilegeSearch, fmt.Sprintf(hybrid, "emb"), fmt.Sprintf(hybrid, "absent"), merr.Code(merr.ErrIncorrectParameterFormat)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			var loggedDB, loggedCollection, loggedConsistency string
+			engine := initHTTPServerV2(mp, true, func(c *gin.Context) {
+				c.Next()
+				entry := info.NewRestfulInfo(c)
+				entry.InitReq()
+				loggedDB, loggedCollection, loggedConsistency = entry.DbName(), entry.CollectionName(), entry.ConsistencyLevel()
+			})
+			policy := privilege.GetPrivilegeCache()
+			require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+				OpType: typeutil.CacheAddUserToRole,
+				OpKey:  funcutil.EncodeUserRoleCache(username, role),
+			}))
+			grant := func(database, object, name string, priv commonpb.ObjectPrivilege) {
+				t.Helper()
+				require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+					OpType: typeutil.CacheGrantPrivilege,
+					OpKey:  funcutil.PolicyForPrivilege(role, object, name, priv.String(), database),
+				}))
+			}
+			grant(DefaultDbName, commonpb.ObjectType_Global.String(), "*", commonpb.ObjectPrivilege_PrivilegeDescribeCollection)
+			grant(db, commonpb.ObjectType_Collection.String(), DefaultCollectionName, tc.priv)
+			target := DefaultCollectionName
+			resolve := mockey.Mock((*proxy.MetaCache).ResolveCollectionAlias).To(func(_ *proxy.MetaCache, _ context.Context, _, name string) (string, error) {
+				if name == "current" {
+					return target, nil
+				}
+				return name, nil
+			}).Build()
+			t.Cleanup(func() { resolve.UnPatch() })
+			lookup := mockey.Mock(proxy.GetCachedCollectionSchema).Return(nil, merr.ErrCollectionNotFound).Build()
+			t.Cleanup(func() { lookup.UnPatch() })
+			post := func(user, database, collection, fields string, status int) ReturnErrMsg {
+				t.Helper()
+				body := fmt.Sprintf(`{"collectionName":%q,%s}`, collection, fields)
+				req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, tc.action), strings.NewReader(body))
+				req.SetBasicAuth(user, "pwd")
+				req.Header.Set(HTTPHeaderDBName, database)
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, req)
+				require.Equal(t, status, w.Code, w.Body.String())
+				var ret ReturnErrMsg
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &ret))
+				return ret
+			}
+
+			fields := tc.invalid
+			if fields == "" {
+				fields = tc.valid
+			}
+			if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+				fields += `,"consistencyLevel":"Eventually"`
+			}
+			for _, user := range []string{"no_grants", username} {
+				denied := post(user, DefaultDbName, DefaultCollectionName, fields, http.StatusForbidden)
+				assert.Contains(t, denied.Message, tc.priv.String())
+				assert.Equal(t, DefaultDbName, loggedDB)
+				assert.Equal(t, DefaultCollectionName, loggedCollection)
+				if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+					assert.Equal(t, "Eventually", loggedConsistency)
+				}
+			}
+			if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+				for _, level := range []struct{ input, logged string }{{"invalid", info.Unknown}, {"Strong", "Strong"}, {"", "Bounded"}} {
+					denied := post(username, DefaultDbName, DefaultCollectionName, strings.Replace(fields, "Eventually", level.input, 1), http.StatusForbidden)
+					assert.Contains(t, denied.Message, tc.priv.String())
+					assert.Equal(t, level.logged, loggedConsistency)
+				}
+			}
+			assert.Zero(t, lookup.Times())
+
+			// The operation grant alone must not bypass the DescribeCollection fallback.
+			fallback := post(username, db, DefaultCollectionName, fields, http.StatusForbidden)
+			assert.Contains(t, fallback.Message, commonpb.ObjectPrivilege_PrivilegeDescribeCollection.String())
+			assert.EqualValues(t, 1, lookup.Times())
+			grant(db, commonpb.ObjectType_Global.String(), "*", commonpb.ObjectPrivilege_PrivilegeDescribeCollection)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Run(func(_ context.Context, req *milvuspb.DescribeCollectionRequest) {
+				if req.GetCollectionName() == "current" {
+					target = "other_books"
+				}
+			}).Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: schema}, nil)
+			if tc.invalid != "" {
+				ret := post(username, db, DefaultCollectionName, tc.invalid, http.StatusOK)
+				assert.Equal(t, tc.code, ret.Code, ret.Message)
+			}
+			if tc.priv == commonpb.ObjectPrivilege_PrivilegeQuery {
+				ret := post(username, db, DefaultCollectionName, tc.valid+`,"consistencyLevel":"invalid"`, http.StatusOK)
+				assert.Equal(t, merr.Code(merr.ErrParameterInvalid), ret.Code, ret.Message)
+				assert.Equal(t, info.Unknown, loggedConsistency)
+			}
+			// Dispatch must recheck the privilege if the alias changed during lookup.
+			changed := post(username, db, "current", tc.valid, http.StatusForbidden)
+			assert.Contains(t, changed.Message, tc.priv.String())
+			assert.Equal(t, "other_books", target)
 		})
 	}
 }
