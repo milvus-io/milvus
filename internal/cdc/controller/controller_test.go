@@ -30,6 +30,8 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -149,16 +151,26 @@ func newBufconnEtcdClient(t *testing.T, kv etcdserverpb.KVServer) *clientv3.Clie
 }
 
 func TestController_ListRetriesTransientEtcdError(t *testing.T) {
-	// The leader change outlasts clientv3's own retry and reaches the controller.
-	kv := &failingRangeServer{failures: 3, err: rpctypes.ErrGRPCLeaderChanged}
-	resource.InitForTest(t, resource.OptETCD(newBufconnEtcdClient(t, kv)))
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"leader change", rpctypes.ErrGRPCLeaderChanged},
+		{"request deadline", status.Error(codes.DeadlineExceeded, "range timed out")},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kv := &failingRangeServer{failures: 3, err: tc.err}
+			resource.InitForTest(t, resource.OptETCD(newBufconnEtcdClient(t, kv)))
 
-	ctrl := NewController()
-	defer ctrl.cancel()
-	m, err := ctrl.listReplicatePChannels()
-	require.NoError(t, err)
-	require.EqualValues(t, 10, m.Revision)
-	require.EqualValues(t, 4, kv.calls.Load())
+			ctrl := NewController()
+			defer ctrl.cancel()
+			m, err := ctrl.listReplicatePChannels()
+			require.NoError(t, err)
+			require.EqualValues(t, 10, m.Revision)
+			require.EqualValues(t, 4, kv.calls.Load())
+		})
+	}
 }
 
 func TestController_ListAbortsOnNonTransientError(t *testing.T) {
