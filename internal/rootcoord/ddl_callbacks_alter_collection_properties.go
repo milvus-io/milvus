@@ -169,6 +169,32 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 			}
 		}
 
+		// Mutually exclude enabling TTL with a live KV(unique=true) primary key index
+		// under the ExclusiveCollectionName broadcast lock.
+		if common.IsCollectionTTLEnabled(newPropsKeyValuePairs) {
+			if c.mixCoord == nil {
+				return merr.WrapErrServiceNotReadyMsg("mixcoord client is not ready")
+			}
+			resp, err := c.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+				CollectionID: coll.CollectionID,
+				IndexName:    "",
+			})
+			if err := merr.CheckRPCCall(resp.GetStatus(), err); err != nil {
+				if !errors.Is(err, merr.ErrIndexNotFound) {
+					return merr.Wrap(err, "failed to describe indexes when enabling TTL")
+				}
+			} else {
+				for _, info := range resp.GetIndexInfos() {
+					if common.IsUniqueKVIndexParams(info.GetIndexParams()) {
+						return merr.WrapErrParameterInvalidMsg(
+							"cannot enable TTL on collection %s with a %s(unique=true) primary key index",
+							coll.Name, common.KVIndexType,
+						)
+					}
+				}
+			}
+		}
+
 		// Ensure schema update mask exists so QueryNode pipeline treats this as a schema update event.
 		if !funcutil.SliceContain(header.UpdateMask.Paths, message.FieldMaskCollectionSchema) {
 			header.UpdateMask.Paths = append(header.UpdateMask.Paths, message.FieldMaskCollectionSchema)

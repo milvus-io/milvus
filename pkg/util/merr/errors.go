@@ -96,6 +96,10 @@ var (
 	// ErrCollectionConditionalUpsertExecution means the request may have partially committed.
 	ErrCollectionConditionalUpsertExecution = newMilvusError("conditional upsert execution failed", 112, false)
 
+	// ErrDuplicatePrimaryKey indicates an insert collided with an existing or
+	// intra-batch duplicate primary key on a collection with a KV(unique=true) index.
+	ErrDuplicatePrimaryKey = newMilvusError("duplicate primary key", 113, false, WithErrorType(InputError))
+
 	// Partition related
 	ErrPartitionNotFound       = newMilvusError("partition not found", 200, false) // SystemError by default; the proxy GetPartitionInfo name chokepoint stamps InputError for user-supplied partition names, while id-based lookups stay system.
 	ErrPartitionNotLoaded      = newMilvusError("partition not loaded", 201, false)

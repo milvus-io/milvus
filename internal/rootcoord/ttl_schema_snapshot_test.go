@@ -5,17 +5,21 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	imocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -73,7 +77,11 @@ func TestTTLPropertiesVersionImmutableSnapshot(t *testing.T) {
 				return &types.BroadcastAppendResult{}, nil
 			}).Build()
 			defer patch.UnPatch()
-			core := &Core{meta: &ttlSchemaMeta{}}
+			mixc := imocks.NewMixCoord(t)
+			mixc.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+				Status: merr.Status(merr.WrapErrIndexNotFound("")),
+			}, nil).Maybe()
+			core := &Core{meta: &ttlSchemaMeta{}, mixCoord: mixc}
 			err := core.broadcastAlterCollectionForAlterCollection(t.Context(), &milvuspb.AlterCollectionRequest{
 				DbName: "default", CollectionName: "test", Properties: common.NewKeyValuePairs(tc.updates), DeleteKeys: tc.deletes,
 			})
