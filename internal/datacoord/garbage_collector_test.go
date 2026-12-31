@@ -294,83 +294,46 @@ func TestGarbageCollector_recycleUnusedSegIndexes_SnapshotReference(t *testing.T
 	assert.Equal(t, int64(402), removedBuildID)
 }
 
-// TestGarbageCollector_recycleUnusedBinlogFiles_SnapshotReference tests that binlog files of segments
-// referenced by snapshots are not garbage collected
 func TestGarbageCollector_recycleUnusedBinlogFiles_SnapshotReference(t *testing.T) {
-	ctx := context.Background()
-
-	// Create storage manager
-	cli := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test"))
-
-	// Create segment that exists in meta (will pass checker for insert logs)
-	segment := &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:            1001,
-			CollectionID:  100,
-			PartitionID:   10,
-			State:         commonpb.SegmentState_Flushed,
-			InsertChannel: "ch1",
-		},
+	for _, tc := range []struct {
+		name                 string
+		registered, unloaded bool
+	}{
+		{name: "referenced", registered: true},
+		{name: "unloaded_ref_index", registered: true, unloaded: true},
+		{name: "missing_segment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			mt := &meta.Meta{Segments: meta.NewSegmentsInfo()}
+			if tc.registered {
+				mt.Segments.SetSegment(1001, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: 1001, CollectionID: 100, PartitionID: 10, State: commonpb.SegmentState_Flushed,
+				}))
+			}
+			gcx := gc.NewGarbageCollector(mt, nil, gc.GcOption{Cli: cli, SnapshotMeta: &snapshot.SnapshotMeta{}})
+			t.Cleanup(gcx.Close)
+			// An unlisted stats log is reclaimable even if its segment exists.
+			file := path.Join(cli.RootPath(), common.SegmentStatslogPath, "100/10/1001/101/1")
+			require.NoError(t, cli.Write(ctx, file, []byte("data")))
+			protected := true
+			guard := mockey.Mock((*snapshot.SnapshotMeta).IsSegmentGCBlocked).To(
+				func(_ *snapshot.SnapshotMeta, collectionID, segmentID int64) bool {
+					if tc.unloaded {
+						return protected && collectionID == 100
+					}
+					return protected && segmentID == 1001
+				}).Build()
+			defer guard.UnPatch()
+			gcx.RecycleUnusedBinlogFiles(ctx)
+			require.Positive(t, guard.Times())
+			assert.FileExists(t, file)
+			protected = false
+			gcx.RecycleUnusedBinlogFiles(ctx)
+			assert.NoFileExists(t, file)
+		})
 	}
-
-	// Create meta with segment
-	im := &index.IndexMeta{}
-	sm := &snapshot.SnapshotMeta{}
-	mt := &meta.Meta{
-		Catalog:              &datacoord.Catalog{},
-		CompactionProtection: &snapshot.SnapshotMeta{},
-		IndexCatalog:         &index.IndexMeta{},
-		Segments: &meta.SegmentsInfo{
-			Segments: map[int64]*meta.SegmentInfo{
-				1001: segment,
-			},
-		},
-		ChannelCPs: meta.NewChannelCps(),
-	}
-	mt.CompactionProtection = sm
-
-	gcx := gc.NewTestGarbageCollector(mt, &ServerHandler{}, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: 0,
-		DropTolerance:    time.Hour * 24,
-	}))
-
-	// Track if Remove is called
-	removeCalledPaths := []string{}
-	mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(func(cm *storage.LocalChunkManager, ctx context.Context, filePath string) error {
-		removeCalledPaths = append(removeCalledPaths, filePath)
-		return nil
-	}).Build()
-	defer mockRemove.UnPatch()
-
-	// Mock WalkWithPrefix to return a file from this segment
-	chunkInfo := &storage.ChunkObjectInfo{
-		FilePath:   "gc/segments/insert_logs/1001/0/1",
-		ModifyTime: time.Now().Add(-time.Hour),
-	}
-
-	mockWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(func(cm *storage.LocalChunkManager, ctx context.Context, prefix string, recursive bool, fn storage.ChunkObjectWalkFunc) error {
-		fn(chunkInfo)
-		return nil
-	}).Build()
-	defer mockWalk.UnPatch()
-
-	// Mock ParseSegmentIDByBinlog
-	mockParseSegID := mockey.Mock(storage.ParseSegmentIDByBinlog).Return(int64(1001), nil).Build()
-	defer mockParseSegID.UnPatch()
-
-	// New O(1) API: IsSegmentGCBlocked directly returns "protected".
-	mockIsSegBlocked := mockey.Mock((*snapshot.SnapshotMeta).IsSegmentGCBlocked).Return(true).Build()
-	defer mockIsSegBlocked.UnPatch()
-
-	// Execute
-	gcx.RecycleUnusedBinlogFiles(ctx)
-
-	// Verify - Remove should NOT be called because segment is protected by snapshot reference
-	assert.Empty(t, removeCalledPaths, "binlog files of snapshot-referenced segments should not be removed")
 }
 
 // TestGarbageCollector_recycleUnusedBinlogFiles_V3Orphan tests that V3-layout files whose
@@ -549,91 +512,43 @@ func TestGarbageCollector_recycleDroppedSegments_SnapshotMetaNil(t *testing.T) {
 	assert.True(t, dropSegmentCalled, "DropSegment should be called")
 }
 
-// TestGarbageCollector_recycleUnusedIndexFilesV0_SnapshotReference tests that index files referenced
-// by snapshots are not garbage collected
 func TestGarbageCollector_recycleUnusedIndexFilesV0_SnapshotReference(t *testing.T) {
-	// Setup
-	ctx := context.Background()
-
-	// Create storage manager
-	cli := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test"))
-
-	// Create necessary components
-	catalog := &datacoord.Catalog{}
-	handler := &ServerHandler{}
-
-	// Mock snapshotMeta
-	smMeta := &snapshot.SnapshotMeta{}
-
-	// Create meta
-	im := &index.IndexMeta{}
-	sm := smMeta
-	mt := &meta.Meta{
-		Catalog:              catalog,
-		CompactionProtection: smMeta,
-		IndexCatalog:         &index.IndexMeta{},
-		Segments: &meta.SegmentsInfo{
-			Segments: make(map[int64]*meta.SegmentInfo),
-		},
-		ChannelCPs: meta.NewChannelCps(),
-	}
-	mt.CompactionProtection = sm
-
-	// Create garbage collector
-	gcx := gc.NewTestGarbageCollector(mt, handler, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: time.Hour * 24,
-		DropTolerance:    0,
-	}))
-
-	buildID := int64(401)
-	collectionID := int64(100)
-	indexID := int64(301)
-
-	// Setup mock for WalkWithPrefix to find index directory.
-	// Note: the outer walk runs against common.SegmentIndexV0Path ("index_files"), not "indexes".
-	// We match that prefix so the walker callback actually fires and exercises the
-	// segIdx != nil + IsBuildIDGCBlocked branch below.
-	mockWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(func(cm *storage.LocalChunkManager, ctx context.Context, prefix string, recursive bool, fn storage.ChunkObjectWalkFunc) error {
-		if strings.Contains(prefix, common.SegmentIndexV0Path) {
-			chunkInfo := &storage.ChunkObjectInfo{
-				FilePath:   fmt.Sprintf("gc/index_files/%d/1/", buildID),
-				ModifyTime: time.Now().Add(-time.Hour),
+	for _, tc := range []struct {
+		name         string
+		collectionID int64
+	}{
+		{name: "finished_build", collectionID: 100},
+		{name: "missing_build", collectionID: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			mt := &meta.Meta{Segments: meta.NewSegmentsInfo()}
+			im := &index.IndexMeta{SegmentBuildInfo: index.NewSegmentIndexBuildInfo()}
+			if tc.collectionID > 0 {
+				im.SegmentBuildInfo.Add(&model.SegmentIndex{
+					BuildID: 401, CollectionID: tc.collectionID, SegmentID: 1001, PartitionID: 10,
+					IndexState: commonpb.IndexState_Finished, IndexVersion: 2, IndexFileKeys: []string{"live"},
+				})
 			}
-			fn(chunkInfo)
-		}
-		return nil
-	}).Build()
-	defer mockWalk.UnPatch()
-
-	// Mock CheckCleanSegmentIndex
-	segIdx := &model.SegmentIndex{
-		BuildID:      buildID,
-		CollectionID: collectionID,
-		IndexID:      indexID,
+			gcx := gc.NewGarbageCollector(mt, nil, gc.GcOption{Cli: cli, IndexMeta: im, SnapshotMeta: &snapshot.SnapshotMeta{}})
+			t.Cleanup(gcx.Close)
+			file := path.Join(cli.RootPath(), common.SegmentIndexV0Path, "401/1/10/1001/old")
+			require.NoError(t, cli.Write(ctx, file, []byte("data")))
+			protected := true
+			guard := mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).To(
+				func(_ *snapshot.SnapshotMeta, collectionID, buildID int64) bool {
+					return protected && collectionID == tc.collectionID && buildID == 401
+				}).Build()
+			defer guard.UnPatch()
+			gcx.RecycleUnusedIndexFilesV0(ctx)
+			require.Positive(t, guard.Times())
+			assert.FileExists(t, file)
+			protected = false
+			gcx.RecycleUnusedIndexFilesV0(ctx)
+			assert.NoFileExists(t, file)
+		})
 	}
-	mockCheckClean := mockey.Mock((*index.IndexMeta).CheckCleanSegmentIndex).Return(true, segIdx).Build()
-	defer mockCheckClean.UnPatch()
-
-	// New O(1) API: IsBuildIDGCBlocked returns true (buildID protected by snapshot).
-	mockIsBuildIDBlocked := mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).Return(true).Build()
-	defer mockIsBuildIDBlocked.UnPatch()
-
-	removeWithPrefixCalled := false
-	mockRemoveWithPrefix := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).To(func(cm *storage.LocalChunkManager, ctx context.Context, prefix string) error {
-		removeWithPrefixCalled = true
-		return nil
-	}).Build()
-	defer mockRemoveWithPrefix.UnPatch()
-
-	// Execute
-	gcx.RecycleUnusedIndexFilesV0(ctx)
-
-	// Verify - RemoveWithPrefix should NOT be called because index is referenced by snapshot
-	assert.False(t, removeWithPrefixCalled, "RemoveWithPrefix should not be called for index files referenced by snapshot")
 }
 
 func TestGarbageCollector_recycleUnusedTextIndexFiles_SnapshotReference(t *testing.T) {
@@ -871,76 +786,6 @@ func TestGarbageCollector_recycleUnusedJSONIndexFiles_SnapshotReference(t *testi
 		"JSON index files should not be removed when segment is referenced by snapshot")
 }
 
-// TestGarbageCollector_recycleUnusedBinlogFiles_SkipWhenRefIndexNotLoaded tests that binlog GC
-// is skipped when the unified IsSegmentGCBlocked returns true due to an unloaded RefIndex
-// (fail-closed coarse block during the startup window).
-func TestGarbageCollector_recycleUnusedBinlogFiles_SkipWhenRefIndexNotLoaded(t *testing.T) {
-	ctx := context.Background()
-
-	cli := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test"))
-
-	segment := &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:            1001,
-			CollectionID:  100,
-			PartitionID:   10,
-			State:         commonpb.SegmentState_Flushed,
-			InsertChannel: "ch1",
-		},
-	}
-
-	im := &index.IndexMeta{}
-	sm := &snapshot.SnapshotMeta{}
-	mt := &meta.Meta{
-		Catalog:              &datacoord.Catalog{},
-		CompactionProtection: &snapshot.SnapshotMeta{},
-		IndexCatalog:         &index.IndexMeta{},
-		Segments: &meta.SegmentsInfo{
-			Segments: map[int64]*meta.SegmentInfo{1001: segment},
-		},
-		ChannelCPs: meta.NewChannelCps(),
-	}
-	mt.CompactionProtection = sm
-
-	gcx := gc.NewTestGarbageCollector(mt, &ServerHandler{}, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: 0,
-		DropTolerance:    time.Hour * 24,
-	}))
-
-	removedFiles := []string{}
-	mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(func(cm *storage.LocalChunkManager, ctx context.Context, filePath string) error {
-		removedFiles = append(removedFiles, filePath)
-		return nil
-	}).Build()
-	defer mockRemove.UnPatch()
-
-	chunkInfo := &storage.ChunkObjectInfo{
-		FilePath:   "gc/segments/insert_logs/1001/0/1",
-		ModifyTime: time.Now().Add(-time.Hour),
-	}
-	mockWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(func(cm *storage.LocalChunkManager, ctx context.Context, prefix string, recursive bool, fn storage.ChunkObjectWalkFunc) error {
-		fn(chunkInfo)
-		return nil
-	}).Build()
-	defer mockWalk.UnPatch()
-
-	mockParseSegID := mockey.Mock(storage.ParseSegmentIDByBinlog).Return(int64(1001), nil).Build()
-	defer mockParseSegID.UnPatch()
-
-	// New O(1) API: IsSegmentGCBlocked returns true because the collection's RefIndex
-	// is unloaded (fail-closed coarse block during startup window).
-	mockIsSegBlocked := mockey.Mock((*snapshot.SnapshotMeta).IsSegmentGCBlocked).Return(true).Build()
-	defer mockIsSegBlocked.UnPatch()
-
-	gcx.RecycleUnusedBinlogFiles(ctx)
-
-	assert.Empty(t, removedFiles, "binlog files should not be removed when RefIndex is not loaded")
-}
-
 // TestGarbageCollector_recycleUnusedTextIndexFiles_SkipWhenRefIndexNotLoaded tests that text index GC
 // is skipped when the unified IsSegmentGCBlocked returns true due to an unloaded RefIndex.
 func TestGarbageCollector_recycleUnusedTextIndexFiles_SkipWhenRefIndexNotLoaded(t *testing.T) {
@@ -1103,149 +948,6 @@ func TestGarbageCollector_recycleUnusedJSONIndexFiles_SkipWhenRefIndexNotLoaded(
 	assert.Empty(t, removedFiles, "JSON index files should not be removed when RefIndex is not loaded")
 }
 
-// TestGarbageCollector_recycleUnusedIndexFilesV0_SegIdxNil_SnapshotProtection tests that when segIdx is nil
-// (buildID no longer in meta), index files are NOT deleted if a snapshot references the buildID.
-func TestGarbageCollector_recycleUnusedIndexFilesV0_SegIdxNil_SnapshotProtection(t *testing.T) {
-	ctx := context.Background()
-
-	cli := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test"))
-
-	smMeta := &snapshot.SnapshotMeta{}
-	im := &index.IndexMeta{}
-	sm := smMeta
-	mt := &meta.Meta{
-		Catalog:              &datacoord.Catalog{},
-		CompactionProtection: smMeta,
-		IndexCatalog:         &index.IndexMeta{},
-		Segments: &meta.SegmentsInfo{
-			Segments: make(map[int64]*meta.SegmentInfo),
-		},
-		ChannelCPs: meta.NewChannelCps(),
-	}
-	mt.CompactionProtection = sm
-
-	gcx := gc.NewTestGarbageCollector(mt, &ServerHandler{}, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: time.Hour * 24,
-		DropTolerance:    0,
-	}))
-
-	buildID := int64(501)
-
-	mockWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(
-		func(cm *storage.LocalChunkManager, ctx context.Context, prefix string, recursive bool, fn storage.ChunkObjectWalkFunc) error {
-			// Outer walk listing buildID directories
-			chunkInfo := &storage.ChunkObjectInfo{
-				FilePath:   fmt.Sprintf("gc/index_files/%d/", buildID),
-				ModifyTime: time.Now().Add(-time.Hour),
-			}
-			fn(chunkInfo)
-			return nil
-		}).Build()
-	defer mockWalk.UnPatch()
-
-	// Mock CheckCleanSegmentIndex to return (true, nil) — buildID not in meta
-	mockCheckClean := mockey.Mock((*index.IndexMeta).CheckCleanSegmentIndex).Return(true, nil).Build()
-	defer mockCheckClean.UnPatch()
-
-	// Mock parseBuildIDFromFilePath
-	mockParseBuildID := mockey.Mock(meta.ParseBuildIDFromFilePath).Return(buildID, nil).Build()
-	defer mockParseBuildID.UnPatch()
-
-	// New O(1) API: mock IsBuildIDGCBlocked to return true for our buildID (the orphan
-	// branch passes collectionID = -1 since it has no segIdx context).
-	mockIsBuildIDBlocked := mockey.Mock((*snapshot.SnapshotMeta).IsBuildIDGCBlocked).To(
-		func(sm *snapshot.SnapshotMeta, collID, bid int64) bool {
-			return bid == buildID
-		}).Build()
-	defer mockIsBuildIDBlocked.UnPatch()
-
-	removeWithPrefixCalled := false
-	mockRemoveWithPrefix := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).To(
-		func(cm *storage.LocalChunkManager, ctx context.Context, prefix string) error {
-			removeWithPrefixCalled = true
-			return nil
-		}).Build()
-	defer mockRemoveWithPrefix.UnPatch()
-
-	gcx.RecycleUnusedIndexFilesV0(ctx)
-
-	assert.False(t, removeWithPrefixCalled,
-		"RemoveWithPrefix should not be called for index files when segIdx is nil but buildID is snapshot-referenced")
-}
-
-// TestGarbageCollector_recycleUnusedBinlogFiles_SegmentNil_SnapshotProtection tests that binlog files
-// are NOT deleted when segment meta is nil but the segment is referenced by a snapshot.
-// This verifies the fix: collectionID=-1 scans all collections when segment is nil.
-func TestGarbageCollector_recycleUnusedBinlogFiles_SegmentNil_SnapshotProtection(t *testing.T) {
-	ctx := context.Background()
-
-	cli := storage.NewLocalChunkManager(objectstorage.RootPath("/tmp/test"))
-
-	// Create meta with NO segments (segment is nil)
-	im := &index.IndexMeta{}
-	sm := &snapshot.SnapshotMeta{}
-	mt := &meta.Meta{
-		Catalog:              &datacoord.Catalog{},
-		CompactionProtection: &snapshot.SnapshotMeta{},
-		IndexCatalog:         &index.IndexMeta{},
-		Segments: &meta.SegmentsInfo{
-			Segments: make(map[int64]*meta.SegmentInfo),
-		},
-		ChannelCPs: meta.NewChannelCps(),
-	}
-	mt.CompactionProtection = sm
-
-	gcx := gc.NewTestGarbageCollector(mt, &ServerHandler{}, gc.GcTestDomainOption(&snapshot.SnapshotTestMetas{IndexMeta: im, SnapshotMeta: sm}, gc.GcOption{
-		Cli:              cli,
-		Enabled:          true,
-		CheckInterval:    time.Millisecond * 10,
-		ScanInterval:     time.Hour * 7 * 24,
-		MissingTolerance: 0,
-		DropTolerance:    time.Hour * 24,
-	}))
-
-	// Track if Remove is called
-	removeCalledPaths := []string{}
-	mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(
-		func(cm *storage.LocalChunkManager, ctx context.Context, filePath string) error {
-			removeCalledPaths = append(removeCalledPaths, filePath)
-			return nil
-		}).Build()
-	defer mockRemove.UnPatch()
-
-	// Mock WalkWithPrefix to return a file
-	chunkInfo := &storage.ChunkObjectInfo{
-		FilePath:   "gc/insert_log/100/10/1001/101/10000001",
-		ModifyTime: time.Now().Add(-time.Hour),
-	}
-	mockWalk := mockey.Mock((*storage.LocalChunkManager).WalkWithPrefix).To(
-		func(cm *storage.LocalChunkManager, ctx context.Context, prefix string, recursive bool, fn storage.ChunkObjectWalkFunc) error {
-			fn(chunkInfo)
-			return nil
-		}).Build()
-	defer mockWalk.UnPatch()
-
-	// Mock ParseSegmentIDByBinlog to return segmentID 1001
-	mockParseSegID := mockey.Mock(storage.ParseSegmentIDByBinlog).Return(int64(1001), nil).Build()
-	defer mockParseSegID.UnPatch()
-
-	// New O(1) API: IsSegmentGCBlocked returns true so the file is kept.
-	// The caller passes collectionID = -1 (segment is nil in this test), which exercises
-	// the "global fail-closed" branch of the new API — but here we short-circuit to true
-	// directly to simulate a snapshot referencing segment 1001.
-	mockIsSegBlocked := mockey.Mock((*snapshot.SnapshotMeta).IsSegmentGCBlocked).Return(true).Build()
-	defer mockIsSegBlocked.UnPatch()
-
-	gcx.RecycleUnusedBinlogFiles(ctx)
-
-	assert.Empty(t, removeCalledPaths,
-		"binlog files should not be removed when segment is nil but snapshot references the segment")
-}
-
 // TestGarbageCollector_recycleUnusedJSONStatsFiles_SnapshotReference tests that JSON stats files
 // are NOT deleted when the segment is referenced by a snapshot.
 func TestGarbageCollector_recycleUnusedJSONStatsFiles_SnapshotReference(t *testing.T) {
@@ -1368,8 +1070,8 @@ func TestGarbageCollector_recycleUnusedJSONStatsFiles_GlobalFormatPrefixOnce(t *
 	gcx.RecycleUnusedJSONStatsFiles(ctx, nil)
 
 	assert.Equal(t, map[string]int{
-		"gc/json_stats/1": 1,
-		"gc/json_stats/2": 1,
+		"gc/json_stats/1/": 1,
+		"gc/json_stats/2/": 1,
 	}, walkCalls)
 }
 
