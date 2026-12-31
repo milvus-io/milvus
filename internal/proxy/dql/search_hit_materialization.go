@@ -13,6 +13,9 @@ type searchHitProjection struct {
 	materialization *queryclient.SearchHitMaterialization
 	fields          []int64
 	dynamic         []string
+	// projection names the $seg_id and $seg_offset items of the request,
+	// which are filled from the hit locations.
+	projection *outputProjection
 }
 
 func (p *searchHitProjection) read(ctx context.Context, input any) ([][]*schemapb.FieldData, error) {
@@ -24,5 +27,20 @@ func (p *searchHitProjection) read(ctx context.Context, input any) ([][]*schemap
 		}
 		results = []*milvuspb.SearchResults{result}
 	}
-	return p.materialization.Read(ctx, results, p.fields, p.dynamic)
+	out, err := p.materialization.Read(ctx, results, p.fields, p.dynamic)
+	if err != nil || len(p.projection.requeryOutputFields()) == 0 {
+		return out, err
+	}
+	for i, result := range results {
+		data := result.GetResults()
+		if len(data.GetScores()) == 0 {
+			continue
+		}
+		locations, err := p.materialization.Locations(data)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = append(out[i], p.projection.hitLocationColumns(locations)...)
+	}
+	return out, nil
 }

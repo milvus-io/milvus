@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -25,6 +26,10 @@ type Search struct {
 	placeholderGroup       []byte
 	others                 []*Search
 	tr                     *timerecord.TimeRecorder
+	// placementItems are the plan's virtual columns this layer computes.
+	placementItems []*planpb.ProjectionItem
+	// placement is set while a request with placementItems is reduced.
+	placement *searchPlacement
 }
 
 func NewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, nodeID int64) *Search {

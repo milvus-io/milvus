@@ -85,6 +85,7 @@ type QueryTask struct {
 	userDynamicFields      []string
 	userAggregates         []agg.LogicalAggregate
 	postProcessPlan        *chain.QueryPostProcessPlan // Proxy-local; never serialized to QueryNode.
+	outputProjection       *outputProjection
 
 	resultBuf *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
 
@@ -648,7 +649,27 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	t.GroupByFieldIds = groupByFieldsIDs
 
 	outputFields := t.request.GetOutputFields()
-	t.aggregateOrder, err = planGroupedAggregateOrder(t.queryParams.orderByFields, outputFields, t.queryParams.groupByFields, groupByFieldsIDs, schema)
+	// Bind the items of the request first. Aliases and virtual columns are
+	// taken out of the list, so the aggregation planning below sees source
+	// expressions only.
+	binding, err := bindOutputFields(outputFields, schema, false)
+	if binding != nil {
+		t.outputProjection = binding.projection
+		outputFields = binding.sourceOutputFields
+	}
+	if err != nil {
+		collectOutputFieldFeatures(nil, nil, t.schema, t.featureSink())
+		collectQueryAggregationFeatures(nil, t.featureSink())
+		return err
+	}
+	// order_by resolves names in the output scope: an alias first, then the
+	// stored field of that name. An alias of an aggregate becomes the
+	// aggregate expression.
+	orderByFieldSpecs, err := resolveOrderByAliases(t.queryParams.orderByFields, t.outputProjection)
+	if err != nil {
+		return err
+	}
+	t.aggregateOrder, err = planGroupedAggregateOrder(orderByFieldSpecs, outputFields, t.queryParams.groupByFields, groupByFieldsIDs, schema)
 	if err != nil {
 		return err
 	}
@@ -658,7 +679,14 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		t.OrderByFields = nil
 		t.Limit = typeutil.Unlimited
 	}
-	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates, _, err = translateOutputFields(outputFields, schema, false)
+	if t.aggregateOrder != nil {
+		// The list now ends with the hidden sort keys, which are source
+		// expressions; bind it again for their aggregates.
+		binding, err = bindOutputFields(outputFields, schema, false)
+	}
+	if binding != nil {
+		t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, t.userAggregates = binding.resultFieldNames, binding.userOutputFields, binding.userDynamicFields, binding.aggregates
+	}
 	collectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
 	collectQueryAggregationFeatures(t.userAggregates, t.featureSink())
 	if err != nil {
@@ -666,10 +694,10 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	aggregates := t.userAggregates
 	if t.aggregateOrder == nil {
-		if len(groupByFieldsIDs) == 0 && len(aggregates) > 0 && len(t.queryParams.orderByFields) > 0 {
+		if len(groupByFieldsIDs) == 0 && len(aggregates) > 0 && len(orderByFieldSpecs) > 0 {
 			return merr.WrapErrParameterInvalidMsg("ORDER BY can only reference GROUP BY columns, and the query has no GROUP BY")
 		}
-		t.OrderByFields, err = translateOrderByFields(t.queryParams.orderByFields, groupByFieldsIDs, schema.CollectionSchema)
+		t.OrderByFields, err = translateOrderByFields(orderByFieldSpecs, groupByFieldsIDs, schema.CollectionSchema)
 		if err != nil {
 			return err
 		}
@@ -737,6 +765,11 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		emptyOutputFields := make([]UniqueID, 0)
 		t.OutputFieldsId = emptyOutputFields
 		t.plan.OutputFieldIds = emptyOutputFields
+		// An aggregation returns groups, not rows, so a virtual column has
+		// no value to return.
+		if t.outputProjection != nil && len(t.outputProjection.virtualItems) > 0 {
+			return merr.WrapErrParameterInvalidMsg("virtual column %s is not available in a query with aggregation or group by", t.outputProjection.virtualItems[0].name)
+		}
 		aggFieldMap, err := aggregationPlan.OrderedFieldMap(outputFields, t.queryParams.groupByFields, visible)
 		if err != nil {
 			return merr.Wrap(err, "bind aggregate outputs")
@@ -754,6 +787,20 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		t.OutputFieldsId = outputFieldIDs
 		t.plan.OutputFieldIds = outputFieldIDs
 		t.plan.DynamicFields = t.userDynamicFields
+		t.plan.ProjectionItems = t.outputProjection.planItems(false)
+		// A Query matches by element when element_filter is its top-level
+		// predicate; segcore decides the same way from the same plan.
+		if t.outputProjection.hasElementOffset() {
+			if t.plan.GetQuery().GetPredicates().GetElementFilterExpr() == nil {
+				return merr.WrapErrParameterInvalidMsg("virtual column $element_offset is only available in an element-level query: " +
+					"a query whose filter has element_filter at the top level")
+			}
+			// An iterator resumes from the element indices of the last row,
+			// which a result with $element_offset no longer carries.
+			if t.queryParams.isIterator {
+				return merr.WrapErrParameterInvalidMsg("virtual column $element_offset is not available in a query iterator")
+			}
+		}
 	}
 
 	if err := t.prepareQueryFunctionChains(); err != nil {
@@ -1294,7 +1341,7 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	// distance column (FieldId common.CalcDistanceFieldID) while PostExecute
 	// still advertises its name in output_fields. Appending it last keeps the
 	// column position aligned with the output_fields order.
-	outputFieldIDs := filterSystemFields(t.GetOutputFieldsId())
+	outputFieldIDs := append(filterSystemFields(t.GetOutputFieldsId()), t.outputProjection.queryNodeItemIDs(false)...)
 	if t.queryParams.calcDistance != nil {
 		outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
 	}
@@ -1357,6 +1404,20 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		if rewriteCalcDistanceColumn(t.result, t.queryParams.calcDistance.distanceOutputName) {
 			t.result.OutputFields = append(t.result.OutputFields, t.queryParams.calcDistance.distanceOutputName)
 		}
+	}
+	if t.result.FieldsData, err = t.outputProjection.completeQueryNodeColumns(t.result.FieldsData, false, -1); err != nil {
+		log.Warn(ctx, "fail to complete virtual columns", mlog.Err(err))
+		return err
+	}
+	if err = t.outputProjection.expandQueryElementRows(t.result, t.schema.CollectionSchema); err != nil {
+		log.Warn(ctx, "fail to expand the rows of an element-level query", mlog.Err(err))
+		return err
+	}
+	t.result.FieldsData = t.outputProjection.apply(t.result.FieldsData)
+	if t.aggregationFieldMap != nil && !t.outputProjection.empty() {
+		// The names of an aggregation result line up with its columns, so
+		// they are read from the columns after the aliases were applied.
+		t.result.OutputFields = lo.Map(t.result.FieldsData, func(fd *schemapb.FieldData, _ int) string { return fd.GetFieldName() })
 	}
 	if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
