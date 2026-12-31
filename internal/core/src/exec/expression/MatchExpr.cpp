@@ -437,12 +437,6 @@ PhyMatchFilterExpr::PredicateConsumesBitmapInput() const {
     return predicate_consumes_bitmap_;
 }
 
-bool
-PhyMatchFilterExpr::CanExecuteAllAtOnce() const {
-    return !inputs_.empty() && inputs_[0] != nullptr &&
-           inputs_[0]->CanExecuteAllAtOnce() && !PredicateConsumesBitmapInput();
-}
-
 void
 PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     tracer::AutoSpan span("PhyMatchFilterExpr::Eval", tracer::GetRootSpan());

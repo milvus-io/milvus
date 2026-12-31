@@ -362,9 +362,9 @@ class PhyMembershipFilterExpr : public SegmentExpr {
     // "execute all at once", which would size the batch to the whole segment
     // and materialize an active_count-wide OffsetVector (~400MiB for 100M rows)
     // in a single pass. Force batched execution so the reverse-lookup path
-    // stays bounded to batch_size. A value set's index path is no
-    // reverse-lookup and yields the whole segment's result anyway. A constant
-    // result also needs no per-row lookup.
+    // stays bounded to batch_size, like MatchExpr. A value set's index path is
+    // no reverse-lookup and yields the whole segment's result anyway. A
+    // constant result also needs no per-row lookup.
     bool
     CanExecuteAllAtOnce() const override {
         if constexpr (kHoldsValues) {
