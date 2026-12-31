@@ -6759,7 +6759,7 @@ user-task-polling:
 	p.BuiltinInFilterMaxRatio = ParamItem{
 		Key:          "queryNode.segcore.builtinInFilter.maxFilterRatio",
 		Version:      "3.0.0",
-		DefaultValue: "0.70",
+		DefaultValue: "0.7",
 		Doc:          "Maximum sampled segment filter-out ratio [0, 1) allowed for built-in open-source In-Filter before falling back to Pre-Filter.",
 		Export:       true,
 	}
