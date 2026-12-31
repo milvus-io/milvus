@@ -28,6 +28,12 @@ type TimeTickSyncOperator interface {
 	SyncWithQueryBarriers(ctx context.Context, forcePersisted bool, barriers map[string]uint64) (map[string]uint64, error)
 }
 
+// confirmedPrefixOperator reports when the outstanding appends let the next sync
+// cover target, so barrier waiters need not poll the prefix.
+type confirmedPrefixOperator interface {
+	WaitConfirmed(ctx context.Context, target uint64) error
+}
+
 type recoveryBarrierSyncOperator interface {
 	SyncRecoveryBarrier(context.Context, map[string]uint64) (map[string]uint64, bool, error)
 }
@@ -37,6 +43,8 @@ type TimeTickSyncInspector interface {
 	// EnsureBarrier waits for a complete ACK prefix covering the target and
 	// delivery of its confirmation to WAB. The caller resolves the execution
 	// frontiers and waits for downstream visibility separately.
+	// On a replica writer it first waits for the appends that hold the prefix
+	// below the target, then syncs without relying on the periodic heartbeat.
 	// Callers must first pass the target through TSOAllocator.BarrierUntil with
 	// their request context, so unallocated targets cannot stall shared syncs.
 	EnsureBarrier(ctx context.Context, channel types.PChannelInfo, vchannel string, timetick uint64) error

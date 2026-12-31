@@ -52,7 +52,9 @@ For ordinary Strong and Session queries the writer fixes
 its minimum once from completed query-relevant writes of this VChannel and
 global publication operations. Later appends do not move the attempt's target.
 A sufficient published snapshot returns immediately on an idle channel. Pending
-writes trigger TimeTick sync. Writer seal and caller cancellation interrupt waits.
+writes on a replica writer use the same `EnsureBarrier` wait as a fixed read, with
+the minimum as its target. A legacy writer triggers one TimeTick sync and otherwise
+relies on the heartbeat. Writer seal and caller cancellation interrupt waits.
 
 Bounded and Eventually use the snapshot that the writer's local reader has
 already applied, as on an [RO replica](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports).
@@ -128,7 +130,8 @@ the query's snapshot. When the complete ACK prefix falls short of B, planning
 first calls `TSOAllocator.BarrierUntil` under the caller and WAL-owner contexts.
 This keeps an unallocated future timestamp out of the shared sync queue.
 `TimeTickSyncInspector.EnsureBarrier` then coalesces requests and confirms the
-complete prefix.
+complete prefix. See [VChannel query barriers](../../wal/transform_log.md#vchannel-query-barriers)
+for how it waits for outstanding appends.
 
 A writer with a nonzero WAL replica ID uses a regular TimeTick for this sync.
 Pending writes and forced syncs retain their existing persistence rules.

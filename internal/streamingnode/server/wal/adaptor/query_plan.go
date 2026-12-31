@@ -64,7 +64,12 @@ func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel strin
 	minimum := manager.Minimum(vchannel, true)
 	currentMVCC, ready := manager.Snapshot(vchannel, minimum)
 	if !ready {
-		resource.Resource().TimeTickInspector().TriggerSync(w.Channel(), w.readSide != nil)
+		channel := w.Channel()
+		if channel.WALReplicaID == 0 {
+			resource.Resource().TimeTickInspector().TriggerSync(channel, false)
+		} else if err := w.ensureBarrier(ctx, channel, vchannel, minimum); err != nil {
+			return nil, err
+		}
 		var err error
 		currentMVCC, err = manager.WaitSnapshot(ctx, vchannel, minimum)
 		if err != nil {
@@ -528,6 +533,18 @@ func (w *walAdaptorImpl) appliedQueryPlanMVCC(req *viewpb.GetQueryPlanRequest, v
 	}, true
 }
 
+// ensureBarrier waits until this writer confirms every append through timetick.
+func (w *walAdaptorImpl) ensureBarrier(ctx context.Context, channel types.PChannelInfo, vchannel string, timetick uint64) error {
+	err := resource.Resource().TimeTickInspector().EnsureBarrier(ctx, channel, vchannel, timetick)
+	if err == nil {
+		return nil
+	}
+	if se := status.AsStreamingError(err); se.IsOnShutdown() || se.IsFenced() {
+		return viewerror.NewOnShutdownError("query barrier WAL is unavailable")
+	}
+	return err
+}
+
 func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string, barrier uint64) (*viewpb.QueryPlanMVCC, error) {
 	channel := w.Channel()
 	if channel.AccessMode != types.AccessModeRW {
@@ -544,10 +561,7 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 		if err := resource.Resource().TSOAllocator().BarrierUntil(ctx, barrier); err != nil {
 			return nil, err
 		}
-		if err := resource.Resource().TimeTickInspector().EnsureBarrier(ctx, channel, vchannel, barrier); err != nil {
-			if se := status.AsStreamingError(err); se.IsOnShutdown() || se.IsFenced() {
-				return nil, viewerror.NewOnShutdownError("query barrier WAL is unavailable")
-			}
+		if err := w.ensureBarrier(ctx, channel, vchannel, barrier); err != nil {
 			return nil, err
 		}
 		if channel.WALReplicaID == 0 {

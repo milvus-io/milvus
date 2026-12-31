@@ -167,6 +167,11 @@ func (impl *timeTickSyncOperator) AckManager() *ack.AckManager {
 	return impl.ackManager
 }
 
+// WaitConfirmed waits for the appends that keep the ACK prefix below target.
+func (impl *timeTickSyncOperator) WaitConfirmed(ctx context.Context, target uint64) error {
+	return impl.ackManager.WaitConfirmed(ctx, target)
+}
+
 // Close close the time tick sync operator.
 func (impl *timeTickSyncOperator) Close() {
 	impl.metrics.Close()

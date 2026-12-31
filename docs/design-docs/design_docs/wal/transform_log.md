@@ -217,8 +217,19 @@ For a fixed read at B, the primary WAL first checks whether the complete ACK
 prefix covers B. If it falls short, the planner waits for the allocator and
 calls `TimeTickInspector.EnsureBarrier(pchannel, vchannel, B)`. The inspector
 coalesces pending targets and wakes callers after a covering confirmation
-reaches WAB. A heartbeat retries transient failures and incomplete prefixes.
-Ownership termination cancels waiters.
+reaches WAB. A heartbeat retries transient failures. Ownership termination
+cancels waiters. Strong and Session reads on a replica writer use the same call
+with their minimum prefix as B.
+
+An incomplete prefix does not wait for the heartbeat on a replica writer. If an
+append at or above B has been allocated, the call first waits in `AckManager`
+until the finished appends let the prefix reach B, then starts one sync. If
+nothing has been allocated that far, the sync itself allocates past B. A waiter
+that a finished sync leaves uncovered goes back to the same wait. All VChannels
+share the prefix, so a waiter also completes when an earlier sync covered B.
+Suppose appends 92 and 95 are outstanding and 95 finishes first. A read at 95
+starts its sync when 92 finishes or fails, not at the next 200 ms heartbeat.
+Legacy writers still depend on the heartbeat for an incomplete prefix.
 
 With a nonzero WAL replica ID, this confirmation is an ordinary TimeTick.
 An idle sync can establish coverage in memory without advancing the durable
