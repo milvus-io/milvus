@@ -412,10 +412,12 @@ GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
 // layouts return nullopt before allocating; ordinary visitors supply defaults,
 // nullable compaction and external-column normalization.
 std::optional<size_t>
-ReadFieldDataFromManifestInto(const std::string& manifest_path,
-                              const FileManagerContext& context,
-                              size_t expected_rows,
-                              const std::function<uint8_t*()>& allocate);
+ReadFieldDataFromManifestInto(
+    const std::string& manifest_path,
+    const FileManagerContext& context,
+    size_t expected_rows,
+    const std::function<uint8_t*()>& allocate,
+    const folly::CancellationToken& cancel_token = {});
 
 // Decode one batch while the caller fetches the next. The visitor runs in
 // source order on the caller thread. Stop discards the prefetched batch and

@@ -158,13 +158,13 @@ type waitingServiceIndex struct {
 	release  chan struct{}
 }
 
-func (*waitingServiceIndex) LoadData() error { return nil }
+func (*waitingServiceIndex) LoadData(context.Context) error { return nil }
 func (i *waitingServiceIndex) TryReserveBuild() (bool, error) {
 	i.notified.Do(func() { close(i.waiting) })
 	return i.admitted.Load(), nil
 }
 
-func (i *waitingServiceIndex) Build() error {
+func (i *waitingServiceIndex) Build(context.Context) error {
 	close(i.building)
 	<-i.release
 	return nil
