@@ -456,6 +456,8 @@ type commonConfig struct {
 	StorageParquetReaderBackend         ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
+	FooterBundleWriteEnabled            ParamItem `refreshable:"false"`
+	FooterBundleReadEnabled             ParamItem `refreshable:"false"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
 	StorageIopsMaxRate                  ParamItem `refreshable:"false"`
 	StorageTalonMode                    ParamItem `refreshable:"false"`
@@ -1520,6 +1522,26 @@ The default value is 1, which is enough for most cases.`,
 		Export:       true,
 	}
 	p.StorageParquetReaderBackend.Init(base.mgr)
+
+	p.FooterBundleWriteEnabled = ParamItem{
+		Key:          "common.storage.footerBundle.writeEnabled",
+		Forbidden:    true,
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Build footer bundles for new external Parquet segments during refresh. Enable only for immutable source files. Requires a restart.",
+		Export:       true,
+	}
+	p.FooterBundleWriteEnabled.Init(base.mgr)
+
+	p.FooterBundleReadEnabled = ParamItem{
+		Key:          "common.storage.footerBundle.readEnabled",
+		Forbidden:    true,
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "Read Parquet metadata from footer bundles when available. Disable to read footers directly from source files. Requires a restart.",
+		Export:       true,
+	}
+	p.FooterBundleReadEnabled.Init(base.mgr)
 
 	p.ExternalVectorPartialNullPolicy = ParamItem{
 		Key:          "common.storage.externalVector.partialNullPolicy",

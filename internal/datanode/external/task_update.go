@@ -248,19 +248,18 @@ func (t *RefreshExternalCollectionTask) PreExecute(ctx context.Context) error {
 	}
 	t.parsedSpec = spec
 	schema := proto.Clone(t.req.GetSchema()).(*schemapb.CollectionSchema)
-	if schema.GetExternalSource() == "" {
+	// Parquet function inputs and milvus-table snapshots read through the
+	// schema, which may still describe the preceding refresh.
+	useRequest := spec.Format == externalspec.FormatParquet || spec.Format == externalspec.FormatMilvusTable
+	if useRequest || schema.GetExternalSource() == "" {
 		schema.ExternalSource = t.req.GetExternalSource()
 	}
-	if schema.GetExternalSpec() == "" {
+	if useRequest || schema.GetExternalSpec() == "" {
 		schema.ExternalSpec = t.req.GetExternalSpec()
 	}
 	t.req.Schema = schema
 	t.columns = packed.GetColumnNamesFromSchema(schema)
 	if spec.Format == externalspec.FormatMilvusTable {
-		// Bind all task reads to the requested snapshot; the collection schema
-		// may still describe the preceding one.
-		schema.ExternalSource = t.req.GetExternalSource()
-		schema.ExternalSpec = t.req.GetExternalSpec()
 		return t.initializeMilvusTableFieldMapping()
 	}
 

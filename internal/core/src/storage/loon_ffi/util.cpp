@@ -549,6 +549,8 @@ MakeStorageProperties(CStorageConfig config) {
         .ApplyArrowReaderConfig(*properties);
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyParquetReaderBackend(*properties);
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .ApplyFooterBundleConfig(*properties);
     return properties;
 }
 

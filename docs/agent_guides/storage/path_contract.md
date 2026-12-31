@@ -22,6 +22,20 @@ Explore is a separate layout: local temporary manifests live under
 `localStorage.path/__explore_temp__/`; remote manifests live under
 `__explore_temp__/` at the bucket root, without `minio.rootPath`.
 
+## External Parquet footer bundles
+
+When enabled, refresh writes [footer bundles](../../design-docs/design_docs/20261230-external-parquet-footer-bundles.md)
+only for new persistent segments. The primary filesystem owns
+`<manifest base>/_metadata/footers-<uuid>.vortex`. Manifest v11 stores the
+name relative to `_metadata`. Native handles resolve it on open. Raw manifest
+readers resolve it once against the pinned segment base. Each source Parquet
+URI keeps its external filesystem and spelling.
+
+Restore copies the referenced shards alongside the pinned manifest, preserving
+their relative names. They are metadata and contribute no column files or
+column bytes. Dropped-segment GC covers them under the same retention and
+snapshot protections as the manifest.
+
 ## Path ownership
 
 - Writers use shared layout helpers: `storage.SegmentManifestBasePath`,

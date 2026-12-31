@@ -31,11 +31,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	storageffi "github.com/milvus-io/milvus/pkg/v3/storagev2/ffi"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -63,7 +65,7 @@ func ProjectManifestFiles(handle unsafe.Pointer, manifestPath string) (*Manifest
 	if handle == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
 	}
-	return inventory(manifestPath, (*C.LoonManifest)(handle))
+	return inventory(manifestPath, (*C.LoonManifest)(handle), false)
 }
 
 // DecodeManifest uses the backup/restore-only codec. It borrows data for this
@@ -89,7 +91,7 @@ func decodeManifest(data []byte, basePath string, includeStats bool) (*ManifestF
 	}
 	// A successful deserialize owns a non-nil handle; failures return above.
 	defer C.loon_manifest_destroy(manifest)
-	files, err := inventory(basePath, manifest)
+	files, err := inventory(basePath, manifest, true)
 	if err != nil {
 		return nil, err
 	}
@@ -264,9 +266,18 @@ func decodeTextAndJSONStats(
 	return textStats, jsonStats, nil
 }
 
-func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, error) {
+// Preserve literal object-key components in the pinned base, including repeated slashes.
+func footerBundlePrefix(base string) string {
+	return strings.TrimSuffix(base, "/") + "/" + storagev2.ManifestDir + "/"
+}
+
+func inventory(manifestPath string, manifest *C.LoonManifest, raw bool) (*ManifestFiles, error) {
 	files := &ManifestFiles{}
 	var err error
+	var rawBundlePrefix, resolvedBundlePrefix string
+	if raw {
+		rawBundlePrefix = footerBundlePrefix(manifestPath)
+	}
 	groups := manifest.column_groups
 	if groups.num_of_column_groups > 0 && groups.column_group_array == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column groups")
@@ -274,6 +285,43 @@ func inventory(manifestPath string, manifest *C.LoonManifest) (*ManifestFiles, e
 	for _, group := range unsafe.Slice(groups.column_group_array, int(groups.num_of_column_groups)) {
 		if group.num_of_files > 0 && group.files == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("manifest has missing column files")
+		}
+		if group.num_of_footer_bundles > 0 && group.footer_bundles == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("manifest has missing footer bundles")
+		}
+		for _, bundle := range unsafe.Slice(group.footer_bundles, int(group.num_of_footer_bundles)) {
+			// Raw serde bypasses Manifest::ToAbsolutePaths. Match its filtering
+			// of unusable descriptors before resolving relative bundle names.
+			name := C.GoString(bundle.path)
+			minPath, maxPath := C.GoString(bundle.min_path), C.GoString(bundle.max_path)
+			if name == "" || bundle.file_size <= 0 || minPath == "" || maxPath == "" || minPath > maxPath {
+				continue
+			}
+			shard := name
+			if !raw {
+				// A borrowed handle must already resolve each shard under the
+				// pinned segment's metadata directory.
+				if resolvedBundlePrefix == "" {
+					base, _, err := storagev2.UnmarshalManifestPath(manifestPath)
+					if err != nil || base == "" || format.HasURITransportScheme(base) {
+						return nil, merr.WrapErrDataIntegrityMsg("invalid manifest base for footer bundles")
+					}
+					resolvedBundlePrefix = footerBundlePrefix(base)
+				}
+				var owned bool
+				shard, owned = strings.CutPrefix(name, resolvedBundlePrefix)
+				if !owned {
+					return nil, merr.WrapErrDataIntegrityMsg("footer bundle must be a footers-*.vortex file directly under the segment's _metadata directory")
+				}
+			}
+			if !utf8.ValidString(shard) || strings.ContainsAny(shard, `/\:`) ||
+				!strings.HasPrefix(shard, "footers-") || !strings.HasSuffix(shard, ".vortex") || len(shard) <= len("footers-.vortex") {
+				return nil, merr.WrapErrDataIntegrityMsg("footer bundle must be a footers-*.vortex file directly under the segment's _metadata directory")
+			}
+			if raw {
+				name = rawBundlePrefix + shard
+			}
+			files.FooterBundleFiles = append(files.FooterBundleFiles, name)
 		}
 		cgInfo := format.NativeColumnGroupInfo{}
 		if group.format != nil {

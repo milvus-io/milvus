@@ -237,6 +237,11 @@ func InitStorageRuntime() error {
 			return
 		}
 		initStorageRuntimeErr = initParquetReaderBackend(paramtable.Get())
+		if initStorageRuntimeErr != nil {
+			return
+		}
+		status = C.InitFooterBundleConfig(C.bool(paramtable.Get().CommonCfg.FooterBundleReadEnabled.GetAsBool()))
+		initStorageRuntimeErr = HandleCStatus(&status, "configure Parquet footer bundles failed")
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))

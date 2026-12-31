@@ -237,6 +237,20 @@ LoonFFIPropertiesSingleton::GetAzureForceFlatNamespace() const {
 }
 
 void
+LoonFFIPropertiesSingleton::SetFooterBundleConfig(bool read_enabled) {
+    std::unique_lock cfg_lck(config_mutex_);
+    footer_bundle_read_enabled_ = read_enabled;
+}
+
+void
+LoonFFIPropertiesSingleton::ApplyFooterBundleConfig(
+    milvus_storage::api::Properties& properties) const {
+    std::shared_lock cfg_lck(config_mutex_);
+    properties[PROPERTY_READER_FOOTER_BUNDLE_ENABLE] =
+        footer_bundle_read_enabled_;
+}
+
+void
 LoonFFIPropertiesSingleton::SetExternalIopsConfig(uint32_t initial_rate,
                                                   uint32_t max_rate) {
     std::unique_lock cfg_lck(config_mutex_);

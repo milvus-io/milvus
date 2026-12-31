@@ -111,6 +111,16 @@ InitAzureForceFlatNamespace(bool enabled) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+CStatus
+InitFooterBundleConfig(bool read_enabled) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetFooterBundleConfig(read_enabled);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
 void
 SetMmapWriteback(bool enabled) {
     milvus::storage::MmapManager::GetInstance().SetWritebackEnabled(enabled);

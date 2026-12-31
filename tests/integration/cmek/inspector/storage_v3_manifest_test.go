@@ -301,6 +301,29 @@ func TestManifestV3AcceptsSummaryAndEmptyVOEGroup(t *testing.T) {
 	require.Nil(t, objects)
 }
 
+func TestManifestV3AcceptsOnlyEmptyFooterBundles(t *testing.T) {
+	const bundles = `{"name":"footer_bundles","type":{"type":"array","items":{"type":"record",` +
+		`"name":"FooterBundleInfo","fields":[{"name":"path","type":"string"}]}},"default":[]},`
+	const anchor = `"name":"ColumnGroup","fields":[`
+	schema := strings.Replace(manifestV3TestSchema, anchor, anchor+bundles, 1)
+	record := manifestV3Fixture()
+	want, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
+	require.NoError(t, err)
+
+	groups := record["column_groups"].([]any)
+	for _, group := range groups {
+		group.(map[string]any)["footer_bundles"] = []any{}
+	}
+	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.NoError(t, err)
+	require.Equal(t, want, objects)
+
+	groups[1].(map[string]any)["footer_bundles"] = []any{map[string]any{"path": "footers-1.vortex"}}
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+	require.ErrorContains(t, err, "unexpected footer bundles")
+	require.Nil(t, objects)
+}
+
 func TestManifestV3RejectsIncompleteAndMalformedObjects(t *testing.T) {
 	for _, test := range []struct {
 		name   string

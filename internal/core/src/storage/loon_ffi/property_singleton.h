@@ -118,6 +118,13 @@ class LoonFFIPropertiesSingleton {
     bool
     GetAzureForceFlatNamespace() const;
 
+    // Process-local startup setting. Index jobs do not carry this flag.
+    void
+    SetFooterBundleConfig(bool read_enabled);
+
+    void
+    ApplyFooterBundleConfig(milvus_storage::api::Properties& properties) const;
+
     void
     SetExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 
@@ -153,6 +160,7 @@ class LoonFFIPropertiesSingleton {
     ParquetReaderBackends parquet_reader_backends_{};
     uint32_t s3_crt_queue_sizes_ = 250;
     bool azure_force_flat_namespace_ = false;
+    bool footer_bundle_read_enabled_ = true;
     ExternalIopsConfig external_iops_config_{};
 };
 

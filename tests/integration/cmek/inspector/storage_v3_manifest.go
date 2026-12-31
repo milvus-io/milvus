@@ -103,9 +103,10 @@ type manifestV3Summary struct {
 }
 
 type manifestV3ColumnGroup struct {
-	Columns []string         `json:"columns"`
-	Files   []manifestV3File `json:"files"`
-	Format  string           `json:"format"`
+	Columns       []string          `json:"columns"`
+	Files         []manifestV3File  `json:"files"`
+	Format        string            `json:"format"`
+	FooterBundles []json.RawMessage `json:"footer_bundles"`
 }
 
 type manifestV3File struct {
@@ -241,6 +242,11 @@ func (manifest *manifestV3) rawObjects(basePath, format string, textFieldID int6
 	seen := make(map[string]bool)
 	columns := make(map[string]bool)
 	for _, group := range manifest.ColumnGroups {
+		// Manifest v11 emits an empty array for internal segments. Only
+		// external Parquet segments may reference footer bundle objects.
+		if len(group.FooterBundles) != 0 {
+			return nil, errors.New("unexpected footer bundles in internal manifest")
+		}
 		if group.Format != format {
 			return nil, errors.Errorf("expected %s column group", format)
 		}

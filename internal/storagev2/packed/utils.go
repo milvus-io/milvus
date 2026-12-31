@@ -554,8 +554,8 @@ func CreateSegmentManifestWithBasePath(
 	return CreateSegmentManifestWithBasePathAndExtfs(ctx, basePath, format, columns, fragments, storageConfig, ExternalSpecContext{})
 }
 
-// CreateSegmentManifestWithBasePathAndExtfs creates a segment manifest and
-// injects external filesystem context when the format is milvus-table.
+// CreateSegmentManifestWithBasePathAndExtfs creates a persistent segment
+// manifest. External reads use the filesystem of the current refresh request.
 func CreateSegmentManifestWithBasePathAndExtfs(
 	ctx context.Context,
 	basePath string,
@@ -575,7 +575,7 @@ func CreateSegmentManifestWithBasePathAndExtfs(
 		return CreateMilvusTableManifestFromSegmentManifests(basePath, columns, fragments, storageConfig, extfs)
 	}
 
-	return createManifestForSegment(ctx, basePath, columns, format, fragments, storageConfig, extfs.StructBindings)
+	return createManifestForSegmentWithExtfs(ctx, basePath, columns, format, fragments, storageConfig, extfs)
 }
 
 // BuildExternalStructBindings returns the logical children published with an
