@@ -306,7 +306,7 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
                                           : expr_->column_.data_type_);
     }
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override;
 
     void

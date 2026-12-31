@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -170,10 +171,10 @@ func (t *Query) reduceRetrieved(manager *segments.Manager, results []segments.Re
 		return err
 	}
 
-	return t.finishRetrieve(reducedResult, arrowSelection, querySegments, retrievePlan, tr)
+	return t.finishRetrieve(reducedResult, arrowSelection, results, querySegments, retrievePlan, tr)
 }
 
-func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSelection *queryutil.ArrowSelection, querySegments []segments.Segment, retrievePlan *segcore.RetrievePlan, tr *timerecord.TimeRecorder) error {
+func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSelection *queryutil.ArrowSelection, results []segments.RetrieveSegmentResult, querySegments []segments.Segment, retrievePlan *segcore.RetrievePlan, tr *timerecord.TimeRecorder) error {
 	relatedDataSize := lo.Reduce(querySegments, func(acc int64, seg segments.Segment, _ int) int64 {
 		return acc + segments.GetSegmentRelatedDataSize(seg)
 	}, 0)
@@ -205,11 +206,17 @@ func (t *Query) finishRetrieve(reducedResult *segcorepb.RetrieveResults, arrowSe
 		return err
 	}
 
+	var explainNode *explainpb.ExecutionExplain
+	if retrievePlan.ExplainLevel() != planpb.ExplainLevel_ExplainLevelNone {
+		explainNode = queryNodeExplain(t.ctx, results)
+	}
+
 	t.result = &internalpb.RetrieveResults{
 		Base: &commonpb.MsgBase{
 			SourceID: paramtable.GetNodeID(),
 		},
 		Status:             merr.Success(),
+		Explain:            explainNode,
 		ComputedResults:    reducedResult.GetComputedResults(),
 		Ids:                reducedResult.Ids,
 		FieldsData:         reducedResult.FieldsData,

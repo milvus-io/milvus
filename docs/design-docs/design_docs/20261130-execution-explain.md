@@ -58,7 +58,7 @@ Non-goals:
 | Explain level | `explain` | `explain` (`string` or `bool`) | `""` / `"false"` (off), `"true"` / `"default"` / `"summary"`, `"detail"` |
 | Explain format | `explain_format` | `explainFormat` (`string`) | `"text"` (default) or `"json"` |
 
-On gRPC, both keys are accepted at top level or inside the `"params"` JSON blob. On RESTful v2, both are top-level fields, and specifying them in both top level and nested `searchParams` is rejected. On `HybridSearch`, `explain` and `explain_format` apply to the outer request only and are rejected on individual sub-requests.
+On gRPC, both keys are accepted at top level or inside the `"params"` JSON blob. On RESTful v2, both are top-level fields, and specifying them in both top level and nested `searchParams` is rejected. On `HybridSearch`, `explain` and `explain_format` apply to the outer request only and are rejected on individual sub-requests. (This document specifies the complete Execution Explain design; latency timing and `explain="detail"` are enabled in the subsequent implementation stages.)
 
 Example RESTful v2 search request with detailed text explain:
 
@@ -107,7 +107,7 @@ When disabled (`ExplainLevelNone`), Milvus assigns no leaf IDs, allocates no rec
 
 ## Fact-Based Recording and Decline Reasons
 
-Proxy tags each user filter leaf in the plan with a request-unique `Expr.expr_id`. On each segment, Segcore records the physical operator pipeline (`filter`, `random_sample`, `mvcc`, `element_filter`, `vector_search`, `iterative_element_filter`, `iterative_filter`, `group_by`, `rescore`, `project`, `aggregation`, `order_by`, plus `stage1_filter` and `stage1_element_filter` for Two-Stage Search), aligned across segments by `(kind, ordinal)`.
+Proxy tags each user filter leaf in the plan with a request-unique `Expr.expr_id`. On each segment, Segcore records the physical operator pipeline (`filter`, `random_sample`, `mvcc`, `element_filter`, `vector_search`, `group_by`, `rescore`, `project`, `aggregation`, `order_by`, plus `stage1_filter` and `stage1_element_filter` for Two-Stage Search), aligned across segments by `(kind, ordinal)`.
 
 Each filter leaf reports `segments`, `skipped_segments` (completely short-circuited leaves), `rows_in`, `rows_out`, `idx_scan`, `raw_scan`, `element_hits`, per-index usage (`index_name`, `family`, optional `path`), and normalized non-index reasons:
 
@@ -119,12 +119,19 @@ Each filter leaf reports `segments`, `skipped_segments` (completely short-circui
 | `unsupported_literal` | Operator is supported, but not for this literal (e.g., shorter than `NGRAM` `min_gram`) |
 | `type_mismatch` | Predicate value type or JSON cast shape does not match the index |
 | `path_uncovered` | Queried JSON path is not covered by any loaded JSON index on the segment |
-| `unusable` | Index declined at runtime (cost guard, cannot refine candidates, or flat JSON required) |
-| `hint_mismatch` | A hint targeted the field, no eligible index ran, and the hinted index was absent on this segment |
+| `unusable` | Index declined at runtime (cost guard, cannot refine candidates, or JSON int64 precision limit) |
 | `cached` | Satisfied from the segment filter or leaf expression cache |
 | `not_nullable` | Null check short-circuited on a non-nullable schema field |
+| `constant_folded` | Predicate folded to a constant without touching storage or an index (e.g., empty JSON `IN []`, empty `json_contains`, or non-nullable type overflow) |
 
 All counts come from runtime execution rather than estimates. Fused two-stage expressions (batched `LIKE` and `GIS` coarse-plus-refine) still attribute Phase 1 coarse scans (`idx_scan`) and Phase 2 candidate refinement (`rows_in`, `raw_scan`, `rows_out`) back to each original `expr_id`. Rescore boost sub-expressions are excluded from main filter explain.
+
+### Index Hint Diagnostics (`hints`)
+
+When a request passes `index_hints`, Explain attaches an ordered `hints` diagnostic block at the `query` level (or per `sub_search` for `HybridSearch`, and per `[segment <id>]` in `segments_detail`), omitted completely when no `index_hints` are supplied:
+
+- **Proxy static ignore (`ignored_reason`)**: Hints discarded before plan dispatch report `unknown_index`, `vector_index`, `invisible_index`, `unreferenced`, or `lookup_failed`.
+- **Segcore per-segment outcome (`used_segments` + `unused`)**: Dispatched hints are tracked individually in caller priority order across segments, reporting `used_segments` and `unused` counts across `growing`, `not_loaded`, `superseded` (a higher-priority hint on the same target already satisfied the leaf), `unsupported_op`, `unsupported_literal`, `type_mismatch`, `path_uncovered`, `unusable`, `cached`, `constant_folded`, `not_nullable`, and `skipped`. Two-Stage Search pairs Stage 1 filter outcomes with Stage 2 so Stage 2 whole-filter cache hits do not double-count sealed segments.
 
 ## Latency Timing
 
