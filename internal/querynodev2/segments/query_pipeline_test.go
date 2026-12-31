@@ -225,10 +225,17 @@ func TestExtractSegcoreResult(t *testing.T) {
 	})
 
 	t.Run("internal output", func(t *testing.T) {
-		msg := queryutil.OpMsg{queryutil.PipelineOutput: &internalpb.RetrieveResults{Ids: makeInternalIntIDs([]int64{3, 4})}}
+		// Standard reduction may carry the original scan stats. Do not add them twice.
+		msg := queryutil.OpMsg{queryutil.PipelineOutput: &internalpb.RetrieveResults{
+			Ids:                makeInternalIntIDs([]int64{3, 4}),
+			ScannedRemoteBytes: 30,
+			ScannedTotalBytes:  50,
+		}}
 		out, err := extractSegcoreResult(msg, segStats, req, schema)
 		require.NoError(t, err)
 		assert.Equal(t, []int64{3, 4}, out.GetIds().GetIntId().GetData())
+		assert.Equal(t, int64(30), out.GetScannedRemoteBytes())
+		assert.Equal(t, int64(50), out.GetScannedTotalBytes())
 	})
 
 	t.Run("unexpected type", func(t *testing.T) {
@@ -268,7 +275,7 @@ func TestRunQNQueryPipeline(t *testing.T) {
 	})
 
 	t.Run("ignore non pk path", func(t *testing.T) {
-		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Limit: 2, OutputFieldsId: []int64{100, 101}}}
+		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Limit: 3, OutputFieldsId: []int64{100, 101}}}
 		rp := &segcore.RetrievePlan{}
 		rp.SetIgnoreNonPk(true)
 
@@ -281,10 +288,12 @@ func TestRunQNQueryPipeline(t *testing.T) {
 
 		seg0.EXPECT().RetrieveByOffsets(mock.Anything, mock.AnythingOfType("*segcore.RetrievePlanWithOffsets")).
 			RunAndReturn(func(ctx context.Context, plan *segcore.RetrievePlanWithOffsets) (*segcorepb.RetrieveResults, error) {
-				assert.Equal(t, []int64{10}, plan.Offsets)
+				assert.Equal(t, []int64{10, 30}, plan.Offsets)
 				return &segcorepb.RetrieveResults{
+					ScannedRemoteBytes: 7,
+					ScannedTotalBytes:  11,
 					FieldsData: []*schemapb.FieldData{
-						makeInt64Field(101, "age", []int64{100}),
+						makeInt64Field(101, "age", []int64{100, 300}),
 					},
 				}, nil
 			}).Once()
@@ -292,6 +301,7 @@ func TestRunQNQueryPipeline(t *testing.T) {
 			RunAndReturn(func(ctx context.Context, plan *segcore.RetrievePlanWithOffsets) (*segcorepb.RetrieveResults, error) {
 				assert.Equal(t, []int64{20}, plan.Offsets)
 				return &segcorepb.RetrieveResults{
+					ScannedTotalBytes: 13,
 					FieldsData: []*schemapb.FieldData{
 						makeInt64Field(101, "age", []int64{200}),
 					},
@@ -300,24 +310,30 @@ func TestRunQNQueryPipeline(t *testing.T) {
 
 		segcoreResults := []*segcorepb.RetrieveResults{
 			{
-				Ids:              makeInternalIntIDs([]int64{1}),
-				Offset:           []int64{10},
-				FieldsData:       []*schemapb.FieldData{makeSegcoreTsField([]int64{100})},
-				AllRetrieveCount: 2,
+				Ids:                makeInternalIntIDs([]int64{1, 3}),
+				Offset:             []int64{10, 30},
+				FieldsData:         []*schemapb.FieldData{makeSegcoreTsField([]int64{100, 300})},
+				AllRetrieveCount:   2,
+				ScannedRemoteBytes: 10,
+				ScannedTotalBytes:  20,
 			},
 			{
-				Ids:              makeInternalIntIDs([]int64{2}),
-				Offset:           []int64{20},
-				FieldsData:       []*schemapb.FieldData{makeSegcoreTsField([]int64{200})},
-				AllRetrieveCount: 3,
+				Ids:                makeInternalIntIDs([]int64{2}),
+				Offset:             []int64{20},
+				FieldsData:         []*schemapb.FieldData{makeSegcoreTsField([]int64{200})},
+				AllRetrieveCount:   3,
+				ScannedRemoteBytes: 5,
+				ScannedTotalBytes:  10,
 			},
 		}
 
 		out, err := RunQNQueryPipeline(ctx, req, schema, plan, segcoreResults, []Segment{seg0, seg1}, nil, rp)
 		require.NoError(t, err)
-		assert.Equal(t, []int64{1, 2}, out.GetIds().GetIntId().GetData())
-		assert.Equal(t, []int64{100, 200}, out.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		assert.Equal(t, []int64{1, 2, 3}, out.GetIds().GetIntId().GetData())
+		assert.Equal(t, []int64{100, 200, 300}, out.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 		assert.Equal(t, int64(5), out.GetAllRetrieveCount())
+		assert.Equal(t, int64(22), out.GetScannedRemoteBytes())
+		assert.Equal(t, int64(54), out.GetScannedTotalBytes())
 	})
 
 	t.Run("all empty segcore results", func(t *testing.T) {
