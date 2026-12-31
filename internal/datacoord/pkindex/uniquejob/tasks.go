@@ -696,8 +696,12 @@ func (r *attemptRunner) publishFinished(
 			r.persistTerminalFailure(ctx, merr.Code(merr.ErrDataIntegrity), "invalid PKPlanSplit result reducer/split_keys count")
 			return
 		}
-		for i := 1; i < len(keys); i++ {
-			if sst.Comparer.Compare(keys[i-1], keys[i]) >= 0 {
+		for i := range keys {
+			if len(keys[i]) == 0 {
+				r.persistTerminalFailure(ctx, merr.Code(merr.ErrDataIntegrity), "PKPlanSplit split_keys contains empty key")
+				return
+			}
+			if i > 0 && sst.Comparer.Compare(keys[i-1], keys[i]) >= 0 {
 				r.persistTerminalFailure(ctx, merr.Code(merr.ErrDataIntegrity), "PKPlanSplit split_keys are not strictly ascending")
 				return
 			}

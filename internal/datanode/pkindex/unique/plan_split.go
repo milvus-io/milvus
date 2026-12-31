@@ -140,7 +140,7 @@ func runPlanSplit(
 			if upper != nil && len(ref.GetMinKey()) > 0 && sst.Comparer.Compare(ref.GetMinKey(), upper) >= 0 {
 				continue
 			}
-			sepKeys, err := readers[i].IndexSeparatorKeys(prefix, upper)
+			sepKeys, err := readers[i].IndexSeparatorKeys(ctx, prefix, upper)
 			if err != nil {
 				return nil, errors.Wrapf(err, "read index separator keys from coarse sst %d", ref.GetId())
 			}

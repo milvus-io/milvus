@@ -366,7 +366,7 @@ func TestComputeRangeBoundsExtremePrefixIndexBlockFallback(t *testing.T) {
 	splits, rEff, err := ComputeRangeBounds(tables, 8, nil, func(prefix, upper []byte) ([][]byte, error) {
 		refinerCalled = true
 		gotUpper = upper
-		return r.IndexSeparatorKeys(prefix, upper)
+		return r.IndexSeparatorKeys(context.Background(), prefix, upper)
 	})
 	require.NoError(t, err)
 	refineReadAts := spy.readAtCalls.Load()
@@ -534,4 +534,63 @@ func (r *readCountingReadable) ReadAt(ctx context.Context, p []byte, off int64) 
 func (r *readCountingReadable) Close() error {
 	r.closed.Store(true)
 	return r.Readable.Close()
+}
+
+func TestComputeRangeBoundsEmptyVarCharPK(t *testing.T) {
+	// Legal empty VarChar PK "" (encoded as []byte{}) with heavy weight so the
+	// first quantile cut lands on merged[0]. selectQuantileSplits must skip the
+	// empty candidate so Reducer 0 [-inf, splitKeys[0]) owns "" without overlap.
+	tables := []TableAnchors{{
+		SSTID: 1,
+		Points: []AnchorPoint{
+			{Key: []byte{}, Complete: true, Weight: 500},
+			{Key: []byte("alpha"), Complete: true, Weight: 200},
+			{Key: []byte("beta"), Complete: true, Weight: 200},
+			{Key: []byte("gamma"), Complete: true, Weight: 200},
+		},
+	}}
+	splits, rEff, err := ComputeRangeBounds(tables, 4, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, len(splits)+1, rEff)
+	assert.GreaterOrEqual(t, rEff, 2)
+	for i, k := range splits {
+		assert.NotEmpty(t, k, "split key %d must never be empty []byte{}", i)
+		if i > 0 {
+			assert.Less(t, Comparer.Compare(splits[i-1], k), 0)
+		}
+	}
+
+	// Single table containing only empty VarChar PK "" collapses to 1 reducer.
+	singleEmpty := []TableAnchors{{
+		SSTID:  2,
+		Points: []AnchorPoint{{Key: []byte{}, Complete: true, Weight: 100}},
+	}}
+	splits, rEff, err = ComputeRangeBounds(singleEmpty, 4, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, splits)
+	assert.Equal(t, 1, rEff)
+}
+
+func TestIndexSeparatorKeysHonorsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	info, path := writeFixtureID(t, dir, ID(11), 200)
+
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	baseReadable, err := sstable.NewSimpleReadable(f)
+	require.NoError(t, err)
+	spy := &readCountingReadable{Readable: baseReadable}
+
+	r, err := OpenReaderFromReadable("ctx.sst", spy, nil, ExpectSize(info.Size))
+	require.NoError(t, err)
+	defer r.Close()
+
+	spy.readAtCalls.Store(0)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = r.IndexSeparatorKeys(canceledCtx, nil, nil)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, pkindex.ErrUnavailable))
+	assert.Zero(t, spy.readAtCalls.Load(), "canceled ctx must abort before issuing index block ReadAt")
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -751,11 +752,13 @@ func isTaskRetriable(err error) bool {
 		errors.Is(err, merr.ErrServiceUnimplemented) ||
 		errors.Is(err, merr.ErrParameterInvalid) ||
 		errors.Is(err, merr.ErrParameterMissing) ||
+		errors.Is(err, objectstorage.ErrLoonPermanent) ||
 		merr.IsNonRetryableErr(err) {
 		return false
 	}
 	if errors.Is(err, pkindex.ErrUnavailable) ||
 		errors.Is(err, pkindex.ErrIO) ||
+		errors.Is(err, objectstorage.ErrLoonTransient) ||
 		errors.Is(err, merr.ErrIoTooManyRequests) ||
 		errors.Is(err, merr.ErrIoUnexpectEOF) ||
 		errors.Is(err, merr.ErrServiceUnavailable) ||

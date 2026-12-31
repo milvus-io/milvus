@@ -170,6 +170,9 @@ func (c *Controller) Reload(ctx context.Context) error {
 	}
 	for _, job := range c.meta.ListJobs() {
 		if IsTerminalJobState(job.GetState()) {
+			if c.needsTerminalReconcile(job) {
+				c.Notify(job.GetJobId())
+			}
 			continue
 		}
 		if !c.isCollectionCreated(job.GetCollectionId()) {
@@ -259,7 +262,7 @@ func (c *Controller) loop() {
 		case <-c.wakeCh:
 		case <-ticker.C:
 			for _, job := range c.meta.ListJobs() {
-				if !IsTerminalJobState(job.GetState()) {
+				if !IsTerminalJobState(job.GetState()) || c.needsTerminalReconcile(job) {
 					c.qMu.Lock()
 					c.dirty[job.GetJobId()] = struct{}{}
 					c.qMu.Unlock()
@@ -345,6 +348,15 @@ func (c *Controller) CreateBackfillJob(ctx context.Context, collectionID, fieldI
 	}
 	if err := c.meta.CreateJob(ctx, job); err != nil {
 		return err
+	}
+	if indexName != "" {
+		if err := c.meta.ClearFailedBackfill(ctx, collectionID, indexName); err != nil {
+			mlog.Warn(ctx, "best-effort cleanup of prior failed backfill metadata failed",
+				mlog.FieldCollectionID(collectionID),
+				mlog.FieldJobID(indexID),
+				mlog.String("indexName", indexName),
+				mlog.Err(err))
+		}
 	}
 	c.Notify(indexID)
 	return nil
@@ -1727,6 +1739,18 @@ func stagingModeDir(mode pkindexpb.PKJobMode) string {
 	return pkindex.StagingModeBackfill
 }
 
+func (c *Controller) needsTerminalReconcile(job *pkindexpb.PKUniqueJobMeta) bool {
+	if !c.isCollectionCreated(job.GetCollectionId()) {
+		return true
+	}
+	if job.GetState() == pkindexpb.PKJobState_PK_JOB_STATE_FAILED &&
+		job.GetMode() == pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL &&
+		c.isIndexLive(job.GetCollectionId(), job.GetIndexId()) {
+		return true
+	}
+	return false
+}
+
 func isNonRetriableJobErr(err error) bool {
 	if err == nil {
 		return false
@@ -1739,7 +1763,8 @@ func isNonRetriableJobErr(err error) bool {
 		errors.Is(err, merr.ErrServiceUnimplemented) ||
 		errors.Is(err, merr.ErrParameterInvalid) ||
 		errors.Is(err, merr.ErrCollectionNotFound) ||
-		errors.Is(err, merr.ErrServiceInternal)
+		errors.Is(err, merr.ErrServiceInternal) ||
+		merr.IsNonRetryableErr(err)
 }
 
 func sortedKeys[V any](m map[string]V) []string {

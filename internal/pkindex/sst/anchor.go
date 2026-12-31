@@ -700,6 +700,13 @@ func selectQuantileSplits(merged []AnchorPoint, totalWeight uint64, targetReduce
 			cum = satAddUint64(cum, merged[idx].Weight)
 		}
 		candidate := buildBound(merged[idx])
+		// Empty []byte{} is a sentinel for -inf/+inf in PKRangeMergeRequest
+		// (range_start/range_end). Skip empty candidates (e.g. legal empty
+		// VarChar PK "") so key "" stays inside Reducer 0 [-inf, splitKeys[0])
+		// without causing Reducer 0 and Reducer 1 to overlap.
+		if len(candidate) == 0 {
+			continue
+		}
 		if len(splitKeys) > 0 && Comparer.Compare(splitKeys[len(splitKeys)-1], candidate) >= 0 {
 			continue
 		}

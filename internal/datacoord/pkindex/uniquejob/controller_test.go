@@ -516,6 +516,7 @@ type testHarness struct {
 	segments          map[int64]*meta.SegmentInfo
 	markedFailed      bool
 	markedFailReason  string
+	markFailedErr     error
 	notifiedFailCount int
 	cfg               Config
 }
@@ -630,6 +631,9 @@ func (h *testHarness) rebuildController() {
 		MarkIndexFailed: func(_ context.Context, _, _ int64, reason string) error {
 			h.mu.Lock()
 			defer h.mu.Unlock()
+			if h.markFailedErr != nil {
+				return h.markFailedErr
+			}
 			h.markedFailed = true
 			h.markedFailReason = reason
 			return nil
@@ -1672,4 +1676,254 @@ func TestPKIndexGCNoopDuringBackfillMerging(t *testing.T) {
 	require.NoError(t, jobMeta.SaveJob(ctx, failedJob))
 	require.NoError(t, g.RunOnce(ctx))
 	assert.NotContains(t, objStore.objects, stagingKey, "abandoned staging object must be reclaimed once job is terminal")
+}
+
+func TestController_TerminalCleanupRetryAndRestartRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("transient MarkIndexFailed failure is retried by loop ticker until index is dropped", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.ReconcileInterval = 15 * time.Millisecond
+		h.markFailedErr = merr.WrapErrServiceUnavailableMsg("etcd temporarily unavailable")
+
+		require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+			JobId:        200,
+			Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+			State:        pkindexpb.PKJobState_PK_JOB_STATE_SCANNING,
+			CollectionId: 10,
+			IndexId:      200,
+			IndexName:    "pk_idx",
+			FieldId:      100,
+		}))
+		// Initial failure persists FAILED, attempts MarkIndexFailed which fails
+		// transiently, and must NOT notify dropFailedPKIndex yet.
+		h.ctrl.failJob(ctx, h.meta.GetJob(200), merr.Code(merr.ErrDuplicatePrimaryKey), "dup pk")
+		h.mu.Lock()
+		assert.False(t, h.markedFailed)
+		assert.Zero(t, h.notifiedFailCount)
+		h.mu.Unlock()
+
+		// Clear transient error and start the reconcile loop: ticker must re-enqueue
+		// the FAILED backfill job because isIndexLive is still true.
+		h.ctrl.Start()
+		defer h.ctrl.Close()
+
+		h.mu.Lock()
+		h.markFailedErr = nil
+		h.mu.Unlock()
+
+		require.Eventually(t, func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.markedFailed && h.notifiedFailCount >= 1
+		}, 2*time.Second, 10*time.Millisecond, "ticker must retry CleanupOnFail for FAILED backfill with live InProgress index")
+	})
+
+	t.Run("Reload recovers FAILED backfill left with live InProgress index after crash", func(t *testing.T) {
+		h := newTestHarness(t)
+		require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+			JobId:        201,
+			Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+			State:        pkindexpb.PKJobState_PK_JOB_STATE_FAILED,
+			CollectionId: 10,
+			IndexId:      201,
+			IndexName:    "pk_idx",
+			FieldId:      100,
+			FailCode:     merr.Code(merr.ErrDuplicatePrimaryKey),
+			FailReason:   "duplicate primary key",
+		}))
+
+		// Simulate DataCoord restart: rebuild Controller, call Reload() + Start().
+		h.meta = NewMeta(h.kv, func() time.Duration { return time.Hour })
+		h.rebuildController()
+		require.NoError(t, h.ctrl.Reload(ctx))
+		h.ctrl.Start()
+		defer h.ctrl.Close()
+
+		require.Eventually(t, func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.markedFailed && h.notifiedFailCount >= 1
+		}, 2*time.Second, 10*time.Millisecond, "Reload must enqueue FAILED backfill whose index is still live")
+	})
+
+	t.Run("Reload cleans up terminal job belonging to dropped collection", func(t *testing.T) {
+		h := newTestHarness(t)
+		require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+			JobId:        202,
+			Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+			State:        pkindexpb.PKJobState_PK_JOB_STATE_COMPLETED,
+			CollectionId: 10,
+			IndexId:      202,
+			IndexName:    "pk_idx",
+		}))
+		h.collCreated = false
+
+		h.meta = NewMeta(h.kv, func() time.Duration { return time.Hour })
+		h.rebuildController()
+		require.NoError(t, h.ctrl.Reload(ctx))
+		h.ctrl.Start()
+		defer h.ctrl.Close()
+
+		require.Eventually(t, func() bool {
+			return h.meta.GetJob(202) == nil
+		}, 2*time.Second, 10*time.Millisecond, "Reload must clean up terminal job metadata for dropped collections")
+	})
+}
+
+func TestController_EmptyVarCharPKAndEmptySplitKeyGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// validateRBaseOutputs accepts legal empty VarChar PK "" (encoded []byte{}).
+	require.NoError(t, validateRBaseOutputs("ch0_10v0", []*pkindexpb.SSTRef{
+		{Id: 1, SortedRunId: 1, NumEntries: 10, Size: 256, MinKey: []byte{}, MaxKey: []byte("m")},
+		{Id: 2, SortedRunId: 1, NumEntries: 5, Size: 128, MinKey: []byte("n"), MaxKey: []byte("z")},
+	}))
+	// Single-key table holding only "".
+	require.NoError(t, validateRBaseOutputs("ch0_10v0", []*pkindexpb.SSTRef{
+		{Id: 3, SortedRunId: 1, NumEntries: 1, Size: 64, MinKey: []byte{}, MaxKey: []byte{}},
+	}))
+	// Non-positive entries/size still rejected.
+	require.ErrorIs(t, validateRBaseOutputs("ch0_10v0", []*pkindexpb.SSTRef{
+		{Id: 4, SortedRunId: 1, NumEntries: 0, Size: 64, MinKey: []byte("a"), MaxKey: []byte("b")},
+	}), merr.ErrDataIntegrity)
+
+	// Empty split key in PKPlanSplitResult is rejected with ErrDataIntegrity.
+	h := newTestHarness(t)
+	require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+		JobId:        210,
+		Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+		State:        pkindexpb.PKJobState_PK_JOB_STATE_PLANNING_SPLIT,
+		CollectionId: 10,
+		IndexId:      210,
+		IndexName:    "pk_idx",
+		Vchannels:    map[string]*pkindexpb.VChannelJobState{"ch0_10v0": {Vchannel: "ch0_10v0"}},
+	}))
+	tm := &pkindexpb.PKTaskMeta{
+		LogicalId:     SplitLogicalID("ch0_10v0"),
+		JobId:         210,
+		Vchannel:      "ch0_10v0",
+		Kind:          pkindexpb.PKTaskKind_PK_TASK_KIND_PLAN_SPLIT,
+		AttemptTaskId: 5001,
+		RunId:         1,
+		State:         pkindexpb.PKTaskState_PK_TASK_STATE_IN_PROGRESS,
+		NodeId:        1,
+		TaskSlot:      1,
+		Detail:        &pkindexpb.PKTaskMeta_PlanSplit{PlanSplit: &pkindexpb.PlanSplitTaskMeta{TargetReducers: 2}},
+	}
+	require.NoError(t, h.meta.SaveTasks(ctx, tm))
+	runner := newAttemptRunner(h.ctrl, tm, 1)
+	runner.publishFinished(ctx, h.cluster, 1, nil, &pkindexpb.PKPlanSplitResult{
+		Status:            merr.Success(),
+		EffectiveReducers: 2,
+		SplitKeys:         [][]byte{{}},
+	}, nil)
+
+	updated := h.meta.GetTask(210, SplitLogicalID("ch0_10v0"))
+	require.NotNil(t, updated)
+	assert.Equal(t, pkindexpb.PKTaskState_PK_TASK_STATE_FAILED, updated.GetState())
+	assert.Equal(t, merr.Code(merr.ErrDataIntegrity), updated.GetFailCode())
+}
+
+func TestController_MultiShardPrewarmSelfHealsAfterSNRestart(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t)
+
+	// Pass 1: vc0 is CAUGHT_UP, vc1 is still REPLAYING.
+	// Pass 2 (vc0's SN restarted while vc1 caught up!): vc0 drops back to
+	// LOADING_BASE, vc1 reaches CAUGHT_UP -> job MUST stay in PREWARMING and
+	// clear vc0.Prewarmed rather than prematurely advancing to ACTIVATING.
+	// Pass 3: both vc0 and vc1 are CAUGHT_UP -> job advances to ACTIVATING!
+	h.prewarm.queryStates["ch0_10v0"] = []streamingpb.BackfillPrewarmState{
+		streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP,
+		streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE,
+		streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP,
+	}
+	h.prewarm.queryStates["ch1_10v1"] = []streamingpb.BackfillPrewarmState{
+		streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING,
+		streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP,
+		streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP,
+	}
+
+	require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+		JobId:        220,
+		Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+		State:        pkindexpb.PKJobState_PK_JOB_STATE_PREWARMING,
+		CollectionId: 10,
+		IndexId:      220,
+		IndexName:    "pk_idx",
+		FieldId:      100,
+		Vchannels: map[string]*pkindexpb.VChannelJobState{
+			"ch0_10v0": {Vchannel: "ch0_10v0", CutTimestamp: 100, ManifestInstalled: true},
+			"ch1_10v1": {Vchannel: "ch1_10v1", CutTimestamp: 100, ManifestInstalled: true},
+		},
+	}))
+
+	// Pass 1: vc0 caught up, vc1 replaying.
+	h.ctrl.ReconcileOnce(ctx, 220)
+	job := h.meta.GetJob(220)
+	require.Equal(t, pkindexpb.PKJobState_PK_JOB_STATE_PREWARMING, job.GetState())
+	assert.True(t, job.GetVchannels()["ch0_10v0"].GetPrewarmed())
+	assert.False(t, job.GetVchannels()["ch1_10v1"].GetPrewarmed())
+
+	// Pass 2: vc0 restarted (LOADING_BASE), vc1 caught up -> must stay PREWARMING and clear vc0.Prewarmed.
+	h.ctrl.ReconcileOnce(ctx, 220)
+	job = h.meta.GetJob(220)
+	require.Equal(t, pkindexpb.PKJobState_PK_JOB_STATE_PREWARMING, job.GetState())
+	assert.False(t, job.GetVchannels()["ch0_10v0"].GetPrewarmed())
+	assert.True(t, job.GetVchannels()["ch1_10v1"].GetPrewarmed())
+	assert.Zero(t, h.broadcaster.actCalls, "must not broadcast ActivatePKIndex while restarted vc0 is reloading")
+
+	// Pass 3: both vc0 and vc1 simultaneously CAUGHT_UP -> advances to ACTIVATING!
+	h.ctrl.ReconcileOnce(ctx, 220)
+	job = h.meta.GetJob(220)
+	require.Equal(t, pkindexpb.PKJobState_PK_JOB_STATE_ACTIVATING, job.GetState())
+	assert.True(t, job.GetVchannels()["ch0_10v0"].GetPrewarmed())
+	assert.True(t, job.GetVchannels()["ch1_10v1"].GetPrewarmed())
+}
+
+func TestController_ClearFailedBackfillAndPermanentInstallErr(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CreateBackfillJob clears prior failed backfill metadata", func(t *testing.T) {
+		h := newTestHarness(t)
+		require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+			JobId:        150,
+			Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+			State:        pkindexpb.PKJobState_PK_JOB_STATE_FAILED,
+			CollectionId: 10,
+			IndexId:      150,
+			IndexName:    "pk_idx",
+			FailCode:     merr.Code(merr.ErrDuplicatePrimaryKey),
+			FailReason:   "old dup",
+		}))
+		require.NotNil(t, h.meta.GetJob(150))
+
+		require.NoError(t, h.ctrl.CreateBackfillJob(ctx, 10, 100, 151, "pk_idx"))
+		assert.Nil(t, h.meta.GetJob(150), "prior failed backfill metadata must be cleared when a new CreateBackfillJob starts")
+		assert.NotNil(t, h.meta.GetJob(151))
+	})
+
+	t.Run("permanent storage error in stepInstalling fails fast without masking to ErrServiceUnavailable", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.installer.err = pkindex.MarkRemote(merr.WrapErrIoPermissionDenied("bucket/key", fmt.Errorf("access denied")), "write manifest body")
+		require.Error(t, h.installer.err)
+		require.NoError(t, h.meta.CreateJob(ctx, &pkindexpb.PKUniqueJobMeta{
+			JobId:        230,
+			Mode:         pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+			State:        pkindexpb.PKJobState_PK_JOB_STATE_INSTALLING,
+			CollectionId: 10,
+			IndexId:      230,
+			IndexName:    "pk_idx",
+			FieldId:      100,
+			Vchannels: map[string]*pkindexpb.VChannelJobState{
+				"ch0_10v0": {Vchannel: "ch0_10v0", CutTimestamp: 100},
+			},
+		}))
+
+		h.ctrl.ReconcileOnce(ctx, 230)
+		job := h.meta.GetJob(230)
+		require.Equal(t, pkindexpb.PKJobState_PK_JOB_STATE_FAILED, job.GetState())
+		assert.Equal(t, merr.Code(merr.ErrIoPermissionDenied), job.GetFailCode())
+	})
 }

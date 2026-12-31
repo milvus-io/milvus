@@ -458,7 +458,7 @@ func readV3ManifestDeletes(
 ) error {
 	fields, err := packed.GetDeltaLogsFromManifestWithExtfs(manifestPath, storageConfig, packed.ExternalSpecContext{})
 	if err != nil {
-		return err
+		return classifyV3ReadErr(err, "list V3 deltalogs from manifest %s", manifestPath)
 	}
 	var binlogs []*datapb.Binlog
 	for _, field := range fields {
@@ -480,10 +480,46 @@ func readV3ManifestDeletes(
 		storage.WithPluginContext(cPluginCtx),
 	)
 	if err != nil {
-		return err
+		return classifyV3ReadErr(err, "open V3 deltalog reader for manifest %s", manifestPath)
 	}
 	defer reader.Close()
-	return collectDeltalogReader(ctx, reader, pkType, cutTs, targetFn)
+	if err := collectDeltalogReader(ctx, reader, pkType, cutTs, targetFn); err != nil {
+		return classifyV3ReadErr(err, "read V3 deltalogs from manifest %s", manifestPath)
+	}
+	return nil
+}
+
+// classifyV3ReadErr translates StorageV3 Loon FFI and reader errors so
+// transient S3/KMS faults (objectstorage.ErrLoonTransient, even when wrapped in
+// merr.ErrStorage) survive as pkindex.ErrUnavailable -> ErrServiceUnavailable
+// (retriable=true), while permanent native faults (ErrLoonPermanent) preserve a
+// non-retriable typed storage/integrity error instead of collapsing into
+// ErrServiceInternal.
+func classifyV3ReadErr(err error, format string, args ...any) error {
+	if err == nil {
+		return nil
+	}
+	wrapped := errors.Wrapf(err, format, args...)
+	switch {
+	case errors.Is(err, merr.ErrDuplicatePrimaryKey),
+		errors.Is(err, pkindex.ErrCorrupted),
+		errors.Is(err, pkindex.ErrUnavailable),
+		errors.Is(err, pkindex.ErrIO):
+		return wrapped
+	case errors.Is(err, objectstorage.ErrLoonTransient):
+		return errors.Mark(wrapped, pkindex.ErrUnavailable)
+	case errors.Is(err, objectstorage.ErrLoonPermanent):
+		if merr.IsMilvusError(err) {
+			return wrapped
+		}
+		return merr.WrapErrDataIntegrity(wrapped, "storagev3 permanent read failure")
+	case merr.IsNonRetryableErr(err):
+		return wrapped
+	case merr.IsCanceledOrTimeout(err) || merr.IsRetryableErr(err):
+		return errors.Mark(wrapped, pkindex.ErrUnavailable)
+	default:
+		return wrapped
+	}
 }
 
 func readV1Deltalogs(
@@ -603,7 +639,7 @@ func scanOneSegment(
 		storage.WithBufferSize(packed.DefaultReadBufferSize),
 	)
 	if err != nil {
-		return errors.Wrapf(err, "open manifest record reader for segment %d", seg.GetSegmentId())
+		return classifyV3ReadErr(err, "open manifest record reader for segment %d", seg.GetSegmentId())
 	}
 	defer reader.Close()
 
@@ -621,7 +657,7 @@ func scanOneSegment(
 			return nil
 		}
 		if err != nil {
-			return errors.Wrapf(err, "read segment %d", seg.GetSegmentId())
+			return classifyV3ReadErr(err, "read segment %d", seg.GetSegmentId())
 		}
 		n := rec.Len()
 		if n == 0 {

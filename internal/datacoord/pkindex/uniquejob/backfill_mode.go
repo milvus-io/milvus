@@ -163,6 +163,7 @@ func (b *backfillMode) OnMergeCompleted(ctx context.Context, job *pkindexpb.PKUn
 }
 
 func validateRBaseOutputs(vchannel string, outputs []*pkindexpb.SSTRef) error {
+	var prev *pkindexpb.SSTRef
 	for i, ref := range outputs {
 		if ref.GetId() <= 0 {
 			return merr.WrapErrDataIntegrityMsg("backfill R_base output %d on %s has non-positive id %d", i, vchannel, ref.GetId())
@@ -170,16 +171,18 @@ func validateRBaseOutputs(vchannel string, outputs []*pkindexpb.SSTRef) error {
 		if ref.GetSortedRunId() != 1 {
 			return merr.WrapErrDataIntegrityMsg("backfill R_base output %d on %s has sorted_run_id %d, want 1", ref.GetId(), vchannel, ref.GetSortedRunId())
 		}
-		if len(ref.GetMinKey()) == 0 || len(ref.GetMaxKey()) == 0 {
-			return merr.WrapErrDataIntegrityMsg("backfill R_base output %d on %s has empty key range", ref.GetId(), vchannel)
+		if ref.GetNumEntries() <= 0 || ref.GetSize() <= 0 {
+			return merr.WrapErrDataIntegrityMsg("backfill R_base output %d on %s has non-positive entries (%d) or size (%d)",
+				ref.GetId(), vchannel, ref.GetNumEntries(), ref.GetSize())
 		}
 		if sst.Comparer.Compare(ref.GetMinKey(), ref.GetMaxKey()) > 0 {
 			return merr.WrapErrDataIntegrityMsg("backfill R_base output %d on %s has min_key > max_key", ref.GetId(), vchannel)
 		}
-		if i > 0 && sst.Comparer.Compare(outputs[i-1].GetMaxKey(), ref.GetMinKey()) >= 0 {
+		if prev != nil && sst.Comparer.Compare(prev.GetMaxKey(), ref.GetMinKey()) >= 0 {
 			return merr.WrapErrDataIntegrityMsg("backfill R_base outputs %d and %d overlap or are unsorted on %s",
-				outputs[i-1].GetId(), ref.GetId(), vchannel)
+				prev.GetId(), ref.GetId(), vchannel)
 		}
+		prev = ref
 	}
 	return nil
 }
@@ -217,8 +220,17 @@ func (b *backfillMode) stepInstalling(ctx context.Context, job *pkindexpb.PKUniq
 			SSTs:               vcState.GetRBaseOutputs(),
 		})
 		if err != nil {
-			if errors.Is(err, manifest.ErrStaleEdit) || errors.Is(err, pkindex.ErrCorrupted) {
+			if errors.Is(err, manifest.ErrStaleEdit) ||
+				errors.Is(err, manifest.ErrDuplicateSST) ||
+				errors.Is(err, manifest.ErrSSTReclaimed) ||
+				errors.Is(err, pkindex.ErrCorrupted) {
 				return job.GetState(), false, merr.WrapErrDataIntegrity(err, "install base manifest for job %d on %s", job.GetJobId(), vc)
+			}
+			if errors.Is(err, pkindex.ErrUnavailable) {
+				return job.GetState(), false, merr.WrapErrServiceUnavailableErr(err, "install base manifest for job %d on %s", job.GetJobId(), vc)
+			}
+			if isNonRetriableJobErr(err) {
+				return job.GetState(), false, err
 			}
 			return job.GetState(), false, merr.WrapErrServiceUnavailableErr(err, "install base manifest for job %d on %s", job.GetJobId(), vc)
 		}
@@ -244,12 +256,14 @@ func (b *backfillMode) stepPrewarming(ctx context.Context, job *pkindexpb.PKUniq
 		return job.GetState(), false, merr.WrapErrServiceUnavailableMsg("streamingnode backfill prewarm client is not ready")
 	}
 
+	// Always probe every vchannel via idempotent StartBackfillPrewarm (O(1) on
+	// an already-CAUGHT_UP shard) before advancing to ACTIVATING so that if an
+	// earlier Prewarmed shard's StreamingNode restarted or moved PChannels
+	// while another shard was still catching up, prewarm self-heals cleanly
+	// instead of failing ActivatePKIndex with NOT_PREWARMED.
 	allPrewarmed := true
 	for _, vc := range sortedKeys(job.GetVchannels()) {
 		vcState := job.Vchannels[vc]
-		if vcState.GetPrewarmed() {
-			continue
-		}
 		startResp, err := prewarmClient.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
 			Vchannel:     vc,
 			CollectionId: job.GetCollectionId(),
@@ -261,9 +275,11 @@ func (b *backfillMode) stepPrewarming(ctx context.Context, job *pkindexpb.PKUniq
 		}
 		switch startResp.GetState() {
 		case streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP:
-			vcState.Prewarmed = true
-			if err := b.c.meta.SaveJob(ctx, job); err != nil {
-				return job.GetState(), false, err
+			if !vcState.GetPrewarmed() {
+				vcState.Prewarmed = true
+				if err := b.c.meta.SaveJob(ctx, job); err != nil {
+					return job.GetState(), false, err
+				}
 			}
 			continue
 		case streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED:
@@ -280,13 +296,21 @@ func (b *backfillMode) stepPrewarming(ctx context.Context, job *pkindexpb.PKUniq
 		}
 		switch queryResp.GetState() {
 		case streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP:
-			vcState.Prewarmed = true
-			if err := b.c.meta.SaveJob(ctx, job); err != nil {
-				return job.GetState(), false, err
+			if !vcState.GetPrewarmed() {
+				vcState.Prewarmed = true
+				if err := b.c.meta.SaveJob(ctx, job); err != nil {
+					return job.GetState(), false, err
+				}
 			}
 		case streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED:
 			return job.GetState(), false, classifyPrewarmFailure(vc, queryResp.GetFailKind(), queryResp.GetFailReason())
 		default:
+			if vcState.GetPrewarmed() {
+				vcState.Prewarmed = false
+				if err := b.c.meta.SaveJob(ctx, job); err != nil {
+					return job.GetState(), false, err
+				}
+			}
 			allPrewarmed = false
 		}
 	}
@@ -400,29 +424,35 @@ func (b *backfillMode) CleanupOnFail(ctx context.Context, job *pkindexpb.PKUniqu
 		}
 	}
 
+	var cleanupErr error
 	// Only compensate index failure on Primary while the collection and index
 	// are still alive. If ActivatePKIndexV2AckCallback already transitioned the
 	// index to Failed, MarkIndexFailed is a no-op and NotifyPKIndexFail still
-	// wakes IndexInspector cleanly.
+	// wakes IndexInspector cleanly. Any transient failure here is returned and
+	// retried on subsequent reconcile ticks while isIndexLive remains true.
 	if b.c.isCollectionCreated(job.GetCollectionId()) && b.c.isIndexLive(job.GetCollectionId(), job.GetIndexId()) {
 		role, err := b.replicationRole(ctx)
 		if err != nil {
-			mlog.Warn(ctx, "skip index failure compensation because replication role is unknown",
+			mlog.Warn(ctx, "deferring index failure compensation because replication role is unknown",
 				mlog.FieldCollectionID(job.GetCollectionId()),
 				mlog.FieldIndexID(job.GetIndexId()),
 				mlog.FieldJobID(job.GetJobId()),
 				mlog.Err(err))
+			cleanupErr = err
 		} else if role == replicateutil.RolePrimary {
+			markFailedOK := true
 			if b.c.deps.MarkIndexFailed != nil {
 				if err := b.c.deps.MarkIndexFailed(ctx, job.GetCollectionId(), job.GetIndexId(), job.GetFailReason()); err != nil {
-					mlog.Warn(ctx, "failed to mark backfilling index Failed before compensation",
+					mlog.Warn(ctx, "failed to mark backfilling index Failed before compensation; will retry",
 						mlog.FieldCollectionID(job.GetCollectionId()),
 						mlog.FieldIndexID(job.GetIndexId()),
 						mlog.FieldJobID(job.GetJobId()),
 						mlog.Err(err))
+					cleanupErr = err
+					markFailedOK = false
 				}
 			}
-			if b.c.deps.NotifyPKIndexFail != nil {
+			if markFailedOK && b.c.deps.NotifyPKIndexFail != nil {
 				b.c.deps.NotifyPKIndexFail(ctx, job.GetCollectionId(), job.GetIndexId())
 			}
 		}
@@ -431,7 +461,7 @@ func (b *backfillMode) CleanupOnFail(ctx context.Context, job *pkindexpb.PKUniqu
 	b.c.releaseDataViewRefs(job.GetJobId())
 	b.c.deleteSplitPlan(job.GetJobId())
 	b.c.clearTaskRetries(job.GetJobId())
-	return nil
+	return cleanupErr
 }
 
 func errorFromFailCode(code int32, reason string) error {

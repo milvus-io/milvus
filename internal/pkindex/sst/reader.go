@@ -166,7 +166,10 @@ func (r *Reader) NewRangeIter(lower, upper []byte) (*Iter, error) {
 // IndexSeparatorKeys reads the SST's index block(s) (never touching data
 // blocks) and returns all separator user keys falling inside [lower, upper).
 // Either bound may be nil (-inf / +inf).
-func (r *Reader) IndexSeparatorKeys(lower, upper []byte) ([][]byte, error) {
+func (r *Reader) IndexSeparatorKeys(ctx context.Context, lower, upper []byte) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Mark(err, pkindex.ErrUnavailable)
+	}
 	layout, err := r.r.Layout()
 	if err != nil {
 		return nil, MarkPebbleErr(errors.Wrapf(err, "read sst layout %s", r.name))
@@ -177,8 +180,11 @@ func (r *Reader) IndexSeparatorKeys(lower, upper []byte) ([][]byte, error) {
 
 	var keys [][]byte
 	for _, bh := range layout.Index {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Mark(err, pkindex.ErrUnavailable)
+		}
 		buf := make([]byte, bh.Length+pebbleBlockTrailerLen)
-		if err := r.readable.ReadAt(context.Background(), buf, int64(bh.Offset)); err != nil {
+		if err := r.readable.ReadAt(ctx, buf, int64(bh.Offset)); err != nil {
 			return nil, MarkPebbleErr(errors.Wrapf(err, "read sst index block %s", r.name))
 		}
 		raw, err := decompressPebbleBlock(buf[:bh.Length], buf[bh.Length])

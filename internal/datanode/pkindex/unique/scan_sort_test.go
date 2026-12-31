@@ -1006,3 +1006,87 @@ func TestScanSortV1L0ErrorClassification(t *testing.T) {
 		require.ErrorIs(t, merr.Error(res.GetStatus()), merr.ErrDataIntegrity)
 	})
 }
+
+func TestScanSortLoonFFIErrorClassification(t *testing.T) {
+	paramtable.Init()
+	root := t.TempDir()
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	store := objstore.New(cm)
+	schema := makeInt64TestSchema(false)
+	segManifest := writeV3Segment(t, root, cfg, schema, 501, 10, 6101,
+		[]testRow{{rowID: 1, ts: 100, pkInt: 1}}, nil, nil)
+
+	cases := []struct {
+		name          string
+		mockDelta     bool
+		injectedErr   error
+		wantRetriable bool
+		wantErrTarget error
+	}{
+		{
+			name:          "bare ErrLoonTransient from V3 record reader is retriable ErrServiceUnavailable",
+			mockDelta:     false,
+			injectedErr:   merr.Wrapf(objectstorage.ErrLoonTransient, "S3 503 SlowDown"),
+			wantRetriable: true,
+			wantErrTarget: merr.ErrServiceUnavailable,
+		},
+		{
+			name:          "ErrStorage-wrapped ErrLoonTransient from V3 deltalog listing is retriable ErrServiceUnavailable",
+			mockDelta:     true,
+			injectedErr:   merr.WrapErrStorage(merr.Wrapf(objectstorage.ErrLoonTransient, "KMS throttle"), "get deltalogs"),
+			wantRetriable: true,
+			wantErrTarget: merr.ErrServiceUnavailable,
+		},
+		{
+			name:          "bare ErrLoonPermanent from V3 record reader is non-retriable ErrDataIntegrity",
+			mockDelta:     false,
+			injectedErr:   merr.Wrapf(objectstorage.ErrLoonPermanent, "404 NoSuchKey"),
+			wantRetriable: false,
+			wantErrTarget: merr.ErrDataIntegrity,
+		},
+		{
+			name:          "ErrStorage-wrapped ErrLoonPermanent from V3 deltalog listing preserves ErrStorage non-retriable",
+			mockDelta:     true,
+			injectedErr:   merr.WrapErrStorage(merr.Wrapf(objectstorage.ErrLoonPermanent, "403 AccessDenied"), "get deltalogs"),
+			wantRetriable: false,
+			wantErrTarget: merr.ErrStorage,
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var patch *mockey.Mocker
+			if tc.mockDelta {
+				patch = mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(nil, tc.injectedErr).Build()
+			} else {
+				patch = mockey.Mock(storage.NewManifestRecordReader).Return(nil, tc.injectedErr).Build()
+			}
+			defer patch.UnPatch()
+
+			exec, err := New(context.Background(), Config{
+				LocalRoot:       filepath.Join(t.TempDir(), "pk_index", "_unique"),
+				TerminalTaskTTL: time.Minute,
+			}, func(context.Context, *indexpb.StorageConfig) (Store, storage.ChunkManager, error) {
+				return store, cm, nil
+			})
+			require.NoError(t, err)
+			defer exec.Close()
+
+			taskID := int64(700 + idx)
+			req := &pkindexpb.PKScanSortRequest{
+				TaskId: taskID, RunId: 1, JobId: 1, Mode: pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
+				CollectionId: 501, Vchannel: "v0", Schema: schema, CutTimestamp: 500,
+				StagingSstBasePath: filepath.Join(root, "staging"), OutputSstId: 960 + int64(idx), StorageConfig: cfg,
+				Segments: []*pkindexpb.SegmentScanInput{{SegmentId: 6101, PartitionId: 10, ManifestPath: segManifest}},
+			}
+			require.NoError(t, exec.CreateScanSort(context.Background(), "c1", req, 8, taskcommon.Resource{}))
+			state, _, res := waitScanSortTerminal(t, exec, "c1", taskID)
+			require.Equal(t, taskcommon.Failed, state)
+			require.Equal(t, tc.wantRetriable, res.GetRetriable())
+			gotErr := merr.Error(res.GetStatus())
+			require.ErrorIs(t, gotErr, tc.wantErrTarget)
+			require.False(t, errors.Is(gotErr, merr.ErrServiceInternal), "must not collapse into ErrServiceInternal: %v", gotErr)
+		})
+	}
+}

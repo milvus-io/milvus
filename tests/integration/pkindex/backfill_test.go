@@ -148,8 +148,10 @@ func (s *BackfillSuite) TestBackfillPopulatedVarChar() {
 	collName := "TestBackfillVarChar_" + funcutil.GenRandomStr()
 	s.createPopulatedVarCharCollection(ctx, collName, 2)
 
+	// Include legal empty string "" VarChar PK alongside non-empty keys.
 	pks1 := make([]string, 30)
-	for i := range pks1 {
+	pks1[0] = ""
+	for i := 1; i < len(pks1); i++ {
 		pks1[i] = fmt.Sprintf("alpha-%04d", i)
 	}
 	s.insertVarChar(ctx, collName, "", pks1, 1)
@@ -177,8 +179,8 @@ func (s *BackfillSuite) TestBackfillPopulatedVarChar() {
 	desc := s.waitForPKIndexTerminal(ctx, collName, backfillVarCharPKField, dedupPKIndexName)
 	s.Require().Equal(commonpb.IndexState_Finished, desc.GetState(), "varchar backfill failed: %s", desc.GetIndexStateFailReason())
 
-	// Re-inserting existing VarChar keys must deduplicate rather than inflate count.
-	s.insertVarChar(ctx, collName, "", []string{"alpha-0000", "beta-0000"}, 88)
+	// Re-inserting existing VarChar keys (including empty string "") must deduplicate rather than inflate count.
+	s.insertVarChar(ctx, collName, "", []string{"", "alpha-0002", "beta-0000"}, 88)
 	s.Require().Equal(int64(58), s.queryCount(ctx, collName))
 
 	// Inserting a fresh VarChar key + previously deleted key adds 2 rows.
