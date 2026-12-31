@@ -159,6 +159,7 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
 
     // Inject scalar index version into index_params for scalar indexes
     auto scalar_version = field_index_info->current_scalar_index_version();
+    load_index_info.scalar_index_build_version = scalar_version;
     if (scalar_version > 0) {
         load_index_info
             .index_params[milvus::index::SCALAR_INDEX_ENGINE_VERSION] =

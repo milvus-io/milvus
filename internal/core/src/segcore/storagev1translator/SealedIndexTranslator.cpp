@@ -87,6 +87,8 @@ SealedIndexTranslator::SealedIndexTranslator(
                 index_info_.index_type, knowhere::feature::LAZY_LOAD)),
           std::nullopt,
           milvus::segcore::MetricAttributionFromShard(load_index_info->shard)) {
+    file_manager_context_.indexMeta.scalar_index_build_version =
+        load_index_info->scalar_index_build_version;
     std::optional<milvus::storage::EntryStreamLoadInfo> stream_load_info;
     bool use_shared_memory_overhead_group = false;
     load_resource_request_ = EstimateLoadResource(
