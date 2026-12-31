@@ -70,6 +70,12 @@ GetSearchPlanFeatureBits(CSearchPlan plan);
 uint64_t
 GetRetrievePlanFeatureBits(CRetrievePlan plan);
 
+int32_t
+GetSearchPlanExplainLevel(CSearchPlan plan);
+
+int32_t
+GetRetrievePlanExplainLevel(CRetrievePlan plan);
+
 void
 DeleteSearchPlan(CSearchPlan plan);
 

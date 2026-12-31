@@ -21,6 +21,7 @@
 
 #include "common/Tracer.h"
 #include "exec/QueryContext.h"
+#include "exec/ExplainRecorder.h"
 #include "exec/expression/Utils.h"
 #include "fmt/core.h"
 #include "plan/PlanNode.h"
@@ -94,6 +95,13 @@ PhyMvccNode::GetOutput() {
         if (data.none()) {
             query_context->set_all_rows_visible(true);
         }
+        if (const auto& explain = query_context->get_explain();
+            explain != nullptr) {
+            explain->SetOpRows(
+                get_operator_id(),
+                active_count_,
+                active_count_ - static_cast<int64_t>(data.count()));
+        }
 
         is_finished_ = true;
         return std::make_shared<RowVector>(std::vector<VectorPtr>{col_input});
@@ -108,9 +116,21 @@ PhyMvccNode::GetOutput() {
                                      : GetColumnVector(input_);
 
     TargetBitmapView data(col_input->GetRawData(), col_input->size());
+    const auto& explain = query_context->get_explain();
+    const int64_t rows_in =
+        explain == nullptr
+            ? 0
+            : (is_source_node_
+                   ? active_count_
+                   : static_cast<int64_t>(data.size() - data.count()));
     segment_->mask_with_timestamps(
         data, query_timestamp_, collection_ttl_timestamp_, snapshot_.get());
     segment_->mask_with_delete(data, active_count_, query_timestamp_);
+    if (explain != nullptr) {
+        explain->SetOpRows(get_operator_id(),
+                           rows_in,
+                           static_cast<int64_t>(data.size() - data.count()));
+    }
     is_finished_ = true;
 
     // input_ have already been updated

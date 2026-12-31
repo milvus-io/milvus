@@ -18,10 +18,12 @@
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "exec/ExplainRecorder.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/Utils.h"
 #include "expr/ITypeExpr.h"
 #include "plan/PlanNode.h"
+#include "query/PlanNode.h"
 
 namespace milvus::test {
 
@@ -127,13 +129,17 @@ CreateSearchPlanByExpr(std::shared_ptr<milvus::expr::ITypeExpr> expr) {
     return plannode;
 }
 
+namespace {
+
 ColumnVectorPtr
-gen_filter_res(milvus::plan::PlanNode* plan_node,
-               const milvus::segcore::SegmentInternalInterface* segment,
-               uint64_t active_count,
-               uint64_t timestamp,
-               FixedVector<int32_t>* offsets,
-               int32_t consistency_level) {
+gen_filter_res_impl(milvus::plan::PlanNode* plan_node,
+                    const milvus::segcore::SegmentInternalInterface* segment,
+                    uint64_t active_count,
+                    uint64_t timestamp,
+                    FixedVector<int32_t>* offsets,
+                    int32_t consistency_level,
+                    std::shared_ptr<milvus::exec::ExplainRecorder> explain,
+                    const milvus::query::PlanOptions& plan_options) {
     auto filter_node = dynamic_cast<milvus::plan::FilterBitsNode*>(plan_node);
     assert(filter_node != nullptr);
     std::vector<milvus::expr::TypedExprPtr> filters;
@@ -144,10 +150,15 @@ gen_filter_res(milvus::plan::PlanNode* plan_node,
                                                      active_count,
                                                      timestamp,
                                                      0,
-                                                     consistency_level);
+                                                     consistency_level,
+                                                     plan_options);
+    // The production path hands the recorder down from the filter node; this
+    // helper builds the contexts directly, so it wires them itself.
+    query_context->set_explain(explain);
 
     std::unique_ptr<milvus::exec::ExecContext> exec_context =
         std::make_unique<milvus::exec::ExecContext>(query_context.get());
+    exec_context->set_explain(explain);
     auto exprs_ =
         std::make_unique<milvus::exec::ExprSet>(filters, exec_context.get());
     std::vector<VectorPtr> results_;
@@ -157,6 +168,60 @@ gen_filter_res(milvus::plan::PlanNode* plan_node,
     AssertInfo(results_.size() == 1 && results_[0] != nullptr,
                "gen_filter_res expects exactly one non-null result");
     return GetColumnVectorForTest(results_[0]);
+}
+
+}  // namespace
+
+ColumnVectorPtr
+gen_filter_res(milvus::plan::PlanNode* plan_node,
+               const milvus::segcore::SegmentInternalInterface* segment,
+               uint64_t active_count,
+               uint64_t timestamp,
+               FixedVector<int32_t>* offsets,
+               int32_t consistency_level) {
+    return gen_filter_res_impl(plan_node,
+                               segment,
+                               active_count,
+                               timestamp,
+                               offsets,
+                               consistency_level,
+                               nullptr,
+                               milvus::query::PlanOptions());
+}
+
+ColumnVectorPtr
+gen_filter_res(milvus::plan::PlanNode* plan_node,
+               const milvus::segcore::SegmentInternalInterface* segment,
+               uint64_t active_count,
+               uint64_t timestamp,
+               FixedVector<int32_t>* offsets,
+               std::shared_ptr<milvus::exec::ExplainRecorder> explain) {
+    return gen_filter_res_impl(plan_node,
+                               segment,
+                               active_count,
+                               timestamp,
+                               offsets,
+                               0,
+                               std::move(explain),
+                               milvus::query::PlanOptions());
+}
+
+ColumnVectorPtr
+gen_filter_res(milvus::plan::PlanNode* plan_node,
+               const milvus::segcore::SegmentInternalInterface* segment,
+               uint64_t active_count,
+               uint64_t timestamp,
+               FixedVector<int32_t>* offsets,
+               std::shared_ptr<milvus::exec::ExplainRecorder> explain,
+               const milvus::query::PlanOptions& plan_options) {
+    return gen_filter_res_impl(plan_node,
+                               segment,
+                               active_count,
+                               timestamp,
+                               offsets,
+                               0,
+                               std::move(explain),
+                               plan_options);
 }
 
 }  // namespace milvus::test

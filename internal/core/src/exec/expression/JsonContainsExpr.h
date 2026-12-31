@@ -509,7 +509,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
         return true;
     }
 
-    std::optional<ExprIndexRequirement>
+    IndexRequirementResult
     GetIndexRequirement() const override {
         if (expr_->column_.data_type_ == DataType::JSON &&
             (expr_->vals_.empty() || !expr_->same_type_ ||
@@ -519,12 +519,14 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
                              return value.val_case() ==
                                     proto::plan::GenericValue::kArrayVal;
                          }))) {
-            return std::nullopt;
+            return IndexRequirementResult::Declined(
+                DeclineReason::LiteralNotSupported);
         }
         if (expr_->column_.data_type_ == DataType::ARRAY &&
             (expr_->column_.element_level_ || expr_->vals_.empty() ||
              is_native_list_array_)) {
-            return std::nullopt;
+            return IndexRequirementResult::Declined(
+                DeclineReason::CapabilityMismatch);
         }
         if (expr_->column_.data_type_ == DataType::JSON &&
             value_type_ == DataType::INT64 &&
@@ -534,7 +536,8 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
                             return !IsInt64SafeForJsonDoubleIndex(
                                 value.int64_val());
                         })) {
-            return std::nullopt;
+            return IndexRequirementResult::Declined(
+                DeclineReason::IndexUnusable);
         }
         auto req = MakeIndexRequirement(RequiredReader::Predicate);
         req.value_type = expr_->column_.data_type_ == DataType::JSON
@@ -563,6 +566,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
         // FallbackToJsonStatsIfEligible().
         auto req = GetIndexRequirement();
         if (!req.has_value()) {
+            decline_reason_ = req.decline_reason;
             exec_path_ = ExprExecPath::RawData;
             return;
         }

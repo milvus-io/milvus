@@ -15,6 +15,7 @@ type scheduledSearch struct {
 	reads       *PinnedSegments
 	state       *searchState
 	deferRefine bool
+	explain     bool
 	req         *querypb.SearchRequest
 	compat      *nqSignature
 }
@@ -45,6 +46,12 @@ func (s *scheduledSearch) prepare() {
 		if len(plan.GetQuerynodeFunctionChains()) > 0 {
 			return
 		}
+	}
+	// Keep explain requests isolated so concurrent callers do not share a
+	// physical scan or pollute each other's counters. Checked after
+	// deferRefine so global refine still applies when explain is enabled.
+	if s.explain {
+		return
 	}
 	if req.Req.Nq >= paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64() {
 		return
