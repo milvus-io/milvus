@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	etcdkv "github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -50,6 +51,108 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(embedEtcdTempDir)
 	}
 	os.Exit(code)
+}
+
+func TestBaseTable_TestConfigOverlay(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	for name, contents := range map[string]string{
+		"milvus.yaml":  "feature: base\nchart: base\nuser: base\n",
+		"_test.yaml":   "feature: test\nchart: test\nuser: test\n",
+		"default.yaml": "chart: old\nchart: chart-default\nuser: chart-default\n", // Deployment files retain last-key-wins behavior.
+		"user.yaml":    "user: user-override\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600))
+	}
+
+	const toggle = "MILVUS_ENABLE_TEST_CONFIG"
+	t.Setenv(toggle, "")
+	require.NoError(t, os.Unsetenv(toggle))
+	for _, tc := range []struct {
+		name, env, want string
+	}{
+		{"unset", "", "base"},
+		{"disabled", "false", "base"},
+		{"enabled", "true", "test"},
+		{"unrecognized", "tru", "base"},
+		{"uppercase", "TRUE", "base"},
+		{"mixed case", "True", "base"},
+		{"numeric", "1", "base"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv(toggle, tc.env)
+			}
+			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+			t.Cleanup(base.mgr.Close)
+			switch tc.env {
+			case "", "true", "false":
+				assert.NotContains(t, sink.String(), toggle)
+			default:
+				assert.Contains(t, sink.String(), toggle)
+			}
+			assert.Equal(t, tc.want, base.Get("feature"))
+			assert.Equal(t, "chart-default", base.Get("chart"))
+			assert.Equal(t, "user-override", base.Get("user"))
+		})
+	}
+
+	t.Setenv(toggle, "true")
+	testFile := filepath.Join(dir, "_test.yaml")
+	t.Run("comment-only test file preserves defaults", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(testFile, []byte("# no overrides\n"), 0o600))
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.mgr.Close)
+		assert.Equal(t, "base", base.Get("feature"))
+		assert.Equal(t, "chart-default", base.Get("chart"))
+		assert.Equal(t, "user-override", base.Get("user"))
+	})
+	t.Run("legacy YAML keys and duplicate values", func(t *testing.T) {
+		const data = "proxy: {accessLog: {formatters: {01: {format: first, format: last}, '01': {format: quoted}}}}\n"
+		require.NoError(t, os.WriteFile(testFile, []byte(data), 0o600))
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.mgr.Close)
+		assert.Equal(t, "last", base.Get("proxy.accessLog.formatters.1.format"))
+		assert.Equal(t, "quoted", base.Get("proxy.accessLog.formatters.01.format"))
+	})
+	const canary = "secret-yaml-value"
+	invalid := []byte("minio: {secretAccessKey: !!int " + canary + "}\n")
+	for _, name := range []string{"milvus.yaml", TestConfigFile, "default.yaml", "user.yaml"} {
+		t.Run("malformed "+name, func(t *testing.T) {
+			conf := t.TempDir()
+			t.Setenv("MILVUSCONF", conf)
+			require.NoError(t, os.WriteFile(filepath.Join(conf, TestConfigFile), []byte("feature: test\n"), 0o600))
+			filename := filepath.Join(conf, name)
+			require.NoError(t, os.WriteFile(filename, invalid, 0o600))
+			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+			require.PanicsWithValue(t, fmt.Sprintf("failed to parse YAML %q", filename), func() {
+				base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+				base.mgr.Close()
+			})
+			assert.Contains(t, sink.String(), filename)
+			assert.Contains(t, sink.String(), "parse YAML")
+			assert.NotContains(t, sink.String(), canary)
+		})
+	}
+
+	require.NoError(t, os.WriteFile(testFile, invalid, 0o600))
+	t.Run("disabled with malformed test file", func(t *testing.T) {
+		t.Setenv(toggle, "false")
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.mgr.Close)
+		assert.Equal(t, "base", base.Get("feature"))
+		assert.Equal(t, "user-override", base.Get("user"))
+	})
+
+	explicit := NewBaseTableFromYamlOnly("milvus.yaml")
+	t.Cleanup(explicit.mgr.Close)
+	assert.Equal(t, "base", explicit.Get("feature"))
+
+	require.NoError(t, os.Remove(testFile))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+	t.Cleanup(base.mgr.Close)
+	assert.Equal(t, "base", base.Get("feature"))
 }
 
 func TestBaseTable_DuplicateValues(t *testing.T) {

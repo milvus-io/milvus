@@ -149,6 +149,15 @@ func (p *ComponentParam) Init(bt *BaseTable) {
 	})
 }
 
+// NewComponentParamForConfigGeneration collects parameter definitions without
+// creating the server's storage directory or measuring the build host's disk.
+func NewComponentParamForConfigGeneration(bt *BaseTable) *ComponentParam {
+	p := &ComponentParam{}
+	p.QueryNodeCfg.skipDiskCapacityProbe = true
+	p.Init(bt)
+	return p
+}
+
 // init initialize the global param table
 
 func (p *ComponentParam) init(bt *BaseTable) {
@@ -4561,6 +4570,8 @@ Set to 0 to disable the penalty period.`,
 // /////////////////////////////////////////////////////////////////////////////
 // --- querynode ---
 type queryNodeConfig struct {
+	skipDiskCapacityProbe bool
+
 	StrictGroupStrategy              ParamItem `refreshable:"true"`
 	StrictGroupPhase1CandidateWeight ParamItem `refreshable:"true"`
 	StrictGroupSkipRefine            ParamItem `refreshable:"true"`
@@ -5911,6 +5922,9 @@ Without another eligible replica, a refusal is returned to the caller. Tasks lab
 		Version: "2.2.0",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
+				if p.skipDiskCapacityProbe {
+					return ""
+				}
 				// use local storage path to check correct device
 				localStoragePath := storage.startupPath()
 				if _, err := os.Stat(localStoragePath); os.IsNotExist(err) {
