@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -55,6 +56,7 @@ func newSegmentView(
 	}
 	durableMeta := proto.CloneOf(meta)
 	return &SegmentView{
+		globalBM25Fields:            globalBM25Fields(schema, config.globalStatsStarts, meta.GetStat().GetCreateSegmentTimeTick()),
 		closingTimeTick:             closingTimeTick,
 		meta:                        cloneSegmentMetaState(durableMeta),
 		durableMeta:                 durableMeta,
@@ -203,8 +205,11 @@ type SegmentView struct {
 	// lifecycle commits data-side segment state to the coordinator after object
 	// storage output is ready.
 	lifecycle  Lifecycle
-	packWriter PackWriter        // writes pending insert data to object storage.
-	runtime    moduleapi.Runtime // schedules segment-owned data tasks.
+	packWriter PackWriter // writes pending insert data to object storage.
+	// shortcut: restored segments finish with legacy maps until recovery supplies write targets.
+	globalBM25Fields []int64
+	bm25Stats        map[int64]*storage.BM25Stats // complete committed insert contribution; nil until recovered.
+	runtime          moduleapi.Runtime            // schedules segment-owned data tasks.
 	// pendingTasks is the segment's task queue. The head is the task currently
 	// submitted to the scheduler; later entries wait until the head finishes
 	// (see maybeSubmitNextLocked/finishTask), so tasks run strictly one at a
@@ -453,6 +458,17 @@ func (s *SegmentView) FlushInsertChunk(ctx context.Context, targetTimeTick uint6
 	}
 	chunk := s.pendingFlushChunkLocked(targetTimeTick)
 	appendPersistedStorage(result.PersistedStorage, s.meta, s.durableMeta)
+	s.bm25Stats = result.BM25Stats
+	if s.bm25Stats == nil && len(result.BM25Delta) > 0 {
+		s.bm25Stats = make(map[int64]*storage.BM25Stats, len(result.BM25Delta))
+	}
+	for fieldID, delta := range result.BM25Delta {
+		if s.bm25Stats[fieldID] == nil {
+			s.bm25Stats[fieldID] = delta
+		} else {
+			s.bm25Stats[fieldID].Merge(delta)
+		}
+	}
 	applyInsertStat(s.durableMeta, *chunk)
 	handles := s.markPendingDataDurableLocked(targetTimeTick)
 	s.mu.Unlock()
@@ -908,6 +924,8 @@ func (s *SegmentView) flushPackForTimeTickLocked(timetick uint64) *flushPack {
 	pack := chunk.flushPack(s.durableMeta, s.schema)
 	applyInsertStat(pack.Meta, *chunk)
 	pack.Meta.CheckpointTimeTick = chunk.toTimeTick
+	pack.GlobalBM25Fields = s.globalBM25Fields
+	pack.BM25Stats = s.bm25Stats
 	return pack
 }
 

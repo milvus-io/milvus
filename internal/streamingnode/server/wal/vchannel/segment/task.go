@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -158,6 +159,7 @@ type commitL1SegmentTask struct {
 	segmentTaskBase
 	timetick      uint64
 	flushTimeTick uint64
+	globals       []*datapb.GlobalStatsDelta // Reuse uploaded files across commit retries in this task.
 }
 
 func (t *commitL1SegmentTask) timeTick() uint64 { return t.timetick }
@@ -174,21 +176,7 @@ func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
 		if finalCommitDone {
 			return nil
 		}
-		if err := segment.FlushInsertChunk(ctx, t.flushTimeTick); err != nil {
-			return err
-		}
-		meta := segment.AssignmentMeta()
-		var version *viewpb.DataVersion
-		var err error
-		if committer, ok := segment.lifecycle.(TransformFrontierCommitter); ok {
-			var startAfter uint64
-			if provider, ok := segment.owner.(GrowingTransformFrontierProvider); ok {
-				startAfter = provider.GrowingTransformStartAfterTimeTick(segment.ID())
-			}
-			version, err = committer.CommitL1SegmentWithTransformStart(ctx, meta, startAfter)
-		} else {
-			version, err = segment.lifecycle.CommitL1Segment(ctx, meta)
-		}
+		version, err := t.publish(ctx)
 		if err != nil {
 			// Same as ensure: classification is execute's job, marking ErrDelay
 			// here would requeue a terminally-failed task.
@@ -198,6 +186,7 @@ func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
 		segment.mu.Lock()
 		handles := segment.markPendingDataDurableLocked(t.timetick)
 		segment.finalCommitDone.Store(true)
+		segment.bm25Stats = nil
 		segment.meta.SealedAtDataVersion = version
 		// Publication and retirement are one stable transition; a snapshot can
 		// never capture an intermediate FLUSHED state before the owner callback.
@@ -235,6 +224,33 @@ func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func (t *commitL1SegmentTask) publish(ctx context.Context) (*viewpb.DataVersion, error) {
+	s := t.segment
+	if err := s.FlushInsertChunk(ctx, t.flushTimeTick); err != nil {
+		return nil, err
+	}
+	meta := s.AssignmentMeta()
+	if t.globals == nil {
+		globals, err := s.prepareGlobalStats(ctx, meta)
+		if errors.Is(err, errBM25SourceMissing) {
+			// A lost flush ACK can outlive the source fragments after segment GC.
+			version, done, lookupErr := s.lifecycle.LookupL1Commit(ctx, s.ID())
+			if lookupErr != nil || done {
+				return version, lookupErr
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		t.globals = globals
+	}
+	var startAfter uint64
+	if provider, ok := s.owner.(GrowingTransformFrontierProvider); ok {
+		startAfter = provider.GrowingTransformStartAfterTimeTick(s.ID())
+	}
+	return s.lifecycle.CommitL1Segment(ctx, meta, startAfter, t.globals)
 }
 
 func (s *SegmentView) newEnsureGrowingSegmentTaskLocked(timetick uint64) segmentTask {

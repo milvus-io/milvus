@@ -750,7 +750,7 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 	// A flush overwrites the compound file. Start from the per-batch
 	// blobs already read for merging, including on a repeated flush.
 	var combined *metacache.SegmentBM25Stats
-	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 && hasBM25Function(bw.schema) {
+	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 && typeutil.HasBM25Function(bw.schema) {
 		var priorBytes map[int64]int64
 		combined, priorBytes, err = bw.loadPriorBM25Stats(ctx, priorBM25Paths)
 		if err != nil {

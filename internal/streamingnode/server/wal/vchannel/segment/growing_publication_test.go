@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -26,6 +27,8 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	view := newObserveTestSegment(5)
 	view.lifecycle = &segmentLifecycleWriter{coord: &coordStub{}, serverID: 1}
 	view.packWriter = &growingBulkPackWriter{}
+	batchStats := storage.NewBM25Stats()
+	batchStats.Append(map[uint32]float32{1: 2}, map[uint32]float32{2: 1}, map[uint32]float32{1: 1})
 	writes := 0
 	var writtenStorage *streamingpb.L1SegmentPersistedStorage
 	write := mockey.Mock((*growingBulkPackWriter).FlushInsertBuffer).To(func(_ *growingBulkPackWriter, _ context.Context, pack *flushPack) (*flushResult, error) {
@@ -37,7 +40,10 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 			}},
 			Statistics: &datapb.Statistics{NullCounts: map[int64]int64{100: 1}},
 		}
-		return &flushResult{PersistedStorage: writtenStorage}, nil
+		return &flushResult{
+			PersistedStorage: writtenStorage, BM25Stats: pack.BM25Stats,
+			BM25Delta: map[int64]*storage.BM25Stats{102: batchStats},
+		}, nil
 	}).Build()
 	t.Cleanup(func() { write.UnPatch() })
 	var requests []*datapb.SaveBinlogPathsRequest
@@ -74,6 +80,7 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	view.mu.Unlock()
 	observe(20, &later)
 	require.Error(t, view.FlushInsertChunk(ctx, through))
+	require.Nil(t, view.bm25Stats, "a failed publication cannot expose the batch contribution")
 	require.False(t, first)
 	require.Empty(t, view.meta.GetPersistedStorage().GetBinlogs())
 	require.Empty(t, view.durableMeta.GetPersistedStorage().GetBinlogs())
@@ -82,6 +89,10 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	fail = false
 	require.NoError(t, view.FlushInsertChunk(ctx, through))
 	require.Equal(t, 1, writes, "RPC retry must reuse the written pack")
+	require.Same(t, batchStats, view.bm25Stats[102], "the first batch transfers ownership without copying")
+	require.Equal(t, int64(3), view.bm25Stats[102].NumRow())
+	require.NoError(t, view.FlushInsertChunk(ctx, through))
+	require.Equal(t, int64(3), view.bm25Stats[102].NumRow(), "a completed chunk cannot merge twice")
 	liveStorage, durableStorage := view.meta.PersistedStorage, view.durableMeta.PersistedStorage
 	require.NotSame(t, liveStorage, durableStorage)
 	require.Len(t, liveStorage.Binlogs, 1, "successful retry appends each batch once")
@@ -144,7 +155,7 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	require.Empty(t, requests[3].GetStartPositions())
 	require.Equal(t, uint64(20), requests[3].GetCheckPoints()[0].GetPosition().GetTimestamp())
 	require.Equal(t, adaptor.MustGetMQWrapperIDFromMessage(rmq.NewRmqID(20)).Serialize(), requests[3].GetCheckPoints()[0].GetPosition().GetMsgID())
-	_, err := view.lifecycle.CommitL1Segment(ctx, view.AssignmentMeta())
+	_, err := view.lifecycle.CommitL1Segment(ctx, view.AssignmentMeta(), 0, nil)
 	require.NoError(t, err)
 	require.True(t, requests[4].GetFlushed())
 	require.Empty(t, requests[4].GetStartPositions())

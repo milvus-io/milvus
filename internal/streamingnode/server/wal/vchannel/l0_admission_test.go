@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -32,7 +33,7 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 			}).Build()
 			defer patch.UnPatch()
 			lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
-			commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build()
+			commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1Segment")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build()
 			defer commit.UnPatch()
 			writeL0 := mockey.Mock((*l0materializer.SyncMaterializer).Materialize).Return(nil).Build()
 			defer writeL0.UnPatch()
@@ -45,7 +46,9 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 				L0Materializer: &l0materializer.SyncMaterializer{},
 			})
 			require.NoError(t, err)
-			flush := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
+			flush := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithUnreplicable().
+				WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
+				WithBody(&message.ManualFlushMessageBody{GlobalStatsTargets: []*datapb.GlobalStatsDiffTarget{{FieldId: 102, Format: "map"}}}).MustBuildMutable()
 			if migration {
 				// The upgrade writer must release an idle Delete blocked by a pre-upgrade growing L1.
 				observeVChannelDelete(t, module, "v1", 150, module.summaryManager)
@@ -62,6 +65,11 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 			retained.Release()
 			owner.Release()
 			require.Empty(t, module.RecoverySnapshot().GrowingSegments)
+			if !migration {
+				starts := module.segmentViewConfig().GlobalStatsStarts
+				require.Len(t, starts, 1)
+				require.EqualValues(t, 200, starts[0].StartTimeTick)
+			}
 			require.Len(t, tasks, 1)
 			require.NoError(t, tasks[0].Execute(t.Context()))
 			require.Zero(t, tracker.CompletedPoint().TimeTick)
