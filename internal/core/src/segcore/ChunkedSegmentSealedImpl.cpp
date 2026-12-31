@@ -5880,16 +5880,6 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
     int64_t count,
     google::protobuf::RepeatedPtrField<std::string>* dst,
     bool needs_key_retriever) const {
-    auto runtime_snapshot =
-        runtime != nullptr ? runtime : BuildRuntimeResourceState();
-    auto it = runtime_snapshot->text_lob_paths.find(field_id);
-    AssertInfo(it != runtime_snapshot->text_lob_paths.end(),
-               "TEXT field {} has no LOB path. TEXT type requires StorageV3 "
-               "with manifest. segment_id={}",
-               field_id.get(),
-               id_);
-    const auto& lob_base_path = it->second;
-
     std::vector<milvus_storage::lob_column::EncodedRef> encoded_refs;
     std::vector<int64_t> valid_indices;
     encoded_refs.reserve(count);
@@ -5910,8 +5900,20 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
         count);
 
     if (encoded_refs.empty()) {
+        // TEXT added to a legacy V2 segment is backfilled with NULLs and has
+        // no manifest or LOB path. Only non-NULL values need LOB resolution.
         return;
     }
+
+    auto runtime_snapshot =
+        runtime != nullptr ? runtime : BuildRuntimeResourceState();
+    auto it = runtime_snapshot->text_lob_paths.find(field_id);
+    AssertInfo(it != runtime_snapshot->text_lob_paths.end(),
+               "TEXT field {} has no LOB path. TEXT type requires StorageV3 "
+               "with manifest. segment_id={}",
+               field_id.get(),
+               id_);
+    const auto& lob_base_path = it->second;
 
     auto texts =
         ReadTextLobBatch(lob_base_path, encoded_refs, needs_key_retriever);
@@ -6109,16 +6111,6 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                     }
                 }
             } else if (field_meta.get_data_type() == DataType::TEXT) {
-                const auto* path_map = &target_runtime->text_lob_paths;
-                auto it = path_map->find(field_id);
-                AssertInfo(it != path_map->end(),
-                           "TEXT field {} has no LOB path. TEXT type "
-                           "requires StorageV3 with manifest. segment_id={}",
-                           field_id.get(),
-                           id_);
-
-                const auto& lob_base_path = it->second;
-
                 struct TextIndexEntry {
                     size_t offset;
                     bool is_valid;
@@ -6131,10 +6123,23 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                     if (entries.empty()) {
                         return;
                     }
-                    auto texts = ReadTextLobBatch(
-                        lob_base_path,
-                        encoded_refs,
-                        schema_snapshot->NeedsManifestKeyRetriever());
+                    std::vector<std::string> texts;
+                    // A backfilled TEXT column on V2 has no LOB path, but
+                    // its NULL entries still need to be added to the index.
+                    if (!encoded_refs.empty()) {
+                        const auto& paths = target_runtime->text_lob_paths;
+                        auto it = paths.find(field_id);
+                        AssertInfo(
+                            it != paths.end(),
+                            "TEXT field {} has no LOB path. TEXT type "
+                            "requires StorageV3 with manifest. segment_id={}",
+                            field_id.get(),
+                            id_);
+                        texts = ReadTextLobBatch(
+                            it->second,
+                            encoded_refs,
+                            schema_snapshot->NeedsManifestKeyRetriever());
+                    }
                     AssertInfo(texts.size() == encoded_refs.size(),
                                "TEXT field {} LOB batch read returned {} "
                                "texts for {} refs. segment_id={}",
