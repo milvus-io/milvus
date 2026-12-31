@@ -39,6 +39,7 @@ func ArrayOfVectorToFieldData(vectors []any, field *schemapb.FieldSchema, dim in
 	if elementNullable {
 		validData = make([]bool, len(vectors))
 	}
+	isSparse := field.GetElementType() == schemapb.DataType_SparseFloatVector
 	present := make([]positionedVector, 0, len(vectors))
 	for i, rawVector := range vectors {
 		if rawVector == nil {
@@ -48,11 +49,16 @@ func ArrayOfVectorToFieldData(vectors []any, field *schemapb.FieldSchema, dim in
 			}
 			continue
 		}
-		vector, err := asVector(rawVector)
-		if err != nil {
-			return nil, err
+		if isSparse {
+			// A sparse vector is a JSON object, not a list of numbers.
+			present = append(present, positionedVector{position: i, raw: rawVector})
+		} else {
+			vector, err := asVector(rawVector)
+			if err != nil {
+				return nil, err
+			}
+			present = append(present, positionedVector{position: i, values: vector})
 		}
-		present = append(present, positionedVector{position: i, values: vector})
 		if elementNullable {
 			validData[i] = true
 		}
@@ -69,10 +75,12 @@ func ArrayOfVectorToFieldData(vectors []any, field *schemapb.FieldSchema, dim in
 }
 
 // positionedVector is a non-null vector with its logical element position,
-// which error messages report.
+// which error messages report. A dense vector is held in values; a sparse
+// vector is held unparsed in raw.
 type positionedVector struct {
 	position int
 	values   []any
+	raw      any
 }
 
 func presentVectorsToFieldData(vectors []positionedVector, field *schemapb.FieldSchema, dim int) (*schemapb.VectorField, error) {
@@ -134,7 +142,18 @@ func presentVectorsToFieldData(vectors []positionedVector, field *schemapb.Field
 			Data: &schemapb.VectorField_Int8Vector{Int8Vector: values},
 		}, nil
 	case schemapb.DataType_SparseFloatVector:
-		return nil, merr.WrapErrImportFailed("ArrayOfVector with SparseFloatVector element type is not implemented yet")
+		// Sparse vectors have no fixed dimension, so dim is ignored here; the
+		// row's Dim is the largest dimension among its sparse vectors.
+		contents, maxDim, err := parseSparseVectorArray(vectors, field)
+		if err != nil {
+			return nil, err
+		}
+		return &schemapb.VectorField{
+			Dim: maxDim,
+			Data: &schemapb.VectorField_SparseFloatVector{
+				SparseFloatVector: &schemapb.SparseFloatArray{Dim: maxDim, Contents: contents},
+			},
+		}, nil
 	default:
 		return nil, merr.WrapErrImportFailedMsg("unsupported ArrayOfVector element type: %s", field.GetElementType().String())
 	}
@@ -211,6 +230,32 @@ func parseInt8VectorArray(vectors []positionedVector, field *schemapb.FieldSchem
 		}
 	}
 	return values, nil
+}
+
+// parseSparseVectorArray parses each vector as a sparse vector JSON object, in
+// either of the formats accepted for a SparseFloatVector field:
+// {"indices": [...], "values": [...]} or {"<index>": <value>, ...}.
+// It returns the encoded sparse rows and the largest dimension among them.
+func parseSparseVectorArray(vectors []positionedVector, field *schemapb.FieldSchema) ([][]byte, int64, error) {
+	contents := make([][]byte, 0, len(vectors))
+	maxDim := int64(0)
+	for _, vector := range vectors {
+		object, ok := vector.raw.(map[string]any)
+		if !ok {
+			return nil, 0, merr.WrapErrImportFailedMsg(
+				"expected JSON object as sparse vector for field '%s': position=%d, got type %T",
+				field.GetName(), vector.position, vector.raw)
+		}
+		row, err := typeutil.CreateSparseFloatRowFromMap(object)
+		if err != nil {
+			return nil, 0, merr.Wrapf(err, "invalid sparse vector for field '%s': position=%d", field.GetName(), vector.position)
+		}
+		if dim := typeutil.SparseFloatRowDim(row); dim > maxDim {
+			maxDim = dim
+		}
+		contents = append(contents, row)
+	}
+	return contents, maxDim, nil
 }
 
 func binaryBytesPerVector(dim int) int {
