@@ -45,7 +45,7 @@ func pushLeaseDown(h *SNQueryViewHandler, reports *reportCollector) {
 func TestExecutionLeaseDoesNotSnapshotTopology(t *testing.T) {
 	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
-	lease, err := h.acquireUpView(context.Background(), shard.shardID, version, false)
+	lease, err := h.acquireView(t.Context(), time.Time{}, shard.shardID, version, executionLease)
 	require.NoError(t, err)
 	defer lease.Release()
 	require.Nil(t, lease.View)
@@ -204,7 +204,7 @@ func TestServingLeaseCancellationReleasesMVCCWait(t *testing.T) {
 	h.resMgr.(*mockResourceManager).runtime = &mockQueryRuntime{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	patch := mockey.Mock((*mockQueryRuntime).WaitMVCCVisible).To(func(_ *mockQueryRuntime, ctx context.Context, _, _ uint64) error {
+	patch := mockey.Mock((*mockQueryRuntime).WaitMVCCVisibleUntil).To(func(_ *mockQueryRuntime, ctx context.Context, _ time.Time, _, _ uint64) error {
 		shard.mu.Lock()
 		entry.leaseExpireAt = time.Now().Add(-time.Second)
 		shard.mu.Unlock()
@@ -282,7 +282,7 @@ func TestServingLeaseCancelledAndMissingAcquisitionDoesNotRenew(t *testing.T) {
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
 	_, err := h.AcquireUpView(ctx, shard.shardID, version)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = shard.acquireUpView(ctx, version, false)
+	_, err = shard.acquireView(ctx, time.Time{}, version, executionLease)
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = shard.acquireLatestUpView(ctx)
 	require.ErrorIs(t, err, context.Canceled)

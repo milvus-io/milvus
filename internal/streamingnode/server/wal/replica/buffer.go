@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
@@ -51,8 +52,11 @@ func WithDiskBudget(dir string, segmentBytes int64, budget *DiskBudget) BufferOp
 // Buffer holds the scanner's confirmed stream. The logical floor protects
 // metadata cleanup independently of cache eviction and physical WAL retention.
 type Buffer struct {
-	switchTick  uint64
-	switchStart message.MessageID
+	queryMVCC     queryMVCC
+	throughAtomic atomic.Uint64
+	closedAtomic  atomic.Bool
+	switchTick    uint64
+	switchStart   message.MessageID
 	// Serialize scanner delivery with draining the worker on role changes.
 	writerMu                   sync.Mutex
 	mu                         sync.Mutex
@@ -73,6 +77,7 @@ type Buffer struct {
 
 func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 	b := &Buffer{
+		queryMVCC:    newQueryMVCC(recoveredThrough),
 		floor:        recoveredThrough,
 		through:      recoveredThrough,
 		checkpoint:   recoveredThrough,
@@ -82,6 +87,7 @@ func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 		changed:      make(chan struct{}),
 		cursors:      make(map[*RecoveryCursor]struct{}),
 	}
+	b.throughAtomic.Store(recoveredThrough)
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -100,24 +106,38 @@ func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 	return b
 }
 
+func (b *Buffer) Through() uint64 {
+	return b.throughAtomic.Load()
+}
+
 // Observe accepts one ordered, confirmed batch from the scanner.
 func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	b.writerMu.Lock()
 	defer b.writerMu.Unlock()
+	previousThrough := b.throughAtomic.Load()
+	if b.closedAtomic.Load() || through <= previousThrough {
+		return
+	}
+	for len(batch) > 0 && batch[0].TimeTick() <= previousThrough {
+		batch = batch[1:]
+	}
 	classes := classifyBatch(batch)
+	// Publish the query frontiers before readers can observe scanner coverage.
+	// writerMu excludes Close and other observations across both publications.
+	b.queryMVCC.observe(batch, previousThrough, through)
+
 	b.mu.Lock()
 	if b.closed || through <= b.through {
 		b.mu.Unlock()
 		return
 	}
-	for i, msg := range batch {
-		if msg.TimeTick() > b.through {
-			b.tail = append(b.tail, msg)
-			b.tailClasses = append(b.tailClasses, classes[i])
-			b.memoryBytes += messageBytes(msg)
-		}
+	b.tail = append(b.tail, batch...)
+	b.tailClasses = append(b.tailClasses, classes...)
+	for _, msg := range batch {
+		b.memoryBytes += messageBytes(msg)
 	}
 	b.through = through
+	b.throughAtomic.Store(through)
 	b.notifyLocked()
 	b.truncateLocked()
 	b.mu.Unlock()
@@ -327,6 +347,7 @@ func (b *Buffer) Close() {
 	defer b.writerMu.Unlock()
 	b.mu.Lock()
 	b.closed = true
+	b.closedAtomic.Store(true)
 	b.stopSpillLocked()
 	var pinned []*diskSegment
 	for c := range b.cursors {

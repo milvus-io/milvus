@@ -42,6 +42,9 @@ type queryViewConfig struct {
 	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
 	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
+	ReplicaSyncTimeout                     ParamItem `refreshable:"true"`
+	NonEquivalentReplicaSyncTimeout        ParamItem `refreshable:"true"`
+	ReadWaitTimeTickMultiplier             ParamItem `refreshable:"true"`
 	LogicalSizeSource                      ParamItem `refreshable:"false"`
 	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
 	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
@@ -146,6 +149,35 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.LeaseDuration.Init(base.mgr)
+
+	p.ReplicaSyncTimeout = ParamItem{
+		Key:          "queryView.replicaSyncTimeout",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Version:      "3.1.0",
+		DefaultValue: "10s",
+		Doc:          "RW wait budget for RO reports per QueryView command. Preparing waits for Ready. Up shares one deadline across Ready before commit and Up before reporting to Coord. Down waits for Down or Dropped. Non-positive values skip report waits. Metadata GC still requires buffer_floor synchronization.",
+		Export:       true,
+	}
+	p.ReplicaSyncTimeout.Init(base.mgr)
+
+	p.NonEquivalentReplicaSyncTimeout = ParamItem{
+		Key:          "queryView.nonEquivalentReplicaSyncTimeout",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Version:      "3.1.0",
+		DefaultValue: "30s",
+		Doc:          "RW wait budget for RO reports on Preparing and Up when replacing an existing Up view across schema, load info, or minimum_handoff_data_version changes. Non-positive values skip report waits.",
+		Export:       true,
+	}
+	p.NonEquivalentReplicaSyncTimeout.Init(base.mgr)
+
+	p.ReadWaitTimeTickMultiplier = ParamItem{
+		Key:          "queryView.readWaitTimeTickMultiplier",
+		Version:      "3.1.0",
+		DefaultValue: "4",
+		Doc:          "Multiplier of proxy.timeTickInterval for query-side graceful readiness waits (Ready-to-Up transitions on both RW and RO, plus RO UpRecovering, MVCC catch-up, and Phase 2 scope readiness). Each RPC waits up to multiplier * timeTickInterval, capped at half the remaining caller deadline when present. Non-positive values disable the wait.",
+		Export:       true,
+	}
+	p.ReadWaitTimeTickMultiplier.Init(base.mgr)
 
 	p.LogicalSizeSource = ParamItem{
 		Key:          "queryView.logicalSize.source",

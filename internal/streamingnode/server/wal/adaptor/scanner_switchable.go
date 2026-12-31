@@ -259,9 +259,6 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 					continue
 				}
 				s.advanceReconnectPosition(msg)
-				if msg.MessageType() == message.MessageTypeRecoveryBarrier {
-					continue // Ordinary catchup switches only at a sync confirmation shared with WAB.
-				}
 			}
 			wb := s.writeAheadBuffer
 			var binding *wabBinding

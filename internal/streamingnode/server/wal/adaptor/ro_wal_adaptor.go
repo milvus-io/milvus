@@ -8,6 +8,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor/rate"
@@ -30,9 +31,11 @@ import (
 var _ wal.WAL = (*roWALAdaptorImpl)(nil)
 
 type roWALAdaptorImpl struct {
-	readQueries       *vchannel.ReplicaQueries
-	readViews         *snview.SNQueryViewHandler
-	follower          *replicaFollower
+	readQueries *vchannel.ReplicaQueries
+	readViews   *snview.SNQueryViewHandler
+	follower    *replicaFollower
+	writerClock replica.WriterClock
+
 	followMu          sync.Mutex
 	stopFollow        context.CancelFunc
 	followDone        chan struct{}
@@ -264,19 +267,57 @@ func (w *roWALAdaptorImpl) startFollowing() {
 		// TODO: While the writer watch is disconnected, read the durable checkpoint
 		// from the catalog to truncate the buffer. Test that a first Preparing
 		// after truncation recovers both inserted rows and deletes.
-		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, state *streamingpb.WALReplicaState, snapshot bool) error {
-			if cp := state.Checkpoint; cp != nil {
-				id, err := message.UnmarshalMessageID(cp.MessageId)
-				if err != nil {
-					return err
+		// Snapshot application precedes the single sender. Follow joins it
+		// before the next snapshot, including reconnects within the same term.
+		var nextFeedback time.Time
+		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), manager.ReplicaWatchHandler{
+			TimeTick: func(term int64, msg *streamingpb.WALReplicaTimeTick) {
+				w.writerClock.Observe(term, msg.PersistedTimeTick, msg.ConfirmedTimeTick)
+			},
+			Disconnected: w.writerClock.Reset,
+			Apply: func(ctx context.Context, term int64, state *streamingpb.WALReplicaState, snapshot bool) error {
+				if snapshot {
+					w.writerClock.Reset(term)
+					nextFeedback = time.Now()
 				}
-				w.replicaBuffer.TruncateWithID(cp.TimeTick, id)
-			}
-			return w.follower.apply(ctx, state, snapshot)
-		}, func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
-			return w.follower.nextRequest(ctx, w.replicaBuffer)
+				if cp := state.Checkpoint; cp != nil {
+					id, err := message.UnmarshalMessageID(cp.MessageId)
+					if err != nil {
+						return err
+					}
+					w.replicaBuffer.TruncateWithID(cp.TimeTick, id)
+				}
+				return w.follower.apply(ctx, state, snapshot)
+			},
+			NextReport: func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+				return w.nextReplicaRequest(ctx, &nextFeedback)
+			},
 		})
 	}()
+}
+
+// Check feedback once a second even when view or floor reports are continuous.
+func (w *roWALAdaptorImpl) nextReplicaRequest(ctx context.Context, nextFeedback *time.Time) (*streamingpb.WatchWALReplicaStateRequest, error) {
+	for ctx.Err() == nil {
+		if !time.Now().Before(*nextFeedback) {
+			*nextFeedback = time.Now().Add(time.Second)
+			shards := w.readViews.TakeViewFeedback().Shards
+			if len(shards) > 0 {
+				report := &streamingpb.WALReplicaShardAccessReport{}
+				for id, sample := range shards {
+					report.ShardAccess = append(report.ShardAccess, &streamingpb.WALReplicaShardAccess{ReplicaId: id.ReplicaID, Vchannel: id.VChannel, RequestCount: sample.RequestCount})
+				}
+				return &streamingpb.WatchWALReplicaStateRequest{Request: &streamingpb.WatchWALReplicaStateRequest_ShardAccess{ShardAccess: report}}, nil
+			}
+		}
+		wait, cancel := context.WithDeadline(ctx, *nextFeedback)
+		req, err := w.follower.nextRequest(wait, w.replicaBuffer)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return req, err
+		}
+	}
+	return nil, ctx.Err()
 }
 
 func (w *roWALAdaptorImpl) stopFollowing() {
@@ -285,6 +326,9 @@ func (w *roWALAdaptorImpl) stopFollowing() {
 	if w.stopFollow != nil {
 		w.stopFollow()
 		<-w.followDone
+		if w.follower != nil {
+			w.follower.drainApply()
+		}
 		w.stopFollow = nil
 	}
 }

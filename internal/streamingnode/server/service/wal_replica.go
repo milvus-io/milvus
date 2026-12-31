@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"io"
+	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -11,8 +13,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type WALReplicaService struct {
@@ -74,6 +78,13 @@ func (s *WALReplicaService) SyncWALReplicas(stream streamingpb.StreamingNodeWALR
 	return err
 }
 
+type replicaWatchTarget interface {
+	TriggerRecoveryBarrier()
+	ReplicaPublisher() *replica.Publisher
+	ReplicaTimeTick() (persisted, confirmed uint64)
+	MergeShardAccess(qviews.ShardID, uint64)
+}
+
 func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNodeWALReplicaService_WatchWALReplicaStateServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -88,20 +99,25 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 	if err != nil {
 		return err
 	}
-	provider, ok := wal.Unwrap(local).(interface{ ReplicaPublisher() *replica.Publisher })
-	if !ok || provider.ReplicaPublisher() == nil {
+	target, ok := wal.Unwrap(local).(replicaWatchTarget)
+	if !ok {
 		return status.NewChannelNotExist(open.Pchannel)
 	}
-	sub, snapshot, err := provider.ReplicaPublisher().Subscribe(open.SubscriberReplicaId)
+	pub := target.ReplicaPublisher()
+	if pub == nil {
+		return status.NewChannelNotExist(open.Pchannel)
+	}
+	sub, snapshot, err := pub.Subscribe(open.SubscriberReplicaId)
 	if err != nil {
 		return err
 	}
 	defer sub.Close()
+	target.TriggerRecoveryBarrier()
+
 	if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: snapshot}}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancelCause(stream.Context())
-	defer cancel(nil)
 	go func() {
 		for {
 			request, err := stream.Recv()
@@ -109,8 +125,16 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 				cancel(err)
 				return
 			}
-			if floor, ok := request.Request.(*streamingpb.WatchWALReplicaStateRequest_BufferFloor); ok {
-				sub.ReportFloor(floor.BufferFloor)
+			if floor := request.GetBufferFloor(); floor != nil {
+				sub.ReportFloor(floor.TimeTick)
+				continue
+			}
+			if access := request.GetShardAccess(); access != nil {
+				if active, _ := sub.WatchStatus(); active {
+					for _, sample := range access.GetShardAccess() {
+						target.MergeShardAccess(qviews.ShardID{ReplicaID: sample.GetReplicaId(), VChannel: sample.GetVchannel()}, sample.GetRequestCount())
+					}
+				}
 				continue
 			}
 			report := request.GetViewReport()
@@ -122,21 +146,72 @@ func (s *WALReplicaService) WatchWALReplicaState(stream streamingpb.StreamingNod
 			sub.Report(report)
 		}
 	}()
-	for {
-		changes, err := sub.Next(ctx)
-		if err != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				err = cause
+	// The receive side belongs to gRPC and unblocks when the RPC returns.
+	// Join our subscription worker on every exit, including failed sends.
+	var worker sync.WaitGroup
+	defer worker.Wait()
+	defer cancel(nil)
+	updates := make(chan *streamingpb.WALReplicaState)
+	worker.Go(func() {
+		for {
+			change, err := sub.Next(ctx)
+			if err != nil {
+				cancel(err)
+				return
 			}
-			if errors.Is(err, io.EOF) {
+			select {
+			case updates <- change:
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+	// Only the RPC goroutine sends. Each stream starts with its own sample.
+	var lastPersisted, lastConfirmed uint64
+	sendTimeTick := func() error {
+		if active, confirmed := sub.WatchStatus(); !active || !confirmed {
+			return nil
+		}
+		persisted, confirmed := target.ReplicaTimeTick()
+		if confirmed == 0 || (persisted == lastPersisted && confirmed == lastConfirmed) {
+			return nil
+		}
+		lastPersisted, lastConfirmed = persisted, confirmed
+		tick := &streamingpb.WALReplicaTimeTick{PersistedTimeTick: persisted, ConfirmedTimeTick: confirmed}
+		return stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_TimeTick{TimeTick: tick}})
+	}
+	if err := sendTimeTick(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(replicaTimeTickPushInterval())
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(context.Cause(ctx), io.EOF) {
 				return nil
 			}
-			return err
-		}
-		if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}}); err != nil {
-			return err
+			return context.Cause(ctx)
+		case changes := <-updates:
+			if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Changes{Changes: changes}}); err != nil {
+				return err
+			}
+		case <-timer.C:
+			if err := sendTimeTick(); err != nil {
+				return err
+			}
+			timer.Reset(replicaTimeTickPushInterval())
 		}
 	}
+}
+
+func replicaTimeTickPushInterval() time.Duration {
+	cfg := paramtable.Get()
+	interval := max(100*time.Millisecond, cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
+	if grace := cfg.CommonCfg.GracefulTime.GetAsDuration(time.Millisecond); grace > 0 && grace/2 < interval {
+		interval = max(50*time.Millisecond, grace/2)
+	}
+	return min(time.Second, interval)
 }
 
 func (s *WALReplicaService) PreparingWALHandoff(ctx context.Context, req *streamingpb.WALHandoffRequest) (*streamingpb.PreparingWALHandoffResponse, error) {

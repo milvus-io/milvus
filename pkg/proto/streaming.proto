@@ -1436,9 +1436,24 @@ message WatchWALReplicaStateRequest {
     oneof request {
         OpenWALReplicaWatch open = 1;
         WALQueryViewReport view_report = 2;
-        // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
-        uint64 buffer_floor = 3;
+        WALReplicaBufferFloor buffer_floor = 3;
+        WALReplicaShardAccessReport shard_access = 4;
     }
+}
+
+message WALReplicaBufferFloor {
+    // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
+    uint64 time_tick = 1;
+}
+
+message WALReplicaShardAccess {
+    int64 replica_id = 1;
+    string vchannel = 2;
+    uint64 request_count = 3;
+}
+
+message WALReplicaShardAccessReport {
+    repeated WALReplicaShardAccess shard_access = 1;
 }
 
 message WatchWALReplicaStateResponse {
@@ -1448,15 +1463,18 @@ message WatchWALReplicaStateResponse {
         WALReplicaState snapshot = 1;
         // Only changed signals. Omission leaves the corresponding state unchanged.
         WALReplicaState changes = 2;
+        // Unidirectional confirmed/persisted TimeTick pair pushed by the active writer.
+        WALReplicaTimeTick time_tick = 3;
     }
 }
 
-// Notification payload. RO bootstraps independently from the catalog and WAL.
+message WALReplicaTimeTick {
+    uint64 persisted_time_tick = 1;
+    uint64 confirmed_time_tick = 2;
+}
+
 message WALReplicaState {
-    // Project only message_id (safe restart anchor) and time_tick from the
-    // durably published checkpoint. This releases the RO buffer's own references.
     WALCheckpoint checkpoint = 1;
-    // Complete shard definitions. Meta.state is the effective target published by the writer.
     repeated view.QueryViewOfShard query_views = 2;
 }
 

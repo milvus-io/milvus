@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -153,6 +154,18 @@ func (w *walAdaptorImpl) Demote() wal.WAL {
 
 func (w *walAdaptorImpl) PersistedTimeTick() (uint64, error) {
 	return w.param.WriteAheadBuffer.PersistedTimeTick()
+}
+
+func (w *walAdaptorImpl) TriggerRecoveryBarrier() {
+	resource.Resource().TimeTickInspector().TriggerRecoveryBarrier(w.Channel())
+}
+
+func (w *walAdaptorImpl) ReplicaTimeTick() (uint64, uint64) {
+	return w.param.MVCCManager.GetReplicaTimeTick()
+}
+
+func (w *walAdaptorImpl) MergeShardAccess(id qviews.ShardID, count uint64) {
+	w.readSide.readViews.MergeShardAccess(id, count)
 }
 
 // ReplicaPublisher exposes writer signals only on the read-write adaptor.
