@@ -828,7 +828,7 @@ func TestResolveExpressionVector_IteratorSnapshotTimestamp(t *testing.T) {
 			task := expressionQueryTask(res)
 			task.baseTask = baseTask{MetaCache: newTestCache()}
 			task.node = runner
-			task.RetrieveRequest.Base.Timestamp = beginTS
+			task.Base.Timestamp = beginTS
 			task.request.CollectionName = collectionName
 			task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
 			task.request.GuaranteeTimestamp = tc.reqGuarantee
