@@ -97,7 +97,8 @@ class InvertedIndexLoader final : public IndexLoader {
     static IndexLoadPlan
     PlanPacked(const storage::IndexEntryDirectory& directory,
                const nlohmann::json& metadata,
-               const storage::LoadOptions& opts);
+               const storage::LoadOptions& opts,
+               int32_t scalar_index_build_version = 0);
 };
 
 }  // namespace milvus::index

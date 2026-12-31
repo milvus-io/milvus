@@ -560,6 +560,16 @@ DispatchInvertedType(DataType type, F&& make) {
     }
 }
 
+// Engine 4 spans both sides of the scalar JSON writer fix (#50979).
+// Only these audited packed writers encode every failed cast. Never grant
+// the bypass from a caller-supplied parameter or an unknown future version.
+bool
+HasCompleteJsonScalarValidity(int32_t version, const Config& params) {
+    return (version == 5 || version == 6 || version == 7) &&
+           GetValueFromConfig<int32_t>(params, SCALAR_INDEX_ENGINE_VERSION)
+                   .value_or(0) == version;
+}
+
 // Legacy JSON scalar indexes recorded only field NULLs, but every comparable
 // scalar, including an empty keyword, has a posting.
 void
@@ -580,13 +590,16 @@ RestoreJsonScalarValidity(InvertedLoadState& state) {
 
 template <typename T>
 std::unique_ptr<InvertedIndexStorage<T>>
-MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
+MakeStorage(InvertedLoadState state,
+            const storage::LoadOptions& opts,
+            int32_t packed_build_version = 0) {
     AssertInfo(state.directory != nullptr,
                "inverted load state requires a directory owner");
     AssertInfo(state.engine != nullptr,
                "inverted load state requires an engine");
     if (state.params.field_type == DataType::JSON &&
-        !IsJsonArrayProjection(opts.params)) {
+        !IsJsonArrayProjection(opts.params) &&
+        !HasCompleteJsonScalarValidity(packed_build_version, opts.params)) {
         RestoreJsonScalarValidity(state);
     }
     const auto engine_path_bytes = state.directory->PathHeapBytes();
@@ -617,6 +630,7 @@ MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
  * @brief Per-load payload owners and decoding state, retained by IndexLoadPlan.
  */
 struct PackedInvertedState {
+    int32_t scalar_index_build_version{0};
     PackedDirectoryTargets targets;
     RuntimeParams runtime;
     EffectiveLoadOptions effective;
@@ -672,11 +686,12 @@ folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
 FinishPackedStorage(IndexLoadPlan& plan,
                     const storage::LoadOptions& opts,
                     bool use_async) {
-    auto storage =
-        MakeStorage<T>(co_await FinishPackedState(plan, opts, use_async), opts);
+    auto loaded = co_await FinishPackedState(plan, opts, use_async);
     const auto& state =
         std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
             plan.load_context);
+    auto storage = MakeStorage<T>(
+        std::move(loaded), opts, state->scalar_index_build_version);
     storage->json_exists =
         FinishPackedJsonExists(std::move(state->projection), storage->count_);
     co_return storage;
@@ -766,7 +781,14 @@ InvertedIndexLoader::LoadStorage(OpenedIndexSource& source,
                                  milvus::OpContext* context) {
     if (auto* packed = std::get_if<PackedIndexSource>(&source)) {
         return RunPackedIndexLoad<std::unique_ptr<InvertedIndexStorage<T>>>(
-            *packed, options, &PlanPacked, &FinishPackedStorage<T>, context);
+            *packed,
+            options,
+            [version = packed->scalar_index_build_version](
+                const auto& directory, const auto& metadata, const auto& opts) {
+                return PlanPacked(directory, metadata, opts, version);
+            },
+            &FinishPackedStorage<T>,
+            context);
     }
     return RunLegacyLoad<std::unique_ptr<InvertedIndexStorage<T>>>(
         std::get<LegacyIndexSource>(source),
@@ -815,8 +837,10 @@ InvertedIndexLoader::DeriveCaps(const Config& index_meta) {
 IndexLoadPlan
 InvertedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
                                 const nlohmann::json& metadata,
-                                const storage::LoadOptions& opts) {
+                                const storage::LoadOptions& opts,
+                                int32_t scalar_index_build_version) {
     auto state = std::make_shared<PackedInvertedState>();
+    state->scalar_index_build_version = scalar_index_build_version;
     IndexLoadPlan plan;
     plan.load_context = state;
     state->runtime = ParseRuntimeParams(opts.params);

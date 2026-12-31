@@ -67,6 +67,8 @@ struct LoadIndexInfo {
     // Missing historical metadata preserves the compatibility estimate.
     std::optional<bool> encrypted;
     IndexVersion index_engine_version;
+    // Original worker-reported version, never inferred from index_params.
+    int32_t scalar_index_build_version{0};
     proto::schema::FieldSchema schema;
     // Remote pre-compression file size is a loading estimate, not a measurement
     // of resident memory. V1 vector loading intentionally retains it as the
@@ -120,6 +122,7 @@ struct LoadIndexInfo {
           uri(other.uri),
           encrypted(other.encrypted),
           index_engine_version(other.index_engine_version),
+          scalar_index_build_version(other.scalar_index_build_version),
           schema(other.schema),
           index_size(other.index_size),
           num_rows(other.num_rows),
@@ -159,6 +162,7 @@ struct LoadIndexInfo {
             uri = other.uri;
             encrypted = other.encrypted;
             index_engine_version = other.index_engine_version;
+            scalar_index_build_version = other.scalar_index_build_version;
             schema = other.schema;
             index_size = other.index_size;
             num_rows = other.num_rows;

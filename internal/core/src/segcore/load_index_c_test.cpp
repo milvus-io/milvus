@@ -420,6 +420,10 @@ TEST(LoadIndexCTest, FinishLoadIndexInfoPreservesArtifactMetadata) {
     for (const auto& [state, encrypted] :
          std::vector<std::pair<int, std::optional<bool>>>{
              {1, false}, {2, true}, {0, std::nullopt}, {99, std::nullopt}}) {
+        // Reusing the destination must also clear a previous trusted version.
+        const int version = state == 1 ? 6 : 0;
+        proto.set_current_scalar_index_version(version);
+        (*proto.mutable_index_params())["scalar_index_engine_version"] = "6";
         proto.set_encryption_state(
             static_cast<milvus::proto::index::IndexEncryptionState>(state));
         const auto serialized = proto.SerializeAsString();
@@ -429,6 +433,7 @@ TEST(LoadIndexCTest, FinishLoadIndexInfoPreservesArtifactMetadata) {
             serialized.size());
         ASSERT_EQ(status.error_code, milvus::Success);
         EXPECT_EQ(load_index_info.encrypted, encrypted);
+        EXPECT_EQ(load_index_info.scalar_index_build_version, version);
         EXPECT_EQ(load_index_info.index_store_path_version,
                   milvus::proto::index::IndexStorePathVersion::
                       INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED);
