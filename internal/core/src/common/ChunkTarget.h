@@ -60,11 +60,9 @@ class MmapChunkTarget : public ChunkTarget {
     explicit MmapChunkTarget(std::string file_path,
                              bool populate,
                              size_t cap,
-                             storage::io::Priority io_prio)
-        : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
-        file_writer_ =
-            std::make_unique<storage::FileWriter>(file_path_, io_prio);
-    }
+                             storage::io::Priority io_prio);
+
+    ~MmapChunkTarget() override;
 
     void
     write(const void* data, size_t size) override;
@@ -72,10 +70,15 @@ class MmapChunkTarget : public ChunkTarget {
     char*
     release() override;
 
+    // Disarm fallback cleanup after ChunkMmapGuard owns the mapping and path.
+    void
+    TransferOwnership() noexcept;
+
     size_t
     tell() override;
 
  private:
+    friend class storage::FileWriterTestAccessor;
     void
     flush();
 
@@ -84,6 +87,8 @@ class MmapChunkTarget : public ChunkTarget {
     size_t cap_{0};
     size_t size_{0};
     bool populate_{false};
+    char* mapped_data_{nullptr};
+    bool owns_file_{true};
 };
 
 class MemChunkTarget : public ChunkTarget {

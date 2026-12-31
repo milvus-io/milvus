@@ -14,6 +14,7 @@
 //
 
 #include "ThreadPools.h"
+#include <array>
 #include <mutex>
 #include <utility>
 
@@ -27,6 +28,29 @@ namespace milvus {
 std::map<ThreadPoolPriority, std::unique_ptr<ThreadPool>>
     ThreadPools::thread_pool_map;
 std::shared_mutex ThreadPools::mutex_;
+
+namespace {
+// Only read or written under ThreadPools::mutex_, before worker creation.
+std::array<int, 3> worker_nice{10, 10, 19};
+}  // namespace
+
+void
+ThreadPools::SetWorkerNice(int high, int middle, int low) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+#ifdef __linux__
+    // Start before a lower-priority load can initialize a shared pool.
+    try {
+        ThreadPool::WorkerCreator();
+    } catch (const std::exception& e) {
+        // Do not propagate a startup failure across the C API. Init retries.
+        LOG_WARN("Storage worker creator will retry on first use: {}",
+                 e.what());
+    }
+#endif
+    worker_nice[HIGH] = high;
+    worker_nice[MIDDLE] = middle;
+    worker_nice[LOW] = low;
+}
 
 void
 ThreadPools::ShutDown() {
@@ -58,7 +82,9 @@ ThreadPools::GetThreadPool(milvus::ThreadPoolPriority priority) {
         }
         std::string name = name_map()[priority];
         auto result = thread_pool_map.emplace(
-            priority, std::make_unique<ThreadPool>(coefficient, name));
+            priority,
+            std::make_unique<ThreadPool>(
+                coefficient, name, worker_nice[priority]));
         auto& pool = *(result.first->second);
         switch (priority) {
             case HIGH:

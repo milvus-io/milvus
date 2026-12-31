@@ -128,6 +128,7 @@ typedef struct CMmapConfig {
     bool vector_index_enable_mmap;
     bool vector_field_enable_mmap;
     bool mmap_populate;
+    bool mmap_writeback;
 } CMmapConfig;
 
 typedef struct CTraceConfig {

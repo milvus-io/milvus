@@ -57,6 +57,9 @@ ResolveLoadPriority(const milvus::OpContext* ctx,
 
 class ThreadPools {
  public:
+    static void
+    SetWorkerNice(int high, int middle, int low);
+
     static ThreadPool&
     GetThreadPool(ThreadPoolPriority priority);
 

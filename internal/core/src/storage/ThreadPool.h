@@ -72,8 +72,10 @@ SetThreadPoolMaxThreadsSize(const int size);
 
 class ThreadPool {
  public:
-    explicit ThreadPool(const float thread_core_coefficient, std::string name)
-        : shutdown_(false), name_(std::move(name)) {
+    explicit ThreadPool(const float thread_core_coefficient,
+                        std::string name,
+                        int nice_value = -1)
+        : shutdown_(false), name_(std::move(name)), nice_value_(nice_value) {
         idle_threads_size_ = 0;
         current_threads_size_ = 0;
         min_threads_size_ = 1;
@@ -144,7 +146,7 @@ class ThreadPool {
                 if (worker_spawn_hook_for_test_) {
                     worker_spawn_hook_for_test_();
                 }
-                threads_.emplace_back(&ThreadPool::Worker, this);
+                SpawnWorker();
                 current_threads_size_++;
             } catch (const std::exception& e) {
                 LOG_WARN(
@@ -245,6 +247,19 @@ class ThreadPool {
     prometheus::Counter* metric_completed_{nullptr};
 
  private:
+    void
+    SpawnWorker();
+
+#ifdef __linux__
+    friend class ThreadPools;
+    static std::shared_ptr<ThreadPool>
+    WorkerCreator();
+
+    // Keep the creator alive through shutdown of the last storage pool.
+    std::shared_ptr<ThreadPool> worker_creator_;
+#endif
+    const int nice_value_;
+
     friend class ThreadPoolTest_WorkerSpawnFailureDoesNotFailQueuedTask_Test;
 
     // Deterministic test seam for worker-spawn failure coverage.

@@ -18,9 +18,30 @@
 #include <cstring>
 #include "common/EasyAssert.h"
 #include "File.h"
+#include "storage/MmapManager.h"
 
 const uint32_t SYS_PAGE_SIZE = sysconf(_SC_PAGE_SIZE);
 namespace milvus {
+MmapChunkTarget::MmapChunkTarget(std::string file_path,
+                                 bool populate,
+                                 size_t cap,
+                                 storage::io::Priority io_prio)
+    : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
+    file_writer_ = std::make_unique<storage::FileWriter>(file_path_, io_prio);
+    if (storage::MmapManager::GetInstance().IsWritebackEnabled()) {
+        file_writer_->SetFdatasyncOnFinish();
+    }
+}
+
+MmapChunkTarget::~MmapChunkTarget() {
+    if (mapped_data_ != nullptr) {
+        munmap(mapped_data_, cap_);
+    }
+    if (owns_file_ && !file_path_.empty()) {
+        unlink(file_path_.c_str());
+    }
+}
+
 void
 MemChunkTarget::write(const void* data, size_t size) {
     AssertInfo(size + size_ <= cap_, "can not exceed target capacity");
@@ -74,7 +95,14 @@ MmapChunkTarget::release() {
                "failed to map: {}, map_size={}",
                strerror(errno),
                cap_);
-    return static_cast<char*>(m);
+    mapped_data_ = static_cast<char*>(m);
+    return mapped_data_;
+}
+
+void
+MmapChunkTarget::TransferOwnership() noexcept {
+    mapped_data_ = nullptr;
+    owns_file_ = false;
 }
 
 size_t

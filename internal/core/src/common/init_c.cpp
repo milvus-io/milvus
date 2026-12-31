@@ -22,6 +22,7 @@
 #include "common/Common.h"
 #include "common/Tracer.h"
 #include "log/Log.h"
+#include "storage/ThreadPools.h"
 #include "storage/ThreadPool.h"
 #include "log/Log.h"
 #include "exec/expression/ExprCache.h"
@@ -58,6 +59,11 @@ SetMiddlePriorityThreadCoreCoefficient(const float value) {
 void
 SetLowPriorityThreadCoreCoefficient(const float value) {
     milvus::SetLowPriorityThreadCoreCoefficient(value);
+}
+
+void
+SetStoragePoolNice(int high, int middle, int low) {
+    milvus::ThreadPools::SetWorkerNice(high, middle, low);
 }
 
 void
