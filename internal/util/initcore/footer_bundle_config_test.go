@@ -114,8 +114,10 @@ func TestInitCoreFooterBundleStartupBehavior(t *testing.T) {
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			{FieldID: 101, Name: "id", DataType: schemapb.DataType_Int64, ExternalField: "id"},
-			{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
+			{
+				FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text",
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}},
+			},
 			{FieldID: 103, Name: "val", DataType: schemapb.DataType_Float, ExternalField: "val"},
 		},
 	}

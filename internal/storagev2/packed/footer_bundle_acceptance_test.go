@@ -20,7 +20,6 @@ package packed
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +32,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
@@ -126,8 +126,10 @@ func TestFooterBundleBuildHitAndGating(t *testing.T) {
 		Name: "fb_sample", ExternalSource: extCtx.Source, ExternalSpec: extCtx.Spec,
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "id"},
-			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
+			{
+				FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text",
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}},
+			},
 			{FieldID: 102, Name: "val", DataType: schemapb.DataType_Float, ExternalField: "val"},
 		},
 	}
