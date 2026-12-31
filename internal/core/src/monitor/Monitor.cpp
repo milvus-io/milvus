@@ -313,6 +313,23 @@ DEFINE_PROMETHEUS_COUNTER_FAMILY(
 DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total,
                           internal_expr_cache_hit_total,
                           {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(internal_expr_cache_whole_filter_hit_total,
+                                 "[cpp]ordinary whole-filter cache hits");
+DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_whole_filter_hit_total,
+                          internal_expr_cache_whole_filter_hit_total,
+                          {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(internal_expr_cache_whole_filter_miss_total,
+                                 "[cpp]ordinary whole-filter cache misses");
+DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_whole_filter_miss_total,
+                          internal_expr_cache_whole_filter_miss_total,
+                          {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_expr_cache_whole_filter_admitted_total,
+    "[cpp]ordinary whole-filter cache frequency admissions before storage "
+    "limits");
+DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_whole_filter_admitted_total,
+                          internal_expr_cache_whole_filter_admitted_total,
+                          {});
 
 // growing interim index async first-build metrics
 std::map<std::string, std::string> growingIndexBuildLabels{

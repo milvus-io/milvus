@@ -222,6 +222,8 @@ class ExprResCacheManager {
         uint64_t config_epoch{0};
         uint64_t key_hash{0};  // Includes active_count, unlike the storage Key.
         bool admitted{false};
+        // Zero denotes the existing leaf and two-stage policy.
+        uint64_t whole_filter_epoch{0};
     };
 
  public:
@@ -242,6 +244,16 @@ class ExprResCacheManager {
     SetEnabled(bool enabled);
     static bool
     IsEnabled() noexcept;
+
+    // Zero disables ordinary whole-filter reads and writes. The independent
+    // epoch rejects stale observations on refresh without cooling leaf entries.
+    static uint64_t
+    WholeFilterEpoch() noexcept {
+        return whole_filter_epoch_.load(std::memory_order_acquire);
+    }
+
+    static void
+    ConfigureWholeFilter(uint8_t threshold);
 
     // Configure the cache mode and parameters.
     bool
@@ -310,7 +322,8 @@ class ExprResCacheManager {
     ObserveMiss(const Key& key,
                 int64_t active_count,
                 SegmentType segment_type,
-                std::optional<int64_t> eval_duration_us = std::nullopt);
+                std::optional<int64_t> eval_duration_us = std::nullopt,
+                uint64_t whole_filter_epoch = 0);
 
     // Put a value using a ticket returned by ObserveMiss. This bypasses only
     // the duplicate frequency check; latency, backend eligibility, capacity,
@@ -447,6 +460,10 @@ class ExprResCacheManager {
     size_t disk_clock_hand_{0};
 
     FrequencyTracker frequency_tracker_;
+    static std::atomic<uint64_t> whole_filter_epoch_;
+    uint64_t next_whole_filter_epoch_{1};
+    uint8_t whole_filter_threshold_{0};
+    std::unique_ptr<FrequencyTracker> whole_filter_tracker_;
     std::shared_ptr<ExprCacheMaterializationBudgetState>
         materialization_budget_;
     std::atomic<uint64_t> config_epoch_{1};
