@@ -1056,7 +1056,7 @@ func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan 
 }
 
 func (gc *GarbageCollector) checkDroppedSegmentGC(segment *meta.SegmentInfo,
-	childSegment *meta.SegmentInfo,
+	childIDs []int64,
 	indexSet typeutil.UniqueSet,
 	cpTimestamp Timestamp,
 ) bool {
@@ -1070,14 +1070,12 @@ func (gc *GarbageCollector) checkDroppedSegmentGC(segment *meta.SegmentInfo,
 	if !gc.isExpire(segment.GetDroppedAt()) {
 		return false
 	}
-	isCompacted := childSegment != nil || segment.GetCompacted()
-	if isCompacted {
-		// For compact A, B -> C, don't GC A or B if C is not indexed,
-		// guarantee replacing A, B with C won't downgrade performance
-		// If the child is GC'ed first, then childSegment will be nil.
-		if childSegment != nil && !indexSet.Contain(childSegment.GetID()) {
+	// A compaction can produce multiple outputs. Wait for every direct
+	// output still present in this sweep, regardless of scan order.
+	for _, childID := range childIDs {
+		if !indexSet.Contain(childID) {
 			log.RatedInfo(gc.ctx, rate.Limit(60), "skipping GC when compact target segment is not indexed",
-				mlog.Int64("child segment ID", childSegment.GetID()))
+				mlog.Int64("child segment ID", childID))
 			return false
 		}
 	}
@@ -1104,28 +1102,22 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 	// The scan keeps only the dropped segments and the outputs they were
 	// compacted into: it does not assemble every segment of the meta.
 	drops := make(map[int64]*meta.SegmentInfo, 0)
-	compactToProtos := make(map[int64]*datapb.SegmentInfo)
+	outputProtos := make(map[int64]*datapb.SegmentInfo)
 	children := make(map[int64][]int64)
 	channels := typeutil.NewSet[string]()
 	gc.Meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
 		if segment.GetState() == commonpb.SegmentState_Dropped {
 			drops[segment.GetID()] = segment.ShadowClone()
 			channels.Insert(funcutil.ToPhysicalChannel(segment.GetInsertChannel()))
-			// continue
-			// A(indexed), B(indexed) -> C(no indexed), D(no indexed) -> E(no indexed), A, B can not be GC
+		}
+		if len(segment.GetCompactionFrom()) > 0 {
+			outputProtos[segment.GetID()] = segment.SegmentInfo
 		}
 		for _, from := range segment.GetCompactionFrom() {
-			compactToProtos[from] = segment.SegmentInfo
 			children[from] = append(children[from], segment.GetID())
 		}
 		return true
 	})
-	compactTo := make(map[int64]*meta.SegmentInfo, len(drops))
-	for id := range drops {
-		if to, ok := compactToProtos[id]; ok {
-			compactTo[id] = &meta.SegmentInfo{SegmentInfo: to}
-		}
-	}
 	// A Dropped parent can still be the published QueryView frontier. Keep
 	// its descendants too: intermediate lineage is needed to flatten a later
 	// sort/merge before replacing that frontier. Snapshot once per sweep.
@@ -1133,8 +1125,10 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 
 	droppedCompactTo := make(map[int64]*meta.SegmentInfo)
 	for id := range drops {
-		if to, ok := compactTo[id]; ok {
-			droppedCompactTo[to.GetID()] = to
+		for _, childID := range children[id] {
+			if _, seen := droppedCompactTo[childID]; !seen {
+				droppedCompactTo[childID] = &meta.SegmentInfo{SegmentInfo: outputProtos[childID]}
+			}
 		}
 	}
 	indexedSegments := index.FilterInIndexedSegments(ctx, gc.handler, gc.Option.IndexMeta, true, lo.Values(droppedCompactTo)...)
@@ -1224,7 +1218,7 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		}
 
 		checkpoint, ok := channelCPs[funcutil.ToPhysicalChannel(segInsertChannel)]
-		if !ok || !gc.checkDroppedSegmentGC(segment, compactTo[segment.GetID()], indexedSet, checkpoint) {
+		if !ok || !gc.checkDroppedSegmentGC(segment, children[segment.GetID()], indexedSet, checkpoint) {
 			continue
 		}
 

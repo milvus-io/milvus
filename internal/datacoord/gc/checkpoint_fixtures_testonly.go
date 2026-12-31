@@ -42,8 +42,8 @@ func MockCheckpointCatalog(t *testing.T, tick uint64) metastore.StreamingNodeCat
 	return catalog
 }
 
-func (gc *GarbageCollector) CheckDroppedSegmentGCForTest(segment *meta.SegmentInfo, compactTo *meta.SegmentInfo, channelCP typeutil.UniqueSet, expire uint64) bool {
-	return gc.checkDroppedSegmentGC(segment, compactTo, channelCP, expire)
+func (gc *GarbageCollector) CheckDroppedSegmentGCForTest(segment *meta.SegmentInfo, childIDs []int64, indexed typeutil.UniqueSet, checkpoint uint64) bool {
+	return gc.checkDroppedSegmentGC(segment, childIDs, indexed, checkpoint)
 }
 
 func (gc *GarbageCollector) DataViewCompactionProtectionForTest(children map[int64][]int64) map[int64]struct{} {

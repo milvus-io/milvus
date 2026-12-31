@@ -2862,6 +2862,86 @@ func TestGarbageCollector(t *testing.T) {
 	suite.Run(t, new(GarbageCollectorSuite))
 }
 
+func TestGarbageCollector_recycleDroppedSegments_WaitsForAllCompactionOutputs(t *testing.T) {
+	ctx := context.Background()
+	const (
+		collectionID   = int64(100)
+		fieldID        = int64(101)
+		indexID        = int64(200)
+		pendingBuildID = int64(201)
+		readyBuildID   = int64(202)
+	)
+
+	m, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	m.AddCollection(&meta.CollectionInfo{
+		ID: collectionID,
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: fieldID, DataType: schemapb.DataType_FloatVector},
+		}},
+	})
+	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{
+		CollectionID: collectionID,
+		FieldID:      fieldID,
+		IndexID:      indexID,
+	}))
+
+	source := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID:           1,
+		CollectionID: collectionID,
+		State:        commonpb.SegmentState_Dropped,
+		Compacted:    true,
+	}}
+	segments := []*meta.SegmentInfo{source}
+	for id, buildID := range []int64{pendingBuildID, readyBuildID} {
+		output := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID:             int64(id + 2),
+			CollectionID:   collectionID,
+			State:          commonpb.SegmentState_Flushed,
+			CompactionFrom: []int64{source.GetID()},
+		}}
+		segments = append(segments, output)
+		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{
+			CollectionID: collectionID, SegmentID: output.GetID(), IndexID: indexID, BuildID: buildID,
+		}))
+	}
+
+	// Visit the indexed output last to reproduce the overwrite deterministically.
+	defer mockey.Mock((*meta.SegmentsInfo).RangeReused).To(func(_ *meta.SegmentsInfo, visit func(*meta.SegmentInfo) bool, _ ...meta.SegmentFilter) {
+		for _, segment := range segments {
+			if !visit(segment) {
+				return
+			}
+		}
+	}).Build().UnPatch()
+	require.NoError(t, dm.IndexMeta.FinishTask(&workerpb.IndexTaskInfo{
+		BuildID: readyBuildID,
+		State:   commonpb.IndexState_Finished,
+	}))
+
+	var recycled []int64
+	defer mockey.Mock((*GarbageCollector).recycleDroppedSegment).To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, id int64) {
+		recycled = append(recycled, id)
+	}).Build().UnPatch()
+	gc := NewGarbageCollector(m, meta.NewMockHandlerWithMeta(m), GcOption{
+		IndexMeta:            dm.IndexMeta,
+		StreamingNodeCatalog: MockCheckpointCatalog(t, 1000),
+	})
+	gc.RecycleDroppedSegments(ctx, nil)
+	require.Empty(t, recycled)
+
+	segments[1], segments[2] = segments[2], segments[1]
+	gc.RecycleDroppedSegments(ctx, nil)
+	require.Empty(t, recycled)
+
+	require.NoError(t, dm.IndexMeta.FinishTask(&workerpb.IndexTaskInfo{
+		BuildID: pendingBuildID,
+		State:   commonpb.IndexState_Finished,
+	}))
+	gc.RecycleDroppedSegments(ctx, nil)
+	require.Equal(t, []int64{source.GetID()}, recycled)
+}
+
 func TestGarbageCollector_recycleDroppedSegments_NoIndexCollection(t *testing.T) {
 	checkpointCatalog := MockCheckpointCatalog(t, 1000)
 
