@@ -240,7 +240,7 @@ The `RegexMatch` op is integrated into the `UnaryExpr` execution pipeline:
 
 - **Raw data path**: For each row, optionally apply Volnitsky pre-filter, then `PartialRegexMatcher`. Both objects are constructed once per segment and reused across all batches. For JSON shared-data paths, a pre-built `PartialRegexMatcher` is stored in `UnaryCompareContext` to avoid per-row RE2 compilation.
 - **Scalar index path**: Indexes that support `PatternMatch()` (Sort, Marisa, Bitmap, Inverted) iterate unique values and apply matching, which is O(unique\_values) instead of O(total\_rows).
-- **Execution ordering**: Both `=~` and `!~` are classified as "heavy" operations (same as `LIKE`), so they are reordered after cheaper indexed expressions in conjunctive filters. For `!~`, `IsLikeExpr` recursively checks through the NOT wrapper.
+- **Execution ordering**: `=~` runs with `LIKE`, behind the cheaper expressions of a conjunctive filter. `!~` is a NOT, which counts as its slowest condition, so it runs with them, too.
 
 ### 3. Index Optimization: Ngram Index
 

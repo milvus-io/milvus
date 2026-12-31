@@ -78,7 +78,7 @@ specific, bounded tradeoffs (below) -- not a free lunch, a deliberate trade.
 - **Partial, per-branch index use for free.** Each `column == literal`
   equality is an ordinary indexed-equality predicate -- identical in shape to
   any other `WHERE column = 'x'` -- so `ReorderConjunctExpr` (`Expr.cpp`)
-  already buckets it as `indexed_expr` when the column has a scalar index,
+  already puts it first when the column has a scalar index,
   running it early and pruning `bitmap_input` for later predicates. This is
   not the issue's proposed stage-1 coarse filter (there is no single
   intersected candidate set shared across all tuples), but it is a real,

@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <ratio>
+#include <tuple>
 
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -851,13 +852,6 @@ IsLikeExpr(std::shared_ptr<Expr> input) {
                 return false;
         }
     }
-    // Also check NOT(like/regex) — e.g. !~ expands to NOT(RegexMatch)
-    if (input->name() == "PhyUnaryExpr") {
-        auto& children = input->GetInputsRef();
-        if (!children.empty()) {
-            return IsLikeExpr(children[0]);
-        }
-    }
     return false;
 }
 
@@ -867,7 +861,7 @@ IsLikeExpr(std::shared_ptr<Expr> input) {
 // Gated by queryNode.segcore.enableGISSplitFusion. See
 // docs/design-docs/design_docs/20260727-gis-filter-coarse-refine-split-fusion.md.
 static void
-SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
+SplitFuseGISConjunct(const std::shared_ptr<PhyConjunctFilterExpr>& expr,
                      ExecContext* context) {
     if (!milvus::segcore::SegcoreConfig::default_config()
              .get_enable_gis_split_fusion()) {
@@ -1099,6 +1093,8 @@ CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
                 .value_type = cap->value_type,
                 .caps = cap->caps,
                 .params = reg.params,
+                .incompatible_json_projection_validity =
+                    cap->incompatible_json_projection_validity,
             });
             continue;
         }
@@ -1180,221 +1176,170 @@ CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
     return true;
 }
 
-void
-ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
-                    ExecContext* context,
-                    bool& has_heavy_operation) {
+// The order of the conditions in an AND or OR, roughly from fast to slow. Most of
+// the slow ones read only the rows that are left, so they gain from running late.
+// docs/design-docs/design_docs/20261130-multi-scalar-index-per-field.md lists the
+// times.
+enum class EvalOrder {
+    // ==, !=, IN, contains, exists, IS NULL and MATCH_* with an index or on the
+    // primary key.
+    IndexLookup,
+    // Numbers, BOOL, TIMESTAMPTZ and IS NULL without an index.
+    Number,
+    // Ranges and prefix LIKE with an index. IN on numbers without an index.
+    IndexRange,
+    // VARCHAR.
+    Varchar,
+    // JSON shredding, except LIKE, contains and arithmetic.
+    ShreddedJson,
+    // text_match and phrase_match.
+    Text,
+    // Arrays, MATCH_*, contains on shredded JSON, bloom_match, roaring_match and
+    // everything else.
+    RowByRow,
+    // JSON without index or shredding, arithmetic on JSON.
+    Json,
+    // LIKE and regular expressions. Their time grows with the strings.
+    Like,
+    // Timestamp arithmetic and exact geometry checks.
+    Last,
+};
+
+static EvalOrder
+GetEvalOrder(const ExprPtr& input,
+             const segcore::SegmentInternalInterface* segment,
+             const segcore::SegmentReadSnapshot* snapshot) {
+    const auto& name = input->name();
+    // The R-Tree bitmap of the coarse node prunes the others, and the refine
+    // node checks only what all of them leave.
+    if (name == "PhyGISCoarseConjunctExpr") {
+        return EvalOrder::IndexRange;
+    }
+    if (name == "PhyGISRefineConjunctExpr" ||
+        name == "PhyTimestamptzArithCompareExpr") {
+        return EvalOrder::Last;
+    }
+    if (!input->IsSource()) {
+        // NOT and nested groups count as their most expensive condition.
+        auto order = EvalOrder::IndexLookup;
+        for (const auto& child : input->GetInputsRef()) {
+            order = std::max(order, GetEvalOrder(child, segment, snapshot));
+        }
+        return order;
+    }
+    if (name == "PhyMatchFilterExpr") {
+        // A lookup if an index answers its condition on the elements.
+        const auto order =
+            GetEvalOrder(input->GetInputsRef()[0], segment, snapshot);
+        return order == EvalOrder::IndexLookup ? order : EvalOrder::RowByRow;
+    }
+    if (const auto compare =
+            std::dynamic_pointer_cast<PhyCompareFilterExpr>(input)) {
+        // Two columns compared with each other count like one of their type.
+        return IsStringDataType(compare->GetLogicalExpr()->left_data_type_)
+                   ? EvalOrder::Varchar
+                   : EvalOrder::Number;
+    }
+    const auto* leaf = dynamic_cast<const SegmentExpr*>(input.get());
+    const auto column = input->GetColumnInfo();
+    if (leaf == nullptr || !column.has_value()) {
+        return EvalOrder::RowByRow;
+    }
+
+    const auto req = leaf->GetIndexRequirement();
+    if (req && req->reader == RequiredReader::TextMatch) {
+        return EvalOrder::Text;
+    }
+    const bool uses_pk_index = req &&
+                               req->reader == RequiredReader::Predicate &&
+                               segment->is_primary_field(column->field_id_);
+    if (uses_pk_index || CanPromoteToIndexedExpr(segment, snapshot, input)) {
+        return req->is_range || req->reader == RequiredReader::PatternMatch ||
+                       req->reader == RequiredReader::Spatial
+                   ? EvalOrder::IndexRange
+                   : EvalOrder::IndexLookup;
+    }
+    if (name == "PhyNullExpr") {
+        return EvalOrder::Number;
+    }
+    if (IsLikeExpr(input)) {
+        return EvalOrder::Like;
+    }
+
+    const auto type =
+        column->element_level_ ? column->element_type_ : column->data_type_;
+    if (type == DataType::JSON &&
+        !(leaf->SupportsJsonStatsExecPath() && leaf->CanUseJsonStatsAtInit())) {
+        return EvalOrder::Json;
+    }
+    if (name == "PhyJsonContainsFilterExpr" || name == "PhyBloomFilterExpr" ||
+        name == "PhyRoaringFilterExpr") {
+        return EvalOrder::RowByRow;
+    }
+    if (type == DataType::JSON) {
+        return EvalOrder::ShreddedJson;
+    }
+    if (IsNumericDataType(type) || type == DataType::TIMESTAMPTZ) {
+        const bool is_in =
+            name == "PhyTermFilterExpr" || name == "PhyValueSetExpr";
+        return is_in ? EvalOrder::IndexRange : EvalOrder::Number;
+    }
+    if (IsStringDataType(type)) {
+        return EvalOrder::Varchar;
+    }
+    return type == DataType::GEOMETRY ? EvalOrder::Last : EvalOrder::RowByRow;
+}
+
+static void
+ReorderConjunctExpr(const std::shared_ptr<PhyConjunctFilterExpr>& expr,
+                    ExecContext* context) {
     const auto snapshot = context->get_query_context()->get_read_snapshot();
     auto* segment = context->get_query_context()->get_segment();
     if (!segment || !expr) {
         return;
     }
-    // Rewrite same-column geometry predicates into Coarse + Refine nodes before
-    // bucketing, so the buckets below schedule coarse early / refine last.
+    // Rewrite same-column geometry predicates into Coarse + Refine nodes first,
+    // so that each of them gets its own place.
     SplitFuseGISConjunct(expr, context);
-    std::vector<size_t> reorder;
-    std::vector<size_t> numeric_expr;
-    std::vector<size_t> indexed_expr;
-    std::vector<size_t> string_expr;
-    std::vector<size_t> str_like_expr;
-    std::vector<size_t> json_expr;
-    std::vector<size_t> json_like_expr;
-    std::vector<size_t> array_expr;
-    std::vector<size_t> array_like_expr;
-    std::vector<size_t> compare_expr;
-    std::vector<size_t> other_expr;
-    // Membership probes (bloom_match, roaring_match, value sets).
-    std::vector<size_t> membership_expr;
-    std::vector<size_t> heavy_conjunct_expr;
-    std::vector<size_t> light_conjunct_expr;
-    // Record all LIKE expression indices for potential batch ngram optimization
-    std::vector<size_t> like_indices;
 
     const auto& inputs = expr->GetInputsRef();
-    bool and_conjunction = expr->IsAnd();
-    for (int i = 0; i < inputs.size(); i++) {
-        const auto& input = inputs[i];
-
-        // GIS split-fusion nodes: coarse runs early (indexed bucket) so its
-        // R-Tree bitmap prunes others; refine runs last (heavy bucket) so it
-        // consumes the full bitmap_input and only refines surviving rows.
-        if (input->name() == "PhyGISCoarseConjunctExpr") {
-            indexed_expr.push_back(i);
-            continue;
-        }
-        if (input->name() == "PhyGISRefineConjunctExpr") {
-            heavy_conjunct_expr.push_back(i);
-            has_heavy_operation = true;
-            continue;
-        }
-
-        // bloom_match's per-row cost is ~one hash + one 256-bit block probe —
-        // about a normal string compare, NOT a heavy LIKE/regex/JSON op. But it
-        // never uses an index (the index-only fallback still reverse-looks-up per
-        // row), so it must not be bucketed as a cheap numeric_expr (INT) or an
-        // index-accelerated indexed_expr (indexed VARCHAR) and run FIRST. Place it
-        // in the string-compare tier so it runs after numeric + indexed
-        // predicates, whose result already prunes the rows it has to probe.
-        //
-        // roaring_match sits in the same tier for the same reasons: its per-row
-        // cost is a binary search over the bitmap's containers rather than a
-        // hash, but it is likewise index-less (its index-only fallback also
-        // reverse-looks-up per row), so it must run after the numeric and
-        // indexed predicates that can prune what it has to probe.
-        //
-        // A value set probes rows too unless it finds an index to look its
-        // values up in. Which one it does is not known here: choosing the path
-        // can open a cold index, and that belongs to prefetch.
-        if (input->name() == "PhyBloomFilterExpr" ||
-            input->name() == "PhyRoaringFilterExpr" ||
-            input->name() == "PhyValueSetExpr") {
-            // A JSON-path membership probe parses JSON and resolves a pointer
-            // per evaluated row, which is a heavy operation; bucket it with
-            // the other JSON predicates instead of the string-compare tier so
-            // it runs after cheaper predicates that can prune its rows.
-            if (input->IsSource() && input->GetColumnInfo().has_value() &&
-                IsJsonDataType(input->GetColumnInfo()->data_type_)) {
-                json_expr.push_back(i);
-                has_heavy_operation = true;
-            } else {
-                membership_expr.push_back(i);
-            }
-            continue;
-        }
-
-        if (input->IsSource() && input->GetColumnInfo().has_value()) {
-            auto column = input->GetColumnInfo().value();
-            if (IsNumericDataType(column.data_type_)) {
-                numeric_expr.push_back(i);
-                continue;
-            }
-            if (CanPromoteToIndexedExpr(segment, snapshot.get(), input)) {
-                indexed_expr.push_back(i);
-                if (and_conjunction && IsLikeExpr(input)) {
-                    like_indices.push_back(i);
-                }
-                continue;
-            }
-
-            if (IsStringDataType(column.data_type_)) {
-                if (IsLikeExpr(input)) {
-                    has_heavy_operation = true;
-                    str_like_expr.push_back(i);
-                    if (and_conjunction) {
-                        like_indices.push_back(i);
-                    }
-                } else {
-                    string_expr.push_back(i);
-                }
-                continue;
-            }
-
-            if (IsArrayDataType(column.data_type_)) {
-                if (IsLikeExpr(input)) {
-                    has_heavy_operation = true;
-                    array_like_expr.push_back(i);
-                    if (and_conjunction) {
-                        like_indices.push_back(i);
-                    }
-                } else {
-                    array_expr.push_back(i);
-                }
-                continue;
-            }
-
-            if (IsJsonDataType(column.data_type_)) {
-                if (IsLikeExpr(input)) {
-                    json_like_expr.push_back(i);
-                    if (and_conjunction) {
-                        like_indices.push_back(i);
-                    }
-                } else {
-                    json_expr.push_back(i);
-                }
-                has_heavy_operation = true;
-                continue;
-            }
-        }
-
+    // Within a kind NOT and nested groups come last. Apart from that the
+    // conditions keep their order.
+    std::vector<std::tuple<EvalOrder, bool, size_t>> order;
+    order.reserve(inputs.size() + 1);
+    std::vector<size_t> like_indices;
+    for (size_t i = 0; i < inputs.size(); ++i) {
         // NOTE: do NOT extend this recursion through PhyLogicalUnaryExpr (NOT).
         // The GIS split nodes' all-ones `valid` is only sound because a split
         // group can never sit under a negation -- see the PRECONDITION in
         // GISConjunctExpr.cpp. Reordering (and thus splitting) a conjunction
         // under a NOT would negate that all-ones `valid` into selecting
         // null-geometry rows.
-        if (input->name() == "PhyConjunctFilterExpr") {
-            bool sub_expr_heavy = false;
-            auto sub_expr =
-                std::static_pointer_cast<PhyConjunctFilterExpr>(input);
-            ReorderConjunctExpr(sub_expr, context, sub_expr_heavy);
-            has_heavy_operation |= sub_expr_heavy;
-            if (sub_expr_heavy) {
-                heavy_conjunct_expr.push_back(i);
-            } else {
-                light_conjunct_expr.push_back(i);
-            }
-            continue;
+        if (auto group =
+                std::dynamic_pointer_cast<PhyConjunctFilterExpr>(inputs[i])) {
+            ReorderConjunctExpr(group, context);
         }
-
-        if (input->name() == "PhyCompareFilterExpr") {
-            compare_expr.push_back(i);
-            has_heavy_operation = true;
-            continue;
+        order.emplace_back(GetEvalOrder(inputs[i], segment, snapshot.get()),
+                           !inputs[i]->IsSource(),
+                           i);
+        if (expr->IsAnd() && IsLikeExpr(inputs[i])) {
+            like_indices.push_back(i);
         }
-
-        other_expr.push_back(i);
     }
-
-    reorder.reserve(inputs.size());
-    // Final reorder sequence:
-    // 1. Numeric column expressions (fastest to evaluate)
-    // 2. Indexed column expressions (can use index for efficient filtering)
-    // 3. String column expressions
-    // 4. Membership probe expressions: bloom_match, roaring_match and value
-    //    sets (~string-compare cost, run after numeric + indexed so their
-    //    result already prunes the probe)
-    // 5. Light conjunct expressions (conjunctions without heavy operations)
-    // 6. Other expressions
-    // 7. Array column expression
-    // 8. String like expression
-    // 9. Array like expression
-    // 10. JSON column expressions (expensive to evaluate)
-    // 11. JSON like expression (more expensive than common json compare)
-    // 12. Heavy conjunct expressions (conjunctions with heavy operations)
-    // 13. Compare filter expressions (most expensive, comparing two columns)
-    reorder.insert(reorder.end(), numeric_expr.begin(), numeric_expr.end());
-    reorder.insert(reorder.end(), indexed_expr.begin(), indexed_expr.end());
-    reorder.insert(reorder.end(), string_expr.begin(), string_expr.end());
-    reorder.insert(
-        reorder.end(), membership_expr.begin(), membership_expr.end());
-    reorder.insert(
-        reorder.end(), light_conjunct_expr.begin(), light_conjunct_expr.end());
-    reorder.insert(reorder.end(), other_expr.begin(), other_expr.end());
-    reorder.insert(reorder.end(), array_expr.begin(), array_expr.end());
-    reorder.insert(reorder.end(), str_like_expr.begin(), str_like_expr.end());
-    reorder.insert(
-        reorder.end(), array_like_expr.begin(), array_like_expr.end());
-    reorder.insert(reorder.end(), json_expr.begin(), json_expr.end());
-    reorder.insert(reorder.end(), json_like_expr.begin(), json_like_expr.end());
-
-    // Reserve position for like_conjunct (will be added to inputs_ at runtime)
-    bool has_batch_like = like_indices.size() > 1;
-    if (has_batch_like) {
-        reorder.push_back(
-            inputs.size());  // inputs.size() will be like_conjunct's index
+    // The LIKE conditions with an NGRAM index can run as one. That expression is
+    // created at runtime and becomes the next input.
+    if (like_indices.size() > 1) {
+        order.emplace_back(EvalOrder::Like, false, inputs.size());
         expr->SetLikeIndices(std::move(like_indices));
     }
-    reorder.insert(
-        reorder.end(), heavy_conjunct_expr.begin(), heavy_conjunct_expr.end());
-    reorder.insert(reorder.end(), compare_expr.begin(), compare_expr.end());
+    std::sort(order.begin(), order.end());
 
-    size_t expected_size = inputs.size() + (has_batch_like ? 1 : 0);
-    AssertInfo(reorder.size() == expected_size,
-               "reorder size:{} but expected size:{}",
-               reorder.size(),
-               expected_size);
-
-    expr->Reorder(reorder);
+    std::vector<size_t> positions;
+    positions.reserve(order.size());
+    for (const auto& entry : order) {
+        positions.push_back(std::get<size_t>(entry));
+    }
+    expr->Reorder(positions);
 }
 
 inline void
@@ -1406,8 +1351,7 @@ OptimizeCompiledExprs(ExecContext* context, const std::vector<ExprPtr>& exprs) {
             LOG_DEBUG("before reoder filter expression: {}", expr->ToString());
             auto conjunct_expr =
                 std::static_pointer_cast<PhyConjunctFilterExpr>(expr);
-            bool has_heavy_operation = false;
-            ReorderConjunctExpr(conjunct_expr, context, has_heavy_operation);
+            ReorderConjunctExpr(conjunct_expr, context);
             LOG_DEBUG("after reorder filter expression: {}", expr->ToString());
         }
     }

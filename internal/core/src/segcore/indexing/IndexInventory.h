@@ -77,6 +77,8 @@ class IndexInventory {
                     .family = resolved_->family,
                     .value_type = resolved_->value_type,
                     .caps = resolved_->caps,
+                    .incompatible_json_projection_validity =
+                        resolved_->incompatible_json_projection_validity,
                 };
             }
             return static_capability_;

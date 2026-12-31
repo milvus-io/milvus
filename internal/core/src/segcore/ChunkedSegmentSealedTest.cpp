@@ -3231,7 +3231,7 @@ TEST_P(TestChunkSegment, TestSkipNextTermExpr) {
         return;
     }
 
-    // test segment with 2 chunks and expr is: int64 >= 10000 and pk in (10001, 10002, 10003, 10004, 10005)
+    // test segment with 2 chunks and expr is: int64 >= 10000 and int64 in (10001, 10002, 10003, 10004, 10005)
     proto::plan::GenericValue v1;
     v1.set_int64_val(10000);
     auto first_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
@@ -3246,7 +3246,7 @@ TEST_P(TestChunkSegment, TestSkipNextTermExpr) {
         v2.push_back(v);
     }
     auto second_expr = std::make_shared<expr::TermFilterExpr>(
-        expr::ColumnInfo(fields.at("pk"), DataType::INT64), v2);
+        expr::ColumnInfo(fields.at("int64"), DataType::INT64), v2);
     auto and_expr = std::make_shared<expr::LogicalBinaryExpr>(
         expr::LogicalBinaryExpr::OpType::And, first_expr, second_expr);
     auto plan =

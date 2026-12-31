@@ -32,7 +32,7 @@ same-column predicates, but nothing removes a predicate repeated across OR
 branches, so the plan carries one copy per branch.
 
 Segcore evaluates an AND/OR chain as a `PhyConjunctFilterExpr`. It runs
-column predicates before nested conjunctions (`ReorderConjunctExpr`) and only
+cheap operands before expensive ones (`ReorderConjunctExpr`) and only
 evaluates later operands on rows the earlier ones did not decide. With the
 factor pulled out, the shared predicate is one plan node that runs once per
 batch, and the residual OR only runs on rows where it is not FALSE. With the

@@ -262,6 +262,11 @@ class PhyCompareFilterExpr : public Expr {
         return false;
     }
 
+    const std::shared_ptr<const milvus::expr::CompareExpr>&
+    GetLogicalExpr() const {
+        return expr_;
+    }
+
  private:
     // The single sequential execution position of this expression. Scan
     // cursors are addressed by absolute segment offset, so the position must
