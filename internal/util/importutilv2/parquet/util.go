@@ -116,50 +116,15 @@ func ValidateSchema(schema *schemapb.CollectionSchema, pqSchema *arrow.Schema) (
 		}
 	}
 
-	// Original flat format handling
 	if err := isSchemaEqual(schema, pqSchema); err != nil {
 		return nil, merr.WrapErrImportFailedMsg("schema not equal, err=%v", err)
-	}
-
-	// A provided field that no import may provide.
-	nameToField := lo.KeyBy(typeutil.GetAllFieldSchemas(schema), func(field *schemapb.FieldSchema) string {
-		return field.GetName()
-	})
-	allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
-	for _, pqField := range pqSchema.Fields() {
-		// Skip if it's a struct column
-		if _, isStruct := nestedStructs[pqField.Name]; isStruct {
-			continue
-		}
-		field, ok := nameToField[pqField.Name]
-		if !ok {
-			// redundant fields, ignore. only accepts a special field "$meta" to store dynamic data
-			continue
-		}
-		// auto-id field must not be provided
-		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
-			return nil, merr.WrapErrImportFailed(
-				fmt.Sprintf("the primary key '%s' is auto-generated, no need to provide", field.GetName()))
-		}
-		// validate function output field
-		if field.GetIsFunctionOutput() {
-			if typeutil.IsBM25FunctionOutputField(field, schema) {
-				return nil, merr.WrapErrImportFailed(
-					fmt.Sprintf("not allowed to provide data for BM25 function output field '%s'", field.GetName()))
-			}
-			if !common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.GetProperties()) {
-				return nil, merr.WrapErrImportFailed(
-					fmt.Sprintf("not allowed to provide data for function output field '%s', "+
-						"set collection property '%s' to enable", field.GetName(), common.CollectionAllowInsertNonBM25FunctionOutputs))
-			}
-		}
 	}
 	return nestedStructs, nil
 }
 
 // Struct projections can share a column and a pending shape batch.
 func releaseFieldReaders(readers map[int64]*FieldReader) {
-	released := make(map[*pqarrow.ColumnReader]bool)
+	released := make(map[columnReader]bool)
 	for _, reader := range readers {
 		if reader.columnReader == nil || released[reader.columnReader] {
 			continue
@@ -761,22 +726,29 @@ func isSchemaEqual(schema *schemapb.CollectionSchema, arrSchema *arrow.Schema) e
 		return field.Name
 	})
 
-	// Check all fields (including struct sub-fields which are stored as separate columns)
-	for _, field := range schema.Fields {
-		// ignore autoPKField and functionOutputField
-		if typeutil.IsAutoPKField(field) || field.GetIsFunctionOutput() {
-			continue
-		}
+	allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
+	for _, field := range schema.GetFields() {
 		arrField, ok := arrNameToField[field.GetName()]
 		if !ok {
-			// Special fields no need to provide in data files, the parquet file doesn't contain this field, no need to compare
-			// 1. dynamic field(name is "$meta"), ignore
-			// 2. nullable field, filled with null values
-			// 3. default value field, filled with default value
-			if field.GetIsDynamic() || field.GetNullable() || field.GetDefaultValue() != nil {
+			// Missing columns can be filled or generated during import.
+			if field.GetIsDynamic() || field.GetNullable() || field.GetDefaultValue() != nil ||
+				typeutil.IsAutoPKField(field) || field.GetIsFunctionOutput() {
 				continue
 			}
 			return merr.WrapErrImportFailedMsg("field '%s' not in arrow schema", field.GetName())
+		}
+		// Generated columns that may be supplied still need the same type checks.
+		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
+			return merr.WrapErrImportFailedMsg("the primary key '%s' is auto-generated, no need to provide", field.GetName())
+		}
+		if field.GetIsFunctionOutput() {
+			if typeutil.IsBM25FunctionOutputField(field, schema) {
+				return merr.WrapErrImportFailedMsg("not allowed to provide data for BM25 function output field '%s'", field.GetName())
+			}
+			if !common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.GetProperties()) {
+				return merr.WrapErrImportFailedMsg("not allowed to provide data for function output field '%s', "+
+					"set collection property '%s' to enable", field.GetName(), common.CollectionAllowInsertNonBM25FunctionOutputs)
+			}
 		}
 		toArrDataType, err := convertToArrowDataType(field, false)
 		if err != nil {
@@ -785,6 +757,20 @@ func isSchemaEqual(schema *schemapb.CollectionSchema, arrSchema *arrow.Schema) e
 		if !isArrowDataTypeConvertible(arrField.Type, toArrDataType, field, true) {
 			return merr.WrapErrImportFailedMsg("field '%s' type mis-match, expect arrow type '%s', get arrow data type '%s'",
 				field.Name, toArrDataType.String(), arrField.Type.String())
+		}
+		// Zero-row imports finish after schema validation without decoding a batch.
+		if list, ok := arrField.Type.(*arrow.FixedSizeListType); ok && typeutil.IsVectorType(field.GetDataType()) {
+			dim, err := typeutil.GetDim(field)
+			if err != nil {
+				return err
+			}
+			width, err := expectedVectorListLength(int(dim), field.GetDataType(), list.Elem().ID())
+			if err != nil {
+				return err
+			}
+			if list.Len() != width {
+				return merr.WrapErrImportFailedMsg("length of vector is not aligned: field %s, expected %d but got %d", field.GetName(), width, list.Len())
+			}
 		}
 	}
 

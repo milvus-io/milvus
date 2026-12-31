@@ -108,83 +108,54 @@ func getListLikeArrayData[T any](listReader *listLikeArray, getElement func(int)
 	return nil
 }
 
-func checkListLikeVectorAligned(listReader *listLikeArray, dim int, dataType schemapb.DataType) error {
+func checkListLikeVectorAligned(list *listLikeArray, dim int, dataType schemapb.DataType) error {
 	if dataType == schemapb.DataType_SparseFloatVector {
 		return nil
 	}
-
-	if fixedSize, ok := listReader.FixedSize(); ok {
-		expected, err := expectedVectorListLength(dim, dataType)
-		if err != nil {
-			return err
-		}
-		return checkVectorAlignWithDim([]int32{0, fixedSize}, expected)
-	}
-
-	offsets := make([]int32, 0, listReader.Len()+1)
-	for i := 0; i < listReader.Len(); i++ {
-		start, _ := listReader.ValueOffsets(i)
-		offsets = append(offsets, int32(start))
-	}
-	if listReader.Len() > 0 {
-		_, end := listReader.ValueOffsets(listReader.Len() - 1)
-		offsets = append(offsets, int32(end))
-	} else {
-		offsets = append(offsets, 0)
-	}
-	return checkVectorAligned(offsets, dim, dataType)
-}
-
-func checkNullableListLikeVectorAligned(listReader *listLikeArray, dim int, dataType schemapb.DataType) error {
-	if dataType == schemapb.DataType_SparseFloatVector {
-		return nil
-	}
-
-	expected, err := expectedVectorListLength(dim, dataType)
+	width, err := expectedVectorListLength(dim, dataType, list.ListValues().DataType().ID())
 	if err != nil {
 		return err
 	}
-	return checkNullableListLikeVectorAlignedWithExpected(listReader, expected)
+	return list.checkWidth(width)
 }
 
-func checkListLikeVectorAlignedWithExpected(listReader *listLikeArray, expected int32) error {
-	if fixedSize, ok := listReader.FixedSize(); ok {
-		return checkVectorAlignWithDim([]int32{0, fixedSize}, expected)
-	}
-	offsets := make([]int32, 0, listReader.Len()+1)
-	for i := 0; i < listReader.Len(); i++ {
-		start, _ := listReader.ValueOffsets(i)
-		offsets = append(offsets, int32(start))
-	}
-	if listReader.Len() > 0 {
-		_, end := listReader.ValueOffsets(listReader.Len() - 1)
-		offsets = append(offsets, int32(end))
-	} else {
-		offsets = append(offsets, 0)
-	}
-	return checkVectorAlignWithDim(offsets, expected)
-}
-
-func checkNullableListLikeVectorAlignedWithExpected(listReader *listLikeArray, expected int32) error {
-	for i := 0; i < listReader.Len(); i++ {
-		if listReader.IsNull(i) {
-			continue
+func (l *listLikeArray) checkWidth(width int32) error {
+	if size, fixed := l.FixedSize(); fixed {
+		if size != width {
+			return merr.WrapErrParameterInvalidMsg("expected %d but got %d", width, size)
 		}
-		start, end := listReader.ValueOffsets(i)
-		if end-start != int64(expected) {
-			return checkVectorAlignWithDim([]int32{0, int32(end - start)}, expected)
-		}
+		return nil
+	}
+	if row, got := l.firstWidthMismatch(width); row >= 0 {
+		return merr.WrapErrParameterInvalidMsg("expected %d but got %d", width, got)
 	}
 	return nil
 }
 
-func expectedVectorListLength(dim int, dataType schemapb.DataType) (int32, error) {
+// Only variable-length lists need a per-row check. Null rows have no vector.
+func (l *listLikeArray) firstWidthMismatch(width int32) (row int, actual int64) {
+	for i := range l.Len() {
+		if l.IsNull(i) {
+			continue
+		}
+		start, end := l.ValueOffsets(i)
+		if end-start != int64(width) {
+			return i, end - start
+		}
+	}
+	return -1, 0
+}
+
+func expectedVectorListLength(dim int, dataType schemapb.DataType, elem arrow.Type) (int32, error) {
 	switch dataType {
 	case schemapb.DataType_BinaryVector:
 		return int32(dim / 8), nil
 	case schemapb.DataType_FloatVector:
 		return int32(dim), nil
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
+		if isArrowFloatingType(elem) {
+			return int32(dim), nil
+		}
 		return int32(dim * 2), nil
 	case schemapb.DataType_Int8Vector:
 		return int32(dim), nil
@@ -413,17 +384,13 @@ func appendFlatNullableFloatListLikeDataAsFloat32(field *schemapb.FieldSchema, l
 	if err := checkFloatListValueType(field, valueReader); err != nil {
 		return flat, validData, err
 	}
-	_, fixedSize := listReader.FixedSize()
 	for i := 0; i < listReader.Len(); i++ {
-		start, end := listReader.ValueOffsets(i)
-		valid := start != end
-		if fixedSize {
-			valid = !listReader.IsNull(i)
-		}
+		valid := !listReader.IsNull(i)
 		validData = append(validData, valid)
 		if !valid {
 			continue
 		}
+		start, end := listReader.ValueOffsets(i)
 		var err error
 		if flat, err = appendFloatListRangeAsFloat32(field, valueReader, flat, start, end); err != nil {
 			return flat, validData, err
