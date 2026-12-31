@@ -37,6 +37,12 @@ const (
 	ExternalCopySegment Type = "ExternalCopySegment"
 	// PKIndexCompaction merges the tables of a primary key index vchannel.
 	PKIndexCompaction Type = "PKIndexCompaction"
+	// PKScanSort scans StorageV3 segments and writes a Coarse-SST with embedded anchors.
+	PKScanSort Type = "PKScanSort"
+	// PKPlanSplit reads Coarse-SST UserProperties anchors and computes deterministic range bounds.
+	PKPlanSplit Type = "PKPlanSplit"
+	// PKRangeMerge performs K-way range merge over Coarse-SSTs for Backfill or Dedup.
+	PKRangeMerge Type = "PKRangeMerge"
 )
 
 var TypeList = []Type{
@@ -54,4 +60,7 @@ var TypeList = []Type{
 	CopySegment,
 	ExternalCopySegment,
 	PKIndexCompaction,
+	PKScanSort,
+	PKPlanSplit,
+	PKRangeMerge,
 }

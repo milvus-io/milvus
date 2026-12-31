@@ -17,22 +17,50 @@
 package sst
 
 import (
+	"context"
+	"encoding/binary"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/sstable"
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
 )
 
-// Reader reads one SST for point lookups and ordered iteration. It reads a
-// local file; reading a table straight from object storage is later work.
+const (
+	pebbleBlockTrailerLen        = 5
+	pebbleInternalKeyTrailerLen  = 8
+	pebbleBlockNoCompression     = 0
+	pebbleBlockSnappyCompression = 1
+	pebbleBlockZstdCompression   = 7
+)
+
+var (
+	zstdDecoderOnce sync.Once
+	zstdDecoder     *zstd.Decoder
+	zstdDecoderErr  error
+)
+
+func getZstdDecoder() (*zstd.Decoder, error) {
+	zstdDecoderOnce.Do(func() {
+		zstdDecoder, zstdDecoderErr = zstd.NewReader(nil)
+	})
+	return zstdDecoder, zstdDecoderErr
+}
+
+// Reader reads one SST for point lookups and ordered iteration, backed either
+// by a local file (OpenReader) or an objstorage.Readable (OpenReaderFromReadable).
 type Reader struct {
-	name string
-	size int64
-	r    *sstable.Reader
+	name     string
+	size     int64
+	readable objstorage.Readable
+	r        *sstable.Reader
 
 	// openIters counts the Iters not yet closed
 	openIters atomic.Int32
@@ -63,7 +91,9 @@ func ExpectSize(n int64) ReaderOption {
 func OpenReader(path string, cache *pebble.Cache, opts ...ReaderOption) (*Reader, error) {
 	var cfg readerConfig
 	for _, o := range opts {
-		o(&cfg)
+		if o != nil {
+			o(&cfg)
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -74,11 +104,32 @@ func OpenReader(path string, cache *pebble.Cache, opts ...ReaderOption) (*Reader
 		f.Close()
 		return nil, MarkPebbleErr(errors.Wrapf(err, "read sst %s", path))
 	}
+	return openReaderWithReadable(path, readable, cache, cfg)
+}
+
+// OpenReaderFromReadable opens an SST from an existing objstorage.Readable
+// (for example one returned by objstore.Store.OpenReadable). Ownership of
+// readable passes to the returned Reader; on any error OpenReaderFromReadable
+// closes readable before returning.
+func OpenReaderFromReadable(name string, readable objstorage.Readable, cache *pebble.Cache, opts ...ReaderOption) (*Reader, error) {
+	if readable == nil {
+		return nil, errors.Mark(errors.Newf("nil readable for sst %s", name), pkindex.ErrCorrupted)
+	}
+	var cfg readerConfig
+	for _, o := range opts {
+		if o != nil {
+			o(&cfg)
+		}
+	}
+	return openReaderWithReadable(name, readable, cache, cfg)
+}
+
+func openReaderWithReadable(name string, readable objstorage.Readable, cache *pebble.Cache, cfg readerConfig) (*Reader, error) {
 	size := readable.Size()
 	if cfg.haveExpected && size != cfg.expectedSize {
 		readable.Close()
 		return nil, errors.Mark(
-			errors.Newf("sst %s is %d bytes, want %d", path, size, cfg.expectedSize),
+			errors.Newf("sst %s is %d bytes, want %d", name, size, cfg.expectedSize),
 			pkindex.ErrCorrupted)
 	}
 	ro := PebbleOptions().MakeReaderOptions()
@@ -86,9 +137,143 @@ func OpenReader(path string, cache *pebble.Cache, opts ...ReaderOption) (*Reader
 	r, err := sstable.NewReader(readable, ro)
 	if err != nil {
 		readable.Close()
-		return nil, MarkPebbleErr(errors.Wrapf(err, "open sst reader %s", path))
+		return nil, MarkPebbleErr(errors.Wrapf(err, "open sst reader %s", name))
 	}
-	return &Reader{name: path, size: size, r: r}, nil
+	return &Reader{name: name, size: size, readable: readable, r: r}, nil
+}
+
+// UserProperties returns the custom user properties map recorded in the SST
+// properties block (for example AnchorPropertyKey).
+func (r *Reader) UserProperties() map[string]string {
+	return r.r.Properties.UserProperties
+}
+
+// NewRangeIter returns an iterator restricted to keys in [lower, upper). Either
+// bound may be nil (-inf / +inf). Close every Iter before its Reader.
+func (r *Reader) NewRangeIter(lower, upper []byte) (*Iter, error) {
+	var lowerCopy []byte
+	if lower != nil {
+		lowerCopy = append([]byte{}, lower...)
+	}
+	it, err := r.r.NewIter(lowerCopy, upper)
+	if err != nil {
+		return nil, MarkPebbleErr(errors.Wrapf(err, "scan sst %s", r.name))
+	}
+	r.openIters.Add(1)
+	return &Iter{name: r.name, reader: r, it: it, lower: lowerCopy}, nil
+}
+
+// IndexSeparatorKeys reads the SST's index block(s) (never touching data
+// blocks) and returns all separator user keys falling inside [lower, upper).
+// Either bound may be nil (-inf / +inf).
+func (r *Reader) IndexSeparatorKeys(lower, upper []byte) ([][]byte, error) {
+	layout, err := r.r.Layout()
+	if err != nil {
+		return nil, MarkPebbleErr(errors.Wrapf(err, "read sst layout %s", r.name))
+	}
+	if len(layout.Index) == 0 {
+		return nil, nil
+	}
+
+	var keys [][]byte
+	for _, bh := range layout.Index {
+		buf := make([]byte, bh.Length+pebbleBlockTrailerLen)
+		if err := r.readable.ReadAt(context.Background(), buf, int64(bh.Offset)); err != nil {
+			return nil, MarkPebbleErr(errors.Wrapf(err, "read sst index block %s", r.name))
+		}
+		raw, err := decompressPebbleBlock(buf[:bh.Length], buf[bh.Length])
+		if err != nil {
+			return nil, errors.Mark(errors.Wrapf(err, "decompress sst index block %s", r.name), pkindex.ErrCorrupted)
+		}
+		done, err := extractIndexBlockUserKeys(raw, lower, upper, &keys)
+		if err != nil {
+			return nil, errors.Mark(errors.Wrapf(err, "decode sst index block %s", r.name), pkindex.ErrCorrupted)
+		}
+		if done {
+			break
+		}
+	}
+	return keys, nil
+}
+
+func decompressPebbleBlock(payload []byte, blockType byte) ([]byte, error) {
+	switch blockType {
+	case pebbleBlockNoCompression:
+		return payload, nil
+	case pebbleBlockSnappyCompression:
+		return snappy.Decode(nil, payload)
+	case pebbleBlockZstdCompression:
+		_, prefixLen := binary.Uvarint(payload)
+		if prefixLen <= 0 {
+			return nil, errors.Mark(errors.Newf("corrupt zstd block length prefix"), pkindex.ErrCorrupted)
+		}
+		dec, err := getZstdDecoder()
+		if err != nil {
+			return nil, err
+		}
+		return dec.DecodeAll(payload[prefixLen:], nil)
+	default:
+		return nil, errors.Mark(errors.Newf("unsupported pebble block compression type %d", blockType), pkindex.ErrCorrupted)
+	}
+}
+
+func extractIndexBlockUserKeys(block, lower, upper []byte, out *[][]byte) (reachedUpper bool, err error) {
+	if len(block) < 4 {
+		return false, errors.Mark(errors.Newf("index block too short (%d bytes)", len(block)), pkindex.ErrCorrupted)
+	}
+	numRestarts := binary.LittleEndian.Uint32(block[len(block)-4:])
+	trailerBytes := (uint64(numRestarts) + 1) * 4
+	if trailerBytes > uint64(len(block)) {
+		return false, errors.Mark(errors.Newf("corrupt index block restarts count %d for block length %d", numRestarts, len(block)), pkindex.ErrCorrupted)
+	}
+	dataEnd := len(block) - int(trailerBytes)
+
+	var (
+		pos     int
+		fullKey []byte
+	)
+	for pos < dataEnd {
+		shared, n := binary.Uvarint(block[pos:dataEnd])
+		if n <= 0 {
+			return false, errors.Mark(errors.Newf("corrupt index block shared varint"), pkindex.ErrCorrupted)
+		}
+		pos += n
+		unshared, n := binary.Uvarint(block[pos:dataEnd])
+		if n <= 0 {
+			return false, errors.Mark(errors.Newf("corrupt index block unshared varint"), pkindex.ErrCorrupted)
+		}
+		pos += n
+		valLen, n := binary.Uvarint(block[pos:dataEnd])
+		if n <= 0 {
+			return false, errors.Mark(errors.Newf("corrupt index block value length varint"), pkindex.ErrCorrupted)
+		}
+		pos += n
+
+		if shared > uint64(len(fullKey)) {
+			return false, errors.Mark(errors.Newf("index block shared prefix %d exceeds previous key len %d", shared, len(fullKey)), pkindex.ErrCorrupted)
+		}
+		if unshared > uint64(dataEnd-pos) {
+			return false, errors.Mark(errors.Newf("index block unshared key %d exceeds block bounds", unshared), pkindex.ErrCorrupted)
+		}
+		fullKey = append(fullKey[:shared], block[pos:pos+int(unshared)]...)
+		pos += int(unshared)
+		if valLen > uint64(dataEnd-pos) {
+			return false, errors.Mark(errors.Newf("index block value %d exceeds block bounds", valLen), pkindex.ErrCorrupted)
+		}
+		pos += int(valLen)
+
+		if len(fullKey) < pebbleInternalKeyTrailerLen {
+			return false, errors.Mark(errors.Newf("index block internal key too short (%d bytes)", len(fullKey)), pkindex.ErrCorrupted)
+		}
+		userKey := fullKey[:len(fullKey)-pebbleInternalKeyTrailerLen]
+		if len(upper) > 0 && Comparer.Compare(userKey, upper) >= 0 {
+			return true, nil
+		}
+		if len(lower) == 0 || Comparer.Compare(userKey, lower) >= 0 {
+			*out = append(*out, append([]byte{}, userKey...))
+		}
+	}
+	return false, nil
 }
 
 // Preload reads the index and the filter into the block cache the reader was

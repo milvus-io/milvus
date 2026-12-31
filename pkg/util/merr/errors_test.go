@@ -436,3 +436,29 @@ func TestConditionalUpsertExecutionProjection(t *testing.T) {
 		assert.ErrorIs(t, err, cause)
 	}
 }
+
+func TestDuplicatePrimaryKeyError(t *testing.T) {
+	err := WrapErrDuplicatePrimaryKeyMsg("duplicate pk %d on vchannel %s", 42, "ch0")
+	assert.True(t, errors.Is(err, ErrDuplicatePrimaryKey))
+	assert.EqualValues(t, 704, Code(err))
+	assert.Equal(t, InputError, GetErrorType(err))
+	assert.False(t, IsRetryableErr(err))
+
+	// Two-hop wire round-trip: Status -> Error -> Status.
+	st1 := Status(err)
+	assert.EqualValues(t, 704, st1.GetCode())
+	assert.Equal(t, commonpb.ErrorCode_UnexpectedError, st1.GetErrorCode())
+	assert.False(t, st1.GetRetriable())
+	assert.Equal(t, "true", st1.GetExtraInfo()[InputErrorFlagKey])
+	assert.Contains(t, st1.GetReason(), "duplicate pk 42 on vchannel ch0")
+
+	hop := Error(st1)
+	assert.True(t, errors.Is(hop, ErrDuplicatePrimaryKey))
+	assert.Equal(t, InputError, GetErrorType(hop))
+	assert.False(t, IsRetryableErr(hop))
+
+	st2 := Status(hop)
+	assert.EqualValues(t, 704, st2.GetCode())
+	assert.False(t, st2.GetRetriable())
+	assert.Equal(t, "true", st2.GetExtraInfo()[InputErrorFlagKey])
+}

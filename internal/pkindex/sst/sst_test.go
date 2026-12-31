@@ -23,11 +23,13 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 const fixtureID = ID(4242)
@@ -172,4 +174,45 @@ func TestReadInfoSkipsDataBlocks(t *testing.T) {
 // TestSSTKeyExtension checks that pkindex.SSTKey uses sst.Extension.
 func TestSSTKeyExtension(t *testing.T) {
 	assert.True(t, strings.HasSuffix(pkindex.SSTKey("base", 1), Extension))
+}
+
+func TestMarkPebbleErrPassthrough(t *testing.T) {
+	assert.Nil(t, MarkPebbleErr(nil))
+
+	// Already categorized pkindex errors pass through untouched (never downgraded to ErrIO).
+	unavail := errors.Mark(errors.New("s3 503"), pkindex.ErrUnavailable)
+	gotUnavail := MarkPebbleErr(unavail)
+	assert.True(t, errors.Is(gotUnavail, pkindex.ErrUnavailable))
+	assert.False(t, errors.Is(gotUnavail, pkindex.ErrIO))
+
+	corrupt := errors.Mark(errors.New("bad crc"), pkindex.ErrCorrupted)
+	gotCorrupt := MarkPebbleErr(corrupt)
+	assert.True(t, errors.Is(gotCorrupt, pkindex.ErrCorrupted))
+	assert.False(t, errors.Is(gotCorrupt, pkindex.ErrIO))
+
+	ioErr := errors.Mark(errors.New("eio"), pkindex.ErrIO)
+	gotIO := MarkPebbleErr(ioErr)
+	assert.True(t, errors.Is(gotIO, pkindex.ErrIO))
+
+	// Typed merr errors pass through untouched.
+	dupErr := merr.WrapErrDuplicatePrimaryKeyMsg("dup key")
+	gotDup := MarkPebbleErr(dupErr)
+	assert.True(t, errors.Is(gotDup, merr.ErrDuplicatePrimaryKey))
+	assert.False(t, errors.Is(gotDup, pkindex.ErrIO))
+
+	permErr := merr.WrapErrIoPermissionDenied("bucket/key", errors.New("403"))
+	gotPerm := MarkPebbleErr(permErr)
+	assert.True(t, errors.Is(gotPerm, merr.ErrIoPermissionDenied))
+	assert.False(t, errors.Is(gotPerm, pkindex.ErrIO))
+
+	// Pebble corruption becomes ErrCorrupted.
+	pebbleCorrupt := MarkPebbleErr(errors.Wrap(pebble.ErrCorruption, "bad block"))
+	assert.True(t, errors.Is(pebbleCorrupt, pkindex.ErrCorrupted))
+	assert.False(t, errors.Is(pebbleCorrupt, pkindex.ErrIO))
+
+	// Uncategorized error becomes ErrIO.
+	raw := MarkPebbleErr(errors.New("disk read failed"))
+	assert.True(t, errors.Is(raw, pkindex.ErrIO))
+	assert.False(t, errors.Is(raw, pkindex.ErrCorrupted))
+	assert.False(t, errors.Is(raw, pkindex.ErrUnavailable))
 }

@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/objstorage"
 )
 
 // Store moves primary key index SST files between local disk and object
@@ -37,6 +38,18 @@ type Store interface {
 	// references the table, so a table that is gone is data corruption and
 	// not an IO failure that a retry can clear.
 	DownloadFile(ctx context.Context, key, path string) error
+}
+
+// ReadableStore is an optional extension of Store that opens an SST in object
+// storage for streaming range reads without downloading the full file to local
+// disk.
+type ReadableStore interface {
+	Store
+
+	// OpenReadable opens key for random/sequential plaintext reads. When
+	// expectedPlainSize >= 0, a mismatch against the object's plaintext length
+	// fails immediately with pkindex.ErrCorrupted.
+	OpenReadable(ctx context.Context, key string, expectedPlainSize int64) (objstorage.Readable, error)
 }
 
 // ScopedStore is an optional extension of Store that supports attaching a
@@ -86,4 +99,8 @@ func (s failClosedStore) UploadFile(context.Context, string, string) error {
 
 func (s failClosedStore) DownloadFile(context.Context, string, string) error {
 	return s.err
+}
+
+func (s failClosedStore) OpenReadable(context.Context, string, int64) (objstorage.Readable, error) {
+	return nil, s.err
 }

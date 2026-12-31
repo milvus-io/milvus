@@ -307,6 +307,14 @@ var (
 			Help:      "bytes of primary key index tables that compactions read (in) and wrote (out)",
 		}, []string{"direction"})
 
+	DataCoordPKUniqueJobState = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_unique_job_state",
+			Help:      "number of primary key unique jobs by mode and state",
+		}, []string{"mode", "state"})
+
 	DataCoordCompactionLatency = newVChannelHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -647,6 +655,7 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordPKIndexCompactionTaskNum)
 	registry.MustRegister(DataCoordPKIndexCompactionTotal)
 	registry.MustRegister(DataCoordPKIndexCompactionBytes)
+	registry.MustRegister(DataCoordPKUniqueJobState)
 	registry.MustRegister(ImportLogicalWriteBytesFallbacks)
 	registry.MustRegister(ImportJobLatency)
 	registry.MustRegister(ImportTaskLatency)

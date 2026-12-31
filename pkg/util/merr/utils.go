@@ -1039,6 +1039,10 @@ func WrapErrTaskDuplicate(taskType string, msg ...string) error {
 	return err
 }
 
+func WrapErrDuplicatePrimaryKeyMsg(format string, args ...any) error {
+	return wrapMsg(ErrDuplicatePrimaryKey, format, args...)
+}
+
 // Node related
 func WrapErrNodeNotFound(id int64, msg ...string) error {
 	err := wrapFields(ErrNodeNotFound, value("node", id))

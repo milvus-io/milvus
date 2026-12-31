@@ -26,6 +26,9 @@ import (
 )
 
 func TestProperties_AppendType_AllValidTypes(t *testing.T) {
+	assert.Contains(t, TypeList, PKScanSort)
+	assert.Contains(t, TypeList, PKPlanSplit)
+	assert.Contains(t, TypeList, PKRangeMerge)
 	for _, tt := range TypeList {
 		t.Run(tt, func(t *testing.T) {
 			props := NewProperties(nil)

@@ -156,10 +156,11 @@ var (
 	ErrSegmentRequestResourceFailed = newMilvusError("segment request resource failed", 605, false)
 
 	// Index related
-	ErrIndexNotFound     = newMilvusError("index not found", 700, false)
-	ErrIndexNotSupported = newMilvusError("index type not supported", 701, false)
-	ErrIndexDuplicate    = newMilvusError("index duplicates", 702, false, WithErrorType(InputError))
-	ErrTaskDuplicate     = newMilvusError("task duplicates", 703, false)
+	ErrIndexNotFound       = newMilvusError("index not found", 700, false)
+	ErrIndexNotSupported   = newMilvusError("index type not supported", 701, false)
+	ErrIndexDuplicate      = newMilvusError("index duplicates", 702, false, WithErrorType(InputError))
+	ErrTaskDuplicate       = newMilvusError("task duplicates", 703, false)
+	ErrDuplicatePrimaryKey = newMilvusError("duplicate primary key", 704, false, WithErrorType(InputError))
 
 	// Database related
 	ErrDatabaseNotFound         = newMilvusError("database not found", 800, false) // SystemError by default (same reason as ErrCollectionNotFound); proxy boundary marks it InputError for users via WrapErrAsInputErrorWhen.

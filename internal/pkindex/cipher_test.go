@@ -774,3 +774,81 @@ func TestScopeStoreWithPlainStore(t *testing.T) {
 	err = neg.DownloadFile(context.Background(), "k", "p")
 	assert.True(t, errors.Is(err, ErrCorrupted))
 }
+
+func TestExportedSeekableEnvelopeValidators(t *testing.T) {
+	assert.Equal(t, int64(0), ExpectedSSTFrameCount(0, SSTEnvelopeChunkSize))
+	assert.Equal(t, int64(0), ExpectedSSTFrameCount(-1, SSTEnvelopeChunkSize))
+	assert.Equal(t, int64(0), ExpectedSSTFrameCount(100, 0))
+	assert.Equal(t, int64(1), ExpectedSSTFrameCount(1, SSTEnvelopeChunkSize))
+	assert.Equal(t, int64(1), ExpectedSSTFrameCount(SSTEnvelopeChunkSize, SSTEnvelopeChunkSize))
+	assert.Equal(t, int64(2), ExpectedSSTFrameCount(SSTEnvelopeChunkSize+1, SSTEnvelopeChunkSize))
+
+	scope := CipherScope{EzID: 42, CollectionID: 7}
+	plain := bytes.Repeat([]byte("milvus-pkindex-frame-"), 60000) // ~1.26 MiB -> 2 frames
+	var enc bytes.Buffer
+	require.NoError(t, EncryptSST(bytes.NewReader(plain), int64(len(plain)), &enc, &aesGCMCipher{}, scope))
+	raw := enc.Bytes()
+
+	hdr, err := ParseSSTFixedHeader(raw[:SSTEnvelopeFixedHeaderSize], scope)
+	require.NoError(t, err)
+	assert.Equal(t, int64(42), hdr.EzID)
+	assert.Equal(t, int64(len(plain)), hdr.PlainFileSize)
+	assert.Equal(t, int64(SSTEnvelopeChunkSize), hdr.ChunkSize)
+	assert.Equal(t, uint64(SSTEnvelopeFixedHeaderSize)+uint64(hdr.EDEKLen), hdr.HeaderEnd)
+
+	footerBytes := raw[len(raw)-SSTEnvelopeSeekFooterSize:]
+	ftr, err := ParseSSTSeekFooter(footerBytes)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(2), ftr.FrameCount)
+
+	indexBytes := raw[ftr.FrameIndexOffset : len(raw)-SSTEnvelopeSeekFooterSize]
+	offsets, err := ValidateSSTFrameIndex(indexBytes, footerBytes[:16], hdr, ftr, int64(len(raw)))
+	require.NoError(t, err)
+	require.Len(t, offsets, 2)
+	assert.Equal(t, hdr.HeaderEnd, offsets[0])
+	assert.Greater(t, offsets[1], offsets[0])
+
+	// ValidateSSTFrameIndex rejects empty scope / bad CRC / bad frame count / non-monotonic / OOM cap.
+	_, err = ParseSSTFixedHeader(raw[:SSTEnvelopeFixedHeaderSize], CipherScope{EzID: 0})
+	assert.True(t, errors.Is(err, ErrCorrupted))
+	_, err = ParseSSTFixedHeader(raw[:10], scope)
+	assert.True(t, errors.Is(err, ErrCorrupted))
+	_, err = ParseSSTSeekFooter(footerBytes[:10])
+	assert.True(t, errors.Is(err, ErrCorrupted))
+
+	badFtr := ftr
+	badFtr.IndexCRC32C ^= 1
+	_, err = ValidateSSTFrameIndex(indexBytes, footerBytes[:16], hdr, badFtr, int64(len(raw)))
+	assert.True(t, errors.Is(err, ErrCorrupted))
+
+	badIndex := append([]byte{}, indexBytes...)
+	binary.BigEndian.PutUint64(badIndex[8:16], offsets[0]) // non-monotonic
+	crcHash := crc32.New(sstIndexCRC32CTable)
+	crcHash.Write(badIndex)
+	crcHash.Write(footerBytes[:16])
+	nonMonoFtr := ftr
+	nonMonoFtr.IndexCRC32C = crcHash.Sum32()
+	_, err = ValidateSSTFrameIndex(badIndex, footerBytes[:16], hdr, nonMonoFtr, int64(len(raw)))
+	assert.True(t, errors.Is(err, ErrCorrupted))
+
+	// Anti-OOM cap rejection when FrameCount * 8 > MaxSSTFrameIndexBytes.
+	oomHdr := hdr
+	oomHdr.PlainFileSize = int64(MaxSSTFrameIndexBytes/SSTFrameIndexEntrySize+1) * SSTEnvelopeChunkSize
+	oomFtr := ftr
+	oomFtr.FrameCount = uint32(MaxSSTFrameIndexBytes/SSTFrameIndexEntrySize + 1)
+	_, err = ValidateSSTFrameIndex(nil, footerBytes[:16], oomHdr, oomFtr, int64(len(raw)))
+	assert.True(t, errors.Is(err, ErrCorrupted))
+
+	// Empty plaintext (0 frames) validates cleanly.
+	var emptyEnc bytes.Buffer
+	require.NoError(t, EncryptSST(bytes.NewReader(nil), 0, &emptyEnc, &aesGCMCipher{}, scope))
+	emptyRaw := emptyEnc.Bytes()
+	emptyHdr, err := ParseSSTFixedHeader(emptyRaw[:SSTEnvelopeFixedHeaderSize], scope)
+	require.NoError(t, err)
+	emptyFtrBytes := emptyRaw[len(emptyRaw)-SSTEnvelopeSeekFooterSize:]
+	emptyFtr, err := ParseSSTSeekFooter(emptyFtrBytes)
+	require.NoError(t, err)
+	emptyOffsets, err := ValidateSSTFrameIndex(nil, emptyFtrBytes[:16], emptyHdr, emptyFtr, int64(len(emptyRaw)))
+	require.NoError(t, err)
+	assert.Nil(t, emptyOffsets)
+}
