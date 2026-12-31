@@ -1,0 +1,25 @@
+{
+  "name": "milvus",
+  "description": "Agent skills for building, running, and contributing to Milvus",
+  "owner": {
+    "name": "Milvus",
+    "email": "milvus-community@lists.lfai.foundation"
+  },
+  "plugins": [
+    {
+      "name": "milvus",
+      "displayName": "Milvus",
+      "source": "./plugins/milvus",
+      "description": "Build, run, and contribute to the Milvus vector database using repo workflows, client SDKs, and MCP setup guidance.",
+      "version": "0.1.0",
+      "category": "development",
+      "keywords": [
+        "milvus",
+        "vector-database",
+        "search",
+        "rag",
+        "pymilvus"
+      ]
+    }
+  ]
+}

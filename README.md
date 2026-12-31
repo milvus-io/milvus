@@ -161,6 +161,31 @@ Check out https://milvus.io/docs/integrations_overview.md for more details.
 
 For guidance on installation, usage, deployment, and administration, check out [Milvus Docs](https://milvus.io/docs). For technical milestones and enhancement proposals, check out [issues on GitHub](https://github.com/milvus-io/milvus/issues).
 
+## Agent skills / plugin marketplace
+
+This repository ships an agent-agnostic skills marketplace so coding agents can install Milvus-oriented skills (local build/run, contributor workflow, client API, and MCP).
+
+**Generic marketplace (any agent that reads `.agents` plugins):**
+
+- Manifest: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)
+- Plugin root: [`plugins/milvus`](plugins/milvus) (shared `skills/`, Codex + Claude manifests)
+
+**Claude Code:**
+
+```bash
+claude plugin marketplace add milvus-io/milvus
+claude plugin install milvus@milvus
+```
+
+**OpenAI Codex:**
+
+```bash
+codex plugin marketplace add milvus-io/milvus
+codex plugin add milvus@milvus
+```
+
+The `milvus-mcp` skill explains how to connect an MCP client to a running instance using the separate [`mcp-server-milvus`](https://github.com/zilliztech/mcp-server-milvus) project; the plugin does not bundle an MCP server. Repo-oriented agent guidance also lives in [`AGENTS.md`](AGENTS.md) and [`docs/agent_guides/`](docs/agent_guides/).
+
 ## Contributing
 
 The Milvus open-source project accepts contributions from everyone. See [Guidelines for Contributing](https://github.com/milvus-io/milvus/blob/master/CONTRIBUTING.md) for details on submitting patches and the development workflow. See our [community repository](https://github.com/milvus-io/community) to learn about project governance and access more community resources.

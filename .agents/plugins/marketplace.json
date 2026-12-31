@@ -1,0 +1,20 @@
+{
+  "name": "milvus",
+  "interface": {
+    "displayName": "Milvus"
+  },
+  "plugins": [
+    {
+      "name": "milvus",
+      "source": {
+        "source": "local",
+        "path": "./plugins/milvus"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
