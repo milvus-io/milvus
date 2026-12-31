@@ -10002,7 +10002,7 @@ suggest to set it bigger on large collection numbers to avoid blocking`,
 	p.MaxImportFileSizeInGB = ParamItem{
 		Key:          "dataNode.import.maxImportFileSizeInGB",
 		Version:      "2.4.0",
-		Doc:          "The maximum file size (in GB) for an import file, where an import file refers to either a Row-Based file or a set of Column-Based files.",
+		Doc:          "The maximum file size (in GB) for an import file, where an import file refers to either a Row-Based file or a set of Column-Based files. For Lance imports (V3 only), Reshard applies this limit to the cumulative decoded size of each row range.",
 		DefaultValue: "16",
 		PanicIfEmpty: false,
 		Export:       true,

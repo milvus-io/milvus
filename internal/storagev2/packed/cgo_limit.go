@@ -62,10 +62,12 @@ import (
 // Blocking external-source explore I/O (wrapped):
 //   - GetFileInfoFromExternalSource
 //     (C.loon_exttable_get_file_info)                             explore_ffi.go
-//   - ExploreFilesFromExternalSource
+//   - exploreManifest (external tables and Lance imports)
 //     (C.loon_exttable_explore)                                   explore_ffi.go
 //   - ReadFileInfosFromManifestPath
 //     (C.loon_exttable_read_manifest)                             explore_ffi.go
+//   - FindFragmentColumns
+//     (C.FindFFIFileColumns)                                      packed_reader_ffi.go
 //
 // Async manifest executor worker (wrapped):
 //   - runWorker               (C.milvusRunManifestTask)           manifest_async.go

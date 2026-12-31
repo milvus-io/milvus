@@ -538,9 +538,13 @@ func (s *Scheduler) runClosure(rec *taskEntry) func() (any, error) {
 				rec.reason = err.Error()
 			default:
 				// Transient Milvus errors (IO, not-ready, throttling, loon
-				// transient, ID exhaustion) retry with a fresh run.
+				// transient, ID exhaustion) retry with a fresh run, without a
+				// limit. For a reshard or import task nothing else tells why.
 				rec.state = datapb.ImportTaskStateV2_Retry
 				rec.reason = err.Error()
+				mlog.Warn(rec.ctx, "import V3 run failed, will run again",
+					mlog.FieldTaskID(rec.worker.TaskID()), mlog.Int64("runID", rec.worker.RunID()),
+					mlog.String("kind", rec.worker.Kind()), mlog.Err(err))
 			}
 		} else {
 			rec.result = result

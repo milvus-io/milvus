@@ -22,12 +22,16 @@ import (
 	"io"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -73,4 +77,27 @@ func TestReshardRetriesFragmentFailureAfterEOF(t *testing.T) {
 	snapshot := waitSnapshot(t, s, 10, 1, datapb.ImportTaskStateV2_Retry)
 	require.Equal(t, injected.Error(), snapshot.Reason)
 	require.Empty(t, recorder.published)
+}
+
+func TestReshardLanceReader(t *testing.T) {
+	file := &internalpb.ImportFile{LanceSource: &internalpb.LanceImportSource{
+		DatasetPath: "data/ds.lance", ExploreManifestPath: "manifest", RowBegin: 2, RowEnd: 5,
+	}}
+	schema := &schemapb.CollectionSchema{}
+	_, err := newReshardSourceReader(t.Context(), nil, schema, file, nil, 1024, nil, nil)
+	require.ErrorIs(t, err, merr.ErrImportFailed)
+
+	// Reshard must open exactly the assigned rows of the requested snapshot.
+	read := mockey.Mock(packed.ReadLanceFragments).To(func(manifest string, r packed.RowRange, version uint64,
+		_ *indexpb.StorageConfig,
+	) ([]packed.Fragment, error) {
+		require.Equal(t, "manifest", manifest)
+		require.Equal(t, packed.RowRange{Begin: 2, End: 5}, r)
+		require.EqualValues(t, 2, version)
+		return nil, packed.ErrLoonTransient
+	}).Build()
+	defer read.UnPatch()
+	options := importutilv2.Options{{Key: importutilv2.LanceVersion, Value: "2"}}
+	_, err = newReshardSourceReader(t.Context(), nil, schema, file, options, 1024, nil, nil)
+	require.ErrorIs(t, err, packed.ErrLoonTransient)
 }

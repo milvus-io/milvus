@@ -105,11 +105,19 @@ func (minioObjectStorage *MinioObjectStorage) WalkWithObjects(ctx context.Contex
 	// recursive = true may timeout during the recursive browsing the objects.
 	// See also: https://github.com/milvus-io/milvus/issues/19095
 	// So we can change the `ListObjectsMaxKeys` to limit the max keys by batch to avoid timeout.
+	ctx, cancel := context.WithCancel(ctx)
 	in := minioObjectStorage.ListObjects(ctx, bucketName, minio.ListObjectsOptions{
 		Prefix:    prefix,
 		Recursive: recursive,
 		MaxKeys:   paramtable.Get().MinioCfg.ListObjectsMaxKeys.GetAsInt(),
 	})
+	// The goroutine that lists the objects ends only when its channel is drained, also
+	// after a walk that stops early.
+	defer func() {
+		cancel()
+		for range in { //nolint:revive // drain
+		}
+	}()
 
 	for object := range in {
 		if object.Err != nil {

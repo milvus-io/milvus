@@ -67,11 +67,14 @@ func NewPreImportTask(req *datapb.PreImportRequest, cm storage.ChunkManager, res
 func (t *preImportTask) Kind() string { return "preimport" }
 
 func (t *preImportTask) Execute(ctx context.Context) (any, error) {
+	files := t.req.GetImportFiles()
+	if len(files) > 0 && files[0].GetLanceSource() != nil {
+		return t.lanceStats(ctx, files)
+	}
 	sourceCM, err := importutilv2.NewSourceChunkManager(ctx, t.req.GetOptions(), t.cm)
 	if err != nil {
 		return nil, err
 	}
-	files := t.req.GetImportFiles()
 	bufferSize := int(taskcost.PreImportReadBatchBytes(t.req, t.resource.Memory))
 	// A backup job needs no row counts, so it runs the size-only mode: it only
 	// sizes each source's expanded object list for DataCoord's reshard BFD.
@@ -263,4 +266,26 @@ func (t *preImportTask) simpleRowCount(ctx context.Context, sourceCM storage.Chu
 	default:
 		return 0, 0, 0, false, nil
 	}
+}
+
+// DataCoord has already counted live rows during split. The schema estimate
+// is for packing only. Reshard checks the byte limit while reading each range.
+func (t *preImportTask) lanceStats(ctx context.Context, files []*internalpb.ImportFile) ([]*datapb.ImportV3FileStats, error) {
+	stats := make([]*datapb.ImportV3FileStats, len(files))
+	for i, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		src := file.GetLanceSource()
+		if src == nil || src.GetRowBegin() < 0 || src.GetRowEnd() < src.GetRowBegin() {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid Lance range for file %d", file.GetId())
+		}
+		rows := src.GetRowEnd() - src.GetRowBegin()
+		stats[i] = &datapb.ImportV3FileStats{
+			FileId:          file.GetId(),
+			TotalRows:       rows,
+			TotalMemorySize: taskcost.InputBytes(0, rows, t.req.GetSchema()),
+		}
+	}
+	return stats, nil
 }

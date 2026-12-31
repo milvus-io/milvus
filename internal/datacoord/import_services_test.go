@@ -1004,7 +1004,7 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 	mockAllocator := allocator.NewMockAllocator(s.T())
-	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil).Times(5)
+	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil).Times(6)
 	server.allocator = mockAllocator
 
 	newReq := func(version internalpb.ImportVersion) *internalpb.ImportRequestInternal {
@@ -1022,13 +1022,22 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 
 	params := paramtable.Get()
 	defer params.Reset(params.DataCoordCfg.EnableImportV3.Key)
+	lanceReq := newReq(internalpb.ImportVersion_ImportVersionUnspecified)
+	lanceReq.Files[0].Paths = []string{"data/test.lance/"}
+	lanceReq.Options = []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "2"}}
 
 	// Gate off: an unversioned request is normalized to V2, but an explicitly
 	// forwarded V3 message is honored anyway -- the message version is
 	// authoritative, the gate only selects the version of new unversioned
 	// requests at the entrance.
 	params.Save(params.DataCoordCfg.EnableImportV3.Key, "false")
-	resp, err := server.ImportV2(ctx, newReq(internalpb.ImportVersion_ImportVersionUnspecified))
+	resp, err := server.ImportV2(ctx, lanceReq)
+	s.NoError(err)
+	s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrOperationNotSupported)
+	s.Contains(resp.GetStatus().GetReason(), "Lance import requires Import V3")
+	s.Zero(mockBroadcast.Times())
+
+	resp, err = server.ImportV2(ctx, newReq(internalpb.ImportVersion_ImportVersionUnspecified))
 	s.NoError(err)
 	s.Equal(int32(0), resp.GetStatus().GetCode())
 	s.Equal(internalpb.ImportVersion_ImportVersionV2, capturedVersion)
@@ -1041,6 +1050,17 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	// Gate on: an unversioned request is normalized to V3, an explicit V2 message
 	// stays V2.
 	params.Save(params.DataCoordCfg.EnableImportV3.Key, "true")
+	resp, err = server.ImportV2(ctx, lanceReq)
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal(internalpb.ImportVersion_ImportVersionV3, capturedVersion)
+
+	// The gate must not silently upgrade an explicitly selected V2 request.
+	lanceReq.Version = internalpb.ImportVersion_ImportVersionV2
+	resp, err = server.ImportV2(ctx, lanceReq)
+	s.NoError(err)
+	s.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrOperationNotSupported)
+
 	resp, err = server.ImportV2(ctx, newReq(internalpb.ImportVersion_ImportVersionUnspecified))
 	s.NoError(err)
 	s.Equal(int32(0), resp.GetStatus().GetCode())

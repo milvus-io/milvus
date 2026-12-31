@@ -802,6 +802,36 @@ func TestImportTask_PreExecuteAcceptsNativeListArraySchema(t *testing.T) {
 	})
 }
 
+// TestImportTask_PreExecuteLance pins that a Lance dataset that cannot be imported gets
+// no job: the request must name its version and import nothing else, because lance_version
+// applies to the whole job, and the collection must have no struct array field.
+func TestImportTask_PreExecuteLance(t *testing.T) {
+	paramtable.Init()
+	version := []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "3"}}
+	run := func(options []*commonpb.KeyValuePair, paths ...string) error {
+		it := newImportTaskForPreExecute(t, options)
+		it.req.Files = nil
+		for i, p := range paths {
+			it.req.Files = append(it.req.Files, &internalpb.ImportFile{Id: int64(i + 1), Paths: []string{p}})
+		}
+		return it.PreExecute(context.Background())
+	}
+
+	require.NoError(t, run(version, "staging/ds.lance/"))
+	require.NoError(t, run(version, "staging/a.parquet", "staging/b.parquet"))
+	require.ErrorContains(t, run(nil, "staging/ds.lance"), importutilv2.LanceVersion)
+	require.ErrorContains(t, run(version, "staging/a.lance", "staging/b.lance"), "exactly one Lance dataset")
+	require.ErrorContains(t, run(version, "staging/a.parquet", "staging/b.lance"), "exactly one Lance dataset")
+
+	withStruct := newImportTaskForPreExecute(t, version, &schemapb.CollectionSchema{
+		Name:              "test_collection",
+		Fields:            []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{FieldID: 101, Name: "clips"}},
+	})
+	withStruct.req.Files[0].Paths = []string{"staging/ds.lance"}
+	require.ErrorContains(t, withStruct.PreExecute(context.Background()), "does not support struct array fields")
+}
+
 // TestImportTask_PreExecuteSkipsNumpySchemaCheck pins that the NumPy schema
 // rules run in the datanode: a nullable struct is accepted, and a file named
 // after the struct or one of its sub-fields reaches the import job, which

@@ -249,9 +249,11 @@ const (
 	LocalCacheRootPath = "cache"
 
 	// ExploreTempRootPath storage path const for Explore planning manifests.
-	// Layout: {localStorage.path}/__explore_temp__/coord_{jobID}/attempt_{n}/...
-	// Under a remote root these manifests live at the bucket root, outside
-	// minio.rootPath, which is why this is a local-only segment.
+	// Lance import writes them under the ChunkManager root on every storage type.
+	// Layout: {rootPath}/__explore_temp__/import_{jobID}/{uuid}/...
+	// External collection refresh writes them under localStorage.path, and under a
+	// remote root at the bucket root, outside minio.rootPath.
+	// Layout: __explore_temp__/coord_{jobID}/attempt_{n}/...
 	ExploreTempRootPath = "__explore_temp__"
 
 	// ExternalRefreshResultsRootPath storage path const for external collection
@@ -313,6 +315,7 @@ var InternalStorageRootSegments = []string{
 	ExternalRefreshResultsRootPath,
 	WalSummaryRootPath,
 	PKIndexPath,
+	ExploreTempRootPath,
 }
 
 // LocalOnlyStorageRootSegments lists top-level directories that are rooted at
@@ -338,7 +341,6 @@ var InternalStorageRootSegments = []string{
 // Milvus never writes.
 var LocalOnlyStorageRootSegments = []string{
 	LocalCacheRootPath,
-	ExploreTempRootPath,
 }
 
 const (

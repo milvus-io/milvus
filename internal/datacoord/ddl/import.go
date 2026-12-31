@@ -724,6 +724,12 @@ func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.
 	body := result.Message.MustBody()
 
 	job := c.ImportMeta.GetJob(ctx, jobID)
+	// Observe the end of the wait even if the job failed or disappeared.
+	waiting := bulkimport.NeedsLanceSplit(job)
+	if elapsed, warn := c.lanceWaits.observe(ctx, jobID, waiting); warn {
+		mlog.Warn(ctx, "UpdateImport is waiting for the local Lance split while holding the collection lock",
+			mlog.FieldJobID(jobID), mlog.FieldCollectionID(job.GetCollectionID()), mlog.Duration("waitDuration", elapsed))
+	}
 	if job == nil {
 		// No local job, and none will appear: the ImportMsg broadcast precedes UpdateImport
 		// on every channel (on the primary ImportV2 does not even return until the
@@ -785,6 +791,12 @@ func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.
 	// file has rows.
 	idRanges := body.GetIdRanges()
 	files := job.GetFiles()
+	if waiting {
+		// The primary splits a Lance dataset into import files before it assigns
+		// ranges to them; this cluster has not finished its own, identical split.
+		// Only a pending V3 job will split. Retrying for any other would never end.
+		return merr.WrapErrServiceUnavailable(fmt.Sprintf("import job %d has not split its lance dataset yet", jobID))
+	}
 	if len(idRanges) != len(files) {
 		reason := fmt.Sprintf("UpdateImport carries %d file ranges but the job has %d files", len(idRanges), len(files))
 		mlog.Warn(ctx, "UpdateImport file count does not match the job; failing import",

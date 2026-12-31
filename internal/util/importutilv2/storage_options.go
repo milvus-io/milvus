@@ -23,6 +23,7 @@ import (
 
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 
+	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -37,18 +38,7 @@ const (
 	StorageUseVirtualHost  = "storage.useVirtualHost"
 )
 
-// SourceStorageConfig describes a validated, self-contained external S3-compatible
-// source for ordinary file imports. It never inherits cluster credentials, IAM
-// settings, or root paths.
-type SourceStorageConfig struct {
-	Endpoint        string
-	Bucket          string
-	AccessKeyID     string
-	SecretAccessKey string
-	Region          string
-	UseSSL          bool
-	UseVirtualHost  bool
-}
+type SourceStorageConfig = common.SourceStorageConfig
 
 // GetSourceStorageConfig parses and validates storage.* options into a typed
 // SourceStorageConfig, returning (nil, nil) when no source storage option is set.

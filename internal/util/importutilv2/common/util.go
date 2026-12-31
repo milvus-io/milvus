@@ -29,6 +29,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// SourceStorageConfig describes a validated, self-contained external S3-compatible
+// source for ordinary file imports. It never inherits cluster credentials, IAM
+// settings, or root paths.
+type SourceStorageConfig struct {
+	Endpoint        string
+	Bucket          string
+	AccessKeyID     string
+	SecretAccessKey string
+	Region          string
+	UseSSL          bool
+	UseVirtualHost  bool
+}
+
 func CheckVarcharLength(str string, maxLength int64, field *schemapb.FieldSchema) error {
 	if (int64)(len(str)) > maxLength {
 		return merr.WrapErrParameterInvalidMsg("value length(%d) for field %s exceeds max_length(%d)", len(str), field.GetName(), maxLength)

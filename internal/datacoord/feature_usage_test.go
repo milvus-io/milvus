@@ -132,6 +132,7 @@ func TestRecordImportFileTypes(t *testing.T) {
 		{Paths: []string{"a/b/rows.jsonl"}},
 		{Paths: []string{"a/b/vec.npy", "a/b/pk.npy"}},
 		{Paths: []string{"a/b/rows.csv"}},
+		{Paths: []string{"a/b/movies.lance/"}},
 		{Paths: []string{"a/b/rows.unknown"}}, // not counted
 	}, nil)
 	after := snap()
@@ -140,6 +141,7 @@ func TestRecordImportFileTypes(t *testing.T) {
 	assert.EqualValues(t, 1, after["import_file_type=JSONLine"]-before["import_file_type=JSONLine"])
 	assert.EqualValues(t, 1, after["import_file_type=NumPy"]-before["import_file_type=NumPy"])
 	assert.EqualValues(t, 1, after["import_file_type=CSV"]-before["import_file_type=CSV"])
+	assert.EqualValues(t, 1, after["import_file_type=Lance"]-before["import_file_type=Lance"])
 	for name := range after {
 		assert.Regexp(t, `^(import_file_type|compaction)=`, name, "MixCoord role holds only the DataCoord-side counters")
 	}

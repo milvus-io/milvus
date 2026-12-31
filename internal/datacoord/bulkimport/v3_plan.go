@@ -120,11 +120,11 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 		if file == nil {
 			return nil, merr.WrapErrDataIntegrityMsg("import v3 reshard task %d references source %d outside the job", p.GetTaskId(), fileID)
 		}
-		files = append(files, file)
+		files = append(files, fileForReshard(job, file))
 	}
 	// Validate each non-backup source's reader type here, so a bad suffix fails
-	// planning instead of every dispatch. The DataNode re-derives the type from
-	// the path; only the validation result matters here.
+	// planning instead of every dispatch. The DataNode derives the type again
+	// from the path or the Lance source.
 	if !importutilv2.IsBackup(job.GetOptions()) {
 		for _, file := range files {
 			if _, err := importutilv2.GetFileType(file); err != nil {

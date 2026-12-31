@@ -1710,6 +1710,10 @@ message ImportJob {
   // A timeout or rollback must not reclaim a job whose WAL append may have begun.
   bool commit_broadcast_started = 26;
   int64 logical_write_bytes = 27;
+  // After splitting a Lance dataset, DataCoord stores both paths once per job.
+  // Each file's LanceImportSource holds only its row bounds. DataCoord adds the
+  // paths back only when building Reshard plans. PreImport uses the bounds.
+  internal.LanceImportSourcePaths lance_paths = 28;
 }
 
 enum ImportTaskStateV2 {

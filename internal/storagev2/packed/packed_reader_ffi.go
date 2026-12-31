@@ -39,6 +39,8 @@ import "C"
 import (
 	"context"
 	"io"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -55,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ExternalReaderContext carries per-collection context needed by the FFI
@@ -175,6 +178,62 @@ func NewFFIPackedReaderWithFragments(
 		})
 }
 
+// FindFragmentColumns returns which of columns the fragment's file has, as a
+// set of names. It opens the file's own schema and reads no data. A reader
+// opened with a column the file lacks fails, so a caller whose columns are
+// optional asks here first.
+func FindFragmentColumns(
+	ctx context.Context,
+	columns []string,
+	format string,
+	fragment Fragment,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+) (typeutil.Set[string], error) {
+	found := typeutil.NewSet[string]()
+	if len(columns) == 0 {
+		return found, nil
+	}
+	if storageConfig == nil {
+		return nil, merr.WrapErrServiceInternalMsg("storageConfig is required")
+	}
+	readerFragments, err := resolveFFIReaderFragments([]Fragment{fragment}, storageConfig, extfs)
+	if err != nil {
+		return nil, err
+	}
+	cColumnGroups, err := createColumnGroups(columns, format, readerFragments)
+	if err != nil {
+		return nil, err
+	}
+	defer C.loon_column_groups_destroy(cColumnGroups)
+	cStorageConfig, cleanupStorageConfig := newCStorageConfig(storageConfig)
+	defer cleanupStorageConfig()
+	cExternalSource, cExternalSpec, cleanupExternalContext, err := newCExternalContext(extfs.Source, extfs.Spec)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupExternalContext()
+
+	exists := make([]C.bool, len(columns))
+	// Opening the file blocks on storage, so it shares the budget of the other
+	// blocking metadata calls.
+	if err := acquireManifestFFI(ctx); err != nil {
+		return nil, err
+	}
+	status := C.FindFFIFileColumns(cColumnGroups, cStorageConfig, C.int64_t(extfs.CollectionID),
+		cExternalSource, cExternalSpec, &exists[0])
+	releaseManifestFFI()
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, merr.Wrapf(err, "find the columns of %s", fragment.FilePath)
+	}
+	for i, column := range columns {
+		if exists[i] {
+			found.Insert(column)
+		}
+	}
+	return found, nil
+}
+
 type ffiReaderOpenFunc func(
 	cSchema *C.struct_ArrowSchema,
 	cNeededColumnArray **C.char,
@@ -197,10 +256,15 @@ func openFFIPackedReader(
 	extfs ExternalSpecContext,
 	open ffiReaderOpenFunc,
 ) (*FFIPackedReader, error) {
-	var cas cdata.CArrowSchema
-	cdata.ExportArrowSchema(schema, &cas)
-	cSchema := (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
-	defer cdata.ReleaseCArrowSchema(&cas)
+	// A nil schema makes milvus-storage take each column's type from the source
+	// format, and the stream below then reports those native types.
+	var cSchema *C.struct_ArrowSchema
+	if schema != nil {
+		var cas cdata.CArrowSchema
+		cdata.ExportArrowSchema(schema, &cas)
+		cSchema = (*C.struct_ArrowSchema)(unsafe.Pointer(&cas))
+		defer cdata.ReleaseCArrowSchema(&cas)
+	}
 
 	var cPackedReader C.CFFIPackedReader
 
@@ -253,6 +317,11 @@ func openFFIPackedReader(
 		return nil, merr.WrapErrStorage(err, "failed to import record reader")
 	}
 
+	if schema == nil {
+		// Without a requested schema, the stream's own schema describes the
+		// records, so Schema() stays non-nil.
+		schema = recordReader.schema
+	}
 	return &FFIPackedReader{
 		cPackedReader: cPackedReader,
 		recordReader:  recordReader,
@@ -410,7 +479,7 @@ func newArrowStreamReader(stream *cdata.CArrowArrayStream) (*arrowStreamReader, 
 		return nil, err
 	}
 	var err error
-	r.schema, err = cdata.ImportCArrowSchema((*cdata.CArrowSchema)(unsafe.Pointer(&schema)))
+	r.schema, err = importArrowSchema(&schema)
 	if err != nil {
 		r.close()
 		return nil, err
@@ -418,8 +487,39 @@ func newArrowStreamReader(stream *cdata.CArrowArrayStream) (*arrowStreamReader, 
 	return r, nil
 }
 
+// importArrowSchema takes ownership of schema. Arrow Go panics on a type that it cannot
+// build, such as a fixed-size list of size 0, which a dataset of another system can have.
+func importArrowSchema(schema *C.struct_ArrowSchema) (imported *arrow.Schema, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			imported, err = nil, merr.WrapErrStorageMsg("unsupported Arrow schema: %v", v)
+		}
+	}()
+	return cdata.ImportCArrowSchema((*cdata.CArrowSchema)(unsafe.Pointer(schema)))
+}
+
 func (r *arrowStreamReader) streamError(code C.int) error {
-	return merr.Wrapf(syscall.Errno(code), "Arrow stream: %s", C.GoString(C.streamError(r.stream)))
+	return streamErr(syscall.Errno(code), C.GoString(C.streamError(r.stream)))
+}
+
+// storageFailures are the names of errors of milvus-storage (ExtendStatusCode) that mean
+// the storage failed during a read. The first stands for all it counts as transient, such
+// as StorageTransientThrottling. The second is what it makes of a lost or refused
+// connection and of an HTTP 500, 502 or 504, which can pass as well. A read that is
+// answered with 403 or 404 has this name too: the next run finds the reason when it opens
+// the file.
+var storageFailures = []string{"StorageTransient", "AwsErrorNonRetryable"}
+
+// streamErr marks an error as transient when the storage failed during a read, so that
+// import V3 runs the task again. The Arrow C interface passes on only an errno and the
+// text of the error, so the text has to tell. When the outage lasts, the next run meets it
+// before it reads, where the class of the error is known.
+func streamErr(errno syscall.Errno, text string) error {
+	err := merr.Wrapf(errno, "Arrow stream: %s", text)
+	if slices.ContainsFunc(storageFailures, func(name string) bool { return strings.Contains(text, name) }) {
+		return merr.Mark(err, ErrLoonTransient)
+	}
+	return err
 }
 
 func (r *arrowStreamReader) releaseCurrent() {

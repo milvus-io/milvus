@@ -26,6 +26,8 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -260,6 +262,32 @@ func TestOption_GetCSVSep(t *testing.T) {
 		_, err = GetCSVSep(options)
 		assert.Error(t, err)
 	}
+}
+
+func TestOption_GetLanceVersion(t *testing.T) {
+	_, err := GetLanceVersion(Options{})
+	assert.ErrorIs(t, err, merr.ErrImportFailed)
+	_, err = GetLanceVersion(Options{{Key: LanceVersion, Value: ""}})
+	assert.ErrorIs(t, err, merr.ErrImportFailed)
+	for _, bad := range []string{"0", "abc", "-1", "1.5", "9223372036854775808"} {
+		_, err = GetLanceVersion(Options{{Key: LanceVersion, Value: bad}})
+		assert.ErrorIs(t, err, merr.ErrImportFailed, bad)
+	}
+	v, err := GetLanceVersion(Options{{Key: LanceVersion, Value: "3"}})
+	assert.NoError(t, err)
+	assert.Equal(t, uint64(3), v)
+}
+
+func TestValidateLanceImport(t *testing.T) {
+	schema := &schemapb.CollectionSchema{}
+	dataset := []*internalpb.ImportFile{{Paths: []string{"a.lance"}}}
+	options := Options{{Key: LanceVersion, Value: "3"}, {Key: StorageBucket, Value: "other-bucket"}}
+
+	assert.NoError(t, ValidateLanceImport(schema, dataset, options))
+	assert.ErrorContains(t, ValidateLanceImport(schema, append(dataset, dataset...), options), "exactly one Lance dataset")
+	assert.ErrorContains(t, ValidateLanceImport(schema, dataset, options[1:]), LanceVersion)
+	schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 101, Name: "clips"}}
+	assert.ErrorContains(t, ValidateLanceImport(schema, dataset, options), "does not support struct array fields")
 }
 
 func TestOption_GetCSVNullKey(t *testing.T) {

@@ -14,9 +14,10 @@ bucket without copying them into Milvus storage. Its source connection belongs
 to that import job. Segment, index, intermediate fragment, and result writes
 continue to use the cluster's configured storage.
 
-This covers JSON, JSONL, CSV, Parquet, and NumPy imports through both Import V2
-and V3. Snapshot, backup/binlog, and L0 imports keep their separate contracts.
-No protobuf changes or cluster storage configuration changes are required.
+Import V2 and V3 both support JSON, JSONL, CSV, Parquet and NumPy. Lance
+requires Import V3. Snapshot, backup/binlog and L0 imports keep their separate
+contracts. External sources use the existing storage options and leave the
+cluster's storage configuration unchanged.
 
 ## Motivation
 
@@ -53,7 +54,8 @@ It uses the existing S3-compatible client factory and static credentials.
 > Note: `storage.endpoint` is validated for host/port syntax only. Milvus does
 > not filter private, loopback, or cloud metadata addresses or perform DNS/SSRF
 > checks on caller-supplied endpoints. Operators in shared or untrusted
-> environments should restrict worker egress at the network/infrastructure layer.
+> environments should restrict the egress of the workers, and of the coordinator,
+> which opens the source of a Lance import, at the network/infrastructure layer.
 
 Example REST request body for the existing import endpoint:
 
@@ -85,6 +87,14 @@ region is supplied; omitted regions can require SDK bucket-location discovery.
 Readers issue only source reads. Destination writers keep their original
 chunk manager, storage config, and encryption context.
 
+A Lance dataset is read by milvus-storage instead of the source chunk manager,
+which needs more: the credentials must also be allowed to list the bucket, an AWS
+bucket outside `us-east-1` needs `storage.region` and the endpoint of that region,
+and `storage.useVirtualHost` must be `true` for an Aliyun OSS endpoint. The key may
+hold only characters that a URL path allows unescaped, with no empty, `.` or `..`
+segment and no `:` in the first segment. See
+[20261027-lance_import_design.md](20261027-lance_import_design.md).
+
 ## Design details: execution and recovery
 
 Snapshot import and external source storage remain orthogonal: snapshot/backup/L0
@@ -97,7 +107,8 @@ validated messages enter the Import WAL, the ACK callback records the job
 directly without mutating or re-validating durable source options.
 
 The job's options travel unchanged in preimport/import requests and V3 reshard
-plans. Each DataNode worker task entry point (`importv2.PreImportTask`,
+plans. Lance PreImport receives row ranges and skips source initialization.
+Each task that reads source objects (`importv2.PreImportTask`,
 `importv2.ImportTask`, `importv3.preImportTask`, and
 `importv3.reshardPlanExecutor`) resolves its source once via
 `NewSourceChunkManager(ctx, options, fallback) -> (sourceCM, err)`:
@@ -109,10 +120,14 @@ plans. Each DataNode worker task entry point (`importv2.PreImportTask`,
 
 `ReaderFactory`, `NewReader`, and `simpleRowCount` stay agnostic to `storage.*`
 options and simply read from the `sourceCM` passed to them, while destination
-writers continue to use the worker's cluster `ChunkManager`.
+writers continue to use the worker's cluster `ChunkManager`. For Lance, DataCoord
+passes the source options to milvus-storage during split and DataNode passes
+them again during Reshard.
 
-No coordinator writes a new state outside the existing broadcast/ACK path.
-All segment publication and import completion behavior remains in that path.
+No coordinator writes a new state outside the existing broadcast/ACK path, except
+that DataCoord splits a Lance dataset and records the parts, or why it failed, in
+the job. All segment publication and import completion behavior remains in that
+path.
 
 ## Compatibility, deprecation, and migration plan
 
