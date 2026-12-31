@@ -67,6 +67,19 @@ struct RowGroupBlock {
     }
 };
 
+inline constexpr size_t kGrowingReadWindow = 4;
+
+// Consume borrowed tables concurrently. On the caller, finish each file in
+// order before its window slot can be reused. False means no I/O was issued.
+bool
+TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t, const arrow::Table&)>& consume,
+    const std::function<void(size_t)>& finish = {});
+
 // Strategy interface for row group splitting
 class RowGroupSplitStrategy {
  public:

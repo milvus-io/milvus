@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
@@ -21,8 +22,10 @@
 #include <vector>
 
 #include <folly/CancellationToken.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <arrow/api.h>
+#include <arrow/util/future.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/memory.h>
 #include <parquet/arrow/writer.h>
@@ -30,7 +33,9 @@
 #include "common/OpContext.h"
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
+#include "storage/ThreadPool.h"
 
 namespace milvus::segcore {
 namespace {
@@ -45,12 +50,22 @@ struct ReadCounts {
     std::atomic<int> footer_reads{0};
     std::atomic<int> data_reads{0};
     std::atomic<bool> fail_reads{false};
+    std::function<void()> on_open;
     std::atomic<bool> fail_opens{false};
     std::function<void()> on_data_read;
 };
 
 class CountedInput : public arrow::io::RandomAccessFile {
  public:
+    // Exercise the loader's workers independently of Arrow's I/O pool size.
+    arrow::Future<std::shared_ptr<arrow::Buffer>>
+    ReadAsync(const arrow::io::IOContext&,
+              int64_t position,
+              int64_t nbytes) override {
+        return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(
+            ReadAt(position, nbytes));
+    }
+
     CountedInput(std::shared_ptr<arrow::Buffer> data,
                  std::shared_ptr<ReadCounts> counts)
         : input_(std::move(data)), counts_(std::move(counts)) {
@@ -155,6 +170,9 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
     using arrow::fs::SubTreeFileSystem::OpenInputFile;
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
     OpenInputFile(const std::string& path) override {
+        if (counts->on_open) {
+            counts->on_open();
+        }
         if (counts->fail_opens || keys_.find(path) == keys_.end()) {
             return arrow::Status::IOError("missing file: ", path);
         }
@@ -175,10 +193,11 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
 const std::string kKey = "footer-reuse.parquet";
 
 arrow::Result<std::shared_ptr<arrow::Buffer>>
-MakePackedFile(int32_t base = 0) {
+MakePackedFile(int32_t base = 0, int group_count = 3) {
     RowGroupMetadataVector groups;
-    for (int i = 0; i < 3; ++i) {
-        groups.Add(RowGroupMetadata(8, 2, 2 * i));
+    const int rows = 6 / group_count;
+    for (int i = 0; i < group_count; ++i) {
+        groups.Add(RowGroupMetadata(sizeof(int32_t) * rows, rows, rows * i));
     }
     GroupFieldIDList fields(std::vector<std::vector<int>>{{100}});
     auto kv = arrow::key_value_metadata(
@@ -204,7 +223,7 @@ MakePackedFile(int32_t base = 0) {
         *table,
         arrow::default_memory_pool(),
         output,
-        2,
+        rows,
         props.build(),
         parquet::ArrowWriterProperties::Builder().store_schema()->build()));
     return output->Finish();
@@ -241,6 +260,169 @@ class MemoryPlannerFooterReuseTest : public ::testing::Test {
     std::shared_ptr<PreparedParquetFile> prepared_;
     int footer_reads_ = 0;
 };
+
+TEST_F(MemoryPlannerFooterReuseTest,
+       GrowingSubmissionFailureBeforeAndAfterEnqueue) {
+    using namespace std::chrono_literals;
+    const auto priority = proto::common::LoadPriority::HIGH;
+    const std::vector<std::string> keys = {"first", "second"};
+    auto fs = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    PreparedParquetFiles files;
+    for (const auto& key : keys) {
+        auto file =
+            PreparedParquetFile::Open(fs, key, storage::GetReaderProperties());
+        ASSERT_TRUE(file.ok()) << file.status();
+        files.push_back(std::move(file).ValueOrDie());
+    }
+
+    auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
+    const auto capacity = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
+    budget.SetCapacityBytes(48);
+    std::atomic<int> converted{0};
+    auto load = [&](ThreadPool::SubmitPhase reject) {
+        ThreadPool::SubmitHook hook = [&](ThreadPool::SubmitPhase phase) {
+            if (phase == reject) {
+                if (phase == ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    // A second admission cannot succeed until the competing load exits.
+                    budget.SetCapacityBytes(24);
+                }
+                throw std::bad_alloc();
+            }
+        };
+        ThreadPool::SetSubmitHookForTest(&hook);
+        auto clear =
+            folly::makeGuard([] { ThreadPool::SetSubmitHookForTest(nullptr); });
+        return TryReadGrowingRowGroups(
+            keys, files, priority, nullptr, [&](size_t, const arrow::Table&) {
+                ++converted;
+            });
+    };
+
+    budget.Acquire(24);
+    auto rejected = std::async(
+        std::launch::async, load, ThreadPool::SubmitPhase::kBeforeEnqueue);
+    const auto status = rejected.wait_for(5s);
+    budget.Release(24);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_THROW(rejected.get(), std::future_error);
+    EXPECT_EQ(converted, 0);
+    EXPECT_EQ(fs->counts->data_reads, 0);
+
+    EXPECT_TRUE(load(ThreadPool::SubmitPhase::kAfterEnqueue));
+    EXPECT_EQ(converted, keys.size());
+    EXPECT_EQ(fs->counts->handles, 0);
+    ASSERT_TRUE(budget.TryAcquire(24));
+    budget.Release(24);
+}
+
+TEST_F(MemoryPlannerFooterReuseTest, GrowingReadsSmallFilesConcurrently) {
+    using namespace std::chrono_literals;
+    const auto priority = proto::common::LoadPriority::HIGH;
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    auto fs = std::make_shared<CountedFileSystem>(
+        MakePackedFile(0, 1).ValueOrDie(), keys);
+    PreparedParquetFiles files;
+    for (const auto& key : keys) {
+        auto file =
+            PreparedParquetFile::Open(fs, key, storage::GetReaderProperties());
+        ASSERT_TRUE(file.ok()) << file.status();
+        files.push_back(std::move(file).ValueOrDie());
+    }
+    const auto footer_reads = fs->counts->footer_reads.load();
+    std::promise<void> second;
+    auto ready = second.get_future();
+    std::atomic<int> started{0};
+    std::vector<int> seen(files.size());
+    fs->counts->on_data_read = [&] {
+        const int n = ++started;
+        if (n == 1) {
+            EXPECT_EQ(ready.wait_for(5s), std::future_status::ready);
+        } else if (n == 2) {
+            second.set_value();
+        }
+    };
+    auto consume = [&](size_t index, const arrow::Table& table) {
+        EXPECT_EQ(table.num_rows(), 6);
+        ++seen[index];
+    };
+    size_t next = 0;
+    auto finish = [&](size_t index) {
+        EXPECT_EQ(index, next++);
+        EXPECT_EQ(seen[index], 1);
+    };
+    ASSERT_TRUE(TryReadGrowingRowGroups(
+        keys, files, priority, nullptr, consume, finish));
+    EXPECT_EQ(next, files.size());
+    fs->counts->on_data_read = {};
+    EXPECT_EQ(seen, std::vector<int>(keys.size(), 1));
+    EXPECT_EQ(fs->counts->footer_reads, footer_reads);
+    EXPECT_EQ(fs->counts->handles, 0);
+
+    folly::CancellationSource reopen;
+    OpContext opening(reopen.getToken());
+    const auto before = fs->counts->data_reads.load();
+    fs->counts->on_open = [&](auto&&...) { reopen.requestCancellation(); };
+    try {
+        TryReadGrowingRowGroups(keys, files, priority, &opening, consume);
+        FAIL() << "expected cancellation during reader creation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    fs->counts->on_open = {};
+    EXPECT_EQ(fs->counts->data_reads, before);
+    EXPECT_EQ(fs->counts->handles, 0);
+
+    auto unexpected = [](size_t, const arrow::Table&) {
+        FAIL() << "unexpected row group";
+    };
+    EXPECT_FALSE(TryReadGrowingRowGroups(
+        {kKey, kKey}, {prepared_, prepared_}, priority, nullptr, unexpected));
+    EXPECT_EQ(fs_->counts->data_reads, 0);
+    auto& budget = storage::TransientMemoryBudget::GetLoadTransientBudget();
+    const auto capacity = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(capacity); });
+    budget.SetCapacityBytes(24);
+    // Another load keeps half the budget. Once the first file reopens,
+    // shrinking the budget leaves no room for a second file even on failure.
+    budget.SetCapacityBytes(48);
+    budget.Acquire(24);
+    const auto before_failure = fs->counts->opens.load();
+    fs->counts->on_open = [&] { budget.SetCapacityBytes(24); };
+    fs->counts->fail_reads = true;
+    auto read = std::async(std::launch::async, [&] {
+        return TryReadGrowingRowGroups(
+            keys, files, priority, nullptr, unexpected);
+    });
+    const auto status = read.wait_for(5s);
+    budget.Release(24);
+    EXPECT_EQ(status, std::future_status::ready);
+    try {
+        read.get();
+        FAIL() << "expected read failure";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
+    }
+    fs->counts->on_open = {};
+    EXPECT_EQ(fs->counts->opens, before_failure + 1);
+    fs->counts->fail_reads = false;
+
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    auto stop = [&](size_t, const arrow::Table&) {
+        cancel.requestCancellation();
+    };
+    try {
+        TryReadGrowingRowGroups(keys, files, priority, &ctx, stop);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(fs->counts->handles, 0);
+    EXPECT_TRUE(
+        TryReadGrowingRowGroups(keys, files, priority, nullptr, consume));
+}
 
 TEST_F(MemoryPlannerFooterReuseTest,
        FactorySharesFooterAcrossConcurrentBatches) {
