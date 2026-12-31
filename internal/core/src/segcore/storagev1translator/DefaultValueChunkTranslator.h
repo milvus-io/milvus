@@ -44,8 +44,6 @@ class DefaultValueChunkTranslator
         bool use_mmap,
         bool mmap_populate,
         const std::string& warmup_policy = "",
-        MmapChunkWritebackMode writeback_mode =
-            MmapChunkWritebackMode::Disabled,
         std::shared_ptr<const IStructElementOffsets> struct_offsets = nullptr,
         bool eager_build = true);
     ~DefaultValueChunkTranslator() override;
@@ -121,7 +119,6 @@ class DefaultValueChunkTranslator
     std::string key_;
     bool use_mmap_;
     bool mmap_populate_;
-    MmapChunkWritebackMode writeback_mode_;
     std::string mmap_dir_path_;
     CTMeta meta_;
     milvus::FieldMeta field_meta_;

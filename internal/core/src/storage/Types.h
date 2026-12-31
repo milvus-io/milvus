@@ -219,11 +219,6 @@ struct MmapConfig {
     }
 
     [[nodiscard]] bool
-    GetMmapWriteback() const {
-        return mmap_writeback;
-    }
-
-    [[nodiscard]] bool
     GetJsonStatsEnableMmap() const {
         return json_stats_enable_mmap;
     }

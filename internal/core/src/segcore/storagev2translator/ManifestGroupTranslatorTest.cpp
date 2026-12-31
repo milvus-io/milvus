@@ -243,8 +243,7 @@ class ManifestGroupTranslatorTest : public ::testing::TestWithParam<bool> {
             /*cache_key_suffix=*/"",
             /*fallback_bytes_per_row=*/0,
             /*shard=*/"",
-            /*column_size_estimate=*/std::nullopt,
-            MmapChunkWritebackMode::Disabled);
+            /*column_size_estimate=*/std::nullopt);
     }
 
     SchemaPtr schema_;
@@ -1363,7 +1362,6 @@ TEST_P(ManifestGroupTranslatorTest,
                 mode == 2 ? 10 : 0,
                 "",
                 std::nullopt,
-                MmapChunkWritebackMode::Disabled,
                 {},
                 schema->GetOrdinaryStructProjections(selected));
             auto* meta = static_cast<GroupCTMeta*>(translator.meta());
@@ -1401,7 +1399,6 @@ TEST_P(ManifestGroupTranslatorTest,
             0,
             "",
             std::nullopt,
-            MmapChunkWritebackMode::Disabled,
             std::unordered_map<std::string, FieldId>{},
             std::move(projections));
     };

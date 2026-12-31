@@ -59,7 +59,6 @@ MakeDefaultValueChunkTranslatorForTest(
         use_mmap,
         mmap_populate,
         /*warmup_policy=*/"",
-        MmapChunkWritebackMode::Disabled,
         std::move(struct_offsets));
 }
 
@@ -1490,7 +1489,6 @@ TEST_P(DefaultValueChunkTranslatorTest,
                                               use_mmap,
                                               true,
                                               "",
-                                              MmapChunkWritebackMode::Disabled,
                                               nullptr,
                                               /*eager_build=*/true);
     });
@@ -1501,7 +1499,6 @@ TEST_P(DefaultValueChunkTranslatorTest,
                                              use_mmap,
                                              true,
                                              "",
-                                             MmapChunkWritebackMode::Disabled,
                                              nullptr,
                                              /*eager_build=*/false);
     expect_data_format_broken([&] { deferred_bad.get_cells(nullptr, {0}); });
@@ -1523,7 +1520,6 @@ TEST_P(DefaultValueChunkTranslatorTest,
                                             use_mmap,
                                             true,
                                             "",
-                                            MmapChunkWritebackMode::Disabled,
                                             nullptr,
                                             /*eager_build=*/false);
     auto cells = deferred_ok.get_cells(nullptr, {0});

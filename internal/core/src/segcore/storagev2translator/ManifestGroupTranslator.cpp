@@ -97,7 +97,6 @@ ManifestGroupTranslator::ManifestGroupTranslator(
     int64_t fallback_bytes_per_row,
     std::string shard,
     std::optional<ColumnSizeEstimateResult> column_size_estimate,
-    MmapChunkWritebackMode writeback_mode,
     std::unordered_map<std::string, FieldId> physical_column_to_field_id,
     OrdinaryStructProjections struct_projections)
     : segment_id_(segment_id),
@@ -153,7 +152,6 @@ ManifestGroupTranslator::ManifestGroupTranslator(
                                        return field.second.get_data_type() ==
                                               DataType::ARRAY;
                                    })),
-      writeback_mode_(writeback_mode),
       load_priority_(load_priority) {
     std::unordered_set<FieldId> projected_ids;
     for (const auto& [parent, projection] : struct_projections_) {
@@ -842,8 +840,7 @@ ManifestGroupTranslator::load_group_chunk(
                                     array_vecs,
                                     mmap_populate_,
                                     filepath.string(),
-                                    priority,
-                                    writeback_mode_);
+                                    priority);
     }
 
     return std::make_unique<milvus::GroupChunk>(std::move(chunks));
