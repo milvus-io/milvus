@@ -5724,3 +5724,31 @@ func TestSnapshotMeta_HasActivePins_ReconcilesAmbiguousWrites(t *testing.T) {
 	require.False(t, sm.IsPinActive(pinID))
 	require.Empty(t, sm.pinSyncRequired)
 }
+
+func TestSnapshotMeta_PendingGCProtection(t *testing.T) {
+	sm := CreateTestSnapshotMetaLoaded(t)
+	assert.False(t, sm.IsOrphanGCBlocked())
+	sm.SetSnapshotPending(100)
+	assert.True(t, sm.IsOrphanGCBlocked())
+	for _, collection := range []int64{100, -1} {
+		assert.True(t, sm.IsSegmentGCBlocked(collection, 1000))
+		assert.True(t, sm.IsBuildIDGCBlocked(collection, 5000))
+		_, admitted := sm.TryGuardIndexGC(collection)
+		assert.False(t, admitted)
+	}
+	assert.False(t, sm.IsSegmentGCBlocked(200, 2000))
+	assert.False(t, sm.IsBuildIDGCBlocked(200, 6000))
+	sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 1, CollectionId: 100}, []int64{1000}, []int64{5000})
+	sm.ClearSnapshotPending(100)
+	assert.False(t, sm.IsOrphanGCBlocked())
+	assert.True(t, sm.IsSegmentGCBlocked(100, 1000))
+	assert.True(t, sm.IsBuildIDGCBlocked(100, 5000))
+	assert.False(t, sm.IsSegmentGCBlocked(-1, 2000))
+	assert.False(t, sm.IsBuildIDGCBlocked(-1, 6000))
+
+	// Unloaded RefIndex collections also block orphan GC globally.
+	sm.SegmentProtectionMu.Lock()
+	sm.gcBlockedCollections.Insert(300)
+	sm.SegmentProtectionMu.Unlock()
+	assert.True(t, sm.IsOrphanGCBlocked())
+}
