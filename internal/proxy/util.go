@@ -120,6 +120,17 @@ func validateRunAnalyzer(req *milvuspb.RunAnalyzerRequest) error {
 	return nil
 }
 
+func validateInlineAnalyzerParams(analyzerParams string) error {
+	if analyzerParams == "" {
+		return nil
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(analyzerParams), &params); err != nil || params == nil {
+		return merr.WrapErrParameterInvalidMsg("analyzer_params must be a valid JSON object: %s", analyzerParams)
+	}
+	return nil
+}
+
 func validateCollectionNameOrAlias(entity, entityType string) error {
 	if entity == "" {
 		return merr.WrapErrParameterInvalidMsg("collection %s should not be empty", entityType)
