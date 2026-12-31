@@ -171,6 +171,9 @@ func GetTimeoutTs(options Options) (uint64, error) {
 		if err != nil {
 			return 0, merr.Wrap(err, "parse timeout failed")
 		}
+		if dur <= 0 {
+			return 0, merr.WrapErrParameterInvalidMsg("import timeout must be positive, got %q", timeoutStr)
+		}
 		curTs := tsoutil.ComposeTSByTime(time.Now())
 		timeoutTs = tsoutil.AddPhysicalDurationOnTs(curTs, dur)
 	}
