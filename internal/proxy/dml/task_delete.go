@@ -162,7 +162,7 @@ func repackDeleteMsgByHash(
 	namespace *string,
 	schema *schemapb.CollectionSchema,
 ) (map[uint32][]*msgstream.DeleteMsg, int64, error) {
-	maxSize := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
+	maxSize, reserved := channelmgr.GetDMLMessageSizeLimit(channelmgr.GetActiveWALName())
 	var hashValues []uint32
 	// Delete tombstones are PK+timestamp based. Namespace can narrow routing,
 	// but it is not part of the tombstone identity; PKs must stay unique across
@@ -226,7 +226,12 @@ func repackDeleteMsgByHash(
 		}
 		curMsg := msgs[len(msgs)-1]
 		size, id := typeutil.GetId(primaryKeys, index)
-		if lastMessageSize[key]+16+size > maxSize {
+		// Include the timestamp and protobuf overhead for each primary key.
+		rowSize := size + 16
+		if reserved && rowSize > maxSize {
+			return nil, 0, merr.WrapErrParameterTooLarge("single delete primary key exceeds the Pulsar message budget")
+		}
+		if lastMessageSize[key]+rowSize > maxSize {
 			curMsg = createMessage(key, vchannel)
 			result[key] = append(result[key], curMsg)
 		}
@@ -234,7 +239,7 @@ func repackDeleteMsgByHash(
 		curMsg.Timestamps = append(curMsg.Timestamps, ts)
 
 		typeutil.AppendID(curMsg.PrimaryKeys, id)
-		lastMessageSize[key] += 16 + size
+		lastMessageSize[key] += rowSize
 		curMsg.NumRows++
 		numRows++
 	}

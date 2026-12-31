@@ -37,6 +37,36 @@ func GetActiveWALName() message.WALName {
 	return streamingutil.MustSelectWALName()
 }
 
+// GetDMLMessageSizeLimit returns the packing threshold and whether it includes
+// a reserve for metadata and compression expansion on Pulsar.
+func GetDMLMessageSizeLimit(walName message.WALName) (int, bool) {
+	const (
+		minPayload = 16 << 10
+		minReserve = 8 << 10
+	)
+	cfg := &paramtable.Get().PulsarCfg
+	limit := cfg.MaxMessageSize.GetAsInt()
+	if walName != message.WALNamePulsar || limit <= minPayload {
+		return limit, false
+	}
+	codec := cfg.ProducerCompressionType.GetValue()
+	if codec == "none" {
+		return limit, false
+	}
+	reserve := cfg.MessageReserveSize.GetAsInt()
+	if reserve < minReserve || reserve > limit-minPayload {
+		reserve = paramtable.DefaultPulsarMessageReserveSize
+	}
+	// Use the expansion from ZSTD_COMPRESSBOUND or LZ4 CompressBlockBound.
+	// Unknown codecs fall back to ZSTD in the Pulsar producer.
+	expansion := limit/256 + max(0, (128<<10)-limit)/2048
+	if codec == "lz4" {
+		expansion = limit/255 + 16
+	}
+	reserve = max(reserve, minReserve+expansion)
+	return max(minPayload, limit-reserve), true
+}
+
 func getMaxSingleRowSize(walName message.WALName) (int, bool) {
 	switch walName {
 	case message.WALNamePulsar:
@@ -65,9 +95,9 @@ func GenInsertMsgsByPartition(ctx context.Context,
 	insertMsg *msgstream.InsertMsg,
 	walName message.WALName,
 ) ([]msgstream.TsMsg, error) {
-	// Keep the existing cross-WAL packing threshold separate from the
-	// backend-specific hard limit for a row that cannot be split further.
-	splitThreshold := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
+	// Field estimates can exceed the encoded size. Keep the backend's single-row
+	// limit here and check the reduced Pulsar budget on the packed estimate.
+	splitThreshold, _ := GetDMLMessageSizeLimit(walName)
 	singleRowLimit, hasSingleRowLimit := getMaxSingleRowSize(walName)
 
 	// create empty insert message

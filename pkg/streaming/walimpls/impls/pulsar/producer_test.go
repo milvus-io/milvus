@@ -84,6 +84,38 @@ func TestNewWALProducerCreatesExclusiveProducer(t *testing.T) {
 	assert.Empty(t, c.events)
 }
 
+func TestNewWALProducerCompression(t *testing.T) {
+	for _, tc := range []struct {
+		codec     string
+		level     string
+		wantType  pulsar.CompressionType
+		wantLevel pulsar.CompressionLevel
+	}{
+		{"none", "better", pulsar.NoCompression, pulsar.Default},
+		{"lz4", "faster", pulsar.LZ4, pulsar.Default},
+		{"zstd", "faster", pulsar.ZSTD, pulsar.Faster},
+		{"zstd", "default", pulsar.ZSTD, pulsar.Default},
+		{"zstd", "better", pulsar.ZSTD, pulsar.Better},
+		{"invalid", "better", pulsar.ZSTD, pulsar.Better},
+		{"zstd", "invalid", pulsar.ZSTD, pulsar.Default},
+	} {
+		t.Run(tc.codec+"/"+tc.level, func(t *testing.T) {
+			cfg := &paramtable.Get().PulsarCfg
+			defer cfg.ProducerCompressionType.SwapTempValue(cfg.ProducerCompressionType.SwapTempValue(tc.codec))
+			defer cfg.ProducerCompressionLevel.SwapTempValue(cfg.ProducerCompressionLevel.SwapTempValue(tc.level))
+			c := &fakeProducerClient{failures: 1}
+			p, err := newWALProducer(t.Context(), c.factory(), testProducerTopic, mlog.With())
+			require.NoError(t, err)
+			t.Cleanup(p.Close)
+			require.Len(t, c.options, 2)
+			for _, opts := range c.options {
+				assert.Equal(t, tc.wantType, opts.CompressionType)
+				assert.Equal(t, tc.wantLevel, opts.CompressionLevel)
+			}
+		})
+	}
+}
+
 func TestNewWALProducerUsesConfiguredAccessMode(t *testing.T) {
 	defer paramtable.Get().PulsarCfg.ProducerAccessMode.SwapTempValue(paramtable.Get().PulsarCfg.ProducerAccessMode.SwapTempValue("shared"))
 	c := &fakeProducerClient{}
