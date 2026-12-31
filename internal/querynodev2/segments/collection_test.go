@@ -605,11 +605,44 @@ func (s *CollectionManagerSuite) TestPutOrRef_EqualIndexMetaAdvancesVersion() {
 	s.Require().NoError(s.cm.PutOrRef(1, coll.Schema(), meta, &querypb.LoadMetaInfo{IndexInfoVersion: 20}))
 	defer s.cm.Unref(1, 1)
 
-	// An older, different list must not replace an identical but newer publication.
-	s.Require().NoError(s.cm.PutOrRef(1, coll.Schema(), &segcorepb.CollectionIndexMeta{}, &querypb.LoadMetaInfo{IndexInfoVersion: 10}))
-	defer s.cm.Unref(1, 1)
+	// Neither an older version nor a legacy load can replace the published list.
+	for _, version := range []int64{10, 0} {
+		s.Require().NoError(s.cm.PutOrRef(1, coll.Schema(), &segcorepb.CollectionIndexMeta{}, &querypb.LoadMetaInfo{IndexInfoVersion: version}))
+		s.cm.Unref(1, 1)
+		s.Equal(int64(20), coll.indexInfoVersion)
+		s.True(proto.Equal(meta, coll.GetCCollection().IndexMeta()))
+	}
+}
+
+func (s *CollectionManagerSuite) TestPutOrRef_ConcurrentIndexPublication() {
+	coll := s.cm.Get(1)
+	meta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	s.Require().NotEmpty(meta.GetIndexMetas())
+	before := coll.refCount.Load()
+
+	// Hold both operations at the native lock until they have their leases.
+	// The legacy list is either identical before publication or stale after it.
+	updated := make(chan error, 1)
+	loaded := make(chan error, 1)
+	coll.mu.Lock()
+	go func() {
+		updated <- s.cm.UpdateIndexMeta(context.Background(), coll.ID(), nil, 20)
+	}()
+	go func() {
+		loaded <- s.cm.PutOrRef(coll.ID(), coll.Schema(), meta, &querypb.LoadMetaInfo{})
+	}()
+	s.Eventually(func() bool {
+		return coll.refCount.Load() == before+2
+	}, 5*time.Second, time.Millisecond)
+	coll.mu.Unlock()
+
+	s.NoError(<-updated)
+	s.Require().NoError(<-loaded)
+	s.Equal(before+1, coll.refCount.Load())
+	s.cm.Unref(coll.ID(), 1)
+	s.Equal(before, coll.refCount.Load())
 	s.Equal(int64(20), coll.indexInfoVersion)
-	s.True(proto.Equal(meta, coll.GetCCollection().IndexMeta()))
+	s.Empty(coll.GetCCollection().IndexMeta().GetIndexMetas())
 }
 
 func (s *CollectionManagerSuite) TestPutOrRef_ReleasedCollectionDoesNotGainRef() {
@@ -823,6 +856,22 @@ func (s *CollectionManagerSuite) TestSchemaUpdateWaitsForTransitionReader() {
 			})
 		})
 		s.cm.Unref(coll.ID(), 1)
+	})
+
+	s.Run("PutOrRefWithUnchangedIndex", func() {
+		coll := s.cm.Get(1)
+		meta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+		s.Require().NoError(coll.updateIndexMeta(meta, 20))
+		schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
+		schema.Version++
+
+		s.assertNativeSchemaUpdateWaitsForTransitionReader(coll, func() error {
+			return s.cm.PutOrRef(coll.ID(), schema, meta, &querypb.LoadMetaInfo{IndexInfoVersion: 20})
+		})
+		defer s.cm.Unref(coll.ID(), 1)
+		s.Equal(uint64(schema.Version), coll.SchemaVersion())
+		s.Equal(int64(20), coll.indexInfoVersion)
+		s.True(proto.Equal(meta, coll.GetCCollection().IndexMeta()))
 	})
 }
 
