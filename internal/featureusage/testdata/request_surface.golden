@@ -1076,6 +1076,7 @@ field	milvus.proto.plan.NullExpr.column_info
 field	milvus.proto.plan.NullExpr.op
 field	milvus.proto.plan.OrderByField.ascending
 field	milvus.proto.plan.OrderByField.field_id
+field	milvus.proto.plan.OrderByField.json_path
 field	milvus.proto.plan.OrderByField.nulls_first
 field	milvus.proto.plan.PercentileScan.buckets
 field	milvus.proto.plan.PercentileScan.targets
