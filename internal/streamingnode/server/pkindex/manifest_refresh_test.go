@@ -60,7 +60,7 @@ func listSSTFiles(t *testing.T, dir string) []string {
 	return names
 }
 
-// buildAndUploadCompactedSST writes a real SST containing the given (pk -> segID)
+// buildAndUploadCompactedSST writes a real SST containing the given (pk -> partitionID)
 // entries directly to the fake object store under basePath and returns its sst.Info.
 func buildAndUploadCompactedSST(t *testing.T, store pkroot.Store, basePath string, id sst.ID, entries []struct {
 	pk  int64
@@ -72,7 +72,7 @@ func buildAndUploadCompactedSST(t *testing.T, store pkroot.Store, basePath strin
 	w, err := sst.NewWriter(dir, id)
 	require.NoError(t, err)
 	for _, e := range entries {
-		require.NoError(t, w.Add(codec.EncodeInt64PK(e.pk), codec.EncodePKEntry(codec.PKEntry{SegmentID: e.seg})))
+		require.NoError(t, w.Add(codec.EncodeInt64PK(e.pk), codec.EncodePKEntry(codec.PKEntry{PartitionID: e.seg})))
 	}
 	info, err := w.Close()
 	require.NoError(t, err)
@@ -130,10 +130,10 @@ func TestSSTStoreRemovesObsoleteLocalFilesOnCompaction(t *testing.T) {
 	assert.GreaterOrEqual(t, testutil.ToFloat64(removedCounter), beforeRemoved+2)
 
 	// All PKs remain readable from the newly installed compacted SST.
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
-	assert.EqualValues(t, 10, segmentOf(t, idx, 2))
-	assert.EqualValues(t, 20, segmentOf(t, idx, 3))
-	assert.EqualValues(t, 20, segmentOf(t, idx, 4))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 2))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 3))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 4))
 }
 
 func TestSSTStorePreservesInFlightPendingHandoverLinks(t *testing.T) {
@@ -267,7 +267,7 @@ func TestSSTStoreCleansOrphanDownloadsOnFailure(t *testing.T) {
 	// 910.sst downloaded before 911 failed must be cleaned up, while v1 remains intact.
 	assert.Equal(t, []string{v1File}, listSSTFiles(t, idx.sstStore.dir))
 	assert.EqualValues(t, 1, idx.sstStore.version())
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 }
 
 func TestSSTStoreConcurrentMultiGetAndCompactionInstall(t *testing.T) {
@@ -374,8 +374,8 @@ func TestManifestRefreshQuietVChannelInstallsCompactedAndDeletesOldSSTs(t *testi
 	assert.EqualValues(t, 3, idx.sstStore.version())
 	assert.Equal(t, []string{"950.sst"}, listSSTFiles(t, idx.sstStore.dir))
 	assert.Equal(t, 1, idx.eng.Stats().CommittedTables)
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
-	assert.EqualValues(t, 20, segmentOf(t, idx, 4))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 4))
 
 	env.client.mu.Lock()
 	cachedCalls := len(env.client.cachedLookups)
@@ -396,7 +396,7 @@ func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
 
 	// Apply TruncateCollection Reset at tt=10 without handing over yet.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 10))
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 
 	// Remote compaction advances manifest to version 2, still with CheckpointTimeTick=1 < resetTT(10).
 	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 960, []struct {
@@ -416,7 +416,7 @@ func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
 	ch.refreshManifests(ctx)
 
 	// Truncated key must NOT be resurrected and SST dir must stay empty.
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
 	assert.EqualValues(t, 1, idx.sstStore.version())
 
@@ -428,7 +428,7 @@ func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
 		CheckpointTimeTick: 1,
 		SSTs:               []sst.Info{compactedInfo},
 	}, nil, installGuard{resetTT: &idx.resetTT}))
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
 }
 
@@ -594,7 +594,7 @@ func TestManifestRefreshDriverTimerAndDisabledInterval(t *testing.T) {
 			return idx.sstStore.version() == 2 &&
 				slices.Equal(listSSTFiles(t, idx.sstStore.dir), []string{"990.sst"})
 		}, 5*time.Second, 10*time.Millisecond)
-		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 	})
 }
 
@@ -853,7 +853,7 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		assert.Equal(t, []string{"910.sst", "911.sst"}, listSSTFiles(t, idx.sstStore.dir))
 	})
 
-	t.Run("resolveLocal removes target file left behind when DownloadFile fails after rename", func(t *testing.T) {
+	t.Run("resolveAllLocal removes target file left behind when DownloadFile fails after rename", func(t *testing.T) {
 		env := newTestEnv(t, syncScheduler{})
 		ch := env.channel(0)
 		idx := env.add(ch, "v0")
@@ -867,7 +867,7 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		flaky := &failNthDownloadStore{Store: env.store, failKey: key1, failOnce: true, writeBeforeFail: true}
 		idx.sstStore.remote = flaky
 
-		_, _, err := idx.sstStore.resolveLocal(ctx, basePath, sst1, nil, nil)
+		_, _, err := idx.sstStore.resolveAllLocal(ctx, basePath, []sst.Info{sst1}, nil, nil, 0)
 		require.Error(t, err)
 		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "unsynced file left by failed DownloadFile must be removed")
 	})
@@ -1234,10 +1234,10 @@ func TestInstallCommittedErrorHonorsKeepDownloadsOnError(t *testing.T) {
 		key2 := pkroot.SSTKey(basePath, 981)
 
 		// Seed a previously retained download (979.sst) from an earlier superseded version.
-		stalePath, _, err := idx.sstStore.resolveLocal(ctx, basePath, stale, nil, nil)
+		staleTables, _, err := idx.sstStore.resolveAllLocal(ctx, basePath, []sst.Info{stale}, nil, nil, 0)
 		require.NoError(t, err)
 		idx.sstStore.mu.Lock()
-		idx.sstStore.retainedDownloads = map[sst.ID]string{stale.ID: stalePath}
+		idx.sstStore.retainedDownloads = map[sst.ID]string{stale.ID: staleTables[0].Path}
 		idx.sstStore.mu.Unlock()
 
 		counter := &failNthDownloadStore{Store: env.store}
@@ -2306,7 +2306,7 @@ func TestManifestRefreshAbortsBeforeInstallCommittedOnCancel(t *testing.T) {
 		assert.True(t, stopPass, "preempted refresh right before InstallCommitted must stop the pass")
 		assert.EqualValues(t, 1, idx.sstStore.version(), "InstallCommitted must not run after cancelRefresh")
 		assert.Equal(t, v1Files, listSSTFiles(t, idx.sstStore.dir), "newly downloaded orphan SSTs must be removed while v1 SSTs remain intact")
-		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 		assert.Equal(t, beforeErr, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError)),
 			"cancelRefresh preemption must not increment error metric")
 		assert.Equal(t, beforeUpdated, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated)))
@@ -2375,7 +2375,7 @@ func TestManifestRefreshAbortsBeforeInstallCommittedOnCancel(t *testing.T) {
 		assert.Zero(t, downloadCalls.Load(), "remote DownloadFile must not be called")
 		expectedFiles := append(slices.Clone(v1Files), "1052.sst")
 		assert.ElementsMatch(t, expectedFiles, listSSTFiles(t, idx.sstStore.dir), "existing local SSTs must remain untouched")
-		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 		assert.Equal(t, beforeErr, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError)))
 		assert.Equal(t, beforeUpdated, testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated)))
 		assert.Empty(t, env.fatalList())
@@ -2430,6 +2430,6 @@ func TestManifestRefreshAbortsBeforeInstallCommittedOnCancel(t *testing.T) {
 		assert.EqualValues(t, 1, idx.sstStore.version(), "InstallCommitted must not run when ctx is already canceled")
 		expectedFiles := append(slices.Clone(v1Files), "1053.sst")
 		assert.ElementsMatch(t, expectedFiles, listSSTFiles(t, idx.sstStore.dir), "existing local SSTs and installedPaths must remain untouched")
-		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 	})
 }

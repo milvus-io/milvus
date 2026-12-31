@@ -404,9 +404,10 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 	}
 	info.TextStatsLogs, info.JsonKeyStats, err = packed.ReadManifestStatsPlaceholders(ctx, info.ManifestPath, cfg)
 	// V3 readers resolve the old revision's columns and deltas from its manifest.
-	// Copy restores delete counts and bytes from the files it actually copied.
+	// Copy restores delta counts and bytes from the files it actually copied.
 	if stats != nil {
-		stats.DeleteNumRows, stats.DeltaBinlogCount, stats.DeltaBinlogSize = 0, 0, 0
+		stats.DeleteNumRows, stats.UpdateNumRows = 0, 0
+		stats.DeltaBinlogCount, stats.DeltaBinlogSize = 0, 0
 		stats.DeltaTimestampFrom, stats.DeltaTimestampTo = 0, 0
 	}
 	info.Binlogs = nil

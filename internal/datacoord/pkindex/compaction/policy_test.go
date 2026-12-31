@@ -139,7 +139,7 @@ func TestConfigNormalized(t *testing.T) {
 	}.normalized()
 	require.Equal(t, Config{
 		L0Trigger: 2, MinMergeRuns: 2, MaxInputTables: 2, SizeRatio: 1, SpaceAmpRatio: 1,
-		MaxInputBytes: math.MaxInt64, TargetFileSize: 128 << 20, MaxConcurrent: 1,
+		MaxInputBytes: math.MaxInt64, TargetFileSize: 32 << 20, MaxConcurrent: 1,
 		TaskSlot: 1,
 	}, n)
 	// a valid config is unchanged

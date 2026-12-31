@@ -1107,12 +1107,12 @@ func TestStagedRecordSizeChargesTheRecordNotTheMessage(t *testing.T) {
 	require.NotNil(t, insert)
 
 	record := &stagedRecord{idempotency: keys, insert: insert}
-	assert.Less(t, stagedRecordSize(msg, record), uint64(msg.EstimateSize()))
+	assert.Less(t, stagedRecordSize(msg, record, 0), uint64(msg.EstimateSize()))
 
 	// A record with no idempotency halves has nothing of its own to charge, so
 	// it falls back to the message size.
 	keylessMsg := newTestDeleteMessage(t, vchannel, 101, 10, 1)
-	assert.Equal(t, uint64(keylessMsg.EstimateSize()), stagedRecordSize(keylessMsg, &stagedRecord{}))
+	assert.Equal(t, uint64(keylessMsg.EstimateSize()), stagedRecordSize(keylessMsg, &stagedRecord{}, 0))
 }
 
 // Retired-term orphans are discovered independently of retained references.

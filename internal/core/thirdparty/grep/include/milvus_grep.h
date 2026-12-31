@@ -71,6 +71,14 @@ typedef struct {
   uint64_t before_context;
   uint64_t after_context;
   uint32_t result_mode;
+  /**
+   * 1 emits or counts individual matches. Exists ignores this switch.
+   */
+  uint32_t only_matching;
+  /**
+   * Maximum bytes per detail item. Zero disables omission.
+   */
+  uint64_t max_columns;
 } MgGrepMatchOptions;
 
 /**
@@ -109,9 +117,8 @@ typedef struct {
 } MgGrepSpan;
 
 /**
- * Complete matching or context line, including its original terminal LF.
- * Context lines have zero spans; matching spans are line-local and include
- * zero-length matches at the end of the line. Selection is carried separately by MgGrepTextResult.matched.
+ * A full line including its original LF, or one occurrence without LF.
+ * Spans are content-relative. Context and omitted items have no spans.
  * Empty content is {NULL,0}.
  */
 typedef struct {
@@ -139,6 +146,9 @@ typedef struct {
 typedef struct {
   const MgGrepLine *lines;
   size_t line_count;
+  /**
+   * Count mode reports matching lines or, with only_matching, occurrences.
+   */
   uint64_t count;
   bool matched;
   bool complete;

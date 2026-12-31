@@ -37,6 +37,7 @@ const (
 	flushTriggerPending  flushTrigger = "pending"
 	flushTriggerExplicit flushTrigger = "explicit"
 	flushTriggerSize     flushTrigger = "size"
+	flushTriggerActiveL0 flushTrigger = "active_l0"
 	flushTriggerTail     flushTrigger = "tail"
 	flushTriggerStall    flushTrigger = "stall"
 )
@@ -60,6 +61,7 @@ type flushCandidate struct {
 	lastCommitted    uint64
 	requestedFlushTT uint64
 	activeBytes      uint64
+	activeL0Files    int
 }
 
 // flushPolicyState is the point-in-time pchannel state evaluated by
@@ -77,8 +79,9 @@ type flushPolicyState struct {
 // earliest instant at which a dirty Index in backoff may retry (zero when none
 // is).
 //
-// Per-index triggers (pending retry, explicit flush, active generation size)
-// run independently for each runnable candidate. PChannel WAL-bound triggers
+// Per-index triggers (pending retry, explicit flush, active generation size,
+// active generation L0 file count) run independently for each runnable
+// candidate. PChannel WAL-bound triggers
 // (tail size, soft pressure, checkpoint stall) hand over only the dirty Index
 // with the oldest commit—the one holding LastAcked back. When that oldest
 // Index cannot run now, WAL-bound triggers pick nothing because handing over a
@@ -108,6 +111,8 @@ func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []fl
 			out = append(out, flushPick{idx: c.idx, trigger: flushTriggerExplicit})
 		case shouldFlushBySize(*c, params.ActiveBytes):
 			out = append(out, flushPick{idx: c.idx, trigger: flushTriggerSize})
+		case shouldFlushByActiveL0(*c, params.MaxActiveL0Files):
+			out = append(out, flushPick{idx: c.idx, trigger: flushTriggerActiveL0})
 		}
 	}
 	// WAL-bound triggers fire only when the index holds the WAL checkpoint
@@ -145,6 +150,12 @@ func shouldFlushBySize(c flushCandidate, activeBytes uint64) bool {
 	return c.dirty && c.activeBytes >= activeBytes
 }
 
+// shouldFlushByActiveL0 reports whether the active generation accumulated at
+// least maxActiveL0Files L0 SST files. Non-positive values disable the trigger.
+func shouldFlushByActiveL0(c flushCandidate, maxActiveL0Files int) bool {
+	return c.dirty && maxActiveL0Files > 0 && c.activeL0Files >= maxActiveL0Files
+}
+
 // shouldFlushForWALTail reports whether the unpublished WAL tail reached the
 // early tail threshold (trigger 2) or the soft-pressure fallback (trigger 3).
 func shouldFlushForWALTail(tail WALTailSnapshot, params Params) bool {
@@ -155,6 +166,13 @@ func shouldFlushForWALTail(tail WALTailSnapshot, params Params) bool {
 // back for at least StallTimeout in observed time (trigger 4).
 func shouldFlushForStall(stalledFor time.Duration, params Params) bool {
 	return params.StallTimeout > 0 && stalledFor >= params.StallTimeout
+}
+
+// isUrgentHandoverTrigger reports whether a handover trigger should preempt an
+// in-flight periodic manifest refresh. Per-index size and active-L0 triggers
+// yield to periodic refresh unless a WAL-bound urgent trigger also applies.
+func isUrgentHandoverTrigger(trigger flushTrigger) bool {
+	return trigger != flushTriggerSize && trigger != flushTriggerActiveL0
 }
 
 // pickPreemptedRefreshes returns indexes currently running a periodic manifest

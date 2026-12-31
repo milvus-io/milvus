@@ -99,6 +99,7 @@ func (idx *Index) install(ctx context.Context) error {
 	idx.recoveredMu.Lock()
 	idx.recovered = nil
 	idx.recoveredMu.Unlock()
+	idx.ch.updateMetrics()
 	idx.MarkReady(ctx)
 	return nil
 }

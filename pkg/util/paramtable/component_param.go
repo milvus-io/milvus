@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -452,6 +453,7 @@ type commonConfig struct {
 	AllowExternalTableServerIdentity    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
+	StorageParquetReaderBackend         ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
 	StorageReadRetryAttempts            ParamItem `refreshable:"true"`
 	StorageIopsInitialRate              ParamItem `refreshable:"false"`
@@ -561,6 +563,20 @@ func (pi *ParamItem) watchEstimateLength(set func(int)) {
 	}
 	pi.manager.Dispatcher.Register(pi.Key, config.NewHandler(pi.Key+".estimate", func(*config.Event) { publish() }))
 	pi.manager.OnStartupSnapshot(publish)
+}
+
+// ParquetReaderBackends validates the startup reader setting and resolves it
+// into concrete internal and external backends ("cpp" or "rust").
+func (p *commonConfig) ParquetReaderBackends() (internal, external string, err error) {
+	switch v := strings.ToLower(strings.TrimSpace(p.StorageParquetReaderBackend.GetValue())); v {
+	case "cpp", "rust":
+		return v, v, nil
+	case "auto":
+		return "cpp", "rust", nil
+	default:
+		return "", "", merr.WrapErrParameterInvalidMsg("%s must be one of [cpp, rust, auto], got %q",
+			p.StorageParquetReaderBackend.Key, v)
+	}
 }
 
 func (p *commonConfig) init(base *BaseTable) {
@@ -1494,6 +1510,16 @@ The default value is 1, which is enough for most cases.`,
 		Export:       false,
 	}
 	p.StorageReadRetryAttempts.Init(base.mgr)
+
+	p.StorageParquetReaderBackend = ParamItem{
+		Key:          "common.storage.parquetReaderBackend",
+		Version:      "3.1.0",
+		DefaultValue: "cpp",
+		Forbidden:    true,
+		Doc:          "V3 Parquet reader backend in milvus-storage format dispatch paths (excludes legacy V2 packed files such as _delta). Options: [cpp, rust, auto]. auto uses rust for external collections and cpp for internal collections. Rust supports 16/32-byte AES_GCM_V1 CMEK keys only (not 24-byte AES-192). Requires a restart.",
+		Export:       true,
+	}
+	p.StorageParquetReaderBackend.Init(base.mgr)
 
 	p.ExternalVectorPartialNullPolicy = ParamItem{
 		Key:          "common.storage.externalVector.partialNullPolicy",
@@ -8321,7 +8347,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.PKIndexCompactionTargetFileSize = ParamItem{
 		Key:          "dataCoord.pkindex.compaction.targetFileSize",
 		Version:      "3.1.0-beta",
-		DefaultValue: "134217728",
+		DefaultValue: "33554432",
 		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.",
 		Export:       true,
 	}
@@ -10385,14 +10411,15 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled                 ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
-	PKIndexMemTableSize            ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
-	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
+	PKIndexEnabled                  ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize           ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles             ParamItem `refreshable:"false"`
+	PKIndexMemTableSize             ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes      ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxActiveL0Files ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes        ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff       ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval  ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10839,9 +10866,15 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Key:          "streaming.pkindex.blockCacheSize",
 		Version:      "3.0.0",
 		Forbidden:    true,
-		Doc:          "The size of the block cache that all primary key indexes on one streaming node share.",
-		DefaultValue: "512m",
-		Export:       true,
+		Doc:          "The size of the committed SST block cache that all primary key indexes on one streaming node share. 0 (or non-positive) auto-sizes to 8% of the streaming node's cgroup memory (floor 64 MiB). Active/frozen generation Pebble DBs use a separate lazy cache sized to max(blockCacheSize, 512 MiB).",
+		DefaultValue: "0",
+		Formatter: func(v string) string {
+			if parseSize(v) > 0 {
+				return v
+			}
+			return strconv.FormatInt(defaultPKIndexBlockCacheBytes(), 10)
+		},
+		Export: true,
 	}
 	p.PKIndexBlockCacheSize.Init(base.mgr)
 
@@ -10859,7 +10892,7 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Key:          "streaming.pkindex.memTableSize",
 		Version:      "3.0.0",
 		Doc:          "The memtable size of the primary key index of one vchannel.",
-		DefaultValue: "4m",
+		DefaultValue: "32m",
 		Export:       true,
 	}
 	p.PKIndexMemTableSize.Init(base.mgr)
@@ -10872,6 +10905,15 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Export:       true,
 	}
 	p.PKIndexHandoverActiveBytes.Init(base.mgr)
+
+	p.PKIndexHandoverMaxActiveL0Files = ParamItem{
+		Key:          "streaming.pkindex.handover.maxActiveL0Files",
+		Version:      "3.0.0",
+		Doc:          "A vchannel hands over its primary key index writes when the active generation accumulates this many L0 SST files. Set to 0 to disable.",
+		DefaultValue: "12",
+		Export:       true,
+	}
+	p.PKIndexHandoverMaxActiveL0Files.Init(base.mgr)
 
 	p.PKIndexHandoverTailBytes = ParamItem{
 		Key:          "streaming.pkindex.handover.tailBytes",
@@ -11559,6 +11601,30 @@ func (params *ComponentParam) Reset(key string) error {
 
 func (params *ComponentParam) GetWithDefault(key string, dft string) string {
 	return params.baseTable.GetWithDefault(key, dft)
+}
+
+const (
+	// defaultPKIndexBlockCachePercent is the fraction of cgroup-aware streaming
+	// node memory allocated to the shared PKIndex block cache when
+	// streaming.pkindex.blockCacheSize is 0 (auto-sized).
+	defaultPKIndexBlockCachePercent = 8
+	// minPKIndexBlockCacheBytes floors the auto-sized PKIndex block cache so
+	// tiny containers or environments with unavailable memory reporting still
+	// keep a usable cache.
+	minPKIndexBlockCacheBytes uint64 = 64 << 20
+)
+
+func defaultPKIndexBlockCacheBytes() int64 {
+	mem := hardware.GetMemoryCount()
+	// Exact 8% without uint64 overflow.
+	bytes := (mem/100)*defaultPKIndexBlockCachePercent + ((mem%100)*defaultPKIndexBlockCachePercent)/100
+	if bytes < minPKIndexBlockCacheBytes {
+		return int64(minPKIndexBlockCacheBytes)
+	}
+	if bytes > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(bytes)
 }
 
 // CredentialBrokerPolicy returns the immutable policy captured during initialization.

@@ -18,7 +18,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends wget curl ca-certificates gnupg2 \
     g++ gcc gfortran gdb gdbserver ninja-build git make ccache libssl-dev zlib1g-dev zip unzip \
     clang-format-18 clang-tidy-18 lcov libtool m4 autoconf automake \
-    pkg-config uuid-dev libaio-dev lld && \
+    pkg-config uuid-dev libaio-dev software-properties-common lld && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && \
         ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime && \
         echo "Etc/UTC" > /etc/timezone && \
@@ -39,6 +39,16 @@ RUN uv python install 3.12.13 && \
 
 
 # Ubuntu 24.04 ships GCC 13 by default, no upgrade needed
+
+
+# Install gcc-15 alongside the gcc-13 default; select it per build via
+# `make ... WITH_COMPILER=gcc-15` (scripts/select_compiler.sh resolves it).
+# Note: the toolchain PPA also upgrades the libstdc++6 runtime to its newest
+# PPA build, which applies to every build in this image, not only gcc-15.
+RUN add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
+    apt-get update && apt-get install -y \
+        gcc-15=15.2.0-14ubuntu1~24~ppa1 g++-15=15.2.0-14ubuntu1~24~ppa1 && \
+    apt-get clean && rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 
 RUN echo "target arch $TARGETARCH"

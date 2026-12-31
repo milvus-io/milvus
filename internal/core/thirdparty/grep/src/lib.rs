@@ -1,7 +1,7 @@
 //! Typed, memory-only field matching for Milvus.
 //!
 //! Argument-string parsing belongs to execution-side Go code. This crate compiles a
-//! normalized specification and returns matching lines with content-relative
+//! normalized specification and returns lines or occurrences with content-relative
 //! UTF-8 byte spans. No CLI, file, logging initialization, or worker pool is
 //! used. Inputs and outputs contain no database identifiers.
 //!

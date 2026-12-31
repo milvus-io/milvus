@@ -321,7 +321,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 			4: {40: 700},
 			5: {50: 150},
 		},
-		CollectionL0RowCount: map[int64]int64{1: 3, 3: 6, 4: 7},
+		CollectionL0RowCount: map[int64]int64{1: 14, 3: 6, 4: 7},
 	}
 	cases := []struct {
 		mode string
@@ -330,6 +330,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 		binlogFileCount  map[string]float64
 		storedRows       map[string]float64
 		l0DeleteEntries  map[string]float64
+		l0UpdateEntries  map[string]float64
 		l0DeltalogFiles  map[string]float64
 	}{
 		{
@@ -352,6 +353,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				"db-c|5|coll-5|" + growing: 15,
 			},
 			l0DeleteEntries: map[string]float64{"db-a|1": 3, "db-b|3": 6},
+			l0UpdateEntries: map[string]float64{"db-a|1": 11},
 			l0DeltalogFiles: map[string]float64{"db-a|1": 2, "db-a|2": 0, "db-b|3": 4, "db-c|5": 0},
 		},
 		{
@@ -372,6 +374,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				"db-c|all|all|" + growing: 15,
 			},
 			l0DeleteEntries: map[string]float64{"db-a|all": 3, "db-b|all": 6},
+			l0UpdateEntries: map[string]float64{"db-a|all": 11},
 			l0DeltalogFiles: map[string]float64{"db-a|all": 2, "db-b|all": 4},
 		},
 	}
@@ -385,6 +388,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				metrics.DataCoordSegmentBinLogFileCount.Reset()
 				metrics.DataCoordNumStoredRows.Reset()
 				metrics.DataCoordL0DeleteEntriesNum.Reset()
+				metrics.DataCoordL0UpdateEntriesNum.Reset()
 				// Prune the deltalog series this run published.
 				reportDeltalogMetrics(nil)
 				metrics.DataCoordL0DeltalogFileNum.Reset()
@@ -407,12 +411,12 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				state                         commonpb.SegmentState
 				level                         datapb.SegmentLevel
 				rows, size, binlogs, deletes  int64
-				deltalogs                     int64
+				updates, deltalogs            int64
 				importing                     bool
 			}{
 				{id: 1, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 10, size: 100, binlogs: 1},
 				{id: 2, collectionID: 1, partitionID: 11, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 20, size: 200, binlogs: 2},
-				{id: 3, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 30, binlogs: 1, deletes: 3, deltalogs: 2},
+				{id: 3, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 30, binlogs: 1, deletes: 3, updates: 11, deltalogs: 2},
 				{id: 4, collectionID: 2, partitionID: 20, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 40, size: 400, binlogs: 4},
 				{id: 5, collectionID: 3, partitionID: 30, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 50, size: 500, binlogs: 5},
 				{id: 6, collectionID: 3, partitionID: 30, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 60, binlogs: 1, deletes: 6, deltalogs: 4},
@@ -433,6 +437,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 					InsertBinlogSize:  seg.size,
 					InsertBinlogCount: seg.binlogs,
 					DeleteNumRows:     seg.deletes,
+					UpdateNumRows:     seg.updates,
 					DeltaBinlogCount:  seg.deltalogs,
 				}
 				require.NoError(t, meta.AddSegment(context.Background(), segment))
@@ -442,6 +447,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 			metrics.DataCoordSegmentBinLogFileCount.WithLabelValues("99").Set(1)
 			metrics.DataCoordNumStoredRows.WithLabelValues("db-x", "99", "coll-99", flushed).Set(1)
 			metrics.DataCoordL0DeleteEntriesNum.WithLabelValues("db-x", "99").Set(1)
+			metrics.DataCoordL0UpdateEntriesNum.WithLabelValues("db-x", "99").Set(1)
 
 			assert.Equal(t, expectedInfo, meta.GetQuotaInfo())
 			assert.Equal(t, tc.storedBinlogSize, testutils.GaugeSeries(t, metrics.DataCoordStoredBinlogSize,
@@ -451,6 +457,8 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 			assert.Equal(t, tc.storedRows, testutils.GaugeSeries(t, metrics.DataCoordNumStoredRows,
 				"db_name", "collection_id", "collection_name", "segment_state"))
 			assert.Equal(t, tc.l0DeleteEntries, testutils.GaugeSeries(t, metrics.DataCoordL0DeleteEntriesNum,
+				"db_name", "collection_id"))
+			assert.Equal(t, tc.l0UpdateEntries, testutils.GaugeSeries(t, metrics.DataCoordL0UpdateEntriesNum,
 				"db_name", "collection_id"))
 			assert.Equal(t, tc.l0DeltalogFiles, testutils.GaugeSeries(t, metrics.DataCoordL0DeltalogFileNum,
 				"db_name", "collection_id"))

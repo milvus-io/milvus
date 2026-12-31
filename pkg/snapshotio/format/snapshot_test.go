@@ -921,6 +921,9 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 		StorageVersion:   3,
 		ManifestHasIndex: proto.Bool(true),
 		Stats:            stats,
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{
+			EntriesNum: 2, UpdateKeys: 37, TimestampFrom: 42, TimestampTo: 75,
+		}}}},
 	}
 
 	data, err := MarshalSegmentManifest(segment)
@@ -928,6 +931,9 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 	restored, err := ParseSegmentManifest(data, SnapshotFormatVersion)
 	require.NoError(t, err)
 	require.NotNil(t, restored.GetStats())
+	require.Len(t, restored.GetDeltalogs(), 1)
+	require.Len(t, restored.GetDeltalogs()[0].GetBinlogs(), 1)
+	require.EqualValues(t, 37, restored.GetDeltalogs()[0].GetBinlogs()[0].GetUpdateKeys())
 	assert.True(t, proto.Equal(stats, restored.GetStats()))
 	assert.Equal(t, []byte{0x98, 0x06, 0x07}, []byte(restored.GetStats().ProtoReflect().GetUnknown()))
 
@@ -955,11 +961,21 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 		SegmentID      int64 `avro:"segment_id"`
 		NumOfRows      int64 `avro:"num_of_rows"`
 		StorageVersion int64 `avro:"storage_version"`
+		DeltalogFiles  []struct {
+			Binlogs []struct {
+				EntriesNum    int64 `avro:"entries_num"`
+				TimestampFrom int64 `avro:"timestamp_from"`
+			} `avro:"binlogs"`
+		} `avro:"deltalog_files"`
 	}
 	require.NoError(t, decoder.Decode(&legacy))
 	assert.Equal(t, int64(7001), legacy.SegmentID)
 	assert.Equal(t, int64(50000), legacy.NumOfRows)
 	assert.Equal(t, int64(3), legacy.StorageVersion)
+	require.Len(t, legacy.DeltalogFiles, 1)
+	require.Len(t, legacy.DeltalogFiles[0].Binlogs, 1)
+	require.EqualValues(t, 2, legacy.DeltalogFiles[0].Binlogs[0].EntriesNum)
+	require.EqualValues(t, 42, legacy.DeltalogFiles[0].Binlogs[0].TimestampFrom)
 
 	// Backward compat: V0-V5 raw binary and V6 OCF written with V5 schema decode Stats == nil.
 	for version := 0; version <= 6; version++ {
@@ -971,6 +987,7 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 			schema, err := ManifestSchemaByVersion(writerVersion)
 			require.NoError(t, err)
 			require.NotContains(t, schema.String(), `"name":"stats","type":["null","bytes"]`)
+			require.NotContains(t, schema.String(), "update_keys")
 			record := SegmentToManifestEntry(segment)
 			var raw []byte
 			if version == 6 {
@@ -987,6 +1004,12 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 			parsed, err := ParseSegmentManifest(raw, version)
 			require.NoError(t, err)
 			assert.Nil(t, parsed.GetStats())
+			require.Len(t, parsed.GetDeltalogs(), 1)
+			require.Len(t, parsed.GetDeltalogs()[0].GetBinlogs(), 1)
+			file := parsed.GetDeltalogs()[0].GetBinlogs()[0]
+			require.EqualValues(t, 2, file.GetEntriesNum())
+			require.EqualValues(t, 42, file.GetTimestampFrom())
+			require.Zero(t, file.GetUpdateKeys())
 		})
 	}
 

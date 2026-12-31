@@ -186,13 +186,13 @@ func TestTransformLogMessageClassification(t *testing.T) {
 		kind TransformLogKind
 	}{
 		{"insert", insert, TransformLogKindNone},
-		{"delete", deleted, TransformLogKindDelete},
+		{"delete", deleted, TransformLogKindMutation},
 		{"other message", barrier, TransformLogKindBarrier},
 		{"insert txn", newTestTxnMessage(t, 100, insert), TransformLogKindNone},
-		{"mixed dml txn", newTestTxnMessage(t, 100, insert, deleted), TransformLogKindDelete},
+		{"mixed dml txn", newTestTxnMessage(t, 100, insert, deleted), TransformLogKindMutation},
 		{"other txn", newTestTxnMessage(t, 100, insert, barrier), TransformLogKindBarrier},
-		{"delete then barrier txn", newTestTxnMessage(t, 100, deleted, barrier), TransformLogKindDelete},
-		{"barrier then delete txn", newTestTxnMessage(t, 100, barrier, deleted), TransformLogKindDelete},
+		{"delete then barrier txn", newTestTxnMessage(t, 100, deleted, barrier), TransformLogKindMutation},
+		{"barrier then delete txn", newTestTxnMessage(t, 100, barrier, deleted), TransformLogKindMutation},
 		{"empty txn", newTestTxnMessage(t, 100), TransformLogKindNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,7 +203,7 @@ func TestTransformLogMessageClassification(t *testing.T) {
 				assert.Nil(t, entry)
 			case TransformLogKindBarrier:
 				assert.Equal(t, &streamingpb.TransformLogEntry{TimeTick: tc.msg.TimeTick()}, entry)
-			case TransformLogKindDelete:
+			case TransformLogKindMutation:
 				assert.Equal(t, tc.msg.TimeTick(), entry.GetTimeTick())
 				assert.Len(t, entry.GetDelete().GetBlocks(), 1)
 			}

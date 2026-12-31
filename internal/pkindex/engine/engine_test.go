@@ -200,9 +200,9 @@ func TestSharedConfigDefaultCacheBytes(t *testing.T) {
 	table := buildCommitted(t, t.TempDir(), 1, map[int64][]byte{1: entry(10), 100: entry(20)})
 	require.NoError(t, e.InstallCommitted(ctx, []CommittedTable{table}))
 
-	before := shared.cache.Metrics().Misses
+	before := shared.blockCache.Metrics().Misses
 	assert.Nil(t, getOne(t, e, pk(50)), "in range, but no table holds it")
-	assert.Equal(t, before, shared.cache.Metrics().Misses,
+	assert.Equal(t, before, shared.blockCache.Metrics().Misses,
 		"the default cache must hold the index and the filter that Preload read")
 }
 
@@ -219,8 +219,151 @@ func TestStats(t *testing.T) {
 
 	infos, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
-	tables := commitTables(t, e, t.TempDir(), infos, nil)
-	assert.Equal(t, len(tables), e.Stats().CommittedTables)
+	assert.Positive(t, e.Stats().StagedBytes)
+	tables := commitTables(t, e, t.TempDir(), infos, nil, gen)
+	s := e.Stats()
+	assert.Zero(t, s.FrozenGenerations)
+	assert.Zero(t, s.StagedBytes)
+	assert.Equal(t, len(tables), s.CommittedTables)
+	assert.Equal(t, 1, s.CommittedRuns)
+	var wantCommittedBytes uint64
+	for _, tbl := range tables {
+		wantCommittedBytes += uint64(tbl.Info.Size)
+	}
+	assert.Equal(t, wantCommittedBytes, s.CommittedBytes)
+	assert.Positive(t, s.CommittedBytes)
+
+	// SharedResources.CacheStats reflects block cache activity on lookups.
+	csBefore := e.cfg.Shared.CacheStats()
+	requireSegment(t, e, pk(1), 1)
+	requireSegment(t, e, pk(1), 1)
+	csAfter := e.cfg.Shared.CacheStats()
+	assert.Greater(t, csAfter.Hits, csBefore.Hits)
+	assert.Positive(t, csAfter.Bytes)
+	assert.Zero(t, (*SharedResources)(nil).CacheStats())
+}
+
+func TestStatsActiveL0Files(t *testing.T) {
+	shared := NewSharedResources(SharedConfig{CacheBytes: 32 << 20})
+	t.Cleanup(shared.Release)
+	dir := t.TempDir()
+	var nextID atomic.Int64
+	cfg := Config{
+		Dir:          dir,
+		VChannel:     "vc",
+		Shared:       shared,
+		AllocID:      func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		MemTableSize: 4 << 10, // tiny memtable so Pebble auto-flushes L0 SSTs
+	}
+	ctx := context.Background()
+
+	e, err := Open(ctx, cfg)
+	require.NoError(t, err)
+	assert.Zero(t, e.Stats().ActiveL0Files)
+	assert.Zero(t, e.Stats().ActiveL0Bytes)
+
+	// Explicit flushes increment ActiveL0Files and ActiveL0Bytes.
+	for i := 1; i <= 3; i++ {
+		require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(int64(i)), Value: entry(int64(i))}}))
+		require.NoError(t, e.active.db.Flush())
+		assert.Equal(t, i, e.Stats().ActiveL0Files)
+		assert.Positive(t, e.Stats().ActiveL0Bytes)
+	}
+	l0BytesBeforeClose := e.Stats().ActiveL0Bytes
+
+	// Reopening restores the pre-existing L0 file count and byte size on the active generation.
+	require.NoError(t, e.Close())
+	e2, err := Open(ctx, cfg)
+	require.NoError(t, err)
+	defer e2.Close()
+	assert.Equal(t, 3, e2.Stats().ActiveL0Files)
+	assert.Equal(t, l0BytesBeforeClose, e2.Stats().ActiveL0Bytes)
+
+	// Automatic memtable flushes under sustained writes also advance ActiveL0Files.
+	batch := make([]Mutation, 500)
+	for round := 0; round < 4; round++ {
+		for i := range batch {
+			k := int64(1000 + round*len(batch) + i)
+			batch[i] = Mutation{Key: pk(k), Value: entry(k)}
+		}
+		require.NoError(t, e2.Write(ctx, batch))
+	}
+	require.NoError(t, e2.active.db.Flush())
+	assert.Greater(t, e2.Stats().ActiveL0Files, 3)
+	assert.Greater(t, e2.Stats().ActiveL0Bytes, l0BytesBeforeClose)
+
+	// RotateGeneration moves L0 bytes into FrozenL0Bytes and starts a fresh active generation.
+	activeBytesBeforeRotate := e2.Stats().ActiveL0Bytes
+	_, err = e2.RotateGeneration(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, e2.Stats().ActiveL0Files)
+	assert.Zero(t, e2.Stats().ActiveL0Bytes)
+	assert.Equal(t, activeBytesBeforeRotate, e2.Stats().FrozenL0Bytes)
+
+	// Reset clears active, frozen, and committed stats.
+	require.NoError(t, e2.Write(ctx, []Mutation{{Key: pk(9999), Value: entry(1)}}))
+	require.NoError(t, e2.active.db.Flush())
+	require.Equal(t, 1, e2.Stats().ActiveL0Files)
+	require.NoError(t, e2.Reset(ctx))
+	assert.Zero(t, e2.Stats().ActiveL0Files)
+	assert.Zero(t, e2.Stats().ActiveL0Bytes)
+	assert.Zero(t, e2.Stats().FrozenL0Bytes)
+	assert.Zero(t, e2.Stats().CommittedRuns)
+	assert.Zero(t, e2.Stats().CommittedBytes)
+}
+
+// TestFullMemTableFlushesAsSingleL0File verifies that raising MemTableSize to
+// 32 MiB flushes a full memtable into a single unsplit L0 SST rather than
+// shattering it at Pebble's default 2 MiB TargetFileSize / 4 MiB FlushSplitBytes.
+func TestFullMemTableFlushesAsSingleL0File(t *testing.T) {
+	shared := NewSharedResources(SharedConfig{CacheBytes: 32 << 20})
+	t.Cleanup(shared.Release)
+	var nextID atomic.Int64
+	e, err := Open(context.Background(), Config{
+		Dir:          t.TempDir(),
+		VChannel:     "vc",
+		Shared:       shared,
+		AllocID:      func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		MemTableSize: 32 << 20,
+	})
+	require.NoError(t, err)
+	defer e.Close()
+
+	// Fill two 32 MiB memtables with 400k hashed keys each (~18 MiB in-memory,
+	// well under 32 MiB so no async background flush races our explicit Flush,
+	// yet > 5 MiB compressed SST, well above Pebble's old 2 MiB TargetFileSize
+	// and 4 MiB FlushSplitBytes). Both flushes must produce exactly 1 unsplit
+	// L0 SST (no TargetFileSize split and no FlushSplitBytes split on round 2).
+	const (
+		batchSize       = 4000
+		batchesPerRound = 100
+	)
+	batch := make([]Mutation, batchSize)
+	var seq uint64
+	mixKey := func(x uint64) int64 {
+		x ^= x >> 30
+		x *= 0xbf58476d1ce4e5b9
+		x ^= x >> 27
+		x *= 0x94d049bb133111eb
+		x ^= x >> 31
+		return int64(x)
+	}
+	for round := 1; round <= 2; round++ {
+		for b := 0; b < batchesPerRound; b++ {
+			for i := range batch {
+				seq++
+				k := mixKey(seq)
+				batch[i] = Mutation{Key: pk(k), Value: entry(k)}
+			}
+			require.NoError(t, e.Write(context.Background(), batch))
+		}
+		require.NoError(t, e.active.db.Flush())
+		m := e.active.db.Metrics()
+		s := e.Stats()
+		assert.Equal(t, int(m.Levels[0].NumFiles), s.ActiveL0Files)
+		assert.Equal(t, round, s.ActiveL0Files, "each 32 MiB memtable must flush as 1 unsplit L0 SST")
+		assert.Greater(t, s.ActiveL0Bytes, uint64(round)*(4<<20), "flushed L0 SSTs must exceed old 4 MiB FlushSplitBytes")
+	}
 }
 
 // ActiveBytes counts len(key)+len(value) per applied mutation and len(key)
@@ -425,4 +568,128 @@ func TestOpenRemovesOrphanStaged1WhenNoGenerationsExist(t *testing.T) {
 	require.Len(t, staged, 1)
 	assert.NotEqualValues(t, 999, staged[0].Info.ID)
 	assert.Equal(t, int64(1), staged[0].Info.NumEntries)
+}
+
+func TestSharedBlockCacheIsolatedFromGenerationMemtableReservations(t *testing.T) {
+	ctx := context.Background()
+	// Use a small committed block cache (8 MiB) while opening multiple sibling
+	// engines with 4 MiB memtables that grow and reserve more than 8 MiB total
+	// from generation.cache. Committed SST blocks in blockCache must stay intact.
+	shared := NewSharedResources(SharedConfig{CacheBytes: 8 << 20})
+	t.Cleanup(shared.Release)
+
+	var nextID atomic.Int64
+	alloc := func(context.Context) (int64, error) { return nextID.Add(1), nil }
+
+	committedEng, err := Open(ctx, Config{
+		Dir:      t.TempDir(),
+		VChannel: "vc-committed",
+		Shared:   shared,
+		AllocID:  alloc,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = committedEng.Close() })
+
+	// Install a committed SST and warm its blocks into shared.blockCache.
+	kvs := make(map[int64][]byte, 2000)
+	for i := int64(1); i <= 2000; i++ {
+		kvs[i] = entry(i)
+	}
+	tbl := buildCommitted(t, t.TempDir(), 100, kvs)
+	require.NoError(t, committedEng.InstallCommitted(ctx, []CommittedTable{tbl}))
+	for i := int64(1); i <= 2000; i += 20 {
+		requireSegment(t, committedEng, pk(i), i)
+	}
+	warmMetrics := shared.blockCache.Metrics()
+	require.Positive(t, warmMetrics.Size, "committed SST blocks must be cached in blockCache")
+
+	// Verify generationCacheBytes scales with large blockCache without a 256 MiB cap
+	// and keeps at least minGenerationCacheBytes on small nodes.
+	assert.Equal(t, minGenerationCacheBytes, (SharedConfig{CacheBytes: 64 << 20}).generationCacheBytes())
+	assert.Equal(t, int64(2<<30), (SharedConfig{CacheBytes: 2 << 30}).generationCacheBytes())
+
+	// Open 4 sibling vchannel engines with 4 MiB memtables (16 MiB > 8 MiB blockCache)
+	// and write enough data to grow their memtables well past the 8 MiB blockCache size
+	// and flush active L0 SSTs into generation.cache.
+	const numSiblings = 4
+	siblings := make([]*Engine, 0, numSiblings)
+	for s := 0; s < numSiblings; s++ {
+		eng, oerr := Open(ctx, Config{
+			Dir:          t.TempDir(),
+			VChannel:     fmt.Sprintf("vc-writer-%d", s),
+			Shared:       shared,
+			AllocID:      alloc,
+			MemTableSize: 4 << 20,
+		})
+		require.NoError(t, oerr)
+		t.Cleanup(func() { _ = eng.Close() })
+		siblings = append(siblings, eng)
+
+		// Write > 3 MiB per engine so Pebble doubles memtable past initial 256 KiB up to 4 MiB.
+		const batchSize = 2000
+		for b := 0; b < 40; b++ {
+			muts := make([]Mutation, batchSize)
+			base := int64(s*1_000_000 + b*batchSize)
+			for i := 0; i < batchSize; i++ {
+				muts[i] = put(pk(base+int64(i)), int64(i))
+			}
+			require.NoError(t, eng.Write(ctx, muts))
+		}
+	}
+
+	// Probe an active-L0 key on a sibling engine: generation.cache must still have
+	// headroom to cache active L0 blocks alongside all sibling memtable reservations.
+	requireSegment(t, siblings[0], pk(0), 0)
+	assert.Positive(t, shared.generation.cache.Metrics().Size,
+		"generation.cache must retain headroom for active L0 blocks alongside memtable reservations")
+
+	// Re-probe the committed SST: blockCache must have retained all blocks with zero new misses.
+	beforeReprobe := shared.blockCache.Metrics()
+	assert.Equal(t, warmMetrics.Size, beforeReprobe.Size,
+		"generation memtable reservations must not evict committed SST blocks from blockCache")
+	for i := int64(1); i <= 2000; i += 20 {
+		requireSegment(t, committedEng, pk(i), i)
+	}
+	afterReprobe := shared.blockCache.Metrics()
+	assert.Equal(t, beforeReprobe.Misses, afterReprobe.Misses,
+		"warm committed SST probes must still hit blockCache without faulting from disk")
+	assert.Greater(t, afterReprobe.Hits, beforeReprobe.Hits)
+}
+
+func TestStatsStagedBytesLifecycle(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	shared := NewSharedResources(SharedConfig{CacheBytes: 16 << 20})
+	t.Cleanup(shared.Release)
+
+	var nextID atomic.Int64
+	alloc := func(context.Context) (int64, error) { return nextID.Add(1), nil }
+	openEng := func() *Engine {
+		e, err := Open(ctx, Config{Dir: dir, VChannel: "vc-staged", Shared: shared, AllocID: alloc})
+		require.NoError(t, err)
+		return e
+	}
+
+	e := openEng()
+	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 10), put(pk(2), 20)}))
+	gen, err := e.RotateGeneration(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, e.Stats().StagedBytes, "unstaged frozen generation reports 0 staged bytes")
+
+	staged, err := e.StageFrozen(ctx, gen)
+	require.NoError(t, err)
+	require.Len(t, staged, 1)
+	wantStaged := uint64(staged[0].Info.Size)
+	require.Positive(t, wantStaged)
+	assert.Equal(t, wantStaged, e.Stats().StagedBytes)
+
+	// Reopening before retirement must preserve StagedBytes on warm restart.
+	require.NoError(t, e.Close())
+	e = openEng()
+	defer e.Close()
+	assert.Equal(t, wantStaged, e.Stats().StagedBytes)
+
+	// Retiring the frozen generation clears StagedBytes back to 0.
+	commitTables(t, e, t.TempDir(), staged, nil, gen)
+	assert.Zero(t, e.Stats().StagedBytes)
 }

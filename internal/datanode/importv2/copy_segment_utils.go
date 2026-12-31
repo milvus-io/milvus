@@ -1735,13 +1735,7 @@ func foldDisjointPBDeltaStats(stats *datapb.Statistics, source *datapb.CopySegme
 	}
 
 	inc := storage.BuildStatsFromFieldBinlogs(nil, nil, nil, disjoint)
-	if incRows := inc.GetDeleteNumRows(); incRows > 0 {
-		if incRows > math.MaxInt64-stats.DeleteNumRows {
-			stats.DeleteNumRows = math.MaxInt64
-		} else {
-			stats.DeleteNumRows += incRows
-		}
-	}
+	snapshotstorage.AddDisjointDeltaRows(stats, inc)
 	if incCount := inc.GetDeltaBinlogCount(); incCount > 0 {
 		if incCount > math.MaxInt64-stats.DeltaBinlogCount {
 			stats.DeltaBinlogCount = math.MaxInt64

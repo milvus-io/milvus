@@ -73,6 +73,9 @@ func (bw *BulkPackWriter) Write(ctx context.Context, pack *SyncPack) (
 	size int64,
 	err error,
 ) {
+	if err = pack.validateMutationDelta(storage.StorageV1); err != nil {
+		return
+	}
 	if inserts, err = bw.writeInserts(ctx, pack); err != nil {
 		mlog.Error(ctx, "failed to write insert data", mlog.Err(err))
 		return inserts, deltas, stats, bm25Stats, size, err

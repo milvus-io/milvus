@@ -27,6 +27,7 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 var (
@@ -235,9 +236,11 @@ func (d *decider) decidePut(ctx context.Context, w *inflightWrite, pks []PK) ([]
 }
 
 // decideDelete returns the strictly ascending indices into pks whose current
-// live row resides in targetPartID. Rule B: inflightSet first, then engine with
-// codec.DecodePKEntry.
+// live row matches targetPartID (or exists in any partition when
+// targetPartID == common.AllPartitionsID). Rule B: inflightSet first, then
+// engine.
 func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, targetPartID int64) ([]int, error) {
+	allPartitions := targetPartID == common.AllPartitionsID
 	states := d.inflight.statesAhead(w)
 	var toProbe []PK
 	var toProbeIdx []int
@@ -252,7 +255,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 		}
 	}
 
-	engineMatched, err := d.probePartitionMatch(ctx, toProbe, targetPartID)
+	engineMatched, err := d.probeDeleteMatch(ctx, toProbe, targetPartID)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +267,7 @@ func (d *decider) decideDelete(ctx context.Context, w *inflightWrite, pks []PK, 
 	ej := 0
 	for i, pk := range pks {
 		if st, ok := states[pk]; ok {
-			if st.kind == KindPut && st.partID == targetPartID {
+			if st.kind == KindPut && (allPartitions || st.partID == targetPartID) {
 				matched = append(matched, i)
 			}
 			continue
@@ -303,9 +306,10 @@ func (d *decider) probePresent(ctx context.Context, pks []PK) ([]PK, error) {
 	return present, nil
 }
 
-// probePartitionMatch returns the strictly ascending indices into pks whose
-// stored PKEntry in engine has PartitionID == targetPartID.
-func (d *decider) probePartitionMatch(ctx context.Context, pks []PK, targetPartID int64) ([]int, error) {
+// probeDeleteMatch returns the strictly ascending indices into pks whose
+// stored PKEntry in engine exists (when targetPartID == common.AllPartitionsID,
+// without decoding values) or has PartitionID == targetPartID.
+func (d *decider) probeDeleteMatch(ctx context.Context, pks []PK, targetPartID int64) ([]int, error) {
 	if len(pks) == 0 {
 		return nil, nil
 	}
@@ -320,9 +324,14 @@ func (d *decider) probePartitionMatch(ctx context.Context, pks []PK, targetPartI
 	if len(values) != len(keys) {
 		return nil, errors.Wrapf(errValueCountMismatch, "%d values for %d keys", len(values), len(keys))
 	}
+	allPartitions := targetPartID == common.AllPartitionsID
 	var matched []int
 	for i, val := range values {
 		if val == nil {
+			continue
+		}
+		if allPartitions {
+			matched = append(matched, i)
 			continue
 		}
 		entry, err := codec.DecodePKEntry(val)

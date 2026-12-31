@@ -149,7 +149,7 @@ func (c *PChannelIndexManager) submitHandoverPicks(picks []flushPick, walUrgent 
 			if p.trigger == flushTriggerStall {
 				stalled = true
 			}
-		} else if p.trigger != flushTriggerSize || p.idx == walUrgent {
+		} else if isUrgentHandoverTrigger(p.trigger) || p.idx == walUrgent {
 			// An urgent handover lost the CAS to a concurrent periodic refresh;
 			// cancel the refresh so it yields and wakes the driver promptly.
 			p.idx.cancelRefresh()
@@ -336,6 +336,7 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 		s := &idx.schedule
 		running := s.running.Load()
 		ready := !s.stopped.Load() && idx.Ready()
+		stats := idx.eng.Stats()
 		candidates[i] = flushCandidate{
 			idx:              idx,
 			runnable:         running == scheduleIdle && ready,
@@ -345,7 +346,8 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 			hasPending:       idx.hasPending(),
 			lastCommitted:    idx.LastCommittedTimeTick(),
 			requestedFlushTT: s.requestedFlushTT.Load(),
-			activeBytes:      idx.activeBytes(),
+			activeBytes:      stats.ActiveBytes,
+			activeL0Files:    stats.ActiveL0Files,
 		}
 	}
 	return flushPolicyState{
