@@ -763,14 +763,25 @@ TEST_F(FileWriterTest, ExistingFileWithDirectIO) {
     EXPECT_EQ(content, new_data);
 }
 
-TEST_F(FileWriterTest, AsyncAppendsPreserveOrderAndTail) {
+class AsyncFileWriterTest
+    : public FileWriterTest,
+      public testing::WithParamInterface<AsyncFileIO::Backend> {};
+
+INSTANTIATE_TEST_SUITE_P(Backends,
+                         AsyncFileWriterTest,
+                         testing::Values(AsyncFileIO::Backend::Pool,
+                                         AsyncFileIO::Backend::IoUring));
+
+TEST_P(AsyncFileWriterTest, AsyncAppendsPreserveOrderAndTail) {
     using folly::coro::blockingWait;
+
     for (auto mode :
          {FileWriter::WriteMode::DIRECT, FileWriter::WriteMode::BUFFERED}) {
         LocalFileIOPool::GetInstance().Configure(1);
         FileWriter::Configure(mode, kBufferSize);
         auto path = (test_dir_ / "async_append").string();
-        auto writer = blockingWait(SequentialFileWriter::OpenAsync(path));
+        auto writer = blockingWait(SequentialFileWriter::OpenAsync(
+            path, io::Priority::MIDDLE, GetParam()));
         const std::string second(3 * kBufferSize + 13, 'b');
         blockingWait(writer->WriteAsync("a", 1));
         blockingWait(writer->WriteAsync(second.data(), second.size()));
@@ -802,15 +813,16 @@ TEST_F(FileWriterTest, LargeAppendBoundsStackWithSmallBlocks) {
     }
 }
 
-TEST_F(FileWriterTest, AsyncPositionedWritesAllowHolesAndConcurrentTail) {
+TEST_P(AsyncFileWriterTest, AsyncPositionedWritesAllowHolesAndConcurrentTail) {
     using folly::coro::blockingWait;
     LocalFileIOPool::GetInstance().Configure(2);
+
     for (auto mode :
          {FileWriter::WriteMode::DIRECT, FileWriter::WriteMode::BUFFERED}) {
         auto path = (test_dir_ / "async_positioned").string();
         const size_t size = 2 * kBufferSize + 3;
         auto writer = blockingWait(PositionedFileWriter::OpenAsync(
-            path, size, io::Priority::LOW, AsyncFileIO::Backend::Pool, mode));
+            path, size, io::Priority::LOW, GetParam(), mode));
         const std::string first(kBufferSize + 1, 'a');
         blockingWait(folly::coro::collectAll(
             writer->WriteAtAsync(2 * kBufferSize, "end", 3),
@@ -821,7 +833,7 @@ TEST_F(FileWriterTest, AsyncPositionedWritesAllowHolesAndConcurrentTail) {
     }
 }
 
-TEST_F(FileWriterTest, AsyncDirectWritesSpanMultipleGrantsAndTrimPadding) {
+TEST_P(AsyncFileWriterTest, AsyncDirectWritesSpanMultipleGrantsAndTrimPadding) {
     using folly::coro::blockingWait;
     LocalFileIOPool::GetInstance().Configure(1);
     const auto path = (test_dir_ / "async_direct_grants").string();
@@ -831,20 +843,58 @@ TEST_F(FileWriterTest, AsyncDirectWritesSpanMultipleGrantsAndTrimPadding) {
             std::aligned_alloc(kBufferSize, (1 << 20) + kBufferSize)),
         &std::free);
     ASSERT_TRUE(buffer);
+
     for (size_t i = 0; i <= size; ++i)
         buffer.get()[i] = static_cast<char>(i % 251);
     for (auto* data : {buffer.get(), buffer.get() + 1}) {
         io::WriteRateLimiter::GetInstance().Configure(
             1000, 800 * 1024 * 1000, 800 * 1024 * 1000, 1, 1, 1);
-        PositionedFileWriter writer(
-            path, size, io::Priority::LOW, FileWriter::WriteMode::DIRECT);
-        blockingWait(writer.WriteAtAsync(0, data, size));
-        EXPECT_EQ(writer.Finish(), size);
+        auto writer = blockingWait(
+            PositionedFileWriter::OpenAsync(path,
+                                            size,
+                                            io::Priority::LOW,
+                                            GetParam(),
+                                            FileWriter::WriteMode::DIRECT));
+        blockingWait(writer->WriteAtAsync(0, data, size));
+        EXPECT_EQ(writer->Finish(), size);
         EXPECT_EQ(ReadFile(path), std::string(data, size));
     }
 }
 
-TEST_F(FileWriterTest, CancelledAsyncOpenPreservesExistingFile) {
+TEST_F(FileWriterTest, NativeOpenAndWritesBypassBusyFileWorker) {
+    using folly::coro::blockingWait;
+    constexpr auto backend = AsyncFileIO::Backend::IoUring;
+    if (!AsyncFileIO(backend, {}).UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    std::promise<void> started, release;
+    pool.GetExecutor()->add([&started, gate = release.get_future()] {
+        started.set_value();
+        gate.wait();
+    });
+    started.get_future().wait();
+    auto writes = std::async(std::launch::async, [&] {
+        const std::string data(2 * kBufferSize, 'b');
+        const auto path = (test_dir_ / "native").string();
+        auto stream = blockingWait(SequentialFileWriter::OpenAsync(
+            path, io::Priority::HIGH, backend, kBufferSize));
+        blockingWait(stream->WriteAsync(data.data(), data.size()));
+        EXPECT_EQ(ReadFile(path), data);
+        EXPECT_EQ(stream->Finish(), data.size());
+        auto positioned = blockingWait(PositionedFileWriter::OpenAsync(
+            path, data.size(), io::Priority::HIGH, backend));
+        blockingWait(positioned->WriteAtAsync(0, data.data(), data.size()));
+        EXPECT_EQ(ReadFile(path), data);
+        EXPECT_EQ(positioned->Finish(), data.size());
+    });
+    EXPECT_EQ(writes.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    release.set_value();
+    writes.get();
+}
+
+TEST_P(AsyncFileWriterTest, CancelledAsyncOpenPreservesExistingFile) {
     using folly::coro::blockingWait;
     using folly::coro::co_withCancellation;
     LocalFileIOPool::GetInstance().Configure(1);
@@ -852,34 +902,30 @@ TEST_F(FileWriterTest, CancelledAsyncOpenPreservesExistingFile) {
     std::ofstream(path) << "keep";
     folly::CancellationSource cancel;
     cancel.requestCancellation();
-    for (auto backend :
-         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
-        EXPECT_THROW(blockingWait(co_withCancellation(
-                         cancel.getToken(),
-                         SequentialFileWriter::OpenAsync(
-                             path, io::Priority::LOW, backend))),
-                     SegcoreError);
-        EXPECT_THROW(blockingWait(co_withCancellation(
-                         cancel.getToken(),
-                         PositionedFileWriter::OpenAsync(
-                             path, 4, io::Priority::LOW, backend))),
-                     SegcoreError);
-    }
+
+    EXPECT_THROW(blockingWait(co_withCancellation(
+                     cancel.getToken(),
+                     SequentialFileWriter::OpenAsync(
+                         path, io::Priority::LOW, GetParam()))),
+                 SegcoreError);
+    EXPECT_THROW(blockingWait(co_withCancellation(
+                     cancel.getToken(),
+                     PositionedFileWriter::OpenAsync(
+                         path, 4, io::Priority::LOW, GetParam()))),
+                 SegcoreError);
+
     EXPECT_EQ(ReadFile(path), "keep");
 }
 
-TEST_F(FileWriterTest, AsyncOpenReportsCreateFailure) {
+TEST_P(AsyncFileWriterTest, AsyncOpenReportsCreateFailure) {
     const auto path = (test_dir_ / "missing" / "file").string();
-    for (auto backend :
-         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
-        try {
-            auto writer =
-                folly::coro::blockingWait(SequentialFileWriter::OpenAsync(
-                    path, io::Priority::LOW, backend));
-            FAIL() << "missing parent directory";
-        } catch (const SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(), ErrorCode::FileCreateFailed);
-        }
+
+    try {
+        auto writer = folly::coro::blockingWait(SequentialFileWriter::OpenAsync(
+            path, io::Priority::LOW, GetParam()));
+        FAIL() << "missing parent directory";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FileCreateFailed);
     }
 }
 

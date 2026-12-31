@@ -256,8 +256,15 @@ class FileHandle {
     Open();
     folly::coro::Task<void>
     OpenAsync(AsyncFileIO::Backend backend);
+    const AsyncFileIO*
+    Ring() const {
+        return io_.UsingIoUring() ? &io_ : nullptr;
+    }
     folly::coro::Task<void>
-    WriteAt(size_t offset, const void* data, size_t size) const;
+    WriteAt(size_t offset,
+            const void* data,
+            size_t size,
+            const AsyncFileIO* ring = nullptr) const;
     void
     WriteAll(size_t offset, const void* data, size_t size) const;
     void
@@ -350,7 +357,7 @@ class SequentialFileWriter {
     folly::coro::Task<size_t>
     FinishInline();
     folly::coro::Task<void>
-    WriteBlocks(std::span<const char> input);
+    WriteBlocks(std::span<const char> input, const AsyncFileIO* ring = nullptr);
     std::span<const char>
     NextBlock(std::span<const char>& input);
     void
@@ -358,7 +365,9 @@ class SequentialFileWriter {
     void
     FailAppend();
     folly::coro::Task<void>
-    AppendBlock(const void* data, size_t size);
+    AppendBlock(const void* data,
+                size_t size,
+                const AsyncFileIO* ring = nullptr);
     void
     SyncFileData();
     static size_t

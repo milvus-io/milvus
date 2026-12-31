@@ -217,7 +217,8 @@ detail::FileHandle::WriteAll(size_t file_offset,
 folly::coro::Task<void>
 detail::FileHandle::WriteAt(size_t file_offset,
                             const void* data,
-                            size_t nbyte) const {
+                            size_t nbyte,
+                            const AsyncFileIO* ring) const {
     const size_t alignment_bytes = direct_ ? FileWriter::ALIGNMENT_BYTES : 1;
     auto& rate_limiter = io::WriteRateLimiter::GetInstance();
     const auto& token = co_await folly::coro::co_current_cancellation_token;
@@ -238,6 +239,9 @@ detail::FileHandle::WriteAt(size_t file_offset,
                                 : std::max(alignment_bytes,
                                            nbyte & ~FileWriter::ALIGNMENT_MASK);
         }
+        // The ring reports a signed int byte count per submission.
+        if (ring)
+            request = std::min(request, FileWriter::MAX_BUFFER_SIZE);
         auto allowed_bytes =
             rate_limiter.Acquire(request, alignment_bytes, priority_);
         if (allowed_bytes == 0) {
@@ -282,7 +286,30 @@ detail::FileHandle::WriteAt(size_t file_offset,
                             allowed_bytes - bytes);
             src = scratch.get();
         }
-        WriteAll(file_offset, src, allowed_bytes);
+        if (ring) {
+            auto remaining =
+                std::span(static_cast<const std::byte*>(src), allowed_bytes);
+            size_t offset = file_offset;
+            while (!remaining.empty()) {
+                // Short writes and EINTR reuse the rest of this rate grant.
+                const int result =
+                    co_await ring->WriteAt(fd_, offset, remaining);
+                if (result == -EINTR)
+                    continue;
+                if (result == -ECANCELED)
+                    CheckCancelled(token);
+                if (result <= 0) {
+                    ThrowInfo(ErrorCode::FileWriteFailed,
+                              "Failed to write to file: {}, error: {}",
+                              filename_,
+                              strerror(result == 0 ? EIO : -result));
+                }
+                remaining = remaining.subspan(result);
+                offset += result;
+            }
+        } else {
+            WriteAll(file_offset, src, allowed_bytes);
+        }
         CheckCancelled(token);
         empty_loops = 0;
         total_wait_us = 0;
@@ -353,12 +380,14 @@ SequentialFileWriter::CheckAppendSize(size_t bytes) const {
 }
 
 folly::coro::Task<void>
-SequentialFileWriter::AppendBlock(const void* data, size_t size) {
+SequentialFileWriter::AppendBlock(const void* data,
+                                  size_t size,
+                                  const AsyncFileIO* ring) {
     const auto bytes = file_.direct_ ? RoundUpToAlignment(size) : size;
     if (bytes > size)
         std::memset(static_cast<char*>(buffer_.get()) + size, 0, bytes - size);
     CheckAppendSize(bytes);
-    co_await file_.WriteAt(file_size_, data, bytes);
+    co_await file_.WriteAt(file_size_, data, bytes, ring);
     file_size_ += size;
     buffered_ = 0;
 }
@@ -410,14 +439,18 @@ SequentialFileWriter::Write(const void* data,
 folly::coro::Task<void>
 SequentialFileWriter::WriteAsync(const void* data, size_t size) {
     CheckCancelled(co_await folly::coro::co_current_cancellation_token);
-    if (!TryBuffer(data, size))
-        co_await RunOnWorker(
-            file_.priority_,
-            WriteBlocks({static_cast<const char*>(data), size}));
+    if (TryBuffer(data, size))
+        co_return;
+    std::span input(static_cast<const char*>(data), size);
+    if (auto* ring = file_.Ring())
+        co_await WriteBlocks(input, ring);
+    else
+        co_await RunOnWorker(file_.priority_, WriteBlocks(input));
 }
 
 folly::coro::Task<void>
-SequentialFileWriter::WriteBlocks(std::span<const char> input) {
+SequentialFileWriter::WriteBlocks(std::span<const char> input,
+                                  const AsyncFileIO* ring) {
     // Guard the whole append, including allocation of each coroutine frame.
     auto fail = folly::makeGuard([&] { FailAppend(); });
     constexpr size_t kBlocksPerTurn = 256;
@@ -426,7 +459,7 @@ SequentialFileWriter::WriteBlocks(std::span<const char> input) {
         auto block = NextBlock(input);
         if (block.empty())
             break;
-        co_await AppendBlock(block.data(), block.size());
+        co_await AppendBlock(block.data(), block.size(), ring);
         // GCC can retain a native stack frame per ready await at -O0.
         if (++blocks == kBlocksPerTurn && !input.empty()) {
             blocks = 0;
@@ -624,8 +657,11 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
                                    size_t size) {
     CheckCancelled(co_await folly::coro::co_current_cancellation_token);
     ValidateWrite(file_offset, data, size);
-    co_await RunOnWorker(file_.priority_,
-                         file_.WriteAt(file_offset, data, size));
+    if (auto* ring = file_.Ring())
+        co_await file_.WriteAt(file_offset, data, size, ring);
+    else
+        co_await RunOnWorker(file_.priority_,
+                             file_.WriteAt(file_offset, data, size));
 }
 
 size_t
