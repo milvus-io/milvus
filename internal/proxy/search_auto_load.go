@@ -111,6 +111,8 @@ func (node *Proxy) retryReadFailure(ctx context.Context, dbName, collectionName 
 		return !iterator && beginDQLRetry(ctx)
 	case errors.Is(err, merr.ErrInconsistentRequery):
 		return beginDQLRetry(ctx)
+	case taskmodel.IsDMLTopologyReread(err):
+		return !iterator && beginDQLRetry(ctx)
 	case errors.IsAny(err, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable):
 		// Ordinary batch failures already exhausted shard-local recovery.
 		// Iterators retain their original snapshot binding and cannot re-plan.

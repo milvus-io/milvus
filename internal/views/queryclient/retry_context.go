@@ -64,6 +64,7 @@ type QueryRetryContext struct {
 	waitStarted             time.Time
 	waiters                 int
 	routingWaitExhausted    bool
+	retryBudgetDenied       bool
 	workerAttributedFailure bool
 	retainedFailure         bool
 
@@ -155,7 +156,7 @@ func (r *QueryRetryContext) exhausted(key logicalShard) bool {
 }
 
 func (r *QueryRetryContext) canRetryWholeLocked(vchannels []string, collectionID *int64) bool {
-	if r.correctnessFallback || r.wholeAttempts >= r.maxWholeAttempts || r.routingWaitExhausted {
+	if r.correctnessFallback || r.wholeAttempts >= r.maxWholeAttempts || r.routingWaitExhausted || r.retryBudgetDenied {
 		return false
 	}
 	for key, budget := range r.shards {
@@ -283,6 +284,7 @@ func (r *QueryRetryContext) admitShard(key logicalShard, switchReplica bool, buc
 	}
 	if bucket != nil && budget.charge != nil {
 		if !bucket.TryConsume(time.Now()) {
+			r.retryBudgetDenied = true
 			return false, budget.charge
 		}
 		budget.charge = nil

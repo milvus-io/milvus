@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -320,4 +321,44 @@ func TestRetryReadBoundsReadinessWaits(t *testing.T) {
 		return nil
 	})
 	require.Error(t, err)
+}
+
+func TestRetryReadDMLTopologyReread(t *testing.T) {
+	node := &Proxy{}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+
+	// Topology-reconciliation reread after a successful Strong read must retry
+	// even though neither RetainedFailure nor WorkerAttributedFailure is set.
+	attempts := 0
+	err := node.RetryRead(t.Context(), "db", "collection", func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return taskmodel.WrapDMLTopologyReread(merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels"))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+
+	// Repeated rereads stay bounded by the whole-request budget and preserve
+	// ErrQueryViewNotReady wire projection when exhausted.
+	attempts = 0
+	err = node.RetryRead(t.Context(), "db", "collection", func(context.Context) error {
+		attempts++
+		return taskmodel.WrapDMLTopologyReread(merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels"))
+	})
+	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+	require.Contains(t, err.Error(), "partial update must reread its published write channels")
+	require.ErrorIs(t, merr.Error(merr.Status(err)), merr.ErrQueryViewNotReady)
+	require.Equal(t, 3, attempts)
+
+	// Ordinary ErrQueryViewNotReady without retained worker attribution stays non-retried.
+	attempts = 0
+	err = node.RetryRead(t.Context(), "db", "collection", func(context.Context) error {
+		attempts++
+		return merr.Wrap(merr.ErrQueryViewNotReady, "ordinary batch not ready")
+	})
+	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+	require.Equal(t, 1, attempts)
 }

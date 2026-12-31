@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -465,7 +466,7 @@ func (ut *UpsertTask) reconcilePartialReadTopology(ctx context.Context, readTs *
 		if err := ut.preparePartialUpdateCASGroups(ctx); err != nil {
 			return err
 		}
-		return merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels")
+		return taskmodel.WrapDMLTopologyReread(merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels"))
 	}
 	return proofErr
 }

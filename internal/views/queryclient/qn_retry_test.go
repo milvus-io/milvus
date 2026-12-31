@@ -2,6 +2,7 @@ package queryclient
 
 import (
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -244,4 +245,40 @@ func TestQNPlanningAdmissionAndRetry(t *testing.T) {
 		require.Equal(t, 2, plans)
 		require.Equal(t, 1, retry.ShardAttempts(1, "p_1v0"))
 	}
+}
+
+func TestQNStreamBudgetDeniedBlocksWholeRetry(t *testing.T) {
+	planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		resp := retrySearchPlan(vc, 1, 11, true)
+		resp.Groups[0].Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()}
+		return resp, nil
+	}}
+	var calls atomic.Int32
+	service := &legacyServiceClient{searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+		calls.Add(1)
+		if req.GetShardId().GetVchannel() == "p_1v1" {
+			return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{err: status.Error(codes.Unavailable, "qn down")}}}, nil
+		}
+		return &fakeSearchStream{ctx: ctx, recv: []fakeSearchStreamRecv{{err: io.EOF}}}, nil
+	}}
+	client := newTestLegacy(Config{}, planner, service, &legacyResolver{vchannels: []string{"p_1v0", "p_1v1"}})
+	defer client.shardClient.Close()
+	client.shardClient.retryBudget = ha.NewRetryBudgetWithParams(time.Now(), 0, 0, 1)
+	require.True(t, client.shardClient.retryBudget.TryConsume(time.Now()))
+
+	retry := NewQueryRetryContext()
+	ctx := WithQueryRetryContext(t.Context(), retry)
+	res, err := client.Search(ctx, &LegacySearchRequest{
+		AllowStreaming:         true,
+		ReduceStreamChunkBytes: 128,
+		Req:                    newTestSearchRequest(1),
+	})
+	require.NoError(t, err)
+	_, err = res.Stream.Recv()
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.NoError(t, res.Stream.Close())
+	require.False(t, IsStreamWorkerError(err), "budget-denied restart must not be wrapped as retryable streamWorkerError")
+	require.False(t, retry.AdmitStreamReceiveRetry(1, res, err), "budget-denied stream failure must not trigger whole-request retry")
+	require.False(t, retry.TryBeginWholeRetry(1, nil), "budget denial must block whole-request retries")
+	require.EqualValues(t, 2, calls.Load(), "each vchannel opens once with no restart fanout")
 }

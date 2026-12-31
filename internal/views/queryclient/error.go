@@ -78,9 +78,15 @@ func (r *QueryRetryContext) publicStreamError(err error) error {
 	var worker *workNodeFailure
 	if errors.As(err, &worker) && classifyQueryError(err) != queryCanceled {
 		r.mu.Lock()
-		r.workerAttributedFailure = true
-		r.markWholeChargeLocked(worker)
+		denied := r.retryBudgetDenied
+		if !denied {
+			r.workerAttributedFailure = true
+			r.markWholeChargeLocked(worker)
+		}
 		r.mu.Unlock()
+		if denied {
+			return ToMilvusError(err)
+		}
 		return &streamWorkerError{ToMilvusError(err)}
 	}
 	return ToMilvusError(err)

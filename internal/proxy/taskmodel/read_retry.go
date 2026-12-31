@@ -16,7 +16,11 @@
 
 package taskmodel
 
-import "context"
+import (
+	"context"
+
+	"github.com/cockroachdb/errors"
+)
 
 // ReadRetry retries only a read, including collection readiness checks and
 // backoff. The callback must not perform any mutation.
@@ -40,4 +44,22 @@ func RunDMLReadRetry(ctx context.Context, retry ReadRetry, read func(context.Con
 		return run(ctx, retry, read)
 	}
 	return retry(ctx, read)
+}
+
+type dmlTopologyRereadError struct{ err error }
+
+func (e *dmlTopologyRereadError) Error() string { return e.err.Error() }
+
+func (e *dmlTopologyRereadError) Unwrap() error { return e.err }
+
+// WrapDMLTopologyReread marks an intentional post-read topology reread so
+// Proxy.RetryRead retries it under the request budget without widening
+// ordinary ErrQueryViewNotReady batch failures.
+func WrapDMLTopologyReread(err error) error {
+	return &dmlTopologyRereadError{err: err}
+}
+
+func IsDMLTopologyReread(err error) bool {
+	var target *dmlTopologyRereadError
+	return errors.As(err, &target)
 }
