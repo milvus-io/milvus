@@ -752,6 +752,37 @@ SegmentInternalInterface::Retrieve(
     return results;
 }
 
+bool
+SegmentInternalInterface::TrySearchIdsSparse(const IdArray& id_array,
+                                             int64_t active_count,
+                                             size_t cap,
+                                             std::vector<int32_t>& out,
+                                             milvus::OpContext* op_ctx) const {
+    out.clear();
+    const auto ids_size = GetSizeOfIdArray(id_array);
+    if (ids_size == 0) {
+        return true;
+    }
+    auto schema = get_schema_snapshot();
+    auto pk_fid = schema->get_primary_field_id().value_or(FieldId(-1));
+    if (pk_fid.get() == -1) {
+        return false;
+    }
+    std::vector<PkType> pks(ids_size);
+    ParsePksFromIDs(pks, (*schema)[pk_fid].get_data_type(), id_array);
+    std::sort(pks.begin(), pks.end());
+    pks.erase(std::unique(pks.begin(), pks.end()), pks.end());
+    for (const auto& pk : pks) {
+        if (!TryPkBoundsSparse(
+                op_ctx, &pk, true, &pk, true, active_count, cap, out)) {
+            out.clear();
+            return false;
+        }
+    }
+    return index::NormalizeSparseValidIds(
+        out, static_cast<size_t>(active_count), cap);
+}
+
 int64_t
 SegmentInternalInterface::get_real_count() const {
     if (get_deleted_count() == 0) {

@@ -1103,6 +1103,146 @@ BitmapIndex<T>::Range(const T& lower_value,
     }
 }
 
+namespace {
+
+template <typename Posting>
+size_t
+PostingCardinality(const Posting& posting) {
+    if constexpr (std::is_same_v<Posting, TargetBitmap>) {
+        return posting.count();
+    } else {
+        return posting.cardinality();
+    }
+}
+
+template <typename Posting>
+void
+AppendPostingIds(const Posting& posting,
+                 size_t active_limit,
+                 std::vector<int32_t>& out) {
+    if constexpr (std::is_same_v<Posting, TargetBitmap>) {
+        for (auto pos = posting.find_first();
+             pos.has_value() && *pos < active_limit;
+             pos = posting.find_next(*pos)) {
+            out.push_back(static_cast<int32_t>(*pos));
+        }
+    } else {
+        for (uint32_t v : posting) {
+            if (v < active_limit) {
+                out.push_back(static_cast<int32_t>(v));
+            }
+        }
+    }
+}
+
+template <typename MapType, typename Elem>
+SparseQueryResult
+CollectMapInSparse(const MapType& m,
+                   const std::vector<Elem>& uniq_vals,
+                   size_t active_limit,
+                   size_t cap,
+                   std::vector<int32_t>& out) {
+    using KeyT = typename MapType::key_type;
+    size_t total = 0;
+    for (const auto& raw_v : uniq_vals) {
+        auto it = m.find(static_cast<KeyT>(raw_v));
+        if (it != m.end()) {
+            total += PostingCardinality(it->second);
+            if (total > cap) {
+                return SparseQueryResult::ExceededCap;
+            }
+        }
+    }
+    out.reserve(total);
+    for (const auto& raw_v : uniq_vals) {
+        auto it = m.find(static_cast<KeyT>(raw_v));
+        if (it != m.end()) {
+            AppendPostingIds(it->second, active_limit, out);
+        }
+    }
+    NormalizeSparseValidIds(out, active_limit, cap);
+    return SparseQueryResult::Matched;
+}
+
+template <typename MapType, typename T>
+SparseQueryResult
+CollectMapBoundsSparse(const MapType& m,
+                       const T* lower,
+                       bool lb_inc,
+                       const T* upper,
+                       bool ub_inc,
+                       size_t active_limit,
+                       size_t cap,
+                       std::vector<int32_t>& out) {
+    auto lb = lower == nullptr
+                  ? m.begin()
+                  : (lb_inc ? m.lower_bound(*lower) : m.upper_bound(*lower));
+    auto ub = upper == nullptr
+                  ? m.end()
+                  : (ub_inc ? m.upper_bound(*upper) : m.lower_bound(*upper));
+    size_t total = 0;
+    for (auto it = lb; it != ub; ++it) {
+        total += PostingCardinality(it->second);
+        if (total > cap) {
+            return SparseQueryResult::ExceededCap;
+        }
+    }
+    out.reserve(total);
+    for (auto it = lb; it != ub; ++it) {
+        AppendPostingIds(it->second, active_limit, out);
+    }
+    NormalizeSparseValidIds(out, active_limit, cap);
+    return SparseQueryResult::Matched;
+}
+
+}  // namespace
+
+template <typename T>
+SparseQueryResult
+BitmapIndex<T>::TryQuerySparse(size_t n,
+                               const T* values,
+                               const T* lower,
+                               bool lb_inc,
+                               const T* upper,
+                               bool ub_inc,
+                               size_t active_limit,
+                               size_t cap,
+                               std::vector<int32_t>& out) {
+    AssertInfo(is_built_, "index has not been built");
+    if (is_nested_index_) {
+        return SparseQueryResult::Unsupported;
+    }
+    out.clear();
+    auto with_map = [&](auto&& fn) {
+        if (is_mmap_) {
+            return fn(bitmap_info_map_);
+        }
+        return build_mode_ == BitmapIndexBuildMode::ROARING ? fn(data_)
+                                                            : fn(bitsets_);
+    };
+    if (values != nullptr) {
+        if (n == 0) {
+            return SparseQueryResult::Matched;
+        }
+        using Elem = std::conditional_t<std::is_same_v<T, bool>, uint8_t, T>;
+        std::vector<Elem> uniq_vals(values, values + n);
+        std::sort(uniq_vals.begin(), uniq_vals.end());
+        uniq_vals.erase(std::unique(uniq_vals.begin(), uniq_vals.end()),
+                        uniq_vals.end());
+        return with_map([&](const auto& m) {
+            return CollectMapInSparse(m, uniq_vals, active_limit, cap, out);
+        });
+    }
+    if (lower != nullptr && upper != nullptr &&
+        (*lower > *upper || (*lower == *upper && !(lb_inc && ub_inc)))) {
+        return SparseQueryResult::Matched;
+    }
+    return with_map([&](const auto& m) {
+        return CollectMapBoundsSparse(
+            m, lower, lb_inc, upper, ub_inc, active_limit, cap, out);
+    });
+}
+
 template <typename T>
 TargetBitmap
 BitmapIndex<T>::RangeForMmap(const T& lower_value,

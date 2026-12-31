@@ -2887,6 +2887,64 @@ SegmentGrowingImpl::search_ids(BitsetType& bitset,
     }
 }
 
+bool
+SegmentGrowingImpl::TryPkBoundsSparse(milvus::OpContext* /*op_ctx*/,
+                                      const PkType* lower_pk,
+                                      bool lower_inclusive,
+                                      const PkType* upper_pk,
+                                      bool upper_inclusive,
+                                      int64_t active_count,
+                                      size_t cap,
+                                      std::vector<int32_t>& out) const {
+    return insert_record_.pk2offset_->find_bounds_capped(lower_pk,
+                                                         lower_inclusive,
+                                                         upper_pk,
+                                                         upper_inclusive,
+                                                         active_count,
+                                                         cap,
+                                                         out);
+}
+
+std::shared_ptr<const std::vector<int32_t>>
+SegmentGrowingImpl::FilterSparseValidIds(
+    const std::shared_ptr<const std::vector<int32_t>>& in_ids,
+    int64_t active_count,
+    Timestamp query_timestamp,
+    Timestamp collection_ttl) const {
+    if (!in_ids || in_ids->empty()) {
+        return in_ids;
+    }
+    const std::vector<int32_t>* current = in_ids.get();
+    std::vector<int32_t> ts_surviving;
+    const auto& timestamps = get_timestamps();
+    ts_surviving.reserve(in_ids->size());
+    for (int32_t id : *in_ids) {
+        if (id >= 0 && id < active_count) {
+            const auto ts = timestamps[id];
+            if (ts <= query_timestamp &&
+                (collection_ttl == 0 || ts > collection_ttl)) {
+                ts_surviving.push_back(id);
+            }
+        }
+    }
+    if (ts_surviving.size() != in_ids->size()) {
+        current = &ts_surviving;
+    }
+    std::vector<int32_t> del_surviving;
+    if (deleted_record_.FilterSurvivingIds(current->data(),
+                                           current->size(),
+                                           active_count,
+                                           query_timestamp,
+                                           del_surviving)) {
+        return std::make_shared<const std::vector<int32_t>>(
+            std::move(del_surviving));
+    }
+    return current == &ts_surviving
+               ? std::make_shared<const std::vector<int32_t>>(
+                     std::move(ts_surviving))
+               : in_ids;
+}
+
 int64_t
 SegmentGrowingImpl::get_active_count(Timestamp ts) const {
     auto row_count = this->get_row_count();

@@ -98,6 +98,34 @@ FromString(const std::string& type) {
     }
 }
 
+enum class SparseQueryResult {
+    Unsupported,
+    ExceededCap,
+    Matched,
+};
+
+inline bool
+NormalizeSparseValidIds(std::vector<int32_t>& ids,
+                        size_t active_limit,
+                        size_t cap) {
+    ids.erase(std::remove_if(ids.begin(),
+                             ids.end(),
+                             [active_limit](int32_t id) {
+                                 return id < 0 ||
+                                        static_cast<size_t>(id) >= active_limit;
+                             }),
+              ids.end());
+    if (!std::is_sorted(ids.begin(), ids.end())) {
+        std::sort(ids.begin(), ids.end());
+    }
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.size() > cap) {
+        ids.clear();
+        return false;
+    }
+    return true;
+}
+
 template <typename T>
 class ScalarIndex : public IndexBase {
  public:
@@ -163,6 +191,22 @@ class ScalarIndex : public IndexBase {
 
     virtual const TargetBitmap
     Range(const T& value, OpType op) = 0;
+
+    // Unified sparse query without N-bit bitmap allocation:
+    // - values != nullptr: In(n, values)
+    // - values == nullptr: Range over optional lower / upper bounds
+    virtual SparseQueryResult
+    TryQuerySparse(size_t /*n*/,
+                   const T* /*values*/,
+                   const T* /*lower*/,
+                   bool /*lb_inc*/,
+                   const T* /*upper*/,
+                   bool /*ub_inc*/,
+                   size_t /*active_limit*/,
+                   size_t /*cap*/,
+                   std::vector<int32_t>& /*out*/) {
+        return SparseQueryResult::Unsupported;
+    }
 
     virtual const TargetBitmap
     Range(const T& lower_bound_value,

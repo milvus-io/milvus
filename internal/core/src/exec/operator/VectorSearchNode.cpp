@@ -173,20 +173,38 @@ PhyVectorSearchNode::GetOutput() {
         }
 
         auto col_input = GetColumnVector(input_);
-        TargetBitmapView view(col_input->GetRawData(), col_input->size());
+        if (!ph.element_level_ && col_input->IsBitmap() &&
+            col_input->HasSparseValidIds()) {
+            const auto& valid_ids = col_input->GetSparseValidIds();
+            if (valid_ids->empty()) {
+                auto search_result = empty_search_result(num_queries);
+                search_result.total_data_cnt_ = data_cnt;
+                search_result.element_level_ = ph.element_level_;
+                query_context_->set_search_result(std::move(search_result));
+                return input_;
+            }
+            search_view = milvus::BitsetView(
+                knowhere::BitsetView::FromSortedValidIds(valid_ids,
+                                                         valid_ids->data(),
+                                                         valid_ids->size(),
+                                                         col_input->size()));
+            data_cnt = search_view.size();
+        } else {
+            TargetBitmapView view(col_input->GetRawData(), col_input->size());
 
-        if (view.all()) {
-            auto search_result = empty_search_result(num_queries);
-            search_result.total_data_cnt_ = data_cnt;
-            search_result.element_level_ = ph.element_level_;
-            query_context_->set_search_result(std::move(search_result));
-            return input_;
+            if (view.all()) {
+                auto search_result = empty_search_result(num_queries);
+                search_result.total_data_cnt_ = data_cnt;
+                search_result.element_level_ = ph.element_level_;
+                query_context_->set_search_result(std::move(search_result));
+                return input_;
+            }
+
+            // TODO: uniform knowhere BitsetView and milvus BitsetView
+            search_view = milvus::BitsetView((uint8_t*)col_input->GetRawData(),
+                                             col_input->size());
+            data_cnt = search_view.size();
         }
-
-        // TODO: uniform knowhere BitsetView and milvus BitsetView
-        search_view = milvus::BitsetView((uint8_t*)col_input->GetRawData(),
-                                         col_input->size());
-        data_cnt = search_view.size();
     }
 
     // Single search + metrics path

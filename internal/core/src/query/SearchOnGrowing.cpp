@@ -457,6 +457,12 @@ SearchOnGrowing(const segcore::SegmentGrowingImpl& segment,
 
         auto vec_size_per_chunk = vec_ptr->get_size_per_chunk();
         auto max_chunk = upper_div(active_count, vec_size_per_chunk);
+        EnsureDenseForChunkedColumnSearch(search_bitset,
+                                          info,
+                                          data_type,
+                                          has_offset_mapping,
+                                          has_element_id_mapping,
+                                          use_vector_iterator);
 
         // Track cumulative element offset for element-level search.
         // begin_id must be the cumulative element count (not row offset),

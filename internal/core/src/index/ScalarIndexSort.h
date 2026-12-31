@@ -127,6 +127,17 @@ class ScalarIndexSort : public ScalarIndex<T> {
           const T& upper_bound_value,
           bool ub_inclusive) override;
 
+    SparseQueryResult
+    TryQuerySparse(size_t n,
+                   const T* values,
+                   const T* lower,
+                   bool lb_inc,
+                   const T* upper,
+                   bool ub_inc,
+                   size_t active_limit,
+                   size_t cap,
+                   std::vector<int32_t>& out) override;
+
     std::optional<T>
     Reverse_Lookup(size_t offset) const override;
 

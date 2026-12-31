@@ -76,6 +76,29 @@ PhyMvccNode::GetOutput() {
     tracer::AddEvent(fmt::format("input_rows: {}", active_count_));
     WaitPrefetch();
 
+    if (!is_source_node_) {
+        auto col_input = GetColumnVector(input_);
+        if (col_input->IsBitmap() && col_input->HasSparseValidIds()) {
+            AssertInfo(col_input->size() == active_count_,
+                       "Sparse filter visibility universe mismatch: {} vs {}",
+                       col_input->size(),
+                       active_count_);
+            auto filtered =
+                segment_->FilterSparseValidIds(col_input->GetSparseValidIds(),
+                                               active_count_,
+                                               query_timestamp_,
+                                               collection_ttl_timestamp_);
+            is_finished_ = true;
+            if (filtered.get() == col_input->GetSparseValidIds().get()) {
+                return std::make_shared<RowVector>(
+                    std::vector<VectorPtr>{col_input});
+            }
+            return std::make_shared<RowVector>(
+                std::vector<VectorPtr>{ColumnVector::FromSortedValidIds(
+                    active_count_, std::move(filtered))});
+        }
+    }
+
     // ── Sealed-segment fast path (skip timestamp mask) ──
     // On a sealed segment without TTL, when query_ts covers all inserts,
     // mask_with_timestamps is redundant (all rows pass).  Only apply the

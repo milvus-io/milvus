@@ -114,6 +114,24 @@ CanUseStrictGroupControls(const SearchInfo& info, int64_t nq) {
            info.group_by_field_ids_.size() == 1;
 }
 
+inline void
+EnsureDenseForChunkedColumnSearch(BitsetView& bitset,
+                                  const SearchInfo& info,
+                                  DataType data_type,
+                                  bool has_offset_mapping,
+                                  bool has_element_id_mapping,
+                                  bool use_vector_iterator) {
+    if (bitset.is_sorted_list() &&
+        (has_offset_mapping || has_element_id_mapping || use_vector_iterator ||
+         info.search_params_.contains(RADIUS) ||
+         data_type == DataType::VECTOR_ARRAY ||
+         info.metric_type_ == knowhere::metric::MHJACCARD ||
+         info.metric_type_ == knowhere::metric::SUBSTRUCTURE ||
+         info.metric_type_ == knowhere::metric::SUPERSTRUCTURE)) {
+        bitset.EnsureDense();
+    }
+}
+
 // Zero disables truncation; saturation prevents overflow from causing an
 // unintended early cutoff.
 inline int64_t

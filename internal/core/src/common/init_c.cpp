@@ -82,6 +82,12 @@ SetDefaultExprEvalBatchSize(int64_t val) {
     milvus::SetDefaultExecEvalExprBatchSize(val);
 }
 
+bool
+SetDefaultFilterMapConfig(bool enabled, int64_t min_rows, double max_ratio) {
+    return milvus::SetDefaultFilterMapConfig(
+        milvus::FilterMapConfig{enabled, min_rows, max_ratio});
+}
+
 void
 SetDefaultDeleteDumpBatchSize(int64_t val) {
     milvus::SetDefaultDeleteDumpBatchSize(val);

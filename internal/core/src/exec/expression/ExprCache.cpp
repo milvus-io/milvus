@@ -220,6 +220,7 @@ ExprResCacheManager::RetireGeneration(
     // holding a file owner can finish after detachment without republishing.
     std::unique_lock state_lock(state_mutex_);
     const ExprCacheSegmentKey key{segment_id, generation->id};
+    ClearSparseEntries(key);
     if (entry_pool_) {
         retired.memory = entry_pool_->DetachSegment(key);
     }
@@ -329,6 +330,7 @@ ExprResCacheManager::SetConfig(const CacheConfig& config) {
     std::unique_ptr<EntryPool> old_pool;
     std::unique_lock state_lock(state_mutex_);
     config_epoch_.fetch_add(1, std::memory_order_relaxed);
+    ClearSparseEntries();
     old_pool = std::move(entry_pool_);
     {
         std::unique_lock files_lock(disk_files_mutex_);
@@ -423,8 +425,13 @@ ExprResCacheManager::GetCurrentBytes() const {
         return GetMemoryBytes();
     }
     if (config_.mode == CacheMode::Disk) {
+        size_t sp_bytes = 0;
+        {
+            std::shared_lock sp_lock(sparse_mutex_);
+            sp_bytes = sparse_bytes_;
+        }
         std::shared_lock lock(disk_files_mutex_);
-        return GetDiskCurrentBytesLocked();
+        return GetDiskCurrentBytesLocked() + sp_bytes;
     }
     return 0;
 }
@@ -432,12 +439,17 @@ ExprResCacheManager::GetCurrentBytes() const {
 size_t
 ExprResCacheManager::GetEntryCount() const {
     std::shared_lock state_lock(state_mutex_);
+    size_t sp_count = 0;
+    {
+        std::shared_lock sp_lock(sparse_mutex_);
+        sp_count = sparse_entries_.size();
+    }
     if (config_.mode == CacheMode::Memory && entry_pool_) {
-        return entry_pool_->GetEntryCount();
+        return entry_pool_->GetEntryCount() + sp_count;
     }
     if (config_.mode == CacheMode::Disk) {
         std::shared_lock lock(disk_files_mutex_);
-        size_t total = 0;
+        size_t total = sp_count;
         for (const auto& [_, file] : disk_files_) {
             if (file) {
                 total += file->GetUsedCount();
@@ -445,7 +457,7 @@ ExprResCacheManager::GetEntryCount() const {
         }
         return total;
     }
-    return 0;
+    return sp_count;
 }
 
 size_t
@@ -475,6 +487,7 @@ ExprResCacheManager::Get(const Key& key, Value& out_value) noexcept {
         })) {
         out_value.result.reset();
         out_value.valid_result.reset();
+        out_value.sparse_valid_ids.reset();
         out_value.bytes = 0;
         return false;
     }
@@ -490,6 +503,26 @@ ExprResCacheManager::LookupResult
 ExprResCacheManager::GetWithStatus(const Key& key,
                                    Value& out_value,
                                    const std::function<void()>& before_decode) {
+    out_value.sparse_valid_ids.reset();
+    {
+        std::shared_lock state_lock(state_mutex_);
+        if (IsEnabled() && key.generation && !key.generation->IsRetired()) {
+            std::shared_lock sp_lock(sparse_mutex_);
+            auto it = sparse_entries_.find({key.SegmentKey(), key.signature});
+            if (it != sparse_entries_.end() &&
+                it->second.active_count == out_value.active_count) {
+                if (before_decode) {
+                    before_decode();
+                }
+                out_value.result.reset();
+                out_value.valid_result.reset();
+                out_value.sparse_valid_ids = it->second.ids;
+                out_value.bytes = it->second.charge_bytes;
+                ::milvus::monitor::internal_expr_cache_hit_total.Increment();
+                return LookupResult::Hit;
+            }
+        }
+    }
     auto handle = AcquireReadHandle(key, out_value.active_count);
     const auto status = ReadWithStatus(handle, out_value, before_decode);
     if (status == LookupResult::Hit && handle.disk) {
@@ -642,6 +675,65 @@ ExprResCacheManager::PutInternal(const Key& key,
                                  const AdmissionTicket* ticket,
                                  const DiskPutHook& hook) {
     if (!IsEnabled()) {
+        return;
+    }
+    if (value.sparse_valid_ids != nullptr) {
+        if (value.active_count < 0) {
+            return;
+        }
+        std::shared_lock state_lock(state_mutex_);
+        if (!IsEnabled() || (!key.generation || key.generation->IsRetired())) {
+            return;
+        }
+        if (ticket != nullptr) {
+            const auto key_hash = AdmissionKeyHash(key, value.active_count);
+            if (!ticket->admitted ||
+                ticket->config_epoch !=
+                    config_epoch_.load(std::memory_order_relaxed) ||
+                ticket->key_hash != key_hash) {
+                return;
+            }
+        } else if (!frequency_tracker_.RecordAndCheck(
+                       AdmissionKeyHash(key, value.active_count),
+                       config_.admission_threshold,
+                       config_.admission_decay_interval)) {
+            return;
+        }
+        const int64_t min_eval_us = config_.mode == CacheMode::Memory
+                                        ? config_.mem_min_eval_duration_us
+                                        : config_.disk_min_eval_duration_us;
+        if (min_eval_us > 0 && value.eval_duration_us > 0 &&
+            value.eval_duration_us < min_eval_us) {
+            return;
+        }
+        if (!key.generation->TryUseBackend()) {
+            return;
+        }
+        const size_t charge = sizeof(SparseCacheEntry) +
+                              value.sparse_valid_ids->size() * sizeof(int32_t);
+        std::unique_lock sp_lock(sparse_mutex_);
+        EntryPool::Key sp_key{key.SegmentKey(), key.signature};
+        if (auto old = sparse_entries_.find(sp_key);
+            old != sparse_entries_.end()) {
+            memory_budget_->Release(old->second.charge_bytes);
+            sparse_bytes_ -= old->second.charge_bytes;
+            sparse_entries_.erase(old);
+        }
+        bool acquired = memory_budget_->TryAcquire(charge);
+        while (!acquired && !sparse_entries_.empty()) {
+            auto victim = sparse_entries_.begin();
+            memory_budget_->Release(victim->second.charge_bytes);
+            sparse_bytes_ -= victim->second.charge_bytes;
+            sparse_entries_.erase(victim);
+            acquired = memory_budget_->TryAcquire(charge);
+        }
+        if (acquired) {
+            sparse_bytes_ += charge;
+            sparse_entries_.emplace(
+                sp_key,
+                SparseCacheEntry{
+                    value.active_count, value.sparse_valid_ids, charge});
+        }
         return;
     }
     if (!value.result || !value.valid_result) {
@@ -863,10 +955,39 @@ ExprResCacheManager::PutInternal(const Key& key,
 }
 
 void
+ExprResCacheManager::ClearSparseEntries(
+    std::optional<ExprCacheSegmentKey> seg) {
+    size_t released = 0;
+    {
+        std::unique_lock sp_lock(sparse_mutex_);
+        if (!seg.has_value()) {
+            released = sparse_bytes_;
+            sparse_bytes_ = 0;
+            sparse_entries_.clear();
+        } else {
+            for (auto it = sparse_entries_.begin();
+                 it != sparse_entries_.end();) {
+                if (it->first.segment_id == *seg) {
+                    released += it->second.charge_bytes;
+                    sparse_bytes_ -= it->second.charge_bytes;
+                    it = sparse_entries_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    if (released > 0) {
+        memory_budget_->Release(released);
+    }
+}
+
+void
 ExprResCacheManager::Clear() {
     decltype(disk_files_) detached;
     std::unique_lock state_lock(state_mutex_);
     config_epoch_.fetch_add(1, std::memory_order_relaxed);
+    ClearSparseEntries();
     if (entry_pool_) {
         entry_pool_->Clear();
     }

@@ -300,6 +300,17 @@ class OffsetMap {
     is_zero_storage() const {
         return false;
     }
+
+    virtual bool
+    find_bounds_capped(const PkType* /*lower_pk*/,
+                       bool /*lower_inc*/,
+                       const PkType* /*upper_pk*/,
+                       bool /*upper_inc*/,
+                       int64_t /*active_limit*/,
+                       size_t /*cap*/,
+                       std::vector<int32_t>& /*out*/) const {
+        return false;
+    }
 };
 
 template <typename T>
@@ -446,6 +457,43 @@ class OffsetOrderedMap : public OffsetMap {
     memory_size() const override {
         std::shared_lock<std::shared_mutex> lck(mtx_);
         return map_.get_allocator().total_allocated();
+    }
+
+    bool
+    find_bounds_capped(const PkType* lower_pk,
+                       bool lower_inc,
+                       const PkType* upper_pk,
+                       bool upper_inc,
+                       int64_t active_limit,
+                       size_t cap,
+                       std::vector<int32_t>& out) const override {
+        std::shared_lock<std::shared_mutex> lck(mtx_);
+        if (lower_pk != nullptr && upper_pk != nullptr) {
+            const T& lo = std::get<T>(*lower_pk);
+            const T& hi = std::get<T>(*upper_pk);
+            if (lo > hi || (lo == hi && !(lower_inc && upper_inc))) {
+                return true;
+            }
+        }
+        auto lb = lower_pk == nullptr
+                      ? map_.begin()
+                      : (lower_inc ? map_.lower_bound(std::get<T>(*lower_pk))
+                                   : map_.upper_bound(std::get<T>(*lower_pk)));
+        auto ub = upper_pk == nullptr
+                      ? map_.end()
+                      : (upper_inc ? map_.upper_bound(std::get<T>(*upper_pk))
+                                   : map_.lower_bound(std::get<T>(*upper_pk)));
+        for (auto it = lb; it != ub; ++it) {
+            for (auto offset : it->second) {
+                if (offset >= 0 && offset < active_limit) {
+                    if (out.size() >= cap) {
+                        return false;
+                    }
+                    out.push_back(static_cast<int32_t>(offset));
+                }
+            }
+        }
+        return true;
     }
 
  private:
@@ -773,6 +821,66 @@ class OffsetOrderedArray : public OffsetMap {
     size_t
     memory_size() const override {
         return sizeof(std::pair<T, int32_t>) * array_.capacity();
+    }
+
+    bool
+    find_bounds_capped(const PkType* lower_pk,
+                       bool lower_inc,
+                       const PkType* upper_pk,
+                       bool upper_inc,
+                       int64_t active_limit,
+                       size_t cap,
+                       std::vector<int32_t>& out) const override {
+        check_search();
+        if (lower_pk != nullptr && upper_pk != nullptr) {
+            const T& lo = std::get<T>(*lower_pk);
+            const T& hi = std::get<T>(*upper_pk);
+            if (lo > hi || (lo == hi && !(lower_inc && upper_inc))) {
+                return true;
+            }
+        }
+        auto lb_cmp = [](const std::pair<T, int32_t>& elem, const T& value) {
+            return elem.first < value;
+        };
+        auto ub_cmp = [](const T& value, const std::pair<T, int32_t>& elem) {
+            return value < elem.first;
+        };
+        auto lb = lower_pk == nullptr
+                      ? array_.begin()
+                      : (lower_inc ? std::lower_bound(array_.begin(),
+                                                      array_.end(),
+                                                      std::get<T>(*lower_pk),
+                                                      lb_cmp)
+                                   : std::upper_bound(array_.begin(),
+                                                      array_.end(),
+                                                      std::get<T>(*lower_pk),
+                                                      ub_cmp));
+        auto ub = upper_pk == nullptr
+                      ? array_.end()
+                      : (upper_inc ? std::upper_bound(array_.begin(),
+                                                      array_.end(),
+                                                      std::get<T>(*upper_pk),
+                                                      ub_cmp)
+                                   : std::lower_bound(array_.begin(),
+                                                      array_.end(),
+                                                      std::get<T>(*upper_pk),
+                                                      lb_cmp));
+        if (ub <= lb) {
+            return true;
+        }
+        if (active_limit >= static_cast<int64_t>(array_.size()) &&
+            out.size() + static_cast<size_t>(ub - lb) > cap) {
+            return false;
+        }
+        for (auto it = lb; it < ub; ++it) {
+            if (it->second >= 0 && it->second < active_limit) {
+                if (out.size() >= cap) {
+                    return false;
+                }
+                out.push_back(it->second);
+            }
+        }
+        return true;
     }
 
  private:
@@ -1113,6 +1221,39 @@ class VirtualPKOffsetMap : public OffsetMap {
 
     bool
     is_zero_storage() const override {
+        return true;
+    }
+
+    bool
+    find_bounds_capped(const PkType* lower_pk,
+                       bool lower_inc,
+                       const PkType* upper_pk,
+                       bool upper_inc,
+                       int64_t active_limit,
+                       size_t cap,
+                       std::vector<int32_t>& out) const override {
+        int64_t lo = 0;
+        int64_t hi = std::min(num_rows_, active_limit);
+        if (lower_pk != nullptr) {
+            lo = std::max(lo,
+                          std::get<int64_t>(*lower_pk) - shifted_segment_id_ +
+                              (lower_inc ? 0 : 1));
+        }
+        if (upper_pk != nullptr) {
+            hi = std::min(hi,
+                          std::get<int64_t>(*upper_pk) - shifted_segment_id_ +
+                              (upper_inc ? 1 : 0));
+        }
+        if (hi <= lo) {
+            return true;
+        }
+        if (out.size() + static_cast<size_t>(hi - lo) > cap) {
+            return false;
+        }
+        out.reserve(out.size() + static_cast<size_t>(hi - lo));
+        for (int64_t i = lo; i < hi; ++i) {
+            out.push_back(static_cast<int32_t>(i));
+        }
         return true;
     }
 

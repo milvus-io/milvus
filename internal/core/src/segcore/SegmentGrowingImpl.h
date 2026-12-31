@@ -508,6 +508,23 @@ class SegmentGrowingImpl : public SegmentGrowing {
                milvus::OpContext* op_ctx = nullptr) const override;
 
     bool
+    TryPkBoundsSparse(milvus::OpContext* op_ctx,
+                      const PkType* lower_pk,
+                      bool lower_inclusive,
+                      const PkType* upper_pk,
+                      bool upper_inclusive,
+                      int64_t active_count,
+                      size_t cap,
+                      std::vector<int32_t>& out) const override;
+
+    std::shared_ptr<const std::vector<int32_t>>
+    FilterSparseValidIds(
+        const std::shared_ptr<const std::vector<int32_t>>& in_ids,
+        int64_t active_count,
+        Timestamp query_timestamp,
+        Timestamp collection_ttl) const override;
+
+    bool
     HasIndex(FieldId field_id) const override {
         auto schema = get_schema_snapshot();
         if (!schema->has_field(field_id)) {

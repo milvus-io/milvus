@@ -155,6 +155,20 @@ class HybridScalarIndex : public ScalarIndex<T> {
             lower_bound_value, lb_inclusive, upper_bound_value, ub_inclusive);
     }
 
+    SparseQueryResult
+    TryQuerySparse(size_t n,
+                   const T* values,
+                   const T* lower,
+                   bool lb_inc,
+                   const T* upper,
+                   bool ub_inc,
+                   size_t active_limit,
+                   size_t cap,
+                   std::vector<int32_t>& out) override {
+        return internal_index_->TryQuerySparse(
+            n, values, lower, lb_inc, upper, ub_inc, active_limit, cap, out);
+    }
+
     std::optional<T>
     Reverse_Lookup(size_t offset) const override {
         return internal_index_->Reverse_Lookup(offset);

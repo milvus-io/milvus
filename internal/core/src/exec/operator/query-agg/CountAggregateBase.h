@@ -100,8 +100,14 @@ class CountAggregate : public SimpleNumericAggregate<bool, int64_t, int64_t> {
         AssertInfo(column != nullptr,
                    "input[0] must be ColumnVector for count aggregation");
         if (column->IsBitmap()) {
-            BitsetTypeView view(column->GetRawData(), column->size());
-            addToGroup(group, view.size() - view.count());
+            if (column->HasSparseValidIds()) {
+                addToGroup(
+                    group,
+                    static_cast<int64_t>(column->GetSparseValidIds()->size()));
+            } else {
+                BitsetTypeView view(column->GetRawData(), column->size());
+                addToGroup(group, view.size() - view.count());
+            }
         } else {
             addToGroup(
                 group,

@@ -30,6 +30,9 @@ namespace milvus {
 std::atomic<int64_t> FILE_SLICE_SIZE(DEFAULT_INDEX_FILE_SLICE_SIZE);
 std::atomic<int64_t> EXEC_EVAL_EXPR_BATCH_SIZE(
     DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+std::atomic<bool> FILTER_MAP_ENABLED(false);
+std::atomic<int64_t> FILTER_MAP_MIN_ROWS(50000);
+std::atomic<double> FILTER_MAP_MAX_RATIO(0.004);
 std::atomic<int64_t> DELETE_DUMP_BATCH_SIZE(DEFAULT_DELETE_DUMP_BATCH_SIZE);
 std::atomic<bool> ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION(
     DEFAULT_ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION);
@@ -67,6 +70,38 @@ SetDefaultExecEvalExprBatchSize(int64_t val) {
     EXEC_EVAL_EXPR_BATCH_SIZE.store(val);
     LOG_INFO("set default expr eval batch size: {}",
              EXEC_EVAL_EXPR_BATCH_SIZE.load());
+}
+
+FilterMapConfig
+GetDefaultFilterMapConfig() noexcept {
+    return FilterMapConfig{
+        FILTER_MAP_ENABLED.load(std::memory_order_relaxed),
+        FILTER_MAP_MIN_ROWS.load(std::memory_order_relaxed),
+        FILTER_MAP_MAX_RATIO.load(std::memory_order_relaxed),
+    };
+}
+
+bool
+SetDefaultFilterMapConfig(const FilterMapConfig& cfg) {
+    if (cfg.min_rows < 0 || !std::isfinite(cfg.max_ratio) ||
+        cfg.max_ratio < 0.0 || cfg.max_ratio > 1.0) {
+        LOG_WARN(
+            "reject invalid filterMap config: enabled={}, minRows={}, "
+            "maxRatio={}",
+            cfg.enabled,
+            cfg.min_rows,
+            cfg.max_ratio);
+        return false;
+    }
+    FILTER_MAP_MIN_ROWS.store(cfg.min_rows, std::memory_order_relaxed);
+    FILTER_MAP_MAX_RATIO.store(cfg.max_ratio, std::memory_order_relaxed);
+    FILTER_MAP_ENABLED.store(cfg.enabled, std::memory_order_release);
+    LOG_INFO(
+        "set default filterMap config: enabled={}, minRows={}, maxRatio={}",
+        cfg.enabled,
+        cfg.min_rows,
+        cfg.max_ratio);
+    return true;
 }
 
 void

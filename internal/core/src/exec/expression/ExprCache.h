@@ -206,8 +206,10 @@ class ExprResCacheManager {
     struct Value {
         std::shared_ptr<TargetBitmap> result;        // filter result bits
         std::shared_ptr<TargetBitmap> valid_result;  // valid bits
-        int64_t active_count{0};                     // active count when cached
-        size_t bytes{0};  // approximate size in bytes
+        std::shared_ptr<const std::vector<int32_t>>
+            sparse_valid_ids;     // optional sorted valid row IDs
+        int64_t active_count{0};  // active count when cached
+        size_t bytes{0};          // approximate size in bytes
         int64_t eval_duration_us{
             0};  // eval duration in us, 0 = skip cost check
     };
@@ -410,6 +412,15 @@ class ExprResCacheManager {
                 const AdmissionTicket* ticket,
                 const DiskPutHook& hook = {});
 
+    struct SparseCacheEntry {
+        int64_t active_count{0};
+        std::shared_ptr<const std::vector<int32_t>> ids;
+        size_t charge_bytes{0};
+    };
+
+    void
+    ClearSparseEntries(std::optional<ExprCacheSegmentKey> seg = std::nullopt);
+
     static std::atomic<bool> enabled_;
 
     mutable std::shared_mutex state_mutex_;
@@ -418,6 +429,12 @@ class ExprResCacheManager {
     // Memory mode backend
     std::shared_ptr<ExprCacheMemoryBudget> memory_budget_;
     std::unique_ptr<EntryPool> entry_pool_;
+
+    // Mode-independent compact sparse valid-ID cache
+    mutable std::shared_mutex sparse_mutex_;
+    std::unordered_map<EntryPool::Key, SparseCacheEntry, EntryPool::KeyHasher>
+        sparse_entries_;
+    size_t sparse_bytes_{0};
 
     // Disk mode backend
     std::shared_ptr<ExprCacheDiskBudget> disk_budget_;

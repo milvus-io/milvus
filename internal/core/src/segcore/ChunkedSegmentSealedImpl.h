@@ -498,6 +498,23 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                     bool upper_inclusive,
                     BitsetTypeView& bitset) const override;
 
+    bool
+    TryPkBoundsSparse(milvus::OpContext* op_ctx,
+                      const PkType* lower_pk,
+                      bool lower_inclusive,
+                      const PkType* upper_pk,
+                      bool upper_inclusive,
+                      int64_t active_count,
+                      size_t cap,
+                      std::vector<int32_t>& out) const override;
+
+    std::shared_ptr<const std::vector<int32_t>>
+    FilterSparseValidIds(
+        const std::shared_ptr<const std::vector<int32_t>>& in_ids,
+        int64_t active_count,
+        Timestamp query_timestamp,
+        Timestamp collection_ttl) const override;
+
     std::unique_ptr<DataArray>
     get_vector(milvus::OpContext* op_ctx,
                FieldId field_id,
@@ -959,6 +976,81 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             ThrowInfo(ErrorCode::Unsupported,
                       fmt::format("unsupported op type {}", op));
         }
+    }
+
+    template <typename PK>
+    bool
+    search_sorted_pk_bounds_capped_impl(
+        const PkType* lower_pk,
+        bool lower_inc,
+        const PkType* upper_pk,
+        bool upper_inc,
+        int64_t active_limit,
+        size_t cap,
+        const std::shared_ptr<ChunkedColumnInterface>& pk_column,
+        std::vector<int32_t>& out) const {
+        if (pk_column->num_chunks() == 0) {
+            return true;
+        }
+        if (lower_pk != nullptr && upper_pk != nullptr) {
+            const PK& lo = std::get<PK>(*lower_pk);
+            const PK& hi = std::get<PK>(*upper_pk);
+            if (lo > hi || (lo == hi && !(lower_inc && upper_inc))) {
+                return true;
+            }
+        }
+        milvus::OpContext op_ctx;
+        op_ctx.runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+
+        int64_t start_idx = 0;
+        if (lower_pk != nullptr) {
+            const PK& lo = std::get<PK>(*lower_pk);
+            auto [cid, off, exact] = this->pk_lower_bound<PK>(
+                lo, pk_column.get(), all_chunk_pins, 0);
+            if (cid == -1) {
+                return true;
+            }
+            start_idx = pk_column->GetNumRowsUntilChunk(cid) + off;
+            if (exact && !lower_inc) {
+                auto [lcid, loff] = this->find_last_pk_position<PK>(
+                    lo, pk_column.get(), all_chunk_pins, cid, off);
+                start_idx = pk_column->GetNumRowsUntilChunk(lcid) + loff + 1;
+            }
+        }
+
+        int64_t end_idx = active_limit;
+        if (upper_pk != nullptr) {
+            const PK& hi = std::get<PK>(*upper_pk);
+            auto [cid, off, exact] = this->pk_lower_bound<PK>(
+                hi, pk_column.get(), all_chunk_pins, 0);
+            if (cid != -1) {
+                if (exact && upper_inc) {
+                    auto [lcid, loff] = this->find_last_pk_position<PK>(
+                        hi, pk_column.get(), all_chunk_pins, cid, off);
+                    end_idx = std::min<int64_t>(
+                        active_limit,
+                        pk_column->GetNumRowsUntilChunk(lcid) + loff + 1);
+                } else {
+                    end_idx = std::min<int64_t>(
+                        active_limit,
+                        pk_column->GetNumRowsUntilChunk(cid) + off);
+                }
+            }
+        }
+
+        if (end_idx <= start_idx) {
+            return true;
+        }
+        if (out.size() + static_cast<size_t>(end_idx - start_idx) > cap) {
+            return false;
+        }
+        out.reserve(out.size() + static_cast<size_t>(end_idx - start_idx));
+        for (int64_t idx = start_idx; idx < end_idx; ++idx) {
+            out.push_back(static_cast<int32_t>(idx));
+        }
+        return true;
     }
 
     template <typename PK>

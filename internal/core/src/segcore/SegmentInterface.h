@@ -839,6 +839,45 @@ class SegmentInternalInterface : public SegmentInterface {
                const IdArray& id_array,
                milvus::OpContext* op_ctx = nullptr) const = 0;
 
+    bool
+    TrySearchIdsSparse(const IdArray& id_array,
+                       int64_t active_count,
+                       size_t cap,
+                       std::vector<int32_t>& out,
+                       milvus::OpContext* op_ctx = nullptr) const;
+
+    virtual bool
+    TryPkBoundsSparse(milvus::OpContext* /*op_ctx*/,
+                      const PkType* /*lower_pk*/,
+                      bool /*lower_inclusive*/,
+                      const PkType* /*upper_pk*/,
+                      bool /*upper_inclusive*/,
+                      int64_t /*active_count*/,
+                      size_t /*cap*/,
+                      std::vector<int32_t>& /*out*/) const {
+        return false;
+    }
+
+    virtual std::shared_ptr<const std::vector<int32_t>>
+    FilterSparseValidIds(
+        const std::shared_ptr<const std::vector<int32_t>>& in_ids,
+        int64_t active_count,
+        Timestamp query_timestamp,
+        Timestamp collection_ttl) const {
+        BitsetType mask_bm(active_count);
+        BitsetTypeView mask_view(mask_bm);
+        mask_with_timestamps(mask_view, query_timestamp, collection_ttl);
+        mask_with_delete(mask_view, active_count, query_timestamp);
+        auto out = std::make_shared<std::vector<int32_t>>();
+        out->reserve(in_ids->size());
+        for (int32_t id : *in_ids) {
+            if (id >= 0 && id < active_count && !mask_view[id]) {
+                out->push_back(id);
+            }
+        }
+        return out;
+    }
+
     /**
      * Sort all candidates in ascending order, and then return the limit smallest.
      * Bitset is used to check if the candidate will be filtered out. `false_filtered_out`

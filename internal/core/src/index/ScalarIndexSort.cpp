@@ -639,6 +639,90 @@ ScalarIndexSort<T>::Range(const T& lower_bound_value,
 }
 
 template <typename T>
+SparseQueryResult
+ScalarIndexSort<T>::TryQuerySparse(size_t n,
+                                   const T* values,
+                                   const T* lower,
+                                   bool lb_inc,
+                                   const T* upper,
+                                   bool ub_inc,
+                                   size_t active_limit,
+                                   size_t cap,
+                                   std::vector<int32_t>& out) {
+    AssertInfo(is_built_, "index has not been built");
+    if (is_nested_index_) {
+        return SparseQueryResult::Unsupported;
+    }
+    out.clear();
+    if (Empty()) {
+        return SparseQueryResult::Matched;
+    }
+    if (values != nullptr) {
+        if (n == 0) {
+            return SparseQueryResult::Matched;
+        }
+        using Elem = std::conditional_t<std::is_same_v<T, bool>, uint8_t, T>;
+        std::vector<Elem> uniq_vals(values, values + n);
+        std::sort(uniq_vals.begin(), uniq_vals.end());
+        uniq_vals.erase(std::unique(uniq_vals.begin(), uniq_vals.end()),
+                        uniq_vals.end());
+        size_t total_hits = 0;
+        for (const auto& raw_v : uniq_vals) {
+            const T v = static_cast<T>(raw_v);
+            const auto target = IndexStructure<T>(v);
+            auto lb = std::lower_bound(begin(), end(), target);
+            total_hits +=
+                static_cast<size_t>(std::upper_bound(lb, end(), target) - lb);
+            if (total_hits > cap) {
+                return SparseQueryResult::ExceededCap;
+            }
+        }
+        out.reserve(total_hits);
+        for (const auto& raw_v : uniq_vals) {
+            const T v = static_cast<T>(raw_v);
+            const auto target = IndexStructure<T>(v);
+            auto lb = std::lower_bound(begin(), end(), target);
+            for (auto ub = std::upper_bound(lb, end(), target); lb < ub; ++lb) {
+                if (lb->idx_ >= 0 &&
+                    static_cast<size_t>(lb->idx_) < active_limit) {
+                    out.push_back(lb->idx_);
+                }
+            }
+        }
+        NormalizeSparseValidIds(out, active_limit, cap);
+        return SparseQueryResult::Matched;
+    }
+    if (lower != nullptr && upper != nullptr &&
+        (*lower > *upper || (*lower == *upper && !(lb_inc && ub_inc)))) {
+        return SparseQueryResult::Matched;
+    }
+    auto lb = lower == nullptr
+                  ? begin()
+                  : (lb_inc ? std::lower_bound(
+                                  begin(), end(), IndexStructure<T>(*lower))
+                            : std::upper_bound(
+                                  begin(), end(), IndexStructure<T>(*lower)));
+    auto ub = upper == nullptr
+                  ? end()
+                  : (ub_inc ? std::upper_bound(
+                                  begin(), end(), IndexStructure<T>(*upper))
+                            : std::lower_bound(
+                                  begin(), end(), IndexStructure<T>(*upper)));
+    const size_t hit_count = ub > lb ? static_cast<size_t>(ub - lb) : 0;
+    if (hit_count > cap) {
+        return SparseQueryResult::ExceededCap;
+    }
+    out.reserve(hit_count);
+    for (; lb < ub; ++lb) {
+        if (lb->idx_ >= 0 && static_cast<size_t>(lb->idx_) < active_limit) {
+            out.push_back(lb->idx_);
+        }
+    }
+    NormalizeSparseValidIds(out, active_limit, cap);
+    return SparseQueryResult::Matched;
+}
+
+template <typename T>
 std::optional<T>
 ScalarIndexSort<T>::Reverse_Lookup(size_t idx) const {
     AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");

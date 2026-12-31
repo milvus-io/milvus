@@ -598,6 +598,98 @@ InvertedIndexTantivy<T>::Range(const T& lower_bound_value,
     return bitset;
 }
 
+namespace {
+
+template <typename Fn>
+SparseQueryResult
+RunTantivySparseQuery(size_t active_limit,
+                      size_t raw_cap,
+                      size_t cap,
+                      std::vector<int32_t>& out,
+                      Fn&& query_fn) {
+    out.clear();
+    TantivySparseCollector collector{out, active_limit, raw_cap, false, {}};
+    query_fn(collector.TaggedSink());
+    if (collector.exceeded ||
+        !NormalizeSparseValidIds(out, active_limit, cap)) {
+        out.clear();
+        return SparseQueryResult::ExceededCap;
+    }
+    return SparseQueryResult::Matched;
+}
+
+}  // namespace
+
+template <typename T>
+SparseQueryResult
+InvertedIndexTantivy<T>::TryQuerySparse(size_t n,
+                                        const T* values,
+                                        const T* lower,
+                                        bool lb_inc,
+                                        const T* upper,
+                                        bool ub_inc,
+                                        size_t active_limit,
+                                        size_t cap,
+                                        std::vector<int32_t>& out) {
+    if (is_nested_index_) {
+        return SparseQueryResult::Unsupported;
+    }
+    const bool is_array_col =
+        schema_.data_type() == proto::schema::DataType::Array ||
+        schema_.data_type() == proto::schema::DataType::JSON;
+    if (values != nullptr) {
+        out.clear();
+        if (n == 0) {
+            return SparseQueryResult::Matched;
+        }
+        const size_t raw_cap =
+            (is_array_col && n > 1) ? cap * std::min<size_t>(n, 4) : cap;
+        return RunTantivySparseQuery(
+            active_limit, raw_cap, cap, out, [&](void* sink) {
+                if constexpr (std::is_same_v<T, bool>) {
+                    bool bvals[2];
+                    size_t bn = 0;
+                    bool seen[2] = {false, false};
+                    for (size_t i = 0; i < n; ++i) {
+                        const bool b = values[i];
+                        if (!seen[b]) {
+                            bvals[bn++] = b;
+                            seen[b] = true;
+                        }
+                    }
+                    wrapper_->terms_query(bvals, bn, sink);
+                } else if (!is_array_col && n > 1) {
+                    std::vector<T> uniq_vals(values, values + n);
+                    std::sort(uniq_vals.begin(), uniq_vals.end());
+                    uniq_vals.erase(
+                        std::unique(uniq_vals.begin(), uniq_vals.end()),
+                        uniq_vals.end());
+                    wrapper_->terms_query(
+                        uniq_vals.data(), uniq_vals.size(), sink);
+                } else {
+                    wrapper_->terms_query(values, n, sink);
+                }
+            });
+    }
+    if (is_array_col || (lower == nullptr && upper == nullptr)) {
+        return SparseQueryResult::Unsupported;
+    }
+    out.clear();
+    if (lower != nullptr && upper != nullptr &&
+        (*lower > *upper || (*lower == *upper && !(lb_inc && ub_inc)))) {
+        return SparseQueryResult::Matched;
+    }
+    return RunTantivySparseQuery(active_limit, cap, cap, out, [&](void* sink) {
+        if (lower != nullptr && upper != nullptr) {
+            wrapper_->range_query(*lower, *upper, lb_inc, ub_inc, sink);
+        } else if (upper != nullptr) {
+            wrapper_->upper_bound_range_query(*upper, ub_inc, sink);
+        } else {
+            wrapper_->lower_bound_range_query(*lower, lb_inc, sink);
+        }
+    });
+}
+
 template <typename T>
 const TargetBitmap
 InvertedIndexTantivy<T>::PrefixMatch(const std::string_view prefix) {

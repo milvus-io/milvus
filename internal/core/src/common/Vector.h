@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 
 #include "common/EasyAssert.h"
 #include "Types.h"
@@ -137,6 +139,20 @@ class ColumnVector final : public SimpleVector {
                                                              std::move(bitmap));
     }
 
+    // Filtered-polarity sparse bitmap representation (1 = excluded, 0 = valid):
+    // holds immutable ascending unique valid row IDs in [0, universe) without
+    // allocating N-bit values_ or valid_values_ buffers unless a legacy dense
+    // bitmap accessor (GetRawData / append / etc.) is called.
+    static std::shared_ptr<ColumnVector>
+    FromSortedValidIds(
+        size_t universe,
+        std::shared_ptr<const std::vector<int32_t>> sorted_valid_ids) {
+        AssertInfo(sorted_valid_ids != nullptr,
+                   "FromSortedValidIds requires non-null valid ID vector");
+        return std::shared_ptr<ColumnVector>(
+            new ColumnVector(universe, std::move(sorted_valid_ids)));
+    }
+
     ColumnVector(FieldDataPtr&& value,
                  TargetBitmap&& valid_bitmap,
                  size_t null_count)
@@ -160,6 +176,7 @@ class ColumnVector final : public SimpleVector {
 
     virtual ~ColumnVector() override {
         values_.reset();
+        sparse_valid_ids_.reset();
         valid_values_.reset();
     }
 
@@ -189,11 +206,13 @@ class ColumnVector final : public SimpleVector {
     void
     SetValueAt(size_t index, const T& value) {
         AssertInfo(index < length_, "SetValueAt index out of range");
+        EnsureDenseMaterialized();
         *(reinterpret_cast<T*>(values_->Data()) + index) = value;
     }
 
     void
     nullAt(size_t index) {
+        EnsureDenseMaterialized();
         // Update null_count_ when setting a value to null
         if (valid_values_[index]) {
             // Was valid, now null: increment count
@@ -204,6 +223,7 @@ class ColumnVector final : public SimpleVector {
 
     void
     clearNullAt(size_t index) {
+        EnsureDenseMaterialized();
         // Update null_count_ when clearing a null value
         if (!valid_values_[index]) {
             // Was null, now valid: decrement count
@@ -217,28 +237,46 @@ class ColumnVector final : public SimpleVector {
 
     bool
     ValidAt(size_t index) override {
+        if (HasSparseValidIds()) {
+            return true;
+        }
+        EnsureDenseMaterialized();
         return valid_values_[index];
     }
 
     void*
     GetRawData() const {
+        EnsureDenseMaterialized();
         return values_->Data();
     }
 
     void*
     GetValidRawData() {
+        EnsureDenseMaterialized();
         return valid_values_.data();
     }
 
     template <typename As>
     As*
     RawAsValues() const {
+        EnsureDenseMaterialized();
         return reinterpret_cast<As*>(values_->Data());
     }
 
     bool
     IsBitmap() const {
         return is_bitmap_;
+    }
+
+    bool
+    HasSparseValidIds() const noexcept {
+        return sparse_valid_ids_ != nullptr &&
+               !dense_materialized_.load(std::memory_order_acquire);
+    }
+
+    const std::shared_ptr<const std::vector<int32_t>>&
+    GetSparseValidIds() const noexcept {
+        return sparse_valid_ids_;
     }
 
     void
@@ -292,6 +330,8 @@ class ColumnVector final : public SimpleVector {
                    static_cast<int>(type()),
                    static_cast<int>(other.type()));
 
+        EnsureDenseMaterialized();
+        other.EnsureDenseMaterialized();
         auto old_size = length_;
         values_->FillFieldData(other.GetRawData(), other.size());
 
@@ -344,6 +384,9 @@ class ColumnVector final : public SimpleVector {
         if (len == 0) {
             return true;
         }
+        if (HasSparseValidIds()) {
+            return sparse_valid_ids_->empty();
+        }
 
         const uint64_t* data =
             reinterpret_cast<const uint64_t*>(values_->Data());
@@ -386,6 +429,9 @@ class ColumnVector final : public SimpleVector {
         if (len == 0) {
             return true;
         }
+        if (HasSparseValidIds()) {
+            return sparse_valid_ids_->size() == len;
+        }
 
         const uint64_t* data =
             reinterpret_cast<const uint64_t*>(values_->Data());
@@ -419,9 +465,40 @@ class ColumnVector final : public SimpleVector {
     }
 
  private:
+    ColumnVector(size_t universe,
+                 std::shared_ptr<const std::vector<int32_t>> sorted_valid_ids)
+        : SimpleVector(DataType::INT8, universe),
+          is_bitmap_(true),
+          sparse_valid_ids_(std::move(sorted_valid_ids)),
+          materialize_once_(std::make_unique<std::once_flag>()) {
+    }
+
+    void
+    EnsureDenseMaterialized() const {
+        if (!materialize_once_ ||
+            dense_materialized_.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::call_once(*materialize_once_, [this]() {
+            TargetBitmap filtered(length_, true);
+            for (int32_t id : *sparse_valid_ids_) {
+                if (id >= 0 && static_cast<size_t>(id) < length_) {
+                    filtered.reset(static_cast<size_t>(id));
+                }
+            }
+            values_ = std::make_shared<FieldBitsetImpl<uint8_t>>(
+                DataType::INT8, std::move(filtered));
+            valid_values_ = TargetBitmap(length_, true);
+            dense_materialized_.store(true, std::memory_order_release);
+        });
+    }
+
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
-    FieldDataPtr values_;
-    TargetBitmap valid_values_;  // false means the value is null
+    mutable FieldDataPtr values_;
+    mutable TargetBitmap valid_values_;  // false means the value is null
+    std::shared_ptr<const std::vector<int32_t>> sparse_valid_ids_;
+    std::unique_ptr<std::once_flag> materialize_once_;
+    mutable std::atomic<bool> dense_materialized_{false};
 };
 
 using ColumnVectorPtr = std::shared_ptr<ColumnVector>;

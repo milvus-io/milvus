@@ -7123,6 +7123,131 @@ ChunkedSegmentSealedImpl::search_ids(BitsetType& bitset,
     this->search_pks(bitset, pks, op_ctx);
 }
 
+bool
+ChunkedSegmentSealedImpl::TryPkBoundsSparse(milvus::OpContext* op_ctx,
+                                            const PkType* lower_pk,
+                                            bool lower_inclusive,
+                                            const PkType* upper_pk,
+                                            bool upper_inclusive,
+                                            int64_t active_count,
+                                            size_t cap,
+                                            std::vector<int32_t>& out) const {
+    auto snapshot = CapturePublishedState();
+    auto runtime = snapshot->runtime;
+    if (runtime != nullptr && runtime->virtual_pk2offset != nullptr) {
+        return runtime->virtual_pk2offset->find_bounds_capped(lower_pk,
+                                                              lower_inclusive,
+                                                              upper_pk,
+                                                              upper_inclusive,
+                                                              active_count,
+                                                              cap,
+                                                              out);
+    }
+    if (!is_sorted_by_pk_) {
+        auto pk_index = PinPkIndex(runtime, op_ctx);
+        auto* pk_cell = pk_index.get();
+        AssertInfo(pk_cell != nullptr && pk_cell->has_pk2offset(),
+                   "primary key index is not ready");
+        return pk_cell->pk2offset().find_bounds_capped(lower_pk,
+                                                       lower_inclusive,
+                                                       upper_pk,
+                                                       upper_inclusive,
+                                                       active_count,
+                                                       cap,
+                                                       out);
+    }
+    auto schema_snapshot = snapshot->schema;
+    auto pk_field_id =
+        schema_snapshot->get_primary_field_id().value_or(FieldId(-1));
+    AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
+    auto pk_column = get_column(runtime, pk_field_id);
+    AssertInfo(pk_column != nullptr, "primary key column not loaded");
+    switch (schema_snapshot->get_fields().at(pk_field_id).get_data_type()) {
+        case DataType::INT64:
+            return search_sorted_pk_bounds_capped_impl<int64_t>(lower_pk,
+                                                                lower_inclusive,
+                                                                upper_pk,
+                                                                upper_inclusive,
+                                                                active_count,
+                                                                cap,
+                                                                pk_column,
+                                                                out);
+        case DataType::VARCHAR:
+            return search_sorted_pk_bounds_capped_impl<std::string>(
+                lower_pk,
+                lower_inclusive,
+                upper_pk,
+                upper_inclusive,
+                active_count,
+                cap,
+                pk_column,
+                out);
+        default:
+            return false;
+    }
+}
+
+std::shared_ptr<const std::vector<int32_t>>
+ChunkedSegmentSealedImpl::FilterSparseValidIds(
+    const std::shared_ptr<const std::vector<int32_t>>& in_ids,
+    int64_t active_count,
+    Timestamp query_timestamp,
+    Timestamp collection_ttl) const {
+    if (!in_ids || in_ids->empty()) {
+        return in_ids;
+    }
+    const std::vector<int32_t>* current = in_ids.get();
+    std::vector<int32_t> ts_surviving;
+    auto snapshot = CapturePublishedState();
+    if (!snapshot->schema->is_external_collection()) {
+        auto runtime = snapshot->runtime;
+        AssertInfo(runtime != nullptr && runtime->timestamp_index != nullptr,
+                   "timestamp index is not ready");
+        if (runtime->row_count > 0 &&
+            (collection_ttl > 0 || query_timestamp < get_max_timestamp())) {
+            const auto* timestamps = runtime->timestamps.get();
+            if (snapshot->commit_ts != 0 ||
+                (timestamps != nullptr && timestamps->is_constant_mode())) {
+                const auto v = snapshot->commit_ts != 0 ? snapshot->commit_ts
+                                                        : (*timestamps)[0];
+                if (v > query_timestamp ||
+                    (collection_ttl > 0 && v <= collection_ttl)) {
+                    return std::make_shared<const std::vector<int32_t>>();
+                }
+            } else {
+                AssertInfo(timestamps != nullptr && !timestamps->empty(),
+                           "timestamp data is not ready");
+                ts_surviving.reserve(in_ids->size());
+                for (int32_t id : *in_ids) {
+                    if (id >= 0 && id < active_count) {
+                        const auto ts = (*timestamps)[id];
+                        if (ts <= query_timestamp &&
+                            (collection_ttl == 0 || ts > collection_ttl)) {
+                            ts_surviving.push_back(id);
+                        }
+                    }
+                }
+                if (ts_surviving.size() != in_ids->size()) {
+                    current = &ts_surviving;
+                }
+            }
+        }
+    }
+    std::vector<int32_t> del_surviving;
+    if (deleted_record_.FilterSurvivingIds(current->data(),
+                                           current->size(),
+                                           active_count,
+                                           query_timestamp,
+                                           del_surviving)) {
+        return std::make_shared<const std::vector<int32_t>>(
+            std::move(del_surviving));
+    }
+    return current == &ts_surviving
+               ? std::make_shared<const std::vector<int32_t>>(
+                     std::move(ts_surviving))
+               : in_ids;
+}
+
 SegcoreError
 ChunkedSegmentSealedImpl::Delete(int64_t size,
                                  const IdArray* ids,

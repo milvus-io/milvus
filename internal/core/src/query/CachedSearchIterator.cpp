@@ -185,6 +185,10 @@ CachedSearchIterator::CachedSearchIterator(
                                     data_type != DataType::VECTOR_ARRAY;
     int64_t element_offset = 0;
     int64_t logical_element_offset = 0;
+    BitsetView dense_bitset = bitset;
+    if (dense_bitset.is_sorted_list()) {
+        dense_bitset.EnsureDense();
+    }
 
     for (int64_t chunk_id = 0; chunk_id < source_chunks; ++chunk_id) {
         // Read through the caller's snapshot, not the live container: the
@@ -212,7 +216,7 @@ CachedSearchIterator::CachedSearchIterator(
                                                       query_ds.dim,
                                                       range_begin - row_begin);
             }
-            auto chunk_bitset = AttachOffsetMappingIds(bitset, id_view);
+            auto chunk_bitset = AttachOffsetMappingIds(dense_bitset, id_view);
 
             dataset::RawDataset raw_data;
             if (!is_element_level) {
@@ -243,7 +247,7 @@ CachedSearchIterator::CachedSearchIterator(
                         ids.size(),
                         flat.element_count);
                     chunk_bitset = AttachOffsetMappingIds(
-                        bitset,
+                        dense_bitset,
                         OffsetMappingIdView{ids.data(),
                                             static_cast<int64_t>(ids.size())});
                 }
@@ -281,14 +285,18 @@ CachedSearchIterator::CachedSearchIterator(
 
     iterators_.reserve(nq_ * num_chunks_);
     pin_wrappers_.reserve(num_chunks_);
+    BitsetView dense_bitset = bitset;
+    if (dense_bitset.is_sorted_list()) {
+        dense_bitset.EnsureDense();
+    }
 
     InitializeChunkedIterators(
         query_ds,
         search_info,
         index_info,
-        bitset,
+        dense_bitset,
         data_type,
-        [this, op_context, column, &query_ds, &search_info, &bitset](
+        [this, op_context, column, &query_ds, &search_info, dense_bitset](
             int64_t chunk_id, int64_t physical_begin) {
             auto pw = column->DataOfChunk(op_context, chunk_id)
                           .transform<const void*>([](const auto& x) {
@@ -317,10 +325,10 @@ CachedSearchIterator::CachedSearchIterator(
             // pw guarantees chunk_data is kept alive.
             auto chunk_data = pw.get();
             pin_wrappers_.emplace_back(std::move(pw));
-            BitsetView chunk_bitset = bitset;
+            BitsetView chunk_bitset = dense_bitset;
             if (has_offset_mapping) {
                 chunk_bitset = AttachOffsetMappingIds(
-                    bitset,
+                    dense_bitset,
                     offset_mapping.GetPhysicalToLogicalIds(physical_begin,
                                                            chunk_size));
             } else if (element_nullable) {
@@ -334,7 +342,7 @@ CachedSearchIterator::CachedSearchIterator(
                            chunk_id,
                            id_view.count,
                            chunk_size);
-                chunk_bitset = AttachOffsetMappingIds(bitset, id_view);
+                chunk_bitset = AttachOffsetMappingIds(dense_bitset, id_view);
             }
             return ChunkSearchData{
                 {physical_begin, query_ds.dim, chunk_size, chunk_data},

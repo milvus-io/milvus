@@ -17,14 +17,39 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include "common/Consts.h"
 #include "storage/ThreadPool.h"
 
 namespace milvus {
 
+struct FilterMapConfig {
+    bool enabled = false;
+    int64_t min_rows = 50000;
+    double max_ratio = 0.004;
+
+    std::optional<size_t>
+    ExceptionCap(size_t rows) const noexcept {
+        if (!enabled || min_rows < 0 || rows < static_cast<size_t>(min_rows) ||
+            rows > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+            !std::isfinite(max_ratio) || max_ratio < 0.0 || max_ratio > 1.0) {
+            return std::nullopt;
+        }
+        return static_cast<size_t>(
+            std::floor(static_cast<double>(rows) * max_ratio));
+    }
+};
+
 extern std::atomic<int64_t> FILE_SLICE_SIZE;
 extern std::atomic<int64_t> EXEC_EVAL_EXPR_BATCH_SIZE;
+extern std::atomic<bool> FILTER_MAP_ENABLED;
+extern std::atomic<int64_t> FILTER_MAP_MIN_ROWS;
+extern std::atomic<double> FILTER_MAP_MAX_RATIO;
 extern std::atomic<int64_t> DELETE_DUMP_BATCH_SIZE;
 extern std::atomic<bool> ENABLE_LATEST_DELETE_SNAPSHOT_OPTIMIZATION;
 extern std::atomic<bool> OPTIMIZE_EXPR_ENABLED;
@@ -42,6 +67,12 @@ SetLoadTransientBudgetBytes(int64_t bytes);
 
 void
 SetDefaultExecEvalExprBatchSize(int64_t val);
+
+FilterMapConfig
+GetDefaultFilterMapConfig() noexcept;
+
+bool
+SetDefaultFilterMapConfig(const FilterMapConfig& cfg);
 
 void
 SetDefaultDeleteDumpBatchSize(int64_t val);

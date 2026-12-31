@@ -448,6 +448,86 @@ class DeletedRecord {
         }
     }
 
+    // Filters ascending unique candidate IDs in O(V) without allocating an
+    // N-bit bitmap. Returns true and populates `surviving` only when at least
+    // one candidate was deleted; returns false when all candidates survive.
+    bool
+    FilterSurvivingIds(const int32_t* ids,
+                       size_t count,
+                       int64_t insert_barrier,
+                       Timestamp query_timestamp,
+                       std::vector<int32_t>& surviving) const {
+        if (count == 0) {
+            return false;
+        }
+        SortedDeleteList::Accessor accessor(deleted_lists_);
+        if (accessor.size() == 0) {
+            return false;
+        }
+
+        auto snapshot = std::atomic_load(&latest_snapshot_);
+        if (snapshot && snapshot->max_ts > 0 &&
+            query_timestamp >= snapshot->max_ts) {
+            const size_t snap_size = snapshot->bitset.size();
+            surviving.clear();
+            surviving.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                const auto id = static_cast<size_t>(ids[i]);
+                if (id >= snap_size || !snapshot->bitset[id]) {
+                    surviving.push_back(ids[i]);
+                }
+            }
+            return surviving.size() != count;
+        }
+
+        std::vector<uint8_t> deleted(count, 0);
+        bool any_deleted = false;
+        bool hit_snapshot = false;
+        SortedDeleteList::iterator next_iter;
+        {
+            std::shared_lock<std::shared_mutex> lock(snap_lock_);
+            int loc = static_cast<int>(snapshots_.size()) - 1;
+            while (loc >= 0 && snapshots_[loc].first > query_timestamp) {
+                --loc;
+            }
+            if (loc >= 0) {
+                next_iter = accessor.lower_bound(snap_next_pos_[loc]);
+                const auto& snap_bm = snapshots_[loc].second;
+                const size_t snap_size = snap_bm.size();
+                for (size_t i = 0; i < count; ++i) {
+                    const auto id = static_cast<size_t>(ids[i]);
+                    if (id < snap_size && snap_bm[id]) {
+                        deleted[i] = 1;
+                        any_deleted = true;
+                    }
+                }
+                hit_snapshot = true;
+            }
+        }
+        for (auto it = hit_snapshot ? next_iter : accessor.begin();
+             it != accessor.end() && it->first <= query_timestamp;
+             ++it) {
+            if (it->second < insert_barrier) {
+                auto pos = std::lower_bound(ids, ids + count, it->second);
+                if (pos != ids + count && *pos == it->second) {
+                    deleted[static_cast<size_t>(pos - ids)] = 1;
+                    any_deleted = true;
+                }
+            }
+        }
+        if (!any_deleted) {
+            return false;
+        }
+        surviving.clear();
+        surviving.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (!deleted[i]) {
+                surviving.push_back(ids[i]);
+            }
+        }
+        return true;
+    }
+
     void
     DumpSnapshot() {
         SortedDeleteList::Accessor accessor(deleted_lists_);

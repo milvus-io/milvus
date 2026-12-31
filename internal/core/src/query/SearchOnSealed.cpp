@@ -324,6 +324,12 @@ SearchOnSealedColumn(const Schema& schema,
 
     const bool use_vector_iterator =
         milvus::exec::UseVectorIterator(search_info);
+    EnsureDenseForChunkedColumnSearch(search_bitview,
+                                      search_info,
+                                      data_type,
+                                      has_offset_mapping,
+                                      has_element_id_mapping,
+                                      use_vector_iterator);
 
     SubSearchResult final_qr(num_queries,
                              search_info.topk_,

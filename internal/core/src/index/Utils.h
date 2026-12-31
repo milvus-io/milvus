@@ -28,6 +28,7 @@
 #include <tuple>
 #include <map>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <boost/algorithm/string.hpp>
 
@@ -265,8 +266,48 @@ void inline SetDocIdBits(TargetBitmap* bitmap,
     }
 }
 
+struct alignas(8) TantivySparseCollector {
+    std::vector<int32_t>& out;
+    size_t active_limit;
+    size_t cap;
+    bool exceeded = false;
+    std::mutex mtx;
+
+    void*
+    TaggedSink() noexcept {
+        return reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(this) |
+                                       uintptr_t{1});
+    }
+
+    void
+    Collect(const uint32_t* doc_id, uintptr_t n) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (exceeded) {
+            return;
+        }
+        for (uintptr_t i = 0; i < n; ++i) {
+            const uint32_t id = doc_id[i];
+            if (id >= active_limit) {
+                continue;
+            }
+            if (out.size() >= cap) {
+                out.clear();
+                exceeded = true;
+                return;
+            }
+            out.push_back(static_cast<int32_t>(id));
+        }
+    }
+};
+
 // For sealed segment, the doc_id is guaranteed to be less than bitset size which equals to the doc count of tantivy before querying.
 void inline SetBitsetSealed(void* bitset, const uint32_t* doc_id, uintptr_t n) {
+    const auto raw = reinterpret_cast<uintptr_t>(bitset);
+    if ((raw & uintptr_t{1}) != 0) {
+        reinterpret_cast<TantivySparseCollector*>(raw & ~uintptr_t{1})
+            ->Collect(doc_id, n);
+        return;
+    }
     auto* bitmap = static_cast<TargetBitmap*>(bitset);
     SetDocIdBits<true>(bitmap, doc_id, n);
 }
@@ -275,6 +316,12 @@ void inline SetBitsetSealed(void* bitset, const uint32_t* doc_id, uintptr_t n) {
 void inline SetBitsetGrowing(void* bitset,
                              const uint32_t* doc_id,
                              uintptr_t n) {
+    const auto raw = reinterpret_cast<uintptr_t>(bitset);
+    if ((raw & uintptr_t{1}) != 0) {
+        reinterpret_cast<TantivySparseCollector*>(raw & ~uintptr_t{1})
+            ->Collect(doc_id, n);
+        return;
+    }
     auto* bitmap = static_cast<TargetBitmap*>(bitset);
     SetDocIdBits<false>(bitmap, doc_id, n);
 }
