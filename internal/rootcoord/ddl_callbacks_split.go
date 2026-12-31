@@ -19,54 +19,21 @@ package rootcoord
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
-
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type SplitCoordinator interface {
-	ObserveShardSplitAck(ctx context.Context, msg message.BasicMessage) error
-	CheckShardSplitOperation(context.Context, int64, string) error
-	BeginDroppedShardSplit(context.Context, int64) error
-	CompleteDroppedShardSplit(context.Context, int64) error
-}
-
-func (c *Core) SetSplitCoordinator(coord SplitCoordinator) { c.splitCoordinator = coord }
-
-type splitAdmissionBroadcast struct {
-	broadcaster.BroadcastAPI
-	coord SplitCoordinator
-}
-
-func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
-	var collectionID int64
-	var operation string
-	switch msg.MessageType() {
-	case message.MessageTypeAlterCollection:
-		h := message.MustAsBroadcastAlterCollectionMessageV2(msg).Header()
-		collectionID, operation = h.GetCollectionId(), "AlterCollection"
-	case message.MessageTypeDropPartition:
-		collectionID, operation = message.MustAsBroadcastDropPartitionMessageV1(msg).Header().GetCollectionId(), "DropPartition"
-	case message.MessageTypeTruncateCollection:
-		collectionID, operation = message.MustAsBroadcastTruncateCollectionMessageV2(msg).Header().GetCollectionId(), "TruncateCollection"
-	case message.MessageTypeCreatePartition:
-		collectionID, operation = message.MustAsBroadcastCreatePartitionMessageV1(msg).Header().GetCollectionId(), "CreatePartition"
+func checkCollectionSplitOperation(coll *model.Collection, op string) error {
+	if coll != nil && coll.HasActiveShardSplit() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is splitting: retry %s", coll.CollectionID, op)
 	}
-	if operation != "" {
-		if err := b.coord.CheckShardSplitOperation(ctx, collectionID, operation); err != nil {
-			return nil, errors.Mark(err, broadcaster.ErrBroadcastTaskNotCreated)
-		}
-	}
-	return b.BroadcastAPI.Broadcast(ctx, msg)
+	return nil
 }
 
 // ApplyPrepareShardSplit deterministically transitions only the routing
@@ -133,6 +100,12 @@ func (mt *MetaTable) ApplyPrepareShardSplit(
 	return newView, nil
 }
 
+// PrepareShardSplitV2AckCallback applies the PrepareShardSplit routing update
+// in RootCoord and expires Proxy metadata caches.
+func (c *Core) PrepareShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultPrepareShardSplitMessageV2) error {
+	return (&DDLCallback{Core: c}).prepareShardSplitV2AckCallback(ctx, r)
+}
+
 func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultPrepareShardSplitMessageV2) error {
 	h := r.Message.Header()
 	if len(h.TargetVchannels) != 2 || r.Results[h.SourceVchannel] == nil {
@@ -150,11 +123,5 @@ func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r mess
 	if err != nil {
 		return err
 	}
-	if err = c.expireCaches(ctx, expirations, max(ts, coll.UpdateTimestamp)); err != nil {
-		return err
-	}
-	if c.splitCoordinator == nil {
-		return nil
-	}
-	return c.splitCoordinator.ObserveShardSplitAck(ctx, r.Message)
+	return c.expireCaches(ctx, expirations, max(ts, coll.UpdateTimestamp))
 }

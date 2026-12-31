@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"path"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,15 +184,20 @@ func TestShardSplitRoutingPreparing(t *testing.T) {
 func TestShardSplitDiscoveryAndEligibility(t *testing.T) {
 	s, task := splitFixture(t)
 	c := s.meta.GetCollection(task.CollectionId)
-	splitConfig(t, &Params.DataCoordCfg.ShardSplitMaxPartitions, "2")
 	require.NoError(t, checkSplitCollectionEligible(c))
+	// Collections with arbitrarily many partitions remain eligible for split.
+	manyParts := *c
+	manyParts.Partitions = make([]int64, 2048)
+	for i := range manyParts.Partitions {
+		manyParts.Partitions[i] = int64(i + 1)
+	}
+	require.NoError(t, checkSplitCollectionEligible(&manyParts))
 	require.Error(t, checkSplitCollectionEligible(nil))
 	for _, tc := range []struct {
 		name   string
 		change func(*meta.CollectionInfo)
 	}{
 		{"dropping collection", func(c *meta.CollectionInfo) { c.State = etcdpb.CollectionState_CollectionDropping }},
-		{"partition limit", func(c *meta.CollectionInfo) { c.Partitions = []int64{1, 2, 3} }},
 		{"dropping partition", func(c *meta.CollectionInfo) { c.DroppingPartitions = []int64{4} }},
 		{"external fields", func(c *meta.CollectionInfo) { c.Schema.Fields[0].ExternalField = "foreign_id" }},
 	} {
@@ -312,7 +318,7 @@ func TestShardSplitCapabilitiesAndPKIndexExclusion(t *testing.T) {
 
 	splitConfig(t, &Params.StreamingCfg.PKIndexEnabled, "true")
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
-	err = s.checkPKIndexCreatePreconditions(ctx, &indexpb.CreateIndexRequest{CollectionID: 31, FieldID: 100})
+	err = s.checkPKIndexCreatePreconditions(ctx, splitColl, &indexpb.CreateIndexRequest{CollectionID: 31, FieldID: 100})
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 
 	// Live PKIndex on indexMeta also blocks split.
@@ -412,11 +418,11 @@ func TestShardSplitAdmissionFailuresAndSuccess(t *testing.T) {
 	targets = task.TargetVchannels
 	accepted, err := s.SplitShard(ctx, c.ID, source)
 	require.NoError(t, err)
-	require.NoError(t, s.meta.RecoverShardSplits(ctx))
+	require.NoError(t, s.meta.RecoverShardSplits(ctx, nil))
 	require.True(t, proto.Equal(accepted, activeSplitTask(t, s, c.ID)))
 	require.ErrorContains(t, start(), "already splitting")
 
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, c.ID))
+	require.NoError(t, s.meta.CleanupDroppedShardSplit(ctx, c.ID))
 	require.Nil(t, activeSplitTask(t, s, c.ID))
 }
 
@@ -532,9 +538,11 @@ func TestShardSplitWALBroadcastObserveAndStep(t *testing.T) {
 
 	// Collection became ineligible before broadcast drops unbroadcast task.
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
-	oldMaxPart := Params.DataCoordCfg.ShardSplitMaxPartitions.SwapTempValue("0")
+	withDroppingPart := *origColl
+	withDroppingPart.DroppingPartitions = []int64{99}
+	s.meta.AddCollection(&withDroppingPart)
 	require.NoError(t, s.broadcastShardSplit(ctx, task))
-	Params.DataCoordCfg.ShardSplitMaxPartitions.SwapTempValue(oldMaxPart)
+	s.meta.AddCollection(origColl)
 	require.Nil(t, activeSplitTask(t, s, task.CollectionId))
 
 	// Collection acquired PKIndex before broadcast drops unbroadcast task.
@@ -651,12 +659,44 @@ func TestShardSplitDropPreemptsPreparingBroadcast(t *testing.T) {
 		message.NewSharedDBNameResourceKey(c.DatabaseName),
 		message.NewExclusiveCollectionNameResourceKey(c.DatabaseName, c.Schema.GetName()),
 	}, acquired)
-	require.NoError(t, s.BeginDroppedShardSplit(ctx, task.CollectionId))
+	droppingColl := *c
+	droppingColl.State = etcdpb.CollectionState_CollectionDropping
+	s.meta.AddCollection(&droppingColl)
 	close(released)
 	require.NoError(t, <-result)
-	require.True(t, activeSplitTask(t, s, task.CollectionId).GetCollectionDropping())
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, task.CollectionId))
 	require.Nil(t, activeSplitTask(t, s, task.CollectionId))
+}
+
+func TestShardSplitSelfCleanupOnDropHookAndRetry(t *testing.T) {
+	s, task := splitFixture(t)
+	ctx := t.Context()
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+
+	// Simulate transient error from collectionDropped checker followed by confirmed drop.
+	var checkCalls atomic.Int32
+	s.SetCollectionDroppedChecker(func(_ context.Context, cid int64) (bool, error) {
+		if cid != task.CollectionId {
+			return false, nil
+		}
+		if checkCalls.Add(1) == 1 {
+			return false, context.DeadlineExceeded
+		}
+		return true, nil
+	})
+	s.metaStore = s.meta.MetaStore
+	s.registerDroppedSplitHooks()
+	s.enqueueDroppedShardSplitCleanup(task.CollectionId)
+
+	// First cleanup pass hits transient error and retains the collection in the retry queue.
+	s.cleanupDroppedShardSplits(ctx)
+	require.NotNil(t, activeSplitTask(t, s, task.CollectionId))
+
+	// Second pass confirms drop and removes both active and task records from etcd.
+	s.cleanupDroppedShardSplits(ctx)
+	require.Nil(t, activeSplitTask(t, s, task.CollectionId))
+	gotTask, err := s.meta.GetShardSplitTask(ctx, task.CollectionId, task.TaskId)
+	require.NoError(t, err)
+	require.Nil(t, gotTask)
 }
 
 func TestShardSplitAutomaticScheduling(t *testing.T) {
@@ -677,7 +717,6 @@ func TestShardSplitAutomaticScheduling(t *testing.T) {
 	s.meta.AddCollection(dropping)
 	other, err := newSplitTask(22, dropping.ID, dropping.VChannelNames[0], []string{"p5_32v1", "p6_32v2"}, dropping)
 	require.NoError(t, err)
-	other.CollectionDropping = true
 	require.NoError(t, s.meta.SaveShardSplitTask(t.Context(), nil, other))
 
 	var roleCalls atomic.Int32
@@ -738,7 +777,10 @@ func TestShardSplitAutomaticScheduling(t *testing.T) {
 	}
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPreparing, activeSplitTask(t, s, task.CollectionId).GetState())
 	require.EqualValues(t, 2, placementCalls.Load())
-	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPreparing, activeSplitTask(t, s, dropping.ID).GetState())
+	// Dropping collection's orphaned split task is self-cleaned by DataCoord's split loop.
+	require.Eventually(t, func() bool {
+		return activeSplitTask(t, s, dropping.ID) == nil
+	}, 3*time.Second, 50*time.Millisecond)
 }
 
 func TestAllocSegmentAndSaveBinlogL0SplitTarget(t *testing.T) {
@@ -793,7 +835,9 @@ func TestAllocSegmentAndSaveBinlogL0SplitTarget(t *testing.T) {
 	require.NoError(t, merr.Error(okL0))
 	require.Equal(t, task.TargetVchannels[0], s.meta.GetSegment(ctx, 7004).GetSplitTargetVchannel())
 
-	require.NoError(t, s.BeginDroppedShardSplit(ctx, task.CollectionId))
+	droppingColl := *s.meta.GetCollection(task.CollectionId)
+	droppingColl.State = etcdpb.CollectionState_CollectionDropping
+	s.meta.AddCollection(&droppingColl)
 	dropAlloc, err := s.AllocSegment(ctx, &datapb.AllocSegmentRequest{
 		CollectionId:        task.CollectionId,
 		PartitionId:         12,
@@ -950,4 +994,83 @@ func TestShardSplitLoopSkipsParkedCompactingAndReconcilesQuarantined(t *testing.
 		t.Fatal("split loop did not reconcile and drive quarantined collection")
 	}
 	require.Empty(t, s.meta.QuarantinedShardSplits())
+}
+
+func TestShardSplitAutomaticSchedulingUnboundedAcrossCollections(t *testing.T) {
+	s, _ := splitFixture(t)
+	ctx := t.Context()
+	splitConfig(t, &Params.DataCoordCfg.ShardSplitEnable, "true")
+	splitConfig(t, &Params.DataCoordCfg.EnableCompaction, "true")
+	splitConfig(t, &Params.DataCoordCfg.ShardSplitCheckInterval, "1")
+	splitConfig(t, &Params.DataCoordCfg.ShardSplitMaxShardRows, "10")
+	splitConfig(t, &Params.RootCoordCfg.DmlChannelNum, "16")
+
+	// Add 6 eligible collections (exceeding old maxConcurrentTasks=4), one with >1024 partitions.
+	const numColls = 6
+	collIDs := make([]int64, numColls)
+	for i := range numColls {
+		cid := int64(200 + i)
+		collIDs[i] = cid
+		parts := []int64{1}
+		if i == 0 {
+			parts = make([]int64, 1500)
+			for j := range parts {
+				parts[j] = int64(j + 1)
+			}
+		}
+		vch := "p0_" + strconv.FormatInt(cid, 10) + "v0"
+		s.meta.AddCollection(&meta.CollectionInfo{
+			ID:            cid,
+			DatabaseName:  "default",
+			Schema:        readinessVectorSchema(),
+			State:         etcdpb.CollectionState_CollectionCreated,
+			Partitions:    parts,
+			VChannelNames: []string{vch},
+			PChannelNames: []string{"p0"},
+		})
+		s.meta.Segments.SetSegment(int64(500+i), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:                          int64(500 + i),
+			CollectionID:                cid,
+			PartitionID:                 1,
+			InsertChannel:               vch,
+			State:                       commonpb.SegmentState_Flushed,
+			Level:                       datapb.SegmentLevel_L1,
+			TransformStartAfterTimetick: 10,
+			NumOfRows:                   100,
+		}))
+	}
+
+	role := mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, false, nil).Build()
+	defer role.UnPatch()
+	nodes := mockey.Mock((*snmanager.StreamingNodeManager).AllocVirtualChannels).To(func(_ *snmanager.StreamingNodeManager, _ context.Context, p balancer.AllocVChannelParam) ([]string, error) {
+		cidStr := strconv.FormatInt(p.CollectionID, 10)
+		return []string{"p1_" + cidStr + "v1", "p2_" + cidStr + "v2"}, nil
+	}).Build()
+	defer nodes.UnPatch()
+
+	var nextTaskID atomic.Int64
+	nextTaskID.Store(1000)
+	s.allocator.(*allocator.MockAllocator).EXPECT().AllocN(int64(1)).RunAndReturn(func(int64) (int64, int64, error) {
+		id := nextTaskID.Add(1)
+		return id, id + 1, nil
+	}).Times(numColls)
+
+	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noopBroadcastAPI{}, nil).Build()
+	defer lock.UnPatch()
+
+	loopCtx, cancel := context.WithCancel(ctx)
+	s.startShardSplitLoop(loopCtx)
+	defer func() {
+		cancel()
+		s.serverLoopWg.Wait()
+	}()
+
+	require.Eventually(t, func() bool {
+		for _, cid := range collIDs {
+			if activeSplitTask(t, s, cid) == nil {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 50*time.Millisecond)
 }

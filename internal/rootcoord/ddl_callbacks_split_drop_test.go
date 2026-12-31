@@ -17,158 +17,125 @@
 package rootcoord
 
 import (
-	"context"
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type dropSplitRecorder struct {
-	SplitCoordinator
-	beginCalls    int
-	completeCalls int
-	beginErr      error
-	collection    int64
-	err           error
-}
-
-func (r *dropSplitRecorder) BeginDroppedShardSplit(_ context.Context, collection int64) error {
-	r.beginCalls++
-	r.collection = collection
-	return r.beginErr
-}
-
-func (r *dropSplitRecorder) CompleteDroppedShardSplit(_ context.Context, collection int64) error {
-	r.completeCalls++
-	r.collection = collection
-	return r.err
-}
-
-func TestDropSplitUsesEachLocalWALResult(t *testing.T) {
-	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)))
-	pending := merr.WrapErrServiceUnavailableMsg("split task cleanup failed")
-	split := &dropSplitRecorder{err: pending}
-	core.SetSplitCoordinator(split)
-	callback := &DDLCallback{Core: core}
-	channels := []string{"p_19v0", "q_19v1", "r_19v2"}
-	raw := message.NewDropCollectionMessageBuilderV1().WithHeader(&message.DropCollectionMessageHeader{CollectionId: 19}).
-		WithBody(&msgpb.DropCollectionRequest{CollectionID: 19, CollectionName: "split", DbName: "db"}).
-		WithBroadcast(channels).MustBuildBroadcast()
-	result := message.BroadcastResultDropCollectionMessageV1{
-		Message: message.MustAsBroadcastDropCollectionMessageV1(raw),
-		Results: map[string]*message.AppendResult{channels[0]: {TimeTick: 51}, channels[1]: {TimeTick: 49}, channels[2]: {TimeTick: 92}},
-	}
-	// If the coordinator loses the request before the ordinary broadcast is
-	// durable, Drop has made no persistent change to the running split.
-	beforeSave := merr.WrapErrServiceUnavailableMsg("broadcast task was not persisted")
-	transport := mock_broadcaster.NewMockBroadcastAPI(t)
-	transport.EXPECT().Broadcast(mock.Anything, raw).Return(nil, beforeSave)
-	api := &splitAdmissionBroadcast{BroadcastAPI: transport, coord: split}
-	_, err := api.Broadcast(t.Context(), raw)
-	require.ErrorIs(t, err, beforeSave)
-	require.Zero(t, split.beginCalls)
-
-	// Once journalled, both preemption and final cleanup failures surface
-	// from the replayable callback and are retried before Drop completes.
-	split.beginErr = beforeSave
-	require.ErrorIs(t, callback.dropCollectionV1AckCallback(t.Context(), result), beforeSave)
-	require.Zero(t, split.completeCalls)
-	split.beginErr = nil
-	require.ErrorIs(t, callback.dropCollectionV1AckCallback(t.Context(), result), pending)
-	require.EqualValues(t, 19, split.collection)
-	require.Equal(t, 1, split.completeCalls)
-	split.err = nil
-	require.NoError(t, callback.dropCollectionV1AckCallback(t.Context(), result))
-	require.Equal(t, 3, split.beginCalls)
-	require.Equal(t, 2, split.completeCalls)
-}
-
-type splitOpChecker struct {
-	SplitCoordinator
-	checkedColl int64
-	checkedOp   string
-	err         error
-}
-
-func (c *splitOpChecker) CheckShardSplitOperation(_ context.Context, collection int64, op string) error {
-	c.checkedColl = collection
-	c.checkedOp = op
-	return c.err
-}
-
-func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
-	checker := &splitOpChecker{err: merr.WrapErrServiceNotReadyMsg("splitting")}
-	transport := mock_broadcaster.NewMockBroadcastAPI(t)
-	api := &splitAdmissionBroadcast{BroadcastAPI: transport, coord: checker}
-
-	// Non-schema property change (e.g., collection properties / load config) must be rejected.
-	alterProp := message.NewAlterCollectionMessageBuilderV2().
-		WithHeader(&message.AlterCollectionMessageHeader{
-			CollectionId: 42,
-			UpdateMask:   &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionProperties}},
-		}).
-		WithBody(&message.AlterCollectionMessageBody{}).
-		WithBroadcast([]string{"p_42v0"}).MustBuildBroadcast()
-	_, err := api.Broadcast(t.Context(), alterProp)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	require.True(t, errors.Is(err, broadcaster.ErrBroadcastTaskNotCreated))
-	require.EqualValues(t, 42, checker.checkedColl)
-	require.Equal(t, "AlterCollection", checker.checkedOp)
-
-	// RenameCollection bypasses startBroadcastWithCollectionLock and checks CheckShardSplitOperation directly.
+func TestRootCoordRejectsDDLsDuringActiveShardSplit(t *testing.T) {
+	ctx := t.Context()
 	catalog := mocks.NewRootCoordCatalog(t)
 	mt := newViewTestMetaTable(t, catalog)
 	coll := newViewTestCollection()
 	coll.State = etcdpb.CollectionState_CollectionCreated
+	coll.ShardModulus = 2
+	coll.VirtualChannelNames = []string{"p0_100v0", "p1_100v1", "p2_100v2"}
+	coll.PhysicalChannelNames = []string{"p0", "p1", "p2"}
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		"p0_100v0": {PChannelName: "p0", VChannelName: "p0_100v0", State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		"p1_100v1": {PChannelName: "p1", VChannelName: "p1_100v1", State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, SplitSourceVChannel: "p0_100v0"},
+		"p2_100v2": {PChannelName: "p2", VChannelName: "p2_100v2", State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}, SplitSourceVChannel: "p0_100v0"},
+	}
 	mt.names.createDbIfNotExist(viewTestDBName)
 	mt.aliases.createDbIfNotExist(viewTestDBName)
 	mt.names.insert(viewTestDBName, coll.Name, viewTestCollID)
 	mt.setCollectionLocked(coll)
 
 	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)), withMeta(mt))
-	core.SetSplitCoordinator(checker)
-	renameTransport := mock_broadcaster.NewMockBroadcastAPI(t)
-	renameTransport.EXPECT().Close().Return().Once()
-	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(renameTransport, nil).Build()
+	transport := mock_broadcaster.NewMockBroadcastAPI(t)
+	transport.EXPECT().Close().Return().Maybe()
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(transport, nil).Build()
 	defer patch.UnPatch()
 
-	err = core.broadcastAlterCollectionForRenameCollection(t.Context(), &milvuspb.RenameCollectionRequest{
+	// RenameCollection rejected via RootCoord's own MetaTable state.
+	err := core.broadcastAlterCollectionForRenameCollection(ctx, &milvuspb.RenameCollectionRequest{
 		DbName:    viewTestDBName,
 		OldName:   coll.Name,
 		NewDBName: viewTestDBName,
 		NewName:   coll.Name + "_renamed",
 	})
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	require.EqualValues(t, viewTestCollID, checker.checkedColl)
-	require.Equal(t, "RenameCollection", checker.checkedOp)
-}
 
-type prepareAckRecorder struct {
-	SplitCoordinator
-	observeCalls int
-	observeErr   error
-}
+	// Non-schema property alter rejected.
+	err = core.broadcastAlterCollectionForAlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "10"}},
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 
-func (r *prepareAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage) error {
-	r.observeCalls++
-	return r.observeErr
+	// Dynamic field toggle alter rejected.
+	err = core.broadcastAlterCollectionForAlterDynamicField(ctx, &milvuspb.AlterCollectionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+		Properties:     []*commonpb.KeyValuePair{{Key: "dynamicfield.enabled", Value: "true"}},
+	}, true)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// AddCollectionField, AddCollectionStructField, AlterCollectionField, AlterCollectionSchema, AlterFunction rejected.
+	err = core.broadcastAlterCollectionForAddField(ctx, &milvuspb.AddCollectionFieldRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	err = core.broadcastAlterCollectionForAddStructField(ctx, &milvuspb.AddCollectionStructFieldRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	err = core.broadcastAlterCollectionV2ForAlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	err = core.broadcastAlterCollectionSchema(ctx, &milvuspb.AlterCollectionSchemaRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+		Action:         &milvuspb.AlterCollectionSchemaRequest_Action{},
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	err = core.broadcastAlterCollectionForAlterFunction(ctx, &milvuspb.AlterCollectionFunctionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// DropPartition and TruncateCollection rejected.
+	err = core.broadcastDropPartition(ctx, &milvuspb.DropPartitionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+		PartitionName:  "p1",
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	err = core.broadcastTruncateCollection(ctx, &milvuspb.TruncateCollectionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// Normal (non-splitting) collection passes checkCollectionSplitOperation.
+	require.NoError(t, checkCollectionSplitOperation(nil, "AlterCollection"))
+	require.NoError(t, checkCollectionSplitOperation(&model.Collection{CollectionID: 1}, "AlterCollection"))
 }
 
 func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
@@ -199,9 +166,6 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 	mt.generalCnt = partCount * int(coll.ShardsNum)
 
 	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)), withMeta(mt))
-	rec := &prepareAckRecorder{}
-	core.SetSplitCoordinator(rec)
-	cb := &DDLCallback{Core: core}
 
 	prepRaw := message.NewPrepareShardSplitMessageBuilderV2().
 		WithHeader(&message.PrepareShardSplitMessageHeader{
@@ -224,14 +188,13 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 	}
 
 	// Incomplete ACK is rejected.
-	require.ErrorIs(t, cb.prepareShardSplitV2AckCallback(ctx, message.BroadcastResultPrepareShardSplitMessageV2{
+	require.ErrorIs(t, core.PrepareShardSplitV2AckCallback(ctx, message.BroadcastResultPrepareShardSplitMessageV2{
 		Message: prepRes.Message,
 		Results: map[string]*message.AppendResult{t1: {TimeTick: 130}},
 	}), merr.ErrDataIntegrity)
 
-	// Prepare applies routing, keeps ShardsNum == 1 (generalCnt unchanged), and invokes ObserveShardSplitAck.
-	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
-	require.Equal(t, 1, rec.observeCalls)
+	// Prepare applies routing and keeps ShardsNum == 1 (generalCnt unchanged).
+	require.NoError(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes))
 	require.Equal(t, partCount, mt.GetGeneralCount(ctx))
 	require.Len(t, mt.GetPChannelInfo(ctx, "p0").GetCollections(), 1)
 	require.Len(t, mt.GetPChannelInfo(ctx, "p1").GetCollections(), 1)
@@ -241,30 +204,26 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, etcdpb.ShardState_ShardSplitSourcePreparing, updated.ShardInfos[src].State)
 	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, updated.ShardInfos[t1].State)
+	require.Equal(t, src, updated.ShardInfos[t1].SplitSourceVChannel)
 	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, updated.ShardInfos[t2].State)
+	require.Equal(t, src, updated.ShardInfos[t2].SplitSourceVChannel)
 
 	// Idempotent replay succeeds without extra AlterCollection calls.
-	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
-	require.Equal(t, 2, rec.observeCalls)
-
-	// Nil splitCoordinator is guarded cleanly without panicking.
-	core.SetSplitCoordinator(nil)
-	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
-	core.SetSplitCoordinator(rec)
+	require.NoError(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes))
 
 	// Restoring collection returns ErrServiceNotReady; RestoreFailed/Dropping short-circuit cleanly.
 	restoringColl := mt.collID2Meta[viewTestCollID].Clone()
 	restoringColl.State = etcdpb.CollectionState_CollectionRestoring
 	mt.setCollectionLocked(restoringColl)
-	require.ErrorIs(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes), merr.ErrServiceNotReady)
+	require.ErrorIs(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes), merr.ErrServiceNotReady)
 
 	restoreFailedColl := mt.collID2Meta[viewTestCollID].Clone()
 	restoreFailedColl.State = etcdpb.CollectionState_CollectionRestoreFailed
 	mt.setCollectionLocked(restoreFailedColl)
-	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
+	require.NoError(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes))
 
 	droppingColl := mt.collID2Meta[viewTestCollID].Clone()
 	droppingColl.State = etcdpb.CollectionState_CollectionDropping
 	mt.setCollectionLocked(droppingColl)
-	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
+	require.NoError(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes))
 }

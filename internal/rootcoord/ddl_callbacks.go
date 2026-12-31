@@ -107,7 +107,6 @@ func (c *DDLCallback) registerCollectionCallbacks() {
 	registry.RegisterDropCollectionV1AckCallback(c.dropCollectionV1AckCallback)
 
 	registry.RegisterTruncateCollectionV2AckCallback(c.truncateCollectionV2AckCallback)
-	registry.RegisterPrepareShardSplitV2AckCallback(c.prepareShardSplitV2AckCallback)
 }
 
 // registerPartitionCallbacks registers the partition callbacks.
@@ -201,9 +200,6 @@ func (c *Core) startBroadcastWithCollectionLock(ctx context.Context, dbName stri
 	)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
-	}
-	if c.splitCoordinator != nil {
-		return &splitAdmissionBroadcast{BroadcastAPI: broadcaster, coord: c.splitCoordinator}, nil
 	}
 	return broadcaster, nil
 }

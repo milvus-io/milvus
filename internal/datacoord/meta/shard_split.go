@@ -120,23 +120,22 @@ func (m *Meta) HasActiveOrHistoricalShardSplit(collectionID int64) bool {
 // IncomingShardSplitTarget validates segment allocation/flush split-target
 // metadata while the caller holds LockShardSplit(collectionID).
 func (m *Meta) IncomingShardSplitTarget(ctx context.Context, collectionID int64, source, target string) (string, error) {
+	c, err := m.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return "", err
+	}
+	if !c.IsCreated() {
+		return "", merr.WrapErrCollectionNotFound(collectionID)
+	}
 	task, err := m.activeShardSplitLocked(ctx, collectionID)
 	if err != nil {
 		return "", err
 	}
 	if task.GetSourceVchannel() == source && slices.Contains(task.GetTargetVchannels(), target) {
-		switch {
-		case task.GetCollectionDropping():
-			return "", merr.WrapErrCollectionNotFound(collectionID)
-		case task.GetState() >= datapb.ShardSplitTaskState_ShardSplitRetiringSource:
+		if task.GetState() >= datapb.ShardSplitTaskState_ShardSplitRetiringSource {
 			return "", merr.WrapErrDataIntegrityMsg("late source segment after drain completion of shard split %d", task.GetTaskId())
-		default:
-			return target, nil
 		}
-	}
-	c, err := m.GetCollectionOrNotFound(collectionID)
-	if err != nil {
-		return "", err
+		return target, nil
 	}
 	for i, ch := range c.VChannelNames {
 		if ch != source {
@@ -178,7 +177,7 @@ func (m *Meta) CheckShardSplitOperation(ctx context.Context, collection int64, o
 	if op == "DropCollection" {
 		return nil
 	}
-	if !t.GetCollectionDropping() {
+	if c := m.GetCollection(collection); c != nil && c.IsCreated() {
 		switch op {
 		case "CreatePartition", "CreateIndex", "DropIndex", "AlterIndex":
 			if t.GetState() != datapb.ShardSplitTaskState_ShardSplitSwitching {
@@ -187,18 +186,6 @@ func (m *Meta) CheckShardSplitOperation(ctx context.Context, collection int64, o
 		}
 	}
 	return merr.WrapErrServiceNotReadyMsg("collection %d is splitting (task %d, %s): retry %s", collection, t.GetTaskId(), t.GetState(), op)
-}
-
-// BeginDroppedShardSplit preempts the split only after the ordinary Drop has
-// reached its replayable WAL acknowledgement. A failed admission has no effect.
-func (m *Meta) BeginDroppedShardSplit(ctx context.Context, collection int64) error {
-	t, err := m.ActiveShardSplit(ctx, collection)
-	if err != nil || t == nil || t.GetCollectionDropping() {
-		return err
-	}
-	n := proto.CloneOf(t)
-	n.CollectionDropping = true
-	return m.SaveShardSplitTask(ctx, t, n)
 }
 
 func (m *Meta) ActiveShardSplit(ctx context.Context, collection int64) (*datapb.ShardSplitTaskInfo, error) {
@@ -250,8 +237,9 @@ func (m *Meta) GetShardSplitTask(ctx context.Context, collection, taskID int64) 
 }
 
 // RecoverShardSplits installs active split task roots before DataCoord starts
-// serving or garbage collecting views.
-func (m *Meta) RecoverShardSplits(ctx context.Context) error {
+// serving or garbage collecting views. When isDropped is provided, any task
+// records belonging to dropped collections are swept from catalog storage.
+func (m *Meta) RecoverShardSplits(ctx context.Context, isDropped func(context.Context, int64) (bool, error)) error {
 	sc, ok := m.SplitCatalog()
 	if !ok {
 		return nil
@@ -260,19 +248,40 @@ func (m *Meta) RecoverShardSplits(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	droppedCache := make(map[int64]bool)
 	recovered := make(map[int64]*datapb.ShardSplitTaskInfo)
 	for _, t := range tasks {
+		collID := t.GetCollectionId()
+		if isDropped != nil {
+			dropped, checked := droppedCache[collID]
+			if !checked {
+				var checkErr error
+				dropped, checkErr = isDropped(ctx, collID)
+				if checkErr != nil {
+					return checkErr
+				}
+				droppedCache[collID] = dropped
+				if dropped {
+					if err := sc.DropCollectionShardSplitTasks(ctx, collID); err != nil {
+						return err
+					}
+				}
+			}
+			if dropped {
+				continue
+			}
+		}
 		if t.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
 			continue
 		}
-		active, err := sc.ActiveShardSplit(ctx, t.GetCollectionId())
+		active, err := sc.ActiveShardSplit(ctx, collID)
 		if err != nil {
 			return err
 		}
 		if !proto.Equal(active, t) {
 			return merr.WrapErrDataIntegrityMsg("active split pointer differs from task %d", t.GetTaskId())
 		}
-		recovered[t.GetCollectionId()] = t
+		recovered[collID] = t
 	}
 	m.splitMu.Lock()
 	m.activeShardSplits = recovered
@@ -323,6 +332,14 @@ func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSp
 	}
 	collID := next.GetCollectionId()
 	defer m.LockShardSplit(collID)()
+	if old == nil {
+		m.splitMu.RLock()
+		cur := m.activeShardSplits[collID]
+		m.splitMu.RUnlock()
+		if cur != nil && cur.GetTaskId() != next.GetTaskId() {
+			return merr.WrapErrServiceNotReadyMsg("collection %d already has active shard split task %d", collID, cur.GetTaskId())
+		}
+	}
 	if err := sc.SaveShardSplitTask(ctx, old, next); err != nil {
 		persisted, loadErr := m.reconcileAfterSaveErrorLocked(ctx, sc, collID)
 		if loadErr == nil && ((next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone && persisted == nil) || proto.Equal(persisted, next)) {
@@ -368,9 +385,9 @@ func (m *Meta) DropUnbroadcastShardSplit(ctx context.Context, t *datapb.ShardSpl
 	return nil
 }
 
-// CompleteDroppedShardSplit removes the active split task and historical
-// records after DropCollection has finished acknowledging on the WAL.
-func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64) error {
+// CleanupDroppedShardSplit removes the active split task and historical
+// records after a collection is confirmed dropping or dropped.
+func (m *Meta) CleanupDroppedShardSplit(ctx context.Context, collection int64) error {
 	sc, ok := m.SplitCatalog()
 	if !ok {
 		m.splitMu.Lock()
@@ -380,15 +397,6 @@ func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64) 
 		return nil
 	}
 	defer m.LockShardSplit(collection)()
-	t, err := sc.ActiveShardSplit(ctx, collection)
-	if err != nil {
-		return err
-	}
-	if t != nil {
-		if err := sc.DropShardSplitTask(ctx, t); err != nil {
-			return err
-		}
-	}
 	if err := sc.DropCollectionShardSplitTasks(ctx, collection); err != nil {
 		return err
 	}

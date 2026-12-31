@@ -59,10 +59,8 @@ func (c *Core) broadcastAlterCollectionForRenameCollection(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	if c.splitCoordinator != nil {
-		if err := c.splitCoordinator.CheckShardSplitOperation(ctx, coll.CollectionID, "RenameCollection"); err != nil {
-			return err
-		}
+	if err := checkCollectionSplitOperation(coll, "RenameCollection"); err != nil {
+		return err
 	}
 
 	updateMask := &fieldmaskpb.FieldMask{

@@ -25,4 +25,10 @@ func TestShardSplitTaskKey(t *testing.T) {
 	if ShardSplitActivePrefix != "datacoord-meta/shard-split-active/" {
 		t.Fatalf("unexpected active prefix %q", ShardSplitActivePrefix)
 	}
+	if got := ShardSplitActiveCollectionPrefix(12); got != "datacoord-meta/shard-split-active/12/" {
+		t.Fatalf("unexpected active collection prefix %q", got)
+	}
+	if got := ShardSplitActiveKey(12, "p0_12v0"); got != "datacoord-meta/shard-split-active/12/p0_12v0" {
+		t.Fatalf("unexpected active key %q", got)
+	}
 }

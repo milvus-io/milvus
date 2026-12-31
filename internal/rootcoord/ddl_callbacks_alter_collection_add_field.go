@@ -30,6 +30,9 @@ func (c *Core) broadcastAlterCollectionForAddField(ctx context.Context, req *mil
 	if err != nil {
 		return err
 	}
+	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
+		return err
+	}
 
 	// check if the field schema is illegal.
 	fieldSchema := &schemapb.FieldSchema{}

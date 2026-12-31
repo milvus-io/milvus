@@ -49,6 +49,9 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 	if err != nil {
 		return err
 	}
+	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
+		return err
+	}
 
 	schema := coll.ToCollectionSchemaPB()
 	isExternal := typeutil.IsExternalCollection(schema)

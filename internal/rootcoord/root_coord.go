@@ -152,8 +152,7 @@ type Core struct {
 	tsoAllocator    tso2.Allocator
 	allocatorsReady chan struct{}
 
-	splitCoordinator SplitCoordinator
-	mixCoord         types.MixCoord
+	mixCoord       types.MixCoord
 	streamingCoord   *streamingcoord.Server
 	quotaCenter      *QuotaCenter
 	keyManager       *KeyManager

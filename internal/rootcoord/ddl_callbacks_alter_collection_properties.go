@@ -85,6 +85,9 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	if err != nil {
 		return err
 	}
+	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
+		return err
+	}
 
 	cacheExpirations, err := c.getCacheExpireForCollection(ctx, req.GetDbName(), req.GetCollectionName())
 	if err != nil {
@@ -275,6 +278,9 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 
 	coll, err = c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
+		return err
+	}
+	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
 		return err
 	}
 	if coll.EnableDynamicField == targetValue {

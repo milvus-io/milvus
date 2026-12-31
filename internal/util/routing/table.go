@@ -135,10 +135,11 @@ func NextVChannelIndex(channels []string) (uint32, error) {
 	return uint32(first), nil
 }
 
-// Compile consumes a single catalog image. At most one split is preparing on a
-// collection at any time, so preparing children derive their physical write
-// channel from the unique ShardSplitSourcePreparing entry and their ordinal
-// from their appearance order in channels.
+// Compile consumes a single catalog image. Each ShardSplitTargetPreparing entry
+// maps its physical writes to its preparing source via SplitSourceVchannel
+// (falling back to the unique ShardSplitSourcePreparing entry when omitted by
+// wire projections that do not yet carry split_source_vchannel), with child
+// ordinals derived from appearance order per source.
 func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uint32) (*ShardRoutingTable, error) {
 	if len(channels) == 0 || (len(infos) != len(channels) && (len(infos) != 0 || modulus != 0)) {
 		return nil, merr.WrapErrDataIntegrityMsg("channel list and shard metadata are inconsistent: %d channels, %d entries", len(channels), len(infos))
@@ -154,7 +155,8 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 		return nil, merr.WrapErrDataIntegrityMsg("invalid shard modulus %d", modulus)
 	}
 
-	var preparingSource string
+	preparingSources := make(map[string]uint32)
+	var uniquePreparingSource string
 	for i, name := range channels {
 		if name == "" {
 			return nil, merr.WrapErrDataIntegrityMsg("empty virtual channel at %d", i)
@@ -166,10 +168,8 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 			return nil, merr.WrapErrDataIntegrityMsg("missing shard metadata for %s", name)
 		}
 		if infos[i].GetState() == etcdpb.ShardState_ShardSplitSourcePreparing {
-			if preparingSource != "" {
-				return nil, merr.WrapErrDataIntegrityMsg("multiple preparing split sources %s and %s", preparingSource, name)
-			}
-			preparingSource = name
+			preparingSources[name] = 0
+			uniquePreparingSource = name
 		}
 	}
 
@@ -177,7 +177,6 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 		slots: make([]uint16, modulus),
 		known: make(map[string]struct{}, len(channels)),
 	}
-	var preparingChildren uint32
 	for i, name := range channels {
 		if _, duplicate := t.known[name]; duplicate {
 			return nil, merr.WrapErrDataIntegrityMsg("repeated virtual channel %q", name)
@@ -195,12 +194,20 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 		switch state {
 		case etcdpb.ShardState_ShardNormal:
 		case etcdpb.ShardState_ShardSplitTargetPreparing:
-			if preparingSource == "" || preparingSource == name || preparingChildren >= 2 {
-				return nil, merr.WrapErrDataIntegrityMsg("invalid preparing target %s for source %q", name, preparingSource)
+			src := info.GetSplitSourceVchannel()
+			if src == "" {
+				if len(preparingSources) != 1 {
+					return nil, merr.WrapErrDataIntegrityMsg("preparing target %s missing split_source_vchannel with %d preparing sources", name, len(preparingSources))
+				}
+				src = uniquePreparingSource
 			}
-			target.PhysicalWriteVChannel = preparingSource
-			target.SplitTargetOrdinal = preparingChildren
-			preparingChildren++
+			children, ok := preparingSources[src]
+			if !ok || src == name || children >= 2 {
+				return nil, merr.WrapErrDataIntegrityMsg("invalid preparing target %s for source %q", name, src)
+			}
+			target.PhysicalWriteVChannel = src
+			target.SplitTargetOrdinal = children
+			preparingSources[src] = children + 1
 		case etcdpb.ShardState_ShardSplitSourcePreparing, etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardRetired:
 			if len(info.GetResidues()) != 0 {
 				return nil, merr.WrapErrDataIntegrityMsg("inactive write channel %s owns residues", name)
@@ -225,8 +232,10 @@ func Compile(channels []string, infos []*etcdpb.CollectionShardInfo, modulus uin
 			t.slots[r] = slotIndex
 		}
 	}
-	if preparingSource != "" && preparingChildren != 2 {
-		return nil, merr.WrapErrDataIntegrityMsg("preparing source %s has %d children", preparingSource, preparingChildren)
+	for src, count := range preparingSources {
+		if count != 2 {
+			return nil, merr.WrapErrDataIntegrityMsg("preparing source %s has %d children", src, count)
+		}
 	}
 	for r, n := range t.slots {
 		if n == 0 {
@@ -294,11 +303,13 @@ func ApplyPrepare(
 			LastTruncateTimeTick: prev.GetLastTruncateTimeTick(),
 			State:                prev.GetState(),
 			Residues:             slices.Clone(owners[name]),
+			SplitSourceVchannel:  prev.GetSplitSourceVchannel(),
 		}
 		if name == source {
 			sourceTruncateTick = prev.GetLastTruncateTimeTick()
 			next.State = etcdpb.ShardState_ShardSplitSourcePreparing
 			next.Residues = nil
+			next.SplitSourceVchannel = ""
 		}
 		nextInfos[i] = next
 	}
@@ -307,6 +318,7 @@ func ApplyPrepare(
 			LastTruncateTimeTick: sourceTruncateTick,
 			State:                etcdpb.ShardState_ShardSplitTargetPreparing,
 			Residues:             slices.Clone(owners[target]),
+			SplitSourceVchannel:  source,
 		})
 	}
 	if _, err := Compile(nextChannels, nextInfos, newModulus); err != nil {
@@ -358,11 +370,14 @@ func ApplySwitch(
 			LastTruncateTimeTick: info.GetLastTruncateTimeTick(),
 			State:                info.GetState(),
 			Residues:             slices.Clone(info.GetResidues()),
+			SplitSourceVchannel:  info.GetSplitSourceVchannel(),
 		}
 	}
 	nextInfos[srcIdx].State = etcdpb.ShardState_ShardFenced
 	nextInfos[idx0].State = etcdpb.ShardState_ShardNormal
+	nextInfos[idx0].SplitSourceVchannel = ""
 	nextInfos[idx1].State = etcdpb.ShardState_ShardNormal
+	nextInfos[idx1].SplitSourceVchannel = ""
 	if _, err := Compile(channels, nextInfos, modulus); err != nil {
 		return nil, false, err
 	}

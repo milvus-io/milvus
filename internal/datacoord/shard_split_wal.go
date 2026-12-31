@@ -24,14 +24,12 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
 func (s *Server) dropUnbroadcastPreparingTask(ctx context.Context, t *datapb.ShardSplitTaskInfo, reason string, cause error) error {
@@ -50,6 +48,35 @@ func (s *Server) dropUnbroadcastPreparingTask(ctx context.Context, t *datapb.Sha
 		mlog.Warn(ctx, "dropping unbroadcast shard split task", fields...)
 	}
 	return nil
+}
+
+func shouldDropUnbroadcastSplit(err error) bool {
+	return errors.Is(err, merr.ErrServiceNotReady) ||
+		errors.Is(err, merr.ErrParameterInvalid) ||
+		errors.Is(err, merr.ErrDataIntegrity) ||
+		errors.Is(err, merr.ErrServiceInternal) ||
+		errors.Is(err, merr.ErrServiceResourceInsufficient)
+}
+
+func (s *Server) validateBroadcastSplit(ctx context.Context, c *metacache.CollectionInfo, t *datapb.ShardSplitTaskInfo, unbroadcastTargets bool) error {
+	// Re-check replication role (and full admission when targets are not yet
+	// published) under SharedCluster (serialized against AlterReplicateConfig).
+	if unbroadcastTargets {
+		if err := s.checkSplitClusterReady(ctx); err != nil {
+			return err
+		}
+		if err := validateSplitRouting(c, t); err != nil {
+			return err
+		}
+		return s.checkSplitCollectionReady(ctx, c)
+	}
+	if err := s.checkSplitReplicationRole(ctx); err != nil {
+		return err
+	}
+	if err := validateSplitRouting(c, t); err != nil {
+		return err
+	}
+	return s.checkSplitNoPKIndex(ctx, c.ID)
 }
 
 func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
@@ -82,52 +109,11 @@ func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTa
 		return s.dropUnbroadcastPreparingTask(ctx, t, "collection is not created", nil)
 	}
 	unbroadcastTargets := len(targets) != 2 || (!slices.Contains(c.VChannelNames, targets[0]) && !slices.Contains(c.VChannelNames, targets[1]))
-	// Re-check replication role under SharedCluster (serialized against AlterReplicateConfig).
-	role, repl, err := ddl.GetReplicationRole(ctx)
-	if err != nil {
-		return err
-	}
-	if role != replicateutil.RolePrimary {
-		if unbroadcastTargets {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "no longer primary before prepare broadcast", nil)
-		}
-		return merr.WrapErrServiceNotReadyMsg("only the primary may broadcast a shard split")
-	}
-	if repl {
-		if unbroadcastTargets {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "CDC replication enabled before prepare broadcast", nil)
-		}
-		return merr.WrapErrServiceNotReadyMsg("online shard split with CDC replication is not supported yet")
-	}
-	if err := validateSplitRouting(c, t); err != nil {
-		if unbroadcastTargets {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "invalid split routing image", err)
+	if err := s.validateBroadcastSplit(ctx, c, t, unbroadcastTargets); err != nil {
+		if unbroadcastTargets && shouldDropUnbroadcastSplit(err) {
+			return s.dropUnbroadcastPreparingTask(ctx, t, "pre-broadcast split validation failed", err)
 		}
 		return err
-	}
-	if unbroadcastTargets {
-		if err := checkSplitCollectionEligible(c); err != nil {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "collection became ineligible before prepare broadcast", err)
-		}
-		if !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "compaction disabled before prepare broadcast", nil)
-		}
-		if err := s.checkSplitClusterCapabilities(ctx); err != nil {
-			if errors.Is(err, merr.ErrServiceNotReady) {
-				return s.dropUnbroadcastPreparingTask(ctx, t, "cluster no longer advertises shard split capability before prepare broadcast", err)
-			}
-			return err
-		}
-	}
-	hasPKIndex, err := s.collectionHasPKIndex(ctx, coll)
-	if err != nil {
-		return err
-	}
-	if hasPKIndex {
-		if unbroadcastTargets {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "collection acquired primary key index before prepare broadcast", nil)
-		}
-		return merr.WrapErrParameterInvalidMsg("collection %d has a primary key index and is ineligible for online shard split", coll)
 	}
 	channels := append([]string{src}, targets...)
 	msg := message.NewPrepareShardSplitMessageBuilderV2().
@@ -154,12 +140,23 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		return merr.WrapErrDataIntegrityMsg("unsupported shard split acknowledgement %s", msg.MessageType())
 	}
 	h := prepare.Header()
+	// Ignore ACKs for collections that are dropped or no longer Created.
+	c, err := s.meta.GetCollectionOrNotFound(h.GetCollectionId())
+	if err != nil {
+		if errors.Is(err, merr.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !c.IsCreated() {
+		return nil
+	}
 	t, err := s.meta.ActiveShardSplit(ctx, h.GetCollectionId())
 	if err != nil {
 		return err
 	}
 	if t != nil && t.GetTaskId() == h.GetSplitTaskId() {
-		if t.GetCollectionDropping() || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing {
+		if t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing {
 			return nil
 		}
 		n := proto.CloneOf(t)
@@ -170,20 +167,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		s.wakeSplitLoop()
 		return nil
 	}
-	if t != nil && (t.GetCollectionDropping() || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing) {
-		return nil
-	}
-	// Verify the collection is still live (not dropped or dropping) and that
-	// this PrepareShardSplit is not a replay of an already-terminal task
-	// before touching any active local task.
-	c, err := s.meta.GetCollectionOrNotFound(h.GetCollectionId())
-	if err != nil {
-		if errors.Is(err, merr.ErrCollectionNotFound) {
-			return nil
-		}
-		return err
-	}
-	if c.State != etcdpb.CollectionState_CollectionCreated {
+	if t != nil && t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing {
 		return nil
 	}
 	old, err := s.meta.GetShardSplitTask(ctx, h.GetCollectionId(), h.GetSplitTaskId())

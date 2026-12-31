@@ -235,6 +235,9 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 	if err != nil {
 		return err
 	}
+	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
+		return err
+	}
 
 	schema, err := buildAlterCollectionFieldSchema(coll, req)
 	if err != nil {

@@ -176,6 +176,9 @@ func (c *Core) broadcastAlterCollectionForAlterFunction(ctx context.Context, req
 	if err != nil {
 		return err
 	}
+	if err := checkCollectionSplitOperation(oldColl, "AlterCollection"); err != nil {
+		return err
+	}
 	if err := rejectExternalCollectionFunctionMutation(oldColl.ToCollectionSchemaPB()); err != nil {
 		return err
 	}

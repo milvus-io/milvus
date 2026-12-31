@@ -205,9 +205,12 @@ type Server struct {
 	// manage ways that data coord access other coord
 	broker broker.Broker
 
-	ddl           *ddl.Callbacks
-	splitWakeCh   chan struct{}
-	splitWakeOnce sync.Once
+	ddl               *ddl.Callbacks
+	splitWakeCh       chan struct{}
+	splitWakeOnce     sync.Once
+	splitDropHookOnce sync.Once
+	splitDropMu       sync.Mutex
+	droppedSplitColls map[int64]struct{}
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 
@@ -958,7 +961,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
-	if err := retry.Do(s.ctx, func() error { return recoveredMeta.RecoverShardSplits(s.ctx) }, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+	if err := retry.Do(s.ctx, func() error { return recoveredMeta.RecoverShardSplits(s.ctx, s.collectionDropped) }, retry.Attempts(connMetaMaxRetryTime)); err != nil {
 		return err
 	}
 	var recoveredImports bulkimport.ImportMeta

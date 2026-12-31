@@ -7042,8 +7042,6 @@ type dataCoordConfig struct {
 	ShardSplitCheckInterval                ParamItem `refreshable:"true"`
 	ShardSplitMaxShardSize                 ParamItem `refreshable:"true"`
 	ShardSplitMaxShardRows                 ParamItem `refreshable:"true"`
-	ShardSplitMaxPartitions                ParamItem `refreshable:"true"`
-	ShardSplitMaxConcurrentTasks           ParamItem `refreshable:"true"`
 	EnableCompaction                       ParamItem `refreshable:"false"`
 	EnableAutoCompaction                   ParamItem `refreshable:"true"`
 	EnableTargetBasedCompaction            ParamItem `refreshable:"false"`
@@ -7508,10 +7506,6 @@ exported to the default configuration file.`,
 	p.ShardSplitMaxShardSize.Init(base.mgr)
 	p.ShardSplitMaxShardRows = ParamItem{Key: "dataCoord.shardSplit.maxShardRows", Version: "3.0.0", DefaultValue: "1000000000", Doc: "Source shard row threshold for starting an automatic split (<= 0 disables row-based triggering).", Export: true}
 	p.ShardSplitMaxShardRows.Init(base.mgr)
-	p.ShardSplitMaxPartitions = ParamItem{Key: "dataCoord.shardSplit.maxPartitions", Version: "3.0.0", DefaultValue: "1024", Doc: "Maximum collection partitions admitted to a shard split.", Export: true}
-	p.ShardSplitMaxPartitions.Init(base.mgr)
-	p.ShardSplitMaxConcurrentTasks = ParamItem{Key: "dataCoord.shardSplit.maxConcurrentTasks", Version: "3.0.0", DefaultValue: "4", Doc: "Maximum concurrent active automatic shard split tasks across the cluster (<= 0 disables automatic scheduling). Each split consumes 2 distinct unused DML PChannels, bounding a collection to at most floor((dmlChannelNum - initialShards) / 2) lifetime splits until retired PChannel reuse is implemented.", Export: true}
-	p.ShardSplitMaxConcurrentTasks.Init(base.mgr)
 
 	p.EnableCompaction = ParamItem{
 		Key:          "dataCoord.enableCompaction",

@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -864,38 +863,6 @@ func TestTruncateCollectionWithRetiredShardAndStatsRecovery(t *testing.T) {
 	channel.ResetStaticPChannelStatsManager()
 	require.NoError(t, mt.reload())
 	require.ElementsMatch(t, []string{"p1", "p2"}, channel.StaticPChannelStatsManager.MustGet().PChannels())
-}
-
-type splitAdmissionTestCoord struct {
-	SplitCoordinator
-	check func(context.Context, int64, string) error
-}
-
-func (s splitAdmissionTestCoord) CheckShardSplitOperation(ctx context.Context, id int64, operation string) error {
-	return s.check(ctx, id, operation)
-}
-
-func TestSplitAdmissionBeforeCollectionBroadcast(t *testing.T) {
-	channels := []string{"p_101v0"}
-	schemaMask := &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}
-	tests := map[string]message.BroadcastMutableMessage{
-		"DropPartition":      message.NewDropPartitionMessageBuilderV1().WithHeader(&message.DropPartitionMessageHeader{CollectionId: 101}).WithBody(&message.DropPartitionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
-		"CreatePartition":    message.NewCreatePartitionMessageBuilderV1().WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 101}).WithBody(&message.CreatePartitionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
-		"TruncateCollection": message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 101}).WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast(channels).MustBuildBroadcast(),
-		"AlterCollection":    message.NewAlterCollectionMessageBuilderV2().WithHeader(&message.AlterCollectionMessageHeader{CollectionId: 101, UpdateMask: schemaMask}).WithBody(&message.AlterCollectionMessageBody{}).WithBroadcast(channels).MustBuildBroadcast(),
-	}
-	for op, msg := range tests {
-		t.Run(op, func(t *testing.T) {
-			coord := splitAdmissionTestCoord{check: func(_ context.Context, id int64, operation string) error {
-				require.EqualValues(t, 101, id)
-				require.Equal(t, op, operation)
-				return context.DeadlineExceeded
-			}}
-			api := &splitAdmissionBroadcast{coord: coord}
-			_, err := api.Broadcast(t.Context(), msg)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-		})
-	}
 }
 
 func TestSplitAckRegistrationAtRootStartup(t *testing.T) {

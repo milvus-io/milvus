@@ -104,10 +104,43 @@ func TestShardSplitCatalogLifecycleAndCAS(t *testing.T) {
 func TestActiveSplitRecoveryRejectsInvalidPointer(t *testing.T) {
 	c, _ := newEtcdRecordCatalog(t)
 	ctx := t.Context()
-	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8), "invalid-task-id"))
+
+	// Empty source vchannel is rejected on SaveShardSplitTask.
+	require.ErrorIs(t, c.SaveShardSplitTask(ctx, nil, &datapb.ShardSplitTaskInfo{
+		CollectionId: 8,
+		TaskId:       1,
+		State:        datapb.ShardSplitTaskState_ShardSplitPreparing,
+	}), merr.ErrParameterInvalid)
+
+	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8, "p0_8v0"), "invalid-task-id"))
 	_, err := c.ActiveShardSplit(ctx, 8)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8), "9"))
+	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8, "p0_8v0"), "9"))
 	_, err = c.ActiveShardSplit(ctx, 8)
 	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+
+	// Active pointer key mismatch with persisted task source_vchannel is rejected.
+	mismatched := &datapb.ShardSplitTaskInfo{
+		CollectionId:    8,
+		TaskId:          9,
+		SourceVchannel:  "p1_8v1",
+		TargetVchannels: []string{"p2_8v2", "p3_8v3"},
+		State:           datapb.ShardSplitTaskState_ShardSplitPreparing,
+	}
+	raw, err := proto.Marshal(mismatched)
+	require.NoError(t, err)
+	require.NoError(t, c.MetaKv.Save(ctx, "datacoord-meta/shard-split-task/8/9", string(raw)))
+	_, err = c.ActiveShardSplit(ctx, 8)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	// Multiple active pointers under the same collection are rejected while single-split-per-collection is enforced.
+	require.NoError(t, c.MetaKv.Save(ctx, splitActiveKey(8, "p1_8v1"), "10"))
+	_, err = c.ActiveShardSplit(ctx, 8)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	// DropCollectionShardSplitTasks cleans up both active and task prefixes.
+	require.NoError(t, c.DropCollectionShardSplitTasks(ctx, 8))
+	got, err := c.ActiveShardSplit(ctx, 8)
+	require.NoError(t, err)
+	require.Nil(t, got)
 }

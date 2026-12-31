@@ -47,6 +47,16 @@ func splitMetaFixture(t *testing.T) (*Meta, *datapb.ShardSplitTaskInfo) {
 		TargetVchannels: []string{"a", "b"},
 		State:           datapb.ShardSplitTaskState_ShardSplitPreparing,
 	}
+	m.MetaStore.PutCollection(&CollectionInfo{
+		ID:            19,
+		State:         etcdpb.CollectionState_CollectionCreated,
+		VChannelNames: []string{"s", "a", "b"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, SplitSourceVchannel: "s"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}, SplitSourceVchannel: "s"},
+		},
+	})
 	require.NoError(t, m.SaveShardSplitTask(ctx, nil, tsk))
 	return m, tsk
 }
@@ -59,7 +69,7 @@ func TestShardSplitMetaLifecycleRecoveryAndErrors(t *testing.T) {
 	m.splitMu.Lock()
 	delete(m.activeShardSplits, task.CollectionId)
 	m.splitMu.Unlock()
-	require.NoError(t, m.RecoverShardSplits(ctx))
+	require.NoError(t, m.RecoverShardSplits(ctx, nil))
 	recovered, err := m.ActiveShardSplit(ctx, task.CollectionId)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(task, recovered))
@@ -79,7 +89,7 @@ func TestShardSplitMetaLifecycleRecoveryAndErrors(t *testing.T) {
 	done.State = datapb.ShardSplitTaskState_ShardSplitDone
 	require.NoError(t, m.SaveShardSplitTask(ctx, compacting, done))
 	require.NoError(t, m.SaveShardSplitTask(ctx, compacting, done))
-	require.NoError(t, m.RecoverShardSplits(ctx))
+	require.NoError(t, m.RecoverShardSplits(ctx, nil))
 	active, err := m.ActiveShardSplit(ctx, task.CollectionId)
 	require.NoError(t, err)
 	require.Nil(t, active)
@@ -93,19 +103,39 @@ func TestShardSplitMetaLifecycleRecoveryAndErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, active)
 
+	// RecoverShardSplits sweeps tasks for dropped collections and surfaces isDropped errors.
+	require.NoError(t, m.SaveShardSplitTask(ctx, nil, prep2))
+	require.ErrorIs(t, m.RecoverShardSplits(ctx, func(context.Context, int64) (bool, error) {
+		return false, context.DeadlineExceeded
+	}), context.DeadlineExceeded)
+	require.NoError(t, m.RecoverShardSplits(ctx, func(_ context.Context, cid int64) (bool, error) {
+		return cid == task.CollectionId, nil
+	}))
+	active, err = m.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Nil(t, active)
+	oldDone, err := m.GetShardSplitTask(ctx, task.CollectionId, task.TaskId)
+	require.NoError(t, err)
+	require.Nil(t, oldDone)
+
 	// RecoverShardSplits detects active-pointer mismatch.
 	require.NoError(t, m.SaveShardSplitTask(ctx, nil, prep2))
+	// Saving a concurrent task for a different source on the same collection is rejected.
+	otherSrc := proto.CloneOf(prep2)
+	otherSrc.TaskId = 92
+	otherSrc.SourceVchannel = "s2"
+	require.ErrorIs(t, m.SaveShardSplitTask(ctx, nil, otherSrc), merr.ErrServiceNotReady)
 	cat := m.Catalog.(*catalogkv.Catalog)
-	require.NoError(t, cat.MetaKv.Save(ctx, "datacoord-meta/shard-split-active/19", "999"))
-	require.Error(t, m.RecoverShardSplits(ctx))
+	require.NoError(t, cat.MetaKv.Save(ctx, "datacoord-meta/shard-split-active/19/s", "999"))
+	require.Error(t, m.RecoverShardSplits(ctx, nil))
 
 	// Non-ShardSplitCatalog Meta fails closed on write ops and returns empty on reads.
 	unimplMeta := &Meta{}
-	require.NoError(t, unimplMeta.RecoverShardSplits(ctx))
+	require.NoError(t, unimplMeta.RecoverShardSplits(ctx, nil))
 	gotNil, err := unimplMeta.GetShardSplitTask(ctx, 19, 90)
 	require.NoError(t, err)
 	require.Nil(t, gotNil)
-	require.NoError(t, unimplMeta.CompleteDroppedShardSplit(ctx, 19))
+	require.NoError(t, unimplMeta.CleanupDroppedShardSplit(ctx, 19))
 	require.ErrorIs(t, unimplMeta.SaveShardSplitTask(ctx, nil, task), merr.ErrServiceUnimplemented)
 	require.ErrorIs(t, unimplMeta.DropUnbroadcastShardSplit(ctx, task), merr.ErrServiceUnimplemented)
 }
@@ -150,8 +180,8 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 		require.ErrorIs(t, err, step.segmentErr)
 	}
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
-	require.NoError(t, m.BeginDroppedShardSplit(ctx, task.CollectionId))
-	require.NoError(t, m.BeginDroppedShardSplit(ctx, task.CollectionId))
+	// Dropping collection state in MetaStore immediately rejects incoming split segments and non-Drop DDLs.
+	m.MetaStore.PutCollection(&CollectionInfo{ID: task.CollectionId, State: etcdpb.CollectionState_CollectionDropping})
 	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	require.ErrorIs(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "CreateIndex"), merr.ErrServiceNotReady)
@@ -160,10 +190,11 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 func TestShardSplitIncomingTargetAfterDropAndStateFallback(t *testing.T) {
 	ctx := t.Context()
 	m, task := splitMetaFixture(t)
-	require.NoError(t, m.CompleteDroppedShardSplit(ctx, task.CollectionId))
+	require.NoError(t, m.CleanupDroppedShardSplit(ctx, task.CollectionId))
 	require.Empty(t, m.ActiveShardSplits())
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropPartition"))
 
+	m.MetaStore.RemoveCollection(task.CollectionId)
 	_, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	for _, tc := range []struct {
@@ -179,7 +210,12 @@ func TestShardSplitIncomingTargetAfterDropAndStateFallback(t *testing.T) {
 		{etcdpb.ShardState_ShardFenced, "a", merr.ErrDataIntegrity},
 		{etcdpb.ShardState_ShardRetired, "a", merr.ErrDataIntegrity},
 	} {
-		m.MetaStore.PutCollection(&CollectionInfo{ID: task.CollectionId, VChannelNames: []string{"s", "a"}, ShardInfos: []*etcdpb.CollectionShardInfo{{State: tc.state}, {}}})
+		m.MetaStore.PutCollection(&CollectionInfo{
+			ID:            task.CollectionId,
+			State:         etcdpb.CollectionState_CollectionCreated,
+			VChannelNames: []string{"s", "a"},
+			ShardInfos:    []*etcdpb.CollectionShardInfo{{State: tc.state}, {}},
+		})
 		target, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", tc.target)
 		require.ErrorIs(t, err, tc.wantErr, "%s target=%q", tc.state, tc.target)
 		require.Empty(t, target)
@@ -273,11 +309,11 @@ func TestAmbiguousSplitSaveQuarantineAndReconcile(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, active)
 
-	// GetShardSplitTask point-loads terminal task; CompleteDroppedShardSplit sweeps collection prefix.
+	// GetShardSplitTask point-loads terminal task; CleanupDroppedShardSplit sweeps collection prefix.
 	terminal, err := m.GetShardSplitTask(ctx, task.CollectionId, task.GetTaskId())
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDone, terminal.GetState())
-	require.NoError(t, m.CompleteDroppedShardSplit(ctx, task.CollectionId))
+	require.NoError(t, m.CleanupDroppedShardSplit(ctx, task.CollectionId))
 	swept, err := m.GetShardSplitTask(ctx, task.CollectionId, task.GetTaskId())
 	require.NoError(t, err)
 	require.Nil(t, swept)

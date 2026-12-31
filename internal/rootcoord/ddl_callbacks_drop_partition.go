@@ -46,6 +46,9 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		// Is this idempotent?
 		return err
 	}
+	if err := checkCollectionSplitOperation(collMeta, "DropPartition"); err != nil {
+		return err
+	}
 
 	partID := common.InvalidPartitionID
 	for _, partition := range collMeta.Partitions {

@@ -68,6 +68,9 @@ func (c *Core) broadcastAlterCollectionSchema(ctx context.Context, req *milvuspb
 	if err != nil {
 		return err
 	}
+	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
+		return err
+	}
 
 	switch action.GetOp().(type) {
 	case *milvuspb.AlterCollectionSchemaRequest_Action_AddRequest:

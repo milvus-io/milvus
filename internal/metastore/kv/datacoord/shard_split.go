@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -29,19 +30,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
-func splitActiveKey(collection int64) string {
-	return metautil.ShardSplitActivePrefix + strconv.FormatInt(collection, 10)
+func splitActiveKey(collection int64, sourceVChannel string) string {
+	return metautil.ShardSplitActiveKey(collection, sourceVChannel)
 }
 
 func (kc *Catalog) ActiveShardSplit(ctx context.Context, collection int64) (*datapb.ShardSplitTaskInfo, error) {
-	value, err := kc.MetaKv.Load(ctx, splitActiveKey(collection))
-	if errors.Is(err, merr.ErrIoKeyNotFound) {
-		return nil, nil
-	}
+	keys, values, err := kc.MetaKv.LoadWithPrefix(ctx, metautil.ShardSplitActiveCollectionPrefix(collection))
 	if err != nil {
 		return nil, err
 	}
-	taskID, err := strconv.ParseInt(value, 10, 64)
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(values) > 1 {
+		return nil, merr.WrapErrDataIntegrityMsg("multiple active shard splits (%d) for collection %d", len(values), collection)
+	}
+	taskID, err := strconv.ParseInt(values[0], 10, 64)
 	if err != nil {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid active shard split for collection %d", collection)
 	}
@@ -52,6 +56,9 @@ func (kc *Catalog) ActiveShardSplit(ctx context.Context, collection int64) (*dat
 	task := &datapb.ShardSplitTaskInfo{}
 	if err := proto.Unmarshal([]byte(raw), task); err != nil {
 		return nil, err
+	}
+	if expectedKey := splitActiveKey(collection, task.GetSourceVchannel()); keys[0] != expectedKey && !strings.HasSuffix(keys[0], "/"+expectedKey) {
+		return nil, merr.WrapErrDataIntegrityMsg("active shard split key %q does not match task source %q", keys[0], task.GetSourceVchannel())
 	}
 	return task, nil
 }
@@ -85,8 +92,11 @@ func (kc *Catalog) ListShardSplitTasks(ctx context.Context) ([]*datapb.ShardSpli
 }
 
 func (kc *Catalog) SaveShardSplitTask(ctx context.Context, previous, next *datapb.ShardSplitTaskInfo) error {
+	if next.GetSourceVchannel() == "" {
+		return merr.WrapErrParameterInvalidMsg("shard split task %d missing source vchannel", next.GetTaskId())
+	}
 	key := metautil.ShardSplitTaskKey(next.GetCollectionId(), next.GetTaskId())
-	activeKey := splitActiveKey(next.GetCollectionId())
+	activeKey := splitActiveKey(next.GetCollectionId(), next.GetSourceVchannel())
 	id := strconv.FormatInt(next.GetTaskId(), 10)
 	marshal := proto.MarshalOptions{Deterministic: true}
 	raw, err := marshal.Marshal(next)
@@ -128,7 +138,7 @@ func (kc *Catalog) DropShardSplitTask(ctx context.Context, t *datapb.ShardSplitT
 	if err != nil {
 		return err
 	}
-	active := splitActiveKey(t.GetCollectionId())
+	active := splitActiveKey(t.GetCollectionId(), t.GetSourceVchannel())
 	err = kc.MetaKv.MultiSaveAndRemove(ctx, nil, []string{key, active}, predicates.ValueEqual(key, string(raw)), predicates.ValueEqual(active, strconv.FormatInt(t.GetTaskId(), 10)))
 	if err != nil {
 		if _, loadErr := kc.MetaKv.Load(ctx, key); !errors.Is(loadErr, merr.ErrIoKeyNotFound) {
@@ -141,6 +151,9 @@ func (kc *Catalog) DropShardSplitTask(ctx context.Context, t *datapb.ShardSplitT
 // DropCollectionShardSplitTasks removes all terminal and historical split task
 // records under the collection prefix after DropCollection has finished.
 func (kc *Catalog) DropCollectionShardSplitTasks(ctx context.Context, collection int64) error {
+	if err := kc.MetaKv.RemoveWithPrefix(ctx, metautil.ShardSplitActiveCollectionPrefix(collection)); err != nil {
+		return err
+	}
 	prefix := metautil.ShardSplitTaskPrefix + strconv.FormatInt(collection, 10) + "/"
 	return kc.MetaKv.RemoveWithPrefix(ctx, prefix)
 }

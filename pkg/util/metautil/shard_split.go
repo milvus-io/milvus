@@ -26,3 +26,11 @@ const (
 func ShardSplitTaskKey(collectionID, taskID int64) string {
 	return fmt.Sprintf("%s%d/%d", ShardSplitTaskPrefix, collectionID, taskID)
 }
+
+func ShardSplitActiveCollectionPrefix(collectionID int64) string {
+	return fmt.Sprintf("%s%d/", ShardSplitActivePrefix, collectionID)
+}
+
+func ShardSplitActiveKey(collectionID int64, sourceVChannel string) string {
+	return fmt.Sprintf("%s%d/%s", ShardSplitActivePrefix, collectionID, sourceVChannel)
+}
