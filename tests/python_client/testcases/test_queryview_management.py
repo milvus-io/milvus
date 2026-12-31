@@ -3,6 +3,7 @@ import time
 import uuid
 
 import pytest
+from common.common_type import CaseLabel
 from common.compaction_utils import wait_for_compaction_eligible_segments
 from pymilvus import DataType, MilvusClient
 
@@ -28,7 +29,7 @@ def management_collection(request):
         client.close()
 
 
-@pytest.mark.tags("L1")
+@pytest.mark.tags(CaseLabel.L1)
 def test_queryview_manual_balance_keeps_queries_available(management_collection):
     client, name = management_collection
     client.insert(name, [{"id": i, "vector": [float(i), 0.0, 0.0, 0.0]} for i in range(100)])
