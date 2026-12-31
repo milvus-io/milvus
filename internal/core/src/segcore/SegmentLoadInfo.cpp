@@ -795,6 +795,46 @@ SegmentLoadInfo::ComputeColumnLoaderDiff(
                         })) {
             formats[i] = VortexColumnGroupLocalFormat::Raw;
         }
+
+        const bool vortex = formats[i] == VortexColumnGroupLocalFormat::Vortex;
+        bool reproject = false;
+        if (vortex && previous) {
+            // Storage compares files per column. A native Vortex projection
+            // also shares its backing and warmup across the selected fields.
+            const RetainedVortexSource* source = nullptr;
+            size_t projected_fields = 0;
+            bool was_eager = false, now_eager = false;
+            for (const auto& name : group.columns) {
+                const FieldId id(std::stoll(name));
+                const bool selected = target.HasFieldInSchema(id);
+                if (HasFieldInSchema(id) != selected ||
+                    (selected && old_fields != fields &&
+                     !old_fields->SameVortexLoadPolicy(id, *fields))) {
+                    reproject = true;
+                    break;
+                }
+                if (!selected) {
+                    continue;
+                }
+                // A merge changes the source identity, a split its field count.
+                ++projected_fields;
+                const auto it = existing.vortex_sources.find(id);
+                if (it != existing.vortex_sources.end()) {
+                    if (source && source->group_key != it->second.group_key) {
+                        reproject = true;
+                        break;
+                    }
+                    source = &it->second;
+                }
+                was_eager = was_eager || ShouldEagerLoadManifestField(
+                                             id, old_fields, prefer_field_data);
+                now_eager = now_eager || target.ShouldEagerLoadManifestField(
+                                             id, fields, prefer_field_data);
+            }
+            reproject |= (source && source->field_count != projected_fields) ||
+                         was_eager != now_eager;
+        }
+
         std::vector<FieldId> load_fields;
         std::vector<FieldId> replace_fields;
         for (const auto& name : group.columns) {
@@ -824,14 +864,17 @@ SegmentLoadInfo::ComputeColumnLoaderDiff(
                                      IndexSkipsRawFieldData(id, old_fields);
             const bool replace = had_resident_column || restore_raw ||
                                  (retained && replaced.contains(name));
-            const bool policy_changed =
-                retained && old_fields != fields &&
-                !old_fields->SameVortexLoadPolicy(id, *fields);
             if (accessor_fields.contains(id)) {
+                const bool policy_changed =
+                    retained && old_fields != fields &&
+                    !old_fields->SameVortexLoadPolicy(id, *fields);
                 diff.use_column_loader = true;
                 if (!retained || replace || policy_changed ||
                     (existing.fields && !existing.stored_fields.contains(id)) ||
-                    HasPersistedIndex(id) != target.HasPersistedIndex(id)) {
+                    ShouldEagerLoadManifestField(
+                        id, old_fields, prefer_field_data) !=
+                        target.ShouldEagerLoadManifestField(
+                            id, fields, prefer_field_data)) {
                     diff.needed_columns.push_back(name);
                     diff.loaded_column_fields.insert(id);
                 }
@@ -840,13 +883,10 @@ SegmentLoadInfo::ComputeColumnLoaderDiff(
 
             // System fields, primary keys and physical consumers use the
             // same storage delta, with group tasks for their chunk readers.
-            const bool vortex =
-                formats[i] == VortexColumnGroupLocalFormat::Vortex;
             const bool backend_changed =
                 existing.stored_fields.contains(id) &&
                 existing.vortex_sources.contains(id) != vortex;
-            if (retained && !replace && !backend_changed &&
-                !(vortex && policy_changed)) {
+            if (retained && !replace && !backend_changed && !reproject) {
                 continue;
             }
             if (target.ShouldEagerLoadManifestField(

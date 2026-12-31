@@ -4719,11 +4719,27 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_TRUE(legacy.field_data_to_drop.contains(FieldId(101)));
     config.set_use_column_loader(true);
 
-    // The files can stay identical while losing an index restores raw reads.
+    // An inverted index leaves the scalar column eager.
+    auto inverted_proto = before;
+    AddScalarIndex(
+        inverted_proto, 101, 6002, milvus::index::INVERTED_INDEX_TYPE);
+    SegmentLoadInfo inverted(inverted_proto, fields);
+    inverted.SetColumnGroupsForTesting(groups);
+    ASSERT_FALSE(inverted.FieldIndexHasRawData(FieldId(101)));
+    diff = current.ComputeDiff(inverted, fields);
+    EXPECT_TRUE(diff.indexes_to_load.contains(FieldId(101)));
+    EXPECT_TRUE(diff.needed_columns.empty());
+
+    // Switching to a raw-capable index changes preload even though both
+    // revisions have an index on the same field.
     AddScalarIndex(before, 101, 6001, milvus::index::ASCENDING_SORT);
     SegmentLoadInfo indexed(before, fields);
     indexed.SetColumnGroupsForTesting(groups);
     ASSERT_TRUE(indexed.FieldIndexHasRawData(FieldId(101)));
+    diff = inverted.ComputeDiff(indexed, fields);
+    EXPECT_EQ(diff.needed_columns, std::vector<std::string>{"101"});
+
+    // The files can stay identical while losing an index restores raw reads.
     diff = indexed.ComputeDiff(current, fields);
     EXPECT_EQ(diff.needed_columns, std::vector<std::string>{"101"});
 
@@ -4744,6 +4760,73 @@ TEST_F(SegmentLoadInfoTest,
     const auto vortex_diff = vortex.GetLoadDiff(vortex_fields);
     EXPECT_EQ(vortex_diff.needed_columns, std::vector<std::string>{"101"});
     EXPECT_FALSE(vortex_diff.HasColumnGroupActions());
+
+    // ARRAY stays on native Vortex. Dropping the only mmap-enabled sibling
+    // changes the shared backing without changing any file or retained field.
+    auto source = MakeSchemaWithFieldIds({100})->ToProto();
+    for (int64_t id : {105, 106}) {
+        auto* field = source.add_fields();
+        field->set_fieldid(id);
+        field->set_name("f" + std::to_string(id));
+        field->set_data_type(proto::schema::DataType::Array);
+        field->set_element_type(proto::schema::DataType::Int64);
+        auto* format = field->add_type_params();
+        format->set_key(LOCAL_FORMAT_KEY);
+        format->set_value(LOCAL_FORMAT_VORTEX);
+        auto* mmap = field->add_type_params();
+        mmap->set_key(MMAP_ENABLED_KEY);
+        mmap->set_value(id == 105 ? "true" : "false");
+    }
+    const auto schema = Schema::ParseFrom(source);
+    const auto both = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope({105, 106}, {105, 106}));
+    const auto single = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope({106}, {106}));
+    auto shared = MakeColumnGroups({{{105, 106}, {"shared.vortex"}}});
+    shared->front()->format = "vortex";
+    shared->front()->files.front().end_index = 1000;
+    SegmentLoadInfo original(after, both);
+    original.SetColumnGroupsForTesting(shared);
+    LoadDiffInputState existing;
+    existing.fields = both;
+    for (const auto id : {FieldId(105), FieldId(106)}) {
+        existing.stored_fields.insert(id);
+        existing.vortex_sources.emplace(
+            id, RetainedVortexSource{FieldId(105), 4096, true, 2, 1});
+    }
+
+    // Reordering columns alone must not trigger a rebind.
+    auto reordered = std::make_shared<milvus_storage::api::ColumnGroups>(
+        milvus_storage::api::copy_column_groups(*shared));
+    reordered->front()->columns = {"106", "105"};
+    SegmentLoadInfo same(after, both);
+    same.SetColumnGroupsForTesting(reordered);
+    EXPECT_FALSE(original.ComputeDiffFromState(same, both, existing)
+                     .HasColumnGroupActions());
+
+    SegmentLoadInfo narrowed(after, single);
+    narrowed.SetColumnGroupsForTesting(shared);
+    diff = original.ComputeDiffFromState(narrowed, single, existing);
+    EXPECT_TRUE(diff.field_data_to_drop.contains(FieldId(105)));
+    EXPECT_TRUE(diff.needed_columns.empty());
+    EXPECT_TRUE(diff.column_groups_to_replace.empty());
+    ASSERT_EQ(diff.column_groups_to_load.size(), 1);
+    EXPECT_EQ(diff.column_groups_to_load.front().field_ids,
+              std::vector<FieldId>{FieldId(106)});
+
+    // A split can also change the backing while keeping the same file.
+    auto split = MakeColumnGroups(
+        {{{105}, {"shared.vortex"}}, {{106}, {"shared.vortex"}}});
+    for (const auto& group : *split) {
+        group->format = "vortex";
+        group->files.front().end_index = 1000;
+    }
+    SegmentLoadInfo regrouped(after, both);
+    regrouped.SetColumnGroupsForTesting(split);
+    diff = original.ComputeDiffFromState(regrouped, both, existing);
+    EXPECT_TRUE(ColumnGroupFieldPresent(diff.column_groups_to_load, 105));
+    EXPECT_TRUE(ColumnGroupFieldPresent(diff.column_groups_to_load, 106));
+    EXPECT_TRUE(diff.column_groups_to_replace.empty());
 }
 
 TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
