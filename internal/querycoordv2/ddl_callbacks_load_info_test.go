@@ -280,13 +280,17 @@ func (suite *ServiceSuite) TestDDLCallbacksLoadPartition() {
 		if suite.loadTypes[collection] != querypb.LoadType_LoadPartition {
 			continue
 		}
+		origPartitions := suite.partitions[collection]
+		morePartitions := append(append([]int64{}, origPartitions...), 200)
+		suite.partitions[collection] = morePartitions
 
 		req := &querypb.LoadPartitionsRequest{
 			CollectionID:  collection,
-			PartitionIDs:  append(suite.partitions[collection], 200),
+			PartitionIDs:  morePartitions,
 			ReplicaNumber: 1,
 		}
 		resp, err := suite.server.LoadPartitions(ctx, req)
+		suite.partitions[collection] = origPartitions
 		suite.Require().NoError(merr.CheckRPCCall(resp, err))
 	}
 
@@ -315,6 +319,14 @@ func (suite *ServiceSuite) TestDDLCallbacksLoadPartition() {
 	suite.meta.AddResourceGroup(ctx, "rg1", cfg)
 	suite.meta.AddResourceGroup(ctx, "rg2", cfg)
 	suite.meta.AddResourceGroup(ctx, "rg3", cfg)
+
+	origCollections := suite.collections
+	suite.collections = append(append([]int64{}, origCollections...), 999)
+	suite.partitions[999] = []int64{888}
+	defer func() {
+		suite.collections = origCollections
+		delete(suite.partitions, 999)
+	}()
 
 	// test load 3 replica in 1 rg, should pass rg check
 	req := &querypb.LoadPartitionsRequest{

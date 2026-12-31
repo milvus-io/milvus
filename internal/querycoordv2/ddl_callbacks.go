@@ -19,10 +19,12 @@ package querycoordv2
 import (
 	"context"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -50,18 +52,53 @@ func (c *DDLCallbacks) registerResourceGroupCallbacks() {
 	registry.RegisterDropResourceGroupV2AckCallback(c.dropResourceGroupV2AckCallback)
 }
 
-// startBroadcastWithCollectionIDLock starts a broadcast with collection id lock.
-func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.broker.DescribeCollection(ctx, collectionID)
-	if err != nil {
-		return nil, err
+const maxBroadcastLockRetries = 5
+
+func normalizeDBName(dbName string) string {
+	if dbName == "" {
+		return util.DefaultDBName
 	}
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.GetDbName()),
-		message.NewExclusiveCollectionNameResourceKey(coll.GetDbName(), coll.GetCollectionName()),
-	)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
+	return dbName
+}
+
+// startBroadcastWithCollectionIDLock starts a broadcast with collection id lock
+// and verifies under the lock that the collection's (db, name, id) did not change
+// concurrently (for example due to RenameCollection).
+func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, *milvuspb.DescribeCollectionResponse, error) {
+	for attempt := 0; attempt < maxBroadcastLockRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		collBefore, err := c.broker.DescribeCollection(ctx, collectionID)
+		if err != nil {
+			return nil, nil, err
+		}
+		lockedDB := normalizeDBName(collBefore.GetDbName())
+		lockedName := collBefore.GetCollectionName()
+		lockedID := collBefore.GetCollectionID()
+
+		bapi, err := broadcast.StartBroadcastWithResourceKeys(ctx,
+			message.NewSharedDBNameResourceKey(lockedDB),
+			message.NewExclusiveCollectionNameResourceKey(lockedDB, lockedName),
+		)
+		if err != nil {
+			return nil, nil, merr.Wrap(err, "failed to start broadcast with collection lock")
+		}
+
+		// Re-read under the lock to detect a concurrent DropCollection or RenameCollection.
+		collAfter, err := c.broker.DescribeCollection(ctx, collectionID)
+		if err != nil {
+			bapi.Close()
+			return nil, nil, err
+		}
+		if normalizeDBName(collAfter.GetDbName()) == lockedDB &&
+			collAfter.GetCollectionName() == lockedName &&
+			collAfter.GetCollectionID() == lockedID {
+			return bapi, collAfter, nil
+		}
+
+		// Collection name or database changed while waiting for the lock; release stale lock and retry.
+		bapi.Close()
 	}
-	return broadcaster, nil
+	return nil, nil, merr.WrapErrServiceUnavailable("collection name changed concurrently while acquiring broadcast lock, please retry")
 }

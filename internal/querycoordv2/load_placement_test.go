@@ -157,7 +157,7 @@ func TestLoadCollectionBroadcastAppliesTheCompletedPlacement(t *testing.T) {
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load naming one resource group carries the other's placement", t, func() {
 		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+			Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_1": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(loadedIn(collectionID, "rg_0")).Build()
 		mockey.Mock(job.GenerateAlterLoadConfigMessage).To(
@@ -263,7 +263,7 @@ func TestLoadCollectionBroadcastOfABareRequestKeepsThePlacementItAsksFor(t *test
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load naming no resource group states the whole placement", t, func() {
 		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+			Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Build()
 		mockey.Mock(utils.AssignReplica).
 			Return(map[string]int{meta.DefaultResourceGroupName: 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(loadedIn(collectionID, "rg_a")).Build()
@@ -297,6 +297,7 @@ func TestLoadPartitionsBroadcastOfABareRequestIsNotRefused(t *testing.T) {
 	broker := meta.NewMockBroker(t)
 	broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
 		Return(&milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Maybe()
+	broker.EXPECT().GetPartitions(mock.Anything, collectionID).Return([]int64{1}, nil).Maybe()
 	s := &Server{broker: broker}
 	current := loadedIn(collectionID, "rg_a")
 	current.Collection = &meta.Collection{
@@ -305,7 +306,7 @@ func TestLoadPartitionsBroadcastOfABareRequestIsNotRefused(t *testing.T) {
 	var captured *capturedPlacement
 	mockey.PatchConvey("a bare load_partitions on a collection loaded elsewhere", t, func() {
 		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+			Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Build()
 		mockey.Mock(utils.AssignReplica).
 			Return(map[string]int{meta.DefaultResourceGroupName: 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
@@ -337,6 +338,7 @@ func TestLoadPartitionsBroadcastOfAScopedRequestCarriesTheSiblings(t *testing.T)
 	broker := meta.NewMockBroker(t)
 	broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
 		Return(&milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Maybe()
+	broker.EXPECT().GetPartitions(mock.Anything, collectionID).Return([]int64{1}, nil).Maybe()
 	s := &Server{broker: broker}
 	// The collection is registered as loaded, so CheckIfLoadPartitionsExecutable
 	// runs for real: the scoped expansion must pass it.
@@ -347,7 +349,7 @@ func TestLoadPartitionsBroadcastOfAScopedRequestCarriesTheSiblings(t *testing.T)
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load_partitions naming one resource group carries the other's placement", t, func() {
 		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+			Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_b": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
 		mockey.Mock(job.GenerateAlterLoadConfigMessage).To(
@@ -398,7 +400,7 @@ func TestAStockLoadCollectionBroadcastStatesTheWholePlacement(t *testing.T) {
 	var captured *capturedPlacement
 	mockey.PatchConvey("a stock load naming one resource group states the whole placement", t, func() {
 		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+			Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_1": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(loadedIn(collectionID, "rg_0")).Build()
 		mockey.Mock(job.GenerateAlterLoadConfigMessage).To(
@@ -429,6 +431,7 @@ func TestAStockLoadPartitionsBroadcastStatesTheWholePlacement(t *testing.T) {
 	broker := meta.NewMockBroker(t)
 	broker.EXPECT().DescribeCollection(mock.Anything, collectionID).
 		Return(&milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Maybe()
+	broker.EXPECT().GetPartitions(mock.Anything, collectionID).Return([]int64{1}, nil).Maybe()
 	s := &Server{broker: broker}
 	current := loadedIn(collectionID, "rg_a")
 	current.Collection = &meta.Collection{
@@ -437,7 +440,7 @@ func TestAStockLoadPartitionsBroadcastStatesTheWholePlacement(t *testing.T) {
 	var captured *capturedPlacement
 	mockey.PatchConvey("a stock load_partitions naming one resource group states the whole placement", t, func() {
 		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+			Return(stubBroadcaster{}, &milvuspb.DescribeCollectionResponse{CollectionID: collectionID}, nil).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_b": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
 		mockey.Mock(job.GenerateAlterLoadConfigMessage).To(

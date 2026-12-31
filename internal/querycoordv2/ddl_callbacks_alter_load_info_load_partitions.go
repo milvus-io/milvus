@@ -18,25 +18,30 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx context.Context, req *querypb.LoadPartitionsRequest) error {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
 
-	// double check if the collection is already dropped
-	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
+	// double check if all requested partitions still exist under the collection broadcast lock
+	partitionIDs, err := s.broker.GetPartitions(ctx, coll.CollectionID)
 	if err != nil {
+		return err
+	}
+	if err := checkRequestedPartitionsExist(req.GetPartitionIDs(), partitionIDs); err != nil {
 		return err
 	}
 
@@ -124,5 +129,31 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 		return err
 	}
 	recordLoadResourceDemand(requiredByRG)
+	return nil
+}
+
+func checkRequestedPartitionsExist(reqPartitionIDs, activePartitionIDs []int64) error {
+	switch len(reqPartitionIDs) {
+	case 0:
+		return nil
+	case 1:
+		if !slices.Contains(activePartitionIDs, reqPartitionIDs[0]) {
+			return merr.WrapErrPartitionNotFound(reqPartitionIDs[0])
+		}
+		return nil
+	}
+
+	missing := typeutil.NewUniqueSet(reqPartitionIDs...)
+	for _, partitionID := range activePartitionIDs {
+		missing.Remove(partitionID)
+		if missing.Len() == 0 {
+			return nil
+		}
+	}
+	for _, partitionID := range reqPartitionIDs {
+		if missing.Contain(partitionID) {
+			return merr.WrapErrPartitionNotFound(partitionID)
+		}
+	}
 	return nil
 }
