@@ -338,7 +338,7 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 						Timestamps:   delRecord.Timestamps,
 						Scope:        scope,
 					})
-					if errors.Is(err, merr.ErrNodeNotFound) {
+					if errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsConnectionClosingErr(err) {
 						log.Warn("try to delete data on non-exist node")
 						// cancel other request
 						cancel()
@@ -357,7 +357,7 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 					return false, nil
 				}, retry.Attempts(10))
 				if err != nil {
-					log.Warn("apply delete for segment failed, marking it offline")
+					log.Warn("failed to apply delete to segment", zap.Stringer("scope", scope), zap.Error(err))
 					offlineSegments.Insert(segmentEntry.SegmentID)
 				}
 				return struct{}{}, err
@@ -365,13 +365,8 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 			futures = append(futures, future)
 		}
 	}
-	conc.AwaitAll(futures...)
+	_ = conc.BlockOnAll(futures...)
 	return offlineSegments.Collect()
-}
-
-// markSegmentOffline makes segment go offline and waits for QueryCoord to fix.
-func (sd *shardDelegator) markSegmentOffline(segmentIDs ...int64) {
-	sd.distribution.MarkOfflineSegments(segmentIDs...)
 }
 
 // addGrowing add growing segment record for delegator.

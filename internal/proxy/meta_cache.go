@@ -28,6 +28,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
@@ -627,12 +629,32 @@ func buildSfKeyById(database string, collectionID UniqueID) string {
 	return database + "--" + fmt.Sprint(collectionID)
 }
 
+var errFillTimeout = errors.New("meta cache fill exceeded proxy.metaCacheFillTimeout")
+
+func newFillContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := paramtable.Get().ProxyCfg.MetaCacheFillTimeout.GetAsDuration(time.Second)
+	return context.WithTimeoutCause(ctx, timeout, errFillTimeout)
+}
+
+func fillError(ctx context.Context, err error) error {
+	// Only relabel a deadline error caused by our own timer. A coordinator
+	// can return a more specific failure at the same time as the timer fires.
+	if context.Cause(ctx) == errFillTimeout &&
+		(errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+		return merr.WrapErrServiceUnavailableErr(err, "%s", errFillTimeout)
+	}
+	return err
+}
+
 func (m *MetaCache) UpdateByName(ctx context.Context, database, collectionName string) (*collectionInfo, error) {
 	m.fillMu.RLock()
 	defer m.fillMu.RUnlock()
 
 	collection, err, _ := m.sfGlobal.Do(buildSfKeyByName(database, collectionName), func() (*collectionInfo, error) {
-		return m.update(ctx, database, collectionName, 0)
+		fillCtx, cancel := newFillContext(ctx)
+		defer cancel()
+		info, err := m.update(fillCtx, database, collectionName, 0)
+		return info, fillError(fillCtx, err)
 	})
 	// Name resolution failed -> the caller named a collection/db that does not
 	// exist, which is the user's input error, not a system fault. Mark it here,
@@ -651,7 +673,10 @@ func (m *MetaCache) UpdateByID(ctx context.Context, database string, collectionI
 	defer m.fillMu.RUnlock()
 
 	collection, err, _ := m.sfGlobal.Do(buildSfKeyById(database, collectionID), func() (*collectionInfo, error) {
-		return m.update(ctx, database, "", collectionID)
+		fillCtx, cancel := newFillContext(ctx)
+		defer cancel()
+		info, err := m.update(fillCtx, database, "", collectionID)
+		return info, fillError(fillCtx, err)
 	})
 	return collection, err
 }
@@ -1157,9 +1182,11 @@ func (m *MetaCache) GetDatabaseInfo(ctx context.Context, database string) (*data
 	}
 
 	dbInfo, err, _ := m.sfDB.Do(database, func() (*databaseInfo, error) {
-		resp, err := m.describeDatabase(ctx, database)
+		fillCtx, cancel := newFillContext(ctx)
+		defer cancel()
+		resp, err := m.describeDatabase(fillCtx, database)
 		if err != nil {
-			return nil, err
+			return nil, fillError(fillCtx, err)
 		}
 
 		m.mu.Lock()
