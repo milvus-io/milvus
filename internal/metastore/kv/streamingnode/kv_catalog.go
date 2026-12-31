@@ -14,6 +14,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -231,6 +232,10 @@ func (c *catalog) ListSegmentAssignment(ctx context.Context, pChannelName string
 		segmentID, err := strconv.ParseInt(typeutil.After(keys[k], prefix), 10, 64)
 		if err != nil || segmentID != info.GetSegmentId() {
 			return nil, merr.WrapErrDataIntegrityMsg("mismatched segment assignment recovery meta, key %s, meta %d", keys[k], info.GetSegmentId())
+		}
+		// Older snapshots may contain full paths, IDs or a mix of both.
+		if err := binlog.CompressSegmentBinlogs(info.GetPersistedStorage()); err != nil {
+			return nil, errors.Wrapf(err, "normalize binlogs for %s", keys[k])
 		}
 		infos = append(infos, info)
 	}

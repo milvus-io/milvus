@@ -34,6 +34,7 @@ struct JsonStatsLoadInfo {
     uint64_t segment_instance_uid;
     int64_t segment_id;
     std::string shard;
+    bool is_external_collection = false;
 };
 
 // The outer JSON-stats slot owns initialization metadata only. Shredding data

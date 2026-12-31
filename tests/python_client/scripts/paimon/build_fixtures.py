@@ -17,30 +17,40 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-ARTIFACTS = dict(
-    [
-        (
-            "org/apache/paimon/paimon-bundle/1.2.0/paimon-bundle-1.2.0.jar",
-            "7528a034115d4100c4fffdab65c358dcbc8df30a915dd48a38be19314e5375c0",
-        ),
-        (
-            "org/apache/hadoop/hadoop-client-api/3.3.6/hadoop-client-api-3.3.6.jar",
-            "f3d2347a6e1c6885d5bcfd4f60c3ac3810ec11068fc161e04329baabf412d963",
-        ),
-        (
-            "org/apache/hadoop/hadoop-client-runtime/3.3.6/hadoop-client-runtime-3.3.6.jar",
-            "15f01bc804294df06d2effc87de363a83cf589f50558bdbf48f72541ad8de854",
-        ),
-        (
-            "org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar",
-            "d3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0",
-        ),
-        (
-            "org/slf4j/slf4j-simple/1.7.36/slf4j-simple-1.7.36.jar",
-            "2f39bed943d624dfa8f4102d0571283a10870b6aa36f197a8a506f147010c10f",
-        ),
-    ]
-)
+MAVEN_REQUIREMENTS = Path(__file__).resolve().parents[2] / "requirements-maven.json"
+
+
+def load_artifacts(path):
+    """Read pinned Maven paths in classpath order. The cache is flat."""
+
+    entries = json.loads(path.read_text(encoding="utf8"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Expected a nonempty Maven artifact list in {path}")
+
+    artifacts = {}
+    filenames = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
+            raise ValueError("Each Maven artifact must specify path and sha256")
+        relative, digest = entry["path"], entry["sha256"]
+        if (
+            not isinstance(relative, str)
+            or "/" not in relative
+            or not relative.endswith(".jar")
+            or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", part) for part in relative.split("/"))
+        ):
+            raise ValueError(f"Invalid Maven JAR path: {relative}")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"Invalid SHA256 for Maven artifact: {relative}")
+        name = Path(relative).name
+        if name in filenames:
+            raise ValueError(f"Duplicate Maven cache filename: {name}")
+        filenames.add(name)
+        artifacts[relative] = digest
+    return artifacts
+
+
+ARTIFACTS = load_artifacts(MAVEN_REQUIREMENTS)
 SCENARIOS = {
     "smoke": ("append", 100, 1),
     "append": ("append", 4096, 1),
@@ -103,12 +113,15 @@ def jdk17(home):
         return False
 
 
-def dependencies(cache, requested_home=None):
+def check_format_packages():
     actual = {name: importlib.metadata.version(name) for name in FORMAT_PACKAGES}
     if actual != FORMAT_PACKAGES:
         raise RuntimeError(
             f"Paimon generation needs pinned format packages {FORMAT_PACKAGES}; installed {actual}. Install tests/python_client/requirements.txt"
         )
+
+
+def dependencies(cache, requested_home=None):
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / ".dependencies.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -152,7 +165,7 @@ def dependencies(cache, requested_home=None):
 def bundle(root, output):
     blobs = {}
     provenance = json.loads((root / "provenance.json").read_bytes())
-    if provenance.get("artifacts") != ARTIFACTS:
+    if provenance.get("artifacts") != ARTIFACTS or provenance.get("classpath") != list(ARTIFACTS):
         raise ValueError("generated fixture provenance has different Java artifacts")
     manifest = {
         "version": 1,
@@ -223,10 +236,18 @@ def main():
         type=Path,
         default=Path(os.environ.get("PAIMON_DEPENDENCY_CACHE", "~/.cache/milvus-paimon-dependencies")).expanduser(),
     )
-    parser.add_argument("--output", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path)
+    action.add_argument(
+        "--dependencies-only", action="store_true", help="Prepare JDK17 and Maven JARs without generating tables"
+    )
     args = parser.parse_args()
     started = time.monotonic()
+    if not args.dependencies_only:
+        check_format_packages()
     home = dependencies(args.cache, args.java_home)
+    if args.dependencies_only:
+        return
     dependency_seconds = time.monotonic() - started
     java, javac = str(home / "bin/java"), str(home / "bin/javac")
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -235,7 +256,8 @@ def main():
         work = Path(temporary)
         classes = work / "classes"
         classes.mkdir()
-        classpath = os.pathsep.join(str(args.cache / relative.rsplit("/", 1)[1]) for relative in ARTIFACTS)
+        jars = list(ARTIFACTS)
+        classpath = os.pathsep.join(str(args.cache / Path(relative).name) for relative in jars)
         subprocess.run([javac, "-cp", classpath, "-d", str(classes), str(source)], check=True, timeout=120)
         generated = work / "generated"
         generated.mkdir()
@@ -244,6 +266,7 @@ def main():
             "packager_sha256": sha256(Path(__file__).read_bytes()),
             "converter_sha256": sha256(Path(__file__).with_name("vortex_fixture.py").read_bytes()),
             "artifacts": ARTIFACTS,
+            "classpath": jars,
             "python_packages": {
                 name: importlib.metadata.version(name)
                 for name in ["pyarrow", "vortex-data", "fastavro", "backports.zstd"]

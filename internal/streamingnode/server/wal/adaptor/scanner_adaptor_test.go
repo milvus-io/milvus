@@ -350,3 +350,58 @@ func TestMVCCBarrierConfirmsBufferedMessages(t *testing.T) {
 	scanner.pendingQueue.UnsafeAdvance()
 	assert.Equal(t, barrier, scanner.pendingQueue.Next())
 }
+
+func TestCatchupSwitchesToTailingAtOnlineRecoveryBarrier(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	seed := newScannerTestMessage(t, 50, "", message.MessageTypeTimeTick, true)
+	wb := wab.NewWriteAheadBuffer("p1", mlog.With(), 1<<20, 0, seed)
+	defer wb.Close()
+
+	evictedTT := newScannerTestMessage(t, 100, "", message.MessageTypeTimeTick, true)
+	wb.Append(nil, evictedTT)
+	wb.ReleaseThrough(100)
+
+	onlineBarrier := newScannerTestMessage(t, 200, "", message.MessageTypeRecoveryBarrier, true)
+	wb.Append(nil, onlineBarrier)
+	wb.ReleaseThrough(200)
+
+	volatileHeartbeat := newScannerTestMessage(t, 205, "", message.MessageTypeTimeTick, false)
+	wb.Append(nil, volatileHeartbeat)
+
+	_, err := wb.ReadFromExclusiveTimeTick(ctx, evictedTT.TimeTick())
+	require.ErrorIs(t, err, wab.ErrEvicted)
+
+	oldTermBarrier := newScannerTestMessage(t, 10, "", message.MessageTypeRecoveryBarrier, true)
+	upstream := make(chan message.ImmutableMessage, 3)
+	upstream <- oldTermBarrier
+	upstream <- evictedTT
+	upstream <- onlineBarrier
+
+	delivered := make(chan message.ImmutableMessage, 4)
+	s := &catchupScanner{
+		switchableScannerImpl: switchableScannerImpl{
+			scannerName:      "catchup-online-recovery-barrier",
+			logger:           mlog.With(),
+			msgChan:          delivered,
+			writeAheadBuffer: wb,
+		},
+		deliverPolicy: options.DeliverPolicyAll(),
+	}
+
+	next, err := s.consumeWithScanner(ctx, &traceTestScanner{ch: upstream})
+	require.NoError(t, err)
+	tail, ok := next.(*tailingScanner)
+	require.True(t, ok)
+	require.Equal(t, onlineBarrier, tail.lastConsumedMessage)
+
+	require.Len(t, delivered, 3)
+	require.Equal(t, oldTermBarrier, <-delivered)
+	require.Equal(t, evictedTT, <-delivered)
+	require.Equal(t, onlineBarrier, <-delivered)
+
+	msg, err := tail.reader.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, volatileHeartbeat.TimeTick(), msg.TimeTick())
+}

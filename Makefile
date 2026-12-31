@@ -37,6 +37,9 @@ mode = Release
 # exports them, so both the 3rdparty dependency graph (conan install) and the
 # C++ core build with the requested compiler instead of the system default.
 # It is a no-op when WITH_COMPILER is unset.
+# WITH_COMPILER=gcc-15 is supported in the cpu/gpu ubuntu22.04, cpu ubuntu20.04,
+# cpu ubuntu24.04 and cpu rockylinux9 builder images; other env images (e.g.
+# amazonlinux2023) do not ship a gcc-15 package and error out cleanly.
 WITH_COMPILER ?=
 export WITH_COMPILER
 
@@ -720,6 +723,9 @@ install: milvus build-pyudf-runtime-wheel
 	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) MILVUS_FIPS_ENABLED="$(MILVUS_FIPS_ENABLED)" bash $(PWD)/scripts/install_milvus.sh)
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 	@python3 scripts/check_fips_s2n.py "$(LIBRARY_PATH)"
+endif
+ifeq ($(OS),Linux)
+	@source "$(PWD)/scripts/select_compiler.sh" && bash "$(PWD)/scripts/prepare_kiwi.sh" --library-only "$(LIBRARY_PATH)"
 endif
 	@echo "Installation successful."
 

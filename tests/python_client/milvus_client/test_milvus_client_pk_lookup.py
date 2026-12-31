@@ -369,3 +369,119 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client.flush(name)
         reload_collection(client, name)
         check_replacement()
+
+    @pytest.mark.tags(CaseLabel.L3)
+    def test_pk_lookup_bm25_rapid_refresh(self):
+        """Run on StorageV3 with auto PK readiness and the Proxy management endpoint."""
+        from common import common_func as cf
+        from common.compaction_utils import management_get
+        from pymilvus import Function, FunctionType
+        from pymilvus.client.grpc_handler import check_status
+        from pymilvus.client.prepare import Prepare
+
+        client = self._client()
+        name = cf.gen_unique_str("pk_bm25_refresh")
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vec", DataType.FLOAT_VECTOR, dim=8)
+        schema.add_field("body", DataType.VARCHAR, max_length=512, enable_analyzer=True)
+        indexes = client.prepare_index_params()
+        indexes.add_index("vec", index_type="FLAT", metric_type="L2")
+        for n in range(3):
+            schema.add_field(f"feature{n}", DataType.FLOAT_VECTOR, dim=64)
+            indexes.add_index(
+                f"feature{n}", index_type="HNSW", metric_type="L2", params={"M": 24, "efConstruction": 140}
+            )
+        schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
+        schema.add_function(Function("bm25_fn", FunctionType.BM25, ["body"], ["sparse"]))
+        indexes.add_index("sparse", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
+        self.create_collection(
+            client, name, schema=schema, index_params=indexes, num_shards=1, consistency_level="Strong"
+        )
+        handler = client._get_connection()
+        cid = client.describe_collection(name)["collection_id"]
+
+        def search(inserted):
+            hits = client.search(name, data=["apple pear"], anns_field="sparse", limit=2, timeout=15)[0]
+            ids = [hit["id"] for hit in hits]
+            assert len(ids) == len(set(ids)) == 2, ids
+            assert all(0 <= pk < inserted for pk in ids), (ids, inserted)
+
+        def serving_ids():
+            return {seg.segmentID for seg in handler.get_query_segment_info(name, timeout=10) if seg.nodeIds}
+
+        def active_segments():
+            segments = management_get("/api/v1/_dc/segments", {"in": "dc", "collection_id": cid}, timeout=10)
+            return {
+                int(s["segment_id"]): (int(s["num_of_rows"]), s.get("pk_lookup_ready"))
+                for s in segments
+                if int(s["collection_id"]) == cid
+                and s["state"] == "Flushed"
+                and s["level"] == "L1"
+                and not s.get("is_invisible")
+                and not s.get("is_importing")
+            }
+
+        batch, total = 3000, 15000
+        served = set()
+        receipts, overlap = [], []
+        previous, last_new = set(), set()
+        for start in range(0, total, batch):
+            rows = []
+            for i in range(batch):
+                key = start + i
+                row = {"id": key, "vec": [float(key % 7)] * 8, "body": f"apple pear fruit word{key}"}
+                for n in range(3):
+                    row[f"feature{n}"] = [((i * 13 + v * 11 + n) % 997) / 997 for v in range(64)]
+                rows.append(row)
+            assert client.insert(name, rows, timeout=45)["insert_count"] == batch
+            if start == 0:
+                search(batch)
+            # AckSyncUp waits for persistence. Do not wait for index publication or view refresh.
+            response = handler._stub.Flush(Prepare.flush_param([name]), timeout=30)
+            check_status(response.status)
+            # The RPC returns the cumulative flushed set. Compaction can retire
+            # IDs, so only count a previous segment still present at the next seal.
+            current = set(response.flush_coll_segIDs[name].data)
+            fresh = current - previous
+            receipts.append(sorted(fresh))
+            assert fresh, f"no new flushed segment for batch {start // batch}, receipts={receipts}"
+            # A Mix can retire a previously served ID between Flush and this
+            # poll. Exclude every observed ID and recheck DC after the poll.
+            served.update(serving_ids())
+            pending = (last_new & current) - served
+            if pending:
+                pending.intersection_update(active_segments())
+                if pending:
+                    overlap.append(sorted(pending))
+            previous, last_new = current, fresh
+
+        deadline = time.monotonic() + 90
+        aligned = None
+        while True:
+            active = active_segments()
+            serving = serving_ids()
+            ready = sum(count for count, _ in active.values()) == total and all(flag for _, flag in active.values())
+            # Require the same complete set twice, even if a Mix replaces the flushed parents.
+            if ready and active.keys() == serving:
+                if aligned == active:
+                    break
+                aligned = active
+            else:
+                aligned = None
+            assert time.monotonic() < deadline, (
+                f"receipts={receipts}, pending_at_next_flush={overlap}, "
+                f"dc_ready={ready}, DataCoord={active}, QueryView={serving}"
+            )
+            time.sleep(1)
+        result = client.query(
+            name, filter="id >= 0", output_fields=["id", "body"], limit=total + 1, ignore_growing=True
+        )
+        assert sorted(row["id"] for row in result) == list(range(total))
+        assert all(row["body"] == f"apple pear fruit word{row['id']}" for row in result)
+        search(total)
+        last = total - 1
+        hits = client.search(name, data=[f"word{last}"], anns_field="sparse", limit=1, timeout=15)[0]
+        assert [hit["id"] for hit in hits] == [last]
+        if not overlap:
+            pytest.skip(f"#57568 refresh overlap not observed at the next Flush, receipts={receipts}")

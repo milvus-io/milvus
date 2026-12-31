@@ -22,9 +22,12 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -48,7 +51,89 @@ func (s *metaStore) normalizeSegment(seg *datapb.SegmentInfo) {
 	if len(seg.GetStats().GetNullCounts()) > 0 {
 		prunable = s.prunableFieldsOf(seg.GetCollectionID(), coll)
 	}
-	normalizeWith(seg, vchannelsOf(coll), prunable, true)
+	preserveBinlogs := true
+	if qualifiesForV3BinlogClear(seg) {
+		preserveBinlogs = preserveCollectionV3Binlogs(coll)
+	}
+	normalizeWith(seg, vchannelsOf(coll), prunable, preserveBinlogs, true)
+}
+
+// v3StatsCaptureBinlogs reports whether seg.Stats already captures the layout
+// and format metadata carried by seg.Binlogs. During rolling upgrades from
+// older DataNodes (pre-LoadResource or pre-Formats), Stats may be non-nil while
+// still missing LoadResource or Formats; preserve Binlogs defensively rather
+// than discarding metadata that was never captured into Stats.
+func v3StatsCaptureBinlogs(seg *datapb.SegmentInfo) bool {
+	stats := seg.GetStats()
+	if stats == nil {
+		return false
+	}
+	binlogs := seg.GetBinlogs()
+	if len(binlogs) == 0 {
+		return true
+	}
+	if len(stats.GetLoadResource().GetColumnGroups()) == 0 {
+		return false
+	}
+	if len(stats.GetFormats()) == 0 && storage.BinlogsHaveAnyFormat(binlogs) {
+		return false
+	}
+	return true
+}
+
+// qualifiesForV3BinlogClear is the O(1) pre-check run before inspecting the
+// collection schema (coll.IsExternal) or decoding the V3 manifest descriptor.
+func qualifiesForV3BinlogClear(seg *datapb.SegmentInfo) bool {
+	return len(seg.GetBinlogs()) > 0 &&
+		seg.GetLastExternalRefreshJobId() == 0 &&
+		seg.GetStorageVersion() == storage.StorageV3 &&
+		seg.GetManifestPath() != "" &&
+		v3StatsCaptureBinlogs(seg) &&
+		!seg.GetIsImporting() &&
+		(seg.GetState() == commonpb.SegmentState_Flushed || seg.GetState() == commonpb.SegmentState_Dropped)
+}
+
+// preserveCollectionV3Binlogs reports whether segments of coll must keep
+// runtime V3 Binlogs in memory. External-table segments rely on live fake
+// Binlogs as sampling and column descriptors across QueryView, loadresource,
+// autoscale, and external refresh. When the collection schema is unknown
+// (coll == nil or coll.Schema == nil), preserve Binlogs conservatively —
+// mirroring NullCounts pruning.
+func preserveCollectionV3Binlogs(coll *CollectionInfo) bool {
+	if coll == nil || coll.Schema == nil {
+		return true
+	}
+	return coll.IsExternal()
+}
+
+// committedV3ManifestBasePath returns the committed StorageV3 manifest base
+// path (non-blank base_path and ver > ManifestEarliest). ManifestEarliest
+// (ver=0) is only an uncommitted placeholder for newly allocated Growing
+// segments, and malformed paths do not own committed data or stats files;
+// neither may clear runtime Binlogs or Text/JSON stats Files.
+func committedV3ManifestBasePath(seg *datapb.SegmentInfo) (string, bool) {
+	if seg.GetStorageVersion() != storage.StorageV3 {
+		return "", false
+	}
+	return storagev2.CommittedManifestBasePath(seg.GetManifestPath())
+}
+
+func hasTextStatsFiles(logs map[int64]*datapb.TextIndexStats) bool {
+	for _, stats := range logs {
+		if len(stats.GetFiles()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasJSONKeyStatsFiles(logs map[int64]*datapb.JsonKeyStats) bool {
+	for _, stats := range logs {
+		if len(stats.GetFiles()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // vchannelsOf returns coll's VChannelNames, or nil for a nil coll.
@@ -105,7 +190,7 @@ func (s *metaStore) prunableFieldsOf(collectionID int64, coll *CollectionInfo) m
 // and unique keeps its copy only while some holder references it, so after a
 // GC a runtime put could find a new copy and clone the position for nothing.
 // A catalog load makes the one copy that every segment then keeps.
-func normalizeWith(seg *datapb.SegmentInfo, vchannels []string, prunable map[int64]struct{}, copyOnWrite bool) {
+func normalizeWith(seg *datapb.SegmentInfo, vchannels []string, prunable map[int64]struct{}, preserveBinlogs, copyOnWrite bool) {
 	if seg == nil {
 		return
 	}
@@ -118,6 +203,43 @@ func normalizeWith(seg *datapb.SegmentInfo, vchannels []string, prunable map[int
 	if p := normalizePosition(seg.DmlPosition, vchannels, copyOnWrite); p != seg.DmlPosition {
 		seg.DmlPosition = p
 	}
+	canClearLogs := seg.GetStats() != nil && !seg.GetIsImporting() &&
+		(seg.GetState() == commonpb.SegmentState_Flushed || seg.GetState() == commonpb.SegmentState_Dropped)
+	clearBinlogs := !preserveBinlogs && seg.GetLastExternalRefreshJobId() == 0 && v3StatsCaptureBinlogs(seg)
+	hasClearableLogs := canClearLogs && ((clearBinlogs && len(seg.GetBinlogs()) > 0) ||
+		len(seg.GetStatslogs()) > 0 ||
+		len(seg.GetBm25Statslogs()) > 0 ||
+		(seg.GetState() == commonpb.SegmentState_Dropped && len(seg.GetDeltalogs()) > 0))
+	hasClearableStatsFiles := hasTextStatsFiles(seg.GetTextStatsLogs()) || hasJSONKeyStatsFiles(seg.GetJsonKeyStats())
+	// Guard manifest JSON decoding behind presence of fields to clear so
+	// already-normalized and recovered V3 segments perform zero JSON decodes.
+	if hasClearableLogs || hasClearableStatsFiles {
+		if basePath, ok := committedV3ManifestBasePath(seg); ok {
+			if hasClearableLogs {
+				// Manifest-backed V3 segments do not persist per-field binlog arrays;
+				// clear runtime residuals so in-memory state matches post-restart state.
+				// External-table segments (and segments with unknown collection schema)
+				// keep live fake Binlogs intact.
+				// Flushed segments preserve Deltalogs so L0 compaction retry dedup
+				// (addDeltalogsToSegment) stays idempotent; Dropped clears them too.
+				if clearBinlogs {
+					seg.Binlogs = nil
+				}
+				seg.Statslogs = nil
+				seg.Bm25Statslogs = nil
+				if seg.GetState() == commonpb.SegmentState_Dropped {
+					seg.Deltalogs = nil
+				}
+			}
+			if hasClearableStatsFiles {
+				// V3 text/JSON stats files live in the manifest; clear unused Files
+				// slices on manifest-owned entries while preserving legacy external
+				// non-manifest paths and scalar metadata for rolling upgrades.
+				seg.TextStatsLogs = normalizeV3TextStatsLogs(seg.TextStatsLogs, basePath, copyOnWrite)
+				seg.JsonKeyStats = normalizeV3JSONKeyStats(seg.JsonKeyStats, basePath, copyOnWrite)
+			}
+		}
+	}
 	// An importing segment keeps its null counts: import acceptance compares
 	// the stored stats with a replayed worker result, which carries them all.
 	// The commit that clears IsImporting puts the segment again and prunes.
@@ -127,6 +249,70 @@ func normalizeWith(seg *datapb.SegmentInfo, vchannels []string, prunable map[int
 	if st := normalizeStats(seg.Stats, prunable, copyOnWrite); st != seg.Stats {
 		seg.Stats = st
 	}
+}
+
+func normalizeV3TextStatsLogs(logs map[int64]*datapb.TextIndexStats, basePath string, copyOnWrite bool) map[int64]*datapb.TextIndexStats {
+	hasClearable := false
+	for fieldID, stats := range logs {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, stats.GetFiles()) {
+			hasClearable = true
+			break
+		}
+	}
+	if !hasClearable {
+		return logs
+	}
+	if !copyOnWrite {
+		for fieldID, stats := range logs {
+			if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, stats.GetFiles()) {
+				stats.Files = nil
+			}
+		}
+		return logs
+	}
+	out := make(map[int64]*datapb.TextIndexStats, len(logs))
+	for fieldID, stats := range logs {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, stats.GetFiles()) {
+			cloned := proto.Clone(stats).(*datapb.TextIndexStats)
+			cloned.Files = nil
+			out[fieldID] = cloned
+		} else {
+			out[fieldID] = stats
+		}
+	}
+	return out
+}
+
+func normalizeV3JSONKeyStats(logs map[int64]*datapb.JsonKeyStats, basePath string, copyOnWrite bool) map[int64]*datapb.JsonKeyStats {
+	hasClearable := false
+	for fieldID, stats := range logs {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.JSONKeyStatPrefix, fieldID, stats.GetFiles()) {
+			hasClearable = true
+			break
+		}
+	}
+	if !hasClearable {
+		return logs
+	}
+	if !copyOnWrite {
+		for fieldID, stats := range logs {
+			if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.JSONKeyStatPrefix, fieldID, stats.GetFiles()) {
+				stats.Files = nil
+			}
+		}
+		return logs
+	}
+	out := make(map[int64]*datapb.JsonKeyStats, len(logs))
+	for fieldID, stats := range logs {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.JSONKeyStatPrefix, fieldID, stats.GetFiles()) {
+			cloned := proto.Clone(stats).(*datapb.JsonKeyStats)
+			cloned.Files = nil
+			out[fieldID] = cloned
+		} else {
+			out[fieldID] = stats
+		}
+	}
+	return out
 }
 
 // knownFormats owns the stats format names. Statistics.Formats collects
@@ -142,6 +328,7 @@ var knownFormats = []string{
 	specutil.FormatIcebergTable,
 	specutil.FormatPaimonTable,
 	specutil.FormatMilvusTable,
+	storage.FormatUnknown,
 }
 
 // sameStringData reports whether a and b share backing data. Two empty

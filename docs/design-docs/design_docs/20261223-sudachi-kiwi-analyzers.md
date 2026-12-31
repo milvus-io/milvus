@@ -12,6 +12,10 @@ Japanese segmentation and normalization. Kiwi provides Korean morphological
 analysis. Both work behind the existing analyzer ABI. There is no new RPC,
 schema field, index format, service, or automatic language selector.
 
+The same FileResource workflow also supports the five existing
+[Lindera system dictionaries](#lindera-system-dictionaries). RunAnalyzer
+and BM25 can load registered archives from Milvus storage.
+
 ## Motivation
 
 A dictionary's best segmentation for indexing an entity can differ from the
@@ -21,6 +25,75 @@ discarding a meaning-bearing prefix. Existing configurations must continue to
 produce the tokens on which their indexes depend.
 
 ## Public interfaces
+
+### Step 1. Register the system data once
+
+Use PyMilvus to register only the languages the cluster needs. RootCoord
+resolves the tokenizer and version to a predefined source, downloads
+the archive to Milvus storage and verifies it before registering its name
+and ID. Clients do not supply URLs.
+
+```python
+from pymilvus import DataType, MilvusClient
+
+client = MilvusClient(uri="http://localhost:19530")
+client.add_file_resource(name="ja_core", path="sudachi:20261015", timeout=360)
+client.add_file_resource(name="ko_base", path="kiwi:0.26.0", timeout=360)
+```
+
+Alternatively, register a file already present in the FileResource source
+directory. On local storage this is a path on the Milvus server. On object
+storage use the complete permitted key. Retain the source for future
+recovery. The filename must match a shipped or operator-configured archive.
+
+```python
+# Local storage, relative to common.fileResource.allowedPath
+client.add_file_resource(name="ja_local", path="sudachidict_core-20261015-py3-none-any.whl")
+```
+
+### Step 2. Load the registered resources by name
+
+Pass the registered name in `system_resource`. The tokenizer supplies the
+pinned archive filename. An explicit `file_name` must match that filename.
+Preview the tokens and reuse the same configuration on a BM25 input field.
+
+```python
+ja = {"tokenizer": {
+    "type": "sudachi",
+    "system_resource": {"type": "remote", "resource_name": "ja_core"},
+}}
+ko = {"tokenizer": {
+    "type": "kiwi",
+    "system_resource": {"type": "remote", "resource_name": "ko_base"},
+}}
+print(client.run_analyzer("関西国際空港を歩いた。", ja, timeout=240))
+# 関西 / 国際 / 空港 / 歩く
+print(client.run_analyzer("서울에서 사과를 먹었다.", ko, timeout=240))
+# 서울 / 사과 / 먹
+
+schema = client.create_schema()
+schema.add_field("id", DataType.INT64, is_primary=True)
+schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=128)
+schema.add_field("title_ja", DataType.VARCHAR, max_length=4096,
+                 enable_analyzer=True, analyzer_params=ja)
+schema.add_field("title_ko", DataType.VARCHAR, max_length=4096,
+                 enable_analyzer=True, analyzer_params=ko)
+```
+
+Use the analyzed field as the input to a BM25 function with a sparse vector
+output. Pass `with_detail=True` to `run_analyzer` to inspect positions and offsets.
+
+For `enable_match=True` on live writes, use locally provisioned dictionaries.
+Growing text writers depend on the StreamingNode's global resource map.
+Validation on one node cannot guarantee another node will resolve a remote
+file. A writer initialization failure during live WAL application can panic
+the StreamingNode even with `on_error: empty`. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
+
+A field binds to the FileResource ID during schema validation. Its
+`system_resource` can coexist with an independent `user_dictionary`.
+Omitting `system_resource` retains the local preinstallation behavior of
+`{"tokenizer":"sudachi"}` and `{"tokenizer":"kiwi"}`. Neither form downloads
+from the public Internet during analyzer construction or recovery.
 
 ### Runtime error policy
 
@@ -155,8 +228,8 @@ can produce 돕 tagged VV-I. An unknown POS tag is an error.
 Register the file as a Milvus file resource and supply its exact name and
 filename. Neither tokenizer accepts a local path, arbitrary URL, native binary
 dictionary or dynamic plugin setting. An analyzer references a specific resource
-ID in its schema snapshot. Both V5 and V7 text writers forward that
-snapshot to the analyzer. Ensure the resource is available before use.
+ID in its schema snapshot. Both V5 and V7 text writers forward the resource
+map supplied by their caller. Ensure the resource is available before use.
 
 ```json
 {
@@ -187,23 +260,27 @@ and optional finite score. An inline string or a line containing just the
 term defaults to NNP with score 0. Reject duplicate term/POS pairs, empty
 lines, terms over 255 UTF-8 bytes, more than 65,536 entries or over 4 MiB.
 
-A process shares verified Core bytes among Japanese analyzers. Kiwi builds a
-separate model for each distinct active user vocabulary. Tokenizer clones
-share their dictionary or model. Each backend caches by vocabulary content,
-keeps one recent custom build warm and reuses other builds while in use.
-The first compilation of a new vocabulary can consume substantial CPU and
-memory. Resolve the registered resource and check its contents on each
-analyzer construction, including cache hits.
+Sudachi, Kiwi and Lindera each share one dictionary or model per active key
+within a process. On the next cache access after analyzers release their
+references, each backend keeps up to two idle entries in order of recent use.
+Base models and builds with a user vocabulary share this idle budget in
+Sudachi and Kiwi. Lindera attaches its user dictionary to each analyzer
+separately. Sudachi also shares the pinned Core bytes across the process.
+
+Analyzers resolve resource IDs before cache lookup. Keys include the dictionary
+directory and any inputs to the build, such as the Kiwi library path or the
+user vocabulary digest. Concurrent requests for the same key share a build.
+Active models and in-flight builds stay outside the idle limit. The
+on-demand file lease controls disk retention separately.
 
 ## Design details
 
-1. The binding validates the options and opens the operator-installed resources
+1. The binding validates the options and loads the pinned system resources
    when building an analyzer. An analyzer clone shares the immutable model.
-   The binding uses operator-provisioned base models and the file-resource
-   cache. Failed builds are never cached.
+   User dictionaries use the file-resource cache. Failed builds are never cached.
 2. Sudachi uses the embedded configuration and a verified owned dictionary
-   snapshot. Kiwi uses the versioned C API loaded from the absolute path in the
-   process environment. The library must remain installed at a trusted location.
+   snapshot. Kiwi loads the versioned C API from the standard image path or
+   an absolute path set by the operator. Keep the library at a trusted location.
    The wrapper owns the library, model and per-call results, checks the runtime
    version, and translates UTF-16 offsets to UTF-8 byte boundaries. Interior
    NULs are separators for Kiwi. Overlapping offsets and elided, zero-width
@@ -213,18 +290,27 @@ analyzer construction, including cache hits.
    not. Input normalization expansions may share a source span. An outer
    mapping char filter remaps offsets to the original string once.
 
-   Sudachi takes the longest prefix that fits both 32,768 Unicode scalar
-   values and the library's 49,149-byte UTF-8 input limit. It cuts at that
-   character boundary regardless of punctuation or whitespace and continues
-   with the suffix. If input rewriting exceeds the library's internal limit,
-   the tokenizer halves the character count and retries the prefix until
-   it succeeds or only one character remains. A word spanning a cut can be
-   indexed as separate terms. Kiwi's separate byte budget accounts for the
-   postings limit.
-4. V5 and V7 use the same per-value token stream. Both tokenizers finish
-   analysis before exposing tokens. Sudachi retries recoverable input length
-   errors before applying the [runtime error policy](#runtime-error-policy).
-   A successful hard cut preserves byte offsets and adds no position gap.
+   Sudachi, Kiwi and Lindera share the same packing rule for long input.
+   Sudachi accepts up to 32,768 Unicode scalar values and 49,149 UTF-8 bytes
+   per chunk. Kiwi and Lindera use 65,530 UTF-8 bytes. Values within budget
+   pass through unchanged. For longer input, split after `。`, `、`, `！`, `？`
+   or Unicode whitespace and pack as many consecutive units as fit. Keep
+   every delimiter. Only a unit that exceeds the limit on its own needs a
+   hard cut at a UTF-8 character boundary. Its remainder can share the next
+   chunk with following units. This uses borrowed slices of the input.
+
+   Lindera applies its existing `sentence_split_chars` first, then packs
+   each overlong sentence. With an empty list, packing applies to the whole
+   value. When Sudachi reports that input rewriting exceeded its internal
+   limit, halve the character budget and retry the prefix using the same
+   packing rule. A failed attempt contributes no tokens. Continue at the
+   first unconsumed byte after a successful retry.
+4. V5 and V7 use the same per-value token stream. All three tokenizers finish
+   analysis before exposing tokens. They append tokens in order with byte
+   offsets relative to the original value. Chunk boundaries add no position
+   gap. Hard cuts can still split a word into separate terms. A failure in
+   any chunk follows the [runtime error policy](#runtime-error-policy) for
+   the entire value.
    The writer stores no tokenizer error state across threads. Storage and
    index commit errors still propagate.
 5. The gRPC tokenizer retains its existing fallback. An RPC failure emits
@@ -242,9 +328,206 @@ analyzer construction, including cache hits.
 ## Deployment and compatibility
 
 The source pins [Sudachi.rs v0.7.0](https://github.com/WorksApplications/sudachi.rs/tree/v0.7.0).
-Provision the relevant assets on **every** participant that constructs an
-analyzer, including recovery, indexing and standby clusters. The following
-is an example for a Linux image with an explicitly configured resource root.
+
+### Resource registration and recovery
+
+Only `AddFileResource` interprets version selectors. The syntax is
+`sudachi:<version>`, `kiwi:<version>` or `lindera:<dict_kind>:<version>`.
+An unknown version fails before any download.
+The following versions are available without extra configuration.
+
+| Registration path | Source | Filename in storage |
+| --- | --- | --- |
+| `sudachi:20261015` | [SudachiDict Core](https://pypi.org/project/SudachiDict-core/20261015/#files) | `sudachidict_core-20261015-py3-none-any.whl` |
+| `kiwi:0.26.0` | [Kiwi CoNGram base](https://github.com/bab2min/Kiwi/releases/tag/v0.26.0) | `kiwi_model_v0.26.0_base.tgz` |
+
+Registration stores the archive in the `builtin/` subdirectory of the
+configured FileResource source root. With object storage this is a shared
+object key. With local storage, keep the source directory on persistent
+storage accessible to all participating processes. The configured
+`common.fileResource.maxFileSize` must accommodate the selected archive.
+The largest of the seven shipped archives is UniDic at 140,515,741 bytes.
+Registration checks length and SHA-256 outside the cluster DDL lock and
+persists the actual storage path. Repeat the same registration to retry
+a failed download or restore a missing source while keeping the same ID.
+An existing invalid source must be repaired or moved aside by the operator.
+Removing a registration leaves the source archive available for reuse.
+
+RunAnalyzer and BM25 fetch the archive into an ID-scoped FileResource
+cache on demand. Nodes verify the archive before extraction and publish
+the extracted files by atomic directory rename.
+A cache miss on a replacement node requires access to Milvus storage only.
+Admission or loading fails if the resource cannot be resolved. No fallback
+to local preinstalled data occurs for an explicit reference.
+
+### Lindera system dictionaries
+
+Lindera accepts the same `system_resource` reference. Pick the registration
+path that matches `dict_kind`. The original archives are available from
+[lindera.dev](https://lindera.dev/).
+
+| `dict_kind` | Registration path | Filename in storage |
+| --- | --- | --- |
+| `ipadic` | `lindera:ipadic:2.7.0-20070801` | `mecab-ipadic-2.7.0-20070801.tar.gz` |
+| `ipadic-neologd` | `lindera:ipadic-neologd:0.0.7-20200820` | `mecab-ipadic-neologd-0.0.7-20200820.tar.gz` |
+| `unidic` | `lindera:unidic:2.1.2` | `unidic-mecab-2.1.2.tar.gz` |
+| `ko-dic` | `lindera:ko-dic:2.1.1-20180720` | `mecab-ko-dic-2.1.1-20180720.tar.gz` |
+| `cc-cedict` | `lindera:cc-cedict:0.1.0-20200409` | `CC-CEDICT-MeCab-0.1.0-20200409.tar.gz` |
+
+```python
+client.add_file_resource(
+    name="ja_ipadic", path="lindera:ipadic:2.7.0-20070801", timeout=360
+)
+ja = {"tokenizer": {
+    "type": "lindera",
+    "dict_kind": "ipadic",
+    "system_resource": {"type": "remote", "resource_name": "ja_ipadic"},
+}}
+client.run_analyzer("東京大学", ja, timeout=360)
+```
+
+Use the same `ja` object as the field's `analyzer_params`. An optional
+`user_dict` can reference a separate registered CSV. Validation records
+both resource IDs. A missing or mismatched system archive fails validation
+even if the binary embeds a dictionary of the selected kind.
+
+Each archive contains dictionary sources. On a cold cache, the consuming
+node verifies the archive, builds the dictionary locally and loads it before
+publishing the cache directory. Allow temporary disk space for the expanded
+sources and built dictionary, and extra time for this first load. Subsequent
+loads reuse the compiled dictionary until the resource cache is evicted.
+A replacement node can rebuild from Milvus storage with public network
+access disabled.
+
+Omitting `system_resource` keeps Lindera's existing dictionary selection,
+including embedded dictionaries, local installations and downloads where
+enabled. Registering an archive alone does not change existing collections.
+
+### Add a compatible dictionary version
+
+Milvus ships the seven selectors above. To add another compatible archive,
+configure `function.analyzer.dictionary_versions` on all participating nodes.
+The following example adds [SudachiDict Small 20261015](https://pypi.org/project/SudachiDict-small/20261015/).
+The filename, size and SHA-256 refer to the original compressed wheel.
+
+```yaml
+function:
+  analyzer:
+    dictionary_versions:
+      - kind: sudachi
+        version: "small-20261015"
+        filename: sudachidict_small-20261015-py3-none-any.whl
+        size: 42482871
+        sha256: 37e4b4c15e483d84dcdfe8fb05545c9dd8fcab806fd2146eaa8c2e804b31d403
+        urls:
+          - https://files.pythonhosted.org/packages/a7/e3/b6e1c3869ed6278cdae6bb237b886bac92531a9081d0877e08ebaa2423d4/sudachidict_small-20261015-py3-none-any.whl
+```
+
+```python
+client.add_file_resource(name="ja_small", path="sudachi:small-20261015", timeout=360)
+client.run_analyzer("東京大学", {"tokenizer": {
+    "type": "sudachi",
+    "system_resource": {"type": "remote", "resource_name": "ja_small"},
+}})
+```
+
+Add one list entry per release. Set `kind` to `sudachi`, `kiwi` or a Lindera
+dictionary such as `lindera:ipadic`. Quote the `version` value. Versions such as
+`0.2.10` and `0.21.0` stay distinct. Pass `<kind>:<version>` to
+`add_file_resource`.
+
+Updating the list replaces all custom entries. Keep existing definitions
+while schemas depend on them. Each release needs a unique filename. A change
+to the system dictionary can change tokenization and requires rebuilding
+affected text indexes and BM25 vectors.
+
+RootCoord tries the configured URLs in order. All mirrors share the
+`common.fileResource.downloadTimeout` budget for one preparation (default
+`5m`). A shorter client deadline ends that caller's wait. If no mirror
+succeeds and at least one failure was transient, such as HTTP 503, Milvus
+marks the error as retryable. A checksum mismatch alone is non-retryable.
+
+Use HTTPS when available. For an additional release, an operator can
+explicitly configure an HTTP mirror. The same size and SHA-256 checks apply.
+Without a URL, provision the archive in storage first. A caller can only
+select a predefined release or register a file in the permitted storage
+location.
+
+Check compatibility before adding a release. Sudachi.rs 0.7 requires the [V1 dictionary format](https://github.com/WorksApplications/sudachi.rs/blob/5de0410b6edfd428fc510cc9763440772e9619d5/docs/migration_guide.md).
+Use a Small, Core or Full wheel with a V1 system dictionary and the same
+license layout. The 20260723 Core wheel contains the old format.
+Kiwi expects the CoNGram base model files under
+`models/cong/base` and the installed Kiwi 0.26.0 library ABI. Lindera uses
+the selected dictionary builder and expects a source directory named after
+the archive without `.tar.gz`. A format or library ABI change can require
+a software upgrade. A dictionary registration never installs native code.
+
+### Packaging and mirrors
+
+On Linux, `make install` stages the library and `libkiwi.NOTICE` in `lib/`.
+Standard images use `/milvus/lib/libkiwi.so.0.26.0`. For offline builds,
+set `MILVUS_KIWI_ARCHIVES_DIR` to the directory with the five pinned source
+archives. This step does not download a model.
+
+For native packages, set `MILVUS_KIWI_LIBRARY` in the service environment.
+DEB packages built from the standard image copy the library to
+`/usr/lib/milvus/libkiwi.so.0.26.0`. RPM users can install the library
+with `scripts/prepare_kiwi.sh --library-only /opt/milvus/kiwi` and point
+the variable to `/opt/milvus/kiwi/libkiwi.so.0.26.0`.
+
+`milvus.yaml` lists the official download URLs for Sudachi, Kiwi and each
+shipped Lindera dictionary. To use a mirror, replace the corresponding
+`download_urls` value with a YAML list or comma-separated HTTPS URLs.
+RootCoord tries only those URLs, in order. A missing or empty setting keeps
+the original built-in source for older configurations. Mirrors must serve the
+exact published archives, including their original compression.
+
+```yaml
+function:
+  analyzer:
+    sudachi:
+      download_urls:
+        - https://mirror.example/sudachidict_core-20261015-py3-none-any.whl
+    kiwi:
+      download_urls:
+        - https://mirror.example/kiwi_model_v0.26.0_base.tgz
+    lindera:
+      download_urls:
+        ipadic:
+          - https://mirror.example/mecab-ipadic-2.7.0-20070801.tar.gz
+```
+
+Lindera shares its existing `function.analyzer.lindera.download_urls.<dict_kind>`
+settings with the registration service. Set each dictionary's list separately.
+
+### Offline and custom installations
+
+To disable automatic dictionary downloads, set this on all Milvus nodes.
+
+```yaml
+function:
+  analyzer:
+    enable_dictionary_download: false
+```
+
+The default is `true`. With downloads disabled, RootCoord can still register
+a pre-staged release or a server-side file. If the archive is missing,
+registration fails before contacting a mirror. Lindera can still use a
+local, embedded or registered dictionary. Nodes continue to read registered
+resources from Milvus storage. Changing this setting does not cancel a
+download already in progress.
+
+For an air-gapped cluster, put the exact archive under the permitted
+FileResource source directory and register that path using the normal
+`add_file_resource` API. Keep the filename shown above. Alternatively,
+pre-stage it at the exact `builtin/` location before registering the
+versioned identifier. The native `analyzer-offline` build can unpack the
+registered archives. It does not control outbound HTTP from RootCoord.
+
+For deployments that use the shorthand tokenizers, preinstall data under
+`function.analyzer.local_resource_path` (default `localStorage.path/analyzer`)
+on every participating node. For a custom Linux installation with an explicit
+root, run the relevant commands below before startup.
 The script arguments are operator paths, never schema parameters.
 
 ```sh
@@ -271,18 +554,20 @@ install check for a partially published pair and provision into clean paths.
 | [SudachiDict Core](https://github.com/WorksApplications/SudachiDict#licenses) | `sudachi/20261015/system.dic` under the root, about 193 MiB | Apache-2.0, retain attribution and dictionary notices |
 | [Kiwi v0.26.0](https://github.com/bab2min/Kiwi/tree/v0.26.0) | Shared library and `kiwi/0.26.0/` CoNGram model, about 121 MiB model files | Apache-2.0, preserve [third-party notices](https://github.com/bab2min/Kiwi/blob/v0.26.0/NOTICE), including Eigen MPL-2.0 and its source availability requirements |
 
-These are pinned system assets like the Lindera installation, independent of
-request-supplied resource files and their upload limits. If the resource
-root is unset in yaml, Milvus derives it from `localStorage.path/analyzer`.
+The pinned system archives have their own byte limits and digests.
+The `function.analyzer.max_dict_size` limit still applies to user dictionaries.
 The current logical names must retain their dictionary and ABI semantics.
 An incompatible upgrade requires new versioned semantics and reindexing.
 The analyzer JSON follows normal collection DDL and WAL replication.
 Provisioning assets is cluster-local. CDC does not transfer the models.
 Upgrade and provision all participants before using either name. Older
 binaries cannot serve a schema using an unknown tokenizer. Before rollback,
-move traffic back to a compatible schema. Rebuild text and BM25 data when
-changing tokenization. Existing analyzers and their stored data do not need
-migration.
+move traffic back to a compatible schema.
+
+The packing rule also applies to existing fields after upgrade. Long
+values can produce different terms near a changed cut. Compare affected
+values before mixing writes and queries across versions. Regenerate BM25
+vectors and rebuild text indexes if their tokenization changes.
 
 ## Test plan
 
@@ -296,13 +581,32 @@ export MILVUS_KIWI_TEST_MODEL="$DICT_ROOT/kiwi/0.26.0"
 # This directory must contain the prebuilt lindera/lindera-ipadic dictionary.
 export MILVUS_TEST_LINDERA_ROOT="$DICT_ROOT"
 cd internal/core/thirdparty/tantivy/tantivy-binding
-cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests grpc_failures nested_tokenizer_failure lindera_on_error analyzer_on_error
-cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
+cargo +1.89 test --locked --lib -- --include-ignored --test-threads=1 --skip configured_sudachi_versions_coexist chunks::tests lindera_chunks_preserve_offsets sudachi kiwi morphology_tests grpc_failures nested_tokenizer_failure lindera_on_error analyzer_on_error
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline -- --include-ignored --test-threads=1 --skip configured_sudachi_versions_coexist chunks::tests lindera_chunks_preserve_offsets sudachi kiwi morphology_tests nested_tokenizer_failure lindera_on_error analyzer_on_error
 ```
 
+Set `MILVUS_TEST_ASSET_ARCHIVES` to a directory containing the original
+archives with the filenames listed above. The first two commands use the
+Sudachi and Kiwi archives. The next two use the five Lindera archives.
+The `configured_sudachi_versions_coexist` test additionally needs the
+Small wheel shown above. Run the tests serially with networking disabled.
+
+```sh
+cargo +1.89 test --locked --lib system_resource_native_pipeline -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline system_resource_native_pipeline -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib morphology_assets::lindera::tests::registered_ -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib --no-default-features --features analyzer-offline morphology_assets::lindera::tests::registered_ -- --ignored --test-threads=1
+cargo +1.89 test --locked --lib configured_sudachi_versions_coexist -- --ignored --test-threads=1
+```
+
+The tests exercise missing and invalid archives, first extraction, cache
+hits, resource replacement, and index reopens for V5 and V7. Ordinary
+`morphology_assets` unit tests need no external data or network.
+
 Tests cover strict parameters, registered vocabulary isolation, unit exclusions,
-affix grouping, missing and corrupt assets, raw and normalized
-text, emoji, input expansion, long tokens, Sudachi length retries,
+affix grouping, missing and invalid archives, raw and normalized
+text, emoji, input expansion, chunk packing, cross-chunk phrase matches,
+long tokens, Sudachi length retries,
 default panics in Rust, whole-value fallback on chunk failures, continued
 writes with `function.analyzer.on_error` set to `empty`, policy refresh on
 existing analyzers and clones, the native token view, nested

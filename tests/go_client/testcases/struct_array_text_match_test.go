@@ -17,7 +17,7 @@
 // End-to-end coverage for TEXT_MATCH, PHRASE_MATCH, and TEXT_MATCH_FUZZY on
 // StructArray VarChar sub-fields (PR #55993): schema admission (__array_text_match__),
 // element-isolated phrase semantics, 5 MATCH quantifiers, ELEMENT_FILTER +
-// Element-Level Search (with iterative_filter), analyzers, DML/3-valued logic,
+// Element-Level Search, analyzers, DML/3-valued logic,
 // schema evolution with physically absent columns, growing 200ms commit window,
 // MMAP/warmup, negative DDL/Query validation, preserve_field_ids/snapshot restore,
 // fixed-segment persistence, growing Reopen, downstream iterators/hybrid/groupBy,
@@ -402,7 +402,7 @@ func TestStructArrayTextMatchCoreLifecycle(t *testing.T) {
 
 // TestStructArrayTextMatchElementSearch verifies SC-FUNC-02 (L0):
 // Element-Level Search with ELEMENT_FILTER (TEXT_MATCH, PHRASE_MATCH, TEXT_MATCH_FUZZY),
-// default vs iterative_filter hints, across FLAT / HNSW / BFloat16Vector and mixed Growing + Sealed + Delete.
+// across FLAT / HNSW / BFloat16Vector and mixed Growing + Sealed + Delete.
 func TestStructArrayTextMatchElementSearch(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout*2)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
@@ -555,28 +555,23 @@ func TestStructArrayTextMatchElementSearch(t *testing.T) {
 			}
 
 			expr := `ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "en")`
-			for _, hint := range []string{"", "iterative_filter"} {
-				sOpt := client.NewSearchOption(collName, 10, []entity.Vector{qVec}).
-					WithANNSField("reviews[vec]").
-					WithFilter(expr).
-					WithOutputFields("pk").
-					WithConsistencyLevel(entity.ClStrong)
-				if hint != "" {
-					sOpt = sOpt.WithSearchParam("hints", hint)
-				}
-				res, err := mc.Search(ctx, sOpt)
-				common.CheckErr(t, err, true)
-				require.Len(t, res, 1)
-				require.NoError(t, res[0].Err)
-				var got []stmElemHit
-				pkCol := res[0].GetColumn("pk")
-				for i := 0; i < res[0].ResultCount; i++ {
-					pk, err := pkCol.GetAsInt64(i)
-					require.NoError(t, err)
-					got = append(got, stmElemHit{pk: pk, offset: res[0].ElementOffsets[i]})
-				}
-				require.ElementsMatch(t, tc.expected, got, "hint=%q", hint)
+			sOpt := client.NewSearchOption(collName, 10, []entity.Vector{qVec}).
+				WithANNSField("reviews[vec]").
+				WithFilter(expr).
+				WithOutputFields("pk").
+				WithConsistencyLevel(entity.ClStrong)
+			res, err := mc.Search(ctx, sOpt)
+			common.CheckErr(t, err, true)
+			require.Len(t, res, 1)
+			require.NoError(t, res[0].Err)
+			var got []stmElemHit
+			pkCol := res[0].GetColumn("pk")
+			for i := 0; i < res[0].ResultCount; i++ {
+				pk, err := pkCol.GetAsInt64(i)
+				require.NoError(t, err)
+				got = append(got, stmElemHit{pk: pk, offset: res[0].ElementOffsets[i]})
 			}
+			require.ElementsMatch(t, tc.expected, got)
 		})
 	}
 }

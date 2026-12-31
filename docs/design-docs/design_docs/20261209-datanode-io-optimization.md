@@ -316,8 +316,8 @@ for every input size. It retains only the vector payload.
 
 During the copy, the two allocations total `capacity + used` bytes.
 The scheduler uses the estimated field input and `indexMemoryFactor`
-(default 2) to allow for temporary overlap. The estimate can use a logical
-field size even when the initial allocation covers a whole column group.
+(default 2) to allow for temporary overlap. The estimate can be smaller than
+a whole column group even when the initial allocation covers the group.
 For example, a 4 GiB payload in a 6 GiB allocation requires 10 GiB of
 tensor allocations during the copy and retains 4 GiB afterwards. A 4 GiB
 admission basis reserves 8 GiB at the default factor. This temporary excess
@@ -332,8 +332,7 @@ Standalone text and JSON statistics reserve `f * max(t, 512 MiB)`, where
 to 2. Apply the dictionary floor once per task. A 128 MiB input therefore
 reserves 1 GiB and a 768 MiB input reserves 1.5 GiB. The reader uses the
 general 64 MiB minimum. The 512 MiB dictionary allowance and the admission
-factor do not enlarge its window. For TEXT without logical statistics,
-the per-row estimate covers LOB bodies during admission. Reads use the
+factor do not enlarge its window. For TEXT, both admission and reads use the
 recorded field or column group size, as they do for ordinary TEXT indexes.
 Storage forms a batch of references before resolving LOBs. The resulting
 text can therefore exceed the batch target.

@@ -2398,7 +2398,7 @@ class TestSearchV2Shared(TestMilvusClientV2Base):
         method: 1. search with each expression from gen_normal_expressions_and_templates
                 2. compute expected filter_ids locally using eval
                 3. verify returned IDs match filter_ids exactly (FLAT index, 100% recall)
-                4. repeat with expression template and with iterative_filter hint
+                4. repeat with expression template
         expected: exact ID match for FLAT index, distances in descending order (COSINE)
         """
         nb = self.shared_nb
@@ -2467,31 +2467,6 @@ class TestSearchV2Shared(TestMilvusClientV2Base):
                 data=search_vectors[:default_nq],
                 anns_field=default_search_field,
                 search_params=default_search_params,
-                limit=nb,
-                filter=expr,
-                filter_params=expr_params,
-                check_task=CheckTasks.check_search_results,
-                check_items={
-                    "nq": default_nq,
-                    "limit": expected_limit,
-                    "metric": "COSINE",
-                    "enable_milvus_client_api": True,
-                    "pk_name": ct.default_int64_field_name,
-                },
-            )
-            for hits in search_res:
-                ids = [hit[ct.default_int64_field_name] for hit in hits]
-                assert set(ids) == filter_ids_set
-
-            # 5. search again with expression template and search hints
-            search_param = default_search_params.copy()
-            search_param.update({"hints": "iterative_filter"})
-            search_res, _ = self.search(
-                client,
-                self.collection_name,
-                data=search_vectors[:default_nq],
-                anns_field=default_search_field,
-                search_params=search_param,
                 limit=nb,
                 filter=expr,
                 filter_params=expr_params,
@@ -2667,7 +2642,7 @@ class TestSearchV2Shared(TestMilvusClientV2Base):
         method: 1. search with each array expression from gen_array_field_expressions_and_templates
                 2. compute expected filter_ids locally using eval on array data
                 3. verify exact ID match (FLAT index, 100% recall)
-                4. repeat with expression template and iterative_filter hint
+                4. repeat with expression template
         expected: exact match between expected and returned IDs
         """
         nb = self.shared_nb
@@ -2712,23 +2687,6 @@ class TestSearchV2Shared(TestMilvusClientV2Base):
                 data=search_vectors[:default_nq],
                 anns_field=default_search_field,
                 search_params=default_search_params,
-                limit=nb,
-                filter=expr,
-                filter_params=expr_params,
-            )
-            for hits in search_res:
-                ids = [hit[ct.default_int64_field_name] for hit in hits]
-                assert set(ids) == set(filter_ids)
-
-            # search again with expression template and hints
-            search_params = default_search_params.copy()
-            search_params.update({"hints": "iterative_filter"})
-            search_res, _ = self.search(
-                client,
-                self.collection_name,
-                data=search_vectors[:default_nq],
-                anns_field=default_search_field,
-                search_params=search_params,
                 limit=nb,
                 filter=expr,
                 filter_params=expr_params,
@@ -3106,33 +3064,6 @@ class TestSearchV2LegacyIndependent(TestMilvusClientV2Base):
                 ids = [hit[ct.default_int64_field_name] for hit in hits]
                 assert set(ids).issubset(filter_ids_set)
 
-            # 5. search again with expression template and hint
-            search_params = default_search_params.copy()
-            search_params.update({"hints": "iterative_filter"})
-            search_res, _ = self.search(
-                client,
-                collection_name,
-                data=search_vectors[:default_nq],
-                anns_field=default_search_field,
-                search_params=search_params,
-                limit=nb,
-                filter=expr,
-                filter_params=expr_params,
-                check_task=CheckTasks.check_search_results,
-                check_items={
-                    "nq": default_nq,
-                    "ids": insert_ids,
-                    "limit": min(nb, len(filter_ids)),
-                    "metric": "COSINE",
-                    "enable_milvus_client_api": True,
-                    "pk_name": ct.default_int64_field_name,
-                },
-            )
-            filter_ids_set = set(filter_ids)
-            for hits in search_res:
-                ids = [hit[ct.default_int64_field_name] for hit in hits]
-                assert set(ids).issubset(filter_ids_set)
-
             # 6. create json index
             idx2 = self.prepare_index_params(client)[0]
             idx2.add_index(
@@ -3189,33 +3120,6 @@ class TestSearchV2LegacyIndependent(TestMilvusClientV2Base):
                 data=search_vectors[:default_nq],
                 anns_field=default_search_field,
                 search_params=default_search_params,
-                limit=nb,
-                filter=expr,
-                filter_params=expr_params,
-                check_task=CheckTasks.check_search_results,
-                check_items={
-                    "nq": default_nq,
-                    "ids": insert_ids,
-                    "limit": min(nb, len(filter_ids)),
-                    "metric": "COSINE",
-                    "enable_milvus_client_api": True,
-                    "pk_name": ct.default_int64_field_name,
-                },
-            )
-            filter_ids_set = set(filter_ids)
-            for hits in search_res:
-                ids = [hit[ct.default_int64_field_name] for hit in hits]
-                assert set(ids).issubset(filter_ids_set)
-
-            # 10. search again with expression template and hint after json path index
-            search_params = default_search_params.copy()
-            search_params.update({"hints": "iterative_filter"})
-            search_res, _ = self.search(
-                client,
-                collection_name,
-                data=search_vectors[:default_nq],
-                anns_field=default_search_field,
-                search_params=search_params,
                 limit=nb,
                 filter=expr,
                 filter_params=expr_params,

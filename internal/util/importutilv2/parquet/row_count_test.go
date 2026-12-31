@@ -346,6 +346,24 @@ func Test_NumRowsValidatesSchemaBeforeZeroRowCompletion(t *testing.T) {
 		require.Contains(t, err.Error(), "type mis-match")
 	})
 
+	t.Run("wrong fixed vector width", func(t *testing.T) {
+		schema := arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "vector", Type: arrow.FixedSizeListOf(7, arrow.PrimitiveTypes.Float32)},
+		}, nil)
+		// Store the Arrow schema so the fixed width survives the Parquet round trip.
+		buf := new(bytes.Buffer)
+		writer, err := pqarrow.NewFileWriter(schema, buf, arrowparquet.NewWriterProperties(),
+			pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		cm := cmServingBytes(t, "f.parquet", buf.Bytes())
+
+		_, _, _, err = NumRowsAndBytes(context.Background(), cm, idAndVectorSchema(), "f.parquet")
+		require.ErrorIs(t, err, merr.ErrImportFailed)
+		require.ErrorContains(t, err, "expected 8 but got 7")
+	})
+
 	t.Run("valid empty columns still import zero rows", func(t *testing.T) {
 		data := emptyParquet(t, arrow.NewSchema([]arrow.Field{
 			{Name: "id", Type: arrow.PrimitiveTypes.Int64},

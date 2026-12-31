@@ -3748,6 +3748,24 @@ func TestMetaTable_CheckIfRBACRestorable_Wildcard(t *testing.T) {
 	assert.NoError(t, mt.CheckIfRBACRestorable(context.TODO(), req))
 }
 
+// A group name with "/" fails before the restore is broadcast: the catalog
+// cannot store it.
+func TestMetaTable_CheckIfRBACRestorable_SlashInGroupName(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	catalog.EXPECT().ListRole(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(nil, nil)
+	catalog.EXPECT().ListPrivilegeGroups(mock.Anything).
+		Return(nil, nil)
+
+	mt := &MetaTable{catalog: catalog}
+	err := mt.CheckIfRBACRestorable(context.TODO(), &milvuspb.RestoreRBACMetaRequest{
+		RBACMeta: &milvuspb.RBACMeta{
+			PrivilegeGroups: []*milvuspb.PrivilegeGroupInfo{{GroupName: "historical/group"}},
+		},
+	})
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
 func TestMetaTable_PrivilegeGroup(t *testing.T) {
 	catalog := mocks.NewRootCoordCatalog(t)
 	catalog.EXPECT().ListPrivilegeGroups(mock.Anything).Return([]*milvuspb.PrivilegeGroupInfo{

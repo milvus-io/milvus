@@ -266,7 +266,7 @@ func TestDrainedTablesCarryBloomFilter(t *testing.T) {
 	commitTables(t, e, t.TempDir(), infos, nil)
 	require.NoError(t, e.DropFrozen(ctx, gen))
 
-	c := e.cfg.Shared.cache
+	c := e.cfg.Shared.blockCache
 	before := c.Metrics().Misses
 	for i := int64(0); i < 500; i++ {
 		require.Nil(t, getOne(t, e, pk(i*(2*n/500)+1)))
@@ -467,7 +467,7 @@ func TestInstallCommittedPreloadsNewTables(t *testing.T) {
 	table := buildCommitted(t, t.TempDir(), 1, map[int64][]byte{1: entry(10), 100: entry(20)})
 	require.NoError(t, e.InstallCommitted(ctx, []CommittedTable{table}))
 
-	c := e.cfg.Shared.cache
+	c := e.cfg.Shared.blockCache
 	before := c.Metrics().Misses
 	assert.Nil(t, getOne(t, e, pk(50)), "in range, but no table holds it")
 	assert.Equal(t, before, c.Metrics().Misses,
@@ -492,7 +492,7 @@ func TestInstallCommittedReusesReaders(t *testing.T) {
 	require.NoError(t, e.InstallCommitted(ctx, []CommittedTable{kept, fresh}))
 	assert.Same(t, keptReader, e.committed[0].reader, "a table that stayed keeps its reader")
 
-	c := e.cfg.Shared.cache
+	c := e.cfg.Shared.blockCache
 	before := c.Metrics().Misses
 	requireSegment(t, e, pk(1), 10)
 	assert.Equal(t, before, c.Metrics().Misses,

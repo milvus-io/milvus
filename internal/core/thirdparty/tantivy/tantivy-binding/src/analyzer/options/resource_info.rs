@@ -238,6 +238,14 @@ impl FileResourcePathHelper {
         Ok(helper)
     }
 
+    pub(crate) fn registered_file_name(&self, name: &str) -> Option<&str> {
+        self.resources
+            .resource_file_names
+            .as_ref()?
+            .get(name)
+            .map(String::as_str)
+    }
+
     pub fn get_resource_file_path(
         &mut self,
         resource_name: &str,

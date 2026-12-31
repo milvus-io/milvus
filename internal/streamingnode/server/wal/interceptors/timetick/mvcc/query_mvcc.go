@@ -5,6 +5,7 @@ import (
 	"iter"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/querymvcc"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -187,30 +188,9 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 	if !live && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
 		return
 	}
-	if (kind == message.MessageTypeCommitTxn && insertOnly) || (kind == message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg)) {
-		kind = message.MessageTypeInsert
+	if next, changed := querymvcc.Advance(current, msg, insertOnly); changed {
+		cm.frontiers[channel] = next
 	}
-	switch kind {
-	case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot:
-		current.GrowingTimetick = tick
-		current.TransformingTimetick = tick
-	case message.MessageTypeInsert:
-		current.GrowingTimetick = max(current.GrowingTimetick, tick)
-	case message.MessageTypeDelete, message.MessageTypeUpsert, message.MessageTypeUpdate, message.MessageTypeCommitTxn:
-		current.TransformingTimetick = max(current.TransformingTimetick, tick)
-		current.GrowingTimetick = max(current.GrowingTimetick, tick)
-	default:
-		if !messageutil.AdvancesQueryTransformMVCC(msg) {
-			return
-		}
-		current.TransformingTimetick = max(current.TransformingTimetick, tick)
-	}
-	cm.frontiers[channel] = current
 }
 
-// QueryVChannelMVCC is the executable projection of one complete WAL prefix.
-// Pure growing writes leave the Transform frontier unchanged.
-type QueryVChannelMVCC struct {
-	GrowingTimetick      uint64
-	TransformingTimetick uint64
-}
+type QueryVChannelMVCC = querymvcc.Frontier

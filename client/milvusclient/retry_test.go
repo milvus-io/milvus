@@ -20,6 +20,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -349,6 +350,33 @@ func TestRetryInterceptorUsesPerCallBackoff(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, int32(3), atomic.LoadInt32(&calls))
 	assert.Equal(t, []uint{1, 2}, backoffCalls, "the per-call backoff must drive retry attempts 1 and 2")
+}
+
+func TestRetryInterceptorBackoffAfterFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		inter := (&ClientConfig{}).getRetryInterceptor()
+
+		// Even a Flush that succeeds on the first attempt sets a per-call backoff.
+		flushCtx := withRetryBackoff(ctx, flushRetryBackoff)
+		err := inter(flushCtx, "Flush", nil, &milvuspb.FlushResponse{}, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return nil })
+		require.NoError(t, err)
+
+		attempts := 0
+		invoke := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			attempts++
+			if attempts == 1 {
+				return grpcstatus.Error(codes.Unavailable, "retry once")
+			}
+			return nil
+		}
+		start := time.Now()
+		err = inter(ctx, "DescribeCollection", nil, &milvuspb.DescribeCollectionResponse{}, nil, invoke)
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
+		assert.Equal(t, defaultRetryInitialBackoff, time.Since(start))
+	})
 }
 
 func TestRetryInterceptorSharedBudget(t *testing.T) {

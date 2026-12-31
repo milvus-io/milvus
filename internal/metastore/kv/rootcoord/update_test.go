@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 
-	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -33,7 +32,7 @@ import (
 )
 
 func TestCatalog_Update_CreateCollection(t *testing.T) {
-	txnkv := mocks.NewTxnKV(t)
+	txnkv := newMockMetaKv(t)
 	txnkv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	txnkv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
 		Return(nil).Once()
@@ -44,7 +43,7 @@ func TestCatalog_Update_CreateCollection(t *testing.T) {
 }
 
 func TestCatalog_Update_DropCollection(t *testing.T) {
-	txnkv := mocks.NewTxnKV(t)
+	txnkv := newMockMetaKv(t)
 	txnkv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	var gotSaves map[string]string
 	var gotRemovals []string
@@ -73,7 +72,7 @@ func TestCatalog_Update_DropCollection(t *testing.T) {
 // datacoord catalog) with a merr ServiceInternal error, and issues no KV
 // call.
 func TestCatalog_Update_RejectsForeignEntry(t *testing.T) {
-	txnkv := mocks.NewTxnKV(t)
+	txnkv := newMockMetaKv(t)
 	txnkv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	c := NewCatalog(txnkv)
 	err := c.Update(context.TODO(), 0, metastore.UpdateAction{
@@ -103,7 +102,7 @@ func TestCatalog_Update_CreateCollectionEncodingMatchesLegacy(t *testing.T) {
 
 	// CreateCollection path.
 	var directSaves map[string]string
-	txnkv := mocks.NewTxnKV(t)
+	txnkv := newMockMetaKv(t)
 	txnkv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	txnkv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {
@@ -116,7 +115,7 @@ func TestCatalog_Update_CreateCollectionEncodingMatchesLegacy(t *testing.T) {
 
 	// Update path.
 	var compositeSaves map[string]string
-	txnkv2 := mocks.NewTxnKV(t)
+	txnkv2 := newMockMetaKv(t)
 	txnkv2.EXPECT().MaxTxnOps().Return(128).Maybe()
 	txnkv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, saves map[string]string, removals []string, _ ...predicates.Predicate) error {

@@ -64,10 +64,9 @@ const (
 	// If the number of estimated search results exceeds this threshold,
 	// a second query request will be initiated to retrieve output fields data.
 	// In this case, the first search will not return any output field from QueryNodes.
-	requeryThreshold   = 0.5 * 1024 * 1024
-	radiusKey          = "radius"
-	rangeFilterKey     = "range_filter"
-	iterativeFilterKey = "iterative_filter"
+	requeryThreshold = 0.5 * 1024 * 1024
+	radiusKey        = "radius"
+	rangeFilterKey   = "range_filter"
 )
 
 // type requery func(span trace.Span, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, error)
@@ -544,9 +543,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	}
 
 	t.GuaranteeTimestamp = guaranteeTs
-	// Extract physical time for entity-level TTL (issue #47413)
-	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
-	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 	t.ConsistencyLevel = consistencyLevel
 	if t.isIterator {
 		if t.request.GetGuaranteeTimestamp() > 0 {
@@ -558,8 +554,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 		if t.MvccTimestamp != 0 {
 			t.GuaranteeTimestamp = t.MvccTimestamp
-			physicalTimeMs, _ = tsoutil.ParseHybridTs(t.MvccTimestamp)
-			t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 		}
 	}
 	t.IsIterator = t.isIterator
@@ -573,17 +567,21 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		t.Username = username
 	}
 
+	ttlTimestamp := t.BeginTs()
+	if t.isIterator && t.MvccTimestamp != 0 {
+		ttlTimestamp = t.MvccTimestamp
+	}
+	// Extract physical time for entity-level TTL (issue #47413)
+	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
+	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+
 	if collectionInfo.CollectionTTL != 0 {
-		ttlTimestamp := t.GetBase().GetTimestamp()
-		if t.isIterator && t.MvccTimestamp != 0 {
-			ttlTimestamp = t.MvccTimestamp
-		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
 		expireTime := physicalTime.Add(-time.Duration(collectionInfo.CollectionTTL))
 		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
 		// preventing overflow, abort
 		if t.CollectionTtlTimestamps > ttlTimestamp {
-			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", t.GetBase().GetTimestamp(), collectionInfo.CollectionTTL)
+			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", ttlTimestamp, collectionInfo.CollectionTTL)
 		}
 	}
 
@@ -606,7 +604,8 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		mlog.Bool("use_default_consistency", useDefaultConsistency),
 		mlog.Any("consistency level", consistencyLevel),
 		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
-		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps),
+		mlog.Uint64("entity_ttl_physical_time", t.EntityTtlPhysicalTime))
 	return nil
 }
 
@@ -773,6 +772,17 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		log.Error(ctx, "parseOrderByFields failed", mlog.Err(err))
 		return err
 	}
+	outerIndexHint, err := parseIndexHintParams(t.request.GetSearchParams())
+	if err != nil {
+		return err
+	}
+	subIndexHints := make([]parsedIndexHint, len(t.request.GetSubReqs()))
+	for i, subReq := range t.request.GetSubReqs() {
+		subIndexHints[i], err = parseIndexHintParams(subReq.GetSearchParams())
+		if err != nil {
+			return err
+		}
+	}
 
 	// order_by is not supported for hybrid search
 	if len(t.orderByFields) > 0 {
@@ -801,6 +811,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	// families collects the retrieval families of the subrequests; the
 	// combination is marked once the loop has seen them all.
 	families := 0
+	hintRes := newHintResolver(t.schema.CollectionSchema)
 	for index, subReq := range t.request.GetSubReqs() {
 		// A subrequest's own chains (L0/L1 stages) are the one place a chain
 		// is not on the top-level request, which collectSearchRequestFeatures
@@ -840,6 +851,18 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if err := hintRes.applyHybridSubSearch(
+			ctx,
+			t.node,
+			t.GetCollectionID(),
+			plan,
+			outerIndexHint,
+			subIndexHints[index],
+			effectiveFilterHint(queryInfo.GetHints(), queryInfo.GetSearchParams()),
+		); err != nil {
+			return err
+		}
+		collectIndexHintFeatures(plan, t.featureSink())
 		if queryInfo.GetSearchIteratorV2Info() != nil {
 			return merr.WrapErrParameterInvalid("", "",
 				"search iterator v2 is not supported for hybrid search")
@@ -988,6 +1011,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		log.Debug(ctx, "proxy init search request",
 			mlog.Int64s("plan.OutputFieldIds", plan.GetOutputFieldIds()),
 			mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
+	}
+	if err := hintRes.validateHybridOuterInherited(ctx, t.node, t.GetCollectionID(), outerIndexHint); err != nil {
+		return err
 	}
 	collectHybridShape(len(t.request.GetSubReqs()), families, t.featureSink())
 
@@ -1535,13 +1561,16 @@ func (t *SearchTask) tryGeneratePlan(
 	}
 	collectSearchInfoFeatures(searchInfo.isIterator, searchInfo.isRangeSearch,
 		searchInfo.planInfo.GetGroupByFieldId(), searchInfo.planInfo.GetSearchIteratorV2Info() != nil,
-		searchInfo.iterativeFilter, t.featureSink())
+		t.featureSink())
 	collectSearchParamUnits(searchInfo.planInfo.GetSearchParams(), searchInfo.requestedLimit, t.unitSink())
 	// Only the sub-request's own keys here; PreExecute already scanned the
 	// request-level list. On the plain path params is that same list, so this
 	// would be a second scan of it for nothing.
 	if t.IsAdvanced {
 		collectSearchParamKeyFeatures(params, scopeHybridSub, t.featureSink())
+	}
+	if err := validateSearchHints(searchInfo.planInfo, t.featureSink()); err != nil {
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
 	}
 	if searchInfo.collectionID > 0 && searchInfo.collectionID != t.GetCollectionID() {
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg("collection id:%d in the request is not consistent to that in the search context,"+
@@ -1584,6 +1613,20 @@ func (t *SearchTask) tryGeneratePlan(
 	collectExprTemplateFeatures(exprTemplateValues, t.featureSink())
 	collectExecFeatureBits(plan, t.collectFeatures)
 	metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+	if !t.IsAdvanced {
+		if err := applySearchIndexHint(
+			t.ctx,
+			t.node,
+			t.GetCollectionID(),
+			t.schema.CollectionSchema,
+			plan,
+			params,
+			effectiveFilterHint(searchInfo.planInfo.GetHints(), searchInfo.planInfo.GetSearchParams()),
+		); err != nil {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
+		}
+		collectIndexHintFeatures(plan, t.featureSink())
+	}
 	mlog.Debug(t.ctx, "create query plan",
 		mlog.Int("dsl_bytes", len(dsl)),
 		mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))

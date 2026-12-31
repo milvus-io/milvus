@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -52,6 +53,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 	segmentSaves := make(map[string]string, len(snapshot.SegmentAssignments))
 	for _, info := range snapshot.SegmentAssignments {
 		key := buildSegmentAssignmentKey(pChannelName, info.GetSegmentId())
+		if err := binlog.ValidateSegmentBinlogs(info.GetPersistedStorage()); err != nil {
+			return merr.Wrapf(err, "validate segment %d at pchannel %s", info.GetSegmentId(), pChannelName)
+		}
 		data, err := proto.Marshal(info)
 		if err != nil {
 			return merr.WrapErrSerializationFailed(err, "marshal segment %d at pchannel %s", info.GetSegmentId(), pChannelName)

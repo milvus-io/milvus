@@ -181,8 +181,6 @@ std::map<std::string, std::string> vectorLatencyLabels{
     {"type", "vector_latency"}};
 std::map<std::string, std::string> groupbyLatencyLabels{
     {"type", "groupby_latency"}};
-std::map<std::string, std::string> iterativeFilterLatencyLabels{
-    {"type", "iterative_filter_latency"}};
 std::map<std::string, std::string> rescoreLatencyLabels{
     {"type", "rescore_latency"}};
 std::map<std::string, std::string> scalarProportionLabels{
@@ -235,9 +233,6 @@ DEFINE_PROMETHEUS_HISTOGRAM(internal_core_search_latency_vector,
 DEFINE_PROMETHEUS_HISTOGRAM(internal_core_search_latency_groupby,
                             internal_core_search_latency,
                             groupbyLatencyLabels)
-DEFINE_PROMETHEUS_HISTOGRAM(internal_core_search_latency_iterative_filter,
-                            internal_core_search_latency,
-                            iterativeFilterLatencyLabels)
 DEFINE_PROMETHEUS_HISTOGRAM(internal_core_search_latency_rescore,
                             internal_core_search_latency,
                             rescoreLatencyLabels)

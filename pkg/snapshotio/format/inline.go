@@ -203,12 +203,33 @@ func CanInlineV3Segment(segment *datapb.SegmentDescription) bool {
 	}
 	prefix := strings.TrimRight(base, "/") + "/_stats/"
 	for fieldID, stats := range segment.GetTextIndexFiles() {
-		if stats == nil || !filesUnderStatField(stats.GetFiles(), prefix+"text_index.", fieldID) {
+		if stats == nil {
+			return false
+		}
+		if len(stats.GetFiles()) == 0 {
+			// Normalized committed V3 segments clear manifest-owned Files slices
+			// while retaining BuildID; inline metadata only stores BuildIDs and
+			// resolves files from the pinned native manifest on restore/export.
+			if stats.GetBuildID() <= 0 {
+				return false
+			}
+			continue
+		}
+		if !filesUnderStatField(stats.GetFiles(), prefix+"text_index.", fieldID) {
 			return false
 		}
 	}
 	for fieldID, stats := range segment.GetJsonKeyIndexFiles() {
-		if stats == nil || !filesUnderStatField(stats.GetFiles(), prefix+"json_stats.", fieldID) {
+		if stats == nil {
+			return false
+		}
+		if len(stats.GetFiles()) == 0 {
+			if stats.GetBuildID() <= 0 {
+				return false
+			}
+			continue
+		}
+		if !filesUnderStatField(stats.GetFiles(), prefix+"json_stats.", fieldID) {
 			return false
 		}
 	}

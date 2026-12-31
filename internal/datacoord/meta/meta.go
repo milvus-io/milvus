@@ -328,9 +328,9 @@ func (m *Meta) segmentLoadNormalizer() metacache.SegmentNormalizer {
 				normalized.NumOfRows = corrected
 			}
 		}
-		// An older DataCoord can preserve unknown proto fields while replacing
-		// the manifest. A matching row count cannot authenticate those fields.
-		if sizes := normalized.GetStats().GetFieldLogicalSizes(); sizes.GetVersion() == storage.FieldLogicalSizeVersion && (m.GetCollection(normalized.GetCollectionID()).IsExternal() || SegmentFieldLogicalSizes(normalized) == nil) {
+		// Clear deprecated per-field logical sizes on reload (defense in depth
+		// alongside SegmentType.Unmarshal).
+		if normalized.GetStats().GetFieldLogicalSizes() != nil || normalized.GetFieldLogicalSizesManifest() != "" { //nolint:staticcheck // clear deprecated fields on load
 			clone()
 			ClearFieldLogicalSizes(normalized)
 		}
@@ -454,7 +454,7 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 	collectionBinlogSize := make(map[UniqueID]int64)
 	partitionBinlogSize := make(map[UniqueID]map[UniqueID]int64)
 	collectionRowsNum := make(map[UniqueID]map[commonpb.SegmentState]int64)
-	// collection id => l0 delta entry count
+	// collection id => L0 DELETE + UPDATE PK operation count for write protection
 	collectionL0RowCounts := make(map[UniqueID]int64)
 
 	var total int64
@@ -466,6 +466,7 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 	storedBinlogSizeByDB := make(map[dbSegmentStateKey]int64)
 	storedRowsByDB := make(map[dbSegmentStateKey]int64)
 	l0DeleteEntriesByDB := make(map[string]int64)
+	l0UpdateEntriesByDB := make(map[string]int64)
 	l0DeltalogFilesByDB := make(map[string]int64)
 	var totalBinlogFileCount int64
 
@@ -484,11 +485,14 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 
 			coll, ok := m.MetaStore.GetCollection(segment.GetCollectionID())
 			if segment.GetLevel() == datapb.SegmentLevel_L0 {
-				deltas := segment.getDeltaCount()
-				collectionL0RowCounts[segment.GetCollectionID()] += deltas
+				stats := segment.EnsureStats()
+				deletes, updates := stats.GetDeleteNumRows(), stats.GetUpdateNumRows()
+				id := segment.GetCollectionID()
+				collectionL0RowCounts[id] = SaturatingAdd(collectionL0RowCounts[id], deletes, updates)
 				if aggregateCollectionMetrics && ok {
-					l0DeleteEntriesByDB[coll.DatabaseName] += deltas
-					l0DeltalogFilesByDB[coll.DatabaseName] += segment.EnsureStats().GetDeltaBinlogCount()
+					l0DeleteEntriesByDB[coll.DatabaseName] = SaturatingAdd(l0DeleteEntriesByDB[coll.DatabaseName], deletes)
+					l0UpdateEntriesByDB[coll.DatabaseName] = SaturatingAdd(l0UpdateEntriesByDB[coll.DatabaseName], updates)
+					l0DeltalogFilesByDB[coll.DatabaseName] += stats.GetDeltaBinlogCount()
 				}
 			}
 			if aggregateCollectionMetrics {
@@ -579,9 +583,13 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 	}
 
 	metrics.DataCoordL0DeleteEntriesNum.Reset()
+	metrics.DataCoordL0UpdateEntriesNum.Reset()
 	if aggregateCollectionMetrics {
 		for dbName, entriesNum := range l0DeleteEntriesByDB {
 			metrics.DataCoordL0DeleteEntriesNum.WithLabelValues(dbName, metrics.AllLabel).Set(float64(entriesNum))
+			if updates := l0UpdateEntriesByDB[dbName]; updates > 0 {
+				metrics.DataCoordL0UpdateEntriesNum.WithLabelValues(dbName, metrics.AllLabel).Set(float64(updates))
+			}
 		}
 		// Of the deltalog gauges only the L0 file count adds up across
 		// collections; aggregate mode suppresses the quantile gauges.
@@ -590,10 +598,13 @@ func (m *Meta) getQuotaInfoByScan() *metricsinfo.DataCoordQuotaMetrics {
 			metrics.DataCoordL0DeltalogFileNum.WithLabelValues(dbName, metrics.AllLabel).Set(float64(fileNum))
 		}
 	} else {
-		for collectionID, entriesNum := range collectionL0RowCounts {
-			coll, ok := m.MetaStore.GetCollection(collectionID)
-			if ok {
-				metrics.DataCoordL0DeleteEntriesNum.WithLabelValues(coll.DatabaseName, strconv.FormatInt(collectionID, 10)).Set(float64(entriesNum))
+		for collectionID := range collectionL0RowCounts {
+			id := strconv.FormatInt(collectionID, 10)
+			if agg := deltalogAggregates[id]; agg != nil {
+				metrics.DataCoordL0DeleteEntriesNum.WithLabelValues(agg.dbName, id).Set(float64(agg.l0DeleteRows))
+				if agg.l0UpdateRows > 0 {
+					metrics.DataCoordL0UpdateEntriesNum.WithLabelValues(agg.dbName, id).Set(float64(agg.l0UpdateRows))
+				}
 			}
 		}
 		reportDeltalogMetrics(deltalogAggregates)
@@ -624,14 +635,16 @@ func (m *Meta) AddSegment(ctx context.Context, segment *SegmentInfo) error {
 	if err := m.validateSegmentChangeVisibility(map[int64]*SegmentInfo{segment.GetID(): segment}); err != nil {
 		return err
 	}
-	if err := m.Catalog.Update(ctx, metastore.AddSegment(segment.SegmentInfo)...); err != nil {
+	cloned := segment.Clone()
+	ClearFieldLogicalSizes(cloned.SegmentInfo)
+	if err := m.Catalog.Update(ctx, metastore.AddSegment(cloned.SegmentInfo)...); err != nil {
 		mlog.Error(ctx, "meta update: adding segment failed",
-			mlog.Int64("segmentID", segment.GetID()),
+			mlog.Int64("segmentID", cloned.GetID()),
 			mlog.Err(err))
 		return err
 	}
-	m.Segments.SetSegment(segment.GetID(), segment)
-	mlog.Info(ctx, "meta update: adding segment - complete", mlog.Int64("segmentID", segment.GetID()))
+	m.Segments.SetSegment(cloned.GetID(), cloned)
+	mlog.Info(ctx, "meta update: adding segment - complete", mlog.Int64("segmentID", cloned.GetID()))
 	return nil
 }
 
@@ -1125,7 +1138,7 @@ func AddBinlogsOperator(segmentID int64, binlogs, statslogs, deltalogs, bm25logs
 		// to a transient array-derived value for reads, but the persisted
 		// proto stays nil until a future write reaches UpdateSegmentStats.
 		segment.Stats = nil
-		segment.FieldLogicalSizesManifest = ""
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 			UpdateMask: metastore.BinlogsUpdateMask{
@@ -1172,19 +1185,7 @@ func addDeltalogsToSegment(modPack *UpdateSegmentPack, segmentID int64, segment 
 	if segment.Stats == nil {
 		segment.Stats = &datapb.Statistics{}
 	}
-	for _, fb := range deltalogs {
-		for _, l := range fb.GetBinlogs() {
-			segment.Stats.DeltaBinlogSize += l.GetMemorySize()
-			segment.Stats.DeleteNumRows += l.GetEntriesNum()
-			segment.Stats.DeltaBinlogCount++
-			if from := l.GetTimestampFrom(); from > 0 && (segment.Stats.DeltaTimestampFrom == 0 || from < segment.Stats.DeltaTimestampFrom) {
-				segment.Stats.DeltaTimestampFrom = from
-			}
-			if to := l.GetTimestampTo(); to > segment.Stats.DeltaTimestampTo {
-				segment.Stats.DeltaTimestampTo = to
-			}
-		}
-	}
+	storage.AccumulateDeltaStatistics(segment.Stats, deltalogs)
 	modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 		Segment: segment.SegmentInfo,
 		UpdateMask: metastore.BinlogsUpdateMask{
@@ -1425,7 +1426,7 @@ func UpdateBinlogsOperator(segmentID int64, binlogs, statslogs, deltalogs, bm25l
 		// writer-reported V3 stats override, and the segment is being
 		// (re)initialized with the supplied arrays.
 		segment.Stats = storage.BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs)
-		segment.FieldLogicalSizesManifest = ""
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 		}
@@ -1454,7 +1455,7 @@ func UpdateSegmentStats(segmentID int64, requestStats *datapb.Statistics) Update
 			}
 		} else {
 			segment.Stats = storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), segment.GetStatslogs(), segment.GetBm25Statslogs(), segment.GetDeltalogs())
-			segment.FieldLogicalSizesManifest = ""
+			segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		}
 		return true
 	}
@@ -1477,7 +1478,7 @@ func UpdateBinlogsFromSaveBinlogPathsOperator(segmentID int64, binlogs, statslog
 		// Stats invalidated; UpdateSegmentStats is chained next under the
 		// same write lock to repopulate from the replaced arrays.
 		segment.Stats = nil
-		segment.FieldLogicalSizesManifest = ""
+		segment.FieldLogicalSizesManifest = "" //nolint:staticcheck // clear deprecated field
 		modPack.Increments[segmentID] = metastore.BinlogsIncrement{
 			Segment: segment.SegmentInfo,
 		}
@@ -1590,6 +1591,35 @@ func UpdateSegmentColumnGroupsOperator(segmentID int64, groups map[int64]*datapb
 // (commitBumpV3Materialization short-circuits once the persisted schema version
 // has reached the target), and the column-group merge is itself idempotent by
 // FieldID, so this operator is a straight apply.
+// synthesizeColumnGroupBinlogs reconstructs pathless column-group descriptors
+// from Stats.LoadResource.ColumnGroups when V3 runtime Binlogs have been
+// cleared, preserving column-group conflict checks without mutating the cached
+// SegmentInfo.
+func synthesizeColumnGroupBinlogs(segment *datapb.SegmentInfo) []*datapb.FieldBinlog {
+	if segment == nil || segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" {
+		return nil
+	}
+	groups := segment.GetStats().GetLoadResource().GetColumnGroups()
+	if len(groups) == 0 {
+		return nil
+	}
+	numRows := segment.GetNumOfRows()
+	out := make([]*datapb.FieldBinlog, 0, len(groups))
+	for _, group := range groups {
+		memSize := group.GetMemorySize()
+		out = append(out, &datapb.FieldBinlog{
+			FieldID:     group.GetGroupId(),
+			ChildFields: slices.Clone(group.GetFieldIds()),
+			Binlogs: []*datapb.Binlog{{
+				EntriesNum: numRows,
+				MemorySize: memSize,
+				LogSize:    memSize,
+			}},
+		})
+	}
+	return out
+}
+
 func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *schemapb.CollectionSchema, result *datapb.CompactionSegment) UpdateOperator {
 	newSchemaVersion := schema.GetVersion()
 	return func(modPack *UpdateSegmentPack) bool {
@@ -1601,7 +1631,11 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 		before := proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
 
 		if newGroups := result.GetInsertLogs(); len(newGroups) > 0 {
-			merged, droppedFieldIDs := mergeSegmentColumnGroups(segment.Binlogs,
+			existingGroups := segment.Binlogs
+			if len(existingGroups) == 0 {
+				existingGroups = synthesizeColumnGroupBinlogs(segment.SegmentInfo)
+			}
+			merged, droppedFieldIDs := mergeSegmentColumnGroups(existingGroups,
 				lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 			segment.Binlogs = merged
 			if len(droppedFieldIDs) > 0 {
@@ -1618,8 +1652,8 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 			segment.SchemaVersion = newSchemaVersion
 		}
 
-		segment.Stats = addStatsDelta(modPack.Meta.Ctx, segment, result, schema)
-		bindFieldLogicalSizes(segment.SegmentInfo)
+		segment.Stats = addStatsDelta(modPack.Meta.Ctx, segment, result)
+		ClearFieldLogicalSizes(segment.SegmentInfo)
 
 		// Bump DataVersion so querynodes with the segment loaded Reopen and pick
 		// up the new column group. Materialization always changes Binlogs, so this
@@ -1851,6 +1885,7 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)
 		// This external V3 pointer advance contains no changed-column list.
 		ClearFieldLogicalSizes(segment.SegmentInfo)
+		markSegmentFormatsUnknown(segment)
 		return true
 	}
 }
@@ -2728,9 +2763,6 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			if cmp > 0 {
 				return nil, merr.WrapErrDataIntegrityMsg("clustering replay changed the published manifest for segment %d", seg.GetSegmentID())
 			}
-			if err := checkCompactionFieldSizeReplay(existing.SegmentInfo, seg); err != nil {
-				return nil, err
-			}
 			compactToSegInfos = append(compactToSegInfos, existing)
 			continue
 		}
@@ -3058,9 +3090,6 @@ func (m *Meta) appliedCompactionResultLocked(
 				resultSegment.GetSegmentID(),
 			)
 		}
-		if err := checkCompactionFieldSizeReplay(segment.SegmentInfo, resultSegment); err != nil {
-			return nil, true, err
-		}
 		compactTo = append(compactTo, segment)
 	}
 	return compactTo, true, nil
@@ -3345,9 +3374,6 @@ func (m *Meta) CompleteSortCompactionMutation(
 		compactTo, _ := m.Segments.GetCompactionTo(compactFromSegID)
 		for _, segment := range compactTo {
 			if segment.GetID() == resultSegmentID {
-				if err := checkCompactionFieldSizeReplay(segment.SegmentInfo, result.GetSegments()[0]); err != nil {
-					return nil, err
-				}
 				return []*SegmentInfo{segment}, nil
 			}
 		}
@@ -3538,11 +3564,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		return nil, merr.WrapErrIllegalCompactionPlan("schema bump result missing base manifest")
 	}
 	replay := packed.SameManifestPath(resultManifest, currentManifest)
-	if replay {
-		if err := CheckMaterializationFieldSizeReplay(oldSegment.SegmentInfo, resultSegment); err != nil {
-			return nil, err
-		}
-	} else {
+	if !replay {
 		if !packed.SameManifestPath(baseManifest, currentManifest) {
 			return nil, merr.WrapErrIllegalCompactionPlanMsg("schema bump result base manifest %s no longer matches current %s", baseManifest, currentManifest)
 		}
@@ -3575,10 +3597,19 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	// replayed result cannot double-count. Index eligibility is gated by the
 	// schema-version update below, while Binlogs retains the materialized column
 	// group metadata on the live SegmentInfo.
+	// On a same-manifest replay, cached V3 Binlogs may already have been cleared
+	// by normalization after the initial commit; skip re-merging InsertLogs so
+	// replay stays idempotent and does not bump DataVersion repeatedly.
 	var droppedBinlogFieldIDs []int64
-	if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
-		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(cloned.GetBinlogs(),
-			lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
+	if !replay {
+		if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
+			existingGroups := cloned.GetBinlogs()
+			if len(existingGroups) == 0 {
+				existingGroups = synthesizeColumnGroupBinlogs(cloned.SegmentInfo)
+			}
+			cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(existingGroups,
+				lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
+		}
 	}
 
 	if newSchemaVersion > cloned.GetSchemaVersion() {
@@ -3600,11 +3631,9 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	//
 	// runSchemaVersionBumpOnly ships nil, which preserves oldSegment.Stats.
 	if !replay {
-		// Validate retained columns against the original revision before
-		// binding the new projection to the adopted revision.
-		cloned.Stats = addStatsDelta(m.Ctx, cloned, resultSegment, t.GetSchema())
+		cloned.Stats = addStatsDelta(m.Ctx, cloned, resultSegment)
 		cloned.ManifestPath = resultManifest
-		bindFieldLogicalSizes(cloned.SegmentInfo)
+		ClearFieldLogicalSizes(cloned.SegmentInfo)
 		if delta := resultSegment.GetStats(); delta != nil {
 			mlog.Info(m.Ctx, "meta update: applied schema bump stats increment",
 				mlog.Int64("segmentID", segmentID),
@@ -3617,6 +3646,9 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 				mlog.Int64("insertBinlogCount", cloned.GetStats().GetInsertBinlogCount()),
 				mlog.Int64("statsBinlogSize", cloned.GetStats().GetStatsBinlogSize()))
 		}
+	}
+	if replay && proto.Equal(oldSegment.SegmentInfo, cloned.SegmentInfo) {
+		return []*SegmentInfo{cloned}, nil
 	}
 	if !proto.Equal(oldSegment.SegmentInfo, cloned.SegmentInfo) {
 		cloned.DataVersion = oldSegment.GetDataVersion() + 1

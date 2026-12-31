@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"context"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -108,7 +109,33 @@ func requestIgnoresGrowing(req *viewpb.GetQueryPlanRequest) bool {
 	return false
 }
 
+// A disabled budget still permits immediate acquisition of a serving view.
+func readWALWaitDeadline(ctx context.Context) time.Time {
+	budget := readWALWaitBudget(ctx)
+	return time.Now().Add(budget)
+}
+
+// Reserve at least half of the caller's remaining time for fallback and execution.
+func readWALWaitBudget(ctx context.Context) time.Duration {
+	cfg := paramtable.Get()
+	multiplier := cfg.QueryViewCfg.ReadWaitTimeTickMultiplier.GetAsFloat()
+	tickInterval := cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond)
+	if multiplier <= 0 || tickInterval <= 0 {
+		return 0
+	}
+	configured := time.Duration(multiplier * float64(tickInterval))
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		return min(configured, remaining/2)
+	}
+	return configured
+}
+
 func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+	readyWaitDeadline := readWALWaitDeadline(ctx)
 	totalTimer := planTotal.Begin()
 	defer totalTimer.EndError(&err)
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
@@ -134,10 +161,54 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		}
 	}()
 
+	planner := queryPlanner{views: w.queryViewHandler, resolve: w.resolveQueryPlanMVCC}
+	if w.readSide != nil {
+		planner.resources = w.readSide.readQueries
+	} else if w.viewResourceManager != nil {
+		planner.resources = w.viewResourceManager
+	}
+	response, err = planner.plan(ctx, planWait{ready: readyWaitDeadline}, req)
+	if err == errLocalReadWaitTimeout {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, viewerror.NewViewNotFound("query view is not ready")
+	}
+	return response, err
+}
+
+var errLocalReadWaitTimeout = errors.New("local query readiness deadline expired")
+
+// Mark only the bounded waits. Later optimizer or partition errors retain their own identity.
+func readWaitError(ctx context.Context, deadline time.Time, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !deadline.IsZero() && errors.Is(err, context.DeadlineExceeded) {
+		return errLocalReadWaitTimeout
+	}
+	return err
+}
+
+type queryReadRuntimeProvider interface {
+	GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
+}
+
+type queryPlanner struct {
+	views     *snview.SNQueryViewHandler
+	resolve   func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
+	resources queryReadRuntimeProvider
+}
+
+type planWait struct {
+	ready, progress time.Time
+}
+
+func (p queryPlanner) plan(ctx context.Context, wait planWait, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
 	if req == nil || req.GetShardId() == nil {
 		return nil, viewerror.NewUnknownError("query plan request misses shard id")
 	}
-	views := w.queryViewHandler
+	views := p.views
 	if views == nil {
 		return nil, viewerror.NewViewNotFound("query view handler is unavailable")
 	}
@@ -151,20 +222,22 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		schemaVersion = request.LegacyRetrieveRequest.GetSchemaVersion()
 	}
 	leaseTimer := planLease.Begin()
-	var lease *snview.QueryViewLease
-	if req.GetStatisticsRequest() != nil {
-		// Statistics sums physical segment row counts, which layout-only
-		// compaction can change within a handoff window. Always use the latest View.
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, snview.PlanningOptions{BypassHandoff: true})
-	} else {
-		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, snview.PlanningOptions{
-			BypassHandoff: req.GetBypassHandoff() || requestIgnoresGrowing(req),
-			PrimaryOnly:   req.GetPrimaryOnly(),
-		})
+	opts := snview.PlanningOptions{
+		WaitForReady:  true,
+		BypassHandoff: req.GetBypassHandoff() || requestIgnoresGrowing(req),
+		PrimaryOnly:   req.GetPrimaryOnly(),
 	}
+	schema := &schemaVersion
+	if req.GetStatisticsRequest() != nil {
+		// Layout-only compaction can change physical row counts. Statistics
+		// always reads the latest view, independent of the request schema.
+		schema = nil
+		opts.BypassHandoff = true
+	}
+	lease, err := views.AcquireUpViewForPlanning(ctx, wait.ready, wait.progress, shardID, schema, opts)
 	leaseTimer.End(err)
 	if err != nil {
-		return nil, err
+		return nil, readWaitError(ctx, wait.ready, err)
 	}
 	defer lease.Release()
 	if req.GetStatisticsRequest() == nil && schemaVersion != lease.Meta.GetSchemaVersion() {
@@ -181,20 +254,20 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	views.RecordShardAccess(viewShardID)
 
 	mvccTimer := planMVCC.Begin()
-	mvcc, err := w.resolveQueryPlanMVCC(ctx, req, shardID.VChannel)
+	mvcc, err := p.resolve(ctx, req, shardID.VChannel)
 	mvccTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
 
 	var skipSearch bool // Per-View pruning can also leave an empty topology. Only an optimizer skip applies to both Views.
-	primary, err := w.buildPlannedQueryForLease(ctx, req, lease, viewShardID, mvcc, nil, &skipSearch)
+	primary, err := p.buildPlannedQueryForLease(ctx, wait.progress, req, lease, viewShardID, mvcc, nil, &skipSearch)
 	if err != nil {
 		return nil, err
 	}
 	response = &viewpb.GetQueryPlanResponse{Primary: primary}
 	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
-		target, err := w.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
+		target, err := p.buildPlannedQueryForLease(ctx, wait.progress, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
 		// Only a failure local to the mirror may fall back to the source.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -220,14 +293,12 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	return response, nil
 }
 
-func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
+func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, progressDeadline time.Time, req *viewpb.GetQueryPlanRequest, lease *snview.QueryViewLease, viewShardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC, optimizedBase *viewpb.QueryPlan, skipSearch *bool) (*viewpb.PlannedQuery, error) {
 	var err error
 	var readRuntime *queryresource.ReadRuntime
 	key := qviews.QueryViewKey{ShardID: viewShardID, QueryViewVersion: lease.Version}
-	if w.readSide != nil {
-		readRuntime, _ = w.readSide.readQueries.GetQueryReadRuntime(key)
-	} else if w.viewResourceManager != nil {
-		readRuntime, _ = w.viewResourceManager.GetQueryReadRuntime(key)
+	if p.resources != nil {
+		readRuntime, _ = p.resources.GetQueryReadRuntime(key)
 	}
 	if readRuntime == nil {
 		return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
@@ -235,8 +306,8 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 	runtime := readRuntime.QueryRuntime
 	// Fix one MVCC and wait for the selected runtime's data visibility.
 	// Query admission and schema identity come from the acquired View.
-	if err := runtime.WaitMVCCVisible(ctx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
-		return nil, err
+	if err := runtime.WaitMVCCVisibleUntil(ctx, progressDeadline, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
+		return nil, readWaitError(ctx, progressDeadline, err)
 	}
 	plan := &viewpb.QueryPlan{
 		Version: lease.Version.IntoProto(),
@@ -254,7 +325,7 @@ func (w *walAdaptorImpl) buildPlannedQueryForLease(ctx context.Context, req *vie
 		}
 		// Count growing data while the chosen View is still leased. The returned
 		// routing contains QNs only, so no second SN request is necessary.
-		rows, countErr := w.queryViewHandler.Statistics(ctx, &viewpb.StatisticsOnViewRequest{
+		rows, countErr := p.views.Statistics(ctx, &viewpb.StatisticsOnViewRequest{
 			ShardId: viewShardID.IntoProto(), Version: lease.Version.IntoProto(),
 			Mvcc: mvcc, PartitionIds: statistics.PartitionIds,
 		})

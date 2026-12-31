@@ -65,6 +65,7 @@ func (m *Meta) recordQuotaChanges(snapshot *metricsinfo.QuotaSnapshot) {
 		metrics.DataCoordNumStoredRows.Reset()
 		metrics.DataCoordSegmentBinLogFileCount.Reset()
 		metrics.DataCoordL0DeleteEntriesNum.Reset()
+		metrics.DataCoordL0UpdateEntriesNum.Reset()
 		if aggregate {
 			metrics.DataCoordL0DeltalogFileNum.Reset()
 		}
@@ -98,7 +99,10 @@ func (m *Meta) recordQuotaChanges(snapshot *metricsinfo.QuotaSnapshot) {
 			add(quotaDisplayKey{family: 2, collection: collection}, state.Files)
 		}
 		if c.stats.HasL0 {
-			add(quotaDisplayKey{family: 3, db: c.db, collection: collection}, c.stats.L0Rows)
+			add(quotaDisplayKey{family: 3, db: c.db, collection: collection}, c.stats.L0DeleteRows)
+			if c.stats.L0UpdateRows > 0 {
+				add(quotaDisplayKey{family: 5, db: c.db, collection: collection}, c.stats.L0UpdateRows)
+			}
 		}
 		if c.stats.HasL0 && aggregate {
 			add(quotaDisplayKey{family: 4, db: c.db, collection: collection}, c.stats.L0DeltalogFiles)
@@ -160,6 +164,8 @@ func (m *Meta) recordQuotaChanges(snapshot *metricsinfo.QuotaSnapshot) {
 					metrics.DataCoordL0DeleteEntriesNum.DeletePartialMatch(labels)
 				case 4:
 					metrics.DataCoordL0DeltalogFileNum.DeletePartialMatch(labels)
+				case 5:
+					metrics.DataCoordL0UpdateEntriesNum.DeletePartialMatch(labels)
 				}
 				continue
 			}
@@ -172,6 +178,8 @@ func (m *Meta) recordQuotaChanges(snapshot *metricsinfo.QuotaSnapshot) {
 				metrics.DataCoordSegmentBinLogFileCount.DeleteLabelValues(key.collection)
 			case 3:
 				metrics.DataCoordL0DeleteEntriesNum.DeleteLabelValues(key.db, key.collection)
+			case 5:
+				metrics.DataCoordL0UpdateEntriesNum.DeleteLabelValues(key.db, key.collection)
 			}
 			continue
 		}
@@ -186,6 +194,8 @@ func (m *Meta) recordQuotaChanges(snapshot *metricsinfo.QuotaSnapshot) {
 			metrics.DataCoordL0DeleteEntriesNum.WithLabelValues(key.db, key.collection).Set(float64(value.value))
 		case 4:
 			metrics.DataCoordL0DeltalogFileNum.WithLabelValues(key.db, key.collection).Set(float64(value.value))
+		case 5:
+			metrics.DataCoordL0UpdateEntriesNum.WithLabelValues(key.db, key.collection).Set(float64(value.value))
 		}
 	}
 }

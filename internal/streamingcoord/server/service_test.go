@@ -58,7 +58,7 @@ func TestServer(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, metaKV.Save(ctx, streamingcoord.BuildPChannelInfoPath("p"), "\xff"))
 	require.ErrorIs(t, newServer.Start(ctx), merr.ErrDataIntegrity)
-	require.NoError(t, streamingcoord.NewCataLog(metaKV).SavePChannels(ctx, []*streamingpb.PChannelMeta{{
+	require.NoError(t, streamingcoord.SaveLegacyPChannels(ctx, metaKV, []*streamingpb.PChannelMeta{{
 		Channel: &streamingpb.PChannelInfo{Name: "p", Term: 5},
 	}}))
 	catalog := streamingcoord.NewReplicaTopologyCatalog(metaKV)

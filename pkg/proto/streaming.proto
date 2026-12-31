@@ -362,6 +362,7 @@ enum StreamingCode {
     STREAMING_CODE_HANDOFF_FORCED = 19; // Phase completed after cancelling outstanding writer operations.
     STREAMING_CODE_ROUTING_STALE = 20; // Rebuild write batches from refreshed routing.
     STREAMING_CODE_SHARD_FENCED = 21; // Await published targets and replan at the proxy.
+    STREAMING_CODE_PRIMARY_KEY_DUPLICATE = 22; // Primary key duplicate conflict.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -630,13 +631,13 @@ message TransformDeleteEntry {
     repeated TransformDeleteBlock blocks = 1;
 }
 
-// TransformLogEntry is the durable recovery unit written from WAL Deletes.
-// It is kept as the record payload of VChannelSummaryTransformRecord.
+// TransformLogEntry is the durable recovery unit for committed WAL mutations.
 message TransformLogEntry {
     uint64 time_tick = 1;
 
     oneof entry {
         TransformDeleteEntry delete = 2;
+        TransformUpdateEntry update = 3;
     }
 }
 
@@ -657,7 +658,7 @@ message PChannelSummaryManifest {
     repeated PChannelSummaryChunkIndexEntry chunks = 1;
     // Coverage survives retention of every chunk; it is not an object reference.
     SummaryCoverage coverage = 2;
-    // Readers before this boundary explicitly fast-forward past retired Deletes.
+    // Readers before this boundary explicitly fast-forward past retired mutations.
     map<string, uint64> transform_fast_forward_time_tick = 3;
 }
 
@@ -718,7 +719,7 @@ message VChannelSummaryChunkIndex {
     VChannelSummaryTransformIndex transform = 6;
 }
 
-// One section's actual Delete range and total logical entry bytes.
+// One section's actual mutation range and total logical entry bytes.
 // Counts and offsets are in ref; no per-entry statistics are persisted.
 message VChannelSummaryTransformIndex {
     VChannelSummarySectionRef ref = 1;
@@ -735,17 +736,10 @@ message VChannelSummarySectionRef {
 }
 
 // VChannelSummaryTransformSection records the transform consumer's view of the
-// WAL: ordered delete entries, one per Delete or committed Txn containing
-// Delete, addressed by source WAL timetick.
+// WAL: ordered DELETE or UPDATE entries, one per message or committed Txn
+// containing either operation, addressed by the effective WAL TimeTick.
 message VChannelSummaryTransformSection {
-    repeated VChannelSummaryTransformRecord records = 1;
-}
-
-// VChannelSummaryTransformRecord is one ordered delete entry of the transform
-// section.
-message VChannelSummaryTransformRecord {
-    uint64 time_tick = 1;
-    TransformDeleteEntry delete = 2;
+    repeated TransformLogEntry records = 1;
 }
 
 // VChannelSummaryIdempotencySection is the idempotency overlay: which client key
@@ -879,7 +873,7 @@ message VChannelMeta {
     VChannelState state = 2; // vchannel state.
     CollectionInfoOfVChannel collection_info = 3; // if the channel is belong to a collection, the collection info will be setup.
     uint64 checkpoint_time_tick = 4; // The timetick of checkpoint, the meta already see the message at this timetick.
-    uint64 transform_materialized_time_tick = 5; // The L0 materialization frontier of the transform consumer. Delete entries through this timetick have been emitted as L0 output.
+    uint64 transform_materialized_time_tick = 5; // The L0 materialization frontier of the transform consumer. DELETE/UPDATE entries through this timetick have been emitted as L0 output.
     // Oldest DataVersion reconstructible after segment recovery metadata cleanup.
     view.DataVersion segment_data_version_summary = 6;
     // Immutable per-VChannel collection creation TimeTick.
@@ -1442,9 +1436,24 @@ message WatchWALReplicaStateRequest {
     oneof request {
         OpenWALReplicaWatch open = 1;
         WALQueryViewReport view_report = 2;
-        // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
-        uint64 buffer_floor = 3;
+        WALReplicaBufferFloor buffer_floor = 3;
+        WALReplicaShardAccessReport shard_access = 4;
     }
+}
+
+message WALReplicaBufferFloor {
+    // Inclusive lower bound of the subscriber's retained WAL suffix, including active recovery pins.
+    uint64 time_tick = 1;
+}
+
+message WALReplicaShardAccess {
+    int64 replica_id = 1;
+    string vchannel = 2;
+    uint64 request_count = 3;
+}
+
+message WALReplicaShardAccessReport {
+    repeated WALReplicaShardAccess shard_access = 1;
 }
 
 message WatchWALReplicaStateResponse {
@@ -1454,15 +1463,18 @@ message WatchWALReplicaStateResponse {
         WALReplicaState snapshot = 1;
         // Only changed signals. Omission leaves the corresponding state unchanged.
         WALReplicaState changes = 2;
+        // Unidirectional confirmed/persisted TimeTick pair pushed by the active writer.
+        WALReplicaTimeTick time_tick = 3;
     }
 }
 
-// Notification payload. RO bootstraps independently from the catalog and WAL.
+message WALReplicaTimeTick {
+    uint64 persisted_time_tick = 1;
+    uint64 confirmed_time_tick = 2;
+}
+
 message WALReplicaState {
-    // Project only message_id (safe restart anchor) and time_tick from the
-    // durably published checkpoint. This releases the RO buffer's own references.
     WALCheckpoint checkpoint = 1;
-    // Complete shard definitions. Meta.state is the effective target published by the writer.
     repeated view.QueryViewOfShard query_views = 2;
 }
 
@@ -1487,3 +1499,14 @@ message PreparingWALHandoffResponse {
 message WALHandoffCatchupResponse {}
 
 message SealWALHandoffResponse {}
+
+message TransformUpdateBlock {
+    int64 partition_id = 1;
+    schema.IDs primary_keys = 2;
+    optional int32 schema_version = 3;
+    repeated messages.UpdateAssignment assignments = 4;
+}
+
+message TransformUpdateEntry {
+    repeated TransformUpdateBlock blocks = 1;
+}

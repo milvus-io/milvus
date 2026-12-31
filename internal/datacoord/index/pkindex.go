@@ -39,11 +39,7 @@ var ErrNotPrimaryCluster = errors.New("the cluster is not the primary of the rep
 
 // IsPKIndex reports whether idx is a primary key index (KV with unique=true).
 func IsPKIndex(idx *model.Index) bool {
-	if idx == nil || common.GetIndexType(idx.IndexParams) != common.KVIndexType {
-		return false
-	}
-	unique, ok := common.IsIndexUnique(idx.IndexParams...)
-	return ok && unique
+	return idx != nil && common.IsUniqueKVIndexParams(idx.IndexParams)
 }
 
 // IsSegmentLevelIndex reports whether segments build idx: the index has a build

@@ -107,7 +107,7 @@ func (s *BoostScoreExprTestSuite) TestFactorySegmentBinding() {
 
 	unbound, err := s.newExpr(nil)
 	s.Require().NoError(err)
-	_, err = unbound.Execute(nil, []*arrow.Chunked{nil})
+	_, err = unbound.Execute(nil, types.ColumnInputs(nil))
 	s.Error(err)
 	s.Contains(err.Error(), "segment binding")
 }
@@ -129,7 +129,7 @@ func (s *BoostScoreExprTestSuite) TestExecutePassesChunkedOffsets() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContextFull(context.TODO(), s.pool, types.StageL0Rerank)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{offsets})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(offsets))
 	s.Require().NoError(err)
 	defer outputs[0].Release()
 
@@ -167,16 +167,16 @@ func (s *BoostScoreExprTestSuite) TestExecuteRejectsInvalidInputs() {
 	arr.Release()
 	defer wrongType.Release()
 
-	_, err = expr.Execute(ctx, []*arrow.Chunked{wrongType})
+	_, err = expr.Execute(ctx, types.ColumnInputs(wrongType))
 	s.Error(err)
 	s.Contains(err.Error(), "must be Int64")
 
-	_, err = expr.Execute(ctx, []*arrow.Chunked{nil})
-	s.Error(err)
-	s.Contains(err.Error(), "offset column is nil")
+	_, err = expr.Execute(ctx, types.ColumnInputs(nil))
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorContains(err, "input column 0 is nil")
 
 	expr.segment = nil
-	_, err = expr.Execute(ctx, []*arrow.Chunked{wrongType})
+	_, err = expr.Execute(ctx, types.ColumnInputs(wrongType))
 	s.Error(err)
 	s.Contains(err.Error(), "segment binding")
 }
@@ -191,7 +191,7 @@ func (s *BoostScoreExprTestSuite) TestExecuteSegmentError() {
 	s.Require().NoError(err)
 
 	ctx := types.NewFuncContextFull(context.Background(), s.pool, types.StageL0Rerank)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{offsets})
+	_, err = expr.Execute(ctx, types.ColumnInputs(offsets))
 	s.Error(err)
 	s.Contains(err.Error(), "segment failed")
 }
@@ -248,7 +248,7 @@ func (s *BoostScoreExprTestSuite) TestExecuteRejectsInvalidSegmentOutput() {
 				return tc.scores(), nil
 			}))
 			s.Require().NoError(err)
-			_, err = expr.Execute(ctx, []*arrow.Chunked{offsets})
+			_, err = expr.Execute(ctx, types.ColumnInputs(offsets))
 			s.Error(err)
 			s.Contains(err.Error(), tc.message)
 		})
@@ -312,7 +312,7 @@ func TestBoostScoreFactoryPreparationAndBinding(t *testing.T) {
 	require.True(t, unbound.IsRunnable(types.StageL0Rerank))
 	require.False(t, unbound.IsRunnable(types.StageL1Rerank))
 	require.Equal(t, []arrow.DataType{arrow.PrimitiveTypes.Float32}, unbound.OutputDataTypes())
-	_, err = unbound.Execute(nil, []*arrow.Chunked{nil})
+	_, err = unbound.Execute(nil, types.ColumnInputs(nil))
 	require.ErrorContains(t, err, "segment binding")
 
 	pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
@@ -340,7 +340,7 @@ func TestBoostScoreFactoryPreparationAndBinding(t *testing.T) {
 			return out, nil
 		})}}, cfg)
 		require.NoError(t, err)
-		out, err := fn.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL0Rerank), []*arrow.Chunked{offsets})
+		out, err := fn.Execute(types.NewFuncContextFull(context.Background(), pool, types.StageL0Rerank), types.ColumnInputs(offsets))
 		require.NoError(t, err)
 		require.Equal(t, value, out[0].Chunk(0).(*array.Float32).Value(0))
 		require.True(t, out[0].Chunk(0).IsNull(1))
@@ -350,7 +350,7 @@ func TestBoostScoreFactoryPreparationAndBinding(t *testing.T) {
 		return nil, context.Canceled
 	})}}, cfg)
 	require.NoError(t, err)
-	_, err = fn.Execute(types.NewFuncContext(pool), []*arrow.Chunked{offsets})
+	_, err = fn.Execute(types.NewFuncContext(pool), types.ColumnInputs(offsets))
 	require.ErrorIs(t, err, context.Canceled)
 }
 

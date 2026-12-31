@@ -1,0 +1,22 @@
+[
+  {
+    "path": "org/apache/paimon/paimon-bundle/1.2.0/paimon-bundle-1.2.0.jar",
+    "sha256": "7528a034115d4100c4fffdab65c358dcbc8df30a915dd48a38be19314e5375c0"
+  },
+  {
+    "path": "org/apache/hadoop/hadoop-client-api/3.3.6/hadoop-client-api-3.3.6.jar",
+    "sha256": "f3d2347a6e1c6885d5bcfd4f60c3ac3810ec11068fc161e04329baabf412d963"
+  },
+  {
+    "path": "org/apache/hadoop/hadoop-client-runtime/3.3.6/hadoop-client-runtime-3.3.6.jar",
+    "sha256": "15f01bc804294df06d2effc87de363a83cf589f50558bdbf48f72541ad8de854"
+  },
+  {
+    "path": "org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar",
+    "sha256": "d3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0"
+  },
+  {
+    "path": "org/slf4j/slf4j-simple/1.7.36/slf4j-simple-1.7.36.jar",
+    "sha256": "2f39bed943d624dfa8f4102d0571283a10870b6aa36f197a8a506f147010c10f"
+  }
+]

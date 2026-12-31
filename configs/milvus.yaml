@@ -346,7 +346,14 @@ pulsar:
   # By default, Pulsar can transmit at most 2MB of data in a single message. The StreamingNode WAL layer splits larger payloads into multiple records that fit this limit.
   # Values below 256 KiB are clamped to 256 KiB. The Pulsar broker/proxy limit must be no smaller than this effective value; otherwise Pulsar can still reject records that Milvus considers valid. Invalid or out-of-range values fall back to the default 2 MiB limit.
   maxMessageSize: 2097152
-  # Headroom in bytes for WAL properties, chunk markers, and broker metadata under the active WAL backend's message-size limit. The remaining bytes hold a physical chunk of the framed body and header.
+  # Total headroom in bytes for WAL properties, chunk markers, broker metadata and compression under the active WAL limit.
+  # Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
+  # ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+  # 2 MiB limit  | LZ4 16432 | ZSTD 16384
+  # 5 MiB limit  | LZ4 28768 | ZSTD 28672
+  # 8 MiB limit  | LZ4 41104 | ZSTD 40960
+  # 20 MiB limit | LZ4 90449 | ZSTD 90112
+  # The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
   # The minimum reserve is 8192 bytes. At least 16384 bytes must remain for the chunk payload. Invalid values use the normalized fallback.
   messageReserveSize: 65536
   # Pulsar can be provisioned for specific tenants with appropriate capacity allocated to the tenant.
@@ -372,6 +379,13 @@ pulsar:
   # exclusive access is enforced by pulsar broker 2.8.0 or later.
   # Use the same mode on streaming coord and streaming nodes. Requires restart.
   producerAccessMode: exclusive
+  # Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+  # Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+  # Restart streaming nodes after changing the compression type or level.
+  producerCompressionType: zstd
+  # ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+  # Omitted or invalid values use default. Ignored for lz4 and none.
+  producerCompressionLevel: default
   # The deadline for creating the pulsar producer when opening a wal, 1m by default.
   # It's ok to set it into duration string, such as 30s or 1m30s, see time.ParseDuration
   # Checked before and after a single creation attempt; the SDK call may return after this deadline.
@@ -479,8 +493,8 @@ proxy:
   maxFieldNum: 256 # The maximum number of field can be created when creating in a collection. It is strongly DISCOURAGED to set maxFieldNum >= 256.
   maxVectorFieldNum: 10 # The maximum number of vector fields that can be specified in a collection
   maxShardNum: 16 # The maximum number of shards can be created when creating in a collection.
-  maxMembershipFilterSize: 67108864 # The maximum byte size of one client pre-built membership_match filter body accepted by the proxy (the fixed 32-byte MBF1/MRB1 header is allowed on top). The blob is embedded into the query plan and fanned out to every QueryNode, so this bounds per-membership-filter memory/network amplification. Must not exceed the format cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. Raising the member count past a tier boundary requires raising the fpr too, not only this limit. Roaring filters remain independently limited to 262144 high containers and a 64 MiB decoded-memory estimate per filter. Keep proxy.grpc.serverMaxRecvSize above this plus the rest of the request.
-  maxMembershipFilterPlanSize: 134217728 # The request-wide large-filter budget in bytes. It independently limits the aggregate serialized size of membership-filter-bearing plans, and the aggregate estimated decoded size of Roaring filters. The proxy checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer filters share the applicable totals. Must be positive; invalid values fall back to 128 MiB.
+  maxMembershipFilterSize: 67108864 # The maximum byte size of one client pre-built membership_match filter body accepted by the proxy (the fixed 32-byte header is allowed on top). The blob is embedded into the query plan and fanned out to every QueryNode, so this bounds per-membership-filter memory/network amplification. Must not exceed the format cap (128 MiB). Bloom SBBF bodies are powers of two, so the default admits bodies up to 64 MiB: ~48.6M int64 members at the default fpr=0.005, ~55.4M at fpr=0.01. Raising the member count past a tier boundary requires raising the fpr too, not only this limit. Roaring filters remain independently limited to 262144 high containers and a 64 MiB decoded-memory estimate per filter. A value set of 64 MiB holds 8.4M integers or about 1.7M strings of 36 bytes. Keep proxy.grpc.serverMaxRecvSize above this plus the rest of the request.
+  maxMembershipFilterPlanSize: 134217728 # The request-wide large-filter budget in bytes. It independently limits the aggregate serialized size of membership-filter-bearing plans, and the aggregate estimated decoded size of Roaring filters. The proxy checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer filters share the applicable totals. It does not cover the memory that segcore needs for a value set, which can be up to ten times the size of the set. Must be positive; invalid values fall back to 128 MiB.
   maxDimension: 32768 # The maximum number of dimensions of a vector can have when creating in a collection.
   # Whether to produce gin logs.\n
   # please adjust in embedded Milvus: false
@@ -1114,7 +1128,7 @@ dataCoord:
       maxInputBytes: 8589934592 # Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.
       maxInputTables: 64 # Maximum number of flushed tables in one compaction.
       maxConcurrent: 16 # Maximum number of compaction tasks in flight across all vchannels.
-      targetFileSize: 134217728 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
+      targetFileSize: 33554432 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
   snapshot:
     inlineV3MetadataEnabled: false # Inline eligible StorageV3 segment metadata in snapshot metadata.json when dataCoord.index.writeSegmentIndexToManifest is enabled. Enable only after upgrading all snapshot readers.
     enableSmallSnapshotOptimize: false # Store eligible small snapshot metadata payloads in MetaKV instead of object storage. Enable only after all DataCoord nodes support MetaKV snapshot reads.
@@ -1223,6 +1237,7 @@ dataCoord:
   # sorted requires physical ordering and uses the existing sort scheduler.
   # none disables the PK readiness gate and keeps existing sort scheduling.
   segmentPKReadyPolicy: auto
+  indexTaskPendingLimit: 4096 # Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used
@@ -1477,6 +1492,7 @@ common:
         enabled: true # enable split by average size policy in storage v2
         threshold: 1024 # split by average size policy threshold(in bytes) in storage v2
     useLoonFFI: true # Whether to use Storage V3 for new writes and compaction output. This parameter is refreshable.
+    parquetReaderBackend: cpp # V3 Parquet reader backend in milvus-storage format dispatch paths (excludes legacy V2 packed files such as _delta). Options: [cpp, rust, auto]. auto uses rust for external collections and cpp for internal collections. Rust supports 16/32-byte AES_GCM_V1 CMEK keys only (not 24-byte AES-192). Requires a restart.
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.
@@ -1898,6 +1914,9 @@ queryView:
     lazyLoadSealedStats: false # Whether QueryView IDF runtimes defer sealed BM25 resource discovery and stats materialization until the first BM25 search.
     sealedStatsLoadConcurrencyRatio: 4 # Maximum process-wide concurrency for loading sealed BM25 stats, expressed as a ratio of CPU cores.
   leaseDuration: 5s # Renewable SN Up-view retention after query access. Delays normal Down; non-positive durations disable timed retention. Not refreshable.
+  replicaSyncTimeout: 10s # RW wait budget for RO reports per QueryView command. Preparing waits for Ready. Up shares one deadline across Ready before commit and Up before reporting to Coord. Down waits for Down or Dropped. Non-positive values skip report waits. Metadata GC still requires buffer_floor synchronization.
+  nonEquivalentReplicaSyncTimeout: 30s # RW wait budget for RO reports on Preparing and Up when replacing an existing Up view across schema, load info, or minimum_handoff_data_version changes. Non-positive values skip report waits.
+  readWaitTimeTickMultiplier: 4 # Multiplier of proxy.timeTickInterval for query-side graceful readiness waits (Ready-to-Up transitions on both RW and RO, plus RO UpRecovering, MVCC catch-up, and Phase 2 scope readiness). Each RPC waits up to multiplier * timeTickInterval, capped at half the remaining caller deadline when present. Non-positive values disable the wait.
   logicalSize:
     source: rowCount # LogicalSize source: rowCount uses physical rows; insertBytes uses ceil(segment insert_binlog_size / bytesPerUnit). Unsupported values use rowCount. Missing size falls back to rows, then segmentBaseCost is added. Sampled once when the DataView manager is initialized; requires coordinator restart.
     bytesPerUnit: 64KB # Bytes per logical unit for the insertBytes source, parsed as a size (for example 64KB or 1MB). Non-positive or invalid values use 64KB. Sampled once when the DataView manager is initialized; requires coordinator restart. Missing segment size estimates one unit per physical row.
@@ -1991,11 +2010,12 @@ streaming:
     # If the wal implementation is woodpecker, the minimum threshold is 3s
     appendSlowThreshold: 1s
   pkindex:
-    blockCacheSize: 512m # The size of the block cache that all primary key indexes on one streaming node share.
+    blockCacheSize: 0 # The size of the committed SST block cache that all primary key indexes on one streaming node share. 0 (or non-positive) auto-sizes to 8% of the streaming node's cgroup memory (floor 64 MiB). Active/frozen generation Pebble DBs use a separate lazy cache sized to max(blockCacheSize, 512 MiB).
     maxOpenFiles: 4096 # The maximum number of open files in the table cache that all primary key indexes on one streaming node share.
-    memTableSize: 4m # The memtable size of the primary key index of one vchannel.
+    memTableSize: 32m # The memtable size of the primary key index of one vchannel.
     handover:
       activeBytes: 64m # A vchannel hands over its primary key index writes to object storage after this many bytes of writes.
+      maxActiveL0Files: 12 # A vchannel hands over its primary key index writes when the active generation accumulates this many L0 SST files. Set to 0 to disable.
       tailBytes: 2g # When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.
       maxBackoff: 60s # The maximum wait between two attempts of a failed primary key index handover.
   flush:
@@ -2192,6 +2212,19 @@ function:
     local_resource_path:  # Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.
     on_error: panic # Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.
+    enable_dictionary_download: true # Allow HTTP(S) dictionary downloads during FileResource registration and Lindera initialization. Disable to use only pre-staged archives and local dictionaries.
+    dictionary_versions: "[]" # List of additional dictionary archives. Each entry requires kind (sudachi, kiwi or lindera:<dict_kind>), a quoted version, filename, size in bytes and sha256. Omit the optional HTTP or HTTPS urls list to require a preinstalled archive.
+    lindera:
+      download_urls:
+        cc-cedict: https://lindera.dev/CC-CEDICT-MeCab-0.1.0-20200409.tar.gz
+        ipadic: https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz
+        ipadic-neologd: https://lindera.dev/mecab-ipadic-neologd-0.0.7-20200820.tar.gz
+        ko-dic: https://lindera.dev/mecab-ko-dic-2.1.1-20180720.tar.gz
+        unidic: https://lindera.dev/unidic-mecab-2.1.2.tar.gz
+    sudachi:
+      download_urls: https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/sudachidict_core-20261015-py3-none-any.whl # HTTPS mirrors for SudachiDict Core, tried in order. Separate URLs with commas.
+    kiwi:
+      download_urls: https://github.com/bab2min/Kiwi/releases/download/v0.26.0/kiwi_model_v0.26.0_base.tgz # HTTPS mirrors for the Kiwi CoNGram model, tried in order. Separate URLs with commas.
     concurrency_per_cpu_core: 8 # The concurrency per cpu core for analyzer, pipeline not included
     runner_concurrency: 8 # The concurrency for each function runner to tokenize text
   pyUDF:

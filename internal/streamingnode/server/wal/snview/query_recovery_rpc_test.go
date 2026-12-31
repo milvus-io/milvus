@@ -24,9 +24,14 @@ type recoveryWaitRuntime struct {
 	visible chan struct{}
 }
 
-func (r *recoveryWaitRuntime) WaitMVCCVisible(ctx context.Context, growing, transforming uint64) error {
-	_ = r.mockQueryRuntime.WaitMVCCVisible(ctx, growing, transforming)
+func (r *recoveryWaitRuntime) WaitMVCCVisibleUntil(ctx context.Context, deadline time.Time, growing, transforming uint64) error {
+	_ = r.mockQueryRuntime.WaitMVCCVisibleUntil(ctx, deadline, growing, transforming)
 	close(r.entered)
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

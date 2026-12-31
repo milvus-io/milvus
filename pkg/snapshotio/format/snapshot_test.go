@@ -921,6 +921,9 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 		StorageVersion:   3,
 		ManifestHasIndex: proto.Bool(true),
 		Stats:            stats,
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{
+			EntriesNum: 2, UpdateKeys: 37, TimestampFrom: 42, TimestampTo: 75,
+		}}}},
 	}
 
 	data, err := MarshalSegmentManifest(segment)
@@ -928,6 +931,9 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 	restored, err := ParseSegmentManifest(data, SnapshotFormatVersion)
 	require.NoError(t, err)
 	require.NotNil(t, restored.GetStats())
+	require.Len(t, restored.GetDeltalogs(), 1)
+	require.Len(t, restored.GetDeltalogs()[0].GetBinlogs(), 1)
+	require.EqualValues(t, 37, restored.GetDeltalogs()[0].GetBinlogs()[0].GetUpdateKeys())
 	assert.True(t, proto.Equal(stats, restored.GetStats()))
 	assert.Equal(t, []byte{0x98, 0x06, 0x07}, []byte(restored.GetStats().ProtoReflect().GetUnknown()))
 
@@ -955,11 +961,21 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 		SegmentID      int64 `avro:"segment_id"`
 		NumOfRows      int64 `avro:"num_of_rows"`
 		StorageVersion int64 `avro:"storage_version"`
+		DeltalogFiles  []struct {
+			Binlogs []struct {
+				EntriesNum    int64 `avro:"entries_num"`
+				TimestampFrom int64 `avro:"timestamp_from"`
+			} `avro:"binlogs"`
+		} `avro:"deltalog_files"`
 	}
 	require.NoError(t, decoder.Decode(&legacy))
 	assert.Equal(t, int64(7001), legacy.SegmentID)
 	assert.Equal(t, int64(50000), legacy.NumOfRows)
 	assert.Equal(t, int64(3), legacy.StorageVersion)
+	require.Len(t, legacy.DeltalogFiles, 1)
+	require.Len(t, legacy.DeltalogFiles[0].Binlogs, 1)
+	require.EqualValues(t, 2, legacy.DeltalogFiles[0].Binlogs[0].EntriesNum)
+	require.EqualValues(t, 42, legacy.DeltalogFiles[0].Binlogs[0].TimestampFrom)
 
 	// Backward compat: V0-V5 raw binary and V6 OCF written with V5 schema decode Stats == nil.
 	for version := 0; version <= 6; version++ {
@@ -971,6 +987,7 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 			schema, err := ManifestSchemaByVersion(writerVersion)
 			require.NoError(t, err)
 			require.NotContains(t, schema.String(), `"name":"stats","type":["null","bytes"]`)
+			require.NotContains(t, schema.String(), "update_keys")
 			record := SegmentToManifestEntry(segment)
 			var raw []byte
 			if version == 6 {
@@ -987,6 +1004,12 @@ func TestSegmentStatsOCFRoundTripAndCompatibility(t *testing.T) {
 			parsed, err := ParseSegmentManifest(raw, version)
 			require.NoError(t, err)
 			assert.Nil(t, parsed.GetStats())
+			require.Len(t, parsed.GetDeltalogs(), 1)
+			require.Len(t, parsed.GetDeltalogs()[0].GetBinlogs(), 1)
+			file := parsed.GetDeltalogs()[0].GetBinlogs()[0]
+			require.EqualValues(t, 2, file.GetEntriesNum())
+			require.EqualValues(t, 42, file.GetTimestampFrom())
+			require.Zero(t, file.GetUpdateKeys())
 		})
 	}
 
@@ -1087,4 +1110,66 @@ func TestInlineV3SegmentMetaPreservesAndValidatesStats(t *testing.T) {
 		SegmentMeta: badMeta,
 	}, []string{"ch0"})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestCanInlineV3SegmentNormalizedStatsFiles(t *testing.T) {
+	const base = "files/insert_log/100/10/7102"
+	newSeg := func() *datapb.SegmentDescription {
+		return &datapb.SegmentDescription{
+			SegmentId:        7102,
+			PartitionId:      10,
+			SegmentLevel:     datapb.SegmentLevel_L1,
+			ChannelName:      "ch0",
+			NumOfRows:        100,
+			StorageVersion:   3,
+			ManifestPath:     `{"base_path":"` + base + `","ver":2}`,
+			ManifestHasIndex: proto.Bool(true),
+		}
+	}
+
+	t.Run("normalized empty text and json stats files with positive build ids inline", func(t *testing.T) {
+		seg := newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 501}}
+		seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 502, JsonKeyStatsDataFormat: 3}}
+		require.True(t, CanInlineV3Segment(seg))
+
+		meta := InlineV3SegmentMeta(seg, map[string]int32{"ch0": 0})
+		require.Equal(t, map[int64]int64{101: 501}, meta.GetTextIndexBuildIds())
+		require.Equal(t, map[int64]int64{102: 502}, meta.GetJsonKeyIndexBuildIds())
+
+		rebuilt, err := ReconstructInlineV3Segment(&datapb.StorageV2SegmentManifest{
+			SegmentId:   seg.GetSegmentId(),
+			Manifest:    seg.GetManifestPath(),
+			SegmentMeta: meta,
+		}, []string{"ch0"})
+		require.NoError(t, err)
+		require.EqualValues(t, 501, rebuilt.GetTextIndexFiles()[101].GetBuildID())
+		require.Empty(t, rebuilt.GetTextIndexFiles()[101].GetFiles())
+		require.EqualValues(t, 502, rebuilt.GetJsonKeyIndexFiles()[102].GetBuildID())
+		require.Empty(t, rebuilt.GetJsonKeyIndexFiles()[102].GetFiles())
+	})
+
+	t.Run("empty stats files with zero build id rejected", func(t *testing.T) {
+		seg := newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 0}}
+		require.False(t, CanInlineV3Segment(seg))
+
+		seg = newSeg()
+		seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 0}}
+		require.False(t, CanInlineV3Segment(seg))
+	})
+
+	t.Run("non-empty legacy or cross-segment files still rejected even with positive build id", func(t *testing.T) {
+		seg := newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 501, Files: []string{"files/text_log/index"}}}
+		require.False(t, CanInlineV3Segment(seg))
+
+		seg = newSeg()
+		seg.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{102: {FieldID: 102, BuildID: 502, Files: []string{base + "0/_stats/json_stats.102/data"}}}
+		require.False(t, CanInlineV3Segment(seg))
+
+		seg = newSeg()
+		seg.TextIndexFiles = map[int64]*datapb.TextIndexStats{101: {FieldID: 101, BuildID: 501, Files: []string{""}}}
+		require.False(t, CanInlineV3Segment(seg))
+	})
 }

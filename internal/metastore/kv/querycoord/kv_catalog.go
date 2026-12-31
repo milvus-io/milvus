@@ -20,7 +20,6 @@ const (
 	PartitionLoadInfoPrefix  = "querycoord-partition-loadinfo"
 	ReplicaPrefix            = "querycoord-replica"
 	ReplicaMetaPrefixV1      = "queryCoord-ReplicaMeta"
-	ResourceGroupPrefix      = "queryCoord-ResourceGroup"
 
 	MetaOpsBatchSize = 128
 )
@@ -102,26 +101,6 @@ func (s Catalog) SaveReplica(ctx context.Context, replicas ...*querypb.Replica) 
 		kvs[key] = string(value)
 	}
 	return s.cli.MultiSave(ctx, kvs)
-}
-
-func (s Catalog) SaveResourceGroup(ctx context.Context, rgs ...*querypb.ResourceGroup) error {
-	ret := make(map[string]string)
-	for _, rg := range rgs {
-		key := encodeResourceGroupKey(rg.GetName())
-		value, err := proto.Marshal(rg)
-		if err != nil {
-			return err
-		}
-
-		ret[key] = string(value)
-	}
-
-	return s.cli.MultiSave(ctx, ret)
-}
-
-func (s Catalog) RemoveResourceGroup(ctx context.Context, rgName string) error {
-	key := encodeResourceGroupKey(rgName)
-	return s.cli.Remove(ctx, key)
 }
 
 func (s Catalog) GetCollections(ctx context.Context) ([]*querypb.CollectionLoadInfo, error) {
@@ -227,25 +206,6 @@ func (s Catalog) getReplicasFromV1(ctx context.Context) ([]*querypb.Replica, err
 	return ret, nil
 }
 
-func (s Catalog) GetResourceGroups(ctx context.Context) ([]*querypb.ResourceGroup, error) {
-	_, rgs, err := s.cli.LoadWithPrefix(ctx, ResourceGroupPrefix+"/")
-	if err != nil {
-		return nil, err
-	}
-
-	ret := make([]*querypb.ResourceGroup, 0, len(rgs))
-	for _, value := range rgs {
-		rg := &querypb.ResourceGroup{}
-		err := proto.Unmarshal([]byte(value), rg)
-		if err != nil {
-			return nil, err
-		}
-
-		ret = append(ret, rg)
-	}
-	return ret, nil
-}
-
 func (s Catalog) ReleaseCollection(ctx context.Context, collection int64) error {
 	// remove collection and obtained partitions
 	collectionKey := EncodeCollectionLoadInfoKey(collection)
@@ -324,8 +284,4 @@ func encodeReplicaKey(collection, replica int64) string {
 
 func encodeCollectionReplicaPrefix(collection int64) string {
 	return fmt.Sprintf("%s/%d/", ReplicaPrefix, collection)
-}
-
-func encodeResourceGroupKey(rgName string) string {
-	return fmt.Sprintf("%s/%s", ResourceGroupPrefix, rgName)
 }

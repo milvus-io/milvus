@@ -1,3 +1,17 @@
+// Copyright 2026 LF AI & Data foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package balancer_test
 
 import (
@@ -21,7 +35,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/manager"
 	coretypes "github.com/milvus-io/milvus/internal/types"
-	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
@@ -156,13 +169,12 @@ func (s *registeredSession) GetRegisteredRevision() int64 { return 1 }
 
 func TestBalanceReplicatedWALSessions(t *testing.T) {
 	mockey.PatchConvey("balance uses Sync inventories even when advertisements disagree", t, func() {
-		setupBalancerConfigSource(t)
+		client := setupBalancerConfigSource(t)
 		cfg := &paramtable.Get().StreamingCfg
 		old := cfg.PrimaryResourceGroup.SwapTempValue("primary")
 		defer cfg.PrimaryResourceGroup.SwapTempValue(old)
 		channel.ResetStaticPChannelStatsManager()
 		channel.RecoverPChannelStatsManager(nil)
-		client, _ := kvfactory.GetEtcdAndPath()
 		meta := etcdkv.NewEtcdKV(client, path.Join("test-wal-balancer", fmt.Sprint(time.Now().UnixNano())))
 		defer func() { require.NoError(t, meta.RemoveWithPrefix(context.Background(), catalogkv.MetaPrefix)) }()
 		stopCChannel := cchannel.Register(t.Context(), meta)

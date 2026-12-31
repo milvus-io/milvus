@@ -3322,16 +3322,16 @@ func TestParseJsonSparseFloatRowBytes(t *testing.T) {
 		assert.Error(t, err)
 	})
 
-	t.Run("invalid row 5", func(t *testing.T) {
-		row := []byte(`{"indices":[-3],"values":[0.2]`)
+	t.Run("negative index before uint32 conversion", func(t *testing.T) {
+		row := []byte(`{"indices":[-3],"values":[0.2]}`)
 		_, err := CreateSparseFloatRowFromJSON(row)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "negative index")
 	})
 
-	t.Run("invalid row 6", func(t *testing.T) {
-		row := []byte(`{"indices":[3],"values":[-0.2]`)
+	t.Run("negative weight before float32 conversion", func(t *testing.T) {
+		row := []byte(`{"indices":[3],"values":[-1e-50]}`)
 		_, err := CreateSparseFloatRowFromJSON(row)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "invalid value")
 	})
 
 	t.Run("invalid row 7", func(t *testing.T) {

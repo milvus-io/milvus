@@ -27,12 +27,12 @@ import "C"
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/util/analyzer/dictconfig"
 	"github.com/milvus-io/milvus/internal/util/analyzer/interfaces"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/pkg/v3/config"
@@ -76,28 +76,34 @@ func InitOptions() error {
 	return nil
 }
 
-func BuildRuntimeOptions() map[string]any {
+func BuildRuntimeOptions() (map[string]any, error) {
 	cfg := paramtable.Get()
+	versions, err := dictconfig.Parse(cfg.FunctionCfg.DictionaryVersions.GetValue())
+	if err != nil {
+		return nil, err
+	}
+	archives := make(map[string]dictconfig.Metadata, len(versions))
+	for _, version := range versions {
+		archives[version.Filename] = version.Metadata
+	}
 	return map[string]any{
-		LinderaDictURLKey:  buildLinderaDownloadURLs(cfg.FunctionCfg.LinderaDownloadUrls.GetValue()),
-		DefaultDictPathKey: cfg.FunctionCfg.LocalResourcePath.GetValue(),
-		"tls_allowed_path": cfg.TLSAllowedPath.GetValue(),
-		"max_dict_size":    cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
-		"on_error":         cfg.FunctionCfg.AnalyzerOnError.GetValue(),
-		ResourcePathKey:    pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
-	}
-}
-
-func buildLinderaDownloadURLs(values map[string]string) map[string][]string {
-	urls := make(map[string][]string, len(values))
-	for kind, value := range values {
-		urls[strings.TrimPrefix(kind, ".")] = paramtable.ParseAsStings(value)
-	}
-	return urls
+		"enable_dictionary_download": cfg.FunctionCfg.EnableDictionaryDownload.GetAsBool(),
+		"dictionary_versions":        archives,
+		LinderaDictURLKey:            dictconfig.LinderaDownloadURLs(cfg),
+		DefaultDictPathKey:           cfg.FunctionCfg.LocalResourcePath.GetValue(),
+		"tls_allowed_path":           cfg.TLSAllowedPath.GetValue(),
+		"max_dict_size":              cfg.FunctionCfg.AnalyzerMaxDictSize.GetAsUint64(),
+		"on_error":                   cfg.FunctionCfg.AnalyzerOnError.GetValue(),
+		ResourcePathKey:              pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()),
+	}, nil
 }
 
 func updateParams() error {
-	bytes, err := json.Marshal(BuildRuntimeOptions())
+	options, err := BuildRuntimeOptions()
+	if err != nil {
+		return err
+	}
+	bytes, err := json.Marshal(options)
 	if err != nil {
 		return err
 	}

@@ -18,6 +18,7 @@ import (
 )
 
 var (
+	_ viewquery.SegmentHandleProvider = (*roWALAdaptorImpl)(nil)
 	_ snview.QueryViewHandlerProvider = (*walAdaptorImpl)(nil)
 	_ viewquery.SegmentHandleProvider = (*walAdaptorImpl)(nil)
 )
@@ -43,21 +44,48 @@ func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.S
 }
 
 func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
-	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
+	if w.readSide != nil {
+		r := w.readSide
+		return r.withReadLifetime(ctx, r.availableCtx, func(scopeCtx context.Context) (*viewquery.OpenedReadScope, error) {
+			return r.openViewScope(scopeCtx, r.readViews, scope)
+		})
 	}
 	h, err := w.queryViewTaskHandler(scope.ShardID)
 	if err != nil {
-		w.lifetime.Done()
 		return nil, err
 	}
 	available := w.availableCtx
 	if w.writerCtx != nil {
 		available = w.writerCtx
 	}
-	opened, err := whileWALAvailable(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
+	return w.withReadLifetime(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
 		return h.OpenScope(ctx, scope)
 	})
+}
+
+func (w *roWALAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	return roQuery{w}.openScope(ctx, scope)
+}
+
+func (w *roWALAdaptorImpl) openViewScope(ctx context.Context, h *snview.SNQueryViewHandler, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
+	if err := w.validateViewScope(h, scope); err != nil {
+		return nil, err
+	}
+	return h.OpenScope(ctx, scope)
+}
+
+func (w *roWALAdaptorImpl) validateViewScope(h *snview.SNQueryViewHandler, scope viewquery.ReadScope) error {
+	if h == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
+		return viewerror.NewViewNotFound("query view shard %s is unavailable", scope.ShardID.String())
+	}
+	return nil
+}
+
+func (w *roWALAdaptorImpl) withReadLifetime(ctx, available context.Context, open func(context.Context) (*viewquery.OpenedReadScope, error)) (*viewquery.OpenedReadScope, error) {
+	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
+	}
+	opened, err := whileWALAvailable(ctx, available, open)
 	if err != nil {
 		w.lifetime.Done()
 		return nil, err

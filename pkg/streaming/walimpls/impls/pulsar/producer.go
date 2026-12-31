@@ -42,6 +42,8 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 		accessModeValue = paramtable.PulsarProducerAccessModeExclusive
 	}
 
+	compressionType, compressionLevel, compression := producerCompressionFromConfig(ctx, config, logger)
+
 	client, err := newClient()
 	if err != nil {
 		return nil, merr.Wrap(err, "create pulsar client for producer")
@@ -55,6 +57,8 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 		// Exclusive rejects the creation while another producer is connected.
 		// ExclusiveWithFencing lets the SDK preempt that producer on a supported direct broker.
 		ProducerAccessMode: accessMode,
+		CompressionType:    compressionType,
+		CompressionLevel:   compressionLevel,
 	})
 	if err != nil {
 		client.Close()
@@ -67,8 +71,35 @@ func newWALProducer(ctx context.Context, newClient clientFactory, topic string, 
 		client.Close()
 		return nil, merr.Wrap(err, "create pulsar producer")
 	}
-	logger.Info(ctx, "pulsar create producer done", mlog.String("producerAccessMode", accessModeValue))
+	logger.Info(ctx, "pulsar create producer done",
+		mlog.String("producerAccessMode", accessModeValue),
+		mlog.String("producerCompression", compression))
 	return &walProducer{client: client, producer: producer}, nil
+}
+
+// producerCompressionFromConfig returns the SDK options and the effective setting for logging.
+// Only ZSTD uses a level. The CGO client maps pulsar.Default to ZSTD level 5.
+func producerCompressionFromConfig(ctx context.Context, config *paramtable.PulsarConfig, logger *mlog.Logger) (pulsar.CompressionType, pulsar.CompressionLevel, string) {
+	switch codec := config.ProducerCompressionType.GetValue(); codec {
+	case "none":
+		return pulsar.NoCompression, pulsar.Default, codec
+	case "lz4":
+		return pulsar.LZ4, pulsar.Default, codec
+	case "zstd":
+	default:
+		logger.Warn(ctx, "unknown pulsar producer compression type, using zstd", mlog.String("producerCompressionType", codec))
+	}
+
+	switch level := config.ProducerCompressionLevel.GetValue(); level {
+	case "faster":
+		return pulsar.ZSTD, pulsar.Faster, "zstd/faster"
+	case "better":
+		return pulsar.ZSTD, pulsar.Better, "zstd/better"
+	case "default":
+	default:
+		logger.Warn(ctx, "unknown pulsar producer compression level, using default", mlog.String("producerCompressionLevel", level))
+	}
+	return pulsar.ZSTD, pulsar.Default, "zstd/default"
 }
 
 // Send sends msg, and marks the error walimpls.ErrFenced if the producer can never write again.

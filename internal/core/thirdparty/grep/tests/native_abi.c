@@ -7,8 +7,8 @@
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(MgGrepError) == 512, "error layout");
 _Static_assert(sizeof(MgGrepBytes) == 16 && offsetof(MgGrepBytes, len) == 8, "bytes layout");
-_Static_assert(sizeof(MgGrepMatchOptions) == 48 && offsetof(MgGrepMatchOptions, boundary) == 8 && offsetof(MgGrepMatchOptions, has_max_count) == 12 && offsetof(MgGrepMatchOptions, max_count) == 16 && offsetof(MgGrepMatchOptions, before_context) == 24 && offsetof(MgGrepMatchOptions, after_context) == 32 && offsetof(MgGrepMatchOptions, result_mode) == 40, "options layout");
-_Static_assert(sizeof(MgGrepSpecView) == 64 && offsetof(MgGrepSpecView, options) == 16, "spec layout");
+_Static_assert(sizeof(MgGrepMatchOptions) == 56 && offsetof(MgGrepMatchOptions, boundary) == 8 && offsetof(MgGrepMatchOptions, has_max_count) == 12 && offsetof(MgGrepMatchOptions, max_count) == 16 && offsetof(MgGrepMatchOptions, before_context) == 24 && offsetof(MgGrepMatchOptions, after_context) == 32 && offsetof(MgGrepMatchOptions, result_mode) == 40 && offsetof(MgGrepMatchOptions, only_matching) == 44 && offsetof(MgGrepMatchOptions, max_columns) == 48, "options layout");
+_Static_assert(sizeof(MgGrepSpecView) == 72 && offsetof(MgGrepSpecView, options) == 16, "spec layout");
 _Static_assert(sizeof(MgGrepCompileLimits) == 16 && offsetof(MgGrepCompileLimits, max_regex_bytes) == 0 && offsetof(MgGrepCompileLimits, max_dfa_cache_bytes) == 8, "compile limits layout");
 _Static_assert(sizeof(MgGrepSpan) == 16 && offsetof(MgGrepSpan, end) == 8, "span layout");
 _Static_assert(sizeof(MgGrepLine) == 56 && offsetof(MgGrepLine, spans) == 16 && offsetof(MgGrepLine, span_count) == 24 && offsetof(MgGrepLine, line_number) == 32 && offsetof(MgGrepLine, line_start_offset) == 40 && offsetof(MgGrepLine, is_match) == 48, "line layout");
@@ -66,6 +66,8 @@ int main(void) {
         MgGrepBytes pattern = bytes("error");
         MgGrepSpecView summary_spec = {&pattern, 1, {0}};
         summary_spec.options.result_mode = mode;
+        summary_spec.options.only_matching = 1;
+        summary_spec.options.max_columns = 1;
         summary_spec.options.before_context = 100;
         summary_spec.options.after_context = 100;
         assert(mg_grep_compile(&summary_spec, &cl, &plan, &error) == MG_GREP_OK);
@@ -75,7 +77,7 @@ int main(void) {
         view = mg_grep_result_view(result);
         assert(view->texts[0].matched);
         assert(view->texts[0].line_count == 0 && view->texts[0].lines == NULL);
-        assert(view->texts[0].count == (mode == MG_GREP_RESULT_COUNT ? 2 : 1));
+        assert(view->texts[0].count == (mode == MG_GREP_RESULT_COUNT ? 3 : 1));
         assert(view->texts[0].complete == (mode == MG_GREP_RESULT_COUNT));
         mg_grep_result_free(result);
         mg_grep_session_free(session);
@@ -129,6 +131,19 @@ int main(void) {
     assert(view->texts[1].line_count == 1 && view->texts[1].lines[0].line_number == 2);
     mg_grep_result_free(result);
     mg_grep_session_free(session);
+    spec.options.only_matching = 1;
+    spec.options.max_columns = 4;
+    assert(mg_grep_compile(&spec, &cl, &plan, &error) == MG_GREP_OK);
+    assert(mg_grep_session_create(plan, &session, &error) == MG_GREP_OK);
+    mg_grep_plan_free(plan);
+    assert(mg_grep_execute_batch(session, capped, 2, el, &result, &error) == MG_GREP_OK);
+    view = mg_grep_result_view(result);
+    assert(view->texts[0].matched && view->texts[0].line_count == 2);
+    line = &view->texts[0].lines[1];
+    assert(line->is_match && line->line_number == 1 && line->line_start_offset == 6);
+    assert(line->content.len == 0 && !line->content.data && !line->span_count && !line->spans);
+    mg_grep_result_free(result);
+    mg_grep_session_free(session);
     spec.options.max_count = 0;
     assert(mg_grep_compile(&spec, &cl, &plan, &error) == MG_GREP_OK);
     assert(mg_grep_session_create(plan, &session, &error) == MG_GREP_OK);
@@ -138,6 +153,10 @@ int main(void) {
     assert(view->texts[0].line_count == 0 && view->texts[1].line_count == 0);
     mg_grep_result_free(result);
     mg_grep_session_free(session);
+    spec.options.only_matching = 2;
+    assert(mg_grep_compile(&spec, &cl, &plan, &error) == MG_GREP_INVALID_ARGUMENT && plan == NULL);
+    spec.options.only_matching = 0;
+    spec.options.max_columns = 0;
     spec.options.has_max_count = 2;
     assert(mg_grep_compile(&spec, &cl, &plan, &error) == MG_GREP_INVALID_ARGUMENT && plan == NULL);
     spec.options.has_max_count = 0;

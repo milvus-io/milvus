@@ -113,12 +113,16 @@ func (e *XGBoostExpr) OutputDataTypes() []arrow.DataType {
 	return []arrow.DataType{arrow.PrimitiveTypes.Float32}
 }
 
-func (e *XGBoostExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) ([]*arrow.Chunked, error) {
+func (e *XGBoostExpr) Execute(ctx *types.FuncContext, inputs []types.ExprInput) ([]*arrow.Chunked, error) {
 	if e.cache == nil {
 		return nil, merr.WrapErrServiceInternalMsg("xgboost: model cache is nil")
 	}
 	if len(inputs) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("xgboost: expected at least one input column")
+	}
+	cols, err := types.RequireColumns("xgboost", inputs)
+	if err != nil {
+		return nil, err
 	}
 	lease, err := e.cache.acquire(ctx.Context(), e.modelResource)
 	if err != nil {
@@ -130,13 +134,13 @@ func (e *XGBoostExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunked) (
 	if model == nil {
 		return nil, merr.WrapErrServiceInternalMsg("xgboost: model handle is nil")
 	}
-	if model.numFeatures > 0 && len(inputs) != model.numFeatures {
-		return nil, merr.WrapErrParameterInvalidMsg("xgboost: expected %d feature columns, got %d", model.numFeatures, len(inputs))
+	if model.numFeatures > 0 && len(cols) != model.numFeatures {
+		return nil, merr.WrapErrParameterInvalidMsg("xgboost: expected %d feature columns, got %d", model.numFeatures, len(cols))
 	}
-	if err := validateXGBoostInputChunks(inputs); err != nil {
+	if err := validateXGBoostInputChunks(cols); err != nil {
 		return nil, err
 	}
-	output, err := predictXGBoostArrowChunks(model, inputs, e.output == xgboostOutputDefault, ctx.Pool())
+	output, err := predictXGBoostArrowChunks(model, cols, e.output == xgboostOutputDefault, ctx.Pool())
 	if err != nil {
 		return nil, err
 	}

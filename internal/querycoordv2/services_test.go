@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
@@ -229,7 +230,7 @@ func (suite *ServiceSuite) SetupTest() {
 			},
 		})
 	}
-	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, suite.metaStore)
+	suite.meta = meta.NewMeta(generic.NewCatalog(suite.kv, ""), suite.nodeMgr, suite.metaStore)
 	suite.broker = meta.NewMockBroker(suite.T())
 	suite.cluster = session.NewMockCluster(suite.T())
 	for _, node := range suite.nodes {

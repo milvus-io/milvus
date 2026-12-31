@@ -13,13 +13,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
+type leasePurpose int
+
+const (
+	snapshotLease leasePurpose = iota
+	executionLease
+)
+
 func (h *SNQueryViewHandler) AcquireUpView(ctx context.Context, shardID qviews.ShardID, version qviews.QueryViewVersion) (*QueryViewLease, error) {
-	return h.acquireUpView(ctx, shardID, version, true)
+	return h.acquireView(ctx, time.Time{}, shardID, version, snapshotLease)
 }
 
-// Query execution only needs a reference and metadata; planning also needs an
-// owned topology snapshot. Both acquisitions use the same serving lease rules.
-func (h *SNQueryViewHandler) acquireUpView(ctx context.Context, shardID qviews.ShardID, version qviews.QueryViewVersion, withTopology bool) (*QueryViewLease, error) {
+// A Phase 2 scope binds a known version and needs only the prepared metadata.
+// Public snapshot acquisition still requires a published Up topology.
+func (h *SNQueryViewHandler) acquireView(ctx context.Context, waitDeadline time.Time, shardID qviews.ShardID, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -35,7 +42,7 @@ func (h *SNQueryViewHandler) acquireUpView(ctx context.Context, shardID qviews.S
 	if shard == nil {
 		return nil, viewerror.NewViewNotFound("query view %s is not found", shardID.String())
 	}
-	return shard.acquireUpView(ctx, version, withTopology)
+	return shard.acquireView(ctx, waitDeadline, version, purpose)
 }
 
 // StopQueryAcquisition wakes recovery waiters without releasing resources used
@@ -59,7 +66,7 @@ func (h *SNQueryViewHandler) StopQueryAcquisition() {
 	}
 }
 
-func (s *snShardView) acquireUpView(ctx context.Context, version qviews.QueryViewVersion, withTopology bool) (*QueryViewLease, error) {
+func (s *snShardView) acquireView(ctx context.Context, waitDeadline time.Time, version qviews.QueryViewVersion, purpose leasePurpose) (*QueryViewLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -78,30 +85,59 @@ func (s *snShardView) acquireUpView(ctx context.Context, version qviews.QueryVie
 		if entry.sm.IsRecovering() {
 			changed := s.recoveryChangedLocked()
 			s.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-changed:
+			if err := waitForRecovery(ctx, waitDeadline, changed); err != nil {
+				return nil, err
 			}
 			continue
 		}
-		if entry.servingView == nil {
+		ready := purpose == executionLease && entry.sm.State() == qviews.QueryViewStateReady
+		if entry.leaseDisabled || (!ready && entry.servingView == nil) {
 			s.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
 		}
-		lease := s.newQueryViewLeaseLocked(version, entry, withTopology)
+		lease := s.newQueryViewLeaseLocked(version, entry, purpose)
 		s.mu.Unlock()
 		return lease, nil
 	}
 }
 
+func waitForRecovery(ctx context.Context, deadline time.Time, changed <-chan struct{}) error {
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timeout:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.DeadlineExceeded
+	case <-changed:
+		return nil
+	}
+}
+
 // Caller holds the shard mutex.
-func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, withTopology bool) *QueryViewLease {
+func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, purpose leasePurpose) *QueryViewLease {
 	entry.queryRefs++
-	s.renewServingLeaseLocked(entry)
-	meta := proto.CloneOf(entry.servingView.Meta)
+	var meta *viewpb.QueryViewMeta
+	if entry.servingView != nil {
+		s.renewServingLeaseLocked(entry)
+		meta = proto.CloneOf(entry.servingView.Meta)
+	} else {
+		// Ready scopes hold only a call reference. Meta already returns a clone.
+		meta = entry.sm.Meta()
+	}
 	var view *viewpb.QueryViewOfShard
-	if withTopology {
+	if purpose == snapshotLease {
 		view = proto.CloneOf(entry.servingView)
 	}
 	var once sync.Once

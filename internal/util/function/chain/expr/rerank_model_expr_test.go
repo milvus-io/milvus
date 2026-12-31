@@ -273,7 +273,7 @@ func (s *RerankModelExprTestSuite) TestExecute_SingleChunk() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -317,7 +317,7 @@ func (s *RerankModelExprTestSuite) TestExecute_MultipleChunks() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -349,7 +349,7 @@ func (s *RerankModelExprTestSuite) TestExecute_EmptyChunk() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -383,7 +383,7 @@ func (s *RerankModelExprTestSuite) TestExecute_WithNulls() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -411,7 +411,7 @@ func (s *RerankModelExprTestSuite) TestExecute_WrongInputCount() {
 	ctx := types.NewFuncContext(s.pool)
 
 	// 0 inputs
-	_, err = expr.Execute(ctx, []*arrow.Chunked{})
+	_, err = expr.Execute(ctx, types.ColumnInputs())
 	s.Error(err)
 	s.Contains(err.Error(), "expected 1 input column")
 
@@ -421,7 +421,7 @@ func (s *RerankModelExprTestSuite) TestExecute_WrongInputCount() {
 	textCol2 := s.createStringChunked([]string{"b"})
 	defer textCol2.Release()
 
-	_, err = expr.Execute(ctx, []*arrow.Chunked{textCol1, textCol2})
+	_, err = expr.Execute(ctx, types.ColumnInputs(textCol1, textCol2))
 	s.Error(err)
 	s.Contains(err.Error(), "expected 1 input column")
 }
@@ -439,7 +439,7 @@ func (s *RerankModelExprTestSuite) TestExecute_QueryCountMismatch() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{textCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Error(err)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
 	s.Contains(err.Error(), "queries count")
@@ -460,7 +460,7 @@ func (s *RerankModelExprTestSuite) TestExecute_ProviderError() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{textCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Error(err)
 	s.Contains(err.Error(), "rerank service unavailable")
 }
@@ -494,7 +494,7 @@ func (s *RerankModelExprTestSuite) TestExecute_ProviderErrorOnSecondChunk() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{textCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Error(err)
 	s.Contains(err.Error(), "second chunk failed")
 	// CheckedAllocator in TearDownTest ensures no memory leaks
@@ -516,7 +516,7 @@ func (s *RerankModelExprTestSuite) TestExecute_WrongScoreCount() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{textCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Error(err)
 	s.Contains(err.Error(), "returned 1 scores for 3 docs")
 }
@@ -548,7 +548,7 @@ func (s *RerankModelExprTestSuite) TestBatching_MaxBatch2With5Docs() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -588,7 +588,7 @@ func (s *RerankModelExprTestSuite) TestBatching_ZeroMaxBatch() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+	outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Require().NoError(err)
 	s.Len(outputs, 1)
 	defer outputs[0].Release()
@@ -621,7 +621,7 @@ func (s *RerankModelExprTestSuite) TestBatching_ErrorMidway() {
 	defer textCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{textCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(textCol))
 	s.Error(err)
 	s.Contains(err.Error(), "batch 2 failed")
 	// CheckedAllocator ensures no leaks
@@ -650,7 +650,7 @@ func (s *RerankModelExprTestSuite) TestMemoryLeak_RepeatedExecution() {
 		textCol := s.createStringChunked([]string{"doc1", "doc2", "doc3"})
 
 		ctx := types.NewFuncContext(s.pool)
-		outputs, err := expr.Execute(ctx, []*arrow.Chunked{textCol})
+		outputs, err := expr.Execute(ctx, types.ColumnInputs(textCol))
 		s.Require().NoError(err)
 
 		outputs[0].Release()
@@ -677,7 +677,7 @@ func (s *RerankModelExprTestSuite) TestMemoryLeak_OnError() {
 		)
 
 		ctx := types.NewFuncContext(s.pool)
-		_, err = expr.Execute(ctx, []*arrow.Chunked{textCol})
+		_, err = expr.Execute(ctx, types.ColumnInputs(textCol))
 		s.Error(err)
 
 		textCol.Release()
@@ -705,7 +705,7 @@ func (s *RerankModelExprTestSuite) TestExecute_NonStringInput() {
 	defer intCol.Release()
 
 	ctx := types.NewFuncContext(s.pool)
-	_, err = expr.Execute(ctx, []*arrow.Chunked{intCol})
+	_, err = expr.Execute(ctx, types.ColumnInputs(intCol))
 	s.Error(err)
 	s.Contains(err.Error(), "must be String/VarChar")
 }

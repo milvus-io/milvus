@@ -328,7 +328,7 @@ func TestPrepareQueryNodeFunctionChainsFromPlan(t *testing.T) {
 
 	t.Run("l0 and l1 inputs are planned separately", func(t *testing.T) {
 		plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{
-			executiontest.L0FunctionChain(mapOpForTest(types.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("ts"))),
+			executiontest.L0FunctionChain(mapOpForTest(types.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("ts"), intLiteralArgForTest(1))),
 			executiontest.L1FunctionChain(executiontest.MapOpWithParams(types.ScoreFieldName, chainexpr.NumCombineFuncName, map[string]*schemapb.FunctionParamValue{types.NumCombineParamMode: executiontest.StringParam(types.NumCombineModeSum)}, executiontest.ColumnArg("ts"), executiontest.ColumnArg("tag"))),
 		}}
 
@@ -472,7 +472,7 @@ func TestPrepareQueryNodeFunctionChainsFromPlan(t *testing.T) {
 					types.ScoreFieldName,
 					chainexpr.NumCombineFuncName,
 					map[string]*schemapb.FunctionParamValue{types.NumCombineParamMode: executiontest.StringParam(types.NumCombineModeSum)},
-					executiontest.ColumnArg("ts"),
+					executiontest.ColumnArg("ts"), intLiteralArgForTest(0),
 				),
 			),
 		}}
@@ -552,7 +552,7 @@ func TestPrepareQueryNodeFunctionChainsFromPlan(t *testing.T) {
 
 	t.Run("l0 collection fields are writable", func(t *testing.T) {
 		plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{
-			executiontest.L0FunctionChain(mapOpForTest("ts", chainexpr.NumCombineFuncName, executiontest.ColumnArg(types.ScoreFieldName))),
+			executiontest.L0FunctionChain(mapOpForTest("ts", chainexpr.NumCombineFuncName, executiontest.ColumnArg(types.ScoreFieldName), intLiteralArgForTest(1))),
 		}}
 
 		prepared, err := prepareQueryNodeFunctionChainsFromPlan(plan, schema)
@@ -564,8 +564,8 @@ func TestPrepareQueryNodeFunctionChainsFromPlan(t *testing.T) {
 	t.Run("l0 temporary outputs are writable", func(t *testing.T) {
 		plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{
 			executiontest.L0FunctionChain(
-				mapOpForTest("temporary_score", chainexpr.NumCombineFuncName, executiontest.ColumnArg("ts")),
-				mapOpForTest(types.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("temporary_score")),
+				mapOpForTest("temporary_score", chainexpr.NumCombineFuncName, executiontest.ColumnArg("ts"), intLiteralArgForTest(1)),
+				mapOpForTest(types.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("temporary_score"), intLiteralArgForTest(1)),
 			),
 		}}
 
@@ -628,6 +628,12 @@ func TestPrepareQueryNodeMapFunctionStageAndErrors(t *testing.T) {
 	}
 }
 
+func intLiteralArgForTest(value int64) *schemapb.FunctionChainExprArg {
+	return &schemapb.FunctionChainExprArg{Arg: &schemapb.FunctionChainExprArg_Literal{
+		Literal: &schemapb.FunctionParamValue{Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: value}},
+	}}
+}
+
 func mapOpForTest(output string, exprName string, args ...*schemapb.FunctionChainExprArg) *schemapb.FunctionChainOp {
 	return executiontest.MapOpWithParams(output, exprName, map[string]*schemapb.FunctionParamValue{}, args...)
 }
@@ -675,7 +681,7 @@ func TestPrepareQueryNodeFunctionChainsScalarKeywordNames(t *testing.T) {
 					Ops: []*schemapb.FunctionChainOp{
 						executiontest.MapOpWithParams(types.ScoreFieldName, chainexpr.NumCombineFuncName,
 							map[string]*schemapb.FunctionParamValue{types.NumCombineParamMode: executiontest.StringParam(types.NumCombineModeSum)},
-							executiontest.ColumnArg(name)),
+							executiontest.ColumnArg(name), intLiteralArgForTest(0)),
 					},
 				}}}
 				prepared, err := prepareQueryNodeFunctionChainsFromPlan(plan, schema)
@@ -862,8 +868,8 @@ func TestQueryNodePreparationFollowsAllStructuralChecks(t *testing.T) {
 		},
 	})
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
-	first := mapOpForTest(types.ScoreFieldName, name, executiontest.ColumnArg(types.ScoreFieldName))
-	second := mapOpForTest(types.ScoreFieldName, name, executiontest.ColumnArg(types.ScoreFieldName))
+	first := mapOpForTest(types.ScoreFieldName, name, executiontest.ColumnArg(types.ScoreFieldName), intLiteralArgForTest(0))
+	second := mapOpForTest(types.ScoreFieldName, name, executiontest.ColumnArg(types.ScoreFieldName), intLiteralArgForTest(0))
 	second.Outputs = nil
 	plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{executiontest.L0FunctionChain(first), executiontest.L1FunctionChain(second)}}
 	_, err := prepareQueryNodeFunctionChainsFromPlan(plan, schema)
@@ -949,7 +955,7 @@ func TestFunctionChainInputFieldVisibility(t *testing.T) {
 			}
 			// Explicit paths still read the dynamic field, never the storage column.
 			input := withInputDataTypesForTest(mapOpForTest(types.ScoreFieldName, chainexpr.NumCombineFuncName,
-				executiontest.ColumnArg(`$meta["`+name+`"]`)), schemapb.DataType_Int64)
+				executiontest.ColumnArg(`$meta["`+name+`"]`), intLiteralArgForTest(1)), schemapb.DataType_Int64)
 			plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{
 				executiontest.L0FunctionChain(input), executiontest.L1FunctionChain(input),
 			}}

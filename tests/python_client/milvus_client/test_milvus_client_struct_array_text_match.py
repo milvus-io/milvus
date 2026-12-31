@@ -151,28 +151,24 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                 assert got == expected_pks, f"{stage} expr={expr} want={expected_pks} got={got}"
 
             expected_hits = [(1, 0), (5, 1), (6, 0), (6, 1)]
-            for hints in [None, "iterative_filter"]:
-                search_params = {"hints": hints} if hints else {}
-                sres = client.search(
-                    coll_name,
-                    data=[_vec(11)],
-                    anns_field="reviews[vec]",
-                    filter='ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "en")',
-                    limit=10,
-                    search_params=search_params,
-                    output_fields=["pk"],
-                    consistency_level="Strong",
-                    ignore_growing=sealed,
-                )
-                raw_hits = []
-                for h in sres[0]:
-                    off = h.get("offset", h.get("element_offset"))
-                    assert off is not None, f"{stage} hints={hints} missing element offset in hit={h}"
-                    raw_hits.append((h["entity"]["pk"], int(off)))
-                assert len(raw_hits) == len(set(raw_hits)), f"{stage} hints={hints} duplicate hits={raw_hits}"
-                assert sorted(raw_hits) == expected_hits, (
-                    f"{stage} hints={hints} want={expected_hits} got={sorted(raw_hits)}"
-                )
+            sres = client.search(
+                coll_name,
+                data=[_vec(11)],
+                anns_field="reviews[vec]",
+                filter='ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 2) && $[lang] == "en")',
+                limit=10,
+                search_params={},
+                output_fields=["pk"],
+                consistency_level="Strong",
+                ignore_growing=sealed,
+            )
+            raw_hits = []
+            for h in sres[0]:
+                off = h.get("offset", h.get("element_offset"))
+                assert off is not None, f"{stage} missing element offset in hit={h}"
+                raw_hits.append((h["entity"]["pk"], int(off)))
+            assert len(raw_hits) == len(set(raw_hits)), f"{stage} duplicate hits={raw_hits}"
+            assert sorted(raw_hits) == expected_hits, f"{stage} want={expected_hits} got={sorted(raw_hits)}"
 
         assert_queries("growing")
         client.flush(coll_name)

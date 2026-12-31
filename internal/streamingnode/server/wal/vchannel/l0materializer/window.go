@@ -14,8 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package l0materializer converts the shared WALSummary's Delete records into
-// L0 segments. Summary owns Delete payloads; explicit requests retain WAL handles.
+// Package l0materializer converts the shared WALSummary's mutation records into
+// L0 segments. Summary owns mutation payloads; explicit requests retain WAL handles.
 package l0materializer
 
 import (
@@ -26,8 +26,8 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -39,6 +39,7 @@ import (
 
 // Config wires one VChannel's materialization consumer.
 type Config struct {
+	SchemaAt             func(uint64) *schemapb.CollectionSchema
 	VChannel             string
 	MaterializedTimeTick uint64
 	Reader               walsummary.TransformReader
@@ -55,8 +56,9 @@ type Config struct {
 
 // L0Materializer keeps a constant-sized window (M,W] subject to L1 bound L.
 // Only one bounded batch executes at a time. Only explicit Flush requests
-// retain source handles; Delete payloads remain owned by Summary.
+// retain source handles; mutation payloads remain owned by Summary.
 type L0Materializer struct {
+	schemaAt              func(uint64) *schemapb.CollectionSchema
 	mu                    sync.Mutex
 	materializeMu         sync.Mutex
 	vchannel              string
@@ -66,6 +68,9 @@ type L0Materializer struct {
 	backlogThrough        uint64
 	activeGoal            uint64
 	capacityProbeThrough  uint64
+	capacityCheckedSafe   uint64 // safe prefix already checked below capacity
+	lastMutationTimeTick  uint64 // includes recovered mutations ahead of replay
+	summaryTailChecked    bool
 	materializeUpperBound uint64
 	upperBoundSeq         uint64
 	pressureThrough       uint64
@@ -88,6 +93,7 @@ func New(config Config) *L0Materializer {
 		config.MaterializeMaxBytes = defaultMaterializeMaxBytes
 	}
 	return &L0Materializer{
+		schemaAt: config.SchemaAt,
 		vchannel: config.VChannel, materializedTimeTick: config.MaterializedTimeTick,
 		requestedThrough: config.MaterializedTimeTick, materializeUpperBound: math.MaxUint64,
 		reader: config.Reader, materializer: config.Materializer,
@@ -103,16 +109,21 @@ func (m *L0Materializer) MaterializedTimeTick() uint64 {
 }
 
 // ObserveMessage runs after Summary and Segment observation. Classification
-// records only the outer TimeTick; it neither builds nor copies a DeleteEntry.
+// records only the outer TimeTick; it neither builds nor copies a TransformLogEntry.
 func (m *L0Materializer) ObserveMessage(msg message.ImmutableMessage) {
 	if msg.VChannel() != m.vchannel && msg.VChannel() != "" && !msg.IsPChannelLevel() {
 		return
 	}
-	if messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindNone {
+	kind := messageutil.ClassifyTransformLogMessage(msg)
+	if kind == messageutil.TransformLogKindNone {
 		return
 	}
 	m.mu.Lock()
-	m.requestedThrough = max(m.requestedThrough, msg.TimeTick())
+	tt := msg.TimeTick()
+	m.requestedThrough = max(m.requestedThrough, tt)
+	if kind.IsMutation() {
+		m.lastMutationTimeTick = max(m.lastMutationTimeTick, tt)
+	}
 	task := m.scheduleLocked()
 	m.mu.Unlock()
 	m.submit(task)
@@ -250,11 +261,25 @@ func (m *L0Materializer) scheduleLocked() *materializeTask {
 		target = min(m.backlogThrough, safe)
 		m.activeGoal = target
 	default:
-		if m.reader == nil {
+		if m.reader == nil || safe <= m.capacityCheckedSafe {
+			return nil
+		}
+		// Ordered observation closes the checked prefix. Advancing W or L
+		// without any further mutation cannot increase its logical bytes.
+		if m.summaryTailChecked && m.lastMutationTimeTick <= m.capacityCheckedSafe {
+			m.capacityCheckedSafe = safe
 			return nil
 		}
 		stats := m.reader.TransformStats(m.vchannel, m.materializedTimeTick, safe)
 		if stats.UpperBytes < m.materializeMaxBytes || stats.LastTimeTick <= m.capacityProbeThrough {
+			m.capacityCheckedSafe = safe
+			// Replay can skip pre-checkpoint mutations still blocked by L.
+			// Discover them once before relying on live mutation observation.
+			if !m.summaryTailChecked {
+				tail := m.reader.TransformStats(m.vchannel, safe, math.MaxUint64)
+				m.lastMutationTimeTick = max(m.lastMutationTimeTick, tail.LastTimeTick)
+				m.summaryTailChecked = true
+			}
 			return nil
 		}
 		capacity = true
@@ -345,6 +370,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 			}
 			m.mu.Lock()
 			m.capacityProbeThrough = max(m.capacityProbeThrough, target)
+			m.capacityCheckedSafe = max(m.capacityCheckedSafe, target)
 			m.mu.Unlock()
 			return nil
 		}
@@ -365,7 +391,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 		}
 		if err := m.materializer.Materialize(ctx, MaterializeRequest{
 			VChannel: m.vchannel, TargetTimeTick: batch.CoveredThrough, Entries: batch.Entries,
-			MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes,
+			MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes, SchemaAt: m.schemaAt,
 		}); err != nil {
 			return err
 		}
@@ -378,6 +404,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	m.mu.Lock()
 	m.materializedTimeTick = batch.CoveredThrough
 	m.capacityProbeThrough = 0
+	m.capacityCheckedSafe = m.materializedTimeTick
 	if m.materializedTimeTick >= m.activeGoal {
 		m.activeGoal = 0
 	}
@@ -416,9 +443,5 @@ func (m *L0Materializer) checkCapacity(ctx context.Context, after, target uint64
 	if batch.FastForwardTimeTick > after {
 		return false, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
 	}
-	var size uint64
-	for _, entry := range batch.Entries {
-		size += uint64(proto.Size(entry))
-	}
-	return size >= m.materializeMaxBytes || batch.CoveredThrough < min(target, batch.ReadableThrough), nil
+	return batch.Bytes >= m.materializeMaxBytes || batch.CoveredThrough < min(target, batch.ReadableThrough), nil
 }

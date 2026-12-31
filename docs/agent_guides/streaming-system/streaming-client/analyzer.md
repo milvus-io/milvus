@@ -32,9 +32,13 @@ terms. The position calculation matches the legacy Tantivy implementation,
 including repeated terms and stop-word position gaps. A missing term yields
 `is_match=false, slop=-1`; empty query or empty batch yields an empty result.
 Analyzer construction and resource loading failures return a business
-Status. Sudachi splits long inputs at 32,768 Unicode scalar values or
-49,149 UTF-8 bytes, whichever comes first. It retries an oversized chunk
-with a shorter prefix before applying the tokenizer's error policy.
+Status. Sudachi limits each chunk to 32,768 Unicode scalar values and
+49,149 UTF-8 bytes. Kiwi and Lindera use 65,530 UTF-8 bytes. Only over-limit
+inputs need packing. Keep separators (`。`, `、`, `！`, `？` and Unicode whitespace)
+and group consecutive units up to the limit. Hard-cut only an oversized
+unit at a UTF-8 boundary. Lindera runs its configured sentence split before
+packing. Sudachi retries length errors with a smaller budget. The caller
+sees one token stream with original offsets and no artificial position gaps.
 
 `function.analyzer.on_error` in `milvus.yaml` controls Lindera, Sudachi and
 Kiwi across the process. The default `panic` can abort the process if an
@@ -160,6 +164,13 @@ current meaning of a resource name. The internal `FetchFileResources` RPC return
 a batch of requested `FileResourceInfo` records by IDs or names; it replaces this PR's full-inventory snapshot RPC.
 Metadata is cloned under Coord's metadata lock. Fetching a deleted ID reports a
 system error and cannot silently select a replacement with the same name.
+
+Only BM25 functions support `multi_analyzer_params`. A top-level `VARCHAR` or
+`TEXT` field can declare this parameter even if no BM25 function uses it.
+Even if the value is empty, the same field cannot enable text match or serve
+as a MinHash input, including for character shingles. RootCoord checks these
+rules when creating a collection, adding a field, setting
+`multi_analyzer_params`, or adding a function that reads the field.
 
 When schema DDL recalculates analyzer bindings, RootCoord forwards all effective
 analyzer definitions to StreamingNode.
@@ -344,12 +355,47 @@ is also below `function.analyzer.local_resource_path`. Before upgrading a node
 that used the former default, pin this setting to `/var/lib/milvus/analyzer`
 or provision its `lindera/` directory under the new base, especially on offline nodes.
 
-Sudachi and Kiwi use versioned, operator-provisioned system assets under
-the same root. Install identical assets on every cluster before creating
-a field that uses them. The Kiwi shared library is a deployment setting.
-Neither backend accepts paths from the analyzer JSON. Sudachi accepts a
-registered CSV user dictionary. Kiwi accepts inline terms or a registered
-UTF-8 TXT/TSV dictionary. Both use the existing remote resource reference
+Lindera can also load a registered system dictionary. For example, register
+`lindera:ipadic:2.7.0-20070801` as `ja_ipadic` with `AddFileResource`,
+then set `dict_kind` to `ipadic` and `system_resource` to
+`{"type":"remote","resource_name":"ja_ipadic"}`.
+The node builds the dictionary from the verified archive on a cold cache
+miss. Explicit bindings never fall back to an embedded dictionary or a
+public download. A separate `user_dict` reference still works. See the
+[registration paths for all five dictionaries](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md#lindera-system-dictionaries).
+
+Sudachi and Kiwi use preinstalled system data under the same root unless
+`system_resource` references a registered archive. For managed data, an
+administrator calls `AddFileResource` with `sudachi:20261015` or
+`kiwi:0.26.0`. RootCoord fetches and verifies the pinned archive,
+then registers its Milvus storage path. The operator settings
+`function.analyzer.sudachi.download_urls` and `function.analyzer.kiwi.download_urls`
+select HTTPS mirrors for the shipped versions. Operators can add a compatible
+[version in milvus.yaml](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md#add-a-compatible-dictionary-version).
+Set `function.analyzer.enable_dictionary_download` to `false` to disable
+HTTP(S) downloads during registration and native Lindera initialization.
+Pre-staged archives and reads from Milvus storage remain available.
+Preserve each version's unique filename and digest while its schemas exist.
+An administrator can also register that filename from the FileResource
+source root. RunAnalyzer and BM25 use the existing FileResource bindings
+to load the archive from Milvus storage. Growing text writers rely on the
+node's global mapping. A missing dictionary during live writer initialization
+can panic a StreamingNode. Use preinstalled dictionaries for live text
+matching. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
+
+The native `DictionaryCache` shares each model while any analyzer uses it.
+On lookup, each backend retains the two most recently used idle entries
+and evicts older idle entries. The file lease controls the on-disk directory
+independently.
+For a new dictionary-backed tokenizer, create one static
+`DictionaryCache<Key, Model>` and call `get_or_load(key, build)` after
+resolving the caller's resource IDs. Include the resolved directory and all
+model inputs in the key. Keep per-analyzer filters outside the shared model.
+
+The Kiwi shared library is supplied by the deployment.
+Sudachi and Kiwi do not accept system dictionary paths from analyzer JSON.
+Sudachi accepts a registered CSV user dictionary. Kiwi accepts inline terms
+or a registered UTF-8 TXT/TSV dictionary. Both use the remote resource reference
 with resource_name and file_name. Validation records the resolved ID even
 when reusing compiled vocabulary. WAL replication carries the schema and
 each deployment supplies its own system assets.

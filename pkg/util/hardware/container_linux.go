@@ -42,7 +42,12 @@ func getCgroupV1Stats() (*statsv1.Metrics, error) {
 }
 
 func getCgroupV2Stats() (*statsv2.Metrics, error) {
-	manager, err := cgroup2.Load("/")
+	// In the host cgroup namespace, the container's limits live below the mount root.
+	groupPath, err := cgroup2.NestedGroupPath("")
+	if err != nil {
+		return nil, err
+	}
+	manager, err := cgroup2.Load(groupPath)
 	if err != nil {
 		return nil, err
 	}

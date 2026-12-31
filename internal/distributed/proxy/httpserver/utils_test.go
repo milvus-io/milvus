@@ -32,6 +32,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -4642,8 +4644,10 @@ func TestConvertConsistencyLevel(t *testing.T) {
 	assert.Equal(t, nil, err)
 	assert.Equal(t, consistencyLevel, commonpb.ConsistencyLevel_Strong)
 	assert.Equal(t, false, useDefaultConsistency)
-	_, _, err = convertConsistencyLevel("test")
-	assert.NotNil(t, err)
+	consistencyLevel, useDefaultConsistency, err = convertConsistencyLevel("test")
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Equal(t, commonpb.ConsistencyLevel(-1), consistencyLevel)
+	assert.False(t, useDefaultConsistency)
 }
 
 func TestConvertToExtraParams(t *testing.T) {
@@ -4666,6 +4670,47 @@ func TestConvertToExtraParams(t *testing.T) {
 		}
 		if pair.Key == common.ParamsKey {
 			assert.Equal(t, string("{\"nlist\":128}"), pair.Value)
+		}
+	}
+}
+
+func TestMinHashBandRESTBinding(t *testing.T) {
+	paramtable.Init()
+	field := &schemapb.FieldSchema{
+		DataType:         schemapb.DataType_BinaryVector,
+		IsFunctionOutput: true,
+		TypeParams:       []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "512"}},
+	}
+	for _, band := range []string{"1.0000000000000001", "1"} {
+		body := []byte(fmt.Sprintf(`{"collectionName":"docs","indexParams":[{
+			"fieldName":"signature","indexType":"MINHASH_LSH","metricType":"MHJACCARD",
+			"params":{"mh_lsh_band":%s}
+		}]}`, band))
+		var indexReq IndexParamReq
+		var collectionReq CollectionReq
+		require.NoError(t, binding.JSON.BindBody(body, &indexReq))
+		require.NoError(t, binding.JSON.BindBody(body, &collectionReq))
+
+		for name, indexes := range map[string][]IndexParam{
+			"CreateIndex":      indexReq.IndexParams,
+			"CreateCollection": collectionReq.IndexParams,
+		} {
+			t.Run(name+"/band="+band, func(t *testing.T) {
+				require.Len(t, indexes, 1)
+				extra, err := convertToExtraParams(indexes[0])
+				require.NoError(t, err)
+				params, err := indexparamcheck.ExpandIndexParams(extra)
+				require.NoError(t, err)
+				assert.Equal(t, band, params["mh_lsh_band"])
+
+				err = indexparamcheck.ValidateFieldIndexParams(field, params)
+				if band == "1" {
+					assert.NoError(t, err)
+					return
+				}
+				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+				assert.ErrorContains(t, err, "mh_lsh_band must be a positive integer")
+			})
 		}
 	}
 }

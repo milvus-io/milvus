@@ -89,6 +89,19 @@ func (s *GenericBaseSuite) TestIndexAccess() {
 	})
 }
 
+func (s *GenericBaseSuite) TestCompactNullableRowBounds() {
+	col, err := NewNullableColumnInt64("n", []int64{42}, []bool{false, true})
+	s.Require().NoError(err)
+
+	value, err := col.Get(1)
+	s.Require().NoError(err)
+	s.Equal(int64(42), value)
+	for _, idx := range []int{2, 3} {
+		_, err := col.Get(idx)
+		s.EqualError(err, fmt.Sprintf("index %d out of range[0, 2)", idx))
+	}
+}
+
 func (s *GenericBaseSuite) TestIndexAccess_Nullable() {
 	name := fmt.Sprintf("test_%d", rand.Intn(10))
 
@@ -106,6 +119,16 @@ func (s *GenericBaseSuite) TestIndexAccess_Nullable() {
 
 		err := gb.ValidateNullable()
 		s.NoError(err)
+
+		for _, idx := range []int{-1, gb.Len()} {
+			_, err := gb.Get(idx)
+			s.Error(err)
+			_, err = gb.GetAsInt64(idx)
+			s.Error(err)
+			_, err = gb.Value(idx)
+			s.Error(err)
+			s.Panics(func() { gb.MustValue(idx) })
+		}
 
 		for idx, valid := range validData {
 			if valid {

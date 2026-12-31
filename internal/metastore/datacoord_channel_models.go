@@ -22,7 +22,6 @@ import (
 	"strconv"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -33,10 +32,10 @@ import (
 // ChannelCheckpointType is the model type of channel checkpoints, values of
 // *msgpb.MsgPosition stored at datacoord-meta/channel-cp/{vchannel}. The
 // vchannel is the position's ChannelName; a decoded position takes it from
-// its key (the last component, as the typed method took it), as recovery
-// did for positions 2.2.2 stored under another name (#22181).
+// its key, as recovery did for positions 2.2.2 stored under another name
+// (#22181).
 var ChannelCheckpointType = func() *ModelType {
-	t := protoModelType("datacoord-meta/channel-cp", 1,
+	t := protoModelType("datacoord-meta/channel-cp/{}",
 		func(v *msgpb.MsgPosition) []string { return []string{v.GetChannelName()} })
 	decode := t.Unmarshal
 	t.Unmarshal = func(coordinate []string, value []byte) (any, error) {
@@ -45,7 +44,7 @@ var ChannelCheckpointType = func() *ModelType {
 			return nil, err
 		}
 		pos := v.(*msgpb.MsgPosition)
-		pos.ChannelName = lo.LastOrEmpty(coordinate)
+		pos.ChannelName = coordinate[0]
 		return pos, nil
 	}
 	return RegisterModelType(t)
@@ -99,10 +98,9 @@ type ChannelFlag struct {
 
 // ChannelFlagType is the model type of channel flags, stored as the bare
 // Value string at datacoord-meta/channel-removal/{channel}. The channel is
-// taken from the key's last component, as the typed methods took it.
+// taken from the key.
 var ChannelFlagType = RegisterModelType(ModelType{
-	Root:   "datacoord-meta/channel-removal",
-	Depth:  1,
+	Layout: "datacoord-meta/channel-removal/{}",
 	GoType: reflect.TypeOf((*ChannelFlag)(nil)),
 	Coordinate: func(v any) []string {
 		return []string{v.(*ChannelFlag).Channel}
@@ -111,7 +109,7 @@ var ChannelFlagType = RegisterModelType(ModelType{
 		return []byte(v.(*ChannelFlag).Value), nil
 	},
 	Unmarshal: func(coordinate []string, value []byte) (any, error) {
-		return &ChannelFlag{Channel: lo.LastOrEmpty(coordinate), Value: string(value)}, nil
+		return &ChannelFlag{Channel: coordinate[0], Value: string(value)}, nil
 	},
 })
 
@@ -167,7 +165,7 @@ func RemoveDroppedChannelFlags(ctx context.Context, c GenericCatalog) (int, erro
 // PartitionStatsInfoType is the model type of partition stats infos, values
 // of *datapb.PartitionStatsInfo stored at
 // datacoord-meta/partition-stats/{collectionID}/{partitionID}/{vchannel}/{version}.
-var PartitionStatsInfoType = registerProtoType("datacoord-meta/partition-stats", 4,
+var PartitionStatsInfoType = registerProtoType("datacoord-meta/partition-stats/{}/{}/{}/{}",
 	func(v *datapb.PartitionStatsInfo) []string {
 		return []string{id(v.GetCollectionID()), id(v.GetPartitionID()), v.GetVChannel(), id(v.GetVersion())}
 	})
@@ -206,8 +204,7 @@ type PartitionStatsVersion struct {
 // datacoord-meta/current-partition-stats-version/{collectionID}/{partitionID}/{vchannel}.
 // The identity is taken from the key.
 var PartitionStatsVersionType = RegisterModelType(ModelType{
-	Root:   "datacoord-meta/current-partition-stats-version",
-	Depth:  3,
+	Layout: "datacoord-meta/current-partition-stats-version/{}/{}/{}",
 	GoType: reflect.TypeOf((*PartitionStatsVersion)(nil)),
 	Coordinate: func(v any) []string {
 		p := v.(*PartitionStatsVersion)

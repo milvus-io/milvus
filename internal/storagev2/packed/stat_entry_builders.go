@@ -23,15 +23,26 @@ import (
 // FieldBinlogStatEntry builds a StatEntry from a FieldBinlog with the given key prefix.
 // For example: FieldBinlogStatEntry("bloom_filter", stats.GetFieldID(), stats)
 func FieldBinlogStatEntry(prefix string, fieldID int64, fb *datapb.FieldBinlog) StatEntry {
-	var memorySize int64
+	var fileSize, memorySize int64
+	var missingFileSize, missingMemorySize bool
 	paths := make([]string, 0, len(fb.GetBinlogs()))
 	for _, b := range fb.GetBinlogs() {
 		paths = append(paths, b.GetLogPath())
+		fileSize += b.GetLogSize()
 		memorySize += b.GetMemorySize()
+		missingFileSize = missingFileSize || b.GetLogSize() == 0
+		missingMemorySize = missingMemorySize || b.GetMemorySize() == 0
 	}
 	entry := StatEntry{
 		Key:   fmt.Sprintf("%s.%d", prefix, fieldID),
 		Files: paths,
+	}
+	// A partial sum cannot represent the whole key in a manifest.
+	if !missingFileSize {
+		entry.FileSize = fileSize
+	}
+	if !missingMemorySize {
+		entry.MemorySize = memorySize
 	}
 	if memorySize > 0 {
 		entry.Metadata = map[string]string{"memory_size": fmt.Sprintf("%d", memorySize)}
@@ -44,8 +55,10 @@ func TextIndexStatEntries(textStats map[int64]*datapb.TextIndexStats, scalarInde
 	entries := make([]StatEntry, 0, len(textStats))
 	for fieldID, ts := range textStats {
 		entries = append(entries, StatEntry{
-			Key:   fmt.Sprintf("text_index.%d", fieldID),
-			Files: ts.GetFiles(),
+			Key:        fmt.Sprintf("text_index.%d", fieldID),
+			Files:      ts.GetFiles(),
+			FileSize:   ts.GetLogSize(),
+			MemorySize: ts.GetMemorySize(),
 			Metadata: map[string]string{
 				"version":                      fmt.Sprintf("%d", ts.GetVersion()),
 				"build_id":                     fmt.Sprintf("%d", ts.GetBuildID()),
@@ -63,8 +76,10 @@ func JSONKeyStatEntries(jsonStats map[int64]*datapb.JsonKeyStats) []StatEntry {
 	entries := make([]StatEntry, 0, len(jsonStats))
 	for fieldID, js := range jsonStats {
 		entries = append(entries, StatEntry{
-			Key:   fmt.Sprintf("json_stats.%d", fieldID),
-			Files: js.GetFiles(),
+			Key:        fmt.Sprintf("json_stats.%d", fieldID),
+			Files:      js.GetFiles(),
+			FileSize:   js.GetLogSize(),
+			MemorySize: js.GetMemorySize(),
 			Metadata: map[string]string{
 				"version":                    fmt.Sprintf("%d", js.GetVersion()),
 				"build_id":                   fmt.Sprintf("%d", js.GetBuildID()),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -38,15 +39,15 @@ func TestSnapshotChangesAndReplacement(t *testing.T) {
 	first.Report(report)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, p.WaitReports(ctx, key, ready), context.Canceled)
+	require.ErrorIs(t, p.WaitReports(ctx, key, ready, time.Now().Add(time.Second)), context.Canceled)
 	p.SetMembers(topology, true)
-	require.NoError(t, p.WaitReports(t.Context(), key, ready))
+	require.NoError(t, p.WaitReports(t.Context(), key, ready, time.Now().Add(time.Second)))
 	second, snapshot, err := p.Subscribe(2)
 	require.NoError(t, err)
 	require.Len(t, snapshot.QueryViews, 1)
 	require.True(t, proto.Equal(view, snapshot.QueryViews[0]))
 	first.Report(report)
-	require.ErrorIs(t, p.WaitReports(ctx, key, ready), context.Canceled)
+	require.ErrorIs(t, p.WaitReports(ctx, key, ready, time.Now().Add(time.Second)), context.Canceled)
 	first.Close()
 	_, err = first.Next(t.Context())
 	require.ErrorIs(t, err, io.EOF)
@@ -100,7 +101,7 @@ func TestSnapshotChangesAndReplacement(t *testing.T) {
 	p.Close()
 	_, err = fourth.Next(t.Context())
 	require.ErrorIs(t, err, io.EOF)
-	require.ErrorIs(t, p.WaitReports(t.Context(), key, ready), io.EOF)
+	require.ErrorIs(t, p.WaitReports(t.Context(), key, ready, time.Now().Add(time.Second)), io.EOF)
 	p.PublishView(view, ready)
 	p.PublishCheckpoint(nil)
 }
@@ -217,8 +218,269 @@ func TestPublisherHandoffSuccessor(t *testing.T) {
 	revision, floor := p.CleanupFloor(8)
 	require.Zero(t, revision)
 	require.Zero(t, floor)
-	require.ErrorIs(t, p.WithReports(ctx, key, ready, func(*streamingpb.WALReplicaTopology) error {
+	require.ErrorIs(t, p.WithReports(ctx, key, ready, time.Time{}, func(*streamingpb.WALReplicaTopology) error {
 		t.Fatal("unconfirmed membership committed")
 		return nil
 	}), context.DeadlineExceeded)
+}
+
+func TestSubscriptionWatchStatus(t *testing.T) {
+	p := NewPublisher(nil)
+	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
+	p.SetMembers(topology, false)
+	sub, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	active, confirmed := sub.WatchStatus()
+	require.True(t, active)
+	require.False(t, confirmed)
+	p.SetMembers(topology, true)
+	next, _, err := p.Subscribe(2)
+	require.NoError(t, err)
+	active, _ = sub.WatchStatus()
+	require.False(t, active)
+	active, confirmed = next.WatchStatus()
+	require.True(t, active && confirmed)
+	p.Close()
+	active, _ = next.WatchStatus()
+	require.False(t, active)
+}
+
+func TestWithReportsDoesNotBlockControlDuringCommit(t *testing.T) {
+	p := NewPublisher(nil)
+	initial := &streamingpb.WALReplicaTopology{Revision: 1}
+	p.SetMembers(initial, true)
+	entered := make(chan *streamingpb.WALReplicaTopology, 1)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- p.WithReports(t.Context(), qviews.QueryViewKey{}, viewpb.QueryViewState_QueryViewStateReady, time.Time{}, func(snapshot *streamingpb.WALReplicaTopology) error {
+			entered <- snapshot
+			<-release
+			return io.ErrUnexpectedEOF
+		})
+	}()
+	require.Same(t, initial, <-entered)
+	progress := make(chan struct{})
+	go func() {
+		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 2}, true)
+		p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Version: (&qviews.QueryViewVersion{}).IntoProto()}}, viewpb.QueryViewState_QueryViewStateUp)
+		close(progress)
+	}()
+	select {
+	case <-progress:
+	case <-time.After(time.Second):
+		t.Error("publisher blocked on catalog I/O")
+	}
+	close(release)
+	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
+}
+
+func TestWithReportsSerializesCommits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		defer p.Close()
+		p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 1}, true)
+		key := qviews.QueryViewKey{}
+		const ready = viewpb.QueryViewState_QueryViewStateReady
+		started, release := make(chan struct{}), make(chan struct{})
+		first := make(chan error, 1)
+		go func() {
+			first <- p.WithReports(t.Context(), key, ready, time.Time{}, func(*streamingpb.WALReplicaTopology) error {
+				close(started)
+				<-release
+				return nil
+			})
+		}()
+		<-started
+		commits := make(chan int64, 2)
+		enqueue := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				done <- p.WithReports(ctx, key, ready, time.Time{}, func(snapshot *streamingpb.WALReplicaTopology) error {
+					commits <- snapshot.Revision
+					return nil
+				})
+			}()
+			synctest.Wait()
+			return done
+		}
+		second := enqueue(t.Context())
+		ctx, cancel := context.WithCancel(t.Context())
+		canceled := enqueue(ctx)
+		cancel()
+		require.ErrorIs(t, <-canceled, context.Canceled)
+		require.Empty(t, commits)
+
+		next := &streamingpb.WALReplicaTopology{Revision: 2}
+		p.SetMembers(next, true)
+		revision, floor := p.CleanupFloor(10)
+		require.EqualValues(t, 2, revision)
+		require.EqualValues(t, 10, floor)
+		require.NoError(t, p.WaitReports(t.Context(), key, ready, time.Time{}))
+		close(release)
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+		require.EqualValues(t, 2, <-commits)
+	})
+}
+
+func TestWithReportsRechecksMembershipAfterQueueing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		topology := &streamingpb.WALReplicaTopology{Revision: 1}
+		p.SetMembers(topology, true)
+		queue := func(ctx context.Context) <-chan error {
+			p.commitLock <- struct{}{}
+			done := make(chan error, 1)
+			go func() {
+				done <- p.WithReports(ctx, qviews.QueryViewKey{}, viewpb.QueryViewState_QueryViewStateReady, time.Time{}, func(*streamingpb.WALReplicaTopology) error {
+					return nil
+				})
+			}()
+			synctest.Wait()
+			return done
+		}
+		done := queue(t.Context())
+		p.SetMembers(topology, false)
+		<-p.commitLock
+		synctest.Wait()
+		require.Empty(t, done)
+		require.Empty(t, p.commitLock)
+		p.SetMembers(topology, true)
+		require.NoError(t, <-done)
+
+		// Transfer the commit slot, then supersede the operation before it
+		// can recheck the topology under mu.
+		ctx, cancel := context.WithCancel(t.Context())
+		done = queue(ctx)
+		p.mu.Lock()
+		<-p.commitLock
+		cancel()
+		p.mu.Unlock()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		done = queue(t.Context())
+		p.Close()
+		<-p.commitLock
+		require.ErrorIs(t, <-done, io.EOF)
+	})
+}
+
+func TestWithReportsWaitsForMemberAddedWhileQueued(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reports bool
+	}{
+		{"ready before deadline", true},
+		{"original deadline expires", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := NewPublisher(nil)
+				defer p.Close()
+				topology := &streamingpb.WALReplicaTopology{
+					Revision:        1,
+					WriterReplicaId: 1,
+					Members:         []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}},
+				}
+				p.SetMembers(topology, true)
+				key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "p", ReplicaID: 1}}
+				p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
+					Vchannel: key.ShardID.VChannel, ReplicaId: key.ShardID.ReplicaID, Version: key.QueryViewVersion.IntoProto(),
+				}}, viewpb.QueryViewState_QueryViewStatePreparing)
+				const ready = viewpb.QueryViewState_QueryViewStateReady
+				report := &streamingpb.WALQueryViewReport{
+					View:       &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()},
+					LocalState: ready,
+				}
+				second, _, err := p.Subscribe(2)
+				require.NoError(t, err)
+				second.Report(report)
+
+				p.commitLock <- struct{}{}
+				deadline := time.Now().Add(5 * time.Second)
+				done := make(chan error, 1)
+				committed := make(chan int64, 1)
+				go func() {
+					done <- p.WithReports(t.Context(), key, ready, deadline, func(snapshot *streamingpb.WALReplicaTopology) error {
+						committed <- snapshot.Revision
+						return nil
+					})
+				}()
+				synctest.Wait()
+				time.Sleep(time.Second) // Time queued for the commit counts against the deadline.
+				next := proto.CloneOf(topology)
+				next.Revision++
+				next.Members = append(next.Members, &streamingpb.WALReplicaPlacement{WalReplicaId: 3})
+				p.SetMembers(next, true)
+				<-p.commitLock
+				synctest.Wait()
+				require.Empty(t, committed)
+				require.Empty(t, done)
+				require.Empty(t, p.commitLock)
+
+				wantCommitTime := deadline
+				if tc.reports {
+					third, _, err := p.Subscribe(3)
+					require.NoError(t, err)
+					synctest.Wait()
+					require.Empty(t, committed)
+					wantCommitTime = time.Now()
+					third.Report(report)
+				}
+				require.NoError(t, <-done)
+				require.Equal(t, wantCommitTime, time.Now())
+				require.Equal(t, next.Revision, <-committed)
+				require.Empty(t, p.commitLock)
+			})
+		})
+	}
+}
+
+func TestPublisherReportDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPublisher(nil)
+		defer p.Close()
+		ctx := t.Context()
+		topology := &streamingpb.WALReplicaTopology{Revision: 7, WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
+		p.SetMembers(topology, false)
+		key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "p", ReplicaID: 1}}
+		const ready = viewpb.QueryViewState_QueryViewStateReady
+		p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: "p", ReplicaId: 1, Version: key.QueryViewVersion.IntoProto()}}, viewpb.QueryViewState_QueryViewStatePreparing)
+		start := time.Now()
+		deadline := start.Add(time.Second)
+		require.NoError(t, p.WaitReports(ctx, key, ready, deadline))
+		require.Equal(t, deadline, time.Now())
+		done := make(chan error, 1)
+		go func() {
+			done <- p.WithReports(ctx, key, ready, deadline, func(snapshot *streamingpb.WALReplicaTopology) error {
+				p.CleanupFloor(1)
+				if topology != snapshot {
+					return io.ErrUnexpectedEOF
+				}
+				return nil
+			})
+		}()
+		synctest.Wait()
+		require.Empty(t, done)
+		p.SetMembers(topology, true)
+		require.NoError(t, <-done)
+		require.NoError(t, p.WaitReports(ctx, key, ready, time.Time{}))
+		require.Equal(t, deadline, time.Now())
+		sub, _, err := p.Subscribe(2)
+		require.NoError(t, err)
+		defer sub.Close()
+		time.AfterFunc(time.Millisecond, func() {
+			sub.Report(&streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: viewpb.QueryViewState_QueryViewStateUp})
+		})
+		require.NoError(t, p.WaitReports(ctx, key, ready, time.Now().Add(time.Second)))
+		require.Equal(t, time.Millisecond, time.Since(deadline))
+		revision, floor := p.CleanupFloor(50)
+		require.Zero(t, revision)
+		require.Zero(t, floor)
+		sub.ReportFloor(42)
+		revision, floor = p.CleanupFloor(50)
+		require.EqualValues(t, 7, revision)
+		require.EqualValues(t, 42, floor)
+	})
 }

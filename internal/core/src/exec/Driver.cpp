@@ -36,9 +36,7 @@
 #include "exec/operator/AggregationNode.h"
 #include "exec/operator/CallbackSink.h"
 #include "exec/operator/ElementFilterBitsNode.h"
-#include "exec/operator/IterativeElementFilterNode.h"
 #include "exec/operator/FilterBitsNode.h"
-#include "exec/operator/IterativeFilterNode.h"
 #include "exec/operator/MvccNode.h"
 #include "exec/operator/Operator.h"
 #include "exec/operator/ProjectNode.h"
@@ -83,11 +81,6 @@ DriverFactory::CreateDriver(
             tracer::AddEvent("create_operator: FilterBitsNode");
             operators.push_back(std::make_shared<PhyFilterBitsNode>(
                 id, ctx.get(), filterbitsnode));
-        } else if (auto filternode = std::dynamic_pointer_cast<
-                       const plan::IterativeFilterNode>(plannode)) {
-            tracer::AddEvent("create_operator: IterativeFilterNode");
-            operators.push_back(std::make_shared<PhyIterativeFilterNode>(
-                id, ctx.get(), filternode));
         } else if (auto mvccnode =
                        std::dynamic_pointer_cast<const plan::MvccNode>(
                            plannode)) {
@@ -136,11 +129,6 @@ DriverFactory::CreateDriver(
             tracer::AddEvent("create_operator: RescoresNode");
             operators.push_back(
                 std::make_shared<PhyRescoresNode>(id, ctx.get(), rescoresnode));
-        } else if (auto node = std::dynamic_pointer_cast<
-                       const plan::IterativeElementFilterNode>(plannode)) {
-            tracer::AddEvent("create_operator: IterativeElementFilterNode");
-            operators.push_back(std::make_shared<PhyIterativeElementFilterNode>(
-                id, ctx.get(), node));
         } else if (auto node = std::dynamic_pointer_cast<
                        const plan::ElementFilterBitsNode>(plannode)) {
             tracer::AddEvent("create_operator: ElementFilterBitsNode");

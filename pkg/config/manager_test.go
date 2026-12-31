@@ -1678,6 +1678,63 @@ func TestProcessImmutableConfigsRendererKeyAbsentFromSources(t *testing.T) {
 	assert.Equal(t, "woodpecker", v)
 }
 
+func TestManager_CASCachedValueWithEpoch(t *testing.T) {
+	const key = "primary"
+	t.Run("current epoch still checks the primary", func(t *testing.T) {
+		mgr := NewManager()
+		require.True(t, mgr.CASCachedValueWithEpoch(key, mgr.CacheEpoch(), "default", 1))
+		cached, ok := mgr.GetCachedValue(key)
+		require.True(t, ok)
+		require.Equal(t, 1, cached)
+
+		mgr.SetConfig(key, "current")
+		epoch := mgr.CacheEpoch()
+		require.True(t, mgr.CASCachedValueWithEpoch(key, epoch, "current", 2))
+		require.False(t, mgr.CASCachedValueWithEpoch(key, epoch, "old", 1))
+		cached, ok = mgr.GetCachedValue(key)
+		require.True(t, ok)
+		require.Equal(t, 2, cached)
+	})
+
+	t.Run("source error", func(t *testing.T) {
+		mgr := NewManager()
+		src := ErrSource{}
+		mgr.sources.Insert(src.GetSourceName(), src)
+		mgr.keySourceMap.Insert(key, src.GetSourceName())
+		require.False(t, mgr.CASCachedValueWithEpoch(key, mgr.CacheEpoch(), "", 1))
+		_, ok := mgr.GetCachedValue(key)
+		require.False(t, ok)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		invalidate func(*Manager)
+	}{
+		{"evict", func(m *Manager) { m.EvictCachedValue("unrelated") }},
+		{"evict by format", func(m *Manager) { m.EvictCacheValueByFormat("fallback") }},
+		{"set", func(m *Manager) { m.SetConfig("fallback", "2") }},
+		{"delete", func(m *Manager) { m.DeleteConfig("fallback") }},
+		{"reset", func(m *Manager) { m.ResetConfig("fallback") }},
+		{"event", func(m *Manager) {
+			m.OnEvent(&Event{EventSource: "source", Key: "unrelated", EventType: CreateType})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := NewManager()
+			mgr.SetConfig(key, "default")
+			mgr.SetConfig("fallback", "1")
+			epoch := mgr.CacheEpoch()
+			tc.invalidate(mgr)
+			require.False(t, mgr.CASCachedValueWithEpoch(key, epoch, "default", 1))
+			require.False(t, mgr.CASCachedValueWithEpoch("missing", epoch, "", 1))
+			for _, k := range []string{key, "missing"} {
+				_, ok := mgr.GetCachedValue(k)
+				require.False(t, ok)
+			}
+		})
+	}
+}
+
 func TestManager_CacheEpochInvalidation(t *testing.T) {
 	t.Run("evict_and_runtime_mutations_advance_epoch", func(t *testing.T) {
 		mgr := NewManager()

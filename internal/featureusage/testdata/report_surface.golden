@@ -28,8 +28,10 @@ counter	proxy	strict_group_size
 counter	proxy	rank_group_scorer
 counter	proxy	group_by_fields
 counter	proxy	ignore_growing
-counter	proxy	hints=iterative_filter
+counter	proxy	hints=in_filter
 counter	proxy	hints=_other
+counter	proxy	index_hints
+counter	proxy	index_hint_strict
 counter	proxy	query_iterator
 counter	proxy	analyzer_name
 counter	proxy	output_fields=dynamic

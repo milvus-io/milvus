@@ -73,9 +73,11 @@ func StatEntriesToProto(entries []StatEntry) []*datapb.ManifestStatEntry {
 	out := make([]*datapb.ManifestStatEntry, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, &datapb.ManifestStatEntry{
-			Key:      e.Key,
-			Files:    e.Files,
-			Metadata: e.Metadata,
+			Key:        e.Key,
+			Files:      e.Files,
+			FileSize:   e.FileSize,
+			MemorySize: e.MemorySize,
+			Metadata:   e.Metadata,
 		})
 	}
 	return out
@@ -89,9 +91,11 @@ func StatEntriesFromProto(entries []*datapb.ManifestStatEntry) []StatEntry {
 	out := make([]StatEntry, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, StatEntry{
-			Key:      e.GetKey(),
-			Files:    e.GetFiles(),
-			Metadata: e.GetMetadata(),
+			Key:        e.GetKey(),
+			Files:      e.GetFiles(),
+			FileSize:   e.GetFileSize(),
+			MemorySize: e.GetMemorySize(),
+			Metadata:   e.GetMetadata(),
 		})
 	}
 	return out

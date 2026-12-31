@@ -26,9 +26,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// dataViewVersions is the fixed second component of a DataView key.
-const dataViewVersions = "versions"
-
 // DataViewType is the model type of DataView snapshots, values of
 // *viewpb.DataViewOfCollection stored at
 // coord/dv/{collectionID}/versions/{streamingVersion}/{compactVersion}. The
@@ -37,13 +34,12 @@ const dataViewVersions = "versions"
 // List skips a value that does not decode, with a warning, as the typed
 // list method did: one corrupt snapshot must not block coordinator startup.
 var DataViewType = RegisterModelType(ModelType{
-	Root:   "coord/dv",
-	Depth:  4,
+	Layout: "coord/dv/{}/versions/{}/{}",
 	GoType: reflect.TypeOf((*viewpb.DataViewOfCollection)(nil)),
 	Coordinate: func(v any) []string {
 		dv := v.(*viewpb.DataViewOfCollection)
 		return []string{
-			id(dv.GetCollectionId()), dataViewVersions,
+			id(dv.GetCollectionId()),
 			id(dv.GetDataVersion().GetStreamingVersion()), id(dv.GetDataVersion().GetCompactVersion()),
 		}
 	},
@@ -80,7 +76,7 @@ func DropDataView(collectionID int64, version *viewpb.DataVersion) UpdateAction 
 // DropDataViews returns an UpdateAction that removes every DataView of
 // collectionID.
 func DropDataViews(collectionID int64) UpdateAction {
-	return dropSubtree(DataViewType, id(collectionID), dataViewVersions)
+	return dropSubtree(DataViewType, id(collectionID))
 }
 
 // ListDataViews returns the stored DataViews, skipping those that do not

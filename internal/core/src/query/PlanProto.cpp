@@ -40,6 +40,7 @@
 #include "common/TypesPlanPb.h"
 #include "common/TypesSchemaPb.h"
 #include "common/Utils.h"
+#include "common/ValueSet.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "expr/ITypeExpr.h"
@@ -107,6 +108,15 @@ ProtoParser::PlanOptionsFromProto(
     const proto::plan::PlanOption& plan_option_proto,
     PlanOptions& plan_options) {
     plan_options.expr_use_json_stats = plan_option_proto.expr_use_json_stats();
+    plan_options.index_hint_strict = plan_option_proto.index_hint_strict();
+    plan_options.index_hints.reserve(plan_option_proto.index_hints_size());
+    for (const auto& hint : plan_option_proto.index_hints()) {
+        plan_options.index_hints.push_back(IndexHintOption{
+            .field_id = hint.field_id(),
+            .index_id = hint.index_id(),
+            .index_name = hint.index_name(),
+        });
+    }
     if (plan_option_proto.collect_feature_bits()) {
         plan_options.feature_recorder = std::make_shared<FeatureRecorder>();
     }
@@ -149,8 +159,12 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         }
         params.erase("__auto_in_filter_sample_rows");
     }
-    auto hint = query_info_proto.hints();
-    if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {
+    std::string hint = query_info_proto.hints();
+    if (hint.empty() && params.contains(HINTS)) {
+        if (!params[HINTS].is_string()) {
+            ThrowInfo(
+                ConfigInvalid, "hints: {} not supported", params[HINTS].dump());
+        }
         hint = params[HINTS].get<std::string>();
     }
     if (hint == IN_FILTER) {
@@ -159,31 +173,13 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
                       "in_filter does not support range searches");
         }
         search_info.in_filter_execution = true;
-    } else if (hint.empty() && auto_in_filter && !params.contains(RADIUS)) {
-        search_info.in_filter_execution = true;
-        search_info.auto_in_filter_sample_rows = configured_sample_rows;
-    } else if (!params.contains(RADIUS)) {
-        if (query_info_proto.hints() != "") {
-            if (query_info_proto.hints() == "disable") {
-                search_info.iterative_filter_execution = false;
-            } else if (query_info_proto.hints() == ITERATIVE_FILTER) {
-                search_info.iterative_filter_execution = true;
-            } else {
-                // check if hints is valid
-                ThrowInfo(ConfigInvalid,
-                          "hints: {} not supported",
-                          query_info_proto.hints());
-            }
-        } else if (search_info.search_params_.contains(HINTS)) {
-            if (search_info.search_params_[HINTS] == ITERATIVE_FILTER) {
-                search_info.iterative_filter_execution = true;
-            } else {
-                // check if hints is valid
-                ThrowInfo(ConfigInvalid,
-                          "hints: {} not supported",
-                          search_info.search_params_[HINTS].dump());
-            }
+    } else if (hint.empty()) {
+        if (auto_in_filter && !params.contains(RADIUS)) {
+            search_info.in_filter_execution = true;
+            search_info.auto_in_filter_sample_rows = configured_sample_rows;
         }
+    } else if (hint != "disable") {
+        ThrowInfo(ConfigInvalid, "hints: {} not supported", hint);
     }
 
     if (query_info_proto.bm25_avgdl() > 0) {
@@ -793,85 +789,51 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
             doc_expr = std::make_shared<expr::AlwaysTrueExpr>();
         }
 
-        bool is_iterative =
-            plan_node->search_info_.iterative_filter_execution &&
-            !plan_node->search_info_.has_group_by();
-        if (is_iterative) {
-            plannode = std::make_shared<milvus::plan::MvccNode>(
-                milvus::plan::GetNextPlanNodeId());
+        if (doc_expr) {
+            plannode = std::make_shared<plan::FilterBitsNode>(
+                milvus::plan::GetNextPlanNodeId(), doc_expr);
             sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
 
-            plannode = std::make_shared<milvus::plan::VectorSearchNode>(
-                milvus::plan::GetNextPlanNodeId(), sources);
-            sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-
-            // Add element-level filter if needed
-            if (is_element_level) {
-                bool has_doc_pred = (doc_expr != nullptr);
-                plannode = std::make_shared<plan::IterativeElementFilterNode>(
-                    milvus::plan::GetNextPlanNodeId(),
-                    element_expr,
-                    struct_name,
-                    sources,
-                    has_doc_pred);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-            }
-
-            // Add doc-level filter if present
-            if (doc_expr) {
-                plannode = std::make_shared<plan::IterativeFilterNode>(
-                    milvus::plan::GetNextPlanNodeId(), doc_expr, sources);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-            }
-        } else {
-            if (doc_expr) {
-                plannode = std::make_shared<plan::FilterBitsNode>(
-                    milvus::plan::GetNextPlanNodeId(), doc_expr);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-
-                if (!is_element_level &&
-                    plan_node->search_info_.materialized_view_involved) {
-                    const auto expr_info = plannode->GatherInfo();
-                    knowhere::MaterializedViewSearchInfo
-                        materialized_view_search_info;
-                    for (const auto& [expr_field_id, vals] :
-                         expr_info.field_id_to_values) {
-                        materialized_view_search_info
-                            .field_id_to_touched_categories_cnt[expr_field_id] =
-                            vals.size();
-                    }
-                    materialized_view_search_info.is_pure_and =
-                        expr_info.is_pure_and;
-                    materialized_view_search_info.has_not = expr_info.has_not;
-
-                    plan_node->search_info_.search_params_
-                        [knowhere::meta::MATERIALIZED_VIEW_SEARCH_INFO] =
-                        materialized_view_search_info;
+            if (!is_element_level &&
+                plan_node->search_info_.materialized_view_involved) {
+                const auto expr_info = plannode->GatherInfo();
+                knowhere::MaterializedViewSearchInfo
+                    materialized_view_search_info;
+                for (const auto& [expr_field_id, vals] :
+                     expr_info.field_id_to_values) {
+                    materialized_view_search_info
+                        .field_id_to_touched_categories_cnt[expr_field_id] =
+                        vals.size();
                 }
+                materialized_view_search_info.is_pure_and =
+                    expr_info.is_pure_and;
+                materialized_view_search_info.has_not = expr_info.has_not;
+
+                plan_node->search_info_.search_params_
+                    [knowhere::meta::MATERIALIZED_VIEW_SEARCH_INFO] =
+                    materialized_view_search_info;
             }
+        }
 
-            plannode = std::make_shared<milvus::plan::MvccNode>(
-                milvus::plan::GetNextPlanNodeId(), sources);
-            sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
+        plannode = std::make_shared<milvus::plan::MvccNode>(
+            milvus::plan::GetNextPlanNodeId(), sources);
+        sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
 
-            if (is_element_level) {
-                plannode = std::make_shared<plan::ElementFilterBitsNode>(
-                    milvus::plan::GetNextPlanNodeId(),
-                    element_expr,
-                    struct_name,
-                    sources);
-                sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
-            }
-
-            plannode = std::make_shared<milvus::plan::VectorSearchNode>(
-                milvus::plan::GetNextPlanNodeId(), sources);
+        if (is_element_level) {
+            plannode = std::make_shared<plan::ElementFilterBitsNode>(
+                milvus::plan::GetNextPlanNodeId(),
+                element_expr,
+                struct_name,
+                sources);
             sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
         }
+
+        plannode = std::make_shared<milvus::plan::VectorSearchNode>(
+            milvus::plan::GetNextPlanNodeId(), sources);
+        sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
     } else {
-        // No user filter. Force non-iterative: the iterative path requires
-        // an IterativeFilterNode for row-by-row post-filtering, which doesn't
-        // apply here (TTL uses bitmap pre-filtering via FilterBitsNode).
-        plan_node->search_info_.iterative_filter_execution = false;
+        // No user filter: disable in_filter (TTL uses bitmap pre-filtering via
+        // FilterBitsNode).
         plan_node->search_info_.in_filter_execution = false;
 
         // When entity-level TTL is enabled, add an AlwaysTrueExpr so that
@@ -1087,12 +1049,12 @@ ProtoParser::RetrievePlanNodeFromProto(
     return plan_node;
 }
 
-// A plan may carry a large bloom_match or roaring_match blob. Expanding it via
-// ShortDebugString() octal-escapes every non-printable byte (~4x blow-up), and a
-// compact Roaring body can encode millions of exact member values while the
-// whole plan still fits below a generic byte threshold. Large plans are elided
-// entirely; small plans are cheap to copy and have every membership blob
-// replaced before rendering.
+// A plan may carry a large bloom_match or roaring_match blob or value set.
+// Expanding it via ShortDebugString() octal-escapes every non-printable byte
+// (~4x blow-up), and a compact Roaring body can encode millions of exact member
+// values while the whole plan still fits below a generic byte threshold. Large
+// plans are elided entirely; small plans are cheap to copy and have every
+// membership blob replaced before rendering.
 static constexpr size_t kMaxPlanDebugBytes = 4096;
 
 // Counts what was dropped so the rendered line can still say it happened.
@@ -1137,6 +1099,12 @@ RedactMembershipFilterBlobs(google::protobuf::Message* message,
         auto* roaring = static_cast<proto::plan::RoaringFilterExpr*>(message);
         const auto size = roaring->bitmap_blob().size();
         roaring->set_bitmap_blob("<" + std::to_string(size) + " bytes elided>");
+    } else if (message->GetDescriptor() ==
+               proto::plan::ValueSetExpr::descriptor()) {
+        auto* value_set = static_cast<proto::plan::ValueSetExpr*>(message);
+        const auto size = value_set->value_blob().size();
+        value_set->set_value_blob("<" + std::to_string(size) +
+                                  " bytes elided>");
     }
 
     const auto* descriptor = message->GetDescriptor();
@@ -1162,93 +1130,95 @@ RedactMembershipFilterBlobs(google::protobuf::Message* message,
     }
 }
 
-using BloomBlobOwners =
+using FilterBlobOwners =
     std::unordered_map<const std::string*, std::shared_ptr<const std::string>>;
 
-// Move one Bloom body out of a uniquely owned protobuf tree before parsing.
+// Move one filter body out of a uniquely owned protobuf tree before parsing.
 // The string object's address remains stable and is used only as a temporary
 // key; logical expressions take shared ownership of the moved string.
 static void
-ExtractBloomFilterBlob(planpb::BloomFilterExpr* bloom,
-                       BloomBlobOwners* owners) {
-    auto* source_blob = bloom->mutable_filter_blob();
+ExtractFilterBlob(std::string* source_blob, FilterBlobOwners* owners) {
     const auto inserted =
         owners
             ->emplace(
                 source_blob,
                 std::make_shared<const std::string>(std::move(*source_blob)))
             .second;
-    AssertInfo(inserted, "duplicate Bloom blob protobuf address");
+    AssertInfo(inserted, "duplicate filter blob protobuf address");
 }
 
 // Follow only schema edges that can contain another Expr. In particular, Term
 // and JSONContains GenericValue lists are leaves, so large IN predicates do not
-// pay a reflection walk over every value while looking for Bloom expressions.
+// pay a reflection walk over every value while looking for filter blobs.
 static void
-ExtractBloomFilterBlobs(planpb::Expr* expr, BloomBlobOwners* owners) {
+ExtractFilterBlobs(planpb::Expr* expr, FilterBlobOwners* owners) {
     switch (expr->expr_case()) {
         case planpb::Expr::kBloomFilterExpr:
-            ExtractBloomFilterBlob(expr->mutable_bloom_filter_expr(), owners);
+            ExtractFilterBlob(
+                expr->mutable_bloom_filter_expr()->mutable_filter_blob(),
+                owners);
+            return;
+        case planpb::Expr::kValueSetExpr:
+            ExtractFilterBlob(
+                expr->mutable_value_set_expr()->mutable_value_blob(), owners);
             return;
         case planpb::Expr::kUnaryExpr: {
             auto* unary = expr->mutable_unary_expr();
             if (unary->has_child()) {
-                ExtractBloomFilterBlobs(unary->mutable_child(), owners);
+                ExtractFilterBlobs(unary->mutable_child(), owners);
             }
             return;
         }
         case planpb::Expr::kBinaryExpr: {
             auto* binary = expr->mutable_binary_expr();
             if (binary->has_left()) {
-                ExtractBloomFilterBlobs(binary->mutable_left(), owners);
+                ExtractFilterBlobs(binary->mutable_left(), owners);
             }
             if (binary->has_right()) {
-                ExtractBloomFilterBlobs(binary->mutable_right(), owners);
+                ExtractFilterBlobs(binary->mutable_right(), owners);
             }
             return;
         }
         case planpb::Expr::kBinaryArithExpr: {
             auto* binary = expr->mutable_binary_arith_expr();
             if (binary->has_left()) {
-                ExtractBloomFilterBlobs(binary->mutable_left(), owners);
+                ExtractFilterBlobs(binary->mutable_left(), owners);
             }
             if (binary->has_right()) {
-                ExtractBloomFilterBlobs(binary->mutable_right(), owners);
+                ExtractFilterBlobs(binary->mutable_right(), owners);
             }
             return;
         }
         case planpb::Expr::kCallExpr: {
             auto* call = expr->mutable_call_expr();
             for (int i = 0; i < call->function_parameters_size(); ++i) {
-                ExtractBloomFilterBlobs(call->mutable_function_parameters(i),
-                                        owners);
+                ExtractFilterBlobs(call->mutable_function_parameters(i),
+                                   owners);
             }
             return;
         }
         case planpb::Expr::kRandomSampleExpr: {
             auto* random_sample = expr->mutable_random_sample_expr();
             if (random_sample->has_predicate()) {
-                ExtractBloomFilterBlobs(random_sample->mutable_predicate(),
-                                        owners);
+                ExtractFilterBlobs(random_sample->mutable_predicate(), owners);
             }
             return;
         }
         case planpb::Expr::kElementFilterExpr: {
             auto* element_filter = expr->mutable_element_filter_expr();
             if (element_filter->has_element_expr()) {
-                ExtractBloomFilterBlobs(element_filter->mutable_element_expr(),
-                                        owners);
+                ExtractFilterBlobs(element_filter->mutable_element_expr(),
+                                   owners);
             }
             if (element_filter->has_predicate()) {
-                ExtractBloomFilterBlobs(element_filter->mutable_predicate(),
-                                        owners);
+                ExtractFilterBlobs(element_filter->mutable_predicate(), owners);
             }
             return;
         }
         case planpb::Expr::kMatchExpr: {
             auto* match = expr->mutable_match_expr();
             if (match->has_predicate()) {
-                ExtractBloomFilterBlobs(match->mutable_predicate(), owners);
+                ExtractFilterBlobs(match->mutable_predicate(), owners);
             }
             return;
         }
@@ -1257,25 +1227,24 @@ ExtractBloomFilterBlobs(planpb::Expr* expr, BloomBlobOwners* owners) {
     }
 }
 
-static BloomBlobOwners
-ExtractBloomFilterBlobs(planpb::PlanNode* root) {
-    BloomBlobOwners owners;
+static FilterBlobOwners
+ExtractFilterBlobs(planpb::PlanNode* root) {
+    FilterBlobOwners owners;
     switch (root->node_case()) {
         case planpb::PlanNode::kVectorAnns: {
             auto* vector_anns = root->mutable_vector_anns();
             if (vector_anns->has_predicates()) {
-                ExtractBloomFilterBlobs(vector_anns->mutable_predicates(),
-                                        &owners);
+                ExtractFilterBlobs(vector_anns->mutable_predicates(), &owners);
             }
             break;
         }
         case planpb::PlanNode::kPredicates:
-            ExtractBloomFilterBlobs(root->mutable_predicates(), &owners);
+            ExtractFilterBlobs(root->mutable_predicates(), &owners);
             break;
         case planpb::PlanNode::kQuery: {
             auto* query = root->mutable_query();
             if (query->has_predicates()) {
-                ExtractBloomFilterBlobs(query->mutable_predicates(), &owners);
+                ExtractFilterBlobs(query->mutable_predicates(), &owners);
             }
             break;
         }
@@ -1285,11 +1254,11 @@ ExtractBloomFilterBlobs(planpb::PlanNode* root) {
     return owners;
 }
 
-static BloomBlobOwners
-ExtractBloomFilterBlobs(planpb::ScoreFunction* root) {
-    BloomBlobOwners owners;
+static FilterBlobOwners
+ExtractFilterBlobs(planpb::ScoreFunction* root) {
+    FilterBlobOwners owners;
     if (root->has_filter()) {
-        ExtractBloomFilterBlobs(root->mutable_filter(), &owners);
+        ExtractFilterBlobs(root->mutable_filter(), &owners);
     }
     return owners;
 }
@@ -1359,8 +1328,8 @@ ProtoParser::CreatePlan(
     std::unique_ptr<proto::plan::PlanNode> plan_node_proto) {
     AssertInfo(plan_node_proto != nullptr, "plan node owner must not be null");
     LogPlanProtoDebug("search", *plan_node_proto);
-    auto bloom_blob_owners = ExtractBloomFilterBlobs(plan_node_proto.get());
-    return ProtoParser(schema, std::move(bloom_blob_owners))
+    auto filter_blob_owners = ExtractFilterBlobs(plan_node_proto.get());
+    return ProtoParser(schema, std::move(filter_blob_owners))
         .CreatePlanImpl(*plan_node_proto);
 }
 
@@ -1391,8 +1360,8 @@ ProtoParser::CreateRetrievePlan(
     std::unique_ptr<proto::plan::PlanNode> plan_node_proto) {
     AssertInfo(plan_node_proto != nullptr, "plan node owner must not be null");
     LogPlanProtoDebug("retrieve", *plan_node_proto);
-    auto bloom_blob_owners = ExtractBloomFilterBlobs(plan_node_proto.get());
-    return ProtoParser(schema, std::move(bloom_blob_owners))
+    auto filter_blob_owners = ExtractFilterBlobs(plan_node_proto.get());
+    return ProtoParser(schema, std::move(filter_blob_owners))
         .CreateRetrievePlanImpl(*plan_node_proto);
 }
 
@@ -1550,17 +1519,39 @@ ProtoParser::ParseBloomFilterExprs(
                       "data type: {}",
                       data_type);
     }
-    std::shared_ptr<const std::string> filter_blob;
-    if (const auto it =
-            bloom_blob_owners_.find(std::addressof(expr_pb.filter_blob()));
-        it != bloom_blob_owners_.end()) {
-        filter_blob = it->second;
-    } else {
-        filter_blob =
-            std::make_shared<const std::string>(expr_pb.filter_blob());
-    }
     return std::make_shared<expr::BloomFilterExpr>(
-        expr::ColumnInfo(column_info), std::move(filter_blob));
+        expr::ColumnInfo(column_info), ShareFilterBlob(expr_pb.filter_blob()));
+}
+
+expr::TypedExprPtr
+ProtoParser::ParseValueSetExprs(const proto::plan::ValueSetExpr& expr_pb) {
+    auto& column_info = expr_pb.column_info();
+    auto& field = schema->operator[](FieldId(column_info.field_id()));
+    auto data_type = field.get_data_type();
+    Assert(data_type == static_cast<DataType>(column_info.data_type()));
+    auto values = ValueSet::Parse(ShareFilterBlob(expr_pb.value_blob()));
+    // IsIntegerDataType() is true for BOOL as well.
+    const bool supported =
+        values->type() == ValueSet::Type::Int64
+            ? IsIntegerDataType(data_type) && data_type != DataType::BOOL
+            : data_type == DataType::VARCHAR;
+    if (!supported) {
+        // The proxy has matched the types already, so this is not bad input.
+        ThrowInfo(UnexpectedError,
+                  "value set of type {} does not support field data type: {}",
+                  static_cast<int>(values->type()),
+                  data_type);
+    }
+    return std::make_shared<expr::ValueSetExpr>(expr::ColumnInfo(column_info),
+                                                std::move(values));
+}
+
+std::shared_ptr<const std::string>
+ProtoParser::ShareFilterBlob(const std::string& blob) const {
+    const auto it = filter_blob_owners_.find(std::addressof(blob));
+    return it != filter_blob_owners_.end()
+               ? it->second
+               : std::make_shared<const std::string>(blob);
 }
 
 expr::TypedExprPtr
@@ -1882,6 +1873,10 @@ ProtoParser::ParseExprs(const proto::plan::Expr& expr_pb,
             result = ParseRoaringFilterExprs(expr_pb.roaring_filter_expr());
             break;
         }
+        case ppe::kValueSetExpr: {
+            result = ParseValueSetExprs(expr_pb.value_set_expr());
+            break;
+        }
         default: {
             // Report only the oneof discriminant. Printing the node would put
             // the whole expression into the message, and a membership-filter
@@ -1926,8 +1921,8 @@ ProtoParser::ParseScorer(const proto::plan::ScoreFunction& function) {
 std::shared_ptr<rescores::Scorer>
 ProtoParser::ParseScorer(std::unique_ptr<proto::plan::ScoreFunction> function) {
     AssertInfo(function != nullptr, "score function owner must not be null");
-    auto bloom_blob_owners = ExtractBloomFilterBlobs(function.get());
-    return ProtoParser(schema, std::move(bloom_blob_owners))
+    auto filter_blob_owners = ExtractFilterBlobs(function.get());
+    return ProtoParser(schema, std::move(filter_blob_owners))
         .ParseScorer(*function);
 }
 

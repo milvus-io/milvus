@@ -132,6 +132,34 @@ func (w *WriteAheadBuffer) ReadFromExclusiveTimeTick(ctx context.Context, timeti
 	}, nil
 }
 
+// TryReadFromExclusiveTimeTick returns a reader starting strictly after timetick
+// without blocking. It succeeds only once the buffer has observed a persisted
+// confirmation at or past timetick and the unconsumed durable suffix has not
+// been evicted; otherwise it returns ErrClosed, ErrEvicted, or ErrNotReady.
+func (w *WriteAheadBuffer) TryReadFromExclusiveTimeTick(timetick uint64) (*WriteAheadBufferReader, error) {
+	w.cond.L.Lock()
+	defer w.cond.L.Unlock()
+	if w.closed {
+		return nil, ErrClosed
+	}
+	if timetick > w.lastPersistedTimeTickMessage.TimeTick() {
+		return nil, ErrNotReady
+	}
+	snapshot, nextOffset, err := w.tryCreateSnapshotFromTimeTickLocked(timetick)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, ErrNotReady
+		}
+		return nil, err
+	}
+	return &WriteAheadBufferReader{
+		nextOffset:    nextOffset,
+		lastTimeTick:  timetick,
+		snapshot:      snapshot,
+		underlyingBuf: w,
+	}, nil
+}
+
 // createSnapshotFromOffset creates a snapshot of the buffer from the given offset.
 func (w *WriteAheadBuffer) createSnapshotFromOffset(ctx context.Context, offset int, timeTick uint64) ([]messageWithOffset, error) {
 	w.cond.L.Lock()
@@ -176,45 +204,47 @@ func (w *WriteAheadBuffer) createSnapshotFromOffset(ctx context.Context, offset 
 func (w *WriteAheadBuffer) createSnapshotFromTimeTick(ctx context.Context, timeTick uint64) ([]messageWithOffset, int, error) {
 	w.cond.L.Lock()
 	for {
-		if w.closed {
-			w.cond.L.Unlock()
-			return nil, 0, ErrClosed
-		}
-		msgs, err := w.pendingMessages.CreateSnapshotFromExclusiveTimeTick(timeTick)
-		if errors.Is(err, ErrEvicted) {
-			msgs, err = w.snapshotAfterEviction(timeTick)
-		}
-		if err == nil {
-			w.cond.L.Unlock()
-			return msgs, msgs[0].Offset, nil
-		}
+		msgs, offset, err := w.tryCreateSnapshotFromTimeTickLocked(timeTick)
 		if !errors.Is(err, io.EOF) {
 			w.cond.L.Unlock()
-			return nil, 0, err
+			return msgs, offset, err
 		}
-
-		// error is eof, which means that the time tick is behind the message buffer.
-		// The lastTimeTickMessage should always be greater or equal to the lastTimeTick in the pending queue.
-		if w.pendingMessages.LastTimeTick() == timeTick {
-			offset := w.pendingMessages.CurrentOffset() + 1
-			w.cond.L.Unlock()
-			return nil, offset, nil
-		}
-
-		if w.lastTimeTickMessage.TimeTick() > timeTick {
-			// check if the last time tick is greater than the given time tick, return it to update the timetick.
-			msg := messageWithOffset{
-				Message: w.lastTimeTickMessage,
-				Offset:  w.pendingMessages.CurrentOffset(), // We add a extra timetick message, so reuse the current offset.
-			}
-			w.cond.L.Unlock()
-			return []messageWithOffset{msg}, msg.Offset, nil
-		}
-
 		if err := w.cond.Wait(ctx); err != nil {
 			return nil, 0, err
 		}
 	}
+}
+
+func (w *WriteAheadBuffer) tryCreateSnapshotFromTimeTickLocked(timeTick uint64) ([]messageWithOffset, int, error) {
+	if w.closed {
+		return nil, 0, ErrClosed
+	}
+	msgs, err := w.pendingMessages.CreateSnapshotFromExclusiveTimeTick(timeTick)
+	if errors.Is(err, ErrEvicted) {
+		msgs, err = w.snapshotAfterEviction(timeTick)
+	}
+	if err == nil {
+		return msgs, msgs[0].Offset, nil
+	}
+	if !errors.Is(err, io.EOF) {
+		return nil, 0, err
+	}
+
+	// error is eof, which means that the time tick is behind the message buffer.
+	// The lastTimeTickMessage should always be greater or equal to the lastTimeTick in the pending queue.
+	if w.pendingMessages.LastTimeTick() == timeTick {
+		return nil, w.pendingMessages.CurrentOffset() + 1, nil
+	}
+
+	if w.lastTimeTickMessage.TimeTick() > timeTick {
+		// check if the last time tick is greater than the given time tick, return it to update the timetick.
+		msg := messageWithOffset{
+			Message: w.lastTimeTickMessage,
+			Offset:  w.pendingMessages.CurrentOffset(), // We add a extra timetick message, so reuse the current offset.
+		}
+		return []messageWithOffset{msg}, msg.Offset, nil
+	}
+	return nil, 0, io.EOF
 }
 
 // snapshotAfterEviction is called under the queue lock. A reader at or past the

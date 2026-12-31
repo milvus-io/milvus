@@ -1043,6 +1043,7 @@ field	milvus.proto.plan.Expr.timestamptz_arith_compare_expr
 field	milvus.proto.plan.Expr.unary_expr
 field	milvus.proto.plan.Expr.unary_range_expr
 field	milvus.proto.plan.Expr.value_expr
+field	milvus.proto.plan.Expr.value_set_expr
 field	milvus.proto.plan.GISFunctionFilterExpr.column_info
 field	milvus.proto.plan.GISFunctionFilterExpr.distance
 field	milvus.proto.plan.GISFunctionFilterExpr.op
@@ -1053,6 +1054,9 @@ field	milvus.proto.plan.GenericValue.bytes_val
 field	milvus.proto.plan.GenericValue.float_val
 field	milvus.proto.plan.GenericValue.int64_val
 field	milvus.proto.plan.GenericValue.string_val
+field	milvus.proto.plan.IndexHint.field_id
+field	milvus.proto.plan.IndexHint.index_id
+field	milvus.proto.plan.IndexHint.index_name
 field	milvus.proto.plan.Interval.days
 field	milvus.proto.plan.Interval.hours
 field	milvus.proto.plan.Interval.minutes
@@ -1090,6 +1094,8 @@ field	milvus.proto.plan.PlanNode.scorers
 field	milvus.proto.plan.PlanNode.vector_anns
 field	milvus.proto.plan.PlanOption.collect_feature_bits
 field	milvus.proto.plan.PlanOption.expr_use_json_stats
+field	milvus.proto.plan.PlanOption.index_hint_strict
+field	milvus.proto.plan.PlanOption.index_hints
 field	milvus.proto.plan.PlanOption.resolved_timezone
 field	milvus.proto.plan.QueryInfo.bm25_avgdl
 field	milvus.proto.plan.QueryInfo.group_by_field_id
@@ -1155,6 +1161,8 @@ field	milvus.proto.plan.UnaryRangeExpr.template_variable_name
 field	milvus.proto.plan.UnaryRangeExpr.value
 field	milvus.proto.plan.ValueExpr.template_variable_name
 field	milvus.proto.plan.ValueExpr.value
+field	milvus.proto.plan.ValueSetExpr.column_info
+field	milvus.proto.plan.ValueSetExpr.value_blob
 field	milvus.proto.plan.VectorANNS.field_id
 field	milvus.proto.plan.VectorANNS.placeholder_tag
 field	milvus.proto.plan.VectorANNS.predicates

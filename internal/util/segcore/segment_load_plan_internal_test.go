@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
@@ -316,4 +317,177 @@ func TestPreparedIndexEncryptionConversion(t *testing.T) {
 		result := convertFieldIndexInfos([]*querypb.FieldIndexInfo{{FieldID: 100, EncryptionState: state}})
 		require.Equal(t, state, result[0].GetEncryptionState())
 	}
+}
+
+func TestPrepareSegmentCreate_NilAndCloseIdempotent(t *testing.T) {
+	// Arrange & Act
+	preparedNilReq, err := PrepareSegmentCreate(t.Context(), nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, preparedNilReq)
+
+	preparedNilInfo, err := PrepareSegmentCreate(t.Context(), &CreateCSegmentRequest{}, nil)
+	require.NoError(t, err)
+	require.Nil(t, preparedNilInfo)
+
+	// Assert: Close on nil or empty prepared state is a safe no-op.
+	var nilPrepared *PreparedSegmentCreate
+	nilPrepared.Close()
+	(&PreparedSegmentCreate{}).Close()
+}
+
+func TestPrepareSegmentCreate_ReusedByCreateCSegmentWithContext(t *testing.T) {
+	// Arrange
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Name: "prepared_create", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+	}}
+	collection, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: 100, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+
+	req := &CreateCSegmentRequest{
+		Collection:  collection,
+		SegmentID:   101,
+		SegmentType: SegmentTypeSealed,
+		FieldHints:  []int64{100},
+		LoadInfo: &querypb.SegmentLoadInfo{
+			SegmentID:    101,
+			CollectionID: 100,
+			PartitionID:  1,
+			NumOfRows:    10,
+		},
+	}
+
+	// Act: prepare once, verify FieldHints encoded, then forbid re-conversion during create.
+	prepared, err := PrepareSegmentCreate(t.Context(), req, schema)
+	require.NoError(t, err)
+	require.NotNil(t, prepared)
+	defer prepared.Close()
+
+	var decoded segcorepb.SegmentLoadInfo
+	require.NoError(t, proto.Unmarshal(prepared.loadInfoBlob, &decoded))
+	require.Equal(t, []int64{100}, decoded.GetFieldHints())
+	req.FieldHints[0] = 101
+	require.True(t, prepared.MatchesFieldHints(decoded.GetFieldHints()))
+	require.False(t, prepared.MatchesFieldHints(req.FieldHints))
+	req.FieldHints = decoded.GetFieldHints()
+
+	convertPatch := mockey.Mock(convertToSegcoreSegmentLoadInfo).To(func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema, *packed.LoadManifest, packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
+		return nil, errors.New("convert must not run again when Prepared is provided")
+	}).Build()
+	defer convertPatch.UnPatch()
+
+	closePatch := mockey.Mock((*PreparedSegmentCreate).Close).Return().Build()
+	defer closePatch.UnPatch()
+	req.Prepared = prepared
+	seg, err := CreateCSegmentWithContext(t.Context(), req)
+
+	// Assert
+	require.NoError(t, err)
+	require.NotNil(t, seg)
+	seg.Release()
+	require.Zero(t, closePatch.Times(), "the caller owns the supplied Prepared")
+}
+
+func TestPrepareSegmentCreate_GrowingV3ManifestLifecycle(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Name: "growing_v3", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+	}}
+	makeReq := func() *CreateCSegmentRequest {
+		return &CreateCSegmentRequest{
+			SegmentID:   201,
+			SegmentType: SegmentTypeGrowing,
+			LoadInfo: &querypb.SegmentLoadInfo{
+				SegmentID:      201,
+				CollectionID:   100,
+				NumOfRows:      5,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "base/path@1",
+			},
+		}
+	}
+
+	t.Run("open_manifest_error", func(t *testing.T) {
+		wantErr := errors.New("open manifest failed")
+		openPatch := mockey.Mock(packed.OpenLoadManifest).Return(nil, wantErr).Build()
+		defer openPatch.UnPatch()
+
+		prepared, err := PrepareSegmentCreate(t.Context(), makeReq(), schema)
+		require.ErrorIs(t, err, wantErr)
+		require.Nil(t, prepared)
+	})
+
+	t.Run("convert_error_closes_owned_manifest", func(t *testing.T) {
+		fakeManifest := &packed.LoadManifest{}
+		closeCount := 0
+		openPatch := mockey.Mock(packed.OpenLoadManifest).Return(fakeManifest, nil).Build()
+		defer openPatch.UnPatch()
+		closePatch := mockey.Mock((*packed.LoadManifest).Close).To(func(*packed.LoadManifest) {
+			closeCount++
+		}).Build()
+		defer closePatch.UnPatch()
+		wantErr := errors.New("convert failed")
+		convertPatch := mockey.Mock(convertToSegcoreSegmentLoadInfo).Return(nil, wantErr).Build()
+		defer convertPatch.UnPatch()
+
+		prepared, err := PrepareSegmentCreate(t.Context(), makeReq(), schema)
+		require.ErrorIs(t, err, wantErr)
+		require.Nil(t, prepared)
+		require.Equal(t, 1, closeCount)
+	})
+
+	t.Run("marshal_error_closes_owned_manifest", func(t *testing.T) {
+		fakeManifest := &packed.LoadManifest{}
+		closeCount := 0
+		openPatch := mockey.Mock(packed.OpenLoadManifest).Return(fakeManifest, nil).Build()
+		defer openPatch.UnPatch()
+		closePatch := mockey.Mock((*packed.LoadManifest).Close).To(func(*packed.LoadManifest) {
+			closeCount++
+		}).Build()
+		defer closePatch.UnPatch()
+		convertPatch := mockey.Mock(convertToSegcoreSegmentLoadInfo).Return(&segcorepb.SegmentLoadInfo{SegmentID: 201}, nil).Build()
+		defer convertPatch.UnPatch()
+		sizePatch := mockey.Mock((*packed.LoadManifest).FieldUncompressedSizes).Return(map[int64]uint64{100: 40}, true).Build()
+		defer sizePatch.UnPatch()
+		wantErr := errors.New("marshal failed")
+		marshalPatch := mockey.Mock(proto.Marshal).Return(nil, wantErr).Build()
+		defer marshalPatch.UnPatch()
+
+		prepared, err := PrepareSegmentCreate(t.Context(), makeReq(), schema)
+		require.ErrorIs(t, err, wantErr)
+		require.Nil(t, prepared)
+		require.Equal(t, 1, closeCount)
+	})
+
+	t.Run("success_and_idempotent_close", func(t *testing.T) {
+		fakeManifest := &packed.LoadManifest{}
+		closeCount := 0
+		openPatch := mockey.Mock(packed.OpenLoadManifest).Return(fakeManifest, nil).Build()
+		defer openPatch.UnPatch()
+		closePatch := mockey.Mock((*packed.LoadManifest).Close).To(func(*packed.LoadManifest) {
+			closeCount++
+		}).Build()
+		defer closePatch.UnPatch()
+		convertPatch := mockey.Mock(convertToSegcoreSegmentLoadInfo).Return(&segcorepb.SegmentLoadInfo{SegmentID: 201}, nil).Build()
+		defer convertPatch.UnPatch()
+		sizePatch := mockey.Mock((*packed.LoadManifest).FieldUncompressedSizes).Return(map[int64]uint64{100: 40}, true).Build()
+		defer sizePatch.UnPatch()
+
+		prepared, err := PrepareSegmentCreate(t.Context(), makeReq(), schema)
+		require.NoError(t, err)
+		require.NotNil(t, prepared)
+		require.True(t, prepared.growingManifest)
+		require.True(t, prepared.manifestSizesComplete)
+		require.Same(t, fakeManifest, prepared.manifest)
+		require.Zero(t, closeCount)
+
+		var decoded segcorepb.SegmentLoadInfo
+		require.NoError(t, proto.Unmarshal(prepared.loadInfoBlob, &decoded))
+		require.Equal(t, map[int64]uint64{100: 40}, decoded.GetFieldUncompressedSizes())
+
+		prepared.Close()
+		prepared.Close()
+		require.Equal(t, 1, closeCount)
+	})
 }

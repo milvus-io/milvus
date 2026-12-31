@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -45,6 +47,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// The catalog DataCoord builds must keep the MetaKV payload capability;
+// without it the store silently falls back to object storage.
+var _ snapshotPayloadCatalog = (*kvdatacoord.Catalog)(nil)
 
 type memSnapshotCatalog struct {
 	metastore.GenericCatalog
@@ -2447,4 +2453,60 @@ func TestHybridSnapshotCDCGCAfterAmbiguousReplacement(t *testing.T) {
 	require.Equal(t, visible.GetMetakvPayloadBytes(), sm.getStore().used)
 	_, _, ready = sm.RetainedManifests()
 	require.True(t, ready)
+}
+
+func TestHybridSnapshotSaveOversizeFallbackReusesInlineVerifyCache(t *testing.T) {
+	paramtable.Init()
+	enable := &paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize
+	maxBytesCfg := &paramtable.Get().DataCoordCfg.SnapshotSmallSnapshotMaxBytes
+	defer enable.SwapTempValue(enable.SwapTempValue("true"))
+	defer maxBytesCfg.SwapTempValue(maxBytesCfg.SwapTempValue("8000"))
+
+	ctx := t.Context()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+
+	const totalSegments = 48
+	var reads atomic.Int64
+	sm.getStore().writer = snapshotstorage.NewSnapshotWriter(
+		cm,
+		snapshotstorage.WithInlineV3MetadataProvider(func() bool { return true }),
+		snapshotstorage.WithInlineV3ManifestStatsReader(func(_ context.Context, _ string, _ *indexpb.StorageConfig) (map[int64]*datapb.TextIndexStats, map[int64]*datapb.JsonKeyStats, error) {
+			reads.Add(1)
+			return map[int64]*datapb.TextIndexStats{
+				11: {FieldID: 11, BuildID: 1, Version: 1},
+			}, nil, nil
+		}),
+	)
+
+	data := newTestSmallSnapshotData(100, 77, "oversize_fallback")
+	data.Segments = make([]*datapb.SegmentDescription, 0, totalSegments)
+	data.SegmentIDs = make([]int64, 0, totalSegments)
+	for i := 0; i < totalSegments; i++ {
+		segID := int64(2000 + i)
+		data.SegmentIDs = append(data.SegmentIDs, segID)
+		data.Segments = append(data.Segments, &datapb.SegmentDescription{
+			SegmentId:        segID,
+			PartitionId:      1,
+			SegmentLevel:     datapb.SegmentLevel_L1,
+			ChannelName:      "chan_100v0",
+			StorageVersion:   storage.StorageV3,
+			ManifestHasIndex: proto.Bool(false),
+			ManifestPath:     storagev2.MarshalManifestPath(fmt.Sprintf("v3/seg-%04d", segID), 2),
+			TextIndexFiles: map[int64]*datapb.TextIndexStats{
+				11: {FieldID: 11, BuildID: 9000 + int64(i), Version: 1},
+			},
+		})
+	}
+
+	require.NoError(t, sm.SaveSnapshot(ctx, data))
+	saved, err := sm.GetSnapshot(ctx, 100, "oversize_fallback")
+	require.NoError(t, err)
+	require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage, saved.GetStorageMode(),
+		"oversize snapshot must fall back from MetaKV to object storage")
+	require.EqualValues(t, totalSegments, reads.Load(),
+		"hybridSnapshotStore.Save must verify each eligible normalized V3 segment once across MetaKV fallback and S3 Save")
 }

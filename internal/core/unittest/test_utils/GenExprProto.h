@@ -108,6 +108,7 @@ gen_filter_res(milvus::plan::PlanNode* plan_node,
                const milvus::segcore::SegmentInternalInterface* segment,
                uint64_t active_count,
                uint64_t timestamp,
-               FixedVector<int32_t>* offsets = nullptr);
+               FixedVector<int32_t>* offsets = nullptr,
+               int32_t consistency_level = 0);
 
 }  // namespace milvus::test

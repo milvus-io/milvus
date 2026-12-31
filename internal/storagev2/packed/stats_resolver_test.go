@@ -216,6 +216,18 @@ func TestFilterBM25Stats(t *testing.T) {
 		assert.Contains(t, result[10][0], compoundStatsLogIdx)
 	})
 
+	t.Run("one entry per flush", func(t *testing.T) {
+		flush := func(logID string) *datapb.FieldBinlog {
+			return &datapb.FieldBinlog{FieldID: 10, Binlogs: []*datapb.Binlog{{LogPath: "bm25/10/" + logID}}}
+		}
+		result := filterBM25Stats([]*datapb.FieldBinlog{flush("100"), flush("200")})
+		assert.Equal(t, map[int64][]string{10: {"bm25/10/100", "bm25/10/200"}}, result)
+
+		// The compound file already counts every flush.
+		result = filterBM25Stats([]*datapb.FieldBinlog{flush("100"), flush(compoundStatsLogIdx)})
+		assert.Equal(t, map[int64][]string{10: {"bm25/10/" + compoundStatsLogIdx}}, result)
+	})
+
 	t.Run("empty input", func(t *testing.T) {
 		result := filterBM25Stats(nil)
 		assert.Empty(t, result)

@@ -123,14 +123,15 @@ class StorageV2BuildSessionOrderTest : public SourceBuildTest {
     }
 };
 
-TEST_F(StorageV2BuildSessionOrderTest, BothReadersSortNumericBinlogIds) {
+TEST_F(StorageV2BuildSessionOrderTest, BothReadersPreserveFileOrder) {
     const auto prepared = Prepare(
         DataType::INT64, DataType::NONE, false, index::ASCENDING_SORT, 4, 1);
     ASSERT_NO_FATAL_FAILURE(WriteIntegers(prepared, 100, 10, {20, 21}));
     ASSERT_NO_FATAL_FAILURE(WriteIntegers(prepared, 100, 2, {10, 11}));
+    // Explicit paths define the read order, even with descending filenames.
     std::vector<std::vector<std::string>> files{{Path(100, 10), Path(100, 2)}};
     const auto original_files = files;
-    const std::vector<int64_t> expected{10, 11, 20, 21};
+    const std::vector<int64_t> expected{20, 21, 10, 11};
     const auto values = [](const std::vector<FieldDataPtr>& batches) {
         std::vector<int64_t> output;
         for (const auto& batch : batches) {
@@ -166,12 +167,12 @@ TEST_F(StorageV2BuildSessionOrderTest, BothReadersSortNumericBinlogIds) {
     EXPECT_EQ(files, original_files);
 }
 
-TEST_F(StorageV2BuildSessionOrderTest, ScalarPredicateUsesNumericBinlogOrder) {
+TEST_F(StorageV2BuildSessionOrderTest, ScalarPredicateUsesFileOrder) {
     auto prepared = Prepare(
         DataType::INT64, DataType::NONE, false, index::ASCENDING_SORT, 4, 1);
     ASSERT_NO_FATAL_FAILURE(WriteIntegers(prepared, 100, 2, {10, 11}));
     ASSERT_NO_FATAL_FAILURE(WriteIntegers(prepared, 100, 10, {20, 21}));
-    // Lexicographic ordering and request ordering both put log 10 first.
+    // Row zero belongs to the first supplied file.
     prepared.request.source =
         StorageV2BuildSource{{{Path(100, 10), Path(100, 2)}}};
     const auto stats = Publish(prepared);
@@ -182,7 +183,7 @@ TEST_F(StorageV2BuildSessionOrderTest, ScalarPredicateUsesNumericBinlogOrder) {
             reader.get());
     ASSERT_NE(predicate, nullptr);
     for (const auto [value, row] :
-         {std::pair<int64_t, size_t>{10, 0}, {11, 1}, {20, 2}, {21, 3}}) {
+         {std::pair<int64_t, size_t>{20, 0}, {21, 1}, {10, 2}, {11, 3}}) {
         const auto hits = predicate->In(1, &value);
         ASSERT_EQ(hits.size(), 4);
         EXPECT_EQ(hits.count(), 1);
@@ -219,7 +220,7 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
     prepared.request.params[PARTITION_KEY_ISOLATION_KEY] = true;
     prepared.request.params[VEC_OPT_FIELDS] = opt_fields;
     for (const auto [log_id, begin] :
-         {std::pair<int64_t, int64_t>{2, 0}, {10, rows / 2}}) {
+         {std::pair<int64_t, int64_t>{10, 0}, {2, rows / 2}}) {
         arrow::FixedSizeBinaryBuilder builder(
             arrow::fixed_size_binary(dim * sizeof(float)));
         for (int64_t row = begin; row < begin + rows / 2; ++row) {
@@ -239,11 +240,13 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
                 : row < rows / 2                                          ? 3
                                                                           : 4;
         }
+        // Sorting by filename would misalign tenant and vector rows.
+        const auto tenant_log = begin == 0 ? 3 : 11;
         ASSERT_NO_FATAL_FAILURE(
-            WriteIntegers(prepared, side_field_id, log_id, tenants));
+            WriteIntegers(prepared, side_field_id, tenant_log, tenants));
     }
     const std::vector<std::vector<std::string>> files{
-        {Path(side_field_id, 10), Path(side_field_id, 2)},
+        {Path(side_field_id, 3), Path(side_field_id, 11)},
         {Path(100, 10), Path(100, 2)}};
     prepared.request.source = StorageV2BuildSource{files};
     const auto stats = Publish(prepared);
@@ -320,7 +323,7 @@ TEST_F(StorageV2BuildSessionOrderTest, VectorAndOptionalFieldKeepRowIds) {
     EXPECT_EQ(categories[2], third);
 }
 
-TEST_F(StorageV2BuildSessionOrderTest, DenseDiskCacheUsesNumericBinlogOrder) {
+TEST_F(StorageV2BuildSessionOrderTest, DenseDiskCacheUsesFileOrder) {
     constexpr int64_t rows = 4;
     constexpr int64_t dim = 4;
     const auto prepared = Prepare(DataType::VECTOR_FLOAT,
@@ -331,7 +334,7 @@ TEST_F(StorageV2BuildSessionOrderTest, DenseDiskCacheUsesNumericBinlogOrder) {
                                   dim,
                                   {{index::METRIC_TYPE, "L2"}});
     for (const auto [log_id, begin] :
-         {std::pair<int64_t, int64_t>{2, 0}, {10, 2}}) {
+         {std::pair<int64_t, int64_t>{10, 0}, {2, 2}}) {
         arrow::FixedSizeBinaryBuilder builder(
             arrow::fixed_size_binary(dim * sizeof(float)));
         for (int64_t row = begin; row < begin + 2; ++row) {
@@ -370,41 +373,6 @@ TEST_F(StorageV2BuildSessionOrderTest, DenseDiskCacheUsesNumericBinlogOrder) {
         for (int64_t col = 0; col < dim; ++col) {
             EXPECT_FLOAT_EQ(values[row * dim + col],
                             static_cast<float>(row * (col + 1)));
-        }
-    }
-}
-
-TEST_F(StorageV2BuildSessionOrderTest, RejectsNonNumericBinlogBasenames) {
-    const auto prepared = Prepare(
-        DataType::INT64, DataType::NONE, false, index::ASCENDING_SORT, 1, 1);
-    for (const auto name :
-         {"not-a-log", "2.parquet", "10suffix", "", "9223372036854775808"}) {
-        SCOPED_TRACE(name);
-        auto request = prepared.request;
-        // A one-file group must be validated even though sorting it needs no
-        // comparisons. No source file exists, so validation must precede I/O.
-        const std::vector<std::vector<std::string>> files{
-            {directory_->Path() + "/100/" + name}};
-        request.source = StorageV2BuildSource{files};
-        BuildSession session(std::move(request), prepared.file_manager_context);
-        try {
-            session.BuildFromSource();
-            FAIL() << "expected malformed binlog basename to be rejected";
-        } catch (const SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
-        }
-        auto mutable_files = files;
-        try {
-            storage::GetFieldDatasFromStorageV2(
-                mutable_files,
-                100,
-                DataType::INT64,
-                DataType::NONE,
-                1,
-                prepared.file_manager_context.fs);
-            FAIL() << "expected the collecting V2 reader to reject the path";
-        } catch (const SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(), DataFormatBroken);
         }
     }
 }

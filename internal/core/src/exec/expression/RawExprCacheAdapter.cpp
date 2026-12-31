@@ -448,6 +448,11 @@ RawExprCacheAdapter::SetExecuteAllAtOnce() {
 }
 
 bool
+RawExprCacheAdapter::ConsumesBitmapInput() const {
+    return input_->ConsumesBitmapInput();
+}
+
+bool
 RawExprCacheAdapter::IsSource() const {
     return input_->IsSource();
 }
@@ -475,6 +480,18 @@ RawExprCacheAdapter::CanUseNestedIndex() const {
 std::optional<milvus::expr::ColumnInfo>
 RawExprCacheAdapter::GetColumnInfo() const {
     return input_->GetColumnInfo();
+}
+
+bool
+RawExprCacheAdapter::UsesHintedIndex() const {
+    return input_ != nullptr && input_->UsesHintedIndex();
+}
+
+void
+RawExprCacheAdapter::CollectIndexAccesses(std::vector<IndexAccess>& out) const {
+    if (input_ != nullptr) {
+        input_->CollectIndexAccesses(out);
+    }
 }
 
 void

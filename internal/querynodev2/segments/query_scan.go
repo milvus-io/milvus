@@ -31,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/grep/native"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	internaltypeutil "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -69,7 +68,7 @@ func PrepareQueryScan(req *querypb.QueryRequest, schema *schemapb.CollectionSche
 		plan:        plan,
 		repr:        repr,
 		fieldID:     resolved.SourceFieldID,
-		jsonPointer: internaltypeutil.EncodeJSONPointer(resolved.NestedPath),
+		jsonPointer: typeutil.EncodeJSONPointer(resolved.NestedPath),
 		scanned:     make([]*chain.DataFrame, len(results)),
 	}, nil
 }

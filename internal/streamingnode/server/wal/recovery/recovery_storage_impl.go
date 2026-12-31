@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
@@ -375,6 +376,15 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 	coord, err := resource.Resource().MixCoordClient().GetWithContext(ctx)
 	if err != nil {
 		return err
+	}
+	// An incoming writer may have cached IDs below the previous owner's logs.
+	// Drop that range once, after loading the durable prefix and before any
+	// recovered V2 segment can flush. Older releases still sort V2 files by ID.
+	for _, segment := range segments {
+		if segment.GetStorageVersion() == storagecommon.StorageV2 && len(segment.GetPersistedStorage().GetBinlogs()) > 0 {
+			resource.Resource().IDAllocator().Sync()
+			break
+		}
 	}
 	moduleRuntime := moduleapi.Runtime{
 		Scheduler:    r.taskScheduler,

@@ -289,14 +289,15 @@ func RetryInterceptor(maxRetry uint, maxBackoff time.Duration, backoffFunc Backo
 		}
 		// A per-call backoff carried in the context overrides the client-wide
 		// one for both transport and rate-limit retries.
+		callBackoff := backoffFunc
 		if f, ok := parentCtx.Value(retryBackoffKey{}).(func(attempt uint) time.Duration); ok {
-			backoffFunc = func(ctx context.Context, attempt uint) time.Duration {
+			callBackoff = func(ctx context.Context, attempt uint) time.Duration {
 				return f(attempt)
 			}
 		}
 		var lastErr error
 		for attempt := uint(0); attempt < maxRetry; attempt++ {
-			_, err := waitRetryBackoff(parentCtx, attempt, maxBackoff, backoffFunc)
+			_, err := waitRetryBackoff(parentCtx, attempt, maxBackoff, callBackoff)
 			if err != nil {
 				return err
 			}

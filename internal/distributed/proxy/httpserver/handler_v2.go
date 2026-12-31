@@ -1672,6 +1672,14 @@ func (h *HandlersV2) addCollectionStructField(ctx context.Context, c *gin.Contex
 	return resp, err
 }
 
+// Register the request before authorization, but let the caller preserve validation error precedence.
+func setQueryRequest(c *gin.Context, req *milvuspb.QueryRequest, consistencyLevel string) error {
+	var err error
+	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(consistencyLevel)
+	c.Set(ContextRequest, req)
+	return err
+}
+
 func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
 	if err != nil {
@@ -1695,12 +1703,12 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		PartitionNames: httpReq.PartitionNames,
 		QueryParams:    []*commonpb.KeyValuePair{},
 	}
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	consistencyErr := setQueryRequest(c, req, httpReq.ConsistencyLevel)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
-	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(httpReq.ConsistencyLevel)
-	if err != nil {
+	if err := consistencyErr; err != nil {
 		mlog.Warn(ctx, "high level restful api, query with consistency_level invalid", mlog.Err(err))
 		HTTPAbortReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(err),
@@ -1718,7 +1726,6 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		return nil, err
 	}
 	req.ExprTemplateValues = templateValues
-	c.Set(ContextRequest, req)
 	if httpReq.Offset > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	}
@@ -1735,6 +1742,11 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 	}
 	if len(httpReq.GroupByFields) > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.GroupByFieldsKey, Value: strings.Join(httpReq.GroupByFields, ",")})
+	}
+	req.QueryParams, err = appendIndexHintParams(req.QueryParams, httpReq.IndexHints, httpReq.IndexHintStrict)
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
 	}
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
@@ -1782,12 +1794,19 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		return nil, err
 	}
 	httpReq := anyReq.(*CollectionIDReq)
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	req := &milvuspb.QueryRequest{
+		DbName:         dbName,
+		CollectionName: httpReq.CollectionName,
+		OutputFields:   httpReq.OutputFields,
+		PartitionNames: httpReq.PartitionNames,
+	}
+	consistencyErr := setQueryRequest(c, req, httpReq.ConsistencyLevel)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
 	body, _ := c.Get(gin.BodyBytesKey)
-	filter, idTemplateValues, err := checkGetPrimaryKey(collSchema, gjson.Get(string(body.([]byte)), DefaultPrimaryFieldName))
+	req.Expr, req.ExprTemplateValues, err = checkGetPrimaryKey(collSchema, gjson.Get(string(body.([]byte)), DefaultPrimaryFieldName))
 	if err != nil {
 		HTTPReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(merr.ErrCheckPrimaryKey),
@@ -1795,16 +1814,7 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		})
 		return nil, err
 	}
-	req := &milvuspb.QueryRequest{
-		DbName:             dbName,
-		CollectionName:     httpReq.CollectionName,
-		OutputFields:       httpReq.OutputFields,
-		PartitionNames:     httpReq.PartitionNames,
-		Expr:               filter,
-		ExprTemplateValues: idTemplateValues,
-	}
-	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(httpReq.ConsistencyLevel)
-	if err != nil {
+	if err := consistencyErr; err != nil {
 		mlog.Warn(ctx, "high level restful api, query with consistency_level invalid", mlog.Err(err))
 		HTTPAbortReturn(c, http.StatusOK, gin.H{
 			HTTPReturnCode:    merr.Code(err),
@@ -1812,7 +1822,6 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 		})
 		return nil, err
 	}
-	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.Query(reqCtx, req.(*milvuspb.QueryRequest))
 	})
@@ -1851,15 +1860,16 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 
 func (h *HandlersV2) delete(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*CollectionFilterReq)
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
-	if err != nil {
-		return nil, err
-	}
 	req := &milvuspb.DeleteRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		PartitionName:  httpReq.PartitionName,
 		Expr:           httpReq.Filter,
+	}
+	c.Set(ContextRequest, req)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
+	if err != nil {
+		return nil, err
 	}
 	templateValues, err := generateExpressionTemplate(httpReq.ExprParams)
 	if err != nil {
@@ -1871,7 +1881,6 @@ func (h *HandlersV2) delete(ctx context.Context, c *gin.Context, anyReq any, dbN
 		return nil, err
 	}
 	req.ExprTemplateValues = templateValues
-	c.Set(ContextRequest, req)
 	if req.Expr == "" {
 		body, _ := c.Get(gin.BodyBytesKey)
 		filter, idTemplateValues, err := checkGetPrimaryKey(collSchema, gjson.Get(string(body.([]byte)), DefaultPrimaryFieldName))
@@ -1913,7 +1922,7 @@ func (h *HandlersV2) insert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2009,7 +2018,7 @@ func (h *HandlersV2) upsert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	c.Set(ContextRequest, req)
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2249,6 +2258,33 @@ func appendSearchLimit(params []*commonpb.KeyValuePair, key string, limit *int32
 	return append(params, &commonpb.KeyValuePair{Key: key, Value: strconv.FormatInt(int64(*limit), 10)})
 }
 
+func appendIndexHintParams(
+	params []*commonpb.KeyValuePair,
+	indexHints []json.RawMessage,
+	indexHintStrict *bool,
+) ([]*commonpb.KeyValuePair, error) {
+	if indexHints != nil {
+		names := make([]string, 0, len(indexHints))
+		for _, elem := range indexHints {
+			trimmed := bytes.TrimSpace(elem)
+			if len(trimmed) == 0 || trimmed[0] != '"' {
+				return nil, merr.WrapErrParameterInvalidMsg("indexHints elements must be strings")
+			}
+			var name string
+			if err := json.Unmarshal(trimmed, &name); err != nil {
+				return nil, merr.WrapErrParameterInvalidErr(err, "invalid indexHints element")
+			}
+			names = append(names, name)
+		}
+		raw, _ := json.Marshal(names)
+		params = append(params, &commonpb.KeyValuePair{Key: proxy.IndexHintsKey, Value: string(raw)})
+	}
+	if indexHintStrict != nil {
+		params = append(params, &commonpb.KeyValuePair{Key: proxy.IndexHintStrictKey, Value: strconv.FormatBool(*indexHintStrict)})
+	}
+	return params, nil
+}
+
 type restSearchError struct {
 	responseError error
 	message       string
@@ -2404,6 +2440,12 @@ func prepareRESTSearch(ctx context.Context, req *milvuspb.SearchRequest, httpReq
 		}
 	}
 
+	if searchParamsContainAny(httpReq.SearchParams, proxy.IndexHintsKey, proxy.IndexHintStrictKey) {
+		return merr.WrapErrParameterInvalidMsg(
+			"searchParams cannot contain %s or %s; use top-level indexHints/indexHintStrict",
+			proxy.IndexHintsKey, proxy.IndexHintStrictKey)
+	}
+
 	searchParams, err := generateSearchParams(httpReq.SearchParams)
 	if err != nil {
 		mlog.Warn(ctx, "high level restful api, generate SearchParams failed", mlog.Err(err))
@@ -2417,6 +2459,10 @@ func prepareRESTSearch(ctx context.Context, req *milvuspb.SearchRequest, httpReq
 	}
 	if len(httpReq.OrderByFields) > 0 {
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: strings.Join(httpReq.OrderByFields, ",")})
+	}
+	searchParams, err = appendIndexHintParams(searchParams, httpReq.IndexHints, httpReq.IndexHintStrict)
+	if err != nil {
+		return err
 	}
 	if len(httpReq.FunctionScore.Functions) != 0 {
 		if req.FunctionScore, err = genFunctionScore(ctx, &httpReq.FunctionScore); err != nil {
@@ -2490,13 +2536,7 @@ func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, htt
 		return nil, nil, abortRESTSearchError(c, err)
 	}
 	c.Set(ContextRequest, req)
-	// Guard schema validation, then recheck at dispatch in case an alias changed.
-	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2693,13 +2733,8 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		}
 	}
 
-	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	ctx, collSchema, err := h.getAuthorizedCollectionSchema(ctx, c, req)
 	if err != nil {
-		return nil, err
-	}
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
-	if err != nil {
-		// has already throw http in GetCollectionSchema if fails to get schema
 		return nil, err
 	}
 	if err := validateSearchVectorField(collSchema, httpReq.CollectionName); err != nil {
@@ -2708,6 +2743,13 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 	body, _ := c.Get(gin.BodyBytesKey)
 	searchArray := gjson.Get(string(body.([]byte)), "search").Array()
 	for i, subReq := range httpReq.Search {
+		if searchParamsContainAny(subReq.SearchParams, proxy.IndexHintsKey, proxy.IndexHintStrictKey) {
+			err := merr.WrapErrParameterInvalidMsg(
+				"search.params cannot contain %s or %s; use top-level indexHints/indexHintStrict",
+				proxy.IndexHintsKey, proxy.IndexHintStrictKey)
+			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+			return nil, err
+		}
 		searchParams, err := generateSearchParams(subReq.SearchParams)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, generate SearchParams failed", mlog.Err(err))
@@ -2721,6 +2763,11 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		searchParams = appendSearchLimit(searchParams, common.TopKKey, subReq.Limit, 0)
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(subReq.Offset), 10)})
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.AnnsFieldKey, Value: subReq.AnnsField})
+		searchParams, err = appendIndexHintParams(searchParams, subReq.IndexHints, subReq.IndexHintStrict)
+		if err != nil {
+			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+			return nil, err
+		}
 		placeholderGroup, err := generatePlaceholderGroup(ctx, searchArray[i].Raw, collSchema, subReq.AnnsField)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, search with vector invalid", mlog.Err(err))
@@ -2764,6 +2811,13 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		req.Requests = append(req.Requests, searchReq)
 	}
 
+	if searchParamsContainAny(httpReq.Rerank.Params, proxy.IndexHintsKey, proxy.IndexHintStrictKey) {
+		err := merr.WrapErrParameterInvalidMsg(
+			"rerank.params cannot contain %s or %s; use top-level indexHints/indexHintStrict",
+			proxy.IndexHintsKey, proxy.IndexHintStrictKey)
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	bs, _ := json.Marshal(httpReq.Rerank.Params)
 	// Leave the rerank check to proxy side.
 	req.RankParams = []*commonpb.KeyValuePair{
@@ -2780,6 +2834,11 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		}
 	}
 	req.RankParams, err = appendGroupParams(req.RankParams, httpReq.GroupByField, httpReq.GroupSize, httpReq.StrictGroupSize)
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
+	req.RankParams, err = appendIndexHintParams(req.RankParams, httpReq.IndexHints, httpReq.IndexHintStrict)
 	if err != nil {
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		return nil, err
@@ -4708,10 +4767,22 @@ func refreshExternalCollectionJobInfoToMap(jobInfo *milvuspb.RefreshExternalColl
 	return detail
 }
 
-func (h *HandlersV2) GetCollectionSchema(ctx context.Context, c *gin.Context, dbName, collectionName string) (*schemapb.CollectionSchema, error) {
+// The privilege interceptor reads the operation's protobuf annotations.
+type collectionRequest interface {
+	proto.Message
+	proxy.Request
+}
+
+// Authorize before schema lookup and recheck at dispatch in case an alias changed.
+func (h *HandlersV2) getAuthorizedCollectionSchema(ctx context.Context, c *gin.Context, req collectionRequest) (context.Context, *schemapb.CollectionSchema, error) {
+	ctx, err := h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return ctx, nil, err
+	}
+	dbName, collectionName := req.GetDbName(), req.GetCollectionName()
 	collSchema, err := proxy.GetCachedCollectionSchema(ctx, h.metaCache(), dbName, collectionName)
 	if err == nil {
-		return collSchema.CollectionSchema, nil
+		return ctx, collSchema.CollectionSchema, nil
 	}
 	descReq := &milvuspb.DescribeCollectionRequest{
 		DbName:         dbName,
@@ -4721,10 +4792,10 @@ func (h *HandlersV2) GetCollectionSchema(ctx context.Context, c *gin.Context, db
 		return h.proxy.DescribeCollection(reqCtx, req.(*milvuspb.DescribeCollectionRequest))
 	})
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	response, _ := descResp.(*milvuspb.DescribeCollectionResponse)
-	return response.Schema, nil
+	return ctx, response.Schema, nil
 }
 
 func (h *HandlersV2) getSegmentsInfo(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {

@@ -60,6 +60,8 @@ type switchableScannerImpl struct {
 	innerWAL         walimpls.ROWALImpls
 	msgChan          chan<- message.ImmutableMessage
 	writeAheadBuffer wab.ROWriteAheadBuffer
+	loadWAB          func() *wabBinding
+	unbindWAB        func(*wabBinding)
 }
 
 func (s *switchableScannerImpl) HandleMessage(ctx context.Context, msg message.ImmutableMessage) error {
@@ -253,43 +255,65 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 					s.innerWAL, s.writeAheadBuffer = binding()
 				}
 			} else {
-				if !message.IsTimeTickConfirmBarrier(msg) {
+				if !message.IsTimeTickConfirmBarrier(msg) || !msg.IsPersisted() {
 					continue
 				}
-				if msg.IsPersisted() {
-					s.advanceReconnectPosition(msg)
-				}
-				if msg.MessageType() == message.MessageTypeRecoveryBarrier {
-					continue // Ordinary catchup switches only at a sync confirmation shared with WAB.
+				s.advanceReconnectPosition(msg)
+			}
+			wb := s.writeAheadBuffer
+			var binding *wabBinding
+			if wb == nil && s.loadWAB != nil {
+				binding = s.loadWAB()
+				if binding != nil {
+					wb = binding.wb
 				}
 			}
-			if s.writeAheadBuffer == nil {
+			if wb == nil {
 				continue
 			}
 			// Switch sources only after a confirmation boundary shared with WAB.
-			if reader, err := s.writeAheadBuffer.ReadFromExclusiveTimeTick(ctx, msg.TimeTick()); err == nil {
-				s.logger.Info(ctx, "scanner consuming was interrpted because catup done",
-					mlog.Uint64("timetick", msg.TimeTick()),
-					mlog.Stringer("messageID", msg.MessageID()),
-					mlog.Stringer("lastConfirmedMessageID", msg.LastConfirmedMessageID()),
-				)
+			// For dynamically bound replica WABs, use a non-blocking probe so a
+			// lagging or fenced WAB cannot stall catchup or block WAB eviction.
+			var reader *wab.WriteAheadBufferReader
+			if binding != nil {
+				reader, err = binding.wb.TryReadFromExclusiveTimeTick(msg.TimeTick())
+			} else {
+				reader, err = wb.ReadFromExclusiveTimeTick(ctx, msg.TimeTick())
+			}
+			if err == nil {
+				startID := reconnectStartID(msg)
+				fields := []mlog.Field{mlog.Uint64("timetick", msg.TimeTick())}
+				fields = append(fields, messageIDLogFields(msg.MessageID(), startID)...)
+				s.logger.Info(ctx, "scanner consuming was interrpted because catup done", fields...)
 				return &tailingScanner{
 					switchableScannerImpl: s.switchableScannerImpl,
 					reader:                reader,
+					activeBinding:         binding,
 					lastConsumedMessage:   msg,
+					lastReconnectID:       startID,
 				}, nil
+			}
+			if binding != nil && errors.Is(err, wab.ErrClosed) && s.unbindWAB != nil {
+				s.unbindWAB(binding)
 			}
 		}
 	}
 }
 
-func (s *catchupScanner) advanceReconnectPosition(barrier message.ImmutableMessage) {
+func reconnectStartID(barrier message.ImmutableMessage) message.MessageID {
+	if barrier == nil {
+		return nil
+	}
 	// A linked AlterWAL confirms the old leg through the target leg's anchor.
 	start, err := message.WALSwitchStart(barrier)
 	if err != nil || start == nil || start.WALName() == barrier.WALName() {
-		start = barrier.LastConfirmedMessageID()
+		return barrier.LastConfirmedMessageID()
 	}
-	if start != nil {
+	return start
+}
+
+func (s *catchupScanner) advanceReconnectPosition(barrier message.ImmutableMessage) {
+	if start := reconnectStartID(barrier); start != nil {
 		s.deliverPolicy = options.DeliverPolicyStartFrom(start)
 		s.exclusiveStartTimeTick = barrier.TimeTick()
 	}
@@ -336,26 +360,81 @@ func (s *catchupScanner) createReaderWithBackoff(ctx context.Context, deliverPol
 	}
 }
 
+func messageIDLogFields(msgID, lastConfirmedID message.MessageID) []mlog.Field {
+	fields := make([]mlog.Field, 0, 2)
+	if msgID != nil {
+		fields = append(fields, mlog.Stringer("messageID", msgID))
+	}
+	if lastConfirmedID != nil {
+		fields = append(fields, mlog.Stringer("lastConfirmedMessageID", lastConfirmedID))
+	}
+	return fields
+}
+
 // tailingScanner is used to perform a tailing read from the writeaheadbuffer of wal.
 type tailingScanner struct {
 	switchableScannerImpl
 	reader              *wab.WriteAheadBufferReader
+	activeBinding       *wabBinding
 	lastConsumedMessage message.ImmutableMessage
+	lastReconnectID     message.MessageID
 }
 
 func (s *tailingScanner) Do(ctx context.Context) (switchableScanner, error) {
+	readCtx := ctx
+	if s.activeBinding != nil {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(s.activeBinding.ctx, cancel)
+		defer stop()
+		defer cancel()
+	}
 	for {
-		msg, err := s.reader.Next(ctx)
-		if errors.Is(err, wab.ErrEvicted) {
-			// The tailing read is failure, switch into catchup mode.
-			s.logger.Info(ctx, "scanner consuming was interrpted because tailing eviction",
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var msg message.ImmutableMessage
+		var err error
+		if s.activeBinding != nil {
+			// Next may serve a snapshot without checking its context. Do not drain
+			// that snapshot after this binding has already been detached.
+			err = s.activeBinding.ctx.Err()
+		}
+		if err == nil {
+			msg, err = s.reader.Next(readCtx)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		detached := s.activeBinding != nil && (errors.Is(err, wab.ErrClosed) || s.activeBinding.ctx.Err() != nil)
+		if errors.Is(err, wab.ErrEvicted) || detached {
+			reason := "tailing eviction"
+			if detached {
+				reason = "write-ahead buffer detached"
+				if err == nil {
+					err = s.activeBinding.ctx.Err()
+				}
+				if s.unbindWAB != nil {
+					s.unbindWAB(s.activeBinding)
+				}
+			}
+			startID := s.lastReconnectID
+			if startID == nil {
+				startID = reconnectStartID(s.lastConsumedMessage)
+			}
+			if startID == nil || s.lastConsumedMessage == nil {
+				return nil, err
+			}
+			fields := []mlog.Field{
+				mlog.String("reason", reason),
 				mlog.Uint64("timetick", s.lastConsumedMessage.TimeTick()),
-				mlog.Stringer("messageID", s.lastConsumedMessage.MessageID()),
-				mlog.Stringer("lastConfirmedMessageID", s.lastConsumedMessage.LastConfirmedMessageID()),
-			)
+			}
+			fields = append(fields, messageIDLogFields(s.lastConsumedMessage.MessageID(), startID)...)
+			// The tailing read ended, switch into catchup mode.
+			s.logger.Info(ctx, "scanner consuming was interrupted, switching to catchup", fields...)
 			return &catchupScanner{
 				switchableScannerImpl:  s.switchableScannerImpl,
-				deliverPolicy:          options.DeliverPolicyStartFrom(s.lastConsumedMessage.LastConfirmedMessageID()),
+				deliverPolicy:          options.DeliverPolicyStartFrom(startID),
 				exclusiveStartTimeTick: s.lastConsumedMessage.TimeTick(),
 			}, nil
 		}
@@ -369,7 +448,12 @@ func (s *tailingScanner) Do(ctx context.Context) (switchableScanner, error) {
 		if err := s.HandleMessage(ctx, tailingImmutableMesasge{msg}); err != nil {
 			return nil, err
 		}
-		s.lastConsumedMessage = msg
+		if msg.IsPersisted() && message.IsTimeTickConfirmBarrier(msg) {
+			s.lastConsumedMessage = msg
+			if id := reconnectStartID(msg); id != nil {
+				s.lastReconnectID = id
+			}
+		}
 	}
 }
 

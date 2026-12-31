@@ -183,10 +183,12 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			// it cannot be retried forever.
 			// we should mark it and return.
 			if sErr.IsUnrecoverable() {
-				// If an earlier attempt may have persisted before its ack was lost and
-				// SwitchShardSplit fenced the shard before this retry arrived, SHARD_FENCED
-				// or ROUTING_STALE no longer proves the earlier attempt aborted.
-				if commitsOnAppend && hadUncertainAttempt && (sErr.IsShardFenced() || sErr.IsRoutingStale()) {
+				// If an earlier attempt may have persisted before its ack was lost,
+				// SHARD_FENCED, ROUTING_STALE, or PRIMARY_KEY_DUPLICATE on a retry no
+				// longer proves the earlier attempt aborted (e.g., a retry can collide
+				// with its own committed PK when idempotency-key dedup is absent or evicted).
+				if commitsOnAppend && hadUncertainAttempt &&
+					(sErr.IsShardFenced() || sErr.IsRoutingStale() || sErr.IsPrimaryKeyDuplicate()) {
 					err = status.MarkAppendOutcomeUnknown(err)
 				}
 				return nil, errors.Mark(err, errs.ErrUnrecoverable)

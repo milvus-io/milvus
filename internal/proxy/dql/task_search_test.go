@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
@@ -1555,10 +1556,10 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		assert.NotNil(t, st.rerankMeta)
 		assert.Equal(t, false, st.GetIsAdvanced())
 
-		// Verify EntityTtlPhysicalTime is set (issue #47413)
+		// Verify EntityTtlPhysicalTime is set from BeginTs (issue #47413)
 		assert.NotZero(t, st.GetEntityTtlPhysicalTime(),
-			"EntityTtlPhysicalTime should be set from GuaranteeTimestamp")
-		expectedPhysicalMs, _ := tsoutil.ParseHybridTs(st.GetGuaranteeTimestamp())
+			"EntityTtlPhysicalTime should be set from BeginTs")
+		expectedPhysicalMs, _ := tsoutil.ParseHybridTs(st.BeginTs())
 		assert.Equal(t, uint64(expectedPhysicalMs*1000), st.GetEntityTtlPhysicalTime(),
 			"EntityTtlPhysicalTime should equal physical time in microseconds")
 	})
@@ -5230,6 +5231,76 @@ func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolat
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestMvEnabledWithIsolationRejectsIterativeFilterHint() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	schemaInfo := mustNewSchemaInfo(schema)
+	s.collectionInfo.Schema = schemaInfo
+	s.collectionInfo.PartitionKeyIsolation = true
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	wasEnabled := featureusage.Enabled()
+	s.T().Cleanup(func() { featureusage.SetEnabled(wasEnabled) })
+	featureusage.SetEnabled(true)
+
+	setParam := func(params []*commonpb.KeyValuePair, key, val string) []*commonpb.KeyValuePair {
+		for _, kv := range params {
+			if kv.GetKey() == key {
+				kv.Value = val
+				return params
+			}
+		}
+		return append(params, &commonpb.KeyValuePair{Key: key, Value: val})
+	}
+
+	dsl := testVarCharField + " == \"a\""
+	for _, topLevel := range []bool{true, false} {
+		// Plain search on isolated MV collection
+		plainTask := s.getSearchTask()
+		plainTask.enableMaterializedView = true
+		plainTask.SetCountFeatures(true)
+		plainTask.request.Dsl = dsl
+		if topLevel {
+			plainTask.request.SearchParams = setParam(plainTask.request.SearchParams, common.HintsKey, "iterative_filter")
+		} else {
+			plainTask.request.SearchParams = setParam(plainTask.request.SearchParams, ParamsKey, `{"nprobe": 10, "hints": "iterative_filter"}`)
+		}
+		before := counterSnapshot()
+		err := plainTask.PreExecute(s.ctx)
+		s.ErrorContains(err, "hints: iterative_filter not supported")
+		s.Equal(int64(1), counterSnapshot()["hints=_other"]-before["hints=_other"])
+
+		// Hybrid search sub-request on isolated MV collection
+		hybridTask := s.getHybridSearchTask(dsl)
+		hybridTask.enableMaterializedView = true
+		hybridTask.SetCountFeatures(true)
+		if topLevel {
+			hybridTask.request.SubReqs[0].SearchParams = setParam(hybridTask.request.SubReqs[0].SearchParams, common.HintsKey, "iterative_filter")
+		} else {
+			hybridTask.request.SubReqs[0].SearchParams = setParam(hybridTask.request.SubReqs[0].SearchParams, ParamsKey, `{"nprobe": 10, "hints": "iterative_filter"}`)
+		}
+		before = counterSnapshot()
+		err = hybridTask.PreExecute(s.ctx)
+		s.ErrorContains(err, "hints: iterative_filter not supported")
+		s.Equal(int64(1), counterSnapshot()["hints=_other"]-before["hints=_other"])
+
+		// Supported in_filter hint (top-level and JSON-nested) increments hints=in_filter
+		plainInFilter := s.getSearchTask()
+		plainInFilter.enableMaterializedView = true
+		plainInFilter.SetCountFeatures(true)
+		plainInFilter.request.Dsl = dsl
+		if topLevel {
+			plainInFilter.request.SearchParams = setParam(plainInFilter.request.SearchParams, common.HintsKey, "in_filter")
+		} else {
+			plainInFilter.request.SearchParams = setParam(plainInFilter.request.SearchParams, ParamsKey, `{"nprobe": 10, "hints": "in_filter"}`)
+		}
+		before = counterSnapshot()
+		s.NoError(plainInFilter.PreExecute(s.ctx))
+		s.Equal(int64(1), counterSnapshot()["hints=in_filter"]-before["hints=in_filter"])
+		s.Equal(int64(0), counterSnapshot()["hints=_other"]-before["hints=_other"])
+	}
+}
+
 func TestMaterializedView(t *testing.T) {
 	suite.Run(t, new(MaterializedViewTestSuite))
 }
@@ -8469,4 +8540,144 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		assert.Contains(t, plan.GetOutputFieldIds(), titleFieldID)
 		assert.Contains(t, plan.GetOutputFieldIds(), int64(100))
 	})
+}
+
+func TestSearchTaskPreExecuteEntityTtlPhysicalTime(t *testing.T) {
+	const (
+		collectionID   = int64(100)
+		partitionID    = int64(200)
+		collectionName = "test_search_entity_ttl"
+	)
+	beginTime := time.Unix(1_700_000_000, 0)
+	beginTS := tsoutil.ComposeTSByTime(beginTime)
+	olderUpdateTime := beginTime.Add(-10 * time.Minute)
+	olderUpdateTS := tsoutil.ComposeTSByTime(olderUpdateTime)
+	newerUpdateTime := beginTime.Add(5 * time.Second)
+	newerUpdateTS := tsoutil.ComposeTSByTime(newerUpdateTime)
+	sessionTime := beginTime.Add(-5 * time.Minute)
+	sessionTS := tsoutil.ComposeTSByTime(sessionTime)
+	iterSnapshotTime := beginTime.Add(-2 * time.Minute)
+	iterSnapshotTS := tsoutil.ComposeTSByTime(iterSnapshotTime)
+	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+	boundedTS := tsoutil.ComposeTSByTime(beginTime.Add(-gracefulTime))
+	collectionTTL := time.Hour
+
+	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, collectionName))
+	info := &collectionInfo{
+		CollID:        collectionID,
+		Schema:        schema,
+		CollectionTTL: uint64(collectionTTL),
+	}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, collectionID, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionSchema, schema, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]UniqueID{
+		paramtable.Get().CommonCfg.DefaultPartitionName.GetValue(): partitionID,
+	}, nil)
+
+	for _, tc := range []struct {
+		name          string
+		level         commonpb.ConsistencyLevel
+		updateTS      uint64
+		reqGuarantee  uint64
+		isIterator    bool
+		wantGuarantee uint64
+		wantMvcc      uint64
+		wantTTLTime   time.Time
+	}{
+		{
+			name:          "strong",
+			level:         commonpb.ConsistencyLevel_Strong,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: beginTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "strong_newer_schema",
+			level:         commonpb.ConsistencyLevel_Strong,
+			updateTS:      newerUpdateTS,
+			wantGuarantee: newerUpdateTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "bounded",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: boundedTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "session",
+			level:         commonpb.ConsistencyLevel_Session,
+			updateTS:      olderUpdateTS,
+			reqGuarantee:  sessionTS,
+			wantGuarantee: sessionTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "eventually",
+			level:         commonpb.ConsistencyLevel_Eventually,
+			updateTS:      olderUpdateTS,
+			wantGuarantee: olderUpdateTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "eventually_zero_update_ts",
+			level:         commonpb.ConsistencyLevel_Eventually,
+			updateTS:      0,
+			wantGuarantee: 1,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "iterator_first_page",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			isIterator:    true,
+			wantGuarantee: beginTS,
+			wantMvcc:      beginTS,
+			wantTTLTime:   beginTime,
+		},
+		{
+			name:          "iterator_subsequent_page",
+			level:         commonpb.ConsistencyLevel_Bounded,
+			updateTS:      olderUpdateTS,
+			reqGuarantee:  iterSnapshotTS,
+			isIterator:    true,
+			wantGuarantee: iterSnapshotTS,
+			wantMvcc:      iterSnapshotTS,
+			wantTTLTime:   iterSnapshotTime,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info.UpdateTimestamp = tc.updateTS
+			ctx := context.Background()
+			searchParams := getValidSearchParams()
+			if tc.isIterator {
+				searchParams = append(searchParams, &commonpb.KeyValuePair{Key: IteratorField, Value: "True"})
+			}
+			task := &SearchTask{
+				baseTask:       baseTask{MetaCache: newTestCache()},
+				ctx:            ctx,
+				collectionName: collectionName,
+				SearchRequest:  &internalpb.SearchRequest{},
+				request: &milvuspb.SearchRequest{
+					CollectionName:     collectionName,
+					Nq:                 1,
+					DslType:            commonpb.DslType_BoolExprV1,
+					SearchParams:       searchParams,
+					ConsistencyLevel:   tc.level,
+					GuaranteeTimestamp: tc.reqGuarantee,
+				},
+				tr: timerecord.NewTimeRecorder("test-search"),
+			}
+			require.NoError(t, task.OnEnqueue())
+			task.SetTs(beginTS)
+
+			require.NoError(t, task.PreExecute(ctx))
+			require.Equal(t, tc.wantGuarantee, task.GetGuaranteeTimestamp())
+			require.Equal(t, tc.wantMvcc, task.GetMvccTimestamp())
+			require.Equal(t, uint64(tc.wantTTLTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.wantTTLTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
+		})
+	}
 }

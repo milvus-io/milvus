@@ -634,6 +634,10 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		collectExprTemplateFeatures(t.request.GetExprTemplateValues(), t.featureSink())
 		collectExecFeatureBits(t.plan, t.collectFeatures)
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), metrics.QueryLabel, metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+		if err := applyIndexHint(ctx, t.node, t.GetCollectionID(), schema.CollectionSchema, t.plan, t.request.GetQueryParams()); err != nil {
+			return err
+		}
+		collectIndexHintFeatures(t.plan, t.featureSink())
 	}
 	// parse group by field ids
 	groupByFieldsIDs, err := translateGroupByFieldIds(t.queryParams.groupByFields, t.schema.CollectionSchema)
@@ -1042,9 +1046,6 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.GuaranteeTimestamp = guaranteeTs
-	// Extract physical time for entity-level TTL (issue #47413)
-	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
-	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 	// need modify mvccTs and guaranteeTs for iterator specially
 	if t.queryParams.isIterator {
 		if t.request.GetGuaranteeTimestamp() > 0 {
@@ -1056,18 +1057,20 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		}
 		if t.MvccTimestamp != 0 {
 			t.GuaranteeTimestamp = t.MvccTimestamp
-			physicalTimeMs, _ = tsoutil.ParseHybridTs(t.MvccTimestamp)
-			t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 		}
 	}
 	t.IsIterator = queryParams.isIterator
 
+	ttlTimestamp := t.BeginTs()
+	if t.queryParams.isIterator && t.MvccTimestamp != 0 {
+		ttlTimestamp = t.MvccTimestamp
+	}
+	// Extract physical time for entity-level TTL (issue #47413)
+	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
+	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+
 	collectionTTL := metacache.GetCollectionTTL(t.schema.GetProperties())
 	if collectionTTL != 0 {
-		ttlTimestamp := t.GetBase().GetTimestamp()
-		if t.queryParams.isIterator && t.MvccTimestamp != 0 {
-			ttlTimestamp = t.MvccTimestamp
-		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
 		expireTime := physicalTime.Add(-time.Duration(collectionTTL))
 		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
@@ -1086,7 +1089,8 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		mlog.Uint64("guarantee_ts", guaranteeTs),
 		mlog.Uint64("mvcc_ts", t.GetMvccTimestamp()),
 		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
-		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps),
+		mlog.Uint64("entity_ttl_physical_time", t.EntityTtlPhysicalTime))
 	return nil
 }
 

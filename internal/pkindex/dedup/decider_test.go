@@ -30,6 +30,7 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 func newTestDecider(t *testing.T, cfg ...Config) (*decider, *MemoryEngine) {
@@ -67,7 +68,7 @@ func decideInsertInPartition(t *testing.T, d Decider, partID int64, ids ...int64
 	return intent, intent.CompanionDeletePKs()
 }
 
-func requireSegment(t *testing.T, eng *MemoryEngine, id int64, want int64) {
+func requirePartition(t *testing.T, eng *MemoryEngine, id int64, want int64) {
 	t.Helper()
 	values, err := eng.MultiGet(context.Background(), [][]byte{Int64PK(id).Encode()})
 	require.NoError(t, err)
@@ -75,7 +76,7 @@ func requireSegment(t *testing.T, eng *MemoryEngine, id int64, want int64) {
 	require.NotNil(t, values[0])
 	entry, err := codec.DecodePKEntry(values[0])
 	require.NoError(t, err)
-	require.Equal(t, want, entry.SegmentID)
+	require.Equal(t, want, entry.PartitionID)
 }
 
 func int64PKs(ids ...int64) []PK {
@@ -328,8 +329,8 @@ func TestDecideDeleteCorruptedValue(t *testing.T) {
 	ctx := context.Background()
 	d, eng := newTestDecider(t)
 
-	// Write a legacy 9B value (corrupted under 17B format).
-	badVal := make([]byte, 9)
+	// Write a legacy 17B SegmentID+PartitionID value (corrupted under 9B format).
+	badVal := make([]byte, 17)
 	badVal[0] = 0x01
 	require.NoError(t, eng.Write(ctx, []engine.Mutation{{Key: Int64PK(1).Encode(), Value: badVal}}))
 
@@ -356,8 +357,8 @@ func TestInsertAfterAnUnregisteredDelete(t *testing.T) {
 	intent.Appended(10)
 	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 10, int64PKs(1), nil))
 
-	// AllPartitions delete bypasses Decide; until observe applies it, a later
-	// insert still sees key 1 in the engine and gets a harmless companion delete.
+	// A replicated delete bypasses Decide; until observe applies it, a later
+	// put still sees key 1 in the engine and gets a harmless companion delete.
 	intent2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1), PartitionIDs: []int64{10}})
 	require.NoError(t, err)
 	assert.Equal(t, int64PKs(1), intent2.CompanionDeletePKs())
@@ -586,4 +587,292 @@ func TestSameKeyDecisionsAreSerialized(t *testing.T) {
 
 	wg.Wait()
 	assert.Equal(t, []int{1, 2}, order)
+}
+
+func TestDecideAllPartitionsDelete(t *testing.T) {
+	ctx := context.Background()
+	d, eng := newTestDecider(t)
+
+	// Seed pk1 in P10 (engine), pk2 in P20 (engine), pk3 in P30 (in-flight), pk4 tombstoned in-flight.
+	put1, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(1, 4), PartitionIDs: []int64{10}})
+	require.NoError(t, err)
+	put1.Appended(10)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 10, int64PKs(1, 4), nil))
+
+	put2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(2), PartitionIDs: []int64{20}})
+	require.NoError(t, err)
+	put2.Appended(11)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 11, 101, 20, int64PKs(2), nil))
+
+	put3, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(3), PartitionIDs: []int64{30}})
+	require.NoError(t, err)
+	put3.Appended(12)
+
+	// Tombstone pk4 in-flight via AllPartitions KindDelete.
+	del4, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(4), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	assert.Equal(t, []int{0}, del4.MatchedIndices())
+	del4.Appended(13)
+
+	// 1. 0-match AllPartitions Delete: absent pk99 + in-flight tombstoned pk4 -> immediate abort!
+	zeroDel, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(4, 99), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	assert.Nil(t, zeroDel.MatchedIndices())
+	assert.Equal(t, 2, InflightLenForTest(d), "only put3(pk3@12) and del4(pk4@13) stay in-flight; 0-match aborted immediately")
+	assert.Panics(t, func() { zeroDel.Appended(14) })
+
+	zeroDel2, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(4, 99), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	zeroDel2.NotAppended()
+
+	// 2. Partial-match AllPartitions Delete across multiple partitions + in-flight + absent + tombstoned:
+	//    pk1 (engine P10), pk99 (absent), pk2 (engine P20), pk4 (in-flight tombstoned), pk3 (in-flight P30)
+	//    -> matches indices [0, 2, 4].
+	partialDel, err := d.Decide(ctx, DecideRequest{
+		Kind:        KindDelete,
+		PKs:         int64PKs(1, 99, 2, 4, 3),
+		PartitionID: common.AllPartitionsID,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 2, 4}, partialDel.MatchedIndices())
+	partialDel.Appended(20)
+	// commitSubset keeps only matched [1, 2, 3] and drops unmatched [99, 4];
+	// remaining entries: put3(pk3@12) + del4(pk4@13) + partialDel(pk1@20, pk2@20, pk3@20) = 5.
+	assert.Equal(t, 5, InflightLenForTest(d))
+
+	// 3. Subsequent AllPartitions Delete on [1, 2, 3] sees in-flight KindDelete -> 0-match.
+	dupDel, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1, 2, 3), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	assert.Nil(t, dupDel.MatchedIndices())
+	dupDel.NotAppended()
+
+	// 4. Subsequent KindPut (both Upsert and RejectOnConflict Insert) on [1, 2, 3]
+	//    sees in-flight KindDelete shadowing both engine (1, 2) and in-flight KindPut (3).
+	rePut, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1, 2, 3), PartitionIDs: []int64{10}})
+	require.NoError(t, err)
+	assert.Empty(t, rePut.CompanionDeletePKs())
+	rePut.NotAppended()
+
+	reInsert, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1, 2, 3), PartitionIDs: []int64{10}, RejectOnConflict: true})
+	require.NoError(t, err)
+	assert.Empty(t, reInsert.ConflictIndices())
+	reInsert.NotAppended()
+
+	// 5. AllPartitions Delete does not decode engine values (presence-only check, matching KindPut).
+	rawVal := []byte{0x01, 0x02}
+	require.NoError(t, eng.Write(ctx, []engine.Mutation{{Key: Int64PK(77).Encode(), Value: rawVal}}))
+	rawDel, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(77), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	assert.Equal(t, []int{0}, rawDel.MatchedIndices())
+	rawDel.NotAppended()
+
+	// Observe all committed writes and verify inflight empties completely.
+	require.NoError(t, ObservePartitionForTest(ctx, d, 12, 102, 30, int64PKs(3), nil))
+	require.NoError(t, ObservePartitionForTest(ctx, d, 13, 0, 0, nil, int64PKs(4)))
+	require.NoError(t, ObservePartitionForTest(ctx, d, 20, 0, 0, nil, int64PKs(1, 2, 3)))
+	assert.Equal(t, 0, InflightLenForTest(d))
+}
+
+func TestAllPartitionsDeleteSerializesWithConcurrentInsert(t *testing.T) {
+	ctx := context.Background()
+	d, _ := newTestDecider(t)
+
+	// Case 1: Insert holds lock on pk=1; concurrent AllPartitions Delete waits, then sees pk=1 present!
+	ins, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(1), PartitionIDs: []int64{10}, RejectOnConflict: true})
+	require.NoError(t, err)
+
+	delMatched := make(chan []int, 1)
+	go func() {
+		delIntent, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1), PartitionID: common.AllPartitionsID})
+		if err != nil {
+			t.Error(err)
+			close(delMatched)
+			return
+		}
+		delMatched <- delIntent.MatchedIndices()
+		delIntent.Appended(20)
+	}()
+	require.Eventually(t, func() bool { return InflightLenForTest(d) == 2 }, time.Second, time.Millisecond)
+
+	ins.Appended(10)
+	assert.Equal(t, []int{0}, <-delMatched)
+
+	// Case 2: AllPartitions Delete on existing pk=2 holds lock; concurrent RejectOnConflict Insert
+	// waits, then sees KindDelete shadowing engine and succeeds with 0 conflicts!
+	put2, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(2), PartitionIDs: []int64{10}})
+	require.NoError(t, err)
+	put2.Appended(30)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 30, 100, 10, int64PKs(2), nil))
+
+	del2, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(2), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	require.Equal(t, []int{0}, del2.MatchedIndices())
+
+	insConflicts := make(chan []int, 1)
+	go func() {
+		reIns, err := d.Decide(ctx, DecideRequest{Kind: KindPut, PKs: int64PKs(2), PartitionIDs: []int64{20}, RejectOnConflict: true})
+		if err != nil {
+			t.Error(err)
+			close(insConflicts)
+			return
+		}
+		insConflicts <- reIns.ConflictIndices()
+		reIns.Appended(41)
+	}()
+	require.Eventually(t, func() bool { return InflightLenForTest(d) >= 2 }, time.Second, time.Millisecond)
+
+	del2.Appended(40)
+	assert.Empty(t, <-insConflicts, "Insert waiting behind AllPartitions Delete must see KindDelete and have zero conflicts")
+}
+
+func TestAllPartitionsDeleteWaitsWhenNotReadyOrWaitUntil(t *testing.T) {
+	ctx := context.Background()
+	ready := make(chan struct{})
+	d, _ := newTestDecider(t, Config{Ready: ready})
+	WaitUntilForTest(d, 50)
+
+	_, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1), PartitionID: common.AllPartitionsID})
+	var waitErr *WaitError
+	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, uint64(50), waitErr.TimeTick)
+	assert.Equal(t, 0, InflightLenForTest(d))
+
+	waited := make(chan error, 1)
+	go func() { waited <- waitErr.Wait(ctx) }()
+	close(ready)
+	ObserveTimeTickForTest(d, 50)
+	require.NoError(t, <-waited)
+
+	intent, err := d.Decide(ctx, DecideRequest{Kind: KindDelete, PKs: int64PKs(1), PartitionID: common.AllPartitionsID})
+	require.NoError(t, err)
+	assert.Nil(t, intent.MatchedIndices())
+	intent.NotAppended()
+}
+
+func TestRejectOnConflictImmediateAbortAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	d, _ := newTestDecider(t)
+
+	// Seed keys 10, 30 into engine via observe.
+	seed, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(10, 30), PartitionIDs: []int64{1}, RejectOnConflict: true})
+	require.NoError(t, err)
+	assert.Empty(t, seed.ConflictIndices())
+	assert.Empty(t, seed.CompanionDeletePKs())
+	seed.Appended(10)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 1, int64PKs(10, 30), nil))
+	require.Equal(t, 0, InflightLenForTest(d))
+
+	// Put [5, 10, 20, 30, 40] with RejectOnConflict=true -> conflicts at [1, 3], immediately aborted.
+	intent, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(5, 10, 20, 30, 40),
+		PartitionIDs:     []int64{1},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 3}, intent.ConflictIndices())
+	assert.Empty(t, intent.CompanionDeletePKs())
+	assert.Equal(t, 0, InflightLenForTest(d), "conflict rejection must immediately release all PKs via abort()")
+
+	// Appended panics on rejectedConflict intent; NotAppended is a safe no-op once.
+	assert.Panics(t, func() { intent.Appended(20) })
+
+	intent2, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(5, 10),
+		PartitionIDs:     []int64{1},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{1}, intent2.ConflictIndices())
+	assert.NotPanics(t, func() { intent2.NotAppended() })
+	assert.Panics(t, func() { intent2.NotAppended() }, "second resolve must still panic")
+
+	// Non-conflicting key 5 from the rejected batch was NOT persisted and can now succeed.
+	okIntent, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(5),
+		PartitionIDs:     []int64{1},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, okIntent.ConflictIndices())
+	okIntent.Appended(30)
+}
+
+func TestRejectOnConflictInflightDeleteShadowsEngine(t *testing.T) {
+	ctx := context.Background()
+	d, _ := newTestDecider(t)
+
+	// Put key 10 in partition 1 and observe into engine.
+	seed, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(10), PartitionIDs: []int64{1}})
+	require.NoError(t, err)
+	seed.Appended(10)
+	require.NoError(t, ObservePartitionForTest(ctx, d, 10, 100, 1, int64PKs(10), nil))
+
+	// Single-partition delete of key 10 committed in inflightSet (not yet observed).
+	delIntent, err := d.Decide(ctx, DecideRequest{
+		Kind:        KindDelete,
+		PKs:         int64PKs(10),
+		PartitionID: 1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{0}, delIntent.MatchedIndices())
+	delIntent.Appended(20)
+
+	// Re-insert key 10 with RejectOnConflict=true before observe runs:
+	// KindDelete in inflightSet shadows engine -> zero conflict!
+	reinsert, err := d.Decide(ctx, DecideRequest{
+		Kind:             KindPut,
+		PKs:              int64PKs(10),
+		PartitionIDs:     []int64{2},
+		RejectOnConflict: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, reinsert.ConflictIndices())
+	reinsert.Appended(30)
+}
+
+func TestRejectOnConflictConcurrentSamePKFIFO(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("writer 1 commits -> writer 2 rejects and releases lock", func(t *testing.T) {
+		d, _ := newTestDecider(t)
+		w1, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+		require.NoError(t, err)
+		require.Empty(t, w1.ConflictIndices())
+
+		w2Done := make(chan *WriteIntent, 1)
+		go func() {
+			w2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+			require.NoError(t, err)
+			w2Done <- w2
+		}()
+		require.Eventually(t, func() bool { return InflightLenForTest(d) == 2 }, time.Second, time.Millisecond)
+
+		w1.Appended(10)
+		w2 := <-w2Done
+		assert.Equal(t, []int{0}, w2.ConflictIndices())
+		assert.Equal(t, 1, InflightLenForTest(d), "only committed w1 remains; w2 aborted immediately")
+	})
+
+	t.Run("writer 1 aborts -> writer 2 succeeds", func(t *testing.T) {
+		d, _ := newTestDecider(t)
+		w1, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+		require.NoError(t, err)
+
+		w2Done := make(chan *WriteIntent, 1)
+		go func() {
+			w2, err := d.Decide(ctx, DecideRequest{PKs: int64PKs(7), PartitionIDs: []int64{1}, RejectOnConflict: true})
+			require.NoError(t, err)
+			w2Done <- w2
+		}()
+		require.Eventually(t, func() bool { return InflightLenForTest(d) == 2 }, time.Second, time.Millisecond)
+
+		w1.NotAppended()
+		w2 := <-w2Done
+		assert.Empty(t, w2.ConflictIndices())
+		w2.Appended(20)
+		assert.Equal(t, 1, InflightLenForTest(d))
+	})
 }

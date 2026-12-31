@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -198,7 +199,7 @@ func (s *PackWriterV3Suite) TestTextFieldLogicalSizesAcrossSegmentSplits() {
 	names := []any{"猫", "", nil, "ab"}
 	bodies := []string{"x", strings.Repeat("y", 65536), strings.Repeat("z", 90000), "expired"}
 	groups := []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1, 2, 3, 4}, Fields: []int64{common.RowIDField, common.TimeStampField, pk, name, body}, Format: "parquet"}}
-	flush := func(segmentID int64, start, end int) *datapb.FieldLogicalSizes {
+	flush := func(segmentID int64, start, end int, collectLogicalBytes bool) (int64, bool) {
 		data, err := storage.NewInsertData(schema)
 		s.Require().NoError(err)
 		for i := start; i < end; i++ {
@@ -215,25 +216,31 @@ func (s *PackWriterV3Suite) TestTextFieldLogicalSizesAcrossSegmentSplits() {
 			WithChannelName("v1").WithInsertData([]*storage.InsertData{data}).WithBatchRows(int64(end-start)).
 			WithTimeRange(uint64(start+1), uint64(end)).WithLevel(datapb.SegmentLevel_L1)
 		w := NewBulkPackWriterV3(cache, schema, s.cm, s.logIDAlloc, packed.DefaultWriteBufferSize, 0, s.storageConfig, groups, manifest)
+		if collectLogicalBytes {
+			w.WithCollectLogicalWriteBytes(true)
+		}
 		_, _, _, _, committed, _, stats, err := w.Write(s.ctx, pack)
 		s.Require().NoError(err)
 		s.Require().NotEqual(manifest, committed)
-		sizes := stats.GetFieldLogicalSizes()
-		s.Require().True(storage.FieldLogicalSizesCover(sizes, int64(end-start)))
-		return sizes
+		// Per-field FieldLogicalSizes is never populated on Statistics.
+		s.Nil(stats.GetFieldLogicalSizes()) //nolint:staticcheck
+		return w.PreparedStats().LogicalWriteBytes()
 	}
 
-	whole := flush(1000, 0, 4)
-	s.Require().Equal(&datapb.FieldLogicalSize{PayloadBytes: 5, ValidityBits: 4}, whole.Fields[name])
-	s.Require().Equal(&datapb.FieldLogicalSize{PayloadBytes: 155544}, whole.Fields[body])
-	first, second := flush(2000, 0, 1), flush(2001, 1, 4)
-	for _, field := range schema.GetFields() {
-		id := field.GetFieldID()
-		s.Require().NotNil(first.Fields[id])
-		s.Require().NotNil(second.Fields[id])
-		s.Equal(whole.Fields[id].PayloadBytes, first.Fields[id].PayloadBytes+second.Fields[id].PayloadBytes)
-		s.Equal(whole.Fields[id].ValidityBits, first.Fields[id].ValidityBits+second.Fields[id].ValidityBits)
-	}
+	// Non-import flush skips logical write byte computation by default.
+	_, ok := flush(999, 0, 4, false)
+	s.False(ok)
+
+	// Opt-in BulkImport path computes exact scalar logical write bytes across splits:
+	// 4 PKs (32) + names ("猫"+"ab" = 5) + bodies (1+65536+90000+7 = 155544) = 155581.
+	whole, ok := flush(1000, 0, 4, true)
+	s.Require().True(ok)
+	s.EqualValues(32+5+155544, whole)
+	first, ok := flush(2000, 0, 1, true)
+	s.Require().True(ok)
+	second, ok := flush(2001, 1, 4, true)
+	s.Require().True(ok)
+	s.Equal(whole, first+second)
 }
 
 func (s *PackWriterV3Suite) TestPackWriterV3_UsesManifestFormatAfterConfigSwitch() {
@@ -500,6 +507,17 @@ func (s *PackWriterV3Suite) TestWriteWithDeleteData() {
 	s.EqualValues(int64(rows), gotDeletes.GetBinlogs()[0].GetEntriesNum())
 	s.NotZero(gotDeletes.GetBinlogs()[0].GetLogID())
 	s.Empty(gotDeletes.GetBinlogs()[0].GetLogPath())
+	logs, err := packed.GetDeltaLogsFromManifestWithExtfs(writtenManifestPath, s.storageConfig, packed.ExternalSpecContext{})
+	s.Require().NoError(err)
+	s.Require().Len(logs, 1)
+	s.Require().Len(logs[0].GetBinlogs(), 1)
+	delta := logs[0].GetBinlogs()[0]
+	data, err := packed.ReadFile(s.storageConfig, delta.GetLogPath())
+	s.Require().NoError(err)
+	s.EqualValues(len(data), delta.GetLogSize())
+	s.Equal(delta.GetLogSize(), gotDeletes.GetBinlogs()[0].GetLogSize())
+	s.Positive(delta.GetMemorySize())
+	s.Equal(gotDeletes.GetBinlogs()[0].GetMemorySize(), delta.GetMemorySize())
 	// Verify manifest was updated (version should be > -1)
 	_, revision, err := packed.UnmarshalManifestPath(writtenManifestPath)
 	s.NoError(err)
@@ -649,6 +667,7 @@ func (s *PackWriterV3Suite) TestMultiBatchStatsAccumulation() {
 	count3 := len(stats3[bfKey].Paths)
 	s.Greater(count3, count2, "batch 3 should accumulate more bloom filter files than batch 2")
 	s.NotEmpty(stats3[bfKey].Metadata["memory_size"], "memory_size metadata should be set")
+	s.assertRawStatSizes(stats3[bfKey])
 }
 
 // TestWrite_PropagatesPriorStatsReadError guards against silently committing a
@@ -736,6 +755,8 @@ func (s *PackWriterV3Suite) TestPerBatchStatPathsExcludesCompound() {
 // TestMultiBatchBM25StatsAccumulation verifies that BM25 stat files from
 // multiple batches accumulate in the manifest.
 func (s *PackWriterV3Suite) TestMultiBatchBM25StatsAccumulation() {
+	// Keep batch IDs distinct from the reserved compound file name.
+	s.logIDAlloc = allocator.NewLocalAllocator(100, math.MaxInt64)
 	collectionID := int64(123)
 	partitionID := int64(456)
 	segmentID := int64(10002) // unique ID to avoid manifest collision with other tests
@@ -809,6 +830,80 @@ func (s *PackWriterV3Suite) TestMultiBatchBM25StatsAccumulation() {
 	count2 := len(stats2[bm25Key].Paths)
 	s.Greater(count2, count1, "batch 2 should accumulate more bm25 files than batch 1")
 	s.NotEmpty(stats2[bm25Key].Metadata["memory_size"], "memory_size metadata should be set")
+	s.assertRawStatSizes(stats2[bm25Key])
+
+	// Simulate a legacy manifest without typed sizes. Only BM25 has a
+	// metadata total. Bloom starts accumulating metadata on the next write.
+	const bloomKey = "bloom_filter.100"
+	manifest, err := packed.AddStatsToManifest(manifest2, s.storageConfig, []packed.StatEntry{
+		{Key: bloomKey, Files: stats2[bloomKey].Paths},
+		{Key: bm25Key, Files: stats2[bm25Key].Paths, Metadata: stats2[bm25Key].Metadata},
+	})
+	s.Require().NoError(err)
+	metadataSizes := map[string]int64{bm25Key: stats2[bm25Key].MemorySize}
+
+	// Two appends must keep both totals unknown across commits. Subsequent
+	// flushes measure all batches and count the current compound file once.
+	s.schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{bm25FieldID}}}
+	for batch := 2; batch < 6; batch++ {
+		pack := new(SyncPack).WithCollectionID(collectionID).WithPartitionID(partitionID).
+			WithSegmentID(segmentID).WithChannelName(channelName).
+			WithInsertData(genInsertDataWithPKOffset(batchRows, batchRows*batch, s.schema)).
+			WithBatchRows(int64(batchRows)).WithBM25Stats(makeBM25Stats())
+		flush := batch >= 4
+		if flush {
+			pack.WithFlush()
+		}
+		bw := NewBulkPackWriterV3(mc, s.schema, s.cm, s.logIDAlloc, packed.DefaultWriteBufferSize, 0, s.storageConfig, currentSplit, manifest)
+		_, _, _, _, manifest, _, _, err = bw.Write(s.ctx, pack)
+		s.Require().NoError(err)
+		stats, err := packed.GetManifestStats(manifest, s.storageConfig)
+		s.Require().NoError(err)
+		for _, key := range []string{bm25Key, bloomKey} {
+			stat := stats[key]
+			if flush {
+				s.Require().Len(stat.Paths, batch+2)
+				s.assertRawStatSizes(stat)
+				if key == bm25Key {
+					s.Equal(strconv.FormatInt(stat.MemorySize, 10), stat.Metadata["memory_size"])
+				}
+				continue
+			}
+			s.Require().Len(stat.Paths, batch+1)
+			s.Zero(stat.FileSize, key)
+			s.Zero(stat.MemorySize, key)
+			blob, err := packed.ReadFile(s.storageConfig, stat.Paths[batch])
+			s.Require().NoError(err)
+			metadataSizes[key] += int64(len(blob))
+			s.Equal(strconv.FormatInt(metadataSizes[key], 10), stat.Metadata["memory_size"], key)
+		}
+	}
+}
+
+func TestAppendRawStatBlobPreservesUnknownSizes(t *testing.T) {
+	for _, tc := range []struct{ file, memory, wantFile, wantMemory int64 }{
+		{0, 12, 0, 19},
+		{40, 0, 47, 0},
+		{40, 12, 47, 19},
+	} {
+		entry := packed.StatEntry{Files: []string{"old"}, FileSize: tc.file, MemorySize: tc.memory}
+		appendRawStatBlob(&entry, "new", 7)
+		require.Equal(t, tc.wantFile, entry.FileSize)
+		require.Equal(t, tc.wantMemory, entry.MemorySize)
+	}
+}
+
+func (s *PackWriterV3Suite) assertRawStatSizes(stat packed.ManifestStat) {
+	s.T().Helper()
+	var size int64
+	for _, file := range stat.Paths {
+		data, err := packed.ReadFile(s.storageConfig, file)
+		s.Require().NoError(err)
+		size += int64(len(data))
+	}
+	s.Positive(size)
+	s.Equal(size, stat.FileSize)
+	s.Equal(size, stat.MemorySize)
 }
 
 // TestWrite_SingleVersionBumpAcrossSections verifies that one Write call
@@ -1100,9 +1195,5 @@ func (s *PackWriterV3Suite) TestWriteRecordsElementNullableValidElementCountsAcr
 	s.Equal(int64(9), wantValidElements)
 	s.Equal(wantNulls, published.GetNullCounts()[fieldID])
 	s.Equal(map[int64]int64{fieldID: wantValidElements}, published.GetValidElementCounts())
-	sizes := published.GetFieldLogicalSizes()
-	s.EqualValues(10, sizes.GetRowCount())
-	s.EqualValues(72, sizes.GetFields()[fieldID].GetPayloadBytes()) // nine 2D float vectors
-	s.EqualValues(17, sizes.GetFields()[fieldID].GetValidityBits()) // seven then ten element positions
-	s.EqualValues(10, sizes.GetFields()[202].GetValidityBits())     // one shared parent bit per row
+	s.Nil(published.GetFieldLogicalSizes()) //nolint:staticcheck
 }

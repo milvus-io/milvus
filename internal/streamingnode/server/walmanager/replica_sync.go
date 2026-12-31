@@ -282,7 +282,7 @@ func replicaAvailable(w wal.WAL) bool {
 	if !w.IsAvailable() {
 		return false
 	}
-	if writer, ok := w.(interface{ ReadReplica() wal.WAL }); ok {
+	if writer, ok := w.(readReplicaProvider); ok {
 		return writer.ReadReplica().IsAvailable()
 	}
 	return true
@@ -301,7 +301,7 @@ func (c *ReplicaControl) demote(ctx context.Context, name string, current wal.WA
 }
 
 func (c *ReplicaControl) handleUnavailable(ctx context.Context, name string, r *localReplica, current wal.WAL) (wal.WAL, error) {
-	if writer, ok := current.(interface{ ReadReplica() wal.WAL }); ok && r.opened && writer.ReadReplica().IsAvailable() {
+	if writer, ok := current.(readReplicaProvider); ok && r.opened && writer.ReadReplica().IsAvailable() {
 		return c.demote(ctx, name, current)
 	}
 	return c.retire(ctx, name, r, current)

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <fmt/core.h>
+#include <mutex>
 
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
@@ -85,11 +86,19 @@ class PhyMatchFilterExpr : public Expr {
         snapshot_ = snapshot;
     }
 
+    void
+    MarkNullRejecting() override {
+        null_rejecting_ = true;
+    }
+
     std::optional<milvus::expr::ColumnInfo>
     GetColumnInfo() const override {
         return std::nullopt;
     }
 
+    // Always batched, also when the predicate answers from an index alone.
+    // One pass over the segment cannot skip the batches in which an earlier
+    // clause left no row.
     bool
     CanExecuteAllAtOnce() const override {
         return false;
@@ -99,9 +108,17 @@ class PhyMatchFilterExpr : public Expr {
     static bool
     HasTextPredicate(const expr::TypedExprPtr& predicate);
 
+    // Whether the predicate subtree reads the candidate mask. An exact index
+    // subtree does not, so projecting row candidates onto elements for it is
+    // wasted work. Fixed once the subtree's execution paths are determined,
+    // so it is computed on first use and kept.
+    bool
+    PredicateConsumesBitmapInput() const;
+
     void
     ApplyStructRowValidity(ColumnVector* col_vec,
                            FieldId field_id,
+                           bool is_field_nullable,
                            const OffsetVector* input,
                            int64_t batch_rows);
 
@@ -116,6 +133,9 @@ class PhyMatchFilterExpr : public Expr {
     int64_t active_count_;
     int64_t current_pos_{0};
     int64_t batch_size_;
+    bool null_rejecting_{false};
+    mutable std::once_flag predicate_consumes_bitmap_once_;
+    mutable bool predicate_consumes_bitmap_{true};
 };
 
 }  // namespace exec

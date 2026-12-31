@@ -19,10 +19,15 @@ package gc
 import (
 	"context"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
+
+func isImportingSegment(seg *meta.SegmentInfo) bool {
+	return seg != nil && (seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing)
+}
 
 // Only compaction lineage and objects without a collection ID need a sweep
 // snapshot. All attributed deletes recheck the live version indexes.
@@ -79,7 +84,7 @@ func (gc *GarbageCollector) dataViewBlocksManifestGC(ctx context.Context, collec
 	return !ok || minimum != current
 }
 
-func (gc *GarbageCollector) dataViewRetainsSegment(collectionID, segmentID int64, fallback *retainedSegments) bool {
+func (gc *GarbageCollector) dataViewRetainsSegment(collectionID, segmentID int64) bool {
 	if gc.Meta == nil || gc.Meta.DataViewManager == nil {
 		return false
 	}
@@ -87,18 +92,16 @@ func (gc *GarbageCollector) dataViewRetainsSegment(collectionID, segmentID int64
 		_, found, busy := gc.Meta.DataViewManager.MinManifestVersion(collectionID, segmentID)
 		return busy || found
 	}
-	if fallback == nil {
-		refs := gc.referencedSegments()
-		fallback = &refs
-	}
-	_, retained := fallback.segments[segmentID]
-	return retained || len(fallback.busy) != 0
+	refs := gc.referencedSegments()
+	_, retained := refs.segments[segmentID]
+	return retained || len(refs.busy) != 0
 }
 
-func (gc *GarbageCollector) blocksSegment(collectionID, segmentID int64, fallback *retainedSegments) bool {
+func (gc *GarbageCollector) blocksSegment(collectionID, segmentID int64) bool {
 	sm := gc.Option.SnapshotMeta
-	return sm != nil && sm.IsSegmentGCBlocked(collectionID, segmentID) ||
-		gc.dataViewRetainsSegment(collectionID, segmentID, fallback)
+	return gc.IsPaused(collectionID) ||
+		(sm != nil && sm.IsSegmentGCBlocked(collectionID, segmentID)) ||
+		gc.dataViewRetainsSegment(collectionID, segmentID)
 }
 
 func (gc *GarbageCollector) dataViewRetainsL0(seg *meta.SegmentInfo) bool {
@@ -117,14 +120,19 @@ func (gc *GarbageCollector) dataViewRetainsL0(seg *meta.SegmentInfo) bool {
 }
 
 func (gc *GarbageCollector) blocksStats(ctx context.Context, seg *meta.SegmentInfo) bool {
+	if seg == nil || isImportingSegment(seg) {
+		return true
+	}
 	collectionID, segmentID := seg.GetCollectionID(), seg.GetID()
 	sm := gc.Option.SnapshotMeta
-	return sm != nil && sm.IsSegmentGCBlocked(collectionID, segmentID) ||
+	return gc.IsPaused(collectionID) ||
+		(sm != nil && sm.IsSegmentGCBlocked(collectionID, segmentID)) ||
 		gc.dataViewBlocksManifestGC(ctx, collectionID, segmentID, nil)
 }
 
 func (gc *GarbageCollector) blocksBuild(ctx context.Context, collectionID, segmentID, buildID int64) bool {
 	sm := gc.Option.SnapshotMeta
-	return sm != nil && sm.IsBuildIDGCBlocked(collectionID, buildID) ||
+	return gc.IsPaused(collectionID) ||
+		(sm != nil && sm.IsBuildIDGCBlocked(collectionID, buildID)) ||
 		gc.dataViewBlocksManifestGC(ctx, collectionID, segmentID, nil)
 }

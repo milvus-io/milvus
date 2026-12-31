@@ -116,7 +116,7 @@ func TestPKIndexCompactionClusterAndBucketIsolation(t *testing.T) {
 				configs[cluster] = &indexpb.StorageConfig{StorageType: "remote", CloudProvider: "azure", BucketName: bucket}
 				value := codec.EncodeTombstone()
 				if cluster == "a" || !emptyB {
-					value = codec.EncodePKEntry(codec.PKEntry{SegmentID: int64(cluster[0])})
+					value = codec.EncodePKEntry(codec.PKEntry{PartitionID: int64(cluster[0])})
 				}
 				expected[cluster] = value
 				dir := t.TempDir()

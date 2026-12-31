@@ -227,7 +227,12 @@ var (
 
 	StreamingNodePKIndexDeleteFilteredKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
 		Name: "pkindex_delete_filtered_keys_total",
-		Help: "Primary keys filtered out of single-partition delete messages by the primary key index",
+		Help: "Primary keys filtered out of single-partition and all-partitions delete messages by the primary key index",
+	})
+
+	StreamingNodePKIndexDuplicateRejectedTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_duplicate_rejected_total",
+		Help: "Insert batches rejected by the primary key index due to duplicate primary keys",
 	})
 
 	StreamingNodePKIndexDecideDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
@@ -295,8 +300,38 @@ var (
 
 	StreamingNodePKIndexActiveBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
 		Name: "pkindex_active_bytes",
-		Help: "Total logical active bytes across dirty vchannel primary key indexes on a pchannel",
+		Help: "Total logical active bytes across vchannel primary key indexes on a pchannel",
 	}, WALChannelLabelName)
+
+	StreamingNodePKIndexActiveL0Files = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_active_l0_files",
+		Help: "Total L0 SST files in active generations across vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexCommittedRuns = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_committed_runs",
+		Help: "Total committed sorted runs across vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexLocalDiskBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_local_disk_bytes",
+		Help: "Total local SST disk bytes (active, frozen, staged, and committed) across vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexBlockCacheHitsTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_block_cache_hits_total",
+		Help: "Total hits in the node-level shared committed SST primary key index block cache",
+	})
+
+	StreamingNodePKIndexBlockCacheMissesTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_block_cache_misses_total",
+		Help: "Total misses in the node-level shared committed SST primary key index block cache",
+	})
+
+	StreamingNodePKIndexBlockCacheBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_block_cache_bytes",
+		Help: "Current bytes in use by the node-level shared committed SST primary key index block cache",
+	})
 
 	// StreamingNodePKIndexFatalTotal counts the failures of the primary key
 	// index that make a WAL unavailable, by the class of the error: io,
@@ -808,6 +843,7 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexProbedKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexCompanionDeleteKeysTotal)
 	registry.MustRegister(StreamingNodePKIndexDeleteFilteredKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexDuplicateRejectedTotal)
 	registry.MustRegister(StreamingNodePKIndexDecideDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
 	registry.MustRegister(StreamingNodePKIndexHandoverTotal)
@@ -821,6 +857,12 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePKIndexPendingHandovers)
 	registry.MustRegister(StreamingNodePKIndexFrozenGenerations)
 	registry.MustRegister(StreamingNodePKIndexActiveBytes)
+	registry.MustRegister(StreamingNodePKIndexActiveL0Files)
+	registry.MustRegister(StreamingNodePKIndexCommittedRuns)
+	registry.MustRegister(StreamingNodePKIndexLocalDiskBytes)
+	registry.MustRegister(StreamingNodePKIndexBlockCacheHitsTotal)
+	registry.MustRegister(StreamingNodePKIndexBlockCacheMissesTotal)
+	registry.MustRegister(StreamingNodePKIndexBlockCacheBytes)
 	registry.MustRegister(StreamingNodePKIndexFatalTotal)
 	registry.MustRegister(StreamingNodePKIndexManifestRefreshTotal)
 	registry.MustRegister(StreamingNodePKIndexManifestRefreshDurationSeconds)

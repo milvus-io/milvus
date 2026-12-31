@@ -3026,8 +3026,7 @@ ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
                 resolved_load_info.emplace(load_info);
                 planning_schema = snapshot->fields->ConvertToArrowSchema();
             }
-            auto files = info.insert_files;
-            storage::SortByPath(files);
+            const auto& files = info.insert_files;
             AssertInfo(!files.empty(), "column group {} has no files", id);
             auto ids = storage::GetFieldIDList(
                 FieldId(id),
@@ -3754,8 +3753,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                    "[StorageV2] The row count of field data is 0");
 
         auto column_group_id = FieldId(id);
-        auto insert_files = info.insert_files;
-        storage::SortByPath(insert_files);
+        const auto& insert_files = info.insert_files;
         auto fs = milvus::segcore::GetDefaultArrowFileSystem();
 
         milvus_storage::FieldIDList field_id_list;
@@ -3817,7 +3815,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 field_metas,
                 column_group_info,
                 fs,
-                std::move(insert_files),
+                insert_files,
                 std::move(packing.row_group_meta_list),
                 policy.enable_mmap,
                 policy.mmap_populate,
@@ -4105,9 +4103,11 @@ ChunkedSegmentSealedImpl::is_mmap_field(FieldId field_id) const {
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
-                                                 FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::prefetch_chunks_locked(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     if (auto field = get_column(snapshot->runtime, field_id)) {
         const auto* column = dynamic_cast<const ChunkStorage*>(field.get());
         if (!column) {
@@ -4133,9 +4133,10 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
 }
 
 void
-ChunkedSegmentSealedImpl::PrefetchTimestamps(milvus::OpContext* op_ctx) const {
+ChunkedSegmentSealedImpl::PrefetchTimestamps(
+    milvus::OpContext* op_ctx, const SegmentReadSnapshot* read_snapshot) const {
     std::shared_lock lck(mutex_);
-    prefetch_chunks_locked(op_ctx, TimestampFieldID);
+    prefetch_chunks_locked(op_ctx, TimestampFieldID, read_snapshot);
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -7533,7 +7534,8 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     milvus::OpContext* op_ctx,
     const std::shared_ptr<milvus::proto::indexcgo::LoadJsonKeyIndexInfo>&
         info_proto,
-    const std::string& shard) {
+    const std::string& shard,
+    bool is_external_collection) {
     auto field_id = milvus::FieldId(info_proto->fieldid());
     CheckCancellation(op_ctx,
                       id_,
@@ -7571,7 +7573,7 @@ ChunkedSegmentSealedImpl::BuildJsonKeyStatsIndex(
     AssertInfo(fs != nullptr, "arrow file system is null");
 
     milvus::segcore::storagev2translator::JsonStatsLoadInfo load_info{
-        segment_instance_uid(), id_, shard};
+        segment_instance_uid(), id_, shard, is_external_collection};
     std::unique_ptr<
         milvus::cachinglayer::Translator<milvus::index::JsonKeyStats>>
         translator = std::make_unique<
@@ -7616,10 +7618,14 @@ ChunkedSegmentSealedImpl::LoadBatchJsonKeyIndexes(
                  op_ctx,
                  field_id = field_id,
                  info = info_proto,
+                 is_external = schema_snapshot->is_external_collection(),
                  &segment_load_info,
                  &committer]() {
                     auto slot = BuildJsonKeyStatsIndex(
-                        op_ctx, info, segment_load_info.GetInsertChannel());
+                        op_ctx,
+                        info,
+                        segment_load_info.GetInsertChannel(),
+                        is_external);
                     if (slot == nullptr) {
                         return;
                     }
@@ -8550,10 +8556,12 @@ ChunkedSegmentSealedImpl::get_active_count(Timestamp ts) const {
 }
 
 void
-ChunkedSegmentSealedImpl::mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                                               Timestamp timestamp,
-                                               Timestamp collection_ttl) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::mask_with_timestamps(
+    BitsetTypeView& bitset_chunk,
+    Timestamp timestamp,
+    Timestamp collection_ttl,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     auto schema_snapshot = snapshot->fields;
     // External collections have no timestamps; all data is always visible
     if (schema_snapshot->is_external_collection()) {
@@ -9811,6 +9819,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             const auto can_skip = [&](FieldId field) {
                 if (SystemProperty::Instance().IsSystem(field) ||
                     (pk && field == *pk)) {
+                    return false;
+                }
+                // Index reads cannot refresh a resident column used by scans.
+                if (replace && !diff.field_data_to_drop.contains(field) &&
+                    (existing.stored_fields.contains(field) ||
+                     existing.raw_ready_fields.contains(field))) {
                     return false;
                 }
                 // An interim index cannot supply a replacement for its own column.

@@ -364,7 +364,7 @@ enum class VisitOutcome {
 
 using FieldDataVisitor = std::function<VisitControl(FieldDataPtr)>;
 
-// Visits on the caller thread in numeric binlog and row-group order. Parallel
+// Visits on the caller thread in supplied file and row-group order. Parallel
 // reads use serial windows charged by all columns' stored Arrow byte estimate;
 // oversized or unknown-size groups run alone. Stop drains and joins the current
 // window before returning. Decoder and visitor memory add to the estimate.

@@ -875,7 +875,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestSplitMergeEntityExpired() {
 	err := s.task.preCompact()
 	s.Require().NoError(err)
 
-	compactionSegments, err := s.task.mergeSplit(s.task.ctx)
+	compactionSegments, err := s.task.mergeSplit(s.task.ctx, allocator.NewLocalAllocator(9530, 19530))
 	s.NoError(err)
 	s.Equal(1, len(compactionSegments))
 	s.EqualValues(0, compactionSegments[0].GetNumOfRows())
@@ -964,7 +964,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpirationLackBinlog() {
 			err := s.task.preCompact()
 			s.Require().NoError(err)
 
-			res, err := s.task.mergeSplit(s.task.ctx)
+			res, err := s.task.mergeSplit(s.task.ctx, allocator.NewLocalAllocator(9530, 19530))
 			s.NoError(err)
 			s.EqualValues(test.expectedRes, len(res))
 			s.EqualValues(test.leftNumRows, res[0].GetNumOfRows())
@@ -1034,7 +1034,7 @@ func (s *MixCompactionTaskStorageV1Suite) TestMergeNoExpiration() {
 			err := s.task.preCompact()
 			s.NoError(err)
 
-			res, err := s.task.mergeSplit(s.task.ctx)
+			res, err := s.task.mergeSplit(s.task.ctx, allocator.NewLocalAllocator(9530, 19530))
 			s.NoError(err)
 			s.EqualValues(test.expectedRes, len(res))
 			s.EqualValues(test.leftNumRows, res[0].GetNumOfRows())

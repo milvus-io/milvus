@@ -83,23 +83,56 @@ func TestAlterWALStopsBeforeUnsafeProgress(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			mockey.PatchConvey("failure does not publish a new WAL boundary", t, func() {
 				impl := newTestTimeTickAppendInterceptor(t)
+				op := impl.operator
+				param := op.interceptorBuildParam
+				param.WriteAheadBuffer = wab.NewWriteAheadBuffer("test", mlog.With(), 1<<20, time.Minute, param.LastTimeTickMessage)
+				defer param.WriteAheadBuffer.Close()
+				param.MVCCManager.ApplyRecoveryBarrier("v", 1)
+				query := param.MVCCManager.QueryMVCC()
+				checkUndelivered := func() {
+					tick, err := param.WriteAheadBuffer.PersistedTimeTick()
+					require.NoError(t, err)
+					require.EqualValues(t, 1, tick)
+					require.Zero(t, op.lastPublishedTick)
+				}
+				id := walimplstest.NewTestMessageID(1)
 				if failure == "timestamp" {
 					mockey.Mock((*ack.AckManager).AllocateForAppend).Return(nil, context.DeadlineExceeded).Build()
+				} else {
+					// A retained Create must not reset the frontier when the next sync retries it.
+					create := createQueryTestMessage(t, 2, "v", message.MessageTypeCreateCollection, false, true)
+					op.ackDetails.AddDetails([]*ack.AckDetail{{BeginTimestamp: 2, Message: create.IntoImmutableMessage(id)}})
 				}
 				a := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable()
 				called := false
 				ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
 				_, err := impl.DoAppend(ctx, a, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 					called = true
-					if failure == "append" {
-						return nil, context.DeadlineExceeded
-					}
-					return walimplstest.NewTestMessageID(10), nil
+					pair, ready := query.Snapshot("v", a.TimeTick())
+					require.True(t, ready)
+					require.Equal(t, a.TimeTick(), pair.TransformingTimetick)
+					checkUndelivered()
+					require.False(t, op.ackDetails.Empty())
+					return nil, context.DeadlineExceeded
 				})
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Equal(t, failure == "append", called)
 				require.Equal(t, uint64(1), impl.operator.MVCCManager().GetConfirmedTimeTick())
-				require.Zero(t, impl.operator.lastPublishedTick)
+				checkUndelivered()
+				require.Equal(t, called, !op.ackDetails.Empty())
+				previous, ready := query.Snapshot("v", 2)
+				require.Equal(t, called, ready)
+				idle := uint64(2)
+				if called {
+					idle = a.TimeTick() + 1
+				}
+				require.NoError(t, op.sendTsMsgToWAL(ctx, idle, id, syncRequest{persist: called}, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+					return id, nil
+				}))
+				pair, ready := query.Snapshot("v", idle)
+				require.True(t, ready)
+				require.Equal(t, previous, pair)
+				require.True(t, op.ackDetails.Empty())
 			})
 		})
 	}

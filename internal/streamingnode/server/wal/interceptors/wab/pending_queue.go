@@ -11,8 +11,9 @@ import (
 
 // ErrEvicted is returned when the expected message has been evicted.
 var (
-	ErrEvicted = errors.New("message has been evicted")
-	ErrClosed  = errors.New("write ahead buffer is closed")
+	ErrEvicted  = errors.New("message has been evicted")
+	ErrClosed   = errors.New("write ahead buffer is closed")
+	ErrNotReady = errors.New("timetick is not yet in write ahead buffer")
 )
 
 // messageWithOffset is a message with an offset as a unique continuous identifier.
@@ -89,7 +90,7 @@ func (q *pendingQueue) CurrentOffset() int {
 
 // push adds a message to the buffer.
 func (q *pendingQueue) pushOne(msg message.ImmutableMessage, now time.Time) {
-	isSync := msg.MessageType() == message.MessageTypeTimeTick || msg.MessageType() == message.MessageTypeMVCCBarrier
+	isSync := msg.MessageType() == message.MessageTypeTimeTick || msg.MessageType() == message.MessageTypeMVCCBarrier || msg.MessageType() == message.MessageTypeRecoveryBarrier
 	if (isSync && msg.TimeTick() < q.lastTimeTick) || (!isSync && msg.TimeTick() <= q.lastTimeTick) {
 		// Confirmations may share the last data message's TimeTick.
 		panic("message time tick is not in ascending order")

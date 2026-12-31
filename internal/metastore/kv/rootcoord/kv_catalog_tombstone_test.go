@@ -12,7 +12,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	memkv "github.com/milvus-io/milvus/internal/kv/mem"
-	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -113,7 +112,7 @@ func TestCatalog_ListCollections_LegacyMigrationErrorIsReturned(t *testing.T) {
 	require.NoError(t, err)
 	injected := merr.WrapErrIoFailedReason("injected migration failure")
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().LoadWithPrefix(mock.Anything, getDatabasePrefix(util.NonDBID)).
 		Return([]string{BuildCollectionKey(util.NonDBID, collection.ID)}, []string{string(value)}, nil)
 	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
@@ -139,7 +138,7 @@ func TestCatalog_ListCollections_SkipsTombstone(t *testing.T) {
 	bColl, err := proto.Marshal(coll)
 	require.NoError(t, err)
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.On("LoadWithPrefix", mock.Anything, BuildDatabasePrefixWithDBID(testDb)).
 		Return([]string{"k-tomb", "k-ok"}, []string{tombstone(), string(bColl)}, nil)
 
@@ -170,7 +169,7 @@ func TestCatalog_ListCollections_SkipsTombstone(t *testing.T) {
 
 func TestCatalog_GetCollectionByID_TombstoneIsNotFound(t *testing.T) {
 	ctx := context.Background()
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	defaultKey := BuildCollectionKey(util.DefaultDBID, 99999)
 	// A tombstone is a logical deletion, not evidence that the modern key is
 	// absent. The legacy key must not be read.
@@ -186,7 +185,7 @@ func TestCatalog_GetCollectionByID_TombstoneIsNotFound(t *testing.T) {
 func TestCatalog_GetCollectionByID_DefaultLoadErrorDoesNotFallback(t *testing.T) {
 	ctx := context.Background()
 	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().Load(mock.Anything, defaultKey).
 		Return("", merr.WrapErrIoFailed(defaultKey, context.DeadlineExceeded)).Once()
 
@@ -202,7 +201,7 @@ func TestCatalog_GetCollectionByID_DefaultLoadContextErrorIsPreserved(t *testing
 	ctx := context.Background()
 	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
 	for _, loadErr := range []error{context.DeadlineExceeded, context.Canceled} {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		// The KV layer returns the context error unwrapped. It must reach the
 		// caller unchanged and must not trigger the legacy fallback.
 		kv.EXPECT().Load(mock.Anything, defaultKey).Return("", loadErr).Once()
@@ -235,7 +234,7 @@ func TestCatalog_GetCollectionByID_DefaultKeyNotFoundFallsBackToLegacy(t *testin
 	legacyValue, err := proto.Marshal(legacy)
 	require.NoError(t, err)
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().Load(mock.Anything, defaultKey).
 		Return("", merr.WrapErrIoKeyNotFound(defaultKey)).Once()
 	kv.EXPECT().Load(mock.Anything, legacyKey).
@@ -252,7 +251,7 @@ func TestCatalog_GetCollectionByID_DefaultAndLegacyKeysNotFound(t *testing.T) {
 	ctx := context.Background()
 	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
 	legacyKey := BuildCollectionKey(util.NonDBID, 42)
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().Load(mock.Anything, defaultKey).
 		Return("", merr.WrapErrIoKeyNotFound(defaultKey)).Once()
 	kv.EXPECT().Load(mock.Anything, legacyKey).
@@ -267,7 +266,7 @@ func TestCatalog_GetCollectionByID_DefaultAndLegacyKeysNotFound(t *testing.T) {
 
 func TestCatalog_GetCollectionByName_SkipsTombstone(t *testing.T) {
 	ctx := context.Background()
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 
 	// Seed: one tombstone + one valid collection with the target name.
 	coll := &pb.CollectionInfo{
@@ -302,7 +301,7 @@ func TestCatalog_listPartitionsAfter210_SkipsTombstone(t *testing.T) {
 	b, err := proto.Marshal(part)
 	require.NoError(t, err)
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).
 		Return([]string{"k-tomb", "k-ok"}, []string{tombstone(), string(b)}, nil)
 
@@ -319,7 +318,7 @@ func TestCatalog_listFieldsAfter210_SkipsTombstone(t *testing.T) {
 	b, err := proto.Marshal(field)
 	require.NoError(t, err)
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).
 		Return([]string{"k-tomb", "k-ok"}, []string{tombstone(), string(b)}, nil)
 
@@ -336,7 +335,7 @@ func TestCatalog_listStructArrayFieldsAfter210_SkipsTombstone(t *testing.T) {
 	b, err := proto.Marshal(sf)
 	require.NoError(t, err)
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).
 		Return([]string{"k-tomb", "k-ok"}, []string{tombstone(), string(b)}, nil)
 
@@ -353,7 +352,7 @@ func TestCatalog_listFunctions_SkipsTombstone(t *testing.T) {
 	b, err := proto.Marshal(fn)
 	require.NoError(t, err)
 
-	kv := mocks.NewTxnKV(t)
+	kv := newMockMetaKv(t)
 	kv.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).
 		Return([]string{"k-tomb", "k-ok"}, []string{tombstone(), string(b)}, nil)
 

@@ -384,3 +384,19 @@ func TestCatalogHandoffWithoutManifestChange(t *testing.T) {
 	_, err = c.AwaitCatalogRead(t.Context(), "late", after)
 	require.ErrorContains(t, err, "regressed")
 }
+
+func TestPinnedMixNeedsBothOriginalReaders(t *testing.T) {
+	left := Read{Segment: 7, Node: 3, Manifest: 1, Returned: 2048, Path: "system_reader", IndexID: -100}
+	right := left
+	right.Segment = 8
+	output := left
+	output.Segment = 9
+	output.Returned = 4096
+	c := Collector{calls: map[string][]Read{"held": {right, left}, "mixed": {left, right, output}}}
+	require.NoError(t, c.AwaitPinned(t.Context(), "held", left, right))
+	require.Error(t, c.AwaitPinned(t.Context(), "held", left))
+	require.Error(t, c.AwaitPinned(t.Context(), "held", left, right, right))
+	require.Error(t, c.AwaitPinned(t.Context(), "mixed", left, right))
+	right.Manifest++
+	require.Error(t, c.AwaitPinned(t.Context(), "held", left, right))
+}

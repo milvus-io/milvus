@@ -52,6 +52,15 @@ struct SearchIteratorV2Info {
     std::optional<int32_t> last_element_index = std::nullopt;
 };
 
+struct IndexHintOption {
+    int64_t field_id = 0;
+    int64_t index_id = 0;
+    std::string index_name;
+
+    bool
+    operator==(const IndexHintOption&) const = default;
+};
+
 // Brute-force index params sourced from the collection-level index metadata at
 // plan creation. Used only by brute force when a segment predates a field added
 // by add_function_field, so its per-segment metadata does not carry the field.
@@ -83,7 +92,6 @@ struct SearchInfo {
         group_by_field_ids_;  // Group by field IDs (single or multi-field)
     tracer::TraceContext trace_ctx_;
     bool materialized_view_involved = false;
-    bool iterative_filter_execution = false;
     bool in_filter_execution = false;
     int32_t auto_in_filter_sample_rows = 0;
     std::optional<SearchIteratorV2Info> iterator_v2_info_ = std::nullopt;

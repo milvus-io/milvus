@@ -2,6 +2,7 @@ package parquet
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
 	"math/rand"
@@ -393,6 +394,54 @@ func TestParseSparseFloatRowVector(t *testing.T) {
 	}
 }
 
+func TestPackedVectorBytes(t *testing.T) {
+	// Preserve the bit pattern across all three byte encodings.
+	for _, tc := range []struct {
+		name     string
+		dataType schemapb.DataType
+		dim      string
+	}{
+		{"fp16", schemapb.DataType_Float16Vector, "2"},
+		{"bf16", schemapb.DataType_BFloat16Vector, "2"},
+		{"binary", schemapb.DataType_BinaryVector, "32"},
+	} {
+		raw := []byte{0, 0, 0xc0, 0x7f}
+		list := fmt.Sprintf(`[0,0,%d,%d]`, raw[2], raw[3])
+		for _, src := range []struct {
+			typ arrow.DataType
+			row string
+		}{
+			{arrow.BinaryTypes.Binary, fmt.Sprintf("%q", base64.StdEncoding.EncodeToString(raw))},
+			{arrow.ListOf(arrow.PrimitiveTypes.Uint8), list},
+			{arrow.FixedSizeListOf(4, arrow.PrimitiveTypes.Uint8), list},
+		} {
+			t.Run(tc.name+"/"+src.typ.Name(), func(t *testing.T) {
+				for _, nullable := range []bool{false, true} {
+					field := &schemapb.FieldSchema{
+						Name: "vec", DataType: tc.dataType, Nullable: nullable,
+						TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: tc.dim}},
+					}
+					data, err := storage.NewFieldData(field.GetDataType(), field)
+					require.NoError(t, err)
+					rows := src.row
+					if nullable {
+						rows = "null," + rows
+					}
+					col, _, err := array.FromJSON(memory.DefaultAllocator, src.typ, strings.NewReader("["+rows+"]"))
+					require.NoError(t, err)
+					defer col.Release()
+					err = AppendArrowColumn(data, field, "", col)
+					require.NoError(t, err)
+					require.Equal(t, raw, data.GetDataRows())
+					if nullable {
+						require.Equal(t, []bool{false, true}, data.GetValidData())
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestReadNullableByteVectorBinaryRowsRejectWrongRowWidth(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -649,8 +698,7 @@ func TestParseSparseFloatVectorStructs(t *testing.T) {
 	// returns correct maxDim and byteArr
 	indices := []uint32{25, 78, 56}
 	values := []float32{0.11, 0.22, 0.23}
-	sortedIndices, sortedValues := typeutil.SortSparseFloatRow(indices, values)
-	rowBytes := typeutil.CreateSparseFloatRow(sortedIndices, sortedValues)
+	rowBytes := typeutil.CreateSparseFloatRow([]uint32{25, 56, 78}, []float32{0.11, 0.23, 0.22})
 
 	isValidFunc := func(indices arrow.Array, values arrow.Array) {
 		byteArr, maxDim := checkFunc(indices, values, true)
@@ -660,7 +708,14 @@ func TestParseSparseFloatVectorStructs(t *testing.T) {
 	}
 
 	// ensure all supported types are correct
-	isValidFunc(genUint32ArrList(indices), genFloat32ArrList(values))
+	uint32List := genUint32ArrList(indices)
+	defer uint32List.Release()
+	src := uint32List.ListValues().(*array.Uint32).Uint32Values()
+	borrowed, err := sparseRowIndices(src, 0)
+	require.NoError(t, err)
+	require.Same(t, &src[0], &borrowed[0])
+	isValidFunc(uint32List, genFloat32ArrList(values))
+	require.Equal(t, indices, src, "sorting must leave the Arrow indices intact")
 	isValidFunc(genUint32ArrList(indices), genFloat64ArrList(values))
 	isValidFunc(genInt32ArrList(indices), genFloat32ArrList(values))
 	isValidFunc(genInt32ArrList(indices), genFloat64ArrList(values))
@@ -668,6 +723,51 @@ func TestParseSparseFloatVectorStructs(t *testing.T) {
 	isValidFunc(genUint64ArrList(indices), genFloat64ArrList(values))
 	isValidFunc(genInt64ArrList(indices), genFloat32ArrList(values))
 	isValidFunc(genInt64ArrList(indices), genFloat64ArrList(values))
+}
+
+func TestSparseStructElementValidation(t *testing.T) {
+	types := arrow.PrimitiveTypes
+	aboveMax := math.Nextafter(math.MaxFloat32, math.Inf(1))
+	for _, tc := range []struct {
+		name            string
+		indexType       arrow.DataType
+		indices, values string
+		wantErr         string
+	}{
+		{"negative int32", types.Int32, "[-2]", "[1]", "-2"},
+		{"negative int64", types.Int64, "[-4294967296]", "[1]", "-4294967296"},
+		{"reserved uint32", types.Uint32, "[4294967295]", "[1]", "4294967295"},
+		{"int64 overflow", types.Int64, "[4294967297]", "[1]", "4294967297"},
+		{"uint64 overflow", types.Uint64, "[18446744073709551615]", "[1]", "18446744073709551615"},
+		{"null index", types.Int32, "[7,null]", "[1,2]", "null index"},
+		{"null value", types.Uint32, "[7,8]", "[1,null]", "null value"},
+		{"negative before rounding", types.Uint64, "[7]", "[-1e-50]", "negative value"},
+		{"overflow before rounding", types.Uint64, "[7]", fmt.Sprintf("[%g]", aboveMax), "value exceeds float32 range"},
+		{"boundary indices and weight", types.Int64, "[4294967294,0]", fmt.Sprintf("[1,%g]", math.MaxFloat32), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A skipped parent row can leave the two lists at different offsets.
+			// Neither its null children nor its unequal lengths affect the valid row.
+			indices, _, err := array.FromJSON(memory.DefaultAllocator, arrow.ListOf(tc.indexType), strings.NewReader("[[null],"+tc.indices+"]"), array.WithUseNumber())
+			require.NoError(t, err)
+			defer indices.Release()
+			values, _, err := array.FromJSON(memory.DefaultAllocator, arrow.ListOf(types.Float64), strings.NewReader("[[null,null],"+tc.values+"]"))
+			require.NoError(t, err)
+			defer values.Release()
+
+			row, dim, err := parseSparseFloatVectorStructRow(map[string]arrow.Array{
+				sparseVectorIndice: indices, sparseVectorValues: values,
+			}, 1)
+			if tc.wantErr != "" {
+				require.ErrorIs(t, err, merr.ErrImportFailed)
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, uint32(math.MaxUint32), dim)
+			require.Equal(t, typeutil.CreateSparseFloatRow([]uint32{0, math.MaxUint32 - 1}, []float32{math.MaxFloat32, 1}), row)
+		})
+	}
 }
 
 func TestReadNullableSparseFloatVectorStructKeepsCompactRows(t *testing.T) {

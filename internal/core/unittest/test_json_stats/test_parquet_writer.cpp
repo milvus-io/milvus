@@ -194,6 +194,10 @@ TEST_F(ParquetWriterFactoryTest, CloseReturnsStatusAndIsIdempotent) {
     JsonStatsParquetWriter writer(fs, storage_config, 16 * 1024 * 1024, 1024);
     auto context =
         ParquetWriterFactory::CreateContext(column_map, path_prefix.string());
+    context.column_groups = {{0}, {1}};
+    context.file_paths.push_back(
+        CreateColumnGroupParquetPath(path_prefix.string(), 1, 0));
+    const auto paths = context.file_paths;
     writer.Init(std::move(context));
 
     writer.AppendValue(JsonKey("/int", JSONType::INT64).ToColumnName(), "42");
@@ -203,7 +207,11 @@ TEST_F(ParquetWriterFactoryTest, CloseReturnsStatusAndIsIdempotent) {
     auto status = writer.Close();
     ASSERT_TRUE(status.ok()) << status.ToString();
     EXPECT_TRUE(writer.Close().ok());
-    EXPECT_FALSE(writer.GetPathsToSize().empty());
+    const auto& sizes = writer.GetPathsToSize();
+    ASSERT_EQ(paths.size(), sizes.size());
+    for (const auto& path : paths) {
+        EXPECT_EQ(std::filesystem::file_size(path), sizes.at(path));
+    }
 
     std::filesystem::remove_all(path_prefix);
 }
@@ -260,10 +268,16 @@ TEST_F(ParquetWriterFactoryTest,
     for (const auto& builder : writer_builders) {
         EXPECT_EQ(builder->length(), 0);
     }
-    EXPECT_FALSE(writer.GetPathsToSize().empty());
+    const auto memory_size = writer.GetTotalSize();
+    EXPECT_GT(memory_size, 0);
+    EXPECT_TRUE(writer.GetPathsToSize().empty());
 
     status = writer.Close();
     ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(memory_size, writer.GetTotalSize());
+    ASSERT_EQ(writer.GetPathsToSize().size(), 1);
+    const auto& [path, size] = *writer.GetPathsToSize().begin();
+    EXPECT_EQ(std::filesystem::file_size(path), size);
     std::filesystem::remove_all(path_prefix);
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -659,7 +660,7 @@ func rebuildLegacySegmentSnapshot(
 	if err := storagecommon.ValidateSegmentStorageVersion(legacy.GetSegmentId(), storageVersion); err != nil {
 		return nil, err
 	}
-	return &streamingpb.SegmentAssignmentMeta{
+	snapshot := &streamingpb.SegmentAssignmentMeta{
 		CollectionId:        legacy.GetCollectionId(),
 		PartitionId:         legacy.GetPartitionId(),
 		SegmentId:           legacy.GetSegmentId(),
@@ -671,7 +672,12 @@ func rebuildLegacySegmentSnapshot(
 		SchemaVersion:       durable.GetSchemaVersion(),
 		CheckpointTimeTick:  checkpointTimeTick,
 		PersistedStorage:    legacyPersistedStorage(durable, createTimeTick, checkpointTimeTick),
-	}, nil
+	}
+	// Migration installs this snapshot directly without a catalog read.
+	if err := binlog.CompressSegmentBinlogs(snapshot.GetPersistedStorage()); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
 }
 
 func legacyPersistedStorage(info *datapb.SegmentInfo, fromTimeTick, toTimeTick uint64) *streamingpb.L1SegmentPersistedStorage {

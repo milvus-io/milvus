@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -2606,6 +2607,11 @@ func (mt *MetaTable) CheckIfRBACRestorable(ctx context.Context, req *milvuspb.Re
 	existPrivGroupMap := lo.SliceToMap(existPrivGroups, func(entity *milvuspb.PrivilegeGroupInfo) (string, struct{}) { return entity.GetGroupName(), struct{}{} })
 	existPrivGroupAfterRestoreMap := lo.SliceToMap(existPrivGroups, func(entity *milvuspb.PrivilegeGroupInfo) (string, struct{}) { return entity.GetGroupName(), struct{}{} })
 	for _, group := range meta.GetPrivilegeGroups() {
+		// The catalog cannot store a name holding "/", which creating a
+		// group already rejects: fail before the restore is broadcast.
+		if strings.Contains(group.GetGroupName(), "/") {
+			return merr.WrapErrParameterInvalidMsg("privilege group name [%s] must not contain '/'", group.GetGroupName())
+		}
 		if _, ok := existPrivGroupMap[group.GetGroupName()]; ok {
 			return merr.WrapErrParameterInvalidMsg("privilege group [%s] already exists", group.GetGroupName())
 		}

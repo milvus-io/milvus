@@ -344,6 +344,13 @@ if [[ -z "${SKIP_BUILD_IMAGE:-}" ]]; then
   pushd "${ROOT}"
     # Build Milvus Docker Image
     trace "build milvus image" "${ROOT}/build/${BUILD_IMAGE_SCRIPT}"
+    trace "verify Kiwi library" docker run --rm --network none -e LD_PRELOAD= \
+      --entrypoint python3.12 "${MILVUS_IMAGE_REPO}:${MILVUS_IMAGE_TAG}" -c '
+import ctypes
+version = ctypes.CDLL("/milvus/lib/libkiwi.so.0.26.0").kiwi_version
+version.restype = ctypes.c_char_p
+if version() != b"0.26.0":
+    raise SystemExit("Unexpected Kiwi library version")'
     trace "push milvus image" docker push "${MILVUS_IMAGE_REPO}:${MILVUS_IMAGE_TAG}"
   popd
 fi

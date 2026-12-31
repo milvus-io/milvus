@@ -18,7 +18,9 @@ package meta
 
 import (
 	"context"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -127,8 +130,8 @@ func TestCommitSegmentManifestPublishesOnlyAfterCatalogSuccess(t *testing.T) {
 
 	updated := meta.GetSegment(context.Background(), 200)
 	require.Equal(t, newManifest, updated.GetManifestPath())
-	require.Equal(t, newManifest, updated.GetFieldLogicalSizesManifest())
-	require.NotNil(t, SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()[101])
+	require.Empty(t, updated.GetFieldLogicalSizesManifest())  //nolint:staticcheck
+	require.Nil(t, updated.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 	require.EqualValues(t, 3, updated.GetStats().GetDeleteNumRows())
 	require.Empty(t, updated.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
 	manifest9 := packed.MarshalManifestPath(basePath, 9)
@@ -780,4 +783,174 @@ func TestBackfillBatchRejectsMixedOrUnmatchedMutations(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestApplySegmentCatalogTypedFields_V3ClearsFilesWithoutMutatingInput(t *testing.T) {
+	inText := &datapb.TextIndexStats{
+		FieldID: 100, Version: 2, BuildID: 10, LogSize: 123, MemorySize: 456, CurrentScalarIndexVersion: 5,
+		Files: []string{"files/insert_log/1/2/3/_stats/text_index.100/index.bin"},
+	}
+	inJSON := &datapb.JsonKeyStats{
+		FieldID: 101, Version: 3, BuildID: 20, LogSize: 789, MemorySize: 1011, JsonKeyStatsDataFormat: 3,
+		Files: []string{"shared_key_index/.managed.json_0"},
+	}
+	mutation := SegmentCatalogMutation{
+		TextStats:    map[int64]*datapb.TextIndexStats{100: inText},
+		JSONKeyStats: map[int64]*datapb.JsonKeyStats{101: inJSON},
+	}
+
+	t.Run("V3 clears Files and preserves scalars", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 1, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+			},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+
+		require.Contains(t, seg.TextStatsLogs, int64(100))
+		assert.Nil(t, seg.TextStatsLogs[100].Files)
+		assert.EqualValues(t, 10, seg.TextStatsLogs[100].GetBuildID())
+		assert.EqualValues(t, 2, seg.TextStatsLogs[100].GetVersion())
+		assert.EqualValues(t, 123, seg.TextStatsLogs[100].GetLogSize())
+		assert.EqualValues(t, 456, seg.TextStatsLogs[100].GetMemorySize())
+		assert.EqualValues(t, 5, seg.TextStatsLogs[100].GetCurrentScalarIndexVersion())
+
+		require.Contains(t, seg.JsonKeyStats, int64(101))
+		assert.Nil(t, seg.JsonKeyStats[101].Files)
+		assert.EqualValues(t, 20, seg.JsonKeyStats[101].GetBuildID())
+		assert.EqualValues(t, 3, seg.JsonKeyStats[101].GetVersion())
+		assert.EqualValues(t, 789, seg.JsonKeyStats[101].GetLogSize())
+		assert.EqualValues(t, 1011, seg.JsonKeyStats[101].GetMemorySize())
+		assert.EqualValues(t, 3, seg.JsonKeyStats[101].GetJsonKeyStatsDataFormat())
+
+		// Caller's shared mutation structs must remain untouched.
+		assert.Equal(t, []string{"files/insert_log/1/2/3/_stats/text_index.100/index.bin"}, inText.Files)
+		assert.Equal(t, []string{"shared_key_index/.managed.json_0"}, inJSON.Files)
+	})
+
+	t.Run("V3 ManifestEarliest preserves Files", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 3, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", packed.ManifestEarliest),
+			},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+		assert.Equal(t, inText.Files, seg.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, inJSON.Files, seg.JsonKeyStats[101].GetFiles())
+	})
+
+	t.Run("V2 preserves Files", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{ID: 2, StorageVersion: storage.StorageV2},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+		assert.Equal(t, inText.Files, seg.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, inJSON.Files, seg.JsonKeyStats[101].GetFiles())
+	})
+
+	t.Run("V3 preserves legacy external non-manifest Files", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 4, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/4", 2),
+			},
+		}
+		legacyMutation := SegmentCatalogMutation{
+			TextStats: map[int64]*datapb.TextIndexStats{
+				100: {FieldID: 100, BuildID: 10, Files: []string{"files/text_log/10/1/1/2/4/100/index.bin"}},
+				102: {FieldID: 102, BuildID: 12, Files: []string{"files/insert_log/1/2/4/_stats/text_index.102/index.bin"}},
+			},
+			JSONKeyStats: map[int64]*datapb.JsonKeyStats{
+				101: {FieldID: 101, BuildID: 20, Files: []string{"files/json_stats/3/20/1/1/2/4/101/meta.json"}},
+				103: {FieldID: 103, BuildID: 23, Files: []string{"shared_key_index/0"}},
+			},
+		}
+		applySegmentCatalogTypedFields(seg, legacyMutation)
+		assert.Equal(t, []string{"files/text_log/10/1/1/2/4/100/index.bin"}, seg.TextStatsLogs[100].GetFiles())
+		assert.Nil(t, seg.TextStatsLogs[102].GetFiles())
+		assert.Equal(t, []string{"files/json_stats/3/20/1/1/2/4/101/meta.json"}, seg.JsonKeyStats[101].GetFiles())
+		assert.Nil(t, seg.JsonKeyStats[103].GetFiles())
+	})
+
+	t.Run("pure deletes and empty-Files entries perform zero manifest JSON decodes", func(t *testing.T) {
+		var decodeCalls atomic.Int32
+		patch := mockey.Mock(storagev2.CommittedManifestBasePath).To(func(desc string) (string, bool) {
+			decodeCalls.Add(1)
+			return "files/insert_log/1/2/5", true
+		}).Build()
+		defer patch.UnPatch()
+
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 5, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/5", 2),
+				TextStatsLogs: map[int64]*datapb.TextIndexStats{100: {FieldID: 100, BuildID: 10}},
+				JsonKeyStats:  map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, BuildID: 20}},
+			},
+		}
+		applySegmentCatalogTypedFields(seg, SegmentCatalogMutation{
+			TextStats:    map[int64]*datapb.TextIndexStats{100: nil, 102: {FieldID: 102, BuildID: 12}},
+			JSONKeyStats: map[int64]*datapb.JsonKeyStats{101: nil, 103: {FieldID: 103, BuildID: 23}},
+		})
+		assert.EqualValues(t, 0, decodeCalls.Load(), "pure deletes and empty-Files mutations must not decode manifest JSON")
+		assert.NotContains(t, seg.TextStatsLogs, int64(100))
+		assert.NotContains(t, seg.JsonKeyStats, int64(101))
+		assert.Contains(t, seg.TextStatsLogs, int64(102))
+		assert.Contains(t, seg.JsonKeyStats, int64(103))
+	})
+
+	t.Run("multiple Files mutations and malformed manifest decode at most once", func(t *testing.T) {
+		var decodeCalls atomic.Int32
+		patch := mockey.Mock(storagev2.CommittedManifestBasePath).To(func(desc string) (string, bool) {
+			decodeCalls.Add(1)
+			base, ver, err := storagev2.UnmarshalManifestPath(desc)
+			if err != nil || strings.TrimSpace(base) == "" || ver <= storagev2.ManifestEarliest {
+				return "", false
+			}
+			return base, true
+		}).Build()
+		defer patch.UnPatch()
+
+		// Valid V3 manifest with multiple TextStats + JSONKeyStats Files entries decodes once.
+		base := "files/insert_log/1/2/6"
+		segValid := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 6, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath(base, 2),
+			},
+		}
+		applySegmentCatalogTypedFields(segValid, SegmentCatalogMutation{
+			TextStats: map[int64]*datapb.TextIndexStats{
+				100: {FieldID: 100, BuildID: 10, Files: []string{base + "/_stats/text_index.100/a.bin"}},
+				101: {FieldID: 101, BuildID: 11, Files: []string{base + "/_stats/text_index.101/b.bin"}},
+			},
+			JSONKeyStats: map[int64]*datapb.JsonKeyStats{
+				102: {FieldID: 102, BuildID: 20, Files: []string{"shared_key_index/0"}},
+				103: {FieldID: 103, BuildID: 21, Files: []string{"shredding_data/0"}},
+			},
+		})
+		assert.EqualValues(t, 1, decodeCalls.Load(), "valid manifest with multiple Files entries must decode at most once")
+		assert.Nil(t, segValid.TextStatsLogs[100].GetFiles())
+		assert.Nil(t, segValid.TextStatsLogs[101].GetFiles())
+		assert.Nil(t, segValid.JsonKeyStats[102].GetFiles())
+		assert.Nil(t, segValid.JsonKeyStats[103].GetFiles())
+
+		// Malformed manifest with multiple Files entries also decodes at most once and preserves Files.
+		decodeCalls.Store(0)
+		segBad := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 7, StorageVersion: storage.StorageV3, ManifestPath: "{malformed",
+			},
+		}
+		applySegmentCatalogTypedFields(segBad, SegmentCatalogMutation{
+			TextStats: map[int64]*datapb.TextIndexStats{
+				100: {FieldID: 100, BuildID: 10, Files: []string{base + "/_stats/text_index.100/a.bin"}},
+				101: {FieldID: 101, BuildID: 11, Files: []string{base + "/_stats/text_index.101/b.bin"}},
+			},
+			JSONKeyStats: map[int64]*datapb.JsonKeyStats{
+				102: {FieldID: 102, BuildID: 20, Files: []string{"shared_key_index/0"}},
+			},
+		})
+		assert.EqualValues(t, 1, decodeCalls.Load(), "malformed manifest with multiple Files entries must decode at most once")
+		assert.Equal(t, []string{base + "/_stats/text_index.100/a.bin"}, segBad.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, []string{base + "/_stats/text_index.101/b.bin"}, segBad.TextStatsLogs[101].GetFiles())
+		assert.Equal(t, []string{"shared_key_index/0"}, segBad.JsonKeyStats[102].GetFiles())
+	})
 }

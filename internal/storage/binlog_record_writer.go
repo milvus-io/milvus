@@ -94,20 +94,21 @@ func SegmentPartitionBasePath(rootPath string, collectionID, partitionID UniqueI
 
 type packedBinlogRecordWriterBase struct {
 	// attributes
-	collectionID         UniqueID
-	partitionID          UniqueID
-	segmentID            UniqueID
-	schema               *schemapb.CollectionSchema
-	BlobsWriter          ChunkedBlobsWriter
-	allocator            allocator.Interface
-	maxRowNum            int64
-	arrowSchema          *arrow.Schema
-	bufferSize           int64
-	multiPartUploadSize  int64
-	columnGroups         []storagecommon.ColumnGroup
-	storageConfig        *indexpb.StorageConfig
-	storagePluginContext *indexcgopb.StoragePluginContext
-	writerFormat         string
+	collectionID             UniqueID
+	partitionID              UniqueID
+	segmentID                UniqueID
+	schema                   *schemapb.CollectionSchema
+	BlobsWriter              ChunkedBlobsWriter
+	allocator                allocator.Interface
+	maxRowNum                int64
+	arrowSchema              *arrow.Schema
+	bufferSize               int64
+	collectFieldLogicalSizes bool
+	multiPartUploadSize      int64
+	columnGroups             []storagecommon.ColumnGroup
+	storageConfig            *indexpb.StorageConfig
+	storagePluginContext     *indexcgopb.StoragePluginContext
+	writerFormat             string
 	// basePath is the segment data root, populated by initWriters. The
 	// underlying packed batch writers do not return a manifest path; the
 	// caller builds the manifest update against this base path.
@@ -553,6 +554,13 @@ func (pw *PackedManifestRecordWriter) initWriters(r Record) error {
 		if err != nil {
 			return merr.Wrap(err, "can not new packed record writer")
 		}
+		if pw.collectFieldLogicalSizes {
+			if err := pw.writer.EnableFieldLogicalSizes(); err != nil {
+				pw.writer.Abort()
+				pw.writer = nil
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -643,9 +651,11 @@ func (pw *packedBinlogRecordWriterBase) appendV3Stats(updates *packed.ManifestUp
 		blobSize := int64(len(statsBlob.Value))
 		pw.statsBlobSize += blobSize
 		updates.Stats = append(updates.Stats, packed.StatEntry{
-			Key:      fmt.Sprintf("bloom_filter.%d", pkFieldID),
-			Files:    []string{fullPath},
-			Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", blobSize)},
+			Key:        fmt.Sprintf("bloom_filter.%d", pkFieldID),
+			FileSize:   blobSize,
+			MemorySize: blobSize,
+			Files:      []string{fullPath},
+			Metadata:   map[string]string{"memory_size": fmt.Sprintf("%d", blobSize)},
 		})
 	}
 
@@ -664,9 +674,11 @@ func (pw *packedBinlogRecordWriterBase) appendV3Stats(updates *packed.ManifestUp
 		}
 		pw.statsBlobSize += blob.MemorySize
 		updates.Stats = append(updates.Stats, packed.StatEntry{
-			Key:      fmt.Sprintf("bm25.%d", fieldID),
-			Files:    []string{fullPath},
-			Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", blob.MemorySize)},
+			Key:        fmt.Sprintf("bm25.%d", fieldID),
+			FileSize:   int64(len(blob.Value)),
+			MemorySize: blob.MemorySize,
+			Files:      []string{fullPath},
+			Metadata:   map[string]string{"memory_size": fmt.Sprintf("%d", blob.MemorySize)},
 		})
 	}
 	return nil
@@ -795,6 +807,13 @@ func (pw *PackedTextManifestRecordWriter) initWriters(r Record) error {
 		pw.writer, err = NewPackedTextBatchWriter(pw.storageConfig.GetBucketName(), pw.basePath, pw.schema, pw.bufferSize, pw.multiPartUploadSize, pw.columnGroups, pw.storageConfig, pw.textColumnConfigs, pw.storagePluginContext, writerFormat, schemaBasedFormats)
 		if err != nil {
 			return merr.Wrap(err, "can not new packed text writer")
+		}
+		if pw.collectFieldLogicalSizes {
+			if err := pw.writer.EnableFieldLogicalSizes(); err != nil {
+				pw.writer.Abort()
+				pw.writer = nil
+				return err
+			}
 		}
 	}
 	return nil

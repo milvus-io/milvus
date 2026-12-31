@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -62,7 +63,7 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 	patch := mockey.Mock(rand.Float64).Return(.99).Build()
 	defer patch.UnPatch()
 	for _, bypass := range []bool{false, true, false} {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
 		require.NoError(t, err)
 		want := old.View.QueryViewKey().QueryViewVersion
 		if bypass {
@@ -73,12 +74,12 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 		require.NotNil(t, target.handoff, "retry must not change the policy for other requests")
 	}
 	addHandoffView(t, h, 3, schema+1, load)
-	lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
+	lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, lease.Version.QueryVersion, "retry preserves exact schema")
 	lease.Release()
 	addHandoffView(t, h, 4, schema, load+1)
-	lease, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
+	lease, err = h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 4, lease.Version.QueryVersion, "retry respects the greatest Up LoadInfoVersion")
 	lease.Release()
@@ -478,7 +479,7 @@ func checkHandoffDataVisibility(t *testing.T) {
 			patch := mockey.Mock(rand.Float64).Return(.99).Build()
 			defer patch.UnPatch()
 			for _, bypass := range []bool{false, true} {
-				lease, err := h.AcquireUpViewForPlanning(t.Context(), shard, nil, PlanningOptions{BypassHandoff: bypass})
+				lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard, nil, PlanningOptions{BypassHandoff: bypass})
 				require.NoError(t, err)
 				want := current
 				if tc.eligible && !bypass {
@@ -545,6 +546,84 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 	}
 }
 
+func TestFenceCommittedUpViewsAndNonEquivalentReplacement(t *testing.T) {
+	ctx := t.Context()
+	resources := newMockResourceManager()
+	h := recoverSNQueryViewHandler(ctx, testPChannel, newMockCatalog(), resources, nil)
+
+	// Empty and invalid inputs are no-ops.
+	h.FenceCommittedUpViews(nil)
+	h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{{}})
+	require.False(t, h.IsNonEquivalentReplacement(nil))
+	require.False(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{}))
+
+	v1Meta := buildHandlerTestMeta(1)
+	v1Meta.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 7}
+	v1Meta.State = viewpb.QueryViewState_QueryViewStatePreparing
+	v1View := &viewpb.QueryViewOfShard{Meta: v1Meta, StreamingNode: &viewpb.QueryViewOfStreamingNode{}}
+	// First load with no existing Up view is not a non-equivalent replacement.
+	require.False(t, h.IsNonEquivalentReplacement(v1View))
+
+	v1Key := qviews.NewQueryViewAtWorkNodeFromProto(v1View).QueryViewKey()
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1View)}})
+	acq1, ok := resources.getAcquired(v1Key)
+	require.True(t, ok)
+	acq1.OnReady()
+	v1Up := proto.CloneOf(v1View)
+	v1Up.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v1Up)}})
+
+	// Equivalent Flush replacement vs non-equivalent changes (minDV, schema, loadInfo).
+	flushMeta := buildHandlerTestMeta(2)
+	flushMeta.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	flushMeta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 7}
+	require.False(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: flushMeta}))
+
+	truncMeta := buildHandlerTestMeta(2)
+	truncMeta.Version.DataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	truncMeta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 8}
+	require.True(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: truncMeta}))
+
+	schemaMeta := proto.CloneOf(flushMeta)
+	schemaMeta.SchemaVersion++
+	require.True(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: schemaMeta}))
+
+	loadMeta := proto.CloneOf(flushMeta)
+	loadMeta.LoadInfoVersion++
+	require.True(t, h.IsNonEquivalentReplacement(&viewpb.QueryViewOfShard{Meta: loadMeta}))
+
+	// Replayed same/older version is not a replacement.
+	require.False(t, h.IsNonEquivalentReplacement(v1Up))
+
+	// Warm promotion: V2 enters Preparing and is fenced as durably Up.
+	truncMeta.State = viewpb.QueryViewState_QueryViewStatePreparing
+	v2View := &viewpb.QueryViewOfShard{Meta: truncMeta, StreamingNode: &viewpb.QueryViewOfStreamingNode{}}
+	v2Key := qviews.NewQueryViewAtWorkNodeFromProto(v2View).QueryViewKey()
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v2View)}})
+	h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{v1Up, v2View, {}})
+
+	shard := h.shards[v1Key.ShardID]
+	lease, wait, err := shard.tryAcquireUpViewForSchema(ctx, nil, PlanningOptions{})
+	require.NoError(t, err)
+	require.Nil(t, lease)
+	require.NotNil(t, wait)
+	require.True(t, wait.recovering)
+
+	// Exact-version snapshot acquisition on a Preparing view still fails immediately
+	// without blocking callers (only UpRecovering blocks exact-version acquisition).
+	_, err = h.AcquireUpView(ctx, v2Key.ShardID, v2Key.QueryViewVersion)
+	require.Error(t, err)
+
+	// If V2 becomes Unrecoverable, V1 stays fenced out rather than serving stale data.
+	acq2, ok := resources.getAcquired(v2Key)
+	require.True(t, ok)
+	acq2.OnUnrecoverable()
+	lease, wait, err = shard.tryAcquireUpViewForSchema(ctx, nil, PlanningOptions{})
+	require.Nil(t, lease)
+	require.Nil(t, wait)
+	require.Error(t, err)
+}
+
 func TestMirroringLinearRoundRobin(t *testing.T) {
 	for _, tc := range []struct {
 		ratio  float64
@@ -601,12 +680,12 @@ func TestMirroringLinearPlanning(t *testing.T) {
 	defer patch.UnPatch()
 	acquire := func(opts PlanningOptions) *QueryViewLease {
 		t.Helper()
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, opts)
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, opts)
 		require.NoError(t, err)
 		return lease
 	}
 	t.Run("primary only", func(t *testing.T) {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{PrimaryOnly: true})
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{PrimaryOnly: true})
 		require.NoError(t, err)
 		defer lease.Release()
 		require.EqualValues(t, 1, lease.Version.QueryVersion)
@@ -742,4 +821,148 @@ func TestMirroringLinearConfigTransitions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetiringUpRejectsActivation(t *testing.T) {
+	for _, preempt := range []bool{false, true} {
+		h := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, newMockResourceManager(), nil)
+		h.leaseDuration = 0
+		if preempt {
+			h.leaseDuration = time.Hour
+		}
+		entry := addHandoffView(t, h, 1, 0, 0)
+		key := entry.View.QueryViewKey()
+		lease, err := h.AcquireLatestUpView(t.Context(), key.ShardID)
+		require.NoError(t, err)
+		down := entry.View.IntoProto()
+		down.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+		down.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: preempt}
+		var drain, stale reportCollector
+		h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(down), OnReport: drain.onReport}})
+		for _, state := range []viewpb.QueryViewState{viewpb.QueryViewState_QueryViewStatePreparing, viewpb.QueryViewState_QueryViewStateUp} {
+			h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, state), OnReport: stale.onReport}})
+			require.Equal(t, qviews.QueryViewStateDown, stale.last().State())
+			require.True(t, entry.pendingDown)
+			require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
+			require.Equal(t, 1, entry.queryRefs)
+			lease.Renew()
+			if preempt {
+				require.True(t, entry.leaseDisabled)
+				require.True(t, entry.leaseExpireAt.IsZero())
+				_, err = h.AcquireUpView(t.Context(), key.ShardID, key.QueryViewVersion)
+				require.Error(t, err)
+			}
+		}
+		require.Zero(t, drain.count())
+		lease.Release()
+		require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
+		require.Equal(t, qviews.QueryViewStateDown, drain.last().State())
+		require.Equal(t, 2, stale.count())
+	}
+}
+
+func TestCommittedFenceSurvivesLocalTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		minimum  int64
+		load     uint64
+		allowOld bool
+	}{{"truncate", 2, 1, false}, {"load", 1, 2, false}, {"flush", 1, 1, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := newMockResourceManager()
+			h := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, res, nil)
+			h.leaseDuration = 0
+			old := addHandoffView(t, h, 1, 0, 1)
+			meta := buildHandlerTestMeta(2)
+			meta.LoadInfoVersion = tc.load
+			meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: tc.minimum}
+			current := promoteHandoffView(t, h, meta)
+			key := current.View.QueryViewKey()
+			shard := h.shards[key.ShardID]
+			committed := current.View.IntoProto()
+			apply := func(state viewpb.QueryViewState) {
+				v := proto.CloneOf(committed)
+				v.Meta.State = state
+				h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v)}})
+			}
+			check := func() {
+				t.Helper()
+				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), &meta.SchemaVersion, PlanningOptions{})
+				require.NoError(t, err)
+				if tc.allowOld {
+					require.Equal(t, old.View.Version(), lease.Version)
+					lease.Release()
+				} else {
+					require.Nil(t, lease)
+					require.NotNil(t, wait)
+					require.True(t, wait.recovering)
+				}
+			}
+			apply(viewpb.QueryViewState_QueryViewStateDown)
+			h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{committed})
+			check()
+			apply(viewpb.QueryViewState_QueryViewStateDropped)
+			check()
+			res.invokeReleaseCallback(key)
+			require.NotContains(t, shard.views, key.QueryViewVersion)
+			check()
+			apply(viewpb.QueryViewState_QueryViewStatePreparing)
+			check()
+			acq, ok := res.getAcquired(key)
+			require.True(t, ok)
+			acq.OnReady()
+			check()
+			apply(viewpb.QueryViewState_QueryViewStateUp)
+			require.Empty(t, shard.committedUpFences)
+			lease, err := h.AcquireUpView(t.Context(), key.ShardID, key.QueryViewVersion)
+			require.NoError(t, err)
+			lease.Release()
+		})
+	}
+}
+
+func TestCommittedFenceOnlyShard(t *testing.T) {
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, newMockResourceManager(), nil)
+	view := newPreparingSNView(1)
+	key := view.QueryViewKey()
+	fence := []*viewpb.QueryViewOfShard{view.IntoProto()}
+	h.FenceCommittedUpViews(fence)
+	shard := h.shards[key.ShardID]
+	candidate := newPreparingSNView(2).IntoProto()
+	require.True(t, h.IsNonEquivalentReplacement(candidate))
+	_, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
+	require.NoError(t, err)
+	require.True(t, wait.recovering)
+	h.ClearCommittedUpFence(key)
+	require.Empty(t, h.shards)
+	select {
+	case <-wait.changed:
+	default:
+		t.Fatal("clear did not wake planning")
+	}
+	h.FenceCommittedUpViews(fence)
+	shard = h.shards[key.ShardID]
+	h.CloseForHandoff()
+	require.Empty(t, shard.committedUpFences)
+	require.Empty(t, h.shards)
+	h.FenceCommittedUpViews(fence)
+	require.Empty(t, h.shards)
+}
+
+func TestCommittedFenceExcludesOlderHandoffSource(t *testing.T) {
+	useLinearHandoff(t)
+	h := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, newMockResourceManager(), nil)
+	addHandoffView(t, h, 1, 0, 1)
+	current := addHandoffView(t, h, 2, 0, 1)
+	require.NotNil(t, current.handoff)
+	defer mockey.Mock(rand.Float64).Return(.99).Build().UnPatch()
+	next := newPreparingSNView(3).IntoProto()
+	next.Meta.LoadInfoVersion = 1
+	next.Meta.MinimumHandoffDataVersion = &viewpb.DataVersion{StreamingVersion: 2}
+	h.FenceCommittedUpViews([]*viewpb.QueryViewOfShard{next})
+	lease, err := h.AcquireLatestUpView(t.Context(), current.View.ShardID())
+	require.NoError(t, err)
+	require.Equal(t, current.View.Version(), lease.Version)
+	require.Nil(t, lease.Mirror)
+	lease.Release()
 }

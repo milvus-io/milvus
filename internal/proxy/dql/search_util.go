@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -178,12 +179,11 @@ type OrderByField struct {
 }
 
 type SearchInfo struct {
-	planInfo        *planpb.QueryInfo
-	offset          int64
-	isIterator      bool
-	collectionID    int64
-	orderByFields   []OrderByField
-	iterativeFilter bool
+	planInfo      *planpb.QueryInfo
+	offset        int64
+	isIterator    bool
+	collectionID  int64
+	orderByFields []OrderByField
 	// isRangeSearch is reported so the caller can count the feature; the parse
 	// happens here and nothing else reconstructs it.
 	isRangeSearch bool
@@ -197,13 +197,44 @@ const (
 	orderByNullsLast  = "nulls_last"
 )
 
+func isSupportedSearchHint(hint string) bool {
+	return hint == "" || hint == inFilterHintKey || hint == "disable"
+}
+
+func validateSearchHints(queryInfo *planpb.QueryInfo, set *featureusage.FeatureSet) error {
+	if queryInfo == nil {
+		return nil
+	}
+	hint := queryInfo.GetHints()
+	if hint == "" {
+		rawParams := queryInfo.GetSearchParams()
+		if strings.Contains(rawParams, common.HintsKey) {
+			rawHint := gjson.Get(rawParams, common.HintsKey)
+			if rawHint.Exists() {
+				if rawHint.Type != gjson.String {
+					if set != nil {
+						set.Set(featureusage.FeatureHintsOther)
+					}
+					return merr.WrapErrParameterInvalidMsg("hints: %s not supported", rawHint.Raw)
+				}
+				hint = rawHint.String()
+			}
+		}
+	}
+	collectHintValueFeature(hint, set)
+	if !isSupportedSearchHint(hint) {
+		return merr.WrapErrParameterInvalidMsg("hints: %s not supported", hint)
+	}
+	return nil
+}
+
 // DetermineSearchType classifies the search based on the parsed search info
 // and whether a filter expression is present. The caller supplies hasFilter
 // because the DSL/expression is not available inside parseSearchInfo.
 func (s *SearchInfo) DetermineSearchType(hasFilter bool) internalpb.SearchType {
 	isRangeSearch := gjson.Get(s.planInfo.GetSearchParams(), radiusKey).Exists()
 	hasGroupBy := s.planInfo.GetGroupByFieldId() > 0 || len(s.planInfo.GetGroupByFieldIds()) > 0
-	if isRangeSearch || hasGroupBy || s.isIterator || s.iterativeFilter {
+	if isRangeSearch || hasGroupBy || s.isIterator {
 		return internalpb.SearchType_DEFAULT
 	}
 	if hasFilter {
@@ -686,6 +717,19 @@ func isSearchIterator(params []*commonpb.KeyValuePair) bool {
 	return value == "True" || value == "true"
 }
 
+// effectiveFilterHint matches C++ ProtoParser::ParseSearchInfo: top-level
+// hints takes precedence when non-empty; otherwise params.hints (if string) is used.
+func effectiveFilterHint(hints, searchParamStr string) string {
+	if hints != "" {
+		return hints
+	}
+	res := gjson.Get(searchParamStr, common.HintsKey)
+	if res.Exists() && res.Type == gjson.String {
+		return res.String()
+	}
+	return ""
+}
+
 // parseSearchInfo returns QueryInfo and offset
 func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema, rankParams *rankParams, largeTopKEnabled bool) (*SearchInfo, error) {
 	var topK int64
@@ -785,7 +829,6 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	var jsonType schemapb.DataType
 	var strictCast bool
 	var isRangeSearch bool
-	var isIterativeFilter bool
 	if isAdvanced {
 		groupByFieldId, groupByFieldIds, groupSize, strictGroupSize = rankParams.GetGroupByFieldId(), rankParams.GetGroupByFieldIds(), rankParams.GetGroupSize(), rankParams.GetStrictGroupSize()
 		maxGroupSize = rankParams.GetSubSearchGroupSize()
@@ -812,7 +855,6 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	}
 
 	isRangeSearch = gjson.Get(searchParamStr, radiusKey).Exists()
-	isIterativeFilter = (hints == iterativeFilterKey) || strings.Contains(searchParamStr, iterativeFilterKey)
 	if !isRangeSearch && gjson.Get(searchParamStr, rangeFilterKey).Exists() {
 		return nil, merr.WrapErrParameterInvalid("range_filter", "",
 			"range_filter requires radius to be set; range_filter alone is not a valid range search parameter")
@@ -860,13 +902,12 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 			JsonType:             jsonType,
 			StrictCast:           strictCast,
 		},
-		offset:          offset,
-		isIterator:      isIterator,
-		collectionID:    collectionId,
-		orderByFields:   orderByFields,
-		iterativeFilter: isIterativeFilter,
-		isRangeSearch:   isRangeSearch,
-		requestedLimit:  requestedLimit,
+		offset:         offset,
+		isIterator:     isIterator,
+		collectionID:   collectionId,
+		orderByFields:  orderByFields,
+		isRangeSearch:  isRangeSearch,
+		requestedLimit: requestedLimit,
 	}, nil
 }
 

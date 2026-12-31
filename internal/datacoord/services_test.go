@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
@@ -409,12 +410,12 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 	require.NotNil(s.T(), ref)
 	partition = ref.DataView().GetShards()[0].GetPartitions()[0]
 	require.Equal(s.T(), []int64{10}, partition.GetSegmentIds())
-	require.NotNil(s.T(), meta.SegmentFieldLogicalSizes(flushed.SegmentInfo).GetFields()[101])
-	req.Stats.FieldLogicalSizes.Fields[101].PayloadBytes = 1
+	require.Nil(s.T(), flushed.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+	req.Stats.FieldLogicalSizes.Fields[101].PayloadBytes = 1      //nolint:staticcheck
 	resp, err = s.testServer.SaveBinlogPaths(ctx, req)
 	require.NoError(s.T(), err)
-	require.ErrorIs(s.T(), merr.Error(resp), merr.ErrDataIntegrity)
-	require.Zero(s.T(), s.testServer.meta.GetSegment(ctx, 10).GetStats().GetFieldLogicalSizes().GetFields()[101].GetPayloadBytes())
+	require.True(s.T(), merr.Ok(resp))
+	require.Nil(s.T(), s.testServer.meta.GetSegment(ctx, 10).GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_StorageVersionImmutable() {
@@ -5357,6 +5358,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		seg = m.GetSegment(ctx, 804)
 		require.Equal(t, published, seg.GetManifestPath())
 		require.EqualValues(t, 800, seg.GetStats().GetInsertBinlogSize())
+		require.Equal(t, []string{"parquet"}, seg.GetStats().GetFormats())
 
 		invalid := strings.Replace(result, `"nullCount":0`, `"nullCount":1`, 1)
 		resp, err = newServerForCommit(t, m, nil, []byte(invalid)).CommitBackfillResult(ctx, req)
@@ -5524,6 +5526,305 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "stale segment manifest")
 		require.Equal(t, published, m.GetSegment(ctx, 803).GetManifestPath())
 		require.Empty(t, notifications)
+	})
+
+	t.Run("v3_legacy_delta_backfill_without_write_stats_triggers_format_compaction_and_converges", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageVersionCompactionEnabled, "false")
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageFormatCompactionEnabled, "true")
+		setSegmentChangeTestParam(t, &Params.CommonCfg.UseLoonFFI, "true")
+		setSegmentChangeTestParam(t, &Params.DataNodeCfg.StorageFormat, "vortex")
+
+		base := path.Join(root, "seg806")
+		data := path.Join(base, "_data")
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), &packed.ManifestUpdates{
+			ColumnGroups: []packed.ColumnGroupEntry{{
+				Columns: []string{"101"}, Format: "vortex",
+				Files: []packed.ColumnGroupFileEntry{{Path: path.Join(data, "base.vortex"), EndIndex: 1000}},
+			}},
+		})
+		require.NoError(t, err)
+
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		coll := &meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true},
+		}}}
+		m.AddCollection(coll)
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 806, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 1000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{
+				InsertBinlogCount: 1,
+				InsertBinlogSize:  4096,
+				Formats:           []string{"vortex"},
+			},
+		}}))
+
+		// StatsContractVersion == 0 add-column backfill without WriteStats adds a parquet group.
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"segments":{"806":{"rowCount":1000,"ops":[
+			{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%q,"endIndex":1000}]}
+		]}}}`, path.Join(data, "col105.parquet"))
+		server := newServerForCommit(t, m, nil, []byte(result))
+		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "result.json"})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+
+		persisted, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.NotEqual(t, manifest, persisted[0].GetManifestPath())
+		require.Empty(t, persisted[0].GetBinlogs())
+		require.Equal(t, []string{storage.FormatUnknown, "vortex"}, persisted[0].GetStats().GetFormats())
+
+		// Reload persisted segment into a fresh MetaStore (Binlogs == nil) and run policy Round 1.
+		reloadedStore := metacache.NewMetaStore(nil)
+		reloadedStore.PutCollection(coll)
+		reloadedSegs := meta.NewSegmentsInfo(reloadedStore)
+		reloadedSegs.SetSegment(806, meta.NewSegmentInfo(persisted[0]))
+		require.Empty(t, reloadedSegs.GetSegment(806).GetBinlogs())
+
+		reloadedMeta := &meta.Meta{Segments: reloadedSegs, MetaStore: reloadedStore}
+		mockAlloc := allocator.NewMockAllocator(t)
+		mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(9001), nil).Once()
+		mockHandler := meta.NewNMockHandler(t)
+		mockHandler.EXPECT().GetCollection(mock.Anything, int64(100)).Return(coll, nil)
+		mockVersionMgr := index.NewMockVersionManager(t)
+		upgradePolicy := policy.NewStorageVersionUpgradePolicy(reloadedMeta, mockAlloc, mockHandler, mockVersionMgr)
+
+		views, err := upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Len(t, views, 1)
+		mixView, ok := views[0].(*policy.MixSegmentView)
+		require.True(t, ok)
+		require.Equal(t, int64(806), mixView.GetSegmentsView()[0].ID)
+
+		// Round 2: format compaction replaces 806 with pure-vortex segment 807 whose Binlogs are cleared by metacache.
+		reloadedSegs.DropSegment(806)
+		reloadedSegs.SetSegment(807, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 807, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 1000,
+			ManifestPath: packed.MarshalManifestPath(path.Join(root, "seg807"), 1),
+			Binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{101}, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 4096, EntriesNum: 1000}}},
+				{FieldID: 105, ChildFields: []int64{105}, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 8192, EntriesNum: 1000}}},
+			},
+		}))
+		require.Empty(t, reloadedSegs.GetSegment(807).GetBinlogs())
+		require.Equal(t, []string{"vortex"}, reloadedSegs.GetSegment(807).GetStats().GetFormats())
+
+		views, err = upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Empty(t, views)
+	})
+
+	t.Run("v3_unmeasured_pure_replace_backfill_triggers_format_compaction_and_converges", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageVersionCompactionEnabled, "false")
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageFormatCompactionEnabled, "true")
+		setSegmentChangeTestParam(t, &Params.CommonCfg.UseLoonFFI, "true")
+		setSegmentChangeTestParam(t, &Params.DataNodeCfg.StorageFormat, "vortex")
+
+		base := path.Join(root, "seg810")
+		data := path.Join(base, "_data")
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), &packed.ManifestUpdates{
+			ColumnGroups: []packed.ColumnGroupEntry{
+				{
+					Columns: []string{"101"}, Format: "vortex",
+					Files: []packed.ColumnGroupFileEntry{{Path: path.Join(data, "pk.vortex"), EndIndex: 1000}},
+				},
+				{
+					Columns: []string{"105"}, Format: "vortex",
+					Files: []packed.ColumnGroupFileEntry{{Path: path.Join(data, "old105.vortex"), EndIndex: 1000}},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		coll := &meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true},
+		}}}
+		m.AddCollection(coll)
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 810, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 1000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{
+				InsertBinlogCount: 2,
+				InsertBinlogSize:  8192,
+				Formats:           []string{"vortex"},
+			},
+		}}))
+
+		// Pure column replace without added columns or WriteStats routes through single-segment CommitSegmentManifest.
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"segments":{"810":{"rowCount":1000,"ops":[
+			{"type":"replace","columns":["105"],"format":"parquet","files":[{"path":%q,"endIndex":1000}]}
+		]}}}`, path.Join(data, "new105.parquet"))
+		server := newServerForCommit(t, m, nil, []byte(result))
+		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "result.json"})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+
+		// Reload through real meta.NewMeta + MetaStore.LoadFromCatalog (Binlogs == nil).
+		recovered, err := meta.NewMeta(ctx, m.Catalog, nil, meta.NewMetaStoreWithCollections(m.Catalog, 100), nil, meta.NoDomainMetas)
+		require.NoError(t, err)
+		t.Cleanup(recovered.CloseManifestCommitExecutor)
+		recovered.AddCollection(coll)
+		reloaded := recovered.GetSegment(ctx, 810)
+		require.NotNil(t, reloaded)
+		require.NotEqual(t, manifest, reloaded.GetManifestPath())
+		require.Empty(t, reloaded.GetBinlogs())
+		require.Equal(t, []string{storage.FormatUnknown, "vortex"}, reloaded.GetStats().GetFormats())
+
+		mockAlloc := allocator.NewMockAllocator(t)
+		mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(9003), nil).Once()
+		mockHandler := meta.NewNMockHandler(t)
+		mockHandler.EXPECT().GetCollection(mock.Anything, int64(100)).Return(coll, nil)
+		mockVersionMgr := index.NewMockVersionManager(t)
+		upgradePolicy := policy.NewStorageVersionUpgradePolicy(recovered, mockAlloc, mockHandler, mockVersionMgr)
+
+		// Round 1: policy selects 810 for format compaction.
+		views, err := upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Len(t, views, 1)
+		mixView, ok := views[0].(*policy.MixSegmentView)
+		require.True(t, ok)
+		require.Equal(t, int64(810), mixView.GetSegmentsView()[0].ID)
+
+		// Round 2: real CompleteCompactionMutation publishes pure-vortex output 811 through MetaStore.
+		_, err = recovered.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
+			PlanID:        9003,
+			Type:          datapb.CompactionType_MixCompaction,
+			CollectionID:  100,
+			PartitionID:   10,
+			Channel:       "ch-1",
+			InputSegments: []int64{810},
+			Schema:        coll.Schema,
+		}, &datapb.CompactionPlanResult{
+			PlanID: 9003,
+			Type:   datapb.CompactionType_MixCompaction,
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID:      811,
+				NumOfRows:      1000,
+				StorageVersion: storage.StorageV3,
+				Manifest:       packed.MarshalManifestPath(path.Join(root, "seg811"), 1),
+				InsertLogs: []*datapb.FieldBinlog{
+					{FieldID: 0, ChildFields: []int64{101}, Format: "vortex", Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 4096, EntriesNum: 1000}}},
+					{FieldID: 105, ChildFields: []int64{105}, Format: "vortex", Binlogs: []*datapb.Binlog{{LogID: 2, MemorySize: 8192, EntriesNum: 1000}}},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Empty(t, recovered.GetSegment(ctx, 811).GetBinlogs())
+		require.Equal(t, []string{"vortex"}, recovered.GetSegment(ctx, 811).GetStats().GetFormats())
+
+		views, err = upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Empty(t, views)
+	})
+
+	t.Run("v3_prebuilt_manifest_backfill_triggers_format_compaction_and_converges", func(t *testing.T) {
+		ctx := t.Context()
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageVersionCompactionEnabled, "false")
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageFormatCompactionEnabled, "true")
+		setSegmentChangeTestParam(t, &Params.CommonCfg.UseLoonFFI, "true")
+		setSegmentChangeTestParam(t, &Params.DataNodeCfg.StorageFormat, "vortex")
+
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		coll := &meta.CollectionInfo{ID: 100, Schema: meta.NewTestSchema()}
+		m.AddCollection(coll)
+		origManifest := packed.MarshalManifestPath("/seg/808", 1)
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 808, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 1000, ManifestPath: origManifest,
+			Stats: &datapb.Statistics{
+				InsertBinlogCount: 1,
+				InsertBinlogSize:  4096,
+				Formats:           []string{"vortex"},
+			},
+		}}))
+
+		// Legacy prebuilt-manifest replacement (without sourceVersion or added ops) switches 808 to revision 2.
+		result := `{
+			"success": true,
+			"collectionId": 100,
+			"segments": {
+				"808": {"version": 2, "rowCount": 1000, "outputPath": "x", "manifestPaths": []}
+			}
+		}`
+		server := newServerForCommit(t, m, nil, []byte(result))
+		resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "result.json"})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+
+		// Reload through real meta.NewMeta + MetaStore.LoadFromCatalog (Binlogs == nil).
+		recovered, err := meta.NewMeta(ctx, m.Catalog, nil, meta.NewMetaStoreWithCollections(m.Catalog, 100), nil, meta.NoDomainMetas)
+		require.NoError(t, err)
+		t.Cleanup(recovered.CloseManifestCommitExecutor)
+		recovered.AddCollection(coll)
+		reloaded := recovered.GetSegment(ctx, 808)
+		require.NotNil(t, reloaded)
+		require.Equal(t, packed.MarshalManifestPath("/seg/808", 2), reloaded.GetManifestPath())
+		require.Empty(t, reloaded.GetBinlogs())
+		require.Equal(t, []string{storage.FormatUnknown, "vortex"}, reloaded.GetStats().GetFormats())
+
+		mockAlloc := allocator.NewMockAllocator(t)
+		mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(9002), nil).Once()
+		mockHandler := meta.NewNMockHandler(t)
+		mockHandler.EXPECT().GetCollection(mock.Anything, int64(100)).Return(coll, nil)
+		mockVersionMgr := index.NewMockVersionManager(t)
+		upgradePolicy := policy.NewStorageVersionUpgradePolicy(recovered, mockAlloc, mockHandler, mockVersionMgr)
+
+		views, err := upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Len(t, views, 1)
+		mixView, ok := views[0].(*policy.MixSegmentView)
+		require.True(t, ok)
+		require.Equal(t, int64(808), mixView.GetSegmentsView()[0].ID)
+
+		// Round 2: real CompleteCompactionMutation replaces 808 with pure-vortex segment 809.
+		_, err = recovered.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
+			PlanID:        9002,
+			Type:          datapb.CompactionType_MixCompaction,
+			CollectionID:  100,
+			PartitionID:   10,
+			Channel:       "ch-1",
+			InputSegments: []int64{808},
+			Schema:        coll.Schema,
+		}, &datapb.CompactionPlanResult{
+			PlanID: 9002,
+			Type:   datapb.CompactionType_MixCompaction,
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID:      809,
+				NumOfRows:      1000,
+				StorageVersion: storage.StorageV3,
+				Manifest:       packed.MarshalManifestPath("/seg/809", 1),
+				InsertLogs: []*datapb.FieldBinlog{
+					{FieldID: 0, ChildFields: []int64{100}, Format: "vortex", Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 4096, EntriesNum: 1000}}},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Empty(t, recovered.GetSegment(ctx, 809).GetBinlogs())
+		require.Equal(t, []string{"vortex"}, recovered.GetSegment(ctx, 809).GetStats().GetFormats())
+
+		views, err = upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Empty(t, views)
 	})
 
 	// V3 entry pointing at a V3 segment that has never had a manifest written
@@ -5865,9 +6166,7 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// The manifest dropped the column's index entries and re-registered
 		// the field with the new files.
 		updated := m.GetSegment(ctx, 810)
-		fields := meta.SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()
-		require.NotContains(t, fields, int64(100))
-		require.NotNil(t, fields[101])
+		require.Nil(t, updated.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 		manifestPath := updated.GetManifestPath()
 		indexes, err := packed.GetManifestIndexInfos(manifestPath, cfg)
 		require.NoError(t, err)
@@ -7335,6 +7634,131 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 		assert.NoError(t, err)
 		// ambiguous item is skipped, only the valid V3 item becomes an operator
 		assert.Equal(t, 1, capturedOps)
+	})
+
+	t.Run("real_callback_marks_formats_unknown_and_converges_after_compaction", func(t *testing.T) {
+		ctx := t.Context()
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageVersionCompactionEnabled, "false")
+		setSegmentChangeTestParam(t, &Params.DataCoordCfg.StorageFormatCompactionEnabled, "true")
+		setSegmentChangeTestParam(t, &Params.CommonCfg.UseLoonFFI, "true")
+		setSegmentChangeTestParam(t, &Params.DataNodeCfg.StorageFormat, "vortex")
+
+		registry.ResetRegistration()
+		meta.DrainBuildIndexChForTest()
+		defer meta.DrainBuildIndexChForTest()
+
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		coll := &meta.CollectionInfo{ID: 100, Schema: meta.NewTestSchema()}
+		m.AddCollection(coll)
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 901, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 1000,
+			ManifestPath: packed.MarshalManifestPath("/seg/901", 1),
+			Stats:        &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4096, Formats: []string{"vortex"}},
+		}}))
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 902, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			Level: datapb.SegmentLevel_L1, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 1000,
+			ManifestPath: packed.MarshalManifestPath("/seg/902", 5),
+			Stats:        &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4096, Formats: []string{"vortex"}},
+		}}))
+
+		server := &Server{ctx: ctx, meta: m}
+		server.stateCode.Store(commonpb.StateCode_Healthy)
+		RegisterDDLCallbacks(server)
+
+		sendAck := func(items ...*messagespb.BatchUpdateManifestItem) error {
+			msg := message.NewBatchUpdateManifestMessageBuilderV2().
+				WithHeader(&message.BatchUpdateManifestMessageHeader{CollectionId: 100}).
+				WithBody(&message.BatchUpdateManifestMessageBody{Items: items}).
+				WithBroadcast([]string{"control_channel"}).
+				MustBuildBroadcast()
+			return registry.CallMessageAckCallback(ctx, msg, map[string]*message.AppendResult{
+				"control_channel": {
+					MessageID:              rmq.NewRmqID(1),
+					LastConfirmedMessageID: rmq.NewRmqID(1),
+					TimeTick:               1,
+				},
+			})
+		}
+
+		// Equal and older manifest versions are strict no-ops and leave Formats untouched.
+		require.NoError(t, sendAck(
+			&messagespb.BatchUpdateManifestItem{SegmentId: 902, ManifestVersion: 5},
+			&messagespb.BatchUpdateManifestItem{SegmentId: 902, ManifestVersion: 3},
+		))
+		require.Equal(t, packed.MarshalManifestPath("/seg/902", 5), m.GetSegment(ctx, 902).GetManifestPath())
+		require.Equal(t, []string{"vortex"}, m.GetSegment(ctx, 902).GetStats().GetFormats())
+
+		// Failed catalog commit must not corrupt cached Formats or ManifestPath, and retry must succeed.
+		failPatch := mockey.Mock((*datacoordkv.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+		err = sendAck(&messagespb.BatchUpdateManifestItem{SegmentId: 901, ManifestVersion: 2})
+		failPatch.UnPatch()
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Equal(t, packed.MarshalManifestPath("/seg/901", 1), m.GetSegment(ctx, 901).GetManifestPath())
+		require.Equal(t, []string{"vortex"}, m.GetSegment(ctx, 901).GetStats().GetFormats())
+
+		// Retry forward advance succeeds and persists FormatUnknown atomically with version 2.
+		require.NoError(t, sendAck(&messagespb.BatchUpdateManifestItem{SegmentId: 901, ManifestVersion: 2}))
+		require.Equal(t, packed.MarshalManifestPath("/seg/901", 2), m.GetSegment(ctx, 901).GetManifestPath())
+		require.Equal(t, []string{storage.FormatUnknown, "vortex"}, m.GetSegment(ctx, 901).GetStats().GetFormats())
+
+		// Reload through real meta.NewMeta + MetaStore.LoadFromCatalog (Binlogs == nil).
+		recovered, err := meta.NewMeta(ctx, m.Catalog, nil, meta.NewMetaStoreWithCollections(m.Catalog, 100), nil, meta.NoDomainMetas)
+		require.NoError(t, err)
+		t.Cleanup(recovered.CloseManifestCommitExecutor)
+		recovered.AddCollection(coll)
+		require.Empty(t, recovered.GetSegment(ctx, 901).GetBinlogs())
+		require.Equal(t, []string{storage.FormatUnknown, "vortex"}, recovered.GetSegment(ctx, 901).GetStats().GetFormats())
+		require.Equal(t, []string{"vortex"}, recovered.GetSegment(ctx, 902).GetStats().GetFormats())
+
+		mockAlloc := allocator.NewMockAllocator(t)
+		mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(9004), nil).Once()
+		mockHandler := meta.NewNMockHandler(t)
+		mockHandler.EXPECT().GetCollection(mock.Anything, int64(100)).Return(coll, nil)
+		mockVersionMgr := index.NewMockVersionManager(t)
+		upgradePolicy := policy.NewStorageVersionUpgradePolicy(recovered, mockAlloc, mockHandler, mockVersionMgr)
+
+		// Round 1: policy selects 901 (and skips untouched 902).
+		views, err := upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Len(t, views, 1)
+		mixView, ok := views[0].(*policy.MixSegmentView)
+		require.True(t, ok)
+		require.Equal(t, int64(901), mixView.GetSegmentsView()[0].ID)
+
+		// Round 2: real CompleteCompactionMutation replaces 901 with pure-vortex segment 903.
+		_, err = recovered.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
+			PlanID:        9004,
+			Type:          datapb.CompactionType_MixCompaction,
+			CollectionID:  100,
+			PartitionID:   10,
+			Channel:       "ch-1",
+			InputSegments: []int64{901},
+			Schema:        coll.Schema,
+		}, &datapb.CompactionPlanResult{
+			PlanID: 9004,
+			Type:   datapb.CompactionType_MixCompaction,
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID:      903,
+				NumOfRows:      1000,
+				StorageVersion: storage.StorageV3,
+				Manifest:       packed.MarshalManifestPath("/seg/903", 1),
+				InsertLogs: []*datapb.FieldBinlog{
+					{FieldID: 0, ChildFields: []int64{100}, Format: "vortex", Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 4096, EntriesNum: 1000}}},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		require.Empty(t, recovered.GetSegment(ctx, 903).GetBinlogs())
+		require.Equal(t, []string{"vortex"}, recovered.GetSegment(ctx, 903).GetStats().GetFormats())
+
+		views, err = upgradePolicy.TriggerOneCollection(ctx, 100, 10)
+		require.NoError(t, err)
+		require.Empty(t, views)
 	})
 
 	t.Run("items_outside_message_collection_are_skipped", func(t *testing.T) {

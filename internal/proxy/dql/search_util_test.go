@@ -724,3 +724,13 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		assert.False(t, typeutil.CompareSearchResultTieKey(a, 1, b, 1)) // (10,0) > (5,3)
 	})
 }
+
+func TestEffectiveFilterHint(t *testing.T) {
+	assert.Equal(t, inFilterHintKey, effectiveFilterHint(inFilterHintKey, ""))
+	assert.Equal(t, inFilterHintKey, effectiveFilterHint(inFilterHintKey, `{"hints": "disable"}`))
+	assert.Equal(t, "disable", effectiveFilterHint("disable", `{"hints": "in_filter"}`))
+	assert.Equal(t, inFilterHintKey, effectiveFilterHint("", `{"hints": "in_filter"}`))
+	assert.Equal(t, "", effectiveFilterHint("", `{"hints": ["in_filter"]}`))
+	assert.Equal(t, "", effectiveFilterHint("", `{"tag": "in_filter"}`))
+	assert.Equal(t, "", effectiveFilterHint("", ""))
+}

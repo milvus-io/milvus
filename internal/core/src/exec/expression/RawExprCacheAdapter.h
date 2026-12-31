@@ -54,6 +54,11 @@ class RawExprCacheAdapter final : public Expr {
     void
     SetExecuteAllAtOnce() override;
 
+    // The adapter reads the mask only to give up capturing a masked
+    // evaluation, so the wrapped expression decides.
+    bool
+    ConsumesBitmapInput() const override;
+
     bool
     IsSource() const override;
 
@@ -81,6 +86,12 @@ class RawExprCacheAdapter final : public Expr {
 
     double
     PrefetchWaitMicros() const override;
+
+    bool
+    UsesHintedIndex() const override;
+
+    void
+    CollectIndexAccesses(std::vector<IndexAccess>& out) const override;
 
     const std::shared_ptr<SegmentExpr>&
     wrapped_expr() const {

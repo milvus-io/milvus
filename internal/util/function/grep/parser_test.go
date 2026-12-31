@@ -44,6 +44,16 @@ func TestParse(t *testing.T) {
 		{`-e -n --regexp --line-number`, Spec{patterns: []string{"-n", "--line-number"}}},
 		{`-e -C -e--help --regexp=-P`, Spec{patterns: []string{"-C", "--help", "-P"}}},
 		{`-e "" --regexp='' -e a -e a --`, Spec{patterns: []string{"", "", "a", "a"}}},
+		{`-Foe foo`, Spec{patterns: []string{"foo"}, patternKind: PatternLiteral, onlyMatching: true}},
+		{`-io -e foo`, Spec{patterns: []string{"foo"}, caseMode: CaseInsensitive, onlyMatching: true}},
+		{`-Fo -o --only-matching -e foo`, Spec{patterns: []string{"foo"}, patternKind: PatternLiteral, onlyMatching: true}},
+		{`-co -e a`, Spec{patterns: []string{"a"}, resultMode: ResultCount, onlyMatching: true}},
+		{`-oc -e a`, Spec{patterns: []string{"a"}, resultMode: ResultCount, onlyMatching: true}},
+		{`-l -co -e a`, Spec{patterns: []string{"a"}, resultMode: ResultExists, onlyMatching: true}},
+		{`-oM128 -e a`, Spec{patterns: []string{"a"}, onlyMatching: true, maxColumns: 128}},
+		{`-onM128 -e a --line-number`, Spec{patterns: []string{"a"}, onlyMatching: true, maxColumns: 128}},
+		{`-M1 --max-columns=0 -e a`, Spec{patterns: []string{"a"}}},
+		{`-M1 --max-columns=+18446744073709551615 -e a`, Spec{patterns: []string{"a"}, maxColumns: ^uint64(0)}},
 		{`-FF -ww -e a`, Spec{patterns: []string{"a"}, patternKind: PatternLiteral, boundary: BoundaryWord}},
 		{`-xx -e a`, Spec{patterns: []string{"a"}, boundary: BoundaryLine}},
 		{`-e=foo`, Spec{patterns: []string{"foo"}}},
@@ -66,6 +76,8 @@ func TestParse(t *testing.T) {
 
 func TestParseShortEqualsValues(t *testing.T) {
 	for _, tc := range []struct{ attached, canonical string }{
+		{`-om1 -e=a`, `--only-matching -m 1 -e a`},
+		{`-M=+256 -e=a`, `--max-columns 256 -e a`},
 		{`-m=1 -e=a`, `-m 1 -e a`},
 		{`-m=+0 -e=a`, `-m +0 -e a`},
 		{`-im=+2 -e=a`, `-i -m +2 -e a`},
@@ -88,7 +100,7 @@ func TestParseShortEqualsValues(t *testing.T) {
 			}
 		})
 	}
-	for _, flag := range []string{"-m", "-A", "-B", "-C"} {
+	for _, flag := range []string{"-m", "-M", "-A", "-B", "-C"} {
 		for _, suffix := range []string{"=", "= 1", "==1", " =1", "=+", "=-1", "=1.5", "=18446744073709551616"} {
 			spec, err := Parse(flag+suffix+" -e a", 65536)
 			if spec != nil || !errors.Is(err, merr.ErrParameterInvalid) {
@@ -130,6 +142,8 @@ func TestParseBoundaryLastOptionWins(t *testing.T) {
 
 func TestParseRejectsUnsupportedAndMalformedArguments(t *testing.T) {
 	for _, input := range []string{
+		`--only-matching= -e a`, `--only-matching=true -e a`, `--count-matches -e a`, `--max-columns-preview -e a`,
+		`-m0 --max-columns= -e a`, `-c -M-1 -e a`, `-l -M18446744073709551616 -e a`, `-M++1 -M0 -e a -m0`,
 		`-U -e a`, `-P -e a`, `-S -s -e a`,
 		`--no-fixed-strings -F -e a`, `--passthrough -e a`, `--regexp-file=file`,
 		`-h -e a`, `--help -e a`, `-V -e a`, `--version -e a`, `--unknown -e a`,
@@ -149,7 +163,10 @@ func TestParseRejectsUnsupportedAndMalformedArguments(t *testing.T) {
 			}
 		})
 	}
-	for _, input := range []string{"", " \t\n", "--", "-i", "-n", "--line-number", "-e", "--regexp", "-Fie"} {
+	for _, input := range []string{
+		"", " \t\n", "--", "-i", "-n", "--line-number", "-e", "--regexp", "-Fie",
+		"-e a -M", "-e a -m0 --max-columns", "-c -e a -oM",
+	} {
 		spec, err := Parse(input, 65536)
 		if spec != nil || !errors.Is(err, merr.ErrParameterMissing) {
 			t.Fatalf("%q: got %#v, %v", input, spec, err)
@@ -243,6 +260,15 @@ func TestParseMaxCountLeadingPlus(t *testing.T) {
 				t.Fatalf("max-count=%d, present=%v; want %d", value, present, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseMaxColumns(t *testing.T) {
+	for _, flag := range []string{"-M256", "-M=256", "-M 256", "--max-columns 256", "--max-columns=256", "-M +256", "-M1 -M256"} {
+		spec, err := Parse(flag+" -e hit", 65536)
+		if err != nil || spec.MaxColumns() != 256 {
+			t.Fatalf("%s: %#v, %v", flag, spec, err)
+		}
 	}
 }
 

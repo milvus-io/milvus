@@ -7,6 +7,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -93,6 +95,57 @@ func TestLoadSealedSegmentStatsUsesLegacyBinlogsForStorageV2(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), loaded[102].NumRow())
+}
+
+func TestRecoverGrowingBM25FromStorageV2LogIDs(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldRoot := params.LocalStorageCfg.Path.SwapTempValue(root)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldRoot)
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	writeStats := func(path string, frequency float32) {
+		stats := storage.NewBM25Stats()
+		stats.Append(map[uint32]float32{7: frequency})
+		data, err := stats.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, path, data))
+	}
+	writeStats(metautil.BuildBm25LogPath(root, 5, 10, 20, 102, 123), 2)
+	legacyPath := root + "/legacy-stats"
+	writeStats(legacyPath, 4)
+
+	flush := func(log *datapb.Binlog) *streamingpb.L1SegmentBinLogs {
+		return &streamingpb.L1SegmentBinLogs{
+			Bm25Binlog: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{log}}},
+		}
+	}
+	persisted := &streamingpb.L1SegmentPersistedStorage{
+		Binlogs: []*streamingpb.L1SegmentBinLogs{
+			flush(&datapb.Binlog{LogID: 123}),
+			flush(&datapb.Binlog{LogPath: legacyPath}),
+		},
+	}
+	original := proto.CloneOf(persisted)
+	runtime := &oracleRuntime{
+		collectionID: 5,
+		fieldIDs:     []int64{102},
+		schema: &schemapb.CollectionSchema{Functions: []*schemapb.FunctionSchema{{
+			Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102},
+		}}},
+		provider:     NewProvider(nil, WithChunkManager(cm)),
+		growingStore: newGrowingStatsStore(nil, nil),
+	}
+	require.NoError(t, runtime.collectPersistedGrowingStats(ctx, walview.VisibleSegment{
+		SegmentID: 20, PartitionID: 10, Data: walview.SegmentSnapshotData{PersistedStorage: persisted},
+	}))
+	require.True(t, proto.Equal(original, persisted))
+	stats := runtime.growingStore.segments[20].stats[102]
+	require.Equal(t, int64(2), stats.NumRow())
+	require.Equal(t, float64(3), stats.GetAvgdl())
 }
 
 // A retained old QueryView reloads a segment as growing even after StorageV3

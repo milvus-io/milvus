@@ -45,18 +45,32 @@ When `InterceptorBuildParam.PKIndexLookup` is non-nil, the shard builder
 installs `InterceptorBuildParam.PKIndexGuard` to resolve per-vchannel
 `dedup.Decider` instances on the write path.
 
-- Transactional `Insert`/`Upsert` and legacy `Insert V1` are rejected as
-  unrecoverable on pkindex-enabled vchannels; intra-batch duplicate primary keys
-  are rejected with `InvalidArgument`.
+- Transactional `Insert`/`Upsert`/`Delete`, legacy `Insert V1`,
+  `SerializedExprPlan` `Delete`, and `Upsert V2` messages carrying delete
+  effects outside `rows.PrimaryKeys` (or with unrecognized scopes) are rejected
+  as unrecoverable on pkindex-enabled vchannels. Intra-batch duplicate primary
+  keys are rejected with `PrimaryKeyDuplicate` on `Insert V2` and
+  `InvalidArgument` on `Upsert V2`.
+- `Insert V2` runs with `RejectOnConflict=true`: any existing primary key
+  rejects the vchannel batch atomically in `PKIndexGuard.Acquire` with
+  `PrimaryKeyDuplicate` before `RowLock`, `TimeTick`, `shard`, or physical WAL
+  append runs; collision-free `Insert V2` passes through zero-copy.
 - In `handleInsertOrUpsert`, after sizing and before `AssignSegments`,
-  `buildUpsertWithCompanionDeletes` attaches companion delete PKs decided during
-  `PKIndexGuard.Acquire` by calling `message.WithUpsertDeleteEffects` without
-  mutating the original `msg`: `Insert V2` becomes a new `Upsert V2` while
-  keeping field-1 `InsertRows` bytes untouched, and `Upsert V2` appends only
-  keys not already covered by an existing `AllPartitions` delete effect
-  (preserving partition-scoped delete effects and `PartialUpdateCas`).
-  `WithUpsertDeleteEffects` also returns the normalized delete-effect byte size
-  directly, avoiding redundant projection scans.
+  `buildUpsertWithCompanionDeletes` rewrites `Upsert V2` delete effects via
+  `message.WithUpsertDeleteEffects` without mutating the original `msg`:
+  existing delete effects are replaced with ONLY a single `AllPartitions`
+  delete effect for `companionDeletePKs` (or empty `DeleteEffects` with
+  `DeleteRows = 0` when none exist), pruning redundant deletes for absent PKs
+  and partition-scoped duplicates while keeping field-1 `InsertRows` and
+  field-3 `PartialUpdateCas` untouched (passing through zero-copy when existing
+  effects already match). `WithUpsertDeleteEffects` also returns the normalized
+  delete-effect byte size directly, avoiding redundant projection scans.
+- In `handleDeleteMessage`, `filterDeleteMessage` applies the `KindDelete`
+  decision from `PKIndexGuard.Acquire` for both single-partition and
+  `AllPartitions` autocommit deletes: 0-match deletes return `IgnoreOperation`
+  without writing to the WAL, full-match deletes without intra-batch duplicates
+  pass through zero-copy, and partial-match or deduplicated deletes derive a
+  filtered immutable message via `message.WithFilteredDeleteBody`.
 - Because the original `msg` is never mutated, any error or `ErrRedo` simply
   discards the derived message. On dispatch, `shard` records the derived
   message via `utility.SetAppendResultMessage(ctx, outMsg)` so `timetick`

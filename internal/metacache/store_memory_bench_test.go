@@ -20,9 +20,12 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -30,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -41,7 +45,18 @@ type segMemCase struct {
 	fromCatalog bool
 	nullable    int  // nullable fields, on top of 20 not-nullable ones
 	binlogs     bool // storage V2 with per-field binlogs instead of a manifest
-	msgGroup    string
+	// v3RuntimeResiduals populates runtime V3 Binlogs/Statslogs/Bm25Statslogs
+	// and TextStatsLogs/JsonKeyStats Files slices as shipped before pruning.
+	v3RuntimeResiduals bool
+	// uncommittedV3 keeps ManifestPath at ManifestEarliest (ver=0) so V3
+	// residual pruning is skipped, serving as an apples-to-apples unpruned
+	// baseline with identical channel interning, NullCounts pruning, and map
+	// overhead.
+	uncommittedV3 bool
+	// v3StatsScalarsOnly populates TextStatsLogs and JsonKeyStats entries with
+	// Files already cleared (matching post-restart catalog recovery).
+	v3StatsScalarsOnly bool
+	msgGroup           string
 }
 
 var segMemCases = []segMemCase{
@@ -50,6 +65,7 @@ var segMemCases = []segMemCase{
 	{name: "catalog/v3/2-nullable/legacy-msggroup", fromCatalog: true, nullable: 2, msgGroup: "by-dev-dataNode-12-by-dev-rootcoord-dml_%d"},
 	{name: "catalog/v2-binlogs/2-nullable", fromCatalog: true, nullable: 2, binlogs: true},
 	{name: "load-segments/v3/2-nullable", nullable: 2},
+	{name: "load-segments/v3/runtime-residuals", nullable: 2, v3RuntimeResiduals: true},
 }
 
 const (
@@ -156,6 +172,52 @@ func segMemTemplates(c segMemCase, schema *schemapb.CollectionSchema) [][]byte {
 			seg.Statslogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 1_000_000, LogSize: 2 << 20, MemorySize: 2 << 20, LogID: 454000000000200000}}}}
 		} else {
 			seg.StorageVersion = 3
+			if c.v3RuntimeResiduals {
+				seg.Binlogs = []*datapb.FieldBinlog{
+					{
+						FieldID:     0,
+						ChildFields: []int64{0, 1, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115},
+						Format:      "parquet",
+						Binlogs: []*datapb.Binlog{
+							{EntriesNum: 500_000, TimestampFrom: 454000000000000000, TimestampTo: 454000000050000000, LogSize: 32 << 20, MemorySize: 48 << 20, LogID: 454000000000100001},
+							{EntriesNum: 500_000, TimestampFrom: 454000000050000001, TimestampTo: 454000000100000000, LogSize: 32 << 20, MemorySize: 48 << 20, LogID: 454000000000100002},
+						},
+					},
+					{
+						FieldID:     116,
+						ChildFields: []int64{116},
+						Format:      "parquet",
+						Binlogs: []*datapb.Binlog{
+							{EntriesNum: 500_000, TimestampFrom: 454000000000000000, TimestampTo: 454000000050000000, LogSize: 80 << 20, MemorySize: 100 << 20, LogID: 454000000000100003},
+							{EntriesNum: 500_000, TimestampFrom: 454000000050000001, TimestampTo: 454000000100000000, LogSize: 80 << 20, MemorySize: 100 << 20, LogID: 454000000000100004},
+						},
+					},
+					{
+						FieldID:     117,
+						ChildFields: []int64{117},
+						Format:      "parquet",
+						Binlogs: []*datapb.Binlog{
+							{EntriesNum: 500_000, TimestampFrom: 454000000000000000, TimestampTo: 454000000050000000, LogSize: 80 << 20, MemorySize: 100 << 20, LogID: 454000000000100005},
+							{EntriesNum: 500_000, TimestampFrom: 454000000050000001, TimestampTo: 454000000100000000, LogSize: 80 << 20, MemorySize: 100 << 20, LogID: 454000000000100006},
+						},
+					},
+				}
+				seg.Statslogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 1_000_000, LogSize: 2 << 20, MemorySize: 2 << 20, LogID: 454000000000200000}}}}
+				seg.Bm25Statslogs = []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{EntriesNum: 1_000_000, LogSize: 1 << 20, MemorySize: 1 << 20, LogID: 454000000000300000}}}}
+				seg.TextStatsLogs = map[int64]*datapb.TextIndexStats{
+					102: {FieldID: 102, Version: 1, BuildID: 454000000000400001, LogSize: 4 << 20, MemorySize: 6 << 20},
+				}
+				seg.JsonKeyStats = map[int64]*datapb.JsonKeyStats{
+					106: {FieldID: 106, Version: 1, BuildID: 454000000000500001, LogSize: 3 << 20, MemorySize: 5 << 20, JsonKeyStatsDataFormat: 3},
+				}
+			} else if c.v3StatsScalarsOnly {
+				seg.TextStatsLogs = map[int64]*datapb.TextIndexStats{
+					102: {FieldID: 102, Version: 1, BuildID: 454000000000400001, LogSize: 4 << 20, MemorySize: 6 << 20},
+				}
+				seg.JsonKeyStats = map[int64]*datapb.JsonKeyStats{
+					106: {FieldID: 106, Version: 1, BuildID: 454000000000500001, LogSize: 3 << 20, MemorySize: 5 << 20, JsonKeyStatsDataFormat: 3},
+				}
+			}
 		}
 		data, err := proto.Marshal(seg)
 		if err != nil {
@@ -177,7 +239,24 @@ func decodeSegMemSegments(c segMemCase, templates [][]byte, n int) []*datapb.Seg
 		}
 		seg.ID = 454000001000000000 + int64(i)
 		if !c.binlogs {
-			seg.ManifestPath = fmt.Sprintf(`{"ver":7,"base_path":"files/insert_log/%d/%d/%d"}`, segMemCollectionID, segMemPartitionID, seg.ID)
+			ver := int64(7)
+			if c.uncommittedV3 {
+				ver = storagev2.ManifestEarliest
+			}
+			base := fmt.Sprintf("files/insert_log/%d/%d/%d", segMemCollectionID, segMemPartitionID, seg.ID)
+			seg.ManifestPath = fmt.Sprintf(`{"ver":%d,"base_path":"%s"}`, ver, base)
+			if c.v3RuntimeResiduals {
+				seg.TextStatsLogs[102].Files = []string{
+					base + "/_stats/text_index.102/meta.json",
+					base + "/_stats/text_index.102/inverted_index_0",
+					base + "/_stats/text_index.102/inverted_index_1",
+				}
+				seg.JsonKeyStats[106].Files = []string{
+					base + "/_stats/json_stats.106/meta.json",
+					base + "/_stats/json_stats.106/shared_key_index/0",
+					base + "/_stats/json_stats.106/shredding_data/0",
+				}
+			}
 		}
 		segments[i] = seg
 	}
@@ -261,6 +340,91 @@ func benchmarkSegmentMemory(b *testing.B, c segMemCase) {
 	b.StopTimer()
 	b.ReportMetric(retained/float64(b.N), "retained-B/seg")
 	b.ReportMetric(loadNs/float64(b.N)/segMemSegments, "load-ns/seg")
+}
+
+// BenchmarkStoreMemoryV3Residuals compares retained heap and load cost for V3
+// segments carrying runtime Binlogs, Statslogs, Bm25Statslogs, and
+// TextStatsLogs/JsonKeyStats Files (unpruned baseline vs pruned V3), and
+// verifies zero manifest JSON decodes when loading already-normalized V3
+// segments from catalog.
+func BenchmarkStoreMemoryV3Residuals(b *testing.B) {
+	cases := []segMemCase{
+		{name: "unpruned-baseline", nullable: 2, v3RuntimeResiduals: true, uncommittedV3: true},
+		{name: "pruned-v3", nullable: 2, v3RuntimeResiduals: true},
+		{name: "already-normalized-v3-catalog", fromCatalog: true, nullable: 2, v3StatsScalarsOnly: true},
+	}
+	for _, c := range cases {
+		b.Run(c.name, func(b *testing.B) {
+			if c.v3StatsScalarsOnly {
+				var decodeCalls atomic.Int64
+				patch := mockey.Mock(storagev2.CommittedManifestBasePath).To(func(desc string) (string, bool) {
+					decodeCalls.Add(1)
+					return "files/insert_log/1/2/3", true
+				}).Build()
+				defer patch.UnPatch()
+				benchmarkSegmentMemory(b, c)
+				if got := decodeCalls.Load(); got != 0 {
+					b.Fatalf("expected 0 manifest JSON decodes on already-normalized V3 segments, got %d", got)
+				}
+				return
+			}
+			benchmarkSegmentMemory(b, c)
+		})
+	}
+}
+
+func TestStoreMemoryV3ResidualsPrunedAndZeroManifestDecode(t *testing.T) {
+	paramtable.Init()
+	schema := segMemSchema(2)
+	channels := make([]string, segMemChannels)
+	for i := range channels {
+		channels[i] = segMemChannel(i)
+	}
+
+	// Verify runtime residuals are pruned on committed V3 segments.
+	prunedCase := segMemCase{nullable: 2, v3RuntimeResiduals: true}
+	templates := segMemTemplates(prunedCase, schema)
+	s := NewMetaStore(nil)
+	collectionsOf(s).Put(&CollectionInfo{
+		ID:            segMemCollectionID,
+		Schema:        schema,
+		Partitions:    []int64{segMemPartitionID},
+		VChannelNames: channels,
+	})
+	s.LoadSegments(decodeSegMemSegments(prunedCase, templates, 16))
+	for _, seg := range s.GetAllSegments() {
+		require.Empty(t, seg.GetBinlogs())
+		require.Empty(t, seg.GetStatslogs())
+		require.Empty(t, seg.GetBm25Statslogs())
+		require.Empty(t, seg.GetTextStatsLogs()[102].GetFiles())
+		require.EqualValues(t, 454000000000400001, seg.GetTextStatsLogs()[102].GetBuildID())
+		require.Empty(t, seg.GetJsonKeyStats()[106].GetFiles())
+		require.EqualValues(t, 454000000000500001, seg.GetJsonKeyStats()[106].GetBuildID())
+	}
+
+	// Verify 0 manifest JSON decodes on already-normalized V3 catalog recovery.
+	recoveredCase := segMemCase{fromCatalog: true, nullable: 2, v3StatsScalarsOnly: true}
+	recoveredTemplates := segMemTemplates(recoveredCase, schema)
+	catalog := &segMemCatalog{list: func() []*datapb.SegmentInfo {
+		return decodeSegMemSegments(recoveredCase, recoveredTemplates, 64)
+	}}
+	var decodeCalls atomic.Int64
+	patch := mockey.Mock(storagev2.CommittedManifestBasePath).To(func(desc string) (string, bool) {
+		decodeCalls.Add(1)
+		return "files/insert_log/1/2/3", true
+	}).Build()
+	defer patch.UnPatch()
+
+	s2 := NewMetaStore(catalog)
+	collectionsOf(s2).Put(&CollectionInfo{
+		ID:            segMemCollectionID,
+		Schema:        schema,
+		Partitions:    []int64{segMemPartitionID},
+		VChannelNames: channels,
+	})
+	require.NoError(t, s2.LoadFromCatalog(context.Background(), []int64{segMemCollectionID}, nil))
+	require.Len(t, s2.GetAllSegments(), 64)
+	require.EqualValues(t, 0, decodeCalls.Load(), "already-normalized V3 segments must perform 0 manifest JSON decodes")
 }
 
 // BenchmarkMetaStoreSegmentMemory measures the heap DataCoord's metaStore

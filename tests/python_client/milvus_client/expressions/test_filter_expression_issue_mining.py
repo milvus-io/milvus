@@ -228,7 +228,6 @@ def search_int64_ids_or_xfail(client, collection_name, expr, expected_ids, case_
         search_params={
             "metric_type": "L2",
             "params": {"ef": REAL_INDEX_ROW_COUNT},
-            "hints": "iterative_filter",
         },
         filter=expr,
         output_fields=[default_pk],

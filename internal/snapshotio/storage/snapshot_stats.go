@@ -17,6 +17,8 @@
 package storage
 
 import (
+	"math"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 )
@@ -27,6 +29,15 @@ func HasNonEmptySegmentStats(stats *datapb.Statistics) bool {
 
 func HasDeltaSegmentStats(stats *datapb.Statistics) bool {
 	return snapshotformat.HasDeltaSegmentStats(stats)
+}
+
+// AddDisjointDeltaRows adds counts from files outside the manifest. Keep the
+// combined count representable, as required by snapshot validation.
+func AddDisjointDeltaRows(stats, inc *datapb.Statistics) {
+	stats.DeleteNumRows += min(max(0, inc.GetDeleteNumRows()), math.MaxInt64-stats.DeleteNumRows)
+	remaining := math.MaxInt64 - stats.DeleteNumRows
+	stats.UpdateNumRows = min(stats.UpdateNumRows, remaining)
+	stats.UpdateNumRows += min(max(0, inc.GetUpdateNumRows()), remaining-stats.UpdateNumRows)
 }
 
 func CapSegmentStatsSize(otherA, otherB, value int64) int64 {

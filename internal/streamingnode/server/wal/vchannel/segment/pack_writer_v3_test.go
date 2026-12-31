@@ -296,13 +296,10 @@ func TestFlushInsertBuffer_V3PersistsBM25Statslogs(t *testing.T) {
 	bm25Entry, ok := stats["bm25.102"]
 	require.True(t, ok, "BM25 stats must be registered in the manifest for the BM25 output field")
 	require.NotEmpty(t, bm25Entry.Paths, "BM25 stats must reference a persisted stats blob")
-	sizes := result.PersistedStorage.GetStatistics().GetFieldLogicalSizes()
-	require.EqualValues(t, 1, sizes.GetRowCount())
-	require.EqualValues(t, 11, sizes.GetFields()[101].GetPayloadBytes())
-	require.EqualValues(t, len(sparseData.Contents[0]), sizes.GetFields()[102].GetPayloadBytes())
+	require.Nil(t, result.PersistedStorage.GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
-func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T) {
+func TestFieldLogicalSizesOmittedAcrossGrowingCheckpointRetryAndRecovery(t *testing.T) {
 	const collectionID, partitionID, segmentID = 1, 2, 3
 	const channel = "v1"
 	ctx := context.Background()
@@ -352,7 +349,7 @@ func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T)
 	require.Len(t, reports, 2)
 	require.True(t, proto.Equal(reports[0], reports[1]))
 	checkpoint := view.ConsumeDirtyAndGetSnapshot()
-	require.EqualValues(t, 1, checkpoint.GetPersistedStorage().GetStatistics().GetFieldLogicalSizes().GetRowCount())
+	require.Nil(t, checkpoint.GetPersistedStorage().GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
 	wire, err := proto.Marshal(checkpoint)
 	require.NoError(t, err)
 	var recovered streamingpb.SegmentAssignmentMeta
@@ -362,9 +359,6 @@ func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T)
 	require.True(t, observe(view, 20))
 	require.NoError(t, flush(view))
 	final := view.ConsumeDirtyAndGetSnapshot()
-	sizes := buildCommitL1SegmentRequest(1, final).GetStats().GetFieldLogicalSizes()
 	require.EqualValues(t, 2, final.GetStat().GetModifiedRows())
-	require.EqualValues(t, 2, sizes.GetRowCount())
-	require.EqualValues(t, 16, sizes.GetFields()[100].GetPayloadBytes())
-	require.EqualValues(t, 64, sizes.GetFields()[101].GetPayloadBytes())
+	require.Nil(t, buildCommitL1SegmentRequest(1, final).GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 }

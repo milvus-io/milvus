@@ -332,6 +332,13 @@ message RoaringFilterExpr {
   bytes bitmap_blob = 2;
 }
 
+message ValueSetExpr {
+  ColumnInfo column_info = 1;
+  // MVS1-enveloped sorted set of int64 or string values (see design doc
+  // 20261222). Selects the same rows as a TermExpr with these values.
+  bytes value_blob = 2;
+}
+
 message Expr {
   oneof expr {
     TermExpr term_expr = 1;
@@ -356,6 +363,7 @@ message Expr {
     MatchExpr match_expr = 21;
     BloomFilterExpr bloom_filter_expr = 22;
     RoaringFilterExpr roaring_filter_expr = 23;
+    ValueSetExpr value_set_expr = 25;
   };
   bool is_template = 20;
 }
@@ -473,6 +481,15 @@ message ScoreOption{
   FunctionMode function_mode = 2;
 }
 
+// One scalar index the query is hinted to use, ordered by priority in PlanOption.
+// Carrying field_id alongside index_id lets each leaf skip hints for unrelated
+// fields without consulting segment index metadata.
+message IndexHint {
+   int64 field_id = 1;
+   int64 index_id = 2;
+   string index_name = 3;
+}
+
 message PlanOption {
    bool expr_use_json_stats = 1;
    // Record which execution features (filter paths, scalar index types,
@@ -482,6 +499,13 @@ message PlanOption {
    // Effective request timezone resolved by Proxy (request > collection > default).
    // Used when workers parse function-chain filters. Empty keeps legacy UTC behavior.
    string resolved_timezone = 3;
+   // Ordered by priority: the first entry that is usable on a field wins.
+   repeated IndexHint index_hints = 4;
+   // strict: fail the query on sealed segments that have loaded a hinted index
+   // when no expression on that target consumes a hinted index; segments that
+   // have not loaded the hinted index (unloaded, growing, or small segments)
+   // pass through with normal selection.
+   bool index_hint_strict = 5;
 };
 
 message PlanNode {

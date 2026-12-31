@@ -42,7 +42,7 @@ type ResourceObserverSuite struct {
 
 	kv kv.MetaKv
 	// dependency
-	store    *mocks.QueryCoordCatalog
+	store    *mocks.GenericCatalog
 	meta     *meta.Meta
 	observer *ResourceObserver
 	nodeMgr  *session.NodeManager
@@ -74,14 +74,14 @@ func (suite *ResourceObserverSuite) SetupTest() {
 	suite.ctx = context.Background()
 
 	// meta
-	suite.store = mocks.NewQueryCoordCatalog(suite.T())
+	suite.store = mocks.NewGenericCatalog(suite.T())
 	suite.nodeMgr = session.NewNodeManager()
 	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
 
 	suite.observer = NewResourceObserver(suite.meta)
 
-	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil)
-	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	suite.store.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Return(nil)
+	suite.store.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	for i := 0; i < 10; i++ {
 		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 			NodeID:   int64(i),
@@ -144,8 +144,8 @@ func (suite *ResourceObserverSuite) TestObserverRecoverOperation() {
 	suite.Error(suite.meta.MeetRequirement(ctx, "rg3"))
 
 	// create a new incoming node failure.
-	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Unset()
-	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(errors.New("failure"))
+	suite.store.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Unset()
+	suite.store.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Return(errors.New("failure"))
 	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID: 11,
 	}))
@@ -154,8 +154,8 @@ func (suite *ResourceObserverSuite) TestObserverRecoverOperation() {
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg1"))
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg2"))
 	suite.Error(suite.meta.MeetRequirement(ctx, "rg3"))
-	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Unset()
-	suite.store.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil)
+	suite.store.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Unset()
+	suite.store.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).Return(nil)
 	// storage recovered, so next recover will be success.
 	suite.observer.checkAndRecoverResourceGroup(ctx)
 	suite.NoError(suite.meta.MeetRequirement(ctx, "rg1"))

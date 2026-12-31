@@ -51,11 +51,11 @@ func (s *Server) providerForVChannel(ctx context.Context, vchannel string, stron
 	if s == nil || s.walManager == nil {
 		return nil, viewerror.NewOnShutdownError("query plan service is unavailable")
 	}
-	writer, err := provider.QueryWriter(ctx, s.walManager, vchannel, strong)
+	target, err := provider.QueryTarget(ctx, s.walManager, vchannel, strong)
 	if err != nil {
 		return nil, err
 	}
-	p, ok := writer.(provider.QueryPlanProvider)
+	p, ok := target.(provider.QueryPlanProvider)
 	if !ok {
 		return nil, viewerror.NewUnknownError("local WAL for vchannel %s does not implement query plan provider", vchannel)
 	}

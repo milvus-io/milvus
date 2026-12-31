@@ -430,10 +430,15 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}
 		readSide.replicaBuffer.SetCacheEnabled(false)
 		readSide.readQueries.SetWriter(true)
+		// Discard any window retained across demotion before this writer starts reporting.
+		_ = readSide.readViews.TakeViewFeedback()
 		wal.queryViewHandler = readSide.readViews
 		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
 		wal.replicaViews.persistence = roWAL.writerPersistence
 		wal.replicaViews.seed(opt.Channel.Name, persistedViews)
+		if readSide.replicaScanner != nil && param.WriteAheadBuffer != nil {
+			readSide.replicaScanner.BindWriteAheadBuffer(param.WriteAheadBuffer)
+		}
 	}
 	close(liveReady)
 	o.walInstances.Insert(id, wal)

@@ -49,8 +49,10 @@ const (
 	FeatureRankGroupScorer
 	FeatureQueryGroupByFields
 	FeatureIgnoreGrowing
-	FeatureHints
+	FeatureHintsInFilter
 	FeatureHintsOther
+	FeatureIndexHints
+	FeatureIndexHintStrict
 	FeatureQueryIterator
 	FeatureAnalyzerName
 	FeatureOutputDynamicField
@@ -312,8 +314,10 @@ var featureNames = [numFeatures]string{
 	FeatureRankGroupScorer:           "rank_group_scorer",
 	FeatureQueryGroupByFields:        "group_by_fields",
 	FeatureIgnoreGrowing:             "ignore_growing",
-	FeatureHints:                     "hints=iterative_filter",
+	FeatureHintsInFilter:             "hints=in_filter",
 	FeatureHintsOther:                "hints=" + OtherValue,
+	FeatureIndexHints:                "index_hints",
+	FeatureIndexHintStrict:           "index_hint_strict",
 	FeatureQueryIterator:             "query_iterator",
 	FeatureAnalyzerName:              "analyzer_name",
 	FeatureOutputDynamicField:        "output_fields=dynamic",

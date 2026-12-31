@@ -321,7 +321,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 			4: {40: 700},
 			5: {50: 150},
 		},
-		CollectionL0RowCount: map[int64]int64{1: 3, 3: 6, 4: 7},
+		CollectionL0RowCount: map[int64]int64{1: 14, 3: 6, 4: 7},
 	}
 	cases := []struct {
 		mode string
@@ -330,6 +330,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 		binlogFileCount  map[string]float64
 		storedRows       map[string]float64
 		l0DeleteEntries  map[string]float64
+		l0UpdateEntries  map[string]float64
 		l0DeltalogFiles  map[string]float64
 	}{
 		{
@@ -352,6 +353,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				"db-c|5|coll-5|" + growing: 15,
 			},
 			l0DeleteEntries: map[string]float64{"db-a|1": 3, "db-b|3": 6},
+			l0UpdateEntries: map[string]float64{"db-a|1": 11},
 			l0DeltalogFiles: map[string]float64{"db-a|1": 2, "db-a|2": 0, "db-b|3": 4, "db-c|5": 0},
 		},
 		{
@@ -372,6 +374,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				"db-c|all|all|" + growing: 15,
 			},
 			l0DeleteEntries: map[string]float64{"db-a|all": 3, "db-b|all": 6},
+			l0UpdateEntries: map[string]float64{"db-a|all": 11},
 			l0DeltalogFiles: map[string]float64{"db-a|all": 2, "db-b|all": 4},
 		},
 	}
@@ -385,6 +388,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				metrics.DataCoordSegmentBinLogFileCount.Reset()
 				metrics.DataCoordNumStoredRows.Reset()
 				metrics.DataCoordL0DeleteEntriesNum.Reset()
+				metrics.DataCoordL0UpdateEntriesNum.Reset()
 				// Prune the deltalog series this run published.
 				reportDeltalogMetrics(nil)
 				metrics.DataCoordL0DeltalogFileNum.Reset()
@@ -407,12 +411,12 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 				state                         commonpb.SegmentState
 				level                         datapb.SegmentLevel
 				rows, size, binlogs, deletes  int64
-				deltalogs                     int64
+				updates, deltalogs            int64
 				importing                     bool
 			}{
 				{id: 1, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 10, size: 100, binlogs: 1},
 				{id: 2, collectionID: 1, partitionID: 11, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 20, size: 200, binlogs: 2},
-				{id: 3, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 30, binlogs: 1, deletes: 3, deltalogs: 2},
+				{id: 3, collectionID: 1, partitionID: 10, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 30, binlogs: 1, deletes: 3, updates: 11, deltalogs: 2},
 				{id: 4, collectionID: 2, partitionID: 20, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L1, rows: 40, size: 400, binlogs: 4},
 				{id: 5, collectionID: 3, partitionID: 30, state: commonpb.SegmentState_Growing, level: datapb.SegmentLevel_L1, rows: 50, size: 500, binlogs: 5},
 				{id: 6, collectionID: 3, partitionID: 30, state: commonpb.SegmentState_Flushed, level: datapb.SegmentLevel_L0, size: 60, binlogs: 1, deletes: 6, deltalogs: 4},
@@ -433,6 +437,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 					InsertBinlogSize:  seg.size,
 					InsertBinlogCount: seg.binlogs,
 					DeleteNumRows:     seg.deletes,
+					UpdateNumRows:     seg.updates,
 					DeltaBinlogCount:  seg.deltalogs,
 				}
 				require.NoError(t, meta.AddSegment(context.Background(), segment))
@@ -442,6 +447,7 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 			metrics.DataCoordSegmentBinLogFileCount.WithLabelValues("99").Set(1)
 			metrics.DataCoordNumStoredRows.WithLabelValues("db-x", "99", "coll-99", flushed).Set(1)
 			metrics.DataCoordL0DeleteEntriesNum.WithLabelValues("db-x", "99").Set(1)
+			metrics.DataCoordL0UpdateEntriesNum.WithLabelValues("db-x", "99").Set(1)
 
 			assert.Equal(t, expectedInfo, meta.GetQuotaInfo())
 			assert.Equal(t, tc.storedBinlogSize, testutils.GaugeSeries(t, metrics.DataCoordStoredBinlogSize,
@@ -451,6 +457,8 @@ func TestGetQuotaInfoCollectionMetrics(t *testing.T) {
 			assert.Equal(t, tc.storedRows, testutils.GaugeSeries(t, metrics.DataCoordNumStoredRows,
 				"db_name", "collection_id", "collection_name", "segment_state"))
 			assert.Equal(t, tc.l0DeleteEntries, testutils.GaugeSeries(t, metrics.DataCoordL0DeleteEntriesNum,
+				"db_name", "collection_id"))
+			assert.Equal(t, tc.l0UpdateEntries, testutils.GaugeSeries(t, metrics.DataCoordL0UpdateEntriesNum,
 				"db_name", "collection_id"))
 			assert.Equal(t, tc.l0DeltalogFiles, testutils.GaugeSeries(t, metrics.DataCoordL0DeltalogFileNum,
 				"db_name", "collection_id"))
@@ -509,10 +517,10 @@ func TestAlterSegmentsWithRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	segmentPath := fmt.Sprintf("%s/%s/%d/%d/%d", rootPath, datacoord.SegmentPrefix, collectionID, partitionID, segmentID)
-	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.InsertBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
-	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.StatsBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
-	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.DeltaBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
-	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.BM25BinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.InsertBinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
+	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.StatsBinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
+	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.DeltaBinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
+	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.BM25BinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
 
 	checkVersion := func(sVersion int64, bVersion int64, stVersion int64, dVersion int64, bm25Version int64) {
 		kv, err := etcdCli.Get(context.TODO(), segmentPath)
@@ -599,6 +607,7 @@ func TestAddL0DeltalogsAndUpdateManifestOperator(t *testing.T) {
 			LogID:      9001,
 			LogPath:    basePath + "/_delta/9001",
 			EntriesNum: 3,
+			LogSize:    91,
 			MemorySize: 128,
 		}},
 	}}
@@ -610,6 +619,8 @@ func TestAddL0DeltalogsAndUpdateManifestOperator(t *testing.T) {
 			require.Len(t, deltaLogs, 1)
 			require.Equal(t, basePath+"/_delta/9001", deltaLogs[0].Path)
 			require.EqualValues(t, 3, deltaLogs[0].NumEntries)
+			require.EqualValues(t, 91, deltaLogs[0].FileSize)
+			require.EqualValues(t, 128, deltaLogs[0].MemorySize)
 			return newManifest, nil
 		},
 	)
@@ -3449,4 +3460,258 @@ func TestUpdateStatusOperator_DroppedIsTerminal(t *testing.T) {
 			require.EqualValues(t, 42, segment.GetDroppedAt())
 		})
 	}
+}
+
+func TestV3CompactionAndL0RetryDedupNormalization(t *testing.T) {
+	ctx := context.Background()
+	prevStage := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	defer Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(prevStage)
+
+	mkBinlog := func(fieldID, logID, entries, mem int64) *datapb.FieldBinlog {
+		return &datapb.FieldBinlog{
+			FieldID: fieldID,
+			Format:  "parquet",
+			Binlogs: []*datapb.Binlog{{LogID: logID, EntriesNum: entries, MemorySize: mem}},
+		}
+	}
+
+	t.Run("Flushed V3 preserves Deltalogs for L0 retry dedup and Dropped V3 clears Deltalogs", func(t *testing.T) {
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		m.AddCollection(&CollectionInfo{ID: 1, Schema: NewTestSchema()})
+		seg := NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             100,
+			CollectionID:   1,
+			PartitionID:    2,
+			InsertChannel:  "ch-1",
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   `{"ver":1,"base_path":"files/insert_log/1/2/100"}`,
+			NumOfRows:      100,
+			Binlogs:        []*datapb.FieldBinlog{mkBinlog(100, 1, 100, 1024)},
+			Statslogs:      []*datapb.FieldBinlog{mkBinlog(100, 2, 100, 128)},
+			Bm25Statslogs:  []*datapb.FieldBinlog{mkBinlog(101, 3, 100, 64)},
+		})
+		require.NoError(t, m.AddSegment(ctx, seg))
+
+		stored := m.GetSegment(ctx, 100)
+		require.NotNil(t, stored)
+		assert.Nil(t, stored.GetBinlogs())
+		assert.Nil(t, stored.GetStatslogs())
+		assert.Nil(t, stored.GetBm25Statslogs())
+
+		// First L0 compaction adds deltalog (logID=77, 15 deletes).
+		delta := []*datapb.FieldBinlog{mkBinlog(0, 77, 15, 256)}
+		require.NoError(t, m.UpdateSegmentsInfo(ctx, AddL0DeltalogsOperator(100, delta)))
+
+		afterFirst := m.GetSegment(ctx, 100)
+		require.Len(t, afterFirst.GetDeltalogs(), 1, "Flushed V3 must keep Deltalogs in memory for L0 retry dedup")
+		assert.EqualValues(t, 15, afterFirst.GetStats().GetDeleteNumRows())
+		assert.EqualValues(t, 1, afterFirst.GetStats().GetDeltaBinlogCount())
+
+		// Retrying the same L0 deltalog batch is deduplicated; DeleteNumRows is NOT double-counted.
+		require.NoError(t, m.UpdateSegmentsInfo(ctx, AddL0DeltalogsOperator(100, delta)))
+		afterRetry := m.GetSegment(ctx, 100)
+		assert.EqualValues(t, 15, afterRetry.GetStats().GetDeleteNumRows())
+		assert.EqualValues(t, 1, afterRetry.GetStats().GetDeltaBinlogCount())
+
+		// Transitioning to Dropped clears Deltalogs in memory.
+		require.NoError(t, m.UpdateSegmentsInfo(ctx, UpdateStatusOperator(100, commonpb.SegmentState_Dropped)))
+		afterDrop := m.GetSegment(ctx, 100)
+		assert.Nil(t, afterDrop.GetDeltalogs())
+	})
+
+	t.Run("CompleteSortCompactionMutation leaves zero residual V3 binlogs in MetaStore", func(t *testing.T) {
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		schema := NewTestSchema()
+		m.AddCollection(&CollectionInfo{ID: 1, Schema: schema})
+		inSeg := NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             201,
+			CollectionID:   1,
+			PartitionID:    2,
+			InsertChannel:  "ch-1",
+			State:          commonpb.SegmentState_Flushed,
+			Level:          datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   `{"ver":1,"base_path":"files/insert_log/1/2/201"}`,
+			NumOfRows:      50,
+			Deltalogs:      []*datapb.FieldBinlog{mkBinlog(0, 88, 5, 64)},
+		})
+		require.NoError(t, m.AddSegment(ctx, inSeg))
+
+		task := &datapb.CompactionTask{
+			PlanID:        1001,
+			CollectionID:  1,
+			PartitionID:   2,
+			Channel:       "ch-1",
+			Type:          datapb.CompactionType_SortCompaction,
+			InputSegments: []int64{201},
+			Schema:        schema,
+		}
+		res := &datapb.CompactionPlanResult{
+			PlanID: 1001,
+			Type:   datapb.CompactionType_SortCompaction,
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID:           202,
+				NumOfRows:           50,
+				StorageVersion:      storage.StorageV3,
+				Manifest:            `{"ver":1,"base_path":"files/insert_log/1/2/202"}`,
+				IsSorted:            true,
+				InsertLogs:          []*datapb.FieldBinlog{mkBinlog(100, 11, 50, 512)},
+				Field2StatslogPaths: []*datapb.FieldBinlog{mkBinlog(100, 12, 50, 64)},
+				Bm25Logs:            []*datapb.FieldBinlog{mkBinlog(101, 13, 50, 32)},
+				TextStatsLogs: map[int64]*datapb.TextIndexStats{
+					100: {FieldID: 100, BuildID: 99, Files: []string{"files/insert_log/1/2/202/_stats/text_index.100/text.bin"}},
+				},
+			}},
+		}
+
+		_, err = m.CompleteSortCompactionMutation(task, res)
+		require.NoError(t, err)
+
+		out := m.GetSegment(ctx, 202)
+		require.NotNil(t, out)
+		assert.Nil(t, out.GetBinlogs())
+		assert.Nil(t, out.GetStatslogs())
+		assert.Nil(t, out.GetBm25Statslogs())
+		require.Contains(t, out.GetTextStatsLogs(), int64(100))
+		assert.Nil(t, out.GetTextStatsLogs()[100].GetFiles())
+		assert.EqualValues(t, 99, out.GetTextStatsLogs()[100].GetBuildID())
+
+		droppedIn := m.GetSegment(ctx, 201)
+		require.NotNil(t, droppedIn)
+		assert.Equal(t, commonpb.SegmentState_Dropped, droppedIn.GetState())
+		assert.Nil(t, droppedIn.GetDeltalogs())
+	})
+
+	t.Run("completeMixCompactionMutation leaves zero residual V3 binlogs in MetaStore", func(t *testing.T) {
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		schema := NewTestSchema()
+		m.AddCollection(&CollectionInfo{ID: 1, Schema: schema})
+		for _, id := range []int64{301, 302} {
+			require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+				ID:             id,
+				CollectionID:   1,
+				PartitionID:    2,
+				InsertChannel:  "ch-1",
+				State:          commonpb.SegmentState_Flushed,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   fmt.Sprintf(`{"ver":1,"base_path":"files/insert_log/1/2/%d"}`, id),
+				NumOfRows:      25,
+				Deltalogs:      []*datapb.FieldBinlog{mkBinlog(0, id+1000, 2, 32)},
+			})))
+		}
+
+		task := &datapb.CompactionTask{
+			PlanID:        1002,
+			CollectionID:  1,
+			PartitionID:   2,
+			Channel:       "ch-1",
+			Type:          datapb.CompactionType_MixCompaction,
+			InputSegments: []int64{301, 302},
+			Schema:        schema,
+		}
+		res := &datapb.CompactionPlanResult{
+			PlanID: 1002,
+			Type:   datapb.CompactionType_MixCompaction,
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID:           303,
+				NumOfRows:           50,
+				StorageVersion:      storage.StorageV3,
+				Manifest:            `{"ver":1,"base_path":"files/insert_log/1/2/303"}`,
+				InsertLogs:          []*datapb.FieldBinlog{mkBinlog(100, 21, 50, 1024)},
+				Field2StatslogPaths: []*datapb.FieldBinlog{mkBinlog(100, 22, 50, 128)},
+				Bm25Logs:            []*datapb.FieldBinlog{mkBinlog(101, 23, 50, 64)},
+			}},
+		}
+
+		_, err = m.completeMixCompactionMutation(task, res)
+		require.NoError(t, err)
+
+		out := m.GetSegment(ctx, 303)
+		require.NotNil(t, out)
+		assert.Nil(t, out.GetBinlogs())
+		assert.Nil(t, out.GetStatslogs())
+		assert.Nil(t, out.GetBm25Statslogs())
+
+		for _, id := range []int64{301, 302} {
+			dropped := m.GetSegment(ctx, id)
+			require.NotNil(t, dropped)
+			assert.Equal(t, commonpb.SegmentState_Dropped, dropped.GetState())
+			assert.Nil(t, dropped.GetDeltalogs())
+		}
+	})
+
+	t.Run("CompleteBumpSchemaVersionCompactionMutation legacy InsertLogs replay stays idempotent without DataVersion bumps", func(t *testing.T) {
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		schema := NewTestSchema()
+		schema.Version = 3
+		m.AddCollection(&CollectionInfo{ID: 1, Schema: schema})
+
+		currentManifest := packed.MarshalManifestPath("/data/segments/401", 10)
+		resultManifest := packed.MarshalManifestPath("/data/segments/401", 12)
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             401,
+			CollectionID:   1,
+			PartitionID:    2,
+			InsertChannel:  "ch-1",
+			State:          commonpb.SegmentState_Flushed,
+			Level:          datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   currentManifest,
+			SchemaVersion:  1,
+			NumOfRows:      5,
+			Binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{0, 1, 100}, Binlogs: []*datapb.Binlog{{LogID: 10000, EntriesNum: 5, MemorySize: 1024}}},
+			},
+			Stats: &datapb.Statistics{
+				InsertBinlogSize:  1024,
+				InsertBinlogCount: 1,
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 1024},
+					},
+				},
+			},
+		})))
+		require.Empty(t, m.GetSegment(ctx, 401).GetBinlogs(), "cached V3 Binlogs must be cleared post-publish")
+
+		task := &datapb.CompactionTask{
+			InputSegments: []int64{401},
+			Type:          datapb.CompactionType_BumpSchemaVersionCompaction,
+			Schema:        schema,
+		}
+		result := &datapb.CompactionPlanResult{
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID: 401,
+				NumOfRows: 5,
+				InsertLogs: []*datapb.FieldBinlog{
+					{FieldID: 101, ChildFields: []int64{101}, Binlogs: []*datapb.Binlog{{LogID: 10001, EntriesNum: 5, MemorySize: 256}}},
+				},
+				Manifest:       resultManifest,
+				BaseManifest:   currentManifest,
+				StorageVersion: storage.StorageV3,
+				Stats:          &datapb.Statistics{InsertBinlogSize: 256, InsertBinlogCount: 1},
+			}},
+		}
+
+		first, err := m.CompleteBumpSchemaVersionCompactionMutation(task, result)
+		require.NoError(t, err)
+		require.Len(t, first, 1)
+		firstDV := first[0].GetDataVersion()
+		assert.Empty(t, m.GetSegment(ctx, 401).GetBinlogs())
+		assert.Len(t, m.GetSegment(ctx, 401).GetStats().GetLoadResource().GetColumnGroups(), 2)
+
+		// Consecutive replay of the identical result must NOT bump DataVersion.
+		replayed, err := m.CompleteBumpSchemaVersionCompactionMutation(task, result)
+		require.NoError(t, err)
+		require.Len(t, replayed, 1)
+		assert.Equal(t, firstDV, replayed[0].GetDataVersion())
+		assert.Equal(t, firstDV, m.GetSegment(ctx, 401).GetDataVersion())
+		assert.Empty(t, m.GetSegment(ctx, 401).GetBinlogs())
+	})
 }

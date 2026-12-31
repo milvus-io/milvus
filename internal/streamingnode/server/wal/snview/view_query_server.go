@@ -31,5 +31,5 @@ func resolveViewWAL(ctx context.Context, manager provider.WALManager, vchannel s
 	if manager == nil {
 		return nil, viewerror.NewOnShutdownError("view query service is unavailable")
 	}
-	return provider.QueryWriter(ctx, manager, vchannel, false)
+	return provider.QueryTarget(ctx, manager, vchannel, false)
 }

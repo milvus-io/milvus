@@ -1242,6 +1242,8 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 		500: {
 			FieldID:                500,
 			Version:                1,
+			LogSize:                327,
+			MemorySize:             593,
 			BuildID:                s.taskID,
 			Files:                  relativeFiles,
 			JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion,
@@ -1299,6 +1301,8 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 					s.Equal(currentManifest, baseManifest)
 					s.Require().Len(updates.Stats, 1)
 					s.Equal("json_stats.500", updates.Stats[0].Key)
+					s.EqualValues(327, updates.Stats[0].FileSize)
+					s.EqualValues(593, updates.Stats[0].MemorySize)
 					// Manifest stores absolute paths reconstructed from the relative result.
 					s.Equal(absoluteFiles, updates.Stats[0].Files)
 					return meta.MockManifestUpdateResult(committedManifest, updates), nil
@@ -1338,9 +1342,9 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 			}
 			if testCase.expectCommit {
 				s.Equal(1, catalogWrites)
-				// The SegmentInfo dual-write keeps paths relative; only the manifest
-				// entry carries the reconstructed absolute form.
-				s.Equal(relativeFiles, segment.GetJsonKeyStats()[500].GetFiles())
+				// V3 segments keep JSON key stats file paths in the manifest only;
+				// SegmentInfo keeps the map entry and scalar metadata with Files cleared.
+				s.Empty(segment.GetJsonKeyStats()[500].GetFiles())
 			} else {
 				s.Equal(0, catalogWrites)
 			}
@@ -1363,6 +1367,8 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 		500: {
 			FieldID:                   500,
 			Version:                   1,
+			LogSize:                   327,
+			MemorySize:                593,
 			BuildID:                   s.taskID,
 			Files:                     files,
 			CurrentScalarIndexVersion: 7,
@@ -1420,6 +1426,8 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 					s.Equal(currentManifest, baseManifest)
 					s.Require().Len(updates.Stats, 1)
 					s.Equal("text_index.500", updates.Stats[0].Key)
+					s.EqualValues(327, updates.Stats[0].FileSize)
+					s.EqualValues(593, updates.Stats[0].MemorySize)
 					s.Equal(files, updates.Stats[0].Files)
 					// Scalar index version pinned to the value the worker built with.
 					s.Equal("7", updates.Stats[0].Metadata["current_scalar_index_version"])
@@ -1460,6 +1468,7 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 			}
 			if testCase.expectCommit {
 				s.Equal(1, catalogWrites)
+				s.Empty(segment.GetTextStatsLogs()[500].GetFiles())
 			} else {
 				s.Equal(0, catalogWrites)
 			}
