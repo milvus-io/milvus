@@ -49,10 +49,14 @@ type rawDataSuite struct {
 }
 
 func (s *rawDataSuite) setupRawData(storageVersion int64) {
+	s.setupRawDataFormat(storageVersion, "parquet")
+}
+
+func (s *rawDataSuite) setupRawDataFormat(storageVersion int64, format string) {
 	s.WithOptions(integration.WithoutResetDeploymentWhenTestTearDown())
 	s.WithMilvusConfig("common.storage.enableGrowingSourceFlush", "false")
 	s.WithMilvusConfig("common.storage.useLoonFFI", strconv.FormatBool(storageVersion == 3))
-	s.WithMilvusConfig("dataNode.storage.format", "parquet")
+	s.WithMilvusConfig("dataNode.storage.format", format)
 	s.WithMilvusConfig("dataCoord.enableCompaction", strconv.FormatBool(s.enableCompaction))
 	indexThreshold := s.physicalIndexThreshold
 	if indexThreshold == 0 {
