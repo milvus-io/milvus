@@ -993,8 +993,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
     auto reserved_offset = PreInsert(num_rows);
     auto parallel_degree =
         static_cast<uint64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
-    ArrowSchemaPtr arrow_schema = schema_->ConvertToArrowSchema();
 
+    const auto& fields = schema_->get_fields();
     for (auto& [id, info] : infos.field_infos) {
         auto column_group_id = FieldId(id);
         CheckCancellation(
@@ -1006,129 +1006,145 @@ SegmentGrowingImpl::load_column_group_data_internal(
         storage::SortByPath(insert_files);
         auto fs = milvus_storage::ArrowFileSystemSingleton::GetInstance()
                       .GetArrowFileSystem();
-        auto column_group_info =
-            FieldDataInfo(column_group_id.get(), num_rows, "");
-        column_group_info.arrow_reader_channel->set_capacity(parallel_degree);
-
         LOG_INFO(
             "[StorageV2] segment {} loads column group {} with num_rows {}",
             this->get_segment_id(),
             column_group_id.get(),
             num_rows);
 
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
-
-        // Get all row groups for each file
-        std::vector<std::vector<int64_t>> row_group_lists;
-        row_group_lists.reserve(insert_files.size());
         auto prepared_files = PrepareGrowingParquetFiles(insert_files,
                                                          fs,
                                                          infos.load_priority,
                                                          op_ctx,
                                                          id_,
                                                          column_group_id.get());
-        for (const auto& prepared : prepared_files) {
-            auto& groups = row_group_lists.emplace_back(
-                prepared->row_group_metadata().size());
-            std::iota(groups.begin(), groups.end(), 0);
-        }
-
-        // create parallel degree split strategy
-        auto strategy =
-            std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
-
-        auto load_future = pool.Submit([&]() {
-            return LoadWithStrategy(insert_files,
-                                    column_group_info.arrow_reader_channel,
-                                    DEFAULT_FIELD_MAX_MEMORY_LIMIT,
-                                    std::move(strategy),
-                                    row_group_lists,
-                                    fs,
-                                    nullptr,
-                                    infos.load_priority,
-                                    prepared_files,
-                                    op_ctx);
-        });
-
-        LOG_INFO(
-            "[StorageV2] segment {} submits load column group {} task to "
-            "thread pool",
-            this->get_segment_id(),
-            column_group_id.get());
-
-        // The load task captures this frame by reference and may be blocked
-        // pushing into the bounded channel. If the consumer loop below throws
-        // (e.g. on cancellation), drain the channel and join load_future before
-        // unwinding.
-        bool channel_exhausted = false;
-        auto drain_on_unwind = folly::makeGuard([&]() {
-            if (!channel_exhausted) {
-                try {
-                    std::shared_ptr<milvus::ArrowDataWrapper> discard;
-                    while (
-                        column_group_info.arrow_reader_channel->pop(discard)) {
-                    }
-                } catch (...) {
-                }
-            }
-            storage::DrainFuture(load_future);
-        });
-
-        std::shared_ptr<milvus::ArrowDataWrapper> r;
-
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
-        while (column_group_info.arrow_reader_channel->pop(r)) {
-            CheckCancellation(
-                op_ctx,
-                id_,
-                column_group_id.get(),
-                "SegmentGrowingImpl::load_column_group_data_internal()");
-            for (const auto& table_info : r->arrow_tables) {
-                size_t batch_num_rows = table_info.table->num_rows();
-                for (int i = 0; i < table_info.table->schema()->num_fields();
-                     ++i) {
-                    AssertInfo(
-                        table_info.table->schema()
-                            ->field(i)
-                            ->metadata()
-                            ->Contains(milvus_storage::ARROW_FIELD_ID_KEY),
-                        "[StorageV2] field id not found in metadata for field "
-                        "{}",
-                        table_info.table->schema()->field(i)->name());
-                    auto field_id =
-                        std::stoll(table_info.table->schema()
-                                       ->field(i)
-                                       ->metadata()
-                                       ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
-                                       ->data());
-                    const auto& fields = schema_->get_fields();
-                    const auto it = fields.find(FieldId(field_id));
-                    if (it == fields.end()) {
-                        continue;
-                    }
+        static const std::string operation =
+            "SegmentGrowingImpl::load_column_group_data_internal()";
+        auto convert = [&](const arrow::Table& table,
+                           size_t remaining_files = 0) {
+            size_t batch_num_rows = table.num_rows();
+            for (int i = 0; i < table.schema()->num_fields(); ++i) {
+                CheckCancellation(
+                    op_ctx, id_, column_group_id.get(), operation);
+                AssertInfo(
+                    table.schema()->field(i)->metadata()->Contains(
+                        milvus_storage::ARROW_FIELD_ID_KEY),
+                    "[StorageV2] field id not found in metadata for field "
+                    "{}",
+                    table.schema()->field(i)->name());
+                auto field_id =
+                    std::stoll(table.schema()
+                                   ->field(i)
+                                   ->metadata()
+                                   ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
+                                   ->data());
+                const auto it = fields.find(FieldId(field_id));
+                if (it == fields.end()) {
+                    continue;
+                }
 
-                    const auto& field = it->second;
-                    auto data_type = field.get_data_type();
-                    auto field_data = storage::CreateFieldData(
-                        data_type,
-                        field.get_element_type(),
-                        field.is_nullable(),
-                        IsVectorDataType(data_type) &&
-                                !IsSparseFloatVectorDataType(data_type)
-                            ? field.get_dim()
-                            : 1,
-                        batch_num_rows);
-                    field_data->FillFieldData(table_info.table->column(i));
-                    field_data_map[it->first].push_back(std::move(field_data));
+                const auto& field = it->second;
+                auto data_type = field.get_data_type();
+                auto field_data = storage::CreateFieldData(
+                    data_type,
+                    field.get_element_type(),
+                    field.is_nullable(),
+                    IsVectorDataType(data_type) &&
+                            !IsSparseFloatVectorDataType(data_type)
+                        ? field.get_dim()
+                        : 1,
+                    batch_num_rows);
+                field_data->FillFieldData(table.column(i));
+                auto& batches = field_data_map[it->first];
+                if (batches.empty() && remaining_files) {
+                    batches.reserve(remaining_files);
+                }
+                batches.push_back(std::move(field_data));
+            }
+        };
+
+        auto consume = [&](size_t index, const arrow::Table& table) {
+            convert(table, prepared_files.size() - index);
+        };
+        if (!TryReadGrowingRowGroups(insert_files,
+                                     prepared_files,
+                                     infos.load_priority,
+                                     op_ctx,
+                                     consume)) {
+            auto column_group_info =
+                FieldDataInfo(column_group_id.get(), num_rows, "");
+            column_group_info.arrow_reader_channel->set_capacity(
+                parallel_degree);
+
+            auto& pool =
+                ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
+
+            // Get all row groups for each file
+            std::vector<std::vector<int64_t>> row_group_lists;
+            row_group_lists.reserve(insert_files.size());
+            for (const auto& prepared : prepared_files) {
+                auto& groups = row_group_lists.emplace_back(
+                    prepared->row_group_metadata().size());
+                std::iota(groups.begin(), groups.end(), 0);
+            }
+
+            // create parallel degree split strategy
+            auto strategy =
+                std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
+
+            auto load_future = pool.Submit([&]() {
+                return LoadWithStrategy(insert_files,
+                                        column_group_info.arrow_reader_channel,
+                                        DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                                        std::move(strategy),
+                                        row_group_lists,
+                                        fs,
+                                        nullptr,
+                                        infos.load_priority,
+                                        prepared_files,
+                                        op_ctx);
+            });
+
+            LOG_INFO(
+                "[StorageV2] segment {} submits load column group {} task to "
+                "thread pool",
+                this->get_segment_id(),
+                column_group_id.get());
+
+            // The load task captures this frame by reference and may be blocked
+            // pushing into the bounded channel. If the consumer loop below throws
+            // (e.g. on cancellation), drain the channel and join load_future before
+            // unwinding.
+            bool channel_exhausted = false;
+            auto drain_on_unwind = folly::makeGuard([&]() {
+                if (!channel_exhausted) {
+                    try {
+                        std::shared_ptr<milvus::ArrowDataWrapper> discard;
+                        while (column_group_info.arrow_reader_channel->pop(
+                            discard)) {
+                        }
+                    } catch (...) {
+                    }
+                }
+                storage::DrainFuture(load_future);
+            });
+
+            std::shared_ptr<milvus::ArrowDataWrapper> r;
+
+            while (column_group_info.arrow_reader_channel->pop(r)) {
+                CheckCancellation(
+                    op_ctx, id_, column_group_id.get(), operation);
+                for (const auto& table_info : r->arrow_tables) {
+                    convert(*table_info.table);
                 }
             }
+            // The loop consumed the close marker, even if the producer failed.
+            channel_exhausted = true;
+            // access underlying feature to get exception if any
+            load_future.get();
+            drain_on_unwind.dismiss();
         }
-        // The loop consumed the close marker, even if the producer failed.
-        channel_exhausted = true;
-        // access underlying feature to get exception if any
-        load_future.get();
-        drain_on_unwind.dismiss();
 
         for (auto& [field_id, field_data] : field_data_map) {
             CheckCancellation(

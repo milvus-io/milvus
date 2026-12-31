@@ -23,6 +23,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <arrow/record_batch.h>
@@ -68,7 +69,8 @@ ReadFileRowGroupBlock(
     const std::shared_ptr<milvus_storage::PreparedParquetFile>& file,
     int64_t rg_offset,
     int64_t rg_count,
-    int64_t reader_memory_limit) {
+    int64_t reader_memory_limit,
+    OpContext* ctx = nullptr) {
     ARROW_ASSIGN_OR_RAISE(
         auto reader,
         file->MakeReader(nullptr,
@@ -80,10 +82,40 @@ ReadFileRowGroupBlock(
     tables.reserve(rg_count);
     for (int64_t i = 0; i < rg_count; ++i) {
         std::shared_ptr<arrow::Table> table;
+        if (ctx) {
+            static const std::string operation = "ReadFileRowGroupBlock";
+            CheckCancellation(ctx, -1, operation);
+        }
         ARROW_RETURN_NOT_OK(reader->ReadNextRowGroup(&table));
         tables.push_back(std::move(table));
     }
     return tables;
+}
+
+constexpr size_t kGrowingReadWindow = 4;
+
+template <typename Submit, typename Consume>
+void
+RunGrowingFileTasks(size_t file_count, Submit submit, Consume consume) {
+    std::array<std::invoke_result_t<Submit, size_t>, kGrowingReadWindow>
+        pending;
+    // Tasks borrow the caller's state even if a partial submission fails.
+    auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+    size_t next = 0;
+    auto collect = [&] {
+        consume(next, pending[next % pending.size()].get());
+        ++next;
+    };
+    size_t index = 0;
+    for (; index < file_count; ++index) {
+        if (index - next == pending.size()) {
+            collect();
+        }
+        pending[index % pending.size()] = submit(index);
+    }
+    while (next < index) {
+        collect();
+    }
 }
 
 }  // namespace
@@ -209,23 +241,14 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
     if (files.size() == 1) {
         prepared.push_back(open_file(0));
     } else if (!files.empty()) {
-        constexpr size_t kMaxConcurrentFooterReads = 4;
         auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
-        std::array<std::future<PreparedParquetFiles::value_type>,
-                   kMaxConcurrentFooterReads>
-            pending;
-        // Tasks borrow the paths and operation context, even on partial submission.
-        auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
-        for (size_t first = 0; first < files.size(); first += pending.size()) {
-            const auto count = std::min(pending.size(), files.size() - first);
-            for (size_t i = 0; i < count; ++i) {
+        RunGrowingFileTasks(
+            files.size(),
+            [&](size_t index) {
                 check_cancel();
-                pending[i] = pool.Submit(open_file, first + i);
-            }
-            for (size_t i = 0; i < count; ++i) {
-                prepared.push_back(pending[i].get());
-            }
-        }
+                return pool.Submit(open_file, index);
+            },
+            [&](size_t, auto file) { prepared.push_back(std::move(file)); });
     }
     check_cancel();
     return prepared;
@@ -350,6 +373,57 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
         // sliced into std::exception at the cgo boundary.
         throw;
     }
+}
+
+bool
+TryReadGrowingRowGroups(
+    const std::vector<std::string>& paths,
+    const PreparedParquetFiles& files,
+    proto::common::LoadPriority priority,
+    OpContext* ctx,
+    const std::function<void(size_t, const arrow::Table&)>& consume) {
+    if (files.size() < 2) {
+        return false;
+    }
+    AssertInfo(paths.size() == files.size(),
+               "[StorageV2] Prepared files must match binlog paths");
+    // Keep the existing block splitter for large, unknown or multi-group files.
+    for (const auto& file : files) {
+        const auto& groups = file->row_group_metadata();
+        if (groups.size() != 1 || groups.Get(0).memory_size() == 0 ||
+            groups.Get(0).memory_size() >
+                MAX_ROW_GROUP_BLOCK_MEMORY / kGrowingReadWindow) {
+            return false;
+        }
+    }
+
+    static const std::string operation = "TryReadGrowingRowGroups";
+    auto check_cancel = [&] { CheckCancellation(ctx, -1, operation); };
+    auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
+    RunGrowingFileTasks(
+        files.size(),
+        [&](size_t index) {
+            check_cancel();
+            const auto bytes =
+                files[index]->row_group_metadata().Get(0).memory_size();
+            return pool.Submit([&, index, bytes] {
+                check_cancel();
+                auto tables =
+                    ReadFileRowGroupBlock(files[index], 0, 1, bytes, ctx);
+                AssertInfo(tables.ok(),
+                           "[StorageV2] Failed to read growing file {}: {}",
+                           paths[index],
+                           tables.status().ToString());
+                check_cancel();
+                return std::move(tables.ValueOrDie().front());
+            });
+        },
+        [&](size_t index, const std::shared_ptr<arrow::Table>& table) {
+            check_cancel();
+            consume(index, *table);
+        });
+    check_cancel();
+    return true;
 }
 
 std::vector<CellLoadFuture>
