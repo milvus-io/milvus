@@ -28,6 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
+	"go.etcd.io/etcd/server/v3/storage/datadir"
+	"go.etcd.io/etcd/server/v3/storage/wal"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd/internal/etcdtest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -56,6 +60,59 @@ func TestStartEmbeddedEtcdReady(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Kvs, 1)
 	require.Equal(t, "1", string(resp.Kvs[0].Value))
+}
+
+// etcd 3.5, embedded by Milvus 2.6 and 3.0, records its member attributes in the
+// WAL as a v2 request on every start. A newer embedded etcd replays that entry
+// after an upgrade and must not panic on it.
+func TestStartEmbeddedEtcdReplaysV2Request(t *testing.T) {
+	cfg := etcdtest.NewConfig(t.TempDir(), 0, 0)
+	e, err := startEmbeddedEtcd(cfg, etcdtest.ReadyTimeout)
+	require.NoError(t, err)
+	client := v3client.New(e.Server)
+	_, err = client.Put(t.Context(), "key", "value")
+	require.NoError(t, err)
+	memberID := e.Server.MemberID()
+	client.Close()
+	e.Close()
+
+	var request []byte
+	request = protowire.AppendVarint(protowire.AppendTag(request, 1, protowire.VarintType), 1)
+	for field, value := range []string{
+		"PUT",
+		fmt.Sprintf("/0/members/%s/attributes", memberID),
+		`{"name":"default","clientURLs":["http://0.0.0.0:2379"]}`,
+	} {
+		request = protowire.AppendTag(request, protowire.Number(field+2), protowire.BytesType)
+		request = protowire.AppendString(request, value)
+	}
+
+	walDir := datadir.ToWALDir(cfg.Dir)
+	snapshots, err := wal.ValidSnapshotEntries(cfg.GetLogger(), walDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, snapshots)
+	w, err := wal.Open(cfg.GetLogger(), walDir, snapshots[len(snapshots)-1])
+	require.NoError(t, err)
+	_, state, entries, err := w.ReadAll()
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+	// Reuse the last entry, which is the Put above, to carry the v2 request.
+	entry := entries[len(entries)-1]
+	entry.Index = proto.Uint64(entry.GetIndex() + 1)
+	entry.Data = request
+	state.Commit = entry.Index
+	require.NoError(t, w.Save(state, entries[len(entries)-1:]))
+	require.NoError(t, w.Close())
+
+	restarted, err := startEmbeddedEtcd(cfg, etcdtest.ReadyTimeout)
+	require.NoError(t, err)
+	t.Cleanup(restarted.Close)
+	client = v3client.New(restarted.Server)
+	t.Cleanup(func() { client.Close() })
+	resp, err := client.Get(t.Context(), "key")
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	require.Equal(t, "value", string(resp.Kvs[0].Value))
 }
 
 func TestStartEmbeddedEtcdTimeout(t *testing.T) {
