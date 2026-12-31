@@ -12,8 +12,6 @@ analyzer-offline = []
 analyzer-remote-tls = [
     "dep:reqwest",
     "dep:md5",
-    "dep:flate2",
-    "dep:tar",
     "lindera-dictionary/build_rs",
     "tonic/_tls-any",
     "tonic/tls-ring",
@@ -40,8 +38,8 @@ tantivy-5 = { package = "tantivy", git = "https://github.com/zilliztech/tantivy"
 # Preserve persisted analyzer output independently of Tantivy upgrades.
 rust-stemmers = { git = "https://github.com/milvus-io/rust-stemmers.git", rev = "3b2545218f76e797baecbf91fa1cbd2c0db60726" }
 lindera = "0.42.4"
-# Pin tokenizer semantics for persisted indexes. Dictionaries and the Kiwi
-# runtime are installed by operators, never fetched when opening an analyzer.
+# Pin tokenizer semantics for persisted indexes. System data comes from
+# preinstalled files or registered FileResources, including in offline builds.
 sudachi = { git = "https://github.com/WorksApplications/sudachi.rs.git", rev = "5de0410b6edfd428fc510cc9763440772e9619d5" } # v0.7.0
 unicode-normalization = "0.1"
 libloading = "0.8"
@@ -93,8 +91,11 @@ reqwest = { version = "0.12.15", features = [
 ], default-features = false, optional = true }
 md5 = { version = "0.7.0", optional = true }
 rand = "0.9.1"
-flate2 = { version = "1.1.0", optional = true }
-tar = { version = "0.4.44", optional = true }
+
+# Local extraction of pinned Sudachi and Kiwi data does not require TLS.
+flate2 = "1.1.0"
+tar = "0.4.44"
+zip = { version = "5.1.1", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 criterion = "0.5"

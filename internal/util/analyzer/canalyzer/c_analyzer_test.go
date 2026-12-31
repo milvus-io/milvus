@@ -367,26 +367,55 @@ func TestBuildRuntimeOptions(t *testing.T) {
 	params := paramtable.Get()
 	localResourcePath := "/tmp/milvus-analyzer-test"
 	urlKey := "function.analyzer.lindera.download_urls.ipadic"
+	aliasKey := "function.analyzer.lindera.download_urls..custom"
 	previousPath := params.FunctionCfg.LocalResourcePath.SwapTempValue(localResourcePath)
-	require.NoError(t, params.SaveGroup(map[string]string{urlKey: "http://a.test/ipadic.tar.gz, http://b.test/ipadic.tar.gz"}))
+	require.NoError(t, params.SaveGroup(map[string]string{
+		urlKey:   "http://a.test/ipadic.tar.gz, http://b.test/ipadic.tar.gz",
+		aliasKey: "http://a.test/custom.tar.gz",
+	}))
 	defer params.FunctionCfg.LocalResourcePath.SwapTempValue(previousPath)
 	defer params.Reset(urlKey)
+	defer params.Reset(aliasKey)
 	previousPolicy := params.FunctionCfg.AnalyzerOnError.SwapTempValue("empty")
 	defer params.FunctionCfg.AnalyzerOnError.SwapTempValue(previousPolicy)
+	previousDownload := params.FunctionCfg.EnableDictionaryDownload.SwapTempValue("false")
+	defer params.FunctionCfg.EnableDictionaryDownload.SwapTempValue(previousDownload)
 
-	options := BuildRuntimeOptions()
+	options, err := BuildRuntimeOptions()
+	require.NoError(t, err)
+	require.Equal(t, false, options["enable_dictionary_download"])
+	require.Empty(t, options["dictionary_versions"])
 	assert.Equal(t, "empty", options["on_error"])
 	assert.Equal(t, params.TLSAllowedPath.GetValue(), options["tls_allowed_path"])
 	assert.Equal(t, localResourcePath, options[DefaultDictPathKey])
 	assert.Equal(t, pathutil.GetPath(pathutil.FileResourcePath, paramtable.GetNodeID()), options[ResourcePathKey])
-	assert.Equal(t,
-		map[string][]string{"ipadic": {"http://a.test/ipadic.tar.gz", "http://b.test/ipadic.tar.gz"}},
-		options[LinderaDictURLKey],
-	)
-	assert.Equal(t,
-		map[string][]string{"ipadic": {"http://a.test/ipadic.tar.gz"}},
-		buildLinderaDownloadURLs(map[string]string{".ipadic": "http://a.test/ipadic.tar.gz"}),
-	)
+	urls, ok := options[LinderaDictURLKey].(map[string][]string)
+	require.True(t, ok)
+	assert.Equal(t, []string{"http://a.test/ipadic.tar.gz", "http://b.test/ipadic.tar.gz"}, urls["ipadic"])
+	assert.Equal(t, []string{"http://a.test/custom.tar.gz"}, urls["custom"])
+}
+
+func TestBuildRuntimeOptionsDictionaryVersions(t *testing.T) {
+	cfg := paramtable.Get()
+	key := cfg.FunctionCfg.DictionaryVersions.Key
+	defer cfg.Reset(key)
+	const versions = `[{"kind":"lindera:ko-dic","version":"2.2.0","filename":"mecab-2.2.0.tar.gz",
+		"size":%d,"sha256":%q,"urls":["https://example.test/archive?token=private"]}]`
+	digest := strings.Repeat("ab", 32)
+	require.NoError(t, cfg.Save(key, fmt.Sprintf(versions, 1234, digest)))
+	opts, err := BuildRuntimeOptions()
+	require.NoError(t, err)
+	data, err := json.Marshal(opts["dictionary_versions"])
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`{"mecab-2.2.0.tar.gz":{"kind":"lindera:ko-dic","size":1234,"sha256":%q}}`, digest), string(data))
+	all, err := json.Marshal(opts)
+	require.NoError(t, err)
+	require.NotContains(t, string(all), "token=private")
+
+	require.NoError(t, cfg.Save(key, fmt.Sprintf(versions, -1, digest)))
+	opts, err = BuildRuntimeOptions()
+	require.Error(t, err)
+	require.Nil(t, opts)
 }
 
 func testAnalyzerDictionaryFiles(t *testing.T) {

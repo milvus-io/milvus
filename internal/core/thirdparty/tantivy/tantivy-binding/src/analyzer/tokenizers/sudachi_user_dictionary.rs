@@ -1,10 +1,8 @@
-//! Compile a registered Sudachi CSV against the same verified Core snapshot
+//! Compile a registered Sudachi CSV against the same verified system snapshot
 //! used by the analyzer. No caller-supplied dictionary binaries or plugins.
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
-use once_cell::sync::Lazy;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sudachi::config::Config;
@@ -16,7 +14,7 @@ use sudachi::dic::subset::InfoSubset;
 use sudachi::dic::word_id::{DictId, WordId};
 use sudachi::dic::{DictionaryAccess, LexiconAccess};
 
-use super::sudachi_tokenizer::load_system_bytes;
+use super::sudachi_tokenizer::cached_dictionary;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 
@@ -141,7 +139,7 @@ fn validate_entries<'a>(system: LoadedDictionary<'a>, bytes: &'a [u8]) -> Result
 
 fn compile(system: &[u8], csv: Vec<u8>) -> Result<Vec<u8>> {
     let dictionary = LoadedDictionary::load_system(system).map_err(|_| {
-        TantivyBindingError::InternalError("failed to initialize SudachiDict Core".into())
+        TantivyBindingError::InternalError("failed to initialize Sudachi system dictionary".into())
     })?;
     let mut builder = DictBuilder::new_user(&dictionary);
     // Upstream errors can contain original rows. Keep dictionary contents out
@@ -162,36 +160,30 @@ fn compile(system: &[u8], csv: Vec<u8>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn build(system: &'static [u8], csv: Vec<u8>) -> Result<Arc<JapaneseDictionary>> {
+fn build(system: Storage, csv: Vec<u8>) -> Result<JapaneseDictionary> {
     let config = Config::new_embedded().map_err(|_| {
         TantivyBindingError::InternalError("invalid embedded Sudachi configuration".into())
     })?;
-    let mut storage = SudachiDicData::new(Storage::Borrowed(system));
+    let mut storage = SudachiDicData::new(system);
     // from_cfg_storage checks the system signature embedded by new_user.
     // Cloned analyzers retain the compiled data even after the file lease ends.
-    storage.add_user(Storage::Owned(compile(system, csv)?));
-    JapaneseDictionary::from_cfg_storage(&config, storage)
-        .map(Arc::new)
-        .map_err(|_| invalid_csv())
-}
-
-#[derive(Default)]
-struct DictionaryCache {
-    recent: Option<Arc<JapaneseDictionary>>,
-    live: HashMap<[u8; 32], Weak<JapaneseDictionary>>,
+    let user = compile(storage.system(), csv)?;
+    storage.add_user(Storage::Owned(user));
+    JapaneseDictionary::from_cfg_storage(&config, storage).map_err(|_| invalid_csv())
 }
 
 pub(super) fn load(
     dir: &Path,
+    configured: bool,
     value: &Value,
     helper: &mut FileResourcePathHelper,
 ) -> Result<Arc<JapaneseDictionary>> {
     validate(value)?;
     // Serialize CSV reads as well as compilation. Waiting requests should
     // not each hold a full CSV while Sudachi indexes the Core lexicon.
-    static CACHE: Lazy<Mutex<DictionaryCache>> = Lazy::new(Default::default);
-    let mut cache = CACHE.lock().map_err(|_| {
-        TantivyBindingError::InternalError("Sudachi user dictionary cache unavailable".into())
+    static CSV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CSV_LOCK.lock().map_err(|_| {
+        TantivyBindingError::InternalError("Sudachi user dictionary lock poisoned".into())
     })?;
     // Resolve the name through the caller's schema snapshot on every build.
     // This records the ID for DDL and keeps same-name replacements isolated.
@@ -199,25 +191,12 @@ pub(super) fn load(
     if csv.is_empty() || csv.contains(&0) {
         return Err(invalid_csv());
     }
-    let system = load_system_bytes(dir)?;
-    // load_system_bytes pins the Core digest. Keep one warm dictionary and
-    // reuse other live analyzers' dictionaries without extending their lives.
-    let csv_digest: [u8; 32] = Sha256::digest(&csv).into();
-    let dictionary = match cache.live.get(&csv_digest).and_then(Weak::upgrade) {
-        Some(dict) => dict,
-        None => {
-            let dict = std::panic::catch_unwind(|| build(system, csv)).map_err(|_| {
-                TantivyBindingError::InternalError(
-                    "Sudachi user dictionary compilation failed".into(),
-                )
-            })??;
-            cache.live.insert(csv_digest, Arc::downgrade(&dict));
-            dict
-        }
-    };
-    cache.recent = Some(dictionary.clone());
-    cache.live.retain(|_, entry| entry.strong_count() > 0);
-    Ok(dictionary)
+    // The same user CSV can refer to different POS IDs and split entries
+    // when compiled against another version of the system dictionary.
+    let csv_digest = Sha256::digest(&csv).into();
+    cached_dictionary(dir, configured, Some(csv_digest), |system| {
+        build(system, csv)
+    })
 }
 
 #[cfg(test)]
@@ -264,7 +243,7 @@ mod tests {
             r#"{"resource_map":{"products":42},"resource_file_names":{"products":"other.csv"},"validate_resource_names":true}"#,
             true,
         ).unwrap();
-        let result = load(Path::new("unused"), &reference(), &mut helper);
+        let result = load(Path::new("unused"), false, &reference(), &mut helper);
         assert!(matches!(
             result,
             Err(TantivyBindingError::InvalidArgument(_))
@@ -373,17 +352,15 @@ mod tests {
         );
         let acquire = |info: &Value| {
             let mut helper = FileResourcePathHelper::from_json(&info.to_string(), true).unwrap();
-            load(&dict_dir, &reference(), &mut helper).unwrap()
+            load(&dict_dir, false, &reference(), &mut helper).unwrap()
         };
         let a = acquire(&info);
         std::fs::write(&replacement, CSV.replace("検索製品", "別名")).unwrap();
         let b = acquire(&info);
         assert!(!Arc::ptr_eq(&a, &b));
-        let weak_b = Arc::downgrade(&b);
-        drop(b);
         info["resource_map"]["products"] = json!(42);
         assert!(Arc::ptr_eq(&a, &acquire(&info)));
-        assert!(weak_b.upgrade().is_none());
+        drop((a, b));
         info["resource_map"]["products"] = json!(43);
         std::fs::write(&replacement, b"").unwrap();
         assert!(matches!(

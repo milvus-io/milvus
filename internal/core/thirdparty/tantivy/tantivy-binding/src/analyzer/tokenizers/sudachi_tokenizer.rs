@@ -1,9 +1,9 @@
-//! Japanese morphology using Sudachi.rs and a pinned SudachiDict Core snapshot.
+//! Japanese morphology using Sudachi.rs and verified dictionary snapshots.
 use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use once_cell::sync::OnceCell;
 use serde_json::{Map, Value};
@@ -17,9 +17,11 @@ use sudachi::error::SudachiError;
 use tantivy::tokenizer::Token;
 use unicode_normalization::UnicodeNormalization;
 
+use super::chunks::{packed_len, Limit};
 use super::morphology::{resource_dir, Morphology};
 use super::sudachi_plugins::{ConfiguredDictionary, InputNormalization};
 use super::sudachi_user_dictionary;
+use crate::analyzer::dictionary_cache::DictionaryCache;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 mod options;
@@ -32,7 +34,9 @@ const VERSION: &str = "20261015";
 const DICT_BYTES: u64 = 202_236_003;
 const DICT_SHA256: &str = "e815659f6ad6f6118725103d47d317d660276ff3a15f668f8fc123ec3c4e6646";
 
-fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
+const MAX_CONFIGURED_BYTES: u64 = 1 << 30;
+
+fn read_dictionary(dir: &Path, configured: bool) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -42,24 +46,28 @@ fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
     }
     let read_error = |e: io::Error| {
         TantivyBindingError::InternalError(format!(
-            "cannot read SudachiDict Core {VERSION} ({})",
+            "cannot read Sudachi system dictionary ({})",
             e.kind()
         ))
     };
     let file = options.open(dir.join("system.dic")).map_err(read_error)?;
     let metadata = file.metadata().map_err(read_error)?;
-    if !metadata.is_file() || metadata.len() != DICT_BYTES {
+    let size = metadata.len();
+    if !metadata.is_file()
+        || !(1..=MAX_CONFIGURED_BYTES).contains(&size)
+        || (!configured && size != DICT_BYTES)
+    {
         return Err(TantivyBindingError::InternalError(
-            "invalid SudachiDict Core file or size".into(),
+            "invalid Sudachi system dictionary file or size".into(),
         ));
     }
-    // Keep the exact verified bytes alive. An in-place update must not change
+    // Keep the dictionary bytes alive. An in-place update must not change
     // the dictionary under the parser or invalidate a live mmap.
-    let mut bytes = Vec::with_capacity(DICT_BYTES as usize + 1);
-    file.take(DICT_BYTES + 1)
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    file.take(size + 1)
         .read_to_end(&mut bytes)
         .map_err(read_error)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != DICT_SHA256 {
+    if !configured && format!("{:x}", Sha256::digest(&bytes)) != DICT_SHA256 {
         return Err(TantivyBindingError::InternalError(
             "SudachiDict Core checksum mismatch".into(),
         ));
@@ -67,45 +75,56 @@ fn verified_bytes(dir: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// Keep one verified, immutable snapshot of the pinned Core data even when
-// different fields add different user vocabularies.
-pub(super) fn load_system_bytes(dir: &Path) -> Result<&'static [u8]> {
+fn system_storage(dir: &Path, configured: bool) -> Result<Storage> {
+    // A configured dictionary owns its bytes. Only the pinned
+    // release can share a process-lifetime snapshot across user vocabularies.
+    if configured {
+        return read_dictionary(dir, true).map(Storage::Owned);
+    }
     static CORE: OnceCell<(PathBuf, Vec<u8>)> = OnceCell::new();
     let (root, data) =
-        CORE.get_or_try_init(|| verified_bytes(dir).map(|bytes| (dir.to_owned(), bytes)))?;
+        CORE.get_or_try_init(|| read_dictionary(dir, false).map(|bytes| (dir.to_owned(), bytes)))?;
     if root != dir {
-        // Changing the resource root must still check its local installation.
-        verified_bytes(dir)?;
+        read_dictionary(dir, false)?;
     }
-    Ok(data)
+    Ok(Storage::Borrowed(data))
 }
 
-fn load_dictionary(dir: &Path) -> Result<JapaneseDictionary> {
-    let bytes = load_system_bytes(dir)?;
+fn load_dictionary(system: Storage) -> Result<JapaneseDictionary> {
     let cfg = Config::new_embedded().map_err(|_| {
         TantivyBindingError::InternalError("invalid embedded Sudachi configuration".into())
     })?;
-    JapaneseDictionary::from_cfg_storage(&cfg, SudachiDicData::new(Storage::Borrowed(bytes)))
-        .map_err(|_| {
-            TantivyBindingError::InternalError("failed to initialize SudachiDict Core".into())
-        })
+    JapaneseDictionary::from_cfg_storage(&cfg, SudachiDicData::new(system)).map_err(|_| {
+        TantivyBindingError::InternalError("failed to initialize Sudachi system dictionary".into())
+    })
 }
 
-fn dictionary(dir: &Path) -> Result<Arc<JapaneseDictionary>> {
-    // Single-flight per process, only on analyzer creation. A failed load
-    // never populates the cache, so provisioning can be retried in place.
-    static CACHE: Mutex<Option<(PathBuf, Arc<JapaneseDictionary>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().map_err(|_| {
-        TantivyBindingError::InternalError("Sudachi dictionary cache lock poisoned".into())
-    })?;
-    if let Some((path, dict)) = cache.as_ref() {
-        if path == dir {
-            return Ok(Arc::clone(dict));
-        }
-    }
-    let dict = Arc::new(load_dictionary(dir)?);
-    *cache = Some((dir.to_owned(), Arc::clone(&dict)));
-    Ok(dict)
+#[derive(PartialEq, Eq)]
+struct DictionaryKey {
+    dir: PathBuf,
+    configured: bool,
+    user_digest: Option<[u8; 32]>,
+}
+
+pub(super) fn cached_dictionary(
+    dir: &Path,
+    configured: bool,
+    user_digest: Option<[u8; 32]>,
+    build: impl FnOnce(Storage) -> Result<JapaneseDictionary>,
+) -> Result<Arc<JapaneseDictionary>> {
+    static CACHE: DictionaryCache<DictionaryKey, JapaneseDictionary> = DictionaryCache::new();
+    let key = DictionaryKey {
+        dir: dir.to_owned(),
+        configured,
+        user_digest,
+    };
+    CACHE.get_or_load(key, || {
+        let system = system_storage(dir, configured)?;
+        // Incompatible dictionaries must not unwind through the C interface.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(system))).map_err(|_| {
+            TantivyBindingError::InternalError("Sudachi dictionary initialization failed".into())
+        })?
+    })
 }
 
 #[derive(Clone)]
@@ -117,6 +136,11 @@ pub(super) struct SudachiTokenizer {
 }
 
 impl SudachiTokenizer {
+    #[cfg(test)]
+    pub(super) fn lexicon_size(&self) -> u32 {
+        self.dict.inner.lexicon().size()
+    }
+
     pub(super) fn from_json(
         params: Option<&Map<String, Value>>,
         helper: &mut FileResourcePathHelper,
@@ -140,10 +164,15 @@ impl SudachiTokenizer {
         helper: &mut FileResourcePathHelper,
     ) -> Result<Self> {
         let opts = Options::parse(params)?;
-        let dir = dir()?;
+        let (dir, configured) = super::morphology_assets::SUDACHI.resolve(
+            params,
+            helper,
+            dir,
+            super::morphology_assets::extract_sudachi,
+        )?;
         let inner = match opts.user_dictionary {
-            Some(value) => sudachi_user_dictionary::load(&dir, value, helper)?,
-            None => dictionary(&dir)?,
+            Some(value) => sudachi_user_dictionary::load(&dir, configured, value, helper)?,
+            None => cached_dictionary(&dir, configured, None, load_dictionary)?,
         };
         let pos_actions = pos_actions(&inner, opts.filter_pos, &opts.stop_tags)?;
         let dict = ConfiguredDictionary::new(
@@ -161,25 +190,6 @@ impl SudachiTokenizer {
             pos_actions,
         })
     }
-}
-
-// Sudachi.rs 0.7.0 limits the original input to u16::MAX / 4 * 3 bytes.
-// The separate character cap bounds the lattice even for all-ASCII input.
-const MAX_INPUT_BYTES: usize = 49_149;
-const MAX_CHUNK_CHARS: usize = 32_768;
-
-fn chunk_len(text: &str) -> usize {
-    if text.len() <= MAX_CHUNK_CHARS {
-        return text.len();
-    }
-    let mut end = text.len().min(MAX_INPUT_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end]
-        .char_indices()
-        .nth(MAX_CHUNK_CHARS)
-        .map_or(end, |(offset, _)| offset)
 }
 
 // Keep diagnostics independent of the input and the backend's error payload.
@@ -207,7 +217,7 @@ pub(super) fn analyze_chunks(
     let mut position = 0;
     while base < text.len() {
         let remaining = &text[base..];
-        let mut len = chunk_len(remaining);
+        let mut len = Limit::SUDACHI.chunk_len(remaining);
         let checkpoint = tokens.len();
         loop {
             let chunk = &remaining[..len];
@@ -220,11 +230,12 @@ pub(super) fn analyze_chunks(
             };
             tokens.truncate(checkpoint);
             // Normalization can expand a bounded input beyond u16::MAX.
-            // Retry half the characters and leave the suffix for the next pass.
+            // Repack with half the character budget. Advance only by the
+            // successful prefix so the next pass includes the whole suffix.
             if matches!(error, ChunkError::InputTooLong) {
                 let half = chunk.chars().count() / 2;
                 if half > 0 {
-                    len = chunk.char_indices().nth(half).unwrap().0;
+                    len = packed_len(chunk, chunk.char_indices().nth(half).unwrap().0);
                     continue;
                 }
             }
@@ -431,6 +442,32 @@ mod tests {
     }
 
     #[test]
+    fn configured_storage_owns_its_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let file = dir.join("system.dic");
+        let original = b"configured snapshot";
+        std::fs::write(&file, original).unwrap();
+        assert!(cached_dictionary(dir, true, None, load_dictionary).is_err());
+        let Storage::Owned(bytes) = system_storage(dir, true).unwrap() else {
+            panic!("configured dictionaries must own their bytes")
+        };
+        // The pinned release still requires the exact Core dictionary.
+        assert!(system_storage(dir, false).is_err());
+        std::fs::write(&file, b"configured snapsh0t").unwrap();
+        assert_eq!(bytes.as_slice(), original);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&file).unwrap();
+            let target = dir.join("target");
+            std::fs::write(&target, original).unwrap();
+            std::os::unix::fs::symlink(target, &file).unwrap();
+            assert!(system_storage(dir, true).is_err());
+        }
+    }
+
+    #[test]
     fn whitespace_mapping_preserves_source_boundaries() {
         assert!(matches!(sudachi_input("注文⑴ ㍿\n"), Cow::Borrowed(_)));
         let text = "猫\u{c}\u{85}\u{1680}\u{2028}\u{2029}犬";
@@ -443,46 +480,28 @@ mod tests {
     }
 
     #[test]
-    fn chunking_preserves_words_until_a_limit_is_reached() {
-        for text in [
-            "東京 ".repeat(3333) + "大阪",
-            "hello ".repeat(1666) + "Milvus",
-            "a".repeat(32_768),
-            "字".repeat(16_383),
-            "あ".repeat(10_000) + &"x".repeat(19_149),
-        ] {
-            assert_eq!(chunk_len(&text), text.len());
-        }
-        assert_eq!(chunk_len(&"a".repeat(32_769)), 32_768);
-        assert_eq!(chunk_len(&("a".repeat(32_767) + "中Z")), 32_770);
-        assert_eq!(chunk_len(&"é".repeat(24_575)), 49_148);
-        assert_eq!(chunk_len(&"字".repeat(16_384)), 49_149);
-        assert_eq!(chunk_len(&"𠮷".repeat(12_288)), 49_148);
-        assert_eq!(chunk_len(&("字".repeat(16_382) + "𠮷")), 49_146);
-    }
-
-    #[test]
-    fn chunking_ignores_sentence_boundaries_and_whitespace() {
-        let text = "a".repeat(20_000) + "。next " + &"b".repeat(20_000);
-        assert_eq!(text[..chunk_len(&text)].chars().count(), 32_768);
-        let text = "a".repeat(32_764) + " Milvus";
-        assert_eq!(chunk_len(&text), 32_768);
-        assert_eq!(&text[chunk_len(&text)..], "vus");
-        let text = "猫".repeat(16_381) + "　大阪";
-        assert_eq!(chunk_len(&text), 49_149);
-        assert_eq!(&text[chunk_len(&text)..], "阪");
-    }
-
-    #[test]
-    fn chunking_always_makes_progress_on_utf8() {
-        let input = format!("{}。{}", "𠮷".repeat(9000), "字".repeat(22000));
-        let mut text = input.as_str();
-        assert_eq!(chunk_len(text), 49_149);
-        while !text.is_empty() {
-            let n = chunk_len(text);
-            assert!(n > 0 && n <= 49_149);
-            assert!(text[..n].chars().count() <= 32_768);
-            text = &text[n..];
+    fn chunk_retry_rolls_back_and_repacks_the_unconsumed_suffix() {
+        let text = "猫。𠮷大阪京都";
+        let tokens = analyze_chunks(text, |part, base, tokens, position| {
+            tokens.push(Token {
+                text: part.to_owned(),
+                offset_from: base,
+                offset_to: base + part.len(),
+                position,
+                position_length: 1,
+            });
+            if part == text {
+                return Err(ChunkError::InputTooLong);
+            }
+            Ok(position + 1)
+        })
+        .unwrap();
+        assert_eq!(tokens.len(), 2);
+        for (i, expected) in ["猫。", "𠮷大阪京都"].iter().enumerate() {
+            let token = &tokens[i];
+            assert_eq!(token.position, i);
+            assert_eq!(token.text, *expected);
+            assert_eq!(&text[token.offset_from..token.offset_to], *expected);
         }
     }
 

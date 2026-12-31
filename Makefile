@@ -724,6 +724,9 @@ install: milvus build-pyudf-runtime-wheel
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 	@python3 scripts/check_fips_s2n.py "$(LIBRARY_PATH)"
 endif
+ifeq ($(OS),Linux)
+	@source "$(PWD)/scripts/select_compiler.sh" && bash "$(PWD)/scripts/prepare_kiwi.sh" --library-only "$(LIBRARY_PATH)"
+endif
 	@echo "Installation successful."
 
 clean:

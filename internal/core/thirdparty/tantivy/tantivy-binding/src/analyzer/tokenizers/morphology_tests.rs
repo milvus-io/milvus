@@ -528,6 +528,30 @@ fn morphology_native_pipeline() {
             check_native(&params, phrase, &expected);
         }
         check_index(&params, phrase, phrase);
+
+        // Without packing, the limit would fall in the second city name.
+        // A phrase spanning the chosen boundary must still match at slop 0.
+        let (text, cities) = if name == "kiwi" {
+            (
+                " ".repeat(MAX_TOKEN_LEN - "서울。부".len()) + "서울。부산",
+                ["서울", "부산"],
+            )
+        } else {
+            (" ".repeat(32_764) + "東京。大阪", ["東京", "大阪"])
+        };
+        check_native(&params, &text, &cities);
+        let mut stream = analyzer.token_stream(&text);
+        for (i, city) in cities.iter().enumerate() {
+            assert!(stream.advance());
+            let t = stream.token();
+            assert_eq!(t.position, i);
+            assert_eq!(&text[t.offset_from..t.offset_to], *city);
+        }
+        assert_eq!(stream.token().offset_to, text.len());
+        assert!(!stream.advance());
+        drop(stream);
+        check_index(&params, &text, &cities.join(" "));
+
         if name == "kiwi" {
             let joined = r#"{"tokenizer":{"type":"kiwi","join_affix":["noun_prefix"]}}"#;
             check_native(joined, "비급여", &["비급여"]);

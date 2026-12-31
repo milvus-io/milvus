@@ -2212,6 +2212,19 @@ function:
     local_resource_path:  # Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.
     on_error: panic # Runtime error policy for Sudachi, Kiwi and Lindera. The default (panic) can terminate the process. Set to empty to log the failure and discard all tokens for the affected value. Initialization errors still fail.
+    enable_dictionary_download: true # Allow HTTP(S) dictionary downloads during FileResource registration and Lindera initialization. Disable to use only pre-staged archives and local dictionaries.
+    dictionary_versions: "[]" # List of additional dictionary archives. Each entry requires kind (sudachi, kiwi or lindera:<dict_kind>), a quoted version, filename, size in bytes and sha256. Omit the optional HTTP or HTTPS urls list to require a preinstalled archive.
+    lindera:
+      download_urls:
+        cc-cedict: https://lindera.dev/CC-CEDICT-MeCab-0.1.0-20200409.tar.gz
+        ipadic: https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz
+        ipadic-neologd: https://lindera.dev/mecab-ipadic-neologd-0.0.7-20200820.tar.gz
+        ko-dic: https://lindera.dev/mecab-ko-dic-2.1.1-20180720.tar.gz
+        unidic: https://lindera.dev/unidic-mecab-2.1.2.tar.gz
+    sudachi:
+      download_urls: https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/sudachidict_core-20261015-py3-none-any.whl # HTTPS mirrors for SudachiDict Core, tried in order. Separate URLs with commas.
+    kiwi:
+      download_urls: https://github.com/bab2min/Kiwi/releases/download/v0.26.0/kiwi_model_v0.26.0_base.tgz # HTTPS mirrors for the Kiwi CoNGram model, tried in order. Separate URLs with commas.
     concurrency_per_cpu_core: 8 # The concurrency per cpu core for analyzer, pipeline not included
     runner_concurrency: 8 # The concurrency for each function runner to tokenize text
   pyUDF:

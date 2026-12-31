@@ -1,17 +1,19 @@
-//! In-process Kiwi 0.26.0. Only the operator chooses the library and model.
+//! In-process Kiwi 0.26.0. The native library always comes from the deployment.
 //! The C interface is pinned to bab2min/Kiwi v0.26.0, include/kiwi/capi.h.
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsString};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use libloading::Library;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tantivy::tokenizer::Token;
 
+use super::chunks::{chunks, Limit};
 use super::morphology::{resource_dir, Morphology};
+use crate::analyzer::dictionary_cache::DictionaryCache;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError::InternalError};
 
@@ -22,9 +24,16 @@ use options::Options;
 const VERSION: &str = "0.26.0";
 const LIB_ENV: &str = "MILVUS_KIWI_LIBRARY";
 
+fn library_path(configured: Option<OsString>) -> PathBuf {
+    match configured {
+        Some(path) => path.into(),
+        None => format!("/milvus/lib/libkiwi.so.{VERSION}").into(),
+    }
+}
+
 // Pinned contents of the v0.26.0 CoNGram base model. Validate before calling
 // the native model reader, which expects trusted, complete binary files.
-const MODEL_FILES: &[(&str, u64, &str)] = &[
+pub(super) const MODEL_FILES: &[(&str, u64, &str)] = &[
     (
         "combiningRule.txt",
         3732,
@@ -77,7 +86,7 @@ const MODEL_FILES: &[(&str, u64, &str)] = &[
     ),
 ];
 
-fn verify_model(dir: &Path) -> Result<()> {
+fn verify_model(dir: &Path, configured: bool) -> Result<()> {
     for &(name, size, expected) in MODEL_FILES {
         let mut options = OpenOptions::new();
         options.read(true);
@@ -90,10 +99,17 @@ fn verify_model(dir: &Path) -> Result<()> {
             |_| InternalError(format!("cannot read Kiwi {VERSION} model file {name}"));
         let mut file = options.open(dir.join(name)).map_err(unavailable)?;
         let metadata = file.metadata().map_err(unavailable)?;
-        if !metadata.is_file() || metadata.len() != size {
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > 1 << 30
+            || (!configured && metadata.len() != size)
+        {
             return Err(InternalError(format!(
                 "invalid Kiwi {VERSION} model file {name}"
             )));
+        }
+        if configured {
+            continue;
         }
         let mut digest = Sha256::new();
         std::io::copy(&mut file, &mut digest).map_err(unavailable)?;
@@ -164,7 +180,9 @@ impl Api {
         // Copied function pointers cannot outlive _library.
         unsafe {
             let lib = Library::new(path).map_err(|_| {
-                InternalError(format!("cannot load Kiwi {VERSION} library from {LIB_ENV}"))
+                InternalError(format!(
+                    "cannot load Kiwi {VERSION} library, check the installation or set {LIB_ENV}"
+                ))
             })?;
             macro_rules! symbol {
                 ($name:literal) => {
@@ -205,6 +223,15 @@ impl Api {
 struct Model {
     api: Api,
     handle: NonNull<c_void>,
+}
+
+// Only inputs to the native model belong here. Token filters are per analyzer.
+#[derive(PartialEq, Eq)]
+struct ModelKey {
+    library: PathBuf,
+    dir: PathBuf,
+    configured: bool,
+    user_digest: Option<[u8; 32]>,
 }
 
 // SAFETY: only immutable, synchronous Kiwi::analyze is exposed. Kiwi 0.26.0
@@ -251,9 +278,26 @@ impl Analysis<'_> {
 }
 
 impl Model {
-    fn open(library: &Path, model: &Path) -> Result<Self> {
+    fn cached(
+        library: &Path,
+        dir: &Path,
+        configured: bool,
+        user_digest: Option<[u8; 32]>,
+        load: impl FnOnce() -> Result<Self>,
+    ) -> Result<Arc<Self>> {
+        static CACHE: DictionaryCache<ModelKey, Model> = DictionaryCache::new();
+        let key = ModelKey {
+            library: library.to_owned(),
+            dir: dir.to_owned(),
+            configured,
+            user_digest,
+        };
+        CACHE.get_or_load(key, load)
+    }
+
+    fn open(library: &Path, model: &Path, configured: bool) -> Result<Self> {
         let api = Api::load(library)?;
-        verify_model(model)?;
+        verify_model(model, configured)?;
         let dir = CString::new(model.as_os_str().as_encoded_bytes())
             .map_err(|_| InternalError("Kiwi model path contains NUL".into()))?;
         const BUILD_DEFAULT: c_int = 15;
@@ -276,17 +320,16 @@ impl KiwiTokenizer {
         helper: &mut FileResourcePathHelper,
     ) -> Result<Self> {
         let options = Options::parse(params)?;
-        let library = std::env::var_os(LIB_ENV)
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                InternalError(format!(
-                    "{LIB_ENV} must point to the Kiwi {VERSION} library"
-                ))
-            })?;
-        let dir = resource_dir("kiwi", VERSION)?;
+        let library = library_path(std::env::var_os(LIB_ENV));
+        let (dir, configured) = super::morphology_assets::KIWI.resolve(
+            params,
+            helper,
+            || resource_dir("kiwi", VERSION),
+            super::morphology_assets::extract_kiwi,
+        )?;
         let model = match params.and_then(|p| p.get("user_dictionary")) {
-            Some(value) => user_dictionary::load(&library, &dir, value, helper)?,
-            None => Self::shared_model(&library, &dir)?,
+            Some(value) => user_dictionary::load(&library, &dir, configured, value, helper)?,
+            None => Self::shared_model(&library, &dir, configured)?,
         };
         Ok(Self {
             model,
@@ -294,21 +337,10 @@ impl KiwiTokenizer {
         })
     }
 
-    fn shared_model(library: &Path, dir: &Path) -> Result<Arc<Model>> {
-        // One operator-selected installation per process. Serialize cold
-        // initialization only; retries remain possible after a load failure.
-        static CACHE: Mutex<Option<(PathBuf, PathBuf, Arc<Model>)>> = Mutex::new(None);
-        let mut cache = CACHE
-            .lock()
-            .map_err(|_| InternalError("Kiwi cache unavailable".into()))?;
-        if let Some((lib, root, model)) = cache.as_ref() {
-            if lib == library && root == dir {
-                return Ok(Arc::clone(model));
-            }
-        }
-        let model = Arc::new(Model::open(library, dir)?);
-        *cache = Some((library.to_owned(), dir.to_owned(), Arc::clone(&model)));
-        Ok(model)
+    fn shared_model(library: &Path, dir: &Path, configured: bool) -> Result<Arc<Model>> {
+        Model::cached(library, dir, configured, None, || {
+            Model::open(library, dir, configured)
+        })
     }
 
     fn chunk(&self, text: &str, base: usize, pos: &mut usize, out: &mut Vec<Token>) -> Result<()> {
@@ -414,23 +446,9 @@ impl Morphology for KiwiTokenizer {
         let mut out = Vec::new();
         let mut position = 0;
         let mut base = 0;
-        while base < text.len() {
-            let rest = &text[base..];
-            // A single numeric term may span the whole chunk. Bound both
-            // Kiwi's u16 length and the (slightly smaller) postings limit.
-            let mut end = rest.len().min(tantivy::tokenizer::MAX_TOKEN_LEN);
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end < rest.len() {
-                if let Some(split) = rest[..end].rfind(char::is_whitespace) {
-                    if split >= end / 2 {
-                        end = split;
-                    }
-                }
-            }
-            self.chunk(&rest[..end], base, &mut position, &mut out)?;
-            base += end;
+        for chunk in chunks(text, Limit::INDEX) {
+            self.chunk(chunk, base, &mut position, &mut out)?;
+            base += chunk.len();
         }
         Ok(out)
     }
@@ -514,6 +532,16 @@ mod tests {
     }
 
     #[test]
+    fn kiwi_library_path_defaults_to_image_location() {
+        assert_eq!(
+            library_path(None),
+            Path::new("/milvus/lib/libkiwi.so.0.26.0")
+        );
+        let custom = Path::new("/opt/kiwi/libkiwi.so");
+        assert_eq!(library_path(Some(custom.into())), custom);
+    }
+
+    #[test]
     fn kiwi_deployment_errors_are_internal() {
         for path in ["relative", "/missing-kiwi-installation-test/kiwi.so"] {
             assert!(
@@ -521,7 +549,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(verify_model(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
+            matches!(verify_model(Path::new("/missing-kiwi-installation-test"), false), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
         );
     }
 
@@ -531,10 +559,22 @@ mod tests {
         let lib = PathBuf::from(std::env::var_os(LIB_ENV).unwrap());
         let dir = PathBuf::from(std::env::var_os("MILVUS_KIWI_TEST_MODEL").unwrap());
         let make = |params: Value| KiwiTokenizer {
-            model: KiwiTokenizer::shared_model(&lib, &dir).unwrap(),
+            model: KiwiTokenizer::shared_model(&lib, &dir, false).unwrap(),
             options: Arc::new(Options::parse(params.as_object()).unwrap()),
         };
         let filtered = make(json!({}));
+        // Two FileResource IDs can point to the same release in different directories.
+        // Opening B between two uses of A must not rebuild A.
+        let other = tempfile::tempdir().unwrap();
+        for &(name, _, _) in MODEL_FILES {
+            let src = dir.join(name);
+            let dst = other.path().join(name);
+            std::fs::hard_link(&src, &dst)
+                .or_else(|_| std::fs::copy(src, dst).map(drop))
+                .unwrap();
+        }
+        let second = KiwiTokenizer::shared_model(&lib, other.path(), false).unwrap();
+        assert!(!Arc::ptr_eq(&filtered.model, &second));
         let all = make(json!({"filter_pos":false}));
         assert!(Arc::ptr_eq(&filtered.model, &all.model));
         let terms = |params: Value, text: &str| {
