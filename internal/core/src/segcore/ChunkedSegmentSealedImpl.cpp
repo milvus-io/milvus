@@ -2758,13 +2758,7 @@ ChunkedSegmentSealedImpl::StageColumnGroupReaders(
         storage::LoonFFIPropertiesSingleton::GetInstance();
     auto load_properties = storage_properties.GetProperties(
         {.talon_stage = storage::kTalonStageLoadOpen});
-    auto take_properties = storage_properties.GetProperties(
-        {.talon_stage = storage::kTalonStageTake});
-    // Equivalent policies share an immutable snapshot. Compare before
-    // creating collection-specific external filesystem aliases.
-    if (take_properties == load_properties) {
-        take_properties.reset();
-    }
+    auto take_properties = storage_properties.GetTakeReaderProperties();
     ArrowSchemaPtr arrow_schema;
     std::shared_ptr<std::vector<std::string>> needed_columns;
     if (schema_snapshot->is_external_collection()) {

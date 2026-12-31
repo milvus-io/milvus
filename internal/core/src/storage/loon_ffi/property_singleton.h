@@ -77,6 +77,10 @@ class LoonFFIPropertiesSingleton {
     std::shared_ptr<const milvus_storage::api::Properties>
     GetProperties(const PropertiesOptions& options) const;
 
+    // Null means take() can reuse the load reader and its metadata cache.
+    std::shared_ptr<const milvus_storage::api::Properties>
+    GetTakeReaderProperties() const;
+
     void
     SetS3CrtQueueSizes(uint32_t crt_queue_sizes);
 

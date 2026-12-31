@@ -1167,6 +1167,14 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
                                 .get());
                         const bool is_local =
                             std::string_view(storage_type) == "local";
+                        if (request.take) {
+                            // load_open alone must not create a second reader.
+                            const bool separate =
+                                stage.take && !stage.ordinary && mode != 0 &&
+                                (!is_local || external);
+                            EXPECT_EQ(singleton.GetTakeReaderProperties(),
+                                      separate ? properties : nullptr);
+                        }
                         const bool selected =
                             (request.load_open && stage.load_open) ||
                             (request.manifest && stage.manifest) ||
