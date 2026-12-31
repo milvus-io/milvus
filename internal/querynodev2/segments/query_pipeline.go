@@ -250,9 +250,14 @@ func extractSegcoreResult(
 	var fieldsData []*schemapb.FieldData
 	var elementLevel bool
 	var elementIndices []*segcorepb.ElementIndices
+	var fetchRemoteBytes, fetchTotalBytes int64
 
 	switch output := rawOutput.(type) {
 	case *segcorepb.RetrieveResults:
+		// Only the two-phase pipeline returns a segcore result. Its offset
+		// reads are additional to the first-phase segment scans below.
+		fetchRemoteBytes = output.GetScannedRemoteBytes()
+		fetchTotalBytes = output.GetScannedTotalBytes()
 		ids = output.GetIds()
 		fieldsData = output.GetFieldsData()
 		elementLevel = output.GetElementLevel()
@@ -281,8 +286,8 @@ func extractSegcoreResult(
 		ElementIndices:     elementIndices,
 		AllRetrieveCount:   sumInt64Field(segcoreResults, func(r *segcorepb.RetrieveResults) int64 { return r.GetAllRetrieveCount() }),
 		HasMoreResult:      anyFieldTrue(segcoreResults, func(r *segcorepb.RetrieveResults) bool { return r.GetHasMoreResult() }),
-		ScannedRemoteBytes: sumInt64Field(segcoreResults, func(r *segcorepb.RetrieveResults) int64 { return r.GetScannedRemoteBytes() }),
-		ScannedTotalBytes:  sumInt64Field(segcoreResults, func(r *segcorepb.RetrieveResults) int64 { return r.GetScannedTotalBytes() }),
+		ScannedRemoteBytes: fetchRemoteBytes + sumInt64Field(segcoreResults, (*segcorepb.RetrieveResults).GetScannedRemoteBytes),
+		ScannedTotalBytes:  fetchTotalBytes + sumInt64Field(segcoreResults, (*segcorepb.RetrieveResults).GetScannedTotalBytes),
 	}
 
 	// Only fill empty fields when result has no data at all.

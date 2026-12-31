@@ -320,10 +320,13 @@ func fetchFieldsProto(
 }
 
 func assembleFetchedFields(segmentResults []*segcorepb.RetrieveResults, merged *MergedResultWithOffsets, ret *segcorepb.RetrieveResults, maxOutputSize int64) error {
+	// Each segment reports the cost of its entire offset batch, even
+	// when multiple selected rows refer to the same segment.
 	for _, r := range segmentResults {
-		if r != nil && len(r.GetFieldsData()) != 0 {
+		ret.ScannedRemoteBytes += r.GetScannedRemoteBytes()
+		ret.ScannedTotalBytes += r.GetScannedTotalBytes()
+		if ret.FieldsData == nil && len(r.GetFieldsData()) != 0 {
 			ret.FieldsData = typeutil.PrepareResultFieldData(r.GetFieldsData(), int64(len(merged.Selections)))
-			break
 		}
 	}
 
