@@ -34,6 +34,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/packed/writer.h"
 #include "milvus-storage/format/parquet/file_reader.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
@@ -48,7 +49,6 @@
 
 using namespace milvus;
 using namespace milvus::segcore;
-namespace pb = milvus::proto;
 
 class TestGrowingStorageV2 : public ::testing::Test {
     void
@@ -190,7 +190,16 @@ TEST_F(TestGrowingStorageV2, LoadFieldData) {
     segment->LoadFieldData(load_info);
 }
 
-TEST_F(TestGrowingStorageV2, LoadMultipleFilesInBinlogOrder) {
+// The log IDs of the string group always go down. Those of the other group
+// change by the parameter, so either one group descends or both do.
+class GrowingStorageV2OrderTest : public TestGrowingStorageV2,
+                                  public ::testing::WithParamInterface<int> {};
+
+INSTANTIATE_TEST_SUITE_P(LogIdStep,
+                         GrowingStorageV2OrderTest,
+                         ::testing::Values(2, -2));
+
+TEST_P(GrowingStorageV2OrderTest, LoadMultipleFilesInBinlogOrder) {
     const auto directory = path_ + "/growing-binlog-order";
     ASSERT_TRUE(fs_->CreateDir(directory).ok());
     auto cleanup = folly::makeGuard([&] { (void)fs_->DeleteDir(directory); });
@@ -198,16 +207,17 @@ TEST_F(TestGrowingStorageV2, LoadMultipleFilesInBinlogOrder) {
     info.storage_version = 2;
     milvus_storage::StorageConfig config{};
     std::vector<std::vector<int>> groups = {{2}, {0, 1}};
-    // Supply files out of order in both column groups.
-    for (int row : {2, 0, 1}) {
-        std::vector<std::string> paths;
+    // The recorded order defines the rows, whatever the file names say.
+    const int first = GetParam() > 0 ? 2 : 6;
+    for (int row = 0; row < 3; ++row) {
+        std::vector<std::string> paths{
+            directory + "/" + std::to_string(5 - 2 * row),
+            directory + "/" + std::to_string(first + GetParam() * row)};
         for (int group : {0, 1}) {
-            paths.emplace_back(directory + "/" +
-                               std::to_string(row * 2 + group + 1));
             auto& field = info.field_infos[group];
             field.field_id = group;
             field.row_count = record_batch_->num_rows();
-            field.insert_files.push_back(paths.back());
+            field.insert_files.push_back(paths[group]);
             field.entries_nums.push_back(1);
         }
         auto result = milvus_storage::PackedRecordBatchWriter::Make(
@@ -229,18 +239,23 @@ TEST_F(TestGrowingStorageV2, LoadMultipleFilesInBinlogOrder) {
     auto pk = schema->AddDebugField("pk", DataType::INT64, false);
     auto str = schema->AddDebugField("str", DataType::VARCHAR, true);
     schema->set_primary_field_id(pk);
-    auto segment = CreateGrowingSegment(schema, empty_index_meta);
-    segment->LoadFieldData(info);
-    ASSERT_EQ(segment->get_row_count(), 3);
     int64_t offsets[] = {0, 1, 2};
-    auto timestamps = segment->bulk_subscript(nullptr, ts, offsets, 3);
-    auto keys = segment->bulk_subscript(nullptr, pk, offsets, 3);
-    auto strings = segment->bulk_subscript(nullptr, str, offsets, 3);
-    for (int row = 0; row < 3; ++row) {
-        EXPECT_EQ(timestamps->scalars().long_data().data(row), ts_values[row]);
-        EXPECT_EQ(keys->scalars().long_data().data(row), pk_values[row]);
-        EXPECT_EQ(strings->scalars().string_data().data(row), str_values[row]);
-    }
+    auto check_rows = [&](SegmentInternalInterface& segment) {
+        segment.LoadFieldData(info);
+        ASSERT_EQ(segment.get_row_count(), 3);
+        auto timestamps = segment.bulk_subscript(nullptr, ts, offsets, 3);
+        auto keys = segment.bulk_subscript(nullptr, pk, offsets, 3);
+        auto strings = segment.bulk_subscript(nullptr, str, offsets, 3);
+        for (int row = 0; row < 3; ++row) {
+            EXPECT_EQ(timestamps->scalars().long_data().data(row),
+                      ts_values[row]);
+            EXPECT_EQ(keys->scalars().long_data().data(row), pk_values[row]);
+            EXPECT_EQ(strings->scalars().string_data().data(row),
+                      str_values[row]);
+        }
+    };
+    check_rows(*CreateGrowingSegment(schema, empty_index_meta));
+    check_rows(*CreateSealedSegment(schema));
 
     // Old binlogs still contain the string field after it is dropped.
     auto reduced = std::make_shared<Schema>();

@@ -1002,8 +1002,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
             id_,
             column_group_id.get(),
             "SegmentGrowingImpl::load_column_group_data_internal()");
-        auto insert_files = info.insert_files;
-        storage::SortByPath(insert_files);
+        const auto& insert_files = info.insert_files;
         auto fs = milvus_storage::ArrowFileSystemSingleton::GetInstance()
                       .GetArrowFileSystem();
         auto column_group_info =

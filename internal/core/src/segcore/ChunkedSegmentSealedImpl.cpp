@@ -341,8 +341,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                    "[StorageV2] The row count of field data is 0");
 
         auto column_group_id = FieldId(id);
-        auto insert_files = info.insert_files;
-        storage::SortByPath(insert_files);
+        const auto& insert_files = info.insert_files;
         auto fs = milvus_storage::ArrowFileSystemSingleton::GetInstance()
                       .GetArrowFileSystem();
 

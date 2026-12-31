@@ -763,10 +763,6 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
             config, SEGMENT_INSERT_FILES_KEY);
     AssertInfo(segment_insert_files.has_value(),
                "segment insert files is empty when build index");
-    auto all_remote_files = segment_insert_files.value();
-    for (auto& remote_files : all_remote_files) {
-        SortByPath(remote_files);
-    }
 
     auto local_chunk_manager =
         LocalChunkManagerSingleton::GetInstance().GetChunkManager();
@@ -807,6 +803,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
                                                 dim,
                                                 element_type);
     } else {
+        auto& all_remote_files = segment_insert_files.value();
         field_datas = GetFieldDatasFromStorageV2(all_remote_files,
                                                  GetFieldDataMeta().field_id,
                                                  data_type.value(),
@@ -1082,10 +1079,7 @@ DiskFileManagerImpl::CacheOptFieldToDisk(const Config& config) {
         AssertInfo(segment_insert_files.has_value(),
                    "segment insert files is empty when build index while "
                    "caching opt fields");
-        remote_files_storage_v2 = segment_insert_files.value();
-        for (auto& remote_files : remote_files_storage_v2) {
-            SortByPath(remote_files);
-        }
+        remote_files_storage_v2 = std::move(segment_insert_files.value());
     }
 
     auto fields_map = opt_fields.value();
