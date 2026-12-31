@@ -94,8 +94,13 @@ func NewMinioClient(ctx context.Context, c *Config) (*minio.Client, error) {
 		return client, err
 	}
 	var onRebuild func()
-	if c.UseIAM && provider == CloudProviderAliyun {
-		onRebuild = aliyun.InvalidateCachedCredentials
+	if c.UseIAM {
+		switch provider {
+		case CloudProviderAliyun:
+			onRebuild = aliyun.InvalidateCachedCredentials
+		case CloudProviderTencent:
+			onRebuild = tencent.InvalidateCachedCredentials
+		}
 	}
 	return InitMinioClientWithBucketCheck(ctx, MinioBucketCheckOptions{
 		BucketName:    c.BucketName,
