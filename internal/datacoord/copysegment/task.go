@@ -706,10 +706,8 @@ func (t *Task) GetTaskVersion() int64 {
 //   - Transient assembly errors leave the task Pending. Ambiguous dispatch
 //     errors retain the assignment for polling before another attempt.
 //
-// Why load the snapshot during dispatch:
-// - Snapshot data contains full binlog paths needed for copy
-// - The first task for a job reads it from storage to populate CopySegmentRequest
-// - Tasks in the same job share a cache to avoid redundant remote reads
+// Dispatch polls the job's shared snapshot cache for the source binlog paths.
+// The inspector starts queued reads outside the scheduler's dispatch round.
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	t.attemptMu.Lock()
 	defer t.attemptMu.Unlock()
@@ -2833,16 +2831,19 @@ func (t *Task) ShouldDeferDispatch() bool {
 	if cooling {
 		return true
 	}
-	if t.SnapshotMeta == nil || (t.Meta != nil && t.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "") != nil) {
+	if t.SnapshotMeta == nil {
 		return false
 	}
 	job, ok := t.CopyMeta.GetJob(t.Ctx, t.GetJobId()).(*Job)
 	if !ok || job == nil || job.SnapshotCache == nil ||
 		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed ||
-		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
+		job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted ||
+		job.SnapshotCache.readyForDispatch() {
 		return false
 	}
-	return !job.SnapshotCache.readyForDispatch()
+	// Only a cold task needs the group scan here. A staged publication
+	// can resume without its source snapshot.
+	return t.Meta == nil || t.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "") == nil
 }
 
 func loadCopySnapshotWithSegments(ctx context.Context, mode snapshotLoadMode, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
