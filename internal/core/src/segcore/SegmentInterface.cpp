@@ -569,7 +569,7 @@ SegmentInternalInterface::FillOrderByResult(
         } else if (!is_field_exist(field_id)) {
             auto& field_meta = plan->schema_->operator[](field_id);
             col = bulk_subscript_not_exist_field(
-                field_meta, offset_data.data(), topk_count);
+                field_ctx, field_meta, offset_data.data(), topk_count);
         } else {
             col = bulk_subscript(
                 field_ctx, field_id, offset_data.data(), topk_count);
@@ -1081,6 +1081,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
 
 std::unique_ptr<DataArray>
 SegmentInternalInterface::bulk_subscript_not_exist_field(
+    milvus::OpContext* op_ctx,
     const milvus::FieldMeta& field_meta,
     const int64_t* row_ids,
     int64_t count) const {
@@ -1104,8 +1105,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             auto range = offsets->ElementIDRangeOfRow(row_ids[i]);
             lengths[i] = range.second - range.first;
         }
-        milvus::OpContext op_ctx;
-        auto sibling = bulk_subscript(&op_ctx, sibling_id, row_ids, count);
+        auto sibling = bulk_subscript(op_ctx, sibling_id, row_ids, count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
         return CreateNullStructSubFieldDataArray(
             field_meta, lengths.data(), count, [&](int64_t i) {

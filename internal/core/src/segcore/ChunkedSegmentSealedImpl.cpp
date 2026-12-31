@@ -1468,7 +1468,7 @@ BulkSubscriptWithSnapshot(
                                 : segment->is_field_exist(field_id);
         if (!field_exists) {
             return segment->bulk_subscript_not_exist_field(
-                field_meta, seg_offsets, count);
+                op_ctx, field_meta, seg_offsets, count);
         }
     }
     if (pinned) {
@@ -3640,6 +3640,7 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
                                                  FieldId field_id) const {
     auto snapshot = CapturePublishedState();
     if (auto column = get_column(snapshot->runtime, field_id)) {
+        column->Prepare(op_ctx);
         auto num_chunks = column->num_chunks();
         std::vector<int64_t> ids(num_chunks);
         std::iota(ids.begin(), ids.end(), 0);
@@ -9923,7 +9924,7 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
         if (snapshot->schema->get_fields().find(field_id) ==
             snapshot->schema->get_fields().end()) {
             return bulk_subscript_not_exist_field(
-                field_meta, results.seg_offsets_.data(), size);
+                field_ctx, field_meta, results.seg_offsets_.data(), size);
         }
         return bulk_subscript_from_state(
             snapshot, field_ctx, field_id, results.seg_offsets_.data(), size);

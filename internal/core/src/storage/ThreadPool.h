@@ -35,6 +35,7 @@
 #include <prometheus/histogram.h>
 
 #include "log/Log.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 namespace milvus {
 namespace storage {
@@ -169,6 +170,7 @@ class ThreadPool {
                 }
             };
             try {
+                storage::ScopedLoadTask scope;
                 task(bound);
             } catch (...) {
                 observe_execute();

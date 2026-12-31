@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/milvus-io/milvus/internal/util/sessionutil/labels"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -44,24 +45,16 @@ import (
 // the session of querynode will see the `label1:value2` in the server label of session because of the overwrite.
 // the session of other roles will see the `label1:value1` in the server label of session.
 const (
-	SupportedLabelPrefix = "MILVUS_SERVER_LABEL_"
+	SupportedLabelPrefix = labels.SupportedLabelPrefix
 
 	// QueryNode
-	LabelStreamingNodeEmbeddedQueryNode       = "STREAMING-EMBEDDED"
+	LabelStreamingNodeEmbeddedQueryNode       = labels.LabelStreamingNodeEmbeddedQueryNode
 	LegacyLabelStreamingNodeEmbeddedQueryNode = "QUERYNODE_" + LabelStreamingNodeEmbeddedQueryNode
 
 	// All Roles
 	LabelStandalone    = "STANDALONE"
 	LabelResourceGroup = "RESOURCE_GROUP"
 )
-
-// NewServerLabel creates a new server label with the given role and label.
-func NewServerLabel(role string, label string) string {
-	if role == "" {
-		return SupportedLabelPrefix + strings.ToUpper(label)
-	}
-	return SupportedLabelPrefix + strings.ToUpper(role) + "_" + strings.ToUpper(label)
-}
 
 func getServerLabelsFromEnv(role string) map[string]string {
 	labelsSpecifiedByRole := make(map[string]string)

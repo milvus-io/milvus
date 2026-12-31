@@ -62,7 +62,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := InitStorageRuntime(); err != nil {
 		return err
 	}
-
 	nodeID := paramtable.GetNodeID()
 
 	// Deprecated compatibility shim for common.visibilityFilterEnabled. The
@@ -73,6 +72,19 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if !paramtable.Get().CommonCfg.VisibilityFilterEnabled.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg(
 			"common.visibilityFilterEnabled=false is no longer supported: row visibility filtering (timestamp, delete, and TTL) is always enforced; remove the setting to start this querynode")
+	}
+
+	// Standalone and QueryNode share this setup with dedicated StreamingNodes.
+	policy := paramtable.Get().QueryNodeCfg.LoadCPUCgroupPolicy.GetValue()
+	if policy != "off" && useQueryNodeLoadCPUCgroupPolicy(paramtable.GetRole(), paramtable.IsLocalComponentEnabled(typeutil.QueryNodeRole)) {
+		cPolicy := C.CString(policy)
+		enabled := C.InitLoadCPUCgroupPolicy(cPolicy)
+		C.free(unsafe.Pointer(cPolicy))
+		if enabled {
+			mlog.Info(ctx, "enabled load CPU cgroup policy", mlog.String("policy", policy))
+		} else {
+			mlog.Warn(ctx, "load CPU cgroup policy unavailable, continuing with normal scheduling. Check write access to the delegated cgroup v2 hierarchy, CPU controller availability and policy support", mlog.String("policy", policy))
+		}
 	}
 
 	cGlogConf := C.CString(path.Join(paramtable.GetBaseTable().GetConfigDir(), paramtable.DefaultGlogConf))

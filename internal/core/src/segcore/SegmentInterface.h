@@ -1019,7 +1019,8 @@ class SegmentInternalInterface : public SegmentInterface {
                                    const IStructElementOffsets& offsets) const;
 
     std::unique_ptr<DataArray>
-    bulk_subscript_not_exist_field(const milvus::FieldMeta& field_meta,
+    bulk_subscript_not_exist_field(milvus::OpContext* op_ctx,
+                                   const milvus::FieldMeta& field_meta,
                                    const int64_t* row_ids,
                                    int64_t count) const;
 

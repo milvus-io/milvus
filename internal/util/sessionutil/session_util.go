@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/storage"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/internal/util/sessionutil/labels"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
@@ -76,12 +77,12 @@ func isNotSessionVersionCheckFailure(err error) bool {
 
 // EnableEmbededQueryNodeLabel set server labels for embedded query node.
 func EnableEmbededQueryNodeLabel() {
-	os.Setenv(NewServerLabel(typeutil.QueryNodeRole, LabelStreamingNodeEmbeddedQueryNode), "1")
+	os.Setenv(labels.NewServerLabel(typeutil.QueryNodeRole, LabelStreamingNodeEmbeddedQueryNode), "1")
 }
 
 // EnableStandaloneLabel set server labels for standalone.
 func EnableStandaloneLabel() {
-	os.Setenv(NewServerLabel("", LabelStandalone), "1")
+	os.Setenv(labels.NewServerLabel("", LabelStandalone), "1")
 }
 
 // SessionEventType session event type
