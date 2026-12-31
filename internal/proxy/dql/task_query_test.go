@@ -106,6 +106,7 @@ func TestQueryShardCollectsOnlySuccessfulSnapshots(t *testing.T) {
 	patch := mockey.Mock((*queryClientTarget).Query).To(
 		func(_ *queryClientTarget, ctx context.Context, req *querypb.QueryRequest, _ ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
 			channel := req.GetDmlChannels()[0]
+			assert.Equal(t, commonpb.ConsistencyLevel_Bounded, req.GetReq().GetConsistencyLevel())
 			if channel == "not_leader" {
 				return &internalpb.RetrieveResults{Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_NotShardLeader}, MvccTimestamp: 999}, nil
 			}
@@ -132,7 +133,7 @@ func TestQueryShardCollectsOnlySuccessfulSnapshots(t *testing.T) {
 	defer patchInvalidate.UnPatch()
 	task := &QueryTask{
 		shardclientMgr:     manager,
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, ConsistencyLevel: commonpb.ConsistencyLevel_Bounded},
 		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
 		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
 		lb:                 lb,
@@ -212,7 +213,9 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 		name          string
 		updateTime    time.Time
 		guaranteeTime time.Time
+		useDefault    bool
 	}{
+		{name: "collection default overrides request", updateTime: queryUpdateTime, guaranteeTime: schedulerTime, useDefault: true},
 		{name: "query timestamp", updateTime: queryUpdateTime, guaranteeTime: schedulerTime},
 		{name: "newer schema", updateTime: schedulerTime.Add(time.Second), guaranteeTime: schedulerTime.Add(time.Second)},
 	} {
@@ -235,6 +238,10 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 					ConsistencyLevel:   commonpb.ConsistencyLevel_Strong,
 					GuaranteeTimestamp: 0,
 				},
+			}
+			if tc.useDefault {
+				task.request.UseDefaultConsistency = true
+				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
 			}
 			require.NoError(t, task.OnEnqueue())
 			require.False(t, task.CanSkipAllocTimestamp())

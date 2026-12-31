@@ -540,6 +540,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 				PartitionIDs:       dr.partitionIDs,
 				SerializedExprPlan: serializedPlan,
 				OutputFieldsId:     outputFieldIDs,
+				ConsistencyLevel:   dr.req.GetConsistencyLevel(),
 				GuaranteeTimestamp: dql.ParseGuaranteeTsFromConsistency(dr.ts, dr.ts, dr.req.GetConsistencyLevel()),
 				QueryLabel:         metrics.DeleteQueryLabel,
 			},
