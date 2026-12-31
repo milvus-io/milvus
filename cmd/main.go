@@ -19,6 +19,7 @@ package main
 import (
 	"os"
 
+	_ "github.com/milvus-io/milvus/cmd/internal/earlyfips" // Load the FIPS config before OpenSSL is used.
 	"github.com/milvus-io/milvus/cmd/milvus"
 )
 

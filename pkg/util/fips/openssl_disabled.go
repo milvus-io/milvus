@@ -18,6 +18,11 @@
 
 package fips
 
+// ReexecWithConfig has nothing to load outside a MILVUS_FIPS_ENABLED=ON build.
+func ReexecWithConfig() error {
+	return nil
+}
+
 // MaybeEnableOpenSSLFIPS reports false: this is not a MILVUS_FIPS_ENABLED=ON build.
 func MaybeEnableOpenSSLFIPS() bool {
 	return false
