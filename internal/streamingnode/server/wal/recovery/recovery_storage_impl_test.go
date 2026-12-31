@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -559,6 +560,53 @@ func TestRecoveryStorageExposesVChannelRecoveryManager(t *testing.T) {
 	storage.vchannelManager = manager
 
 	assert.Same(t, manager, storage.VChannelManager())
+}
+
+func TestRecoverySyncsCachedLogIDsForPersistedV2(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		version   int64
+		persisted bool
+	}{
+		{"V2 handoff", storage.StorageV2, true},
+		{"empty V2", storage.StorageV2, false},
+		{"V3 manifest", storage.StorageV3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			resource.InitForTest(t, resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))))
+			t.Cleanup(resource.Resource().TimeTickInspector().Close)
+			next := resource.Resource().IDAllocator()
+			previous := idalloc.NewIDAllocator(resource.Resource().MixCoordClient())
+			cached, err := next.Allocate(ctx)
+			require.NoError(t, err)
+			last, err := previous.Allocate(ctx)
+			require.NoError(t, err)
+			require.Greater(t, last, cached+1)
+
+			segment := newRecoveryTestGrowingSegment("v1", 1, 1)
+			segment.StorageVersion = tc.version
+			if tc.persisted {
+				segment.PersistedStorage = &streamingpb.L1SegmentPersistedStorage{
+					Binlogs: []*streamingpb.L1SegmentBinLogs{{FieldBinlog: []*datapb.FieldBinlog{
+						{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: int64(last), EntriesNum: 1}}},
+					}}},
+				}
+			}
+			rs := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 1})
+			defer rs.closeRecoveryResources()
+			require.NoError(t, rs.initRecoveryModules(ctx, map[string]*streamingpb.VChannelMeta{
+				"v1": newRecoveryTestVChannelMeta("v1", 1),
+			}, map[int64]*streamingpb.SegmentAssignmentMeta{1: segment}, nil))
+			id, err := next.Allocate(ctx)
+			require.NoError(t, err)
+			if tc.version == storage.StorageV2 && tc.persisted {
+				require.Greater(t, id, last)
+			} else {
+				require.Equal(t, cached+1, id)
+			}
+		})
+	}
 }
 
 func TestRecoveryStorageStartsVChannelDataRecovery(t *testing.T) {

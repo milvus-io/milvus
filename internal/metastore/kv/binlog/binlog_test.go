@@ -21,11 +21,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -287,4 +290,30 @@ func TestBinlog_Compress(t *testing.T) {
 	invaildType := storage.BinlogType(100)
 	err = DecompressBinLog(invaildType, 1, 1, 1, segmentInfo.Binlogs)
 	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestSegmentAssignmentManifestBinlogs(t *testing.T) {
+	// V3 insert summaries carry synthetic paths. The manifest owns the real
+	// object keys and delta summaries must remain pathless.
+	info := &streamingpb.SegmentAssignmentMeta{
+		SegmentId: 30, StorageVersion: storagecommon.StorageV3,
+		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+			ManifestPath: "files/insert_log/10/20/30/_metadata/manifest-1",
+			Binlogs: []*streamingpb.L1SegmentBinLogs{{
+				FieldBinlog: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "files/insert_log/10/20/30/0/101"}}}},
+			}},
+			DeltaBinlog: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 102, EntriesNum: 7}}}},
+		},
+	}
+	record := proto.CloneOf(info)
+	require.NoError(t, CompressSegmentBinlogs(record.PersistedStorage))
+	require.NoError(t, ValidateSegmentBinlogs(record.PersistedStorage))
+	require.Equal(t, info.PersistedStorage.ManifestPath, record.PersistedStorage.ManifestPath)
+	entry := record.PersistedStorage.Binlogs[0].FieldBinlog[0].Binlogs[0]
+	require.EqualValues(t, 101, entry.LogID)
+	require.Empty(t, entry.LogPath)
+	require.True(t, proto.Equal(info.PersistedStorage.DeltaBinlog[0], record.PersistedStorage.DeltaBinlog[0]))
+
+	record.PersistedStorage.DeltaBinlog[0].Binlogs[0] = &datapb.Binlog{LogPath: "corrupt"}
+	require.ErrorIs(t, CompressSegmentBinlogs(record.PersistedStorage), merr.ErrDataIntegrity)
 }

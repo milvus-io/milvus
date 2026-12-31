@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -422,6 +423,11 @@ func (s *SegmentView) FlushInsertChunk(ctx context.Context, targetTimeTick uint6
 		}
 		if result == nil || result.PersistedStorage == nil {
 			return retry.Unrecoverable(merr.WrapErrServiceInternalMsg("growing segment pack writer returned empty persisted storage"))
+		}
+		// Normalize only the new batch, before caching it for RPC retries or
+		// appending it to the live and durable segment snapshots.
+		if err := binlog.CompressSegmentBinlogs(result.PersistedStorage); err != nil {
+			return retry.Unrecoverable(merr.Wrapf(err, "compress binlogs for segment %d", pack.SegmentID))
 		}
 		s.mu.Lock()
 		if err := s.unrecoverableErr(); err != nil {

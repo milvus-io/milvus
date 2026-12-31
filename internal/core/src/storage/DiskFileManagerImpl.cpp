@@ -1098,18 +1098,12 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
                 consume_field_data);
         }
     } else {
-        for (auto& remote_files_group : all_remote_files) {
-            // Dense-vector pagination splits the group into single-file
-            // reads. Order the complete group before that split; the shared
-            // reader can only validate each single-file page afterwards.
-            if (manifest_path_str.empty()) {
-                SortBinlogPaths(remote_files_group);
-            }
+        for (const auto& remote_files_group : all_remote_files) {
             if (dim >
                 0) {  // for vector indices try to use limited RAM when loading
                 cached_already = true;
                 // TODO add bit set handling if nullable
-                for (auto& remote_file : remote_files_group) {
+                for (const auto& remote_file : remote_files_group) {
                     std::vector<std::vector<std::string>> current_files;
                     std::vector<std::string> vector_file;
                     vector_file.push_back(remote_file);

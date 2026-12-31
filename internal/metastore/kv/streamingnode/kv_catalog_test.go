@@ -21,11 +21,14 @@ import (
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // newTestEtcdCatalog builds a streamingnode catalog backed by a real etcd KV
@@ -272,6 +275,106 @@ func TestCatalogSegmentAssignments(t *testing.T) {
 	}
 	assert.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED, byID[1].GetState())
 	assert.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, byID[2].GetState())
+}
+
+func TestCatalogSegmentAssignmentBinlogIDs(t *testing.T) {
+	ctx := t.Context()
+	client, _ := kvfactory.GetEtcdAndPath()
+	store := etcdkv.NewEtcdKV(client, t.Name()+"-"+uuid.NewString()+"/meta")
+	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+	catalog := claimWriter(t, NewCataLog(store), "p1", 1)
+	key := buildSegmentAssignmentKey("p1", 30)
+
+	// Older WAL snapshots can mix an ID-only prefix with full paths from later writes.
+	field := func(fieldID, id int64, path string) *datapb.FieldBinlog {
+		return &datapb.FieldBinlog{FieldID: fieldID, Binlogs: []*datapb.Binlog{{LogID: id, LogPath: path, EntriesNum: 2}}}
+	}
+	legacy := &streamingpb.SegmentAssignmentMeta{
+		CollectionId: 10, PartitionId: 20, SegmentId: 30, StorageVersion: storagecommon.StorageV2,
+		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+			Binlogs: []*streamingpb.L1SegmentBinLogs{
+				{FieldBinlog: []*datapb.FieldBinlog{field(0, 102, "")}, FromTimeTick: 10, ToTimeTick: 20},
+				{
+					FromTimeTick: 20, ToTimeTick: 30,
+					FieldBinlog: []*datapb.FieldBinlog{field(0, 0, metautil.BuildInsertLogPath("files", 10, 20, 30, 0, 101))},
+					StatsBinlog: []*datapb.FieldBinlog{field(100, 0, metautil.BuildStatsLogPath("files", 10, 20, 30, 100, 103))},
+					Bm25Binlog:  []*datapb.FieldBinlog{field(105, 0, metautil.BuildBm25LogPath("files", 10, 20, 30, 105, 104))},
+				},
+			},
+			MergedStatsBinlog: field(100, 1, metautil.BuildStatsLogPath("files", 10, 20, 30, 100, 1)),
+			DeltaBinlog:       []*datapb.FieldBinlog{field(0, 0, metautil.BuildDeltaLogPath("files", 10, 20, 30, 106))},
+		},
+	}
+	want := proto.CloneOf(legacy)
+	second := want.PersistedStorage.Binlogs[1]
+	second.FieldBinlog[0] = field(0, 101, "")
+	second.StatsBinlog[0] = field(100, 103, "")
+	second.Bm25Binlog[0] = field(105, 104, "")
+	want.PersistedStorage.MergedStatsBinlog = field(100, 1, "")
+	want.PersistedStorage.DeltaBinlog[0] = field(0, 106, "")
+
+	full := proto.CloneOf(legacy)
+	full.PersistedStorage.Binlogs[0].FieldBinlog[0] = field(0, 0, metautil.BuildInsertLogPath("files", 10, 20, 30, 0, 102))
+	for _, tc := range []struct {
+		name   string
+		record *streamingpb.SegmentAssignmentMeta
+	}{
+		{"full paths", full},
+		{"mixed", legacy},
+		{"IDs only", want},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := proto.Marshal(tc.record)
+			require.NoError(t, err)
+			require.NoError(t, store.Save(ctx, key, string(data)))
+			loaded, err := catalog.ListSegmentAssignment(ctx, "p1")
+			require.NoError(t, err)
+			require.Len(t, loaded, 1)
+			require.True(t, proto.Equal(want, loaded[0]))
+
+			// Normalizing the reader's copy must leave the stored record intact.
+			before, err := store.Load(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, string(data), before)
+			require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+				SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{30: loaded[0]},
+			}))
+
+			// Inspect the stored bytes before another reader can normalize them.
+			value, err := store.Load(ctx, key)
+			require.NoError(t, err)
+			var record streamingpb.SegmentAssignmentMeta
+			require.NoError(t, proto.Unmarshal([]byte(value), &record))
+			require.True(t, proto.Equal(want, &record), "unexpected catalog record: %v", &record)
+			require.True(t, proto.Equal(want, loaded[0]), "saving must not mutate a pending snapshot")
+		})
+	}
+}
+
+func TestCatalogRejectsUncompressedBinlogBeforePublishingCheckpoint(t *testing.T) {
+	// No KV transaction may run, including the checkpoint write.
+	store := mocks.NewMetaKv(t)
+	store.EXPECT().MaxTxnOps().Return(128).Maybe()
+	catalog := mockWriter(store)
+	for _, invalid := range []*datapb.Binlog{
+		{LogPath: "files/insert_log/10/20/30/0/101"},
+		{LogID: 101, LogPath: "files/insert_log/10/20/30/0/101"},
+		{},
+	} {
+		info := &streamingpb.SegmentAssignmentMeta{
+			SegmentId: 30, StorageVersion: storagecommon.StorageV2,
+			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+				Binlogs: []*streamingpb.L1SegmentBinLogs{{
+					FieldBinlog: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{invalid}}},
+				}},
+			},
+		}
+		err := catalog.SaveRecoverySnapshot(t.Context(), "p1", &metastore.WALRecoverySnapshot{
+			SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{30: info},
+			ConsumeCheckpoint:  &streamingpb.WALCheckpoint{Term: 1, TimeTick: 42},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
 }
 
 func TestCatalogSaveRecoverySnapshotBaseMetaDoesNotRewriteSchemas(t *testing.T) {
