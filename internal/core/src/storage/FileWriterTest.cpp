@@ -810,7 +810,7 @@ TEST_F(FileWriterTest, AsyncPositionedWritesAllowHolesAndConcurrentTail) {
         auto path = (test_dir_ / "async_positioned").string();
         const size_t size = 2 * kBufferSize + 3;
         auto writer = blockingWait(PositionedFileWriter::OpenAsync(
-            path, size, io::Priority::LOW, mode));
+            path, size, io::Priority::LOW, AsyncFileIO::Backend::Pool, mode));
         const std::string first(kBufferSize + 1, 'a');
         blockingWait(folly::coro::collectAll(
             writer->WriteAtAsync(2 * kBufferSize, "end", 3),
@@ -852,14 +852,35 @@ TEST_F(FileWriterTest, CancelledAsyncOpenPreservesExistingFile) {
     std::ofstream(path) << "keep";
     folly::CancellationSource cancel;
     cancel.requestCancellation();
-    EXPECT_THROW(blockingWait(co_withCancellation(
-                     cancel.getToken(), SequentialFileWriter::OpenAsync(path))),
-                 SegcoreError);
-    EXPECT_THROW(
-        blockingWait(co_withCancellation(
-            cancel.getToken(), PositionedFileWriter::OpenAsync(path, 4))),
-        SegcoreError);
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        EXPECT_THROW(blockingWait(co_withCancellation(
+                         cancel.getToken(),
+                         SequentialFileWriter::OpenAsync(
+                             path, io::Priority::LOW, backend))),
+                     SegcoreError);
+        EXPECT_THROW(blockingWait(co_withCancellation(
+                         cancel.getToken(),
+                         PositionedFileWriter::OpenAsync(
+                             path, 4, io::Priority::LOW, backend))),
+                     SegcoreError);
+    }
     EXPECT_EQ(ReadFile(path), "keep");
+}
+
+TEST_F(FileWriterTest, AsyncOpenReportsCreateFailure) {
+    const auto path = (test_dir_ / "missing" / "file").string();
+    for (auto backend :
+         {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
+        try {
+            auto writer =
+                folly::coro::blockingWait(SequentialFileWriter::OpenAsync(
+                    path, io::Priority::LOW, backend));
+            FAIL() << "missing parent directory";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FileCreateFailed);
+        }
+    }
 }
 
 TEST_F(FileWriterTest, AsyncRateWaitYieldsOnlyWorkerAndCancels) {

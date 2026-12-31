@@ -38,6 +38,7 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "pb/common.pb.h"
+#include "storage/AsyncFileIO.h"
 
 namespace milvus::storage {
 
@@ -247,6 +248,14 @@ class FileHandle {
     FileHandle&
     operator=(const FileHandle&) = delete;
 
+    int
+    OpenFlags() const;
+    void
+    SetOpenResult(int fd);
+    void
+    Open();
+    folly::coro::Task<void>
+    OpenAsync(AsyncFileIO::Backend backend);
     folly::coro::Task<void>
     WriteAt(size_t offset, const void* data, size_t size) const;
     void
@@ -261,6 +270,7 @@ class FileHandle {
     const std::string filename_;
     const io::Priority priority_;
     const bool direct_;
+    AsyncFileIO io_{AsyncFileIO::Backend::Pool, {}};
     int fd_{-1};
 };
 
@@ -291,6 +301,7 @@ class SequentialFileWriter {
         std::unique_ptr<SequentialFileWriter>>
     OpenAsync(std::string filename,
               io::Priority priority = io::Priority::MIDDLE,
+              AsyncFileIO::Backend backend = AsyncFileIO::Backend::Pool,
               std::optional<size_t> reserved_buffer_size = std::nullopt);
 
     void
@@ -385,6 +396,7 @@ class PositionedFileWriter {
     OpenAsync(std::string filename,
               size_t file_size,
               io::Priority priority = io::Priority::MIDDLE,
+              AsyncFileIO::Backend backend = AsyncFileIO::Backend::Pool,
               std::optional<FileWriter::WriteMode> mode = std::nullopt);
 
     void
@@ -402,6 +414,13 @@ class PositionedFileWriter {
     FinishAsync();
 
  private:
+    struct DeferOpen {};
+    PositionedFileWriter(DeferOpen,
+                         std::string filename,
+                         size_t file_size,
+                         io::Priority priority,
+                         std::optional<FileWriter::WriteMode> mode);
+
     void
     ValidateWrite(size_t file_offset, const void* data, size_t size) const;
 

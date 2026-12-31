@@ -107,23 +107,50 @@ detail::FileHandle::FileHandle(std::string filename,
                                io::Priority priority,
                                bool direct)
     : filename_(std::move(filename)), priority_(priority), direct_(direct) {
+}
+
+int
+detail::FileHandle::OpenFlags() const {
     int flags = O_CREAT | O_RDWR | O_TRUNC;
 #ifndef __APPLE__
     if (direct_)
         flags |= O_DIRECT;
 #endif
-    fd_ = ::open(filename_.c_str(), flags, S_IRUSR | S_IWUSR);
-    if (fd_ == -1) {
-        const int error = errno;
+    return flags;
+}
+
+void
+detail::FileHandle::Open() {
+    const int fd = ::open(filename_.c_str(), OpenFlags(), S_IRUSR | S_IWUSR);
+    SetOpenResult(fd < 0 ? -errno : fd);
+}
+
+folly::coro::Task<void>
+detail::FileHandle::OpenAsync(AsyncFileIO::Backend backend) {
+    const auto& token = co_await folly::coro::co_current_cancellation_token;
+    const auto* caller = co_await folly::coro::co_current_executor;
+    io_ = AsyncFileIO(
+        backend,
+        {ResolveLoadSchedulingPriority(caller, WorkerPriority(priority_)),
+         GetLoadSequence(caller)});
+    const int fd = co_await io_.Open(filename_.c_str(), OpenFlags());
+    if (fd == -ECANCELED)
+        CheckCancelled(token);
+    SetOpenResult(fd);
+}
+
+void
+detail::FileHandle::SetOpenResult(int fd) {
+    if (fd < 0) {
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "Failed to open file: {}, error: {}",
                   filename_,
-                  strerror(error));
+                  strerror(-fd));
     }
+    fd_ = fd;
 #ifdef __APPLE__
     if (direct_ && fcntl(fd_, F_NOCACHE, 1) == -1) {
         const int error = errno;
-        Cleanup();
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "Failed to set F_NOCACHE on file: {}, error: {}",
                   filename_,
@@ -277,6 +304,7 @@ SequentialFileWriter::SequentialFileWriter(
     std::optional<size_t> reserved_buffer_size)
     : SequentialFileWriter(
           std::move(filename), priority, GetSettings(reserved_buffer_size)) {
+    file_.Open();
 }
 
 SequentialFileWriter::SequentialFileWriter(std::string filename,
@@ -293,16 +321,13 @@ SequentialFileWriter::SequentialFileWriter(std::string filename,
 folly::coro::Task<std::unique_ptr<SequentialFileWriter>>
 SequentialFileWriter::OpenAsync(std::string filename,
                                 io::Priority priority,
+                                AsyncFileIO::Backend backend,
                                 std::optional<size_t> reserved_buffer_size) {
-    const auto& token = co_await folly::coro::co_current_cancellation_token;
-    std::unique_ptr<SequentialFileWriter> writer;
-    co_await RunLocalFileIOAsync(
-        [&] {
-            CheckCancelled(token);
-            writer = std::make_unique<SequentialFileWriter>(
-                std::move(filename), priority, reserved_buffer_size);
-        },
-        WorkerPriority(priority));
+    CheckCancelled(co_await folly::coro::co_current_cancellation_token);
+    auto writer =
+        std::unique_ptr<SequentialFileWriter>(new SequentialFileWriter(
+            std::move(filename), priority, GetSettings(reserved_buffer_size)));
+    co_await writer->file_.OpenAsync(backend);
     co_return writer;
 }
 
@@ -507,6 +532,17 @@ PositionedFileWriter::PositionedFileWriter(
     size_t file_size,
     io::Priority priority,
     std::optional<FileWriter::WriteMode> mode)
+    : PositionedFileWriter(
+          DeferOpen{}, std::move(filename), file_size, priority, mode) {
+    file_.Open();
+}
+
+PositionedFileWriter::PositionedFileWriter(
+    DeferOpen,
+    std::string filename,
+    size_t file_size,
+    io::Priority priority,
+    std::optional<FileWriter::WriteMode> mode)
     : file_size_(CheckedFileSize(file_size)),
       file_(std::move(filename),
             priority,
@@ -519,16 +555,13 @@ folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
 PositionedFileWriter::OpenAsync(std::string filename,
                                 size_t file_size,
                                 io::Priority priority,
+                                AsyncFileIO::Backend backend,
                                 std::optional<FileWriter::WriteMode> mode) {
-    const auto& token = co_await folly::coro::co_current_cancellation_token;
-    std::unique_ptr<PositionedFileWriter> writer;
-    co_await RunLocalFileIOAsync(
-        [&] {
-            CheckCancelled(token);
-            writer = std::make_unique<PositionedFileWriter>(
-                std::move(filename), file_size, priority, mode);
-        },
-        WorkerPriority(priority));
+    CheckCancelled(co_await folly::coro::co_current_cancellation_token);
+    auto writer =
+        std::unique_ptr<PositionedFileWriter>(new PositionedFileWriter(
+            DeferOpen{}, std::move(filename), file_size, priority, mode));
+    co_await writer->file_.OpenAsync(backend);
     co_return writer;
 }
 
