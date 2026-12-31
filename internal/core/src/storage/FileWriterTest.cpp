@@ -782,6 +782,7 @@ TEST_P(AsyncFileWriterTest, AsyncAppendsPreserveOrderAndTail) {
         auto path = (test_dir_ / "async_append").string();
         auto writer = blockingWait(SequentialFileWriter::OpenAsync(
             path, io::Priority::MIDDLE, GetParam()));
+        writer->SetFdatasyncOnFinish();
         const std::string second(3 * kBufferSize + 13, 'b');
         blockingWait(writer->WriteAsync("a", 1));
         blockingWait(writer->WriteAsync(second.data(), second.size()));
@@ -927,6 +928,40 @@ TEST_P(AsyncFileWriterTest, AsyncOpenReportsCreateFailure) {
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileCreateFailed);
     }
+}
+
+TEST_P(AsyncFileWriterTest, FailedWriteInvalidatesStream) {
+    using folly::coro::blockingWait;
+    auto writer = blockingWait(
+        SequentialFileWriter::OpenAsync((test_dir_ / "bad_write").string(),
+                                        io::Priority::HIGH,
+                                        GetParam(),
+                                        kBufferSize));
+    FileWriterTestAccessor::InvalidateFd(*writer,
+                                         std::numeric_limits<int>::max());
+    const std::string data(2 * kBufferSize, 'a');
+    try {
+        blockingWait(writer->WriteAsync(data.data(), data.size()));
+        FAIL() << "expected write failure";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
+    }
+    EXPECT_THROW(blockingWait(writer->FinishAsync()), std::exception);
+}
+
+TEST_P(AsyncFileWriterTest, FailedCloseDetachesDescriptor) {
+    using folly::coro::blockingWait;
+    auto writer = blockingWait(SequentialFileWriter::OpenAsync(
+        (test_dir_ / "bad_close").string(), io::Priority::HIGH, GetParam()));
+    FileWriterTestAccessor::InvalidateFd(*writer,
+                                         std::numeric_limits<int>::max());
+    try {
+        blockingWait(writer->FinishAsync());
+        FAIL() << "expected close failure";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
+    }
+    EXPECT_EQ(blockingWait(writer->FinishAsync()), 0);
 }
 
 TEST_F(FileWriterTest, AsyncRateWaitYieldsOnlyWorkerAndCancels) {

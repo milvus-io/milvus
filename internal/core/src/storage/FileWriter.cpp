@@ -160,36 +160,37 @@ detail::FileHandle::SetOpenResult(int fd) {
 }
 
 detail::FileHandle::~FileHandle() {
-    Cleanup();
+    Close();
+}
+
+int
+detail::FileHandle::Close() noexcept {
+    if (fd_ != -1 && ::close(std::exchange(fd_, -1)) != 0)
+        return -errno;
+    return 0;
 }
 
 void
-detail::FileHandle::Cleanup() noexcept {
-    if (fd_ != -1)
-        ::close(std::exchange(fd_, -1));
-}
-
-void
-detail::FileHandle::Close() {
-    if (fd_ != -1 && ::close(std::exchange(fd_, -1)) != 0) {
-        const int error = errno;
+detail::FileHandle::CheckCloseResult(int result) const {
+    if (result < 0) {
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to close file: {}, error: {}",
                   filename_,
-                  strerror(error));
+                  strerror(-result));
     }
 }
 
-void
-detail::FileHandle::Truncate(size_t size) {
+int
+detail::FileHandle::TruncateAndClose(size_t size) {
     if (::ftruncate(fd_, size) != 0) {
         const int error = errno;
-        Cleanup();
+        Close();
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to truncate file: {}, error: {}",
                   filename_,
                   strerror(error));
     }
+    return Close();
 }
 
 void
@@ -367,7 +368,7 @@ void
 SequentialFileWriter::FailAppend() {
     // A partial append leaves no safe offset for resuming the stream.
     write_failed_ = true;
-    file_.Cleanup();
+    file_.Close();
     buffer_.reset();
 }
 
@@ -492,42 +493,36 @@ SequentialFileWriter::NextBlock(std::span<const char>& input) {
     return {buffer, buffered_};
 }
 
-void
+int
 SequentialFileWriter::SyncFileData() {
     int ret;
-    do {
-        if (sync_file_data_hook_for_test_) {
-            ret = sync_file_data_hook_for_test_();
-        } else {
+    if (sync_file_data_hook_for_test_) {
+        ret = sync_file_data_hook_for_test_();
+    } else {
 #ifdef __APPLE__
-            ret = fsync(file_.fd_);
+        ret = fsync(file_.fd_);
 #else
-            ret = fdatasync(file_.fd_);
+        ret = fdatasync(file_.fd_);
 #endif
-        }
-    } while (ret == -1 && errno == EINTR);
-    if (ret != 0) {
-        const auto saved_errno = errno;
-        ThrowInfo(ErrorCode::FileWriteFailed,
-                  "Failed to sync file data: {}, error: {}",
-                  file_.filename_,
-                  strerror(saved_errno));
     }
+    return ret == 0 ? 0 : -errno;
 }
 
 size_t
 SequentialFileWriter::Finish(const folly::CancellationToken& token) {
     return folly::coro::blockingWait(
-        folly::coro::co_withCancellation(token, FinishInline()));
+        folly::coro::co_withCancellation(token, FinishImpl(nullptr)));
 }
 
 folly::coro::Task<size_t>
 SequentialFileWriter::FinishAsync() {
-    return RunOnWorker(file_.priority_, FinishInline());
+    if (auto* ring = file_.Ring())
+        return FinishImpl(ring);
+    return RunOnWorker(file_.priority_, FinishImpl(nullptr));
 }
 
 folly::coro::Task<size_t>
-SequentialFileWriter::FinishInline() {
+SequentialFileWriter::FinishImpl(const AsyncFileIO* ring) {
     CheckCancelled(co_await folly::coro::co_current_cancellation_token);
     AssertInfo(!write_failed_,
                "Cannot finish file {}: an earlier write to it failed",
@@ -535,16 +530,33 @@ SequentialFileWriter::FinishInline() {
     if (file_.fd_ == -1)
         co_return file_size_;
     auto fail = folly::makeGuard([&] { FailAppend(); });
-    if (buffered_ != 0) {
-        co_await AppendBlock(buffer_.get(), buffered_);
-        if (file_.direct_ && (file_size_ & ALIGNMENT_MASK))
-            file_.Truncate(file_size_);
+    if (buffered_)
+        co_await AppendBlock(buffer_.get(), buffered_, ring);
+    if (fdatasync_on_finish_ && !file_.direct_ && file_size_) {
+        int result;
+        do {
+            result = ring ? co_await ring->SyncData(file_.fd_) : SyncFileData();
+        } while (result == -EINTR);
+        if (result < 0)
+            ThrowInfo(ErrorCode::FileWriteFailed,
+                      "Failed to sync file data: {}, error: {}",
+                      file_.filename_,
+                      strerror(-result));
     }
-    if (fdatasync_on_finish_ && !file_.direct_ && file_size_)
-        SyncFileData();
-    fail.dismiss();
     buffer_.reset();
-    file_.Close();
+    int result;
+    if (file_.direct_ && (file_size_ & ALIGNMENT_MASK)) {
+        // ftruncate is blocking. Reuse the close worker for both syscalls.
+        auto trim = [&] { result = file_.TruncateAndClose(file_size_); };
+        if (ring)
+            co_await RunLocalFileIOAsync(trim, WorkerPriority(file_.priority_));
+        else
+            trim();
+    } else {
+        result = ring ? co_await ring->Close(file_.fd_) : file_.Close();
+    }
+    fail.dismiss();
+    file_.CheckCloseResult(result);
     co_return file_size_;
 }
 
@@ -667,8 +679,7 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
 size_t
 PositionedFileWriter::Finish() {
     AssertInfo(file_.fd_ != -1, "Finish() has already been called");
-    file_.Truncate(file_size_);
-    file_.Close();
+    file_.CheckCloseResult(file_.TruncateAndClose(file_size_));
     return file_size_;
 }
 

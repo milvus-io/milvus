@@ -267,12 +267,12 @@ class FileHandle {
             const AsyncFileIO* ring = nullptr) const;
     void
     WriteAll(size_t offset, const void* data, size_t size) const;
+    int
+    TruncateAndClose(size_t size);
     void
-    Truncate(size_t size);
-    void
-    Close();
-    void
-    Cleanup() noexcept;
+    CheckCloseResult(int result) const;
+    int
+    Close() noexcept;
 
     const std::string filename_;
     const io::Priority priority_;
@@ -355,7 +355,7 @@ class SequentialFileWriter {
     bool
     TryBuffer(const void* data, size_t size);
     folly::coro::Task<size_t>
-    FinishInline();
+    FinishImpl(const AsyncFileIO* ring);
     folly::coro::Task<void>
     WriteBlocks(std::span<const char> input, const AsyncFileIO* ring = nullptr);
     std::span<const char>
@@ -365,10 +365,8 @@ class SequentialFileWriter {
     void
     FailAppend();
     folly::coro::Task<void>
-    AppendBlock(const void* data,
-                size_t size,
-                const AsyncFileIO* ring = nullptr);
-    void
+    AppendBlock(const void* data, size_t size, const AsyncFileIO* ring);
+    int
     SyncFileData();
     static size_t
     NormalizeBufferSize(size_t buffer_size);
