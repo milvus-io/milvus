@@ -18,8 +18,10 @@
 #include "index/VectorDiskIndex.h"
 #include "index/IndexFactory.h"
 #include "index/Meta.h"
+#include "index/ScalarIndexSort.h"
 
 #include <folly/Conv.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/record_batch.h>
 #include <arrow/util/key_value_metadata.h>
 #include <gtest/gtest.h>
@@ -28,6 +30,7 @@
 #include "common/Schema.h"
 #include "common/Types.h"
 #include "gtest/gtest.h"
+#include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/packed/writer.h"
 #include "test_utils/DataGen.h"
@@ -60,6 +63,60 @@ class StorageV2IndexRawDataTest : public ::testing::Test {
     int64_t index_build_id = 4001;
     int64_t index_version = 4001;
 };
+
+TEST_F(StorageV2IndexRawDataTest, ScalarIndexUsesFileOrder) {
+    const auto dir = path_ + "/file_order/100";
+    ASSERT_TRUE(fs_->CreateDir(dir).ok());
+    const auto schema = arrow::schema(
+        {arrow::field("100",
+                      arrow::int64(),
+                      false,
+                      arrow::key_value_metadata(
+                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"100"}))});
+    auto write = [&](const std::string& path, int64_t value) {
+        std::vector<std::string> paths{path};
+        std::vector<std::vector<int>> groups{{0}};
+        milvus_storage::StorageConfig storage_config;
+        auto result = milvus_storage::PackedRecordBatchWriter::Make(
+            fs_,
+            paths,
+            schema,
+            storage_config,
+            groups,
+            16 * 1024 * 1024,
+            ::parquet::default_writer_properties());
+        ASSERT_TRUE(result.ok()) << result.status().ToString();
+        auto writer = result.ValueOrDie();
+        arrow::Int64Builder builder;
+        ASSERT_TRUE(builder.Append(value).ok());
+        std::shared_ptr<arrow::Array> values;
+        ASSERT_TRUE(builder.Finish(&values).ok());
+        ASSERT_TRUE(
+            writer->Write(arrow::RecordBatch::Make(schema, 1, {values})).ok());
+        ASSERT_TRUE(writer->Close().ok());
+    };
+
+    // Row zero belongs to the first supplied file.
+    const std::vector<std::string> files{dir + "/10", dir + "/2"};
+    ASSERT_NO_FATAL_FAILURE(write(files[0], 20));
+    ASSERT_NO_FATAL_FAILURE(write(files[1], 10));
+
+    auto field = gen_field_meta(
+        collection_id, partition_id, segment_id, 100, DataType::INT64);
+    auto meta = gen_index_meta(segment_id, 100, index_build_id, index_version);
+    auto index = milvus::index::CreateScalarIndexSort<int64_t>(
+        storage::FileManagerContext(field, meta, cm_, fs_));
+    Config config;
+    config[STORAGE_VERSION_KEY] = STORAGE_V2;
+    config[DATA_TYPE_KEY] = DataType::INT64;
+    config[ELEMENT_TYPE_KEY] = DataType::NONE;
+    config[SEGMENT_INSERT_FILES_KEY] = milvus::SegmentInsertFiles{files};
+    index->Build(config);
+    ASSERT_EQ(index->Count(), 2);
+    EXPECT_EQ(index->Reverse_Lookup(0), 20);
+    EXPECT_EQ(index->Reverse_Lookup(1), 10);
+    EXPECT_TRUE(fs_->DeleteDir(dir).ok());
+}
 
 TEST_F(StorageV2IndexRawDataTest, TestGetRawData) {
     GTEST_SKIP() << "TODO: fix ut logic after behavior change";

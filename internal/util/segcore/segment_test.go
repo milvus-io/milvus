@@ -3,6 +3,7 @@ package segcore_test
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -408,6 +409,117 @@ func TestConvertToSegcoreSegmentLoadInfo(t *testing.T) {
 		assert.Equal(t, 1, len(result.JsonKeyStatsLogs))
 		assert.NotNil(t, result.JsonKeyStatsLogs[400])
 	})
+}
+
+func TestGrowingSegmentV2RecordedLogOrder(t *testing.T) {
+	testSegmentV2RecordedLogOrder(t, segcore.SegmentTypeGrowing)
+}
+
+func TestSealedSegmentV2RecordedLogOrder(t *testing.T) {
+	testSegmentV2RecordedLogOrder(t, segcore.SegmentTypeSealed)
+}
+
+func testSegmentV2RecordedLogOrder(t *testing.T, segmentType segcore.SegmentType) {
+	t.Helper()
+	paramtable.Init()
+	dir := t.TempDir()
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
+	initcore.InitLocalChunkManager(filepath.Join(dir, typeutil.QueryNodeRole))
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	schema := &schemapb.CollectionSchema{Name: "flush_order", Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	arrowSchema, err := storage.ConvertToArrowSchema(schema, true)
+	require.NoError(t, err)
+	groups := []storagecommon.ColumnGroup{
+		{GroupID: 0, Columns: []int{0, 1, 2}, Fields: []int64{0, 1, 100}},
+		{GroupID: 1, Columns: []int{3}, Fields: []int64{101}},
+	}
+	writeBatch := func(info *querypb.SegmentLoadInfo, logIDs [2]int64) {
+		t.Helper()
+		info.NumOfRows++
+		pk, ts := info.NumOfRows, uint64(info.NumOfRows*10)
+		paths := make([]string, len(groups))
+		for i, id := range logIDs {
+			paths[i] = filepath.Join(dir, strconv.FormatInt(id, 10))
+			group := info.BinlogPaths[i]
+			group.Binlogs = append(group.Binlogs, &datapb.Binlog{
+				LogPath: paths[i], LogID: id, EntriesNum: 1, TimestampFrom: ts, TimestampTo: ts,
+			})
+		}
+		writer, err := packed.NewPackedWriter(paths, arrowSchema, packed.DefaultWriteBufferSize,
+			packed.DefaultMultiPartUploadSize, groups, config, nil)
+		require.NoError(t, err)
+		builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+		defer builder.Release()
+		for i, value := range []int64{pk, int64(ts), pk, pk * 10} {
+			builder.Field(i).(*array.Int64Builder).Append(value)
+		}
+		record := builder.NewRecord()
+		defer record.Release()
+		require.NoError(t, writer.WriteRecordBatch(record))
+		require.NoError(t, writer.Close())
+	}
+	// LogIDs can go down between flushes, in every group or only in some.
+	// The recorded order is the row order.
+	newInfo := func(logIDs ...[2]int64) *querypb.SegmentLoadInfo {
+		info := &querypb.SegmentLoadInfo{
+			CollectionID: 1, PartitionID: 10, SegmentID: 1000, StorageVersion: storage.StorageV2,
+		}
+		for _, group := range groups {
+			info.BinlogPaths = append(info.BinlogPaths, &datapb.FieldBinlog{FieldID: group.GroupID, ChildFields: group.Fields})
+		}
+		for _, ids := range logIDs {
+			writeBatch(info, ids)
+		}
+		return info
+	}
+	infos := map[string]*querypb.SegmentLoadInfo{
+		"one group reversed":  newInfo([2]int64{1001, 1002}, [2]int64{1000, 2001}),
+		"all groups reversed": newInfo([2]int64{21, 22}, [2]int64{3, 4}),
+	}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+
+	blob, err := proto.Marshal(&planpb.PlanNode{
+		Node:           &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Limit: 10}},
+		OutputFieldIds: []int64{100, 101},
+	})
+	require.NoError(t, err)
+	check := func(t *testing.T, segment segcore.CSegment, ts uint64, pks, values []int64) {
+		t.Helper()
+		plan, err := segcore.NewRetrievePlan(collection, blob, ts, 0, commonpb.ConsistencyLevel_Strong, 0)
+		require.NoError(t, err)
+		defer plan.Delete()
+		result, err := segment.Retrieve(t.Context(), plan)
+		require.NoError(t, err)
+		defer result.Release()
+		data, err := result.GetResult()
+		require.NoError(t, err)
+		require.Len(t, data.GetFieldsData(), 2)
+		require.Equal(t, pks, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, values, data.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+	}
+	for name, info := range infos {
+		t.Run(name, func(t *testing.T) {
+			segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+				Collection: collection, SegmentID: info.SegmentID, SegmentType: segmentType, LoadInfo: info,
+			})
+			require.NoError(t, err)
+			defer segment.Release()
+			require.NoError(t, segment.Load(t.Context()))
+			require.NoError(t, segment.FinishLoad())
+			check(t, segment, 15, []int64{1}, []int64{10})
+			check(t, segment, 25, []int64{1, 2}, []int64{10, 20})
+		})
+	}
 }
 
 func TestGrowingSegmentLoadCanceled(t *testing.T) {
