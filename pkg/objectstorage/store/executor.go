@@ -18,6 +18,7 @@ package store
 
 import (
 	"context"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -32,6 +33,7 @@ func RunBounded[T any](ctx context.Context, items []T, permits chan struct{}, op
 		return merr.WrapErrServiceInternalMsg("invalid copy executor configuration")
 	}
 	group, copyCtx := errgroup.WithContext(ctx)
+	var failed atomic.Bool
 loop:
 	for _, item := range items {
 		select {
@@ -39,13 +41,18 @@ loop:
 		case <-copyCtx.Done():
 			break loop
 		}
-		if copyCtx.Err() != nil {
+		if failed.Load() || copyCtx.Err() != nil {
 			<-permits
 			break
 		}
 		group.Go(func() error {
 			defer func() { <-permits }()
-			return operation(copyCtx, item)
+			err := operation(copyCtx, item)
+			if err != nil {
+				// Releasing the permit can wake the next copy before errgroup cancels copyCtx.
+				failed.Store(true)
+			}
+			return err
 		})
 	}
 	if err := group.Wait(); err != nil {
