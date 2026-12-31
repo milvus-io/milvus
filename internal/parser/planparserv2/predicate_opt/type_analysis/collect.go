@@ -79,6 +79,8 @@ func (t *TypeInference) visit(source *planpb.Expr) error {
 		columns = []*planpb.ColumnInfo{source.GetBloomFilterExpr().GetColumnInfo()}
 	case *planpb.Expr_RoaringFilterExpr:
 		columns = []*planpb.ColumnInfo{source.GetRoaringFilterExpr().GetColumnInfo()}
+	case *planpb.Expr_ValueSetExpr:
+		columns = []*planpb.ColumnInfo{source.GetValueSetExpr().GetColumnInfo()}
 	default:
 		return merr.Wrapf(merr.ErrServiceUnimplemented, "type analysis: unsupported expression %T", source.GetExpr())
 	}

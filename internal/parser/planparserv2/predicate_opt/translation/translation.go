@@ -87,6 +87,9 @@ func (t *Translator) fromExpr(source *planpb.Expr, expectedType *semantics.Type,
 	case *planpb.Expr_RoaringFilterExpr:
 		assertions.True(node != nil && node.RoaringFilterExpr != nil && node.RoaringFilterExpr.ColumnInfo != nil, "expected a materialized Roaring filter payload")
 		return preserveOpaquePredicate(source, expectedType, "Roaring filter"), nil
+	case *planpb.Expr_ValueSetExpr:
+		assertions.True(node != nil && node.ValueSetExpr != nil && node.ValueSetExpr.ColumnInfo != nil, "expected a materialized value set payload")
+		return preserveOpaquePredicate(source, expectedType, "value set"), nil
 	case *planpb.Expr_MatchExpr:
 		assertions.True(node != nil && node.MatchExpr != nil && node.MatchExpr.Predicate != nil, "expected a quantified predicate payload")
 		return t.translateMatch(context.withExpr(source), expectedType)

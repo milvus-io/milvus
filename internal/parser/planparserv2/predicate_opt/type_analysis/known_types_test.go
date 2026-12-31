@@ -85,6 +85,9 @@ func TestKnownTypeRules(t *testing.T) {
 		{"not", &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{Op: planpb.UnaryExpr_Not, Child: nullableComparison}}}, semantics.BoolTypeNullable},
 		{"logical", &planpb.Expr{Expr: &planpb.Expr_BinaryExpr{BinaryExpr: &planpb.BinaryExpr{Op: planpb.BinaryExpr_LogicalAnd, Left: nullableComparison, Right: comparison(jsonPath())}}}, semantics.BoolTypeNullable},
 		{"logical unknown child", &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{Op: planpb.UnaryExpr_Not, Child: &planpb.Expr{Expr: &planpb.Expr_CallExpr{CallExpr: &planpb.CallExpr{FunctionName: "unknown"}}}}}}, nil},
+		{"opaque value set", &planpb.Expr{Expr: &planpb.Expr_ValueSetExpr{ValueSetExpr: &planpb.ValueSetExpr{
+			ColumnInfo: &planpb.ColumnInfo{DataType: schemapb.DataType_Int64},
+		}}}, semantics.BoolTypeNullable},
 		{"opaque match", &planpb.Expr{Expr: &planpb.Expr_MatchExpr{MatchExpr: &planpb.MatchExpr{Predicate: nullableComparison}}}, semantics.BoolTypeNullable},
 	}
 	for _, tc := range cases {

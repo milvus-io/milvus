@@ -49,7 +49,8 @@ func (t *TypeInference) knownType(source *planpb.Expr) *semantics.Type {
 	case *planpb.Expr_ExistsExpr, *planpb.Expr_JsonContainsExpr,
 		*planpb.Expr_RandomSampleExpr, *planpb.Expr_GisfunctionFilterExpr,
 		*planpb.Expr_TimestamptzArithCompareExpr, *planpb.Expr_ElementFilterExpr,
-		*planpb.Expr_MatchExpr, *planpb.Expr_BloomFilterExpr, *planpb.Expr_RoaringFilterExpr:
+		*planpb.Expr_MatchExpr, *planpb.Expr_BloomFilterExpr, *planpb.Expr_RoaringFilterExpr,
+		*planpb.Expr_ValueSetExpr:
 		// Match the translator's conservative opaque predicate result.
 		return semantics.BoolTypeNullable
 	case *planpb.Expr_CallExpr:

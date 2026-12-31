@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/membership/roaringfilter"
 	"github.com/milvus-io/milvus/client/v3/membership/sbbf"
+	"github.com/milvus-io/milvus/client/v3/membership/valueset"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/internal/assertions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics"
@@ -238,6 +239,11 @@ func TestOpaqueMembershipFilters(t *testing.T) {
 	bloom.AddInt64(42)
 	roaring, err := roaringfilter.Build([]int64{-1, 42})
 	require.NoError(t, err)
+	intSet, err := valueset.BuildSigned([]int64{-1, 42})
+	require.NoError(t, err)
+	stringSet, err := valueset.BuildString([]string{"alpha", "beta"})
+	require.NoError(t, err)
+	stringColumn := &planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_VarChar}
 	column := &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64}
 	translator := referenceTranslator(t)
 	for _, test := range []struct {
@@ -246,6 +252,8 @@ func TestOpaqueMembershipFilters(t *testing.T) {
 	}{
 		{"bloom", &planpb.Expr{Expr: &planpb.Expr_BloomFilterExpr{BloomFilterExpr: &planpb.BloomFilterExpr{ColumnInfo: column, FilterBlob: bloom.Marshal()}}}},
 		{"roaring", &planpb.Expr{Expr: &planpb.Expr_RoaringFilterExpr{RoaringFilterExpr: &planpb.RoaringFilterExpr{ColumnInfo: column, BitmapBlob: roaring}}}},
+		{"value set int64", &planpb.Expr{Expr: &planpb.Expr_ValueSetExpr{ValueSetExpr: &planpb.ValueSetExpr{ColumnInfo: column, ValueBlob: intSet}}}},
+		{"value set varchar", &planpb.Expr{Expr: &planpb.Expr_ValueSetExpr{ValueSetExpr: &planpb.ValueSetExpr{ColumnInfo: stringColumn, ValueBlob: stringSet}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := proto.Clone(test.source).(*planpb.Expr)
@@ -254,12 +262,12 @@ func TestOpaqueMembershipFilters(t *testing.T) {
 			require.Equal(t, expressions.OpaqueKind, result.Kind())
 			require.True(t, result.Type().Equal(semantics.BoolTypeNullable))
 			require.Zero(t, result.ChildCount())
-			exported, err := result.ToExpr()
-			require.NoError(t, err)
-			require.Same(t, source, exported)
-			again, err := result.ToExpr()
-			require.NoError(t, err)
-			require.Same(t, source, again)
+			for range 2 {
+				exported, err := result.ToExpr()
+				require.NoError(t, err)
+				require.Same(t, source, exported)
+				require.True(t, proto.Equal(test.source, exported))
+			}
 		})
 	}
 }
