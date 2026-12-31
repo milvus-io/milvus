@@ -56,13 +56,14 @@ func milvusDecideSegmentInFilter(filterRatio C.double, segmentRows C.int64_t, to
 		}
 	}()
 	hook := optimizers.ActiveInFilterHook()
-	if hook == nil {
-		return false
-	}
-	return C.bool(hook.DecideSegmentInFilter(extension.SegmentInFilterInput{
+	input := extension.SegmentInFilterInput{
 		SampledFilterRatio: float64(filterRatio),
 		SegmentRows:        int64(segmentRows),
 		TopK:               int64(topk),
 		IsDiskIndex:        bool(isDiskIndex),
-	}))
+	}
+	if hook == nil {
+		return C.bool(optimizers.EvaluateBuiltinSegmentInFilter(input))
+	}
+	return C.bool(hook.DecideSegmentInFilter(input))
 }

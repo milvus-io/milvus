@@ -169,7 +169,6 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         return;
     }
 
-    constexpr int32_t kDefaultExplicitSampleRows = 24;
     const bool is_explicit_hint = (info.auto_in_filter_sample_rows <= 0);
     const auto schema = query_context_->get_read_schema();
     const auto vec_type = (*schema)[info.field_id_].get_data_type();
@@ -211,8 +210,7 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                     query_context_->get_op_context(),
                     info.field_id_,
                     FilterStrategy::In)) {
-                const auto sampled_ratio =
-                    pred->SampleFilterRatio(kDefaultExplicitSampleRows);
+                const auto sampled_ratio = pred->SampleFilterRatio();
                 commit_deferred(std::move(pred), sampled_ratio);
                 return;
             }
