@@ -300,14 +300,30 @@ func (s *Server) initQueryCoord() error {
 	// Init observers
 	s.initObserver()
 
-	if err := s.initQViewsRuntime(queryViewCatalog); err != nil {
+	// Migration runs after the prefetched load configs have been consumed.
+	// Its writes cannot change coord/qv/, whose prefetch is still in use.
+	base := s.kv
+	if s.metaPrefetch != nil {
+		base = s.metaPrefetch.MetaKv
+	}
+	legacy := queryview.NewLegacyLoadInfoStore(base)
+	if err := s.initQViewsRuntime(queryViewCatalog, legacy); err != nil {
 		return err
 	}
+	if s.metaPrefetch != nil {
+		s.metaPrefetch.release()
+	}
+	if err := legacy.RemoveLegacyCollectionTargets(s.ctx); err != nil {
+		s.qviewsRuntime.stop()
+		return err
+	}
+	qvresource.Init(s.qviewsRuntime.resources)
+	s.collectionUsage = newCollectionUsageManager(s)
 	mlog.Info(s.ctx, "init querycoord done", mlog.FieldNodeID(paramtable.GetNodeID()), mlog.String("Address", s.address))
-	return err
+	return nil
 }
 
-func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) error {
+func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog, legacy *queryview.LegacyLoadInfoStore) error {
 	mlog.Info(s.ctx, "init query view runtime")
 	deps := newDefaultQViewsRuntimeDependencies(
 		s.kv,
@@ -317,14 +333,17 @@ func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) 
 		s.mixCoord,
 	)
 	deps.replicaResources = qviewsReplicaResources{ResourceManager: s.meta.ResourceManager, allocateID: s.idAllocator}
+	deps.loadConfigDependencies.LegacyMigration = s.legacyMigrationDependencies(legacy)
 	deps.getCollectionInfo = s.meta.GetCollectionInfo
 	runtime, err := newQViewsRuntime(s.ctx, deps)
 	if err != nil {
+		// A failed migration leaves no runtime to close these clients.
+		deps.queryNodeManager.Close()
+		deps.streamingNodeHandler.Close()
+		deps.streamingCoordClient.Close()
 		return err
 	}
 	s.qviewsRuntime = runtime
-	qvresource.Init(runtime.resources)
-	s.collectionUsage = newCollectionUsageManager(s)
 	return nil
 }
 
@@ -345,10 +364,7 @@ func (s *Server) initMeta() error {
 		s.mixCoord,
 	)
 
-	// QueryView load intent is recovered by initQViewsRuntime's versioned catalog.
-	// Legacy load metadata is independent and is not used by this runtime.
-	// TODO: integrate legacy migration and crash recovery in a separate change.
-	// TODO(3.0->3.1 upgrade): clean up legacy etcd keys under prefix "queryCoord-Collection-Target".
+	// initQViewsRuntime recovers load intent after resource group recovery.
 	metrics.QueryCoordNumCollections.WithLabelValues().Set(0)
 	metrics.QueryCoordNumPartitions.WithLabelValues().Set(0)
 

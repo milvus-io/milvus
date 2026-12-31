@@ -332,6 +332,23 @@ func (c *prefetchedQueryViewCatalog) SaveQueryViews(ctx context.Context, views [
 	return c.QueryViewCatalog.SaveQueryViews(ctx, views)
 }
 
+func (s *Server) legacyMigrationDependencies(store *queryview.LegacyLoadInfoStore) *loadmgr.LegacyMigrationDependencies {
+	return &loadmgr.LegacyMigrationDependencies{
+		Store:                store,
+		AllocateReplicaID:    s.idAllocator,
+		DefaultResourceGroup: meta.DefaultResourceGroupName,
+		GetCollection: func(id int64) *loadmgr.LegacyCollectionMeta {
+			coll, _ := s.metaView.GetCollection(id)
+			if !coll.IsCreated() {
+				return nil
+			}
+			return &loadmgr.LegacyCollectionMeta{
+				DatabaseID: coll.DatabaseID, Schema: coll.Schema, Partitions: coll.Partitions,
+			}
+		},
+	}
+}
+
 func newDefaultQViewsRuntimeDependencies(
 	metaKV kv.MetaKv,
 	queryViewCatalog queryview.QueryViewCatalog,
