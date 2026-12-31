@@ -18,14 +18,20 @@ package producer
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/util/mock_message"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/ratelimit"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -169,12 +175,109 @@ func TestProduceRateLimiter(t *testing.T) {
 	})
 }
 
+func TestProduceReservationAcrossBursts(t *testing.T) {
+	const mib = 1 << 20
+	require.Equal(t, 20*mib, getDefaultBurst())
+	for _, size := range []int{35, 64} {
+		t.Run(fmt.Sprintf("%dMiB", size), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rl := newProduceRateLimiter(t.Name())
+				msg := createRealInsertMessage(t, "test-v")
+				patch := mockey.Mock(mockey.GetMethod(msg, "EstimateSize")).Return(size * mib).Build()
+				defer patch.UnPatch()
+				start := time.Now()
+				r, err := rl.RequestReservation(t.Context(), msg)
+				require.NoError(t, err)
+				require.Len(t, r.reservations, 1)
+				require.Zero(t, r.DelayFrom(start))
+
+				rl.UpdateRateLimitState(ratelimit.RateLimitState{
+					State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_SLOWDOWN, Rate: 4 * mib,
+				})
+				r, err = rl.RequestReservation(t.Context(), msg)
+				require.NoError(t, err)
+				require.True(t, r.OK())
+				require.Len(t, r.reservations, (size+19)/20)
+				want := time.Duration(size-20) * time.Second / 4
+				require.Equal(t, want, r.DelayFrom(start))
+				require.NoError(t, waitForReservation(t.Context(), rl.channel, r.DelayFrom(start)))
+				require.Equal(t, want, time.Since(start))
+
+				// The first batch drained the bucket. Every chunk of the next
+				// reservation is in the future and can be refunded.
+				r, err = rl.RequestReservation(t.Context(), msg)
+				require.NoError(t, err)
+				require.Equal(t, time.Duration(size)*time.Second/4, r.DelayFrom(time.Now()))
+				r.Cancel()
+				require.Zero(t, rl.limiter.Tokens())
+				r.Cancel()
+				require.Zero(t, rl.limiter.Tokens())
+			})
+		})
+	}
+}
+
+func TestProduceReservationAdmission(t *testing.T) {
+	rl := newProduceRateLimiter(t.Name())
+	empty := message.NewMutableMessageBeforeAppend(nil, nil)
+	msg := message.NewMutableMessageBeforeAppend([]byte("data"), nil)
+	rl.UpdateRateLimitState(ratelimit.RateLimitState{State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_REJECT})
+	for _, m := range []message.MutableMessage{empty, msg} {
+		r, err := rl.RequestReservation(t.Context(), m)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, merr.ErrServiceRateLimit)
+		require.ErrorContains(t, err, "wal rate limit rejected on pchannel "+rl.channel)
+		require.ErrorContains(t, err, fmt.Sprintf("state=WAL_RATE_LIMIT_STATE_REJECT, msgSize=%d", m.EstimateSize()))
+	}
+
+	for _, tc := range []struct {
+		rate  int64
+		burst int
+		msg   message.MutableMessage
+	}{
+		{0, 4, empty}, {-1, 4, msg}, {1, 0, msg}, {1, -1, empty},
+	} {
+		rl.UpdateRateLimitState(ratelimit.RateLimitState{
+			State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_SLOWDOWN, Rate: tc.rate,
+		})
+		rl.limiter.SetBurst(tc.burst)
+		r, err := rl.RequestReservation(t.Context(), tc.msg)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, merr.ErrServiceRateLimit)
+		require.ErrorContains(t, err, fmt.Sprintf("state=WAL_RATE_LIMIT_STATE_SLOWDOWN, rate=%d, burst=%d, msgSize=%d", tc.rate, tc.burst, tc.msg.EstimateSize()))
+	}
+	rl.limiter.SetBurst(0)
+	r, err := rl.RequestReservation(t.Context(), empty)
+	require.NoError(t, err)
+	require.Len(t, r.reservations, 1)
+	require.True(t, r.OK())
+}
+
+func TestProduceReservationRollback(t *testing.T) {
+	rl := newProduceRateLimiter(t.Name())
+	rl.limiter = rate.NewLimiter(1, 2)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		require.True(t, rl.limiter.AllowN(now, 2))
+		first := rl.limiter.ReserveN(now, 2)
+		failed := rl.limiter.ReserveN(now, 3)
+		require.False(t, testReservation(failed).OK())
+		patch := mockey.Mock((*rate.Limiter).ReserveN).Return(mockey.Sequence(first).Then(failed)).Build()
+		defer patch.UnPatch()
+		r, err := rl.RequestReservation(t.Context(), message.NewMutableMessageBeforeAppend([]byte("data"), nil))
+		require.Nil(t, r)
+		require.ErrorIs(t, err, merr.ErrServiceRateLimit)
+		require.ErrorContains(t, err, "wal rate limit exceeded")
+		require.Zero(t, rl.limiter.Tokens())
+	})
+}
+
 func TestProduceRateLimiter_ConcurrentUpdates(t *testing.T) {
 	rl := newProduceRateLimiter("test-channel-concurrent")
 
 	// Test concurrent state updates don't cause race conditions
 	t.Run("ConcurrentStateUpdates", func(t *testing.T) {
-		done := make(chan struct{})
+		var wg sync.WaitGroup
 		states := []ratelimit.RateLimitState{
 			{State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_NORMAL, Rate: 0},
 			{State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_SLOWDOWN, Rate: 1024},
@@ -182,25 +285,35 @@ func TestProduceRateLimiter_ConcurrentUpdates(t *testing.T) {
 		}
 
 		// Start multiple goroutines updating state concurrently
-		for i := 0; i < 10; i++ {
-			go func(idx int) {
+		for i := range 5 {
+			wg.Go(func() {
 				for j := 0; j < 100; j++ {
-					state := states[(idx+j)%len(states)]
+					state := states[(i+j)%len(states)]
 					rl.UpdateRateLimitState(state)
 				}
-			}(i)
+			})
+			wg.Go(func() {
+				msg := createRealInsertMessage(t, "test-v")
+				for range 100 {
+					r, err := rl.RequestReservation(t.Context(), msg)
+					if err != nil {
+						assert.ErrorIs(t, err, merr.ErrServiceRateLimit)
+						assert.ErrorContains(t, err, "state=WAL_RATE_LIMIT_STATE_REJECT")
+						continue
+					}
+					assert.True(t, r.OK())
+					r.Cancel()
+				}
+			})
 		}
 
 		// Also start a goroutine that waits for available
-		go func() {
+		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
 			_ = rl.WaitUntilAvailable(ctx)
-		}()
-
-		// Wait a bit for all goroutines to complete
-		time.Sleep(200 * time.Millisecond)
-		close(done)
+		})
+		wg.Wait()
 	})
 }
 

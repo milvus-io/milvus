@@ -17,13 +17,16 @@
 package producer
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -34,11 +37,16 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/ratelimit"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestBatchCommitProduce(t *testing.T) {
@@ -61,9 +69,8 @@ func TestBatchCommitProduce(t *testing.T) {
 
 		msg := createRealInsertMessage(t, "test-v")
 
-		limiter := rate.NewLimiter(rate.Inf, 100)
-		res := limiter.ReserveN(time.Now(), msg.EstimateSize())
-		task := &ProduceGuard{producer: rp, r: res, msgs: []message.MutableMessage{msg}}
+		task, err := rp.BeginProduce(t.Context(), msg)
+		require.NoError(t, err)
 
 		resp := BatchCommitProduce(context.Background(), task)
 		assert.Equal(t, 1, len(resp.Responses))
@@ -85,12 +92,10 @@ func TestBatchCommitProduce(t *testing.T) {
 		msg1 := createRealInsertMessage(t, "test-v")
 		msg2 := createRealInsertMessage(t, "test-v")
 
-		limiter := rate.NewLimiter(rate.Inf, 200)
-		res1 := limiter.ReserveN(time.Now(), msg1.EstimateSize())
-		res2 := limiter.ReserveN(time.Now(), msg2.EstimateSize())
-
-		task1 := &ProduceGuard{producer: rp, r: res1, msgs: []message.MutableMessage{msg1}}
-		task2 := &ProduceGuard{producer: rp, r: res2, msgs: []message.MutableMessage{msg2}}
+		task1, err := rp.BeginProduce(t.Context(), msg1)
+		require.NoError(t, err)
+		task2, err := rp.BeginProduce(t.Context(), msg2)
+		require.NoError(t, err)
 
 		resp := BatchCommitProduce(context.Background(), task1, task2)
 		assert.Equal(t, 2, len(resp.Responses))
@@ -111,9 +116,8 @@ func TestBatchCommitProduce(t *testing.T) {
 
 		msg := createRealInsertMessage(t, "test-v")
 
-		limiter := rate.NewLimiter(rate.Inf, 100)
-		res := limiter.ReserveN(time.Now(), msg.EstimateSize())
-		task := &ProduceGuard{producer: rp, r: res, msgs: []message.MutableMessage{msg}}
+		task, err := rp.BeginProduce(t.Context(), msg)
+		require.NoError(t, err)
 
 		resp := BatchCommitProduce(context.Background(), task)
 		assert.Equal(t, 1, len(resp.Responses))
@@ -121,41 +125,37 @@ func TestBatchCommitProduce(t *testing.T) {
 	})
 }
 
+func testReservation(r *rate.Reservation) *produceReservation {
+	return &produceReservation{reservations: []*rate.Reservation{r}}
+}
+
 func TestWaitForReservationOK(t *testing.T) {
 	t.Run("Immediate", func(t *testing.T) {
 		limiter := rate.NewLimiter(rate.Inf, 100)
 		res := limiter.ReserveN(time.Now(), 10)
-		task := &ProduceGuard{r: res}
-		err := waitForReservationOK(context.Background(), task)
+		task := &ProduceGuard{r: testReservation(res)}
+		err := waitForReservationOK(context.Background(), &ProduceGuard{}, task)
 		assert.NoError(t, err)
 	})
 
 	t.Run("WithDelay", func(t *testing.T) {
-		limiter := rate.NewLimiter(10, 10)
-		// Consume all burst
-		limiter.ReserveN(time.Now(), 10)
-
-		// This one should have delay
-		res := limiter.ReserveN(time.Now(), 10)
-		task := &ProduceGuard{
-			r:        res,
-			producer: &ResumableProducer{opts: &ProducerOptions{PChannel: "test"}},
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-
-		start := time.Now()
-		err := waitForReservationOK(ctx, task)
-		assert.NoError(t, err)
-		assert.True(t, time.Since(start) >= 1*time.Second)
+		p := &ResumableProducer{opts: &ProducerOptions{PChannel: "test"}}
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			limiter := rate.NewLimiter(10, 10)
+			require.True(t, limiter.AllowN(start, 10))
+			first := &ProduceGuard{producer: p, r: testReservation(limiter.ReserveN(start, 5))}
+			second := &ProduceGuard{producer: p, r: testReservation(limiter.ReserveN(start, 5))}
+			require.NoError(t, waitForReservationOK(t.Context(), second, first))
+			require.Equal(t, time.Second, time.Since(start))
+		})
 	})
 
 	t.Run("ContextCanceled", func(t *testing.T) {
 		limiter := rate.NewLimiter(1, 1)
 		limiter.ReserveN(time.Now(), 1)
 		res := limiter.ReserveN(time.Now(), 1)
-		task := &ProduceGuard{r: res}
+		task := &ProduceGuard{r: testReservation(res)}
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -169,7 +169,7 @@ func TestWaitForReservationOK(t *testing.T) {
 func TestProduceGuard_Cancel(t *testing.T) {
 	limiter := rate.NewLimiter(1, 1)
 	res := limiter.ReserveN(time.Now(), 1)
-	task := &ProduceGuard{r: res}
+	task := &ProduceGuard{r: testReservation(res)}
 	task.Cancel()
 }
 
@@ -260,6 +260,127 @@ func TestProduceGuardPartialUpdateTxnExpiredReturnsCASRetry(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, status.AsStreamingError(err).IsPartialUpdateRetryableCAS())
 	require.Equal(t, 1, attempts)
+}
+
+func TestProduceTxnExpiredBackoff(t *testing.T) {
+	p := &ResumableProducer{opts: &ProducerOptions{PChannel: t.Name()}, rateLimiter: newProduceRateLimiter(t.Name())}
+	guard, err := p.BeginProduce(t.Context(), createRealInsertMessage(t, "v"), createRealInsertMessage(t, "v"))
+	require.NoError(t, err)
+	labels := []string{paramtable.GetStringNodeID(), p.opts.PChannel}
+	retries := metrics.StreamingServiceClientProduceTxnExpiredRetryTotal.WithLabelValues(labels...)
+	bytes := metrics.StreamingServiceClientProduceTxnExpiredRetryBytes.WithLabelValues(labels...)
+	initialRetries, initialBytes := testutil.ToFloat64(retries), testutil.ToFloat64(bytes)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = guard.commit(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+
+	synctest.Test(t, func(t *testing.T) {
+		const expirations = 12
+		var attempts []time.Time
+		patch := mockey.Mock((*ProduceGuard).produceWithTxnOnce).To(
+			func(*ProduceGuard, context.Context, ...message.MutableMessage) (*types.AppendResult, error) {
+				attempts = append(attempts, time.Now())
+				if len(attempts) <= expirations {
+					return nil, status.NewTransactionExpired("expired")
+				}
+				return &types.AppendResult{}, nil
+			}).Build()
+		defer patch.UnPatch()
+
+		_, err := guard.commit(t.Context())
+		require.NoError(t, err)
+		require.Len(t, attempts, expirations+1)
+		interval := 100 * time.Millisecond
+		for i := range expirations {
+			delay := attempts[i+1].Sub(attempts[i])
+			require.GreaterOrEqual(t, delay, interval/2)
+			require.LessOrEqual(t, delay, interval+interval/2)
+			interval = min(interval+interval/2, 5*time.Second)
+		}
+		require.EqualValues(t, expirations, testutil.ToFloat64(retries)-initialRetries)
+		size := guard.msgs[0].EstimateSize() + guard.msgs[1].EstimateSize()
+		require.EqualValues(t, expirations*size, testutil.ToFloat64(bytes)-initialBytes)
+	})
+}
+
+func TestProduceTxnRetryAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		reject  bool
+		mixed   bool
+		wantErr error
+	}{
+		{name: "slowdown"},
+		{name: "cancel during backoff", timeout: 10 * time.Millisecond, wantErr: context.DeadlineExceeded},
+		{name: "cancel during reservation", timeout: 250 * time.Millisecond, wantErr: context.DeadlineExceeded},
+		{name: "reject during backoff", reject: true, wantErr: merr.ErrServiceRateLimit},
+		{name: "mixed batch bypasses rejection", reject: true, mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rl := newProduceRateLimiter(t.Name())
+			p := &ResumableProducer{opts: &ProducerOptions{PChannel: rl.channel}, rateLimiter: rl}
+			msgs := []message.MutableMessage{createRealInsertMessage(t, "v"), createRealInsertMessage(t, "v")}
+			if tc.mixed {
+				msgs[1] = message.NewBeginTxnMessageBuilderV2().WithVChannel("v").
+					WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable()
+			}
+			guard, err := p.BeginProduce(t.Context(), msgs...)
+			require.NoError(t, err)
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), cmp.Or(tc.timeout, 2*time.Second))
+				defer cancel()
+				// Switch state after the first attempt. With a full bucket of
+				// one message, the second message costs one additional second.
+				attempts := 0
+				patch := mockey.Mock((*ProduceGuard).produceWithTxnOnce).To(
+					func(*ProduceGuard, context.Context, ...message.MutableMessage) (*types.AppendResult, error) {
+						attempts++
+						if attempts > 1 {
+							return &types.AppendResult{}, nil
+						}
+						if tc.reject {
+							time.AfterFunc(25*time.Millisecond, func() {
+								rl.UpdateRateLimitState(ratelimit.RateLimitState{State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_REJECT})
+							})
+						} else {
+							size := msgs[0].EstimateSize()
+							rl.UpdateRateLimitState(ratelimit.RateLimitState{
+								State: streamingpb.WALRateLimitState_WAL_RATE_LIMIT_STATE_SLOWDOWN, Rate: int64(size),
+							})
+							rl.limiter.SetBurst(size)
+						}
+						return nil, status.NewTransactionExpired("expired")
+					}).Build()
+				defer patch.UnPatch()
+
+				start := time.Now()
+				result, err := guard.commit(ctx)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					require.Nil(t, result)
+					require.Equal(t, 1, attempts)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, 2, attempts)
+				}
+				if tc.timeout > 0 {
+					require.Equal(t, tc.timeout, time.Since(start))
+					require.Positive(t, rl.limiter.Tokens(), "no outstanding retry debt after cancellation")
+					return
+				}
+				wait := time.Since(start)
+				if !tc.reject {
+					wait -= time.Second
+				}
+				require.GreaterOrEqual(t, wait, 50*time.Millisecond)
+				require.LessOrEqual(t, wait, 150*time.Millisecond)
+			})
+		})
+	}
 }
 
 func TestProduceGuardOrdinaryTxnExpiredReplaysWholeTransaction(t *testing.T) {
@@ -422,7 +543,7 @@ func TestBatchCommitProduce_ReservationError(t *testing.T) {
 	res := limiter.ReserveN(time.Now(), 1)
 
 	msg := createRealInsertMessage(t, "test-v")
-	task := &ProduceGuard{r: res, msgs: []message.MutableMessage{msg}}
+	task := &ProduceGuard{r: testReservation(res), msgs: []message.MutableMessage{msg}}
 
 	resp := BatchCommitProduce(ctx, task)
 	assert.Equal(t, 1, len(resp.Responses))
@@ -463,9 +584,8 @@ func TestProduceGuard_Commit_Txn(t *testing.T) {
 	}, &ProducerOptions{PChannel: "test"})
 	defer rp.Close()
 
-	limiter := rate.NewLimiter(rate.Inf, 200)
-	res := limiter.ReserveN(time.Now(), msg1.EstimateSize()+msg2.EstimateSize())
-	task := &ProduceGuard{producer: rp, r: res, msgs: []message.MutableMessage{msg1, msg2}, opts: []ProduceOption{{IdempotencyKey: "key-1"}}}
+	task, err := rp.BeginProduceWithOptions(t.Context(), []message.MutableMessage{msg1, msg2}, ProduceOption{IdempotencyKey: "key-1"})
+	require.NoError(t, err)
 
 	resAppend, err := task.commit(context.Background())
 	assert.NoError(t, err)
@@ -492,9 +612,8 @@ func TestProduceGuard_Commit_SingleMessageKeepsProxyIdempotencyKey(t *testing.T)
 	}, &ProducerOptions{PChannel: "test"})
 	defer rp.Close()
 
-	limiter := rate.NewLimiter(rate.Inf, 200)
-	res := limiter.ReserveN(time.Now(), msg.EstimateSize())
-	task := &ProduceGuard{producer: rp, r: res, msgs: []message.MutableMessage{msg}, opts: []ProduceOption{{IdempotencyKey: "key-1"}}}
+	task, err := rp.BeginProduceWithOptions(t.Context(), []message.MutableMessage{msg}, ProduceOption{IdempotencyKey: "key-1"})
+	require.NoError(t, err)
 
 	resAppend, err := task.commit(context.Background())
 	assert.NoError(t, err)
@@ -539,14 +658,13 @@ func TestProduceGuard_Commit_TxnExpiredRetry(t *testing.T) {
 	}, &ProducerOptions{PChannel: "test"})
 	defer rp.Close()
 
-	limiter := rate.NewLimiter(rate.Inf, 200)
-	res := limiter.ReserveN(time.Now(), msg1.EstimateSize()*2)
-	task := &ProduceGuard{producer: rp, r: res, msgs: []message.MutableMessage{msg1, msg1}} // two messages to trigger txn
+	task, err := rp.BeginProduce(t.Context(), msg1, msg1)
+	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
-	_, err := task.commit(ctx)
+	_, err = task.commit(ctx)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -564,9 +682,8 @@ func TestProduceGuard_Commit_Error(t *testing.T) {
 
 	msg1 := createRealInsertMessage(t, "test-v")
 
-	limiter := rate.NewLimiter(rate.Inf, 100)
-	res := limiter.ReserveN(time.Now(), msg1.EstimateSize())
-	task := &ProduceGuard{producer: rp, r: res, msgs: []message.MutableMessage{msg1}}
+	task, err := rp.BeginProduce(t.Context(), msg1)
+	require.NoError(t, err)
 
 	resAppend, err := task.commit(context.Background())
 	assert.Error(t, err)

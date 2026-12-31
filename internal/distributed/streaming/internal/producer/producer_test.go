@@ -188,13 +188,15 @@ func TestResumableProducer_BeginProduce_RateLimitDelay(t *testing.T) {
 
 	msg := createRealInsertMessage(t, "v1")
 
-	// First produce should have some delay
+	// Drain the initial burst so the next message must wait.
+	now := time.Now()
+	require.True(t, rp.rateLimiter.limiter.AllowN(now, getDefaultBurst()))
 	guard, err := rp.BeginProduce(context.Background(), msg)
 	assert.NoError(t, err)
 	assert.NotNil(t, guard)
 
 	// Verify the reservation has a delay
-	assert.True(t, guard.r.Delay() >= 0)
+	assert.Positive(t, guard.r.DelayFrom(now))
 }
 
 func TestResumableProducer_ProduceInternalErrors(t *testing.T) {

@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"go.opentelemetry.io/otel/codes"
-	"golang.org/x/time/rate"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -93,31 +93,42 @@ func waitForReservationOK(ctx context.Context, tasks ...*ProduceGuard) error {
 		}
 		if delay := task.r.DelayFrom(now); delay > maxDelay {
 			maxDelay = delay
-			pchannel = task.producer.opts.PChannel
+			pchannel = task.pchannel()
 		}
 	}
-	if maxDelay == 0 {
-		// all reservations are OK now.
-		return nil
+	return waitForReservation(ctx, pchannel, maxDelay)
+}
+
+func waitForReservation(ctx context.Context, pchannel string, delay time.Duration) error {
+	if delay == 0 {
+		return ctx.Err()
 	}
+	metrics.StreamingServiceClientProduceRateLimitDelaySeconds.WithLabelValues(paramtable.GetStringNodeID(), pchannel).Observe(delay.Seconds())
+	return waitForDelay(ctx, delay)
+}
 
-	// Record the rate limit delay
-	metrics.StreamingServiceClientProduceRateLimitDelaySeconds.WithLabelValues(paramtable.GetStringNodeID(), pchannel).Observe(maxDelay.Seconds())
-
+func waitForDelay(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(maxDelay):
-		// all reservations are OK now.
-		return nil
+	case <-timer.C:
 	}
+	return ctx.Err()
 }
 
 type ProduceGuard struct {
 	producer *ResumableProducer
 	msgs     []message.MutableMessage
 	opts     []ProduceOption
-	r        *rate.Reservation
+	r        *produceReservation
+}
+
+func (g *ProduceGuard) pchannel() string {
+	if g.producer.opts == nil {
+		return ""
+	}
+	return g.producer.opts.PChannel
 }
 
 // commit commit the produce task.
@@ -167,28 +178,61 @@ func (g *ProduceGuard) produceTxn(ctx context.Context, msgs ...message.MutableMe
 		message.InjectTraceContext(ctx, msg)
 	}
 
-	for {
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 100 * time.Millisecond
+	bo.MaxInterval = 5 * time.Second
+	bo.MaxElapsedTime = 0
+	bo.Reset()
+
+	for attempt := 1; ; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		result, err := g.produceWithTxnOnce(ctx, msgs...)
-		if streamingErr := status.AsStreamingError(err); streamingErr != nil && streamingErr.IsTxnExpired() {
-			for _, msg := range msgs {
-				if message.HasPartialUpdateCAS(msg) {
-					return nil, status.NewPartialUpdateRetryable("partial update transaction expired before commit")
-				}
-			}
-			// if the transaction is expired,
-			// there may be wal is transferred to another streaming node,
-			// retry it with new transaction.
-			g.producer.Logger().Warn(ctx, "transaction expired, retrying", mlog.FieldVChannel(msgs[0].VChannel()), mlog.Err(err))
-			continue
+		if streamingErr := status.AsStreamingError(err); streamingErr == nil || !streamingErr.IsTxnExpired() {
+			return result, err
 		}
-		if err != nil {
+		for _, msg := range msgs {
+			if message.HasPartialUpdateCAS(msg) {
+				return nil, status.NewPartialUpdateRetryable("partial update transaction expired before commit")
+			}
+		}
+
+		totalBytes := estimateMessageBytes(msgs)
+		nodeID, pchannel := paramtable.GetStringNodeID(), g.pchannel()
+		metrics.StreamingServiceClientProduceTxnExpiredRetryTotal.WithLabelValues(nodeID, pchannel).Inc()
+		metrics.StreamingServiceClientProduceTxnExpiredRetryBytes.WithLabelValues(nodeID, pchannel).Add(float64(totalBytes))
+		nextBackoff := bo.NextBackOff()
+		g.producer.Logger().Warn(ctx, "transaction expired, retrying",
+			mlog.FieldVChannel(msgs[0].VChannel()), mlog.Int("attempt", attempt),
+			mlog.Duration("backoff", nextBackoff), mlog.Duration("elapsed", bo.GetElapsedTime()),
+			mlog.Int("msgCount", len(msgs)), mlog.Int("totalBytes", totalBytes), mlog.Err(err))
+		if err := waitForDelay(ctx, nextBackoff); err != nil {
 			return nil, err
 		}
-		return result, err
+
+		// A new transaction resends the entire batch. Charge it at the
+		// current rate before BeginTxn starts the next lease.
+		if g.producer.rateLimiter != nil && isDMLMessages(msgs) {
+			r, err := g.producer.rateLimiter.RequestReservation(ctx, msgs...)
+			if err != nil {
+				return nil, err
+			}
+			if err := waitForReservation(ctx, pchannel, r.DelayFrom(time.Now())); err != nil {
+				r.Cancel()
+				return nil, err
+			}
+		}
 	}
+}
+
+func isDMLMessages(msgs []message.MutableMessage) bool {
+	for _, msg := range msgs {
+		if !msg.MessageType().IsDMLMessageType() {
+			return false
+		}
+	}
+	return true
 }
 
 // produceWithTxnOnce produces the messages with a transaction once.
