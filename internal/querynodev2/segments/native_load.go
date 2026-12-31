@@ -96,11 +96,11 @@ func (s *LocalSegment) PrepareInitialLoad(ctx context.Context, info *querypb.Seg
 // groups segcore would read through this cluster's own storage. A target
 // imported before the import checked source paths may name such files. Run it
 // before load info reaches segcore.
-func checkMilvusTableColumnGroups(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) error {
+func checkMilvusTableColumnGroups(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) error {
 	if !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
 		return nil
 	}
-	return packed.CheckMilvusTableColumnGroupPaths(info.GetManifestPath(), packed.CreateStorageConfig(), packed.ExternalSpecContext{
+	return packed.CheckMilvusTableColumnGroupPaths(ctx, info.GetManifestPath(), packed.CreateStorageConfig(), packed.ExternalSpecContext{
 		CollectionID: info.GetCollectionID(),
 		Source:       schema.GetExternalSource(),
 		Spec:         schema.GetExternalSpec(),
@@ -113,7 +113,7 @@ func (s *LocalSegment) PrepareReadLoad(ctx context.Context, reuse ReadState, inf
 	if s == nil || info == nil || collection == nil || s.Type() != SegmentTypeSealed {
 		return nil, merr.WrapErrServiceInternalMsg("physical read preparation requires a sealed local segment, collection and load info")
 	}
-	if err := checkMilvusTableColumnGroups(collection.Schema(), info); err != nil {
+	if err := checkMilvusTableColumnGroups(ctx, collection.Schema(), info); err != nil {
 		return nil, err
 	}
 	read, err := s.pinReadState(reuse)

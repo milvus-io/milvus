@@ -212,3 +212,26 @@ func TestPrepareReadLoadChecksMilvusTableColumnGroups(t *testing.T) {
 		})
 	}
 }
+
+// The check reads the manifest with the load's context, so a canceled load
+// stops before segcore sees the load info or the segment is pinned.
+func TestMilvusTableColumnGroupsCheckUsesLoadContext(t *testing.T) {
+	paramtable.Init()
+	manifest := commitMilvusTableTarget(t, "parquet", "s3://source-bucket/files/insert_log/1/2/3/0.parquet")
+	create := mockey.Mock((*Collection).CreateCSegment).Return(nil, errors.New("load info reached segcore")).Build()
+	defer create.UnPatch()
+	pin := mockey.Mock((*LocalSegment).PinIfNotReleased).Return(errors.New("segment pinned")).Build()
+	defer pin.UnPatch()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	collection := NewCollectionWithoutSegcoreForTest(1000, milvusTableColumnGroupTestSchema(""))
+	_, err := NewSegment(ctx, collection, nil, SegmentTypeSealed, 0, milvusTableTargetLoadInfo(manifest))
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, create.Times())
+
+	segment := &LocalSegment{baseSegment: baseSegment{collection: collection, segmentType: SegmentTypeSealed}}
+	_, err = segment.PrepareReadLoad(ctx, nil, milvusTableTargetLoadInfo(manifest), collection)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, pin.Times())
+}

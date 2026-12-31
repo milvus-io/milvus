@@ -85,6 +85,25 @@ func TestManifestFFILimiterReadsConfiguredBudget(t *testing.T) {
 }
 
 func TestOpenLoadManifestCancelsPermitWait(t *testing.T) {
+	testManifestReadCancelsPermitWait(t, func(ctx context.Context, path string, config *indexpb.StorageConfig) error {
+		manifest, err := OpenLoadManifest(ctx, path, config)
+		manifest.Close()
+		return err
+	})
+}
+
+func TestCheckMilvusTableColumnGroupPathsCancelsPermitWait(t *testing.T) {
+	testManifestReadCancelsPermitWait(t, func(ctx context.Context, path string, config *indexpb.StorageConfig) error {
+		return CheckMilvusTableColumnGroupPaths(ctx, path, config, milvusTableTestExtfs)
+	})
+}
+
+// testManifestReadCancelsPermitWait verifies that read, which opens the
+// manifest at path, stops waiting for a held permit when its ctx is canceled.
+func testManifestReadCancelsPermitWait(
+	t *testing.T,
+	read func(ctx context.Context, path string, config *indexpb.StorageConfig) error,
+) {
 	paramtable.Init()
 	synctest.Test(t, func(t *testing.T) {
 		limiter := &manifestFFILimit{slots: semaphore.NewWeighted(1)}
@@ -100,9 +119,7 @@ func TestOpenLoadManifestCancelsPermitWait(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			manifest, err := OpenLoadManifest(ctx, path, &indexpb.StorageConfig{StorageType: "local", RootPath: root})
-			manifest.Close()
-			result <- err
+			result <- read(ctx, path, &indexpb.StorageConfig{StorageType: "local", RootPath: root})
 		}()
 		defer func() {
 			cancel()

@@ -376,7 +376,7 @@ func NewSegment(ctx context.Context,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (*LocalSegment, error) {
 	if segmentType == SegmentTypeSealed {
-		if err := checkMilvusTableColumnGroups(collection.Schema(), loadInfo); err != nil {
+		if err := checkMilvusTableColumnGroups(ctx, collection.Schema(), loadInfo); err != nil {
 			return nil, err
 		}
 	}

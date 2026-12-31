@@ -36,6 +36,7 @@ LoonFFIResult loon_milvus_table_resolve_source_column_groups(
 import "C"
 
 import (
+	"context"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -183,6 +184,7 @@ func CheckMilvusTableSourceFilePaths(
 // checks it, because readers of some formats, such as Iceberg, open more files
 // that a file's properties name.
 func CheckMilvusTableColumnGroupPaths(
+	ctx context.Context,
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
@@ -194,7 +196,7 @@ func CheckMilvusTableColumnGroupPaths(
 	if err != nil {
 		return merr.WrapErrDataIntegrity(err, "parse manifest path %s", manifestPath)
 	}
-	groups, err := readManifestFileColumnGroups(manifestPath, storageConfig)
+	groups, err := readManifestFileColumnGroups(ctx, manifestPath, storageConfig)
 	if err != nil {
 		return err
 	}
@@ -219,8 +221,8 @@ func CheckMilvusTableColumnGroupPaths(
 // each file at the path the manifest records. ReadManifestColumnGroups is not
 // used: for a file of a milvus-table target it returns the source manifest the
 // file was imported from, as a refresh reads it, not the file segcore opens.
-func readManifestFileColumnGroups(manifestPath string, storageConfig *indexpb.StorageConfig) ([]ColumnGroupEntry, error) {
-	manifest, err := GetManifestHandle(manifestPath, storageConfig, common.TalonStageManifest)
+func readManifestFileColumnGroups(ctx context.Context, manifestPath string, storageConfig *indexpb.StorageConfig) ([]ColumnGroupEntry, error) {
+	manifest, err := getManifestHandle(ctx, manifestPath, storageConfig, ExternalSpecContext{}, nil, common.TalonStageManifest)
 	if err != nil {
 		return nil, merr.Wrap(err, "read manifest column groups")
 	}
