@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -331,4 +332,27 @@ func TestPrepareQueryChainInvalidSchemaIsInternal(t *testing.T) {
 	require.Nil(t, result)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+}
+
+func TestPrepareQueryGrepUseInvertedIndex(t *testing.T) {
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Text, schemapb.DataType_VarChar, schemapb.DataType_JSON} {
+		for _, enabled := range []bool{false, true} {
+			for _, input := range []string{"message", `message["body"]`} {
+				pb, schema := queryChainFixture(), querySchemaFixture()
+				pb.Ops[0].Inputs[0] = input
+				pb.Ops[0].Params["use_inverted_index"] = &schemapb.FunctionParamValue{Value: &schemapb.FunctionParamValue_BoolValue{BoolValue: true}}
+				schema.Fields[1].DataType = dataType
+				if enabled {
+					schema.Fields[1].TypeParams = []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "enable_analyzer", Value: "true"}}
+				}
+				_, err := PrepareQueryChain([]*schemapb.FunctionChain{pb}, schema)
+				if enabled && dataType != schemapb.DataType_JSON && input == "message" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, merr.ErrParameterInvalid)
+					require.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(err))
+				}
+			}
+		}
+	}
 }

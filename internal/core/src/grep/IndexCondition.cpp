@@ -18,6 +18,8 @@
 
 #include <google/protobuf/io/coded_stream.h>
 #include <limits>
+#include <algorithm>
+#include <cctype>
 
 #include "pb/cgo_msg.pb.h"
 
@@ -86,6 +88,35 @@ DecodeLiteralConditionTree(std::string_view payload) {
     // Validate the whole decoded tree, including branches beyond any planner
     // budget, before the planner is allowed to weaken the condition.
     return DecodeNode(message.root());
+}
+
+RegexLiteralCondition
+PlanTextMatchCondition(const RegexLiteralCondition& condition) {
+    using Op = RegexLiteralCondition::Op;
+    if (condition.op == Op::True)
+        return {};
+    if (condition.op == Op::Literal) {
+        const bool has_token = std::any_of(
+            condition.literal.begin(),
+            condition.literal.end(),
+            [](unsigned char c) { return c >= 0x80 || std::isalnum(c); });
+        return has_token ? condition : RegexLiteralCondition{};
+    }
+    RegexLiteralCondition result{condition.op, {}, {}};
+    for (const auto& child : condition.children) {
+        auto planned = PlanTextMatchCondition(child);
+        if (planned.IsTrue()) {
+            if (condition.op == Op::Or)
+                return {};
+            continue;
+        }
+        result.children.push_back(std::move(planned));
+    }
+    if (result.children.empty())
+        return {};
+    if (result.children.size() == 1)
+        return std::move(result.children.front());
+    return result;
 }
 
 }  // namespace milvus::grep

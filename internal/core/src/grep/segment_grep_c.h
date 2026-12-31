@@ -19,6 +19,7 @@ struct ArrowSchema;
 struct ArrowArray;
 // No pointers: safe to pass from Go for the duration of the synchronous call.
 typedef struct {
+    uint32_t use_inverted_index;
     int64_t field_id;
     int64_t limit;
     int64_t batch_size;

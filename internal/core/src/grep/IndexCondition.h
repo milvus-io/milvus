@@ -29,4 +29,7 @@ namespace milvus::grep {
 RegexLiteralCondition
 DecodeLiteralConditionTree(std::string_view payload);
 
+RegexLiteralCondition
+PlanTextMatchCondition(const RegexLiteralCondition& condition);
+
 }  // namespace milvus::grep

@@ -46,8 +46,10 @@ from pymilvus import (
     RRFRanker,
     StructFieldSchema,
 )
+from pymilvus.client.prepare import Prepare
 from pymilvus.client.types import LoadState
 from pymilvus.client.types import SegmentState as ClientSegmentState
+from pymilvus.client.utils import check_status
 from pymilvus.exceptions import ParamError
 from pymilvus.grpc_gen.common_pb2 import SegmentState
 from utils.util_log import test_log as log
@@ -7059,3 +7061,326 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
                 )
                 results_by_state[state][label] = by_pk
         assert results_by_state["growing"] == results_by_state["sealed"] == results_by_state["sealed_ngram"]
+
+
+def _grep_proto(arguments, *, field="text", output="matches", export=True, use_inverted_index=None):
+    proto = _grep_chain(arguments=arguments, output=output, export=export, field=field).to_proto()
+    if use_inverted_index is not None:
+        if isinstance(use_inverted_index, bool):
+            proto.ops[0].params["use_inverted_index"].bool_value = use_inverted_index
+        elif isinstance(use_inverted_index, str):
+            proto.ops[0].params["use_inverted_index"].string_value = use_inverted_index
+        else:
+            proto.ops[0].params["use_inverted_index"].int64_value = use_inverted_index
+    return proto
+
+
+def _decode_grep_rows(response):
+    if not response.fields_data:
+        return []
+    columns = {}
+    num_rows = None
+    for field in response.fields_data:
+        scalars = field.scalars
+        kind = scalars.WhichOneof("data")
+        if kind == "long_data":
+            values = list(scalars.long_data.data)
+        elif kind == "string_data":
+            values = list(scalars.string_data.data)
+        elif kind == "json_data":
+            values = [json.loads(raw.decode("utf-8")) if raw else None for raw in scalars.json_data.data]
+        else:
+            raise AssertionError(f"Unexpected scalar field type {kind!r} for {field.field_name!r}")
+        if field.valid_data:
+            values = [val if valid else None for val, valid in zip(values, field.valid_data)]
+        columns[field.field_name] = values
+        num_rows = len(values) if num_rows is None else num_rows
+    return [{name: values[i] for name, values in columns.items()} for i in range(num_rows or 0)]
+
+
+def _query_grep_proto(
+    client,
+    collection_name,
+    *,
+    arguments,
+    field="text",
+    output="matches",
+    export=True,
+    use_inverted_index=None,
+    expr="revision >= 0",
+    output_fields=None,
+    limit=100,
+):
+    proto = _grep_proto(
+        arguments,
+        field=field,
+        output=output,
+        export=export,
+        use_inverted_index=use_inverted_index,
+    )
+    fields = ["id", "revision", "text"] if output_fields is None else output_fields
+    request = Prepare.query_request(
+        collection_name,
+        expr,
+        fields,
+        [],
+        limit=limit,
+        consistency_level="Strong",
+    )
+    request.function_chains.append(proto)
+    response = client._get_connection()._stub.Query(request, timeout=TIMEOUT)
+    check_status(response.status)
+    return _decode_grep_rows(response)
+
+
+class TestMilvusClientGrepInvertedIndex(TestMilvusClientV2Base):
+    def _create_collection(self, client, text_type=DataType.TEXT, *, enable_match=True):
+        name = cf.gen_unique_str("grep_inv_idx")
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        text_kwargs = {"nullable": True}
+        if text_type == DataType.VARCHAR:
+            text_kwargs["max_length"] = 65535
+        if enable_match:
+            text_kwargs["enable_analyzer"] = True
+            text_kwargs["enable_match"] = True
+        schema.add_field("text", text_type, **text_kwargs)
+        schema.add_field("revision", DataType.INT64)
+        schema.add_field("metadata", DataType.JSON)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=2)
+        index = client.prepare_index_params()
+        index.add_index(field_name="vector", index_type="FLAT", metric_type="L2")
+        self.create_collection(client, name, schema=schema, index_params=index, consistency_level="Strong")
+        return name
+
+    @staticmethod
+    def _row(pk, text, revision=None):
+        rev = pk if revision is None else revision
+        return {
+            "id": pk,
+            "text": text,
+            "revision": rev,
+            "metadata": {"body": text or ""},
+            "vector": [float(rev), 1.0],
+        }
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
+    def test_grep_inverted_index_validation(self, text_type):
+        """Reject use_inverted_index=True on fields without enable_match, JSON fields, or non-bool values."""
+        client = self._client()
+        no_match = self._create_collection(client, text_type, enable_match=False)
+        with_match = self._create_collection(client, text_type, enable_match=True)
+        self.insert(client, no_match, [self._row(1, "foo")])
+        self.insert(client, with_match, [self._row(1, "foo")])
+
+        with pytest.raises(MilvusException, match="enable_match") as exc:
+            _query_grep_proto(client, no_match, arguments="-e foo", use_inverted_index=True)
+        assert exc.value.code == 1100
+
+        for json_field in ["metadata", 'metadata["body"]']:
+            with pytest.raises(MilvusException, match="VarChar or Text") as exc:
+                _query_grep_proto(client, with_match, arguments="-e foo", field=json_field, use_inverted_index=True)
+            assert exc.value.code == 1100
+
+        for bad_val in ["true", 1]:
+            with pytest.raises(MilvusException, match="must be a bool") as exc:
+                _query_grep_proto(client, with_match, arguments="-e foo", use_inverted_index=bad_val)
+            assert exc.value.code == 1100
+
+        rows = _query_grep_proto(client, no_match, arguments="-e foo", use_inverted_index=False)
+        assert [r["id"] for r in rows] == [1]
+        json_rows = _query_grep_proto(
+            client,
+            with_match,
+            arguments="-e foo",
+            field='metadata["body"]',
+            use_inverted_index=False,
+        )
+        assert [r["id"] for r in json_rows] == [1]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
+    def test_grep_inverted_index_semantics_and_modes(self, text_type):
+        """Verify token-level filtering, boolean/punctuation trees, no VARCHAR probe, and grep output modes."""
+        client = self._client()
+        name = self._create_collection(client, text_type, enable_match=True)
+        texts = [
+            "foobar",                  # 0: substring match only (not a token "foo")
+            "foo",                     # 1
+            "foo bar",                 # 2
+            "foo middle bar",          # 3
+            "bar",                     # 4
+            "foo :: bar",              # 5: phrase false positive for "foo bar", exact match for "foo.*::.*bar"
+            "::",                      # 6
+            "FOO upper",               # 7
+            "line0\nfoo\nfoo\nline3",  # 8: multi-line for -c / -q / -m / -A / -B
+            None,                      # 9
+            "",                        # 10
+            "ordinary",                # 11
+        ]
+        self.insert(client, name, [self._row(i, t) for i, t in enumerate(texts)])
+        self.flush(client, name)
+        self.release_collection(client, name)
+        self.load_collection(client, name)
+
+        # Row 0 is "foobar": with limit=1 and use_inverted_index=True, VARCHAR must NOT probe row 0.
+        limited = _query_grep_proto(client, name, arguments="-e foo", use_inverted_index=True, limit=1)
+        assert [r["id"] for r in limited] == [1]
+
+        cases = [
+            ("-e foo", [1, 2, 3, 5, 8], [0, 1, 2, 3, 5, 8]),
+            ('-F -e "foo bar"', [2], [2]),
+            ('-e "foo.*bar"', [2, 3, 5], [0, 2, 3, 5]),
+            ('-e "foo|bar"', [1, 2, 3, 4, 5, 8], [0, 1, 2, 3, 4, 5, 8]),
+            ("-e foo -e bar", [1, 2, 3, 4, 5, 8], [0, 1, 2, 3, 4, 5, 8]),
+            ("-i -e FOO", [1, 2, 3, 5, 7, 8], [0, 1, 2, 3, 5, 7, 8]),
+            ("-w -e foo", [1, 2, 3, 5, 8], [1, 2, 3, 5, 8]),
+            ('-e "foo.*::.*bar"', [5], [5]),
+            ("-e ::", [5, 6], [5, 6]),
+            ('-e "foo|::"', [0, 1, 2, 3, 5, 6, 8], [0, 1, 2, 3, 5, 6, 8]),
+        ]
+        for arguments, inv_expected, scan_expected in cases:
+            inv_rows = _query_grep_proto(client, name, arguments=arguments, use_inverted_index=True)
+            scan_rows = _query_grep_proto(client, name, arguments=arguments, use_inverted_index=False)
+            assert [r["id"] for r in inv_rows] == inv_expected, (text_type, arguments)
+            assert [r["id"] for r in scan_rows] == scan_expected, (text_type, arguments)
+
+        count_rows = _query_grep_proto(client, name, arguments="-c -e foo", expr="id == 8", use_inverted_index=True)
+        assert len(count_rows) == 1 and count_rows[0]["matches"] == {"count": 2}
+
+        exists_rows = _query_grep_proto(client, name, arguments="-q -e foo", expr="id == 8", use_inverted_index=True)
+        assert len(exists_rows) == 1 and exists_rows[0]["matches"] == {}
+
+        max_rows = _query_grep_proto(client, name, arguments="-m 1 -e foo", expr="id == 8", use_inverted_index=True)
+        assert len(max_rows) == 1
+        assert max_rows[0]["matches"]["items"] == [
+            {"type": "match", "text": "foo\n", "line_number": 2, "absolute_offset": 6, "starts": [0], "ends": [3]}
+        ]
+
+        ctx_rows = _query_grep_proto(client, name, arguments="-A 1 -B 1 -e foo", expr="id == 8", use_inverted_index=True)
+        assert len(ctx_rows) == 1
+        assert [item["type"] for item in ctx_rows[0]["matches"]["items"]] == ["context", "match", "match", "context"]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_grep_inverted_index_large_text_lob_and_reload(self):
+        """Verify inline + external LOB TEXT documents and persistence across release/load."""
+        client = self._client()
+        name = self._create_collection(client, DataType.TEXT, enable_match=True)
+        padding = "padding word " * 6000  # > 70 KiB, stored as LOB
+        rows = [
+            self._row(0, f"{padding}\nfoobar\n{padding}"),
+            self._row(1, f"{padding}\nfoo\n{padding}"),
+            self._row(2, "short foo"),
+            self._row(3, "short foobar"),
+        ]
+        self.insert(client, name, rows)
+        self.flush(client, name)
+        self.release_collection(client, name)
+        self.load_collection(client, name)
+
+        expected_offset = len(padding) + 1
+        for _ in range(2):
+            inv_rows = _query_grep_proto(client, name, arguments="-e foo", use_inverted_index=True)
+            assert [r["id"] for r in inv_rows] == [1, 2]
+            assert inv_rows[0]["matches"]["items"] == [
+                {
+                    "type": "match",
+                    "text": "foo\n",
+                    "line_number": 2,
+                    "absolute_offset": expected_offset,
+                    "starts": [0],
+                    "ends": [3],
+                }
+            ]
+            self.release_collection(client, name)
+            self.load_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
+    def test_grep_inverted_index_sealed_growing_and_dml(self, text_type):
+        """Verify mixed sealed (inverted index) + growing (scan fallback) segments and delete/upsert visibility."""
+        client = self._client()
+        name = self._create_collection(client, text_type, enable_match=True)
+        self.insert(
+            client,
+            name,
+            [
+                self._row(0, "foobar"),
+                self._row(1, "foo"),
+                self._row(2, "ordinary"),
+                self._row(3, "foo"),
+            ],
+        )
+        self.flush(client, name)
+        self.release_collection(client, name)
+        self.load_collection(client, name)
+
+        self.insert(client, name, [self._row(10, "foobar"), self._row(11, "foo")])
+        mixed = _query_grep_proto(client, name, arguments="-e foo", use_inverted_index=True)
+        assert sorted(r["id"] for r in mixed) == [1, 3, 10, 11]
+
+        self.delete(client, name, ids=[1])
+        self.upsert(client, name, [self._row(2, "foo"), self._row(3, "ordinary")])
+        after_dml = _query_grep_proto(client, name, arguments="-e foo", use_inverted_index=True)
+        assert sorted(r["id"] for r in after_dml) == [2, 10, 11]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
+    def test_grep_inverted_index_coexistence_with_ngram(self, text_type):
+        """When both enable_match and NGRAM exist, use_inverted_index selects the text index while False uses NGRAM."""
+        client = self._client()
+        name = self._create_collection(client, text_type, enable_match=True)
+        self.release_collection(client, name)
+        ngram = client.prepare_index_params()
+        ngram.add_index(
+            field_name="text",
+            index_name="text_ngram",
+            index_type="NGRAM",
+            params={"min_gram": 3, "max_gram": 4},
+        )
+        self.create_index(client, name, ngram)
+
+        rows = [self._row(i, f"ordinary row {i}") for i in range(1050)]
+        rows[0] = self._row(0, "foobar")
+        rows[500] = self._row(500, "foo")
+        rows[1000] = self._row(1000, "foobar")
+        self.insert(client, name, rows)
+        self.flush(client, name)
+        assert self.wait_for_index_ready(client, name, "text_ngram", timeout=180)
+        self.release_collection(client, name)
+        self.load_collection(client, name)
+
+        inv_rows = _query_grep_proto(client, name, arguments="-e foo", use_inverted_index=True)
+        assert [r["id"] for r in inv_rows] == [500]
+
+        ngram_rows = _query_grep_proto(client, name, arguments="-e foo", use_inverted_index=False)
+        assert [r["id"] for r in ngram_rows] == [0, 500, 1000]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("text_type", [DataType.VARCHAR, DataType.TEXT])
+    def test_grep_inverted_index_filter_and_limit(self, text_type):
+        """Verify scalar filter composition, limit, and projected output fields."""
+        client = self._client()
+        name = self._create_collection(client, text_type, enable_match=True)
+        rows = [
+            self._row(i, "foobar" if i % 3 == 0 else ("foo" if i % 2 == 0 else "ordinary"), revision=i)
+            for i in range(60)
+        ]
+        self.insert(client, name, rows)
+        self.flush(client, name)
+        self.release_collection(client, name)
+        self.load_collection(client, name)
+
+        expected_ids = [i for i in range(10, 50) if i % 3 != 0 and i % 2 == 0][:5]
+        result = _query_grep_proto(
+            client,
+            name,
+            arguments="-e foo",
+            use_inverted_index=True,
+            expr="revision >= 10 and revision < 50",
+            output_fields=["id", "revision", "text"],
+            limit=5,
+        )
+        assert [r["id"] for r in result] == expected_ids
+        assert all(r["revision"] == r["id"] and r["text"] == "foo" for r in result)
