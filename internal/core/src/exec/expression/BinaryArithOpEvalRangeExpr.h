@@ -711,9 +711,14 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                       false,
                       false,
                       {},
-                      snapshot),
+                      snapshot,
+                      /*defer_scan_init=*/true),
           expr_(expr) {
-        // DetermineExecPath();
+        const auto type = expr->column_.data_type_;
+        InitDataScanResources(
+            /*structure_only=*/expr->arith_op_type_ ==
+                proto::plan::ArithOpType::ArrayLength &&
+            (type == DataType::ARRAY || type == DataType::VECTOR_ARRAY));
     }
 
     void
@@ -810,14 +815,37 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     VectorPtr
     ExecArrayLength(OffsetVector* input = nullptr);
 
+    std::optional<std::vector<int64_t>>
+    ReadVoeLengths(const segcore::VoeColumn& voe,
+                   const ColumnInterface::ArrayLengthRows& rows,
+                   int64_t count,
+                   int nested_index) const;
+
     bool
     UsesColumnArrayLengths() const;
 
+    const segcore::VoeColumn*
+    ArrayLengthVoe();
+
  public:
+    void
+    SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
+        use_column_array_lengths_.reset();
+        array_length_column_.reset();
+        SegmentExpr::SetSnapshot(snapshot);
+    }
+
+    void
+    PrefetchRawData() override {
+        if (!ArrayLengthVoe()) {
+            SegmentExpr::PrefetchRawData();
+        }
+    }
+
     bool
     CanExecuteAllAtOnce() const override {
-        // ReadArrayLengths can split the segment range into bounded batches.
-        return (segment_->type() == SegmentType::Sealed &&
+        // VOE materializes lengths for the requested window, even on Raw.
+        return (segment_->type() == SegmentType::Sealed && !GetVoeColumn() &&
                 UsesColumnArrayLengths() &&
                 expr_->column_.element_type_ != DataType::ARRAY &&
                 !is_native_list_array_) ||

@@ -27,6 +27,7 @@
 #include "mmap/ColumnInterface.h"
 
 namespace milvus {
+class StructElementOffsetsSealed;
 namespace segcore {
 
 class SegmentLoadInfo;
@@ -60,6 +61,14 @@ class VoeColumn {
     ReadValidity(OpContext* ctx,
                  const Rows& rows,
                  std::optional<Domain> domain = {}) const;
+
+    std::optional<std::vector<int64_t>>
+    ReadArrayLengths(OpContext* ctx,
+                     const Rows& rows,
+                     std::optional<Domain> domain = {}) const;
+
+    std::shared_ptr<StructElementOffsetsSealed>
+    ReadStructOffsets(OpContext* ctx, int64_t rows) const;
 
     bool
     SameRoot(const VoeColumn& other) const {
