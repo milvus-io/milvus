@@ -170,6 +170,46 @@ func New(meta MetaStore, store ObjectStore, rootPath string) *Manager {
 	}
 }
 
+// BaseManifestInstall describes the initial sorted run (SortedRunId = 1)
+// produced by a primary-key-index backfill at cut timestamp CheckpointTimeTick.
+type BaseManifestInstall struct {
+	CollectionID       int64
+	IndexID            int64
+	VChannel           string
+	CheckpointTimeTick uint64
+	// SSTs may be empty for a 0-row shard. When non-empty, every SST must
+	// have SortedRunId == 1, MinKey <= MaxKey, and strictly ascending
+	// non-overlapping key ranges (SSTs[i-1].MaxKey < SSTs[i].MinKey).
+	SSTs []*pkindexpb.SSTRef
+}
+
+// InstallBase creates Version=1 of the vchannel manifest (LastFlushTerm=0,
+// CheckpointTimeTick=req.CheckpointTimeTick, Ssts=req.SSTs) via CAS KeyNotExist.
+//
+// Idempotency contract:
+//   - cur == nil: creates Version=1, notifies observer, returns it.
+//   - cur.Version == 1 && cur.LastFlushTerm == 0 && cur.CheckpointTimeTick == req.CheckpointTimeTick
+//     && sstListEqual(cur.Ssts, req.SSTs): idempotent retry; re-notifies observer, returns cur.
+//   - cur.Version > 1 && cur.CheckpointTimeTick >= req.CheckpointTimeTick:
+//     manifest has already advanced past T_cut; idempotent no-op, returns cur.
+//   - Any other existing manifest (e.g. Version=1 with different SST IDs/ranges
+//     or different CheckpointTimeTick): returns ErrStaleEdit (forgets cache).
+func (m *Manager) InstallBase(ctx context.Context, req BaseManifestInstall) (*pkindexpb.Manifest, error) {
+	if req.CollectionID <= 0 || req.IndexID <= 0 || req.VChannel == "" || req.CheckpointTimeTick == 0 {
+		return nil, merr.WrapErrServiceInternalMsg(
+			"install base manifest requires positive collectionID (%d), indexID (%d), non-empty vchannel (%q), and positive checkpointTimeTick (%d)",
+			req.CollectionID, req.IndexID, req.VChannel, req.CheckpointTimeTick,
+		)
+	}
+	if err := validateBaseSSTs(req.VChannel, req.SSTs); err != nil {
+		return nil, err
+	}
+	sstBasePath := pkindex.SSTBasePath(m.rootPath, req.CollectionID, req.IndexID, req.VChannel)
+	return m.commit(ctx, req.CollectionID, req.IndexID, req.VChannel, nil, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
+		return applyInstallBase(cur, req, sstBasePath, maxReclaimed)
+	})
+}
+
 // CommitFlush applies a flush (see applyFlush) and returns the resulting
 // version. The pchannel of the flush is the pchannel of the vchannel name.
 // The flush term must equal the term of the streamingcoord pchannel meta of
@@ -796,6 +836,74 @@ func idSet(list []*pkindexpb.SSTRef) map[int64]struct{} {
 		set[s.GetId()] = struct{}{}
 	}
 	return set
+}
+
+// applyInstallBase creates Version=1 of the vchannel manifest from a backfill
+// base run, or returns nil for an idempotent retry (matching Version=1 or a
+// newer version whose checkpoint has already reached CheckpointTimeTick).
+func applyInstallBase(cur *pkindexpb.Manifest, req BaseManifestInstall, sstBasePath string, maxReclaimed int64) (*pkindexpb.Manifest, error) {
+	if cur != nil {
+		if cur.GetVersion() == 1 &&
+			cur.GetLastFlushTerm() == 0 &&
+			cur.GetCheckpointTimeTick() == req.CheckpointTimeTick &&
+			sstListEqual(cur.GetSsts(), req.SSTs) {
+			return nil, nil
+		}
+		if cur.GetVersion() > 1 && cur.GetCheckpointTimeTick() >= req.CheckpointTimeTick {
+			return nil, nil
+		}
+		return nil, errors.Wrapf(ErrStaleEdit,
+			"vchannel %s: cannot install base at checkpoint %d over manifest version %d (term %d, checkpoint %d)",
+			req.VChannel, req.CheckpointTimeTick, cur.GetVersion(), cur.GetLastFlushTerm(), cur.GetCheckpointTimeTick())
+	}
+	if err := checkReclaimedSSTs(req.VChannel, req.SSTs, maxReclaimed); err != nil {
+		return nil, err
+	}
+	return &pkindexpb.Manifest{
+		Version:            1,
+		CollectionId:       req.CollectionID,
+		IndexId:            req.IndexID,
+		Vchannel:           req.VChannel,
+		SstBasePath:        sstBasePath,
+		LastFlushTerm:      0,
+		CheckpointTimeTick: req.CheckpointTimeTick,
+		Ssts:               cloneSSTs(req.SSTs),
+	}, nil
+}
+
+func validateBaseSSTs(vchannel string, ssts []*pkindexpb.SSTRef) error {
+	for i, s := range ssts {
+		if s == nil {
+			return errors.Wrapf(ErrStaleEdit, "vchannel %s: base sst at index %d is nil", vchannel, i)
+		}
+	}
+	if err := checkNewSSTs(vchannel, nil, ssts); err != nil {
+		return err
+	}
+	for i, s := range ssts {
+		if s.GetSortedRunId() != 1 {
+			return errors.Wrapf(ErrStaleEdit, "vchannel %s: base sst %d has sorted run %d, want 1", vchannel, s.GetId(), s.GetSortedRunId())
+		}
+		if bytes.Compare(s.GetMinKey(), s.GetMaxKey()) > 0 {
+			return errors.Wrapf(ErrStaleEdit, "vchannel %s: base sst %d has min key above its max key", vchannel, s.GetId())
+		}
+		if i > 0 && bytes.Compare(s.GetMinKey(), ssts[i-1].GetMaxKey()) <= 0 {
+			return errors.Wrapf(ErrStaleEdit, "vchannel %s: base ssts %d and %d overlap or are out of order", vchannel, ssts[i-1].GetId(), s.GetId())
+		}
+	}
+	return nil
+}
+
+func sstListEqual(a, b []*pkindexpb.SSTRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !proto.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkRunEdit returns ErrStaleEdit when the inputs list[start:start+n] split

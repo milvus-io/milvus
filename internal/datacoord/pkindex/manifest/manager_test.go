@@ -1905,3 +1905,390 @@ func TestLoadPointersCachedTTL(t *testing.T) {
 		assert.Equal(t, 3, meta3.MultiLoadCalls)
 	})
 }
+
+func TestInstallBase_SuccessAndFirstFlush(t *testing.T) {
+	ctx := context.Background()
+	m, p, s := newTestManager()
+	observer := &recordingObserver{}
+	m.SetObserver(observer)
+
+	baseSSTs := []*pkindexpb.SSTRef{
+		{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("f"), Size: 100},
+		{Id: 11, SortedRunId: 1, MinKey: []byte("g"), MaxKey: []byte("z"), Size: 200},
+	}
+
+	// InstallBase does NOT require pchannel topology assignment (coordinator-driven at LastFlushTerm=0).
+	got, err := m.InstallBase(ctx, BaseManifestInstall{
+		CollectionID:       1,
+		IndexID:            testIndexID,
+		VChannel:           vch,
+		CheckpointTimeTick: 100,
+		SSTs:               baseSSTs,
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, got.GetVersion())
+	assert.EqualValues(t, 1, got.GetCollectionId())
+	assert.EqualValues(t, testIndexID, got.GetIndexId())
+	assert.Equal(t, vch, got.GetVchannel())
+	assert.Equal(t, pkindex.SSTBasePath(testRoot, 1, testIndexID, vch), got.GetSstBasePath())
+	assert.EqualValues(t, 0, got.GetLastFlushTerm())
+	assert.EqualValues(t, 100, got.GetCheckpointTimeTick())
+	assert.Equal(t, []int64{10, 11}, sstIDs(got))
+	assert.EqualValues(t, 1, got.GetSsts()[0].GetSortedRunId())
+	assert.EqualValues(t, 1, got.GetSsts()[1].GetSortedRunId())
+	assert.Equal(t, []int64{1}, observer.versions)
+	assert.Len(t, bodyKeys(t, s), 1)
+
+	// Fresh manager reloads the persisted Version=1 manifest identically.
+	read, found, err := get(ctx, New(p, s, testRoot), 1, vch)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.True(t, proto.Equal(got, read))
+
+	// A flush at <= T_cut with a live SN term is rejected as regressed (LastFlushTerm=0 != 5).
+	p.AssignPChannel(pch, 5)
+	_, err = m.CommitFlush(ctx, flush(5, 100, 19))
+	require.ErrorIs(t, err, ErrCheckpointRegressed)
+
+	// Subsequent CommitFlush with term=5 and tt > T_cut succeeds as Version=2 with L0 prepended before Run 1.
+	flushed, err := m.CommitFlush(ctx, flush(5, 110, 20))
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, flushed.GetVersion())
+	assert.EqualValues(t, 5, flushed.GetLastFlushTerm())
+	assert.EqualValues(t, 110, flushed.GetCheckpointTimeTick())
+	assert.Equal(t, []int64{20, 10, 11}, sstIDs(flushed))
+	assert.EqualValues(t, 0, flushed.GetSsts()[0].GetSortedRunId())
+	assert.EqualValues(t, 1, flushed.GetSsts()[1].GetSortedRunId())
+	assert.EqualValues(t, 1, flushed.GetSsts()[2].GetSortedRunId())
+	assert.Equal(t, []int64{1, 2}, observer.versions)
+
+	// Compaction replacing the L0 + Run 1 into a new allocator run succeeds cleanly.
+	compacted, err := m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{
+		Inputs: []int64{20, 10, 11},
+		Outputs: []*pkindexpb.SSTRef{
+			{Id: 30, SortedRunId: 500, MinKey: []byte("a"), MaxKey: []byte("z"), Size: 280},
+		},
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, compacted.GetVersion())
+	assert.Equal(t, []int64{30}, sstIDs(compacted))
+}
+
+func TestInstallBase_EmptyShard(t *testing.T) {
+	ctx := context.Background()
+	m, p, s := newTestManager()
+	observer := &recordingObserver{}
+	m.SetObserver(observer)
+
+	got, err := m.InstallBase(ctx, BaseManifestInstall{
+		CollectionID:       1,
+		IndexID:            testIndexID,
+		VChannel:           vch,
+		CheckpointTimeTick: 200,
+		SSTs:               nil,
+	})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, got.GetVersion())
+	assert.EqualValues(t, 0, got.GetLastFlushTerm())
+	assert.EqualValues(t, 200, got.GetCheckpointTimeTick())
+	assert.Empty(t, got.GetSsts())
+	assert.Equal(t, []int64{1}, observer.versions)
+
+	// Retry with non-nil empty slice is also idempotent.
+	p.LastSave = nil
+	again, err := m.InstallBase(ctx, BaseManifestInstall{
+		CollectionID:       1,
+		IndexID:            testIndexID,
+		VChannel:           vch,
+		CheckpointTimeTick: 200,
+		SSTs:               []*pkindexpb.SSTRef{},
+	})
+	require.NoError(t, err)
+	assert.True(t, proto.Equal(got, again))
+	assert.Nil(t, p.LastSave)
+	assert.Len(t, bodyKeys(t, s), 1)
+
+	// Subsequent flush advances to Version=2.
+	p.AssignPChannel(pch, 2)
+	flushed, err := m.CommitFlush(ctx, flush(2, 210, 50))
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, flushed.GetVersion())
+	assert.Equal(t, []int64{50}, sstIDs(flushed))
+}
+
+func TestInstallBase_IdempotentRetry(t *testing.T) {
+	ctx := context.Background()
+	baseSSTs := []*pkindexpb.SSTRef{
+		{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("m"), Size: 64},
+		{Id: 11, SortedRunId: 1, MinKey: []byte("n"), MaxKey: []byte("z"), Size: 64},
+	}
+	req := BaseManifestInstall{
+		CollectionID:       1,
+		IndexID:            testIndexID,
+		VChannel:           vch,
+		CheckpointTimeTick: 100,
+		SSTs:               baseSSTs,
+	}
+
+	t.Run("exact retry at Version 1 writes nothing and re-notifies observer", func(t *testing.T) {
+		m, p, s := newTestManager()
+		observer := &recordingObserver{}
+		m.SetObserver(observer)
+
+		first, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		assert.Len(t, bodyKeys(t, s), 1)
+
+		p.LastSave = nil
+		again, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		assert.True(t, proto.Equal(first, again))
+		assert.Nil(t, p.LastSave, "idempotent retry must not write pointer")
+		assert.Len(t, bodyKeys(t, s), 1, "idempotent retry must not write a new manifest body")
+		assert.Equal(t, []int64{1, 1}, observer.versions, "idempotent retry must re-notify observer")
+	})
+
+	t.Run("uncertain pointer write that applied recovers idempotently on retry", func(t *testing.T) {
+		m, p, s := newTestManager()
+		observer := &recordingObserver{}
+		m.SetObserver(observer)
+
+		p.WriteErr, p.WriteApplies = errors.New("timeout"), true
+		_, err := m.InstallBase(ctx, req)
+		require.True(t, errors.Is(err, pkindex.ErrUnavailable), "unexpected error: %v", err)
+		assert.Empty(t, observer.versions)
+
+		p.LastSave = nil
+		recovered, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, recovered.GetVersion())
+		assert.Equal(t, []int64{10, 11}, sstIDs(recovered))
+		assert.Nil(t, p.LastSave)
+		assert.Len(t, bodyKeys(t, s), 1)
+		assert.Equal(t, []int64{1}, observer.versions)
+	})
+
+	t.Run("retry after CommitFlush advanced to Version 2 returns Version 2", func(t *testing.T) {
+		m, p, s := assigned(t, 3)
+		observer := &recordingObserver{}
+		m.SetObserver(observer)
+
+		_, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		v2, err := m.CommitFlush(ctx, flush(3, 120, 20))
+		require.NoError(t, err)
+		require.EqualValues(t, 2, v2.GetVersion())
+		bodiesBefore := len(bodyKeys(t, s))
+
+		p.LastSave = nil
+		got, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		assert.True(t, proto.Equal(v2, got))
+		assert.Nil(t, p.LastSave)
+		assert.Len(t, bodyKeys(t, s), bodiesBefore)
+		assert.Equal(t, []int64{1, 2, 2}, observer.versions)
+	})
+
+	t.Run("retry after CommitCompaction advanced to Version 2 at same checkpoint returns Version 2", func(t *testing.T) {
+		m, p, s := newTestManager()
+		_, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		v2, err := m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{
+			Inputs: []int64{10, 11},
+			Outputs: []*pkindexpb.SSTRef{
+				{Id: 30, SortedRunId: 500, MinKey: []byte("a"), MaxKey: []byte("z")},
+			},
+		})
+		require.NoError(t, err)
+		require.EqualValues(t, 2, v2.GetVersion())
+		require.EqualValues(t, 100, v2.GetCheckpointTimeTick())
+		bodiesBefore := len(bodyKeys(t, s))
+
+		p.LastSave = nil
+		got, err := m.InstallBase(ctx, req)
+		require.NoError(t, err)
+		assert.True(t, proto.Equal(v2, got))
+		assert.Nil(t, p.LastSave)
+		assert.Len(t, bodyKeys(t, s), bodiesBefore)
+	})
+}
+
+func TestInstallBase_ConflictRejectsStaleEdit(t *testing.T) {
+	ctx := context.Background()
+	key := PointerKey(1, testIndexID, vch)
+
+	assertCacheForgotten := func(t *testing.T, m *Manager) {
+		t.Helper()
+		m.mu.Lock()
+		_, hasManifest := m.manifests[key]
+		_, hasPointer := m.pointers[key]
+		m.mu.Unlock()
+		assert.False(t, hasManifest, "ErrStaleEdit must evict cached manifest")
+		assert.False(t, hasPointer, "ErrStaleEdit must evict cached pointer")
+	}
+
+	t.Run("existing Version 1 with different SST IDs rejects and forgets cache", func(t *testing.T) {
+		m, _, s := newTestManager()
+		_, err := m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+			SSTs: []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("z")}},
+		})
+		require.NoError(t, err)
+
+		_, err = m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+			SSTs: []*pkindexpb.SSTRef{{Id: 99, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("z")}},
+		})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		assertCacheForgotten(t, m)
+		assert.Len(t, bodyKeys(t, s), 1)
+	})
+
+	t.Run("existing Version 1 with different key range or checkpoint rejects and forgets cache", func(t *testing.T) {
+		m, _, _ := newTestManager()
+		_, err := m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+			SSTs: []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("f")}},
+		})
+		require.NoError(t, err)
+
+		_, err = m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+			SSTs: []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("g")}},
+		})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		assertCacheForgotten(t, m)
+
+		_, err = m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 101,
+			SSTs: []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("f")}},
+		})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		assertCacheForgotten(t, m)
+	})
+
+	t.Run("existing Version 1 from CommitFlush (LastFlushTerm > 0) rejects and forgets cache", func(t *testing.T) {
+		m, _, _ := assigned(t, 2)
+		_, err := m.CommitFlush(ctx, flush(2, 100))
+		require.NoError(t, err)
+
+		_, err = m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+			SSTs: nil,
+		})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		assertCacheForgotten(t, m)
+	})
+
+	t.Run("existing Version > 1 with CheckpointTimeTick < req.CheckpointTimeTick rejects", func(t *testing.T) {
+		m, _, _ := assigned(t, 2)
+		_, err := m.CommitFlush(ctx, flush(2, 50, 1))
+		require.NoError(t, err)
+		_, err = m.CommitFlush(ctx, flush(2, 80, 2))
+		require.NoError(t, err)
+
+		_, err = m.InstallBase(ctx, BaseManifestInstall{
+			CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+			SSTs: []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("z")}},
+		})
+		require.ErrorIs(t, err, ErrStaleEdit)
+		assertCacheForgotten(t, m)
+	})
+
+	t.Run("invalid arguments return ErrServiceInternal without touching stores", func(t *testing.T) {
+		m, p, s := newTestManager()
+		for _, tc := range []struct {
+			name string
+			req  BaseManifestInstall
+		}{
+			{name: "zero collection", req: BaseManifestInstall{CollectionID: 0, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 10}},
+			{name: "zero index", req: BaseManifestInstall{CollectionID: 1, IndexID: 0, VChannel: vch, CheckpointTimeTick: 10}},
+			{name: "empty vchannel", req: BaseManifestInstall{CollectionID: 1, IndexID: testIndexID, VChannel: "", CheckpointTimeTick: 10}},
+			{name: "zero checkpoint", req: BaseManifestInstall{CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 0}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := m.InstallBase(ctx, tc.req)
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+				assert.Nil(t, p.LastSave)
+				assert.Empty(t, bodyKeys(t, s))
+			})
+		}
+	})
+
+	t.Run("invalid SSTs return ErrStaleEdit, ErrDuplicateSST, or ErrSSTReclaimed", func(t *testing.T) {
+		m, p, s := newTestManager()
+		for _, tc := range []struct {
+			name    string
+			ssts    []*pkindexpb.SSTRef
+			wantErr error
+		}{
+			{
+				name:    "nil entry",
+				ssts:    []*pkindexpb.SSTRef{nil},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name:    "sorted run id 0",
+				ssts:    []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 0, MinKey: []byte("a"), MaxKey: []byte("z")}},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name:    "sorted run id 2",
+				ssts:    []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 2, MinKey: []byte("a"), MaxKey: []byte("z")}},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name:    "min key above max key",
+				ssts:    []*pkindexpb.SSTRef{{Id: 10, SortedRunId: 1, MinKey: []byte("z"), MaxKey: []byte("a")}},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name: "adjacent equal boundary keys",
+				ssts: []*pkindexpb.SSTRef{
+					{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("m")},
+					{Id: 11, SortedRunId: 1, MinKey: []byte("m"), MaxKey: []byte("z")},
+				},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name: "overlapping key ranges",
+				ssts: []*pkindexpb.SSTRef{
+					{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("p")},
+					{Id: 11, SortedRunId: 1, MinKey: []byte("m"), MaxKey: []byte("z")},
+				},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name: "out of order key ranges",
+				ssts: []*pkindexpb.SSTRef{
+					{Id: 10, SortedRunId: 1, MinKey: []byte("n"), MaxKey: []byte("z")},
+					{Id: 11, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("m")},
+				},
+				wantErr: ErrStaleEdit,
+			},
+			{
+				name: "duplicate SST IDs",
+				ssts: []*pkindexpb.SSTRef{
+					{Id: 10, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("m")},
+					{Id: 10, SortedRunId: 1, MinKey: []byte("n"), MaxKey: []byte("z")},
+				},
+				wantErr: ErrDuplicateSST,
+			},
+			{
+				name:    "non-positive SST ID",
+				ssts:    []*pkindexpb.SSTRef{{Id: 0, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("z")}},
+				wantErr: ErrSSTReclaimed,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := m.InstallBase(ctx, BaseManifestInstall{
+					CollectionID: 1, IndexID: testIndexID, VChannel: vch, CheckpointTimeTick: 100,
+					SSTs: tc.ssts,
+				})
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Nil(t, p.LastSave)
+				assert.Empty(t, bodyKeys(t, s))
+			})
+		}
+	})
+}

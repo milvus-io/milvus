@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"path"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -426,4 +427,112 @@ func TestSelectFlushedSegment_RespectsCommitTimestamp(t *testing.T) {
 		assert.Len(t, selected, 1, "import segment with commit_ts=5000 must be selected at triggerTs=6000")
 		assert.Equal(t, int64(777), selected[0].GetID())
 	})
+}
+
+func TestL0CompactionV3RestartDeltaLogIdempotency(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	pt := paramtable.Get()
+	pt.Save(pt.CommonCfg.StorageType.Key, "local")
+	dir := t.TempDir()
+	pt.Save(pt.LocalStorageCfg.Path.Key, dir)
+	t.Cleanup(func() {
+		pt.Reset(pt.CommonCfg.StorageType.Key)
+		pt.Reset(pt.LocalStorageCfg.Path.Key)
+	})
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+
+	const targetSegID int64 = 301
+	basePath := path.Join(dir, "insert_log", "1", "10", "301")
+	initialManifest, err := packed.CommitManifestUpdates(
+		packed.MarshalManifestPath(basePath, packed.ManifestEarliest),
+		cfg,
+		&packed.ManifestUpdates{
+			ColumnGroups: []packed.ColumnGroupEntry{{
+				Columns: []string{"100"},
+				Format:  "parquet",
+				Files:   []packed.ColumnGroupFileEntry{{Path: path.Join(basePath, "_data", "100.parquet"), EndIndex: 100}},
+			}},
+		},
+	)
+	require.NoError(t, err)
+
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	inputs := []int64{150}
+	addL0SaveMetaFixture(t, mt, inputs, &datapb.SegmentInfo{
+		ID:             targetSegID,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		NumOfRows:      100,
+		ManifestPath:   initialManifest,
+	})
+
+	delta1Path := path.Join(basePath, "_delta", "9001")
+	delta2Path := path.Join(basePath, "_delta", "9002")
+
+	task := NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID:        42,
+		Type:          datapb.CompactionType_Level0DeleteCompaction,
+		InputSegments: inputs,
+	}, nil, mt, nil)
+
+	// Attempt 1 commits delta1 (50 rows) and retires L0 inputs.
+	require.NoError(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{{
+		SegmentID: targetSegID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024}},
+		}},
+	}}))
+	afterFirst := mt.GetSegment(ctx, targetSegID)
+	manifest1 := afterFirst.GetManifestPath()
+	require.NotEqual(t, initialManifest, manifest1)
+	require.EqualValues(t, 50, afterFirst.GetStats().GetDeleteNumRows())
+	require.EqualValues(t, 1, afterFirst.GetStats().GetDeltaBinlogCount())
+	requireL0InputsRetired(t, mt, inputs)
+
+	// Simulate DataCoord restart before task state transitioned to meta_saved:
+	// in-memory Deltalogs on V3 segment are empty while ManifestPath & Stats persist.
+	restarted := afterFirst.Clone()
+	restarted.Deltalogs = nil
+	mt.Segments.SetSegment(targetSegID, restarted)
+
+	// Replay with [delta1]: no new revision, no double-count in Stats or manifest.
+	require.NoError(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{{
+		SegmentID: targetSegID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024}},
+		}},
+	}}))
+	afterRetry1 := mt.GetSegment(ctx, targetSegID)
+	require.Equal(t, manifest1, afterRetry1.GetManifestPath())
+	require.EqualValues(t, 50, afterRetry1.GetStats().GetDeleteNumRows())
+	require.EqualValues(t, 1, afterRetry1.GetStats().GetDeltaBinlogCount())
+
+	paths, err := packed.GetDeltaLogPathsFromManifest(afterRetry1.GetManifestPath(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1Path}, paths)
+
+	// Simulate restart again and replay with [delta1 (50 rows), delta2 (30 rows)].
+	restarted2 := afterRetry1.Clone()
+	restarted2.Deltalogs = nil
+	mt.Segments.SetSegment(targetSegID, restarted2)
+
+	require.NoError(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{{
+		SegmentID: targetSegID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{
+				{LogID: 9001, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024},
+				{LogID: 9002, LogPath: delta2Path, EntriesNum: 30, MemorySize: 512},
+			},
+		}},
+	}}))
+	afterRetry2 := mt.GetSegment(ctx, targetSegID)
+	require.NotEqual(t, manifest1, afterRetry2.GetManifestPath())
+	require.EqualValues(t, 80, afterRetry2.GetStats().GetDeleteNumRows())
+	require.EqualValues(t, 2, afterRetry2.GetStats().GetDeltaBinlogCount())
+
+	paths, err = packed.GetDeltaLogPathsFromManifest(afterRetry2.GetManifestPath(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1Path, delta2Path}, paths)
 }
