@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "NamedType/named_type_impl.hpp"
@@ -581,22 +582,27 @@ TEST_F(StorageV2IndexRawDataTest, BuildDenseIndexWithoutManifest) {
     milvus::test::TmpPath temp_path;
     auto group_path = temp_path.get() / "0";
     ASSERT_TRUE(fs_->CreateDir(group_path.string(), true).ok());
-    std::vector<std::string> paths{(group_path / "19532").string()};
+    // Both indexes must preserve the same supplied order across files.
+    std::vector<std::string> paths{(group_path / "10").string(),
+                                   (group_path / "2").string()};
     std::vector<std::vector<int>> column_groups{{0, 1}};
     auto storage_config = milvus_storage::StorageConfig();
-    auto writer = milvus_storage::PackedRecordBatchWriter::Make(
-                      fs_,
-                      paths,
-                      arrow_schema,
-                      storage_config,
-                      column_groups,
-                      16 * 1024 * 1024,
-                      ::parquet::default_writer_properties())
-                      .ValueOrDie();
     auto data = DataGen(schema, rows);
-    ASSERT_TRUE(
-        writer->Write(ConvertToArrowRecordBatch(data, dim, arrow_schema)).ok());
-    ASSERT_TRUE(writer->Close().ok());
+    auto batch = ConvertToArrowRecordBatch(data, dim, arrow_schema);
+    for (size_t i = 0; i < paths.size(); ++i) {
+        std::vector<std::string> files{paths[i]};
+        auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+                          fs_,
+                          files,
+                          arrow_schema,
+                          storage_config,
+                          column_groups,
+                          16 * 1024 * 1024,
+                          ::parquet::default_writer_properties())
+                          .ValueOrDie();
+        ASSERT_TRUE(writer->Write(batch->Slice(i * (rows / 2), rows / 2)).ok());
+        ASSERT_TRUE(writer->Close().ok());
+    }
     auto field_meta = gen_field_meta(collection_id,
                                      partition_id,
                                      segment_id,
@@ -633,6 +639,13 @@ TEST_F(StorageV2IndexRawDataTest, BuildDenseIndexWithoutManifest) {
     ASSERT_NO_THROW(index.Prepare(config));
     const auto& dataset = index.PreparedDataset();
     const auto* values = dataset->GetTensor();
+    ASSERT_NE(values, nullptr);
+    const auto vectors = data.get_col<float>(vector);
+    ASSERT_EQ(dataset->GetRows(), rows);
+    ASSERT_EQ(dataset->GetDim(), dim);
+    for (int64_t i = 0; i < rows * dim; ++i) {
+        ASSERT_EQ(static_cast<const float*>(values)[i], vectors[i]);
+    }
     auto owned = dataset->TakeBuildTensor();
     ASSERT_NE(owned, nullptr);
     EXPECT_EQ(owned.get(), values);
@@ -640,4 +653,23 @@ TEST_F(StorageV2IndexRawDataTest, BuildDenseIndexWithoutManifest) {
     dataset->SetTensor(std::move(owned));
     ASSERT_NO_THROW(index.Build(config));
     EXPECT_EQ(index.Count(), rows);
+
+    storage::FileManagerContext pk_context(
+        gen_field_meta(
+            collection_id, partition_id, segment_id, pk.get(), DataType::INT64),
+        gen_index_meta(segment_id, pk.get(), index_build_id + 1, index_version),
+        cm_,
+        fs_);
+    auto pk_index = milvus::index::CreateScalarIndexSort<int64_t>(pk_context);
+    Config pk_config{{STORAGE_VERSION_KEY, STORAGE_V2},
+                     {SEGMENT_INSERT_FILES_KEY,
+                      std::vector<std::vector<std::string>>{paths}},
+                     {DATA_TYPE_KEY, DataType::INT64},
+                     {ELEMENT_TYPE_KEY, DataType::NONE},
+                     {INDEX_NUM_ROWS_KEY, rows}};
+    pk_index->Build(pk_config);
+    const auto keys = data.get_col<int64_t>(pk);
+    for (int64_t i = 0; i < rows; ++i) {
+        ASSERT_EQ(pk_index->Reverse_Lookup(i), keys[i]);
+    }
 }

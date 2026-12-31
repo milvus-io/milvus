@@ -623,9 +623,6 @@ MemFileManagerImpl::cache_opt_field_memory_v2(
     AssertInfo(segment_insert_files.has_value(),
                "insert file paths for storage v2 is empty when build index");
     auto& remote_files = segment_insert_files.value();
-    for (auto& files : remote_files) {
-        SortByPath(files);
-    }
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> res;
     for (auto& [field_id, tup] : fields_map) {

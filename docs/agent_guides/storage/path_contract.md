@@ -39,6 +39,20 @@ Explore is a separate layout: local temporary manifests live under
 - Cleanup uses the same layout as the producer. Preserve remote keys exactly:
   `.`, `..`, and repeated separators are literal object-key components.
 
+## Storage V2 column groups
+
+Rows follow the order in which each column group's files are recorded in
+the segment metadata. LogIDs can go down between files, in every group or
+only in some. A writer may still hold IDs it cached before a WAL handoff,
+and an import records files as they finish. Never sort V2 files by LogID,
+and never reject such a list. V1 keeps sorting by numeric LogID, because
+existing V1 indexes were built in that order. V3 follows the manifest.
+
+A writer that takes over a channel with V2 growing data drops its cached
+IDs, so nodes on an older release, which still sort, read the same rows. A
+restore that only receives a directory has no recorded order and sorts
+files by path.
+
 ## Delegator BM25 local cache
 
 The legacy delegator IDF oracle creates a unique directory per sealed-statistics

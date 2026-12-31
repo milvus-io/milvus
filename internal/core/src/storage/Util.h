@@ -348,8 +348,8 @@ enum class MissingFieldPolicy { ReturnEmpty, SkipIndex };
 void
 SortBinlogPaths(std::vector<std::string>& paths);
 
-// Read one window of row groups at a time. The consumer runs in numeric
-// binlog order on the caller thread. Drain all readers if it throws.
+// Read one window of row groups at a time. The consumer runs in supplied
+// file order on the caller thread. Drain all readers if it throws.
 void
 IterateFieldDataFromStorageV2(
     const std::vector<std::vector<std::string>>& remote_files,

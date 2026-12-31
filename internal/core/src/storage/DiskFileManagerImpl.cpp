@@ -1625,9 +1625,6 @@ DiskFileManagerImpl::cache_opt_field_to_disk_v2(const Config& config) {
                "segment insert files is empty when build index while "
                "caching opt fields");
     auto& remote_files_storage_v2 = segment_insert_files.value();
-    for (auto& remote_files : remote_files_storage_v2) {
-        SortByPath(remote_files);
-    }
 
     auto& fields_map = opt_fields.value();
     const uint32_t num_of_fields = fields_map.size();

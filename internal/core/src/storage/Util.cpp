@@ -1728,18 +1728,13 @@ IterateFieldDataFromStorageV2(
     // remote files might not followed the sequence of column group id,
     // so we need to put into map<column_group_id, remote_chunk_files>
     std::unordered_map<int64_t, std::vector<std::string>> column_group_files;
-    for (auto& remote_chunk_files : remote_files) {
-        if (!(remote_chunk_files.size() > 0)) {
+    for (const auto& files : remote_files) {
+        if (files.empty()) {
             ThrowInfo(ErrorCode::DataFormatBroken,
                       "[StorageV2] remote files size is 0");
         }
-        auto files = remote_chunk_files;
-        // This is the common boundary for BuildSession primary/optional
-        // fields and the memory/disk cache readers used by stats builds.
-        // Normalize once per group before metadata lookup or row delivery.
-        SortBinlogPaths(files);
         const auto group_id = ExtractGroupIdFromPath(files.front());
-        column_group_files[group_id] = std::move(files);
+        column_group_files[group_id] = files;
     }
 
     std::vector<std::string> remote_chunk_files;

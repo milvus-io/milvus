@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/flushcommon/broker"
+	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/pipeline"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/flushcommon/util"
@@ -193,11 +194,29 @@ func (impl *flusherComponents) recover(ctx context.Context, recoverInfos map[str
 		return lastErr
 	}
 	impl.dataServices = dataServices
+	// A previous writer may have used higher log IDs than this node's
+	// cached range. Discard it once before any recovered service can flush,
+	// because older releases still sort V2 files by ID.
+	if impl.hasGrowingV2Binlogs() {
+		resource.Resource().IDAllocator().Sync()
+	}
 	for vchannel, ds := range dataServices {
 		ds.Start()
 		impl.logger.Info(ctx, "start data sync service when recovering", mlog.FieldVChannel(vchannel))
 	}
 	return nil
+}
+
+func (impl *flusherComponents) hasGrowingV2Binlogs() bool {
+	growing := metacache.WithSegmentState(commonpb.SegmentState_Growing)
+	for _, service := range impl.dataServices {
+		for _, segment := range service.ds.GetMetaCache().GetSegmentsBy(growing) {
+			if segment.GetStorageVersion() == storage.StorageV2 && len(segment.Binlogs()) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // buildDataSyncServiceWithRetry builds the data sync service with retry.
