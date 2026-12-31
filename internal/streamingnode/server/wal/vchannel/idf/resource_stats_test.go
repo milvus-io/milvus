@@ -7,8 +7,10 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
@@ -116,7 +118,14 @@ func TestRecoverGrowingBM25FromStorageV3Manifest(t *testing.T) {
 	paths := mockey.Mock((*packed.StatsResolver).BM25StatsPaths).Return(map[int64][]string{102: {path}}, nil).Build()
 	defer paths.UnPatch()
 	runtime := &oracleRuntime{fieldIDs: []int64{102}, schema: &schemapb.CollectionSchema{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}}}}, provider: NewProvider(nil, WithChunkManager(cm)), currentStats: bm25Stats{102: storage.NewBM25Stats()}, growingStore: newGrowingStatsStore(nil, nil)}
-	require.NoError(t, runtime.collectPersistedGrowingStats(ctx, walview.VisibleSegment{SegmentID: 20, PartitionID: 10, Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: manifest}}}))
+	require.NoError(t, runtime.collectPersistedGrowingStats(ctx, walview.VisibleSegment{
+		SegmentID: 20, PartitionID: 10,
+		Data: walview.SegmentSnapshotData{
+			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+				Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{ManifestPath: manifest}},
+			},
+		},
+	}))
 	require.Equal(t, float64(2), runtime.growingStore.segments[20].stats[102].GetAvgdl())
 	require.Equal(t, int64(1), runtime.growingStore.segments[20].stats[102].NumRow())
 }
@@ -136,7 +145,18 @@ func TestFailedOracleInitializationRejectsPartialResources(t *testing.T) {
 	provider := NewProvider(nil, WithChunkManager(cm))
 	_, err = newOracleRuntime(ctx, provider, walview.VChannelWALView{Schema: &schemapb.CollectionSchema{}}, []*datapb.StreamingNodeBM25Resource{good, bad}, false)
 	require.Error(t, err)
-	missing := walview.VisibleSegment{SegmentID: 22, Data: walview.SegmentSnapshotData{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Binlogs: []*streamingpb.L1SegmentBinLogs{{Bm25Binlog: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: path + "-missing"}}}}}}}}}
+	missing := walview.VisibleSegment{
+		SegmentID: 22,
+		Data: walview.SegmentSnapshotData{
+			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+				Storage: &streamingpb.L1SegmentPersistedStorage_V2{
+					V2: &streamingpb.L1SegmentPersistedStorageV2{
+						Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 102, Binlogs: []*datapb.Binlog{{LogPath: path + "-missing"}}}},
+					},
+				},
+			},
+		},
+	}
 	_, err = newOracleRuntime(ctx, provider, walview.VChannelWALView{RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 102}}, Schema: &schemapb.CollectionSchema{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}}}}, SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{missing}}}, []*datapb.StreamingNodeBM25Resource{good}, false)
 	require.Error(t, err)
 	require.NoError(t, cm.Write(ctx, path, []byte("invalid statistics")))
@@ -160,4 +180,50 @@ func TestBM25ReaderPreservesRetryableFailure(t *testing.T) {
 	_, err = readBM25Stats(ctx, cm, path)
 	require.ErrorIs(t, err, merr.ErrSerializationFailed)
 	require.False(t, merr.IsRetryableErr(err))
+}
+
+func TestRecoverGrowingBM25FromCompressedLogs(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	params := paramtable.Get()
+	defer params.CommonCfg.StorageType.SwapTempValue(params.CommonCfg.StorageType.SwapTempValue("local"))
+	defer params.LocalStorageCfg.Path.SwapTempValue(params.LocalStorageCfg.Path.SwapTempValue(dir))
+	cm := storage.NewLocalChunkManager()
+	stats := storage.NewBM25Stats()
+	stats.Append(map[uint32]float32{7: 2})
+	data, err := stats.Serialize()
+	require.NoError(t, err)
+	for _, id := range []int64{42, 43} {
+		path, err := binlog.BuildLogPath(storage.BM25Binlog, 1, 10, 20, 102, id)
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, path, data))
+	}
+	runtime := &oracleRuntime{
+		collectionID: 1, fieldIDs: []int64{102}, provider: NewProvider(nil, WithChunkManager(cm)), growingStore: newGrowingStatsStore(nil, nil),
+		schema: &schemapb.CollectionSchema{Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}}}},
+	}
+	field := &datapb.FieldBinlog{FieldID: 102, Binlogs: []*datapb.Binlog{{LogID: 42}, {LogID: 43}}}
+	before := proto.CloneOf(field)
+	visible := walview.VisibleSegment{
+		SegmentID: 20, PartitionID: 10,
+		Data: walview.SegmentSnapshotData{
+			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+				Storage: &streamingpb.L1SegmentPersistedStorage_V2{
+					V2: &streamingpb.L1SegmentPersistedStorageV2{Bm25Statslogs: []*datapb.FieldBinlog{field}},
+				},
+			},
+		},
+	}
+	visible.Assignment = &streamingpb.SegmentAssignmentMeta{CollectionId: 99}
+	require.NoError(t, runtime.collectPersistedGrowingStats(ctx, visible), "runtime collection takes precedence")
+	require.True(t, proto.Equal(before, field))
+	require.EqualValues(t, 2, runtime.growingStore.segments[20].stats[102].NumRow())
+
+	runtime.collectionID = 0
+	runtime.growingStore = newGrowingStatsStore(nil, nil)
+	visible.Assignment = &streamingpb.SegmentAssignmentMeta{CollectionId: 1}
+	require.NoError(t, runtime.collectPersistedGrowingStats(ctx, visible), "fall back to the segment assignment")
+	require.Zero(t, runtime.collectionID)
+	require.True(t, proto.Equal(before, field))
+	require.EqualValues(t, 2, runtime.growingStore.segments[20].stats[102].NumRow())
 }

@@ -19,10 +19,9 @@ func TestQuerySnapshotUsesDurableBaseAndAllUnpublishedChunks(t *testing.T) {
 		State:              streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
 		CheckpointTimeTick: 10,
 		Stat:               &streamingpb.SegmentAssignmentStat{ModifiedRows: 5},
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-			Binlogs:    []*streamingpb.L1SegmentBinLogs{{FromTimeTick: 5, ToTimeTick: 10}},
-			Statistics: &datapb.Statistics{NullCounts: map[int64]int64{100: 1}},
-		},
+		PersistedStorage: testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{TimestampTo: 10, FieldNullCounts: map[int64]int64{100: 1}}}}},
+		}),
 	}, nil)
 	var released atomic.Int32
 	first, firstOwner := newTrackedRetained(t, 20, &released)
@@ -52,16 +51,16 @@ func TestQuerySnapshotUsesDurableBaseAndAllUnpublishedChunks(t *testing.T) {
 		snapshot.Assignment, view.AssignmentMeta(), view.ConsumeDirtyAndGetSnapshot(),
 	} {
 		meta.Stat.ModifiedRows = 100
-		meta.PersistedStorage.Binlogs[0].ToTimeTick = 100
-		meta.PersistedStorage.Statistics.NullCounts[100] = 100
+		meta.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].TimestampTo = 100
+		meta.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].FieldNullCounts[100] = 100
 	}
 	require.Equal(t, uint64(7), view.meta.GetStat().GetModifiedRows())
 	require.Equal(t, uint64(5), view.durableMeta.GetStat().GetModifiedRows())
-	require.Equal(t, uint64(10), view.meta.PersistedStorage.Binlogs[0].GetToTimeTick())
-	require.Equal(t, int64(1), view.durableMeta.PersistedStorage.Statistics.GetNullCounts()[100])
+	require.Equal(t, uint64(10), view.meta.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].TimestampTo)
+	require.Equal(t, int64(1), view.durableMeta.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].FieldNullCounts[100])
 	frozen := view.ConsumeDirtyAndGetSnapshot()
-	require.Equal(t, uint64(10), frozen.PersistedStorage.Binlogs[0].GetToTimeTick())
-	require.Equal(t, int64(1), frozen.PersistedStorage.Statistics.GetNullCounts()[100])
+	require.Equal(t, uint64(10), frozen.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].TimestampTo)
+	require.Equal(t, int64(1), frozen.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].FieldNullCounts[100])
 }
 
 func TestQuerySnapshotUsesCommittedSealedVersion(t *testing.T) {

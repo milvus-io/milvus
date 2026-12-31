@@ -23,6 +23,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
+func testV2Storage(v2 *streamingpb.L1SegmentPersistedStorageV2) *streamingpb.L1SegmentPersistedStorage {
+	return &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}}
+}
+
+func testV3Storage(v3 *streamingpb.L1SegmentPersistedStorageV3) *streamingpb.L1SegmentPersistedStorage {
+	return &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: v3}}
+}
+
 func TestCloneSegmentMetaStatePreservesEveryProtoField(t *testing.T) {
 	assignment := &streamingpb.SegmentAssignmentMeta{}
 	assignmentFields := assignment.ProtoReflect().Descriptor().Fields()
@@ -35,14 +43,37 @@ func TestCloneSegmentMetaStatePreservesEveryProtoField(t *testing.T) {
 		})
 	}
 
-	storage := &streamingpb.L1SegmentPersistedStorage{}
-	storageFields := storage.ProtoReflect().Descriptor().Fields()
-	for i := 0; i < storageFields.Len(); i++ {
-		field := storageFields.Get(i)
-		t.Run("storage/"+string(field.Name()), func(t *testing.T) {
-			meta := &streamingpb.SegmentAssignmentMeta{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{}}
-			setNonDefaultProtoField(t, meta.PersistedStorage.ProtoReflect(), field)
-			require.True(t, proto.Equal(meta, cloneSegmentMetaState(meta)), "clone omits %s", field.FullName())
+	for _, target := range []string{"storage", "v2", "v3", "group"} {
+		t.Run(target, func(t *testing.T) {
+			newTarget := func() (*streamingpb.SegmentAssignmentMeta, protoreflect.Message) {
+				persisted := &streamingpb.L1SegmentPersistedStorage{}
+				meta := &streamingpb.SegmentAssignmentMeta{PersistedStorage: persisted}
+				switch target {
+				case "v2":
+					v2 := &streamingpb.L1SegmentPersistedStorageV2{}
+					persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}
+					return meta, v2.ProtoReflect()
+				case "v3", "group":
+					v3 := &streamingpb.L1SegmentPersistedStorageV3{}
+					persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V3{V3: v3}
+					if target == "group" {
+						v3.ColumnGroups = []*streamingpb.ColumnGroupSplit{{}}
+						return meta, v3.ColumnGroups[0].ProtoReflect()
+					}
+					return meta, v3.ProtoReflect()
+				default:
+					return meta, persisted.ProtoReflect()
+				}
+			}
+			_, msg := newTarget()
+			fields := msg.Descriptor().Fields()
+			for i := 0; i < fields.Len(); i++ {
+				meta, m := newTarget()
+				field := fields.Get(i)
+				setNonDefaultProtoField(t, m, field)
+				m.SetUnknown([]byte{0x98, 0x06, 0x01})
+				require.True(t, proto.Equal(meta, cloneSegmentMetaState(meta)), "clone omits %s", field.FullName())
+			}
 		})
 	}
 }
@@ -114,13 +145,10 @@ func TestSegmentViewMetaConstructors(t *testing.T) {
 		SchemaVersion:      2,
 		CheckpointTimeTick: 10,
 		Stat:               &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 5, ModifiedRows: 1},
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-			ManifestPath:      "manifest",
-			Binlogs:           []*streamingpb.L1SegmentBinLogs{{FromTimeTick: 5, ToTimeTick: 10}},
-			Statistics:        &datapb.Statistics{NullCounts: map[int64]int64{100: 1}},
-			MergedStatsBinlog: &datapb.FieldBinlog{FieldID: 100},
-			DeltaBinlog:       []*datapb.FieldBinlog{{FieldID: 100}},
-		},
+		PersistedStorage: testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{
+			ManifestPath: "manifest", Statistics: &datapb.Statistics{NullCounts: map[int64]int64{100: 1}},
+			ColumnGroups: []*streamingpb.ColumnGroupSplit{{GroupId: 10, FieldIds: []int64{100}}},
+		}),
 	}
 	meta.ProtoReflect().SetUnknown([]byte{0x98, 0x06, 0x01})
 	meta.PersistedStorage.ProtoReflect().SetUnknown([]byte{0x98, 0x06, 0x02})
@@ -130,17 +158,14 @@ func TestSegmentViewMetaConstructors(t *testing.T) {
 	require.NotNil(t, view)
 	require.True(t, proto.Equal(meta, view.meta), "recovery preserves all fields and unknown fields")
 	require.True(t, proto.Equal(meta, view.durableMeta))
-	liveStorage, durableStorage := view.meta.PersistedStorage, view.durableMeta.PersistedStorage
+	liveStorage, durableStorage := view.meta.PersistedStorage.GetV3(), view.durableMeta.PersistedStorage.GetV3()
 	require.NotSame(t, liveStorage, durableStorage)
-	require.NotSame(t, &liveStorage.Binlogs[0], &durableStorage.Binlogs[0], "binlog lists have independent backing arrays")
-	require.Same(t, liveStorage.Binlogs[0], durableStorage.Binlogs[0])
 	require.Same(t, liveStorage.Statistics, durableStorage.Statistics)
-	require.NotSame(t, liveStorage.MergedStatsBinlog, durableStorage.MergedStatsBinlog)
-	require.NotSame(t, liveStorage.DeltaBinlog[0], durableStorage.DeltaBinlog[0])
+	require.Same(t, liveStorage.ColumnGroups[0], durableStorage.ColumnGroups[0])
 	require.NotSame(t, view.meta.Stat, view.durableMeta.Stat)
-	meta.PersistedStorage.Binlogs[0].ToTimeTick = 99
-	meta.PersistedStorage.Statistics.NullCounts[100] = 99
-	require.Equal(t, uint64(10), liveStorage.Binlogs[0].GetToTimeTick(), "recovery owns the input payload")
+	meta.PersistedStorage.GetV3().ColumnGroups[0].GroupId = 99
+	meta.PersistedStorage.GetV3().Statistics.NullCounts[100] = 99
+	require.EqualValues(t, 10, liveStorage.ColumnGroups[0].GroupId)
 	require.Equal(t, int64(1), durableStorage.Statistics.GetNullCounts()[100])
 	view.meta.CheckpointTimeTick = 20
 	view.meta.Stat.ModifiedRows = 2

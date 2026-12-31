@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -92,16 +93,7 @@ func cloneSegmentMetaState(meta *streamingpb.SegmentAssignmentMeta) *streamingpb
 		SplitTargetVchannel: meta.SplitTargetVchannel,
 	}
 	cloned.ProtoReflect().SetUnknown(slices.Clone(meta.ProtoReflect().GetUnknown()))
-	if storage := meta.PersistedStorage; storage != nil {
-		cloned.PersistedStorage = &streamingpb.L1SegmentPersistedStorage{
-			ManifestPath:      storage.ManifestPath,
-			Binlogs:           slices.Clone(storage.Binlogs),
-			MergedStatsBinlog: cloneFieldBinlog(storage.MergedStatsBinlog),
-			Statistics:        storage.Statistics,
-			DeltaBinlog:       cloneFieldBinlogs(storage.DeltaBinlog),
-		}
-		cloned.PersistedStorage.ProtoReflect().SetUnknown(slices.Clone(storage.ProtoReflect().GetUnknown()))
-	}
+	cloned.PersistedStorage = clonePersistedStorage(meta.PersistedStorage)
 	return cloned
 }
 
@@ -962,49 +954,85 @@ func firstPendingFlushChunkAfter(chunks []writeOnlyInsertBuffer, timetick uint64
 	})
 }
 
-// appendPersistedStorage gives each target an independent storage container and
-// list, sharing only the cloned, read-only binlog entries and Statistics. Later
-// updates append entries or replace Statistics; they must not mutate shared
-// objects. Callers own the targets or hold the segment lock. External snapshots
-// remain deep copies.
-func appendPersistedStorage(storage *streamingpb.L1SegmentPersistedStorage, metas ...*streamingpb.SegmentAssignmentMeta) {
-	binlogs := cloneL1SegmentBinLogs(storage.GetBinlogs())
-	var statistics *datapb.Statistics
-	if storage.GetStatistics() != nil {
-		statistics = proto.Clone(storage.GetStatistics()).(*datapb.Statistics)
+// Mutable containers belong to one assignment. Entries, statistics and the
+// fixed column layout are immutable once installed.
+func clonePersistedStorage(src *streamingpb.L1SegmentPersistedStorage) *streamingpb.L1SegmentPersistedStorage {
+	if src == nil {
+		return nil
 	}
-	for _, meta := range metas {
-		if meta.PersistedStorage == nil {
-			meta.PersistedStorage = &streamingpb.L1SegmentPersistedStorage{}
+	dst := &streamingpb.L1SegmentPersistedStorage{}
+	dst.ProtoReflect().SetUnknown(slices.Clone(src.ProtoReflect().GetUnknown()))
+	if v2 := src.GetV2(); v2 != nil {
+		copyV2 := &streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: slices.Clone(v2.Binlogs), Statslogs: slices.Clone(v2.Statslogs),
+			Bm25Statslogs: slices.Clone(v2.Bm25Statslogs), Deltalogs: slices.Clone(v2.Deltalogs),
 		}
-		if storage.GetManifestPath() != "" {
-			meta.PersistedStorage.ManifestPath = storage.GetManifestPath()
+		copyV2.ProtoReflect().SetUnknown(slices.Clone(v2.ProtoReflect().GetUnknown()))
+		dst.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: copyV2}
+	} else if v3 := src.GetV3(); v3 != nil {
+		copyV3 := &streamingpb.L1SegmentPersistedStorageV3{
+			ManifestPath: v3.ManifestPath, Statistics: v3.Statistics, ColumnGroups: slices.Clone(v3.ColumnGroups),
 		}
-		meta.PersistedStorage.Binlogs = append(meta.PersistedStorage.Binlogs, binlogs...)
-		if storage.GetMergedStatsBinlog() != nil {
-			meta.PersistedStorage.MergedStatsBinlog = cloneFieldBinlog(storage.GetMergedStatsBinlog())
+		copyV3.ProtoReflect().SetUnknown(slices.Clone(v3.ProtoReflect().GetUnknown()))
+		dst.Storage = &streamingpb.L1SegmentPersistedStorage_V3{V3: copyV3}
+	}
+	return dst
+}
+
+// The publication request owns its pack. After acknowledgement, live and
+// durable state advance from the same persisted prefix under the segment lock.
+func appendPersistedStorage(batch *streamingpb.L1SegmentPersistedStorage, meta *streamingpb.SegmentAssignmentMeta, mirrors ...*streamingpb.SegmentAssignmentMeta) {
+	next := proto.CloneOf(batch)
+	prev := meta.GetPersistedStorage()
+	if v3 := next.GetV3(); v3 != nil {
+		old := prev.GetV3()
+		if v3.ManifestPath == "" {
+			v3.ManifestPath = old.GetManifestPath()
 		}
-		if statistics != nil {
-			meta.PersistedStorage.Statistics = statistics
+		if v3.Statistics == nil {
+			v3.Statistics = old.GetStatistics()
 		}
-		if len(storage.GetDeltaBinlog()) > 0 {
-			meta.PersistedStorage.DeltaBinlog = append(
-				meta.PersistedStorage.DeltaBinlog,
-				cloneFieldBinlogs(storage.GetDeltaBinlog())...,
-			)
+		if len(old.GetColumnGroups()) != 0 {
+			v3.ColumnGroups = old.ColumnGroups
 		}
+	} else if v2 := next.GetV2(); v2 != nil {
+		old := prev.GetV2()
+		v2.Binlogs = mergeFieldBinlogs(old.GetBinlogs(), v2.Binlogs)
+		v2.Statslogs = mergeFieldBinlogs(old.GetStatslogs(), v2.Statslogs)
+		v2.Bm25Statslogs = mergeFieldBinlogs(old.GetBm25Statslogs(), v2.Bm25Statslogs)
+		v2.Deltalogs = mergeFieldBinlogs(old.GetDeltalogs(), v2.Deltalogs)
+	} else {
+		return
+	}
+	meta.PersistedStorage = next
+	for _, mirror := range mirrors {
+		mirror.PersistedStorage = clonePersistedStorage(next)
 	}
 }
 
-func cloneFieldBinlogs(values []*datapb.FieldBinlog) []*datapb.FieldBinlog {
-	if len(values) == 0 {
-		return nil
+// Only the incoming fields are owned. Never append into a previous snapshot's
+// backing array, even when it has spare capacity.
+func mergeFieldBinlogs(previous, incoming []*datapb.FieldBinlog) []*datapb.FieldBinlog {
+	if len(incoming) == 0 {
+		return previous
 	}
-	cloned := make([]*datapb.FieldBinlog, 0, len(values))
-	for _, value := range values {
-		cloned = append(cloned, cloneFieldBinlog(value))
+	byID := make(map[int64]*datapb.FieldBinlog, len(previous))
+	for _, field := range previous {
+		byID[field.GetFieldID()] = field
 	}
-	return cloned
+	for _, field := range incoming {
+		if old := byID[field.GetFieldID()]; old != nil {
+			field.Binlogs = slices.Concat(old.Binlogs, field.Binlogs)
+			if len(old.ChildFields) > 0 {
+				field.ChildFields = old.ChildFields
+			}
+			if old.Format != "" {
+				field.Format = old.Format
+			}
+		}
+		byID[field.GetFieldID()] = field
+	}
+	return storage.SortFieldBinlogs(byID)
 }
 
 func (info *SegmentView) ensureStat() {

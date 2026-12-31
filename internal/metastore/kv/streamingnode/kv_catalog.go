@@ -232,6 +232,9 @@ func (c *catalog) ListSegmentAssignment(ctx context.Context, pChannelName string
 		if err != nil || segmentID != info.GetSegmentId() {
 			return nil, merr.WrapErrDataIntegrityMsg("mismatched segment assignment recovery meta, key %s, meta %d", keys[k], info.GetSegmentId())
 		}
+		if err := compressSegmentAssignment(info); err != nil {
+			return nil, err
+		}
 		infos = append(infos, info)
 	}
 	return infos, nil

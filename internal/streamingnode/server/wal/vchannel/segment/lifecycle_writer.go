@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -147,19 +148,12 @@ func buildCommitL1SegmentRequest(serverID int64, meta *streamingpb.SegmentAssign
 }
 
 func buildSaveBinlogPathsRequest(serverID int64, meta *streamingpb.SegmentAssignmentMeta) *datapb.SaveBinlogPathsRequest {
-	storage := meta.GetPersistedStorage()
-	binlogs := make([]*datapb.FieldBinlog, 0)
-	statslogs := make([]*datapb.FieldBinlog, 0)
-	bm25logs := make([]*datapb.FieldBinlog, 0)
-	for _, batch := range storage.GetBinlogs() {
-		binlogs = append(binlogs, batch.GetFieldBinlog()...)
-		statslogs = append(statslogs, batch.GetStatsBinlog()...)
-		bm25logs = append(bm25logs, batch.GetBm25Binlog()...)
+	v2 := meta.GetPersistedStorage().GetV2()
+	v3 := meta.GetPersistedStorage().GetV3()
+	stats := v3.GetStatistics()
+	if len(v2.GetBinlogs())+len(v2.GetStatslogs())+len(v2.GetBm25Statslogs())+len(v2.GetDeltalogs()) > 0 {
+		stats = storage.BuildStatsFromFieldBinlogs(v2.Binlogs, v2.Statslogs, v2.Bm25Statslogs, v2.Deltalogs)
 	}
-	if storage.GetMergedStatsBinlog() != nil {
-		statslogs = append(statslogs, storage.GetMergedStatsBinlog())
-	}
-
 	return &datapb.SaveBinlogPathsRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(0),
@@ -169,16 +163,16 @@ func buildSaveBinlogPathsRequest(serverID int64, meta *streamingpb.SegmentAssign
 		SegmentID:           meta.GetSegmentId(),
 		CollectionID:        meta.GetCollectionId(),
 		PartitionID:         meta.GetPartitionId(),
-		Field2BinlogPaths:   binlogs,
-		Field2StatslogPaths: statslogs,
-		Field2Bm25LogPaths:  bm25logs,
-		Deltalogs:           storage.GetDeltaBinlog(),
-		Stats:               storage.GetStatistics(),
+		Field2BinlogPaths:   v2.GetBinlogs(),
+		Field2StatslogPaths: v2.GetStatslogs(),
+		Field2Bm25LogPaths:  v2.GetBm25Statslogs(),
+		Deltalogs:           v2.GetDeltalogs(),
+		Stats:               stats,
 		Channel:             meta.GetVchannel(),
 		SegLevel:            meta.GetStat().GetLevel(),
 		StorageVersion:      meta.GetStorageVersion(),
 		WithFullBinlogs:     true,
-		ManifestPath:        storage.GetManifestPath(),
+		ManifestPath:        v3.GetManifestPath(),
 	}
 }
 

@@ -20,12 +20,16 @@ import (
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/internal/storage"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // newTestEtcdCatalog builds a streamingnode catalog backed by a real etcd KV
@@ -1079,4 +1083,81 @@ func TestReplicaGCRewritesEmbeddedTombstonesUnderRevision(t *testing.T) {
 	require.NoError(t, store.Save(ctx, buildConsumeCheckpointKey("p"), "\xff"))
 	gc.VChannelBaseMetas = nil
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p", gc), "GC depends only on topology and writer term")
+}
+
+func TestRecoverySegmentStorageRoundTrip(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	c := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	logs := func(kind storage.BinlogType) []*datapb.FieldBinlog {
+		path, err := binlog.BuildLogPath(kind, 1, 2, 3, 100, 42)
+		require.NoError(t, err)
+		return []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: path}, {LogPath: "prefix/43"}, {LogID: 44}}}}
+	}
+	v2 := &streamingpb.SegmentAssignmentMeta{
+		CollectionId: 1, PartitionId: 2, SegmentId: 3,
+		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: logs(storage.InsertBinlog), Statslogs: logs(storage.StatsBinlog), Bm25Statslogs: logs(storage.BM25Binlog), Deltalogs: logs(storage.DeleteBinlog),
+		}}},
+	}
+	v3 := &streamingpb.SegmentAssignmentMeta{
+		CollectionId: 1, PartitionId: 2, SegmentId: 4,
+		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Storage: &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{
+			ManifestPath: "manifest", Statistics: &datapb.Statistics{InsertBinlogSize: 123}, ColumnGroups: []*streamingpb.ColumnGroupSplit{{GroupId: 7, FieldIds: []int64{102, 101}, Format: "vortex"}},
+		}}},
+	}
+	before := proto.CloneOf(v2)
+	require.NoError(t, c.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{3: v2, 4: v3}}))
+	require.True(t, proto.Equal(before, v2))
+	key := buildSegmentAssignmentKey("p1", 3)
+	raw, err := c.metaKV.Load(ctx, key)
+	require.NoError(t, err)
+	stored := &streamingpb.SegmentAssignmentMeta{}
+	require.NoError(t, proto.Unmarshal([]byte(raw), stored))
+	compact := stored.GetPersistedStorage().GetV2()
+	require.NotNil(t, compact)
+	for _, fields := range [][]*datapb.FieldBinlog{compact.Binlogs, compact.Statslogs, compact.Bm25Statslogs, compact.Deltalogs} {
+		require.Len(t, fields[0].Binlogs, 3)
+		for i, id := range []int64{42, 43, 44} {
+			require.Equal(t, id, fields[0].Binlogs[i].LogID)
+			require.Empty(t, fields[0].Binlogs[i].LogPath)
+		}
+	}
+	// Exercise normalization on read independently of the encoder.
+	uncompressed, err := proto.Marshal(before)
+	require.NoError(t, err)
+	require.NoError(t, c.metaKV.Save(ctx, key, string(uncompressed)))
+	got, err := c.ListSegmentAssignment(ctx, "p1")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	for _, info := range got {
+		require.True(t, proto.Equal(map[int64]*streamingpb.SegmentAssignmentMeta{3: stored, 4: v3}[info.SegmentId], info))
+	}
+}
+
+func TestRecoverySegmentStorageRejectsInvalidLogPath(t *testing.T) {
+	ctx := t.Context()
+	c := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	v2 := &streamingpb.L1SegmentPersistedStorageV2{
+		Binlogs:   []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "insert/42"}}}},
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "delta/invalid"}}}},
+	}
+	info := &streamingpb.SegmentAssignmentMeta{
+		SegmentId: 3,
+		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+			Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: v2},
+		},
+	}
+	before := proto.CloneOf(info)
+	err := c.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+		SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{3: info},
+	})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.True(t, proto.Equal(before, info), "partial compression must not change the caller")
+
+	raw, err := proto.Marshal(info)
+	require.NoError(t, err)
+	require.NoError(t, c.metaKV.Save(ctx, buildSegmentAssignmentKey("p1", 3), string(raw)))
+	_, err = c.ListSegmentAssignment(ctx, "p1")
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }

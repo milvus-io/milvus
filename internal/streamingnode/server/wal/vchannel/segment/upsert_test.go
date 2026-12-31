@@ -123,7 +123,7 @@ func (w *upsertPersistenceWriter) FlushInsertBuffer(ctx context.Context, pack *f
 		require.Equal(w.t, []int64{int64(pack.ToTimeTick)}, timestamps.Data)
 		w.rows += len(pks)
 	}
-	return &flushResult{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{Binlogs: []*streamingpb.L1SegmentBinLogs{{FromTimeTick: pack.FromTimeTick, ToTimeTick: pack.ToTimeTick}}}}, nil
+	return &flushResult{PersistedStorage: testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{})}, nil
 }
 
 type upsertDeleteWriter struct {

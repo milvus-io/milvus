@@ -67,11 +67,10 @@ type durableSnapshotTestPackWriter struct {
 
 func (w *durableSnapshotTestPackWriter) FlushInsertBuffer(_ context.Context, pack *flushPack) (*flushResult, error) {
 	w.pack = pack
-	return &flushResult{PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-		Binlogs:     []*streamingpb.L1SegmentBinLogs{{FromTimeTick: pack.FromTimeTick, ToTimeTick: pack.ToTimeTick}},
-		Statistics:  &datapb.Statistics{InsertBinlogSize: 123},
-		DeltaBinlog: []*datapb.FieldBinlog{{FieldID: 100}},
-	}}, nil
+	return &flushResult{PersistedStorage: testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{
+		Binlogs:   []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{TimestampFrom: pack.FromTimeTick, TimestampTo: pack.ToTimeTick, MemorySize: 123}}}},
+		Deltalogs: []*datapb.FieldBinlog{{FieldID: 100}},
+	})}, nil
 }
 
 func TestSegmentSnapshotContainsOnlyDurableInsertEffects(t *testing.T) {
@@ -122,10 +121,10 @@ func TestSegmentSnapshotContainsOnlyDurableInsertEffects(t *testing.T) {
 	assert.Equal(t, uint64(10), snapshot.GetCheckpointTimeTick())
 	assert.Equal(t, uint64(4), snapshot.GetStat().GetModifiedRows())
 	assert.Equal(t, uint64(6), snapshot.GetStat().GetModifiedBinarySize())
-	require.Len(t, snapshot.GetPersistedStorage().GetBinlogs(), 1)
-	assert.Equal(t, int64(123), snapshot.GetPersistedStorage().GetStatistics().GetInsertBinlogSize())
-	require.Len(t, snapshot.GetPersistedStorage().GetDeltaBinlog(), 1)
-	assert.Equal(t, int64(100), snapshot.GetPersistedStorage().GetDeltaBinlog()[0].GetFieldID())
+	require.Len(t, snapshot.GetPersistedStorage().GetV2().GetBinlogs()[0].GetBinlogs(), 1)
+	assert.Equal(t, int64(123), buildSaveBinlogPathsRequest(1, snapshot).GetStats().GetInsertBinlogSize())
+	require.Len(t, snapshot.GetPersistedStorage().GetV2().GetDeltalogs(), 1)
+	assert.Equal(t, int64(100), snapshot.GetPersistedStorage().GetV2().GetDeltalogs()[0].GetFieldID())
 
 	// The live view already includes the later pending insert, but that effect
 	// must not leak into the catalog snapshot before its object write completes.
@@ -133,30 +132,32 @@ func TestSegmentSnapshotContainsOnlyDurableInsertEffects(t *testing.T) {
 	assert.Equal(t, uint64(9), live.GetStat().GetModifiedRows())
 	assert.Equal(t, uint64(12), live.GetStat().GetModifiedBinarySize())
 	require.NotSame(t, view.meta.PersistedStorage, view.durableMeta.PersistedStorage)
-	require.NotSame(t, view.meta.PersistedStorage.DeltaBinlog[0], view.durableMeta.PersistedStorage.DeltaBinlog[0])
-	firstBinlog := view.meta.PersistedStorage.Binlogs[0]
-	firstStatistics := view.meta.PersistedStorage.Statistics
+	require.NotSame(t, &view.meta.PersistedStorage.GetV2().Deltalogs[0], &view.durableMeta.PersistedStorage.GetV2().Deltalogs[0])
+	firstBinlog := view.meta.PersistedStorage.GetV2().Binlogs[0]
 	view.mu.Lock()
 	secondFlush := view.newFlushL1BufferTaskLocked()
 	view.mu.Unlock()
 	require.NoError(t, secondFlush.Execute(context.Background()))
-	require.Len(t, view.meta.PersistedStorage.Binlogs, 2)
-	require.Len(t, view.durableMeta.PersistedStorage.Binlogs, 2)
-	require.Equal(t, uint64(10), firstBinlog.GetToTimeTick())
-	require.Equal(t, uint64(20), view.meta.PersistedStorage.Binlogs[1].GetToTimeTick())
-	require.NotSame(t, firstStatistics, view.meta.PersistedStorage.Statistics, "later flushes replace Statistics")
-	require.Len(t, snapshot.GetPersistedStorage().GetBinlogs(), 1)
-	require.Len(t, live.GetPersistedStorage().GetBinlogs(), 1)
-	require.Len(t, view.ConsumeDirtyAndGetSnapshot().GetPersistedStorage().GetBinlogs(), 1, "the in-flight snapshot stays frozen")
+	for _, m := range []*streamingpb.SegmentAssignmentMeta{view.meta, view.durableMeta} {
+		fields := m.PersistedStorage.GetV2().Binlogs
+		require.Len(t, fields, 1)
+		require.Len(t, fields[0].Binlogs, 2)
+		require.EqualValues(t, 20, fields[0].Binlogs[1].TimestampTo)
+		require.NotSame(t, firstBinlog, fields[0])
+	}
+	require.Len(t, firstBinlog.Binlogs, 1)
+	require.EqualValues(t, 10, firstBinlog.Binlogs[0].TimestampTo)
+	require.Len(t, snapshot.GetPersistedStorage().GetV2().GetBinlogs()[0].GetBinlogs(), 1)
+	require.Len(t, live.GetPersistedStorage().GetV2().GetBinlogs()[0].GetBinlogs(), 1)
+	require.Len(t, view.ConsumeDirtyAndGetSnapshot().GetPersistedStorage().GetV2().GetBinlogs()[0].GetBinlogs(), 1, "the in-flight snapshot stays frozen")
 	view.MarkSnapshotPersisted(snapshot)
 	next := view.ConsumeDirtyAndGetSnapshot()
 	require.Equal(t, uint64(20), next.GetCheckpointTimeTick())
 	require.Equal(t, uint64(9), next.GetStat().GetModifiedRows())
-	require.Len(t, next.GetPersistedStorage().GetBinlogs(), 2)
-	snapshot.PersistedStorage.Binlogs[0].ToTimeTick = 99
-	snapshot.PersistedStorage.Statistics.InsertBinlogSize = 999
-	require.Equal(t, uint64(10), firstBinlog.GetToTimeTick())
-	require.Equal(t, int64(123), view.meta.PersistedStorage.Statistics.GetInsertBinlogSize())
+	require.Len(t, next.GetPersistedStorage().GetV2().GetBinlogs()[0].GetBinlogs(), 2)
+	snapshot.PersistedStorage.GetV2().Binlogs[0].Binlogs[0].TimestampTo = 99
+	require.EqualValues(t, 10, firstBinlog.Binlogs[0].TimestampTo)
+	require.EqualValues(t, 246, buildSaveBinlogPathsRequest(1, view.meta).GetStats().GetInsertBinlogSize())
 	view.MarkSnapshotPersisted(next)
 	view.mu.Lock()
 	assert.False(t, view.dirty)

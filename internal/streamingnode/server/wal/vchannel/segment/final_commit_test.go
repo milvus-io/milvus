@@ -190,10 +190,18 @@ func TestBuildCommitL1SegmentRequestPreservesDurableStorageState(t *testing.T) {
 			ModifiedRows:          10,
 			CreateSegmentTimeTick: 20,
 		},
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-			DeltaBinlog: []*datapb.FieldBinlog{{FieldID: 100}},
-			Statistics:  &datapb.Statistics{InsertBinlogSize: 123, DeltaBinlogSize: 45},
-		},
+		PersistedStorage: testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: []*datapb.FieldBinlog{{
+				FieldID: 100, Format: "parquet",
+				Binlogs: []*datapb.Binlog{
+					{LogID: 1, MemorySize: 100, EntriesNum: 5, TimestampFrom: 1, TimestampTo: 10},
+					{LogID: 2, MemorySize: 23, EntriesNum: 5, TimestampFrom: 11, TimestampTo: 20},
+				},
+			}},
+			Statslogs:     []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 3, MemorySize: 7}}}},
+			Bm25Statslogs: []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 4, MemorySize: 8}}}},
+			Deltalogs:     []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 5, MemorySize: 45, EntriesNum: 1}}}},
+		}),
 	}
 
 	req := buildCommitL1SegmentRequest(10, meta)
@@ -202,7 +210,15 @@ func TestBuildCommitL1SegmentRequestPreservesDurableStorageState(t *testing.T) {
 	assert.Equal(t, int64(100), req.GetDeltalogs()[0].GetFieldID())
 	require.NotNil(t, req.GetStats())
 	assert.Equal(t, int64(123), req.GetStats().GetInsertBinlogSize())
+	assert.Equal(t, int64(2), req.GetStats().GetInsertBinlogCount())
+	assert.Equal(t, int64(15), req.GetStats().GetStatsBinlogSize())
 	assert.Equal(t, int64(45), req.GetStats().GetDeltaBinlogSize())
+	assert.Equal(t, int64(1), req.GetStats().GetDeltaBinlogCount())
+	assert.Equal(t, int64(1), req.GetStats().GetDeleteNumRows())
+	assert.Equal(t, uint64(1), req.GetStats().GetTimestampFrom())
+	assert.Equal(t, uint64(20), req.GetStats().GetTimestampTo())
+	assert.Equal(t, []int64{10, 10, 20, 20, 20}, req.GetStats().GetTimestampQuantiles())
+	assert.Equal(t, []string{"parquet"}, req.GetStats().GetFormats())
 	assert.True(t, req.GetWithFullBinlogs())
 
 	// Data packs publish complete positions before final commit. Sealing must

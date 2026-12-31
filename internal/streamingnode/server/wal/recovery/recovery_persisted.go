@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -12,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -659,6 +661,10 @@ func rebuildLegacySegmentSnapshot(
 	if err := storagecommon.ValidateSegmentStorageVersion(legacy.GetSegmentId(), storageVersion); err != nil {
 		return nil, err
 	}
+	persisted, err := legacyPersistedStorage(durable)
+	if err != nil {
+		return nil, err
+	}
 	return &streamingpb.SegmentAssignmentMeta{
 		CollectionId:        legacy.GetCollectionId(),
 		PartitionId:         legacy.GetPartitionId(),
@@ -670,44 +676,52 @@ func rebuildLegacySegmentSnapshot(
 		StorageVersion:      storageVersion,
 		SchemaVersion:       durable.GetSchemaVersion(),
 		CheckpointTimeTick:  checkpointTimeTick,
-		PersistedStorage:    legacyPersistedStorage(durable, createTimeTick, checkpointTimeTick),
+		PersistedStorage:    persisted,
 	}, nil
 }
 
-func legacyPersistedStorage(info *datapb.SegmentInfo, fromTimeTick, toTimeTick uint64) *streamingpb.L1SegmentPersistedStorage {
-	storage := &streamingpb.L1SegmentPersistedStorage{
-		ManifestPath: info.GetManifestPath(),
-		Statistics:   cloneStatistics(info.GetStats()),
-		DeltaBinlog:  cloneFieldBinlogs(info.GetDeltalogs()),
+func legacyPersistedStorage(info *datapb.SegmentInfo) (*streamingpb.L1SegmentPersistedStorage, error) {
+	persisted := &streamingpb.L1SegmentPersistedStorage{}
+	if info.GetManifestPath() != "" {
+		v3 := &streamingpb.L1SegmentPersistedStorageV3{
+			ManifestPath: info.GetManifestPath(),
+			Statistics:   proto.CloneOf(info.GetStats()),
+			ColumnGroups: legacyV3ColumnGroups(info.GetBinlogs()),
+		}
+		persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V3{V3: v3}
+		return persisted, nil
 	}
-	if len(info.GetBinlogs()) > 0 || len(info.GetStatslogs()) > 0 || len(info.GetBm25Statslogs()) > 0 {
-		storage.Binlogs = []*streamingpb.L1SegmentBinLogs{{
-			FieldBinlog:  cloneFieldBinlogs(info.GetBinlogs()),
-			StatsBinlog:  cloneFieldBinlogs(info.GetStatslogs()),
-			Bm25Binlog:   cloneFieldBinlogs(info.GetBm25Statslogs()),
-			FromTimeTick: fromTimeTick,
-			ToTimeTick:   toTimeTick,
-		}}
+	if len(info.GetBinlogs())+len(info.GetStatslogs())+len(info.GetBm25Statslogs())+len(info.GetDeltalogs()) == 0 {
+		return persisted, nil
 	}
-	return storage
+	v2 := proto.CloneOf(&streamingpb.L1SegmentPersistedStorageV2{
+		Binlogs: info.GetBinlogs(), Statslogs: info.GetStatslogs(), Bm25Statslogs: info.GetBm25Statslogs(), Deltalogs: info.GetDeltalogs(),
+	})
+	if err := binlog.CompressBinLogs(v2.Binlogs, v2.Statslogs, v2.Bm25Statslogs, v2.Deltalogs); err != nil {
+		return nil, err
+	}
+	persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}
+	return persisted, nil
 }
 
-func cloneFieldBinlogs(values []*datapb.FieldBinlog) []*datapb.FieldBinlog {
-	if len(values) == 0 {
+// Any saved group suppresses manifest recovery on the next write. Only trust
+// the legacy DataCoord layout if every group has both fields and a format.
+func legacyV3ColumnGroups(binlogs []*datapb.FieldBinlog) []*streamingpb.ColumnGroupSplit {
+	if len(binlogs) == 0 {
 		return nil
 	}
-	cloned := make([]*datapb.FieldBinlog, 0, len(values))
-	for _, value := range values {
-		cloned = append(cloned, proto.Clone(value).(*datapb.FieldBinlog))
+	groups := make([]*streamingpb.ColumnGroupSplit, len(binlogs))
+	for i, field := range binlogs {
+		if len(field.GetChildFields()) == 0 || strings.TrimSpace(field.GetFormat()) == "" {
+			return nil
+		}
+		groups[i] = &streamingpb.ColumnGroupSplit{
+			GroupId:  field.GetFieldID(),
+			FieldIds: slices.Clone(field.GetChildFields()),
+			Format:   field.GetFormat(),
+		}
 	}
-	return cloned
-}
-
-func cloneStatistics(value *datapb.Statistics) *datapb.Statistics {
-	if value == nil {
-		return nil
-	}
-	return proto.Clone(value).(*datapb.Statistics)
+	return groups
 }
 
 func legacyDurableBinarySize(info *datapb.SegmentInfo) uint64 {

@@ -5,7 +5,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -14,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -103,7 +103,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 		// The selected layout can come from a complete snapshot or a manifest.
 		// Seed its collector with the same IDs so a historical alias is not
 		// carried into the next publication. Leave the pack's proto untouched.
-		normalized, err := storagecommon.NormalizeColumnGroupStatistics(currentSplit, pack.Meta.GetPersistedStorage().GetStatistics())
+		normalized, err := storagecommon.NormalizeColumnGroupStatistics(currentSplit, pack.Meta.GetPersistedStorage().GetV3().GetStatistics())
 		if err != nil {
 			return nil, retry.Unrecoverable(merr.Wrap(err, "normalize growing segment column-group statistics"))
 		}
@@ -144,21 +144,33 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 		return nil, err
 	}
 
-	return &flushResult{
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+	persisted := &streamingpb.L1SegmentPersistedStorage{}
+	if writeResult.manifestPath != "" {
+		persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V3{V3: &streamingpb.L1SegmentPersistedStorageV3{
 			ManifestPath: writeResult.manifestPath,
 			Statistics:   writeResult.statistics,
-			Binlogs: []*streamingpb.L1SegmentBinLogs{
-				{
-					FieldBinlog:  storage.SortFieldBinlogs(writeResult.insertBinlogs),
-					StatsBinlog:  storage.SortFieldBinlogs(writeResult.statsBinlogs),
-					Bm25Binlog:   storage.SortFieldBinlogs(writeResult.bm25Binlogs),
-					FromTimeTick: pack.FromTimeTick,
-					ToTimeTick:   pack.ToTimeTick,
-				},
-			},
-		},
-	}, nil
+			ColumnGroups: columnGroupSplitsFromColumnGroups(currentSplit),
+		}}
+	} else {
+		v2 := &streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs:       storage.SortFieldBinlogs(writeResult.insertBinlogs),
+			Statslogs:     storage.SortFieldBinlogs(writeResult.statsBinlogs),
+			Bm25Statslogs: storage.SortFieldBinlogs(writeResult.bm25Binlogs),
+		}
+		if err := binlog.CompressBinLogs(v2.Binlogs, v2.Statslogs, v2.Bm25Statslogs); err != nil {
+			return nil, retry.Unrecoverable(err)
+		}
+		persisted.Storage = &streamingpb.L1SegmentPersistedStorage_V2{V2: v2}
+	}
+	return &flushResult{PersistedStorage: persisted}, nil
+}
+
+func columnGroupSplitsFromColumnGroups(groups []storagecommon.ColumnGroup) []*streamingpb.ColumnGroupSplit {
+	splits := make([]*streamingpb.ColumnGroupSplit, len(groups))
+	for i, g := range groups {
+		splits[i] = &streamingpb.ColumnGroupSplit{GroupId: g.GroupID, FieldIds: g.Fields, Format: g.Format}
+	}
+	return splits
 }
 
 func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
@@ -304,7 +316,7 @@ func newGrowingSegmentMetaCache(meta *streamingpb.SegmentAssignmentMeta, schema 
 }
 
 func newGrowingSegmentInfo(meta *streamingpb.SegmentAssignmentMeta) *datapb.SegmentInfo {
-	persistedStorage := meta.GetPersistedStorage()
+	v2 := meta.GetPersistedStorage().GetV2()
 	return &datapb.SegmentInfo{
 		ID:             meta.GetSegmentId(),
 		CollectionID:   meta.GetCollectionId(),
@@ -314,80 +326,66 @@ func newGrowingSegmentInfo(meta *streamingpb.SegmentAssignmentMeta) *datapb.Segm
 		State:          commonpb.SegmentState_Growing,
 		Level:          meta.GetStat().GetLevel(),
 		StorageVersion: meta.GetStorageVersion(),
-		Binlogs:        persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetFieldBinlog() }),
-		Statslogs:      persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetStatsBinlog() }),
-		Bm25Statslogs:  persistedFieldBinlogs(persistedStorage, func(binlog *streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog { return binlog.GetBm25Binlog() }),
-		Deltalogs:      persistedStorage.GetDeltaBinlog(),
-		Stats:          persistedStorage.GetStatistics(),
+		Binlogs:        v2.GetBinlogs(),
+		Statslogs:      v2.GetStatslogs(),
+		Bm25Statslogs:  v2.GetBm25Statslogs(),
+		Deltalogs:      v2.GetDeltalogs(),
+		Stats:          meta.GetPersistedStorage().GetV3().GetStatistics(),
 		ManifestPath:   manifestPathForGrowingPack(meta),
 		StartPosition:  &msgpb.MsgPosition{ChannelName: meta.GetVchannel(), Timestamp: meta.GetStat().GetCreateSegmentTimeTick()},
 		DmlPosition:    &msgpb.MsgPosition{ChannelName: meta.GetVchannel(), Timestamp: meta.GetCheckpointTimeTick()},
 	}
 }
 
-func persistedFieldBinlogs(
-	storage *streamingpb.L1SegmentPersistedStorage,
-	pick func(*streamingpb.L1SegmentBinLogs) []*datapb.FieldBinlog,
-) []*datapb.FieldBinlog {
-	if storage == nil {
-		return nil
+func currentSplitFromPersistedStorage(schema *schemapb.CollectionSchema, persisted *streamingpb.L1SegmentPersistedStorage) ([]storagecommon.ColumnGroup, error) {
+	var groups []storagecommon.ColumnGroup
+	if v3 := persisted.GetV3(); v3 != nil {
+		for _, g := range v3.GetColumnGroups() {
+			groups = append(groups, storagecommon.ColumnGroup{GroupID: g.GetGroupId(), Fields: g.GetFieldIds(), Format: g.GetFormat()})
+		}
+	} else {
+		binlogs := persisted.GetV2().GetBinlogs()
+		coveredFields := typeutil.NewSet[int64]()
+		for _, f := range binlogs {
+			coveredFields.Insert(f.GetChildFields()...)
+		}
+		// Pre-column-group field binlogs carry no physical layout.
+		if coveredFields.Len() == 0 {
+			return nil, nil
+		}
+		for _, f := range binlogs {
+			// The first grouped flush leaves legacy per-field logs behind.
+			// Keep uncovered entries so mapGrowingColumns rejects incomplete layouts.
+			if len(f.GetChildFields()) == 0 && coveredFields.Contain(f.GetFieldID()) {
+				continue
+			}
+			groups = append(groups, storagecommon.ColumnGroup{GroupID: f.GetFieldID(), Fields: f.GetChildFields(), Format: f.GetFormat()})
+		}
 	}
-	return lo.FlatMap(storage.GetBinlogs(), func(binlog *streamingpb.L1SegmentBinLogs, _ int) []*datapb.FieldBinlog {
-		return lo.Map(pick(binlog), func(fieldBinlog *datapb.FieldBinlog, _ int) *datapb.FieldBinlog {
-			return proto.Clone(fieldBinlog).(*datapb.FieldBinlog)
-		})
-	})
+	return mapGrowingColumns(schema, groups)
 }
 
-func currentSplitFromPersistedStorage(schema *schemapb.CollectionSchema, storage *streamingpb.L1SegmentPersistedStorage) ([]storagecommon.ColumnGroup, error) {
-	if storage == nil {
+func mapGrowingColumns(schema *schemapb.CollectionSchema, groups []storagecommon.ColumnGroup) ([]storagecommon.ColumnGroup, error) {
+	if len(groups) == 0 {
 		return nil, nil
 	}
-	fieldIndexes := make(map[int64]int)
-	for idx, field := range typeutil.GetAllFieldSchemas(schema) {
-		fieldIndexes[field.GetFieldID()] = idx
+	indexes := make(map[int64]int)
+	for i, field := range typeutil.GetAllFieldSchemas(schema) {
+		indexes[field.GetFieldID()] = i
 	}
-	var currentSplit []storagecommon.ColumnGroup
-	for _, binlogBatch := range storage.GetBinlogs() {
-		if len(binlogBatch.GetFieldBinlog()) == 0 {
-			continue
+	for i, g := range groups {
+		if len(g.Fields) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("persisted column group %d has no child fields", g.GroupID)
 		}
-		hasColumnGroups := false
-		for _, fieldBinlog := range binlogBatch.GetFieldBinlog() {
-			hasColumnGroups = hasColumnGroups || len(fieldBinlog.GetChildFields()) > 0
-		}
-		if !hasColumnGroups {
-			continue
-		}
-		result := make([]storagecommon.ColumnGroup, 0, len(binlogBatch.GetFieldBinlog()))
-		for _, fieldBinlog := range binlogBatch.GetFieldBinlog() {
-			fields := fieldBinlog.GetChildFields()
-			if len(fields) == 0 {
-				return nil, merr.WrapErrDataIntegrityMsg("persisted column group %d has no child fields", fieldBinlog.GetFieldID())
-			}
-			columns := make([]int, len(fields))
-			for i, fieldID := range fields {
-				index, ok := fieldIndexes[fieldID]
-				if !ok {
-					return nil, merr.WrapErrDataIntegrityMsg("persisted column group %d contains field %d absent from schema version %d", fieldBinlog.GetFieldID(), fieldID, schema.GetVersion())
-				}
-				columns[i] = index
-			}
-			result = append(result, storagecommon.ColumnGroup{
-				GroupID: fieldBinlog.GetFieldID(),
-				Fields:  fields,
-				Columns: columns,
-				Format:  fieldBinlog.GetFormat(),
-			})
-		}
-		if err := validateGrowingColumnGroups(schema, result); err != nil {
-			return nil, err
-		}
-		if currentSplit == nil {
-			currentSplit = result
+		groups[i].Columns = make([]int, len(g.Fields))
+		for j, id := range g.Fields {
+			groups[i].Columns[j] = indexes[id]
 		}
 	}
-	return currentSplit, nil
+	if err := validateGrowingColumnGroups(schema, groups); err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
 // Persisted column groups must reference fields and indexes in the selected
@@ -441,7 +439,7 @@ func currentSplitForGrowingPack(
 	// FieldBinlog arrays. Recover its original layout instead of sampling a
 	// different split from the first post-recovery batch.
 	if len(currentSplit) == 0 && meta.GetStorageVersion() == storage.StorageV3 {
-		persisted := meta.GetPersistedStorage()
+		persisted := meta.GetPersistedStorage().GetV3()
 		if manifest := persisted.GetManifestPath(); manifest != "" {
 			_, version, err := packed.UnmarshalManifestPath(manifest)
 			if err != nil {
@@ -455,18 +453,8 @@ func currentSplitForGrowingPack(
 				if len(currentSplit) == 0 && persisted.GetStatistics().GetInsertBinlogCount() > 0 {
 					return nil, merr.WrapErrDataIntegrityMsg("persisted insert statistics have no manifest column groups")
 				}
-				fieldIndexes := make(map[int64]int)
-				for index, field := range typeutil.GetAllFieldSchemas(schema) {
-					fieldIndexes[field.GetFieldID()] = index
-				}
-				for i := range currentSplit {
-					for _, field := range currentSplit[i].Fields {
-						index, ok := fieldIndexes[field]
-						if !ok {
-							return nil, merr.WrapErrDataIntegrityMsg("persisted column group %d contains field %d absent from schema version %d", currentSplit[i].GroupID, field, schema.GetVersion())
-						}
-						currentSplit[i].Columns = append(currentSplit[i].Columns, index)
-					}
+				if len(currentSplit) > 0 {
+					return mapGrowingColumns(schema, currentSplit)
 				}
 			}
 		}
@@ -508,7 +496,7 @@ func calcGrowingColumnStats(insertData []*storage.InsertData) map[int64]storagec
 }
 
 func manifestPathForGrowingPack(meta *streamingpb.SegmentAssignmentMeta) string {
-	if manifest := meta.GetPersistedStorage().GetManifestPath(); manifest != "" {
+	if manifest := meta.GetPersistedStorage().GetV3().GetManifestPath(); manifest != "" {
 		return manifest
 	}
 	if meta.GetStorageVersion() != storage.StorageV3 {

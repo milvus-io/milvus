@@ -45,7 +45,7 @@ func TestSealedRecoveryReplaysTailBeforeFinalCommit(t *testing.T) {
 	require.EqualValues(t, 4, snapshot.GetStat().GetModifiedRows())
 	require.EqualValues(t, 10, snapshot.GetCheckpointTimeTick())
 	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED, snapshot.GetState())
-	require.Len(t, snapshot.GetPersistedStorage().GetBinlogs(), 1)
+	require.Len(t, snapshot.GetPersistedStorage().GetV2().GetBinlogs(), 1)
 	encoded, err := proto.Marshal(snapshot)
 	require.NoError(t, err)
 	restored := &streamingpb.SegmentAssignmentMeta{}

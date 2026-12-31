@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -165,6 +166,10 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	require.EqualValues(t, 1, recovered.GetSchemaVersion())
 	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED, recovered.GetState())
 	require.Zero(t, durable.GetSchemaVersion(), "the DataCoord response is not rewritten")
+	require.Equal(t, oldPath, durable.Binlogs[0].Binlogs[0].LogPath)
+	migratedLog := recovered.GetPersistedStorage().GetV2().GetBinlogs()[0].GetBinlogs()[0]
+	require.Empty(t, migratedLog.GetLogPath())
+	require.EqualValues(t, 1, migratedLog.GetLogID())
 	// Reopening the new format must use this persisted version, even though
 	// the latest collection schema is V2 and carries another added field.
 	restart := newTestRecoveryStorage(t, store.checkpoint.Clone())
@@ -212,16 +217,17 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	require.EqualValues(t, 3, lifecycle.committed.GetStat().GetModifiedRows())
 	var binlogs []*datapb.Binlog
 	var tailBinlog *datapb.Binlog
-	for _, batch := range lifecycle.committed.GetPersistedStorage().GetBinlogs() {
-		for _, group := range batch.GetFieldBinlog() {
-			require.EqualValues(t, 0, group.GetFieldID())
-			require.Equal(t, oldGroup.Fields, group.GetChildFields())
-			for _, binlog := range group.GetBinlogs() {
-				require.FileExists(t, binlog.GetLogPath())
-				binlogs = append(binlogs, binlog)
-				if binlog.GetLogPath() != oldPath {
-					tailBinlog = binlog
-				}
+	groups := proto.CloneOf(lifecycle.committed.GetPersistedStorage().GetV2()).GetBinlogs()
+	require.Len(t, groups, 1)
+	require.NoError(t, binlog.DecompressBinLog(storage.InsertBinlog, 10, 20, 1, groups))
+	for _, group := range groups {
+		require.EqualValues(t, 0, group.GetFieldID())
+		require.Equal(t, oldGroup.Fields, group.GetChildFields())
+		for _, binlog := range group.GetBinlogs() {
+			require.FileExists(t, binlog.GetLogPath())
+			binlogs = append(binlogs, binlog)
+			if binlog.GetLogPath() != oldPath {
+				tailBinlog = binlog
 			}
 		}
 	}

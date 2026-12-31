@@ -60,10 +60,12 @@ func setupV3TestEnv(t *testing.T) (*indexpb.StorageConfig, storage.ChunkManager)
 	pt.Save(pt.CommonCfg.StorageType.Key, "local")
 	pt.Save(pt.CommonCfg.UseLoonFFI.Key, "true")
 	pt.Save(pt.MinioCfg.RootPath.Key, rootPath)
+	pt.Save(pt.LocalStorageCfg.Path.Key, rootPath)
 	t.Cleanup(func() {
 		pt.Reset(pt.CommonCfg.StorageType.Key)
 		pt.Reset(pt.CommonCfg.UseLoonFFI.Key)
 		pt.Reset(pt.MinioCfg.RootPath.Key)
+		pt.Reset(pt.LocalStorageCfg.Path.Key)
 	})
 
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(rootPath))
@@ -284,19 +286,20 @@ func TestFlushInsertBuffer_V3PersistsBM25Statslogs(t *testing.T) {
 	result, err := writer.FlushInsertBuffer(context.Background(),
 		crashTestPack(collectionID, partitionID, segmentID, vchannel, timeTick, schema, insert))
 	require.NoError(t, err)
-	require.NotEmpty(t, result.PersistedStorage.GetBinlogs(), "flush must produce binlogs")
+	require.Nil(t, result.PersistedStorage.GetV2())
+	require.NotEmpty(t, result.PersistedStorage.GetV3().GetColumnGroups())
 
 	// StorageV3 persists BM25 stats as manifest stat entries keyed
 	// "bm25.<fieldID>" (see writeBM25Stasts); the querynode's loadBm25Stats
 	// reads those paths. Assert the stats blob for the BM25 output field is
 	// actually registered in the committed manifest.
-	manifestPath := result.PersistedStorage.GetManifestPath()
+	manifestPath := result.PersistedStorage.GetV3().GetManifestPath()
 	stats, err := packed.GetManifestStats(manifestPath, storageConfig)
 	require.NoError(t, err)
 	bm25Entry, ok := stats["bm25.102"]
 	require.True(t, ok, "BM25 stats must be registered in the manifest for the BM25 output field")
 	require.NotEmpty(t, bm25Entry.Paths, "BM25 stats must reference a persisted stats blob")
-	require.Nil(t, result.PersistedStorage.GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Nil(t, result.PersistedStorage.GetV3().GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
 func TestFieldLogicalSizesOmittedAcrossGrowingCheckpointRetryAndRecovery(t *testing.T) {
@@ -309,7 +312,7 @@ func TestFieldLogicalSizesOmittedAcrossGrowingCheckpointRetryAndRecovery(t *test
 	meta := &streamingpb.SegmentAssignmentMeta{
 		CollectionId: collectionID, PartitionId: partitionID, SegmentId: segmentID, Vchannel: channel,
 		State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, StorageVersion: storage.StorageV3,
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: packed.MarshalManifestPath(base, packed.ManifestEarliest)},
+		PersistedStorage: testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{ManifestPath: packed.MarshalManifestPath(base, packed.ManifestEarliest)}),
 	}
 	config := runtimeConfig{
 		packWriter: NewBulkPackWriter(cm, allocator.NewLocalAllocator(100, math.MaxInt64), cfg),
@@ -349,16 +352,31 @@ func TestFieldLogicalSizesOmittedAcrossGrowingCheckpointRetryAndRecovery(t *test
 	require.Len(t, reports, 2)
 	require.True(t, proto.Equal(reports[0], reports[1]))
 	checkpoint := view.ConsumeDirtyAndGetSnapshot()
-	require.Nil(t, checkpoint.GetPersistedStorage().GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Nil(t, checkpoint.GetPersistedStorage().GetV3().GetStatistics().GetFieldLogicalSizes()) //nolint:staticcheck
 	wire, err := proto.Marshal(checkpoint)
 	require.NoError(t, err)
 	var recovered streamingpb.SegmentAssignmentMeta
 	require.NoError(t, proto.Unmarshal(wire, &recovered))
+	restore := mockey.Mock(packed.RestoreColumnGroupsFromManifest).Return(nil, packed.ErrLoonPermanent).Build()
+	defer restore.UnPatch()
 	view = newSegmentViewFromMeta(&recovered, schema, config)
 	require.False(t, observe(view, 10))
 	require.True(t, observe(view, 20))
 	require.NoError(t, flush(view))
 	final := view.ConsumeDirtyAndGetSnapshot()
+	require.Zero(t, restore.Times())
+	groups := checkpoint.GetPersistedStorage().GetV3().GetColumnGroups()
+	require.NotEmpty(t, groups)
+	require.Len(t, final.GetPersistedStorage().GetV3().GetColumnGroups(), len(groups))
+	for i, group := range groups {
+		require.True(t, proto.Equal(group, final.GetPersistedStorage().GetV3().ColumnGroups[i]))
+	}
+	req := buildCommitL1SegmentRequest(1, final)
+	require.NotEmpty(t, req.ManifestPath)
+	require.Empty(t, req.Field2BinlogPaths)
+	require.Empty(t, req.Field2StatslogPaths)
+	require.Empty(t, req.Field2Bm25LogPaths)
+	require.Empty(t, req.Deltalogs)
 	require.EqualValues(t, 2, final.GetStat().GetModifiedRows())
-	require.Nil(t, buildCommitL1SegmentRequest(1, final).GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+	require.Nil(t, req.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 }

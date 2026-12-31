@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -101,9 +102,9 @@ func TestManifestPathForGrowingPackPreservesPersistedPath(t *testing.T) {
 			PartitionId:    2,
 			SegmentId:      3,
 			StorageVersion: storage.StorageV3,
-			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+			PersistedStorage: testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{
 				ManifestPath: manifestPath,
-			},
+			}),
 		}
 		assert.Equal(t, manifestPath, manifestPathForGrowingPack(meta))
 	}
@@ -126,12 +127,10 @@ func TestCurrentSplitFromPersistedStorageRestoresFormat(t *testing.T) {
 		{FieldID: 101, DataType: schemapb.DataType_FloatVector},
 	}}
 	persisted := &streamingpb.L1SegmentPersistedStorage{
-		Binlogs: []*streamingpb.L1SegmentBinLogs{{
-			FieldBinlog: []*datapb.FieldBinlog{
-				{FieldID: 100, ChildFields: []int64{100}, Format: "parquet"},
-				{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
-			},
-		}},
+		Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 100, ChildFields: []int64{100}, Format: "parquet"},
+			{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
+		}}},
 	}
 
 	columnGroups, err := currentSplitFromPersistedStorage(schema, persisted)
@@ -147,13 +146,11 @@ func TestCurrentSplitFromPersistedStorageRestoresFormat(t *testing.T) {
 func TestCurrentSplitFromPersistedStoragePreservesFormat(t *testing.T) {
 	schema := testGrowingPackSchema()
 	persistedStorage := &streamingpb.L1SegmentPersistedStorage{
-		Binlogs: []*streamingpb.L1SegmentBinLogs{
-			{
-				FieldBinlog: []*datapb.FieldBinlog{
-					{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
-					{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
-				},
-			},
+		Storage: &streamingpb.L1SegmentPersistedStorage_V2{
+			V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
+				{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
+			}},
 		},
 	}
 
@@ -189,17 +186,13 @@ func TestCurrentSplitForGrowingPackPreservesPersistedManifestFormat(t *testing.T
 		PartitionId:    2,
 		SegmentId:      3,
 		StorageVersion: storage.StorageV3,
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+		PersistedStorage: testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{
 			ManifestPath: "manifest-v2",
-			Binlogs: []*streamingpb.L1SegmentBinLogs{
-				{
-					FieldBinlog: []*datapb.FieldBinlog{
-						{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "vortex"},
-						{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
-					},
-				},
+			ColumnGroups: []*streamingpb.ColumnGroupSplit{
+				{GroupId: 0, FieldIds: []int64{100, 0, 1}, Format: "vortex"},
+				{GroupId: 101, FieldIds: []int64{101}, Format: "vortex"},
 			},
-		},
+		}),
 	}
 
 	currentSplit, err := currentSplitForGrowingPack(context.Background(), testGrowingPackSchema(), nil, meta, nil)
@@ -211,17 +204,13 @@ func TestCurrentSplitForGrowingPackPreservesPersistedManifestFormat(t *testing.T
 func TestCurrentSplitForGrowingPackDoesNotGuessPersistedV3Format(t *testing.T) {
 	meta := &streamingpb.SegmentAssignmentMeta{
 		StorageVersion: storage.StorageV3,
-		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+		PersistedStorage: testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{
 			ManifestPath: "manifest-v2",
-			Binlogs: []*streamingpb.L1SegmentBinLogs{
-				{
-					FieldBinlog: []*datapb.FieldBinlog{
-						{FieldID: 0, ChildFields: []int64{100, 0, 1}},
-						{FieldID: 101, ChildFields: []int64{101}},
-					},
-				},
+			ColumnGroups: []*streamingpb.ColumnGroupSplit{
+				{GroupId: 0, FieldIds: []int64{100, 0, 1}},
+				{GroupId: 101, FieldIds: []int64{101}},
 			},
-		},
+		}),
 	}
 
 	currentSplit, err := currentSplitForGrowingPack(context.Background(), testGrowingPackSchema(), nil, meta, nil)
@@ -232,58 +221,42 @@ func TestCurrentSplitForGrowingPackDoesNotGuessPersistedV3Format(t *testing.T) {
 
 func TestCurrentSplitFromPersistedStorageRejectsIncompatibleSchema(t *testing.T) {
 	schema := testGrowingPackSchema()
-	validGroups := []*datapb.FieldBinlog{
-		{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
-		{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
-	}
 	for _, testCase := range []struct {
 		name    string
 		schema  *schemapb.CollectionSchema
-		batches [][]*datapb.FieldBinlog
+		fields  []*datapb.FieldBinlog
 		message string
 	}{
 		{
 			name:   "persisted field missing from encoding schema",
 			schema: schema,
-			batches: [][]*datapb.FieldBinlog{{
+			fields: []*datapb.FieldBinlog{
 				{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
 				{FieldID: 101, ChildFields: []int64{101, 121}, Format: "vortex"},
-			}},
-			message: "field 121 absent from schema",
-		},
-		{
-			name:   "incompatible field in later binlog batch",
-			schema: schema,
-			batches: [][]*datapb.FieldBinlog{validGroups, {
-				{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
-				{FieldID: 101, ChildFields: []int64{121}, Format: "vortex"},
-			}},
+			},
 			message: "field 121 absent from schema",
 		},
 		{
 			name:   "field duplicated across column groups",
 			schema: schema,
-			batches: [][]*datapb.FieldBinlog{{
+			fields: []*datapb.FieldBinlog{
 				{FieldID: 0, ChildFields: []int64{100, 0, 1, 101}, Format: "parquet"},
 				{FieldID: 101, ChildFields: []int64{101}, Format: "vortex"},
-			}},
+			},
 			message: "field 101 appears in multiple persisted column groups",
 		},
 		{
 			name:   "mixed grouped and legacy field binlogs",
 			schema: schema,
-			batches: [][]*datapb.FieldBinlog{{
+			fields: []*datapb.FieldBinlog{
 				{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
 				{FieldID: 101},
-			}},
+			},
 			message: "persisted column group 101 has no child fields",
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			persisted := &streamingpb.L1SegmentPersistedStorage{}
-			for _, fields := range testCase.batches {
-				persisted.Binlogs = append(persisted.Binlogs, &streamingpb.L1SegmentBinLogs{FieldBinlog: fields})
-			}
+			persisted := testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{Binlogs: testCase.fields})
 			groups, err := currentSplitFromPersistedStorage(testCase.schema, persisted)
 			require.ErrorIs(t, err, merr.ErrDataIntegrity)
 			require.Contains(t, err.Error(), testCase.message)
@@ -297,7 +270,7 @@ func TestCurrentSplitForGrowingPackHandlesLegacyFieldBinlogs(t *testing.T) {
 		meta := &streamingpb.SegmentAssignmentMeta{
 			StorageVersion: version,
 			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
-				Binlogs: []*streamingpb.L1SegmentBinLogs{{FieldBinlog: []*datapb.FieldBinlog{
+				Storage: &streamingpb.L1SegmentPersistedStorage_V2{V2: &streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{
 					{FieldID: 0}, {FieldID: 1}, {FieldID: 100}, {FieldID: 101},
 				}}},
 			},
@@ -339,10 +312,10 @@ func TestFlushInsertBufferRejectsIncompatibleColumnGroupsBeforeWrite(t *testing.
 	insert := buildCrashTestInsertMessage(t, vchannel, collectionID, partitionID, segmentID, timetick, timetick)
 	pack := crashTestPack(collectionID, partitionID, segmentID, vchannel, timetick, schema, insert)
 	pack.Meta.StorageVersion = storage.StorageV2
-	pack.Meta.PersistedStorage.Binlogs = []*streamingpb.L1SegmentBinLogs{{FieldBinlog: []*datapb.FieldBinlog{
+	pack.Meta.PersistedStorage = testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{Binlogs: []*datapb.FieldBinlog{
 		{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet"},
 		{FieldID: 101, ChildFields: []int64{101, 121}, Format: "parquet"},
-	}}}
+	}})
 	writeCalls := 0
 	writer := &growingBulkPackWriter{writeFn: func(context.Context, *growingBulkWriteRequest) (*growingBulkWriteResult, error) {
 		writeCalls++
@@ -410,7 +383,7 @@ func TestFlushInsertBufferBuildsStorageV2ColumnGroups(t *testing.T) {
 				require.NotEmpty(t, columnGroup.Format)
 			}
 			return &growingBulkWriteResult{
-				statistics: &datapb.Statistics{InsertBinlogSize: 123},
+				insertBinlogs: map[int64]*datapb.FieldBinlog{0: {Binlogs: []*datapb.Binlog{{MemorySize: 123}}}},
 			}, nil
 		},
 	}
@@ -434,8 +407,9 @@ func TestFlushInsertBufferBuildsStorageV2ColumnGroups(t *testing.T) {
 		Inserts:      []message.ImmutableMessage{insert},
 	})
 	require.NoError(t, err)
-	require.NotNil(t, result.PersistedStorage.GetStatistics())
-	assert.Equal(t, int64(123), result.PersistedStorage.GetStatistics().GetInsertBinlogSize())
+	require.NotNil(t, result.PersistedStorage.GetV2())
+	req := buildSaveBinlogPathsRequest(1, &streamingpb.SegmentAssignmentMeta{PersistedStorage: result.PersistedStorage})
+	require.EqualValues(t, 123, req.GetStats().GetInsertBinlogSize())
 }
 
 func newTestLongFieldData(fieldID int64, values ...int64) *schemapb.FieldData {
@@ -535,7 +509,7 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 		writer := NewBulkPackWriter(cm, allocator.NewLocalAllocator(1, math.MaxInt64), storageConfig)
 		result, err := writer.FlushInsertBuffer(context.Background(), packFor())
 		require.NoError(t, err)
-		stats, err := packed.GetManifestStats(result.PersistedStorage.GetManifestPath(), storageConfig)
+		stats, err := packed.GetManifestStats(result.PersistedStorage.GetV3().GetManifestPath(), storageConfig)
 		require.NoError(t, err)
 		require.NotEmpty(t, stats["bm25.102"].Paths)
 	})
@@ -584,4 +558,129 @@ func TestBuildGrowingInsertDataRejectsInvalidPack(t *testing.T) {
 			require.Empty(t, stats)
 		})
 	}
+}
+
+func TestV2GrowingPackRejectsInvalidLogPath(t *testing.T) {
+	insert := buildCrashTestInsertMessage(t, "v1", 1, 2, 3, 10, 10)
+	pack := crashTestPack(1, 2, 3, "v1", 10, crashTestSchema(), insert)
+	pack.Meta.StorageVersion = storage.StorageV2
+	writer := &growingBulkPackWriter{
+		writeFn: func(context.Context, *growingBulkWriteRequest) (*growingBulkWriteResult, error) {
+			return &growingBulkWriteResult{
+				statsBinlogs: map[int64]*datapb.FieldBinlog{100: {Binlogs: []*datapb.Binlog{{LogPath: "stats/invalid"}}}},
+			}, nil
+		},
+	}
+	result, err := writer.FlushInsertBuffer(t.Context(), pack)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.False(t, retry.IsRecoverable(err))
+	require.Nil(t, result)
+}
+
+func TestV2GrowingPackReusesSplitAfterLegacyFlush(t *testing.T) {
+	schema := crashTestSchema()
+	meta := &streamingpb.SegmentAssignmentMeta{
+		CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV2,
+		PersistedStorage: testV2Storage(&streamingpb.L1SegmentPersistedStorageV2{
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 0}, {FieldID: 1}, {FieldID: 100}, {FieldID: 101}},
+		}),
+	}
+	var firstSplit []storagecommon.ColumnGroup
+	writer := &growingBulkPackWriter{}
+	for _, tick := range []uint64{10, 20} {
+		pack := crashTestPack(1, 2, 3, "v1", tick, schema, buildCrashTestInsertMessage(t, "v1", 1, 2, 3, tick, tick))
+		pack.Meta = meta
+		writer.writeFn = func(_ context.Context, req *growingBulkWriteRequest) (*growingBulkWriteResult, error) {
+			if tick == 10 {
+				firstSplit = req.currentSplit
+			} else {
+				require.Equal(t, firstSplit, req.currentSplit)
+			}
+			inserts := make(map[int64]*datapb.FieldBinlog)
+			for _, group := range req.currentSplit {
+				inserts[group.GroupID] = &datapb.FieldBinlog{
+					FieldID: group.GroupID, ChildFields: group.Fields, Format: group.Format,
+					Binlogs: []*datapb.Binlog{{LogID: int64(tick)}},
+				}
+			}
+			return &growingBulkWriteResult{insertBinlogs: inserts}, nil
+		}
+		result, err := writer.FlushInsertBuffer(t.Context(), pack)
+		require.NoError(t, err)
+		appendPersistedStorage(result.PersistedStorage, meta)
+		fields := meta.GetPersistedStorage().GetV2().GetBinlogs()
+		require.Len(t, fields, 4)
+		require.Equal(t, []int64{0, 1, 100}, fields[0].GetChildFields())
+		require.EqualValues(t, 1, fields[1].GetFieldID())
+		require.Empty(t, fields[1].GetChildFields())
+		require.EqualValues(t, 100, fields[2].GetFieldID())
+		require.Empty(t, fields[2].GetChildFields())
+		require.Equal(t, []int64{101}, fields[3].GetChildFields())
+	}
+}
+
+func TestV2GrowingPackMergesCompressedFields(t *testing.T) {
+	schema := crashTestSchema()
+	meta := &streamingpb.SegmentAssignmentMeta{CollectionId: 1, PartitionId: 2, SegmentId: 3, StorageVersion: storage.StorageV2}
+	writer := &growingBulkPackWriter{}
+	for _, tick := range []uint64{10, 20} {
+		pack := crashTestPack(1, 2, 3, "v1", tick, schema, buildCrashTestInsertMessage(t, "v1", 1, 2, 3, tick, tick))
+		pack.Meta = meta
+		field := func(kind storage.BinlogType, id int64) *datapb.FieldBinlog {
+			path, err := binlog.BuildLogPath(kind, 1, 2, 3, id, int64(tick))
+			require.NoError(t, err)
+			return &datapb.FieldBinlog{FieldID: id, Binlogs: []*datapb.Binlog{{LogPath: path, EntriesNum: 1, MemorySize: 10, TimestampFrom: tick, TimestampTo: tick}}}
+		}
+		writer.writeFn = func(_ context.Context, req *growingBulkWriteRequest) (*growingBulkWriteResult, error) {
+			insert := field(storage.InsertBinlog, 100)
+			insert.ChildFields = []int64{100, 0, 1}
+			insert.Format = "parquet"
+			inserts := map[int64]*datapb.FieldBinlog{100: insert}
+			if tick == 20 {
+				require.Equal(t, []int64{100, 0, 1}, req.currentSplit[0].Fields)
+				extra := field(storage.InsertBinlog, 7)
+				extra.ChildFields = []int64{101}
+				extra.Format = "vortex"
+				inserts[7] = extra
+			}
+			return &growingBulkWriteResult{
+				insertBinlogs: inserts,
+				statsBinlogs:  map[int64]*datapb.FieldBinlog{100: field(storage.StatsBinlog, 100)},
+				bm25Binlogs:   map[int64]*datapb.FieldBinlog{101: field(storage.BM25Binlog, 101)},
+			}, nil
+		}
+		result, err := writer.FlushInsertBuffer(t.Context(), pack)
+		require.NoError(t, err)
+		frozen := meta.PersistedStorage
+		before := proto.CloneOf(frozen)
+		appendPersistedStorage(result.PersistedStorage, meta)
+		require.True(t, proto.Equal(before, frozen))
+	}
+	req := buildSaveBinlogPathsRequest(1, meta)
+	require.Len(t, req.Field2BinlogPaths, 2)
+	require.EqualValues(t, 7, req.Field2BinlogPaths[0].FieldID)
+	group := req.Field2BinlogPaths[1]
+	require.EqualValues(t, 100, group.FieldID)
+	require.Equal(t, []int64{100, 0, 1}, group.ChildFields)
+	require.Equal(t, "parquet", group.Format)
+	for _, f := range []*datapb.FieldBinlog{group, req.Field2StatslogPaths[0], req.Field2Bm25LogPaths[0]} {
+		require.Len(t, f.Binlogs, 2)
+		require.EqualValues(t, 10, f.Binlogs[0].LogID)
+		require.EqualValues(t, 20, f.Binlogs[1].LogID)
+		require.Empty(t, f.Binlogs[0].LogPath)
+		require.Empty(t, f.Binlogs[1].LogPath)
+	}
+	require.EqualValues(t, 30, req.Stats.InsertBinlogSize)
+	require.EqualValues(t, 3, req.Stats.InsertBinlogCount)
+	require.EqualValues(t, 40, req.Stats.StatsBinlogSize)
+	require.EqualValues(t, 10, req.Stats.TimestampFrom)
+	require.EqualValues(t, 20, req.Stats.TimestampTo)
+	require.Empty(t, req.ManifestPath)
+}
+
+func TestV3AppendKeepsImmutableLayout(t *testing.T) {
+	old := &streamingpb.L1SegmentPersistedStorageV3{ManifestPath: "old", Statistics: &datapb.Statistics{InsertBinlogSize: 1}, ColumnGroups: []*streamingpb.ColumnGroupSplit{{GroupId: 5}}}
+	meta := &streamingpb.SegmentAssignmentMeta{PersistedStorage: testV3Storage(old)}
+	appendPersistedStorage(testV3Storage(&streamingpb.L1SegmentPersistedStorageV3{ColumnGroups: []*streamingpb.ColumnGroupSplit{{GroupId: 9}}}), meta)
+	require.True(t, proto.Equal(old, meta.PersistedStorage.GetV3()))
 }

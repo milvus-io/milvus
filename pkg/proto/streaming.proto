@@ -984,20 +984,38 @@ message SegmentAssignmentMeta {
     string split_target_vchannel = 13; // Rebuild the local per-target segment allocator after restart.
 }
 
+// L1SegmentPersistedStorage stores the minimal durable object-storage metadata
+// of an L1 growing segment, separated cleanly by storage layout.
 message L1SegmentPersistedStorage {
-    string manifest_path = 1;
-    repeated L1SegmentBinLogs binlogs = 2;
-    data.FieldBinlog merged_stats_binlog = 3;
-    data.Statistics statistics = 4;
-    repeated data.FieldBinlog delta_binlog = 5;
+    oneof storage {
+        // StorageV1 / StorageV2 (binlog-based layouts).
+        // FieldBinlog lists are merged by field_id and store log_id instead
+        // of log_path. Readers rebuild paths using the storage root.
+        L1SegmentPersistedStorageV2 v2 = 1;
+        // StorageV3 (manifest-based layout).
+        // Persists manifest_path, cumulative statistics, and immutable
+        // column_groups so crash recovery never reads the manifest.
+        L1SegmentPersistedStorageV3 v3 = 2;
+    }
 }
 
-message L1SegmentBinLogs {
-    repeated data.FieldBinlog field_binlog = 1;
-    repeated data.FieldBinlog stats_binlog = 2;
-    repeated data.FieldBinlog bm25_binlog = 3;
-    uint64 from_time_tick = 4;
-    uint64 to_time_tick = 5;
+message L1SegmentPersistedStorageV2 {
+    repeated data.FieldBinlog binlogs = 1;
+    repeated data.FieldBinlog statslogs = 2;
+    repeated data.FieldBinlog bm25_statslogs = 3;
+    repeated data.FieldBinlog deltalogs = 4;
+}
+
+message L1SegmentPersistedStorageV3 {
+    string manifest_path = 1;
+    data.Statistics statistics = 2;
+    repeated ColumnGroupSplit column_groups = 3;
+}
+
+message ColumnGroupSplit {
+    int64 group_id = 1;
+    repeated int64 field_ids = 2; // Ordered field IDs in this column group.
+    string format = 3;            // Physical file format (e.g. "parquet", "vortex").
 }
 
 enum SegmentAssignmentState {

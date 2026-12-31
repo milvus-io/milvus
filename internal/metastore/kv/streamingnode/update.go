@@ -52,9 +52,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 	segmentSaves := make(map[string]string, len(snapshot.SegmentAssignments))
 	for _, info := range snapshot.SegmentAssignments {
 		key := buildSegmentAssignmentKey(pChannelName, info.GetSegmentId())
-		data, err := proto.Marshal(info)
+		data, err := marshalSegmentAssignment(info)
 		if err != nil {
-			return merr.WrapErrSerializationFailed(err, "marshal segment %d at pchannel %s", info.GetSegmentId(), pChannelName)
+			return merr.Wrapf(err, "marshal segment %d at pchannel %s", info.GetSegmentId(), pChannelName)
 		}
 		segmentSaves[key] = string(data)
 	}

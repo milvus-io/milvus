@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
@@ -377,22 +378,28 @@ func (r *oracleRuntime) loadInitialGrowing(ctx context.Context, walView walview.
 }
 
 func (r *oracleRuntime) collectPersistedGrowingStats(ctx context.Context, segment walview.VisibleSegment) error {
-	if r.provider.chunkManager == nil || segment.Data.PersistedStorage == nil {
+	persisted := segment.Data.PersistedStorage
+	if r.provider.chunkManager == nil || persisted.GetStorage() == nil {
 		return nil
 	}
-	stats := newBM25StatsFromSchema(r.schema, r.fieldIDs)
-	resource := &datapb.StreamingNodeBM25Resource{
-		SegmentId:      segment.SegmentID,
-		StorageVersion: storage.StorageV2,
-		ManifestPath:   segment.Data.PersistedStorage.GetManifestPath(),
-	}
-	if resource.ManifestPath != "" {
+	resource := &datapb.StreamingNodeBM25Resource{SegmentId: segment.SegmentID}
+	if v3 := persisted.GetV3(); v3 != nil {
 		resource.StorageVersion = storage.StorageV3
+		resource.ManifestPath = v3.GetManifestPath()
+	} else {
+		resource.StorageVersion = storage.StorageV2
+		for _, field := range persisted.GetV2().GetBm25Statslogs() {
+			resource.Bm25Binlogs = append(resource.Bm25Binlogs, proto.CloneOf(field))
+		}
+		collectionID := r.collectionID
+		if collectionID == 0 {
+			collectionID = segment.Assignment.GetCollectionId()
+		}
+		if err := binlog.DecompressBinLog(storage.BM25Binlog, collectionID, segment.PartitionID, segment.SegmentID, resource.Bm25Binlogs); err != nil {
+			return err
+		}
 	}
-	for _, binlogs := range segment.Data.PersistedStorage.GetBinlogs() {
-		resource.Bm25Binlogs = append(resource.Bm25Binlogs, binlogs.GetBm25Binlog()...)
-	}
-	// StorageV3 keeps BM25 paths in the manifest rather than explicit binlogs.
+	stats := newBM25StatsFromSchema(r.schema, r.fieldIDs)
 	loaded, err := loadSealedSegmentStats(ctx, r.provider.chunkManager, resource, stats)
 	if err != nil {
 		return err

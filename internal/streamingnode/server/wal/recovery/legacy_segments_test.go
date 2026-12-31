@@ -234,7 +234,7 @@ func TestLegacyMigrationReconcilesSegmentCatalogs(t *testing.T) {
 	require.EqualValues(t, 5, recovered[1].GetStat().GetModifiedRows())
 	require.EqualValues(t, 100, recovered[1].GetCheckpointTimeTick())
 	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED, recovered[2].GetState())
-	require.Equal(t, "prefix", recovered[2].GetPersistedStorage().GetManifestPath())
+	require.Equal(t, "prefix", recovered[2].GetPersistedStorage().GetV3().GetManifestPath())
 	require.EqualValues(t, 3, recovered[2].GetSchemaVersion())
 	// Without a replayable creation, missing state cannot be silently omitted.
 	cp.TimeTick = 201

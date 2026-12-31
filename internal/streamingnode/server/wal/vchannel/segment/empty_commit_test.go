@@ -70,7 +70,7 @@ func TestEmptyFinalCommitWaitsForRetirementAndRecovers(t *testing.T) {
 	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, snapshot.State)
 	require.Equal(t, uint64(20), snapshot.CheckpointTimeTick)
 	require.Nil(t, snapshot.SealedAtDataVersion)
-	require.Empty(t, snapshot.GetPersistedStorage().GetManifestPath())
+	require.Empty(t, snapshot.GetPersistedStorage().GetV3().GetManifestPath())
 	require.Equal(t, 0, write.Times(), "empty retirement must not write data or a manifest")
 	require.False(t, view.TombstonedCleanupReady(21), "GC must wait for the tombstone snapshot")
 	view.MarkSnapshotPersisted(snapshot)
