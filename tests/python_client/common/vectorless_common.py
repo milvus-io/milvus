@@ -169,6 +169,7 @@ def _split_endpoint(url):
 class _ScopedClient:
     _user_supplied = False
     _password_supplied = False
+    _token_supplied = False
 
     @pytest.fixture(scope="class", autouse=True)
     def _track_password_option(self, request):
@@ -182,24 +183,26 @@ class _ScopedClient:
                 config.invocation_params.args,
             )
             for arg in args
-            if str(arg).partition("=")[0] in {"--user", "--password"}
+            if str(arg).partition("=")[0] in {"--user", "--password", "--token"}
         }
         with (
             patch.object(request.cls, "_user_supplied", "--user" in supplied),
             patch.object(request.cls, "_password_supplied", "--password" in supplied),
+            patch.object(request.cls, "_token_supplied", "--token" in supplied),
         ):
             yield
 
     @classmethod
     def _connection_params(cls):
-        uri, token = TestMilvusClientV2Base._connection_params()
-        token = _Sensitive(token or "")
+        uri, _ = TestMilvusClientV2Base._connection_params()
+        explicit_token = cf.param_info.param_token if cls._token_supplied else ""
+        token = _Sensitive(explicit_token or "")
         user = cf.param_info.param_user or ""
         if ((cls._user_supplied or user != ct.default_user) and user.casefold() == "root") or (
-            cf.param_info.param_token and token.partition(":")[0].casefold() == "root"
+            explicit_token and token.partition(":")[0].casefold() == "root"
         ):
             pytest.fail("A non-root Milvus identity is required", pytrace=False)
-        if not cf.param_info.param_token:
+        if not explicit_token:
             # An empty token must not opt an anonymous run into the framework's
             # default account or silently pair one override with a default.
             has_user = bool(cf.param_info.param_user) and cf.param_info.param_user != ct.default_user
@@ -209,8 +212,8 @@ class _ScopedClient:
             explicit = cls._user_supplied or cls._password_supplied
             if has_user != has_password or (explicit and not (has_user and has_password)):
                 pytest.fail("Provide a non-default --user with --password or an explicit token", pytrace=False)
-            if not has_user:
-                token = _Sensitive("")
+            if has_user:
+                token = _Sensitive(f"{user}:{cf.param_info.param_password}")
         endpoint = _split_endpoint(uri)
         if endpoint.username is not None or endpoint.query or endpoint.fragment or "\\" in uri:
             pytest.fail("Unexpected credentials or parameters in Milvus URI", pytrace=False)

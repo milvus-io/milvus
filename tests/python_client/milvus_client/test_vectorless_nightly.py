@@ -725,6 +725,7 @@ def _check_query(
     partitions=(),
     timeout=None,
     statuses=None,
+    expect_timeout=False,
 ):
     projection = list(projection)
     durations = []
@@ -733,7 +734,7 @@ def _check_query(
         client, rpc_durations=durations if timeout is not None else None, statuses=statuses, deadline=deadline
     ) as calls:
         yield durations
-        if deadline is not None:
+        if deadline is not None and not expect_timeout:
             assert time.monotonic() < deadline, (name, "Query exceeded total timeout", timeout, durations)
     assert calls, expr
     if timeout is not None:
@@ -866,7 +867,7 @@ def _check_write(ack, operation, expected_ids):
     assert all(type(pk) is int and pk == want for pk, want in zip(ids, expected_ids, strict=True)), ack
 
 
-def _send_schema_ddl(calls, send, request, *args, database, deadline, changes=None, **kwargs):
+def _send_schema_ddl(calls, send, request, *args, database, deadline, submit=None, **kwargs):
     # Only an unsupported Alter can justify a second send through the legacy Add RPC.
     if calls and not (len(calls) == 1 and calls[0][1] and hasattr(request, "schema")):
         pytest.fail(f"Unexpected schema replay for {request.collection_name}")
@@ -878,14 +879,11 @@ def _send_schema_ddl(calls, send, request, *args, database, deadline, changes=No
         kwargs["timeout"] = min(left, kwargs.get("timeout") or left)
     fallback = False
     try:
-        start = time.monotonic_ns()
-        response = send(request, *args, **kwargs)
-        end = time.monotonic_ns()
+        dispatch = send if submit is None else submit
+        response = dispatch(request, *args, **kwargs)
         if deadline is not None:
             assert time.monotonic() < deadline, (request.collection_name, "Late schema DDL response")
         status = getattr(response, "alter_status", response)
-        if changes is not None and not status.code and not status.error_code:
-            changes.append((start, end))
         if hasattr(response, "alter_status"):
             fallback = (
                 status.code == 1100 or status.error_code == common_pb2.IllegalArgument
@@ -1450,6 +1448,38 @@ class _RpcPair:
                 for other, peer in self.calls.items()
             )
         return call.result()
+
+
+class _OutstandingRpcPairs:
+    """Record overlapping submitted RPCs, independently of SDK-side waiting."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.pending = {}
+        self.pairs = set()
+
+    @contextmanager
+    def observe(self, kind, key, dispatch, *args, **kwargs):
+        slot = (kind, key)
+        with self.lock:
+            prior = self.pending.copy()
+        call = dispatch(*args, **kwargs)
+        with self.lock:
+            for peer, other in self.pending.items():
+                if peer[0] == kind or other.done():
+                    continue
+                # A fast call can complete during dispatch while its peer stays pending.
+                if prior.get(peer) is other or (not call.done() and not other.done()):
+                    self.pairs.add(frozenset((slot, peer)))
+            self.pending[slot] = call
+        try:
+            yield call
+        finally:
+            with self.lock:
+                del self.pending[slot]
+
+    def overlapped(self, first, second):
+        return frozenset((first, second)) in self.pairs
 
 
 def _check_insert_during_query(client, name, before, row):
@@ -3009,7 +3039,7 @@ class TestVectorlessSchemaConversion(VectorlessTestBase):
         assert _read_metadata(client.get_load_state, name)["state"] == LoadState.Loaded
         _check_ledger_rows(read_rows(client, name, ["id", "emb"]), [{"id": 1, "emb": None}])
         batch = [dict(row, emb=[float(row["id"] - 1), 0.0]) for row in new]
-        _check_write(client.insert(name, batch, retry_times=0), "insert", range(2, 2 + INDEX_ROWS))
+        _check_write(client.insert(name, deepcopy(batch), retry_times=0), "insert", range(2, 2 + INDEX_ROWS))
         _flush_once(client, name)
         with _rejected_search(client, client._get_connection(), name, "vector", "emb", topk="2", unindexed=True):
             client.search(name, data=[[1.0, 0.0]], anns_field="emb", limit=2)
@@ -3033,6 +3063,9 @@ class TestVectorlessSchemaConversion(VectorlessTestBase):
         with _rejected_search(client, client._get_connection(), name, "vector", "emb", unindexed=True):
             client.search(name, data=[[1.0, 0.0]], anns_field="emb", limit=1)
 
+        # Top-k cannot detect corruption in the rest of the batch.
+        vector_rows = [dict(old, emb=None), *batch]
+        _check_strong_rows(client, name, vector_rows)
         # Step 3: Check the missing-index load error, then build the index and search.
         before_load = _read_metadata(client.describe_collection, name)
         _wait_for_ready(client.release_collection, name, timeout=120)
@@ -3046,6 +3079,7 @@ class TestVectorlessSchemaConversion(VectorlessTestBase):
         _create_index_once(client, name, indexes)
         _check_index_definition(client, name, "emb", "FLAT", "L2")
         _load_once(client, name)
+        _check_strong_rows(client, name, vector_rows)
         hits = client.search(name, data=[[2.25, 0.0]], anns_field="emb", limit=3)
         assert len(hits) == 1, hits
         assert all(type(hit["id"]) is int and type(hit["distance"]) is float for hit in hits[0]), hits
@@ -3515,18 +3549,19 @@ class TestVectorlessCompaction(VectorlessTestBase):
     @staticmethod
     def _serving_ids(observed, identity, segments):
         sealed = [s for s in observed if s.state_name == "Sealed"]
-        rows = {s.segment_id: s.num_rows for s in segments if s.state_name == "Flushed"}
+        physical = {s.segment_id: s for s in segments if s.state_name == "Flushed"}
         for segment in sealed:
             assert (segment.collection_id, segment.partition_id) == identity, (segment, identity)
-            if segment.segment_id in rows:
-                assert segment.num_rows == rows[segment.segment_id], segment
+            if segment.segment_id in physical:
+                source = physical[segment.segment_id]
+                assert (segment.num_rows, segment.is_sorted) == (source.num_rows, source.is_sorted), segment
         return {s.segment_id for s in sealed}
 
     @staticmethod
-    def _wait_mix_view(client, name, identity, expected, rows):
+    def _wait_mix_view(client, name, identity, expected, rows, *, timeout=120):
         expected_ids = expected.keys()
-        # Automatic Mix is disabled, but a one-to-one Sort can still complete during reload.
-        deadline = time.monotonic() + 120
+        # Sort may replace an output before the first serving snapshot or during reload.
+        deadline = time.monotonic() + timeout
         reader = _bounded_reader(client, name, deadline, "get_query_segment_info", "query")
         while True:
             active = _handoff_segments(client, name, deadline)
@@ -3541,6 +3576,9 @@ class TestVectorlessCompaction(VectorlessTestBase):
                     assert (seg.insert_channel, seg.num_rows) == (original.insert_channel, original.num_rows), seg
                     if seg.segment_id == sid:
                         assert sorted(seg.compaction_from) == sorted(original.compaction_from), seg
+                        assert seg.is_sorted == original.is_sorted, seg
+                    else:
+                        assert not original.is_sorted, original
                 changed = persisted - expected_ids
                 if changed:
                     plans = (
@@ -3579,7 +3617,10 @@ class TestVectorlessCompaction(VectorlessTestBase):
             target = persisted[sid]
             original = target.segment_id == sid and sorted(target.compaction_from) == sorted(plan.sources)
             if manual and original:
-                client, name = manual
+                client, name, inputs = manual
+                # mergeSplit cannot mark an unsorted input sorted without a separate Sort.
+                if any(not seg.is_sorted and seg.segment_id in plan.sources for seg in inputs):
+                    assert not target.is_sorted, target
                 if history is None:
                     history = (
                         _bounded_reader(client, name, end, "get_compaction_tasks").list_compaction_tasks(name).plans
@@ -3593,7 +3634,7 @@ class TestVectorlessCompaction(VectorlessTestBase):
                     sid = target.segment_id
                 else:
                     assert parent not in persisted and (serving is None or parent not in serving), (plan, target)
-                client, name = manual
+                client, name, _ = manual
                 while True:
                     if history is None:
                         remaining = end - time.monotonic()
@@ -3621,6 +3662,12 @@ class TestVectorlessCompaction(VectorlessTestBase):
                 assert (direct.collection_id, direct.partition_id) == identity and direct.channel == plan.channel, (
                     direct
                 )
+            if manual:
+                owners = dict.fromkeys(plan.sources, plan.plan_id)
+                for other in history:
+                    if other.state.name in {"Completed", "Cleaned"} and not other.failure_reason and other.targets:
+                        for source in set(other.sources) - set(other.targets):
+                            assert owners.setdefault(source, other.plan_id) == other.plan_id, other
             if direct.compaction_type.name == "SortCompaction":
                 assert target.is_sorted, target
             assert (target.collection_id, target.partition_id) == identity, (plan, target, identity)
@@ -3655,6 +3702,7 @@ class TestVectorlessCompaction(VectorlessTestBase):
     def _completed_rewrites(plans, identity, channel, kind):
         assert len({p.plan_id for p in plans}) == len(plans), plans
         rewrites = {}
+        retired = set()
         for plan in plans:
             if plan.compaction_type.name != kind or plan.state.name not in {"Completed", "Cleaned"}:
                 continue
@@ -3668,6 +3716,8 @@ class TestVectorlessCompaction(VectorlessTestBase):
                 # In-place bumps keep the same segment and add no lineage edge.
                 continue
             assert plan.sources[0] != plan.target and plan.target not in rewrites, plan
+            assert plan.sources[0] not in retired, plan
+            retired.add(plan.sources[0])
             rewrites[plan.target] = plan
         return rewrites
 
@@ -3702,49 +3752,75 @@ class TestVectorlessCompaction(VectorlessTestBase):
         visible = {item.plan_id for item in plans}
         return [*plans, *(item for pid, (_, _, item) in terminal.items() if pid not in visible)]
 
-    def _sorted_inputs(self, client, name, inputs, segments, deadline, *, allow_deletes=False, allow_bump=True):
-        # Sort can finish while automatic Mix is disabled. Bind each new ID to exactly one selected input.
-        current = {s.segment_id: s for s in segments if s.level_name == "L1"}
-        assert len(current) == len(inputs), (inputs, current)
+    def _sorted_inputs(self, client, name, inputs, segments, deadline):
+        # A schema rewrite and a Sort may both finish between two observations.
         [(cid, partition, channel)] = {(s.collection_id, s.partition_id, s.insert_channel) for s in inputs.values()}
         assert cid > 0 and partition > 0 and channel
-        assert all(
-            (s.collection_id, s.partition_id, s.insert_channel) == (cid, partition, channel)
-            and s.state_name == "Flushed"
-            for s in current.values()
-        ), current
-        changed = current.keys() - inputs.keys()
-        if changed:
-            reader = _bounded_reader(client, name, deadline, "get_compaction_tasks")
-            identities, terminal = {}, {}
-            while True:
+        identities, terminal = {}, {}
+        reader = _bounded_reader(client, name, deadline, "get_compaction_tasks")
+        while True:
+            current = {s.segment_id: s for s in segments if s.level_name == "L1"}
+            assert len(current) == len(inputs), (inputs, current)
+            assert all(
+                (s.collection_id, s.partition_id, s.insert_channel) == (cid, partition, channel)
+                and s.state_name == "Flushed"
+                for s in current.values()
+            ), current
+            changed = current.keys() - inputs.keys()
+            origins = {sid: sid for sid in inputs}
+            ordering = {sid: seg.is_sorted for sid, seg in inputs.items()}
+            if changed or terminal:
                 plans = self._observe_auto_plans(reader.list_compaction_tasks(name).plans, identities, terminal)
-                assert time.monotonic() < deadline, (name, changed)
-                for plan in plans:
-                    if plan.compaction_type.name == "MixCompaction":
-                        assert not (inputs.keys() | current.keys()).intersection(plan.sources), plan
                 sorts = self._completed_rewrites(plans, (cid, partition), channel, "SortCompaction")
                 bumps = self._completed_rewrites(plans, (cid, partition), channel, "BumpSchemaVersionCompaction")
                 assert sorts.keys().isdisjoint(bumps), plans
-                if not allow_bump:
-                    assert changed.isdisjoint(bumps), bumps
                 rewrites = sorts | bumps
-                if changed <= rewrites.keys():
-                    break
-                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
-            assert {rewrites[sid].sources[0] for sid in changed} == inputs.keys() - current.keys(), rewrites
-            for sid in changed:
-                self._check_merge_targets(rewrites[sid], current, (cid, partition))
-        for sid, seg in current.items():
-            if sid in inputs:
-                assert seg.num_rows == inputs[sid].num_rows, seg
-            else:
-                [parent] = seg.compaction_from
-                if allow_deletes:
-                    assert seg.num_rows <= inputs[parent].num_rows, seg
-                else:
-                    assert seg.num_rows == inputs[parent].num_rows, seg
-        return current
+                retired = [plan.sources[0] for plan in rewrites.values()]
+                assert len(retired) == len(set(retired)), rewrites
+                for plan in plans:
+                    if plan.compaction_type.name == "MixCompaction":
+                        assert not (inputs.keys() | current.keys()).intersection(plan.sources), plan
+                for sid in changed:
+                    chain = []
+                    parent = sid
+                    while parent not in inputs and parent in rewrites:
+                        assert parent not in chain, rewrites
+                        chain.append(parent)
+                        parent = rewrites[parent].sources[0]
+                    if parent not in inputs:
+                        break
+                    sorted_input = inputs[parent].is_sorted
+                    for target in reversed(chain):
+                        if target in sorts:
+                            assert not sorted_input, sorts[target]
+                            sorted_input = True
+                    origins[sid] = parent
+                    ordering[sid] = sorted_input
+                    self._check_merge_targets(rewrites[sid], current, (cid, partition))
+                if not current.keys().isdisjoint(retired) or not changed <= origins.keys():
+                    time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+                    assert time.monotonic() < deadline, (name, changed)
+                    if not current.keys().isdisjoint(retired):
+                        segments = _stable_flushed_segments(
+                            client,
+                            name,
+                            sum(s.num_rows for s in inputs.values()),
+                            minimum=len(inputs),
+                            mix_input=True,
+                            pk_window=0,
+                            timeout=deadline - time.monotonic(),
+                            l1_only=True,
+                        )
+                    continue
+            assert time.monotonic() < deadline, (name, changed)
+            assert {origins[sid] for sid in current} == inputs.keys(), (inputs, current)
+            for sid, seg in current.items():
+                original = inputs[origins[sid]]
+                assert seg.is_sorted == ordering[sid], seg
+                if sid in inputs:
+                    assert sorted(seg.compaction_from) == sorted(original.compaction_from), seg
+                assert seg.num_rows == original.num_rows, seg
+            return current
 
     @staticmethod
     def _check_manual_plans(plans, job, identity, inputs, *, l0=False):
@@ -3794,7 +3870,7 @@ class TestVectorlessCompaction(VectorlessTestBase):
                 timeout=deadline - time.monotonic(),
                 l1_only=True,
             )
-            sources = self._sorted_inputs(client, name, sources, current, deadline, allow_bump=False)
+            sources = self._sorted_inputs(client, name, sources, current, deadline)
 
     @pytest.mark.parametrize(
         "indexed,scenario",
@@ -3933,7 +4009,7 @@ class TestVectorlessCompaction(VectorlessTestBase):
                     break
             time.sleep(min(0.5, max(0, deadline - time.monotonic())))
         for plan in plans:
-            self._check_merge_targets(plan, final, identity, serving=serving, manual=(client, name))
+            self._check_merge_targets(plan, final, identity, serving=serving, manual=(client, name, before))
         assert all(type(final[sid].num_rows) is int for sid in targets), final
         assert sum(final[target].num_rows for target in targets) == sum(
             segment.num_rows for segment in before if segment.segment_id in sources
@@ -5070,6 +5146,8 @@ class TestVectorlessScalarTypes(VectorlessTestBase):
             ), repr(ts)
             assert datetime.fromisoformat(ts.replace("Z", "+00:00")) == datetime.fromisoformat(values["ts"])
         assert actual[1] == {"id": 2, **dict.fromkeys(selected)}
+        if vector:
+            _check_strong_rows(client, name, [{"id": pk, "emb": [1.0, 0.0]} for pk in (1, 2)])
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("role", ["primary", "partition", "clustering"])
@@ -5661,23 +5739,21 @@ class TestVectorlessExternal(_ScopedClient, TestMilvusClientV2Base):
             mapping = {}
             expected = [{"id": i, "score": 100 + i, "tag": f"r{i}", "body": f"external row {i}"} for i in ids]
             _check_total(client, name, len(expected))
+            if vector:
+                for row in expected:
+                    row["emb"] = [float(row["id"]), 1.0]
+            fields = [*expected[0], "__virtual_pk__"]
             for expr, truth in [("id >= 1", expected), ("score == 102", expected[1:2])]:
-                rows = client.query(
-                    name,
-                    filter=expr,
-                    output_fields=["id", "score", "tag", "body", "__virtual_pk__"],
-                    consistency_level="Strong",
-                )
+                rows = read_rows(client, name, fields.copy(), expr, strict_float32=vector)
                 record_property("refresh_query", repr((name, ids, expr, rows)))
                 assert len({row["__virtual_pk__"] for row in rows}) == len(truth)
                 for row in rows:
-                    assert set(row) == {"id", "score", "tag", "body", "__virtual_pk__"}, row
+                    assert set(row) == set(fields), row
                     pk = row["__virtual_pk__"]
                     assert type(pk) is int and type(row["id"]) is int and type(row["score"]) is int, row
                     assert mapping.setdefault(row["id"], pk) == pk
                 record_property(f"virtual_pk_{len(ids)}", repr(mapping))
-                projected = [{k: row[k] for k in ("id", "score", "tag", "body")} for row in rows]
-                assert sorted(projected, key=lambda r: r["id"]) == truth
+                assert [{k: row[k] for k in expected[0]} for row in rows] == truth
             if vector:
                 hits = client.search(
                     name,
@@ -5790,10 +5866,13 @@ class TestVectorlessExternal(_ScopedClient, TestMilvusClientV2Base):
             raise AssertionError((job, progress.state))
         self._load_external(client, name, vector)
         expected = [1, 2] if layout == "flat" else [1]
-        rows = client.query(name, filter="id >= 0", output_fields=["id"], consistency_level="Strong")
+        fields = ["id", "emb"] if vector else ["id"]
+        rows = read_rows(client, name, fields, strict_float32=vector)
         record_property("directory_rows", repr(rows))
         assert all(type(row["id"]) is int for row in rows), rows
-        assert sorted(row["id"] for row in rows) == expected
+        assert [row["id"] for row in rows] == expected
+        if vector:
+            assert [row["emb"] for row in rows] == [[float(pk), 1.0] for pk in expected], rows
 
 
 def _wait_for_index_ready(client, name, index, timeout):
@@ -6751,6 +6830,21 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
             _load_once(client, name)
             _check_index_definition(client, name, "emb", index, metric)
             _check_total(client, name, size + 2)
+            # IP on coordinate 3 cannot detect extra coordinates or corruption outside the top two.
+            for start in range(1, size + 3, 4096):
+                end = min(start + 4096, size + 3)
+                rows = read_rows(client, name, ["id", "score", "emb"], f"id >= {start} and id < {end}")
+                for pk, current in zip(range(start, end), rows, strict=True):
+                    if pk == 1:
+                        wanted = {"id": 1, "score": 42, "emb": None}
+                    elif pk == 2:
+                        wanted = row
+                    else:
+                        wanted = {"id": pk, "score": pk + 100, "emb": {3: 2.0 if pk == 3 else 0.25}}
+                    assert current == wanted, current
+                    assert type(current["id"]) is int and type(current["score"]) is int, current
+                    if current["emb"] is not None:
+                        assert all(type(k) is int and type(v) is float for k, v in current["emb"].items()), current
             [ranked] = client.search(
                 name,
                 data=[{3: 1.0}],
@@ -6783,7 +6877,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         self._create_field_collection(client, name, schema, consistency_level="Strong")
         rows = [{"id": i, "score": 100 + i, "tag": "stable"} for i in range(10)]
         data = [dict(row, emb=[20.0 + row["id"], 0.0]) for row in rows]
-        _check_write(client.insert(name, data, retry_times=0), "insert", range(len(rows)))
+        _check_write(client.insert(name, deepcopy(data), retry_times=0), "insert", range(len(rows)))
         _flush_once(client, name)
         before = _read_metadata(client.describe_collection, name)
         # Field selection is checked before index availability, and the primary key takes precedence.
@@ -6805,6 +6899,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
         _check_total(client, name, len(rows))
         with _check_query(client, name, "id >= 0", ["id", "score", "tag"]):
             _check_ledger_rows(read_rows(client, name, ["id", "score", "tag"]), rows)
+        _check_strong_rows(client, name, data)
         probe = [[27.25, 0.0]]
         database = client._generate_call_context().get_db_name() or "default"
         with (
@@ -7018,6 +7113,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                 assert params.get("search_iter_id") == token and params.get("search_iter_cursor") == cursor, params
                 assert params.get("search_iter_last_bound") in ("0.0", "-0.0"), params
             assert rpc.consistency_level == common_pb2.Strong
+        _check_strong_rows(client, name, [{"id": 7, "emb": [1.0, 0.0]}])
         # Inspect every page before classifying the known failure. Mixed flags are a different regression.
         if all(rpc.use_default_consistency for rpc in calls):
             raise _IteratorUsesDefaultConsistency("All SearchIterator requests used the collection default")
@@ -7178,7 +7274,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                 )
             _check_ledger_rows(sorted(actual, key=lambda row: row["id"]), expected, stage)
 
-        def measure(send, windows, *, asynchronous=False):
+        def measure(send, windows, kind, *, asynchronous=False):
             def timed(request, *args, **kwargs):
                 if request.collection_name != name:
                     return send(request, *args, **kwargs)
@@ -7187,28 +7283,33 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                 if not windows:
                     gate.wait(timeout=min(10, remaining()))
                 kwargs["timeout"] = remaining()
-                start = time.monotonic_ns()
-                # Record dispatch before sending. A transport failure can follow a committed DDL.
-                windows.append((start, None))
-                if windows is reads:
-                    response = _send_concurrent_query(send, request, *args, **kwargs)
-                else:
-                    response = send(request, *args, **kwargs)
-                # A completed RPC can carry an error even after the stage deadline.
-                result = response.result(timeout=max(0, deadline - time.monotonic())) if asynchronous else response
+                key = len(windows)
+                # Record the attempt before submission. A transport failure can follow a committed DDL.
+                windows.append(False)
+                dispatch = send if asynchronous else send.future
+                with rpc_pairs.observe(kind, key, dispatch, request, *args, **kwargs) as call:
+                    if windows is reads:
+
+                        def response(*_args, **_kwargs):
+                            return call.result()
+
+                        result = _send_concurrent_query(response, request, *args, **kwargs)
+                    else:
+                        result = call.result()
                 status = getattr(result, "status", result)
-                if not getattr(status, "code", 0) and not getattr(status, "error_code", 0):
-                    windows[-1] = (start, time.monotonic_ns())
-                return response
+                windows[key] = not getattr(status, "code", 0) and not getattr(status, "error_code", 0)
+                return call if asynchronous else result
 
             return timed
 
         def bind(stub):
-            patches.setattr(stub, "Query", measure(stub.Query, reads))
+            patches.setattr(stub, "Query", measure(stub.Query, reads, "read"))
             if indexed:
-                patches.setattr(stub.CreateIndex, "future", measure(stub.CreateIndex.future, ddl, asynchronous=True))
+                patches.setattr(
+                    stub.CreateIndex, "future", measure(stub.CreateIndex.future, ddl, "ddl", asynchronous=True)
+                )
             else:
-                patches.setattr(stub, "DropIndex", measure(stub.DropIndex, ddl))
+                patches.setattr(stub, "DropIndex", measure(stub.DropIndex, ddl, "ddl"))
 
         def stage_reader():
             return _bounded_reader(
@@ -7234,6 +7335,7 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                 indexed = stage != "drop"
                 reads, ddl = [], []
                 gate = Barrier(2)
+                rpc_pairs = _OutstandingRpcPairs()
                 with pytest.MonkeyPatch.context() as patches:
                     _watch_stubs(client._get_connection(), patches, bind)
                     if indexed:
@@ -7255,11 +7357,9 @@ class TestVectorlessFieldContracts(VectorlessTestBase):
                     # The worker is joined. Surface its failure before checking the stage deadline.
                     job.result()
                     remaining()
-                record_property("bitmap_intervals", repr((stage, ddl, reads)))
-                assert len(ddl) == 1, (stage, ddl)
-                start, end = ddl[0]
-                assert end is not None, (stage, ddl)
-                assert any(b is not None and a < end and start < b for a, b in reads), (
+                record_property("bitmap_rpc_overlap", repr((stage, ddl, reads, rpc_pairs.pairs)))
+                assert ddl == [True], (stage, ddl)
+                assert any(ok and rpc_pairs.overlapped(("read", i), ("ddl", 0)) for i, ok in enumerate(reads)), (
                     stage,
                     "missed RPC overlap",
                     ddl,
@@ -7847,6 +7947,15 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
         vectors_by_version = {initial["update_timestamp"]: {"emb_0"}}
         last_version = None
 
+        rpc_pairs = _OutstandingRpcPairs()
+
+        def submit(kind, key, send, request, *args, **kwargs):
+            with rpc_pairs.observe(kind, key, send.future, request, *args, **kwargs) as call:
+                return call.result()
+
+        def overlapped(write, ddl):
+            return rpc_pairs.overlapped(("write", write), ("ddl", ddl))
+
         def bind(stub):
             send = stub.Upsert
 
@@ -7868,16 +7977,15 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
                 if attempts and attempts != [109]:
                     pytest.fail(f"Unexpected Upsert replay for {trace}: {attempts}")
                 attempts.append(None)
-                start = time.monotonic_ns()
-                response = send(request, *args, **kwargs)
-                end = time.monotonic_ns()
+                attempt = (trace, len(attempts))
+                response = submit("write", attempt, send, request, *args, **kwargs)
                 attempts[-1] = response.status.code or response.status.error_code
                 _check_single_mutation_response(response, trace)
                 if response.status.code == 1100:
                     field = self._churn_missing_vector(response.status.reason, vectors)
                     assert field is not None, response
-                    rejected.append((trace, field, start, end))
-                writes.append((start, end, trace, attempts[-1]))
+                    rejected.append((trace, field, attempt))
+                writes.append((attempt, trace, attempts[-1]))
                 return response
 
             def timed_ddl(method, rpc):
@@ -7887,7 +7995,11 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
                     else:
                         assert method == "AlterCollectionSchema" and request.collection_name == name
                         assert request.action.drop_request.field_name == ddl_attempt.field, request
-                    window = []
+                    key = (method, ddl_attempt.add, ddl_attempt.field)
+
+                    def dispatch(request, *args, **kwargs):
+                        return submit("ddl", key, rpc, request, *args, **kwargs)
+
                     result = _send_schema_ddl(
                         ddl_attempt.calls,
                         rpc,
@@ -7895,12 +8007,14 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
                         *args,
                         database=database,
                         deadline=ddl_attempt.deadline,
-                        changes=window,
+                        submit=dispatch,
                         **kwargs,
                     )
-                    changes.extend(window)
-                    if window and not ddl_attempt.add:
-                        drops[ddl_attempt.field] = window[0]
+                    status = getattr(result, "alter_status", result)
+                    if not status.code and not status.error_code:
+                        changes.append(key)
+                        if not ddl_attempt.add:
+                            drops[ddl_attempt.field] = key
                     return result
 
                 return call
@@ -8005,10 +8119,10 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
                 stop.set()
             [(successful, conflicts)] = _worker_results([writer], timeout=30)
         record_property("upsert_rpc_counts", repr({"success": successful, "conflicts": conflicts, "rpcs": len(writes)}))
-        assert len({request_id for _, _, request_id, _ in writes}) == successful + conflicts
+        assert len({request_id for _, request_id, _ in writes}) == successful + conflicts
         assert len(changes) == 2 * rounds, changes
-        assert successful == sum(code == 0 for _, _, _, code in writes), (successful, conflicts)
-        assert any(w0 < d1 and d0 < w1 for w0, w1, _, code in writes if code == 0 for d0, d1 in changes), (
+        assert successful == sum(code == 0 for _, _, code in writes), (successful, conflicts)
+        assert any(overlapped(write, ddl) for write, _, code in writes if code == 0 for ddl in changes), (
             "Unexercised: no acknowledged Upsert RPC overlapped a successful DDL RPC"
         )
         final = client.describe_collection(name)
@@ -8036,9 +8150,8 @@ class TestVectorlessDiagnostics(VectorlessTestBase):
         _check_total(client, name, 10001)
 
         # The race is optional. Only classify the exact failure after all readback and recovery checks.
-        for _, field, start, end in rejected:
-            drop_start, drop_end = drops[field]
-            assert start < drop_end and drop_start < end, (field, start, end, drop_start, drop_end)
+        for _, field, write in rejected:
+            assert overlapped(write, drops[field]), (field, write)
         if rejected:
             pytest.xfail("Milvus #56391: Upsert rejected a nullable vector during its concurrent drop")
 

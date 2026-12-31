@@ -29,6 +29,16 @@ from utils.utils import gen_collection_name
 _MISSING_FLAT_TRACE = "Missing fresh FLAT Mix trigger in VECTORLESS_COORD_TRACE_FILE"
 
 
+class _MixScopeTimeout(AssertionError):
+    """Only expose local phase labels and numeric segment IDs to the failure report."""
+
+    def __init__(self, phase, expected, physical, serving):
+        def ids(values):
+            return sorted(v for v in values if type(v) is int)[:16]
+
+        super().__init__(f"{phase} expected={ids(expected)} physical={ids(physical)} serving={ids(serving)}")
+
+
 def _failure_location(exc):
     frame = exc.__traceback__
     while (
@@ -38,7 +48,9 @@ def _failure_location(exc):
     ):
         frame = frame.tb_next
     error = type(exc).__name__
-    if isinstance(exc, _RestHTTPStatusError):
+    if isinstance(exc, _MixScopeTimeout):
+        error += f" {exc}"
+    elif isinstance(exc, _RestHTTPStatusError):
         error += f" HTTP {exc.status_code}"
     elif isinstance(exc, AssertionError) and exc.args:
         detail = exc.args[0]
@@ -172,6 +184,23 @@ def _row_values(row):
     return pk, score
 
 
+def _check_vector_rows(reply, expected):
+    """Match the stored values independently of search scores and result order."""
+    _require_success(reply)
+    assert len(reply["data"]) == len(expected)
+    seen = set()
+    for row in reply["data"]:
+        assert set(row) == {"id", "score", "emb"}, row
+        pk, score = _row_values(row)
+        assert pk in expected and pk not in seen, row
+        seen.add(pk)
+        assert (score, row["emb"]) == expected[pk], row
+        vector = row["emb"]
+        if isinstance(vector, (list, dict)):
+            values = vector.values() if isinstance(vector, dict) else vector
+            assert all(type(value) in (int, float) for value in values), row
+
+
 def _score_hits(reply, topks):
     """Check every query group and the exact projection requested by score searches."""
     _require_success(reply)
@@ -206,6 +235,7 @@ class _DeadlineAdapter(requests.adapters.HTTPAdapter):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.sent = False
         self.finished = threading.Event()
         self.worker = None
 
@@ -314,6 +344,7 @@ except socket.gaierror as exc:
                 raise errors.NewConnectionError(self, "Connection failed") from error
 
             def request(self, *args, **kwargs):
+                assert not adapter.sent, "Repeated REST dispatch within one attempt"
                 # DNS and TLS setup can exhaust the budget before the first application byte.
                 if self.sock is None:
                     self.connect()
@@ -333,6 +364,7 @@ except socket.gaierror as exc:
                 # Register immediately before sending, including a send that loses its reply.
                 if adapter.before_send is not None:
                     adapter.before_send()
+                adapter.sent = True
                 super().request(*args, **kwargs)
                 if adapter.overlap is not None:
                     # Exclude time blocked before the request body was sent.
@@ -353,10 +385,19 @@ except socket.gaierror as exc:
                 worker = threading.Thread(target=interrupt, name="rest-response-deadline")
                 worker.start()
                 adapter.worker = worker
-                response = super().getresponse()
                 if adapter.overlap is not None:
-                    adapter.overlap[1].append(time.monotonic())
-                return response
+                    # The final status is enough to end the RPC window. Slow headers must not extend it.
+                    interval = adapter.overlap[1]
+
+                    class TimedResponse(self.response_class):
+                        def _read_status(self):
+                            version, status, reason = super()._read_status()
+                            if status >= 200:
+                                interval.append(time.monotonic())
+                            return version, status, reason
+
+                    self.response_class = TimedResponse
+                return super().getresponse()
 
         pool.ConnectionCls = Connection
         return pool
@@ -463,13 +504,27 @@ def _read_client(client, *, deadline=None):
     )
     retry_read = retry(retry=transient, stop=stop_after_attempt(3))
 
-    def post(*args, **kwargs):
+    def post(url, *args, **kwargs):
+        # Reads and mutations both use POST. Only observation routes may be replayed.
+        route = urlsplit(url).path.rpartition("/v2/vectordb/")[2]
+        assert route in {
+            "collections/describe",
+            "collections/get_compaction_state",
+            "collections/get_load_state",
+            "entities/advanced_search",
+            "entities/get",
+            "entities/hybrid_search",
+            "entities/query",
+            "entities/search",
+            "indexes/describe",
+            "indexes/list",
+        }, "Unexpected route on retrying REST client"
         # A reader may serve many polls. Only attempts of the same POST share this deadline.
         end = time.monotonic() + _REST_REQUEST_TIMEOUT
         if deadline is not None:
             end = min(end, deadline)
         send = _single_send(reader, deadline=end).post
-        return retry_read(send)(*args, **kwargs)
+        return retry_read(send)(url, *args, **kwargs)
 
     reader.post = post
     return reader
@@ -551,24 +606,123 @@ def _mix_segments(client, name, deadline):
             time.sleep(0.1)
 
 
+def _observe_mix_plans(plans, identities, terminal):
+    # Inputs are fixed at submission. Outputs become stable only on success.
+    assert len({item.plan_id for item in plans}) == len(plans), plans
+    for item in plans:
+        signature = (
+            item.collection_id,
+            item.partition_id,
+            item.channel,
+            item.trigger_id,
+            item.compaction_type.name,
+            tuple(sorted(item.sources)),
+        )
+        assert identities.setdefault(item.plan_id, signature) == signature, item
+        if item.plan_id not in terminal and (item.state.name not in {"Completed", "Cleaned"} or item.failure_reason):
+            continue
+        signature = (
+            item.target,
+            tuple(sorted(item.targets)),
+        )
+        if item.plan_id in terminal:
+            prior, state, _ = terminal[item.plan_id]
+            assert prior == signature and not item.failure_reason, item
+            assert item.state.name in {state, "Cleaned"}, item
+        terminal[item.plan_id] = (signature, item.state.name, item)
+    # A successful plan can expire before the replacement is served.
+    visible = {item.plan_id for item in plans}
+    return [*plans, *(item for pid, (_, _, item) in terminal.items() if pid not in visible)]
+
+
+def _mix_snapshot(segments):
+    return {
+        s.segment_id: (s.partition_id, s.insert_channel, s.num_rows, tuple(sorted(s.compaction_from)), s.is_sorted)
+        for s in segments
+    }
+
+
+def _manual_rewrites(plans, cid, expected, targets):
+    # REST cannot pin segment IDs. Follow only proven one-to-one replacements of the sampled inputs.
+    assert len({p.plan_id for p in plans}) == len(plans), plans
+    rewrites = {}
+    for plan in plans:
+        kind = plan.compaction_type.name
+        if (
+            plan.collection_id != cid
+            or kind not in {"SortCompaction", "BumpSchemaVersionCompaction"}
+            or plan.state.name not in {"Completed", "Cleaned"}
+            or plan.failure_reason
+        ):
+            continue
+        assert len(plan.sources) == 1 and plan.sources[0] > 0, plan
+        source = plan.sources[0]
+        if source == plan.target and kind == "BumpSchemaVersionCompaction":
+            continue
+        assert source not in rewrites and plan.target != source, plan
+        rewrites[source] = plan
+    resolved = {}
+    seen = set()
+    for sid, info in expected.items():
+        while sid in rewrites:
+            plan = rewrites[sid]
+            assert sid not in seen and plan.trigger_id > 0 and plan.plan_id > 0, plan
+            seen.add(sid)
+            assert plan.target > 0 and list(plan.targets) == [plan.target], plan
+            assert info[:2] == (plan.partition_id, plan.channel), plan
+            sorting = plan.compaction_type.name == "SortCompaction"
+            assert not (sorting and info[4]), plan
+            info = (*info[:3], (sid,), sorting or info[4])
+            sid = plan.target
+        assert sid not in resolved, sid
+        resolved[sid] = info
+    return resolved if resolved.keys() == targets else None
+
+
 def _manual_outputs(
     observer, name, deadline, expected, segments, producers=None, *, allow_new=False, allow_deletes=False
 ):
     # Check the actual serving generation. Sort may publish with Mix or replace its output afterwards.
     current = {s.segment_id for s in segments}
     if allow_new:
-        # A later batch may add segments while Sort replaces an earlier Mix output.
-        segments = [
-            s for s in segments if s.segment_id in expected or not expected.keys().isdisjoint(s.compaction_from)
-        ]
+        # Both callers flush exactly one new row after the previous Mix.
+        extra = [s for s in segments if s.segment_id not in expected and expected.keys().isdisjoint(s.compaction_from)]
+        if len(extra) != 1 or extra[0].num_rows != 1:
+            return False
+        retired = {source for output in expected.values() for source in output[3]}
+        if extra[0].segment_id in retired or not retired.isdisjoint(extra[0].compaction_from):
+            return False
+        segments = [s for s in segments if s is not extra[0]]
     if len(segments) != len(expected):
         return False
+    if not producers:
+        actual = _mix_snapshot(segments)
+        if actual.keys() != expected.keys():
+            history = _mix_read(observer.list_compaction_tasks, name, deadline).plans
+            resolved = _manual_rewrites(history, segments[0].collection_id, expected, actual.keys())
+            if resolved is None:
+                return False
+        else:
+            resolved = expected
+        for sid, info in actual.items():
+            prior = resolved[sid]
+            assert info[:2] == prior[:2] and info[3:] == prior[3:], info
+            if allow_deletes and sid not in expected:
+                assert info[2] <= prior[2], info
+            else:
+                assert info[2] == prior[2], info
+        return True
+    history = _mix_read(observer.list_compaction_tasks, name, deadline).plans
+    owners = {source: p.plan_id for p in producers.values() for source in p.sources}
+    for task in history:
+        if task.state.name in {"Completed", "Cleaned"} and not task.failure_reason and task.targets:
+            for source in set(task.sources) - set(task.targets):
+                assert owners.setdefault(source, task.plan_id) == task.plan_id, task
     seen = set()
-    history = None
     for seg in segments:
         sid = seg.segment_id
         if sid not in expected:
-            if not seg.is_sorted or len(seg.compaction_from) != 1:
+            if len(seg.compaction_from) != 1:
                 return False
             [sid] = seg.compaction_from
         if sid not in expected or sid in seen:
@@ -576,46 +730,42 @@ def _manual_outputs(
         seen.add(sid)
         route = (seg.partition_id, seg.insert_channel)
         assert expected[sid][:2] == route, seg
-        if not producers:
-            # Only intervening deletes can shrink the previous output during Sort.
-            if allow_deletes and sid != seg.segment_id:
-                assert seg.num_rows <= expected[sid][2], seg
-            else:
-                assert seg.num_rows == expected[sid][2], seg
-            if sid == seg.segment_id:
-                assert tuple(sorted(seg.compaction_from)) == expected[sid][3], seg
-                continue
-        elif sid == seg.segment_id and sorted(seg.compaction_from) == sorted(producers[sid].sources):
-            if history is None:
-                history = _mix_read(observer.list_compaction_tasks, name, deadline).plans
+        if sid == seg.segment_id and sorted(seg.compaction_from) == sorted(producers[sid].sources):
             assert not any(p.compaction_type.name == "SortCompaction" and sid in p.targets for p in history), seg
+            if expected[sid][2]:
+                assert not seg.is_sorted, seg
             continue
-        assert seg.is_sorted and len(seg.compaction_from) == 1, seg
+        assert len(seg.compaction_from) == 1, seg
         [parent] = seg.compaction_from
         assert parent > 0 and parent not in current, seg
         if sid == seg.segment_id:
             assert parent not in expected and all(parent not in p.sources for p in producers.values()), seg
-        if history is None:
-            history = _mix_read(observer.list_compaction_tasks, name, deadline).plans
-        sorts = [p for p in history if p.compaction_type.name == "SortCompaction" and seg.segment_id in p.targets]
-        if not sorts:
+        rewrites = [
+            p
+            for p in history
+            if p.compaction_type.name == "SortCompaction"
+            and seg.segment_id in p.targets
+            and seg.segment_id not in p.sources
+        ]
+        if not rewrites:
             return False
-        [sort] = sorts
-        if sort.state.name == "MetaSaved" and not sort.failure_reason:
+        [rewrite] = rewrites
+        if rewrite.state.name == "MetaSaved" and not rewrite.failure_reason:
             return False
-        assert sort.state.name in ("Completed", "Cleaned") and not sort.failure_reason, sort
-        assert sort.plan_id > 0 and sort.trigger_id > 0 and sort.collection_id == seg.collection_id, sort
-        assert (sort.partition_id, sort.channel) == route and list(sort.sources) == [parent], sort
-        assert sort.target == seg.segment_id and list(sort.targets) == [seg.segment_id], sort
+        assert rewrite.state.name in ("Completed", "Cleaned") and not rewrite.failure_reason, rewrite
+        assert rewrite.plan_id > 0 and rewrite.trigger_id > 0 and rewrite.collection_id == seg.collection_id, rewrite
+        assert (rewrite.partition_id, rewrite.channel) == route and list(rewrite.sources) == [parent], rewrite
+        assert rewrite.target == seg.segment_id and list(rewrite.targets) == [seg.segment_id], rewrite
+        assert seg.is_sorted, seg
     return True
 
 
 def _mix_serving(loaded, physical):
-    rows = {s.segment_id: s.num_rows for s in physical if s.state_name == "Flushed"}
+    rows = {s.segment_id: (s.num_rows, s.is_sorted) for s in physical if s.state_name == "Flushed"}
     sealed = [s for s in loaded if s.state_name == "Sealed"]
     for segment in sealed:
         if segment.segment_id in rows:
-            assert segment.num_rows == rows[segment.segment_id], segment
+            assert (segment.num_rows, segment.is_sorted) == rows[segment.segment_id], segment
     return {(s.collection_id, s.partition_id, s.segment_id) for s in sealed}
 
 
@@ -635,6 +785,8 @@ def _wait_mix_scope(
     observer = case._mix_observer(timeout=_mix_timeout(deadline))
     try:
         previous = None
+        stable_since = 0.0
+        current, serving = {}, set()
         while time.monotonic() < deadline:
             physical = _mix_segments(observer, name, deadline)
             segments = [s for s in physical if s.level_name == "L1"]
@@ -647,12 +799,7 @@ def _wait_mix_scope(
                 and all(s.state_name == "Flushed" for s in segments)
                 and serving == {(cid, s.partition_id, s.segment_id) for s in segments}
             ):
-                sample = current
-                if producers or (expected and not allow_new):
-                    sample = {
-                        s.segment_id: (s.partition_id, s.insert_channel, s.num_rows, tuple(sorted(s.compaction_from)))
-                        for s in segments
-                    }
+                sample = _mix_snapshot(segments)
                 matches = True
                 if expected:
                     # Read task history only once the same output has been observed twice.
@@ -674,13 +821,28 @@ def _wait_mix_scope(
                     previous = None
                 elif sample == previous:
                     assert len(set(current.values())) == 1 and time.monotonic() < deadline
+                    # REST cannot pin source IDs. An unsorted L1 may still lack its private PK index.
+                    if (allow_new or allow_deletes) and not all(s.is_sorted for s in segments):
+                        left = stable_since + 20 - time.monotonic()
+                        if left > 0:
+                            time.sleep(min(2, left, max(0, deadline - time.monotonic())))
+                            continue
                     return sample
                 else:
                     previous = sample
+                    stable_since = time.monotonic()
             else:
                 previous = None
             time.sleep(min(0.25, max(0, deadline - time.monotonic())))
-        pytest.fail("Mix persisted and serving segments did not converge")
+        if producers:
+            phase = "publish"
+        elif allow_deletes:
+            phase = "delete inputs"
+        elif allow_new:
+            phase = "append inputs" if expected else "initial inputs"
+        else:
+            phase = "reload"
+        raise _MixScopeTimeout(phase, expected or (), current, (sid for _, _, sid in serving))
     finally:
         observer.close()
 
@@ -698,10 +860,27 @@ def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadl
     client = case._mix_observer(timeout=remaining())
     try:
         result = _mix_read(client.get_compaction_plans, job, deadline)
+        assert result.state.name == "Completed" and len(result.plans) == completed > 0, result
+        actual = {sid for p in result.plans for sid in p.sources}
+        inputs = merge_targets
+        if actual != inputs.keys():
+            assert len(actual) == len(inputs), result
+            # Observe a racing rewrite without ever resubmitting a successful Compact.
+            rewrite_deadline = min(deadline, time.monotonic() + 10)
+            identities, terminal = {}, {}
+            while True:
+                plans = _observe_mix_plans(
+                    _mix_read(client.list_compaction_tasks, name, rewrite_deadline).plans, identities, terminal
+                )
+                inputs = _manual_rewrites(plans, collection_id, merge_targets, actual)
+                if inputs is not None:
+                    break
+                left = rewrite_deadline - time.monotonic()
+                assert left > 0, (job, "Unconfirmed Mix input replacement", actual)
+                time.sleep(min(0.25, left))
     finally:
         client.close()
     remaining()
-    assert result.state.name == "Completed" and len(result.plans) == completed > 0, result
     plan_ids = {plan.plan_id for plan in result.plans}
     assert len(plan_ids) == completed, result
     sources, targets = set(), set()
@@ -710,19 +889,21 @@ def _observe_mix(case, name, collection_id, job, completed, merge_targets, deadl
         assert plan.compaction_type.name == "MixCompaction" and plan.partition_id > 0 and plan.channel, plan
         assert plan.state.name in {"Completed", "Cleaned"} and not plan.failure_reason, plan
         # A delete adds no L1 segment. A single-source rewrite must consume the previous Mix output.
-        assert len(plan.sources) >= 2 or (len(plan.sources) == 1 and set(plan.sources) == merge_targets.keys()), plan
+        assert len(plan.sources) >= 2 or (len(plan.sources) == 1 and set(plan.sources) == inputs.keys()), plan
         assert plan.targets and plan.target == plan.targets[0], plan
-        assert set(plan.sources) <= merge_targets.keys(), plan
+        assert set(plan.sources) <= inputs.keys(), plan
         for sid in plan.sources:
-            assert merge_targets[sid] == (plan.partition_id, plan.channel), plan
+            assert inputs[sid][:2] == (plan.partition_id, plan.channel), plan
         for ids, seen in ((plan.sources, sources), (plan.targets, targets)):
             assert len(set(ids)) == len(ids) and seen.isdisjoint(ids) and min(ids) > 0, plan
             seen.update(ids)
-    assert targets.isdisjoint(merge_targets) and sources == merge_targets.keys(), (merge_targets, sources, targets)
+    assert targets.isdisjoint(inputs) and sources == inputs.keys(), (inputs, sources, targets)
     if expected_rows is not None:
         assert len(targets) == 1, targets
     producers = {sid: plan for plan in result.plans for sid in plan.targets}
-    scope = {sid: (p.partition_id, p.channel) for sid, p in producers.items()}
+    scope = {
+        sid: (p.partition_id, p.channel, any(not inputs[src][4] for src in p.sources)) for sid, p in producers.items()
+    }
     current = _wait_mix_scope(
         case, name, collection_id, deadline, scope, producers=producers, expected_rows=expected_rows
     )
@@ -1294,7 +1475,7 @@ class TestVectorlessRestContract:
                 deadline,
                 merge_targets,
                 minimum=minimum,
-                allow_new=not reload,
+                allow_new=not reload and not allow_deletes,
                 allow_deletes=allow_deletes,
             )
 
@@ -1541,6 +1722,11 @@ class TestVectorlessRestContract:
         def verify_stage():
             if with_vector:
                 self._check_index_definition(name, "emb", "FLAT", "L2")
+                fetched = post(
+                    "entities/query",
+                    {"filter": "id >= 0", "outputFields": ["id", "score", "emb"], "consistencyLevel": "Strong"},
+                )
+                _check_vector_rows(fetched, {pk: (score, [20.0 + pk, 0.0]) for pk, score in expected})
             search_contract()
             verify_rows(expected)
             if not with_vector:
@@ -1740,11 +1926,30 @@ class TestVectorlessRestContract:
                 result = self._search_added_field({**target, **search}, wait_for_index=wait_for_index)
                 assert _score_hits(result, [1]) == [(11, 111)], result
                 assert result["data"][0]["distance"] == 0.0625, result
+                projected = post(
+                    "entities/query",
+                    {"filter": "id < 12", "outputFields": ["id", "score", "emb"], "consistencyLevel": "Strong"},
+                )
+                _require_success(projected)
+                assert sorted(_row_values(item) for item in projected["data"]) == expected, projected
+                for item in projected["data"]:
+                    assert set(item) == {"id", "score", "emb"}, item
+                    vector = item["emb"]
+                    if _row_values(item)[0] == 11:
+                        assert isinstance(vector, list) and all(type(value) in (float, int) for value in vector), item
+                        assert vector == [27.0, 0.0], item
+                    else:
+                        assert vector is None, item
+                verify_padding(check_null_vectors=True)
 
             verify_added_vector(wait_for_index=True)
             self._check_index_definition(name, "emb", "FLAT", "L2")
             flush()
             compact()
+            verify_added_vector(wait_for_index=False)
+            self._release(name)
+            load()
+            merge_targets = scope(reload=True)
             verify_added_vector(wait_for_index=False)
             dropped = post("collections/fields/drop", {"fieldName": "emb"}, mutate=True)
             _require_success(dropped)
@@ -1901,6 +2106,24 @@ class TestVectorlessRestContract:
         _require_success(created)
         ack = writer.vector_insert({**target, "data": [{"id": 2, "score": 43, "emb": copy(vector)}]})
         _verify_write(ack, "insert", [2])
+
+        def check_vectors(start, end):
+            fetched = self._post(
+                self.vector_client,
+                "entities/query",
+                {
+                    **target,
+                    "filter": f"id >= {start} and id < {end}",
+                    "outputFields": ["id", "score", "emb"],
+                    "consistencyLevel": "Strong",
+                    "limit": end - start + 1,
+                },
+            )
+            expected_rows = {
+                pk: (43, vector) if pk == 2 else (100 + pk, [float(pk), 0.0, 0.0, 0.0]) for pk in range(start, end)
+            }
+            _check_vector_rows(fetched, expected_rows)
+
         # Both probes hit the same row. Reverse them after reload to detect stale or reordered results.
         other, distances = {
             "L2": ([3.0, 0.0, 0.0, 0.0], [0, 4]),
@@ -1930,22 +2153,7 @@ class TestVectorlessRestContract:
             assert _score_hits(hits, [1, 1]) == [(2, 43), (2, 43)], hits
             actual = [hit["distance"] for hit in hits["data"]]
             assert actual == (distances[::-1] if reload else distances), hits
-            if kind == "SparseFloatVector":
-                fetched = self._post(
-                    self.vector_client,
-                    "entities/query",
-                    {
-                        **target,
-                        "filter": "id == 2",
-                        "outputFields": ["id", "score", "emb"],
-                        "consistencyLevel": "Strong",
-                    },
-                )
-                _require_success(fetched)
-                [current] = fetched["data"]
-                assert set(current) == {"id", "score", "emb"}, current
-                assert _row_values(current) == (2, 43), current
-                assert current["emb"] == {"1": 1.0} and type(current["emb"]["1"]) in (int, float), current
+            check_vectors(2, 3)
             read_old()
 
         if index == "IVF_FLAT":
@@ -1962,6 +2170,8 @@ class TestVectorlessRestContract:
             self._load_and_wait(name, collection_id)
             self._assert_count(target, size + 2)
             read_old()
+            for start in range(2, size + 3, 4096):
+                check_vectors(start, min(start + 4096, size + 3))
             result = self._search_added_field(
                 {
                     **target,

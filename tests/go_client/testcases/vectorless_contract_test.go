@@ -25,6 +25,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"reflect"
@@ -44,6 +45,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -206,6 +208,16 @@ func requireVectorlessInt(t *testing.T, col column.Column, row int) int64 {
 	value, err := col.GetAsInt64(row)
 	require.NoError(t, err)
 	return value
+}
+
+func requireVectorlessStoredVector(t *testing.T, col column.Column, row int, want entity.Vector) {
+	t.Helper()
+	missing, err := col.IsNull(row)
+	require.NoError(t, err)
+	require.False(t, missing, "unexpected NULL vector at row %d", row)
+	value, err := col.Get(row)
+	require.NoError(t, err)
+	require.Equal(t, want, value, "stored vector at row %d", row)
 }
 
 func requireVectorlessIDs(t *testing.T, actual column.Column, expected []int64) {
@@ -602,6 +614,11 @@ func vectorlessQueryGuard(database string) grpc.DialOption {
 			}
 		}
 		switch req.(type) {
+		case *milvuspb.ManualCompactionRequest, *milvuspb.DropCollectionRequest:
+			// Only the caller can recheck segment lineage or ownership before retrying.
+			if !slices.Contains(opts, client.WithRetryDisabled()) {
+				return status.Error(codes.InvalidArgument, "manual compaction and drop require SDK retries disabled")
+			}
 		case *milvuspb.QueryRequest, *milvuspb.SearchRequest, *milvuspb.HybridSearchRequest,
 			*milvuspb.InsertRequest, *milvuspb.UpsertRequest, *milvuspb.DeleteRequest:
 			if req.(interface{ GetDbName() string }).GetDbName() != database {
@@ -669,10 +686,14 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 	var searchRequest *milvuspb.SearchRequest
 	var searchReply *milvuspb.SearchResults
 	capture := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		if err := vectorlessPairBarrier(ctx, req); err != nil {
+		if err := vectorlessPairBarrier(ctx, req, opts); err != nil {
 			return err
 		}
 		switch req.(type) {
+		case *milvuspb.CancelRequestsRequest:
+			if !slices.Contains(opts, client.WithRetryDisabled()) {
+				return errors.New("CancelRequests requires SDK retries disabled")
+			}
 		case *milvuspb.DescribeIndexRequest:
 			if !withVector {
 				indexReply, _ = reply.(*milvuspb.DescribeIndexResponse)
@@ -904,20 +925,30 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 		}
 	}
 	probeIDs := append(append([]int64(nil), ids...), int64(rowCount))
-	collect := func(result client.ResultSet, actual map[int64]any) {
+	collect := func(result client.ResultSet, actual map[int64]any, fields ...string) {
 		t.Helper()
 		require.NoError(t, result.Err)
+		if len(fields) == 0 {
+			fields = []string{"id", "score"}
+		}
 		if result.ResultCount == 0 {
-			requireVectorlessEmpty(t, result, "id", "score")
+			requireVectorlessEmpty(t, result, fields...)
 			return
 		}
-		require.Len(t, result.Fields, 2)
+		require.Len(t, result.Fields, len(fields))
+		var vectors column.Column
+		if slices.Contains(fields, "emb") {
+			vectors = requireVectorlessColumn(t, result.GetColumn("emb"), entity.FieldTypeFloatVector, result.ResultCount)
+		}
 		keys := requireVectorlessColumn(t, result.GetColumn("id"), entity.FieldTypeInt64, result.ResultCount)
 		values := requireVectorlessColumn(t, result.GetColumn("score"), entity.FieldTypeInt32, result.ResultCount)
 		for row := 0; row < result.ResultCount; row++ {
 			id := requireVectorlessInt(t, keys, row)
 			_, duplicate := actual[id]
 			require.False(t, duplicate, "duplicate primary key %d", id)
+			if vectors != nil {
+				requireVectorlessStoredVector(t, vectors, row, entity.FloatVector{float32(20 + id), 0})
+			}
 			missing, err := values.IsNull(row)
 			require.NoError(t, err)
 			if missing {
@@ -958,13 +989,18 @@ func testVectorlessQueryAndSearchContract(t *testing.T, withVector bool) {
 		get := func(probes []int64) map[int64]any {
 			t.Helper()
 			query = nil
+			fields := []string{"id", "score"}
+			if withVector && len(expected) > 0 {
+				fields = append(fields, "emb")
+			}
 			rows, err := mc.Get(ctx, client.NewQueryOption(name).WithIDs(column.NewColumnInt64("id", probes)).
-				WithOutputFields("id", "score").WithConsistencyLevel(entity.ClStrong))
+				WithOutputFields(fields...).WithConsistencyLevel(entity.ClStrong))
 			require.NoError(t, err)
 			require.NotNil(t, query)
 			require.Equal(t, name, query.GetCollectionName())
+			require.Equal(t, fields, query.GetOutputFields())
 			actual := make(map[int64]any)
-			collect(rows, actual)
+			collect(rows, actual, fields...)
 			return actual
 		}
 		require.Equal(t, expected, get(probeIDs))
@@ -1477,10 +1513,13 @@ type (
 
 // Rendezvous after schema lookup and request construction. A schema retry
 // must not reissue the mutation, even if transport retries are disabled.
-func vectorlessPairBarrier(ctx context.Context, req any) error {
+func vectorlessPairBarrier(ctx context.Context, req any, opts []grpc.CallOption) error {
 	switch req.(type) {
 	case *milvuspb.QueryRequest, *milvuspb.UpsertRequest:
 		if call, ok := ctx.Value(vectorlessPairKey{}).(*vectorlessPairRPC); ok {
+			if !slices.Contains(opts, client.WithRetryDisabled()) {
+				return errors.New("concurrent Upsert and Query require SDK retries disabled")
+			}
 			if call.started.Swap(true) {
 				return errors.New("unexpected retry during concurrent Upsert and Query")
 			}
@@ -1505,12 +1544,12 @@ func vectorlessConcurrentUpsert(t *testing.T, parent context.Context, mc *client
 	var readErr error
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		rows, readErr = mc.Query(context.WithValue(ctx, vectorlessPairKey{}, read), client.NewQueryOption(name).WithFilter("id >= 0").WithLimit(limit).WithOutputFields("id", "score").WithConsistencyLevel(entity.ClStrong), client.WithRetryTransportDisabled())
+		rows, readErr = mc.Query(context.WithValue(ctx, vectorlessPairKey{}, read), client.NewQueryOption(name).WithFilter("id >= 0").WithLimit(limit).WithOutputFields("id", "score").WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled())
 		if readErr != nil {
 			cancel()
 		}
 	})
-	upsert, err := mc.Upsert(context.WithValue(ctx, vectorlessPairKey{}, write), client.NewColumnBasedInsertOption(name, column.NewColumnInt64("id", []int64{7}), column.NewColumnInt32("score", []int32{42})), client.WithRetryTransportDisabled())
+	upsert, err := mc.Upsert(context.WithValue(ctx, vectorlessPairKey{}, write), client.NewColumnBasedInsertOption(name, column.NewColumnInt64("id", []int64{7}), column.NewColumnInt32("score", []int32{42})), client.WithRetryDisabled())
 	if err != nil {
 		cancel()
 	}
@@ -1568,10 +1607,77 @@ type vectorlessCancelHistory struct {
 	tasks    map[[2]int64]bool
 }
 
+func cancelVectorlessOnce(ctx context.Context, mc *client.Client, option client.CancelRequestsOption) (*client.CancelRequestsResult, error) {
+	return mc.CancelRequests(ctx, option, client.WithRetryDisabled())
+}
+
+func requireVectorlessCancelRetryBoundary(t *testing.T, parent context.Context) {
+	t.Helper()
+	var sends atomic.Int32
+	listener := bufconn.Listen(64 * 1024)
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(_ context.Context, req any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		if info.FullMethod != milvuspb.MilvusService_CancelRequests_FullMethodName {
+			return nil, status.Error(codes.Unimplemented, "unexpected RPC")
+		}
+		if sends.Add(1) == 1 {
+			if req.(*milvuspb.CancelRequestsRequest).GetRequestIds()[0] == "cancel-rate-probe" {
+				return &milvuspb.CancelRequestsResponse{Status: &commonpb.Status{Code: 8, ErrorCode: commonpb.ErrorCode_RateLimit, Reason: "cancel probe limited"}}, nil
+			}
+			return nil, status.Error(codes.Unavailable, "first cancellation reply lost")
+		}
+		return &milvuspb.CancelRequestsResponse{Status: &commonpb.Status{}}, nil
+	}))
+	milvuspb.RegisterMilvusServiceServer(server, &milvuspb.UnimplementedMilvusServiceServer{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.Serve(listener)
+	}()
+	defer func() {
+		server.Stop()
+		_ = listener.Close()
+		<-done
+	}()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	mc, err := client.New(ctx, &client.ClientConfig{
+		Address:         "localhost:19530",
+		DisableConn:     true,
+		TelemetryConfig: &client.TelemetryConfig{Enabled: false},
+		RetryRateLimit:  &client.RetryRateLimitOption{MaxRetry: 2},
+		DialOptions: []grpc.DialOption{grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		})},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, mc.Close(ctx)) }()
+
+	for _, id := range []string{"cancel-replay-probe", "cancel-rate-probe"} {
+		option := client.NewCancelRequestsOption(id)
+		sends.Store(0)
+		result, err := cancelVectorlessOnce(ctx, mc, option)
+		require.EqualValues(t, 1, sends.Load(), id)
+		require.Nil(t, result)
+		if id == "cancel-rate-probe" {
+			require.ErrorContains(t, err, "cancel probe limited")
+		} else {
+			require.Equal(t, codes.Unavailable, status.Code(err))
+		}
+		sends.Store(0)
+		result, err = mc.CancelRequests(ctx, option)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.EqualValues(t, 2, sends.Load(), id)
+	}
+}
+
 // TC-L1-11. A future MVCC barrier holds only these two reads. Use the raw
 // Query RPC because the high-level SDK replaces the guarantee timestamp.
 func (seenIDs vectorlessCancelHistory) requireScalarQueryCancel(t *testing.T, parent context.Context, manager *client.Client, worker milvuspb.MilvusServiceClient, db, name, user string, loseReply bool) {
 	t.Helper()
+	if loseReply {
+		requireVectorlessCancelRetryBoundary(t, parent)
+	}
 	ctx, stop := context.WithTimeout(parent, 25*time.Second)
 	// Query has no NQ and these requests omit limit, so TopK must also be zero.
 	exprs := [2]string{"id == 1", "id == 2"}
@@ -1777,7 +1883,7 @@ func (seenIDs vectorlessCancelHistory) requireScalarQueryCancel(t *testing.T, pa
 	}
 	requirePending()
 	require.NoError(t, vectorlessContextErr(probe))
-	rejected, err := manager.CancelRequests(probe, client.NewCancelRequestsOption(target.ID).WithUser(other).WithReason(reason+"_wrong_user"), client.WithRetryDisabled())
+	rejected, err := cancelVectorlessOnce(probe, manager, client.NewCancelRequestsOption(target.ID).WithUser(other).WithReason(reason+"_wrong_user"))
 	require.NoError(t, vectorlessContextErr(probe))
 	if err != nil {
 		denied(err, "CancelRequests")
@@ -1811,7 +1917,7 @@ func (seenIDs vectorlessCancelHistory) requireScalarQueryCancel(t *testing.T, pa
 		t.Helper()
 		call, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		result, err := manager.CancelRequests(call, client.NewCancelRequestsOption(r.ID).WithUser(user).WithReason(reason), client.WithRetryDisabled())
+		result, err := cancelVectorlessOnce(call, manager, client.NewCancelRequestsOption(r.ID).WithUser(user).WithReason(reason))
 		require.NoError(t, err)
 		require.NoError(t, vectorlessContextErr(call))
 		require.True(t, proxies(result.NodeResults)[r.ProxyID])
@@ -1823,7 +1929,7 @@ func (seenIDs vectorlessCancelHistory) requireScalarQueryCancel(t *testing.T, pa
 		fault := &vectorlessCancelFault{}
 		call, cancel := context.WithTimeout(context.WithValue(ctx, vectorlessCancelKey{}, fault), 3*time.Second)
 		defer cancel()
-		result, err := manager.CancelRequests(call, client.NewCancelRequestsOption(target.ID).WithUser(user).WithReason(reason), client.WithRetryDisabled())
+		result, err := cancelVectorlessOnce(call, manager, client.NewCancelRequestsOption(target.ID).WithUser(user).WithReason(reason))
 		require.NoError(t, vectorlessContextErr(call))
 		require.Nil(t, result)
 		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
@@ -1931,7 +2037,7 @@ type vectorlessMergeHistory struct {
 	jobs, plans  map[int64]bool
 }
 
-func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, parent context.Context, mc *client.Client, name string, cid int64, l0 bool, observation *vectorlessObservation, ready func(context.Context), expectedRows ...int64) {
+func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, parent context.Context, mc *client.Client, name string, cid int64, l0 bool, observation *vectorlessObservation, ready func(context.Context), expectedRows ...int64) func() {
 	t.Helper()
 	// Budget one PK publication window per Mix, even if sorting replaces an input.
 	const pkWindow = 20 * time.Second
@@ -1941,24 +2047,24 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 	}
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
-	servingRows := func(partition int64) map[int64]int64 {
+	servingSegments := func(ctx context.Context, partition int64) map[int64]*entity.QuerySegmentInfo {
 		t.Helper()
 		loaded, err := mc.ListQuerySegments(ctx, client.NewListQuerySegmentsOption(name))
 		require.NoError(t, err)
 		require.NoError(t, vectorlessContextErr(ctx), "serving segment read exceeded the deadline")
-		serving := make(map[int64]int64)
+		serving := make(map[int64]*entity.QuerySegmentInfo)
 		for _, s := range loaded {
 			if s.State == commonpb.SegmentState_Sealed {
 				require.Equal(t, cid, s.CollectionID)
 				require.Equal(t, partition, s.PartitionID)
 				require.NotContains(t, serving, s.SegmentID)
-				serving[s.SegmentID] = s.NumRows
+				serving[s.SegmentID] = s
 			}
 		}
 		return serving
 	}
-	sourcesServed := func(partition int64, current map[int64]vectorlessSource) bool {
-		serving := servingRows(partition)
+	sourcesServed := func(ctx context.Context, partition int64, current map[int64]vectorlessSource) bool {
+		serving := servingSegments(ctx, partition)
 		if len(serving) != len(current) {
 			return false
 		}
@@ -1967,12 +2073,13 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 			if !ok {
 				return false
 			}
-			require.Equal(t, input.rows, rows, "serving segment %d", id)
+			require.Equal(t, input.rows, rows.NumRows, "serving segment %d", id)
+			require.Equal(t, input.sorted, rows.IsSorted, "serving segment %d", id)
 		}
 		return true
 	}
 	retryingMix := false
-	segments := func(selecting bool) []*milvuspb.PersistentSegmentInfo {
+	segments := func(ctx context.Context, selecting bool) []*milvuspb.PersistentSegmentInfo {
 		var previous map[int64]vectorlessSource
 		var stableSince time.Time
 		for {
@@ -2018,7 +2125,7 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 					require.Equal(t, pid, current[ids[1]].partition)
 					if !maps.Equal(previous, current) {
 						previous = nil
-						if sourcesServed(pid, current) {
+						if sourcesServed(ctx, pid, current) {
 							stableSince = time.Now()
 							if observation != nil && maps.Equal(observation.inputs, current) {
 								stableSince = observation.since
@@ -2028,7 +2135,7 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 						}
 					} else if sorted || retryingMix || time.Since(stableSince) >= pkWindow {
 						// Only the plan proves admission of unsorted inputs via the private PK index.
-						if sourcesServed(pid, current) {
+						if sourcesServed(ctx, pid, current) {
 							return resp.GetInfos()
 						}
 						previous = nil
@@ -2059,7 +2166,8 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 	var sources []int64
 	var partition int64
 	var channel string
-	inputs := segments(true)
+	afterDelete := observation != nil && !l0
+	inputs := segments(ctx, true)
 	unsorted := false
 	for _, s := range inputs {
 		unsorted = unsorted || !s.GetIsSorted()
@@ -2083,7 +2191,8 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 		require.Positive(t, partition)
 	}
 	// Explicit IDs prevent a partial Mix when only one private PK index is ready.
-	pin := history.pinMixInputs && !l0 && unsorted
+	// After field drop even sorted segments can be replaced by a schema rewrite.
+	pin := history.pinMixInputs && !l0 && (unsorted || afterDelete)
 	retryDelay := time.Second
 	var job int64
 	for {
@@ -2092,7 +2201,7 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 		}
 		require.NoError(t, vectorlessContextErr(ctx))
 		var err error
-		job, err = mc.Compact(ctx, option, client.WithRetryTransportDisabled())
+		job, err = mc.Compact(ctx, option, client.WithRetryDisabled())
 		require.NoError(t, vectorlessContextErr(ctx), "compaction submission exceeded the deadline")
 		if err == nil {
 			break
@@ -2109,62 +2218,57 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 		}
 		retryDelay = min(5*time.Second, 2*retryDelay)
 		retryingMix = true
-		next := segments(true)
-		parents := make(map[int64]int64)
-		replacements := make(map[int64]*milvuspb.PersistentSegmentInfo)
-		var retired []int64
-		for _, s := range inputs {
-			parents[s.GetSegmentID()] = s.GetNumRows()
+		prior := vectorlessParents{
+			ids: slices.Sorted(slices.Values(sources)), partition: partition, channel: channel,
+			segments: make(map[int64]*milvuspb.PersistentSegmentInfo),
 		}
-		for i, s := range next {
-			require.Equal(t, channel, s.GetInsertChannel())
-			require.Equal(t, partition, s.GetPartitionID())
-			parentID := s.GetSegmentID()
-			if _, ok := parents[parentID]; !ok {
-				require.True(t, s.GetIsSorted())
-				require.Len(t, s.GetCompactionFrom(), 1)
-				parentID = s.GetCompactionFrom()[0]
-				retired = append(retired, parentID)
-				replacements[s.GetSegmentID()] = s
+		for _, input := range inputs {
+			prior.segments[input.GetSegmentID()] = input
+		}
+		next := segments(ctx, true)
+		// The observed generation can skip intermediate Bump or Sort outputs.
+		// Resolve the entire history before issuing another mutation.
+		rewriteCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+		observed := make(map[int64]entity.CompactionPlan)
+		for {
+			current := make(map[int64]*milvuspb.PersistentSegmentInfo)
+			for _, seg := range next {
+				current[seg.GetSegmentID()] = seg
 			}
-			require.Contains(t, parents, parentID)
-			require.Equal(t, parents[parentID], s.GetNumRows())
-			delete(parents, parentID)
-			sources[i] = s.GetSegmentID()
-		}
-		require.Empty(t, parents)
-		if len(retired) > 0 {
-			// A physical parent alone does not prove Sort retired this input.
-			slices.Sort(retired)
-			original := vectorlessParents{ids: retired, channel: channel, partition: partition}
-			sortCtx, stop := context.WithTimeout(ctx, 10*time.Second)
-			for {
-				tasks, err := mc.ListCompactionTasks(sortCtx, client.NewListCompactionTasksOption(name))
+			if len(observed) > 0 || !slices.Equal(prior.ids, slices.Sorted(maps.Keys(current))) {
+				tasks, err := mc.ListCompactionTasks(rewriteCtx, client.NewListCompactionTasksOption(name))
 				require.NoError(t, err)
-				require.NoError(t, vectorlessContextErr(sortCtx))
-				var sorts []*entity.CompactionPlan
-				for _, task := range tasks.Plans {
-					if commonpb.CompactionType(task.Type) == commonpb.CompactionType_CompactionTypeSort && replacements[task.Target] != nil {
-						sorts = append(sorts, task)
-					}
-				}
-				require.LessOrEqual(t, len(sorts), len(retired))
-				if len(sorts) == len(retired) && !slices.ContainsFunc(sorts, func(task *entity.CompactionPlan) bool {
-					return commonpb.CompactionTaskState(task.State) == commonpb.CompactionTaskState_CompactionTaskStateMetaSaved && task.FailureReason == ""
-				}) {
-					stop()
-					_, roots := original.mixLineage(cid, sorts, replacements)
-					require.NotNil(t, roots, "Sort history does not match replaced inputs %v", retired)
-					break
-				}
-				select {
-				case <-sortCtx.Done():
-					t.Fatalf("unconfirmed input Sort from %v: %v", retired, sortCtx.Err())
-				case <-time.After(time.Second):
-				}
+				require.NoError(t, vectorlessContextErr(rewriteCtx))
+				require.True(t, vectorlessObservePlans(observed, tasks.Plans))
 			}
+			plans := vectorlessPlanHistory(observed)
+			plans = slices.DeleteFunc(plans, func(p *entity.CompactionPlan) bool {
+				kind := commonpb.CompactionType(p.Type)
+				return kind != commonpb.CompactionType_CompactionTypeSort && kind != commonpb.CompactionType_CompactionTypeBumpSchemaVersion
+			})
+			if _, roots := prior.mixLineage(cid, plans, current); roots != nil {
+				stop()
+				for i, seg := range next {
+					id := seg.GetSegmentID()
+					require.Len(t, roots[id], 1)
+					parent := prior.segments[roots[id][0]]
+					require.Equal(t, parent.GetNumRows(), seg.GetNumRows())
+					if id == parent.GetSegmentID() {
+						require.Equal(t, parent.GetIsSorted(), seg.GetIsSorted())
+						require.ElementsMatch(t, parent.GetCompactionFrom(), seg.GetCompactionFrom())
+					}
+					sources[i] = id
+				}
+				inputs = next
+				break
+			}
+			select {
+			case <-rewriteCtx.Done():
+				t.Fatalf("unconfirmed input rewrite from %v: %v", prior.ids, rewriteCtx.Err())
+			case <-time.After(200 * time.Millisecond):
+			}
+			next = segments(rewriteCtx, true)
 		}
-		inputs = next
 	}
 	require.Positive(t, job)
 	require.NotContains(t, history.jobs, job)
@@ -2216,82 +2320,143 @@ func (history vectorlessMergeHistory) requireVectorlessMerge(t *testing.T, paren
 		require.Len(t, p.Targets, 1)
 		require.Equal(t, p.Targets[0], p.Target)
 		require.NotContains(t, sources, p.Targets[0])
-		var target *milvuspb.PersistentSegmentInfo
-		for {
-			serving := servingRows(partition)
-			if len(serving) == 1 {
-				for id, rows := range serving {
-					if slices.Contains(sources, id) {
-						continue
+		var published *milvuspb.PersistentSegmentInfo
+		verify := func() {
+			ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+			defer cancel()
+			var target *milvuspb.PersistentSegmentInfo
+			observed := make(map[int64]entity.CompactionPlan)
+			for {
+				serving := servingSegments(ctx, partition)
+				if len(serving) == 1 {
+					for id, rows := range serving {
+						if slices.Contains(sources, id) {
+							continue
+						}
+						after := segments(ctx, false)
+						if len(after) == 1 && after[0].GetSegmentID() == id {
+							target = after[0]
+							require.Equal(t, target.GetNumRows(), rows.NumRows, "serving segment %d", id)
+							require.Equal(t, target.GetIsSorted(), rows.IsSorted, "serving segment %d", id)
+						}
 					}
-					after := segments(false)
-					if len(after) == 1 && after[0].GetSegmentID() == id {
-						target = after[0]
-						require.Equal(t, target.GetNumRows(), rows, "serving segment %d", id)
+					if target != nil {
+						if published == nil {
+							break
+						}
+						// A second rewrite can retire the just-sampled output before the plan read.
+						// Keep successful plans, but refresh both segment views on the next poll.
+						tasks, err := mc.ListCompactionTasks(ctx, client.NewListCompactionTasksOption(name))
+						require.NoError(t, err)
+						require.NoError(t, vectorlessContextErr(ctx))
+						var rewrites []*entity.CompactionPlan
+						for _, task := range tasks.Plans {
+							switch commonpb.CompactionType(task.Type) {
+							case commonpb.CompactionType_CompactionTypeSort, commonpb.CompactionType_CompactionTypeBumpSchemaVersion:
+								rewrites = append(rewrites, task)
+							}
+						}
+						require.True(t, vectorlessObservePlans(observed, rewrites))
+						previous := published.GetSegmentID()
+						prior := vectorlessParents{ids: []int64{previous}, channel: channel, partition: partition, segments: map[int64]*milvuspb.PersistentSegmentInfo{previous: published}}
+						if _, roots := prior.mixLineage(cid, vectorlessPlanHistory(observed), map[int64]*milvuspb.PersistentSegmentInfo{target.GetSegmentID(): target}); roots != nil {
+							break
+						}
+						target = nil
 					}
 				}
-				if target != nil {
-					break
+				select {
+				case <-ctx.Done():
+					t.Fatalf("sealed segments %v, want Mix target %d or a verified successor: %v", serving, p.Target, ctx.Err())
+				case <-time.After(200 * time.Millisecond):
 				}
 			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("sealed segments %v, want Mix target %d or its Sort successor: %v", serving, p.Target, ctx.Err())
-			case <-time.After(200 * time.Millisecond):
+			require.Equal(t, partition, target.GetPartitionID())
+			require.Equal(t, channel, target.GetInsertChannel())
+			require.Equal(t, "L1", target.GetLevel().String())
+			require.Equal(t, "Flushed", target.GetState().String())
+			rows := int64(2)
+			if len(expectedRows) > 0 {
+				rows = expectedRows[0]
 			}
-		}
-		require.Equal(t, partition, target.GetPartitionID())
-		require.Equal(t, channel, target.GetInsertChannel())
-		require.Equal(t, "L1", target.GetLevel().String())
-		require.Equal(t, "Flushed", target.GetState().String())
-		rows := int64(2)
-		if len(expectedRows) > 0 {
-			rows = expectedRows[0]
-		}
-		require.Equal(t, rows, target.GetNumRows())
-		id := target.GetSegmentID()
-		direct := id == p.Target && len(target.GetCompactionFrom()) == len(sources)
-		if direct {
-			require.ElementsMatch(t, sources, target.GetCompactionFrom())
-		} else {
-			require.True(t, target.GetIsSorted())
-			require.Len(t, target.GetCompactionFrom(), 1)
-			if id != p.Target {
-				require.Equal(t, p.Target, target.GetCompactionFrom()[0])
-			}
-		}
-		// A grouped Sort shares the Mix target. Its immediate parent must not be flattened.
-		parents := vectorlessParents{ids: slices.Sorted(slices.Values(sources)), channel: channel, partition: partition}
-		current := map[int64]*milvuspb.PersistentSegmentInfo{id: target}
-		sortCtx, stop := context.WithTimeout(ctx, 10*time.Second)
-		defer stop()
-		for {
-			tasks, err := mc.ListCompactionTasks(sortCtx, client.NewListCompactionTasksOption(name))
-			require.NoError(t, err)
-			require.NoError(t, vectorlessContextErr(sortCtx))
-			var sorts []*entity.CompactionPlan
-			for _, task := range tasks.Plans {
-				if commonpb.CompactionType(task.Type) == commonpb.CompactionType_CompactionTypeSort && slices.Contains(task.Targets, id) {
-					sorts = append(sorts, task)
+			require.Equal(t, rows, target.GetNumRows())
+			id := target.GetSegmentID()
+			if published != nil {
+				if id == published.GetSegmentID() {
+					require.ElementsMatch(t, published.GetCompactionFrom(), target.GetCompactionFrom())
+					require.Equal(t, published.GetIsSorted(), target.GetIsSorted())
 				}
-			}
-			if direct {
-				require.Empty(t, sorts, "a sorted successor must identify its immediate parent")
 				return
 			}
-			require.LessOrEqual(t, len(sorts), 1)
-			if len(sorts) == 1 && (commonpb.CompactionTaskState(sorts[0].State) != commonpb.CompactionTaskState_CompactionTaskStateMetaSaved || sorts[0].FailureReason != "") {
-				lineage, _ := parents.mixLineage(cid, append(sorts, p), current)
-				require.Equal(t, []*entity.CompactionPlan{p}, lineage)
-				break
+			published = target
+			direct := id == p.Target && len(target.GetCompactionFrom()) == len(sources)
+			if direct {
+				require.ElementsMatch(t, sources, target.GetCompactionFrom())
+				// mergeSplit cannot label unsorted input as sorted without a separate Sort.
+				for _, input := range inputs {
+					if !input.GetIsSorted() {
+						require.False(t, target.GetIsSorted())
+					}
+				}
+			} else {
+				require.True(t, target.GetIsSorted())
+				require.Len(t, target.GetCompactionFrom(), 1)
+				if id != p.Target {
+					require.Equal(t, p.Target, target.GetCompactionFrom()[0])
+				}
 			}
-			select {
-			case <-sortCtx.Done():
-				t.Fatalf("missing completed Sort %d -> %d: %v", target.GetCompactionFrom()[0], id, sortCtx.Err())
-			case <-time.After(200 * time.Millisecond):
+			// A grouped Sort shares the Mix target. Its immediate parent must not be flattened.
+			parents := vectorlessParents{ids: slices.Sorted(slices.Values(sources)), channel: channel, partition: partition}
+			current := map[int64]*milvuspb.PersistentSegmentInfo{id: target}
+			sortCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+			defer stop()
+			for {
+				tasks, err := mc.ListCompactionTasks(sortCtx, client.NewListCompactionTasksOption(name))
+				require.NoError(t, err)
+				require.NoError(t, vectorlessContextErr(sortCtx))
+				var sorts []*entity.CompactionPlan
+				owners := make(map[int64]int64)
+				for _, source := range sources {
+					owners[source] = p.PlanID
+				}
+				for _, task := range tasks.Plans {
+					if task.FailureReason == "" &&
+						(task.State == entity.CompactionTaskState(commonpb.CompactionTaskState_CompactionTaskStateCompleted) ||
+							task.State == entity.CompactionTaskState(commonpb.CompactionTaskState_CompactionTaskStateCleaned)) {
+						for _, source := range task.Sources {
+							if !slices.Contains(task.Targets, source) && len(task.Targets) > 0 {
+								if owner, found := owners[source]; found {
+									require.Equal(t, owner, task.PlanID, "segment %d retired twice", source)
+								}
+								owners[source] = task.PlanID
+							}
+						}
+					}
+					if commonpb.CompactionType(task.Type) == commonpb.CompactionType_CompactionTypeSort && slices.Contains(task.Targets, id) {
+						sorts = append(sorts, task)
+					}
+				}
+				if direct {
+					require.Empty(t, sorts, "a sorted successor must identify its immediate parent")
+					return
+				}
+				require.LessOrEqual(t, len(sorts), 1)
+				if len(sorts) == 1 && (commonpb.CompactionTaskState(sorts[0].State) != commonpb.CompactionTaskState_CompactionTaskStateMetaSaved || sorts[0].FailureReason != "") {
+					lineage, _ := parents.mixLineage(cid, append(sorts, p), current)
+					require.Equal(t, []*entity.CompactionPlan{p}, lineage)
+					break
+				}
+				select {
+				case <-sortCtx.Done():
+					t.Fatalf("missing completed Sort %d -> %d: %v", target.GetCompactionFrom()[0], id, sortCtx.Err())
+				case <-time.After(200 * time.Millisecond):
+				}
 			}
 		}
+		verify()
+		return verify
 	}
+	return nil
 }
 
 func requireDroppedVectorProjection(t *testing.T, ctx context.Context, mc *client.Client, name string, id int64) {
@@ -2620,10 +2785,11 @@ func TestVectorlessFirstVector(t *testing.T) {
 			if online {
 				total++
 			}
+			var verifyVectorMix func()
 			for _, secondPass := range []bool{false, true} {
 				if secondPass && online {
 					flush()
-					history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, nil, func(ctx context.Context) {
+					verifyVectorMix = history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, nil, func(ctx context.Context) {
 						requireVectorlessIndexRows(t, ctx, mc.Client, name, "score", index.NewInvertedIndex(), scoreIndexID, 3)
 						requireVectorlessIndexRows(t, ctx, mc.Client, name, "emb", tc.idx, vectorIndexID, 3)
 					}, 3)
@@ -2674,16 +2840,21 @@ func TestVectorlessFirstVector(t *testing.T) {
 					require.Equal(t, int64(43), requireVectorlessInt(t, scores, 0))
 					require.Equal(t, []float32{wantScores[i]}, hit.Scores, "secondPass=%t query=%d", secondPass, i)
 				}
-				if tc.kind == entity.FieldTypeSparseVector {
-					// Both IP probes ignore any unexpected coordinates other than coordinate 1.
-					row, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter("id == 2").
-						WithOutputFields("id", "emb").WithConsistencyLevel(entity.ClStrong))
-					require.NoError(t, err)
-					require.NoError(t, row.Err)
-					require.Equal(t, 1, row.ResultCount)
-					require.Len(t, row.Fields, 2)
-					requireVectorlessIDs(t, row.GetColumn("id"), []int64{2})
-					col := requireVectorlessColumn(t, row.GetColumn("emb"), tc.kind, 1)
+				// Scores alone cannot prove that Query returns the vector that was written.
+				row, err := mc.Query(ctx, client.NewQueryOption(name).WithFilter("id == 2").
+					WithOutputFields("id", "emb").WithConsistencyLevel(entity.ClStrong))
+				require.NoError(t, err)
+				require.NoError(t, row.Err)
+				require.Equal(t, 1, row.ResultCount)
+				require.Len(t, row.Fields, 2)
+				requireVectorlessIDs(t, row.GetColumn("id"), []int64{2})
+				col := requireVectorlessColumn(t, row.GetColumn("emb"), tc.kind, 1)
+				switch tc.kind {
+				case entity.FieldTypeFloatVector:
+					requireVectorlessStoredVector(t, col, 0, entity.FloatVector{1, 0, 0, 0})
+				case entity.FieldTypeBinaryVector:
+					requireVectorlessStoredVector(t, col, 0, entity.BinaryVector{1})
+				case entity.FieldTypeSparseVector:
 					value, err := col.Get(0)
 					require.NoError(t, err)
 					embedding, ok := value.(entity.SparseEmbedding)
@@ -2732,6 +2903,7 @@ func TestVectorlessFirstVector(t *testing.T) {
 			releaseVectorlessCollection(t, ctx, mc, name)
 			loadVectorlessCollection(t, ctx, mc, name)
 			verifyDropped()
+			verifyVectorMix()
 			insert(3, 44)
 			flush()
 			removed, err := mc.Delete(ctx, client.NewDeleteOption(name).WithExpr("id == 3"), client.WithRetryTransportDisabled())
@@ -2740,13 +2912,14 @@ func TestVectorlessFirstVector(t *testing.T) {
 			flush()
 			var observed vectorlessObservation
 			history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, true, &observed, nil)
-			history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, &observed, func(ctx context.Context) {
+			verifyMix := history.requireVectorlessMerge(t, ctx, mc.Client, name, before.ID, false, &observed, func(ctx context.Context) {
 				requireVectorlessIndexRows(t, ctx, mc.Client, name, "score", index.NewInvertedIndex(), scoreIndexID, 4)
 			}, 3)
 			verifyDropped()
 			releaseVectorlessCollection(t, ctx, mc, name)
 			loadVectorlessCollection(t, ctx, mc, name)
 			verifyDropped()
+			verifyMix()
 		})
 	}
 }
@@ -2925,9 +3098,48 @@ type vectorlessParents struct {
 	partition int64
 }
 
+func vectorlessObservePlans(history map[int64]entity.CompactionPlan, plans []*entity.CompactionPlan) bool {
+	seen := make(map[int64]bool, len(plans))
+	const completed = entity.CompactionTaskState(commonpb.CompactionTaskState_CompactionTaskStateCompleted)
+	const cleaned = entity.CompactionTaskState(commonpb.CompactionTaskState_CompactionTaskStateCleaned)
+	for _, p := range plans {
+		if p == nil || seen[p.PlanID] {
+			return false
+		}
+		seen[p.PlanID] = true
+		next := *p
+		next.Sources = slices.Clone(p.Sources)
+		next.Targets = slices.Clone(p.Targets)
+		slices.Sort(next.Sources)
+		slices.Sort(next.Targets)
+		if old, ok := history[p.PlanID]; ok {
+			if old.TriggerID != p.TriggerID || old.CollectionID != p.CollectionID || old.PartitionID != p.PartitionID || old.Channel != p.Channel || old.Type != p.Type || !slices.Equal(old.Sources, next.Sources) {
+				return false
+			}
+			if old.FailureReason == "" && (old.State == completed || old.State == cleaned) {
+				if (p.State != old.State && p.State != cleaned) || p.FailureReason != "" || old.Target != p.Target || !slices.Equal(old.Targets, next.Targets) {
+					return false
+				}
+			}
+		}
+		history[p.PlanID] = next
+	}
+	return true
+}
+
+func vectorlessPlanHistory(history map[int64]entity.CompactionPlan) []*entity.CompactionPlan {
+	observed := make([]*entity.CompactionPlan, 0, len(history))
+	for _, id := range slices.Sorted(maps.Keys(history)) {
+		plan := history[id]
+		observed = append(observed, &plan)
+	}
+	return observed
+}
+
 func (g vectorlessParents) mixLineage(cid int64, plans []*entity.CompactionPlan, current map[int64]*milvuspb.PersistentSegmentInfo) ([]*entity.CompactionPlan, map[int64][]int64) {
 	seen := make(map[int64]bool, len(plans))
 	sortedFrom := make(map[int64]int64)
+	retired := make(map[int64]bool)
 	completed := make([]*entity.CompactionPlan, 0, len(plans))
 	for _, p := range plans {
 		if seen[p.PlanID] {
@@ -2960,16 +3172,23 @@ func (g vectorlessParents) mixLineage(cid int64, plans []*entity.CompactionPlan,
 		}
 		// Both views may still contain a previous Mix output after its successor completed.
 		for _, source := range p.Sources {
-			if current[source] != nil && source != p.Target {
-				return nil, nil
+			if source != p.Target {
+				if current[source] != nil || retired[source] {
+					return nil, nil
+				}
+				retired[source] = true
 			}
 		}
 		completed = append(completed, p)
 	}
 	producers := map[int64]*entity.CompactionPlan{}
 	roots := map[int64][]int64{}
+	ordering := make(map[int64]bool)
 	for _, id := range g.ids {
 		roots[id] = []int64{id}
+		if seg := g.segments[id]; seg != nil {
+			ordering[id] = seg.GetIsSorted()
+		}
 	}
 	for {
 		before := len(roots)
@@ -2988,12 +3207,31 @@ func (g vectorlessParents) mixLineage(cid int64, plans []*entity.CompactionPlan,
 			if len(ancestors) == 0 {
 				continue
 			}
+			if source, sorted := sortedFrom[p.Target]; sorted {
+				if ordering[source] {
+					return nil, nil
+				}
+				ordering[p.Target] = true
+			} else if commonpb.CompactionType(p.Type) == commonpb.CompactionType_CompactionTypeBumpSchemaVersion {
+				if value, ok := ordering[p.Sources[0]]; ok {
+					ordering[p.Target] = value
+				}
+			} else {
+				for _, source := range p.Sources {
+					if value, known := ordering[source]; known && !value {
+						ordering[p.Target] = false
+					}
+				}
+			}
 			if s := current[p.Target]; s != nil {
+				if value, ok := ordering[p.Target]; ok && s.GetIsSorted() != value {
+					return nil, nil
+				}
 				// Group publication reports the final Sort ID on Mix too. The segment
 				// itself records only its immediate input.
 				direct := p.Sources
 				if source, sorted := sortedFrom[p.Target]; sorted {
-					if !s.GetIsSorted() || (commonpb.CompactionType(p.Type) == commonpb.CompactionType_CompactionTypeMix && roots[source] != nil) {
+					if commonpb.CompactionType(p.Type) == commonpb.CompactionType_CompactionTypeMix && roots[source] != nil {
 						return nil, nil
 					}
 					direct = []int64{source}
