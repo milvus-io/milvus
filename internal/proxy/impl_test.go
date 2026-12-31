@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/bytedance/mockey"
@@ -69,6 +70,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -3110,6 +3112,98 @@ func TestHandleIfSearchByPK_AllNullBM25TextYieldsEmptySearch(t *testing.T) {
 		require.Len(t, pb.GetPlaceholders(), 1)
 		assert.Empty(t, pb.GetPlaceholders()[0].GetValues())
 	})
+}
+
+func TestHandleIfSearchByPK_IteratorSnapshotTimestamp(t *testing.T) {
+	paramtable.Init()
+
+	const collectionID = int64(100)
+	beginTime := time.Unix(1_700_000_000, 0)
+	beginTS := tsoutil.ComposeTSByTime(beginTime)
+	snapshotTime := beginTime.Add(-2 * time.Minute)
+	snapshotTS := tsoutil.ComposeTSByTime(snapshotTime)
+	collectionTTL := time.Hour
+	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+
+	schema := mustNewSchemaInfo(searchByPKTestSchema(false))
+	info := &collectionInfo{
+		CollID:        collectionID,
+		Schema:        schema,
+		CollectionTTL: uint64(collectionTTL),
+	}
+
+	for _, tc := range []struct {
+		name          string
+		isIterator    bool
+		reqGuarantee  uint64
+		wantGuarantee uint64
+		wantMvcc      uint64
+		wantTTLTime   time.Time
+	}{
+		{
+			name:          "iterator subsequent page bounded",
+			isIterator:    true,
+			reqGuarantee:  snapshotTS,
+			wantGuarantee: snapshotTS,
+			wantMvcc:      snapshotTS,
+			wantTTLTime:   snapshotTime,
+		},
+		{
+			name:          "iterator first page bounded",
+			isIterator:    true,
+			reqGuarantee:  0,
+			wantGuarantee: tsoutil.ComposeTSByTime(beginTime.Add(-gracefulTime)),
+			wantMvcc:      0,
+			wantTTLTime:   beginTime,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey(tc.name, t, func() {
+				cache := NewMockCache(t)
+				cache.EXPECT().
+					GetCollectionID(mock.Anything, "default", "test_collection").
+					Return(collectionID, nil).Maybe()
+				cache.EXPECT().
+					GetCollectionSchema(mock.Anything, "default", "test_collection").
+					Return(schema, nil).Maybe()
+				cache.EXPECT().
+					GetPartitions(mock.Anything, "default", "test_collection").
+					Return(map[string]int64{"_default": 1}, nil).Maybe()
+				cache.EXPECT().
+					GetCollectionInfo(mock.Anything, "default", "test_collection", mock.Anything).
+					Return(info, nil)
+				node := &Proxy{metaCache: cache}
+
+				var captured *queryTask
+				mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, qt *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+					captured = qt
+					return searchByPKQueryResult([]int64{1}, []float32{1, 1}, nil), segcore.StorageCost{}, nil
+				}).Build()
+
+				req := searchByPKRequest([]int64{1})
+				req.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
+				req.GuaranteeTimestamp = tc.reqGuarantee
+				if tc.isIterator {
+					req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: IteratorField, Value: "True"})
+				}
+
+				ctx := context.Background()
+				_, err := handleIfSearchByPKForTest(ctx, node, req)
+				require.NoError(t, err)
+				require.NotNil(t, captured)
+
+				require.NoError(t, captured.OnEnqueue())
+				captured.SetTs(beginTS)
+				require.NoError(t, captured.PreExecute(ctx))
+
+				require.False(t, captured.GetIsIterator())
+				require.Equal(t, tc.wantGuarantee, captured.GetGuaranteeTimestamp())
+				require.Equal(t, tc.wantMvcc, captured.GetMvccTimestamp())
+				require.Equal(t, tsoutil.ComposeTSByTime(tc.wantTTLTime.Add(-collectionTTL)), captured.GetCollectionTtlTimestamps())
+				require.Equal(t, uint64(tc.wantTTLTime.UnixMilli()*1000), captured.GetEntityTtlPhysicalTime())
+			})
+		})
+	}
 }
 
 // Every retry gets an independently mutable Search-by-ID request after the

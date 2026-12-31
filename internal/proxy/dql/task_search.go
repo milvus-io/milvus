@@ -402,10 +402,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) error {
 		t.Username = username
 	}
 
-	ttlTimestamp := t.BeginTs()
-	if t.isIterator && t.MvccTimestamp != 0 {
-		ttlTimestamp = t.MvccTimestamp
-	}
+	ttlTimestamp := t.effectiveTTLTimestamp()
 	// Extract physical time for entity-level TTL (issue #47413)
 	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
 	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
@@ -434,6 +431,13 @@ func (t *SearchTask) PreExecute(ctx context.Context) error {
 		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps),
 		mlog.Uint64("entity_ttl_physical_time", t.EntityTtlPhysicalTime))
 	return nil
+}
+
+func (t *SearchTask) effectiveTTLTimestamp() Timestamp {
+	if t.isIterator && t.MvccTimestamp != 0 {
+		return t.MvccTimestamp
+	}
+	return t.BeginTs()
 }
 
 func (t *SearchTask) checkNq(ctx context.Context) (int64, error) {

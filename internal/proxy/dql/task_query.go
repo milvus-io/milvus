@@ -95,6 +95,8 @@ type QueryTask struct {
 
 	internalTask         bool
 	reQuery              bool
+	ttlTimestamp         Timestamp
+	snapshotTimestamp    Timestamp
 	allQueryCnt          int64
 	totalRelatedDataSize int64
 	mustUsePartitionKey  bool
@@ -991,16 +993,16 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 
 	t.GuaranteeTimestamp = guaranteeTs
 	// need modify mvccTs and guaranteeTs for iterator specially
-	if t.queryParams.isIterator && t.request.GetGuaranteeTimestamp() > 0 {
+	if t.snapshotTimestamp != 0 {
+		t.MvccTimestamp = t.snapshotTimestamp
+		t.GuaranteeTimestamp = t.snapshotTimestamp
+	} else if t.queryParams.isIterator && t.request.GetGuaranteeTimestamp() > 0 {
 		t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
 		t.GuaranteeTimestamp = t.request.GetGuaranteeTimestamp()
 	}
 	t.IsIterator = queryParams.isIterator
 
-	ttlTimestamp := t.BeginTs()
-	if t.queryParams.isIterator && t.MvccTimestamp != 0 {
-		ttlTimestamp = t.MvccTimestamp
-	}
+	ttlTimestamp := t.effectiveTTLTimestamp()
 	// Extract physical time for entity-level TTL (issue #47413)
 	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
 	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
@@ -1256,6 +1258,26 @@ func (t *QueryTask) formatTimeFields(ctx context.Context) error {
 
 // MarkInternal excludes synthesized reads from request-level phase observation.
 func (t *QueryTask) MarkInternal() { t.internalTask = true }
+
+// SetSnapshotTimestamp pins an internal query (without channelsMvcc) to a
+// specific MVCC, guarantee, and TTL snapshot timestamp without enabling
+// iterator reduce semantics.
+func (t *QueryTask) SetSnapshotTimestamp(ts Timestamp) {
+	t.snapshotTimestamp = ts
+}
+
+func (t *QueryTask) effectiveTTLTimestamp() Timestamp {
+	if t.ttlTimestamp != 0 {
+		return t.ttlTimestamp
+	}
+	if t.snapshotTimestamp != 0 {
+		return t.snapshotTimestamp
+	}
+	if t.queryParams.isIterator && t.MvccTimestamp != 0 {
+		return t.MvccTimestamp
+	}
+	return t.BeginTs()
+}
 
 func (t *QueryTask) IsInternalTask() bool { return t.internalTask || t.reQuery }
 

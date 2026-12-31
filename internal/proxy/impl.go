@@ -3306,6 +3306,10 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 
 	// Keep this synthesized read inside the outer search observation.
 	qt.MarkInternal()
+	isIteratorStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, request.GetSearchParams())
+	if (isIteratorStr == "True" || isIteratorStr == "true") && request.GetGuaranteeTimestamp() > 0 {
+		qt.SetSnapshotTimestamp(request.GetGuaranteeTimestamp())
+	}
 
 	// Execute query
 	queryResult, _, err := node.query(ctx, qt, nil)

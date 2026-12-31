@@ -618,6 +618,9 @@ func (t *QueryTask) resolveExpressionVector(ctx context.Context, expr string, ou
 			QueryLabel:    metrics.QueryLabel,
 		},
 	}
+	if t.queryParams != nil && t.queryParams.isIterator && t.request.GetGuaranteeTimestamp() > 0 {
+		qt.SetSnapshotTimestamp(t.request.GetGuaranteeTimestamp())
+	}
 	queryRunner, ok := t.node.(taskmodel.QueryRunner)
 	if !ok {
 		return nil, merr.WrapErrServiceInternalMsg("host node does not implement QueryRunner")
