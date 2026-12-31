@@ -223,6 +223,53 @@ func TestNewQueryPipeline_OrderBy_WithOffset(t *testing.T) {
 	assert.NotNil(t, result)
 }
 
+// The sort key column of a JSON path orders the shard results, and the offset
+// applies to the global order. The column must not reach the user.
+func TestNewQueryPipeline_OrderByJSONPath(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "meta", DataType: schemapb.DataType_JSON})
+	fields, err := translateOrderByFields([]string{`meta["price"]:desc:nulls_last`}, nil, schema)
+	require.NoError(t, err)
+	orderByFields, err := orderby.ConvertFromPlanOrderByFields(fields, schema)
+	require.NoError(t, err)
+	pipeline, err := NewQueryPipeline(
+		schema, 2, 1, reduce.IReduceNoOrder, // limit=2, offset=1
+		orderByFields, nil, nil, nil,
+		[]int64{101, 100},
+		nil, nil,
+	)
+	require.NoError(t, err)
+
+	shard := func(ids, vals []int64, keys []string, valid []bool) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Ids: makeTestIntIDs(ids),
+			FieldsData: []*schemapb.FieldData{
+				makeTestInt64Field(100, "pk", ids),
+				{
+					FieldId: fields[0].GetFieldId(), Type: schemapb.DataType_VarChar, ValidData: valid,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: keys}},
+					}},
+				},
+				makeTestInt64Field(101, "val", vals),
+				makeTestInt64Field(common.TimeStampField, "timestamp", make([]int64, len(ids))),
+			},
+		}
+	}
+	// Descending order over the shards: 4, 1, 3, 5, then the row without a value.
+	result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{
+		shard([]int64{1, 2}, []int64{10, 20}, []string{"n2800000109007199254740993", ""}, []bool{true, false}),
+		shard([]int64{4, 3, 5}, []int64{40, 30, 50},
+			[]string{"sa", "n2800000109007199254740992", "n28000000115"}, []bool{true, true, true}),
+	})
+	require.NoError(t, err)
+	require.Len(t, result.GetFieldsData(), 2)
+	require.EqualValues(t, 101, result.GetFieldsData()[0].GetFieldId())
+	require.Equal(t, []int64{10, 30}, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	require.EqualValues(t, 100, result.GetFieldsData()[1].GetFieldId())
+	require.Equal(t, []int64{1, 3}, result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+}
+
 // =========================================================================
 // Empty results
 // =========================================================================

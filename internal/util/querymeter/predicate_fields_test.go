@@ -73,6 +73,14 @@ func TestQueryFieldIDs(t *testing.T) {
 	require.Equal(t, []int64{100}, QueryFieldIDs(&planpb.PlanNode{
 		Node: &planpb.PlanNode_Predicates{Predicates: predicate},
 	}))
+
+	// A JSON path key reads its source field. Its own ID has no stored data.
+	require.Equal(t, []int64{103, 101}, QueryFieldIDs(&planpb.PlanNode{
+		Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{OrderByFields: []*planpb.OrderByField{
+			{FieldId: -20000, JsonPath: &planpb.ColumnInfo{FieldId: 103, NestedPath: []string{"price"}}},
+			{FieldId: 101},
+		}}},
+	}))
 }
 
 func TestSearchFieldIDs(t *testing.T) {

@@ -1089,6 +1089,129 @@ func TestTranslateOrderByFieldsCompletesGroupOrder(t *testing.T) {
 	assert.Empty(t, fields)
 }
 
+func orderByPathTestSchema(dynamic bool) *schemapb.CollectionSchema {
+	schema := &schemapb.CollectionSchema{
+		EnableDynamicField: dynamic,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "price", DataType: schemapb.DataType_Double},
+			{FieldID: 102, Name: "meta", DataType: schemapb.DataType_JSON, Nullable: true},
+			{FieldID: 103, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 110, Name: "items",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 111, Name: "items[cost]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			},
+		}},
+	}
+	if dynamic {
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+			FieldID: 120, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true,
+		})
+	}
+	return schema
+}
+
+func TestTranslateOrderByFieldsJSONPath(t *testing.T) {
+	fields, err := translateOrderByFields([]string{
+		`meta["price"]:asc`,
+		`meta['a']["b,c:d"][0]:desc:nulls_last`,
+		"price:desc",
+		"color",
+		`color["r"]`,
+		`$meta["price"]:desc`,
+		`$meta["items"][0]`,
+	}, nil, orderByPathTestSchema(true))
+	require.NoError(t, err)
+	require.Len(t, fields, 7)
+
+	ids := typeutil.NewSet[int64]()
+	for i, want := range []struct {
+		source     int64
+		path       []string
+		ascending  bool
+		nullsFirst bool
+	}{
+		{102, []string{"price"}, true, false},
+		{102, []string{"a", "b,c:d", "0"}, false, false},
+		{0, nil, false, true},
+		{120, []string{"color"}, true, false},
+		{120, []string{"color", "r"}, true, false},
+		{120, []string{"price"}, false, true},
+		// $meta names the dynamic key, even if a struct array has that name.
+		{120, []string{"items", "0"}, true, false},
+	} {
+		require.Equal(t, want.ascending, fields[i].GetAscending(), i)
+		require.Equal(t, want.nullsFirst, fields[i].GetNullsFirst(), i)
+		if want.source == 0 {
+			// The declared field wins over a dynamic key of the same name.
+			require.EqualValues(t, 101, fields[i].GetFieldId())
+			require.Nil(t, fields[i].GetJsonPath())
+			continue
+		}
+		require.Equal(t, want.source, fields[i].GetJsonPath().GetFieldId(), i)
+		require.Equal(t, schemapb.DataType_JSON, fields[i].GetJsonPath().GetDataType(), i)
+		require.Equal(t, want.path, fields[i].GetJsonPath().GetNestedPath(), i)
+		require.LessOrEqual(t, fields[i].GetFieldId(), common.OrderByPathFieldIDBase)
+		ids.Insert(fields[i].GetFieldId())
+	}
+	require.Equal(t, 6, ids.Len(), "every path key needs its own column")
+}
+
+func TestTranslateOrderByFieldsRejectsNonPaths(t *testing.T) {
+	for _, tc := range []struct {
+		spec    string
+		dynamic bool
+		groups  []int64
+	}{
+		{spec: "meta", dynamic: true},
+		{spec: "$meta", dynamic: true},
+		{spec: "tags", dynamic: true},
+		{spec: "tags[0]", dynamic: true},
+		{spec: "items", dynamic: true},
+		{spec: "(items)", dynamic: true},
+		{spec: "items[0]", dynamic: true},
+		{spec: "(items[0])", dynamic: true},
+		{spec: "+items", dynamic: true},
+		{spec: "+items[0]", dynamic: true},
+		{spec: "+(items[0])", dynamic: true},
+		{spec: "(+items[0])", dynamic: true},
+		{spec: "true and items[0]", dynamic: true},
+		{spec: `items["cost"]`, dynamic: true},
+		{spec: "items[cost]", dynamic: true},
+		{spec: "items[0][cost]", dynamic: true},
+		{spec: `price["a"]`, dynamic: true},
+		{spec: `meta[price]`, dynamic: true},
+		{spec: `meta[""]`, dynamic: true},
+		{spec: `meta["a"`, dynamic: true},
+		{spec: `meta["%d%s"`, dynamic: true},
+		{spec: `meta["a"] + 1`, dynamic: true},
+		{spec: `meta["a"] > meta["b"]`, dynamic: true},
+		{spec: "color desc", dynamic: true},
+		{spec: "null", dynamic: true},
+		{spec: "color"},
+		{spec: `$meta["color"]`},
+		{spec: `color["r"]`},
+		{spec: `meta["a"]`, dynamic: true, groups: []int64{100}},
+	} {
+		_, err := translateOrderByFields([]string{tc.spec}, tc.groups, orderByPathTestSchema(tc.dynamic))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.NotContains(t, err.Error(), "%!", "%s: user text must not be a format string", tc.spec)
+	}
+}
+
+func TestOrderByJSONPathWithGroupingIsRejected(t *testing.T) {
+	schema := mustNewSchemaInfo(orderByPathTestSchema(true))
+	_, err := planGroupedAggregateOrder(
+		[]string{`meta["count(*)"]:desc`}, []string{"pk"}, []string{"pk"}, []int64{100}, schema)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "can only reference GROUP BY columns")
+
+	require.False(t, HasAggregateOrderBy(`meta["count(*)"]:desc`))
+	require.True(t, HasAggregateOrderBy(`meta["a"],count(*):desc`))
+}
+
 func Test_translateToOutputFieldIDs(t *testing.T) {
 	type testCases struct {
 		name          string
@@ -1245,6 +1368,9 @@ func TestParseQueryOrderByFields(t *testing.T) {
 		{"pk, percentile_disc(val,0.5):asc", []string{"pk", "percentile_disc(val,0.5):asc"}},
 		// Leave invalid arguments intact for expression validation.
 		{"approx_percentile(val,,512):desc,pk", []string{"approx_percentile(val,,512):desc", "pk"}},
+		// Separators in the quoted keys of a JSON path are part of the key.
+		{`meta["a,b"]["(c"]:desc, $meta['x)"'] ,pk`, []string{`meta["a,b"]["(c"]:desc`, `$meta['x)"']`, "pk"}},
+		{`meta["a\",b"],pk`, []string{`meta["a\",b"]`, "pk"}},
 	} {
 		params, err := parseQueryParams([]*commonpb.KeyValuePair{
 			{Key: OrderByFieldsKey, Value: tc.wire},
@@ -1256,6 +1382,7 @@ func TestParseQueryOrderByFields(t *testing.T) {
 	for _, wire := range []string{
 		"avg(val):desc:nulls_first:(,sum(val):asc",
 		"avg(val)):desc,pk",
+		`meta["a:desc,pk`,
 	} {
 		_, err := parseQueryParams([]*commonpb.KeyValuePair{
 			{Key: OrderByFieldsKey, Value: wire},

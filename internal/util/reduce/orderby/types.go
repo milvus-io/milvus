@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -34,7 +35,17 @@ type OrderByField struct {
 	Ascending  bool // true = ASC (default), false = DESC
 	NullsFirst bool // true = NULLS FIRST, false = NULLS LAST
 	DataType   schemapb.DataType
+	// SourceColumn is set for a path inside a JSON field. FieldID is then the
+	// reserved ID of the hidden column that holds the sort keys encoded by
+	// segcore, and DataType is VarChar: the encoding is built so that comparing
+	// the keys as strings gives the order of the JSON values.
+	SourceColumn *planpb.ColumnInfo
 }
+
+// PathResolver resolves an ORDER BY item that is not the name of a schema field
+// to a JSON field and a non-empty path in it. It returns nil if the item cannot
+// be a path, so that the caller reports an unknown field.
+type PathResolver func(name string) (*planpb.ColumnInfo, error)
 
 // String returns a human-readable representation
 func (f *OrderByField) String() string {
@@ -100,11 +111,64 @@ func NewOrderByField(fieldID int64, fieldName string, dataType schemapb.DataType
 	return builder.field
 }
 
+// IndexUnquoted returns the position of the first byte of value that is in chars
+// and outside quotes, or -1. Keys of a JSON path are quoted and can contain any
+// separator, as in meta["a,b:c"]. A backslash escapes the next byte, also in raw
+// strings, which matches the string tokens of the expression grammar.
+func IndexUnquoted(value, chars string) (int, error) {
+	var quote byte
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case quote != 0 && c == '\\':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case strings.IndexByte(chars, c) >= 0:
+			return i, nil
+		}
+	}
+	if quote != 0 {
+		return -1, merr.WrapErrParameterInvalidMsg("unclosed quote in ORDER BY item '%s'", value)
+	}
+	return -1, nil
+}
+
+// splitOptions splits "field:direction:nulls_option" at colons outside quotes.
+func splitOptions(spec string) ([]string, error) {
+	var parts []string
+	for {
+		i, err := IndexUnquoted(spec, ":")
+		if err != nil {
+			return nil, err
+		}
+		if i < 0 {
+			return append(parts, spec), nil
+		}
+		parts = append(parts, spec[:i])
+		spec = spec[i+1:]
+	}
+}
+
 // ParseOrderByFields parses ORDER BY specification from string slice.
 // Format: ["field1:asc", "field2:desc:nulls_first"] or ["field1", "field2:desc"]
 // Default direction is ASC if not specified.
 // Default null handling follows PostgreSQL: ASC -> NULLS LAST, DESC -> NULLS FIRST
 func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema, resultFields ...string) ([]*OrderByField, error) {
+	return parseOrderByFields(orderByStrs, schema, nil, resultFields)
+}
+
+// ParseOrderByFieldsWithPaths also accepts paths inside JSON fields, which
+// resolve looks up. A schema field always wins over a dynamic key of that name.
+func ParseOrderByFieldsWithPaths(orderByStrs []string, schema *schemapb.CollectionSchema, resolve PathResolver) ([]*OrderByField, error) {
+	return parseOrderByFields(orderByStrs, schema, resolve, nil)
+}
+
+func parseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema, resolve PathResolver, resultFields []string) ([]*OrderByField, error) {
 	if len(orderByStrs) == 0 {
 		return nil, nil
 	}
@@ -124,7 +188,10 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema,
 		}
 
 		// Parse "field:direction:nulls_option" format
-		parts := strings.SplitN(orderByStr, ":", 4)
+		parts, err := splitOptions(orderByStr)
+		if err != nil {
+			return nil, err
+		}
 		fieldName := strings.TrimSpace(parts[0])
 		if len(parts) > 3 {
 			return nil, merr.WrapErrParameterInvalidMsg("too many ORDER BY options for field '%s'", fieldName)
@@ -166,15 +233,37 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema,
 			continue
 		}
 
-		// Validate field exists in schema.
-		// Note: dynamic fields (stored in $meta JSON column) are not in schema.Fields,
-		// so ORDER BY on dynamic fields is not supported in the current version.
+		// Validate field exists in schema. Anything else can only be a path into
+		// a JSON field, including a key of the dynamic field ($meta).
 		fieldSchema, found := fieldNameToSchema[fieldName]
 		if !found {
-			return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' does not exist in collection schema", fieldName)
+			var source *planpb.ColumnInfo
+			if resolve != nil && fieldName != "" {
+				if source, err = resolve(fieldName); err != nil {
+					return nil, err
+				}
+			}
+			if source == nil {
+				return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' does not exist in collection schema", fieldName)
+			}
+			result = append(result, &OrderByField{
+				// One column per item, because two items can sort by different
+				// paths of the same field.
+				FieldID:      common.OrderByPathFieldIDBase - int64(len(result)),
+				FieldName:    fieldName,
+				Ascending:    ascending,
+				NullsFirst:   nullsFirst,
+				DataType:     schemapb.DataType_VarChar,
+				SourceColumn: source,
+			})
+			continue
 		}
 
 		// Validate field type is sortable
+		if resolve != nil && fieldSchema.DataType == schemapb.DataType_JSON {
+			return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' has type JSON which is not sortable, sort by a path in it, such as %s[\"key\"]",
+				fieldName, fieldName)
+		}
 		if !IsSortableType(fieldSchema.DataType) {
 			return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' has type %s which is not sortable",
 				fieldName, fieldSchema.DataType.String())
@@ -206,9 +295,30 @@ func ConvertFromPlanOrderByFields(planFields []*planpb.OrderByField, schema *sch
 
 	result := make([]*OrderByField, len(planFields))
 	for i, pf := range planFields {
-		fs, ok := fieldIDToSchema[pf.GetFieldId()]
+		source := pf.GetJsonPath()
+		schemaFieldID := pf.GetFieldId()
+		if source != nil {
+			schemaFieldID = source.GetFieldId()
+		}
+		fs, ok := fieldIDToSchema[schemaFieldID]
 		if !ok {
-			return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field with ID %d not found in schema", pf.GetFieldId())
+			return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field with ID %d not found in schema", schemaFieldID)
+		}
+		if source != nil {
+			// The proxy builds this message, so a violation is not a user error.
+			if pf.GetFieldId() > common.OrderByPathFieldIDBase || fs.GetDataType() != schemapb.DataType_JSON || len(source.GetNestedPath()) == 0 {
+				return nil, merr.WrapErrServiceInternalMsg("invalid ORDER BY path key: column %d, path of %d keys in field %s of type %s",
+					pf.GetFieldId(), len(source.GetNestedPath()), fs.GetName(), fs.GetDataType().String())
+			}
+			result[i] = &OrderByField{
+				FieldID:      pf.GetFieldId(),
+				FieldName:    pathName(fs.GetName(), source.GetNestedPath()),
+				Ascending:    pf.GetAscending(),
+				NullsFirst:   pf.GetNullsFirst(),
+				DataType:     schemapb.DataType_VarChar,
+				SourceColumn: source,
+			}
+			continue
 		}
 		result[i] = &OrderByField{
 			FieldID:    pf.GetFieldId(),
@@ -219,6 +329,16 @@ func ConvertFromPlanOrderByFields(planFields []*planpb.OrderByField, schema *sch
 		}
 	}
 	return result, nil
+}
+
+// pathName renders a JSON path for messages, such as meta["a"]["b"].
+func pathName(field string, path []string) string {
+	var name strings.Builder
+	name.WriteString(field)
+	for _, key := range path {
+		fmt.Fprintf(&name, "[%q]", key)
+	}
+	return name.String()
 }
 
 // AppendGroupByTieBreakers gives every group a distinct position in the sort

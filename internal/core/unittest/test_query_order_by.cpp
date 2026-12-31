@@ -11,9 +11,14 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <memory>
+#include <numeric>
+#include <optional>
 #include <set>
+#include <string>
 #include <vector>
 #include "test_utils/DataGen.h"
+#include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
@@ -877,4 +882,361 @@ TEST_P(QueryOrderByTest, OrderByMultiKey) {
         EXPECT_TRUE(secondary_sort_tested)
             << "No duplicate int8 values found — secondary sort was not tested";
     }
+}
+
+// ORDER BY on JSON paths, planned from the proto and run on a sealed (false)
+// and a growing (true) segment.
+class QueryOrderByJsonPathTest : public testing::TestWithParam<bool> {
+ protected:
+    static constexpr int64_t kFirstKey = -20000;
+    static constexpr int64_t kSecondKey = -20001;
+
+    void
+    SetUp() override {
+        schema_ = std::make_shared<Schema>();
+        pk_ = schema_->AddDebugField("id", DataType::INT64);
+        schema_->set_primary_field_id(pk_);
+        rank_ = schema_->AddDebugField("rank", DataType::INT64);
+        meta_ = schema_->AddDebugField("meta", DataType::JSON, true);
+        dynamic_ = schema_->AddDebugField("$meta", DataType::JSON);
+        schema_->set_dynamic_field_id(dynamic_);
+    }
+
+    // Primary keys are 1..N in row order. nullopt is a NULL meta document.
+    std::shared_ptr<SegmentInterface>
+    MakeSegment(const std::vector<std::optional<std::string>>& meta,
+                const std::vector<std::string>& dynamic = {},
+                const std::vector<int64_t>& rank = {}) const {
+        const auto rows = static_cast<int64_t>(meta.size());
+        auto data = DataGen(schema_, rows);
+        std::vector<int64_t> pks(rows);
+        std::iota(pks.begin(), pks.end(), 1);
+        SetInt64FieldData(data, pk_, pks);
+        SetInt64FieldData(
+            data, rank_, rank.empty() ? std::vector<int64_t>(rows, 0) : rank);
+        for (auto& field : *data.raw_->mutable_fields_data()) {
+            const bool is_meta = field.field_id() == meta_.get();
+            if (!is_meta && field.field_id() != dynamic_.get()) {
+                continue;
+            }
+            auto* documents =
+                field.mutable_scalars()->mutable_json_data()->mutable_data();
+            documents->Clear();
+            for (int64_t i = 0; i < rows; ++i) {
+                if (is_meta) {
+                    *documents->Add() = meta[i].value_or("");
+                } else {
+                    *documents->Add() = dynamic.empty() ? "{}" : dynamic[i];
+                }
+            }
+            if (is_meta) {
+                auto* valid = MutableFieldDataRowValidData(&field);
+                valid->Clear();
+                for (const auto& document : meta) {
+                    valid->Add(document.has_value());
+                }
+                SyncFieldDataRowValidData(&field);
+            }
+        }
+
+        if (!GetParam()) {
+            return CreateSealedWithFieldDataLoaded(schema_, data);
+        }
+        auto segment = CreateGrowingSegment(schema_, empty_index_meta);
+        const auto offset = segment->PreInsert(rows);
+        segment->Insert(offset,
+                        rows,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        std::make_shared<InsertRecordProto>(*data.raw_));
+        return segment;
+    }
+
+    static void
+    AddPathKey(proto::plan::PlanNode& plan,
+               int64_t column_id,
+               FieldId json_field,
+               const std::vector<std::string>& path,
+               bool ascending,
+               bool nulls_first) {
+        auto* order_by = plan.mutable_query()->add_order_by_fields();
+        order_by->set_field_id(column_id);
+        order_by->set_ascending(ascending);
+        order_by->set_nulls_first(nulls_first);
+        auto* source = order_by->mutable_json_path();
+        source->set_field_id(json_field.get());
+        source->set_data_type(proto::schema::DataType::JSON);
+        for (const auto& key : path) {
+            source->add_nested_path(key);
+        }
+    }
+
+    proto::plan::PlanNode
+    MakePlan(int64_t limit) const {
+        proto::plan::PlanNode plan;
+        plan.add_output_field_ids(pk_.get());
+        plan.mutable_query()->set_limit(limit);
+        return plan;
+    }
+
+    static std::unique_ptr<proto::segcore::RetrieveResults>
+    Run(const SegmentInterface& segment,
+        const SchemaPtr& schema,
+        const proto::plan::PlanNode& plan_node) {
+        auto plan =
+            milvus::query::ProtoParser(schema).CreateRetrievePlan(plan_node);
+        return segment.Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    }
+
+    static std::vector<int64_t>
+    Pks(const proto::segcore::RetrieveResults& results) {
+        const auto& ids = results.ids().int_id().data();
+        return {ids.begin(), ids.end()};
+    }
+
+    SchemaPtr schema_;
+    FieldId pk_{0};
+    FieldId rank_{0};
+    FieldId meta_{0};
+    FieldId dynamic_{0};
+};
+
+INSTANTIATE_TEST_SUITE_P(SealedAndGrowing,
+                         QueryOrderByJsonPathTest,
+                         ::testing::Values(false, true));
+
+TEST_P(QueryOrderByJsonPathTest, MixedValuesAndNullPlacement) {
+    const auto segment = MakeSegment({
+        R"({"price":9007199254740993})",
+        R"({"price":9007199254740992})",
+        R"({"price":9007199254740992.5})",
+        R"({"price":1.5})",
+        R"({"price":"9"})",
+        R"({"price":null})",
+        "{}",
+        std::nullopt,
+        R"({"price":-3})",
+        R"({"price":true})",
+        R"({"price":{"x":1}})",
+        R"({"price":2})",
+    });
+    const auto run = [&](int64_t limit, bool ascending, bool nulls_first) {
+        auto plan = MakePlan(limit);
+        AddPathKey(
+            plan, kFirstKey, meta_, {"price"}, ascending, nulls_first);
+        return Pks(*Run(*segment, schema_, plan));
+    };
+
+    // The limit is smaller than the input, so a wrong comparison anywhere
+    // would drop a row that belongs to the page.
+    EXPECT_EQ(run(8, true, false),
+              (std::vector<int64_t>{10, 9, 4, 12, 2, 3, 1, 5}));
+    EXPECT_EQ(run(3, false, false), (std::vector<int64_t>{5, 1, 3}));
+
+    // JSON null, a missing key, a NULL document and an object are all NULL.
+    auto nulls_first = run(6, true, true);
+    ASSERT_EQ(nulls_first.size(), 6);
+    EXPECT_EQ(std::set<int64_t>(nulls_first.begin(), nulls_first.begin() + 4),
+              (std::set<int64_t>{6, 7, 8, 11}));
+    EXPECT_EQ(nulls_first[4], 10);
+    EXPECT_EQ(nulls_first[5], 9);
+    EXPECT_EQ(run(12, false, true).back(), 10);
+}
+
+TEST_P(QueryOrderByJsonPathTest, BestRowsInLastReadBatch) {
+    // More than two read batches, with the smallest keys at the end.
+    constexpr int64_t rows = 2500;
+    std::vector<std::optional<std::string>> meta;
+    for (int64_t i = 0; i < rows; ++i) {
+        meta.push_back(R"({"a":{"b":[0,)" + std::to_string(rows - i) + "]}}");
+    }
+    const auto segment = MakeSegment(meta);
+    auto plan = MakePlan(5);
+    AddPathKey(plan, kFirstKey, meta_, {"a", "b", "1"}, true, false);
+    EXPECT_EQ(Pks(*Run(*segment, schema_, plan)),
+              (std::vector<int64_t>{2500, 2499, 2498, 2497, 2496}));
+}
+
+TEST_P(QueryOrderByJsonPathTest, TwoPathsWithProjectedDynamicOutput) {
+    const std::vector<std::string> dynamic = {
+        R"({"a":2,"b":{"c":"x"},"keep":1})",
+        R"({"a":1,"b":{"c":"x"},"keep":2})",
+        R"({"a":1,"b":{"c":"z"},"keep":3})",
+        R"({"b":{"c":"z"},"keep":4})",
+        R"({"a":1.0,"b":{"c":"y"},"keep":5})",
+    };
+    const auto segment = MakeSegment(
+        std::vector<std::optional<std::string>>(dynamic.size(), "{}"), dynamic);
+    auto plan_node = MakePlan(4);
+    // The dynamic field is both the sort source and a projected output.
+    plan_node.add_output_field_ids(dynamic_.get());
+    plan_node.add_dynamic_fields("keep");
+    AddPathKey(plan_node, kFirstKey, dynamic_, {"a"}, true, false);
+    AddPathKey(plan_node, kSecondKey, dynamic_, {"b", "c"}, false, true);
+
+    auto plan =
+        milvus::query::ProtoParser(schema_).CreateRetrievePlan(plan_node);
+    EXPECT_EQ(plan->plan_node_->pipeline_field_ids_,
+              (std::vector<FieldId>{pk_,
+                                    FieldId(kFirstKey),
+                                    FieldId(kSecondKey),
+                                    SegmentOffsetFieldID}));
+    EXPECT_EQ(plan->plan_node_->deferred_field_ids_,
+              std::vector<FieldId>{dynamic_});
+    // Access checks see the JSON field, not the reserved column IDs.
+    EXPECT_EQ(plan->access_entries_, (std::vector<FieldId>{dynamic_, pk_}));
+
+    const auto results = Run(*segment, schema_, plan_node);
+    EXPECT_EQ(Pks(*results), (std::vector<int64_t>{3, 5, 2, 1}));
+    ASSERT_EQ(results->fields_data_size(), 4);
+    EXPECT_EQ(results->fields_data(1).field_id(), kFirstKey);
+    EXPECT_EQ(results->fields_data(2).field_id(), kSecondKey);
+    const auto& output = results->fields_data(3);
+    EXPECT_EQ(output.field_id(), dynamic_.get());
+    const auto& documents = output.scalars().json_data().data();
+    ASSERT_EQ(documents.size(), 4);
+    EXPECT_EQ(documents.Get(0), R"({"keep":3})");
+    EXPECT_EQ(documents.Get(1), R"({"keep":5})");
+    EXPECT_EQ(documents.Get(2), R"({"keep":2})");
+    EXPECT_EQ(documents.Get(3), R"({"keep":1})");
+}
+
+TEST_P(QueryOrderByJsonPathTest, ScalarKeyBreaksPathTies) {
+    const auto segment = MakeSegment({R"({"p":1})",
+                                      R"({"p":1.0})",
+                                      R"({"p":10e-1})",
+                                      R"({"p":0})",
+                                      "{}",
+                                      R"({"p":null})"},
+                                     {},
+                                     {3, 1, 2, 9, 8, 7});
+    auto plan = MakePlan(6);
+    AddPathKey(plan, kFirstKey, meta_, {"p"}, true, false);
+    auto* rank = plan.mutable_query()->add_order_by_fields();
+    rank->set_field_id(rank_.get());
+    rank->set_ascending(true);
+    EXPECT_EQ(Pks(*Run(*segment, schema_, plan)),
+              (std::vector<int64_t>{4, 2, 3, 1, 6, 5}));
+}
+
+TEST_P(QueryOrderByJsonPathTest, FieldAddedAfterSegmentIsNull) {
+    const auto segment =
+        MakeSegment({"{}", "{}", "{}"}, {}, /*rank=*/{2, 3, 1});
+    auto evolved = std::make_shared<Schema>(*schema_);
+    const auto added = evolved->AddDebugField("added", DataType::JSON, true);
+    auto plan = MakePlan(2);
+    AddPathKey(plan, kFirstKey, added, {"p"}, true, false);
+    auto* rank = plan.mutable_query()->add_order_by_fields();
+    rank->set_field_id(rank_.get());
+    rank->set_ascending(true);
+    const auto results = Run(*segment, evolved, plan);
+    EXPECT_EQ(Pks(*results), (std::vector<int64_t>{3, 1}));
+    const auto& validity = GetFieldDataRowValidData(results->fields_data(1));
+    ASSERT_EQ(validity.size(), 2);
+    EXPECT_FALSE(validity.Get(0));
+    EXPECT_FALSE(validity.Get(1));
+}
+
+TEST_P(QueryOrderByJsonPathTest, CorruptedDocumentFailsTheQuery) {
+    const auto segment = MakeSegment({R"({"p":1})", R"({"p":1x})"});
+    auto plan = MakePlan(1);
+    AddPathKey(plan, kFirstKey, meta_, {"p"}, true, false);
+    try {
+        Run(*segment, schema_, plan);
+        FAIL() << "a corrupted document was sorted";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+    }
+}
+
+TEST_P(QueryOrderByJsonPathTest, NumberWithoutSortKeyFailsTheQuery) {
+    // Row 2 is the smaller number. A tie would let the id pick row 1.
+    const auto segment = MakeSegment({R"({"v":1e2147483648,"w":2})",
+                                      R"({"v":9e2147483647,"w":1})",
+                                      R"({"v":9e2147483646,"w":3})",
+                                      R"({"v":1e2147483646,"w":4})"},
+                                     {},
+                                     /*rank=*/{1, 2, 3, 4});
+    const auto make_plan = [&](const std::string& path) {
+        auto plan = MakePlan(1);
+        AddPathKey(plan, kFirstKey, meta_, {path}, true, false);
+        auto* id = plan.mutable_query()->add_order_by_fields();
+        id->set_field_id(pk_.get());
+        id->set_ascending(true);
+        return plan;
+    };
+
+    auto plan = make_plan("v");
+    try {
+        Run(*segment, schema_, plan);
+        FAIL() << "a number without a sort key was sorted";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::InvalidParameter);
+    }
+
+    // Rows that the filter excludes and paths that are not sort keys do not
+    // matter.
+    auto* range = plan.mutable_query()
+                      ->mutable_predicates()
+                      ->mutable_unary_range_expr();
+    range->mutable_column_info()->set_field_id(rank_.get());
+    range->mutable_column_info()->set_data_type(proto::schema::DataType::Int64);
+    range->set_op(proto::plan::OpType::GreaterThan);
+    range->mutable_value()->set_int64_val(2);
+    EXPECT_EQ(Pks(*Run(*segment, schema_, plan)), std::vector<int64_t>{4});
+    EXPECT_EQ(Pks(*Run(*segment, schema_, make_plan("w"))),
+              std::vector<int64_t>{2});
+}
+
+TEST(QueryOrderByJsonPathPlanTest, RejectsInvalidPathKeys) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto meta = schema->AddDebugField("meta", DataType::JSON);
+
+    const auto add_key = [](proto::plan::PlanNode& plan,
+                            int64_t column_id,
+                            FieldId source,
+                            const std::vector<std::string>& path) {
+        auto* order_by = plan.mutable_query()->add_order_by_fields();
+        order_by->set_field_id(column_id);
+        order_by->mutable_json_path()->set_field_id(source.get());
+        for (const auto& key : path) {
+            order_by->mutable_json_path()->add_nested_path(key);
+        }
+    };
+    const auto parse = [&](const proto::plan::PlanNode& plan) {
+        milvus::query::ProtoParser(schema).CreateRetrievePlan(plan);
+    };
+
+    proto::plan::PlanNode valid;
+    valid.add_output_field_ids(pk.get());
+    valid.mutable_query()->set_limit(1);
+    add_key(valid, -20000, meta, {"p"});
+    EXPECT_NO_THROW(parse(valid));
+
+    auto duplicate = valid;
+    add_key(duplicate, -20000, meta, {"q"});
+    EXPECT_THROW(parse(duplicate), SegcoreError);
+
+    auto grouped = valid;
+    grouped.mutable_query()->add_group_by_field_ids(pk.get());
+    EXPECT_THROW(parse(grouped), SegcoreError);
+
+    const auto expect_rejected = [&](int64_t column_id,
+                                     FieldId source,
+                                     const std::vector<std::string>& path) {
+        proto::plan::PlanNode plan;
+        plan.add_output_field_ids(pk.get());
+        plan.mutable_query()->set_limit(1);
+        add_key(plan, column_id, source, path);
+        EXPECT_THROW(parse(plan), SegcoreError) << column_id;
+    };
+    expect_rejected(-20000, meta, {});
+    expect_rejected(-20000, pk, {"p"});
+    expect_rejected(-20000, FieldId(99999), {"p"});
+    expect_rejected(meta.get(), meta, {"p"});
+    expect_rejected(SegmentOffsetFieldID.get(), meta, {"p"});
+    expect_rejected(ElementIndexFieldID.get(), meta, {"p"});
 }

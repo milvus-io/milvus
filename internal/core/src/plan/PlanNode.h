@@ -204,16 +204,26 @@ class ElementFilterBitsNode : public PlanNode {
     const std::string struct_name_;
 };
 
+// A projected VARCHAR column that is computed from a path in a JSON field. It
+// holds the order-preserving keys described in exec/operator/JsonSortKey.h.
+struct JsonSortKeyColumn {
+    FieldId column_id;    // reserved ID of the column, not a schema field
+    FieldId json_field;   // JSON field that holds the documents
+    std::string pointer;  // RFC 6901 pointer to the value
+};
+
 class ProjectNode : public PlanNode {
  public:
     ProjectNode(const PlanNodeId& id,
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
-                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{})
+                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{},
+                std::vector<JsonSortKeyColumn> json_sort_keys = {})
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
+          json_sort_keys_(std::move(json_sort_keys)),
           output_type_(std::make_shared<RowType>(std::move(field_names),
                                                  std::move(field_types))) {
     }
@@ -244,9 +254,16 @@ class ProjectNode : public PlanNode {
         return field_ids_;
     }
 
+    // Describes the projected columns that are not read from a field directly.
+    const std::vector<JsonSortKeyColumn>&
+    JsonSortKeys() const {
+        return json_sort_keys_;
+    }
+
  private:
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
+    const std::vector<JsonSortKeyColumn> json_sort_keys_;
     const RowTypePtr output_type_;
 };
 

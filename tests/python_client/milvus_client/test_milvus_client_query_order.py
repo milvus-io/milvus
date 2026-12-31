@@ -1126,20 +1126,21 @@ class TestMilvusClientQueryOrderValid(TestMilvusClientV2Base):
         )
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_query_order_by_nonexistent_field(self):
-        """OB-042: Non-existent field — error code 1100"""
+    def test_query_order_by_unknown_dynamic_key(self):
+        """OB-042: The collection has a dynamic field, so an unknown name is a dynamic key.
+        No row has it: every sort key is NULL and the next key decides the order.
+        Without a dynamic field the name is rejected, see the REST and Go tests."""
         client = self._client()
-        error = {ct.err_code: 1100, ct.err_msg: "order_by field 'no_such_field' does not exist in collection schema"}
-        self.query(
+        res = self.query(
             client,
             VALID_COLLECTION_NAME,
             filter="",
             output_fields=["id"],
             limit=10,
-            order_by_fields=[{"field": "no_such_field", "order": "asc"}],
-            check_task=CheckTasks.err_res,
-            check_items=error,
-        )
+            order_by_fields=["no_such_field:asc", "id:desc"],
+            consistency_level="Strong",
+        )[0]
+        assert [r["id"] for r in res] == list(range(default_nb - 1, default_nb - 11, -1))
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_query_order_by_invalid_direction(self):
@@ -1397,36 +1398,162 @@ class TestMilvusClientQueryOrderValid(TestMilvusClientV2Base):
             check_items=error,
         )
 
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_query_order_by_dynamic_field(self):
-        """OB-053: ORDER BY + dynamic field — not supported for query"""
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("field", ["dyn_age", '$meta["dyn_age"]'])
+    @pytest.mark.parametrize("output_fields", [["id"], ["id", "dyn_age"]])
+    def test_query_order_by_dynamic_field(self, field, output_fields):
+        """OB-053: ORDER BY + dynamic field — ties span all segments, the page starts inside them"""
         client = self._client()
-        error = {ct.err_code: 1100, ct.err_msg: "order_by field 'dyn_age' does not exist in collection schema"}
-        self.query(
+        expected = sorted(range(default_nb), key=lambda i: (-(i % 80), i))[35:85]
+        res = self.query(
             client,
             VALID_COLLECTION_NAME,
             filter="",
-            output_fields=["id", "dyn_age"],
-            limit=10,
-            order_by_fields=[{"field": "dyn_age", "order": "asc"}],
-            check_task=CheckTasks.err_res,
-            check_items=error,
-        )
+            output_fields=output_fields,
+            limit=50,
+            offset=35,
+            order_by_fields=[{"field": field, "order": "desc"}, {"field": "id", "order": "asc"}],
+            consistency_level="Strong",
+        )[0]
+        assert [r["id"] for r in res] == expected
+        for r in res:
+            assert set(r) == set(output_fields), f"the sort key must not add output fields: {r}"
+            assert r.get("dyn_age", r["id"] % 80) == r["id"] % 80
 
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_query_order_by_json_path(self):
-        """OB-054: ORDER BY + JSON path — not supported for query"""
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("order", ["asc", "desc"])
+    def test_query_order_by_json_path(self, order):
+        """OB-054: ORDER BY + JSON path — the best rows are all in one sealed or in the growing segment"""
         client = self._client()
-        error = {ct.err_code: 1100, ct.err_msg: "does not exist in collection schema"}
-        self.query(
+        res = self.query(
             client,
             VALID_COLLECTION_NAME,
             filter="",
             output_fields=["id", "json_field"],
             limit=10,
+            order_by_fields=[{"field": 'json_field["val"]', "order": order}],
+            consistency_level="Strong",
+        )[0]
+        expected = list(range(10)) if order == "asc" else list(range(default_nb - 1, default_nb - 11, -1))
+        assert [r["id"] for r in res] == expected
+        assert [r["json_field"]["val"] for r in res] == expected
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_query_order_by_json_path_mixed_values(self):
+        """OB-064: Mixed types, integers beyond 2^53 and missing values, in sealed and growing segments of two shards"""
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        big = 2**53
+        # In ascending order: bool < number < string.
+        values = [False, True, -big - 1, -big, -1.5, 0, 1, 1.5, 2, big, big + 1, big + 2, "", "10", "9", "a", "中"]
+        # None of these has a scalar at the path, so they sort as NULL.
+        documents = [{"v": v} for v in values] + [{}, {"v": None}, {"v": {"x": 1}}, {"v": [1]}, None]
+        nb = len(documents)
+        # 7 and 22 are coprime, so the primary keys are unique and out of order.
+        assert nb == 22
+        rows = [
+            {
+                "id": rank * 7 % nb,
+                "meta": document,
+                "score": rank % 3,
+                "nested": {"rank": rank},
+                "embeddings": list(cf.gen_vectors(1, default_dim)[0]),
+            }
+            for rank, document in enumerate(documents)
+        ]
+        value_ids = [r["id"] for r in rows[: len(values)]]
+        null_ids = sorted(r["id"] for r in rows[len(values) :])
+
+        try:
+            schema = client.create_schema(auto_id=False, enable_dynamic_field=True)
+            schema.add_field("id", DataType.INT64, is_primary=True)
+            schema.add_field("meta", DataType.JSON, nullable=True)
+            schema.add_field("embeddings", DataType.FLOAT_VECTOR, dim=default_dim)
+            index_params = client.prepare_index_params()
+            index_params.add_index(field_name="embeddings", index_type="FLAT", metric_type="L2")
+            client.create_collection(
+                collection_name=collection_name,
+                schema=schema,
+                index_params=index_params,
+                num_shards=2,
+                consistency_level="Strong",
+            )
+            client.insert(collection_name=collection_name, data=rows[::2])
+            client.flush(collection_name=collection_name)
+            client.insert(collection_name=collection_name, data=rows[1::2])
+
+            for direction, sorted_ids in (("asc", value_ids), ("desc", value_ids[::-1])):
+                for nulls, expected in (("nulls_first", null_ids + sorted_ids), ("nulls_last", sorted_ids + null_ids)):
+                    for limit, offset in ((4, 0), (5, 3), (nb, 0)):
+                        res = self.query(
+                            client,
+                            collection_name,
+                            filter="",
+                            output_fields=["id"],
+                            limit=limit,
+                            offset=offset,
+                            order_by_fields=[f'meta["v"]:{direction}:{nulls}', "id:asc"],
+                            consistency_level="Strong",
+                        )[0]
+                        case = f"{direction} {nulls} limit={limit} offset={offset}"
+                        assert [r["id"] for r in res] == expected[offset : offset + limit], case
+                        assert all(set(r) == {"id"} for r in res), case
+
+            # Two keys of the dynamic field, one of them nested and not returned.
+            res = self.query(
+                client,
+                collection_name,
+                filter="",
+                output_fields=["id", "score"],
+                limit=5,
+                order_by_fields=["score:desc", 'nested["rank"]:desc'],
+                consistency_level="Strong",
+            )[0]
+            best = sorted(rows, key=lambda r: (-r["score"], -r["nested"]["rank"]))[:5]
+            assert [dict(r) for r in res] == [{"id": r["id"], "score": r["score"]} for r in best]
+        finally:
+            if client.has_collection(collection_name):
+                client.drop_collection(collection_name)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize(
+        "item, message",
+        [
+            ("$meta", "order_by field '$meta' has type JSON which is not sortable"),
+            ("array_field[0]", "is not a path in a JSON field"),
+            ('price["a"]', "invalid order_by item"),
+            ('json_field["val"', "invalid order_by item"),
+            ('json_field["val', "unclosed quote in ORDER BY"),
+        ],
+    )
+    def test_query_order_by_invalid_path(self, item, message):
+        """OB-065: Not a path into a JSON field — error code 1100"""
+        client = self._client()
+        self.query(
+            client,
+            VALID_COLLECTION_NAME,
+            filter="",
+            output_fields=["id"],
+            limit=10,
+            order_by_fields=[{"field": item, "order": "asc"}],
+            check_task=CheckTasks.err_res,
+            check_items={ct.err_code: 1100, ct.err_msg: message},
+        )
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_query_order_by_json_path_with_group_by(self):
+        """OB-066: A grouped query cannot sort by a JSON path"""
+        client = self._client()
+        self.query(
+            client,
+            VALID_COLLECTION_NAME,
+            filter="",
+            output_fields=["category", "count(*)"],
+            limit=10,
+            group_by_fields=["category"],
             order_by_fields=[{"field": 'json_field["val"]', "order": "asc"}],
             check_task=CheckTasks.err_res,
-            check_items=error,
+            check_items={ct.err_code: 1100, ct.err_msg: "ORDER BY can only reference GROUP BY columns"},
         )
 
     @pytest.mark.tags(CaseLabel.L2)

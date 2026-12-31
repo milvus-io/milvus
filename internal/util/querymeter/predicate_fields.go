@@ -48,6 +48,12 @@ func QueryFieldIDs(plan *planpb.PlanNode) []int64 {
 		}
 	}
 	for _, order := range query.GetOrderByFields() {
+		if source := order.GetJsonPath(); source != nil {
+			// The sort key is computed from this JSON field. The field ID of
+			// the item is a reserved one without any stored data.
+			fields = append(fields, source.GetFieldId())
+			continue
+		}
 		fields = append(fields, order.GetFieldId())
 	}
 	return fields

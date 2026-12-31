@@ -48,9 +48,11 @@ type groupedAggregateOrder struct {
 
 // HasAggregateOrderBy lets REST defer the default projection to the query
 // planner. Group keys are bare field names. Only aggregates take arguments,
-// which the planner parses and validates before execution.
+// which the planner parses and validates before execution. Parentheses in the
+// quoted key of a JSON path do not count. The planner reports unclosed quotes.
 func HasAggregateOrderBy(order string) bool {
-	return strings.Contains(order, "(")
+	i, err := orderby.IndexUnquoted(order, "(")
+	return err == nil && i >= 0
 }
 
 // Include sort expressions in the projection so they go through the same
@@ -62,7 +64,14 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 	groupNames := typeutil.NewSet(groups...)
 	var metrics []string
 	for _, spec := range specs {
-		name, _, _ := strings.Cut(spec, ":")
+		name := spec
+		end, err := orderby.IndexUnquoted(spec, ":")
+		if err != nil {
+			return nil, err
+		}
+		if end >= 0 {
+			name = spec[:end]
+		}
 		name = strings.TrimSpace(name)
 		if HasAggregateOrderBy(name) {
 			if len(groups) == 0 {

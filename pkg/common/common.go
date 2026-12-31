@@ -60,6 +60,13 @@ const (
 	// QueryNode (column producer) reference this single constant.
 	CalcDistanceFieldID = int64(-10000)
 
+	// OrderByPathFieldIDBase is the first reserved FieldId of the hidden sort-key
+	// columns that Query ORDER BY adds for JSON path keys. The i-th ORDER BY item
+	// uses OrderByPathFieldIDBase - i, so two paths in one JSON field get two
+	// columns. The range grows downwards and stays clear of CalcDistanceFieldID
+	// and of the virtual column IDs reserved by segcore (Consts.h).
+	OrderByPathFieldIDBase = int64(-20000)
+
 	// RowIDFieldName defines the name of the RowID field
 	RowIDFieldName = "RowID"
 

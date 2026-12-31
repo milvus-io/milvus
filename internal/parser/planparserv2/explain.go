@@ -743,8 +743,15 @@ func (e *explainer) query(q *planpb.QueryPlanNode) *QueryExplanation {
 		})
 	}
 	for _, ob := range q.GetOrderByFields() {
+		field := e.field(ob.GetFieldId())
+		if source := ob.GetJsonPath(); source != nil {
+			// Report the JSON path, not the reserved ID of its key column.
+			// Sorting reads the documents, so no candidate index applies.
+			field = e.field(source.GetFieldId())
+			field.NestedPath = slices.Clone(source.GetNestedPath())
+		}
 		out.OrderBy = append(out.OrderBy, OrderByExplanation{
-			Field:      e.field(ob.GetFieldId()),
+			Field:      field,
 			Ascending:  ob.GetAscending(),
 			NullsFirst: ob.GetNullsFirst(),
 		})
