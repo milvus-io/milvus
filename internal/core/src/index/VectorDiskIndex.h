@@ -125,6 +125,14 @@ class VectorDiskAnnIndex : public VectorIndex {
                     const BitsetView& bitset,
                     milvus::OpContext* op_context = nullptr) const override;
 
+    bool
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const override;
+
+    bool
+    IsDiskIndex() const override {
+        return true;
+    }
+
  protected:
     const knowhere::Index<knowhere::IndexNode>&
     GetNativeIndex() const override {

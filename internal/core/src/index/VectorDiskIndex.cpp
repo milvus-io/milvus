@@ -845,6 +845,10 @@ VectorDiskAnnIndex<T>::Query(const DatasetPtr dataset,
     auto topk = search_info.topk_;
 
     knowhere::Json search_config = PrepareSearchParams(search_info);
+    if (!bitset.is_bitmap() && search_config.contains("radius")) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "deferred filter requires ordinary sealed Search");
+    }
 
     if (IsAllNullNullable(index_) || IsEmptyEmbListIndex()) {
         auto offsets =
@@ -995,6 +999,19 @@ VectorDiskAnnIndex<T>::IsIndexRefineEnabled() const {
         return false;
     }
     return index_.IsIndexRefineEnabled();
+}
+
+template <typename T>
+bool
+VectorDiskAnnIndex<T>::SupportsFilterStrategy(
+    knowhere::FilterStrategy strategy) const {
+    if (strategy == knowhere::FilterStrategy::Pre) {
+        return true;
+    }
+    if (IsAllNullNullable(index_) || IsEmptyEmbListIndex()) {
+        return false;
+    }
+    return index_.SupportsFilterStrategy(strategy);
 }
 
 template <typename T>

@@ -430,6 +430,14 @@ class SegmentInterface {
         return IsIndexRefineEnabled(nullptr, field_id);
     }
 
+    virtual bool
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy,
+                           bool* out_is_disk_index = nullptr) const {
+        return strategy == knowhere::FilterStrategy::Pre;
+    }
+
     virtual void
     LazyCheckSchema(SchemaPtr sch, milvus::OpContext* op_ctx) = 0;
 

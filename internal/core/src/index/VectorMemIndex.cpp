@@ -933,6 +933,11 @@ VectorMemIndex<T>::Query(const DatasetPtr dataset,
 
     auto num_vectors = dataset->GetRows();
     knowhere::Json search_conf = PrepareSearchParams(search_info);
+    if (!bitset.is_bitmap() &&
+        (build_options_.growing || search_conf.contains("radius"))) {
+        ThrowInfo(ErrorCode::InvalidParameter,
+                  "deferred filter requires ordinary sealed Search");
+    }
     auto topk = search_info.topk_;
     if (IsAllNullNullable(index_) || IsEmptyEmbListIndex()) {
         auto offsets =
@@ -1038,6 +1043,20 @@ VectorMemIndex<T>::IsIndexRefineEnabled() const {
         return false;
     }
     return index_.IsIndexRefineEnabled();
+}
+
+template <typename T>
+bool
+VectorMemIndex<T>::SupportsFilterStrategy(
+    knowhere::FilterStrategy strategy) const {
+    if (strategy == knowhere::FilterStrategy::Pre) {
+        return true;
+    }
+    if (build_options_.growing || IsAllNullNullable(index_) ||
+        IsEmptyEmbListIndex()) {
+        return false;
+    }
+    return index_.SupportsFilterStrategy(strategy);
 }
 
 template <typename T>
