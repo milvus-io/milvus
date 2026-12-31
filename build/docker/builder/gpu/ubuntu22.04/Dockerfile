@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget curl ca-ce
     apt-get update && apt-get install -y --no-install-recommends \
     g++ gcc gfortran git make ccache libssl-dev zlib1g-dev zip unzip \
     clang-format-15 clang-tidy-15  lcov libtool m4 autoconf automake \
-    pkg-config uuid-dev libaio-dev libgoogle-perftools-dev lld && \
+    pkg-config uuid-dev libaio-dev libgoogle-perftools-dev software-properties-common lld && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && \
         ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime && \
         echo "Etc/UTC" > /etc/timezone && \
@@ -36,6 +36,18 @@ RUN apt-get update && apt-get install -y gcc-12 g++-12 && cd /usr/bin \
     && unlink gcc && ln -s gcc-12 gcc \
     && unlink g++ && ln -s g++-12 g++ \
     && unlink gcov && ln -s gcov-12 gcov
+
+
+# Install gcc-15 alongside the gcc-12 default; select it per build via
+# `make ... WITH_COMPILER=gcc-15` (scripts/select_compiler.sh resolves it).
+# nvcc uses the selected host compiler via CMAKE_CUDA_HOST_COMPILER (from CXX).
+# Note: the toolchain PPA also upgrades the libstdc++6 runtime to its newest
+# PPA build (currently 16.x), which applies to every build in this image, not
+# only gcc-15 builds.
+RUN add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
+    apt-get update && apt-get install -y \
+        gcc-15=15.2.0-15ubuntu1~22~ppa2 g++-15=15.2.0-15ubuntu1~22~ppa2 && \
+    apt-get clean && rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 
 # Install go
