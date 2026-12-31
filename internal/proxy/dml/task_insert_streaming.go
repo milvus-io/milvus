@@ -20,10 +20,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func currentDMLPackingLimits() channelmgr.DMLPackingLimits {
-	return channelmgr.GetDMLMessageSizeLimit(channelmgr.GetActiveWALName())
-}
-
 // we only overwrite the Execute function
 // TODO: InsertMessageHeader does not carry SchemaVersion, which means the consistency gate
 // in StreamingNode cannot tell whether an insert was produced before or after a schema change.
@@ -57,12 +53,11 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	}
 
 	// start to repack insert data
-	limits := currentDMLPackingLimits()
 	var msgs []message.MutableMessage
 	if it.partitionKeys == nil {
-		msgs, err = repackInsertDataForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, ez, it.schemaVersion, nil, limits)
+		msgs, err = repackInsertDataForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, ez, it.schemaVersion, nil)
 	} else {
-		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, it.partitionKeys, ez, it.schema, it.schemaVersion, nil, limits)
+		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(it.TraceCtx(), it.GetMetaCache(), channelNames, it.insertMsg, it.result, it.partitionKeys, ez, it.schema, it.schemaVersion, nil)
 	}
 	if err != nil {
 		mlog.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
@@ -92,9 +87,9 @@ func repackInsertDataForStreamingService(
 	ez *message.CipherConfig,
 	schemaVersion int32,
 	partialUpdateCASGroups map[string]*messagespb.PartialUpdateCAS,
-	limits channelmgr.DMLPackingLimits,
 ) ([]message.MutableMessage, error) {
 	messages := make([]message.MutableMessage, 0)
+	walName := channelmgr.GetActiveWALName()
 
 	channel2RowOffsets, err := assignChannelsByPK(result.IDs, channelNames, insertMsg)
 	if err != nil {
@@ -123,7 +118,7 @@ func repackInsertDataForStreamingService(
 			ez,
 			schemaVersion,
 			partialUpdateCAS,
-			limits,
+			walName,
 		)
 		if err != nil {
 			return nil, err
@@ -144,9 +139,9 @@ func repackInsertDataWithPartitionKeyForStreamingService(
 	schema *schemapb.CollectionSchema,
 	schemaVersion int32,
 	partialUpdateCASGroups map[string]*messagespb.PartialUpdateCAS,
-	limits channelmgr.DMLPackingLimits,
 ) ([]message.MutableMessage, error) {
 	messages := make([]message.MutableMessage, 0)
+	walName := channelmgr.GetActiveWALName()
 
 	var channel2RowOffsets map[string][]int
 	var err error
@@ -213,7 +208,7 @@ func repackInsertDataWithPartitionKeyForStreamingService(
 				ez,
 				schemaVersion,
 				partialUpdateCAS,
-				limits,
+				walName,
 			)
 			if err != nil {
 				return nil, err
@@ -251,14 +246,15 @@ func repackInsertDataByPartitionForStreamingService(
 	ez *message.CipherConfig,
 	schemaVersion int32,
 	partialUpdateCAS *messagespb.PartialUpdateCAS,
-	limits channelmgr.DMLPackingLimits,
+	walName message.WALName,
 ) ([]message.MutableMessage, error) {
 	type pendingInsertPack struct {
 		rowOffsets []int
 		insertMsg  *msgstream.InsertMsg
 	}
 
-	checkSize := limits.Reserved || partialUpdateCAS != nil
+	maxMessageSize, reserved := channelmgr.GetDMLMessageSizeLimit(walName)
+	checkSize := reserved || partialUpdateCAS != nil
 	messages := make([]message.MutableMessage, 0)
 	pending := []pendingInsertPack{{rowOffsets: rowOffsets}}
 	for len(pending) > 0 {
@@ -273,7 +269,7 @@ func repackInsertDataByPartitionForStreamingService(
 				pack.rowOffsets,
 				channel,
 				insertMsg,
-				limits,
+				walName,
 			)
 			if err != nil {
 				return nil, err
@@ -309,7 +305,7 @@ func repackInsertDataByPartitionForStreamingService(
 
 		// The packed estimate includes row IDs, timestamps and message properties.
 		// The Pulsar reserve must cover framing and any encryption overhead.
-		if !checkSize || msg.EstimateSize() <= limits.MaxMessageSize {
+		if !checkSize || msg.EstimateSize() <= maxMessageSize {
 			messages = append(messages, msg)
 			continue
 		}

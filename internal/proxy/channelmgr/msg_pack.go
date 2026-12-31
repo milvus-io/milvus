@@ -37,35 +37,21 @@ func GetActiveWALName() message.WALName {
 	return streamingutil.MustSelectWALName()
 }
 
-// DMLPackingLimits is captured once per packing attempt, including all partitions
-// and both the insert and delete parts of an upsert.
-type DMLPackingLimits struct {
-	MaxMessageSize int
-	Reserved       bool
-	singleRowLimit int // Raw backend limit before reservation. Zero means no limit.
-}
-
-// GetDMLMessageSizeLimit resolves the shared packing threshold and the WAL-specific row limit.
-func GetDMLMessageSizeLimit(walName message.WALName) DMLPackingLimits {
+// GetDMLMessageSizeLimit returns the packing threshold and whether it includes
+// a reserve for metadata and compression expansion on Pulsar.
+func GetDMLMessageSizeLimit(walName message.WALName) (int, bool) {
 	const (
 		minPayload = 16 << 10
 		minReserve = 8 << 10
 	)
 	cfg := &paramtable.Get().PulsarCfg
 	limit := cfg.MaxMessageSize.GetAsInt()
-	limits := DMLPackingLimits{MaxMessageSize: limit}
-	switch walName {
-	case message.WALNamePulsar:
-		limits.singleRowLimit = limit
-	case message.WALNameKafka:
-		limits.singleRowLimit = paramtable.Get().KafkaCfg.ProducerMessageMaxBytes.GetAsInt()
-		return limits
-	default:
-		return limits
+	if walName != message.WALNamePulsar || limit <= minPayload {
+		return limit, false
 	}
 	codec := cfg.ProducerCompressionType.GetValue()
-	if limit <= minPayload || codec == "none" {
-		return limits
+	if codec == "none" {
+		return limit, false
 	}
 	reserve := cfg.MessageReserveSize.GetAsInt()
 	if reserve < minReserve || reserve > limit-minPayload {
@@ -78,9 +64,24 @@ func GetDMLMessageSizeLimit(walName message.WALName) DMLPackingLimits {
 		expansion = limit/255 + 16
 	}
 	reserve = max(reserve, minReserve+expansion)
-	limits.MaxMessageSize = max(minPayload, limit-reserve)
-	limits.Reserved = true
-	return limits
+	return max(minPayload, limit-reserve), true
+}
+
+func getMaxSingleRowSize(walName message.WALName) (int, bool) {
+	switch walName {
+	case message.WALNamePulsar:
+		limit := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
+		return limit, limit > 0
+	case message.WALNameKafka:
+		limit := paramtable.Get().KafkaCfg.ProducerMessageMaxBytes.GetAsInt()
+		return limit, limit > 0
+	case message.WALNameRocksmq, message.WALNameWoodpecker:
+		// RocksMQ page size and Woodpecker batch size are not hard limits
+		// on an individual WAL entry.
+		return 0, false
+	default:
+		return 0, false
+	}
 }
 
 // GenInsertMsgsByPartition splits the insert payload of a partition into
@@ -92,8 +93,13 @@ func GenInsertMsgsByPartition(ctx context.Context,
 	rowOffsets []int,
 	channelName string,
 	insertMsg *msgstream.InsertMsg,
-	limits DMLPackingLimits,
+	walName message.WALName,
 ) ([]msgstream.TsMsg, error) {
+	// Field estimates can exceed the encoded size. Keep the backend's single-row
+	// limit here and check the reduced Pulsar budget on the packed estimate.
+	splitThreshold, _ := GetDMLMessageSizeLimit(walName)
+	singleRowLimit, hasSingleRowLimit := getMaxSingleRowSize(walName)
+
 	// create empty insert message
 	createInsertMsg := func(segmentID typeutil.UniqueID, channelName string) *msgstream.InsertMsg {
 		insertReq := &msgpb.InsertRequest{
@@ -134,18 +140,16 @@ func GenInsertMsgsByPartition(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		// A field estimate may exceed the encoded size. Only the packed
-		// message is checked against the reduced Pulsar limit.
-		if limits.singleRowLimit > 0 && curRowMessageSize >= limits.singleRowLimit {
+		if hasSingleRowLimit && curRowMessageSize >= singleRowLimit {
 			return nil, merr.WrapErrParameterTooLarge(fmt.Sprintf(
 				"single row at offset %d is too large to fit in one WAL message: estimated size=%d bytes, limit=%d bytes",
-				offset, curRowMessageSize, limits.singleRowLimit,
+				offset, curRowMessageSize, singleRowLimit,
 			))
 		}
 
 		// If the insert message size exceeds the threshold, flush the current
 		// message first.
-		if msg.NumRows > 0 && requestSize+curRowMessageSize >= limits.MaxMessageSize {
+		if msg.NumRows > 0 && requestSize+curRowMessageSize >= splitThreshold {
 			repackedMsgs = append(repackedMsgs, msg)
 			msg = createInsertMsg(segmentID, channelName)
 			requestSize = 0

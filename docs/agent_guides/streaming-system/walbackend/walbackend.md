@@ -22,9 +22,13 @@ only requires restarting StreamingNode. When the limit is close to the broker
 limit, upgrade Proxy first when enabling compression. Disable compression on
 StreamingNode before removing the Proxy allowance.
 
-In 3.0, Proxy resolves the DML packing limits once per attempt and reuses
-them across partitions, insert and delete packing, and partial-update CAS
-validation. For compressed Pulsar writes, Proxy subtracts the larger of
+In 3.0, Proxy repacks DML before StreamingNode appends it. Packing and
+partial-update CAS validation read the current size limit independently.
+CAS validation uses one limit for all insert messages. If a configuration
+change lowers the limit below the size of a packed message, Proxy rejects
+that attempt before submitting it to the WAL.
+
+For compressed Pulsar writes, Proxy subtracts the larger of
 `pulsar.messageReserveSize` (64 KiB by default) and the codec minimum from
 `pulsar.maxMessageSize`. The minimum includes 8 KiB for metadata plus the
 codec's worst-case expansion at the configured limit. All ZSTD levels use

@@ -1121,7 +1121,6 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -1137,7 +1136,6 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{},
-		currentDMLPackingLimits(),
 	)
 	require.Error(t, err)
 
@@ -1151,7 +1149,6 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{vchannel: nil},
-		currentDMLPackingLimits(),
 	)
 	require.Error(t, err)
 
@@ -1166,7 +1163,6 @@ func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
 		nil,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
@@ -1195,13 +1191,17 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedCASMessage(t *testing
 		nil,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, unsplit, 1)
+	task.partialUpdateCASGroups = groups
+	require.NoError(t, task.attachPartialUpdateCAS(unsplit))
+
+	// A lower limit takes effect at CAS validation, even for an already packed message.
 	maxMessageSize := unsplit[0].EstimateSize() - 1
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().PulsarCfg.MaxMessageSize.Key, strconv.Itoa(maxMessageSize)))
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().PulsarCfg.MaxMessageSize.Key) })
+	require.ErrorIs(t, task.attachPartialUpdateCAS(unsplit), merr.ErrServiceInternal)
 
 	msgs, err := repackInsertDataForStreamingService(
 		context.Background(),
@@ -1212,10 +1212,10 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedCASMessage(t *testing
 		nil,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
+	require.NoError(t, task.attachPartialUpdateCAS(msgs))
 
 	rowIDs := make([]int64, 0, len(pks))
 	for _, msg := range msgs {
@@ -1253,7 +1253,6 @@ func TestRepackInsertDataForStreamingServiceRejectsOversizedSingleRow(t *testing
 		nil,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, baseline, 1)
@@ -1269,7 +1268,6 @@ func TestRepackInsertDataForStreamingServiceRejectsOversizedSingleRow(t *testing
 		nil,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 }
@@ -1299,7 +1297,7 @@ func TestRepackInsertDataByPartitionForStreamingServicePropagatesPackingError(t 
 		nil,
 		1,
 		nil,
-		channelmgr.GetDMLMessageSizeLimit(streamingmessage.WALNamePulsar),
+		streamingmessage.WALNamePulsar,
 	)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
@@ -1320,7 +1318,7 @@ func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.
 		},
 	}
 	pack := func(offsets ...int) ([]streamingmessage.MutableMessage, error) {
-		return repackInsertDataByPartitionForStreamingService(t.Context(), 200, "_default", offsets, "v0", insert, nil, 1, nil, channelmgr.GetDMLMessageSizeLimit(streamingmessage.WALNamePulsar))
+		return repackInsertDataByPartitionForStreamingService(t.Context(), 200, "_default", offsets, "v0", insert, nil, 1, nil, streamingmessage.WALNamePulsar)
 	}
 	msgs, err := pack(0, 1)
 	require.NoError(t, err)
@@ -1405,7 +1403,7 @@ func TestRepackInsertDataByPartitionForStreamingServicePreservesEntityPackingOrd
 		nil,
 		1,
 		meta,
-		channelmgr.GetDMLMessageSizeLimit(streamingmessage.WALNamePulsar),
+		streamingmessage.WALNamePulsar,
 	)
 	require.NoError(t, err)
 	require.Len(t, baseline, 1)
@@ -1421,7 +1419,7 @@ func TestRepackInsertDataByPartitionForStreamingServicePreservesEntityPackingOrd
 		[]int{0, 1},
 		partialUpdateCASTestVChannels[0],
 		task.upsertMsg.InsertMsg,
-		channelmgr.GetDMLMessageSizeLimit(streamingmessage.WALNamePulsar),
+		streamingmessage.WALNamePulsar,
 	)
 	require.NoError(t, err)
 	require.Len(t, entityPacked, 2)
@@ -1436,7 +1434,7 @@ func TestRepackInsertDataByPartitionForStreamingServicePreservesEntityPackingOrd
 		nil,
 		1,
 		meta,
-		channelmgr.GetDMLMessageSizeLimit(streamingmessage.WALNamePulsar),
+		streamingmessage.WALNamePulsar,
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
@@ -1485,7 +1483,6 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
@@ -1503,7 +1500,6 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{},
-		currentDMLPackingLimits(),
 	)
 	require.Error(t, err)
 
@@ -1519,7 +1515,6 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		map[string]*messagespb.PartialUpdateCAS{vchannel: nil},
-		currentDMLPackingLimits(),
 	)
 	require.Error(t, err)
 
@@ -1536,7 +1531,6 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testi
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
@@ -1574,7 +1568,6 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceSplitsOversizedCASMe
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, unsplit, 1)
@@ -1593,7 +1586,6 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceSplitsOversizedCASMe
 		task.schema.CollectionSchema,
 		1,
 		groups,
-		currentDMLPackingLimits(),
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
@@ -1668,7 +1660,6 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg,
 			result *milvuspb.MutationResult, _ *schemapb.FieldData, _ *streamingmessage.CipherConfig,
 			_ *schemapb.CollectionSchema, _ int32, _ map[string]*messagespb.PartialUpdateCAS,
-			_ channelmgr.DMLPackingLimits,
 		) ([]streamingmessage.MutableMessage, error) {
 			require.Same(t, task.result, result)
 			require.Equal(t, []int64{20, 10}, result.GetIDs().GetIntId().GetData())
@@ -1678,7 +1669,7 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 	).Build()
 	defer partitionPatch.UnPatch()
 
-	msgs, err := task.packInsertMessage(context.Background(), nil, currentDMLPackingLimits())
+	msgs, err := task.packInsertMessage(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 	require.Equal(t, []string{partialUpdateCASTestVChannels[0], partialUpdateCASTestVChannels[0]}, task.partialState.writeChannels)
@@ -1705,7 +1696,6 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 			_ *streamingmessage.CipherConfig,
 			_ int32,
 			_ map[string]*messagespb.PartialUpdateCAS,
-			_ channelmgr.DMLPackingLimits,
 		) ([]streamingmessage.MutableMessage, error) {
 			require.Equal(t, task.collectionID, insertMsg.GetCollectionID())
 			routingIDs = result.GetIDs()
@@ -1719,7 +1709,7 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 	).Build()
 	defer repackPatch.UnPatch()
 
-	msgs, err := task.packInsertMessage(context.Background(), nil, currentDMLPackingLimits())
+	msgs, err := task.packInsertMessage(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 	require.Equal(t, []int64{10, 1001}, routingIDs.GetIntId().GetData())
@@ -1735,7 +1725,7 @@ func TestPackDeleteMessageSkipsEmptyPrimaryKeys(t *testing.T) {
 		},
 	}
 
-	msgs, err := task.packDeleteMessage(context.Background(), nil, currentDMLPackingLimits())
+	msgs, err := task.packDeleteMessage(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 }
@@ -1867,7 +1857,7 @@ func TestAttachPartialUpdateCASRejectsMissingMarker(t *testing.T) {
 			ObservedPchannelTerm: 1,
 		},
 	}
-	err := task.attachPartialUpdateCAS(insertMsgs[:1], currentDMLPackingLimits().MaxMessageSize)
+	err := task.attachPartialUpdateCAS(insertMsgs[:1])
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.Contains(t, err.Error(), "missing CAS metadata")
 }
@@ -1945,14 +1935,7 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 	defer m.UnPatch()
 	m = mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(UniqueID(100), nil).Build()
 	defer m.UnPatch()
-	// Delete IDs are allocated after insert packing and before CAS validation.
-	// A config refresh here must only affect the next packing attempt.
-	maxSize := &paramtable.Get().PulsarCfg.MaxMessageSize
-	defer maxSize.SwapTempValue(maxSize.SwapTempValue(strconv.Itoa(2 << 20)))
-	m = mockey.Mock((*allocator.IDAllocator).Alloc).To(func(_ *allocator.IDAllocator, _ uint32) (UniqueID, UniqueID, error) {
-		maxSize.SwapTempValue("64")
-		return 1000, 1001, nil
-	}).Build()
+	m = mockey.Mock((*allocator.IDAllocator).Alloc).Return(UniqueID(1000), UniqueID(1001), nil).Build()
 	defer m.UnPatch()
 
 	err := task.Execute(context.Background())
@@ -1961,7 +1944,6 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 	require.Equal(t, 1, fakeWAL.resolveCalls)
 	require.Equal(t, 1, fakeWAL.appendCalls)
 	require.Len(t, fakeWAL.appended, 2)
-	require.Greater(t, fakeWAL.appended[0].EstimateSize(), maxSize.GetAsInt())
 	requireAppendedPartialUpdateCASGroups(t, fakeWAL.appended, expected, 1000, 9)
 	require.Equal(t, []int64{20, 10, 30}, task.result.GetIDs().GetIntId().GetData())
 	insert := streamingmessage.MustAsMutableInsertMessageV1(fakeWAL.appended[0])
@@ -1999,7 +1981,7 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	firstAttemptReadTS := uint64(1000)
 
 	m := mockey.Mock((*UpsertTask).packInsertMessage).To(
-		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig, _ channelmgr.DMLPackingLimits) ([]streamingmessage.MutableMessage, error) {
+		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig) ([]streamingmessage.MutableMessage, error) {
 			insertMsgs, _ := buildPartialUpdateCASTestMessages(
 				t,
 				task.collectionID,
@@ -2013,7 +1995,7 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	).Build()
 	defer m.UnPatch()
 	m = mockey.Mock((*UpsertTask).packDeleteMessage).To(
-		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig, _ channelmgr.DMLPackingLimits) ([]streamingmessage.MutableMessage, error) {
+		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig) ([]streamingmessage.MutableMessage, error) {
 			_, deleteMsgs := buildPartialUpdateCASTestMessages(
 				t,
 				task.collectionID,
@@ -2451,7 +2433,7 @@ func TestPreparePartialUpdateCASGroupsRejectsInvalidTerm(t *testing.T) {
 func TestAttachPartialUpdateCASRequiresMetadataSnapshot(t *testing.T) {
 	task, insertMsgs, deleteMsgs := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
 
-	err := task.attachPartialUpdateCAS(append(insertMsgs, deleteMsgs...), currentDMLPackingLimits().MaxMessageSize)
+	err := task.attachPartialUpdateCAS(append(insertMsgs, deleteMsgs...))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "metadata snapshot is empty")
 }
@@ -2489,7 +2471,7 @@ func TestAttachPartialUpdateCASValidatesPreparedGroups(t *testing.T) {
 	// Validation uses the attempt-scoped channel snapshot and does not rebuild
 	// metadata from the request payload after message encryption.
 	task.req.FieldsData = nil
-	err := task.attachPartialUpdateCAS(append(insertMsgs, deleteMsgs...), currentDMLPackingLimits().MaxMessageSize)
+	err := task.attachPartialUpdateCAS(append(insertMsgs, deleteMsgs...))
 	require.NoError(t, err)
 }
 
@@ -2520,7 +2502,7 @@ func TestAttachPartialUpdateCASRejectsVChannelMismatch(t *testing.T) {
 			messageGroups,
 		)
 
-		err := task.attachPartialUpdateCAS(insertMsgs, currentDMLPackingLimits().MaxMessageSize)
+		err := task.attachPartialUpdateCAS(insertMsgs)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.Contains(t, err.Error(), "no CAS metadata")
 	})
@@ -2542,7 +2524,7 @@ func TestAttachPartialUpdateCASRejectsVChannelMismatch(t *testing.T) {
 			task.partialUpdateCASGroups,
 		)
 
-		err := task.attachPartialUpdateCAS(insertMsgs, currentDMLPackingLimits().MaxMessageSize)
+		err := task.attachPartialUpdateCAS(insertMsgs)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.Contains(t, err.Error(), "no insert message")
 	})
@@ -2582,7 +2564,7 @@ func TestAttachPartialUpdateCASAcceptsEveryBuilderMarkedInsertChunk(t *testing.T
 	first, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels[:1], []int64{10}, nil, task.partialUpdateCASGroups)
 	second, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels[:1], []int64{20}, nil, task.partialUpdateCASGroups)
 	msgs := []streamingmessage.MutableMessage{first[0], second[0]}
-	require.NoError(t, task.attachPartialUpdateCAS(msgs, currentDMLPackingLimits().MaxMessageSize))
+	require.NoError(t, task.attachPartialUpdateCAS(msgs))
 
 	for _, msg := range msgs {
 		meta, err := streamingmessage.ExtractPartialUpdateCAS(msg)
@@ -2601,7 +2583,10 @@ func TestAttachPartialUpdateCASRejectsOversizedInvariant(t *testing.T) {
 	preparePartialUpdateCASTestGroups(t, task)
 	insertMsgs, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels[:1], []int64{10}, nil, task.partialUpdateCASGroups)
 
-	err := task.attachPartialUpdateCAS(insertMsgs, insertMsgs[0].EstimateSize()-1)
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().PulsarCfg.MaxMessageSize.Key, strconv.Itoa(insertMsgs[0].EstimateSize()-1)))
+	defer paramtable.Get().Reset(paramtable.Get().PulsarCfg.MaxMessageSize.Key)
+
+	err := task.attachPartialUpdateCAS(insertMsgs)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
