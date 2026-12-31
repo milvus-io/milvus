@@ -288,9 +288,12 @@ L[n] is the projected load when the pass starts, and N_s is the number of
 eligible nodes. Both sides are needed: a bound on In alone can still drain one
 source far below the mean. Count only the net displacement of the pass, not
 nodes that the search visits in between. One segment per node always fits, so
-indivisible large segments still progress. A move that empties a node beyond K_s
-is exempt because it only pays off when complete. Must placement, including
-node removal, is never limited.
+indivisible large segments still progress. Two moves of everything the shard has
+on one node are exempt because they only pay off when complete: emptying a node
+beyond K_s, and, once K_s nodes are open, replacing one node by an empty one. A
+single segment cannot start the latter, since it would open an excess node. Allow
+one replacement per pass. Exempt moves still count toward the bounds. Must
+placement, including node removal, is never limited.
 
 These bounds follow node totals, so they are near zero when totals are even.
 When a shard or its collection exceeds U_s or U_c on a node, raise them to the

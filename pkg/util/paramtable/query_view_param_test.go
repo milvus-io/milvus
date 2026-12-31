@@ -107,6 +107,7 @@ func TestQueryViewConfiguration(t *testing.T) {
 		"balancer.shardBatchSize":                          "100",
 		"balancer.reconcileInterval":                       "1m",
 		"balancer.optimization.enabled":                    "true",
+		"balancer.optimization.moveShareLimit.enabled":     "true",
 		"balancer.optimization.minScoreGain":               "1",
 		"balancer.scoring.targetLogicalSizePerNode":        "100000",
 		"balancer.scoring.resourceGroup.weight":            "1",

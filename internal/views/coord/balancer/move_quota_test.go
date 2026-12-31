@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,7 +36,7 @@ func TestMoveQuotaDisabled(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, entries := quotaContext(10, 3, nil, 6, 6, 0)
 			change(ctx)
-			quota := newMoveQuota(ctx)
+			quota := newMoveQuota(ctx, maps.Clone(ctx.assignments))
 			require.Nil(t, quota)
 			require.True(t, quota.take(ctx, entries, 3))
 		})
@@ -45,7 +46,7 @@ func TestMoveQuotaDisabled(t *testing.T) {
 func TestMoveQuotaLimitsBothSides(t *testing.T) {
 	// Loads 26/22/0 with mean 16. The shard owns 12 of 48 rows, a quarter.
 	ctx, entries := quotaContext(16, 3, map[int64]int64{1: 20, 2: 16}, 6, 6, 0)
-	quota := newMoveQuota(ctx)
+	quota := newMoveQuota(ctx, maps.Clone(ctx.assignments))
 	require.InDelta(t, 16*.25, quota.inLimit[3], 1e-9)
 	require.Zero(t, quota.inLimit[1], "a node above the mean has no gap")
 	require.InDelta(t, 10*6./26, quota.outLimit[1], 1e-9)
@@ -70,7 +71,7 @@ func TestMoveQuotaLimitsBothSides(t *testing.T) {
 
 func TestMoveQuotaAllowsOneOversizedSegment(t *testing.T) {
 	ctx, entries := quotaContext(100, 3, map[int64]int64{1: 98, 2: 98, 3: 94}, 3, 3, 0)
-	quota := newMoveQuota(ctx)
+	quota := newMoveQuota(ctx, maps.Clone(ctx.assignments))
 	require.Less(t, quota.inLimit[3], 1.)
 	require.True(t, quota.take(ctx, entries[:1], 3))
 	ctx.assign(entries[:1], 3)
@@ -81,7 +82,7 @@ func TestMoveQuotaAllowsOneOversizedSegment(t *testing.T) {
 // Charging the stop would strand the segment there and cause a real extra move.
 func TestMoveQuotaIgnoresIntermediateNodes(t *testing.T) {
 	ctx, entries := quotaContext(16, 3, map[int64]int64{1: 20, 2: 11}, 6, 6, 0)
-	quota := newMoveQuota(ctx)
+	quota := newMoveQuota(ctx, maps.Clone(ctx.assignments))
 	for _, destination := range []int64{2, 3} {
 		require.True(t, quota.take(ctx, entries[:1], destination))
 		ctx.assign(entries[:1], destination)
@@ -96,11 +97,11 @@ func TestMoveQuotaAllowsClosingExcessNode(t *testing.T) {
 	// Every node is at the mean, so neither side has any quota.
 	base := map[int64]int64{1: 5, 2: 5, 3: 7}
 	ctx, entries := quotaContext(10, 2, base, 5, 5, 3)
-	require.True(t, newMoveQuota(ctx).take(ctx, entries[10:], 1))
-	require.False(t, newMoveQuota(ctx).take(ctx, entries[10:12], 1), "a partial move closes nothing")
+	require.True(t, newMoveQuota(ctx, maps.Clone(ctx.assignments)).take(ctx, entries[10:], 1))
+	require.False(t, newMoveQuota(ctx, maps.Clone(ctx.assignments)).take(ctx, entries[10:12], 1), "a partial move closes nothing")
 
 	ctx, entries = quotaContext(10, 3, base, 5, 5, 3)
-	require.False(t, newMoveQuota(ctx).take(ctx, entries[10:], 1), "the fanout is already within the preference")
+	require.False(t, newMoveQuota(ctx, maps.Clone(ctx.assignments)).take(ctx, entries[10:], 1), "the fanout is already within the preference")
 }
 
 // Doubling the nodes must neither overfill the new ones nor move segments back.
@@ -171,7 +172,7 @@ func TestMoveQuotaFollowsConcentration(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, _ := quotaContext(100, 3, map[int64]int64{1: 88, 2: 100, 3: 100}, 12, 0, 0)
 			ctx.shardLimit, ctx.collectionLimit, ctx.collectionBase = test.shardLimit, test.collectionLimit, test.collectionBase
-			quota := newMoveQuota(ctx)
+			quota := newMoveQuota(ctx, maps.Clone(ctx.assignments))
 			require.InDelta(t, test.out, quota.outLimit[1], 1e-9)
 			require.Zero(t, quota.inLimit[1])
 			for _, node := range []int64{2, 3} {
@@ -206,4 +207,60 @@ func TestBalanceSimulationSpreadsConcentratedShard(t *testing.T) {
 	result := s.settle("spread", nil, 0, 40)
 	require.Positive(t, result.Counters.MovedRows)
 	require.LessOrEqual(t, result.Counters.Prepares, 2)
+}
+
+// Shards at their preferred fanout can only reach a new node by moving a whole
+// node's group: a single segment would open an excess node.
+func TestBalanceSimulationScaleOutAtPreferredFanout(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		before, after    int64
+		collections      int64
+		segments         int
+		size, maxPerNode int64
+	}{
+		{"2 to 4", 2, 4, 10, 4, 40_000, 520_000},
+		{"6 to 12", 6, 12, 30, 4, 50_000, 700_000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newBalanceSimulation(t, int(test.before))
+			for c := int64(1); c <= test.collections; c++ {
+				sizes := make([]int64, test.segments)
+				for i := range sizes {
+					sizes[i] = test.size
+				}
+				s.addCollection(c, []string{"rg1"}, [][]int64{sizes})
+			}
+			s.settle("initial", nil, 0, 20)
+			for n := test.before + 1; n <= test.after; n++ {
+				s.node(n, "rg1", true, false)
+			}
+			s.settle("expanded", nil, 0, 40)
+			loads := map[int64]int64{}
+			for _, view := range s.views {
+				for _, node := range view.up.assignments {
+					loads[node] += test.size
+				}
+			}
+			for n := int64(1); n <= test.after; n++ {
+				require.Positive(t, loads[n], "node %d is idle: %v", n, loads)
+				require.LessOrEqual(t, loads[n], test.maxPerNode, "%v", loads)
+			}
+		})
+	}
+}
+
+// An exempt move still counts, so a later hop in the pass cannot create quota.
+func TestMoveQuotaCountsExemptMoves(t *testing.T) {
+	ctx, entries := quotaContext(10, 2, map[int64]int64{1: 5, 2: 5, 3: 7}, 5, 5, 3)
+	quota := newMoveQuota(ctx, maps.Clone(ctx.assignments))
+	require.True(t, quota.take(ctx, entries[10:], 1))
+	ctx.assign(entries[10:], 1)
+	require.Equal(t, 3., quota.movedOutOf[3])
+	require.Equal(t, 3., quota.movedInto[1])
+	require.True(t, quota.take(ctx, entries[10:11], 3))
+	ctx.assign(entries[10:11], 3)
+	require.Equal(t, 2., quota.movedOutOf[3])
+	require.Equal(t, 2., quota.movedInto[1])
+	require.False(t, quota.take(ctx, entries[5:6], 1), "node 1 has no quota left")
 }

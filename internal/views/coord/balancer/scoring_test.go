@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"maps"
 	"math"
 	"math/rand"
 	"testing"
@@ -111,7 +112,7 @@ func TestSizeOrderedOptimizationMatchesFullSweep(t *testing.T) {
 		for i := range entries {
 			expected.tryMoves(entries[i : i+1])
 		}
-		actual.optimize(entries)
+		actual.optimize(entries, maps.Clone(actual.assignments))
 		require.Equal(t, expected.assignments, actual.assignments, "trial %d", trial)
 		if trial == 0 {
 			require.Equal(t, map[int64]int64{1: 1, 2: 2, 3: 2}, actual.assignments)
@@ -137,6 +138,6 @@ func TestSizeCutoffSkipsBalancedSingleMoves(t *testing.T) {
 		tryMoves(c, segments)
 	}).Build()
 	defer patch.UnPatch()
-	ctx.optimize(entries)
+	ctx.optimize(entries, maps.Clone(ctx.assignments))
 	require.Equal(t, []int{4, 2, 2}, groupSizes)
 }

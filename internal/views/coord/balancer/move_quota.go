@@ -1,9 +1,6 @@
 package balancer
 
-import (
-	"maps"
-	"math"
-)
+import "math"
 
 // moveQuota bounds how much one shard moves in one optional pass. Shards are
 // planned one after another, so without a bound the first ones fill a new node
@@ -17,11 +14,13 @@ type moveQuota struct {
 	origin                map[int64]int64 // assignment at the start of the pass
 	inLimit, outLimit     map[int64]float64
 	movedInto, movedOutOf map[int64]float64
+	replacing             bool
+	replaced              int64 // node whose whole group this pass moves to an empty node
 }
 
-// newMoveQuota returns nil, meaning unlimited, when the limit is disabled or the
+// newMoveQuota takes the immutable assignments of the pass start. It returns nil, meaning unlimited, when the limit is disabled or the
 // shard prefers one node: such a shard must move as a whole.
-func newMoveQuota(ctx *allocationContext) *moveQuota {
+func newMoveQuota(ctx *allocationContext, origin map[int64]int64) *moveQuota {
 	if !ctx.config.MoveShareLimitEnabled || ctx.fanout <= 1 || ctx.mean <= 0 {
 		return nil
 	}
@@ -30,7 +29,7 @@ func newMoveQuota(ctx *allocationContext) *moveQuota {
 		size += float64(rows)
 	}
 	q := &moveQuota{
-		origin:  maps.Clone(ctx.assignments),
+		origin:  origin,
 		inLimit: make(map[int64]float64), outLimit: make(map[int64]float64),
 		movedInto: make(map[int64]float64), movedOutOf: make(map[int64]float64),
 	}
@@ -77,7 +76,7 @@ func (q *moveQuota) allowSpread(ctx *allocationContext, base map[int64]int64, li
 // nodes, and an intermediate stop must not consume that node's quota. One segment
 // per node always fits, otherwise a segment larger than the share never moves.
 func (q *moveQuota) take(ctx *allocationContext, segments []*SegmentDataView, destination int64) bool {
-	if q == nil || closesExcessNode(ctx, segments, destination) {
+	if q == nil {
 		return true
 	}
 	out, in := make(map[int64]float64), make(map[int64]float64)
@@ -106,7 +105,9 @@ func (q *moveQuota) take(ctx *allocationContext, segments []*SegmentDataView, de
 		}
 		return true
 	}
-	if !fits(out, q.movedOutOf, q.outLimit) || !fits(in, q.movedInto, q.inLimit) {
+	// Exempt moves count too, or a later hop would credit a node never charged.
+	if !q.exempt(ctx, segments, destination) &&
+		(!fits(out, q.movedOutOf, q.outLimit) || !fits(in, q.movedInto, q.inLimit)) {
 		return false
 	}
 	for node, size := range out {
@@ -118,12 +119,11 @@ func (q *moveQuota) take(ctx *allocationContext, segments []*SegmentDataView, de
 	return true
 }
 
-// closesExcessNode reports a move that empties a node beyond the preferred
-// fanout. It only pays off when complete, so a partial quota would block it forever.
-func closesExcessNode(ctx *allocationContext, segments []*SegmentDataView, destination int64) bool {
-	if ctx.opened <= ctx.fanout || ctx.counts[destination] == 0 {
-		return false
-	}
+// exempt reports a move of everything the shard has on one node that only pays
+// off when complete, so a partial quota would block it forever: emptying a node
+// beyond the preferred fanout, or replacing a node by an empty one when a single
+// segment would open an excess node. A pass replaces at most one node.
+func (q *moveQuota) exempt(ctx *allocationContext, segments []*SegmentDataView, destination int64) bool {
 	source := ctx.assignments[segments[0].SegmentID]
 	if source == destination || len(segments) != ctx.counts[source] {
 		return false
@@ -133,5 +133,13 @@ func closesExcessNode(ctx *allocationContext, segments []*SegmentDataView, desti
 			return false
 		}
 	}
+	if ctx.counts[destination] > 0 {
+		return ctx.opened > ctx.fanout
+	}
+	origin := q.origin[segments[0].SegmentID]
+	if ctx.opened < ctx.fanout || (q.replacing && q.replaced != origin) {
+		return false
+	}
+	q.replacing, q.replaced = true, origin
 	return true
 }

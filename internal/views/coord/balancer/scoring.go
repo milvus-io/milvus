@@ -228,7 +228,8 @@ func (ctx *allocationContext) assign(segments []*SegmentDataView, node int64) {
 
 // optimize considers compound moves before individual segments. Entries are
 // in publication order (largest first), including after partition filtering.
-func (ctx *allocationContext) optimize(entries []*SegmentDataView) {
+// baseline is a copy of the current assignments.
+func (ctx *allocationContext) optimize(entries []*SegmentDataView, baseline map[int64]int64) {
 	if len(entries) == 0 || len(ctx.nodes) < 2 {
 		return
 	}
@@ -238,7 +239,7 @@ func (ctx *allocationContext) optimize(entries []*SegmentDataView) {
 		byNode[node] = append(byNode[node], segment)
 	}
 
-	ctx.quota = newMoveQuota(ctx)
+	ctx.quota = newMoveQuota(ctx, baseline)
 	ctx.tryMoves(entries)
 	for _, node := range ctx.nodes {
 		if group := byNode[node]; len(group) > 0 {
