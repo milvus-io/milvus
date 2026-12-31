@@ -3,6 +3,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -160,13 +161,22 @@ func TestSaveBinlogPathsAdoptsGlobalStatsAtomically(t *testing.T) {
 				fields = append(fields, head.Key.FieldID)
 				require.Equal(t, int64(2), head.Version)
 				require.Len(t, head.Partitions[0].Diffs[model.GlobalStatsSegment], 2)
-				input := head.Partitions[0]
+				selected := m.SelectGlobalStatsCompactionInputs(head, 1, 0, nil)
+				require.NotNil(t, selected)
+				input := selected.Partitions[0]
+				require.Len(t, input.Diffs[model.GlobalStatsSegment], 2)
 				require.EqualValues(t, 50, input.Diffs[model.GlobalStatsSegment][first.GetSegmentID()].DmlTs)
 				require.EqualValues(t, 99, input.Diffs[model.GlobalStatsSegment][20].DmlTs)
-
+				mainID := 1000 + head.Key.FieldID*10
+				_, applied, err := m.ApplyGlobalStatsCompaction(ctx, &model.GlobalStatsCompactionUpdate{
+					Key: head.Key, OperationID: mainID - 1, OutputMain: mainID,
+					Partitions: []model.GlobalStatsCompactionPartition{{PartitionID: input.PartitionID, InputDiffs: slices.Collect(input.Diffs.Resources()), OutputMain: mainID + 1}},
+				})
+				require.NoError(t, err)
+				require.True(t, applied)
 			}
 			require.ElementsMatch(t, []int64{102, 103}, fields)
-			// Replay the same owner after restart.
+			// Replay after restart, when the first owner already lives only in main.
 			before := len(store.publications)
 			recovered, err := meta.NewMeta(ctx, catalog, nil, collections, nil, meta.NoDomainMetas)
 			require.NoError(t, err)
@@ -181,8 +191,9 @@ func TestSaveBinlogPathsAdoptsGlobalStatsAtomically(t *testing.T) {
 			heads, err = metastore.ListGlobalStats(ctx, catalog)
 			require.NoError(t, err)
 			for _, head := range heads {
-				require.EqualValues(t, 2, head.Version)
-				require.Len(t, head.Partitions[0].Diffs[model.GlobalStatsSegment], 2)
+				require.EqualValues(t, 3, head.Version)
+				require.Empty(t, head.Partitions[0].Diffs)
+				require.EqualValues(t, 99, head.MainDmlTs)
 			}
 			require.NoError(t, recovered.DropPartitionSegmentsInChannel(ctx, "ch1", []int64{10}))
 			before = len(store.publications)

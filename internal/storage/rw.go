@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -58,6 +59,8 @@ const (
 )
 
 type rwOptions struct {
+	globalOnlyFields     typeutil.UniqueSet
+	skipBM25Fields       typeutil.UniqueSet
 	version              int64
 	op                   rwOp
 	bufferSize           int64
@@ -105,6 +108,34 @@ func (o *rwOptions) validate() error {
 }
 
 type RwOption func(*rwOptions)
+
+// GlobalOnlyBM25Fields selects the fields whose segment files can be omitted.
+func GlobalOnlyBM25Fields(targets []*datapb.GlobalStatsDiffTarget) typeutil.UniqueSet {
+	if len(targets) == 0 || paramtable.Get().DataCoordCfg.KeepSegmentStats.GetAsBool() {
+		return nil
+	}
+	fields := typeutil.NewUniqueSet()
+	for _, target := range targets {
+		fields.Insert(target.GetFieldId())
+	}
+	return fields
+}
+
+// Compaction computes its own signed diff from input rows.
+func WithCompactionBM25Stats(targets []*datapb.GlobalStatsDiffTarget) RwOption {
+	fields := GlobalOnlyBM25Fields(targets)
+	return func(options *rwOptions) {
+		options.skipBM25Fields = fields
+	}
+}
+
+// Import uses the complete in-memory segment stats as its diff.
+func WithImportBM25Stats(targets []*datapb.GlobalStatsDiffTarget) RwOption {
+	fields := GlobalOnlyBM25Fields(targets)
+	return func(options *rwOptions) {
+		options.globalOnlyFields = fields
+	}
+}
 
 func DefaultWriterOptions() *rwOptions {
 	return &rwOptions{
@@ -780,13 +811,18 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 			}
 		}
 	}
+	var writer interface {
+		BinlogRecordWriter
+		bm25StatsCollector() *Bm25StatsCollector
+	}
+	var err error
 	switch rwOptions.version {
 	case StorageV1:
 		rootPath := rwOptions.storageConfig.GetRootPath()
-		return newCompositeBinlogRecordWriter(collectionID, partitionID, segmentID, schema,
+		writer, err = newCompositeBinlogRecordWriter(collectionID, partitionID, segmentID, schema,
 			blobsWriter, allocator, chunkSize, rootPath, maxRowNum, opts...)
 	case StorageV2:
-		return newPackedBinlogRecordWriter(collectionID, partitionID, segmentID, schema,
+		writer, err = newPackedBinlogRecordWriter(collectionID, partitionID, segmentID, schema,
 			blobsWriter, allocator, maxRowNum,
 			rwOptions.bufferSize, rwOptions.multiPartUploadSize, rwOptions.columnGroups,
 			rwOptions.storageConfig,
@@ -810,24 +846,31 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 				return nil, err
 			}
 			w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
-			return w, nil
+			writer = w
+		} else {
+			w, err := newPackedManifestRecordWriter(collectionID, partitionID, segmentID, schema,
+				blobsWriter, allocator, maxRowNum,
+				rwOptions.bufferSize, rwOptions.multiPartUploadSize, rwOptions.columnGroups,
+				rwOptions.storageConfig,
+				pluginContext,
+				rwOptions.textRefsAsBinary,
+				rwOptions.writerFormat,
+				rwOptions.pkStatsConfig,
+			)
+			if err != nil {
+				return nil, err
+			}
+			w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
+			writer = w
 		}
-		w, err := newPackedManifestRecordWriter(collectionID, partitionID, segmentID, schema,
-			blobsWriter, allocator, maxRowNum,
-			rwOptions.bufferSize, rwOptions.multiPartUploadSize, rwOptions.columnGroups,
-			rwOptions.storageConfig,
-			pluginContext,
-			rwOptions.textRefsAsBinary,
-			rwOptions.writerFormat,
-			rwOptions.pkStatsConfig,
-		)
-		if err != nil {
-			return nil, err
-		}
-		w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
-		return w, nil
+	default:
+		return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
 	}
-	return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
+	if err != nil {
+		return nil, err
+	}
+	writer.bm25StatsCollector().configure(rwOptions)
+	return writer, nil
 }
 
 func NewDeltalogWriter(

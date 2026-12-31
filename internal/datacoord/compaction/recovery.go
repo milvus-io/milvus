@@ -74,6 +74,10 @@ func (c *Inspector) LoadMeta() error {
 	var failedTasks []*datapb.CompactionTask
 	for _, tasks := range triggers {
 		for _, task := range tasks {
+			// Global Stats restores its own plans directly into the global scheduler.
+			if task.GetType() == datapb.CompactionType_GlobalStatsCompaction {
+				continue
+			}
 			if ctask.IsCompactionTaskCleaned(task) {
 				mlog.Info(context.TODO(), "compactionInspector loadMeta abandon compactionTask",
 					mlog.Int64("planID", task.GetPlanID()),

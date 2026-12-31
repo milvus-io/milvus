@@ -225,16 +225,16 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		return merr.Status(err), nil
 	}
 
-	if len(req.GetSegmentBinlogs()) == 0 {
+	if len(req.GetSegmentBinlogs()) == 0 && req.GetType() != datapb.CompactionType_GlobalStatsCompaction {
 		mlog.Info(context.TODO(), "no segments to compact")
 		return merr.Success(), nil
 	}
 
-	if req.GetBeginLogID() == 0 {
+	if req.GetBeginLogID() == 0 && req.GetType() != datapb.CompactionType_GlobalStatsCompaction {
 		return merr.Status(merr.WrapErrServiceInternalMsg("invalid beginLogID")), nil
 	}
 
-	if req.GetPreAllocatedLogIDs().GetBegin() == 0 || req.GetPreAllocatedLogIDs().GetEnd() == 0 {
+	if (req.GetPreAllocatedLogIDs().GetBegin() == 0 || req.GetPreAllocatedLogIDs().GetEnd() == 0) && req.GetType() != datapb.CompactionType_GlobalStatsCompaction {
 		return merr.Status(merr.WrapErrServiceInternalMsg(fmt.Sprintf("invalid beginID %d or invalid endID %d", req.GetPreAllocatedLogIDs().GetBegin(), req.GetPreAllocatedLogIDs().GetEnd()))), nil
 	}
 
@@ -260,6 +260,8 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 	var task compactor.Compactor
 	binlogIO := io.NewBinlogIO(cm)
 	switch req.GetType() {
+	case datapb.CompactionType_GlobalStatsCompaction:
+		task = compactor.NewGlobalStatsCompactor(taskCtx, cm, req, compactionParams)
 	case datapb.CompactionType_Level0DeleteCompaction:
 		task = compactor.NewLevelZeroCompactionTask(
 			taskCtx,

@@ -521,6 +521,20 @@ func (s *CommonSuite) TestComposeDeleteFromDeltalogsV2() {
 	})
 }
 
+func TestCompactionSegmentBinlogFieldsUsesChildFields(t *testing.T) {
+	fields := segmentBinlogFields(&datapb.CompactionSegmentBinlogs{
+		FieldBinlogs: []*datapb.FieldBinlog{
+			{FieldID: 900, ChildFields: []int64{102, 103}},
+			{FieldID: 104},
+		},
+	})
+
+	require.Contains(t, fields, int64(102))
+	require.Contains(t, fields, int64(103))
+	require.Contains(t, fields, int64(104))
+	require.NotContains(t, fields, int64(900))
+}
+
 func (s *CommonSuite) TestVisitDeleteBatchesMixedVersions() {
 	ctx := context.Background()
 	const pkType = schemapb.DataType_Int64

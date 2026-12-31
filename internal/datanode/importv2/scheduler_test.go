@@ -1183,9 +1183,9 @@ func TestImportOutputsReplayAcrossFiles(t *testing.T) {
 			}
 			var rows []int64
 			build := outputs.build
-			outputs.build = func(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+			outputs.build = func(ctx context.Context, w *segmentWriter, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
 				rows = append(rows, batch.Rows)
-				return build(segment, batch)
+				return build(ctx, w, batch)
 			}
 			want := []int64{2, 2, 2, 2, 2, 2, 2, 2}
 			if tc.syncErr != nil {
@@ -1269,7 +1269,7 @@ func TestImportFailureWaitsForSubmittedWrites(t *testing.T) {
 				manager.Add(task)
 				manager.Update(1, UpdateState(datapb.ImportTaskStateV2_InProgress))
 				outputs := task.newOutputs()
-				outputs.build = func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
+				outputs.build = func(context.Context, *segmentWriter, storage.OutputBatch) (*syncmgr.SyncTask, error) {
 					return syncmgr.NewSyncTask(), nil
 				}
 				writeErr := errors.New("write failed")
@@ -1316,7 +1316,7 @@ func TestImportWritesShareOnePendingSyncPerSegment(t *testing.T) {
 		defer cancel(nil)
 		outputs := &importOutputs{
 			ctx: ctx, cancel: cancel, syncMgr: mgr,
-			build: func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
+			build: func(context.Context, *segmentWriter, storage.OutputBatch) (*syncmgr.SyncTask, error) {
 				return syncmgr.NewSyncTask(), nil
 			},
 		}

@@ -219,28 +219,14 @@ func importV3FragmentMaxRows() int64 {
 	return max(maxRows/2, 1)
 }
 
-// bm25OutputFieldCount returns the number of BM25 function output columns in
-// the schema. Import V3 reserves one log ID per BM25 output column plus the
-// row's own ID; the DataNode writer derives those columns from the schema it
-// receives, so DataCoord is the only reader of this count.
-func bm25OutputFieldCount(schema *schemapb.CollectionSchema) int {
-	n := 0
-	for _, function := range schema.GetFunctions() {
-		if function.GetType() == schemapb.FunctionType_BM25 {
-			n += len(function.GetOutputFieldIds())
-		}
-	}
-	return n
-}
-
 // importV3LogRangeWidth returns the number of log IDs one imported segment
-// consumes under the given writer spec: one manifest plus one log per BM25
-// field, and for StorageV2 one packed binlog per column group. Every (re)alloc
+// consumes. Reserve one manifest, a segment log and a Global diff per BM25
+// field, and one packed binlog per column group for StorageV2. Every (re)alloc
 // of a task's LogRange must size it from the same spec the dispatch plan
 // carries, so a hot-flipped storage version cannot exhaust a range that was
 // sized for the old version.
 func importV3LogRangeWidth(writerSpec *importv3pb.WriterSpec, bm25Fields int) (int64, error) {
-	perSegment := int64(1 + bm25Fields)
+	perSegment := int64(1 + 2*bm25Fields)
 	if writerSpec.GetStorageVersion() == storage.StorageV2 {
 		perSegment += int64(len(writerSpec.GetGroups()))
 	}

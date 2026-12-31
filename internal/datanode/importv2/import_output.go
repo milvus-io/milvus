@@ -35,10 +35,11 @@ import (
 // Files may route to the same segment. Serialize selection materialization
 // and handoff per segment, leaving other segments free to progress.
 type segmentWriter struct {
-	mu      sync.Mutex
-	segment *datapb.ImportRequestSegment
-	buffer  storage.OutputBuffer
-	commits storage.OutputCommits[*syncmgr.SyncTask]
+	mu          sync.Mutex
+	segment     *datapb.ImportRequestSegment
+	buffer      storage.OutputBuffer
+	commits     storage.OutputCommits[*syncmgr.SyncTask]
+	globalStats []*datapb.GlobalStatsDelta
 }
 
 type importOutputs struct {
@@ -50,12 +51,12 @@ type importOutputs struct {
 	segments []*datapb.ImportRequestSegment
 	syncMgr  syncmgr.SyncManager
 	cm       storage.ChunkManager
-	build    func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error)
+	build    func(context.Context, *segmentWriter, storage.OutputBatch) (*syncmgr.SyncTask, error)
 }
 
 func newImportOutputs(ctx context.Context, req *datapb.ImportRequest, budget taskcost.Budget,
 	mgr syncmgr.SyncManager, cm storage.ChunkManager, cipher hookutil.ImportCipherContext,
-	build func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error),
+	build func(context.Context, *segmentWriter, storage.OutputBatch) (*syncmgr.SyncTask, error),
 ) *importOutputs {
 	// Several files can feed one segment, and a channel/partition pair
 	// may have several segments. Count the assigned outputs once per task.
@@ -107,7 +108,7 @@ func (o *importOutputs) sender(w *segmentWriter) func(storage.OutputBatch) error
 	return func(batch storage.OutputBatch) error {
 		return w.commits.Seal(func() (*syncmgr.SyncTask, error) {
 			defer batch.Release()
-			task, err := o.write(o.ctx, w.segment, batch)
+			task, err := o.write(o.ctx, w, batch)
 			if err != nil {
 				o.cancel(err)
 			}
@@ -117,11 +118,11 @@ func (o *importOutputs) sender(w *segmentWriter) func(storage.OutputBatch) error
 }
 
 // The caller owns the batch until the sync finishes, including during replay.
-func (o *importOutputs) write(ctx context.Context, segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+func (o *importOutputs) write(ctx context.Context, w *segmentWriter, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	task, err := o.build(segment, batch)
+	task, err := o.build(ctx, w, batch)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +155,7 @@ func (o *importOutputs) finish(readers []*conc.Future[any], manager TaskManager,
 				err = infoErr
 				break
 			}
+			info.GlobalStats = o.writers[task.SegmentID()].globalStats
 			actions = append(actions, UpdateSegmentInfo(info))
 		}
 		if err != nil {
@@ -203,7 +205,7 @@ func (o *importOutputs) replay() ([]*syncmgr.SyncTask, error) {
 			w := o.writers[segment.GetSegmentID()]
 			if err := replay.Submit(func(ctx context.Context) error {
 				return replay.ForEach(&w.buffer, func(batch storage.OutputBatch) error {
-					task, err := o.write(ctx, segment, batch)
+					task, err := o.write(ctx, w, batch)
 					if err != nil {
 						return err
 					}
