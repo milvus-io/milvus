@@ -604,6 +604,7 @@ class TestMilvusClientTimestamptzValid(TestMilvusClientV2Base):
         method:
             1. Insert two rows and flush them, then insert two more rows
             2. Query and search with order_by on the timestamptz field
+            3. Search with the same hidden timestamp as the group key and sort key
         expected: rows follow the instants, not the input strings, with NULL last for asc and first for desc
         """
         client = self._client()
@@ -647,6 +648,27 @@ class TestMilvusClientTimestamptzValid(TestMilvusClientV2Base):
             assert [row[default_primary_key_field_name] for row in res] == expected
             res = self.search(client, collection_name, vectors[:1], **params)[0]
             assert [hit[default_primary_key_field_name] for hit in res[0]] == expected
+
+        # Rows 1 and 5 represent the same instant in different time zones.
+        same_instant = {
+            default_primary_key_field_name: 5,
+            default_vector_field_name: vectors[1],
+            default_timestamp_field_name: "2025-01-01T00:00:00Z",
+        }
+        self.insert(client, collection_name, [same_instant])
+        res = self.search(
+            client,
+            collection_name,
+            vectors[:1],
+            group_by_field=default_timestamp_field_name,
+            group_size=2,
+            order_by_fields=[{"field": default_timestamp_field_name, "order": "desc"}],
+            output_fields=[default_primary_key_field_name],
+            offset=1,
+            limit=3,
+        )[0]
+        # Skip the NULL group. The three remaining groups include four hits.
+        assert [hit[default_primary_key_field_name] for hit in res[0]] == [3, 4, 1, 5]
 
         self.drop_collection(client, collection_name)
 
