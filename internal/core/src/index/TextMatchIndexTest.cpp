@@ -1312,7 +1312,7 @@ TEST(TextMatch, BuildIndexFromFieldDataMultiBatchNullable) {
                                          "milvus_tokenizer",
                                          "{}",
                                          /*enable_background_merge=*/true);
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->CreateGrowingReader();
     index->RegisterAnalyzer("milvus_tokenizer", "{}");
 
     index->BuildIndexFromFieldData(field_datas, true /* nullable */);
@@ -1642,7 +1642,7 @@ TEST(TextMatch, BuildIndexFromFieldDataSingleBatchNullable) {
                                          "milvus_tokenizer",
                                          "{}",
                                          /*enable_background_merge=*/true);
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->CreateGrowingReader();
     index->RegisterAnalyzer("milvus_tokenizer", "{}");
 
     index->BuildIndexFromFieldData(field_datas, true);
@@ -1679,7 +1679,7 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
                                          "{}",
                                          /*enable_background_merge=*/true);
     index->Commit();
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->CreateGrowingReader();
     index->RegisterAnalyzer("milvus_tokenizer", "{}");
 
     const std::vector<std::string> batch1 = {"new york", "paris"};
@@ -1725,7 +1725,7 @@ TEST(TextMatch, GrowingHitsAreLimitedToTheCollectedPrefix) {
     };
     IndexWithCount index(60000, "coverage", "milvus_tokenizer", "{}", false);
     index.Commit();
-    index.CreateReader(milvus::index::SetBitsetGrowing);
+    index.CreateGrowingReader();
     const std::array<std::string, 3> texts{"new york", "", "new york"};
     const std::array<bool, 3> valid{true, false, true};
     index.AddTextsGrowing(texts.size(), texts.data(), valid.data(), 0);

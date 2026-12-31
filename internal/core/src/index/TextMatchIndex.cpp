@@ -520,6 +520,14 @@ TextMatchIndex::CreateReader(SetBitsetFn set_bitset) {
 }
 
 void
+TextMatchIndex::CreateGrowingReader() {
+    // Only explicit reloads under mtx_ may advance this reader. A delayed
+    // automatic reload could otherwise replace its searcher with an older
+    // one after we have already advanced reloaded_count_.
+    wrapper_->create_reader(SetBitsetGrowing, /*manual_reload=*/true);
+}
+
+void
 TextMatchIndex::RegisterAnalyzer(const char* analyzer_name,
                                  const char* analyzer_params) {
     wrapper_->register_tokenizer(analyzer_name, analyzer_params);
