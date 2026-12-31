@@ -171,7 +171,7 @@ func (b *Buffer) spillLocked(limit uint64) {
 		n++
 	}
 	batch := spillBatch{after: b.l1From, messages: b.tail[:n], classes: b.tailClassRangeLocked(0, n), size: size}
-	if d.queue != nil && len(d.flushing) < cap(d.queue) {
+	if d.queue != nil && len(d.flushing) < cap(d.queue) && !hasPlaintextCipherEligibleMessage(batch.messages) {
 		batch.messages = slices.Clone(batch.messages)
 		batch.classes = slices.Clone(batch.classes)
 		d.flushing = append(d.flushing, batch)
@@ -181,6 +181,38 @@ func (b *Buffer) spillLocked(limit uint64) {
 		b.protectLocked(batch)
 	}
 	b.releaseLocked(batch.through())
+}
+
+// hasPlaintextCipherEligibleMessage fails closed against spilling unencrypted
+// cipher-eligible records (such as plaintext WAB entries carried across RW->RO
+// demotion) into the local L2 read-ahead disk cache on CMEK-enabled clusters.
+func hasPlaintextCipherEligibleMessage(msgs []message.ImmutableMessage) bool {
+	if !message.HasCipher() {
+		return false
+	}
+	for _, m := range msgs {
+		if isPlaintextCipherEligibleMessage(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlaintextCipherEligibleMessage(m message.ImmutableMessage) bool {
+	if m == nil {
+		return false
+	}
+	if txn, ok := m.(message.ImmutableTxnMessage); ok {
+		found := false
+		_ = txn.RangeOver(func(im message.ImmutableMessage) error {
+			if isPlaintextCipherEligibleMessage(im) {
+				found = true
+			}
+			return nil
+		})
+		return found
+	}
+	return m.MessageType().CanEnableCipher() && !message.HasCipherHeader(m)
 }
 
 func messageBytes(m message.ImmutableMessage) int64 {

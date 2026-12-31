@@ -1,7 +1,10 @@
 package replica
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"hash/crc32"
 	"io"
@@ -15,6 +18,8 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -598,6 +603,146 @@ func TestFilteredSpillSkipsCorruption(t *testing.T) {
 		_, err = c.WindowAfter(t.Context(), after, 73, "v65")
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	}
+}
+
+type replicaTestAESBox struct{ key []byte }
+
+func (b replicaTestAESBox) Encrypt(plain []byte) ([]byte, error) {
+	block, err := aes.NewCipher(b.key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	return gcm.Seal(nonce, nonce, plain, nil), nil
+}
+
+func (b replicaTestAESBox) Decrypt(ciphertext []byte) ([]byte, error) {
+	block, err := aes.NewCipher(b.key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	ns := gcm.NonceSize()
+	return gcm.Open(nil, ciphertext[:ns], ciphertext[ns:], nil)
+}
+
+type replicaTestCipher struct{ box replicaTestAESBox }
+
+func (c *replicaTestCipher) Init(map[string]string) error { return nil }
+func (c *replicaTestCipher) GetEncryptor(int64, int64) (hook.Encryptor, []byte, error) {
+	return c.box, []byte("sk"), nil
+}
+
+func (c *replicaTestCipher) GetDecryptor(int64, int64, []byte) (hook.Decryptor, error) {
+	return c.box, nil
+}
+func (c *replicaTestCipher) GetUnsafeKey(int64, int64) []byte { return c.box.key }
+
+func TestCMEKSpillSkipsPlaintextAndSpillsCiphertext(t *testing.T) {
+	message.SwapCipherForTest(t, &replicaTestCipher{box: replicaTestAESBox{key: bytes.Repeat([]byte{0x42}, 32)}})
+
+	newInsert := func(tick uint64, name string, encrypt bool) message.ImmutableMessage {
+		mut := message.NewInsertMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeader{CollectionId: 100}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 100, CollectionName: name}).
+			MustBuildMutable().
+			WithTimeTick(tick).
+			WithLastConfirmedUseMessageID()
+		if encrypt {
+			var err error
+			mut, err = message.EncryptMutableMessageForWAL(mut, 7, 100)
+			require.NoError(t, err)
+		}
+		return mut.IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick)))
+	}
+	newTxn := func(bodyTick, commitTick uint64, name string, encrypt bool) message.ImmutableMessage {
+		txnCtx := message.TxnContext{TxnID: message.TxnID(commitTick), Keepalive: message.TxnKeepaliveInfinite}
+		begin := message.MustAsImmutableBeginTxnMessageV2(
+			message.NewBeginTxnMessageBuilderV2().WithVChannel("v1").
+				WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).
+				MustBuildMutable().WithTimeTick(bodyTick - 1).WithLastConfirmedUseMessageID().WithTxnContext(txnCtx).
+				IntoImmutableMessage(walimplstest.NewTestMessageID(int64(bodyTick - 1))),
+		)
+		bodyMut := message.NewInsertMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeader{CollectionId: 100}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 100, CollectionName: name}).
+			MustBuildMutable().
+			WithTimeTick(bodyTick).
+			WithLastConfirmedUseMessageID().
+			WithTxnContext(txnCtx)
+		if encrypt {
+			var err error
+			bodyMut, err = message.EncryptMutableMessageForWAL(bodyMut, 7, 100)
+			require.NoError(t, err)
+		}
+		commit := message.MustAsImmutableCommitTxnMessageV2(
+			message.NewCommitTxnMessageBuilderV2().WithVChannel("v1").
+				WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).
+				MustBuildMutable().WithTimeTick(commitTick).WithLastConfirmedUseMessageID().WithTxnContext(txnCtx).
+				IntoImmutableMessage(walimplstest.NewTestMessageID(int64(commitTick))),
+		)
+		txnMsg, err := message.NewImmutableTxnMessageBuilder(begin).
+			Add(bodyMut.IntoImmutableMessage(walimplstest.NewTestMessageID(int64(bodyTick)))).
+			Build(commit)
+		require.NoError(t, err)
+		return txnMsg
+	}
+
+	spillDir := t.TempDir()
+	plainStandalone := newInsert(11, "cmek_plain_standalone_secret", false)
+	plainTxn := newTxn(13, 14, "cmek_plain_txn_secret", false)
+	encStandalone := newInsert(15, "cmek_enc_standalone_marker", true)
+	encTxn := newTxn(17, 18, "cmek_enc_txn_marker", true)
+
+	b := NewBuffer(10, WithCheckpointID(walimplstest.NewTestMessageID(10)), WithL1MaxBytes(0), WithL2Config(spillDir, 1<<20, 4<<20))
+	defer b.Close()
+	c, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+
+	// Advance checkpoint through 14 so plaintext batches protected via protectLocked
+	// remain readable from held memory without ever touching seg_*.wal.
+	b.TruncateWithID(14, plainTxn.MessageID())
+	flushBatch(b, plainStandalone)
+	flushBatch(b, plainTxn)
+
+	entries, err := os.ReadDir(spillDir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "plaintext standalone and txn records must never spill to disk under CMEK")
+
+	// Encrypted standalone and txn records spill normally to seg_*.wal.
+	flushBatch(b, encStandalone)
+	flushBatch(b, encTxn)
+
+	files, err := filepath.Glob(filepath.Join(spillDir, "seg_*.wal"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files, "encrypted _ch batches must still spill to disk")
+	for _, f := range files {
+		raw, readErr := os.ReadFile(f)
+		require.NoError(t, readErr)
+		require.NotContains(t, string(raw), "cmek_plain_standalone_secret")
+		require.NotContains(t, string(raw), "cmek_plain_txn_secret")
+		require.NotContains(t, string(raw), "cmek_enc_standalone_marker")
+		require.NotContains(t, string(raw), "cmek_enc_txn_marker")
+	}
+
+	// Cursor still reads all four records seamlessly across held memory and L2 disk.
+	got, err := c.WindowAfter(t.Context(), 10, 18, "v1")
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+	require.Equal(t, uint64(11), got[0].TimeTick())
+	require.Equal(t, uint64(14), got[1].TimeTick())
+	require.Equal(t, uint64(15), got[2].TimeTick())
+	require.Equal(t, uint64(18), got[3].TimeTick())
 }
 
 func BenchmarkReplicaFilteredL2(b *testing.B) {

@@ -17,7 +17,10 @@
 package adaptor
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -158,7 +161,7 @@ type replicaWABHarness struct {
 	observed chan replicaObservation
 }
 
-func newReplicaWABHarness(t *testing.T, readerCount int) *replicaWABHarness {
+func newReplicaWABHarness(t *testing.T, readerCount int, bufOpts ...replica.BufferOption) *replicaWABHarness {
 	t.Helper()
 	resource.InitForTest(t)
 	channel := types.PChannelInfo{Name: "p1", AccessMode: types.AccessModeRO, WALReplicaID: 1}
@@ -174,7 +177,7 @@ func newReplicaWABHarness(t *testing.T, readerCount int) *replicaWABHarness {
 	for range readerCount {
 		h.backend.readers = append(h.backend.readers, newChanPhysicalScanner())
 	}
-	replicaBuf := replica.NewBuffer(1)
+	replicaBuf := replica.NewBuffer(1, bufOpts...)
 	t.Cleanup(replicaBuf.Close)
 	metrics := metricsutil.NewScanMetrics(channel)
 	t.Cleanup(metrics.Close)
@@ -718,4 +721,130 @@ func TestReplicaScannerVolatileBarrierIgnoredBeforePersistedCommit(t *testing.T)
 	require.NoError(t, scanner.handleUpstream(ins70))
 	require.NoError(t, scanner.handleUpstream(persisted))
 	require.Equal(t, []message.ImmutableMessage{ins10, ins70, persisted}, observed)
+}
+
+func TestReplicaScannerCMEKDemoteNeverSpillsPlaintextToDisk(t *testing.T) {
+	cipherStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x5a}, 32)}}
+	useAdaptorTestCipher(t, cipherStub)
+
+	tick := func(ms int64) uint64 { return tsoutil.ComposeTS(2000+ms, 0) }
+	id10 := walimplstest.NewTestMessageID(10)
+	tt := func(ms int64, persisted bool) message.ImmutableMessage {
+		return newTimeTickTestMessage(tick(ms), persisted, walimplstest.NewTestMessageID(ms), id10)
+	}
+	txnCtx := message.TxnContext{TxnID: 1, Keepalive: 100 * time.Millisecond}
+	begin := message.NewBeginTxnMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).
+		MustBuildMutable().WithTimeTick(tick(10)).WithLastConfirmed(id10).WithTxnContext(txnCtx).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(10))
+
+	buildTxnInsert := func(ms int64, secret string) (plain, encrypted message.ImmutableMessage) {
+		mut := message.NewInsertMessageBuilderV1().WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeader{CollectionId: 500}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 500, CollectionName: secret}).
+			MustBuildMutable().WithTimeTick(tick(ms)).WithLastConfirmed(id10).WithTxnContext(txnCtx)
+		encMut, err := message.EncryptMutableMessageForWAL(mut, 11, 500)
+		require.NoError(t, err)
+		id := walimplstest.NewTestMessageID(ms)
+		return mut.IntoImmutableMessage(id), encMut.IntoImmutableMessage(id)
+	}
+	_, body12Enc := buildTxnInsert(12, "cmek_cold_txn_body12")
+	body35Plain, body35Enc := buildTxnInsert(35, "cmek_demote_wab_txn_plaintext_secret")
+	commit := message.NewCommitTxnMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).
+		MustBuildMutable().WithTimeTick(tick(60)).WithLastConfirmed(id10).WithTxnContext(txnCtx).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(60))
+
+	tailPlainMut := message.NewInsertMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.InsertMessageHeader{CollectionId: 500}).
+		WithBody(&msgpb.InsertRequest{CollectionID: 500, CollectionName: "cmek_demote_wab_tail_plaintext_secret"}).
+		MustBuildMutable().WithTimeTick(tick(38)).WithLastConfirmed(id10)
+	tailPlain := tailPlainMut.IntoImmutableMessage(walimplstest.NewTestMessageID(38))
+
+	postDemotePlainMut := message.NewInsertMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.InsertMessageHeader{CollectionId: 500}).
+		WithBody(&msgpb.InsertRequest{CollectionID: 500, CollectionName: "cmek_post_demote_ro_secret"}).
+		MustBuildMutable().WithTimeTick(tick(75)).WithLastConfirmed(id10)
+	postDemoteEncMut, err := message.EncryptMutableMessageForWAL(postDemotePlainMut, 11, 500)
+	require.NoError(t, err)
+	postDemoteEnc := postDemoteEncMut.IntoImmutableMessage(walimplstest.NewTestMessageID(75))
+
+	spillDir := t.TempDir()
+	wb := newTestWAB(t, tt(25, true))
+	h := newReplicaWABHarness(t, 2,
+		replica.WithCacheEnabled(false),
+		replica.WithL1MaxBytes(0),
+		replica.WithL2Config(spillDir, 1<<20, 4<<20),
+	)
+	replicaBuf := h.scanner.replicaBuffer
+	writerCursor, _, err := replicaBuf.Pin(true)
+	require.NoError(t, err)
+	queryCursor, _, err := replicaBuf.Pin(false)
+	require.NoError(t, err)
+	defer queryCursor.Close()
+	replicaBuf.TruncateWithID(tick(70), commit.MessageID())
+
+	// 1. Cold catchup sees encrypted txn begin + body12, then promote binds plaintext WAB.
+	r1, r2 := h.backend.readers[0], h.backend.readers[1]
+	r1.ch <- begin
+	r1.ch <- body12Enc
+	r1.ch <- tt(20, true)
+	h.observe(tick(20))
+	h.promote(wb, 0, tt(30, true))
+
+	// 2. While RW, WAB delivers uncommitted plaintext txn body35 AND standalone plaintext
+	// tailPlain (kept in b.tail because writerCursor is pinned while RW).
+	wb.Append([]message.ImmutableMessage{body35Plain, tailPlain}, tt(40, true))
+	h.observe(tick(40))
+
+	// 3. Demote: unbind WAB, close writerCursor, and re-enable L2 disk spill while
+	// queryCursor still pins tailPlain (Path 2) and txnBuffer retains plaintext body35Plain (Path 1).
+	h.scanner.UnbindWriteAheadBuffer(wb)
+	require.Equal(t, 2, receiveWABTest(t, h.backend.readSig))
+	writerCursor.Close()
+	replicaBuf.SetCacheEnabled(true)
+
+	// 4. After demote, physical WAL replays through Commit(60) (assembling txn with retained
+	// plaintext body35Plain) and then delivers a normal RO encrypted insert (75).
+	for _, msg := range []message.ImmutableMessage{
+		begin, body12Enc, tt(20, true), tt(30, true), body35Enc, tt(40, true),
+		commit, tt(70, true), postDemoteEnc, tt(80, true),
+	} {
+		r2.ch <- msg
+	}
+	h.observe(tick(70))
+	h.observe(tick(80))
+
+	// Wait for the encrypted post-demote batch to finish spilling to seg_*.wal.
+	var files []string
+	require.Eventually(t, func() bool {
+		var globErr error
+		files, globErr = filepath.Glob(filepath.Join(spillDir, "seg_*.wal"))
+		if globErr != nil || len(files) == 0 {
+			return false
+		}
+		info, statErr := os.Stat(files[0])
+		return statErr == nil && info.Size() > 0
+	}, 5*time.Second, 10*time.Millisecond, "post-demote encrypted RO batch must spill to seg_*.wal")
+
+	for _, f := range files {
+		raw, readErr := os.ReadFile(f)
+		require.NoError(t, readErr)
+		require.NotEmpty(t, raw)
+		require.NotContains(t, string(raw), "cmek_demote_wab_txn_plaintext_secret", "WAB plaintext txn body must never appear in seg_*.wal")
+		require.NotContains(t, string(raw), "cmek_demote_wab_tail_plaintext_secret", "WAB plaintext tail record must never appear in seg_*.wal")
+		require.NotContains(t, string(raw), "cmek_post_demote_ro_secret", "encrypted RO record must stay encrypted in seg_*.wal")
+	}
+
+	// Cursor still sees all v1 records seamlessly across held memory and L2 disk.
+	got, err := queryCursor.WindowAfterWithFilter(t.Context(), tick(1), tick(80), replica.WindowFilter{
+		VChannel:      "v1",
+		ExactVChannel: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, tick(38), got[0].TimeTick())
+	require.Equal(t, tick(60), got[1].TimeTick())
+	require.Equal(t, tick(75), got[2].TimeTick())
+	require.Zero(t, cipherStub.getDecryptorCnt.Load(), "demote and spill path must not call GetDecryptor")
 }
