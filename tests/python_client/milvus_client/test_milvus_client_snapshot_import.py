@@ -3932,7 +3932,7 @@ OBJECT_FAILURES = {
     "missing_l0": ("job", r"Error making file reader with path.*(?:Path does not exist|No such file or directory)"),
     "corrupt_l0": ("job", r"Error making file reader with path.*Parquet magic bytes not found"),
     "missing_lob": ("job", r"snapshot LOB does not exist"),
-    "corrupt_lob": ("job", r"failed to read TEXT-decoded segment batch.*Malformed file, invalid magic bytes"),
+    "corrupt_lob": ("job", r"read TEXT-decoded segment batch failed.*Malformed file, invalid magic bytes"),
 }
 PARTITION_MAPPING_MAX_BYTES = 64 * 1024
 MAPPING_CREATE_FAILURES = {
