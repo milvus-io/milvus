@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -79,6 +80,92 @@ func TestGetCompactableSegmentGroupByCollectionNonL0AllocatedBytes(t *testing.T)
 	large := allocatedBytes(1000)
 	t.Logf("allocated bytes with 1/1000 non-L0 segments: %d / %d", small, large)
 	assert.LessOrEqual(t, large, small+1024, "non-L0 metadata must be filtered before allocating result slices")
+}
+
+func TestSynthesizeColumnGroupBinlogsRequiresV3ManifestAndGroups(t *testing.T) {
+	segment := &datapb.SegmentInfo{
+		StorageVersion: storage.StorageV2, ManifestPath: packed.MarshalManifestPath("segment", 1),
+		Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 10, FieldIds: []int64{100}}},
+		}},
+	}
+	assert.Nil(t, synthesizeColumnGroupBinlogs(segment))
+	segment.StorageVersion = storage.StorageV3
+	segment.ManifestPath = ""
+	assert.Nil(t, synthesizeColumnGroupBinlogs(segment))
+	segment.ManifestPath = packed.MarshalManifestPath("segment", 1)
+	segment.Stats = nil
+	assert.Nil(t, synthesizeColumnGroupBinlogs(segment))
+}
+
+func TestBumpSchemaVersionRetainsRecoveredV3ColumnGroups(t *testing.T) {
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	old := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 1, CollectionID: 100, PartitionID: 10, NumOfRows: 5,
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("segment", 1),
+		SchemaVersion: 1,
+		Stats: &datapb.Statistics{
+			InsertBinlogCount: 2, InsertBinlogSize: 300,
+			LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: 10, FieldIds: []int64{100, 101}, MemorySize: 200},
+				{GroupId: 11, FieldIds: []int64{102}, MemorySize: 100},
+			}},
+		},
+	}}
+	m.Segments.SetSegment(old.GetID(), old)
+	task := &datapb.CompactionTask{
+		InputSegments: []int64{old.GetID()}, Schema: &schemapb.CollectionSchema{Version: 2},
+	}
+	newGroup := &datapb.FieldBinlog{
+		FieldID: 12, ChildFields: []int64{103},
+		Binlogs: []*datapb.Binlog{{EntriesNum: 5, MemorySize: 50, LogSize: 50}},
+	}
+	result := &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{{
+		SegmentID: old.GetID(), StorageVersion: storage.StorageV3, NumOfRows: old.GetNumOfRows(),
+		BaseManifest: old.GetManifestPath(), Manifest: packed.MarshalManifestPath("segment", 2),
+		InsertLogs: []*datapb.FieldBinlog{newGroup},
+		Stats:      &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 50},
+	}}}
+
+	infos, _, err := m.CompleteBumpSchemaVersionCompactionMutation(task, result)
+	require.NoError(t, err)
+	require.Len(t, infos, 1)
+	cloned := infos[0]
+	require.Same(t, cloned, m.Segments.GetSegment(old.GetID()))
+	require.Empty(t, old.GetBinlogs())
+	require.Len(t, cloned.GetBinlogs(), 3)
+	for i, original := range old.GetStats().GetLoadResource().GetColumnGroups() {
+		group := cloned.GetBinlogs()[i]
+		assert.Equal(t, original.GetGroupId(), group.GetFieldID())
+		assert.Equal(t, original.GetFieldIds(), group.GetChildFields())
+		require.Len(t, group.GetBinlogs(), 1)
+		log := group.GetBinlogs()[0]
+		assert.Equal(t, old.GetNumOfRows(), log.GetEntriesNum())
+		assert.Equal(t, original.GetMemorySize(), log.GetMemorySize())
+		assert.Equal(t, original.GetMemorySize(), log.GetLogSize())
+		assert.Empty(t, log.GetLogPath())
+	}
+	assert.Equal(t, newGroup, cloned.GetBinlogs()[2])
+	assert.Equal(t, int64(200), cloned.RecordedFieldSize(101))
+	assert.Equal(t, int64(50), cloned.RecordedFieldSize(103))
+	require.Len(t, cloned.GetStats().GetLoadResource().GetColumnGroups(), 3)
+
+	// A replay must not add a second copy of the restored groups or stats.
+	infos, _, err = m.CompleteBumpSchemaVersionCompactionMutation(task, result)
+	require.NoError(t, err)
+	require.Len(t, infos, 1)
+	assert.Len(t, infos[0].GetBinlogs(), 3)
+	assert.Equal(t, int64(350), infos[0].GetStats().GetInsertBinlogSize())
+	assert.Equal(t, cloned.GetDataVersion(), infos[0].GetDataVersion())
+
+	// The catalog persists the complete layout, never the synthetic logs.
+	reloaded, err := m.Catalog.ListSegments(m.Ctx, old.GetCollectionID())
+	require.NoError(t, err)
+	require.Len(t, reloaded, 1)
+	assert.Empty(t, reloaded[0].GetBinlogs())
+	assert.Len(t, reloaded[0].GetStats().GetLoadResource().GetColumnGroups(), 3)
 }
 
 func TestGetUnFlushedSegments(t *testing.T) {

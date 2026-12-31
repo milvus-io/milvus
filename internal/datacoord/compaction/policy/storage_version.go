@@ -76,8 +76,11 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 		return true
 	}
 
+	// Recovered V3 segments may only have persisted formats. When both
+	// sources are present, neither may hide a mismatch in the other.
+	formats := segment.GetStats().GetFormats()
 	binlogs := segment.GetBinlogs()
-	if len(binlogs) == 0 {
+	if len(formats) == 0 && len(binlogs) == 0 {
 		mlog.Warn(context.TODO(), "unexpected empty binlogs for V3 segment during storage format compaction",
 			mlog.Int64("segmentID", segment.GetID()),
 			mlog.Int64("collectionID", segment.GetCollectionID()),
@@ -85,6 +88,11 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 		return false
 	}
 
+	for _, format := range formats {
+		if format == "" || format != targetFormat {
+			return false
+		}
+	}
 	for _, fieldBinlog := range binlogs {
 		if fieldBinlog.GetFormat() != targetFormat {
 			return false
