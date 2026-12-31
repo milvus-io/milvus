@@ -3636,9 +3636,11 @@ ChunkedSegmentSealedImpl::prefetch_chunks(
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
-                                                 FieldId field_id) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::prefetch_chunks_locked(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     if (auto column = get_column(snapshot->runtime, field_id)) {
         auto num_chunks = column->num_chunks();
         std::vector<int64_t> ids(num_chunks);
@@ -3648,10 +3650,12 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
 }
 
 void
-ChunkedSegmentSealedImpl::prefetch_chunks(milvus::OpContext* op_ctx,
-                                          FieldId field_id) const {
+ChunkedSegmentSealedImpl::prefetch_chunks(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    const SegmentReadSnapshot* read_snapshot) const {
     std::shared_lock lck(mutex_);
-    prefetch_chunks_locked(op_ctx, field_id);
+    prefetch_chunks_locked(op_ctx, field_id, read_snapshot);
 }
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
@@ -7305,10 +7309,12 @@ ChunkedSegmentSealedImpl::get_active_count(Timestamp ts) const {
 }
 
 void
-ChunkedSegmentSealedImpl::mask_with_timestamps(BitsetTypeView& bitset_chunk,
-                                               Timestamp timestamp,
-                                               Timestamp collection_ttl) const {
-    auto snapshot = CapturePublishedState();
+ChunkedSegmentSealedImpl::mask_with_timestamps(
+    BitsetTypeView& bitset_chunk,
+    Timestamp timestamp,
+    Timestamp collection_ttl,
+    const SegmentReadSnapshot* read_snapshot) const {
+    auto snapshot = StateForRead(read_snapshot);
     auto schema_snapshot = snapshot->schema;
     // External collections have no timestamps; all data is always visible
     if (schema_snapshot->is_external_collection()) {
