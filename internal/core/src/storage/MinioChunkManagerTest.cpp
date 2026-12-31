@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "milvus-storage/filesystem/s3/s3_internal.h"
 #include "storage/MinioChunkManager.h"
 #include "test_utils/indexbuilder_test_utils.h"
 
@@ -343,3 +344,44 @@ TEST_F(MinioChunkManagerTest, ListWithPrefixPositive) {
 //
 //    chunk_manager_->Remove(path);
 //}
+
+TEST(ThrottlingRetryStrategyTest, RetriesThrottlingWithBackoff) {
+    using milvus_storage::fs::internal::ConnectRetryStrategy;
+    ThrottlingRetryStrategy strategy;
+    Aws::Client::AWSError<Aws::Client::CoreErrors> throttled(
+        Aws::Client::CoreErrors::UNKNOWN,
+        Aws::Client::RetryableType::NOT_RETRYABLE,
+        "TooManyRequest",
+        "Too Many Requests");
+    throttled.SetResponseCode(Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS);
+
+    EXPECT_TRUE(strategy.ShouldRetry(throttled, 0));
+    EXPECT_TRUE(strategy.ShouldRetry(
+        throttled, ConnectRetryStrategy::kMaxThrottlingRetries - 1));
+    EXPECT_FALSE(strategy.ShouldRetry(
+        throttled, ConnectRetryStrategy::kMaxThrottlingRetries));
+
+    auto delay = strategy.CalculateDelayBeforeNextRetry(
+        throttled, ConnectRetryStrategy::kMaxThrottlingRetries - 1);
+    EXPECT_GE(delay, ConnectRetryStrategy::kMaxThrottlingDelay / 2);
+    EXPECT_LE(delay, ConnectRetryStrategy::kMaxThrottlingDelay);
+}
+
+TEST(ThrottlingRetryStrategyTest, KeepsDefaultBehaviorForOtherErrors) {
+    ThrottlingRetryStrategy strategy;
+    Aws::Client::DefaultRetryStrategy sdk_default;
+
+    Aws::Client::AWSError<Aws::Client::CoreErrors> network(
+        Aws::Client::CoreErrors::NETWORK_CONNECTION, true);
+    EXPECT_EQ(strategy.ShouldRetry(network, 0),
+              sdk_default.ShouldRetry(network, 0));
+    EXPECT_EQ(strategy.CalculateDelayBeforeNextRetry(network, 3),
+              sdk_default.CalculateDelayBeforeNextRetry(network, 3));
+
+    Aws::Client::AWSError<Aws::Client::CoreErrors> denied(
+        Aws::Client::CoreErrors::ACCESS_DENIED,
+        Aws::Client::RetryableType::NOT_RETRYABLE,
+        "AccessDenied",
+        "forbidden");
+    EXPECT_FALSE(strategy.ShouldRetry(denied, 0));
+}

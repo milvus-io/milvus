@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <aws/core/Aws.h>
+#include <aws/core/client/DefaultRetryStrategy.h>
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/HttpRequest.h>
 #include <aws/core/http/HttpTypes.h>
@@ -53,6 +54,22 @@ enum class RemoteStorageType {
     S3 = 0,
     GOOGLE_CLOUD = 1,
     ALIYUN_CLOUD = 2,
+};
+
+// The AWS SDK default retry strategy, plus throttling errors (HTTP 429 or a
+// throttling error code) retried with the milvus-storage throttling backoff.
+// The SDK maps unknown throttling codes such as "TooManyRequest" to UNKNOWN
+// with ShouldRetry() == false, so the default strategy does not retry them.
+class ThrottlingRetryStrategy : public Aws::Client::DefaultRetryStrategy {
+ public:
+    bool
+    ShouldRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors>& error,
+                long attempted_retries) const override;  // NOLINT runtime/int
+
+    long  // NOLINT runtime/int
+    CalculateDelayBeforeNextRetry(
+        const Aws::Client::AWSError<Aws::Client::CoreErrors>& error,
+        long attempted_retries) const override;  // NOLINT runtime/int
 };
 
 template <typename... Args>
