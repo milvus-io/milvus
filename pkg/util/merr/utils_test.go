@@ -168,3 +168,17 @@ func TestWrapErrCompactionBlocked(t *testing.T) {
 	assert.Contains(t, err2.Error(), "segment 42 protected")
 	assert.Contains(t, err2.Error(), "planID=8001->type=Merge")
 }
+
+func TestWrapErrIllegalCompactionPlanErr(t *testing.T) {
+	inner := WrapErrDataIntegrityMsg("overlapping residue 0")
+	err := WrapErrIllegalCompactionPlanErr(inner, "invalid hash split routing for plan %d", 200)
+	assert.Error(t, err)
+	assert.Equal(t, ErrIllegalCompactionPlan.code(), Code(err))
+	assert.True(t, errors.Is(err, ErrIllegalCompactionPlan))
+	assert.True(t, errors.Is(err, ErrDataIntegrity))
+	assert.Contains(t, err.Error(), "invalid hash split routing for plan 200")
+
+	nilInner := WrapErrIllegalCompactionPlanErr(nil, "missing plan %d", 201)
+	assert.True(t, errors.Is(nilInner, ErrIllegalCompactionPlan))
+	assert.Contains(t, nilInner.Error(), "missing plan 201")
+}

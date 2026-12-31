@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -51,6 +52,7 @@ import (
 var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration{
 	datapb.CompactionType_RestoreLevel0DeleteCompaction: 30 * time.Minute,
 	datapb.CompactionType_MixCompaction:                 30 * time.Minute,
+	datapb.CompactionType_HashSplitCompaction:           30 * time.Minute,
 	datapb.CompactionType_Level0DeleteCompaction:        30 * time.Minute,
 	datapb.CompactionType_ClusteringCompaction:          60 * time.Minute,
 	datapb.CompactionType_SortCompaction:                20 * time.Minute,
@@ -345,7 +347,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
-		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+		case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
 		case datapb.CompactionType_ClusteringCompaction:
@@ -368,7 +370,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				}
 				l0ChannelExcludes.Insert(ch)
 				return true
-			case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
+			case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 				// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
 				// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
 				// - Label-level exclusion registered for Clustering awareness
@@ -773,6 +775,10 @@ type contextCompactionEnqueuer interface {
 	EnqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error
 }
 
+type dataViewAdmissionChecker interface {
+	DataViewAdmittedSegments(ctx context.Context, collectionID int64) (typeutil.UniqueSet, bool, error)
+}
+
 func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task *datapb.CompactionTask) error {
 	// A truncate or snapshot may have started since the policy selected the inputs.
 	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
@@ -852,7 +858,7 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
 	var task ctask.CompactionTask
 	switch t.GetType() {
-	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
+	case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
@@ -881,6 +887,31 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 			}
 		}
 	}
+	if t.GetType() == datapb.CompactionType_HashSplitCompaction {
+		if err := validateHashSplitCompactionTask(c.meta, t); err != nil {
+			return nil, err
+		}
+		if policy.HasPendingTruncateOrSnapshot(t.GetCollectionID()) {
+			return nil, merr.WrapErrCompactionPlanConflict("collection has a pending truncate or snapshot")
+		}
+		if checker, ok := c.meta.(dataViewAdmissionChecker); ok {
+			admitted, managed, err := checker.DataViewAdmittedSegments(context.TODO(), t.GetCollectionID())
+			if err != nil {
+				return nil, err
+			}
+			if managed {
+				for _, seg := range c.meta.GetSegmentInfos(t.GetInputSegments()) {
+					if meta.IsSegmentHealthy(seg) && meta.RequiresDataViewAdmission(seg) && !admitted.Contain(seg.GetID()) {
+						return nil, merr.WrapErrCompactionPlanConflict("hash split input segment is not yet admitted into DataView")
+					}
+				}
+			}
+		}
+	}
+	if t.GetType() == datapb.CompactionType_ClusteringCompaction &&
+		policy.ChannelPartitionHasSplitTargetSegments(context.TODO(), c.meta, t.GetCollectionID(), t.GetPartitionID(), t.GetChannel()) {
+		return nil, merr.WrapErrCompactionPlanConflict("clustering compaction is disabled on channel partition with split-target segments")
+	}
 	task, err := c.newCompactionTask(t)
 	if err != nil {
 		return nil, err
@@ -901,9 +932,58 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 	return task, nil
 }
 
+func validateHashSplitCompactionTask(mt meta.CompactionMeta, t *datapb.CompactionTask) error {
+	split := t.GetSplitRouting()
+	if split == nil || split.GetTaskId() <= 0 {
+		return merr.WrapErrIllegalCompactionPlan("hash split compaction task is missing split routing")
+	}
+	source := split.GetSourceVchannel()
+	targets := split.GetTargets()
+	if source == "" || source != t.GetChannel() || len(targets) != 2 ||
+		targets[0].GetVchannel() == "" || targets[1].GetVchannel() == "" ||
+		targets[0].GetVchannel() == targets[1].GetVchannel() ||
+		targets[0].GetVchannel() == source || targets[1].GetVchannel() == source {
+		return merr.WrapErrIllegalCompactionPlanMsg("invalid source or target vchannels for hash split plan %d", t.GetPlanID())
+	}
+	if _, err := routing.CompileSplitTargets(split.GetNewShardModulus(), targets[0].GetResidues(), targets[1].GetResidues()); err != nil {
+		return merr.WrapErrIllegalCompactionPlanErr(err, "invalid hash split routing for plan %d", t.GetPlanID())
+	}
+	if len(t.GetInputSegments()) == 0 {
+		return merr.WrapErrIllegalCompactionPlanMsg("hash split plan %d has no input segments", t.GetPlanID())
+	}
+	ids := t.GetPreAllocatedSegmentIDs()
+	if ids.GetBegin() <= 0 || ids.GetEnd()-ids.GetBegin() < 2 {
+		return merr.WrapErrIllegalCompactionPlanMsg("hash split plan %d needs at least two pre-allocated segment IDs", t.GetPlanID())
+	}
+	if mt != nil {
+		for _, id := range t.GetInputSegments() {
+			seg := mt.GetSegment(context.TODO(), id)
+			if !meta.IsSegmentHealthy(seg) {
+				return merr.WrapErrSegmentNotFound(id, "input segment was dropped")
+			}
+			if seg.GetCollectionID() != t.GetCollectionID() ||
+				seg.GetPartitionID() != t.GetPartitionID() ||
+				seg.GetInsertChannel() != source ||
+				seg.GetSplitTargetVchannel() != "" ||
+				seg.GetLevel() == datapb.SegmentLevel_L0 ||
+				!meta.IsFlushed(seg) ||
+				seg.GetIsInvisible() ||
+				seg.GetIsImporting() {
+				return merr.WrapErrIllegalCompactionPlanMsg("hash split plan %d contains an ineligible input segment %d", t.GetPlanID(), seg.GetID())
+			}
+		}
+	}
+	return nil
+}
+
 // claimCompactionInputs validates input/snapshot state and atomically reserves
 // inputs. Both new tasks and recovered tasks without durable outputs need this.
 func (c *Inspector) claimCompactionInputs(t *datapb.CompactionTask) error {
+	if t.GetType() == datapb.CompactionType_HashSplitCompaction {
+		if err := validateHashSplitCompactionTask(c.meta, t); err != nil {
+			return err
+		}
+	}
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
 		return err
 	}

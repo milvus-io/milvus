@@ -125,7 +125,7 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for subgroup %d", g.GroupID, g.PreviousGroupID)
 		}
 	}
-	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+	if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceHashSplit || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
 		if m.IsCollectionCompactionBlocked(g.CollectionID) {
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d is waiting for collection snapshot protection", g.GroupID)
 		}
@@ -308,7 +308,7 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 	}
 	for _, id := range g.SupersededSegmentIDs {
 		operators = append(operators, UpdateStatusOperator(id, commonpb.SegmentState_Dropped))
-		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
+		if g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceHashSplit || g.Source == model.SegmentChangeSourceSortCompaction || g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema {
 			operators = append(operators, UpdateCompactedOperator(id))
 		}
 	}

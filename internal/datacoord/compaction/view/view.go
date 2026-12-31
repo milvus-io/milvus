@@ -72,9 +72,13 @@ type CompactionGroupLabel struct {
 	CollectionID UniqueID
 	PartitionID  UniqueID
 	Channel      string
+	SplitTarget  string
 }
 
 func (label *CompactionGroupLabel) Key() string {
+	if label.SplitTarget != "" {
+		return fmt.Sprintf("%d-%s/%s", label.PartitionID, label.Channel, label.SplitTarget)
+	}
 	return fmt.Sprintf("%d-%s", label.PartitionID, label.Channel)
 }
 
@@ -86,10 +90,14 @@ func (label *CompactionGroupLabel) Equal(other *CompactionGroupLabel) bool {
 	return other != nil &&
 		other.CollectionID == label.CollectionID &&
 		other.PartitionID == label.PartitionID &&
-		other.Channel == label.Channel
+		other.Channel == label.Channel &&
+		other.SplitTarget == label.SplitTarget
 }
 
 func (label *CompactionGroupLabel) String() string {
+	if label.SplitTarget != "" {
+		return fmt.Sprintf("coll=%d, part=%d, channel=%s, splitTarget=%s", label.CollectionID, label.PartitionID, label.Channel, label.SplitTarget)
+	}
 	return fmt.Sprintf("coll=%d, part=%d, channel=%s", label.CollectionID, label.PartitionID, label.Channel)
 }
 
@@ -159,6 +167,7 @@ func GetViewsByInfo(segments ...*meta.SegmentInfo) []*SegmentView {
 				CollectionID: segment.CollectionID,
 				PartitionID:  segment.PartitionID,
 				Channel:      segment.GetInsertChannel(),
+				SplitTarget:  segment.GetSplitTargetVchannel(),
 			},
 
 			State: segment.GetState(),
