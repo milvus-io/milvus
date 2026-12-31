@@ -70,6 +70,7 @@ func checkHealth(t *testing.T, status int, state string, detail ...*IndicatorSta
 		recorder := httptest.NewRecorder()
 		Handler().ServeHTTP(recorder, req)
 		require.Equal(t, status, recorder.Code, recorder.Body.String())
+		assert.Equal(t, contentType, recorder.Result().Header.Get(ContentTypeHeader))
 		if contentType == ContentTypeText {
 			assert.Equal(t, state, recorder.Body.String())
 		} else {
@@ -231,6 +232,7 @@ func TestHealthHandlerHTTPStartup(t *testing.T) {
 		body, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		assert.Equal(t, status, resp.StatusCode)
+		assert.Equal(t, ContentTypeText, resp.Header.Get(ContentTypeHeader))
 		assert.Equal(t, state, string(body))
 	}
 	check(http.StatusInternalServerError, "Not all components are registered, 0/1")

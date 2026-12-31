@@ -18,7 +18,6 @@ package proxy
 
 import (
 	"encoding/base64"
-	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	management "github.com/milvus-io/milvus/internal/http"
+	"github.com/milvus-io/milvus/internal/http/response"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -135,17 +135,14 @@ func (node *Proxy) PauseDatacoordGC(w http.ResponseWriter, req *http.Request) {
 		Params:  params,
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to pause garbage collection, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to pause garbage collection, "+err.Error())
 		return
 	}
 	if resp.GetErrorCode() != commonpb.ErrorCode_Success {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to pause garbage collection, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to pause garbage collection, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, `{"msg": "OK", "ticket": "%s"}`, ticket)
+	response.JSON(w, http.StatusOK, map[string]string{"msg": "OK", "ticket": ticket})
 }
 
 type commitBackfillSegmentStatusJSON struct {
@@ -177,17 +174,9 @@ func toCommitBackfillSegmentStatusesJSON(statuses []*datapb.CommitBackfillResult
 // path to DataCoord.CommitBackfillResult and returns the aggregated
 // per-segment commit status as JSON.
 func (node *Proxy) CommitBackfillResult(w http.ResponseWriter, req *http.Request) {
-	writeJSON := func(status int, payload map[string]interface{}) {
-		w.WriteHeader(status)
-		bs, _ := json.Marshal(payload)
-		w.Write(bs)
-	}
-
 	resultPath := req.URL.Query().Get("result_path")
 	if resultPath == "" {
-		writeJSON(http.StatusBadRequest, map[string]interface{}{
-			"msg": "result_path query parameter is required",
-		})
+		response.Message(w, http.StatusBadRequest, "result_path query parameter is required")
 		return
 	}
 
@@ -196,18 +185,14 @@ func (node *Proxy) CommitBackfillResult(w http.ResponseWriter, req *http.Request
 		ResultPath: resultPath,
 	})
 	if err != nil {
-		// Use json.Marshal so an err.Error() containing quotes or control
-		// characters can't break the JSON response envelope.
-		writeJSON(http.StatusInternalServerError, map[string]interface{}{
-			"msg": fmt.Sprintf("failed to commit backfill result, %s", err.Error()),
-		})
+		response.Message(w, http.StatusInternalServerError, "failed to commit backfill result, "+err.Error())
 		return
 	}
 	if !merr.Ok(resp.GetStatus()) {
 		// Even on failure we include the per-segment diagnostics so callers can
 		// see which segments tripped pre-validation.
-		writeJSON(http.StatusInternalServerError, map[string]interface{}{
-			"msg":                fmt.Sprintf("failed to commit backfill result, %s", resp.GetStatus().GetReason()),
+		response.JSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"msg":                "failed to commit backfill result, " + resp.GetStatus().GetReason(),
 			"total_segments":     resp.GetTotalSegments(),
 			"committed_segments": resp.GetCommittedSegments(),
 			"failed_segments":    resp.GetFailedSegments(),
@@ -215,7 +200,7 @@ func (node *Proxy) CommitBackfillResult(w http.ResponseWriter, req *http.Request
 		})
 		return
 	}
-	writeJSON(http.StatusOK, map[string]interface{}{
+	response.JSON(w, http.StatusOK, map[string]interface{}{
 		"msg":                "OK",
 		"total_segments":     resp.GetTotalSegments(),
 		"committed_segments": resp.GetCommittedSegments(),
@@ -232,8 +217,7 @@ func (node *Proxy) ResumeDatacoordGC(w http.ResponseWriter, req *http.Request) {
 	if ticket != "" {
 		_, collectionID, err = DecodeTicket(ticket)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprintf(w, `{"msg": "failed to decode ticket, %s"}`, err.Error()) //nolint:gosec // internal admin endpoint
+			response.Message(w, http.StatusBadRequest, "failed to decode ticket, "+err.Error())
 			return
 		}
 	}
@@ -255,17 +239,14 @@ func (node *Proxy) ResumeDatacoordGC(w http.ResponseWriter, req *http.Request) {
 		Params:  params,
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to resume garbage collection, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to resume garbage collection, "+err.Error())
 		return
 	}
 	if resp.GetErrorCode() != commonpb.ErrorCode_Success {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to resume garbage collection, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to resume garbage collection, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 func (node *Proxy) ListQueryNode(w http.ResponseWriter, req *http.Request) {
@@ -273,41 +254,30 @@ func (node *Proxy) ListQueryNode(w http.ResponseWriter, req *http.Request) {
 		Base: commonpbutil.NewMsgBase(),
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to list query node, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to list query node, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp.GetStatus()) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to list query node, %s"}`, resp.GetStatus().GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to list query node, "+resp.GetStatus().GetReason())
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	// skip marshal status to output
+	// Omit the RPC status from the HTTP response.
 	resp.Status = nil
-	bytes, err := json.Marshal(resp)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to list query node, %s"}`, err.Error())
-		return
-	}
-	w.Write(bytes)
+	response.JSON(w, http.StatusOK, resp)
 }
 
 func (node *Proxy) GetQueryNodeDistribution(w http.ResponseWriter, req *http.Request) {
 	err := req.ParseForm() //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error()) //nolint:gosec // internal admin endpoint
+		response.Message(w, http.StatusBadRequest, "failed to get query node distribution, "+err.Error())
 		return
 	}
 
 	nodeID, err := strconv.ParseInt(req.FormValue("node_id"), 10, 64) //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to get query node distribution, %s"}`, err.Error())
+		response.Message(w, http.StatusBadRequest, "failed to get query node distribution, "+err.Error())
 		return
 	}
 
@@ -316,17 +286,14 @@ func (node *Proxy) GetQueryNodeDistribution(w http.ResponseWriter, req *http.Req
 		NodeID: nodeID,
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to get query node distribution, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to get query node distribution, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp.GetStatus()) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to get query node distribution, %s"}`, resp.GetStatus().GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to get query node distribution, "+resp.GetStatus().GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
 
 	// Use string array for SealedSegmentIDs to prevent precision loss in JSON parsers.
 	// Large integers (int64) may be incorrectly rounded when parsed as double.
@@ -342,13 +309,7 @@ func (node *Proxy) GetQueryNodeDistribution(w http.ResponseWriter, req *http.Req
 		}),
 	}
 
-	bytes, err := json.Marshal(dist)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to get query node distribution, %s"}`, err.Error())
-		return
-	}
-	w.Write(bytes)
+	response.JSON(w, http.StatusOK, dist)
 }
 
 func (node *Proxy) SuspendQueryCoordBalance(w http.ResponseWriter, req *http.Request) {
@@ -356,18 +317,15 @@ func (node *Proxy) SuspendQueryCoordBalance(w http.ResponseWriter, req *http.Req
 		Base: commonpbutil.NewMsgBase(),
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to suspend balance, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to suspend balance, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to suspend balance, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to suspend balance, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 func (node *Proxy) ResumeQueryCoordBalance(w http.ResponseWriter, req *http.Request) {
@@ -375,18 +333,15 @@ func (node *Proxy) ResumeQueryCoordBalance(w http.ResponseWriter, req *http.Requ
 		Base: commonpbutil.NewMsgBase(),
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to resume balance, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to resume balance, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to resume balance, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to resume balance, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 func (node *Proxy) CheckQueryCoordBalanceStatus(w http.ResponseWriter, req *http.Request) {
@@ -394,43 +349,36 @@ func (node *Proxy) CheckQueryCoordBalanceStatus(w http.ResponseWriter, req *http
 		Base: commonpbutil.NewMsgBase(),
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to check balance status, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to check balance status, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp.GetStatus()) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to check balance status, %s"}`, resp.GetStatus().GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to check balance status, "+resp.GetStatus().GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
 	balanceStatus := "suspended"
 	if resp.IsActive {
 		balanceStatus = "active"
 	}
-	fmt.Fprintf(w, `{"msg": "OK", "status": "%v"}`, balanceStatus)
+	response.JSON(w, http.StatusOK, map[string]string{"msg": "OK", "status": balanceStatus})
 }
 
 // Deprecated: retained as a successful no-op for legacy management clients.
 func (node *Proxy) ClearReadTaskQueueManagement(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "deprecated: ClearReadTaskQueue is unsupported; no queues were cleared"}`))
+	response.Message(w, http.StatusOK, "deprecated: ClearReadTaskQueue is unsupported; no queues were cleared")
 }
 
 func (node *Proxy) SuspendQueryNode(w http.ResponseWriter, req *http.Request) {
 	err := req.ParseForm() //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error()) //nolint:gosec // internal admin endpoint
+		response.Message(w, http.StatusBadRequest, "failed to suspend node, "+err.Error())
 		return
 	}
 
 	nodeID, err := strconv.ParseInt(req.FormValue("node_id"), 10, 64) //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to suspend node, %s"}`, err.Error())
+		response.Message(w, http.StatusBadRequest, "failed to suspend node, "+err.Error())
 		return
 	}
 	resp, err := node.mixCoord.SuspendNode(req.Context(), &querypb.SuspendNodeRequest{
@@ -438,32 +386,27 @@ func (node *Proxy) SuspendQueryNode(w http.ResponseWriter, req *http.Request) {
 		NodeID: nodeID,
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to suspend node, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to suspend node, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to suspend node, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to suspend node, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 func (node *Proxy) ResumeQueryNode(w http.ResponseWriter, req *http.Request) {
 	err := req.ParseForm() //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error()) //nolint:gosec // internal admin endpoint
+		response.Message(w, http.StatusBadRequest, "failed to resume node, "+err.Error())
 		return
 	}
 
 	nodeID, err := strconv.ParseInt(req.FormValue("node_id"), 10, 64) //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to resume node, %s"}`, err.Error())
+		response.Message(w, http.StatusBadRequest, "failed to resume node, "+err.Error())
 		return
 	}
 	resp, err := node.mixCoord.ResumeNode(req.Context(), &querypb.ResumeNodeRequest{
@@ -471,25 +414,21 @@ func (node *Proxy) ResumeQueryNode(w http.ResponseWriter, req *http.Request) {
 		NodeID: nodeID,
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to resume node, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to resume node, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to resume node, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to resume node, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 func (node *Proxy) TransferSegment(w http.ResponseWriter, req *http.Request) {
 	err := req.ParseForm() //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error()) //nolint:gosec // internal admin endpoint
+		response.Message(w, http.StatusBadRequest, "failed to transfer segment, "+err.Error())
 		return
 	}
 
@@ -499,8 +438,7 @@ func (node *Proxy) TransferSegment(w http.ResponseWriter, req *http.Request) {
 
 	source, err := strconv.ParseInt(req.FormValue("source_node_id"), 10, 64) //nolint:gosec // internal admin endpoint
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, `{"msg": failed to transfer segment", %s"}`, err.Error())
+		response.Message(w, http.StatusBadRequest, "failed to transfer segment, "+err.Error())
 		return
 	}
 	request.SourceNodeID = source
@@ -511,8 +449,7 @@ func (node *Proxy) TransferSegment(w http.ResponseWriter, req *http.Request) {
 	} else {
 		value, err := strconv.ParseInt(target, 10, 64)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error())
+			response.Message(w, http.StatusBadRequest, "failed to transfer segment, "+err.Error())
 			return
 		}
 		request.TargetNodeID = value
@@ -524,8 +461,7 @@ func (node *Proxy) TransferSegment(w http.ResponseWriter, req *http.Request) {
 	} else {
 		value, err := strconv.ParseInt(segmentID, 10, 64)
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error())
+			response.Message(w, http.StatusBadRequest, "failed to transfer segment, "+err.Error())
 			return
 		}
 		request.SegmentID = value
@@ -535,40 +471,32 @@ func (node *Proxy) TransferSegment(w http.ResponseWriter, req *http.Request) {
 
 	resp, err := node.mixCoord.TransferSegment(req.Context(), request)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to transfer segment, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to transfer segment, %s"}`, resp.GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to transfer segment, "+resp.GetReason())
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // Deprecated: channel migration is managed by the Streaming REST API.
 // Keep the legacy endpoint as a successful no-op for existing automation.
 func (node *Proxy) TransferChannel(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "deprecated: no migration performed; use /management/streaming/transfer on Coordinator"}`))
+	response.Message(w, http.StatusOK, "deprecated: no migration performed; use /management/streaming/transfer on Coordinator")
 }
 
 // Deprecated: retained as a successful no-op for legacy management clients.
 func (node *Proxy) CheckQueryNodeDistribution(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "deprecated: no distribution check performed; use migration APIs to wait for completion"}`))
+	response.Message(w, http.StatusOK, "deprecated: no distribution check performed; use migration APIs to wait for completion")
 }
 
 func (node *Proxy) BackupEZ(w http.ResponseWriter, req *http.Request) {
 	dbName := req.URL.Query().Get("db_name")
 	if dbName == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(`{"msg": "db_name parameter is required"}`))
+		response.Message(w, http.StatusBadRequest, "db_name parameter is required")
 		return
 	}
 
@@ -577,19 +505,16 @@ func (node *Proxy) BackupEZ(w http.ResponseWriter, req *http.Request) {
 		DbName: dbName,
 	})
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to backup EZK, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to backup EZK, "+err.Error())
 		return
 	}
 
 	if !merr.Ok(resp.GetStatus()) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to backup EZK, %s"}`, resp.GetStatus().GetReason())
+		response.Message(w, http.StatusInternalServerError, "failed to backup EZK, "+resp.GetStatus().GetReason())
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, `{"msg": "OK", "ezk": "%s"}`, resp.Ezk)
+	response.JSON(w, http.StatusOK, map[string]string{"msg": "OK", "ezk": resp.Ezk})
 }
 
 // FeatureUsage serves GET /management/feature_usage: the merged feature usage
@@ -598,8 +523,7 @@ func (node *Proxy) BackupEZ(w http.ResponseWriter, req *http.Request) {
 // so it shares the root credential cache of the other management routes.
 func (node *Proxy) FeatureUsage(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		fmt.Fprint(w, `{"msg": "method not allowed"}`)
+		response.Message(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	// With adminAuthEnabled the route wrapper has already verified root; do
@@ -610,10 +534,7 @@ func (node *Proxy) FeatureUsage(w http.ResponseWriter, req *http.Request) {
 			if status == http.StatusUnauthorized {
 				management.WriteBasicAuthChallenge(w)
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			msg, _ := json.Marshal(err.Error())
-			fmt.Fprintf(w, `{"msg": %s}`, msg)
+			response.Message(w, status, err.Error())
 			return
 		}
 	}
@@ -625,20 +546,11 @@ func (node *Proxy) FeatureUsage(w http.ResponseWriter, req *http.Request) {
 		err = merr.Error(resp.GetStatus())
 	}
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to get feature usage, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to get feature usage, "+err.Error())
 		return
 	}
 
 	// skip marshal status to output
 	resp.Status = nil
-	bytes, err := json.Marshal(resp)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to marshal feature usage, %s"}`, err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write(bytes)
+	response.JSON(w, http.StatusOK, resp)
 }

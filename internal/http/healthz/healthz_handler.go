@@ -24,7 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/http/response"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
@@ -127,34 +127,21 @@ func (handler *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		mlog.Info(ctx, "check health failed", mlog.Strings("UnhealthyComponent", unhealthyComponent))
 	}
 
-	if resp.State == "OK" {
-		w.WriteHeader(http.StatusOK)
+	status := http.StatusOK
+	if resp.State != "OK" {
+		status = http.StatusInternalServerError
+	}
+
+	// Keep plain text as the default for existing health probes.
+	var err error
+	if r.Header.Get(ContentTypeHeader) == ContentTypeJSON {
+		err = response.JSON(w, status, resp)
 	} else {
-		w.WriteHeader(http.StatusInternalServerError)
+		w.Header().Set(ContentTypeHeader, ContentTypeText)
+		w.WriteHeader(status)
+		_, err = fmt.Fprint(w, resp.State)
 	}
-	// for compatibility
-	if r.Header.Get(ContentTypeHeader) != ContentTypeJSON {
-		writeText(w, r, resp.State)
-		return
-	}
-
-	writeJSON(w, r, resp)
-}
-
-func writeJSON(w http.ResponseWriter, r *http.Request, resp *HealthResponse) {
-	w.Header().Set(ContentTypeHeader, ContentTypeJSON)
-	bs, err := json.Marshal(resp)
 	if err != nil {
-		mlog.Warn(context.TODO(), "faild to send response", mlog.Err(err))
-	}
-	w.Write(bs)
-}
-
-func writeText(w http.ResponseWriter, r *http.Request, reason string) {
-	w.Header().Set(ContentTypeHeader, ContentTypeText)
-	_, err := fmt.Fprint(w, reason)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to send response",
-			mlog.Err(err))
+		mlog.Warn(ctx, "failed to send response", mlog.Err(err))
 	}
 }

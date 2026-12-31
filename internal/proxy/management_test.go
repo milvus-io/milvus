@@ -234,6 +234,7 @@ func (s *ProxyManagementSuite) TestListQueryNode() {
 		recorder := httptest.NewRecorder()
 		s.proxy.ListQueryNode(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
+		s.Equal("application/json", recorder.Result().Header.Get("Content-Type"))
 		s.Equal(`{"nodeInfos":[{"ID":1,"address":"localhost","state":"Healthy"}]}`, recorder.Body.String())
 	})
 
@@ -241,13 +242,18 @@ func (s *ProxyManagementSuite) TestListQueryNode() {
 		s.SetupTest()
 		defer s.TearDownTest()
 
-		s.mixcoord.EXPECT().ListQueryNode(mock.Anything, mock.Anything).Return(nil, errors.New("mocked error"))
+		const reason = "node \"one\"\nnot ready"
+		s.mixcoord.EXPECT().ListQueryNode(mock.Anything, mock.Anything).Return(nil, errors.New(reason))
 		req, err := http.NewRequest(http.MethodPost, management.RouteListQueryNode, nil)
 		s.Require().NoError(err)
 
 		recorder := httptest.NewRecorder()
 		s.proxy.ListQueryNode(recorder, req)
 		s.Equal(http.StatusInternalServerError, recorder.Code)
+		s.Equal("application/json", recorder.Result().Header.Get("Content-Type"))
+		var body map[string]string
+		s.Require().NoError(gojson.Unmarshal(recorder.Body.Bytes(), &body))
+		s.Equal("failed to list query node, "+reason, body["msg"])
 	})
 
 	s.Run("return_failure", func() {
@@ -344,7 +350,7 @@ func (s *ProxyManagementSuite) TestSuspendQueryCoordBalance() {
 		recorder := httptest.NewRecorder()
 		s.proxy.SuspendQueryCoordBalance(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK"}`, recorder.Body.String())
 	})
 
 	s.Run("return_error", func() {
@@ -387,7 +393,7 @@ func (s *ProxyManagementSuite) TestResumeQueryCoordBalance() {
 		recorder := httptest.NewRecorder()
 		s.proxy.ResumeQueryCoordBalance(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK"}`, recorder.Body.String())
 	})
 
 	s.Run("return_error", func() {
@@ -433,7 +439,7 @@ func (s *ProxyManagementSuite) TestCheckBalanceStatus() {
 		recorder := httptest.NewRecorder()
 		s.proxy.CheckQueryCoordBalanceStatus(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK", "status": "active"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK", "status": "active"}`, recorder.Body.String())
 
 		s.mixcoord.EXPECT().CheckBalanceStatus(mock.Anything, mock.Anything).Return(&querypb.CheckBalanceStatusResponse{
 			Status:   merr.Success(),
@@ -445,7 +451,7 @@ func (s *ProxyManagementSuite) TestCheckBalanceStatus() {
 		recorder = httptest.NewRecorder()
 		s.proxy.CheckQueryCoordBalanceStatus(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK", "status": "suspended"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK", "status": "suspended"}`, recorder.Body.String())
 	})
 
 	s.Run("return_error", func() {
@@ -493,7 +499,7 @@ func (s *ProxyManagementSuite) TestSuspendQueryNode() {
 		recorder := httptest.NewRecorder()
 		s.proxy.SuspendQueryNode(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK"}`, recorder.Body.String())
 	})
 
 	s.Run("return_error", func() {
@@ -553,7 +559,7 @@ func (s *ProxyManagementSuite) TestResumeQueryNode() {
 		recorder := httptest.NewRecorder()
 		s.proxy.ResumeQueryNode(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK"}`, recorder.Body.String())
 	})
 
 	s.Run("return_error", func() {
@@ -600,6 +606,19 @@ func (s *ProxyManagementSuite) TestResumeQueryNode() {
 }
 
 func (s *ProxyManagementSuite) TestTransferSegment() {
+	s.Run("invalid_source_node_id", func() {
+		req := httptest.NewRequest(http.MethodGet, management.RouteTransferSegment+"?source_node_id=invalid", nil)
+		recorder := httptest.NewRecorder()
+		s.proxy.TransferSegment(recorder, req)
+
+		s.Equal(http.StatusBadRequest, recorder.Code)
+		s.Equal("application/json", recorder.Result().Header.Get("Content-Type"))
+		var body map[string]string
+		s.Require().NoError(gojson.Unmarshal(recorder.Body.Bytes(), &body))
+		s.Contains(body["msg"], "failed to transfer segment")
+		s.Contains(body["msg"], `"invalid"`)
+	})
+
 	s.Run("normal", func() {
 		s.SetupTest()
 		defer s.TearDownTest()
@@ -612,7 +631,7 @@ func (s *ProxyManagementSuite) TestTransferSegment() {
 		recorder := httptest.NewRecorder()
 		s.proxy.TransferSegment(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK"}`, recorder.Body.String())
 
 		// test use default param
 		req, err = http.NewRequest(http.MethodPost, management.RouteTransferSegment, strings.NewReader("source_node_id=1"))
@@ -621,7 +640,7 @@ func (s *ProxyManagementSuite) TestTransferSegment() {
 		recorder = httptest.NewRecorder()
 		s.proxy.TransferSegment(recorder, req)
 		s.Equal(http.StatusOK, recorder.Code)
-		s.Equal(`{"msg": "OK"}`, recorder.Body.String())
+		s.JSONEq(`{"msg": "OK"}`, recorder.Body.String())
 	})
 
 	s.Run("return_error", func() {
@@ -738,6 +757,7 @@ func (s *ProxyManagementSuite) TestCommitBackfillResult() {
 		s.proxy.CommitBackfillResult(recorder, req)
 
 		s.Equal(http.StatusOK, recorder.Code)
+		s.Equal("application/json", recorder.Result().Header.Get("Content-Type"))
 		body := recorder.Body.String()
 		s.Contains(body, `"msg":"OK"`)
 		s.Contains(body, `"total_segments":2`)

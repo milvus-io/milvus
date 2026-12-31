@@ -25,16 +25,47 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	management "github.com/milvus-io/milvus/internal/http"
 	pkgconfig "github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestListBatchQueryNodesJSON(t *testing.T) {
+	coord := &mixCoordImpl{}
+	list := mockey.Mock((*mixCoordImpl).ListQueryNode).Return(&querypb.ListQueryNodeResponse{
+		Status:    &commonpb.Status{},
+		NodeInfos: []*querypb.NodeInfo{{ID: 1}},
+	}, nil).Build()
+	defer list.UnPatch()
+
+	rec := httptest.NewRecorder()
+	coord.ListBatchQueryNodes(rec, httptest.NewRequest(http.MethodGet, management.BatchNodesPath, nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "application/json", rec.Result().Header.Get("Content-Type"))
+	require.JSONEq(t, `{"nodeInfos":[{"ID":1}]}`, rec.Body.String())
+}
+
+func TestBatchNodeDistributionInvalidID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, management.BatchNodeDistributionPath+"?node_id=invalid", nil)
+	rec := httptest.NewRecorder()
+	coord := &mixCoordImpl{}
+	coord.GetBatchNodeDistribution(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Equal(t, "application/json", rec.Result().Header.Get("Content-Type"))
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Contains(t, body["msg"], `"invalid"`)
+}
 
 func TestMalformedConfigRequestLogsDoNotContainPayload(t *testing.T) {
 	paramtable.Init()
@@ -53,7 +84,8 @@ func TestMalformedConfigRequestLogsDoNotContainPayload(t *testing.T) {
 			response := httptest.NewRecorder()
 			test.handler(response, request)
 			assert.Equal(t, http.StatusBadRequest, response.Code)
-			assert.Contains(t, response.Body.String(), "Invalid request body")
+			assert.Equal(t, "application/json", response.Result().Header.Get("Content-Type"))
+			assert.JSONEq(t, `{"msg":"Invalid request body"}`, response.Body.String())
 			assert.Contains(t, sink.String(), "failed to decode request body")
 			assert.NotContains(t, sink.String(), "payload-canary")
 			assert.NotContains(t, sink.String(), "key-canary")
