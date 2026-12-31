@@ -125,7 +125,8 @@ ResidentBytes(uint64_t rows,
               uint64_t index_size,
               bool mmap,
               const RuntimeParams& params,
-              uint64_t sidecar_bytes) {
+              uint64_t sidecar_bytes,
+              bool has_json_null_bitmap = false) {
     const auto keys = SaturatingMultiply(cardinality, uint64_t{128});
     const auto validity =
         TargetBitmap::policy_type::get_required_size_in_bytes(rows);
@@ -145,7 +146,12 @@ ResidentBytes(uint64_t rows,
         bytes = SaturatingAdd(bytes, range_bytes);
     }
     if (params.field_type == DataType::JSON) {
-        bytes = SaturatingAdd(bytes, SaturatingAdd(sidecar_bytes, validity));
+        auto path_bytes = validity;
+        if (has_json_null_bitmap) {
+            // Even a false flag creates an all-zero explicit-null bitmap.
+            path_bytes = SaturatingMultiply(path_bytes, uint64_t{2});
+        }
+        bytes = SaturatingAdd(bytes, SaturatingAdd(sidecar_bytes, path_bytes));
     }
     return bytes;
 }
@@ -1345,7 +1351,8 @@ BitmapIndexLoader::EstimatePackedResource(const PackedIndexSource& source,
                                           const storage::LoadOptions& options,
                                           bool use_async_load) {
     const auto& directory = source.Directory();
-    const auto meta = ReadJsonCounts(source.Metadata());
+    const auto& metadata = source.Metadata();
+    const auto meta = ReadJsonCounts(metadata);
     const auto params = ParseRuntimeParams(options.params);
     ValidateMeta(meta, params);
     const bool dense = PostingLayout(meta.index_length) == BitmapLayout::Bitset;
@@ -1353,13 +1360,20 @@ BitmapIndexLoader::EstimatePackedResource(const PackedIndexSource& source,
     const uint64_t index_size = std::max<int64_t>(0, options.estimated_bytes);
     auto request = EstimateResource(index_size, mmap, meta.count, 0);
     auto scratch = request.max_memory_cost - request.final_memory_cost;
+    const bool exact_json = params.field_type == DataType::JSON &&
+                            metadata.contains(JSON_INDEX_HAS_NULL_VALUES);
     const auto sidecar_bytes =
         params.field_type == DataType::JSON &&
                 directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)
             ? directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME).plaintext_size
             : uint64_t{0};
-    request.final_memory_cost = ResidentBytes(
-        meta.count, meta.index_length, index_size, mmap, params, sidecar_bytes);
+    request.final_memory_cost = ResidentBytes(meta.count,
+                                              meta.index_length,
+                                              index_size,
+                                              mmap,
+                                              params,
+                                              sidecar_bytes,
+                                              exact_json);
     uint64_t staging = 0;
     if (mmap) {
         scratch = SaturatingAdd(scratch, FrozenWriterBufferSize(options));
@@ -1370,8 +1384,21 @@ BitmapIndexLoader::EstimatePackedResource(const PackedIndexSource& source,
         staging = SaturatingAdd(
             staging, directory.At(BITMAP_INDEX_VALID_BITSET).plaintext_size);
     }
+    uint64_t json_staging = 0;
+    if (exact_json) {
+        // Bitmap knows the row count up front and holds all restored presence
+        // offset vectors in memory alongside the posting load.
+        for (const auto* name : {INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME,
+                                 INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME}) {
+            if (directory.HasEntry(name)) {
+                json_staging = SaturatingAdd(json_staging,
+                                             directory.At(name).plaintext_size);
+            }
+        }
+    }
     request.max_memory_cost =
-        SaturatingAdd(request.final_memory_cost, std::max(scratch, staging));
+        SaturatingAdd(request.final_memory_cost,
+                      SaturatingAdd(std::max(scratch, staging), json_staging));
     return request;
 }
 
@@ -1546,8 +1573,10 @@ BitmapIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                                                  std::move(*state->validity),
                                                  state->rebuild_validity);
     }
-    storage->json_exists = FinishPackedJsonExists(
-        std::move(state->projection), storage->options.total_num_rows);
+    auto json = FinishPackedJsonPathPredicates(std::move(state->projection),
+                                               storage->options.total_num_rows);
+    storage->json_exists = std::move(json.exists);
+    storage->json_null_values = std::move(json.json_null);
     co_return storage;
 }
 

@@ -849,12 +849,11 @@ class TestMilvusClientStructArrayArrayJsonSemantics(StructArrayTestBase):
                             matches = template.startswith("array_contains_all") != negate
                             wanted = set(model) if matches else set()
                         check_filter(f"not ({expression})" if negate else expression, wanted, phase)
-            # JSON path existence excludes missing, null and recursively empty containers.
-            # The same stored JSON must retain this result across growing/sealed execution.
             check_filter("values IS NULL", {pk for pk, value in enumerate(values) if value is None}, phase)
-            json_null = {pk for pk, row in model.items() if row["doc"] is None or not row["doc"].get("values")}
-            check_filter('doc["values"] IS NULL', json_null, phase)
-            check_filter('doc["values"] IS NOT NULL', set(model) - json_null, phase)
+            check_filter("values[0] IS NULL", {pk for pk, value in enumerate(values) if not value}, phase)
+            missing_path = {pk for pk, row in model.items() if row["doc"] is None or "values" not in row["doc"]}
+            check_filter('doc["values"] IS NULL', missing_path, phase)
+            check_filter('doc["values"] IS NOT NULL', set(model) - missing_path, phase)
             child_nulls = {pk for pk, row in model.items() if row["clips"] and row["clips"][0]["tags"] is None}
             check_filter("MATCH_ANY(clips, $[tags] IS NULL)", child_nulls, phase)
             # Out-of-range Struct extraction remains UNKNOWN even under NOT.
@@ -880,14 +879,13 @@ class TestMilvusClientStructArrayArrayJsonSemantics(StructArrayTestBase):
                 model[3]["revision"] = 17
             if phase != "updated_sealed":
                 self.reload_collection(client, name)
-        for expression in ("values[0] IS NULL", "clips[0][tags] IS NULL"):
-            self.query(
-                client,
-                name,
-                filter=expression,
-                check_task=CheckTasks.err_res,
-                check_items={"err_code": 1100, "err_msg": ""},
-            )
+        self.query(
+            client,
+            name,
+            filter="clips[0][tags] IS NULL",
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100, "err_msg": ""},
+        )
         assert not failures, json.dumps(failures, ensure_ascii=False)
 
     @pytest.mark.tags(CaseLabel.L2)

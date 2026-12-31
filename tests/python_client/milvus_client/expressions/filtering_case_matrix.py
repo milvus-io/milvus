@@ -370,14 +370,16 @@ NULL_FILTER_CASES = [
 ]
 
 JSON_KEY_NULL_FILTER_CASES = [
-    ("json_present_null_is_null", 'meta["maybe_null"] is null', [2]),
+    ("json_present_null_is_null", 'meta["maybe_null"] is null', []),
+    ("json_present_null_is_json_null", 'meta["maybe_null"] IS JSON_NULL', [2]),
     (
         "json_present_null_is_not_null",
         'meta["maybe_null"] is not null',
-        [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        list(range(1, 13)),
     ),
     ("json_missing_key_is_null", 'meta["missing_key"] is null', list(range(1, 13))),
     ("json_missing_key_is_not_null", 'meta["missing_key"] is not null', []),
+    ("json_missing_key_is_json_null", 'meta["missing_key"] IS JSON_NULL', []),
     ("json_missing_key_outer_not_eq", 'not (meta["missing_key"] == 1)', []),
 ]
 
@@ -389,7 +391,7 @@ UNKNOWN_BOOLEAN_COMPOSITION_CASES = [
     (
         "not_json_key_is_null",
         'not (meta["maybe_null"] is null)',
-        [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        list(range(1, 13)),
     ),
 ]
 

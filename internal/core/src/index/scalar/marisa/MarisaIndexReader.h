@@ -100,6 +100,7 @@ struct MarisaIndexStorage final {
     std::shared_ptr<const std::vector<uint32_t>> csr_offsets_owner;
     std::shared_ptr<const marisa::Trie> trie;
     std::shared_ptr<const TargetBitmap> json_exists;
+    std::shared_ptr<const TargetBitmap> json_null_values;
     // row -> trie key id. Heap-owned or a view over mapped bytes.
     const int64_t* str_ids{nullptr};
     size_t str_ids_size{0};

@@ -17,10 +17,18 @@ func TestCheckIdentical(t *testing.T) {
 	exprStr1Arr := []string{
 		`not (((Int64Field > 0) and (FloatField <= 20.0)) or ((Int32Field in [1, 2, 3]) and (VarCharField < "str")))`,
 		`f1()`,
+		`JSONField IS JSON_NULL`,
+		`JSONField["a"] IS JSON_NULL`,
+		`ArrayField[0] IS NULL`,
+		`JSONField["a"] IS NULL`,
 	}
 	exprStr2Arr := []string{
 		`Int32Field in [1, 2, 3]`,
 		`f2(Int32Field, Int64Field)`,
+		`JSONField["a"] IS JSON_NULL`,
+		`JSONField["b"] IS JSON_NULL`,
+		`ArrayField[1] IS NULL`,
+		`JSONField["b"] IS NULL`,
 	}
 	for i := range exprStr1Arr {
 		exprStr1 := exprStr1Arr[i]

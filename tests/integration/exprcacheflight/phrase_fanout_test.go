@@ -224,8 +224,8 @@ func cases() []phraseCase {
 		{"array_equality", "items == [0, 1]", func(i int) bool { return valid(i) && i%4 == 0 }},
 		{"json_range", `2 <= meta["n"] < 6`, func(i int) bool { return numeric(i) && i%10 >= 2 && i%10 < 6 }},
 		{"json_in", `meta["n"] in [1, 3, 7]`, func(i int) bool { return numeric(i) && (i%10 == 1 || i%10 == 3 || i%10 == 7) }},
-		// EXISTS excludes explicit JSON null as well as missing paths/NULL rows.
-		{"json_exists", `exists meta["n"]`, func(i int) bool { return i%6 < 3 }},
+		{"json_exists", `exists meta["n"]`, func(i int) bool { return i%6 < 4 }},
+		{"json_null", `meta["n"] IS JSON_NULL`, func(i int) bool { return i%6 == 3 }},
 		{"json_missing", `exists meta["missing"]`, func(int) bool { return false }},
 		{"json_contains", `json_contains(meta["arr"], 1)`, func(i int) bool { return jsonHas(i, 1) }},
 		{"json_contains_any", `json_contains_any(meta["arr"], [1,3])`, func(i int) bool { return jsonHas(i, 1) || jsonHas(i, 3) }},

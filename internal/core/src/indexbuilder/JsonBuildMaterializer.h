@@ -15,9 +15,26 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "simdjson/dom/element.h"
+#include "simdjson/dom/parser.h"
+#include "simdjson/padded_string.h"
 
 namespace milvus::indexbuilder {
+
+namespace detail {
+
+// Parse a resolved member JSON slice using a caller-owned padded buffer.
+// Throws MemAllocateFailed if padded_member allocation failed or was truncated,
+// and maps simdjson parse errors via SimdjsonParseErrorToErrorCode.
+simdjson::dom::element
+ParseResolvedJsonMember(simdjson::dom::parser& parser,
+                        std::string_view raw_member,
+                        const simdjson::padded_string& padded_member);
+
+}  // namespace detail
 
 BuildInputMaterializerPtr
 MakeJsonBuildMaterializer(DataType value_type,

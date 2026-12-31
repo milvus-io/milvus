@@ -283,6 +283,10 @@ class TestFilteringExpressionMatrix(TestMilvusClientV2Base):
             vector_field=default_vec,
         )
         rows = build_filter_matrix_rows(default_pk)
+        # Keep explicit nulls on both sides of the mixed-segment split.
+        # Row 9 has a SQL NULL document, rows 10–12 have no "value" key.
+        for row, value in zip(rows, [None, [], {}, "", 1, [None], None, {"inner": None}]):
+            row["meta_nullable"]["value"] = value
         insert_by_segment_mode(self, client, collection_name, rows[:5], rows[5:], segment_mode)
         wait_for_segment_mode(
             client,
@@ -295,5 +299,11 @@ class TestFilteringExpressionMatrix(TestMilvusClientV2Base):
             ("i64 >= 3 and i64 <= 6", [3, 4, 5, 6]),
             ('meta["rank"] >= 7', [7, 8, 9, 10]),
             ("nullable_i64 is null or meta['rank'] >= 9", [3, 4, 7, 9, 10]),
+            ('meta_nullable["value"] IS JSON_NULL', [1, 7]),
+            ('meta_nullable["value"] IS NULL', [9, 10, 11, 12]),
+            ('not exists meta_nullable["value"]', [9, 10, 11, 12]),
+            ('meta_nullable["value"] IS NOT NULL', list(range(1, 9))),
+            ('meta_nullable["value"]["inner"] IS JSON_NULL', [8]),
+            ("not (nullable_arr_i64[0] IS NOT NULL)", [6, 10]),
         ]:
             assert_query_ids(self, client, collection_name, expr, expected_ids, pk_field=default_pk)

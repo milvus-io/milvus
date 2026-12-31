@@ -91,6 +91,10 @@ func (v *BasePlanVisitor) VisitBitXor(ctx *BitXorContext) interface{} {
 	return v.VisitChildren(ctx)
 }
 
+func (v *BasePlanVisitor) VisitIsJsonNull(ctx *IsJsonNullContext) interface{} {
+	return v.VisitChildren(ctx)
+}
+
 func (v *BasePlanVisitor) VisitElementFilter(ctx *ElementFilterContext) interface{} {
 	return v.VisitChildren(ctx)
 }

@@ -364,6 +364,8 @@ TEST_P(ExprCacheFlightIndexTest, JsonRowPredicatesAndExistsJoinFlights) {
     auto predicates = Predicates(true);
     expr::ColumnInfo column(field, DataType::JSON, {"a"});
     predicates.push_back(std::make_shared<expr::ExistsExpr>(column));
+    predicates.push_back(std::make_shared<expr::NullExpr>(
+        column, proto::plan::NullExpr_NullOp_IsJsonNull));
     predicates.push_back(std::make_shared<expr::JsonContainsExpr>(
         expr::ColumnInfo(field, DataType::JSON, {"items"}),
         proto::plan::JSONContainsExpr_JSONOp_ContainsAll,

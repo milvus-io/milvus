@@ -289,6 +289,7 @@ const (
 	// FeatureExecuteDQL: one ExecuteDQL batch, over gRPC or the RESTful API.
 	// Each Search operation in the batch also counts as a search.
 	FeatureExecuteDQL
+	FeatureIsJSONNull
 	numFeatures // must be last
 )
 
@@ -363,6 +364,7 @@ var featureNames = [numFeatures]string{
 	FeatureExists:             "exists",
 	FeatureIsNull:             "is_null",
 	FeatureIsNotNull:          "is_not_null",
+	FeatureIsJSONNull:         "is_json_null",
 	FeatureJSONContains:       "json_contains",
 	FeatureJSONIdentifier:     "json_path",
 	FeatureArrayContains:      "array_contains",

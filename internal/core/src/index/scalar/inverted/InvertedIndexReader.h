@@ -95,6 +95,7 @@ struct InvertedIndexStorage {
     TargetBitmap valid_bitmap_;
     ValidityKind validity_kind_;
     std::shared_ptr<const TargetBitmap> json_exists;
+    std::shared_ptr<const TargetBitmap> json_null_values;
     DataType value_type_{DataType::NONE};
     bool nested_{false};
     bool mmap_{false};

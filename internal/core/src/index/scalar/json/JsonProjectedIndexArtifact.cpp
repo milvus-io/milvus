@@ -47,15 +47,21 @@ JsonProjectedIndexArtifact::JsonProjectedIndexArtifact(
     int64_t row_count,
     std::vector<size_t> non_exist_offsets,
     bool emit_legacy_non_exist_sidecar,
+    std::optional<JsonPresentEmptyOffsets> present_empty_offsets,
     ValidityVersion validity_version)
     : inner_(std::move(inner)),
       spec_(std::move(json_path), cast_type, row_count),
       non_exist_offsets_(std::move(non_exist_offsets)),
       emit_legacy_non_exist_sidecar_(emit_legacy_non_exist_sidecar),
+      present_empty_offsets_(std::move(present_empty_offsets)),
       validity_version_(validity_version) {
     AssertInfo(inner_ != nullptr,
                "typed JSON projection artifact requires an inner artifact");
     spec_.ValidateNonExistOffsets(non_exist_offsets_);
+    if (present_empty_offsets_) {
+        spec_.ValidateNonExistOffsets(present_empty_offsets_->null_values);
+        spec_.ValidateNonExistOffsets(present_empty_offsets_->empty_containers);
+    }
 }
 
 JsonProjectedIndexArtifact::~JsonProjectedIndexArtifact() = default;
@@ -90,6 +96,23 @@ JsonProjectedIndexArtifact::SerializeImpl(Output& sink) const {
             sink.WriteEntry(std::string(INDEX_NON_EXIST_OFFSET_FILE_NAME),
                             non_exist_offsets_.data(),
                             bytes);
+        }
+        if (present_empty_offsets_) {
+            const auto write_offsets = [&](const char* metadata_key,
+                                           const char* entry,
+                                           const std::vector<size_t>& offsets) {
+                sink.PutMeta(metadata_key, !offsets.empty());
+                if (!offsets.empty()) {
+                    sink.WriteEntry(
+                        entry, offsets.data(), NonExistBytes(offsets.size()));
+                }
+            };
+            write_offsets(JSON_INDEX_HAS_NULL_VALUES,
+                          INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME,
+                          present_empty_offsets_->null_values);
+            write_offsets(JSON_INDEX_HAS_EMPTY_CONTAINERS,
+                          INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME,
+                          present_empty_offsets_->empty_containers);
         }
         return;
     }

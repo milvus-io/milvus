@@ -237,6 +237,8 @@ class TestGroupSearch(TestMilvusClientV2Base):
         group_size = 5
         client = self._client()
         collection_info = self.describe_collection(client, self.collection_name)[0]
+        # A JSON object or null can be present while the group key path is absent.
+        group_filter = f"{group_by_field} is not null"
         for field, dim, idx_type, metric in zip(self.vector_fields, self.dims, self.index_types, self.metric_types):
             if field == self.binary_vector_field_name:
                 continue
@@ -253,7 +255,7 @@ class TestGroupSearch(TestMilvusClientV2Base):
                 search_params=search_params,
                 limit=limit,
                 group_by_field=group_by_field,
-                filter=f"{output_field} is not null",
+                filter=group_filter,
                 group_size=group_size,
                 strict_group_size=True,
                 output_fields=[output_field],
@@ -277,7 +279,7 @@ class TestGroupSearch(TestMilvusClientV2Base):
                 search_params=search_params,
                 limit=limit,
                 group_by_field=group_by_field,
-                filter=f"{output_field} is not null",
+                filter=group_filter,
                 group_size=group_size,
                 strict_group_size=False,
                 output_fields=[output_field],

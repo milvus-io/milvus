@@ -294,6 +294,76 @@ class JsonKeyStats {
         return processed_size;
     }
 
+    // Mark unresolved rows in `resolved` whose shredded column value is valid.
+    // Fully resolved physical cells are skipped via Seek before pinning.
+    int64_t
+    ExecutorForUnresolvedValid(milvus::OpContext* op_ctx,
+                               const std::string& path,
+                               TargetBitmapView resolved) {
+        if (shredding_columns_.find(path) == shredding_columns_.end()) {
+            return 0;
+        }
+        const auto& column = shredding_columns_.at(path);
+        column->Prepare(op_ctx);
+        const auto num_rows = column->NumRows();
+        AssertInfo(num_rows == resolved.size(),
+                   "Column rows {} differ from resolved bitmap size {}",
+                   num_rows,
+                   resolved.size());
+        if (num_rows == 0) {
+            return 0;
+        }
+        if (!column->IsNullable()) {
+            resolved.set();
+            return num_rows;
+        }
+        auto first = resolved.find_first(false);
+        if (!first.has_value()) {
+            return num_rows;
+        }
+        auto cursor =
+            column->Scan(op_ctx,
+                         ScanOptions::ForData(static_cast<int64_t>(*first),
+                                              TargetType::None));
+        AssertInfo(cursor != nullptr,
+                   "Shredding column {} does not support validity scan",
+                   path);
+        ScanBatch batch;
+        size_t processed_size = *first;
+        while (processed_size < num_rows) {
+            if (resolved[processed_size]) {
+                const auto next =
+                    resolved.view(processed_size, num_rows - processed_size)
+                        .find_first(false);
+                if (!next) {
+                    return num_rows;
+                }
+                processed_size += *next;
+                cursor->Seek(static_cast<int64_t>(processed_size));
+            }
+            const auto remaining = num_rows - processed_size;
+            AssertInfo(
+                cursor->Next(remaining, ScanReadMode::ValidityOnly, &batch) &&
+                    batch.row_id_start ==
+                        static_cast<int64_t>(processed_size) &&
+                    batch.size > 0 &&
+                    static_cast<size_t>(batch.size) <= remaining,
+                "Incomplete shredding validity scan at {}",
+                processed_size);
+            auto dst = resolved.view(processed_size, batch.size);
+            if (!batch.validity) {
+                dst.set();
+            } else {
+                TargetBitmap batch_valid(batch.size, true);
+                TargetBitmapView batch_valid_view(batch_valid);
+                batch.validity.ApplyMask(batch_valid_view, batch.size);
+                dst |= batch_valid_view;
+            }
+            processed_size += batch.size;
+        }
+        return num_rows;
+    }
+
     template <typename T, typename FUNC, typename... ValTypes>
     int64_t
     ExecutorForShreddingData(
@@ -433,9 +503,9 @@ class JsonKeyStats {
 
  public:
     // Legacy typed string columns cannot distinguish empty strings from null.
-    // This reports whether a path is lossless. Filters accept legacy false
-    // negatives, but EXISTS beneath an odd number of NOTs must recheck raw
-    // JSON to avoid false positives. Shared BSON strings are lossless.
+    // This reports whether a path is lossless. Scalar filters accept legacy
+    // false negatives, while EXISTS resolves remaining rows against raw JSON in
+    // either polarity. Shared BSON strings are lossless.
     bool
     CanUseForPath(const std::string& pointer, bool include_descendants) const {
         if (preserves_empty_strings_) {

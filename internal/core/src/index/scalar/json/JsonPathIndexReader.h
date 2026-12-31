@@ -49,7 +49,8 @@ class JsonProjectedIndexSpec final {
  public:
     JsonProjectedIndexSpec(std::string json_path,
                            JsonCastType cast_type,
-                           std::optional<int64_t> row_count);
+                           std::optional<int64_t> row_count,
+                           bool exact_path_predicates = false);
 
     const std::string&
     JsonPath() const;
@@ -61,13 +62,18 @@ class JsonProjectedIndexSpec final {
     RowCount() const;
 
     bool
+    HasExactPathPredicates() const {
+        return exact_path_predicates_;
+    }
+
+    bool
     Matches(std::string_view json_path, JsonCastType cast_type) const;
 
     void
     ValidateInner(const IndexMetadata& inner) const;
 
     /** @brief Validate offsets and construct the existence bitmap. */
-    std::shared_ptr<const TargetBitmap>
+    std::shared_ptr<TargetBitmap>
     MakeExists(const std::vector<size_t>& offsets) const;
 
     void
@@ -77,6 +83,7 @@ class JsonProjectedIndexSpec final {
     std::string json_path_;
     JsonCastType cast_type_;
     std::optional<int64_t> row_count_;
+    bool exact_path_predicates_;
 };
 
 /** @brief Owns a typed child index and immutable JSON path/existence metadata. */
@@ -87,31 +94,44 @@ class JsonPathIndex final : public IIndex,
                   JsonProjectedIndexSpec spec,
                   const std::vector<size_t>& non_exist_offsets);
 
-    JsonPathIndex(IndexPtr inner,
-                  JsonProjectedIndexSpec spec,
-                  std::shared_ptr<const TargetBitmap> exists);
+    JsonPathIndex(
+        IndexPtr inner,
+        JsonProjectedIndexSpec spec,
+        std::shared_ptr<const TargetBitmap> exists,
+        std::shared_ptr<const TargetBitmap> json_null_values = nullptr);
 
     /** @brief Route JSON queries while the child storage owns the existence bitmap.
      * The callback pins the same storage cell as ordinary child operations.
      */
-    using PinExists =
+    using PinBitmapFunc =
         std::function<std::shared_ptr<const TargetBitmap>(OpContext*)>;
     JsonPathIndex(IndexPtr inner,
                   JsonProjectedIndexSpec spec,
-                  PinExists pin_exists);
+                  PinBitmapFunc pin_exists,
+                  PinBitmapFunc pin_json_null_value);
 
     template <typename Index>
     static IndexPtr
     FromStorage(std::shared_ptr<Index> inner, JsonProjectedIndexSpec spec) {
-        PinExists pin = [inner](OpContext* ctx) {
+        PinBitmapFunc pin_exists = [inner](OpContext* ctx) {
             auto storage = inner->PinStorage(ctx);
             AssertInfo(storage->json_exists != nullptr,
                        "complete JSON storage lacks existence bitmap");
             return std::shared_ptr<const TargetBitmap>(
                 storage, storage->json_exists.get());
         };
-        return std::make_shared<JsonPathIndex>(
-            std::move(inner), std::move(spec), std::move(pin));
+
+        PinBitmapFunc pin_json_null_value = [inner](OpContext* ctx) {
+            auto storage = inner->PinStorage(ctx);
+            AssertInfo(storage->json_null_values != nullptr,
+                       "complete JSON storage lacks the JSON null bitmap");
+            return std::shared_ptr<const TargetBitmap>(
+                storage, storage->json_null_values.get());
+        };
+        return std::make_shared<JsonPathIndex>(std::move(inner),
+                                               std::move(spec),
+                                               std::move(pin_exists),
+                                               std::move(pin_json_null_value));
     }
 
     IndexMetadata
@@ -127,7 +147,9 @@ class JsonPathIndex final : public IIndex,
     friend class JsonPathIndexReader;
     IndexPtr inner_;
     JsonProjectedIndexSpec spec_;
-    std::variant<std::shared_ptr<const TargetBitmap>, PinExists> exists_;
+    std::variant<std::shared_ptr<const TargetBitmap>, PinBitmapFunc> exists_;
+    std::variant<std::shared_ptr<const TargetBitmap>, PinBitmapFunc>
+        json_null_values_;
 };
 
 // Path router for one ordinary typed reader. Predicate/pattern/ngram
@@ -164,6 +186,12 @@ class JsonPathIndexReader final : public IIndexReaderBase,
     // violations are internal protocol errors, not fallback signals.
     TargetBitmap
     Exists(std::string_view path) const override;
+
+    bool
+    SupportsPathPredicates(std::string_view path) const override;
+
+    TargetBitmap
+    IsJsonNull(std::string_view path) const override;
 
     std::vector<JsonCastType>
     CastTypesOf(std::string_view path) const override;

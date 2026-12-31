@@ -50,6 +50,10 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
         result = ExecElementLevelNull(input);
         return;
     }
+    if (IsArraySubscript()) {
+        result = ExecArraySubscriptNull(input);
+        return;
+    }
     switch (expr_->column_.data_type_) {
         case DataType::BOOL: {
             result = ExecVisitorImpl<bool>(input);
@@ -122,12 +126,11 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
 std::optional<ExprIndexRequirement>
 PhyNullExpr::GetIndexRequirement() const {
     // A field without null elements produces a constant result without
-    // touching raw data or pinning an index. Non-element-level ARRAY stays on
-    // raw data so legacy pre-3.0 BITMAP / HYBRID array artifacts without a
-    // validity sidecar (where RebuildValidity cannot distinguish empty [] from
-    // NULL) keep existing raw-data semantics.
+    // touching raw data or pinning an index. Array subscript checks read
+    // raw values, and legacy ARRAY indexes without a validity sidecar cannot
+    // distinguish an empty array from a NULL array.
     if ((expr_->column_.element_level_ && !is_element_nullable_) ||
-        IsVectorDataType(expr_->column_.data_type_) ||
+        IsArraySubscript() || IsVectorDataType(expr_->column_.data_type_) ||
         expr_->column_.data_type_ == DataType::JSON ||
         (!expr_->column_.element_level_ &&
          expr_->column_.data_type_ == DataType::ARRAY)) {
@@ -167,8 +170,9 @@ PhyNullExpr::MoveCursor() {
         return;
     }
 
-    if (!expr_->column_.element_level_ && !expr_->column_.nullable_ &&
-        !has_offset_input_ && !execute_all_at_once_) {
+    if (!expr_->column_.element_level_ && !IsArraySubscript() &&
+        !expr_->column_.nullable_ && !has_offset_input_ &&
+        !execute_all_at_once_) {
         // Constant scalar results use a separate cursor in PreCheckNullable.
         precheck_pos_ += std::min(batch_size_, active_count_ - precheck_pos_);
     }
@@ -266,6 +270,47 @@ PhyNullExpr::ExecVisitorImpl(OffsetVector* input) {
     return BuildNullResult(std::move(valid_res));
 }
 
+bool
+PhyNullExpr::IsArraySubscript() const {
+    return expr_->op_ == proto::plan::NullExpr_NullOp_SubscriptIsNull ||
+           expr_->op_ == proto::plan::NullExpr_NullOp_SubscriptIsNotNull;
+}
+
+VectorPtr
+PhyNullExpr::ExecArraySubscriptNull(OffsetVector* input) {
+    const auto batch_size = GetNextRealBatchSize(input, false);
+    if (!batch_size) {
+        return nullptr;
+    }
+    TargetBitmap element_valid(*batch_size, false);
+    TargetBitmap unused(*batch_size, true);
+    const auto index = ParseArraySubscript(expr_->column_.nested_path_);
+    auto make_evaluator = [index]<typename Row>() {
+        return [index]<FilterType = FilterType::sequential>(
+            const Row* rows,
+            ValidityView valid,
+            const int32_t* offsets,
+            int size,
+            TargetBitmapView result,
+            TargetBitmapView) {
+            for (int i = 0; rows && i < size; ++i) {
+                const auto row = offsets ? offsets[i] : i;
+                result[i] = (!valid || valid[row]) &&
+                            HasArrayElementAt(rows[row], index);
+            }
+        };
+    };
+    const auto processed = ProcessArrayRows(make_evaluator,
+                                            input,
+                                            TargetBitmapView(element_valid),
+                                            TargetBitmapView(unused));
+    AssertInfo(processed == *batch_size,
+               "ARRAY subscript null check processed {} of {} rows",
+               processed,
+               *batch_size);
+    return BuildNullResult(std::move(element_valid));
+}
+
 // if nullable is false, no need to process chunks
 // res is all false when is null, and is all true when is not null
 ColumnVectorPtr
@@ -291,11 +336,13 @@ ColumnVectorPtr
 PhyNullExpr::BuildNullResult(TargetBitmap&& field_valid) const {
     auto size = field_valid.size();
     switch (expr_->op_) {
-        case proto::plan::NullExpr_NullOp_IsNull: {
+        case proto::plan::NullExpr_NullOp_IsNull:
+        case proto::plan::NullExpr_NullOp_SubscriptIsNull: {
             field_valid.flip();
             break;
         }
-        case proto::plan::NullExpr_NullOp_IsNotNull: {
+        case proto::plan::NullExpr_NullOp_IsNotNull:
+        case proto::plan::NullExpr_NullOp_SubscriptIsNotNull: {
             break;
         }
         default:

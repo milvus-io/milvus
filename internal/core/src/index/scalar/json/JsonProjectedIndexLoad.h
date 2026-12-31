@@ -38,6 +38,12 @@ enum class JsonProjectionCompleteness {
     NotProjected,
     LegacyUnknown,
     Complete,
+    ExactPathPredicates,
+};
+
+struct PackedJsonOffsets {
+    std::shared_ptr<std::vector<size_t>> memory;
+    std::shared_ptr<storage::IndexFileTarget> file;
 };
 
 /**
@@ -54,9 +60,15 @@ struct JsonProjectedOpenPlan {
     bool has_non_exist_entry{false};
     std::optional<size_t> declared_non_exist_bytes;
     std::string staging_parent;
-    std::shared_ptr<std::vector<size_t>> packed_non_exist_offsets;
     std::shared_ptr<void> packed_directory;
-    std::shared_ptr<storage::IndexFileTarget> packed_non_exist_file;
+    PackedJsonOffsets packed_non_exist;
+    PackedJsonOffsets packed_json_null;
+    PackedJsonOffsets packed_empty_containers;
+};
+
+struct JsonPathPredicateBitmaps {
+    std::shared_ptr<const TargetBitmap> exists;
+    std::shared_ptr<const TargetBitmap> json_null;
 };
 
 /**
@@ -96,8 +108,8 @@ std::optional<JsonProjectedIndexSpec>
 JsonProjectedSpec(const Config& params, std::optional<int64_t> row_count);
 
 /** @brief Validate loaded sidecar data before publishing its owning storage cell. */
-std::shared_ptr<const TargetBitmap>
-FinishPackedJsonExists(JsonProjectedOpenPlan plan, int64_t row_count);
+JsonPathPredicateBitmaps
+FinishPackedJsonPathPredicates(JsonProjectedOpenPlan plan, int64_t row_count);
 
 /** @brief Load and validate the legacy sidecar as part of its storage transaction. */
 folly::coro::Task<std::shared_ptr<const TargetBitmap>>

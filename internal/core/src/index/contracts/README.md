@@ -157,8 +157,10 @@ Rust protobuf once before either reader call; malformed payloads throw there.
   and every other type is `T`; compressed structures may reconstruct values on the call stack, so
   `Lookup` must not return a dangling view.
 - `JsonResolvedReader` borrows a typed path's request-specific child reader and requires the parent
-  request reader to stay alive. An empty `CastTypesOf(path)` means the shape is not supported; when it is non-empty
-  and the path exists in no row, `Exists` returns an all-zero bitmap.
+  request reader to stay alive. `CastTypesOf(path)` lists the supported casts.
+  `SupportsPathPredicates(path)` checks whether `Exists` includes explicit JSON null and empty
+  containers and whether `IsJsonNull` can answer for that path. Both predicate bitmaps are in
+  parent row coordinates. A supported predicate with no matches returns an all-zero bitmap.
 - `CompareOp`, `PatternOp`, and `SpatialOp` use enums local to the contract; plan or engine enums
   are converted at the boundary. JSON routing uses `JsonCastType`, which does not mean that every
   `DataType` is usable.

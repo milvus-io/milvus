@@ -811,9 +811,12 @@ BitmapPostingStorage<T, Posting>::CellByteSize() const {
     total += static_cast<int64_t>(offset_cache.capacity() * sizeof(const T*));
     total += static_cast<int64_t>(range_keys.capacity() * sizeof(const T*) +
                                   range_prefix.capacity() * sizeof(uint64_t));
-    if (json_exists) {
+    for (const auto* bitmap : {json_exists.get(), json_null_values.get()}) {
+        if (!bitmap) {
+            continue;
+        }
         const auto bytes = static_cast<int64_t>(sizeof(TargetBitmap) +
-                                                json_exists->size_in_bytes());
+                                                bitmap->size_in_bytes());
         AssertInfo(total <= std::numeric_limits<int64_t>::max() - bytes,
                    "bitmap reader resource size exceeds int64 capacity");
         total += bytes;

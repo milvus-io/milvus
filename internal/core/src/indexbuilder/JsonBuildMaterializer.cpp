@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -35,7 +36,6 @@
 #include "common/Json.h"
 #include "common/JsonCastFunction.h"
 #include "common/JsonCastType.h"
-#include "common/JsonUtils.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
@@ -56,7 +56,6 @@ using ProjectionValidityVersion =
 
 struct ProjectionParams {
     std::string json_path;
-    std::vector<std::string> path_tokens;
     JsonCastType cast_type;
     JsonCastFunction cast_function;
     bool emit_legacy_non_exist_sidecar{true};
@@ -68,6 +67,27 @@ enum class RowPresence {
     FieldNull,
     NoValue,
     Present,
+    JsonNull,
+    EmptyContainer
+};
+
+struct PresenceOffsets {
+    std::vector<size_t> non_exist;
+    index::JsonPresentEmptyOffsets present_empty;
+
+    void
+    Record(size_t row, RowPresence presence) {
+        if (presence == RowPresence::Present) {
+            return;
+        }
+        // Preserve the legacy bitmap for old readers of both index layouts.
+        non_exist.push_back(row);
+        if (presence == RowPresence::JsonNull) {
+            present_empty.null_values.push_back(row);
+        } else if (presence == RowPresence::EmptyContainer) {
+            present_empty.empty_containers.push_back(row);
+        }
+    }
 };
 
 std::string
@@ -167,7 +187,6 @@ ParseProjectionParams(DataType value_type,
                "typed JSON json_path and nested_path disagree");
     auto path = has_json_path ? json_path : nested_path;
     static_cast<void>(index::JsonProjectedIndexSpec(path, cast_type, 0));
-    auto path_tokens = parse_json_pointer(path);
 
     // An unknown or inapplicable json_cast_function is ignored, as the legacy
     // builder did: FromString maps an unknown name to kUnknown, and
@@ -177,7 +196,6 @@ ParseProjectionParams(DataType value_type,
     // INVERTED checker validated the key when they were created;
     // indexparamcheck rejects these combinations for new indexes.
     return {std::move(path),
-            std::move(path_tokens),
             cast_type,
             JsonCastFunction::FromString(
                 ReadString(params, JSON_CAST_FUNCTION, false)),
@@ -239,42 +257,129 @@ class JsonBatch {
     ValidityView validity_;
 };
 
-RowPresence
-Locate(const JsonBatch& batch,
-       size_t row,
-       const ProjectionParams& params,
-       value_result<simdjson::dom::element>& root) {
-    if (!batch.IsValid(row))
-        return RowPresence::FieldNull;
-    const auto& document = batch.Document(row);
-    // A valid row with empty bytes has no document, so no path exists in it.
-    root = document.dom_doc();
-    if (!path_exists(root, params.path_tokens) ||
-        !document.exist(params.json_path)) {
-        return RowPresence::NoValue;
+bool
+IsLegacyEmptyValue(simdjson::dom::element value) {
+    switch (value.type()) {
+        case simdjson::dom::element_type::OBJECT: {
+            const auto object = value.get_object().value();
+            for (const auto field : object) {
+                if (!IsLegacyEmptyValue(field.value)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case simdjson::dom::element_type::ARRAY: {
+            const auto array = value.get_array().value();
+            for (const auto element : array) {
+                if (!IsLegacyEmptyValue(element)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return value.is_null();
     }
-    return RowPresence::Present;
 }
 
-RowPresence
+struct LocatedValue {
+    RowPresence presence;
+    std::optional<simdjson::dom::element> element;
+};
+
+LocatedValue
 Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
-    value_result<simdjson::dom::element> root;
-    return Locate(batch, row, params, root);
+    if (!batch.IsValid(row)) {
+        return {RowPresence::FieldNull, std::nullopt};
+    }
+    const auto& document = batch.Document(row);
+    // A valid row with empty bytes has no document, so no path exists in it.
+    if (document.size() == 0) {
+        return {RowPresence::NoValue, std::nullopt};
+    }
+    const auto root = document.dom_doc();
+    if (root.error() != simdjson::SUCCESS) {
+        return {RowPresence::NoValue, std::nullopt};
+    }
+    simdjson::dom::element element;
+    if (params.json_path.empty()) {
+        element = root.value_unsafe();
+    } else if (std::memchr(document.data().data(), '\\', document.size()) ==
+               nullptr) {
+        // Without a backslash in the raw JSON bytes, no object key can be
+        // escaped, so DOM at_pointer resolves the exact same member as
+        // on-demand in a single traversal.
+        const auto resolved = root.value_unsafe().at_pointer(params.json_path);
+        if (resolved.error() != simdjson::SUCCESS) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
+        element = resolved.value_unsafe();
+    } else {
+        // Backslash present on a non-root path: resolve via on-demand
+        // at_pointer so presence, JSON null, legacy emptiness, and value
+        // extraction all come from the exact same literal-key member as raw
+        // Json::exist/is_null/at (including when an escaped key and a literal
+        // key coexist in the same object).
+        auto ondemand = document.doc();
+        if (ondemand.error() != simdjson::SUCCESS) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
+        auto resolved = ondemand.at_pointer(params.json_path);
+        if (resolved.error() != simdjson::SUCCESS) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
+        auto raw_slice = resolved.value_unsafe().raw_json();
+        if (raw_slice.error() != simdjson::SUCCESS) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
+        const auto raw_member = raw_slice.value_unsafe();
+        const simdjson::padded_string padded_member(raw_member);
+        thread_local simdjson::dom::parser member_parser;
+        element = detail::ParseResolvedJsonMember(
+            member_parser, raw_member, padded_member);
+    }
+    if (element.is_null()) {
+        return {RowPresence::JsonNull, element};
+    }
+    if (IsLegacyEmptyValue(element)) {
+        return {RowPresence::EmptyContainer, element};
+    }
+    return {RowPresence::Present, element};
 }
 
 template <typename T>
 std::optional<T>
-ExtractScalar(const Json& document, const ProjectionParams& params) {
+ExtractScalar(const simdjson::dom::element& element,
+              const ProjectionParams& params) {
     if constexpr (std::is_same_v<T, double>) {
         if (params.cast_function.match<double>()) {
-            return JsonCastFunction::CastJsonValue<double>(
-                params.cast_function, document, params.json_path);
+            switch (element.type()) {
+                case simdjson::dom::element_type::DOUBLE:
+                    return element.get_double().value_unsafe();
+                case simdjson::dom::element_type::INT64:
+                    return static_cast<double>(
+                        element.get_int64().value_unsafe());
+                case simdjson::dom::element_type::UINT64:
+                    return static_cast<double>(
+                        element.get_uint64().value_unsafe());
+                case simdjson::dom::element_type::STRING: {
+                    auto str = element.get_string();
+                    if (str.error() != simdjson::SUCCESS) {
+                        return std::nullopt;
+                    }
+                    return params.cast_function.cast<double, std::string>(
+                        std::string(str.value_unsafe()));
+                }
+                default:
+                    return std::nullopt;
+            }
         }
     }
-    auto value = document.at<T>(params.json_path);
+    auto value = element.get<T>();
     if (value.error() != simdjson::SUCCESS)
         return std::nullopt;
-    return value.value();
+    return value.value_unsafe();
 }
 
 template <typename T>
@@ -307,19 +412,25 @@ class ProjectedBase : public BuildInputMaterializer {
     }
 
     void
-    AddRows(size_t rows, const std::vector<size_t>& local_non_exist) {
+    AddRows(size_t rows, const PresenceOffsets& local) {
         AssertInfo(
             rows <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) &&
                 row_count_ <= expected_rows_ &&
                 static_cast<int64_t>(rows) <= expected_rows_ - row_count_,
             "typed JSON source exceeds expected row count {}",
             expected_rows_);
-        for (const auto offset : local_non_exist) {
-            AssertInfo(offset < rows,
-                       "typed JSON local non-exist offset is out of range");
-            non_exist_offsets_.push_back(static_cast<size_t>(row_count_) +
-                                         offset);
-        }
+        const auto append = [&](auto& dest, const auto& offsets) {
+            for (const auto offset : offsets) {
+                AssertInfo(offset < rows,
+                           "typed JSON local presence offset is out of range");
+                dest.push_back(static_cast<size_t>(row_count_) + offset);
+            }
+        };
+        append(offsets_.non_exist, local.non_exist);
+        append(offsets_.present_empty.null_values,
+               local.present_empty.null_values);
+        append(offsets_.present_empty.empty_containers,
+               local.present_empty.empty_containers);
         row_count_ += static_cast<int64_t>(rows);
     }
 
@@ -338,8 +449,9 @@ class ProjectedBase : public BuildInputMaterializer {
                 params_.json_path,
                 params_.cast_type,
                 row_count_,
-                std::move(non_exist_offsets_),
+                std::move(offsets_.non_exist),
                 params_.emit_legacy_non_exist_sidecar,
+                std::move(offsets_.present_empty),
                 params_.validity_version);
         } catch (...) {
             builder.reset();
@@ -354,7 +466,7 @@ class ProjectedBase : public BuildInputMaterializer {
     index::BuilderInputSpec spec_;
     int64_t expected_rows_{0};
     int64_t row_count_{0};
-    std::vector<size_t> non_exist_offsets_;
+    PresenceOffsets offsets_;
 };
 
 template <typename T>
@@ -372,27 +484,27 @@ class ScalarProjectedMaterializer final : public ProjectedBase<T> {
         const JsonBatch source(input);
         for (size_t begin = 0; begin < source.Count(); begin += kChunkRows) {
             const auto count = std::min(kChunkRows, source.Count() - begin);
+            PresenceOffsets offsets;
             auto batch = std::make_unique<Batch>();
             batch->values.resize(count);
             batch->validity =
                 count == 0 ? nullptr : std::make_unique<bool[]>(count);
             batch->size = count;
-            std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                const auto presence = Locate(source, row, this->Params());
-                if (presence != RowPresence::Present) {
+                const auto located = Locate(source, row, this->Params());
+                offsets.Record(i, located.presence);
+                if (located.presence != RowPresence::Present) {
                     batch->values[i] = T{};
                     batch->validity[i] = false;
-                    non_exist.push_back(i);
                     continue;
                 }
                 const auto value =
-                    ExtractScalar<T>(source.Document(row), this->Params());
+                    ExtractScalar<T>(*located.element, this->Params());
                 batch->values[i] = value.value_or(T{});
                 batch->validity[i] = value.has_value();
             }
-            this->AddRows(count, non_exist);
+            this->AddRows(count, offsets);
             batches_.push_back(std::move(batch));
         }
     }
@@ -429,28 +541,28 @@ class ScalarProjectedMaterializer<bool> final : public ProjectedBase<bool> {
         const JsonBatch source(input);
         for (size_t begin = 0; begin < source.Count(); begin += kChunkRows) {
             const auto count = std::min(kChunkRows, source.Count() - begin);
+            PresenceOffsets offsets;
             auto batch = std::make_unique<Batch>();
             batch->values =
                 count == 0 ? nullptr : std::make_unique<bool[]>(count);
             batch->validity =
                 count == 0 ? nullptr : std::make_unique<bool[]>(count);
             batch->size = count;
-            std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                const auto presence = Locate(source, row, this->Params());
-                if (presence != RowPresence::Present) {
+                const auto located = Locate(source, row, this->Params());
+                offsets.Record(i, located.presence);
+                if (located.presence != RowPresence::Present) {
                     batch->values[i] = false;
                     batch->validity[i] = false;
-                    non_exist.push_back(i);
                     continue;
                 }
                 const auto value =
-                    ExtractScalar<bool>(source.Document(row), this->Params());
+                    ExtractScalar<bool>(*located.element, this->Params());
                 batch->values[i] = value.value_or(false);
                 batch->validity[i] = value.has_value();
             }
-            this->AddRows(count, non_exist);
+            this->AddRows(count, offsets);
             batches_.push_back(std::move(batch));
         }
     }
@@ -487,29 +599,29 @@ class StringProjectedMaterializer final
         const JsonBatch source(input);
         for (size_t begin = 0; begin < source.Count(); begin += kChunkRows) {
             const auto count = std::min(kChunkRows, source.Count() - begin);
+            PresenceOffsets offsets;
             auto batch = std::make_unique<Batch>();
             batch->owners.resize(count);
             batch->values.resize(count);
             batch->validity =
                 count == 0 ? nullptr : std::make_unique<bool[]>(count);
-            std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                const auto presence = Locate(source, row, Params());
-                if (presence != RowPresence::Present) {
+                const auto located = Locate(source, row, Params());
+                offsets.Record(i, located.presence);
+                if (located.presence != RowPresence::Present) {
                     batch->validity[i] = false;
-                    non_exist.push_back(i);
                     continue;
                 }
-                const auto value = ExtractScalar<std::string_view>(
-                    source.Document(row), Params());
+                const auto value =
+                    ExtractScalar<std::string_view>(*located.element, Params());
                 if (value.has_value())
                     batch->owners[i].assign(*value);
                 batch->validity[i] = value.has_value();
             }
             for (size_t i = 0; i < count; ++i)
                 batch->values[i] = batch->owners[i];
-            AddRows(count, non_exist);
+            AddRows(count, offsets);
             batches_.push_back(std::move(batch));
         }
     }
@@ -545,23 +657,22 @@ class NgramProjectedMaterializer final
         const JsonBatch source(input);
         for (size_t begin = 0; begin < source.Count(); begin += kChunkRows) {
             const auto count = std::min(kChunkRows, source.Count() - begin);
+            PresenceOffsets offsets;
             auto batch = std::make_unique<Batch>();
             batch->owners.resize(count);
             batch->values.resize(count);
-            std::vector<size_t> non_exist;
             std::vector<index::JsonProjectedStringState> states(count);
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                const auto presence = Locate(source, row, Params());
-                if (presence == RowPresence::FieldNull) {
+                const auto located = Locate(source, row, Params());
+                offsets.Record(i, located.presence);
+                if (located.presence == RowPresence::FieldNull) {
                     states[i] = index::JsonProjectedStringState::FieldNull;
-                    non_exist.push_back(i);
-                } else if (presence == RowPresence::NoValue) {
+                } else if (located.presence != RowPresence::Present) {
                     states[i] = index::JsonProjectedStringState::NoValue;
-                    non_exist.push_back(i);
                 } else {
                     const auto value = ExtractScalar<std::string_view>(
-                        source.Document(row), Params());
+                        *located.element, Params());
                     if (value.has_value()) {
                         batch->owners[i].assign(*value);
                         states[i] = index::JsonProjectedStringState::Value;
@@ -574,7 +685,7 @@ class NgramProjectedMaterializer final
             for (size_t i = 0; i < count; ++i) {
                 batch->values[i] = {batch->owners[i], states[i]};
             }
-            AddRows(count, non_exist);
+            AddRows(count, offsets);
             batches_.push_back(std::move(batch));
         }
     }
@@ -622,32 +733,28 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
         const JsonBatch source(input);
         for (size_t begin = 0; begin < source.Count(); begin += kChunkRows) {
             const auto count = std::min(kChunkRows, source.Count() - begin);
+            PresenceOffsets offsets;
             auto batch = std::make_unique<Batch>();
             batch->rows.resize(count);
             batch->views.reserve(count);
             batch->validity =
                 count == 0 ? nullptr : std::make_unique<bool[]>(count);
-            std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                if (!source.IsValid(row)) {
+                const auto located = Locate(source, row, Params());
+                offsets.Record(i, located.presence);
+                if (located.presence == RowPresence::Present ||
+                    located.presence == RowPresence::EmptyContainer) {
+                    // CONTAINS is unknown for missing, null and non-array
+                    // paths, but valid for empty/all-uncastable arrays.
+                    batch->validity[i] =
+                        ExtractArray(*located.element, batch->rows[i]);
+                } else {
                     batch->validity[i] = false;
-                    non_exist.push_back(i);
-                    continue;
                 }
-                const auto& json = source.Document(row);
-                const bool has_path =
-                    path_exists(json.dom_doc(), Params().path_tokens);
-                auto doc = json.doc();
-                const bool exists =
-                    has_path && json.exist(Params().json_path, &doc);
-                if (!exists)
-                    non_exist.push_back(i);
-                // Empty arrays are valid for CONTAINS even when EXISTS is false.
-                batch->validity[i] = ExtractArray(doc, batch->rows[i]);
             }
             for (auto& row : batch->rows) batch->views.push_back(MakeView(row));
-            AddRows(count, non_exist);
+            AddRows(count, offsets);
             batches_.push_back(std::move(batch));
         }
     }
@@ -667,12 +774,11 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
 
  private:
     bool
-    ExtractArray(value_result<document>& doc, Row& row) const {
-        // at_pointer rewinds the document after EXISTS without parsing it again.
-        auto array = doc.at_pointer(Params().json_path).get_array();
+    ExtractArray(simdjson::dom::element node, Row& row) const {
+        auto array = node.get_array();
         if (array.error() != simdjson::SUCCESS)
             return false;
-        for (auto&& element : array.value()) {
+        for (const auto element : array.value_unsafe()) {
             if (element_type_ == DataType::BOOL) {
                 auto value = element.get<bool>();
                 if (value.error() == simdjson::SUCCESS)
@@ -760,6 +866,30 @@ CreateBuilder(const index::IndexFamily& family,
 }
 
 }  // namespace
+
+namespace detail {
+
+simdjson::dom::element
+ParseResolvedJsonMember(simdjson::dom::parser& parser,
+                        std::string_view raw_member,
+                        const simdjson::padded_string& padded_member) {
+    if (padded_member.data() == nullptr ||
+        padded_member.size() != raw_member.size()) {
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "failed to allocate padded buffer for resolved json member "
+                  "(size={})",
+                  raw_member.size());
+    }
+    auto parsed = parser.parse(padded_member);
+    if (parsed.error() != simdjson::SUCCESS) {
+        ThrowInfo(SimdjsonParseErrorToErrorCode(parsed.error()),
+                  "failed to parse resolved json member: {}",
+                  simdjson::error_message(parsed.error()));
+    }
+    return parsed.value_unsafe();
+}
+
+}  // namespace detail
 
 BuildInputMaterializerPtr
 MakeJsonBuildMaterializer(DataType value_type,
