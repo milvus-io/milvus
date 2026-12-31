@@ -170,14 +170,17 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
         }
         if (!entry->IsResolved() && entry->static_capability().has_value()) {
             const auto& sc = *entry->static_capability();
-            entries.push_back(IndexCapabilityEntry{key,
-                                                   registration.json_path,
-                                                   registration.json_cast_type,
-                                                   sc.family,
-                                                   sc.value_type,
-                                                   sc.caps,
-                                                   registration.pk_index_type,
-                                                   registration.params});
+            entries.push_back(IndexCapabilityEntry{
+                .key = key,
+                .json_path = registration.json_path,
+                .json_cast_type = registration.json_cast_type,
+                .family = sc.family,
+                .value_type = sc.value_type,
+                .caps = sc.caps,
+                .pk_index_type = registration.pk_index_type,
+                .params = registration.params,
+                .incompatible_json_projection_validity = false,
+                .has_json_cast_function = registration.has_json_cast_function});
             continue;
         }
         const auto& resolved = entry->Resolve(op_ctx);
@@ -185,15 +188,17 @@ IndexInventory::ResolveCapability(milvus::OpContext* op_ctx,
             continue;
         }
         entries.push_back(IndexCapabilityEntry{
-            key,
-            registration.json_path,
-            registration.json_cast_type,
-            resolved.family,
-            resolved.value_type,
-            resolved.caps,
-            registration.pk_index_type,
-            registration.params,
-            resolved.incompatible_json_projection_validity});
+            .key = key,
+            .json_path = registration.json_path,
+            .json_cast_type = registration.json_cast_type,
+            .family = resolved.family,
+            .value_type = resolved.value_type,
+            .caps = resolved.caps,
+            .pk_index_type = registration.pk_index_type,
+            .params = registration.params,
+            .incompatible_json_projection_validity =
+                resolved.incompatible_json_projection_validity,
+            .has_json_cast_function = registration.has_json_cast_function});
     }
     return FieldIndexCapability(field_id, std::move(entries));
 }

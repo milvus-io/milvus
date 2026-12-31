@@ -1,0 +1,45 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package typeutil
+
+import "strings"
+
+// EscapeJSONPointerToken escapes a single JSON Pointer reference token per RFC 6901.
+func EscapeJSONPointerToken(token string) string {
+	s := strings.ReplaceAll(token, "~", "~0")
+	return strings.ReplaceAll(s, "/", "~1")
+}
+
+// UnescapeJSONPointerToken unescapes a single JSON Pointer reference token per RFC 6901.
+func UnescapeJSONPointerToken(token string) string {
+	s := strings.ReplaceAll(token, "~1", "/")
+	return strings.ReplaceAll(s, "~0", "~")
+}
+
+// EncodeJSONPointer encodes nested path segments into an RFC 6901 JSON Pointer.
+// An empty segment slice returns "" because "/" is not a valid root JSON path for simdjson.
+func EncodeJSONPointer(segments []string) string {
+	if len(segments) == 0 {
+		return ""
+	}
+	var ptr strings.Builder
+	for _, seg := range segments {
+		ptr.WriteByte('/')
+		ptr.WriteString(EscapeJSONPointerToken(seg))
+	}
+	return ptr.String()
+}

@@ -486,6 +486,105 @@ func (s *Suite) TestQueryCounters() {
 	}
 }
 
+// TestIndexHintCounters verifies that resolved scalar index hints move
+// index_hints (and index_hint_strict when strict=true), while an unresolvable
+// non-strict hint counts neither.
+func (s *Suite) TestIndexHintCounters() {
+	ctx := context.Background()
+	s.ensureCollection(ctx)
+
+	const rows = 1100
+	name := s.createIndexedCollection(ctx, "fu_hint_", []execField{
+		{varcharField(102, textField), indexOf("INVERTED")},
+	}, rows, func(n int) []*schemapb.FieldData {
+		texts := make([]string, n)
+		for i := range texts {
+			texts[i] = fmt.Sprintf("hint row %d", i)
+		}
+		return []*schemapb.FieldData{
+			integration.NewFloatVectorFieldData(vectorField, n, s.dim),
+			newVarCharColumn(textField, texts),
+		}
+	})
+	defer s.Cluster.MilvusClient.DropCollection(ctx, &milvuspb.DropCollectionRequest{CollectionName: name})
+
+	expr := fmt.Sprintf(`%s == "hint row 1"`, textField)
+	hintJSON := fmt.Sprintf(`[%q]`, textField+"_idx")
+
+	s.eventuallyExactly(ctx, map[string]int64{
+		"filter_exec_path=scalar_index": 1,
+		"scalar_index_type=INVERTED":    1,
+	}, func() map[string]int64 {
+		return s.queryExec(ctx, name, expr)
+	})
+
+	cases := []struct {
+		name string
+		run  func()
+		want map[string]int64
+	}{
+		{
+			name: "resolved index_hints on search",
+			run: func() {
+				req := integration.ConstructSearchRequest("", name, expr, vectorField,
+					schemapb.DataType_FloatVector, nil, metric.L2, map[string]any{"nprobe": 4}, 1, s.dim, 5, -1)
+				req.UseDefaultConsistency = true
+				withSearchParam("index_hints", hintJSON)(req)
+				resp, err := s.Cluster.MilvusClient.Search(ctx, req)
+				s.Require().NoError(err, "transport error")
+				s.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode(), resp.GetStatus().GetReason())
+			},
+			want: map[string]int64{"index_hints": 1, "comparison_operators=equality": 1},
+		},
+		{
+			name: "resolved strict index_hints on query",
+			run: func() {
+				resp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+					CollectionName:        name,
+					Expr:                  expr,
+					OutputFields:          []string{pkField},
+					UseDefaultConsistency: true,
+					QueryParams: []*commonpb.KeyValuePair{
+						{Key: "limit", Value: "5"},
+						{Key: "index_hints", Value: hintJSON},
+						{Key: "index_hint_strict", Value: "true"},
+					},
+				})
+				s.Require().NoError(err, "transport error")
+				s.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode(), resp.GetStatus().GetReason())
+			},
+			want: map[string]int64{"index_hints": 1, "index_hint_strict": 1, "comparison_operators=equality": 1},
+		},
+		{
+			name: "unresolvable non-strict index_hints counts nothing",
+			run: func() {
+				resp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+					CollectionName:        name,
+					Expr:                  expr,
+					OutputFields:          []string{pkField},
+					UseDefaultConsistency: true,
+					QueryParams: []*commonpb.KeyValuePair{
+						{Key: "limit", Value: "5"},
+						{Key: "index_hints", Value: `["nonexistent_idx"]`},
+					},
+				})
+				s.Require().NoError(err, "transport error")
+				s.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode(), resp.GetStatus().GetReason())
+			},
+			want: map[string]int64{"comparison_operators=equality": 1},
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			before := counters(s.report(ctx), typeutil.ProxyRole)
+			tc.run()
+			after := counters(s.report(ctx), typeutil.ProxyRole)
+			requireOnlyDelta(s.T(), before, after, tc.want)
+		})
+	}
+}
+
 // TestExpressionCounters walks the expression counters. They all come from one
 // walk over the parsed predicate, so this also proves the walk reaches each
 // node kind.

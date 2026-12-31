@@ -84,6 +84,16 @@ func ResolveSearchFilterStrategy(
 		return false, nil
 	}
 
+	// Explicit scalar index_hints require pre-filter scalar index selection
+	// (and strict enforcement), so auto in_filter must not take over or skip
+	// two-stage search.
+	if len(plan.GetPlanOptions().GetIndexHints()) > 0 {
+		if hadInternal {
+			return false, marshalUpdatedSearchParams(req, &plan, queryInfo, params)
+		}
+		return false, nil
+	}
+
 	policyHook, _ := queryHook.(extension.InFilterQueryHook)
 	if policyHook == nil {
 		policyHook = ActiveInFilterHook()
