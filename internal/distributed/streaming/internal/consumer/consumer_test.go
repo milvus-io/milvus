@@ -9,14 +9,19 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_consumer"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/consumer"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestResumableConsumer(t *testing.T) {
@@ -96,4 +101,68 @@ func TestHandler(t *testing.T) {
 		panic("should not be closed")
 	default:
 	}
+}
+
+func TestResumableConsumerStopsOnWALCorruption(t *testing.T) {
+	for _, cause := range []error{message.ErrCorruptedFrame, message.ErrCorruptedChunk} {
+		for _, stage := range []string{"creation", "receive"} {
+			t.Run(stage+"/"+cause.Error(), func(t *testing.T) {
+				delivered := make(adaptor.ChanMessageHandler, 2)
+				attempts := 0
+				prefix := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+					WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).MustBuildMutable().
+					WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+				rc := NewResumableConsumer(func(ctx context.Context, opts *handler.ConsumerOptions) (consumer.Consumer, error) {
+					attempts++
+					if attempts > 1 {
+						return nil, handler.ErrClientClosed
+					}
+					opts.MessageHandler.Handle(message.HandleParam{Ctx: ctx, Message: prefix})
+					if stage == "creation" {
+						return nil, merr.Combine(cause, status.NewUnrecoverableError("corrupt historical WAL record"))
+					}
+					scanner := helper.NewScannerHelper("corrupt")
+					scanner.Finish(merr.Wrap(cause, "failed to consume"))
+					return scanner, nil
+				}, &ConsumerOptions{PChannel: "p", DeliverPolicy: options.DeliverPolicyAll(), MessageHandler: delivered})
+				defer rc.Close()
+				select {
+				case <-rc.Done():
+				case <-time.After(5 * time.Second):
+					t.Fatal("consumer kept retrying after corruption")
+				}
+				require.ErrorIs(t, rc.Error(), cause)
+				require.Equal(t, 1, attempts)
+				require.Len(t, delivered, 1)
+				require.Same(t, prefix, <-delivered)
+			})
+		}
+	}
+}
+
+func TestResumableConsumerReconnectsAfterCleanEOF(t *testing.T) {
+	attempts := 0
+	rc := NewResumableConsumer(func(_ context.Context, _ *handler.ConsumerOptions) (consumer.Consumer, error) {
+		attempts++
+		s := helper.NewScannerHelper("reconnect")
+		switch attempts {
+		case 1:
+			s.Finish(nil)
+		case 2:
+			s.Finish(message.ErrCorruptedFrame)
+		default:
+			return nil, handler.ErrClientClosed
+		}
+		return s, nil
+	}, &ConsumerOptions{
+		PChannel: "p", DeliverPolicy: options.DeliverPolicyAll(), MessageHandler: make(adaptor.ChanMessageHandler, 1),
+	})
+	defer rc.Close()
+	select {
+	case <-rc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("consumer did not reconnect after a clean end of stream")
+	}
+	require.Equal(t, 2, attempts)
+	require.ErrorIs(t, rc.Error(), message.ErrCorruptedFrame)
 }

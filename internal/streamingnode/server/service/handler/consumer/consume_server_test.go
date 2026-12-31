@@ -6,9 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -24,6 +26,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -232,6 +237,102 @@ func TestConsumerServeSendArm(t *testing.T) {
 	testChannelShouldBeBlocked(t, ch, 500*time.Millisecond)
 	cancel()
 	assert.ErrorIs(t, <-ch, context.Canceled)
+}
+
+type sendLoopStream struct {
+	streamingpb.StreamingNodeHandlerService_ConsumeServer
+	ctx context.Context
+}
+
+func (s sendLoopStream) Context() context.Context { return s.ctx }
+
+type sendLoopScanner struct {
+	*helper.ScannerHelper
+	ch <-chan message.ImmutableMessage
+}
+
+func (s sendLoopScanner) Chan() <-chan message.ImmutableMessage { return s.ch }
+func (s sendLoopScanner) Channel() types.PChannelInfo           { return types.PChannelInfo{Name: "p"} }
+
+func newSendLoopServer(t *testing.T, scanErr error, messages ...message.ImmutableMessage) *ConsumeServer {
+	t.Helper()
+	ch := make(chan message.ImmutableMessage, len(messages))
+	for _, msg := range messages {
+		ch <- msg
+	}
+	close(ch)
+	scanner := sendLoopScanner{ScannerHelper: helper.NewScannerHelper("send"), ch: ch}
+	scanner.Finish(scanErr)
+	metrics := newConsumerMetrics(scanner.Channel().Name)
+	t.Cleanup(metrics.Close)
+	return &ConsumeServer{
+		scanner: scanner, logger: mlog.With(), metrics: metrics,
+		consumeServer: &consumeGrpcServerHelper{StreamingNodeHandlerService_ConsumeServer: sendLoopStream{ctx: t.Context()}},
+	}
+}
+
+func TestSendLoopScannerStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want streamingpb.StreamingCode
+	}{
+		{"chunk", message.ErrCorruptedChunk, streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE},
+		{"frame", message.ErrCorruptedFrame, streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE},
+		{"wrapped", merr.Wrap(message.ErrCorruptedChunk, "read"), streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE},
+		{"unrecoverable", status.NewUnrecoverableError("bad record"), streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE},
+		{"transient", io.ErrUnexpectedEOF, streamingpb.StreamingCode_STREAMING_CODE_INNER},
+		{"nil", nil, streamingpb.StreamingCode_STREAMING_CODE_INNER},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := newSendLoopServer(t, tc.err).sendLoop()
+			st := status.AsStreamingError(err)
+			require.Equal(t, tc.want, st.Code)
+			if tc.err != nil {
+				require.Equal(t, "scanner error: "+tc.err.Error(), st.Cause)
+			}
+		})
+	}
+}
+
+func TestSendLoopTransportFailureRemainsRetryable(t *testing.T) {
+	txn := message.TxnContext{TxnID: 1, Keepalive: time.Second}
+	begin := message.NewBeginTxnMessageBuilderV2().WithVChannel("p_1v0").
+		WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable().
+		WithTxnContext(txn).WithTimeTick(1).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	body := message.CreateTestInsertMessage(t, 1, 1, 2, walimplstest.NewTestMessageID(1)).
+		WithTxnContext(txn).IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+	commit := message.NewCommitTxnMessageBuilderV2().WithVChannel("p_1v0").
+		WithHeader(&message.CommitTxnMessageHeader{BodyCnt: 1}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable().
+		WithTxnContext(txn).WithTimeTick(3).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(3))
+	compound, err := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin)).
+		Add(body).Build(message.MustAsImmutableCommitTxnMessageV2(commit))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		msg    message.ImmutableMessage
+		failAt int
+	}{
+		{"single", body, 1},
+		{"begin", compound, 1},
+		{"body", compound, 2},
+		{"commit", compound, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sends := 0
+			defer mockey.Mock((*consumeGrpcServerHelper).SendConsumeMessage).To(func(*streamingpb.ConsumeMessageReponse) error {
+				sends++
+				if sends == tc.failAt {
+					return io.ErrClosedPipe
+				}
+				return nil
+			}).Build().UnPatch()
+			err := newSendLoopServer(t, nil, tc.msg).sendLoop()
+			require.Equal(t, tc.failAt, sends)
+			require.ErrorContains(t, err, io.ErrClosedPipe.Error())
+			require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, status.AsStreamingError(err).Code)
+		})
+	}
 }
 
 func assertCreateConsumeServerFail(t *testing.T, manager walmanager.Manager, grpcConsumeServer streamingpb.StreamingNodeHandlerService_ConsumeServer) {

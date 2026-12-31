@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -35,6 +36,28 @@ import (
 func TestMain(m *testing.M) {
 	paramtable.Init()
 	m.Run()
+}
+
+func TestValidateProduceFrame(t *testing.T) {
+	server := &ProduceServer{}
+	wire := message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{}).WithBody(&message.DeleteRequest{}).MustBuildMutable().IntoMessageProto()
+	validate := func() error {
+		return server.validateMessage(message.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties))
+	}
+	assert.NoError(t, validate())
+	wire.Properties["_bf"] = "1"
+	wire.Payload = make([]byte, 4)
+	assert.True(t, status.AsStreamingError(validate()).IsInvalidArgument()) // also has _h
+	delete(wire.Properties, "_h")
+	assert.NoError(t, validate())
+	for _, key := range []string{"_ci", "_ct"} {
+		wire.Properties[key] = "0"
+		assert.True(t, status.AsStreamingError(validate()).IsInvalidArgument())
+		delete(wire.Properties, key)
+	}
+	wire.Payload = wire.Payload[:3]
+	assert.True(t, status.AsStreamingError(validate()).IsInvalidArgument())
 }
 
 func TestCreateProduceServer(t *testing.T) {
@@ -1012,4 +1035,41 @@ func TestProduceServerExecute(t *testing.T) {
 
 	// Should have sent at least 2 messages: produce response + close response
 	assert.GreaterOrEqual(t, sendCallCount.Load(), int32(2))
+}
+
+func TestValidateProduceReaderOnlyMessages(t *testing.T) {
+	server := &ProduceServer{}
+	for _, tc := range []struct {
+		typ      message.MessageType
+		version  message.Version
+		writable bool
+	}{
+		{message.MessageTypeInsert, message.VersionOld, true},
+		{message.MessageTypeInsert, message.VersionV1, true},
+		{message.MessageTypeInsert, message.VersionV2, false},
+		{message.MessageTypeInsert, message.Version(3), false},
+		{message.MessageTypeUpsert, message.VersionV2, false},
+		{message.MessageTypeRecoveryBarrier, message.VersionV2, false},
+		{message.MessageTypeMVCCBarrier, message.VersionV2, false},
+		{message.MessageTypeCreateSnapshot, message.VersionV2, true},
+	} {
+		t.Run(tc.typ.String()+tc.version.String(), func(t *testing.T) {
+			for _, framed := range []bool{false, true} {
+				props := map[string]string{"_t": strconv.Itoa(int(tc.typ)), "_v": tc.version.String()}
+				var payload []byte
+				if framed {
+					props["_bf"] = "1"
+					payload = make([]byte, 4)
+				} else {
+					props["_h"] = ""
+				}
+				err := server.validateMessage(message.NewMutableMessageBeforeAppend(payload, props))
+				if tc.writable {
+					assert.NoError(t, err)
+				} else if assert.Error(t, err) {
+					assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
+				}
+			}
+		})
+	}
 }

@@ -102,6 +102,11 @@ func (wNode *writeNode) Operate(in []Msg) []Msg {
 	insertData := make([]*writebuffer.InsertData, 0)
 	if len(fgMsg.InsertMessages) > 0 {
 		for _, msg := range fgMsg.InsertMessages {
+			// The standalone primary key may itself be an embedding input.
+			if err := msg.MaterializePrimaryKey(currentSchema); err != nil {
+				mlog.Error(context.TODO(), "failed to materialize insert primary key", mlog.Err(err))
+				panic(err)
+			}
 			if len(functionOutputFieldIDs) == 0 || function.HasAllFieldDataByID(msg.GetFieldsData(), functionOutputFieldIDs) {
 				continue
 			}
