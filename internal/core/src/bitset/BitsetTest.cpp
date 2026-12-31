@@ -49,6 +49,10 @@
 
 #endif
 
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+#include "bitset/detail/platform/riscv/rvv.h"
+#endif
+
 using namespace milvus::bitset;
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -301,6 +305,104 @@ struct StopWatch {
     }
 };
 
+// Prints a benchmark timing line: the gtest test name identifies the
+// implementation (BitWise/ElementWise/Avx2/Avx512/Neon/Sve/Rvv/Dynamic/
+// VecRef) and T; n is the number of processed elements, used to derive
+// a throughput figure. Enabled by RUNNING_MODE == 2 (print_timing).
+inline void
+print_timing_line(const char* what, const size_t n, const double seconds) {
+    printf("[timing] %-72s n=%zu elapsed=%.6f s rate=%.2f M/s\n",
+           what,
+           n,
+           seconds,
+           (seconds > 0.0) ? (double)n / seconds / 1e6 : 0.0);
+    std::fflush(stdout);
+}
+
+//
+// Composes the benchmark label for the hot kernels: the gtest suite
+// name encodes the kernel + type instantiation, the test name encodes
+// the implementation variant, and `extra` carries the operator.
+inline std::string
+timing_label(const char* extra) {
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    std::string label;
+    if (info != nullptr) {
+        // keep the tail of the suite name: .../0 , where 0 is the type index
+        label += std::string(info->test_suite_name()) + " " +
+                 std::string(info->name());
+    }
+    if (extra != nullptr && extra[0] != '\0') {
+        label += " ";
+        label += extra;
+    }
+    return label;
+}
+
+inline const char*
+compare_op_name(const CompareOpType op) {
+    switch (op) {
+        case CompareOpType::EQ:
+            return "EQ";
+        case CompareOpType::GE:
+            return "GE";
+        case CompareOpType::GT:
+            return "GT";
+        case CompareOpType::LE:
+            return "LE";
+        case CompareOpType::LT:
+            return "LT";
+        case CompareOpType::NE:
+            return "NE";
+        default:
+            return "?";
+    }
+}
+
+inline const char*
+range_type_name(const RangeType op) {
+    switch (op) {
+        case RangeType::IncInc:
+            return "IncInc";
+        case RangeType::IncExc:
+            return "IncExc";
+        case RangeType::ExcInc:
+            return "ExcInc";
+        case RangeType::ExcExc:
+            return "ExcExc";
+        default:
+            return "?";
+    }
+}
+
+inline std::string
+arith_op_name(const ArithOpType op) {
+    switch (op) {
+        case ArithOpType::Add:
+            return "Add";
+        case ArithOpType::Sub:
+            return "Sub";
+        case ArithOpType::Mul:
+            return "Mul";
+        case ArithOpType::Div:
+            return "Div";
+        case ArithOpType::Mod:
+            return "Mod";
+        case ArithOpType::BitAnd:
+            return "BitAnd";
+        case ArithOpType::BitOr:
+            return "BitOr";
+        case ArithOpType::BitXor:
+            return "BitXor";
+        case ArithOpType::Shl:
+            return "Shl";
+        case ArithOpType::Shr:
+            return "Shr";
+        default:
+            return "?";
+    }
+}
+
 //
 template <typename T>
 void
@@ -519,6 +621,18 @@ TYPED_TEST_P(FindSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(FindSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<0, TypeParam>,
+                             std::tuple_element_t<1, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestFindImpl<typename impl_traits::bitset_type>();
+#endif
+}
+
 TYPED_TEST_P(FindSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<0, TypeParam>,
@@ -536,8 +650,16 @@ TYPED_TEST_P(FindSuite, VecRef) {
 }
 
 //
-REGISTER_TYPED_TEST_SUITE_P(
-    FindSuite, BitWise, ElementWise, Avx2, Avx512, Neon, Sve, Dynamic, VecRef);
+REGISTER_TYPED_TEST_SUITE_P(FindSuite,
+                            BitWise,
+                            ElementWise,
+                            Avx2,
+                            Avx512,
+                            Neon,
+                            Sve,
+                            Rvv,
+                            Dynamic,
+                            VecRef);
 
 INSTANTIATE_TYPED_TEST_SUITE_P(FindTest, FindSuite, Ttypes0);
 
@@ -561,7 +683,8 @@ TestInplaceCompareColumnImpl(BitsetT& bitset, CompareOpType op) {
     bitset.inplace_compare_column(t.data(), u.data(), n, op);
 
     if (print_timing) {
-        printf("elapsed %f\n", sw.elapsed());
+        print_timing_line(
+            timing_label(compare_op_name(op)).c_str(), n, sw.elapsed());
     }
 
     for (size_t i = 0; i < n; i++) {
@@ -708,6 +831,21 @@ TYPED_TEST_P(InplaceCompareColumnSuite, Sve) {
 }
 
 //
+TYPED_TEST_P(InplaceCompareColumnSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<2, TypeParam>,
+                             std::tuple_element_t<3, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestInplaceCompareColumnImpl<typename impl_traits::bitset_type,
+                                 std::tuple_element_t<0, TypeParam>,
+                                 std::tuple_element_t<1, TypeParam>>();
+#endif
+}
+
+//
 TYPED_TEST_P(InplaceCompareColumnSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<2, TypeParam>,
@@ -737,6 +875,7 @@ REGISTER_TYPED_TEST_SUITE_P(InplaceCompareColumnSuite,
                             Avx512,
                             Neon,
                             Sve,
+                            Rvv,
                             Dynamic,
                             VecRef);
 
@@ -763,7 +902,8 @@ TestInplaceCompareValImpl(BitsetT& bitset, CompareOpType op) {
     bitset.inplace_compare_val(t.data(), n, value, op);
 
     if (print_timing) {
-        printf("elapsed %f\n", sw.elapsed());
+        print_timing_line(
+            timing_label(compare_op_name(op)).c_str(), n, sw.elapsed());
     }
 
     for (size_t i = 0; i < n; i++) {
@@ -897,6 +1037,19 @@ TYPED_TEST_P(InplaceCompareValSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(InplaceCompareValSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
+                             std::tuple_element_t<2, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestInplaceCompareValImpl<typename impl_traits::bitset_type,
+                              std::tuple_element_t<0, TypeParam>>();
+#endif
+}
+
 TYPED_TEST_P(InplaceCompareValSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
@@ -923,6 +1076,7 @@ REGISTER_TYPED_TEST_SUITE_P(InplaceCompareValSuite,
                             Avx512,
                             Neon,
                             Sve,
+                            Rvv,
                             Dynamic,
                             VecRef);
 
@@ -959,7 +1113,8 @@ TestInplaceWithinRangeColumnImpl(BitsetT& bitset, RangeType op) {
         lower.data(), upper.data(), values.data(), n, op);
 
     if (print_timing) {
-        printf("elapsed %f\n", sw.elapsed());
+        print_timing_line(
+            timing_label(range_type_name(op)).c_str(), n, sw.elapsed());
     }
 
     for (size_t i = 0; i < n; i++) {
@@ -1093,6 +1248,19 @@ TYPED_TEST_P(InplaceWithinRangeColumnSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(InplaceWithinRangeColumnSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
+                             std::tuple_element_t<2, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestInplaceWithinRangeColumnImpl<typename impl_traits::bitset_type,
+                                     std::tuple_element_t<0, TypeParam>>();
+#endif
+}
+
 TYPED_TEST_P(InplaceWithinRangeColumnSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
@@ -1119,6 +1287,7 @@ REGISTER_TYPED_TEST_SUITE_P(InplaceWithinRangeColumnSuite,
                             Avx512,
                             Neon,
                             Sve,
+                            Rvv,
                             Dynamic,
                             VecRef);
 
@@ -1146,7 +1315,8 @@ TestInplaceWithinRangeValImpl(BitsetT& bitset, RangeType op) {
     bitset.inplace_within_range_val(lower_v, upper_v, values.data(), n, op);
 
     if (print_timing) {
-        printf("elapsed %f\n", sw.elapsed());
+        print_timing_line(
+            timing_label(range_type_name(op)).c_str(), n, sw.elapsed());
     }
 
     for (size_t i = 0; i < n; i++) {
@@ -1280,6 +1450,19 @@ TYPED_TEST_P(InplaceWithinRangeValSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(InplaceWithinRangeValSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
+                             std::tuple_element_t<2, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestInplaceWithinRangeValImpl<typename impl_traits::bitset_type,
+                                  std::tuple_element_t<0, TypeParam>>();
+#endif
+}
+
 TYPED_TEST_P(InplaceWithinRangeValSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
@@ -1306,6 +1489,7 @@ REGISTER_TYPED_TEST_SUITE_P(InplaceWithinRangeValSuite,
                             Avx512,
                             Neon,
                             Sve,
+                            Rvv,
                             Dynamic,
                             VecRef);
 
@@ -1342,7 +1526,12 @@ struct TestInplaceArithCompareImplS {
             left.data(), right_operand, value, n, a_op, cmp_op);
 
         if (print_timing) {
-            printf("elapsed %f\n", sw.elapsed());
+            print_timing_line(timing_label((arith_op_name(a_op) + "_" +
+                                            compare_op_name(cmp_op))
+                                               .c_str())
+                                  .c_str(),
+                              n,
+                              sw.elapsed());
         }
 
         for (size_t i = 0; i < n; i++) {
@@ -1734,6 +1923,19 @@ TYPED_TEST_P(InplaceArithCompareSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(InplaceArithCompareSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
+                             std::tuple_element_t<2, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestInplaceArithCompareImpl<typename impl_traits::bitset_type,
+                                std::tuple_element_t<0, TypeParam>>();
+#endif
+}
+
 TYPED_TEST_P(InplaceArithCompareSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<1, TypeParam>,
@@ -1760,6 +1962,7 @@ REGISTER_TYPED_TEST_SUITE_P(InplaceArithCompareSuite,
                             Avx512,
                             Neon,
                             Sve,
+                            Rvv,
                             Dynamic,
                             VecRef);
 
@@ -1919,6 +2122,18 @@ TYPED_TEST_P(AppendSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(AppendSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<0, TypeParam>,
+                             std::tuple_element_t<1, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestAppendImpl<typename impl_traits::bitset_type>();
+#endif
+}
+
 TYPED_TEST_P(AppendSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<0, TypeParam>,
@@ -1943,6 +2158,7 @@ REGISTER_TYPED_TEST_SUITE_P(AppendSuite,
                             Avx512,
                             Neon,
                             Sve,
+                            Rvv,
                             Dynamic,
                             VecRef);
 
@@ -2085,6 +2301,18 @@ TYPED_TEST_P(CountSuite, Sve) {
 #endif
 }
 
+TYPED_TEST_P(CountSuite, Rvv) {
+#if defined(__riscv_vector) && defined(BITSET_ENABLE_RVV_SUPPORT)
+    using namespace milvus::bitset::detail::riscv;
+
+    using impl_traits =
+        VectorizedImplTraits<std::tuple_element_t<0, TypeParam>,
+                             std::tuple_element_t<1, TypeParam>,
+                             milvus::bitset::detail::riscv::VectorizedRvv>;
+    TestCountImpl<typename impl_traits::bitset_type>();
+#endif
+}
+
 TYPED_TEST_P(CountSuite, Dynamic) {
     using impl_traits =
         VectorizedImplTraits<std::tuple_element_t<0, TypeParam>,
@@ -2102,8 +2330,16 @@ TYPED_TEST_P(CountSuite, VecRef) {
 }
 
 //
-REGISTER_TYPED_TEST_SUITE_P(
-    CountSuite, BitWise, ElementWise, Avx2, Avx512, Neon, Sve, Dynamic, VecRef);
+REGISTER_TYPED_TEST_SUITE_P(CountSuite,
+                            BitWise,
+                            ElementWise,
+                            Avx2,
+                            Avx512,
+                            Neon,
+                            Sve,
+                            Rvv,
+                            Dynamic,
+                            VecRef);
 
 INSTANTIATE_TYPED_TEST_SUITE_P(CountTest, CountSuite, Ttypes0);
 
