@@ -76,6 +76,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -669,6 +670,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		MissingTolerance:     Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
 		DropTolerance:        Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),
 		DataViewGC:           s.dataViewManager,
+		ActiveGlobalStats:    s.compactionTaskMeta.ActiveGlobalStatsTasks,
 		IndexMeta:            s.indexMeta,
 		AnalyzeMeta:          s.analyzeMeta,
 		SnapshotMeta:         s.snapshotMeta,
@@ -970,6 +972,10 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	recoveredMeta.PendingImportChannels = func(ctx context.Context) typeutil.Set[string] {
+		return pendingImportChannels(ctx, recoveredImports)
+	}
+
 	// Collections come from RootCoord's MetaTable through the shared
 	// CollectionSource. Recover DataViews for live collections only, as the
 	// ShowCollections walk this replaced did.
@@ -1248,6 +1254,14 @@ func (s *Server) startServerLoop() {
 	}
 
 	s.statsTaskMeta.StartCleanupDeprecatedSortTasks(s.serverLoopCtx, &s.serverLoopWg)
+}
+
+func pendingImportChannels(ctx context.Context, imports bulkimport.ImportMeta) typeutil.Set[string] {
+	channels := typeutil.NewSet[string]()
+	for _, job := range imports.GetJobBy(ctx, bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
+		channels.Insert(job.GetVchannels()...)
+	}
+	return channels
 }
 
 // DDL callbacks hold the collection lock. Reconcile after publication so

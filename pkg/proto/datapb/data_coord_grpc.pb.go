@@ -91,6 +91,7 @@ const (
 	DataCoord_CommitImport_FullMethodName                         = "/milvus.proto.data.DataCoord/CommitImport"
 	DataCoord_AbortImport_FullMethodName                          = "/milvus.proto.data.DataCoord/AbortImport"
 	DataCoord_HandleCommitVchannel_FullMethodName                 = "/milvus.proto.data.DataCoord/HandleCommitVchannel"
+	DataCoord_ResetBM25Stats_FullMethodName                       = "/milvus.proto.data.DataCoord/ResetBM25Stats"
 )
 
 // DataCoordClient is the client API for DataCoord service.
@@ -180,6 +181,7 @@ type DataCoordClient interface {
 	CommitImport(ctx context.Context, in *CommitImportRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
 	AbortImport(ctx context.Context, in *AbortImportRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
 	HandleCommitVchannel(ctx context.Context, in *HandleCommitVchannelRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
+	ResetBM25Stats(ctx context.Context, in *ResetBM25StatsRequest, opts ...grpc.CallOption) (*commonpb.Status, error)
 }
 
 type dataCoordClient struct {
@@ -804,6 +806,15 @@ func (c *dataCoordClient) HandleCommitVchannel(ctx context.Context, in *HandleCo
 	return out, nil
 }
 
+func (c *dataCoordClient) ResetBM25Stats(ctx context.Context, in *ResetBM25StatsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+	out := new(commonpb.Status)
+	err := c.cc.Invoke(ctx, DataCoord_ResetBM25Stats_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DataCoordServer is the server API for DataCoord service.
 // All implementations should embed UnimplementedDataCoordServer
 // for forward compatibility
@@ -891,6 +902,7 @@ type DataCoordServer interface {
 	CommitImport(context.Context, *CommitImportRequest) (*commonpb.Status, error)
 	AbortImport(context.Context, *AbortImportRequest) (*commonpb.Status, error)
 	HandleCommitVchannel(context.Context, *HandleCommitVchannelRequest) (*commonpb.Status, error)
+	ResetBM25Stats(context.Context, *ResetBM25StatsRequest) (*commonpb.Status, error)
 }
 
 // UnimplementedDataCoordServer should be embedded to have forward compatible implementations.
@@ -1100,6 +1112,9 @@ func (UnimplementedDataCoordServer) AbortImport(context.Context, *AbortImportReq
 }
 func (UnimplementedDataCoordServer) HandleCommitVchannel(context.Context, *HandleCommitVchannelRequest) (*commonpb.Status, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method HandleCommitVchannel not implemented")
+}
+func (UnimplementedDataCoordServer) ResetBM25Stats(context.Context, *ResetBM25StatsRequest) (*commonpb.Status, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ResetBM25Stats not implemented")
 }
 
 // UnsafeDataCoordServer may be embedded to opt out of forward compatibility for this service.
@@ -2337,6 +2352,24 @@ func _DataCoord_HandleCommitVchannel_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DataCoord_ResetBM25Stats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResetBM25StatsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DataCoordServer).ResetBM25Stats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DataCoord_ResetBM25Stats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DataCoordServer).ResetBM25Stats(ctx, req.(*ResetBM25StatsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DataCoord_ServiceDesc is the grpc.ServiceDesc for DataCoord service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2615,6 +2648,10 @@ var DataCoord_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "HandleCommitVchannel",
 			Handler:    _DataCoord_HandleCommitVchannel_Handler,
+		},
+		{
+			MethodName: "ResetBM25Stats",
+			Handler:    _DataCoord_ResetBM25Stats_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -1336,6 +1336,12 @@ func (c *Client) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 	})
 }
 
+func (c *Client) ResetBM25Stats(ctx context.Context, req *datapb.ResetBM25StatsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*commonpb.Status, error) {
+		return client.ResetBM25Stats(ctx, req)
+	})
+}
+
 // ManualCompaction triggers a compaction for a collection
 func (c *Client) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompactionRequest, opts ...grpc.CallOption) (*milvuspb.ManualCompactionResponse, error) {
 	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*milvuspb.ManualCompactionResponse, error) {

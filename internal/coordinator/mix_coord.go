@@ -1349,6 +1349,10 @@ func (s *mixCoordImpl) GetSegmentsByStates(ctx context.Context, req *datapb.GetS
 	return s.datacoordServer.GetSegmentsByStates(ctx, req)
 }
 
+func (s *mixCoordImpl) ResetBM25Stats(ctx context.Context, req *datapb.ResetBM25StatsRequest) (*commonpb.Status, error) {
+	return s.datacoordServer.ResetBM25Stats(ctx, req)
+}
+
 func (s *mixCoordImpl) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompactionRequest) (*milvuspb.ManualCompactionResponse, error) {
 	return s.datacoordServer.ManualCompaction(ctx, req)
 }

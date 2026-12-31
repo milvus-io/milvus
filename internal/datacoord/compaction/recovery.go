@@ -114,6 +114,10 @@ func (c *Inspector) LoadMeta() error {
 						mlog.String("state", task.GetState().String()),
 						mlog.Err(err),
 					)
+					if isGlobalStatsBackfill(t) {
+						c.queueCleanup(t)
+						continue
+					}
 					failedTasks = append(failedTasks, task)
 					continue
 				}

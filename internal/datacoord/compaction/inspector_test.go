@@ -751,7 +751,41 @@ func (s *CompactionPlanHandlerSuite) TestRemoveTasksByChannel() {
 
 	s.handler.submitTask(t1)
 	s.handler.restoreTask(t2)
+	backfill := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID: 19533, Channel: ch, Type: datapb.CompactionType_UpdateGlobalStatsCompaction,
+		State: datapb.CompactionTaskState_executing, InputSegments: []int64{101},
+	}, nil, s.mockMeta, s.compactionTaskMeta, nil)
+	s.handler.restoreTask(backfill)
 	s.handler.RemoveTasksByChannel(ch)
+	s.Contains(s.handler.executingTasks, backfill.GetTaskID())
+	s.NotContains(s.handler.executingTasks, t2.GetTaskID())
+	assertExecutingIndexConsistent(s.T(), s.handler)
+}
+
+func TestGlobalStatsDeferredBackfillStaysQueued(t *testing.T) {
+	mt := ctask.NewMockCompactionMeta(t)
+	mt.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]())
+	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
+	c := NewCompactionInspector(mt, nil, nil, nil, nil, nil, nil, nil, nil, scheduler, nil, index.NewTestVersionManager())
+	c.queueTasks = NewCompactionQueue(1, DefaultPrioritizer)
+
+	l0 := ctask.NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID: 1, Channel: "ch", Type: datapb.CompactionType_Level0DeleteCompaction,
+	}, nil, mt, nil)
+	c.restoreTask(l0)
+	backfill := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID: 2, Channel: "ch", Type: datapb.CompactionType_UpdateGlobalStatsCompaction,
+	}, nil, mt, nil, nil)
+	require.NoError(t, c.submitTask(backfill))
+	require.Empty(t, c.schedule())
+	require.Equal(t, 1, c.queueTasks.Len())
+	require.Empty(t, c.cleaningTasks)
+
+	c.RemoveTasksByChannel("ch")
+	require.Zero(t, c.queueTasks.Len())
+	require.Same(t, backfill, c.cleaningTasks[backfill.GetTaskID()])
+	assertExecutingIndexConsistent(t, c)
 }
 
 func (s *CompactionPlanHandlerSuite) TestGetCompactionTask() {

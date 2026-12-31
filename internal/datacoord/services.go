@@ -1408,6 +1408,20 @@ func (s *Server) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest
 	return resp, nil
 }
 
+// ResetBM25Stats acknowledges durable registration. Existing views keep serving while coverage builds.
+func (s *Server) ResetBM25Stats(ctx context.Context, req *datapb.ResetBM25StatsRequest) (*commonpb.Status, error) {
+	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
+		return merr.Status(err), nil
+	}
+	if !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
+		return merr.Status(merr.WrapErrServiceUnavailable("compaction disabled")), nil
+	}
+	if err := s.meta.ResetBM25Stats(ctx, req.GetCollectionId()); err != nil {
+		return merr.Status(err), nil
+	}
+	return merr.Success(), nil
+}
+
 // ManualCompaction triggers a compaction for a collection
 func (s *Server) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompactionRequest) (*milvuspb.ManualCompactionResponse, error) {
 	mlog.Info(context.TODO(), "received manual compaction", mlog.Any("request", req))

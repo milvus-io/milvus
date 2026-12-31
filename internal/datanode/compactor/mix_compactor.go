@@ -21,6 +21,7 @@ import (
 	"fmt"
 	sio "io"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -39,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -54,8 +56,8 @@ type mixCompactionTask struct {
 
 	plan *datapb.CompactionPlan
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx, stop context.Context
+	cancel    context.CancelFunc
 
 	collectionID int64
 	partitionID  int64
@@ -91,9 +93,10 @@ func NewMixCompactionTask(
 	compactionParams compaction.Params,
 	sortByFieldIDs []int64,
 ) *mixCompactionTask {
-	ctx1, cancel := context.WithCancel(ctx)
+	stop, cancel := context.WithCancel(context.Background())
 	return &mixCompactionTask{
-		ctx:              ctx1,
+		ctx:              ctx,
+		stop:             stop,
 		cancel:           cancel,
 		binlogIO:         binlogIO,
 		cm:               cm,
@@ -489,7 +492,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	t.tr.RecordSpan()
-	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(t.ctx, fmt.Sprintf("MixCompact-%d", t.GetPlanID()))
+	ctx, cancel := contextutil.MergeContext(t.ctx, t.stop)
+	defer cancel()
+	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, fmt.Sprintf("MixCompact-%d", t.GetPlanID()))
 	defer span.End()
 	compactStart := time.Now()
 
@@ -516,14 +521,14 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	// The executor retains completed tasks after returning their memory quota.
 	defer func() { t.globalStats = nil }()
 
-	ctxTimeout, cancelAll := context.WithCancel(ctx)
-	defer cancelAll()
-
 	mlog.Info(context.TODO(), "compact start")
 	// Decompress compaction binlogs first
 	if err := binlog.DecompressCompactionBinlogsWithRootPath(t.compactionParams.StorageConfig.GetRootPath(), t.plan.SegmentBinlogs); err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, fail to decompress compaction binlogs", mlog.Err(err))
 		return nil, err
+	}
+	if t.plan.GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction {
+		return t.backfillGlobalStats(ctx)
 	}
 	if err := t.ensureLOBCompactionContext(ctx); err != nil {
 		return nil, err
@@ -536,7 +541,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID, logIDAlloc)
 	if useMergeSort {
 		mlog.Info(context.TODO(), "compact by merge sort")
-		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes, logIDAlloc)
+		res, err = t.mergeSortMultipleSegments(ctx, indexes, logIDAlloc)
 		if err != nil {
 			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
 			// before it ever reaches the merge sort step (reader/writer
@@ -549,7 +554,7 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 			return nil, err
 		}
 	} else {
-		res, err = t.mergeSplit(ctxTimeout, logIDAlloc)
+		res, err = t.mergeSplit(ctx, logIDAlloc)
 		if err != nil {
 			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
 			return nil, err
@@ -584,6 +589,61 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		Type:     t.plan.GetType(),
 	}
 	return t.globalStats.finish(planResult)
+}
+
+// Read the stored insert columns only. Deletes and TTL take effect when the segment is rewritten.
+func (t *mixCompactionTask) backfillGlobalStats(ctx context.Context) (*datapb.CompactionPlanResult, error) {
+	result := &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_completed, PlanID: t.GetPlanID(), Channel: t.GetChannelName(), Type: t.plan.GetType()}
+	if t.globalStats == nil {
+		return result, nil
+	}
+	seg := t.plan.GetSegmentBinlogs()[0]
+	input := t.globalStats.inputs[seg.GetSegmentID()]
+	config := t.compactionParams.StorageConfig
+	stored, err := compaction.SegmentStorageFields(ctx, seg, t.plan.GetSchema(), config)
+	if err != nil {
+		return nil, err
+	}
+	// An unmaterialized column has zero stored rows. Its later schema backfill supplies the diff.
+	input.uncovered = slices.DeleteFunc(input.uncovered, func(field globalStatsField) bool { _, ok := stored[field.id]; return !ok })
+	if len(input.uncovered) == 0 {
+		return t.globalStats.finish(result)
+	}
+	// Project only the sparse columns, preserving the reader's encryption properties.
+	schema := &schemapb.CollectionSchema{Name: t.plan.GetSchema().GetName(), Properties: t.plan.GetSchema().GetProperties()}
+	for _, field := range input.uncovered {
+		schema.Fields = append(schema.Fields, typeutil.GetField(t.plan.GetSchema(), field.id))
+	}
+	reader, _, err := newCompactionSegmentRecordReaderWithFields(ctx, seg, schema, config, stored,
+		storage.WithCollectionID(t.collectionID), storage.WithDownloader(t.binlogIO.Download),
+		storage.WithVersion(seg.GetStorageVersion()), storage.WithStorageConfig(config))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	records := storage.NewRecordIterator(reader)
+	defer records.Release()
+	var rows int64
+	for {
+		r, err := records.Next()
+		if err == sio.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		for row := 0; row < r.Len(); row++ {
+			input.Add(r, row)
+		}
+		if input.err != nil {
+			return nil, input.err
+		}
+		rows += int64(r.Len())
+	}
+	if rows != t.plan.GetTotalRows() {
+		return nil, merr.WrapErrDataIntegrityMsg("BM25 backfill read %d rows, expected %d for segment %d", rows, t.plan.GetTotalRows(), seg.GetSegmentID())
+	}
+	return t.globalStats.finish(result)
 }
 
 func (t *mixCompactionTask) Complete() {

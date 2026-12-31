@@ -1413,6 +1413,10 @@ func (coord *MixCoordMock) CompleteCompaction(ctx context.Context, req *datapb.C
 	return &commonpb.Status{}, nil
 }
 
+func (coord *MixCoordMock) ResetBM25Stats(ctx context.Context, req *datapb.ResetBM25StatsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+	return merr.Success(), nil
+}
+
 func (coord *MixCoordMock) ManualCompaction(ctx context.Context, req *milvuspb.ManualCompactionRequest, opts ...grpc.CallOption) (*milvuspb.ManualCompactionResponse, error) {
 	return &milvuspb.ManualCompactionResponse{}, nil
 }

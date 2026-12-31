@@ -70,6 +70,7 @@ type GcOption struct {
 	StreamingNodeCatalog metastore.StreamingNodeCataLog
 	RemoveObjectPool     *conc.Pool[struct{}]
 	DataViewGC           DataViewGarbageCollector
+	ActiveGlobalStats    func() map[model.GlobalStatsKey]*datapb.CompactionTask
 
 	// importJobAlive reports whether an ImportJob still exists for jobID. It is
 	// wired by the server from ImportMeta so the orphan scan never deletes an
@@ -397,6 +398,7 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 		defer gc.wg.Done()
 		gc.runRecycleTaskWithPauser(ctx, "meta", gc.Option.CheckInterval, func(ctx context.Context, signal <-chan gcCmd) {
 			gc.recycleDataViews(ctx, signal)
+			gc.recycleGlobalStats(ctx, signal)
 			gc.RecycleDroppedSegments(ctx, signal)
 			gc.RecycleChannelCPMeta(ctx, signal)
 			gc.recycleUnusedIndexes(ctx, signal)
@@ -413,6 +415,7 @@ func (gc *GarbageCollector) work(ctx context.Context) {
 		gc.runRecycleTaskWithPauser(ctx, "orphan", gc.Option.ScanInterval, func(ctx context.Context, signal <-chan gcCmd) {
 			// Orphan scans skip paused collections whenever a file's collection ID can be resolved.
 			gc.RecycleUnusedBinlogFiles(ctx)
+			gc.recycleGlobalStatsOrphans(ctx)
 			gc.RecycleUnusedIndexFilesV0(ctx)
 			gc.recycleUnusedIndexFilesV1(ctx)
 			gc.recycleUnusedImportV3Prefixes(ctx)

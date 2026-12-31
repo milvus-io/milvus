@@ -3600,6 +3600,65 @@ func (_c *MockDataCoord_ReportDataNodeTtMsgs_Call) RunAndReturn(run func(context
 	return _c
 }
 
+// ResetBM25Stats provides a mock function with given fields: _a0, _a1
+func (_m *MockDataCoord) ResetBM25Stats(_a0 context.Context, _a1 *datapb.ResetBM25StatsRequest) (*commonpb.Status, error) {
+	ret := _m.Called(_a0, _a1)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ResetBM25Stats")
+	}
+
+	var r0 *commonpb.Status
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *datapb.ResetBM25StatsRequest) (*commonpb.Status, error)); ok {
+		return rf(_a0, _a1)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *datapb.ResetBM25StatsRequest) *commonpb.Status); ok {
+		r0 = rf(_a0, _a1)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*commonpb.Status)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *datapb.ResetBM25StatsRequest) error); ok {
+		r1 = rf(_a0, _a1)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockDataCoord_ResetBM25Stats_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ResetBM25Stats'
+type MockDataCoord_ResetBM25Stats_Call struct {
+	*mock.Call
+}
+
+// ResetBM25Stats is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *datapb.ResetBM25StatsRequest
+func (_e *MockDataCoord_Expecter) ResetBM25Stats(_a0 interface{}, _a1 interface{}) *MockDataCoord_ResetBM25Stats_Call {
+	return &MockDataCoord_ResetBM25Stats_Call{Call: _e.mock.On("ResetBM25Stats", _a0, _a1)}
+}
+
+func (_c *MockDataCoord_ResetBM25Stats_Call) Run(run func(_a0 context.Context, _a1 *datapb.ResetBM25StatsRequest)) *MockDataCoord_ResetBM25Stats_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*datapb.ResetBM25StatsRequest))
+	})
+	return _c
+}
+
+func (_c *MockDataCoord_ResetBM25Stats_Call) Return(_a0 *commonpb.Status, _a1 error) *MockDataCoord_ResetBM25Stats_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockDataCoord_ResetBM25Stats_Call) RunAndReturn(run func(context.Context, *datapb.ResetBM25StatsRequest) (*commonpb.Status, error)) *MockDataCoord_ResetBM25Stats_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RestoreSnapshot provides a mock function with given fields: _a0, _a1
 func (_m *MockDataCoord) RestoreSnapshot(_a0 context.Context, _a1 *datapb.RestoreSnapshotRequest) (*datapb.RestoreSnapshotResponse, error) {
 	ret := _m.Called(_a0, _a1)

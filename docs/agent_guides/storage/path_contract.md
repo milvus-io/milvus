@@ -355,11 +355,12 @@ behavior.
   covers them; malformed objects without a segment row can remain orphaned.
 - Therefore an uncommitted stats file inside a live V3 segment is not guaranteed
   to be reclaimed by DataCoord's orphan scan.
-- Segment GC must leave `global_stats/` alone. Retiring a diff from the
-  current head or dropping a collection does not reclaim its objects.
+- Segment GC leaves `global_stats/` to the
   [Global Stats](../../design-docs/design_docs/20261216-bm25-global-stats.md)
-  object GC remains follow-up work. It must account for all referencing
-  instances, pending tasks, retained DataViews and active readers.
+  collector. An instance owns its main directory. Retained DataViews and
+  active consolidation protect it. Diffs can be shared across generations.
+  The orphan scan observes the missing-file tolerance and checks all instances,
+  retained DataViews, staged changes and import receipts before removing files.
 - Primary key index: only the GC in `internal/datacoord/pkindex/gc` deletes
   under `pk_index/`. Per-vchannel GC finds live vchannels through their manifest
   pointers and keeps the manifest bodies in the retention window and the SSTs

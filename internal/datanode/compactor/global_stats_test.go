@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/mock_storage"
@@ -158,6 +159,57 @@ func TestMixCompactionOmitsOnlyRedundantSegmentStats(t *testing.T) {
 	checkMixCompactionGlobalStats(t, s, 3)
 }
 
+func TestUpdateGlobalStatsCompaction(t *testing.T) {
+	for _, name := range []string{"stored inserts", "short read", "missing column"} {
+		t.Run(name, func(t *testing.T) {
+			s := newMixCompactionStorageV1SuiteForDirectTest(t)
+			s.SetupBM25()
+			s.initSegBufferWithBM25(100)
+			objects, logs, err := s.segWriter.Serialize(allocator.NewLocalAllocator(7777777, math.MaxInt64))
+			require.NoError(t, err)
+			plan := s.task.plan
+			plan.Type = datapb.CompactionType_UpdateGlobalStatsCompaction
+			plan.TotalRows = 1
+			plan.PreAllocatedSegmentIDs = nil
+			plan.CollectionTtl = 1
+			if name == "missing column" {
+				removeFieldBinlogForTest(objects, logs, 102)
+			}
+			for _, log := range logs {
+				plan.SegmentBinlogs[0].FieldBinlogs = append(plan.SegmentBinlogs[0].FieldBinlogs, log)
+			}
+			if name != "missing column" {
+				var readCtx context.Context
+				s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, keys []string) ([][]byte, error) {
+					readCtx = ctx
+					require.Len(t, keys, 1)
+					return downloadValuesForPathsForTest(objects, keys)
+				}).Once()
+				if name == "short read" {
+					plan.TotalRows = 2
+					setTestGlobalTargets(plan)
+					plan.GlobalStatsTargets[0].LackSegmentIds = []int64{100}
+					_, err := s.task.Compact()
+					require.ErrorIs(t, err, merr.ErrDataIntegrity)
+					require.Nil(t, s.task.globalStats)
+					require.ErrorIs(t, readCtx.Err(), context.Canceled)
+					return
+				}
+				s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Once()
+				checkMixCompactionGlobalStats(t, s, 1, 100)
+				return
+			}
+			setTestGlobalTargets(plan)
+			plan.GlobalStatsTargets[0].LackSegmentIds = []int64{100}
+			result, err := s.task.Compact()
+			require.NoError(t, err)
+			require.Empty(t, result.GetSegments())
+			require.Len(t, result.GetGlobalStats(), 1)
+			require.Empty(t, result.GetGlobalStats()[0].GetFileIds())
+		})
+	}
+}
+
 func TestMergeSortGlobalStatsCountsOnlyLegacyInput(t *testing.T) {
 	s := newMixCompactionStorageV1SuiteForDirectTest(t)
 	s.prepareCompactTwoToOneWithBM25Segments()
@@ -232,6 +284,10 @@ func checkMixCompactionGlobalStats(t *testing.T, s *MixCompactionTaskStorageV1Su
 	stats, err := storage.DecodeBM25StatsMap(data)
 	require.NoError(t, err)
 	require.Equal(t, expectedRows, stats.NumRow())
+	if s.task.plan.GetType() == datapb.CompactionType_UpdateGlobalStatsCompaction {
+		require.Empty(t, result.GetSegments())
+		return
+	}
 	require.NotEmpty(t, result.GetSegments())
 	for _, segment := range result.GetSegments() {
 		if !paramtable.Get().DataCoordCfg.KeepSegmentStats.GetAsBool() {

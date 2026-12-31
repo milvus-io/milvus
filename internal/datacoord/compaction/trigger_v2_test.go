@@ -6,12 +6,15 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blang/semver/v4"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -34,6 +37,32 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestGlobalStatsBackfillDoesNotBlockCompactionTriggers(t *testing.T) {
+	paramtable.Init()
+	synctest.Test(t, func(t *testing.T) {
+		// All select cases must use channels owned by this synctest bubble.
+		defer mockey.Mock(meta.GetStatsTaskChSingleton).Return(make(chan int64)).Build().UnPatch()
+		scans := mockey.Mock((*CompactionTriggerManager).triggerGlobalStatsBackfill).To(func(_ *CompactionTriggerManager, ctx context.Context) {
+			<-ctx.Done()
+		}).Build()
+		defer scans.UnPatch()
+		ticks := mockey.Mock((*CompactionTriggerManager).handleTicker).To(func(*CompactionTriggerManager, context.Context, TickerType) {}).Build()
+		defer ticks.UnPatch()
+
+		m := &CompactionTriggerManager{}
+		m.Start()
+		defer m.Stop()
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 1, scans.Times())
+		before := ticks.Times()
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		require.Greater(t, ticks.Times(), before)
+		require.Equal(t, 1, scans.Times())
+	})
+}
 
 func TestCompactionTriggerManagerSuite(t *testing.T) {
 	suite.Run(t, new(CompactionTriggerManagerSuite))

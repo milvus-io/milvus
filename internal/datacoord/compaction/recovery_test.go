@@ -249,3 +249,32 @@ func TestLoadMetaQueuesUnfinishedTaskWithoutRestamping(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, proto.Equal(plan, restored.GetTaskProto()))
 }
+
+func TestLoadMetaCleansGlobalStatsBackfillWhenQueueFull(t *testing.T) {
+	mt := ctask.NewMockCompactionMeta(t)
+	catalog := mocks.NewGenericCatalog(t)
+	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(catalog)
+	taskMeta.SaveCompactionTaskMemory(&datapb.CompactionTask{
+		PlanID: 10, Type: datapb.CompactionType_UpdateGlobalStatsCompaction,
+		State: datapb.CompactionTaskState_pipelining, InputSegments: []int64{1},
+	})
+	mt.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Twice()
+	mt.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
+	mt.EXPECT().ReserveGroupSort(mock.Anything).Return(false).Once()
+	mt.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, []int64{1}).Return(true, true).Once()
+	inspector := &Inspector{
+		meta: mt, compactionTaskMeta: taskMeta, stopCh: make(chan struct{}),
+		queueTasks:    NewCompactionQueue(1, func(ctask.CompactionTask) int { return 0 }),
+		cleaningTasks: make(map[int64]ctask.CompactionTask),
+	}
+	defer inspector.Stop()
+	require.NoError(t, inspector.queueTasks.Enqueue(ctask.NewMixCompactionTask(&datapb.CompactionTask{PlanID: 11}, nil, mt, taskMeta, nil)))
+	require.NoError(t, inspector.LoadMeta())
+	require.Contains(t, inspector.cleaningTasks, int64(10))
+
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
+	mt.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{1}, false).Once()
+	inspector.cleanFailedTasks()
+	require.Empty(t, inspector.cleaningTasks)
+	require.Equal(t, datapb.CompactionTaskState_cleaned, taskMeta.GetCompactionTask(10).GetState())
+}
