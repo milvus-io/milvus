@@ -555,6 +555,170 @@ func (s *CollectionManagerSuite) TestPutOrRefUpdateIndexMetaWaitsForCollectionNa
 	s.cm.Unref(1, 1)
 }
 
+func (s *CollectionManagerSuite) TestPutOrRef_NoOpBypassesWriteLocks() {
+	coll := s.cm.Get(1)
+	meta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	for _, tc := range []struct {
+		name    string
+		meta    *segcorepb.CollectionIndexMeta
+		version int64
+	}{
+		{name: "nil"},
+		{name: "legacy_equal", meta: meta},
+		{name: "same_version", meta: meta, version: 20},
+		{name: "stale_version", meta: &segcorepb.CollectionIndexMeta{}, version: 10},
+	} {
+		s.Run(tc.name, func() {
+			if tc.version > 0 {
+				s.Require().NoError(coll.updateIndexMeta(meta, 20))
+			}
+			before := coll.refCount.Load()
+			coll.schemaTransitionMu.RLock()
+			coll.mu.RLock()
+			done := make(chan error, 1)
+			go func() {
+				done <- s.cm.PutOrRef(coll.ID(), coll.Schema(), tc.meta, &querypb.LoadMetaInfo{IndexInfoVersion: tc.version})
+			}()
+
+			select {
+			case err := <-done:
+				coll.mu.RUnlock()
+				coll.schemaTransitionMu.RUnlock()
+				s.Require().NoError(err)
+			case <-time.After(5 * time.Second):
+				coll.mu.RUnlock()
+				coll.schemaTransitionMu.RUnlock()
+				if err := <-done; err == nil {
+					s.cm.Unref(coll.ID(), 1)
+				}
+				s.T().Fatal("unchanged load queued a writer behind active readers")
+			}
+			s.Require().Equal(before+1, coll.refCount.Load())
+			s.cm.Unref(coll.ID(), 1)
+		})
+	}
+}
+
+func (s *CollectionManagerSuite) TestPutOrRef_EqualIndexMetaAdvancesVersion() {
+	coll := s.cm.Get(1)
+	meta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	s.Require().NoError(s.cm.PutOrRef(1, coll.Schema(), meta, &querypb.LoadMetaInfo{IndexInfoVersion: 20}))
+	defer s.cm.Unref(1, 1)
+
+	// Neither an older version nor a legacy load can replace the published list.
+	for _, version := range []int64{10, 0} {
+		s.Require().NoError(s.cm.PutOrRef(1, coll.Schema(), &segcorepb.CollectionIndexMeta{}, &querypb.LoadMetaInfo{IndexInfoVersion: version}))
+		s.cm.Unref(1, 1)
+		s.Equal(int64(20), coll.indexInfoVersion)
+		s.True(proto.Equal(meta, coll.GetCCollection().IndexMeta()))
+	}
+}
+
+func (s *CollectionManagerSuite) TestPutOrRef_ConcurrentIndexPublication() {
+	coll := s.cm.Get(1)
+	meta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+	s.Require().NotEmpty(meta.GetIndexMetas())
+	before := coll.refCount.Load()
+
+	// Hold both operations at the native lock until they have their leases.
+	// The legacy list is either identical before publication or stale after it.
+	updated := make(chan error, 1)
+	loaded := make(chan error, 1)
+	coll.mu.Lock()
+	go func() {
+		updated <- s.cm.UpdateIndexMeta(context.Background(), coll.ID(), nil, 20)
+	}()
+	go func() {
+		loaded <- s.cm.PutOrRef(coll.ID(), coll.Schema(), meta, &querypb.LoadMetaInfo{})
+	}()
+	s.Eventually(func() bool {
+		return coll.refCount.Load() == before+2
+	}, 5*time.Second, time.Millisecond)
+	coll.mu.Unlock()
+
+	s.NoError(<-updated)
+	s.Require().NoError(<-loaded)
+	s.Equal(before+1, coll.refCount.Load())
+	s.cm.Unref(coll.ID(), 1)
+	s.Equal(before, coll.refCount.Load())
+	s.Equal(int64(20), coll.indexInfoVersion)
+	s.Empty(coll.GetCCollection().IndexMeta().GetIndexMetas())
+}
+
+func (s *CollectionManagerSuite) TestPutOrRef_ReleasedCollectionDoesNotGainRef() {
+	coll := s.cm.Get(1)
+	meta := coll.GetCCollection().IndexMeta()
+	before := coll.refCount.Load()
+	DeleteCollection(coll)
+
+	err := s.cm.PutOrRef(1, coll.Schema(), meta, &querypb.LoadMetaInfo{})
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.Equal(before, coll.refCount.Load())
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_PreparesOutsideCollectionLock() {
+	coll := s.cm.Get(1)
+	var convert func(*querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error)
+	patch := mockey.Mock(segcore.ConvertToSegcoreSegmentLoadInfo).Origin(&convert).
+		To(func(info *querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error) {
+			s.Require().True(coll.mu.TryLock(), "conversion must allow a collection writer")
+			coll.mu.Unlock()
+			return convert(info)
+		}).Build()
+	defer patch.UnPatch()
+
+	req := &segcore.CreateCSegmentRequest{
+		SegmentID:   42,
+		SegmentType: SegmentTypeSealed,
+		LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 42, CollectionID: coll.ID(), PartitionID: 1, NumOfRows: 10},
+	}
+	seg, err := coll.CreateCSegment(req)
+	s.Require().NoError(err)
+	defer seg.Release()
+	s.Equal(req.SegmentID, seg.ID())
+	s.Equal(1, patch.Times())
+	s.Nil(req.Collection)
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_PrepareFailure() {
+	coll := s.cm.Get(1)
+	patch := mockey.Mock(segcore.ConvertToSegcoreSegmentLoadInfo).Return(nil, context.Canceled).Build()
+	defer patch.UnPatch()
+	req := &segcore.CreateCSegmentRequest{SegmentID: 43, SegmentType: SegmentTypeSealed, LoadInfo: &querypb.SegmentLoadInfo{SegmentID: 43}}
+
+	seg, err := coll.CreateCSegment(req)
+	s.ErrorIs(err, context.Canceled)
+	s.Nil(seg)
+	DeleteCollection(coll)
+	seg, err = coll.CreateCSegment(req)
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.Nil(seg)
+	s.Equal(1, patch.Times(), "skip preparation after release")
+}
+
+func (s *CollectionManagerSuite) TestCreateCSegment_ReleaseDuringPrepare() {
+	coll := s.cm.Get(1)
+	patch := mockey.Mock(segcore.ConvertToSegcoreSegmentLoadInfo).
+		To(func(info *querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error) {
+			s.Require().True(coll.mu.TryLock())
+			coll.mu.Unlock()
+			DeleteCollection(coll)
+			return &segcorepb.SegmentLoadInfo{SegmentID: info.GetSegmentID()}, nil
+		}).Build()
+	defer patch.UnPatch()
+	create := mockey.Mock((*segcore.PreparedSegmentCreate).Create).Return(nil, nil).Build()
+	defer create.UnPatch()
+
+	seg, err := coll.CreateCSegment(&segcore.CreateCSegmentRequest{
+		SegmentID:   44,
+		SegmentType: SegmentTypeSealed,
+		LoadInfo:    &querypb.SegmentLoadInfo{SegmentID: 44},
+	})
+	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.Nil(seg)
+	s.Zero(create.Times())
+}
+
 func holdInsertSchemaTransition(t *testing.T, collection *Collection) func() {
 	t.Helper()
 	entered := make(chan struct{})
@@ -692,6 +856,22 @@ func (s *CollectionManagerSuite) TestSchemaUpdateWaitsForTransitionReader() {
 			})
 		})
 		s.cm.Unref(coll.ID(), 1)
+	})
+
+	s.Run("PutOrRefWithUnchangedIndex", func() {
+		coll := s.cm.Get(1)
+		meta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
+		s.Require().NoError(coll.updateIndexMeta(meta, 20))
+		schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
+		schema.Version++
+
+		s.assertNativeSchemaUpdateWaitsForTransitionReader(coll, func() error {
+			return s.cm.PutOrRef(coll.ID(), schema, meta, &querypb.LoadMetaInfo{IndexInfoVersion: 20})
+		})
+		defer s.cm.Unref(coll.ID(), 1)
+		s.Equal(uint64(schema.Version), coll.SchemaVersion())
+		s.Equal(int64(20), coll.indexInfoVersion)
+		s.True(proto.Equal(meta, coll.GetCCollection().IndexMeta()))
 	})
 }
 

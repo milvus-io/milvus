@@ -54,47 +54,78 @@ type CreateCSegmentRequest struct {
 	LoadInfo    *querypb.SegmentLoadInfo
 }
 
-func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
+func getCSegmentType(t SegmentType) C.SegmentType {
 	var segmentType C.SegmentType
-	switch req.SegmentType {
+	switch t {
 	case SegmentTypeGrowing:
 		segmentType = C.Growing
 	case SegmentTypeSealed:
 		segmentType = C.Sealed
 	default:
-		panic(fmt.Sprintf("invalid segment type: %d", req.SegmentType))
+		panic(fmt.Sprintf("invalid segment type: %d", t))
 	}
 	return segmentType
 }
 
+// PreparedSegmentCreate binds the converted load info to its segment request.
+type PreparedSegmentCreate struct {
+	segmentID       int64
+	segmentType     SegmentType
+	isSorted        bool
+	loadInfoBlob    []byte
+	commitTimestamp uint64
+}
+
+// PrepareSegmentCreate resolves manifest stats and marshals the load info.
+// The conversion uses only the request, never the native collection or its schema.
+func PrepareSegmentCreate(req *CreateCSegmentRequest) (*PreparedSegmentCreate, error) {
+	prepared := &PreparedSegmentCreate{
+		segmentID:   req.SegmentID,
+		segmentType: req.SegmentType,
+		isSorted:    req.IsSorted,
+	}
+	if req.LoadInfo == nil {
+		return prepared, nil
+	}
+	info, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to convert segment load info")
+	}
+	prepared.commitTimestamp = info.GetCommitTimestamp()
+	prepared.loadInfoBlob, err = proto.Marshal(info)
+	if err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
 // CreateCSegment creates a segment from a CreateCSegmentRequest.
 func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
+	prepared, err := PrepareSegmentCreate(req)
+	if err != nil {
+		return nil, err
+	}
+	return prepared.Create(req.Collection)
+}
+
+// Create requires the caller to keep collection alive throughout the native call.
+func (p *PreparedSegmentCreate) Create(collection *CCollection) (CSegment, error) {
 	var ptr C.CSegmentInterface
 	var status C.CStatus
-	if req.LoadInfo != nil {
-		segLoadInfo, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
-		if err != nil {
-			return nil, merr.Wrap(err, "failed to convert segment load info")
-		}
-		loadInfoBlob, err := proto.Marshal(segLoadInfo)
-		if err != nil {
-			return nil, err
-		}
-
-		status = C.NewSegmentWithLoadInfo(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)))
+	if p.loadInfoBlob != nil {
+		data := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p.loadInfoBlob)))
+		status = C.NewSegmentWithLoadInfo(collection.rawPointer(), getCSegmentType(p.segmentType), C.int64_t(p.segmentID), &ptr, C.bool(p.isSorted), data, C.int64_t(len(p.loadInfoBlob)))
 	} else {
-		status = C.NewSegment(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted))
+		status = C.NewSegment(collection.rawPointer(), getCSegmentType(p.segmentType), C.int64_t(p.segmentID), &ptr, C.bool(p.isSorted))
 	}
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		return nil, err
 	}
-	seg := &cSegmentImpl{id: req.SegmentID, ptr: ptr}
-	if req.LoadInfo != nil {
-		if commitTs := req.LoadInfo.GetCommitTimestamp(); commitTs != 0 {
-			if err := seg.SetCommitTimestamp(commitTs); err != nil {
-				C.DeleteSegment(ptr)
-				return nil, merr.Wrap(err, "failed to set commit timestamp on segment")
-			}
+	seg := &cSegmentImpl{id: p.segmentID, ptr: ptr}
+	if p.commitTimestamp != 0 {
+		if err := seg.SetCommitTimestamp(p.commitTimestamp); err != nil {
+			C.DeleteSegment(ptr)
+			return nil, merr.Wrap(err, "failed to set commit timestamp on segment")
 		}
 	}
 	return seg, nil

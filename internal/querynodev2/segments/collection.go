@@ -421,14 +421,34 @@ func (c *Collection) NewRetrievePlan(req *querypb.QueryRequest) (*segcore.Retrie
 }
 
 func (c *Collection) CreateCSegment(req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {
+	if req.LoadInfo != nil {
+		// Avoid manifest I/O for a collection that is already released.
+		c.mu.RLock()
+		released := c.ccollection == nil
+		c.mu.RUnlock()
+		if released {
+			return nil, merr.WrapErrServiceInternal("create segment on released collection")
+		}
+	}
+
+	prepared, err := segcore.PrepareSegmentCreate(req)
+	if err != nil {
+		return nil, err
+	}
+
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-
+	// Release may have raced with preparation. Protect native creation until it returns.
 	if c.ccollection == nil {
 		return nil, merr.WrapErrServiceInternal("create segment on released collection")
 	}
-	req.Collection = c.ccollection
-	return segcore.CreateCSegment(req)
+	return prepared.Create(c.ccollection)
+}
+
+// The caller holds mu. Compare legacy (v0) lists by content only while the
+// applied version is also zero. A positive version makes all v0 lists stale.
+func (c *Collection) indexVersionApplied(version int64) bool {
+	return version < c.indexInfoVersion || (version > 0 && version == c.indexInfoVersion)
 }
 
 func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta, version int64) error {
@@ -444,7 +464,7 @@ func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta, versio
 	}
 	// A list read before the applied one can miss an index created since, so
 	// it must not replace the applied one.
-	if version < c.indexInfoVersion || (version > 0 && version == c.indexInfoVersion) {
+	if c.indexVersionApplied(version) {
 		return nil
 	}
 	if !proto.Equal(c.ccollection.IndexMeta(), meta) {
@@ -487,7 +507,43 @@ func (c *Collection) applySchemaUpdate(schema *schemapb.CollectionSchema, logica
 	return c.applySchemaUpdateLocked(schema, logicalSchemaVersion, schemaBarrierTs)
 }
 
+// tryRefForLoad keeps the schema used by Ref stable without queuing a writer
+// behind concurrent inserts or segment creation. The manager holds a lease.
+// Return the version observed under mu for logging after both locks are released.
+func (c *Collection) tryRefForLoad(meta *segcorepb.CollectionIndexMeta, logicalSchemaVersion, schemaBarrierTs uint64, indexInfoVersion int64) (appliedVersion int64, ok bool) {
+	c.schemaTransitionMu.RLock()
+	defer c.schemaTransitionMu.RUnlock()
+
+	if _, update := prepareCollectionSchemaUpdate(c, logicalSchemaVersion, schemaBarrierTs); update {
+		return 0, false
+	}
+	if meta != nil {
+		c.mu.RLock()
+		appliedVersion = c.indexInfoVersion
+		// Even identical metadata must advance a newer version to fence stale loads.
+		unchanged := c.ccollection != nil && (c.indexVersionApplied(indexInfoVersion) ||
+			(indexInfoVersion == 0 && proto.Equal(c.ccollection.IndexMeta(), meta)))
+		c.mu.RUnlock()
+		if !unchanged {
+			return 0, false
+		}
+	}
+	c.Ref(1)
+	return appliedVersion, true
+}
+
 func (c *Collection) applyLoadUpdate(schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, logicalSchemaVersion uint64, schemaBarrierTs uint64, indexInfoVersion int64) (collectionSchemaUpdatePlan, bool, error) {
+	if appliedVersion, ok := c.tryRefForLoad(meta, logicalSchemaVersion, schemaBarrierTs, indexInfoVersion); ok {
+		if meta != nil && indexInfoVersion < appliedVersion {
+			mlog.RatedDebug(context.TODO(), 1, "ignored stale index metadata during collection load",
+				mlog.FieldCollectionID(c.ID()),
+				mlog.Int64("indexInfoVersion", indexInfoVersion),
+				mlog.Int64("appliedIndexInfoVersion", appliedVersion))
+		}
+		return collectionSchemaUpdatePlan{}, false, nil
+	}
+
+	// Recheck both versions after switching to the write lock.
 	c.lockSchemaTransitionForUpdate()
 	defer c.unlockSchemaTransitionForUpdate()
 
