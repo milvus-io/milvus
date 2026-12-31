@@ -132,7 +132,10 @@ func TestDecodePKEntryInvalid(t *testing.T) {
 	ttlLong18[0] = flagLive | flagExpireAt
 
 	for _, b := range [][]byte{
-		nil, {}, {flagLive}, {flagLive | flagExpireAt},
+		nil,
+		{},
+		{flagLive},
+		{flagLive | flagExpireAt},
 		short8, long10, legacy17,
 		ttlShort9, ttlShort16, ttlLong18,
 	} {
