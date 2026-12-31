@@ -19,6 +19,8 @@
 #include <array>
 #include <cstddef>
 #include "folly/Executor.h"
+#include "folly/Function.h"
+#include "common/LoadSchedulingPriority.h"
 
 namespace milvus::storage {
 
@@ -26,17 +28,54 @@ namespace milvus::storage {
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor();
 
-// Configures workers without creating an unused executor. Positive values only.
+// Query loads include search and retrieve requests marked Urgent.
+folly::Executor::KeepAlive<>
+SelectAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
+                        bool is_query_load);
+
+// Startup only. Publish both foreground pools together after construction.
+void
+InitializeQueryLoadExecutors();
+
+// Only publish new pools if the optional CPU policy commits before timeout.
+bool
+InitializeQueryLoadExecutors(folly::FunctionRef<bool()> commit);
+
+bool
+QueryLoadExecutorsEnabled() noexcept;
+
+// Preserve the legacy High priority until both query pools are available.
+LoadSchedulingPriority
+RetrieveLoadPriority() noexcept;
+
+// Blocking foreground reads run here. Vector engine callbacks stay on the caller.
+// Do not synchronously wait for another task on the same pool.
+folly::Executor::KeepAlive<>
+GetQuerySyncExecutor();
+
+// Count query reads with synchronous workers, even in async V2 loads.
+size_t
+GetQueryReadWorkerLimit();
+
+// Only called for an active query pool under the storage resize lock.
+void
+ResizeQueryReadWorkers(size_t threads);
+
+// Coroutine workers only. Query reads are counted separately.
+[[nodiscard]] size_t
+GetAsyncLoadWorkerLimit();
+
+// Configures background workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because
 // shrinking may wait for running workers. Existing tasks and keep-alives survive.
 void
 SetAsyncLoadThreadPoolSize(int threads);
 
-// Returns the configured worker limit, including before first executor use.
+// Returns the configured background worker limit, including before first executor use.
 [[nodiscard]] int
 GetAsyncLoadThreadPoolSize();
 
-// Updates only the existing default pool; used by the shared weight setter.
+// Updates existing async pools; used by the shared weight setter.
 void
 SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights);
 

@@ -234,8 +234,8 @@ TextMatchIndexLoader::TextMatchIndexLoader(
                 storage::ArtifactStorageNamespace::TextLog,
                 storage::V1SourceLayout::DiskFiles);
             auto detach = folly::makeGuard([&] {
-                prepared_source_->SetLoadContext(
-                    proto::common::LoadPriority::HIGH, {});
+                prepared_source_->SetLoadContext(LoadSchedulingPriority::High,
+                                                 {});
             });
             co_return co_await index::LegacyScalarIndexLoadResourceAsync(
                 DataType::VARCHAR,

@@ -23,6 +23,7 @@
 #include <folly/coro/Task.h>
 #include <memory>
 #include <string>
+#include <variant>
 #include <unordered_map>
 #include <vector>
 
@@ -39,6 +40,7 @@
 namespace milvus::storage {
 
 struct EntryLoadPlan;
+class ForegroundReadWindow;
 
 size_t
 DefaultEntryStreamSliceSize();
@@ -63,8 +65,10 @@ class IndexEntryReader {
     OpenAsync(std::shared_ptr<milvus::InputStream> input,
               int64_t file_size,
               int64_t collection_id = 0,
-              ThreadPoolPriority priority = ThreadPoolPriority::HIGH,
-              folly::CancellationToken token = {});
+              std::variant<ThreadPoolPriority, LoadSchedulingPriority>
+                  priority = LoadSchedulingPriority::High,
+              folly::CancellationToken token = {},
+              uint64_t sequence_id = 0);
 
     folly::coro::Task<Entry>
     ReadEntryAsync(const std::string& name);
@@ -181,9 +185,11 @@ class IndexEntryReader {
     CheckCancelled(const std::string& operation) const;
 
     folly::coro::Task<Entry>
-    ReadPlainEntry(const EntryMeta& meta);
+    ReadPlainEntry(const EntryMeta& meta,
+                   folly::CancellationToken cancellation_token);
     folly::coro::Task<Entry>
-    ReadEncryptedEntry(const EntryMeta& meta);
+    ReadEncryptedEntry(const EntryMeta& meta,
+                       folly::CancellationToken cancellation_token);
 
     folly::coro::Task<void>
     ReadPlainEntryStream(const EntryMeta& meta,
@@ -239,9 +245,12 @@ class IndexEntryReader {
                          const std::string& local_path,
                          const EntryMeta& meta);
 
-    // Submit download tasks for an entry to the futures vector (does not wait)
-    void
+    // The batch owns the window and all borrowed destinations until drain.
+    folly::coro::Task<void>
     SubmitEntryDownloadTasks(
+        ForegroundReadWindow& window,
+        folly::CancellationToken cancellation_token,
+        const folly::Executor::KeepAlive<>& worker,
         const EntryMeta& meta,
         EntryDownloadState& state,
         std::vector<folly::SemiFuture<folly::Unit>>& futures);
@@ -266,6 +275,8 @@ class IndexEntryReader {
 
     folly::coro::Task<void>
     SubmitEntryStreamDownloadTasks(
+        ForegroundReadWindow& window,
+        const folly::Executor::KeepAlive<>& worker,
         const EntryMeta& meta,
         EntryStreamDownloadState& state,
         std::vector<folly::SemiFuture<folly::Unit>>& futures,

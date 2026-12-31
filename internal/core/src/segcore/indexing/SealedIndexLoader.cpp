@@ -206,7 +206,7 @@ SealedIndexLoader::SealedIndexLoader(
     auto detach = folly::makeGuard([&] {
         if (prepared_legacy_source_) {
             prepared_legacy_source_->SetLoadContext(
-                proto::common::LoadPriority::HIGH, {});
+                LoadSchedulingPriority::High, {});
         }
     });
     if (packed_v3) {

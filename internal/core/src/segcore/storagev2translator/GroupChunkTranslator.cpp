@@ -59,6 +59,8 @@
 #include "storage/Util.h"
 #include "storage/LoadContext.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
+#include "storage/AsyncLoadExecutor.h"
 
 namespace milvus::segcore::storagev2translator {
 
@@ -415,33 +417,52 @@ GroupChunkTranslator::get_cells_async(
     // Submit cell-batch loading tasks
     // Preserve file_idx while preparing only files touched by this operation.
     // Batch tasks share the contexts, but the translator never retains them.
-    auto& pool = ThreadPools::GetExecutor(PriorityForLoad(priority));
-    auto prepare =
-        folly::via(&pool, [this, ctx, &cell_specs] {
-            PreparedParquetFiles prepared_files(insert_files_.size());
-            for (const auto& spec : cell_specs) {
-                if (prepared_files[spec.file_idx]) {
-                    continue;
+
+    auto worker = storage::BindLoadWorker(PriorityForLoad(priority),
+                                          *ctx->runtime_load_priority,
+                                          ctx->sequence_id);
+    PreparedParquetFiles prepared_files(insert_files_.size());
+    const bool foreground =
+        storage::QueryLoadExecutorsEnabled() &&
+        *ctx->runtime_load_priority == LoadSchedulingPriority::Urgent;
+    // Yield the foreground reader after each distinct file. Keep the
+    // original submission for background work or disabled query pools.
+    size_t next = 0;
+    do {
+        auto prepare =
+            folly::via(worker.copy(), [&, this] {
+                while (next < cell_specs.size()) {
+                    const auto file = cell_specs[next++].file_idx;
+                    if (prepared_files[file]) {
+                        continue;
+                    }
+                    CheckCancellation(
+                        ctx, segment_id_, "GroupChunkTranslator::prepare");
+                    const auto& path = insert_files_[file];
+                    auto result = milvus_storage::PreparedParquetFile::Open(
+                        fs_, path, storage::GetReaderProperties());
+                    if (!result.ok()) {
+                        ThrowInfo(
+                            storage::ArrowStatusToErrorCode(result.status()),
+                            "[StorageV2] Failed to prepare file {}: {}",
+                            path,
+                            result.status().ToString());
+                    }
+                    prepared_files[file] = std::move(result).ValueOrDie();
+                    if (foreground) {
+                        while (next < cell_specs.size() &&
+                               prepared_files[cell_specs[next].file_idx]) {
+                            ++next;
+                        }
+                        break;
+                    }
                 }
-                CheckCancellation(
-                    ctx, segment_id_, "GroupChunkTranslator::prepare");
-                const auto& path = insert_files_[spec.file_idx];
-                auto result = milvus_storage::PreparedParquetFile::Open(
-                    fs_, path, storage::GetReaderProperties());
-                if (!result.ok()) {
-                    ThrowInfo(storage::ArrowStatusToErrorCode(result.status()),
-                              "[StorageV2] Failed to prepare file {}: {}",
-                              path,
-                              result.status().ToString());
-                }
-                prepared_files[spec.file_idx] = std::move(result).ValueOrDie();
-            }
-            return prepared_files;
-        }).semi();
-    // Issued blocking I/O must finish before the borrowed context/specs unwind.
-    auto prepared_files = co_await folly::coro::co_withCancellation(
-        folly::CancellationToken{}, std::move(prepare));
-    CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::prepare");
+            }).semi();
+        // Do not abandon an open that still borrows this coroutine's state.
+        co_await folly::coro::co_withCancellation(folly::CancellationToken{},
+                                                  std::move(prepare));
+        CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::prepare");
+    } while (next < cell_specs.size());
     auto factory =
         milvus::segcore::MakeFileReaderFactory(std::move(prepared_files));
     auto finalize_cell =

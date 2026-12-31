@@ -24,6 +24,8 @@
 
 #include "folly/Executor.h"
 #include "storage/LoadPriority.h"
+#include "storage/ThreadPools.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 
 namespace milvus {
 struct OpContext;
@@ -41,7 +43,21 @@ SetLoadSequenceQueueEnabled(bool enabled);
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
-                         uint8_t default_num_priorities = 2);
+                         uint8_t default_num_priorities = 2,
+                         LoadWorker role = LoadWorker::Foreground);
+
+// HIGH and LOW retain their FIFO queues.
+[[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
+MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
+                     std::shared_ptr<folly::ThreadFactory> thread_factory);
+
+// Route urgent reads to QSLOAD before submission. Other reads use the
+// requested storage pool without any per-task cgroup transitions.
+[[nodiscard]] folly::Executor::KeepAlive<>
+BindLoadWorker(ThreadPoolPriority fallback,
+               LoadSchedulingPriority priority,
+               uint64_t sequence_id,
+               size_t* concurrency = nullptr);
 
 // For fixed-size pools from MakeLoadPriorityExecutor({n, n}, ...).
 // Callers serialize resizes and handle disabling the pool separately.

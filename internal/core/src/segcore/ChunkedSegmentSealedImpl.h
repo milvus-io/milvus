@@ -40,6 +40,7 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
 #include "common/Chunk.h"
@@ -1085,9 +1086,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                     const std::string& warmup_policy,
                                     RuntimeResourceState* runtime);
 
+    milvus::OpContext*
+    PrepareSortedPkColumn(const std::shared_ptr<ChunkStorage>& pk_column,
+                          milvus::OpContext* op_ctx,
+                          std::optional<milvus::OpContext>& fallback) const;
+
     template <typename PK>
     void
-    search_sorted_pk_range_impl(proto::plan::OpType op,
+    search_sorted_pk_range_impl(milvus::OpContext* op_ctx,
+                                proto::plan::OpType op,
                                 const PK& target,
                                 const std::shared_ptr<ChunkStorage>& pk_column,
                                 BitsetTypeView& bitset) const {
@@ -1095,9 +1102,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         if (num_chunk == 0) {
             return;
         }
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
         if (op == proto::plan::OpType::Equal) {
             // find first occurrence
@@ -1179,6 +1184,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     void
     search_sorted_pk_binary_range_impl(
+        milvus::OpContext* op_ctx,
         const PK& lower_val,
         bool lower_inclusive,
         const PK& upper_val,
@@ -1189,9 +1195,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         if (num_chunk == 0) {
             return;
         }
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
         // Find the lower bound position (first value >= lower_val or > lower_val)
         auto [lower_chunk_id, lower_in_chunk_offset, lower_exact_match] =
@@ -1263,7 +1267,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     find_sorted_pk_last_doc_offset(
         const PK& pk, const std::shared_ptr<ChunkStorage>& pk_column) const {
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+        op_ctx.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
         auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
         auto [chunk_id, in_chunk_offset, exact_match] =
             this->pk_lower_bound<PK>(pk, pk_column.get(), all_chunk_pins, 0);
@@ -1280,6 +1284,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     template <typename PK>
     void
     search_pks_with_two_pointers_impl(
+        milvus::OpContext* op_ctx,
         BitsetTypeView& bitset,
         const std::vector<PkType>& pks,
         const std::shared_ptr<ChunkStorage>& pk_column) const {
@@ -1291,9 +1296,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         }
         std::sort(sorted_pks.begin(), sorted_pks.end());
 
-        milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
-        auto all_chunk_pins = pk_column->GetAllChunks(&op_ctx);
+        auto all_chunk_pins = pk_column->GetAllChunks(op_ctx);
 
         size_t pk_idx = 0;
         int last_chunk_id = 0;

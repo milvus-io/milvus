@@ -4953,6 +4953,10 @@ type queryNodeConfig struct {
 
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
+	SeparateQueryLoadPools ParamItem `refreshable:"false"`
+
+	LoadCPUCgroupPolicy ParamItem `refreshable:"false"`
+
 	// memory limit
 	LoadMemoryUsageFactor               ParamItem `refreshable:"true"`
 	OverloadedMemoryThresholdPercentage ParamItem `refreshable:"false"`
@@ -5204,6 +5208,44 @@ func (p *queryNodeConfig) ResolveLoadAdmissionLimits(asyncEnabled bool) (budgetB
 		return getAsInt64(value)
 	}
 	return resolve(&p.LoadTransientBudgetBytes), resolve(&p.LoadAdmissionSlots)
+}
+
+const loadCPUCgroupPolicyKey = "queryNode.segcore.load.cpuCgroupPolicy"
+
+func formatLoadCPUCgroupPolicy(v string) string {
+	if strings.EqualFold(strings.TrimSpace(v), "off") {
+		return "off"
+	}
+
+	var policy string
+	var position int
+	for part := range strings.SplitSeq(v, ";") {
+		position++
+		entry := strings.ToLower(strings.TrimSpace(part))
+		if entry == "idle" {
+			entry = "cpu.idle=1"
+		}
+		key, raw, _ := strings.Cut(entry, "=")
+		value, err := strconv.Atoi(raw)
+		switch {
+		case key == "cpu.idle" && raw == "1",
+			key == "cpu.weight" && err == nil && value >= 1 && value <= 10000,
+			key == "cpu.weight.nice" && err == nil && value >= -20 && value <= 19:
+			// These settings are mutually exclusive. Stop at the first conflict.
+			if policy != "" {
+				first, _, _ := strings.Cut(policy, "=")
+				mlog.Warn(context.TODO(), "Duplicate or mutually exclusive CPU settings, ignoring the entire policy and using off",
+					mlog.String("config", loadCPUCgroupPolicyKey), mlog.String("first", first), mlog.String("second", key))
+				return "off"
+			}
+			policy = key + "=" + strconv.Itoa(value)
+		default:
+			mlog.Warn(context.TODO(), "Invalid CPU cgroup setting, ignoring the entire policy and using off",
+				mlog.String("config", loadCPUCgroupPolicyKey), mlog.Int("entry", position))
+			return "off"
+		}
+	}
+	return policy
 }
 
 func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
@@ -5918,6 +5960,27 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Export: true,
 	}
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
+
+	p.SeparateQueryLoadPools = ParamItem{
+		Forbidden:    true,
+		Key:          "queryNode.segcore.load.separateQueryLoadPools",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Export:       false,
+		Doc:          "Use dedicated async and synchronous workers for search and query cache misses. Shares the load admission limits. Requires a restart.",
+	}
+	p.SeparateQueryLoadPools.Init(base.mgr)
+
+	p.LoadCPUCgroupPolicy = ParamItem{
+		Forbidden:    true,
+		Key:          loadCPUCgroupPolicyKey,
+		Version:      "3.1.0",
+		DefaultValue: "off",
+		Export:       false,
+		Doc:          "Linux cgroup v2 CPU policy for HIGH, MIDDLE and LOW storage workers and the background async load pool. The SEGC_LOAD_ executor is excluded. Choose one of off, idle (cpu.idle=1), cpu.weight=1..10000 or cpu.weight.nice=-20..19. Combining these settings with a semicolon disables the entire policy. A successful policy also enables separate query load pools. Requires writable delegation and a restart.",
+		Formatter:    formatLoadCPUCgroupPolicy,
+	}
+	p.LoadCPUCgroupPolicy.Init(base.mgr)
 
 	p.LoadMemoryUsageFactor = ParamItem{
 		Key:          "queryNode.loadMemoryUsageFactor",

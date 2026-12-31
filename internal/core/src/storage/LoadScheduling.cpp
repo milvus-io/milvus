@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LoadScheduling.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/AsyncLoadExecutor.h"
 
 #include <algorithm>
@@ -581,7 +582,63 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
     return folly::Executor::MID_PRI;
 }
 
+// A worker keeps the same role for its whole lifetime. The cached placement
+// makes this a no-op after a successful move, including across idle periods.
+class RetryPlacement final : public folly::ThreadPoolExecutor::TaskObserver {
+ public:
+    explicit RetryPlacement(LoadWorker role) : role_(role) {
+    }
+
+    void
+    taskDequeued(
+        const folly::ThreadPoolExecutor::DequeuedTaskInfo&) noexcept override {
+        EnsureLoadWorkerPlacement(role_);
+    }
+
+ private:
+    const LoadWorker role_;
+};
+
+// Only HIGH and LOW are leaf read queues. MIDDLE coordinators can wait
+// synchronously on those reads and must stay on their own executor.
+class StorageReadExecutor final : public folly::CPUThreadPoolExecutor {
+ public:
+    using folly::CPUThreadPoolExecutor::CPUThreadPoolExecutor;
+};
+
 }  // namespace
+
+folly::Executor::KeepAlive<>
+BindLoadWorker(ThreadPoolPriority fallback,
+               LoadSchedulingPriority priority,
+               uint64_t sequence_id,
+               size_t* concurrency) {
+    const bool enabled = QueryLoadExecutorsEnabled();
+    if (enabled && priority == LoadSchedulingPriority::Urgent) {
+        if (concurrency) {
+            *concurrency = GetQueryReadWorkerLimit();
+        }
+        return ResolveLoadExecutor(
+            GetQuerySyncExecutor(), priority, sequence_id);
+    }
+    auto& pool = ThreadPools::GetExecutor(fallback);
+    if (concurrency) {
+        *concurrency = pool.numThreads();
+    }
+    return folly::getKeepAliveToken(&pool);
+}
+
+std::unique_ptr<folly::CPUThreadPoolExecutor>
+MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
+                     std::shared_ptr<folly::ThreadFactory> thread_factory) {
+    auto pool = std::make_unique<StorageReadExecutor>(
+        threads,
+        WithLoadCPUCgroupPolicy(std::move(thread_factory),
+                                LoadWorker::Background));
+    pool->addTaskObserver(
+        std::make_unique<RetryPlacement>(LoadWorker::Background));
+    return pool;
+}
 
 std::array<size_t, 3>
 GetLoadSchedulingWeights() {
@@ -600,7 +657,9 @@ SetLoadSequenceQueueEnabled(bool enabled) {
 std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory,
-                         uint8_t default_num_priorities) {
+                         uint8_t default_num_priorities,
+                         LoadWorker role) {
+    thread_factory = WithLoadCPUCgroupPolicy(std::move(thread_factory), role);
     auto& state = GetSchedulingState();
     std::array<size_t, 3> weights;
     bool use_sequence_queue;
@@ -609,12 +668,14 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
         weights = state.weights;
         use_sequence_queue = state.use_sequence_queue;
     }
-    return std::make_unique<PriorityThreadPoolExecutor>(
-        threads,
-        weights,
-        std::move(thread_factory),
-        use_sequence_queue,
-        default_num_priorities);
+    auto pool =
+        std::make_unique<PriorityThreadPoolExecutor>(threads,
+                                                     weights,
+                                                     std::move(thread_factory),
+                                                     use_sequence_queue,
+                                                     default_num_priorities);
+    pool->addTaskObserver(std::make_unique<RetryPlacement>(role));
+    return pool;
 }
 
 void
@@ -667,8 +728,14 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
         }
         executor = bound->BaseExecutor();
     }
-    if (!executor) {
-        executor = GetDefaultAsyncLoadExecutor();
+    executor = SelectAsyncLoadExecutor(
+        std::move(executor), load_priority == LoadSchedulingPriority::Urgent);
+    // Explicit MIDDLE callbacks may synchronously join HIGH/LOW reads.
+    // Only redirect the leaf queues.
+    if (load_priority == LoadSchedulingPriority::Urgent &&
+        QueryLoadExecutorsEnabled() &&
+        dynamic_cast<StorageReadExecutor*>(executor.get())) {
+        executor = GetQuerySyncExecutor();
     }
     auto priority = ExecutorPriority(load_priority);
     // Default/external queues retain the original two-class HIGH mapping.

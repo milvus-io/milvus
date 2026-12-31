@@ -16,6 +16,8 @@
 
 #include "storage/IndexEntryReader.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
+#include "storage/ForegroundReadWindow.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -131,6 +133,18 @@ DrainFuturesAsync(std::vector<folly::SemiFuture<folly::Unit>>& futures,
     }
 }
 
+folly::coro::Task<bool>
+RefillRead(ForegroundReadWindow& window,
+           const folly::CancellationToken& token) {
+    if (!(co_await window.Acquire())) {
+        co_return false;
+    }
+    if (token.isCancellationRequested()) {
+        ThrowIfCancelled(token, "refill foreground reads");
+    }
+    co_return true;
+}
+
 }  // namespace
 
 folly::coro::Task<void>
@@ -158,10 +172,12 @@ IndexEntryReader::ReadOrderedEntryStream(
         co_return;
     }
 
-    auto& pool = ThreadPools::GetExecutor(priority_);
+    size_t concurrency = 0;
+    auto worker = BindLoadWorker(
+        priority_, admission_priority_, sequence_id_, &concurrency);
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
-    const size_t max_active_tasks =
-        std::min(num_slices, std::max<size_t>(1, pool.numThreads()));
+    const auto max_active_tasks =
+        std::min(num_slices, std::max<size_t>(1, concurrency));
 
     size_t next_submit = 0;
     uint32_t running_crc = 0;
@@ -230,7 +246,7 @@ IndexEntryReader::ReadOrderedEntryStream(
                 std::move(admission),
                 !block_for_budget});
             active_tasks.back().future =
-                folly::via(&pool,
+                folly::via(worker.copy(),
                            [result, load_slice, seq, cancellation_token]() {
                                try {
                                    ThrowIfCancelled(cancellation_token,
@@ -350,21 +366,30 @@ IndexEntryReader::SetLoadContext(const OpContext* context,
 }
 
 folly::coro::Task<std::unique_ptr<IndexEntryReader>>
-IndexEntryReader::OpenAsync(std::shared_ptr<milvus::InputStream> input,
-                            int64_t file_size,
-                            int64_t collection_id,
-                            ThreadPoolPriority priority,
-                            folly::CancellationToken cancellation_token) {
+IndexEntryReader::OpenAsync(
+    std::shared_ptr<milvus::InputStream> input,
+    int64_t file_size,
+    int64_t collection_id,
+    std::variant<ThreadPoolPriority, LoadSchedulingPriority> priority,
+    folly::CancellationToken cancellation_token,
+    uint64_t sequence_id) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     cancellation_token =
         folly::cancellation_token_merge(cancellation_token, caller_token);
     auto reader = std::unique_ptr<IndexEntryReader>(new IndexEntryReader());
+    reader->sequence_id_ = sequence_id;
     reader->input_ = std::move(input);
     reader->file_size_ = file_size;
     reader->collection_id_ = collection_id;
-    reader->priority_ = priority;
-    reader->admission_priority_ = LoadAdmissionPriorityForThreadPool(priority);
+    if (auto* runtime = std::get_if<LoadSchedulingPriority>(&priority)) {
+        reader->admission_priority_ = *runtime;
+        reader->priority_ = PriorityForLoad(*runtime);
+    } else {
+        reader->priority_ = std::get<ThreadPoolPriority>(priority);
+        reader->admission_priority_ =
+            LoadAdmissionPriorityForThreadPool(reader->priority_);
+    }
     reader->cancellation_token_ = cancellation_token;
     reader->CheckCancelled("IndexEntryReader::Open");
     if (file_size <
@@ -374,20 +399,26 @@ IndexEntryReader::OpenAsync(std::shared_ptr<milvus::InputStream> input,
                   file_size);
     }
     auto preparation =
-        folly::via(&ThreadPools::GetExecutor(priority), [&] {
-            reader->ValidateMagic();
-            reader->ReadFooterAndDirectory();
-            reader->CheckCancelled("IndexEntryReader::Open");
+        folly::via(
+            BindLoadWorker(reader->priority_,
+                           reader->admission_priority_,
+                           reader->sequence_id_),
+            [&] {
+                reader->ValidateMagic();
+                reader->ReadFooterAndDirectory();
+                reader->CheckCancelled("IndexEntryReader::Open");
 
-            if (reader->encryption_.has_value()) {
-                reader->cipher_plugin_ =
-                    PluginLoader::GetInstance().getCipherPlugin();
-                if (!(reader->cipher_plugin_ != nullptr)) {
-                    ThrowInfo(ErrorCode::ConfigInvalid,
-                              "Cipher plugin required for encrypted V3 index");
+                if (reader->encryption_.has_value()) {
+                    reader->cipher_plugin_ =
+                        PluginLoader::GetInstance().getCipherPlugin();
+                    if (!(reader->cipher_plugin_ != nullptr)) {
+                        ThrowInfo(
+                            ErrorCode::ConfigInvalid,
+                            "Cipher plugin required for encrypted V3 index");
+                    }
                 }
-            }
-        }).semi();
+            })
+            .semi();
     co_await folly::coro::co_withCancellation(folly::CancellationToken{},
                                               std::move(preparation));
     // Parse __meta__ entry
@@ -519,9 +550,9 @@ IndexEntryReader::ReadEntryAsync(const std::string& name) {
 
     Entry result;
     if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
-        result = co_await ReadEncryptedEntry(meta);
+        result = co_await ReadEncryptedEntry(meta, token);
     } else {
-        result = co_await ReadPlainEntry(meta);
+        result = co_await ReadPlainEntry(meta, token);
     }
 
     ThrowIfCancelled(token, "IndexEntryReader::ReadEntry");
@@ -533,21 +564,29 @@ IndexEntryReader::ReadEntryAsync(const std::string& name) {
 }
 
 folly::coro::Task<Entry>
-IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
-    CheckCancelled("IndexEntryReader::ReadPlainEntry");
+IndexEntryReader::ReadPlainEntry(const EntryMeta& meta,
+                                 folly::CancellationToken cancellation_token) {
+    ThrowIfCancelled(cancellation_token, "IndexEntryReader::ReadPlainEntry");
     const auto& pm = std::get<PlainEntrySource>(meta.source);
     Entry result;
     result.data.resize(meta.plaintext_size);
 
     if (meta.plaintext_size <= kEntryDownloadRangeSize) {
         auto read =
-            folly::via(&ThreadPools::GetExecutor(priority_), [&] {
-                return input_->ReadAt(
-                    result.data.data(), pm.remote_offset, meta.plaintext_size);
-            }).semi();
+            folly::via(
+                BindLoadWorker(priority_, admission_priority_, sequence_id_),
+                [&] {
+                    ThrowIfCancelled(cancellation_token,
+                                     "IndexEntryReader::ReadPlainEntry");
+                    return input_->ReadAt(result.data.data(),
+                                          pm.remote_offset,
+                                          meta.plaintext_size);
+                })
+                .semi();
         const auto n = co_await folly::coro::co_withCancellation(
             folly::CancellationToken{}, std::move(read));
-        CheckCancelled("IndexEntryReader::ReadPlainEntry");
+        ThrowIfCancelled(cancellation_token,
+                         "IndexEntryReader::ReadPlainEntry");
         if (!(n == meta.plaintext_size)) {
             ThrowInfo(ErrorCode::FileReadFailed, "Failed to read entry data");
         }
@@ -556,8 +595,8 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
         co_return result;
     }
 
-    auto& pool = ThreadPools::GetExecutor(priority_);
-    auto cancellation_token = cancellation_token_;
+    ForegroundReadWindow window(admission_priority_);
+    auto worker = BindLoadWorker(priority_, admission_priority_, sequence_id_);
     uint8_t* dest = result.data.data();
 
     std::vector<folly::SemiFuture<folly::Unit>> futures;
@@ -571,10 +610,22 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
             size_t len = std::min(remaining, kEntryDownloadRangeSize);
             size_t this_offset = offset;
 
+            if (window.Enabled()) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
+                    break;
+                }
+            }
             futures.push_back(
                 folly::via(
-                    &pool,
-                    [this, dest, this_offset, len, &pm, cancellation_token]() {
+                    worker.copy(),
+                    [permit = window.TakePermit(),
+                     this,
+                     dest,
+                     this_offset,
+                     len,
+                     &pm,
+                     cancellation_token]() mutable {
+                        auto release = std::move(permit).Start();
                         ThrowIfCancelled(cancellation_token,
                                          "IndexEntryReader::ReadPlainEntry");
                         size_t n =
@@ -600,7 +651,7 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
     if (first_error) {
         std::rethrow_exception(first_error);
     }
-    CheckCancelled("IndexEntryReader::ReadPlainEntry");
+    ThrowIfCancelled(cancellation_token, "IndexEntryReader::ReadPlainEntry");
 
     // CRC verification: sequential pass over the assembled buffer
     VerifyCrc32c(
@@ -610,14 +661,16 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
 }
 
 folly::coro::Task<Entry>
-IndexEntryReader::ReadEncryptedEntry(const EntryMeta& meta) {
-    CheckCancelled("IndexEntryReader::ReadEncryptedEntry");
+IndexEntryReader::ReadEncryptedEntry(
+    const EntryMeta& meta, folly::CancellationToken cancellation_token) {
+    ThrowIfCancelled(cancellation_token,
+                     "IndexEntryReader::ReadEncryptedEntry");
     const auto& em = std::get<EncryptedEntrySource>(meta.source);
     Entry result;
     result.data.resize(meta.plaintext_size);
 
-    auto& pool = ThreadPools::GetExecutor(priority_);
-    auto cancellation_token = cancellation_token_;
+    ForegroundReadWindow window(admission_priority_);
+    auto worker = BindLoadWorker(priority_, admission_priority_, sequence_id_);
     uint8_t* dest = result.data.data();
 
     std::vector<folly::SemiFuture<folly::Unit>> futures;
@@ -629,15 +682,22 @@ IndexEntryReader::ReadEncryptedEntry(const EntryMeta& meta) {
             const auto this_output_offset = slice.plaintext_offset;
             const auto plain_len = slice.plaintext_bytes;
 
+            if (window.Enabled()) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
+                    break;
+                }
+            }
             futures.push_back(
                 folly::via(
-                    &pool,
-                    [this,
+                    worker.copy(),
+                    [permit = window.TakePermit(),
+                     this,
                      slice,
                      dest,
                      this_output_offset,
                      plain_len,
-                     cancellation_token]() {
+                     cancellation_token]() mutable {
+                        auto release = std::move(permit).Start();
                         ThrowIfCancelled(
                             cancellation_token,
                             "IndexEntryReader::ReadEncryptedEntry");
@@ -679,7 +739,8 @@ IndexEntryReader::ReadEncryptedEntry(const EntryMeta& meta) {
     if (first_error) {
         std::rethrow_exception(first_error);
     }
-    CheckCancelled("IndexEntryReader::ReadEncryptedEntry");
+    ThrowIfCancelled(cancellation_token,
+                     "IndexEntryReader::ReadEncryptedEntry");
 
     // CRC verification over full plaintext buffer
     VerifyCrc32c(
@@ -730,13 +791,14 @@ IndexEntryReader::PrepareEntryDownload(const std::string& name,
     return state;
 }
 
-void
+folly::coro::Task<void>
 IndexEntryReader::SubmitEntryDownloadTasks(
+    ForegroundReadWindow& window,
+    folly::CancellationToken cancellation_token,
+    const folly::Executor::KeepAlive<>& worker,
     const EntryMeta& meta,
     EntryDownloadState& state,
     std::vector<folly::SemiFuture<folly::Unit>>& futures) {
-    auto& pool = ThreadPools::GetExecutor(priority_);
-    auto cancellation_token = cancellation_token_;
     futures.reserve(futures.size() + DownloadTaskCount(meta));
 
     if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
@@ -747,17 +809,24 @@ IndexEntryReader::SubmitEntryDownloadTasks(
             const auto this_output_offset = slice.plaintext_offset;
             const auto plain_len = slice.plaintext_bytes;
 
+            if (window.Enabled()) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
+                    co_return;
+                }
+            }
             futures.push_back(
                 folly::via(
-                    &pool,
-                    [this,
+                    worker.copy(),
+                    [permit = window.TakePermit(),
+                     this,
                      slice,
                      fd = state.fd,
                      this_output_offset,
                      plain_len,
                      i,
                      &state,
-                     cancellation_token]() {
+                     cancellation_token]() mutable {
+                        auto release = std::move(permit).Start();
                         ThrowIfCancelled(
                             cancellation_token,
                             "IndexEntryReader::ReadEntriesToFiles");
@@ -816,16 +885,23 @@ IndexEntryReader::SubmitEntryDownloadTasks(
             size_t this_src_offset = src_offset;
             size_t this_range_idx = range_idx;
 
+            if (window.Enabled()) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
+                    co_return;
+                }
+            }
             futures.push_back(
-                folly::via(&pool,
-                           [this,
+                folly::via(worker.copy(),
+                           [permit = window.TakePermit(),
+                            this,
                             this_src_offset,
                             len,
                             fd = state.fd,
                             this_file_offset,
                             this_range_idx,
                             &state,
-                            cancellation_token]() {
+                            cancellation_token]() mutable {
+                               auto release = std::move(permit).Start();
                                ThrowIfCancelled(
                                    cancellation_token,
                                    "IndexEntryReader::ReadEntriesToFiles");
@@ -951,11 +1027,12 @@ struct IndexEntryReader::EntryStreamFailure {
 
 folly::coro::Task<void>
 IndexEntryReader::SubmitEntryStreamDownloadTasks(
+    ForegroundReadWindow& window,
+    const folly::Executor::KeepAlive<>& worker,
     const EntryMeta& meta,
     EntryStreamDownloadState& state,
     std::vector<folly::SemiFuture<folly::Unit>>& futures,
     EntryStreamFailure& failure) {
-    auto& pool = ThreadPools::GetExecutor(priority_);
     auto input = input_;
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
@@ -974,6 +1051,11 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
             auto slice = em.slices[i];
             const auto output_offset = slice.plaintext_offset;
             const auto plain_len = slice.plaintext_bytes;
+            if (window.Enabled()) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
+                    co_return;
+                }
+            }
             auto budget_guard = co_await AcquireEntrySlice(
                 SaturatingAdd(
                     EncryptedStreamBudgetBytes(slice.remote_bytes, plain_len),
@@ -987,8 +1069,9 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                 "IndexEntryReader::SubmitEntryStreamDownloadTasks");
             futures.push_back(
                 folly::via(
-                    &pool,
-                    [input,
+                    worker.copy(),
+                    [permit = window.TakePermit(),
+                     input,
                      cipher_plugin,
                      ez_id,
                      collection_id,
@@ -1001,6 +1084,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                      &failure,
                      cancellation_token,
                      budget_guard = std::move(budget_guard)]() mutable {
+                        auto release = std::move(permit).Start();
                         // Release the reservation before publishing task completion.
                         auto reservation = std::move(budget_guard);
                         try {
@@ -1062,6 +1146,11 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
             size_t len = PlainStreamSliceBytes(
                 meta.plaintext_size, slice_size, num_slices, seq);
             size_t src_offset = pm.remote_offset + output_offset;
+            if (window.Enabled()) {
+                if (!(co_await RefillRead(window, cancellation_token))) {
+                    co_return;
+                }
+            }
             auto budget_guard = co_await AcquireEntrySlice(
                 SaturatingAdd(
                     SaturatingMultiply(len, kFileStreamBufferMultiplier),
@@ -1075,8 +1164,9 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                 "IndexEntryReader::SubmitEntryStreamDownloadTasks");
             futures.push_back(
                 folly::via(
-                    &pool,
-                    [input,
+                    worker.copy(),
+                    [permit = window.TakePermit(),
+                     input,
                      output_offset,
                      src_offset,
                      len,
@@ -1085,6 +1175,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                      &failure,
                      cancellation_token,
                      budget_guard = std::move(budget_guard)]() mutable {
+                        auto release = std::move(permit).Start();
                         auto reservation = std::move(budget_guard);
                         try {
                             ThrowIfCancelled(
@@ -1162,10 +1253,14 @@ IndexEntryReader::ReadEntryStreamAtAsync(
     state.range_crcs.resize(StreamDownloadTaskCount(meta));
     state.write = std::move(write);
     EntryStreamFailure failure;
+    ForegroundReadWindow window(admission_priority_);
     std::vector<folly::SemiFuture<folly::Unit>> futures;
     std::exception_ptr first_error;
     try {
-        co_await SubmitEntryStreamDownloadTasks(meta, state, futures, failure);
+        auto worker =
+            BindLoadWorker(priority_, admission_priority_, sequence_id_);
+        co_await SubmitEntryStreamDownloadTasks(
+            window, worker, meta, state, futures, failure);
     } catch (...) {
         first_error = std::current_exception();
         failure.RecordAndCancel(first_error);
@@ -1205,6 +1300,7 @@ IndexEntryReader::ReadEntriesToFilesAsync(
     ThrowIfCancelled(token, "IndexEntryReader::ReadEntriesToFiles");
     std::vector<EntryDownloadState> states;
     states.reserve(name_path_pairs.size());
+    ForegroundReadWindow window(admission_priority_);
     std::vector<folly::SemiFuture<folly::Unit>> futures;
     std::exception_ptr error;
     try {
@@ -1215,9 +1311,17 @@ IndexEntryReader::ReadEntriesToFilesAsync(
             count += DownloadTaskCount(meta);
         }
         futures.reserve(count);
-        for (size_t i = 0; i < name_path_pairs.size(); ++i) {
-            SubmitEntryDownloadTasks(
-                directory_.At(name_path_pairs[i].first), states[i], futures);
+        auto worker =
+            BindLoadWorker(priority_, admission_priority_, sequence_id_);
+        for (size_t i = 0; i < name_path_pairs.size() && !window.Failed();
+             ++i) {
+            co_await SubmitEntryDownloadTasks(
+                window,
+                token,
+                worker,
+                directory_.At(name_path_pairs[i].first),
+                states[i],
+                futures);
         }
     } catch (...) {
         error = std::current_exception();
@@ -1293,6 +1397,7 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
     std::vector<EntryStreamDownloadState> states;
     states.reserve(name_path_pairs.size());
     EntryStreamFailure failure;
+    ForegroundReadWindow window(admission_priority_);
     std::vector<folly::SemiFuture<folly::Unit>> futures;
     std::exception_ptr error;
     try {
@@ -1304,8 +1409,13 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
             count += StreamDownloadTaskCount(meta);
         }
         futures.reserve(count);
-        for (size_t i = 0; i < name_path_pairs.size(); ++i) {
+        auto worker =
+            BindLoadWorker(priority_, admission_priority_, sequence_id_);
+        for (size_t i = 0; i < name_path_pairs.size() && !window.Failed();
+             ++i) {
             co_await SubmitEntryStreamDownloadTasks(
+                window,
+                worker,
                 directory_.At(name_path_pairs[i].first),
                 states[i],
                 futures,

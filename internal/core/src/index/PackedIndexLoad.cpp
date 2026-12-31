@@ -37,8 +37,9 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
                          const storage::FileManagerContext& context,
                          storage::ArtifactStorageNamespace storage_namespace,
                          bool use_async_load,
-                         proto::common::LoadPriority priority,
-                         folly::CancellationToken token) {
+                         LoadSchedulingPriority runtime_priority,
+                         folly::CancellationToken token,
+                         uint64_t sequence_id) {
     storage::ThrowIfCancelled(token, "inspect packed index metadata");
     AssertInfo(files.size() == 1 && context.Valid(),
                "Async scalar load requires one V3 file and a valid context");
@@ -48,25 +49,29 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
     folly::Try<std::shared_ptr<InputStream>> opened;
     int64_t sync_size = 0;
     if (use_async_load) {
-        auto metadata_lease =
-            co_await storage::AcquireMetadataLoadSlotAsync(priority, token);
+        auto metadata_lease = co_await storage::AcquireMetadataLoadSlotAsync(
+            runtime_priority, token);
         storage::ThrowIfCancelled(token, "open packed index metadata");
         opened =
             co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
                 folly::CancellationToken{},
                 manager.OpenInputStreamAsync(files.front(), is_index_file)));
     } else {
-        auto open = folly::via(&milvus::ThreadPools::GetExecutor(
-                                   milvus::PriorityForLoad(priority)),
-                               [&] {
-                                   auto input = manager.OpenInputStream(
-                                       files.front(), is_index_file);
-                                   AssertInfo(input != nullptr,
-                                              "Failed to open packed index");
-                                   sync_size = input->Size();
-                                   return input;
-                               })
-                        .semi();
+        auto open =
+            folly::via(
+                storage::BindLoadWorker(
+                    milvus::PriorityForLoad(runtime_priority),
+                    runtime_priority,
+                    sequence_id),
+                [&] {
+                    storage::ThrowIfCancelled(token, "open packed index");
+                    auto input =
+                        manager.OpenInputStream(files.front(), is_index_file);
+                    AssertInfo(input != nullptr, "Failed to open packed index");
+                    sync_size = input->Size();
+                    return input;
+                })
+                .semi();
         opened =
             co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
                 folly::CancellationToken{}, std::move(open)));
@@ -79,11 +84,13 @@ InspectPackedScalarIndex(const std::vector<std::string>& files,
             input,
             sync_size,
             context.fieldDataMeta.collection_id,
-            milvus::PriorityForLoad(priority),
-            token);
+            runtime_priority,
+            token,
+            sequence_id);
         co_return PackedIndexSource{
             std::shared_ptr<storage::IndexEntryReader>(std::move(reader))};
     }
+    const auto priority = ToIOLoadPriority(runtime_priority);
     auto reader = co_await storage::AsyncIndexEntryReader::Open(
         std::move(input), context.fieldDataMeta.collection_id, priority, token);
     co_return PackedIndexSource{
@@ -99,14 +106,14 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
                        milvus::OpContext* op_ctx) {
     const bool use_async = context.use_async_load.value_or(
         milvus::storage::LoadAsyncReadEnabled());
-    const auto priority = milvus::ResolveLoadPriority(op_ctx);
     auto task = InspectPackedScalarIndex(
         files,
         context,
         storage_namespace,
         use_async,
-        priority,
-        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
+        cachinglayer::LoadAdmissionController::ResolvePriority(op_ctx),
+        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
+        op_ctx ? op_ctx->sequence_id : 0);
     return use_async
                ? folly::coro::blockingWait(folly::coro::co_withExecutor(
                      storage::ResolveLoadExecutor({}, op_ctx), std::move(task)))

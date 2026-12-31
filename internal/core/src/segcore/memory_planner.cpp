@@ -51,6 +51,7 @@
 #include "storage/KeyRetriever.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadScheduling.h"
+#include "storage/ForegroundReadWindow.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
 #include "cachinglayer/LoadAdmissionController.h"
@@ -373,9 +374,14 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
         AssertInfo(prepared_files.empty() ||
                        prepared_files.size() == remote_files.size(),
                    "[StorageV2] Prepared files must match remote files");
-        auto& pool =
-            ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
 
+        const auto effective =
+            cachinglayer::LoadAdmissionController::ResolvePriority(
+                op_ctx, ToLoadSchedulingPriority(priority));
+        auto worker =
+            storage::BindLoadWorker(milvus::PriorityForLoad(effective),
+                                    effective,
+                                    op_ctx ? op_ctx->sequence_id : 0);
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
             CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];
@@ -415,7 +421,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 futures.emplace_back(
                     folly::via(
-                        &pool,
+                        worker.copy(),
                         [block,
                          prepared,
                          file,
@@ -650,8 +656,11 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             op_ctx, ToLoadSchedulingPriority(priority));
     const auto sequence_id = op_ctx ? op_ctx->sequence_id : 0;
     // Only the worker pool is limited to two classes.
-    auto& pool =
-        ThreadPools::GetExecutor(milvus::PriorityForLoad(budget_priority));
+
+    auto worker = storage::BindLoadWorker(
+        milvus::PriorityForLoad(budget_priority), budget_priority, sequence_id);
+    storage::ForegroundReadWindow window(budget_priority);
+    const auto admission_token = window.AdmissionToken(token);
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());
@@ -659,21 +668,33 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     std::exception_ptr submission_error;
     try {
         for (auto& batch : batches) {
+            if (window.Enabled() && !(co_await window.Acquire())) {
+                break;
+            }
             milvus::monitor::QueryStageTimer budget_timer(
                 milvus::monitor::QueryStage::LoadBatchBudgetWait);
             auto lease = co_await budget.AcquireAsync(
                 {batch.batch_loading_overhead_bytes, 1},
                 budget_priority,
-                token,
+                admission_token,
                 sequence_id);
             budget_timer.End();
+            if (window.Failed()) {
+                break;
+            }
+            if (token.isCancellationRequested()) {
+                OpContext admission_context(token);
+                CheckCancellation(
+                    &admission_context, -1, "LoadCellBatchesAsync");
+            }
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);
             const auto submitted = milvus::monitor::QueryStageClock::now();
             futures.emplace_back(
                 folly::via(
-                    &pool,
-                    [batch = std::move(batch),
+                    worker.copy(),
+                    [permit = window.TakePermit(),
+                     batch = std::move(batch),
                      submitted,
                      &reader_factory,
                      &finalize_cell,
@@ -685,6 +706,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                         // Release before promise completion, after ReadCellBatch's
                         // Arrow buffers and any failed partial results are destroyed.
                         auto admitted = std::move(lease);
+                        // Publish failure before returning admission capacity.
+                        auto release = std::move(permit).Start();
                         milvus::monitor::ObserveQueryStage(
                             milvus::monitor::QueryStage::LoadBatchQueue,
                             started - submitted);

@@ -283,6 +283,7 @@ CachedSearchIterator::CachedSearchIterator(
                   "Column is nullptr, cannot initialize iterator");
     }
 
+    column->Prepare(op_context);
     num_chunks_ = column->num_chunks();
     nq_ = query_ds.num_queries;
     Init(search_info);

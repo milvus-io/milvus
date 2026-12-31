@@ -46,6 +46,9 @@
 #include "storage/FileManager.h"
 #include "storage/LegacyIndexFileIO.h"
 #include "storage/ThreadPools.h"
+#include "storage/LoadScheduling.h"
+#include "storage/ForegroundReadWindow.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
 
@@ -138,15 +141,17 @@ MemFileManagerImpl::LoadIndexToMemory(
     const std::vector<std::string>& files,
     milvus::proto::common::LoadPriority priority,
     folly::CancellationToken token) {
-    return folly::coro::blockingWait(
-        LoadIndexToMemoryAsync(files, priority, token));
+    return folly::coro::blockingWait(LoadIndexToMemoryAsync(
+        files, ToLoadSchedulingPriority(priority), token));
 }
 
 folly::coro::Task<std::map<std::string, std::unique_ptr<DataCodec>>>
 MemFileManagerImpl::LoadIndexToMemoryAsync(
     const std::vector<std::string>& files,
-    milvus::proto::common::LoadPriority priority,
-    folly::CancellationToken token) {
+    LoadSchedulingPriority scheduling_priority,
+    folly::CancellationToken token,
+    uint64_t sequence_id) {
+    const auto priority = ToIOLoadPriority(scheduling_priority);
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     token = folly::cancellation_token_merge(token, caller_token);
@@ -155,7 +160,16 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
         std::max<size_t>(1,
                          DEFAULT_FIELD_MAX_MEMORY_LIMIT /
                              std::max<int64_t>(1, FILE_SLICE_SIZE.load()));
-    auto& pool = ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
+    ForegroundReadWindow window(scheduling_priority);
+    auto read_foreground = [&](size_t index,
+                               ForegroundReadWindow::Permit permit)
+        -> folly::coro::Task<std::unique_ptr<DataCodec>> {
+        auto release = std::move(permit).Start();
+        co_return co_await ReadLegacyIndexFileAsync(
+            *rcm_, files[index], priority, token);
+    };
+    auto worker = BindLoadWorker(
+        PriorityForLoad(scheduling_priority), scheduling_priority, sequence_id);
     for (size_t begin = 0; begin < files.size();) {
         const auto count = std::min(parallel_degree, files.size() - begin);
         std::vector<folly::SemiFuture<std::unique_ptr<DataCodec>>> futures;
@@ -163,11 +177,19 @@ MemFileManagerImpl::LoadIndexToMemoryAsync(
         std::exception_ptr error;
         try {
             for (size_t i = 0; i < count; ++i) {
+                if (window.Enabled() && !(co_await window.Acquire())) {
+                    break;
+                }
+                if (token.isCancellationRequested()) {
+                    ThrowIfCancelled(token, "legacy index download");
+                }
+                auto read =
+                    window.Enabled()
+                        ? read_foreground(begin + i, window.TakePermit())
+                        : ReadLegacyIndexFileAsync(
+                              *rcm_, files[begin + i], priority, token);
                 futures.push_back(
-                    folly::coro::co_withExecutor(
-                        &pool,
-                        ReadLegacyIndexFileAsync(
-                            *rcm_, files[begin + i], priority, token))
+                    folly::coro::co_withExecutor(worker.copy(), std::move(read))
                         .start());
             }
         } catch (...) {

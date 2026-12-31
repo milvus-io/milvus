@@ -14,16 +14,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 #include "index/test_utils/TestArtifactIO.h"
 #include "index/vector/VectorLoadExecution.h"
 #include "futures/Executor.h"
+#include "folly/system/ThreadName.h"
 #include "storage/PrefetchThreadPool.h"
 #include "storage/ThreadPools.h"
 
 #include <gtest/gtest.h>
 #include <array>
+#include <cstdlib>
+#include "storage/MemFileManagerImpl.h"
+#include "segcore/json_stats/BsonInvertedIndexTranslator.h"
+#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include <atomic>
 #include <thread>
 #include "storage/LocalChunkManager.h"
@@ -417,6 +422,178 @@ class CountingLegacyChunkManager final : public storage::LocalChunkManager {
     std::function<void(const std::string&)> after_read;
 };
 
+TEST_F(LegacyIndexLoadTest, ForegroundLegacyRefillsBeforeFirstSliceCompletes) {
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
+    }
+    milvus::InitCpuNum(2);
+    milvus::SetHighPriorityThreadCoreCoefficient(1.0f);
+    storage::InitializeQueryLoadExecutors();
+    const auto readers = storage::GetQueryReadWorkerLimit();
+    ASSERT_EQ(readers, 2);
+    auto manager = std::make_shared<CountingLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    storage::V1DiskSink sink(context_);
+    const std::vector<uint8_t> payload(64, 17);
+    for (size_t i = 0; i <= readers; ++i) {
+        sink.WriteEntry(
+            "part" + std::to_string(i), payload.data(), payload.size());
+    }
+    auto stats = sink.Finish();
+    for (const auto& file : stats.Files()) paths_.push_back(file.file_name);
+    ASSERT_EQ(paths_.size(), readers + 1);
+    std::promise<void> first, last, release;
+    auto released = release.get_future().share();
+    manager->after_read = [&](const std::string& path) {
+        if (path == paths_.front()) {
+            first.set_value();
+            released.wait();
+        } else if (path == paths_.back()) {
+            last.set_value();
+        }
+    };
+    storage::MemFileManagerImpl memory(context_);
+    auto load = std::async(std::launch::async, [&] {
+        return folly::coro::blockingWait(
+                   memory.LoadIndexToMemoryAsync(
+                       paths_, LoadSchedulingPriority::Urgent))
+            .size();
+    });
+    auto cleanup = folly::makeGuard([&] {
+        if (load.valid())
+            load.wait();
+        manager->after_read = {};
+    });
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(first.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(last.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    unblock.dismiss();
+    release.set_value();
+    EXPECT_EQ(load.get(), paths_.size());
+    sink.ReleaseLocalStaging();
+}
+
+TEST_F(LegacyIndexLoadTest, UrgentSyncBsonDrainsOnlyOneForegroundBatchOnError) {
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
+    }
+    milvus::InitCpuNum(2);
+    storage::InitializeQueryLoadExecutors();
+    const auto readers = storage::GetQueryReadWorkerLimit();
+    ASSERT_GT(readers, 0);
+    class FailingManager final : public storage::LocalChunkManager {
+     public:
+        using LocalChunkManager::LocalChunkManager;
+        uint64_t
+        Size(const std::string&) override {
+            ++calls;
+            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+                "SEGC_QSLOAD_"));
+            throw std::bad_alloc();
+        }
+        std::atomic<size_t> calls{0};
+    };
+    auto manager = std::make_shared<FailingManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    context_.use_async_load = false;
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < readers * 3; ++i) {
+        paths.push_back("postings_" + std::to_string(i));
+    }
+    // Each slice fails at its first size lookup. No second batch may start.
+    segcore::BsonInvertedIndexTranslator translator(
+        {false, 3, 100, 4096, paths, 0, "disable", ""}, context_);
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    EXPECT_THROW(translator.get_cells(&query, {0}), std::bad_alloc);
+    EXPECT_GT(manager->calls.load(), 0);
+    EXPECT_LE(manager->calls.load(), readers);
+}
+
+TEST_F(LegacyIndexLoadTest, ColdSyncVectorReadUsesForegroundWorker) {
+    const auto* policy = std::getenv("MILVUS_TEST_LOAD_CPU_CGROUP_POLICY");
+    if (!policy && !std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP() << "Run in an isolated process with query pools or a "
+                        "delegated cgroup";
+    }
+    milvus::InitCpuNum(2);
+    if (policy) {
+        ASSERT_TRUE(storage::EnableLoadCPUCgroupPolicy(policy));
+    } else {
+        storage::InitializeQueryLoadExecutors();
+    }
+    auto membership = [] {
+        std::ifstream groups("/proc/thread-self/cgroup");
+        std::string line;
+        while (std::getline(groups, line)) {
+            if (line.starts_with("0::/"))
+                return line;
+        }
+        return std::string{};
+    };
+    const auto parent = membership();
+    if (policy) {
+        ASSERT_FALSE(parent.empty());
+    }
+    auto adapted = AdaptIndexType({
+        .index_type = "FLAT",
+        .field_type = DataType::VECTOR_FLOAT,
+        .element_type = DataType::NONE,
+        .index_engine_version =
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+        .params = {{METRIC_TYPE, "L2"}, {DIM_KEY, 4}},
+    });
+    adapted.params[INDEX_NUM_ROWS_KEY] = 1;
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    const std::vector<float> values{1, 2, 3, 4};
+    VectorBuildInput<float> input{.physical_values = values,
+                                  .logical_rows = 1,
+                                  .physical_rows = 1,
+                                  .dim = 4};
+    Persist(*std::move(*builder).Build(std::move(input)));
+    context_.use_async_load = false;
+    context_.fs = local_fs_;
+    auto manager = std::make_shared<CountingLegacyChunkManager>(
+        context_.chunkManagerPtr->GetRootPath());
+    context_.chunkManagerPtr = manager;
+    auto cache = TestIndexCacheConfig();
+    cache.meta.cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    auto index =
+        LoaderRegistry::Instance()
+            .Lookup(adapted.family)
+            .Load({IndexFiles{context_,
+                              paths_,
+                              LegacyIndexStorageConfig{
+                                  storage::V1SourceLayout::MemoryEntries}},
+                   Options(adapted.params, false),
+                   cache});
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    manager->whole_reads = 0;
+    manager->after_read = [parent, membership](const auto&) {
+        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+            "SEGC_QSLOAD_"));
+        EXPECT_EQ(membership(), parent);
+    };
+    auto reader = index->CreateReader(&query);
+    auto* vectors = dynamic_cast<const IVectorReader*>(reader.get());
+    ASSERT_NE(vectors, nullptr);
+    int64_t id = 0;
+    const auto actual = vectors->GetVector(GenIdsDataset(1, &id));
+    ASSERT_EQ(actual.size(), 4 * sizeof(float));
+    EXPECT_EQ(std::memcmp(actual.data(), values.data(), actual.size()), 0);
+    EXPECT_GT(manager->whole_reads.load(), 0);
+}
+
 TEST_F(LegacyIndexLoadTest, SyncTransportAwaitYieldsAndDrainsCancellation) {
     FILE_SLICE_SIZE.store(1024 * 1024);
     context_.use_async_load = false;
@@ -606,7 +783,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
             };
             const auto published = outputs();
             folly::CancellationSource cancel;
-            source.SetLoadContext(proto::common::LoadPriority::HIGH,
+            source.SetLoadContext(LoadSchedulingPriority::High,
                                   cancel.getToken());
             manager->after_read = [&](const auto&) {
                 cancel.requestCancellation();
@@ -614,7 +791,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
             ExpectError(FollyCancel, materialize);
             manager->after_read = {};
             EXPECT_EQ(outputs(), published);
-            source.SetLoadContext(proto::common::LoadPriority::HIGH, {});
+            source.SetLoadContext(LoadSchedulingPriority::High, {});
 
             const auto slice =
                 *std::find_if(paths.begin(), paths.end(), [](const auto& path) {
@@ -652,7 +829,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     for (const auto& file : stats.Files()) paths.push_back(file.file_name);
     sink.ReleaseLocalStaging();
     storage::V1RemoteSource source(context_, paths, {});
-    source.SetLoadContext(proto::common::LoadPriority::LOW, {});
+    source.SetLoadContext(LoadSchedulingPriority::Low, {});
     const auto old_mode = storage::FileWriter::GetMode();
     auto restore = folly::makeGuard([&] {
         storage::FileWriter::Configure(old_mode,
@@ -796,7 +973,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionOverlapsAndDrainsOnFailure) {
         second->SetAutoComplete(false);
         folly::CancellationSource cancel;
         if (mode == 0)
-            source->SetLoadContext(proto::common::LoadPriority::HIGH,
+            source->SetLoadContext(LoadSchedulingPriority::High,
                                    cancel.getToken());
         auto load = std::async(std::launch::async, [&] {
             const auto names = source->EntryNames();
@@ -832,7 +1009,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionOverlapsAndDrainsOnFailure) {
         ExpectError(mode == 2 ? StorageError : FollyCancel,
                     [&] { load.get(); });
         drain.dismiss();
-        source->SetLoadContext(proto::common::LoadPriority::HIGH, {});
+        source->SetLoadContext(LoadSchedulingPriority::High, {});
         EXPECT_GT(
             Run(source->InspectLoadBytesAsync(source->EntryNames())).payload,
             0);
@@ -851,7 +1028,7 @@ TEST_F(LegacyIndexLoadTest, SyncEnvelopeBypassesPayloadAdmission) {
     ASSERT_EQ(stats.Files().size(), 1);
     storage::V1RemoteSource source(context_, {stats.Files()[0].file_name}, {});
     folly::CancellationSource cancel;
-    source.SetLoadContext(proto::common::LoadPriority::LOW, cancel.getToken());
+    source.SetLoadContext(LoadSchedulingPriority::Low, cancel.getToken());
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     auto lease =
         Run([&]() -> folly::coro::Task<cachinglayer::LoadAdmissionLease> {
@@ -890,8 +1067,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeOpenWaitsForSharedSlots) {
                 {1, 4}, LoadSchedulingPriority::High);
         }());
     folly::CancellationSource cancel;
-    source->SetLoadContext(proto::common::LoadPriority::HIGH,
-                           cancel.getToken());
+    source->SetLoadContext(LoadSchedulingPriority::High, cancel.getToken());
     auto load = std::async(std::launch::async, [&] {
         return Run(source->InspectLoadBytesAsync(source->EntryNames()));
     });
@@ -1104,7 +1280,7 @@ TEST_F(LegacyIndexLoadTest, CreateKeepsMetadataForIndependentRequestReaders) {
         auto loader = Run(loader_entry.create(
             OpenedIndexSource{LegacyIndexSource{source, true}},
             std::move(create_options)));
-        source->SetLoadContext(proto::common::LoadPriority::HIGH, {});
+        source->SetLoadContext(LoadSchedulingPriority::High, {});
         ASSERT_NE(loader, nullptr);
         EXPECT_TRUE(std::filesystem::is_empty(staging_));
         std::map<std::string, size_t> metadata_reads;
@@ -1194,7 +1370,7 @@ TEST_F(LegacyIndexLoadTest, CancelledConstructionCanRecreateLoader) {
             storage::V1SourceLayout::MemoryEntries)));
     auto loader = Run(loader_entry.create(
         OpenedIndexSource{LegacyIndexSource{source, true}}, options));
-    source->SetLoadContext(proto::common::LoadPriority::HIGH, {});
+    source->SetLoadContext(LoadSchedulingPriority::High, {});
     folly::CancellationSource cancelled;
     cancelled.requestCancellation();
     OpContext rejected(cancelled.getToken());
@@ -1777,6 +1953,65 @@ TEST(VectorLoadExecutionTest, WarmupAndLazyPinReuseWaitingCaller) {
     folly::via(futures::getSearchCPUExecutor(), [&] { check(false); }).get();
     folly::via(middle, [&] { check(false); }).get();
     folly::via(GetPrefetchThreadPool().get(), [&] { check(false); }).get();
+}
+
+TEST(VectorLoadExecutionTest, UrgentReloadBypassesBusyMiddle) {
+    if (!std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        GTEST_SKIP()
+            << "Run in an isolated process with MILVUS_TEST_QUERY_LOAD_POOLS=1";
+    }
+    milvus::InitCpuNum(2);
+    storage::InitializeQueryLoadExecutors();
+    auto cache = TestIndexCacheConfig();
+    cache.meta.cache_warmup_policy =
+        CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+    std::thread::id caller, worker;
+    auto load = [&](storage::FileSource&,
+                    const storage::LoadOptions&,
+                    bool,
+                    folly::Executor* executor)
+        -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
+        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+            "SEGC_QALOAD_"));
+        co_await RunVectorEngineTask(executor, [&] {
+            worker = std::this_thread::get_id();
+            throw std::runtime_error("stop after recording worker");
+        });
+        co_return nullptr;
+    };
+    TestArtifactData data;
+    auto slot =
+        CreateVectorSlot({std::make_shared<TestArtifactSource>(data), true},
+                         {},
+                         cache,
+                         nullptr,
+                         load);
+    auto& middle = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    const auto previous = middle.numThreads();
+    middle.setNumThreads(1);
+    auto restore = folly::makeGuard([&] { middle.setNumThreads(previous); });
+    std::promise<void> started, release;
+    auto released = release.get_future().share();
+    auto blocked = folly::via(&middle, [&] {
+        started.set_value();
+        released.wait();
+    });
+    OpContext query;
+    query.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    std::future<void> pin;
+    auto cleanup = folly::makeGuard([&] {
+        release.set_value();
+        blocked.wait();
+    });
+    ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    pin = std::async(std::launch::async, [&] {
+        caller = std::this_thread::get_id();
+        cachinglayer::SemiInlineGet(slot->PinCells(&query, {0}));
+    });
+    ASSERT_EQ(pin.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_THROW(pin.get(), std::runtime_error);
+    EXPECT_EQ(worker, caller);
 }
 
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {

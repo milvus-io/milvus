@@ -156,11 +156,13 @@ VectorIndex::VectorIndex(
     DataType physical_type,
     IndexType index_type,
     MetricType metric,
-    std::optional<uint32_t> disk_ann_beamwidth)
+    std::optional<uint32_t> disk_ann_beamwidth,
+    std::function<void(OpContext*)> prepare_source)
     : engine_(CachedEngine{std::move(slot),
                            physical_type,
                            std::move(index_type),
-                           std::move(metric)}),
+                           std::move(metric),
+                           std::move(prepare_source)}),
       backend_(disk_ann_beamwidth ? Backend::Disk : Backend::Memory),
       disk_ann_beamwidth_(disk_ann_beamwidth.value_or(8)) {
     const auto& cached = std::get<CachedEngine>(engine_);
@@ -244,6 +246,11 @@ VectorIndex::PinEngine(milvus::OpContext* op_ctx) const {
     if (const auto* resident = cached.slot->TryBorrowCell(0)) {
         engine = {cached.slot, resident};
     } else {
+        // Cache admission asks the translator for a synchronous estimate
+        // without an OpContext. Prepare lazy interim metadata before that.
+        if (cached.prepare_source) {
+            cached.prepare_source(op_ctx);
+        }
         auto pin =
             cachinglayer::SemiInlineGet(cached.slot->PinCells(op_ctx, {0}));
         const auto* cell = pin->get_ith_cell(0);

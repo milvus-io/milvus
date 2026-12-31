@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
+#include "storage/LoadCPUCgroupPolicy.h"
 #include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 

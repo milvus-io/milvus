@@ -569,6 +569,12 @@ TryReadContiguous(
     }
     ThrowIfCancelled(token, "read adjacent index entries");
     std::vector<uint8_t> buffer(bytes);
+    folly::Executor::KeepAlive<> worker;
+    if (!async_priority) {
+        worker = BindLoadWorker(PriorityForLoad(admission_priority),
+                                admission_priority,
+                                sequence_id);
+    }
     for (size_t i = 0; i < pieces.size();) {
         const auto& first = pieces[i++];
         size_t length = first.source->plaintext_size;
@@ -583,10 +589,8 @@ TryReadContiguous(
             co_await ReadInputStreamExactlyAsync(
                 input, first.offset, dest, length, token);
         } else {
-            auto& pool =
-                ThreadPools::GetExecutor(PriorityForLoad(admission_priority));
             auto read =
-                folly::via(&pool, [&] {
+                folly::via(worker.copy(), [&] {
                     ThrowIfCancelled(token, "read adjacent index entries");
                     return input.ReadAt(dest, first.offset, length);
                 }).semi();

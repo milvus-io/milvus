@@ -3376,3 +3376,88 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
 	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
 }
+
+func TestQueryNodeSeparateQueryLoadPools(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("LOCAL_STORAGE_SIZE", "100"))
+	pt := &ComponentParam{}
+	pt.Init(base)
+	item := &pt.QueryNodeCfg.SeparateQueryLoadPools
+	assert.True(t, item.Forbidden)
+	assert.Equal(t, "queryNode.segcore.load.separateQueryLoadPools", item.Key)
+	assert.False(t, item.Export)
+	assert.False(t, item.GetAsBool())
+	require.NoError(t, pt.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+}
+
+func TestQueryNodeLoadCPUCgroupPolicy(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("LOCAL_STORAGE_SIZE", "100"))
+	pt := &ComponentParam{}
+	pt.Init(base)
+	item := &pt.QueryNodeCfg.LoadCPUCgroupPolicy
+	assert.True(t, item.Forbidden)
+	assert.Equal(t, "queryNode.segcore.load.cpuCgroupPolicy", item.Key)
+	assert.False(t, item.Export)
+	assert.Equal(t, "off", item.GetValue())
+	for _, tc := range []struct{ input, want string }{
+		{" IDLE ", "cpu.idle=1"},
+		{"weight:10", "off"},
+		{"idle=1", "off"},
+		{"weight=10", "off"},
+		{"weight.nice=10", "off"},
+		{"idle", "cpu.idle=1"},
+		{"OFF", "off"},
+		{"cpu.idle=1", "cpu.idle=1"},
+		{"cpu.idle=0", "off"},
+		{"cpu.weight=1", "cpu.weight=1"},
+		{"cpu.weight=0010", "cpu.weight=10"},
+		{" CPU.WEIGHT=10000 ", "cpu.weight=10000"},
+		{"cpu.weight=0", "off"},
+		{"cpu.weight=10001", "off"},
+		{"cpu.weight=1.5", "off"},
+		{"cpu.weight.nice=-20", "cpu.weight.nice=-20"},
+		{"cpu.weight.nice=19", "cpu.weight.nice=19"},
+		{"cpu.weight.nice=0", "cpu.weight.nice=0"},
+		{"cpu.weight.nice=-21", "off"},
+		{"cpu.weight.nice=20", "off"},
+		{"cpu.weight.nice=", "off"},
+		{"cpu.idle=1,cpu.weight=10", "off"},
+		{"cpu.weight=1,cpu.weight.nice=10", "off"},
+		{";cpu.weight=10", "off"},
+		{"cpu.weight=10;", "off"},
+		{"cpu.weight=10; ;cpu.idle=1", "off"},
+		{"off;cpu.weight=10", "off"},
+		{"cpu.weight=10;off", "off"},
+		{"cpu.weight=10;cpu.max=10000 100000", "off"},
+		{"cpuset.cpus=0-3,6", "off"},
+	} {
+		require.NoError(t, pt.Save(item.Key, tc.input))
+		assert.Equal(t, tc.want, item.GetValue(), "input %q", tc.input)
+	}
+
+	for _, tc := range []struct{ input, first, second string }{
+		{"cpu.idle=1;cpu.weight=10", "cpu.idle", "cpu.weight"},
+		{" CPU.WEIGHT.NICE=10 ; idle ", "cpu.weight.nice", "cpu.idle"},
+		{"cpu.weight=1;cpu.weight.nice=10", "cpu.weight", "cpu.weight.nice"},
+		{"cpu.weight.nice=10;cpu.weight=1", "cpu.weight.nice", "cpu.weight"},
+		{"idle;cpu.idle=1", "cpu.idle", "cpu.idle"},
+		{"cpu.weight=1;cpu.weight=10", "cpu.weight", "cpu.weight"},
+		{"cpu.idle=1;cpu.weight=5;cpu.weight.nice=10", "cpu.idle", "cpu.weight"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn", Format: "json"})
+			require.NoError(t, pt.Save(item.Key, tc.input))
+			require.Equal(t, "off", item.GetValue())
+			logs := sink.String()
+			assert.Contains(t, logs, "mutually exclusive")
+			assert.Contains(t, logs, "ignoring the entire policy and using off")
+			assert.Contains(t, logs, item.Key)
+			assert.Contains(t, logs, `"first":"`+tc.first+`"`)
+			assert.Contains(t, logs, `"second":"`+tc.second+`"`)
+		})
+	}
+}
