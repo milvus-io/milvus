@@ -201,8 +201,8 @@ func TestReplicateService_GetReplicateConfiguration(t *testing.T) {
 		assert.NotNil(t, config)
 
 		// Tokens should be sanitized for all clusters
-		assert.Empty(t, config.Clusters[0].ConnectionParam.Token)
-		assert.Empty(t, config.Clusters[1].ConnectionParam.Token)
+		assert.Equal(t, replicateutil.RedactedConnectionToken, config.Clusters[0].ConnectionParam.Token)
+		assert.Equal(t, replicateutil.RedactedConnectionToken, config.Clusters[1].ConnectionParam.Token)
 		// URIs should be preserved
 		assert.Equal(t, "http://primary:19530", config.Clusters[0].ConnectionParam.Uri)
 		assert.Equal(t, "http://secondary:19530", config.Clusters[1].ConnectionParam.Uri)
@@ -283,7 +283,7 @@ func TestReplicateService_GetReplicateConfiguration(t *testing.T) {
 		assert.NotNil(t, config)
 		assert.Len(t, config.Clusters, 1)
 		assert.Equal(t, "standalone", config.Clusters[0].ClusterId)
-		assert.Empty(t, config.Clusters[0].ConnectionParam.Token)
+		assert.Equal(t, replicateutil.RedactedConnectionToken, config.Clusters[0].ConnectionParam.Token)
 		assert.Equal(t, "http://standalone:19530", config.Clusters[0].ConnectionParam.Uri)
 		assert.Empty(t, config.CrossClusterTopology)
 	})
