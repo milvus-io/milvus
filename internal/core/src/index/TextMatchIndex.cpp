@@ -474,16 +474,8 @@ TextMatchIndex::Reload() {
 }
 
 void
-TextMatchIndex::CreateReader(SetBitsetFn set_bitset) {
-    wrapper_->create_reader(set_bitset);
-}
-
-void
-TextMatchIndex::CreateGrowingReader() {
-    // Only explicit reloads under mtx_ may advance this reader. A delayed
-    // automatic reload could otherwise replace its searcher with an older
-    // one after we have already advanced reloaded_count_.
-    wrapper_->create_reader(SetBitsetGrowing, /*manual_reload=*/true);
+TextMatchIndex::CreateReader(SetBitsetFn set_bitset, bool manual_reload) {
+    wrapper_->create_reader(set_bitset, manual_reload);
 }
 
 void
