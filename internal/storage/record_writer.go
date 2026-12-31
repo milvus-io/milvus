@@ -262,6 +262,7 @@ type v3BatchStats struct {
 	collectFieldLogicalSizes bool
 	nativeText               typeutil.UniqueSet
 	logicalLayout            *logicalSizeLayout
+	binaryArraySizes         map[FieldID]*datapb.FieldLogicalSize
 	fieldLogicalSizes        *datapb.FieldLogicalSizes
 }
 
@@ -292,7 +293,17 @@ func (s *v3BatchStats) writeBatch(rec arrow.Record, schema *schemapb.CollectionS
 	var batchBytes uint64
 	for i, a := range rec.Columns() {
 		if batch != nil {
-			s.logicalLayout.columns[i].measure(batch, a)
+			col := &s.logicalLayout.columns[i]
+			if size := s.binaryArraySizes[col.id]; size != nil {
+				// VOE accounted for elements while advancing offsets. The
+				// logical layout owns the outer validity (shared for Struct).
+				if col.nullable {
+					size.ValidityBits += uint64(rows)
+				}
+				batch.Fields[col.id] = size
+			} else {
+				col.measure(batch, a)
+			}
 		}
 		n := calculateActualDataSize(a)
 		batchBytes += n
