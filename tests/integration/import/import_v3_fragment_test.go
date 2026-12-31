@@ -97,7 +97,7 @@ func (s *ImportV3FragmentSuite) TestHierarchicalMergeV3() {
 	// could pass even if every segment used a direct merge.
 	jobID, err := strconv.ParseInt(importResp.GetJobID(), 10, 64)
 	s.Require().NoError(err)
-	prefix := path.Join(c.RootPath(), "meta", metastore.ImportTaskV3Type.Root) + "/"
+	prefix := path.Join(c.RootPath(), "meta", metastore.ImportTaskV3Type.Root()) + "/"
 	resp, err := c.EtcdCli.Get(ctx, prefix, clientv3.WithPrefix())
 	s.Require().NoError(err)
 	maxFragments := 0

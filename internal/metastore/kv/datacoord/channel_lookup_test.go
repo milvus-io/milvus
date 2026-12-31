@@ -109,7 +109,7 @@ func TestRemoveDroppedChannelFlags(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, count)
 		// Only the "removed" flags go; the live channel keeps its flag.
-		keys, _, err := metakv.LoadWithPrefix(ctx, metastore.ChannelFlagType.Root+"/")
+		keys, _, err := metakv.LoadWithPrefix(ctx, metastore.ChannelFlagType.Root()+"/")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"datacoord-meta/channel-removal/live_channel"}, keys)
 
@@ -134,7 +134,7 @@ func TestRemoveDroppedChannelFlags(t *testing.T) {
 			})
 		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, []string{"datacoord-meta/channel-removal/ch1"}).
 			Return(errors.New("mock error"))
-		_, err := metastore.RemoveDroppedChannelFlags(context.TODO(), NewCatalog(metakv, ""))
+		_, err := metastore.RemoveDroppedChannelFlags(context.TODO(), NewCatalog(metakv, "root"))
 		assert.Error(t, err)
 	})
 }

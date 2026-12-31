@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package datacoord
+package generic
 
 import (
 	"context"
@@ -34,10 +34,10 @@ import (
 )
 
 // This file is the generic layer of the catalog: how an UpdateAction on a
-// value of a registered metastore.ModelType becomes
-// KV ops, and stored values become values again. The catalog builds every
-// key, Root/c1/.../cn, from the type and a coordinate. Nothing here is per
-// type.
+// value of a registered metastore.ModelType becomes KV ops, and stored
+// values become values again. The type's layout builds every key
+// (metastore.ModelType.RecordKey, PrefixKey) and classifies every key read
+// (MatchKey). Nothing here is per type.
 
 // checkType rejects a type RegisterModelType did not return.
 func checkType(t *metastore.ModelType) error {
@@ -47,47 +47,11 @@ func checkType(t *metastore.ModelType) error {
 	return nil
 }
 
-// buildKey joins t's root and parts into a key, after checking that no part
-// is empty, "." or "..", or contains "/". A record key has Depth parts; a
-// prefix has fewer and ends with "/".
-func buildKey(t *metastore.ModelType, parts []string) (string, error) {
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." || strings.Contains(part, "/") {
-			return "", merr.WrapErrServiceInternalMsg("catalog: %s coordinate %q has a malformed component %q",
-				t.Root, parts, part)
-		}
-	}
-	key := path.Join(append([]string{t.Root}, parts...)...)
-	if len(parts) < t.Depth {
-		key += "/"
-	}
-	return key, nil
-}
-
-// recordKey returns the key of the record of t at coord.
-func recordKey(t *metastore.ModelType, coord []string) (string, error) {
-	if len(coord) != t.Depth {
-		return "", merr.WrapErrServiceInternalMsg("catalog: %s coordinate %q has %d components, want %d",
-			t.Root, coord, len(coord), t.Depth)
-	}
-	return buildKey(t, coord)
-}
-
-// prefixKey returns the key prefix of the records of t under prefix; verb
-// names the primitive for the error.
-func prefixKey(t *metastore.ModelType, prefix []string, verb string) (string, error) {
-	if len(prefix) >= t.Depth {
-		return "", merr.WrapErrServiceInternalMsg("catalog: a %s %s prefix %q names a record, not a prefix; use Get",
-			t.Root, verb, prefix)
-	}
-	return buildKey(t, prefix)
-}
-
 // coordinateOf returns the coordinate of v, a value of t's Go type, and
 // rejects a nil pointer.
 func coordinateOf(t *metastore.ModelType, v any) ([]string, error) {
 	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return nil, merr.WrapErrServiceInternalMsg("catalog: nil %s value", t.Root)
+		return nil, merr.WrapErrServiceInternalMsg("catalog: nil %s value", t.Layout)
 	}
 	return t.Coordinate(v), nil
 }
@@ -104,7 +68,7 @@ func applyAction(b *txn.Builder, action metastore.UpdateAction, revisioned bool)
 	if t, ok := metastore.ModelTypeOf(action.Entry); ok {
 		return applyValue(b, action, t, action.Entry, revisioned)
 	}
-	return merr.WrapErrServiceInternalMsg("datacoord catalog cannot apply entry %T", action.Entry)
+	return merr.WrapErrServiceInternalMsg("catalog cannot apply entry %T", action.Entry)
 }
 
 // applyValue records one action on v, a value of t, into b. The action
@@ -115,7 +79,7 @@ func applyValue(b *txn.Builder, action metastore.UpdateAction, t *metastore.Mode
 	if err != nil {
 		return err
 	}
-	key, err := recordKey(t, coord)
+	key, err := t.RecordKey(coord)
 	if err != nil {
 		return err
 	}
@@ -123,13 +87,13 @@ func applyValue(b *txn.Builder, action metastore.UpdateAction, t *metastore.Mode
 	case metastore.ActionAdd, metastore.ActionUpdate:
 		value, err := t.Marshal(v)
 		if err != nil {
-			return merr.Wrapf(err, "marshal %s %q", t.Root, key)
+			return merr.Wrapf(err, "marshal %s %q", t.Layout, key)
 		}
 		b.Save(key, string(value))
 	case metastore.ActionDelete:
 		b.Remove(key)
 	default:
-		return merr.WrapErrServiceInternalMsg("catalog: unsupported action type %v on %s", action.Type, t.Root)
+		return merr.WrapErrServiceInternalMsg("catalog: unsupported action type %v on %s", action.Type, t.Layout)
 	}
 	return applyCondition(b, action, t, key, revisioned)
 }
@@ -156,9 +120,37 @@ func applyCondition(b *txn.Builder, action metastore.UpdateAction, t *metastore.
 		// compare alone passes for a missing key
 		b.Require(predicates.KeyExist(key), predicates.UnchangedSince(key, int64(c.Revision)))
 		return nil
+	case c.Kind == metastore.CondEqual && action.Type != metastore.ActionAdd:
+		expected, err := expectedValue(t, key, c.Value)
+		if err != nil {
+			return err
+		}
+		// a missing key fails a value compare on etcd and TiKV
+		b.Require(predicates.ValueEqual(key, expected))
+		return nil
 	}
 	return merr.WrapErrServiceInternalMsg("catalog: condition %v is not accepted by action type %v on %s",
-		c.Kind, action.Type, t.Root)
+		c.Kind, action.Type, t.Layout)
+}
+
+// expectedValue encodes v, the value of an Equals condition on the record
+// of t at key. v must be a value of t naming the same record.
+func expectedValue(t *metastore.ModelType, key string, v any) (string, error) {
+	if vt, ok := metastore.ModelTypeOf(v); !ok || vt != t {
+		return "", merr.WrapErrServiceInternalMsg("catalog: an Equals condition on %s takes a value of it, got %T", t.Layout, v)
+	}
+	coord, err := coordinateOf(t, v)
+	if err != nil {
+		return "", err
+	}
+	if vkey, err := t.RecordKey(coord); err != nil || vkey != key {
+		return "", merr.WrapErrServiceInternalMsg("catalog: an Equals condition on %s names another record %q", key, coord)
+	}
+	value, err := t.Marshal(v)
+	if err != nil {
+		return "", merr.Wrapf(err, "marshal %s %q", t.Layout, key)
+	}
+	return string(value), nil
 }
 
 // applySubtree records the delete of every record of s.Type under
@@ -170,13 +162,13 @@ func applySubtree(b *txn.Builder, action metastore.UpdateAction, s metastore.Sub
 	}
 	switch {
 	case action.Type != metastore.ActionDelete:
-		return merr.WrapErrServiceInternalMsg("catalog: unsupported action type %v on a %s subtree", action.Type, s.Type.Root)
+		return merr.WrapErrServiceInternalMsg("catalog: unsupported action type %v on a %s subtree", action.Type, s.Type.Layout)
 	case action.Cond.Kind != metastore.CondNone:
-		return merr.WrapErrServiceInternalMsg("catalog: a %s subtree delete takes no condition", s.Type.Root)
+		return merr.WrapErrServiceInternalMsg("catalog: a %s subtree delete takes no condition", s.Type.Layout)
 	case len(s.Coordinate) == 0:
-		return merr.WrapErrServiceInternalMsg("catalog: a %s subtree delete needs a prefix", s.Type.Root)
+		return merr.WrapErrServiceInternalMsg("catalog: a %s subtree delete needs a prefix", s.Type.Layout)
 	}
-	prefix, err := prefixKey(s.Type, s.Coordinate, "delete")
+	prefix, err := s.Type.PrefixKey(s.Coordinate)
 	if err != nil {
 		return err
 	}
@@ -190,7 +182,7 @@ func (kc *Catalog) Get(ctx context.Context, t *metastore.ModelType, coordinate [
 	if err := checkType(t); err != nil {
 		return nil, 0, err
 	}
-	key, err := recordKey(t, coordinate)
+	key, err := t.RecordKey(coordinate)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -204,7 +196,7 @@ func (kc *Catalog) Get(ctx context.Context, t *metastore.ModelType, coordinate [
 	if err != nil {
 		return nil, 0, err
 	}
-	v, err := decodeRecord(kc.metaRootpath, t, key, []byte(value))
+	v, err := decodeRecord(kc.metaRootpath, t, key, coordinate, []byte(value))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -216,14 +208,13 @@ func (kc *Catalog) Get(ctx context.Context, t *metastore.ModelType, coordinate [
 // the backend compacts its snapshot; after maxListAttempts it walks without a
 // snapshot and returns revision 0, as a recovery reload did before snapshots,
 // rather than fail. A paged or pinned one reports kv.ErrCompacted. Without the
-// capability List walks with
-// WalkWithPrefix, skipping to the cursor (each page re-reads the prefix up to
-// it), and returns revision 0.
+// capability List walks with WalkWithPrefix, skipping to the cursor (each
+// page re-reads the prefix up to it), and returns revision 0.
 func (kc *Catalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.ListOptions) (metastore.ListResult, error) {
 	if err := checkType(t); err != nil {
 		return metastore.ListResult{}, err
 	}
-	keyPrefix, err := prefixKey(t, coordinate, "list")
+	keyPrefix, err := t.PrefixKey(coordinate)
 	if err != nil {
 		return metastore.ListResult{}, err
 	}
@@ -232,7 +223,7 @@ func (kc *Catalog) List(ctx context.Context, t *metastore.ModelType, coordinate 
 		return metastore.ListResult{}, merr.WrapErrServiceInternalMsg("catalog: negative list limit %d", opts.Limit)
 	case opts.After != "" && !strings.HasPrefix(opts.After, keyPrefix):
 		return metastore.ListResult{}, merr.WrapErrServiceInternalMsg(
-			"catalog: list cursor %q is outside the scope %q", opts.After, keyPrefix)
+			"catalog: list cursor %q is outside the list prefix %q", opts.After, keyPrefix)
 	}
 	l := lister{kc: kc, typ: t, opts: opts, prefix: keyPrefix}
 	scanner, ok := kc.MetaKv.(pageScanner)
@@ -267,12 +258,33 @@ type lister struct {
 }
 
 // visit decodes the record stored under key and adds it to res when it
-// matches.
+// matches. A key of another kind under the walked prefix is skipped; a
+// malformed one fails the list like a record that does not decode.
 func (l *lister) visit(ctx context.Context, res *metastore.ListResult, key string, value []byte) error {
-	v, err := decodeRecord(l.kc.metaRootpath, l.typ, key, value)
+	if !strings.HasPrefix(key, l.prefix) {
+		// The backend's keys do not carry the catalog's root path: a
+		// misconfigured catalog would otherwise skip every record.
+		return merr.WrapErrServiceInternalMsg("catalog: walk of %q under root %q returned key %q outside it",
+			l.prefix, l.kc.metaRootpath, key)
+	}
+	coord, match := l.typ.MatchKey(key)
+	if match == metastore.KeyOther {
+		return nil
+	}
+	var v any
+	var err error
+	if match == metastore.KeyMalformed {
+		err = malformedKey(l.kc.metaRootpath, l.typ, key)
+		if l.typ.SkipMalformedKeys {
+			mlog.Warn(ctx, "catalog: skip a key that is not a record", mlog.String("type", l.typ.Layout), mlog.Err(err))
+			return nil
+		}
+	} else {
+		v, err = decodeRecord(l.kc.metaRootpath, l.typ, key, coord, value)
+	}
 	if err != nil && l.typ.SkipUndecodable {
 		mlog.Warn(ctx, "catalog: skip a record that does not decode",
-			mlog.String("type", l.typ.Root), mlog.Err(err))
+			mlog.String("type", l.typ.Layout), mlog.Err(err))
 		return nil
 	}
 	if err != nil {
@@ -296,9 +308,9 @@ func (l *lister) scan(ctx context.Context, scanner pageScanner) (metastore.ListR
 	res := metastore.ListResult{Revision: l.opts.Revision}
 	after := l.opts.After
 	for {
-		// The read size is metastore.paginationSize, as for every other
-		// catalog walk (0: no limit); a page reads at most one record past
-		// its last match.
+		// The read size is the catalog's paginationSize
+		// (MetaStoreCfg.PaginationSize, 0: no limit), as for every other
+		// catalog walk; a page reads at most one record past its last match.
 		// A filter can reject any number of records, so only an unfiltered
 		// page shrinks the read to its limit.
 		size := l.kc.paginationSize
@@ -364,48 +376,36 @@ func (l *lister) walk(ctx context.Context) (metastore.ListResult, error) {
 	return res, nil
 }
 
-// coordinateOfKey returns the coordinate of the record of t stored under
-// key.
-func coordinateOfKey(t *metastore.ModelType, key string) []string {
-	return strings.Split(strings.TrimPrefix(key, t.Root+"/"), "/")
+// malformedKey is the error of a key under t's directory that is a record
+// of no registered type, naming the absolute key under root.
+func malformedKey(root string, t *metastore.ModelType, key string) error {
+	return merr.WrapErrDataIntegrityMsg("catalog: key %s is not a %s record", path.Join(root, key), t.Layout)
 }
 
-// recordCoordinateOfKey returns the coordinate of the record of t stored
-// under key, without its value, and fails closed on a key that is not a
-// record of t's depth.
-func recordCoordinateOfKey(root string, t *metastore.ModelType, key string) ([]string, error) {
-	coord := coordinateOfKey(t, key)
-	if len(coord) != t.Depth || slices.Contains(coord, "") {
-		return nil, merr.WrapErrDataIntegrityMsg("catalog: key %s is not a %s record", path.Join(root, key), t.Root)
-	}
-	return coord, nil
-}
-
-// decodeRecord decodes the record of t stored under key and, when t sets
-// CheckCoordinate, checks that the record agrees with its key, so a
-// value written under the wrong key fails closed instead of being served
-// under a foreign identity. Errors name the
-// absolute key under root, so an operator facing a fail-closed startup can
-// find and remove the record.
-func decodeRecord(root string, t *metastore.ModelType, key string, value []byte) (any, error) {
-	want := coordinateOfKey(t, key)
-	v, err := t.Unmarshal(want, value)
+// decodeRecord decodes the record of t stored under key, at coordinate,
+// and, when t sets CheckCoordinate, checks that the record agrees with its
+// key, so a value written under the wrong key fails closed instead of being
+// served under a foreign identity. Errors name the absolute key under root,
+// so an operator facing a fail-closed startup can find and remove the
+// record.
+func decodeRecord(root string, t *metastore.ModelType, key string, coordinate []string, value []byte) (any, error) {
+	v, err := t.Unmarshal(coordinate, value)
 	if err != nil {
-		return nil, merr.Wrapf(err, "decode %s at key %s", t.Root, path.Join(root, key))
+		return nil, merr.Wrapf(err, "decode %s at key %s", t.Layout, path.Join(root, key))
 	}
 	if reflect.TypeOf(v) != t.GoType {
-		return nil, merr.WrapErrServiceInternalMsg("catalog: %s Unmarshal returned %T, want %v", t.Root, v, t.GoType)
+		return nil, merr.WrapErrServiceInternalMsg("catalog: %s Unmarshal returned %T, want %v", t.Layout, v, t.GoType)
 	}
 	if !t.CheckCoordinate {
 		return v, nil
 	}
 	got, err := coordinateOf(t, v)
 	if err != nil {
-		return nil, merr.Wrapf(err, "decode %s at key %s", t.Root, path.Join(root, key))
+		return nil, merr.Wrapf(err, "decode %s at key %s", t.Layout, path.Join(root, key))
 	}
-	if !slices.Equal(got, want) {
+	if !slices.Equal(got, coordinate) {
 		return nil, merr.WrapErrDataIntegrityMsg("catalog: %s record at key %s decodes to coordinate %q",
-			t.Root, path.Join(root, key), got)
+			t.Layout, path.Join(root, key), got)
 	}
 	return v, nil
 }
