@@ -76,6 +76,7 @@ order_by_fields = [
 | Int8/Int16/Int32/Int64 | Yes | Numeric comparison |
 | Float/Double | Yes | Numeric comparison (NaN rejected at insert) |
 | String/VarChar | Yes | Lexicographic comparison |
+| Timestamptz | Yes | Chronological comparison |
 | JSON | No | Comparing JSON values on bytes is meaningless |
 | Dynamic field subpath | Yes | Access via JSON path (e.g., `age` or `metadata["price"]`) |
 | Array | No | Not sortable |

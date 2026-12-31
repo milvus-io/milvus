@@ -1003,7 +1003,7 @@ class TestMilvusClientSearchOrderInvalid(TestMilvusClientV2Base):
             ct.err_code: 65536,
             ct.err_msg: (
                 "order_by field 'embeddings' has unsortable type FloatVector; supported types: "
-                "bool, int8/16/32/64, float, double, string, varchar; for JSON fields use path "
+                "bool, int8/16/32/64, float, double, string, varchar, timestamptz; for JSON fields use path "
                 'syntax like field["key"]'
             ),
         }

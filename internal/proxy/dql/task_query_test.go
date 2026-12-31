@@ -772,6 +772,54 @@ func TestQueryTask_all(t *testing.T) {
 	})
 }
 
+func TestQueryTaskOrderByTimestamptz(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 202, Name: "ts", DataType: schemapb.DataType_Timestamptz, Nullable: true,
+	})
+	shard := func(pks, micros []int64, valid []bool) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    makeTestIntIDs(pks),
+			FieldsData: []*schemapb.FieldData{
+				makeTestInt64Field(100, "pk", pks),
+				{
+					Type: schemapb.DataType_Timestamptz, FieldId: 202, FieldName: "ts",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						ValidData: valid,
+						Data: &schemapb.ScalarField_TimestamptzData{
+							TimestamptzData: &schemapb.TimestamptzArray{Data: micros},
+						},
+					}},
+				},
+			},
+		}
+	}
+	task := &QueryTask{
+		ctx:                 t.Context(),
+		RetrieveRequest:     &internalpb.RetrieveRequest{},
+		schema:              mustNewSchemaInfo(schema),
+		request:             &milvuspb.QueryRequest{OutputFields: []string{"pk", "ts"}},
+		queryParams:         &queryParams{orderByFields: []string{"ts:desc"}, limit: 2, offset: 1},
+		resolvedTimezoneStr: "UTC",
+		resultBuf:           typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
+	}
+	require.NoError(t, task.createPlan(t.Context()))
+	// Each shard returns its rows by ts descending with NULLs first.
+	task.resultBuf.Upsert(
+		shard([]int64{1, 2, 3}, []int64{0, 3_000_000, 1_000_000}, []bool{false, true, true}),
+		shard([]int64{4, 5}, []int64{2_000_000, -1_000_000}, []bool{true, true}),
+	)
+	require.NoError(t, task.PostExecute(t.Context()))
+
+	// Plain Query does not keep the requested column order, so look columns up by ID.
+	fields := task.Result().GetFieldsData()
+	require.Len(t, fields, 2)
+	require.Equal(t, []int64{2, 4}, reduce.FindFieldDataByID(fields, 100).GetScalars().GetLongData().GetData())
+	require.Equal(t, []string{"1970-01-01T00:00:03Z", "1970-01-01T00:00:02Z"},
+		reduce.FindFieldDataByID(fields, 202).GetScalars().GetStringData().GetData())
+}
+
 func TestTranslateOrderByFieldsCompletesGroupOrder(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 201, Name: "region", DataType: schemapb.DataType_Int64},
@@ -787,6 +835,13 @@ func TestTranslateOrderByFieldsCompletesGroupOrder(t *testing.T) {
 	assert.Equal(t, int64(202), fields[1].GetFieldId())
 	assert.True(t, fields[1].GetAscending())
 	assert.False(t, fields[1].GetNullsFirst())
+
+	fields, err = translateOrderByFields([]string{"event_time:desc"}, []int64{201, 202}, schema)
+	require.NoError(t, err)
+	require.Len(t, fields, 2)
+	assert.Equal(t, int64(202), fields[0].GetFieldId())
+	assert.False(t, fields[0].GetAscending())
+	assert.Equal(t, int64(201), fields[1].GetFieldId())
 
 	fields, err = translateOrderByFields(nil, []int64{201, 202}, schema)
 	require.NoError(t, err)
