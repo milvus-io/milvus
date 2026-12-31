@@ -2309,13 +2309,7 @@ func compareJSONValues(a, b gjson.Result, nullsFirst bool) int {
 	// Compare based on type
 	switch {
 	case a.Type == gjson.Number && b.Type == gjson.Number:
-		af, bf := a.Float(), b.Float()
-		if af < bf {
-			return -1
-		} else if af > bf {
-			return 1
-		}
-		return 0
+		return compareJSONNumbers(a, b)
 	case a.Type == gjson.String && b.Type == gjson.String:
 		return strings.Compare(a.String(), b.String())
 	case (a.Type == gjson.True || a.Type == gjson.False) && (b.Type == gjson.True || b.Type == gjson.False):

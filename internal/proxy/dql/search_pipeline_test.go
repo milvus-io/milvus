@@ -6147,6 +6147,58 @@ func (s *SearchPipelineSuite) TestOrderByOperatorWithJSONPathDescending() {
 	s.Equal(expectedIds, sortedResult.Results.Ids.GetIntId().Data)
 }
 
+// All large values below round to +/-1798588800000000000 as float64, so sorting on
+// float64 would leave each sign in input order.
+func (s *SearchPipelineSuite) TestOrderByOperatorWithJSONPathLargeNumbers() {
+	rows := [][]byte{
+		[]byte(`{"ts": 1798588800000000001}`),
+		[]byte(`{"ts": 1798588800000000000}`),
+		[]byte(`{"ts": 1798588800000000000.5}`),
+		[]byte(`{"ts": 1.798588800000000002e18}`),
+		[]byte(`{}`),
+		[]byte(`{"ts": -1798588800000000000}`),
+		[]byte(`{"ts": -1798588800000000001}`),
+	}
+	orderings := []struct {
+		name       string
+		ascending  bool
+		nullsFirst bool
+		want       []int64
+	}{
+		{"asc_nulls_last", true, false, []int64{7, 6, 2, 3, 1, 4, 5}},
+		{"desc_nulls_first", false, true, []int64{5, 4, 1, 3, 2, 6, 7}},
+	}
+
+	for _, fieldName := range []string{"metadata", "$meta"} {
+		for _, ordering := range orderings {
+			s.Run(fieldName+"/"+ordering.name, func() {
+				result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+					Ids:    testSearchResultIDs(1, 2, 3, 4, 5, 6, 7),
+					Scores: []float32{0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3},
+					Topks:  []int64{7},
+					FieldsData: []*schemapb.FieldData{{
+						Type:      schemapb.DataType_JSON,
+						FieldName: fieldName,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: slices.Clone(rows)}},
+						}},
+					}},
+				}}
+				op := &orderByOperator{
+					orderByFields: []OrderByField{
+						{FieldName: fieldName, JSONPath: "/ts", Ascending: ordering.ascending, NullsFirst: ordering.nullsFirst},
+					},
+					groupByFieldId: -1,
+				}
+
+				outputs, err := op.run(context.Background(), s.span, result)
+				s.Require().NoError(err)
+				s.Equal(ordering.want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+			})
+		}
+	}
+}
+
 func (s *SearchPipelineSuite) TestOrderByOperatorWithMissingJSONPath() {
 	makeResult := func() *milvuspb.SearchResults {
 		return &milvuspb.SearchResults{
