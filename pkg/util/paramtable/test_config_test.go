@@ -68,6 +68,41 @@ func TestRepositoryTestConfig(t *testing.T) {
 	}
 }
 
+// Exercise the real startup file selection without local deployment overrides.
+func TestSharedConfigStartup(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	for _, name := range []string{"milvus.yaml", TestConfigFile} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "configs", name))
+		require.NoError(t, err)
+		require.NoError(t, root.WriteFile(name, data, 0o600))
+	}
+	t.Setenv("MILVUSCONF", dir)
+	load := func() *ComponentParam {
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.Manager().Close)
+		return NewComponentParamForConfigGeneration(base)
+	}
+
+	const toggle = "MILVUS_ENABLE_TEST_CONFIG"
+	t.Setenv(toggle, "")
+	require.NoError(t, os.Unsetenv(toggle))
+	defaults := loadReleaseDefaults(t)
+	release := load()
+	want, got := &defaults.DataCoordCfg, &release.DataCoordCfg
+	require.Equal(t, want.TargetVecIndexVersion.GetAsInt32(), got.TargetVecIndexVersion.GetAsInt32())
+	require.Equal(t, want.BumpSchemaVersionCompactionEnabled.GetAsBool(), got.BumpSchemaVersionCompactionEnabled.GetAsBool())
+	require.Equal(t, defaults.CommonCfg.UseLoonFFI.GetAsBool(), release.CommonCfg.UseLoonFFI.GetAsBool())
+
+	t.Setenv(toggle, "true")
+	enabled := load()
+	require.Equal(t, int32(11), enabled.DataCoordCfg.TargetVecIndexVersion.GetAsInt32())
+	require.True(t, enabled.DataCoordCfg.BumpSchemaVersionCompactionEnabled.GetAsBool())
+	require.True(t, enabled.CommonCfg.UseLoonFFI.GetAsBool())
+}
+
 // Run the actual repository check in a temporary tree so we can assert both
 // success and failure without modifying the checked-in configuration.
 func TestRepositoryTestConfigFiles(t *testing.T) {
