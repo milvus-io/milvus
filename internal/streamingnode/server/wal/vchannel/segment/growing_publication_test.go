@@ -33,7 +33,7 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 		writtenStorage = &streamingpb.L1SegmentPersistedStorage{
 			Binlogs: []*streamingpb.L1SegmentBinLogs{{
 				FromTimeTick: pack.FromTimeTick, ToTimeTick: pack.ToTimeTick,
-				FieldBinlog: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "insert"}}}},
+				FieldBinlog: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "files/insert_log/1/2/3/100/101"}}}},
 			}},
 			Statistics: &datapb.Statistics{NullCounts: map[int64]int64{100: 1}},
 		}
@@ -46,7 +46,7 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 		requests = append(requests, proto.Clone(req).(*datapb.SaveBinlogPathsRequest))
 		if fail {
 			// A failed RPC must not mutate the cached write result used on retry.
-			req.Field2BinlogPaths[0].Binlogs[0].LogPath = "changed by RPC"
+			req.Field2BinlogPaths[0].Binlogs[0].LogID = 999
 			req.Stats.NullCounts[100] = 99
 			return nil, merr.WrapErrServiceUnavailableMsg("coordinator unavailable")
 		}
@@ -75,6 +75,9 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	observe(20, &later)
 	require.Error(t, view.FlushInsertChunk(ctx, through))
 	require.False(t, first)
+	cached := writtenStorage.Binlogs[0].FieldBinlog[0].Binlogs[0]
+	require.Empty(t, cached.GetLogPath())
+	require.EqualValues(t, 101, cached.GetLogID())
 	require.Empty(t, view.meta.GetPersistedStorage().GetBinlogs())
 	require.Empty(t, view.durableMeta.GetPersistedStorage().GetBinlogs())
 	require.Equal(t, uint64(5), view.durableMeta.GetCheckpointTimeTick())
@@ -88,9 +91,11 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	require.Len(t, durableStorage.Binlogs, 1)
 	require.Same(t, liveStorage.Binlogs[0], durableStorage.Binlogs[0])
 	require.Same(t, liveStorage.Statistics, durableStorage.Statistics)
-	writtenStorage.Binlogs[0].FieldBinlog[0].Binlogs[0].LogPath = "changed by writer"
+	cached.LogID = 999
 	writtenStorage.Statistics.NullCounts[100] = 99
-	require.Equal(t, "insert", liveStorage.Binlogs[0].FieldBinlog[0].Binlogs[0].GetLogPath())
+	require.Empty(t, liveStorage.Binlogs[0].FieldBinlog[0].Binlogs[0].GetLogPath())
+	require.EqualValues(t, 101, liveStorage.Binlogs[0].FieldBinlog[0].Binlogs[0].GetLogID())
+	require.True(t, proto.Equal(liveStorage.Binlogs[0].FieldBinlog[0], requests[1].Field2BinlogPaths[0]))
 	require.Equal(t, int64(1), durableStorage.Statistics.GetNullCounts()[100])
 	require.True(t, first)
 	require.False(t, later)
@@ -154,4 +159,37 @@ func TestGrowingPublicationRetriesBeforeCompletingInsert(t *testing.T) {
 	pending := view.pending.takeAll()
 	view.mu.Unlock()
 	releaseMessages(pending.retainedHandles())
+}
+
+func TestGrowingPublicationRejectsInvalidLogID(t *testing.T) {
+	ctx := t.Context()
+	view := newObserveTestSegment(5)
+	view.packWriter = &growingBulkPackWriter{}
+	view.lifecycle = &segmentLifecycleWriter{}
+	write := mockey.Mock((*growingBulkPackWriter).FlushInsertBuffer).Return(&flushResult{
+		PersistedStorage: &streamingpb.L1SegmentPersistedStorage{
+			Binlogs: []*streamingpb.L1SegmentBinLogs{{
+				FieldBinlog: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "files/insert_log/1/2/3/100/0"}}}},
+			}},
+		},
+	}, nil).Build()
+	defer write.UnPatch()
+	publish := mockey.Mock((*segmentLifecycleWriter).PersistGrowingSegment).Return(nil).Build()
+	defer publish.UnPatch()
+
+	raw := newObserveTestInsert(t, 10, []*messagespb.PartitionSegmentAssignment{newObserveTestAssignment(1, 3, 4)})
+	batches, err := BuildInsertBatches(raw)
+	require.NoError(t, err)
+	owner := message.NewOwnedImmutableMessage(raw, nil)
+	dispatch := owner.Clone()
+	require.True(t, view.ObserveInsert(ctx, dispatch, batches[1]))
+	dispatch.Release()
+	owner.Release()
+	view.mu.Lock()
+	task := view.newFlushL1BufferTaskLocked()
+	view.mu.Unlock()
+	require.ErrorIs(t, task.Execute(ctx), merr.ErrDataIntegrity)
+	require.Error(t, view.unrecoverableErr())
+	require.Zero(t, publish.Times())
+	require.EqualValues(t, 5, view.durableMeta.GetCheckpointTimeTick())
 }

@@ -12,6 +12,7 @@ import (
 )
 
 type PackWriter interface {
+	// FlushInsertBuffer transfers ownership of the new batch to the caller.
 	FlushInsertBuffer(ctx context.Context, pack *flushPack) (*flushResult, error)
 }
 

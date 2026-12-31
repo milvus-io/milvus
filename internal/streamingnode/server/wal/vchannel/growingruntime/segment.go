@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"sync"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -158,11 +161,22 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 	if err := s.prepareEncodingCollectionLocked(); err != nil {
 		return err
 	}
+	info := loadInfoFromVisibleSegment(visible)
+	if info.GetStorageVersion() == storage.StorageV2 {
+		// Segcore opens only the insert files. Even merged groups still share
+		// their binlogs with the WAL snapshot, so expand paths on private copies.
+		for i, group := range info.BinlogPaths {
+			info.BinlogPaths[i] = proto.CloneOf(group)
+		}
+		if err := binlog.DecompressBinLog(storage.InsertBinlog, info.CollectionID, info.PartitionID, info.SegmentID, info.BinlogPaths); err != nil {
+			return err
+		}
+	}
 	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,
-		LoadInfo:    loadInfoFromVisibleSegment(visible),
+		LoadInfo:    info,
 	})
 	if err != nil {
 		return err
@@ -461,10 +475,41 @@ func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.Segment
 		loadInfo.Statslogs = append(loadInfo.Statslogs, binlogs.GetStatsBinlog()...)
 		loadInfo.Bm25Logs = append(loadInfo.Bm25Logs, binlogs.GetBm25Binlog()...)
 	}
+	if loadInfo.StorageVersion == storage.StorageV2 && len(persisted.GetBinlogs()) > 1 {
+		loadInfo.BinlogPaths = mergeV2ColumnGroups(loadInfo.BinlogPaths)
+	}
 	if persisted.GetMergedStatsBinlog() != nil {
 		loadInfo.Statslogs = append(loadInfo.Statslogs, persisted.GetMergedStatsBinlog())
 	}
 	return loadInfo
+}
+
+// Each flush records its own column groups, but segcore indexes V2 groups by
+// field ID. Give it one entry per group so a later flush cannot hide older files.
+func mergeV2ColumnGroups(fields []*datapb.FieldBinlog) []*datapb.FieldBinlog {
+	byID := make(map[int64]*datapb.FieldBinlog)
+	groups := make([]*datapb.FieldBinlog, 0)
+	for _, field := range fields {
+		if field == nil {
+			continue
+		}
+		id := field.GetFieldID()
+		group := byID[id]
+		if group == nil {
+			// The snapshot is shared. Append only to a new binlog slice.
+			group = &datapb.FieldBinlog{FieldID: id}
+			byID[id] = group
+			groups = append(groups, group)
+		}
+		if len(group.ChildFields) == 0 {
+			group.ChildFields = field.GetChildFields()
+		}
+		if group.Format == "" {
+			group.Format = field.GetFormat()
+		}
+		group.Binlogs = append(group.Binlogs, field.GetBinlogs()...)
+	}
+	return groups
 }
 
 func persistedRowCount(segment walview.VisibleSegment) int64 {

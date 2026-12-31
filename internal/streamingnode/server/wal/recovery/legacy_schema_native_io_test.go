@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -130,7 +131,8 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	durable.Binlogs = []*datapb.FieldBinlog{{
 		FieldID: 0, ChildFields: oldGroup.Fields, Format: "parquet",
 		Binlogs: []*datapb.Binlog{{
-			LogID: 1, LogPath: oldPath, EntriesNum: 1, TimestampFrom: 90, TimestampTo: 90,
+			// DataCoord returns compressed metadata.
+			LogID: 1, EntriesNum: 1, TimestampFrom: 90, TimestampTo: 90,
 			LogSize:         int64(oldWriter.GetColumnGroupWrittenCompressed(0)),
 			MemorySize:      int64(oldWriter.GetColumnGroupWrittenUncompressed(0)),
 			FieldNullCounts: map[int64]int64{121: 0},
@@ -160,6 +162,11 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, migrated)
 	require.Equal(t, 1, saves)
+	// The first opener uses the migrated assignment before any catalog read.
+	firstLog := assignments[1].GetPersistedStorage().GetBinlogs()[0].GetFieldBinlog()[0].GetBinlogs()[0]
+	require.EqualValues(t, 1, firstLog.GetLogID())
+	require.Empty(t, firstLog.GetLogPath())
+	require.Empty(t, durable.GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
 	var recovered streamingpb.SegmentAssignmentMeta
 	require.NoError(t, proto.Unmarshal(encodedSegment, &recovered))
 	require.EqualValues(t, 1, recovered.GetSchemaVersion())
@@ -216,11 +223,17 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 		for _, group := range batch.GetFieldBinlog() {
 			require.EqualValues(t, 0, group.GetFieldID())
 			require.Equal(t, oldGroup.Fields, group.GetChildFields())
-			for _, binlog := range group.GetBinlogs() {
-				require.FileExists(t, binlog.GetLogPath())
-				binlogs = append(binlogs, binlog)
-				if binlog.GetLogPath() != oldPath {
-					tailBinlog = binlog
+			for _, stored := range group.GetBinlogs() {
+				require.Empty(t, stored.GetLogPath())
+				require.NotZero(t, stored.GetLogID())
+			}
+			readGroup := proto.CloneOf(group)
+			require.NoError(t, binlog.DecompressBinLog(storage.InsertBinlog, 10, 20, 1, []*datapb.FieldBinlog{readGroup}))
+			for _, log := range readGroup.GetBinlogs() {
+				require.FileExists(t, log.GetLogPath())
+				binlogs = append(binlogs, log)
+				if log.GetLogPath() != oldPath {
+					tailBinlog = log
 				}
 			}
 		}

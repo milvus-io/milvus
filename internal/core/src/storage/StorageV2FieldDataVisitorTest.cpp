@@ -301,8 +301,8 @@ class StorageV2FieldDataVisitorTest : public ::testing::Test {
 };
 
 TEST_F(StorageV2FieldDataVisitorTest, SmallWindowsPreserveContentsAndOrder) {
-    ASSERT_NO_FATAL_FAILURE(WriteFile(10, kRowsPerFile));
-    ASSERT_NO_FATAL_FAILURE(WriteFile(2, 0));
+    ASSERT_NO_FATAL_FAILURE(WriteFile(10, 0));
+    ASSERT_NO_FATAL_FAILURE(WriteFile(2, kRowsPerFile));
     std::vector<FieldDataPtr> batches;
     EXPECT_EQ(Visit(
                   [&](FieldDataPtr batch) {

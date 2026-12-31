@@ -3026,8 +3026,7 @@ ChunkedSegmentSealedImpl::LoadFieldData(const LoadFieldDataInfo& load_info,
                 resolved_load_info.emplace(load_info);
                 planning_schema = snapshot->fields->ConvertToArrowSchema();
             }
-            auto files = info.insert_files;
-            storage::SortByPath(files);
+            const auto& files = info.insert_files;
             AssertInfo(!files.empty(), "column group {} has no files", id);
             auto ids = storage::GetFieldIDList(
                 FieldId(id),
@@ -3754,8 +3753,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                    "[StorageV2] The row count of field data is 0");
 
         auto column_group_id = FieldId(id);
-        auto insert_files = info.insert_files;
-        storage::SortByPath(insert_files);
+        const auto& insert_files = info.insert_files;
         auto fs = milvus::segcore::GetDefaultArrowFileSystem();
 
         milvus_storage::FieldIDList field_id_list;
@@ -3817,7 +3815,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 field_metas,
                 column_group_info,
                 fs,
-                std::move(insert_files),
+                insert_files,
                 std::move(packing.row_group_meta_list),
                 policy.enable_mmap,
                 policy.mmap_populate,

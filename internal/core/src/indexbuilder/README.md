@@ -127,12 +127,12 @@ nullable field is filled with null, and a non-nullable field without a default i
 Decoding more rows than `expected_rows`, or failing to read or decode a listed file, fails the build
 and is not counted toward the missing prefix.
 
-V1 and StorageV2 inputs order binlogs by numeric log ID, using the complete
-filename as an `int64_t`; malformed filenames fail with `DataFormatBroken`.
-StorageV2 normalizes each column group's list at the shared storage reader,
-so the primary field, optional scalar fields, and text/JSON stats readers use
-the same row order. Manifest inputs use the order recorded in their manifest
-and do not apply the binlog filename rule.
+V1 inputs order binlogs by numeric log ID, using the complete filename as an
+`int64_t`; malformed filenames fail with `DataFormatBroken`. StorageV2 keeps
+each column group's files in the order recorded in the segment metadata, so the
+primary field, optional scalar fields, and text/JSON stats readers use the same
+row order. Manifest inputs use the order recorded in their manifest. Neither
+StorageV2 nor manifest inputs apply the binlog filename rule.
 
 The prefix must reach the materializer before any source row. V1 binlogs, disk vectors and
 ordinary text fields first stream and count the decoded rows. If the count is short after
