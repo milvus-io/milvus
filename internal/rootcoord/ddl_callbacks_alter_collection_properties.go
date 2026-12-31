@@ -81,11 +81,8 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 	defer broadcaster.Close()
 
 	// check if the collection exists
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	coll, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
 	if err != nil {
-		return err
-	}
-	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
 		return err
 	}
 
@@ -276,11 +273,8 @@ func (c *Core) broadcastAlterCollectionForAlterDynamicField(ctx context.Context,
 	}
 	defer broadcaster.Close()
 
-	coll, err = c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	coll, err = c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
 	if err != nil {
-		return err
-	}
-	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
 		return err
 	}
 	if coll.EnableDynamicField == targetValue {

@@ -383,4 +383,35 @@ func TestPKUpdateRejectsSplitCollections(t *testing.T) {
 		require.Equal(t, merr.InputError, merr.GetErrorType(err))
 		require.Nil(t, task.Result())
 	})
+
+	t.Run("Execute returns ErrServiceWriteOutcomeUnknown when split refusal follows partial shard commit", func(t *testing.T) {
+		splitErr := status.NewShardFenced("p_10v1")
+		w := newPartialUpdateCASTestWAL(t, 1)
+		w.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			require.Len(t, msgs, 2)
+			return streaming.AppendResponses{Responses: []streaming.AppendResponse{
+				{Error: nil},
+				{Error: splitErr},
+			}}
+		}
+		old := streaming.WAL()
+		streaming.SetWALForTest(w)
+		t.Cleanup(func() { streaming.SetWALForTest(old) })
+
+		cache := NewMockCache(t)
+		cache.EXPECT().RemoveCollectionsByID(t.Context(), int64(10)).Return(nil).Once()
+		task := NewUpdateTask(t.Context(), cache, req)
+		task.info = &collectionInfo{CollID: 10}
+		for _, ch := range []string{"p_10v0", "p_10v1"} {
+			task.msgs = append(task.msgs, message.NewUpdateMessageBuilderV2().
+				WithVChannel(ch).
+				WithHeader(&message.UpdateMessageHeader{CollectionId: 10, PartitionId: -1}).
+				WithBody(&message.UpdateMessageBody{}).
+				MustBuildMutable())
+		}
+		err := task.Execute(t.Context())
+		require.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assertWriteOutcomeUnknownStatus(t, merr.Status(err))
+		require.Nil(t, task.Result())
+	})
 }

@@ -108,11 +108,7 @@ func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, coll *meta
 				common.KVIndexType)
 		}
 	}
-	activeSplit, err := s.meta.ActiveShardSplit(ctx, req.GetCollectionID())
-	if err != nil {
-		return err
-	}
-	if activeSplit != nil {
+	if s.meta.HasActiveShardSplit(req.GetCollectionID()) {
 		return merr.WrapErrParameterInvalidMsg("%s index is not supported on collection %d while shard split is active",
 			common.KVIndexType, req.GetCollectionID())
 	}

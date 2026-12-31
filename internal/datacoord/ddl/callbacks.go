@@ -98,6 +98,19 @@ func (c *Callbacks) StartBroadcastWithCollectionID(ctx context.Context, collecti
 	if err != nil {
 		return nil, err
 	}
+	coll, err = c.Meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		broadcaster.Close()
+		return nil, err
+	}
+	if !coll.IsCreated() {
+		broadcaster.Close()
+		return nil, merr.WrapErrCollectionNotFound(collectionID)
+	}
+	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
+		broadcaster.Close()
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during broadcast admission", collectionID)
+	}
 	return broadcaster, nil
 }
 

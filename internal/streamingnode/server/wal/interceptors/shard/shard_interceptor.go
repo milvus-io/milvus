@@ -236,10 +236,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
 	header := insertMsg.Header()
-	splitTarget, err := impl.rewriteReplicatedSplitTarget(msg)
-	if err != nil {
-		return nil, err
-	}
+	splitTarget := message.SplitTargetOf(msg)
 	collectionID := header.GetCollectionId()
 	schemaVersion := header.GetSchemaVersion()
 	correctSchemaVersion, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(header)
@@ -356,10 +353,6 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	if err := impl.shardManager.CheckIfCollectionExists(header.GetCollectionId()); err != nil {
 		// The collection can not be deleted at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
-	}
-
-	if _, err := impl.rewriteReplicatedSplitTarget(msg); err != nil {
-		return nil, err
 	}
 
 	outMsg, skip, err := impl.pkIndex.filterDeleteMessage(ctx, msg)
@@ -695,11 +688,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	header := mutable.header
 	collectionID := header.GetCollectionId()
-	splitTarget, err := impl.rewriteReplicatedSplitTarget(msg)
-	if err != nil {
-		return nil, err
-	}
-	mutable.splitTarget = splitTarget
+	mutable.splitTarget = message.SplitTargetOf(msg)
 
 	version, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{CollectionId: collectionID, SchemaVersion: header.SchemaVersion})
 	if errors.Is(err, shards.ErrCollectionSchemaVersionNotMatch) {

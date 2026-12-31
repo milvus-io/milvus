@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
@@ -143,6 +144,10 @@ func requireCommitAckerError(t *testing.T, impl *timeTickAppendInterceptor, expe
 	t.Fatal("commit acker did not retain the inner append error")
 }
 
+type noopTestShardManager struct{ shards.ShardManager }
+
+func (noopTestShardManager) SplitState(string) splitstate.State { return splitstate.State{} }
+
 func newTestTimeTickAppendInterceptor(t *testing.T) *timeTickAppendInterceptor {
 	t.Helper()
 	paramtable.Init()
@@ -159,6 +164,7 @@ func newTestTimeTickAppendInterceptor(t *testing.T) *timeTickAppendInterceptor {
 		LastConfirmedMessageID: lastConfirmed,
 		MVCCManager:            mvcc.NewMVCCManager(lastTimeTick.TimeTick()),
 		TxnManager:             txnManager,
+		ShardManager:           noopTestShardManager{},
 	}
 	impl, ok := NewInterceptorBuilder().Build(param).(*timeTickAppendInterceptor)
 	require.True(t, ok)

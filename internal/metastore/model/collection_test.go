@@ -861,14 +861,18 @@ func TestSplitCollectionRoundTrip(t *testing.T) {
 	delete(c.ShardInfos, "u")
 	require.Zero(t, c.MarshalShardInfos()[1].GetLastTruncateTimeTick())
 
-	// HasActiveShardSplit reports true only for Preparing/Fenced states.
+	// HasActiveShardSplit reports true only for Preparing/Fenced states;
+	// HasFencedShardSplit reports true only for Fenced state.
 	require.True(t, c.HasActiveShardSplit())
+	require.False(t, c.HasFencedShardSplit())
 	c.ShardInfos["t0"].State = pb.ShardState_ShardNormal
 	c.ShardInfos["t1"].State = pb.ShardState_ShardNormal
 	require.False(t, c.HasActiveShardSplit())
+	require.False(t, c.HasFencedShardSplit())
 	c.ShardInfos["s"].State = pb.ShardState_ShardFenced
 	require.True(t, c.HasActiveShardSplit())
-	c.ShardInfos["nil_entry"] = nil
+	require.True(t, c.HasFencedShardSplit())
 	c.ShardInfos["s"].State = pb.ShardState_ShardRetired
 	require.False(t, c.HasActiveShardSplit())
+	require.False(t, c.HasFencedShardSplit())
 }

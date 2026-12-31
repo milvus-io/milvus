@@ -40,19 +40,15 @@ func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 	source, err := c.NextPrepare("s", 10, State{})
 	require.NoError(t, err)
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, source.VChannelState)
-	require.EqualValues(t, 10, source.Split.GetPrepareTimeTick())
-	_, err = Target(source, "s", nil, false)
+	_, err = Target(source, "s", nil)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
-	_, err = Target(source, "s", &message.SplitTarget{Ordinal: 1, Vchannel: "primary-b"}, false)
+	_, err = Target(source, "s", &message.SplitTarget{Ordinal: 1, Vchannel: "primary-b"})
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
-	tag, err := Target(source, "s", &message.SplitTarget{Ordinal: 1, Vchannel: "primary-b"}, true)
-	require.NoError(t, err)
-	require.Equal(t, "b", tag)
-	tag, err = Target(source, "s", &message.SplitTarget{Ordinal: 0, Vchannel: "a"}, false)
+	tag, err := Target(source, "s", &message.SplitTarget{Ordinal: 0, Vchannel: "a"})
 	require.NoError(t, err)
 	require.Equal(t, "a", tag)
 
-	// Redelivery of the same task is idempotent and preserves the first PrepareTimeTick.
+	// Redelivery of the same task is idempotent.
 	replay, err := c.NextPrepare("s", 15, source)
 	require.NoError(t, err)
 	require.Equal(t, source.VChannelState, replay.VChannelState)
@@ -74,16 +70,14 @@ func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 	target, err := c.NextPrepare("a", 12, State{})
 	require.NoError(t, err)
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, target.VChannelState)
-	require.Zero(t, target.Split.GetPrepareTimeTick())
-	require.Nil(t, target.Split.GetPrepareLastConfirmedMessageId())
-	_, err = Target(target, "a", nil, false)
+	_, err = Target(target, "a", nil)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
 
 	// Normal shard rejects unexpected _st and accepts nil _st.
-	gotNormal, err := Target(State{}, "u", nil, false)
+	gotNormal, err := Target(State{}, "u", nil)
 	require.NoError(t, err)
 	require.Empty(t, gotNormal)
-	_, err = Target(State{}, "u", &message.SplitTarget{Ordinal: 0, Vchannel: "a"}, false)
+	_, err = Target(State{}, "u", &message.SplitTarget{Ordinal: 0, Vchannel: "a"})
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 
 	// Invalid local channel and invalid headers are rejected.
@@ -112,12 +106,10 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 	ic := PrepareFromImmutable(prepImm)
 	require.EqualValues(t, 7, mc.SplitTaskID)
 	require.EqualValues(t, 7, ic.SplitTaskID)
-	require.True(t, proto.Equal(lcmID.IntoProto(), ic.PrepareLastConfirmedMessageID))
 
 	srcState, err := ic.NextPrepare("s", 10, State{})
 	require.NoError(t, err)
-	require.EqualValues(t, 10, srcState.Split.GetPrepareTimeTick())
-	require.True(t, proto.Equal(lcmID.IntoProto(), srcState.Split.GetPrepareLastConfirmedMessageId()))
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, srcState.VChannelState)
 
 	genesis := TargetGenesis(prepImm)
 	require.Equal(t, "a", genesis.VChannel())
@@ -148,16 +140,9 @@ func TestValidateAdmission(t *testing.T) {
 	preparingTgt := State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: splitMeta}
 
 	localTag := &message.SplitTarget{Ordinal: 0, Vchannel: t1}
-	remoteTag := &message.SplitTarget{Ordinal: 0, Vchannel: "remote_10v1"}
-	replHdr := &message.ReplicateHeader{
-		ClusterID:              "primary",
-		MessageID:              walimplstest.NewTestMessageID(1),
-		LastConfirmedMessageID: walimplstest.NewTestMessageID(1),
-		TimeTick:               10,
-		VChannel:               "remote_10v0",
-	}
+	wrongTag := &message.SplitTarget{Ordinal: 0, Vchannel: "wrong_10v1"}
 
-	buildDML := func(st *message.SplitTarget, replicated bool) []message.MutableMessage {
+	buildDML := func(st *message.SplitTarget) []message.MutableMessage {
 		insV1 := message.NewInsertMessageBuilderV1().WithVChannel(src).
 			WithHeader(&message.InsertMessageHeader{CollectionId: 10}).
 			WithBody(&msgpb.InsertRequest{CollectionID: 10})
@@ -176,31 +161,21 @@ func TestValidateAdmission(t *testing.T) {
 			upsert = upsert.WithSplitTarget(st)
 			del = del.WithSplitTarget(st)
 		}
-		msgs := []message.MutableMessage{insV1.MustBuildMutable(), insV2.MustBuildMutable(), upsert.MustBuildMutable(), del.MustBuildMutable()}
-		if replicated {
-			for i := range msgs {
-				msgs[i] = msgs[i].WithReplicateHeader(replHdr)
-			}
-		}
-		return msgs
+		return []message.MutableMessage{insV1.MustBuildMutable(), insV2.MustBuildMutable(), upsert.MustBuildMutable(), del.MustBuildMutable()}
 	}
 
-	for _, m := range buildDML(nil, false) {
+	for _, m := range buildDML(nil) {
 		require.NoError(t, ValidateAdmission(m, normal))
 		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingSrc)).IsRoutingStale())
 		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingTgt)).IsShardFenced())
 	}
-	for _, m := range buildDML(localTag, false) {
+	for _, m := range buildDML(localTag) {
 		require.True(t, status.AsStreamingError(ValidateAdmission(m, normal)).IsRoutingStale())
 		require.NoError(t, ValidateAdmission(m, preparingSrc))
 		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingTgt)).IsShardFenced())
 	}
-	for _, m := range buildDML(remoteTag, false) {
+	for _, m := range buildDML(wrongTag) {
 		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingSrc)).IsRoutingStale())
-	}
-	for _, m := range buildDML(remoteTag, true) {
-		require.NoError(t, ValidateAdmission(m, preparingSrc))
-		require.True(t, status.AsStreamingError(ValidateAdmission(m, preparingTgt)).IsShardFenced())
 	}
 
 	buildUpdate := func(st *message.SplitTarget) message.MutableMessage {

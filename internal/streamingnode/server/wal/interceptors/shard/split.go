@@ -47,10 +47,7 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 			return nil, status.NewInvalidArgument("prepare split on target %s missing schema", msg.VChannel())
 		}
 		if err := impl.shardManager.CheckIfCollectionCanBeCreated(control.CollectionID); err != nil {
-			if msg.ReplicateHeader() == nil {
-				return nil, status.NewUnrecoverableError(err.Error())
-			}
-			creating = false
+			return nil, status.NewUnrecoverableError(err.Error())
 		}
 	} else if err := impl.shardManager.CheckIfCollectionExists(control.CollectionID); err != nil {
 		return nil, status.NewUnrecoverableError(err.Error())
@@ -79,18 +76,4 @@ func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.Mutab
 	}
 	impl.shardManager.SetSplitState(control.CollectionID, next)
 	return id, nil
-}
-
-func (impl *shardInterceptor) rewriteReplicatedSplitTarget(msg message.MutableMessage) (*message.SplitTarget, error) {
-	st := message.SplitTargetOf(msg)
-	if msg.ReplicateHeader() == nil || st == nil {
-		return st, nil
-	}
-	local, err := splitstate.Target(impl.shardManager.SplitState(msg.VChannel()), msg.VChannel(), st, true)
-	if err != nil {
-		return nil, err
-	}
-	st = &message.SplitTarget{Ordinal: st.Ordinal, Vchannel: local}
-	message.OverwriteSplitTarget(msg, st)
-	return st, nil
 }

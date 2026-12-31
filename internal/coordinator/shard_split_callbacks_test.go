@@ -63,7 +63,7 @@ func TestMixCoordPrepareShardSplitAckCallback(t *testing.T) {
 	}).Build()
 	defer rcPatch.UnPatch()
 
-	dcPatch := mockey.Mock((*datacoord.Server).ObserveShardSplitAck).To(func(_ *datacoord.Server, _ context.Context, _ message.BasicMessage) error {
+	dcPatch := mockey.Mock((*datacoord.Server).ObserveShardSplitAck).To(func(_ *datacoord.Server, _ context.Context, _ message.BroadcastResultPrepareShardSplitMessageV2) error {
 		order = append(order, "datacoord")
 		return dcErr
 	}).Build()
@@ -71,7 +71,7 @@ func TestMixCoordPrepareShardSplitAckCallback(t *testing.T) {
 
 	registry.ResetRegistration()
 	t.Cleanup(registry.ResetRegistration)
-	RegisterShardSplitCallbacks(mc)
+	RegisterWALCallbacks(mc)
 
 	// Happy path invokes RootCoord then DataCoord in order.
 	require.NoError(t, registry.CallMessageAckCallback(ctx, raw, results))

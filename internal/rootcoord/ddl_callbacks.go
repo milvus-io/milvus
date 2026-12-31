@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -193,7 +194,7 @@ func startBroadcastWithDatabaseLock(ctx context.Context, dbName string) (broadca
 // startBroadcastWithCollectionLock starts a broadcast with collection lock.
 // CreateCollection and DropCollection can only be called with collection name itself, not alias.
 // So it's safe to use collection name directly for those API.
-func (c *Core) startBroadcastWithCollectionLock(ctx context.Context, dbName string, collectionName string) (broadcaster.BroadcastAPI, error) {
+func (*Core) startBroadcastWithCollectionLock(ctx context.Context, dbName string, collectionName string) (broadcaster.BroadcastAPI, error) {
 	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
 		message.NewSharedDBNameResourceKey(dbName),
 		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
@@ -202,6 +203,19 @@ func (c *Core) startBroadcastWithCollectionLock(ctx context.Context, dbName stri
 		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
 	}
 	return broadcaster, nil
+}
+
+// getCollectionForNonSplitDDL resolves a created collection under an already-held
+// DDL broadcast lock and rejects operations incompatible with an active shard split.
+func (c *Core) getCollectionForNonSplitDDL(ctx context.Context, dbName, collectionName, op string) (*model.Collection, error) {
+	coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCollectionSplitOperation(coll, op); err != nil {
+		return nil, err
+	}
+	return coll, nil
 }
 
 func waitUntilSchemaDropReady(ctx context.Context) error {

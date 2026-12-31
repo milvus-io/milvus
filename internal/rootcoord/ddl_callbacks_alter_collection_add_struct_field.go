@@ -45,11 +45,8 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 	}
 	defer broadcaster.Close()
 
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	coll, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
 	if err != nil {
-		return err
-	}
-	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
 		return err
 	}
 

@@ -231,11 +231,8 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 	}
 	defer broadcastAPI.Close()
 
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	coll, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
 	if err != nil {
-		return err
-	}
-	if err := checkCollectionSplitOperation(coll, "AlterCollection"); err != nil {
 		return err
 	}
 

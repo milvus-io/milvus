@@ -146,12 +146,11 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 	}
 	collection := info.meta.GetCollectionInfo()
 	state := moduleapi.VChannelWritePathRecoveryState{
-		VChannel:           info.meta.GetVchannel(),
-		CollectionID:       collection.GetCollectionId(),
-		CheckpointTimeTick: info.meta.GetCheckpointTimeTick(),
-		State:              info.meta.GetState(),
-		Split:              proto.CloneOf(info.meta.Split),
-		PartitionIDs:       make([]int64, 0, len(collection.GetPartitions())),
+		VChannel:     info.meta.GetVchannel(),
+		CollectionID: collection.GetCollectionId(),
+		State:        info.meta.GetState(),
+		Split:        proto.CloneOf(info.meta.Split),
+		PartitionIDs: make([]int64, 0, len(collection.GetPartitions())),
 	}
 	for _, partition := range collection.GetPartitions() {
 		if isPartitionNormal(partition.GetState()) && !info.closingLocked(partition.GetPartitionId()) {
@@ -805,6 +804,21 @@ func (info *VChannelView) SegmentDataVersionSummaryPersisted(version qviews.Data
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	return info.persistedSegmentDataVersion.GTE(version)
+}
+
+func (info *VChannelView) IsSplitSourceForTask(vchannel string, control splitstate.PrepareControl) bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if vchannel != control.SourceVChannel || info.meta.Split == nil || info.meta.Split.GetSplitTaskId() != control.SplitTaskID {
+		return false
+	}
+	switch info.meta.GetState() {
+	case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED:
+		return true
+	default:
+		return false
+	}
 }
 
 func (info *VChannelView) observeSplit(ctx context.Context, msg message.ImmutableMessage, control splitstate.PrepareControl) bool {

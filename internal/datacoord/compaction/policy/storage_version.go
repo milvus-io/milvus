@@ -195,6 +195,7 @@ func (policy *StorageVersionUpgradePolicy) TriggerOneCollection(ctx context.Cont
 			!segment.GetIsImporting() &&
 			segment.GetLevel() != datapb.SegmentLevel_L0 &&
 			!policy.meta.IsSegmentCompactionProtected(segment.GetID()) &&
+			!policy.meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel()) &&
 			((versionEnabled && segment.GetStorageVersion() != targetVersion) ||
 				(formatEnabled &&
 					targetVersion == storage.StorageV3 &&

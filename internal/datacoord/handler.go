@@ -725,14 +725,19 @@ func populateSnapshotMetadata(data *snapshotstorage.SnapshotData, collInfo *meta
 		Value: strconv.Itoa(int(collInfo.ConsistencyLevel)),
 	})
 
+	liveChannels := collInfo.PublishedReadVChannels()
+	numShards := int64(collInfo.ShardsNum)
+	if collInfo.ShardModulus > 0 {
+		numShards = int64(len(liveChannels))
+	}
 	data.Collection = &datapb.CollectionDescription{
 		Schema:              schema,
-		NumShards:           int64(collInfo.ShardsNum),
+		NumShards:           numShards,
 		NumPartitions:       int64(len(partitionIDs)),
 		ConsistencyLevel:    collInfo.ConsistencyLevel,
 		Properties:          slices.DeleteFunc(common.CloneKeyValuePairs(collInfo.Properties), isTruncatingFlag),
 		Partitions:          partitionMapping,
-		VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
+		VirtualChannelNames: slices.Clone(liveChannels),
 	}
 	data.Indexes = indexInfos
 }

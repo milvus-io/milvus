@@ -162,6 +162,11 @@ func (t *UpdateTask) Execute(ctx context.Context) error {
 		}
 		if isSplitRefusal(err) {
 			t.GetMetaCache().RemoveCollectionsByID(ctx, t.info.CollID)
+			for _, r := range resp.Responses {
+				if r.Error == nil {
+					return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "PK-update hit split shard after partial shard commit")
+				}
+			}
 			return merr.WrapErrParameterInvalidMsg("PK-update does not support split collections")
 		}
 		return err

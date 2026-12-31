@@ -14,10 +14,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -265,26 +263,13 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 	})
 }
 
-func TestRedoInterceptorResolvesReplicatedSplitTargetAndAdmitsFlush(t *testing.T) {
+func TestRedoInterceptorWaitsForSplitTargetGrowingSegmentAndAdmitsFlush(t *testing.T) {
 	const (
-		localSrc  = "sec_p0_10v0"
-		localT0   = "sec_p1_10v1"
-		localT1   = "sec_p2_10v2"
-		remoteSrc = "pri_p0_10v0"
-		remoteT1  = "pri_p2_10v2"
+		localSrc = "p0_10v0"
+		localT1  = "p2_10v2"
 	)
 
 	shardMgr := mock_shards.NewMockShardManager(t)
-	preparingState := splitstate.State{
-		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
-		Split: &streamingpb.VChannelSplitState{
-			SplitTaskId:     77,
-			SourceVchannel:  localSrc,
-			TargetVchannels: []string{localT0, localT1},
-		},
-	}
-	shardMgr.EXPECT().SplitState(localSrc).Return(preparingState)
-
 	allocReady := make(chan struct{})
 	shardMgr.EXPECT().WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey{
 		CollectionID: 10,
@@ -298,20 +283,13 @@ func TestRedoInterceptorResolvesReplicatedSplitTargetAndAdmitsFlush(t *testing.T
 
 	msg := message.NewUpsertMessageBuilderV2().
 		WithVChannel(localSrc).
-		WithSplitTarget(&message.SplitTarget{Ordinal: 1, Vchannel: remoteT1}).
+		WithSplitTarget(&message.SplitTarget{Ordinal: 1, Vchannel: localT1}).
 		WithHeader(&message.UpsertMessageHeader{
 			CollectionId: 10,
 			Partitions:   []*message.PartitionSegmentAssignment{{PartitionId: 20, Rows: 1}},
 		}).
 		WithBody(&message.UpsertMessageBody{}).
-		MustBuildMutable().
-		WithReplicateHeader(&message.ReplicateHeader{
-			ClusterID:              "primary",
-			VChannel:               remoteSrc,
-			TimeTick:               50,
-			MessageID:              walimplstest.NewTestMessageID(1),
-			LastConfirmedMessageID: walimplstest.NewTestMessageID(1),
-		})
+		MustBuildMutable()
 
 	waitedOutside := make(chan struct{})
 	ctx := interceptors.WithAppendWait(t.Context(), func(wait func() error) error {

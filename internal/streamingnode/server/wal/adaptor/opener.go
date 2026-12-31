@@ -419,7 +419,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		if state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING {
 			continue
 		}
-		param.MVCCManager.ApplyRecoveryBarrier(vchannel, max(param.LastTimeTickMessage.TimeTick(), state.CheckpointTimeTick))
+		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
 	wal.readSide = readSide

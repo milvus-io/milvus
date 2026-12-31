@@ -1241,7 +1241,7 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 	_, err = tgtInterceptor.DoAppend(t.Context(), tgtCreateSeg, appendOK)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
 
-	// 3. Recovered preparing source remaps replicated DML _st via ordinal and routes to target-pure segment.
+	// 3. Recovered preparing source routes tagged DML to its target-pure segment.
 	split := &streamingpb.VChannelSplitState{SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets}
 	recMgr := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
 		ChannelInfo: types.PChannelInfo{Name: "p0", Term: 2},
@@ -1268,9 +1268,8 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 	recInterceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: recMgr})
 	defer recInterceptor.Close()
 
-	replica := &message.ReplicateHeader{ClusterID: "primary", VChannel: "remote_71v0", MessageID: id, LastConfirmedMessageID: id, TimeTick: 13}
-	remoteTarget := &message.SplitTarget{Ordinal: 1, Vchannel: "remote_71v2"}
-	in := message.NewInsertMessageBuilderV1().WithVChannel(source).WithSplitTarget(remoteTarget).
+	localTarget := &message.SplitTarget{Ordinal: 1, Vchannel: t2}
+	in := message.NewInsertMessageBuilderV1().WithVChannel(source).WithSplitTarget(localTarget).
 		WithHeader(&message.InsertMessageHeader{
 			CollectionId: 71,
 			Partitions:   []*message.PartitionSegmentAssignment{{PartitionId: 72, Rows: 1, BinarySize: 20}},
@@ -1281,16 +1280,16 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 				FieldId: 100, FieldName: "pk", Type: schemapb.DataType_Int64,
 				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{101}}}}},
 			}},
-		}).MustBuildMutable().WithTimeTick(14).WithReplicateHeader(replica)
+		}).MustBuildMutable().WithTimeTick(14)
 	_, err = recInterceptor.DoAppend(t.Context(), in, appendOK)
 	require.NoError(t, err)
 	require.Equal(t, t2, message.SplitTargetOf(in).GetVchannel())
 	require.EqualValues(t, 73, message.MustAsMutableInsertMessageV1(in).Header().Partitions[0].GetSegmentAssignment().GetSegmentId())
 
-	del := message.NewDeleteMessageBuilderV1().WithVChannel(source).WithSplitTarget(remoteTarget).
+	del := message.NewDeleteMessageBuilderV1().WithVChannel(source).WithSplitTarget(localTarget).
 		WithHeader(&message.DeleteMessageHeader{CollectionId: 71, Rows: 1}).
 		WithBody(&msgpb.DeleteRequest{CollectionID: 71, NumRows: 1, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{101}}}}}).
-		MustBuildMutable().WithTimeTick(15).WithReplicateHeader(replica)
+		MustBuildMutable().WithTimeTick(15)
 	_, err = recInterceptor.DoAppend(t.Context(), del, appendOK)
 	require.NoError(t, err)
 	require.Equal(t, t2, message.SplitTargetOf(del).GetVchannel())

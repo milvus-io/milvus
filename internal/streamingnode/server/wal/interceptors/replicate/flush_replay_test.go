@@ -14,9 +14,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency"
 	wallock "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -25,6 +27,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
+
+type flushReplayNoopShardManager struct{ shards.ShardManager }
+
+func (flushReplayNoopShardManager) SplitState(string) splitstate.State {
+	return splitstate.State{}
+}
 
 func TestLocalFlushDoesNotBlockOtherVChannels(t *testing.T) {
 	resource.InitForTest(t)
@@ -58,6 +66,7 @@ func TestLocalFlushDoesNotBlockOtherVChannels(t *testing.T) {
 			require.NoError(t, err)
 			param := &interceptors.InterceptorBuildParam{
 				ChannelInfo: channel, TxnManager: txn.NewTxnManager(channel, nil), ReplicateManager: rm,
+				ShardManager: flushReplayNoopShardManager{},
 			}
 			idempotent := idempotency.NewInterceptorBuilder().Build(param)
 			locker := wallock.NewInterceptorBuilder().Build(param)

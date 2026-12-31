@@ -274,7 +274,6 @@ func (s *mixCoordImpl) enableExternalAccess() {
 	querycoordv2.RegisterDDLCallbacks(s.queryCoordServer)
 	rootcoord.RegisterDDLCallbacks(s.rootcoordServer)
 	RegisterWALCallbacks(s)
-	RegisterShardSplitCallbacks(s)
 
 	// Only allocation RPCs can run until every callback is registered.
 	if !s.startAndUpdateHealthy() {

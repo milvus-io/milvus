@@ -97,7 +97,8 @@ func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collection
 	if err != nil {
 		return nil, err
 	}
-	if len(positions) == 0 || len(positions) != len(coll.VChannelNames) {
+	ddlChannels := coll.DDLChannels()
+	if len(positions) == 0 || len(positions) != len(ddlChannels) {
 		return nil, merr.WrapErrDataIntegrityMsg("incomplete snapshot boundaries for collection %d", collectionID)
 	}
 	info := &datapb.SnapshotInfo{
@@ -108,8 +109,8 @@ func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collection
 	}
 	data := &snapshotstorage.SnapshotData{SnapshotInfo: info}
 	populateSnapshotMetadata(data, coll, h.s.indexMeta.GetIndexesForCollection(collectionID, ""))
-	remaining := make(map[string]bool, len(coll.VChannelNames))
-	for _, channel := range coll.VChannelNames {
+	remaining := make(map[string]bool, len(ddlChannels))
+	for _, channel := range ddlChannels {
 		remaining[channel] = true
 	}
 	for _, pos := range positions {

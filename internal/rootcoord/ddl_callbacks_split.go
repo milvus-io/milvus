@@ -108,7 +108,7 @@ func (c *Core) PrepareShardSplitV2AckCallback(ctx context.Context, r message.Bro
 
 func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultPrepareShardSplitMessageV2) error {
 	h := r.Message.Header()
-	if len(h.TargetVchannels) != 2 || r.Results[h.SourceVchannel] == nil {
+	if len(h.TargetVchannels) != 2 {
 		return merr.WrapErrDataIntegrityMsg("incomplete PrepareShardSplit ACK for collection %d", h.CollectionId)
 	}
 	if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {

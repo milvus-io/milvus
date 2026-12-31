@@ -23,7 +23,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -82,20 +81,35 @@ func (c *Collection) DDLChannels() []string {
 	if len(c.ShardInfos) == 0 {
 		return slices.Clone(c.VirtualChannelNames)
 	}
-	return routing.ActiveDDLChannels(c.VirtualChannelNames, c.MarshalShardInfos())
+	out := make([]string, 0, len(c.VirtualChannelNames))
+	for _, vc := range c.VirtualChannelNames {
+		if shard, ok := c.ShardInfos[vc]; ok && shard.State == pb.ShardState_ShardRetired {
+			continue
+		}
+		out = append(out, vc)
+	}
+	return out
 }
 
 // HasActiveShardSplit reports whether any shard on the collection is in a
 // non-terminal split transition state (Preparing or Fenced).
 func (c *Collection) HasActiveShardSplit() bool {
 	for _, shard := range c.ShardInfos {
-		if shard == nil {
-			continue
-		}
 		switch shard.State {
 		case pb.ShardState_ShardSplitSourcePreparing,
 			pb.ShardState_ShardSplitTargetPreparing,
 			pb.ShardState_ShardFenced:
+			return true
+		}
+	}
+	return false
+}
+
+// HasFencedShardSplit reports whether any shard on the collection is currently
+// fenced during SwitchShardSplit.
+func (c *Collection) HasFencedShardSplit() bool {
+	for _, shard := range c.ShardInfos {
+		if shard.State == pb.ShardState_ShardFenced {
 			return true
 		}
 	}

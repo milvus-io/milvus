@@ -153,9 +153,9 @@ type Core struct {
 	allocatorsReady chan struct{}
 
 	mixCoord       types.MixCoord
-	streamingCoord   *streamingcoord.Server
-	quotaCenter      *QuotaCenter
-	keyManager       *KeyManager
+	streamingCoord *streamingcoord.Server
+	quotaCenter    *QuotaCenter
+	keyManager     *KeyManager
 
 	stateCode atomic.Int32
 	initOnce  sync.Once

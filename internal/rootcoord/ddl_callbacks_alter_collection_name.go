@@ -55,11 +55,8 @@ func (c *Core) broadcastAlterCollectionForRenameCollection(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetOldName(), typeutil.MaxTimestamp, false)
+	coll, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetOldName(), "RenameCollection")
 	if err != nil {
-		return err
-	}
-	if err := checkCollectionSplitOperation(coll, "RenameCollection"); err != nil {
 		return err
 	}
 

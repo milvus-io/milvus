@@ -267,7 +267,7 @@ func TestSplitAdmissionInsertV2UpsertV2AndPrepareGeneration(t *testing.T) {
 
 	// Interceptor DoAppend must apply Layer 0 split admission to keyed UpsertMessageV2
 	// before consulting the idempotency window, while letting unkeyed non-txn Upsert
-	// pass through to Layer 4 (timetick), and PrepareShardSplit bumps topologyGeneration.
+	// and PrepareShardSplit pass through cleanly.
 	shardMgr := mock_shards.NewMockShardManager(t)
 	shardMgr.EXPECT().SplitState(src).Return(preparingSource).Once()
 	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{MaxSize: 1 << 20}, &interceptors.InterceptorBuildParam{
@@ -275,7 +275,6 @@ func TestSplitAdmissionInsertV2UpsertV2AndPrepareGeneration(t *testing.T) {
 	})
 	defer interceptor.Close()
 
-	genBefore := interceptor.topologyGeneration
 	prep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}).
 		WithBody(&message.PrepareShardSplitMessageBody{}).MustBuildMutable()
@@ -283,7 +282,6 @@ func TestSplitAdmissionInsertV2UpsertV2AndPrepareGeneration(t *testing.T) {
 		return newTestMessageID(10), nil
 	})
 	require.NoError(t, err)
-	require.Equal(t, genBefore+1, interceptor.topologyGeneration)
 
 	upsertKeyedUntagged := message.NewUpsertMessageBuilderV2().WithVChannel(src).
 		WithIdempotencyKey("k-upsert").

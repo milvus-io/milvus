@@ -20,12 +20,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -34,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
 type splitEvents chan wal.TransformLogStreamEvent
@@ -80,8 +83,7 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 
 	srcState := manager.RecoverySnapshot().VChannels[src]
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, srcState.State)
-	require.EqualValues(t, 20, srcState.CheckpointTimeTick)
-	require.EqualValues(t, 20, srcState.Split.GetPrepareTimeTick())
+	require.EqualValues(t, 2, srcState.Split.GetSplitTaskId())
 	require.True(t, manager.Module(src).vchannelView.IsActive())
 	require.True(t, manager.Module(src).vchannelView.RetainsSplitTargetSegments())
 
@@ -219,4 +221,58 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 		WithBody(&message.PrepareShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(id15).WithTimeTick(15).IntoImmutableMessage(id15)
 	require.False(t, view.observeSplit(t.Context(), stalePrep, splitstate.PrepareFromImmutable(stalePrep)))
+	require.False(t, view.IsSplitSourceForTask(target, splitstate.PrepareFromImmutable(prepSrc)))
+	require.True(t, view.IsSplitSourceForTask(src, splitstate.PrepareFromImmutable(prepSrc)))
+
+	// Crash-replay regression: when VChannelMeta already persisted SPLIT_SOURCE_PREPARING
+	// at CheckpointTimeTick=20 while a pre-split mixed segment (created at 15, no _st)
+	// recovered as GROWING (closingTimeTick==0), replaying PrepareShardSplit at tick 20
+	// must reconstruct the segment close/flush while leaving post-split _st segments open.
+	preSplitCreate := message.MustAsImmutableCreateSegmentMessageV2(
+		message.NewCreateSegmentMessageBuilderV2().WithVChannel(src).
+			WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 1, SegmentId: 100}).
+			WithBody(&message.CreateSegmentMessageBody{}).
+			MustBuildMutable().WithLastConfirmed(id15).WithTimeTick(15).IntoImmutableMessage(id15),
+	)
+	preSplitMeta := segment.NewSegmentAssignmentMetaFromCreateSegmentMessage(preSplitCreate)
+	postSplitMeta := segView.AssignmentMeta()
+	scheduler := nodescheduler.New(1)
+	defer scheduler.Close()
+	submitted := make(chan nodescheduler.Task, 4)
+	submitPatch := mockey.Mock(mockey.GetMethod(scheduler, "Submit")).To(func(task nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
+		submitted <- task
+		return nil
+	}).Build()
+	defer submitPatch.UnPatch()
+
+	crashManager, err := NewPChannelRecoveryManager(PChannelManagerConfig{
+		PChannel:      "p",
+		VChannelMetas: map[string]*streamingpb.VChannelMeta{src: manager.Module(src).vchannelView.AssignmentMeta()},
+		Segments: map[int64]*streamingpb.SegmentAssignmentMeta{
+			100: preSplitMeta,
+			500: postSplitMeta,
+		},
+		Runtime: moduleapi.Runtime{Scheduler: scheduler},
+	})
+	require.NoError(t, err)
+	defer crashManager.Close()
+
+	// Before replay, both recovered GROWING segments report open on the write path.
+	_, openBefore := crashManager.Module(src).segments[100].WritePathRecoveryState()
+	require.True(t, openBefore)
+	require.Empty(t, submitted)
+
+	owner20 := tracker.Track(prepSrc)
+	ref20 := owner20.Clone()
+	crashManager.ObserveMessage(t.Context(), ref20)
+	ref20.Release()
+	owner20.Release()
+
+	// Pre-split mixed segment 100 is now closed (flushing), schedules its L1 commit task,
+	// and is excluded from write-path recovery, whereas post-split _st segment 500 stays open.
+	require.Len(t, submitted, 1)
+	_, openPreAfter := crashManager.Module(src).segments[100].WritePathRecoveryState()
+	require.False(t, openPreAfter)
+	_, openPostAfter := crashManager.Module(src).segments[500].WritePathRecoveryState()
+	require.True(t, openPostAfter)
 }

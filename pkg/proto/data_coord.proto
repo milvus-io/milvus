@@ -857,7 +857,8 @@ message ShardSplitTaskInfo {
   repeated string target_vchannels = 4; // Ordinal order, immutable for the task.
   ShardSplitTaskState state = 5;
   uint64 switch_time_tick = 6;
-  bool collection_dropping = 7;
+  bool collection_dropping = 7; // Deprecated: collection drop self-cleans via MetaStore hooks.
+  uint64 prepare_time_tick = 8; // Source WAL TimeTick of PrepareShardSplit captured at FastAck.
 }
 
 // Immutable per-plan routing projection for HashSplitCompaction workers and

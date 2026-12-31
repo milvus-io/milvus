@@ -109,8 +109,8 @@ type Meta struct {
 	splitLocks               *lock.KeyLock[int64]
 	splitLocksOnce           sync.Once
 	splitMu                  sync.RWMutex
-	activeShardSplits        map[int64]*datapb.ShardSplitTaskInfo // collection ID -> immutable task root
-	quarantinedShardSplits   map[int64]struct{}                   // collection ID -> set when cache reconciliation failed
+	activeShardSplits        map[int64]map[string]*datapb.ShardSplitTaskInfo // collection ID -> source vchannel -> immutable task root
+	knownSplitCollections    map[int64]struct{}                              // collection IDs with active or historical split records
 	segmentLocks             *lock.KeyLock[int64]
 	segmentLocksOnce         sync.Once
 	segmentManifestLocksOnce sync.Once

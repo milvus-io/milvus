@@ -136,6 +136,30 @@ func TestRootCoordRejectsDDLsDuringActiveShardSplit(t *testing.T) {
 	// Normal (non-splitting) collection passes checkCollectionSplitOperation.
 	require.NoError(t, checkCollectionSplitOperation(nil, "AlterCollection"))
 	require.NoError(t, checkCollectionSplitOperation(&model.Collection{CollectionID: 1}, "AlterCollection"))
+
+	// CreatePartition rejects new partitions when a shard is Fenced during SwitchShardSplit,
+	// while idempotent retries for an already-existing partition continue to succeed.
+	fencedColl := coll.Clone()
+	fencedColl.ShardInfos["p0_100v0"].State = etcdpb.ShardState_ShardFenced
+	mt.setCollectionLocked(fencedColl)
+	existingPartName := fencedColl.Partitions[0].PartitionName
+	mt.partitionName2ID[fencedColl.CollectionID] = map[string]int64{
+		existingPartName: fencedColl.Partitions[0].PartitionID,
+	}
+	existingPartID, err := core.broadcastCreatePartition(ctx, &milvuspb.CreatePartitionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+		PartitionName:  existingPartName,
+	})
+	require.ErrorIs(t, err, errIgnoerdCreatePartition)
+	require.Equal(t, fencedColl.Partitions[0].PartitionID, existingPartID)
+
+	_, err = core.broadcastCreatePartition(ctx, &milvuspb.CreatePartitionRequest{
+		DbName:         viewTestDBName,
+		CollectionName: coll.Name,
+		PartitionName:  "new_part",
+	})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }
 
 func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
@@ -187,10 +211,20 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 		},
 	}
 
-	// Incomplete ACK is rejected.
+	// Incomplete ACK (malformed target count) is rejected.
+	badPrepRaw := message.NewPrepareShardSplitMessageBuilderV2().
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:    viewTestCollID,
+			SplitTaskId:     9001,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
+		WithBroadcast([]string{src, t1, ctrl}).
+		MustBuildBroadcast()
 	require.ErrorIs(t, core.PrepareShardSplitV2AckCallback(ctx, message.BroadcastResultPrepareShardSplitMessageV2{
-		Message: prepRes.Message,
-		Results: map[string]*message.AppendResult{t1: {TimeTick: 130}},
+		Message: message.MustAsBroadcastPrepareShardSplitMessageV2(badPrepRaw),
+		Results: map[string]*message.AppendResult{src: {TimeTick: 120}, t1: {TimeTick: 130}},
 	}), merr.ErrDataIntegrity)
 
 	// Prepare applies routing and keeps ShardsNum == 1 (generalCnt unchanged).

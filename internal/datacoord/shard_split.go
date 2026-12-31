@@ -18,8 +18,8 @@ package datacoord
 
 import (
 	"context"
+	"slices"
 	"strconv"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -31,12 +31,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	pkindexmanifest "github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/metacache"
-	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -58,11 +58,10 @@ func (s *Server) wakeSplitLoop() {
 	}
 }
 
-func splitActionable(t *datapb.ShardSplitTaskInfo) bool {
-	return t != nil && t.GetState() == datapb.ShardSplitTaskState_ShardSplitPreparing
-}
-
 func (s *Server) enqueueDroppedShardSplitCleanup(collectionID int64) {
+	if s.meta == nil || !s.meta.HasKnownShardSplitRecords(collectionID) {
+		return
+	}
 	s.splitDropMu.Lock()
 	if s.droppedSplitColls == nil {
 		s.droppedSplitColls = make(map[int64]struct{})
@@ -93,29 +92,21 @@ func (s *Server) isCollectionDroppedForSplit(ctx context.Context, collectionID i
 }
 
 func (s *Server) cleanupDroppedShardSplits(ctx context.Context) {
+	candidates := typeutil.NewUniqueSet()
 	s.splitDropMu.Lock()
-	candidates := make([]int64, 0, len(s.droppedSplitColls))
 	for collID := range s.droppedSplitColls {
-		candidates = append(candidates, collID)
+		candidates.Insert(collID)
 	}
 	s.splitDropMu.Unlock()
 
-	seen := make(map[int64]struct{}, len(candidates))
-	for _, collID := range candidates {
-		seen[collID] = struct{}{}
-	}
 	for _, t := range s.meta.ActiveShardSplits() {
 		collID := t.GetCollectionId()
-		if _, ok := seen[collID]; ok {
-			continue
-		}
 		if c := s.meta.GetCollection(collID); c == nil || !c.IsCreated() {
-			candidates = append(candidates, collID)
-			seen[collID] = struct{}{}
+			candidates.Insert(collID)
 		}
 	}
 
-	for _, collID := range candidates {
+	for collID := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
@@ -146,17 +137,6 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 		defer s.serverLoopWg.Done()
 		ticker := time.NewTicker(splitWaitPollInterval)
 		defer ticker.Stop()
-
-		type retryState struct {
-			nextAttempt time.Time
-			delay       time.Duration
-		}
-		var mu sync.Mutex
-		running := make(map[int64]bool)
-		backoff := make(map[int64]retryState)
-		var workers sync.WaitGroup
-		defer workers.Wait()
-
 		for {
 			select {
 			case <-ctx.Done():
@@ -164,67 +144,7 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 			case <-ticker.C:
 			case <-wakeCh:
 			}
-			for _, collID := range s.meta.QuarantinedShardSplits() {
-				if _, err := s.meta.ActiveShardSplit(ctx, collID); err != nil && ctx.Err() == nil {
-					mlog.RatedWarn(ctx, rate.Every(5*time.Second), "reconcile quarantined shard split failed",
-						mlog.FieldCollectionID(collID), mlog.Err(err))
-				}
-			}
 			s.cleanupDroppedShardSplits(ctx)
-			active := s.meta.ActionableShardSplits(splitActionable)
-			actionableSet := make(map[int64]struct{}, len(active))
-			now := time.Now()
-			for _, t := range active {
-				collID := t.GetCollectionId()
-				actionableSet[collID] = struct{}{}
-				mu.Lock()
-				if running[collID] {
-					mu.Unlock()
-					continue
-				}
-				if b, ok := backoff[collID]; ok && now.Before(b.nextAttempt) {
-					mu.Unlock()
-					continue
-				}
-				running[collID] = true
-				mu.Unlock()
-
-				workers.Add(1)
-				go func(task *datapb.ShardSplitTaskInfo) {
-					defer workers.Done()
-					role, _, err := ddl.GetReplicationRole(ctx)
-					if err == nil {
-						err = s.stepShardSplit(ctx, task, role == replicateutil.RolePrimary)
-					}
-					if err != nil {
-						if ctx.Err() == nil {
-							mlog.Warn(ctx, "retry shard split", mlog.FieldTaskID(task.GetTaskId()), mlog.String("state", task.GetState().String()), mlog.Err(err))
-						}
-						mu.Lock()
-						delete(running, collID)
-						delay := min(max(backoff[collID].delay*2, splitWaitPollInterval), 2*time.Second)
-						backoff[collID] = retryState{nextAttempt: time.Now().Add(delay), delay: delay}
-						mu.Unlock()
-						return
-					}
-					next, curErr := s.meta.ActiveShardSplit(ctx, collID)
-					mu.Lock()
-					delete(running, collID)
-					if curErr == nil && splitActionable(next) {
-						backoff[collID] = retryState{nextAttempt: time.Now().Add(splitWaitPollInterval)}
-					} else {
-						delete(backoff, collID)
-					}
-					mu.Unlock()
-				}(t)
-			}
-			mu.Lock()
-			for collID := range backoff {
-				if _, ok := actionableSet[collID]; !ok {
-					delete(backoff, collID)
-				}
-			}
-			mu.Unlock()
 		}
 	}()
 	go func() {
@@ -245,10 +165,7 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 				continue
 			}
 			for _, c := range s.meta.GetAllCollections() {
-				if availableSplitDMLPChannels(c) < 2 || s.checkSplitCollectionReady(ctx, c) != nil {
-					continue
-				}
-				if task, err := s.meta.ActiveShardSplit(ctx, c.ID); err != nil || task != nil {
+				if availableSplitDMLPChannels(c) < 2 || s.meta.HasActiveShardSplit(c.ID) || s.checkSplitCollectionReady(ctx, c) != nil {
 					continue
 				}
 				if source := s.hotShard(ctx, c); source != "" {
@@ -262,10 +179,6 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 			}
 		}
 	}()
-}
-
-func splitTerminal(st datapb.ShardSplitTaskState) bool {
-	return st == datapb.ShardSplitTaskState_ShardSplitDone
 }
 
 func (s *Server) checkSplitClusterCapabilities(ctx context.Context) error {
@@ -294,16 +207,10 @@ func (s *Server) collectionHasPKIndex(ctx context.Context, collectionID int64) (
 }
 
 func (s *Server) collectionHasPKIndexManifest(ctx context.Context, collectionID int64) (bool, error) {
-	kvStore := s.kv
-	if kvStore == nil && s.meta != nil {
-		if cat, ok := s.meta.Catalog.(*dckv.Catalog); ok {
-			kvStore = cat.MetaKv
-		}
+	if s.kv == nil {
+		return false, merr.WrapErrServiceNotReadyMsg("meta kv is not initialized for shard split pkindex check")
 	}
-	if kvStore == nil {
-		return false, nil
-	}
-	return kvStore.HasPrefix(ctx, pkindexmanifest.PointerPrefix+strconv.FormatInt(collectionID, 10)+"/")
+	return s.kv.HasPrefix(ctx, pkindexmanifest.PointerPrefix+strconv.FormatInt(collectionID, 10)+"/")
 }
 
 func availableSplitDMLPChannels(c *metacache.CollectionInfo) int {
@@ -332,15 +239,32 @@ func checkSplitCollectionEligible(c *metacache.CollectionInfo) error {
 	if maxShards := Params.ProxyCfg.MaxShardNum.GetAsInt(); len(c.PublishedReadVChannels())+1 > maxShards {
 		return merr.WrapErrParameterInvalidMsg("collection %d is ineligible for online shard split: shard count %d would exceed proxy.maxShardNum (%d)", c.ID, len(c.PublishedReadVChannels())+1, maxShards)
 	}
-	if len(c.DroppingPartitions) > 0 ||
-		typeutil.IsExternalCollection(c.Schema) {
+	if len(c.DroppingPartitions) > 0 {
+		return merr.WrapErrServiceNotReadyMsg("collection %d has dropping partitions: retry shard split after partition drop completes", c.ID)
+	}
+	if typeutil.IsExternalCollection(c.Schema) {
 		return merr.WrapErrParameterInvalidMsg("collection %d is ineligible for online shard split", c.ID)
 	}
 	return nil
 }
 
+func exceedRatio(val, limit int64) float64 {
+	if limit <= 0 || val < limit {
+		return -1
+	}
+	return float64(val) / float64(limit)
+}
+
 func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) string {
-	type stats struct{ rows, bytes int64 }
+	maxRows := Params.DataCoordCfg.ShardSplitMaxShardRows.GetAsInt64()
+	maxSize := Params.DataCoordCfg.ShardSplitMaxShardSize.GetAsInt64()
+	if (maxRows <= 0 && maxSize <= 0) || s.meta.IsCollectionCompactionBlocked(c.ID) {
+		return ""
+	}
+	type stats struct {
+		rows, bytes int64
+		blocked     bool
+	}
 	sums := map[string]stats{}
 	excluded := s.meta.UnpublishedSegmentMembers(ctx, c.ID)
 	for _, seg := range s.meta.SelectSegments(ctx, meta.WithCollection(c.ID)) {
@@ -348,14 +272,12 @@ func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) stri
 			continue
 		}
 		st := sums[seg.GetInsertChannel()]
+		if meta.IsFlushState(seg.GetState()) && (meta.SegmentTransformStart(seg) == 0 || s.meta.IsSegmentCompactionProtected(seg.GetID())) {
+			st.blocked = true
+		}
 		st.rows += seg.GetNumOfRows()
 		st.bytes += seg.GetSegmentSize()
 		sums[seg.GetInsertChannel()] = st
-	}
-	maxRows := Params.DataCoordCfg.ShardSplitMaxShardRows.GetAsInt64()
-	maxSize := Params.DataCoordCfg.ShardSplitMaxShardSize.GetAsInt64()
-	if maxRows <= 0 && maxSize <= 0 {
-		return ""
 	}
 	bestCh := ""
 	bestRatio := 0.0
@@ -364,23 +286,11 @@ func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) stri
 			continue
 		}
 		st := sums[ch]
-		over := false
-		ratio := 0.0
-		if maxRows > 0 && st.rows >= maxRows {
-			over = true
-			if r := float64(st.rows) / float64(maxRows); r > ratio {
-				ratio = r
-			}
+		if st.blocked {
+			continue
 		}
-		if maxSize > 0 && st.bytes >= maxSize {
-			over = true
-			if r := float64(st.bytes) / float64(maxSize); r > ratio {
-				ratio = r
-			}
-		}
-		if over && (bestCh == "" || ratio > bestRatio) {
-			bestCh = ch
-			bestRatio = ratio
+		if r := max(exceedRatio(st.rows, maxRows), exceedRatio(st.bytes, maxSize)); r >= 1 && r > bestRatio {
+			bestCh, bestRatio = ch, r
 		}
 	}
 	return bestCh
@@ -429,27 +339,32 @@ func (s *Server) checkSplitCollectionReady(ctx context.Context, c *metacache.Col
 }
 
 func (s *Server) checkSplitSourceReady(ctx context.Context, collection int64, source string) error {
-	// A compacted legacy base with no replay cursor cannot certify its
-	// transform prefix at cutover. Wait for normal repair.
+	if s.meta.HasActiveShardSplit(collection) {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is already splitting", collection)
+	}
+	if s.meta.IsCollectionCompactionBlocked(collection) {
+		return merr.WrapErrServiceNotReadyMsg("collection %d compaction is blocked by snapshot protection", collection)
+	}
 	for _, seg := range s.meta.SelectSegments(ctx, meta.WithCollection(collection), meta.WithChannel(source), meta.SegmentFilterFunc(meta.IsSegmentHealthy)) {
-		if seg.GetLevel() != datapb.SegmentLevel_L0 && meta.IsFlushState(seg.GetState()) && meta.SegmentTransformStart(seg) == 0 {
+		if seg.GetLevel() == datapb.SegmentLevel_L0 || !meta.IsFlushState(seg.GetState()) {
+			continue
+		}
+		// A compacted legacy base with no replay cursor cannot certify its
+		// transform prefix at cutover. Wait for normal repair.
+		if meta.SegmentTransformStart(seg) == 0 {
 			return merr.WrapErrServiceNotReadyMsg("source segment %d has no certified transform start", seg.GetID())
 		}
-	}
-	current, err := s.meta.ActiveShardSplit(ctx, collection)
-	if err != nil {
-		return err
-	}
-	if current != nil {
-		return merr.WrapErrServiceNotReadyMsg("collection %d is already splitting", collection)
+		if s.meta.IsSegmentCompactionProtected(seg.GetID()) {
+			return merr.WrapErrServiceNotReadyMsg("source segment %d is protected from compaction by snapshot", seg.GetID())
+		}
 	}
 	return nil
 }
 
-func (s *Server) allocSplitTask(ctx context.Context, c *metacache.CollectionInfo, source string) (*datapb.ShardSplitTaskInfo, error) {
+func (s *Server) allocPrepareTargets(ctx context.Context, c *metacache.CollectionInfo, source string) ([]string, int64, error) {
 	first, err := routing.NextVChannelIndex(c.VChannelNames)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	targets, err := snmanager.StaticStreamingNodeManager.AllocVirtualChannels(ctx, balancer.AllocVChannelParam{
 		CollectionID:     c.ID,
@@ -459,15 +374,31 @@ func (s *Server) allocSplitTask(ctx context.Context, c *metacache.CollectionInfo
 		RequireReadyRW:   true,
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	if len(targets) != 2 {
+		return nil, 0, merr.WrapErrDataIntegrityMsg("allocated %d target vchannels for collection %d, want 2", len(targets), c.ID)
+	}
+	_, _, _, _, changed, err := routing.ApplyPrepare(
+		c.VChannelNames, c.PChannelNames, c.ShardInfos, c.ShardModulus,
+		source, [2]string{targets[0], targets[1]},
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !changed {
+		return nil, 0, merr.WrapErrServiceNotReadyMsg("collection %d already prepared targets %v", c.ID, targets)
 	}
 	id, _, err := allocator.AllocNWithContext(ctx, s.allocator, 1)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return newSplitTask(id, c.ID, source, targets, c)
+	return targets, id, nil
 }
 
+// SplitShard validates admission under the collection broadcast lock, allocates
+// target VChannels, and broadcasts PrepareShardSplitMessageV2 in one step using
+// FastAck. ObserveShardSplitAck persists the task at ShardSplitCompacting.
 func (s *Server) SplitShard(ctx context.Context, collection int64, source string) (*datapb.ShardSplitTaskInfo, error) {
 	bc, err := s.ddl.StartBroadcastWithCollectionID(ctx, collection)
 	if err != nil {
@@ -488,35 +419,44 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if err := s.checkSplitSourceReady(ctx, collection, source); err != nil {
 		return nil, err
 	}
-	t, err := s.allocSplitTask(ctx, c, source)
+	targets, id, err := s.allocPrepareTargets(ctx, c, source)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.meta.SaveShardSplitTask(ctx, nil, t); err != nil {
+
+	channels := []string{source, targets[0], targets[1]}
+	msg := message.NewPrepareShardSplitMessageBuilderV2().
+		WithIdempotencyKey(message.NewCollectionScopedIdempotencyKey(collection, strconv.FormatInt(id, 10))).
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:    collection,
+			SplitTaskId:     id,
+			SourceVchannel:  source,
+			TargetVchannels: slices.Clone(targets),
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{
+			Schema:       c.Schema,
+			PartitionIds: c.Partitions,
+		}).
+		WithBroadcast(channels).
+		MustBuildBroadcast()
+	res, err := bc.Broadcast(ctx, msg)
+	if err != nil {
 		return nil, err
 	}
-	s.wakeSplitLoop()
-	return t, nil
+	var prepareTT uint64
+	if res != nil && res.AppendResults[source] != nil {
+		prepareTT = res.AppendResults[source].TimeTick
+	}
+	return &datapb.ShardSplitTaskInfo{
+		TaskId:          id,
+		CollectionId:    collection,
+		SourceVchannel:  source,
+		TargetVchannels: slices.Clone(targets),
+		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
+		PrepareTimeTick: prepareTT,
+	}, nil
 }
 
 func (s *Server) CheckShardSplitOperation(ctx context.Context, collection int64, op string) error {
 	return s.meta.CheckShardSplitOperation(ctx, collection, op)
-}
-
-// stepShardSplit drives the Preparing stage of online shard split and parks
-// cleanly once PrepareShardSplit has been acknowledged into ShardSplitCompacting.
-func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo, primary bool) error {
-	switch t.GetState() {
-	case datapb.ShardSplitTaskState_ShardSplitPreparing:
-		if !primary {
-			return s.dropUnbroadcastPreparingTask(ctx, t, "", nil)
-		}
-		return s.broadcastShardSplit(ctx, t)
-	case datapb.ShardSplitTaskState_ShardSplitCompacting:
-		// Compacting, Prewarming, Switching, Draining, and RetiringSource land
-		// in follow-up PRs; park cleanly here after PrepareShardSplit ACKs.
-		return nil
-	default:
-		return nil
-	}
 }

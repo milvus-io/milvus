@@ -21,7 +21,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -51,11 +50,10 @@ func (s State) Equal(other State) bool {
 
 // PrepareControl carries the validated header fields of PrepareShardSplitMessageV2.
 type PrepareControl struct {
-	CollectionID                  int64
-	SplitTaskID                   int64
-	SourceVChannel                string
-	Targets                       []string
-	PrepareLastConfirmedMessageID *commonpb.MessageID
+	CollectionID   int64
+	SplitTaskID    int64
+	SourceVChannel string
+	Targets        []string
 }
 
 func prepareFromHeader(h *message.PrepareShardSplitMessageHeader) PrepareControl {
@@ -72,18 +70,13 @@ func PrepareFromMutable(msg message.MutableMessage) PrepareControl {
 }
 
 func PrepareFromImmutable(msg message.ImmutableMessage) PrepareControl {
-	c := prepareFromHeader(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
-	if id := msg.LastConfirmedMessageID(); id != nil {
-		c.PrepareLastConfirmedMessageID = id.IntoProto()
-	}
-	return c
+	return prepareFromHeader(message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header())
 }
 
 // NextPrepare computes the local PrepareShardSplit transition under the
 // VChannel's exclusive lock. It is used by both append admission and
-// checkpoint replay. Redelivery keeps the first durable time tick of the
-// preparation phase.
-func (c PrepareControl) NextPrepare(local string, tt uint64, old State) (State, error) {
+// checkpoint replay.
+func (c PrepareControl) NextPrepare(local string, _ uint64, old State) (State, error) {
 	source := local == c.SourceVChannel
 	if c.SplitTaskID <= 0 || c.CollectionID <= 0 || c.SourceVChannel == "" ||
 		len(c.Targets) != 2 || c.Targets[0] == "" || c.Targets[1] == "" ||
@@ -98,31 +91,28 @@ func (c PrepareControl) NextPrepare(local string, tt uint64, old State) (State, 
 		return State{}, status.NewUnrecoverableError("shard %s already has split task %d", local, old.Split.GetSplitTaskId())
 	}
 	nextState := streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING
-	split := &streamingpb.VChannelSplitState{
-		SplitTaskId:     c.SplitTaskID,
-		SourceVchannel:  c.SourceVChannel,
-		TargetVchannels: slices.Clone(c.Targets),
-	}
 	if source {
 		nextState = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING
-		split.PrepareLastConfirmedMessageId = proto.CloneOf(c.PrepareLastConfirmedMessageID)
-		split.PrepareTimeTick = tt
 	}
 	return State{
 		VChannelState: nextState,
-		Split:         split,
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     c.SplitTaskID,
+			SourceVchannel:  c.SourceVChannel,
+			TargetVchannels: slices.Clone(c.Targets),
+		},
 	}, nil
 }
 
-// Target resolves the WAL envelope `_st` header to this cluster's local target
-// name. Ordinary writes and writes to untouched siblings omit `_st`.
-func Target(state State, vc string, target *message.SplitTarget, replicated bool) (string, error) {
+// Target validates and resolves the WAL envelope `_st` header to the local
+// split target name. Ordinary writes and writes to untouched siblings omit `_st`.
+func Target(state State, vc string, target *message.SplitTarget) (string, error) {
 	effective := state.EffectiveState()
 	switch effective {
 	case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
 		if target != nil && uint64(target.GetOrdinal()) < uint64(len(state.Split.GetTargetVchannels())) {
 			local := state.Split.TargetVchannels[target.GetOrdinal()]
-			if replicated || target.GetVchannel() == local {
+			if target.GetVchannel() == local {
 				return local, nil
 			}
 		}
@@ -143,7 +133,7 @@ func Target(state State, vc string, target *message.SplitTarget, replicated bool
 func ValidateAdmission(msg message.MutableMessage, state State) error {
 	switch msg.MessageType() {
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
-		_, err := Target(state, msg.VChannel(), message.SplitTargetOf(msg), msg.ReplicateHeader() != nil)
+		_, err := Target(state, msg.VChannel(), message.SplitTargetOf(msg))
 		return err
 	case message.MessageTypeUpdate:
 		effective := state.EffectiveState()

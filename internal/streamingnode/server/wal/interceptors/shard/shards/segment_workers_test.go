@@ -1056,7 +1056,7 @@ func TestSegmentFlushWorker_WALUnavailableDuringRetry(t *testing.T) {
 	}
 }
 
-func TestSegmentFlushWorker_AttachesSplitTargetWhenPresent(t *testing.T) {
+func TestSegmentFlushWorker_DoesNotAttachSplitTargetToFlushMessage(t *testing.T) {
 	paramtable.Init()
 	resource.InitForTest(t)
 	channel := types.PChannelInfo{Name: "test_channel", Term: 1}

@@ -260,8 +260,11 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 		if m.vchannelView == nil && msg.VChannel() != control.SourceVChannel {
 			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
 		}
-		if m.vchannelView != nil && m.vchannelView.observeSplit(ctx, msg, control) && msg.VChannel() == control.SourceVChannel {
-			m.flushAllSegmentsCreatedBefore(ctx, retained)
+		if m.vchannelView != nil {
+			_ = m.vchannelView.observeSplit(ctx, msg, control)
+			if m.vchannelView.IsSplitSourceForTask(msg.VChannel(), control) {
+				m.flushPreSplitSegmentsCreatedBefore(ctx, retained)
+			}
 		}
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
@@ -622,6 +625,20 @@ func (m *VChannelRecoveryModule) flushAllSegmentsCreatedBefore(
 ) {
 	for _, view := range m.segments {
 		if view.CreateTimeTick() >= msg.Message().TimeTick() {
+			continue
+		}
+		if view.Flush(ctx, msg) {
+			m.markSegmentUpdatedLocked(view.ID())
+		}
+	}
+}
+
+func (m *VChannelRecoveryModule) flushPreSplitSegmentsCreatedBefore(
+	ctx context.Context,
+	msg message.RetainedImmutableMessage,
+) {
+	for _, view := range m.segments {
+		if view.HasSplitTarget() || view.CreateTimeTick() >= msg.Message().TimeTick() {
 			continue
 		}
 		if view.Flush(ctx, msg) {

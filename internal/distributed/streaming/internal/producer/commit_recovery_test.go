@@ -17,9 +17,11 @@ import (
 	handlerproducer "github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -30,6 +32,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
+
+type commitRecoveryNoopShardManager struct{ shards.ShardManager }
+
+func (commitRecoveryNoopShardManager) SplitState(string) splitstate.State {
+	return splitstate.State{}
+}
 
 // Inject response loss ABOVE successful server Commit handling. Exercise the
 // real producer retry loop and TimeTick interceptor, not backend Append retries.
@@ -64,7 +72,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				barrier := timetick.NewTimeTickMsg(1, floor, 0, true).IntoImmutableMessage(floor)
 				server := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 					ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier, LastConfirmedMessageID: floor,
-					TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1),
+					TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1), ShardManager: commitRecoveryNoopShardManager{},
 				})
 				defer server.Close()
 				var mu sync.Mutex
@@ -177,7 +185,7 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						barrier := timetick.NewTimeTickMsg(1, floor, 0, true).IntoImmutableMessage(floor)
 						server := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 							ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier, LastConfirmedMessageID: floor,
-							TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1),
+							TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(1), ShardManager: commitRecoveryNoopShardManager{},
 						})
 						defer server.Close()
 						var mu sync.Mutex

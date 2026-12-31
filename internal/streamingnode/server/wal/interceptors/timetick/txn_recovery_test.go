@@ -41,6 +41,7 @@ func TestRecoveredTransactionPinsLaterAcknowledgements(t *testing.T) {
 	impl := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 		ChannelInfo: types.PChannelInfo{Name: t.Name()}, LastTimeTickMessage: barrier,
 		LastConfirmedMessageID: floor, TxnManager: manager, MVCCManager: mvcc.NewMVCCManager(3),
+		ShardManager:           noopTestShardManager{},
 		InitialRecoverSnapshot: &recovery.RecoverySnapshot{TxnBuffer: buffer},
 	}).(*timeTickAppendInterceptor)
 	defer impl.Close()

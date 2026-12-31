@@ -172,11 +172,8 @@ func (c *Core) broadcastAlterCollectionForAlterFunction(ctx context.Context, req
 	}
 	defer broadcaster.Close()
 
-	oldColl, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	oldColl, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
 	if err != nil {
-		return err
-	}
-	if err := checkCollectionSplitOperation(oldColl, "AlterCollection"); err != nil {
 		return err
 	}
 	if err := rejectExternalCollectionFunctionMutation(oldColl.ToCollectionSchemaPB()); err != nil {

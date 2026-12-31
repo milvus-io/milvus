@@ -65,9 +65,6 @@ func (impl *timeTickAppendInterceptor) validateSplitAdmission(msg message.Mutabl
 	if funcutil.IsControlChannel(msg.VChannel()) {
 		return nil
 	}
-	if impl.operator == nil || impl.operator.interceptorBuildParam == nil || impl.operator.interceptorBuildParam.ShardManager == nil {
-		return nil
-	}
 	return splitstate.ValidateAdmission(msg, impl.operator.interceptorBuildParam.ShardManager.SplitState(msg.VChannel()))
 }
 

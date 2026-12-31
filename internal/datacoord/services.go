@@ -2508,6 +2508,13 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	coll = s.meta.GetCollection(req.GetCollectionId())
+	if !coll.IsCreated() {
+		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
+	}
+	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during manifest update admission", req.GetCollectionId())), nil
+	}
 	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionId(), "BatchUpdateManifest"); err != nil {
 		return merr.Status(err), nil
 	}

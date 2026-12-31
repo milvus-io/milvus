@@ -32,7 +32,6 @@ var (
 )
 
 type idempotencyInterceptor struct {
-	param  *interceptors.InterceptorBuildParam
 	config WindowConfig
 	cache  *windowManager
 
@@ -54,6 +53,7 @@ type idempotencyInterceptor struct {
 	// them; a duplicate short-circuit here would otherwise acknowledge data that
 	// is neither persisted nor replicated.
 	replicateRole func() replicateutil.Role
+	splitState    func(string) splitstate.State
 }
 
 func (impl *idempotencyInterceptor) Name() string {
@@ -61,10 +61,17 @@ func (impl *idempotencyInterceptor) Name() string {
 }
 
 func newIdempotencyInterceptor(config WindowConfig) *idempotencyInterceptor {
-	return newIdempotencyInterceptorWithParam(config, nil)
+	return newIdempotencyInterceptorInternal(config, nil, func(string) splitstate.State { return splitstate.State{} })
 }
 
 func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors.InterceptorBuildParam) *idempotencyInterceptor {
+	if param == nil || param.ShardManager == nil {
+		panic("idempotency interceptor requires non-nil ShardManager")
+	}
+	return newIdempotencyInterceptorInternal(config, param, param.ShardManager.SplitState)
+}
+
+func newIdempotencyInterceptorInternal(config WindowConfig, param *interceptors.InterceptorBuildParam, splitStateFn func(string) splitstate.State) *idempotencyInterceptor {
 	var currentTimeTick idempotencyutils.CurrentTimeTickProvider
 	var txnActive idempotencyutils.TxnActiveChecker
 	if param != nil && param.MVCCManager != nil {
@@ -91,11 +98,11 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 	cache := newWindowManager(config)
 	cache.start()
 	interceptor := &idempotencyInterceptor{
-		param:                  param,
 		cache:                  cache,
 		txnInsertResultBuffers: idempotencyutils.NewTxnInsertResultBuffers(currentTimeTick, txnActive),
 		txnActive:              txnActive,
 		replicateRole:          replicateRole,
+		splitState:             splitStateFn,
 		config:                 config,
 	}
 	if param != nil && param.InitialRecoverSnapshot != nil {
@@ -160,23 +167,7 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 	}
 }
 
-func (impl *idempotencyInterceptor) splitState(vc string) splitstate.State {
-	if impl.param != nil && impl.param.ShardManager != nil {
-		return impl.param.ShardManager.SplitState(vc)
-	}
-	return splitstate.State{}
-}
-
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
-	if !funcutil.IsControlChannel(msg.VChannel()) && msg.MessageType() == message.MessageTypePrepareShardSplit {
-		id, err := append(ctx, msg)
-		if err == nil {
-			impl.replicatedMu.Lock()
-			impl.topologyGeneration++
-			impl.replicatedMu.Unlock()
-		}
-		return id, err
-	}
 	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
 		impl.replicatedMu.Lock()
 		defer impl.replicatedMu.Unlock()

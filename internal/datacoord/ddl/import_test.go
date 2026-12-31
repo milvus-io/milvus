@@ -31,7 +31,8 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -326,24 +327,18 @@ func TestBroadcastImportRejectsActiveSplitAndSplitRouting(t *testing.T) {
 	pPK := mockey.Mock(index.HasLivePKIndex).Return(false).Build()
 	defer pPK.UnPatch()
 
-	// 1. Active shard split rejects Import with ErrServiceNotReady.
-	var activeTask *datapb.ShardSplitTaskInfo = &datapb.ShardSplitTaskInfo{
-		TaskId:          11,
-		CollectionId:    100,
-		SourceVchannel:  "p0_100v0",
-		TargetVchannels: []string{"p1_100v1", "p2_100v2"},
-		State:           datapb.ShardSplitTaskState_ShardSplitPreparing,
-	}
-	pActive := mockey.Mock((*meta.Meta).ActiveShardSplit).To(func(*meta.Meta, context.Context, int64) (*datapb.ShardSplitTaskInfo, error) {
-		return activeTask, nil
+	// 1. Active shard split rejects Import consistently with ErrParameterInvalid.
+	splitActive := true
+	pActive := mockey.Mock((*meta.Meta).HasActiveShardSplit).To(func(*meta.Meta, int64) bool {
+		return splitActive
 	}).Build()
 	defer pActive.UnPatch()
 
 	_, _, err := cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 1, []string{"p0_100v0"}, "k1", internalpb.ImportVersion_ImportVersionV2)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 
 	// 2. Historically split collection (ShardModulus > 0) rejects Import with ErrParameterInvalid.
-	activeTask = nil
+	splitActive = false
 	mt.AddCollection(&meta.CollectionInfo{
 		ID:            100,
 		DatabaseName:  "default",
@@ -354,6 +349,70 @@ func TestBroadcastImportRejectsActiveSplitAndSplitRouting(t *testing.T) {
 	})
 	_, _, err = cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 2, []string{"p1_100v1", "p2_100v2"}, "k2", internalpb.ImportVersion_ImportVersionV2)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestStartBroadcastWithCollectionIDVerifiesIdentityAfterLock(t *testing.T) {
+	ctx := t.Context()
+	mt := meta.NewEmptyTestMeta()
+	baseColl := &meta.CollectionInfo{
+		ID:           200,
+		DatabaseName: "db1",
+		Schema:       &schemapb.CollectionSchema{Name: "c_orig"},
+		State:        etcdpb.CollectionState_CollectionCreated,
+	}
+	mt.AddCollection(baseColl)
+	cb := &Callbacks{Deps: Deps{Meta: mt}}
+
+	// 1. Unchanged collection returns acquired broadcaster without closing it.
+	bc1 := mock_broadcaster.NewMockBroadcastAPI(t)
+	var afterLock func()
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		if afterLock != nil {
+			afterLock()
+		}
+		return bc1, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	got, err := cb.StartBroadcastWithCollectionID(ctx, 200)
+	require.NoError(t, err)
+	require.Same(t, bc1, got)
+
+	// 2. Concurrent RenameCollection before lock acquisition closes broadcaster and returns ErrServiceNotReady.
+	bc2 := mock_broadcaster.NewMockBroadcastAPI(t)
+	bc2.EXPECT().Close().Return().Once()
+	bc1 = bc2
+	afterLock = func() {
+		renamed := *baseColl
+		renamed.Schema = &schemapb.CollectionSchema{Name: "c_new"}
+		mt.AddCollection(&renamed)
+	}
+	_, err = cb.StartBroadcastWithCollectionID(ctx, 200)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// 3. Concurrent DropCollection before lock acquisition closes broadcaster and returns ErrCollectionNotFound.
+	mt.AddCollection(baseColl)
+	bc3 := mock_broadcaster.NewMockBroadcastAPI(t)
+	bc3.EXPECT().Close().Return().Once()
+	bc1 = bc3
+	afterLock = func() {
+		dropping := *baseColl
+		dropping.State = etcdpb.CollectionState_CollectionDropping
+		mt.AddCollection(&dropping)
+	}
+	_, err = cb.StartBroadcastWithCollectionID(ctx, 200)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+
+	// 4. Collection removed completely before lock acquisition closes broadcaster and returns ErrCollectionNotFound.
+	mt.AddCollection(baseColl)
+	bc4 := mock_broadcaster.NewMockBroadcastAPI(t)
+	bc4.EXPECT().Close().Return().Once()
+	bc1 = bc4
+	afterLock = func() {
+		mt.MetaStore.RemoveCollection(200)
+	}
+	_, err = cb.StartBroadcastWithCollectionID(ctx, 200)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
 
 // --------------------------------

@@ -243,3 +243,95 @@ func ListExportSnapshotTasks(ctx context.Context, c GenericCatalog, jobID int64)
 	}
 	return tasks, nil
 }
+
+// Shard split tasks at datacoord-meta/shard-split-task/{collectionID}/{taskID},
+// paired with per-(collectionID, sourceVChannel) active pointers at
+// datacoord-meta/shard-split-active/{collectionID}/{sourceVChannel}.
+var ShardSplitTaskType = func() *ModelType {
+	t := protoModelType("datacoord-meta/shard-split-task", 2,
+		func(v *datapb.ShardSplitTaskInfo) []string {
+			return []string{id(v.GetCollectionId()), id(v.GetTaskId())}
+		})
+	t.CheckCoordinate = true
+	return RegisterModelType(t)
+}()
+
+// ShardSplitActive records the active split TaskID on (CollectionID, SourceVChannel).
+type ShardSplitActive struct {
+	CollectionID   int64
+	SourceVChannel string
+	TaskID         int64
+}
+
+// ShardSplitActiveType stores the decimal TaskID of the active split for
+// (collectionID, sourceVChannel).
+var ShardSplitActiveType = RegisterModelType(ModelType{
+	Root:   "datacoord-meta/shard-split-active",
+	Depth:  2,
+	GoType: reflect.TypeOf((*ShardSplitActive)(nil)),
+	Coordinate: func(v any) []string {
+		a := v.(*ShardSplitActive)
+		return []string{id(a.CollectionID), a.SourceVChannel}
+	},
+	Marshal: func(v any) ([]byte, error) {
+		return []byte(id(v.(*ShardSplitActive).TaskID)), nil
+	},
+	Unmarshal: func(coordinate []string, value []byte) (any, error) {
+		taskID, err := strconv.ParseInt(string(value), 10, 64)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid active shard split task ID %q", value)
+		}
+		ids, err := parseIDs(coordinate, 1)
+		if err != nil || len(coordinate) != 2 || coordinate[1] == "" {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid active shard split key %q", coordinate)
+		}
+		return &ShardSplitActive{CollectionID: ids[0], SourceVChannel: coordinate[1], TaskID: taskID}, nil
+	},
+})
+
+func AddShardSplitTask(task *datapb.ShardSplitTaskInfo) UpdateAction {
+	return UpdateAction{Type: ActionAdd, Entry: task}.If(NotExist())
+}
+
+func SaveShardSplitTask(task *datapb.ShardSplitTaskInfo) UpdateAction {
+	return save(task)
+}
+
+func AddShardSplitActive(collectionID int64, sourceVChannel string, taskID int64) UpdateAction {
+	return UpdateAction{
+		Type:  ActionAdd,
+		Entry: &ShardSplitActive{CollectionID: collectionID, SourceVChannel: sourceVChannel, TaskID: taskID},
+	}.If(NotExist())
+}
+
+func SaveShardSplitActive(collectionID int64, sourceVChannel string, taskID int64) UpdateAction {
+	return save(&ShardSplitActive{CollectionID: collectionID, SourceVChannel: sourceVChannel, TaskID: taskID})
+}
+
+func DropShardSplitActive(collectionID int64, sourceVChannel string) UpdateAction {
+	return drop(&ShardSplitActive{CollectionID: collectionID, SourceVChannel: sourceVChannel})
+}
+
+func DropCollectionShardSplitTasks(collectionID int64) UpdateAction {
+	return dropSubtree(ShardSplitTaskType, id(collectionID))
+}
+
+func DropCollectionShardSplitActives(collectionID int64) UpdateAction {
+	return dropSubtree(ShardSplitActiveType, id(collectionID))
+}
+
+func GetShardSplitTask(ctx context.Context, c GenericCatalog, collectionID, taskID int64) (*datapb.ShardSplitTaskInfo, Revision, error) {
+	v, rev, err := c.Get(ctx, ShardSplitTaskType, []string{id(collectionID), id(taskID)})
+	if err != nil {
+		return nil, 0, err
+	}
+	return v.(*datapb.ShardSplitTaskInfo), rev, nil
+}
+
+func GetShardSplitActive(ctx context.Context, c GenericCatalog, collectionID int64, sourceVChannel string) (*ShardSplitActive, Revision, error) {
+	v, rev, err := c.Get(ctx, ShardSplitActiveType, []string{id(collectionID), sourceVChannel})
+	if err != nil {
+		return nil, 0, err
+	}
+	return v.(*ShardSplitActive), rev, nil
+}
