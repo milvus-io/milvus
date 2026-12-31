@@ -76,12 +76,16 @@ func newBinlogReader(ctx context.Context, cm storage.ChunkManager, path string) 
 	return reader, nil
 }
 
-func listInsertLogs(ctx context.Context, cm storage.ChunkManager, insertPrefix string, retryAttempts uint) (map[int64][]string, error) {
+// listInsertLogs returns the paths under the prefix by field or column group, and
+// the size of each object.
+func listInsertLogs(ctx context.Context, cm storage.ChunkManager, insertPrefix string, retryAttempts uint) (map[int64][]string, map[string]int64, error) {
 	var insertLogs map[int64][]string
+	var sizes map[string]int64
 	var walkErr error
 	if err := importcommon.WalkWithPrefixRetry(ctx, cm, insertPrefix, true, retryAttempts,
 		func() {
 			insertLogs = make(map[int64][]string)
+			sizes = make(map[string]int64)
 			walkErr = nil
 		},
 		func(insertLog *storage.ChunkObjectInfo) bool {
@@ -93,19 +97,20 @@ func listInsertLogs(ctx context.Context, cm storage.ChunkManager, insertPrefix s
 				return false
 			}
 			insertLogs[fieldID] = append(insertLogs[fieldID], insertLog.FilePath)
+			sizes[insertLog.FilePath] = insertLog.Size
 			return true
 		}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if walkErr != nil {
-		return nil, walkErr
+		return nil, nil, walkErr
 	}
 
 	for _, v := range insertLogs {
 		sort.Strings(v)
 	}
-	return insertLogs, nil
+	return insertLogs, sizes, nil
 }
 
 // ExpandObjects resolves the legacy backup prefixes to the concrete binlog
@@ -125,7 +130,7 @@ func expandObjects(ctx context.Context, cm storage.ChunkManager, paths []string,
 	if len(paths) > 2 {
 		return nil, nil, merr.WrapErrImportFailedMsg("too many input paths for binlog import. Valid paths length should be one or two, but got paths:%s", paths)
 	}
-	insertLogs, err := listInsertLogs(ctx, cm, paths[0], retryAttempts)
+	insertLogs, _, err := listInsertLogs(ctx, cm, paths[0], retryAttempts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -147,7 +152,7 @@ func expandObjects(ctx context.Context, cm storage.ChunkManager, paths []string,
 	return insertLogs, deltaLogs, nil
 }
 
-func createFieldBinlogList(insertLogs map[int64][]string) []*datapb.FieldBinlog {
+func createFieldBinlogList(insertLogs map[int64][]string, sizes map[string]int64) []*datapb.FieldBinlog {
 	fieldIDs := lo.Keys(insertLogs)
 	sort.Slice(fieldIDs, func(i, j int) bool { return fieldIDs[i] < fieldIDs[j] })
 	binlogFields := make([]*datapb.FieldBinlog, 0, len(fieldIDs))
@@ -157,7 +162,8 @@ func createFieldBinlogList(insertLogs map[int64][]string) []*datapb.FieldBinlog 
 			FieldID: fieldID,
 			Binlogs: lo.Map(logs, func(path string, _ int) *datapb.Binlog {
 				return &datapb.Binlog{
-					LogPath: path,
+					LogPath:    path,
+					MemorySize: sizes[path], // only to divide the read buffer
 				}
 			}),
 		}
@@ -186,8 +192,12 @@ func verify(schema *schemapb.CollectionSchema, storageVersion int64, insertLogs 
 		}
 	}
 
-	// check binlog file count, must be equal for all fields
+	// check binlog file count, must be equal for all fields.
+	// V2 column groups can be split into files at different rows.
 	for fieldID, logs := range insertLogs {
+		if storageVersion == storage.StorageV2 && len(logs) > 0 {
+			continue
+		}
 		if len(logs) != len(insertLogs[countReferenceField]) {
 			return nil, nil, merr.WrapErrImportFailedMsg("misaligned binlog count, field%d:%d, field%d:%d",
 				fieldID, len(logs), countReferenceField, len(insertLogs[countReferenceField]))

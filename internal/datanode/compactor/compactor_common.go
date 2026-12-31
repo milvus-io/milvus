@@ -349,10 +349,9 @@ func newCompactionSegmentRecordReaderWithFields(ctx context.Context, segment *da
 		return reader, existingFields, err
 	}
 
-	// Keep the complete packed path vector: V2 file metadata addresses column
-	// groups by path index, and the packed reader projects readSchema internally.
-	// V1 binlogs are independent per-field files and must still be filtered because
-	// its reader does not safely ignore blobs whose field is absent from readSchema.
+	// The packed reader opens only the column groups that readSchema needs. V1
+	// binlogs must be filtered here, because the V1 reader does not safely ignore
+	// blobs whose field is absent from readSchema.
 	fieldBinlogs := lo.Compact(segment.GetFieldBinlogs())
 	if segment.GetStorageVersion() == storage.StorageV1 {
 		fieldBinlogs = filterV1CompactionFieldBinlogs(fieldBinlogs, collectionSchemaFields(readSchema))

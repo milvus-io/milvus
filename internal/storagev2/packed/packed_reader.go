@@ -311,3 +311,35 @@ func GetPackedFileFieldIDs(filePaths []string, storageConfig *indexpb.StorageCon
 	}
 	return result, nil
 }
+
+// NewPackedColumnReader reads one packed file with the columns stored in it. It
+// needs no schema and no other file of the same write.
+func NewPackedColumnReader(
+	filePath string,
+	bufferSize int64,
+	storageConfig *indexpb.StorageConfig,
+	storagePluginContext *indexcgopb.StoragePluginContext,
+	opts ...ReaderOption,
+) (*PackedReader, error) {
+	options := &readerOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
+	cPath := C.CString(filePath)
+	defer C.free(unsafe.Pointer(cPath))
+	cPluginContext, releasePluginContext := newCPluginContext(storagePluginContext)
+	defer releasePluginContext()
+	var cStorageConfigPtr *C.CStorageConfig
+	if storageConfig != nil {
+		cStorageConfig, releaseStorageConfig := newCStorageConfig(storageConfig)
+		defer releaseStorageConfig()
+		cStorageConfigPtr = &cStorageConfig
+	}
+	var cPackedReader C.CPackedReader
+	status := C.NewPackedColumnReader(cPath, cStorageConfigPtr, cPluginContext, C.int64_t(bufferSize),
+		C.bool(options.eagerPrebuffer), &cPackedReader)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
+	return &PackedReader{cPackedReader: cPackedReader}, nil
+}

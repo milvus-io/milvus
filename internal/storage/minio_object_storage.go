@@ -115,7 +115,7 @@ func (minioObjectStorage *MinioObjectStorage) WalkWithObjects(ctx context.Contex
 		if object.Err != nil {
 			return objectstorage.ToMilvusIoError(prefix, object.Err)
 		}
-		if !walkFunc(&ChunkObjectInfo{FilePath: object.Key, ModifyTime: object.LastModified}) {
+		if !walkFunc(&ChunkObjectInfo{FilePath: object.Key, ModifyTime: object.LastModified, Size: object.Size}) {
 			return nil
 		}
 	}

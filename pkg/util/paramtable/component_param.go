@@ -10193,7 +10193,7 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	p.SortReadConcurrency = ParamItem{
 		Key:     "dataNode.compaction.sortReadConcurrency",
 		Version: "3.0.2",
-		Doc: "Concurrent packed chunks for binlog-based sort. Readers share one read batch. " +
+		Doc: "Packed files that a binlog-based sort reads at once, over all column groups. They share one read batch. " +
 			"1 reads serially. Non-positive values use the CPU count capped at 8. Manifest readers use storage concurrency.",
 		DefaultValue: "0",
 		Formatter: func(v string) string {

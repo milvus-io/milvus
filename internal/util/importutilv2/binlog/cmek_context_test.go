@@ -52,7 +52,7 @@ func TestBackupPlaintextDoesNotBorrowTargetKey(t *testing.T) {
 	t.Cleanup(func() { enabled.UnPatch() })
 	plugin := mockey.Mock(hookutil.GetCipher).Return(cipher).Build()
 	t.Cleanup(func() { plugin.UnPatch() })
-	list := mockey.Mock(listInsertLogs).Return(map[int64][]string{0: {genBinlogPath(0)}}, nil).Build()
+	list := mockey.Mock(listInsertLogs).Return(map[int64][]string{0: {genBinlogPath(0)}}, nil, nil).Build()
 	t.Cleanup(func() { list.UnPatch() })
 	// Import binlogs have no ChildFields; the reader now discovers them from
 	// Parquet footers before opening the data. This fixture uses synthetic paths.

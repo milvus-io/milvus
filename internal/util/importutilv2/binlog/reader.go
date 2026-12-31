@@ -266,7 +266,7 @@ func (r *reader) init(paths []string, tsStart, tsEnd uint64) error {
 		)
 	}
 
-	insertLogs, err := listInsertLogs(r.ctx, r.cm, paths[0], r.retryAttempts)
+	insertLogs, sizes, err := listInsertLogs(r.ctx, r.cm, paths[0], r.retryAttempts)
 	if err != nil {
 		return err
 	}
@@ -275,7 +275,7 @@ func (r *reader) init(paths []string, tsStart, tsEnd uint64) error {
 	if err != nil {
 		return err
 	}
-	binlogs := createFieldBinlogList(validInsertLogs)
+	binlogs := createFieldBinlogList(validInsertLogs, sizes)
 	r.insertLogs = validInsertLogs
 	r.schema = cloneschema
 
@@ -833,12 +833,10 @@ func (r *reader) prepareStorageV2Snapshot(segment *datapb.SegmentDescription, bu
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 segment has no binlog groups")
 	}
 	seen := make(map[int64]struct{}, len(groups))
-	chunks := len(groups[0].GetBinlogs())
-	// Validate the entire shape before footer IO. NewBinlogRecordReader indexes
-	// every group by the first group's chunk count, and sorts the outer slice.
+	// Validate the groups before footer IO. Their file counts may differ.
 	for _, group := range groups {
-		if group == nil || chunks == 0 || len(group.GetBinlogs()) != chunks {
-			return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 binlog groups have empty or unequal chunk counts")
+		if len(group.GetBinlogs()) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 contains an empty binlog group")
 		}
 		if _, duplicate := seen[group.GetFieldID()]; duplicate {
 			return nil, merr.WrapErrDataIntegrityMsg("snapshot V2 contains duplicate column group %d", group.GetFieldID())
@@ -885,7 +883,7 @@ func (r *reader) prepareStorageV2Snapshot(segment *datapb.SegmentDescription, bu
 			if err := charge(int64(unsafe.Sizeof(datapb.Binlog{})) + 16); err != nil {
 				return nil, err
 			}
-			copyGroup.Binlogs = append(copyGroup.Binlogs, &datapb.Binlog{LogPath: path})
+			copyGroup.Binlogs = append(copyGroup.Binlogs, &datapb.Binlog{LogPath: path, MemorySize: log.GetMemorySize()})
 		}
 		input.binlogs = append(input.binlogs, copyGroup)
 	}

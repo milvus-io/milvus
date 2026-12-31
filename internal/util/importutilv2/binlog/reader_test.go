@@ -2964,7 +2964,7 @@ func TestBinlogReader_InitDependencyErrors(t *testing.T) {
 			if name == "list_insert" {
 				listErr = cause
 			}
-			listPatch := mockey.Mock(listInsertLogs).Return(map[int64][]string{0: {"row_id"}, 1: {"timestamp"}, 100: {"pk"}}, listErr).Build()
+			listPatch := mockey.Mock(listInsertLogs).Return(map[int64][]string{0: {"row_id"}, 1: {"timestamp"}, 100: {"pk"}}, nil, listErr).Build()
 			defer listPatch.UnPatch()
 
 			if name == "open_reader" {
@@ -3316,7 +3316,7 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 			{FieldID: 8, ChildFields: []int64{101}, Binlogs: []*datapb.Binlog{{LogPath: "root/c"}, {LogPath: "root/d"}}},
 		}}
 	}
-	for _, mode := range []string{"empty", "nil_group", "empty_group", "short_group", "long_group", "duplicate", "nil_log", "empty_path", "boundary", "budget", "footer", "missing_pk", "nil_delta", "empty_delta"} {
+	for _, mode := range []string{"empty", "nil_group", "empty_group", "duplicate", "nil_log", "empty_path", "boundary", "budget", "footer", "missing_pk", "nil_delta", "empty_delta"} {
 		t.Run(mode, func(t *testing.T) {
 			segment := valid()
 			budget := int64(1 << 20)
@@ -3328,10 +3328,6 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 				segment.Binlogs[0] = nil
 			case "empty_group":
 				segment.Binlogs[0].Binlogs = nil
-			case "short_group":
-				segment.Binlogs[1].Binlogs = segment.Binlogs[1].Binlogs[:1]
-			case "long_group":
-				segment.Binlogs[1].Binlogs = append(segment.Binlogs[1].Binlogs, &datapb.Binlog{LogPath: "root/extra"})
 			case "duplicate":
 				segment.Binlogs[1].FieldID = 7
 			case "nil_log":
@@ -3368,6 +3364,23 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 		})
 	}
 	r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024)
+	t.Run("different_file_counts", func(t *testing.T) {
+		segment := valid()
+		segment.Binlogs[1].Binlogs = segment.Binlogs[1].Binlogs[:1]
+		segment.Binlogs = append(segment.Binlogs, &datapb.FieldBinlog{
+			FieldID: 9, ChildFields: []int64{102},
+			Binlogs: []*datapb.Binlog{{LogPath: "root/e"}, {LogPath: "root/f"}, {LogPath: "root/g"}},
+		})
+		input, err := r.prepareStorageV2Snapshot(segment, 1<<20)
+		require.NoError(t, err)
+		require.Len(t, input.binlogs, 3)
+		for i, group := range segment.Binlogs {
+			require.Len(t, input.binlogs[i].Binlogs, len(group.Binlogs))
+			for j, log := range group.Binlogs {
+				require.Equal(t, log.LogPath, input.binlogs[i].Binlogs[j].LogPath)
+			}
+		}
+	})
 	input, err := r.prepareStorageV2Snapshot(valid(), 1<<20)
 	require.NoError(t, err)
 	_, err = r.prepareStorageV2Snapshot(valid(), input.bytes)

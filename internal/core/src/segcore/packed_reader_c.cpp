@@ -17,12 +17,14 @@
 
 #include <arrow/c/bridge.h>
 #include <arrow/status.h>
+#include <arrow/table.h>
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "arrow/c/abi.h"
@@ -34,6 +36,7 @@
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/ffi_c.h"
+#include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/packed/reader.h"
 #include "milvus-storage/properties.h"
 #include "monitor/scope_metric.h"
@@ -64,6 +67,60 @@ GetFsFromStorageConfig(const CStorageConfig& c_storage_config) {
     return milvus::storage::InitArrowFileSystem(
         MakeStorageProperties(c_storage_config));
 }
+
+// Reads one file by its own schema and row groups. The footer also lists the
+// other files of the same write, but they are not needed here.
+class PackedColumnReader final : public arrow::RecordBatchReader {
+ public:
+    PackedColumnReader(std::shared_ptr<milvus_storage::FileRowGroupReader> file,
+                       int row_groups)
+        : file_(std::move(file)), remaining_(row_groups) {
+    }
+
+    std::shared_ptr<arrow::Schema>
+    schema() const override {
+        return file_->schema();
+    }
+
+    arrow::Status
+    ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
+        while (true) {
+            if (batches_) {
+                ARROW_RETURN_NOT_OK(batches_->ReadNext(out));
+                if (*out) {
+                    return arrow::Status::OK();
+                }
+                batches_.reset();
+            }
+            if (remaining_ == 0) {
+                out->reset();
+                return arrow::Status::OK();
+            }
+            std::shared_ptr<arrow::Table> table;
+            ARROW_RETURN_NOT_OK(file_->ReadNextRowGroup(&table));
+            if (!table) {
+                return arrow::Status::Invalid("Missing packed row group");
+            }
+            --remaining_;
+            // The footer metadata grows with the file, and every exported batch
+            // would carry a copy of it.
+            batches_ = std::make_unique<arrow::TableBatchReader>(
+                table->ReplaceSchemaMetadata(nullptr));
+            batches_->set_chunksize(milvus_storage::DEFAULT_READ_BATCH_SIZE);
+        }
+    }
+
+    arrow::Status
+    Close() override {
+        batches_.reset();
+        return file_->Close();
+    }
+
+ private:
+    std::shared_ptr<milvus_storage::FileRowGroupReader> file_;
+    int remaining_;
+    std::unique_ptr<arrow::TableBatchReader> batches_;
+};
 
 }  // namespace
 
@@ -107,7 +164,8 @@ NewPackedReaderWithStorageConfig(char** paths,
             buffer_size,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        *c_packed_reader = reader.release();
+        *c_packed_reader =
+            static_cast<arrow::RecordBatchReader*>(reader.release());
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -161,7 +219,8 @@ NewPackedReaderWithProperties(char** paths,
             buffer_size,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        *c_packed_reader = reader.release();
+        *c_packed_reader =
+            static_cast<arrow::RecordBatchReader*>(reader.release());
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -206,7 +265,8 @@ NewPackedReader(char** paths,
             buffer_size,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
-        *c_packed_reader = reader.release();
+        *c_packed_reader =
+            static_cast<arrow::RecordBatchReader*>(reader.release());
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -223,8 +283,7 @@ ReadNext(CPackedReader c_packed_reader,
 
     try {
         auto packed_reader =
-            static_cast<milvus_storage::PackedRecordBatchReader*>(
-                c_packed_reader);
+            static_cast<arrow::RecordBatchReader*>(c_packed_reader);
         std::shared_ptr<arrow::RecordBatch> record_batch;
         auto status = packed_reader->ReadNext(&record_batch);
         if (!status.ok()) {
@@ -252,8 +311,7 @@ CloseReader(CPackedReader c_packed_reader) {
 
     try {
         auto packed_reader =
-            static_cast<milvus_storage::PackedRecordBatchReader*>(
-                c_packed_reader);
+            static_cast<arrow::RecordBatchReader*>(c_packed_reader);
         packed_reader->Close();
         delete packed_reader;
         return milvus::SuccessCStatus();
@@ -308,6 +366,53 @@ GetPackedFileFieldIDs(char** paths,
         std::copy(ids.begin(), ids.end(), out_ids);
         *field_counts = out_counts;
         *field_ids = out_ids;
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+NewPackedColumnReader(const char* path,
+                      const CStorageConfig* config,
+                      CPluginContext* plugin,
+                      int64_t buffer_size,
+                      bool eager_prebuffer,
+                      CPackedReader* out) {
+    SCOPE_CGO_CALL_METRIC();
+
+    *out = nullptr;
+    try {
+        auto fs = config != nullptr
+                      ? GetFsFromStorageConfig(*config)
+                      : milvus::segcore::GetDefaultArrowFileSystem();
+        if (!fs) {
+            return milvus::FailureCStatus(
+                milvus::ErrorCode::FileReadFailed,
+                "[StorageV2] Failed to get filesystem");
+        }
+        auto result = milvus_storage::FileRowGroupReader::Make(
+            fs,
+            path,
+            nullptr,
+            buffer_size,
+            milvus::storage::GetReaderProperties(plugin),
+            milvus::storage::GetArrowReaderProperties(eager_prebuffer));
+        if (!result.ok()) {
+            auto error = milvus_storage::ToSegcoreError(result.status());
+            return milvus::FailureCStatus(&error);
+        }
+        auto file = result.ValueOrDie();
+        const auto row_groups = file->file_metadata()->num_row_groups();
+        if (row_groups > 0) {
+            auto status = file->SetRowGroupOffsetAndCount(0, row_groups);
+            if (!status.ok()) {
+                auto error = milvus_storage::ToSegcoreError(status);
+                return milvus::FailureCStatus(&error);
+            }
+        }
+        auto reader =
+            std::make_unique<PackedColumnReader>(std::move(file), row_groups);
+        *out = static_cast<arrow::RecordBatchReader*>(reader.release());
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

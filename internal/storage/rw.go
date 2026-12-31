@@ -150,10 +150,10 @@ func WithBufferSize(bufferSize int64) RwOption {
 	}
 }
 
-// WithParallelChunkRead reads packed chunks concurrently in source order.
-// Workers share WithBufferSize and hand off one whole chunk each. Only
-// materializing callers such as Sort can retain an indivisible chunk.
-// Manifest and V1 readers ignore this option.
+// WithParallelChunkRead reads up to this many packed files at once, over all
+// column groups, and returns their rows in source order. The files share
+// WithBufferSize. Each is handed over as a whole, so only materializing callers
+// such as Sort should use it. Manifest and V1 readers ignore this option.
 func WithParallelChunkRead(concurrency int) RwOption {
 	return func(options *rwOptions) {
 		options.chunkReadConcurrency = concurrency
@@ -391,26 +391,13 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 		if err != nil {
 			return nil, err
 		}
-		sort.Slice(binlogs, func(i, j int) bool {
-			return binlogs[i].GetFieldID() < binlogs[j].GetFieldID()
-		})
-
-		binlogLists := lo.Map(binlogs, func(fieldBinlog *datapb.FieldBinlog, _ int) []*datapb.Binlog {
-			return fieldBinlog.GetBinlogs()
-		})
-		paths := make([][]string, len(binlogLists[0]))
-		for _, binlogs := range binlogLists {
-			for j, binlog := range binlogs {
-				logPath := binlog.GetLogPath()
-				paths[j] = append(paths[j], logPath)
-			}
-		}
 		// StorageV2/V3 binlog: read only the physically present columns, then
 		// fill absent fields with their declared default (or null) like V1, and
 		// absent element-nullable struct sub-fields with N null elements taken
 		// from a present sibling. The packed engine would instead turn an absent
 		// column into null rows, silently changing a struct's element count.
 		if rwOptions.externalReader.Source != "" {
+			paths := packedChunkPaths(binlogs)
 			if present, ok := binlogFieldIDSet(binlogs); ok {
 				readSchema, ferr := filterSchemaToPresentFields(schema, present)
 				if ferr != nil {
@@ -442,7 +429,10 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 		if ferr != nil {
 			return nil, ferr
 		}
-		rr = newPackedChunksRecordReader(ctx, paths, readSchema, rwOptions, pluginContext)
+		rr, err = newPackedBinlogReader(ctx, binlogs, readSchema, rwOptions, pluginContext)
+		if err != nil {
+			return nil, err
+		}
 		rr = NewAbsentFieldFillRecordReader(rr, schema, present)
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
@@ -451,6 +441,21 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 		return nil, err
 	}
 	return rr, nil
+}
+
+// packedChunkPaths lists the files of each packed write, for groups that were all
+// written together.
+func packedChunkPaths(binlogs []*datapb.FieldBinlog) [][]string {
+	sort.Slice(binlogs, func(i, j int) bool {
+		return binlogs[i].GetFieldID() < binlogs[j].GetFieldID()
+	})
+	paths := make([][]string, len(binlogs[0].GetBinlogs()))
+	for _, group := range binlogs {
+		for i, log := range group.GetBinlogs() {
+			paths[i] = append(paths[i], log.GetLogPath())
+		}
+	}
+	return paths
 }
 
 func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSchema *schemapb.CollectionSchema, option ...RwOption) (rr RecordReader, err error) {
