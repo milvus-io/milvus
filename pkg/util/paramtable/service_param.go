@@ -1410,7 +1410,7 @@ Valid values: [auto, enable, disable]`,
 // /////////////////////////////////////////////////////////////////////////////
 // --- pulsar ---
 
-// DefaultPulsarMessageReserveSize covers metadata and compression expansion.
+// DefaultPulsarMessageReserveSize is the configured reserve before applying the codec minimum.
 const DefaultPulsarMessageReserveSize = 64 << 10
 
 type PulsarConfig struct {
@@ -1520,16 +1520,17 @@ Default value applies when Pulsar is running on the same network with Milvus.`,
 		Key:          "pulsar.messageReserveSize",
 		Version:      "3.0.9",
 		DefaultValue: strconv.Itoa(DefaultPulsarMessageReserveSize),
-		Doc: `Proxy subtracts this many bytes from maxMessageSize when packing DML for a compressed Pulsar WAL.
-Choose the total reserve manually. These examples include 8192 bytes for metadata plus worst-case Pulsar compression expansion.
-For encrypted writes, also allow for encryption overhead because Proxy estimates the plaintext size.
-ZSTD faster, default and better use the same reserve. All reserve values below are in bytes.
+		Doc: `Requested reserve in bytes when Proxy packs DML for a compressed Pulsar WAL.
+Proxy subtracts the larger of this value and the codec minimum from maxMessageSize.
+The minimum includes 8192 bytes for metadata plus worst-case compression expansion.
+The examples below give minimum reserves in bytes. All ZSTD levels use the same bound.
 2 MiB limit  | LZ4 16432 | ZSTD 16384
 5 MiB limit  | LZ4 28768 | ZSTD 28672
 8 MiB limit  | LZ4 41104 | ZSTD 40960
 20 MiB limit | LZ4 90449 | ZSTD 90112
-The default 65536 covers the examples up to 8 MiB. Increase it for larger limits or more metadata.
-Values below 8192 or above maxMessageSize minus 16384 fall back to 65536. Proxy preserves at least 16384 bytes for payloads and leaves smaller limits unchanged.`,
+Increase the reserve for extra metadata or encryption overhead because Proxy estimates the plaintext size.
+Values below 8192 or above maxMessageSize minus 16384 fall back to 65536 before applying the codec minimum.
+Proxy preserves at least 16384 bytes for payloads and leaves smaller limits unchanged.`,
 		Export: true,
 	}
 	p.MessageReserveSize.Init(base.mgr)

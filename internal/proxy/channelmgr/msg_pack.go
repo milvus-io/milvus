@@ -63,13 +63,21 @@ func GetDMLMessageSizeLimit(walName message.WALName) DMLPackingLimits {
 	default:
 		return limits
 	}
-	if limit <= minPayload || cfg.ProducerCompressionType.GetValue() == "none" {
+	codec := cfg.ProducerCompressionType.GetValue()
+	if limit <= minPayload || codec == "none" {
 		return limits
 	}
 	reserve := cfg.MessageReserveSize.GetAsInt()
 	if reserve < minReserve || reserve > limit-minPayload {
 		reserve = paramtable.DefaultPulsarMessageReserveSize
 	}
+	// Use the expansion from ZSTD_COMPRESSBOUND or LZ4 CompressBlockBound.
+	// Unknown codecs fall back to ZSTD in the Pulsar producer.
+	expansion := limit/256 + max(0, (128<<10)-limit)/2048
+	if codec == "lz4" {
+		expansion = limit/255 + 16
+	}
+	reserve = max(reserve, minReserve+expansion)
 	limits.MaxMessageSize = max(minPayload, limit-reserve)
 	limits.Reserved = true
 	return limits

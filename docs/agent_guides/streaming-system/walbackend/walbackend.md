@@ -22,11 +22,13 @@ only requires restarting StreamingNode. When the limit is close to the broker
 limit, upgrade Proxy first when enabling compression. Disable compression on
 StreamingNode before removing the Proxy allowance.
 
-In 3.0, Proxy repacks DML before StreamingNode appends it. For compressed
-Pulsar writes, Proxy subtracts `pulsar.messageReserveSize` (64 KiB by
-default) from `pulsar.maxMessageSize`. This fixed allowance covers metadata
-added by StreamingNode and Pulsar and must also leave room for compression
-expansion. See `configs/milvus.yaml` for examples at different limits.
+In 3.0, Proxy resolves the DML packing limits once per attempt and reuses
+them across partitions, insert and delete packing, and partial-update CAS
+validation. For compressed Pulsar writes, Proxy subtracts the larger of
+`pulsar.messageReserveSize` (64 KiB by default) and the codec minimum from
+`pulsar.maxMessageSize`. The minimum includes 8 KiB for metadata plus the
+codec's worst-case expansion at the configured limit. All ZSTD levels use
+the same bound. See `configs/milvus.yaml` for examples at different limits.
 The client includes per-record metadata
 in the compressed batch and copies the first record's properties to the
 outer metadata. After packing rows, Proxy checks the insert with `EstimateSize()`.

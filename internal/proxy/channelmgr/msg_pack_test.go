@@ -159,15 +159,22 @@ func TestDMLMessageSizeLimit(t *testing.T) {
 		codec                       string
 		limit, reserve, wantReserve int
 	}{
-		{"zstd", 2 << 20, 8 << 10, 8 << 10},
-		{"lz4", 2 << 20, 8 << 10, 8 << 10},
-		{"invalid", 2 << 20, 8 << 10, 8 << 10}, // The producer falls back to ZSTD.
+		{"zstd", 2 << 20, 8 << 10, 16 << 10},
+		{"lz4", 2 << 20, 8 << 10, 16432},
+		{"invalid", 2 << 20, 8 << 10, 16 << 10}, // The producer falls back to ZSTD.
+		{"zstd", 5 << 20, 8 << 10, 28 << 10},
+		{"lz4", 5 << 20, 8 << 10, 28768},
 		{"zstd", 8 << 20, 64 << 10, 64 << 10},
 		{"lz4", 8 << 20, 64 << 10, 64 << 10},
+		{"zstd", 20 << 20, 64 << 10, 88 << 10},
+		{"lz4", 20 << 20, 64 << 10, 90449},
+		{"lz4", 20 << 20, 1, 90449}, // Apply the floor after falling back to the default.
 		{"zstd", 2 << 20, 128 << 10, 128 << 10},
 		{"zstd", 2 << 20, 1, 64 << 10},
 		{"zstd", 2 << 20, 2 << 20, 64 << 10},
+		{"zstd", 64 << 10, 8 << 10, 8480}, // Includes ZSTD's extra margin below 128 KiB.
 		{"zstd", 64 << 10, 64 << 10, 48 << 10},
+		{"lz4", 24 << 10, 8 << 10, 8 << 10}, // Keep the minimum payload.
 		{"zstd", 16 << 10, 64 << 10, 0},
 		{"none", 2 << 20, 64 << 10, 0},
 	} {
