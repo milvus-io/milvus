@@ -117,6 +117,7 @@ func (opt *loadPartitionsOption) Request() *milvuspb.LoadPartitionsRequest {
 		LoadFields:           opt.loadFields,
 		SkipLoadDynamicField: opt.skipLoadDynamicField,
 		ResourceGroups:       opt.resourceGroups,
+		Refresh:              opt.isRefresh,
 	}
 }
 
