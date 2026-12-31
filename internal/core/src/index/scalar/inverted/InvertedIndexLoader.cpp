@@ -16,6 +16,7 @@
 
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadScheduling.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
 #include "index/scalar/inverted/InvertedIndexLoader.h"
@@ -59,6 +60,13 @@
 #include "index/scalar/inverted/InvertedIndexReader.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "nlohmann/json.hpp"
+
+#ifdef MILVUS_INVERTED_TEST_HOOKS
+#include <functional>
+namespace milvus::index::test {
+std::function<void()> on_json_validity_scan;
+}
+#endif
 
 namespace milvus::index {
 namespace {
@@ -574,6 +582,11 @@ HasCompleteJsonScalarValidity(int32_t version, const Config& params) {
 // scalar, including an empty keyword, has a posting.
 void
 RestoreJsonScalarValidity(InvertedLoadState& state) {
+#ifdef MILVUS_INVERTED_TEST_HOOKS
+    if (test::on_json_validity_scan) {
+        test::on_json_validity_scan();
+    }
+#endif
     TargetBitmap comparable(state.engine->count());
     // Accept every binary term without interpreting its type or encoding.
     state.engine->regex_match_query(
@@ -588,20 +601,45 @@ RestoreJsonScalarValidity(InvertedLoadState& state) {
     }
 }
 
-template <typename T>
-std::unique_ptr<InvertedIndexStorage<T>>
-MakeStorage(InvertedLoadState state,
-            const storage::LoadOptions& opts,
-            int32_t packed_build_version = 0) {
+// Both layouts have validated their null offsets by this point. Only a
+// file-backed scan can fault in the term dictionary and postings.
+folly::coro::Task<void>
+FinalizeJsonScalarValidity(InvertedLoadState& state,
+                           const storage::LoadOptions& opts,
+                           bool use_async,
+                           int32_t packed_build_version = 0) {
     AssertInfo(state.directory != nullptr,
                "inverted load state requires a directory owner");
     AssertInfo(state.engine != nullptr,
                "inverted load state requires an engine");
-    if (state.params.field_type == DataType::JSON &&
-        !IsJsonArrayProjection(opts.params) &&
-        !HasCompleteJsonScalarValidity(packed_build_version, opts.params)) {
-        RestoreJsonScalarValidity(state);
+    if (state.params.field_type != DataType::JSON ||
+        IsJsonArrayProjection(opts.params) ||
+        HasCompleteJsonScalarValidity(packed_build_version, opts.params)) {
+        co_return;
     }
+    if (!use_async || !state.mmap) {
+        RestoreJsonScalarValidity(state);
+        co_return;
+    }
+
+    // The local I/O phase drains even on cancellation. Check the original
+    // token again on the worker in case the request was cancelled in queue.
+    const auto token = folly::cancellation_token_merge(
+        opts.op_ctx ? opts.op_ctx->cancellation_token
+                    : folly::CancellationToken{},
+        co_await folly::coro::co_current_cancellation_token);
+    storage::ThrowIfCancelled(token, "restore JSON scalar validity");
+    auto scan = [&] {
+        storage::ThrowIfCancelled(token, "restore JSON scalar validity");
+        RestoreJsonScalarValidity(state);
+    };
+    co_await storage::RunLocalFileIOAsync(
+        scan, milvus::ResolveLoadPriority(opts.op_ctx));
+}
+
+template <typename T>
+std::unique_ptr<InvertedIndexStorage<T>>
+MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
     const auto engine_path_bytes = state.directory->PathHeapBytes();
     auto storage = std::make_unique<InvertedIndexStorage<T>>(
         state.mmap ? std::move(state.directory) : nullptr,
@@ -690,8 +728,9 @@ FinishPackedStorage(IndexLoadPlan& plan,
     const auto& state =
         std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
             plan.load_context);
-    auto storage = MakeStorage<T>(
-        std::move(loaded), opts, state->scalar_index_build_version);
+    co_await FinalizeJsonScalarValidity(
+        loaded, opts, use_async, state->scalar_index_build_version);
+    auto storage = MakeStorage<T>(std::move(loaded), opts);
     storage->json_exists =
         FinishPackedJsonExists(std::move(state->projection), storage->count_);
     co_return storage;
@@ -799,10 +838,10 @@ InvertedIndexLoader::LoadStorage(OpenedIndexSource& source,
             -> folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>> {
             auto projection =
                 PrepareJsonProjectedOpen(families::kInverted, files, opts);
-            auto storage = MakeStorage<T>(
-                co_await LoadState(
-                    use_async, files, opts, ParseRuntimeParams(opts.params)),
-                opts);
+            auto loaded = co_await LoadState(
+                use_async, files, opts, ParseRuntimeParams(opts.params));
+            co_await FinalizeJsonScalarValidity(loaded, opts, use_async);
+            auto storage = MakeStorage<T>(std::move(loaded), opts);
             storage->json_exists = co_await LoadJsonExists(
                 use_async, std::move(projection), files, storage->count_);
             co_return storage;

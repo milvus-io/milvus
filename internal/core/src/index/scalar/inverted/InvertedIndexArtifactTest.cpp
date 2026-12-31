@@ -16,12 +16,19 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <functional>
+#include <future>
 #include <cstring>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "folly/ScopeGuard.h"
+#include "folly/system/ThreadName.h"
+#include "storage/AsyncLoadExecutor.h"
+#include "storage/LocalFileIOPool.h"
 #include "common/JsonCastType.h"
 #include "index/Meta.h"
 #include "index/contracts/query/IJsonIndexReader.h"
@@ -32,6 +39,7 @@
 #include "index/test_utils/ScalarTestData.h"
 
 namespace milvus::index::test {
+extern std::function<void()> on_json_validity_scan;
 namespace {
 
 storage::ArtifactPtr
@@ -347,6 +355,77 @@ TEST(InvertedIndexArtifactTest,
             EXPECT_EQ(json, nullptr);
             check_scalar_reader(reader.get());
         }
+    }
+}
+
+// A paused mmap scan must leave the sole async load worker available.
+TEST(InvertedIndexArtifactTest, JsonValidityScanUsesLocalIOForAsyncMmap) {
+    auto& pool = storage::LocalFileIOPool::GetInstance();
+    const auto workers = pool.GetWorkerCount();
+    const auto loaders = storage::GetAsyncLoadThreadPoolSize();
+    auto restore = folly::makeGuard([&] {
+        on_json_validity_scan = {};
+        pool.Configure(workers);
+        storage::SetAsyncLoadThreadPoolSize(loaders);
+    });
+    storage::SetAsyncLoadThreadPoolSize(1);
+    pool.Configure(1);
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedInvertedDoubleMmap");
+    ScalarTestData<double> data({1., 0., 2., 0.});
+    data.validity.reset(1);
+    data.validity.reset(3);
+    const ScalarTestInput<double> input(data);
+    const BackendCaseMetadata meta{
+        .row_count = 4,
+        .values = {{"non_exist_offsets", std::vector<size_t>{3}}}};
+    auto artifact = backend.Build(input.View(), meta);
+    for (bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        auto files = packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+        // Row 1 failed the cast but was not recorded as null.
+        auto& offsets = files.entries.at(INDEX_NULL_OFFSET);
+        ASSERT_EQ(offsets.size(), 2 * sizeof(size_t));
+        offsets.erase(offsets.begin(), offsets.begin() + sizeof(size_t));
+        int scans = 0;
+        on_json_validity_scan = [&] {
+            ++scans;
+            EXPECT_EQ(
+                folly::getCurrentThreadName().value_or("").find("SEGC_IO_"), 0);
+            auto progress = std::make_shared<std::promise<void>>();
+            auto ready = progress->get_future();
+            storage::GetDefaultAsyncLoadExecutor()->add(
+                [progress] { progress->set_value(); });
+            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        };
+        auto open = [&]() -> IIndexReaderBasePtr {
+            if (packed) {
+                return OpenV3(backend, files, meta, true);
+            }
+            auto source = std::make_shared<TestArtifactSource>(
+                files, storage::Generation::V1V2);
+            storage::LoadOptions opts;
+            opts.enable_mmap = true;
+            opts.params = AnnotateJsonProjectionCompleteness(
+                backend.LoadParams(meta), *source);
+            return LoaderRegistry::Instance()
+                .Lookup(backend.Family())
+                .Load({OpenedIndexSource{LegacyIndexSource{source, true}},
+                       opts,
+                       TestIndexCacheConfig()})
+                ->CreateReader(nullptr);
+        };
+        auto reader = open();
+        on_json_validity_scan = {};
+        EXPECT_EQ(scans, 1);
+        auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        ExpectHits(json->Exists("/a"), 4, {0, 1, 2});
+        auto scalar = json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
+        auto* nulls = dynamic_cast<const INullReader*>(scalar.get());
+        ASSERT_NE(nulls, nullptr);
+        ExpectHits(nulls->IsNotNull(), 4, {0, 2});
     }
 }
 
