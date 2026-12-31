@@ -452,6 +452,9 @@ TEST(ChunkedSegmentSealedStorageV2,
 
 class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
  protected:
+    void
+    CheckAddedTextOnLegacyV2(bool enable_match);
+
     segcore::SegmentSealedUPtr
     CreateSegment(bool is_sorted_by_pk) {
         auto seg = segcore::CreateSealedSegment(
@@ -3710,6 +3713,153 @@ TEST_P(TestChunkSegmentStorageV2, IndexedBM25SkipsSeparateRawGroup) {
     EXPECT_FALSE(sealed->IndexHasRawData(id));
     EXPECT_FALSE(sealed->HasFieldData(id));
     EXPECT_TRUE(sealed->HasFieldData(fields.at("pk")));
+}
+
+void
+TestChunkSegmentStorageV2::CheckAddedTextOnLegacyV2(bool enable_match) {
+    auto old_schema = std::make_shared<Schema>(*schema_);
+    old_schema->set_schema_version(1);
+    auto new_schema = std::make_shared<Schema>(*old_schema);
+    new_schema->set_schema_version(2);
+    std::map<std::string, std::string> analyzer_params;
+    const auto text_id =
+        new_schema->AddDebugVarcharField(FieldName("added_text"),
+                                         DataType::TEXT,
+                                         65535,
+                                         true,
+                                         enable_match,
+                                         enable_match,
+                                         analyzer_params,
+                                         std::nullopt);
+
+    // The fixture wrote real V2 files before TEXT was added. Cover both
+    // current grouped binlogs and legacy metadata without child_fields.
+    for (bool include_child_fields : {false, true}) {
+        SCOPED_TRACE(include_child_fields);
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(73800 + (GetParam() ? 1 : 0));
+        info.set_num_of_rows(RowCount());
+        info.set_storageversion(2);
+        info.set_is_sorted(true);
+        for (const auto& [group_id, binlog] : load_info_.field_infos) {
+            auto* group = info.add_binlog_paths();
+            group->set_fieldid(group_id);
+            if (include_child_fields) {
+                if (group_id == 0) {
+                    group->add_child_fields(fields.at("int64").get());
+                    group->add_child_fields(fields.at("pk").get());
+                    group->add_child_fields(TimestampFieldID.get());
+                } else {
+                    group->add_child_fields(group_id);
+                }
+            }
+            auto* log = group->add_binlogs();
+            log->set_log_path(binlog.insert_files.front());
+            log->set_entries_num(RowCount());
+            log->set_memory_size(RowCount() * 32);
+        }
+
+        // Exercise ADD FIELD on a loaded segment and loading the historical
+        // segment directly with the new schema (release/reload).
+        for (bool reopen : {false, true}) {
+            SCOPED_TRACE(reopen);
+            auto loaded = CreateSegmentByLoadInfo(
+                info, reopen ? old_schema : new_schema, true);
+            if (reopen) {
+                loaded->Reopen(new_schema);
+            }
+            auto* sealed =
+                dynamic_cast<ChunkedSegmentSealedImpl*>(loaded.get());
+            ASSERT_NE(sealed, nullptr);
+            const auto snapshot = sealed->TestGetPublishedStateSnapshot();
+            ASSERT_FALSE(snapshot->load_info->HasManifestPath());
+            ASSERT_EQ(snapshot->runtime->text_lob_paths.count(text_id), 0);
+            if (enable_match) {
+                auto index = sealed->GetTextIndex(nullptr, text_id);
+                ASSERT_NE(index.get(), nullptr);
+                const auto hits = index.get()->MatchQuery("missing", 1);
+                EXPECT_EQ(hits.size(), RowCount());
+                EXPECT_EQ(hits.count(), 0);
+            }
+
+            const auto check_nulls = [](const DataArray& data,
+                                        int64_t expected_rows) {
+                ASSERT_EQ(data.type(), proto::schema::DataType::Text);
+                ASSERT_EQ(data.scalars().string_data().data_size(),
+                          expected_rows);
+                const auto& valid = GetFieldDataRowValidData(data);
+                ASSERT_EQ(valid.size(), expected_rows);
+                for (int64_t i = 0; i < expected_rows; ++i) {
+                    EXPECT_FALSE(valid[i]) << "row " << i;
+                    EXPECT_TRUE(data.scalars().string_data().data(i).empty());
+                }
+            };
+            const std::vector<int64_t> offsets = {
+                RowCount() - 1, 0, test_data_count, 0};
+            auto values = loaded->bulk_subscript(
+                nullptr, text_id, offsets.data(), offsets.size());
+            check_nulls(*values, offsets.size());
+
+            auto plan = std::make_unique<query::RetrievePlan>(new_schema);
+            plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+            plan->plan_node_->plannodes_ =
+                milvus::test::CreateRetrievePlanByExpr(
+                    std::make_shared<expr::AlwaysTrueExpr>());
+            plan->field_ids_ = {text_id, fields.at("int64")};
+            for (bool use_take : {false, true}) {
+                SCOPED_TRACE(use_take);
+                sealed->SetUseTakeForOutputForTesting(use_take);
+                auto result = loaded->Retrieve(nullptr,
+                                               plan.get(),
+                                               MAX_TIMESTAMP,
+                                               DEFAULT_MAX_OUTPUT_SIZE,
+                                               false);
+                ASSERT_EQ(result->offset_size(), RowCount());
+                ASSERT_EQ(result->fields_data_size(), 2);
+                check_nulls(result->fields_data(0), RowCount());
+                const auto& original =
+                    result->fields_data(1).scalars().long_data();
+                ASSERT_EQ(original.data_size(), RowCount());
+                for (int64_t i = 0; i < RowCount(); ++i) {
+                    EXPECT_EQ(original.data(i), result->offset(i));
+                }
+            }
+
+            // Inject a non-NULL column without a LOB path: skipping the
+            // check for nullable TEXT altogether must still be rejected.
+            auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+            runtime->fields[text_id] = runtime->fields.at(fields.at("string1"));
+            sealed->TestPublishRuntimeResourceState(std::move(runtime));
+            try {
+                (void)loaded->bulk_subscript(
+                    nullptr, text_id, offsets.data(), offsets.size());
+                FAIL() << "expected missing TEXT LOB path to be rejected";
+            } catch (const SegcoreError& err) {
+                EXPECT_NE(std::string(err.what()).find("has no LOB path"),
+                          std::string::npos);
+            }
+            if (enable_match) {
+                runtime = sealed->TestCloneMutableRuntimeResourceState();
+                runtime->text_indexes.erase(text_id);
+                sealed->TestPublishRuntimeResourceState(std::move(runtime));
+                try {
+                    sealed->CreateTextIndex(text_id, nullptr);
+                    FAIL() << "expected missing TEXT LOB path to be rejected";
+                } catch (const SegcoreError& err) {
+                    EXPECT_NE(std::string(err.what()).find("has no LOB path"),
+                              std::string::npos);
+                }
+            }
+        }
+    }
+}
+
+TEST_P(TestChunkSegmentStorageV2, AddedTextOnLegacyV2RetrievesNull) {
+    CheckAddedTextOnLegacyV2(false);
+}
+
+TEST_P(TestChunkSegmentStorageV2, AddedTextMatchOnLegacyV2RetrievesNull) {
+    CheckAddedTextOnLegacyV2(true);
 }
 
 TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {
