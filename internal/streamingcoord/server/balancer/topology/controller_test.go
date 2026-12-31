@@ -514,6 +514,13 @@ func TestPlanMigratedWriter(t *testing.T) {
 					{Pchannel: "p", WalReplicaId: 11, State: streamingpb.LocalWALReplica_RW, WriterTerm: proto.Int64(7)},
 				}}
 				plan(2)
+				require.True(t, proto.Equal(old, c.desired["p"]), "peers have not reported")
+				reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 1}
+				reports[3] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 0}
+				plan(2)
+				require.True(t, proto.Equal(old, c.desired["p"]), "another resource group is behind")
+				reports[3] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 1}
+				plan(2)
 				closed := c.desired["p"]
 				require.Empty(t, closed.Members)
 				require.Zero(t, closed.WriterReplicaId)
@@ -524,6 +531,8 @@ func TestPlanMigratedWriter(t *testing.T) {
 				plan(2)
 				require.Same(t, closed, c.desired["p"])
 				reports[1] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: closed.Revision}
+			} else {
+				require.False(t, c.observe(live, reports).complete, "failover must work before peers report")
 			}
 			plan(2)
 			got, err := catalog.Get(ctx, "p")
@@ -572,6 +581,12 @@ func TestPlanDrainsOneLegacyWriterAtATime(t *testing.T) {
 	}
 
 	ackLegacy()
+	plan()
+	require.EqualValues(t, 1, writerNodeID(c.desired["p0"]), "green has not reported")
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision() - 1}
+	plan()
+	require.EqualValues(t, 1, writerNodeID(c.desired["p0"]), "green is behind")
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
 	plan()
 	require.Empty(t, c.desired["p0"].Members)
 	require.Equal(t, map[string]int64{"p1": 1, "p2": 1}, c.DesiredWriters())

@@ -169,8 +169,9 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		// A legacy writer cannot participate in Seal. Persist a close first
 		// so every live peer must acknowledge the drain before reopening.
 		if legacy[currentNode] && live[currentNode] != nil && writerNode != currentNode {
-			// A new grant alone does not restore writes. Wait for RW at its term.
-			if emptyCount > 0 || unreadyV2Count > 0 {
+			// A missing or stale inventory would block reopening. Keep serving
+			// until all peers report and prior replacements reach RW at their terms.
+			if !observed.complete || emptyCount > 0 || unreadyV2Count > 0 {
 				continue
 			}
 			writerNode = 0
