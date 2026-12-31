@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_consumer"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/consumer"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
@@ -81,34 +80,6 @@ func TestResumableConsumer(t *testing.T) {
 
 	rc.Close()
 	<-rc.Done()
-}
-
-func TestResumableConsumerStopsOnUnrecoverableError(t *testing.T) {
-	calls := 0
-	unrecErr := status.NewUnrecoverableError("decrypt WAL message failed")
-	rc := NewResumableConsumer(func(ctx context.Context, opts *handler.ConsumerOptions) (consumer.Consumer, error) {
-		calls++
-		c := mock_consumer.NewMockConsumer(t)
-		done := make(chan struct{})
-		close(done)
-		c.EXPECT().Done().Return(done)
-		c.EXPECT().Error().Return(unrecErr)
-		c.EXPECT().Close().Return(nil)
-		return c, nil
-	}, &ConsumerOptions{
-		PChannel:       "test",
-		DeliverPolicy:  options.DeliverPolicyAll(),
-		MessageHandler: adaptor.ChanMessageHandler(make(chan message.ImmutableMessage, 1)),
-		AllowPlaintext: true,
-	})
-
-	select {
-	case <-rc.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("resumable consumer did not stop on unrecoverable error")
-	}
-	assert.Equal(t, 1, calls)
-	assert.True(t, status.AsStreamingError(rc.Error()).IsUnrecoverable())
 }
 
 func TestHandler(t *testing.T) {

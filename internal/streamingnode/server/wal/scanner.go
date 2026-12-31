@@ -28,9 +28,9 @@ type ReadOption struct {
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the scanner.
 	IgnorePauseConsumption bool
 
-	// AllowPlaintext opts into plaintext WAB tailing and WAL-egress decryption
-	// on CMEK-enabled clusters. Default false fails closed to raw durable WAL
-	// ciphertext.
+	// AllowPlaintext opts into plaintext WAB tailing on CMEK-enabled clusters;
+	// cold catchup passes durable WAL ciphertext through unchanged. Default false
+	// fails closed to skip plaintext WAB and read raw durable WAL ciphertext.
 	AllowPlaintext bool
 }
 

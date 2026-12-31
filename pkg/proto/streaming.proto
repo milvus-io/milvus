@@ -572,7 +572,7 @@ message CreateVChannelConsumerRequest {
     DeliverPolicy deliver_policy           = 2;  // deliver policy.
     repeated DeliverFilter deliver_filters = 3;  // deliver filter.
     bool ignore_pause_consumption          = 4;
-    bool allow_plaintext = 5; // Allow plaintext delivery via WAB tailing and WAL-egress decryption on CMEK clusters (default false fails closed to raw durable WAL ciphertext for DumpMessages and 3.0 consumers).
+    bool allow_plaintext = 5; // Allow plaintext delivery via WAB tailing on CMEK clusters; cold catchup passes durable WAL ciphertext through unchanged (default false fails closed to skip plaintext WAB and read raw durable WAL ciphertext for DumpMessages and 3.0 consumers).
 }
 
 // ConsumeMessageRequest is the request of the Consume RPC.

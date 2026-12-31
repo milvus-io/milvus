@@ -84,7 +84,6 @@ type adaptorTestCipher struct {
 	box              adaptorTestAESBox
 	mu               sync.RWMutex
 	getEncryptorErr  error
-	getDecryptorErr  error
 	getEncryptorCnt  atomic.Int64
 	getDecryptorCnt  atomic.Int64
 	lastEzID         atomic.Int64
@@ -114,12 +113,6 @@ func (c *adaptorTestCipher) GetEncryptor(ezID, collectionID int64) (hook.Encrypt
 
 func (c *adaptorTestCipher) GetDecryptor(int64, int64, []byte) (hook.Decryptor, error) {
 	c.getDecryptorCnt.Add(1)
-	c.mu.RLock()
-	err := c.getDecryptorErr
-	c.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
 	return c.box, nil
 }
 

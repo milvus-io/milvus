@@ -4028,7 +4028,7 @@ type CreateVChannelConsumerRequest struct {
 	DeliverPolicy          *DeliverPolicy   `protobuf:"bytes,2,opt,name=deliver_policy,json=deliverPolicy,proto3" json:"deliver_policy,omitempty"`    // deliver policy.
 	DeliverFilters         []*DeliverFilter `protobuf:"bytes,3,rep,name=deliver_filters,json=deliverFilters,proto3" json:"deliver_filters,omitempty"` // deliver filter.
 	IgnorePauseConsumption bool             `protobuf:"varint,4,opt,name=ignore_pause_consumption,json=ignorePauseConsumption,proto3" json:"ignore_pause_consumption,omitempty"`
-	AllowPlaintext         bool             `protobuf:"varint,5,opt,name=allow_plaintext,json=allowPlaintext,proto3" json:"allow_plaintext,omitempty"` // Allow plaintext delivery via WAB tailing and WAL-egress decryption on CMEK clusters (default false fails closed to raw durable WAL ciphertext for DumpMessages and 3.0 consumers).
+	AllowPlaintext         bool             `protobuf:"varint,5,opt,name=allow_plaintext,json=allowPlaintext,proto3" json:"allow_plaintext,omitempty"` // Allow plaintext delivery via WAB tailing on CMEK clusters; cold catchup passes durable WAL ciphertext through unchanged (default false fails closed to skip plaintext WAB and read raw durable WAL ciphertext for DumpMessages and 3.0 consumers).
 }
 
 func (x *CreateVChannelConsumerRequest) Reset() {

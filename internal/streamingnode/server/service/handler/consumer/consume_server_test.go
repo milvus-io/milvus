@@ -249,55 +249,6 @@ func TestConsumerServeSendArm(t *testing.T) {
 	assert.ErrorIs(t, <-ch, context.Canceled)
 }
 
-func TestConsumeServerSendArmPropagatesUnrecoverableScannerError(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		scannerErr   error
-		expectedCode streamingpb.StreamingCode
-	}{
-		{
-			name:         "nil_graceful_close",
-			scannerErr:   nil,
-			expectedCode: streamingpb.StreamingCode_STREAMING_CODE_INNER,
-		},
-		{
-			name:         "unrecoverable_decrypt",
-			scannerErr:   status.NewUnrecoverableError("decrypt WAL message failed"),
-			expectedCode: streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
-		},
-		{
-			name:         "unrecoverable_corrupted_chunk",
-			scannerErr:   errors.Join(status.NewUnrecoverableError("corrupted WAL record"), message.ErrCorruptedChunk),
-			expectedCode: streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			grpcConsumerServer := mock_streamingpb.NewMockStreamingNodeHandlerService_ConsumeServer(t)
-			scanner := mock_wal.NewMockScanner(t)
-			s := &ConsumeServer{
-				consumeServer: &consumeGrpcServerHelper{
-					StreamingNodeHandlerService_ConsumeServer: grpcConsumerServer,
-				},
-				logger:  mlog.With(),
-				scanner: scanner,
-				closeCh: make(chan struct{}),
-				metrics: newConsumerMetrics("test"),
-			}
-			grpcConsumerServer.EXPECT().Context().Return(context.Background())
-			scanCh := make(chan message.ImmutableMessage)
-			close(scanCh)
-			scanner.EXPECT().Chan().Return(scanCh)
-			scanner.EXPECT().Error().Return(tc.scannerErr)
-			scanner.EXPECT().Close().Return(nil).Once()
-
-			err := s.sendLoop()
-			sErr := status.AsStreamingError(err)
-			assert.Equal(t, tc.expectedCode, sErr.Code)
-			assert.Equal(t, tc.expectedCode == streamingpb.StreamingCode_STREAMING_CODE_UNRECOVERABLE, sErr.IsUnrecoverable())
-		})
-	}
-}
-
 func assertCreateConsumeServerFail(t *testing.T, manager walmanager.Manager, grpcConsumeServer streamingpb.StreamingNodeHandlerService_ConsumeServer) {
 	server, err := CreateConsumeServer(manager, grpcConsumeServer)
 	assert.Nil(t, server)

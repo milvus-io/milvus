@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -101,7 +100,6 @@ func newScannerAdaptor(
 		verifyStartPosition: config.verifyStartPosition,
 		writeAheadBuffer:    config.writeAheadBuffer,
 		startupBarrier:      config.startupBarrier,
-		decryptOnRead:       message.HasCipher() && readOption.AllowPlaintext,
 		innerWAL:            l,
 		readOption:          readOption,
 		filterFunc:          options.GetFilterFunc(readOption.MessageFilter),
@@ -131,7 +129,6 @@ type scannerAdaptorImpl struct {
 	startupTxnBuffer    *utility.TxnBuffer // published by delivery of the startup barrier
 	*helper.ScannerHelper
 	writeAheadBuffer wab.ROWriteAheadBuffer
-	decryptOnRead    bool
 	logger           *mlog.Logger
 	innerWAL         walimpls.ROWALImpls
 	readOption       wal.ReadOption
@@ -216,10 +213,6 @@ func (s *scannerAdaptorImpl) execute() {
 		finalErr = consumeErr
 	} else if producerErr != nil && !errors.Is(producerErr, context.Canceled) {
 		finalErr = producerErr
-	}
-	if errors.IsAny(finalErr, message.ErrCorruptedChunk, message.ErrCorruptedFrame) &&
-		!status.AsStreamingError(finalErr).IsUnrecoverable() {
-		finalErr = errors.Join(status.NewUnrecoverableError("corrupted WAL record: %s", finalErr), finalErr)
 	}
 }
 
@@ -315,26 +308,7 @@ func (s *scannerAdaptorImpl) waitWriteAheadBuffer() (wab.ROWriteAheadBuffer, err
 // consumeEventLoop consumes the message from the message channel and handle it.
 func (s *scannerAdaptorImpl) consumeEventLoop(msgChan <-chan message.ImmutableMessage) error {
 	s.waitUntilStartConsumption()
-	var nextMsg message.ImmutableMessage
 	for {
-		if nextMsg == nil {
-			if msg := s.pendingQueue.Next(); msg != nil {
-				if s.decryptOnRead {
-					var err error
-					msg, err = message.DecryptImmutableMessage(s.Context(), msg)
-					if err != nil {
-						// DecryptImmutableMessage already retries all retryable cipher/KMS errors
-						// until ctx is done. Any error returned while ctx is still active is
-						// terminal and must propagate as unrecoverable to stop consumer retries.
-						if s.Context().Err() == nil {
-							return status.NewUnrecoverableError("decrypt WAL message failed: %s", err)
-						}
-						return err
-					}
-				}
-				nextMsg = msg
-			}
-		}
 		var upstream <-chan message.ImmutableMessage
 		if s.pendingQueue.Len() > 16 {
 			// If the pending queue is full, we need to wait until it's consumed to avoid scanner overloading.
@@ -346,13 +320,12 @@ func (s *scannerAdaptorImpl) consumeEventLoop(msgChan <-chan message.ImmutableMe
 		handleResult := s.readOption.MesasgeHandler.Handle(message.HandleParam{
 			Ctx:      s.Context(),
 			Upstream: upstream,
-			Message:  nextMsg,
+			Message:  s.pendingQueue.Next(),
 		})
 		if handleResult.Error != nil {
 			return handleResult.Error
 		}
 		if handleResult.MessageHandled {
-			nextMsg = nil
 			s.pendingQueue.UnsafeAdvance()
 			s.metrics.UpdatePendingQueueSize(s.pendingQueue.Bytes())
 		}
