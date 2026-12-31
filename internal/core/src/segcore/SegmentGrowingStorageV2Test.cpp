@@ -57,6 +57,7 @@
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/packed/writer.h"
 #include "pb/common.pb.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
@@ -203,6 +204,74 @@ TEST_F(TestGrowingStorageV2, LoadFieldData) {
     };
     load_info.storage_version = 2;
     segment->LoadFieldData(load_info);
+}
+
+// The log IDs of the string group always go down. Those of the other group
+// change by the parameter, so either one group descends or both do.
+class GrowingStorageV2OrderTest : public TestGrowingStorageV2,
+                                  public ::testing::WithParamInterface<int> {};
+
+INSTANTIATE_TEST_SUITE_P(LogIdStep,
+                         GrowingStorageV2OrderTest,
+                         ::testing::Values(2, -2));
+
+TEST_P(GrowingStorageV2OrderTest, LoadMultipleFilesInBinlogOrder) {
+    const auto directory = path_ + "/growing-binlog-order";
+    ASSERT_TRUE(fs_->CreateDir(directory).ok());
+    auto cleanup = folly::makeGuard([&] { (void)fs_->DeleteDir(directory); });
+    LoadFieldDataInfo info;
+    info.storage_version = 2;
+    milvus_storage::StorageConfig config{};
+    std::vector<std::vector<int>> groups = {{2}, {0, 1}};
+    // The recorded order defines the rows, whatever the file names say.
+    const int first = GetParam() > 0 ? 2 : 6;
+    for (int row = 0; row < 3; ++row) {
+        std::vector<std::string> paths{
+            directory + "/" + std::to_string(5 - 2 * row),
+            directory + "/" + std::to_string(first + GetParam() * row)};
+        for (int group : {0, 1}) {
+            auto& field = info.field_infos[group];
+            field.field_id = group;
+            field.row_count = record_batch_->num_rows();
+            field.insert_files.push_back(paths[group]);
+            field.entries_nums.push_back(1);
+        }
+        auto result = milvus_storage::PackedRecordBatchWriter::Make(
+            fs_,
+            paths,
+            schema_,
+            config,
+            groups,
+            16 * 1024 * 1024,
+            ::parquet::default_writer_properties());
+        ASSERT_TRUE(result.ok()) << result.status();
+        auto writer = result.ValueOrDie();
+        ASSERT_TRUE(writer->Write(record_batch_->Slice(row, 1)).ok());
+        ASSERT_TRUE(writer->Close().ok());
+    }
+
+    auto schema = std::make_shared<Schema>();
+    auto ts = schema->AddDebugField("ts", DataType::INT64, true);
+    auto pk = schema->AddDebugField("pk", DataType::INT64, false);
+    auto str = schema->AddDebugField("str", DataType::VARCHAR, true);
+    schema->set_primary_field_id(pk);
+    int64_t offsets[] = {0, 1, 2};
+    auto check_rows = [&](SegmentInternalInterface& segment) {
+        segment.LoadFieldData(info);
+        ASSERT_EQ(segment.get_row_count(), 3);
+        auto timestamps = segment.bulk_subscript(nullptr, ts, offsets, 3);
+        auto keys = segment.bulk_subscript(nullptr, pk, offsets, 3);
+        auto strings = segment.bulk_subscript(nullptr, str, offsets, 3);
+        for (int row = 0; row < 3; ++row) {
+            EXPECT_EQ(timestamps->scalars().long_data().data(row),
+                      ts_values[row]);
+            EXPECT_EQ(keys->scalars().long_data().data(row), pk_values[row]);
+            EXPECT_EQ(strings->scalars().string_data().data(row),
+                      str_values[row]);
+        }
+    };
+    check_rows(*CreateGrowingSegment(schema, empty_index_meta));
+    check_rows(*CreateSealedSegment(schema));
 }
 
 TEST_F(TestGrowingStorageV2, ProducerReadFailurePreservesErrorWithoutHanging) {

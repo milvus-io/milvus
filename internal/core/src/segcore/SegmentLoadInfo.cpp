@@ -755,13 +755,10 @@ SegmentLoadInfo::ResolveLegacyBinlogChildFields(const SegmentLoadInfo* known) {
             arrow_schema = schema_->ConvertToArrowSchema();
         }
         // The loader reads the group's field ids from its first file.
-        std::vector<std::string> files;
-        for (const auto& log : binlog->binlogs()) {
-            files.push_back(log.log_path());
-        }
-        storage::SortByPath(files);
-        auto field_ids = storage::GetFieldIDList(
-            FieldId(binlog->fieldid()), files[0], arrow_schema, fs);
+        auto field_ids = storage::GetFieldIDList(FieldId(binlog->fieldid()),
+                                                 binlog->binlogs(0).log_path(),
+                                                 arrow_schema,
+                                                 fs);
         for (size_t k = 0; k < field_ids.size(); k++) {
             binlog->add_child_fields(field_ids.Get(k));
         }
