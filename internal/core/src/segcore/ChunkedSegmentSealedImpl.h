@@ -2379,7 +2379,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer);
+        StagedStateCommitter& committer,
+        bool enable_async_load);
 
     void
     LoadBatchTextIndexes(milvus::OpContext* op_ctx,

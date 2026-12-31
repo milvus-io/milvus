@@ -266,6 +266,13 @@ Vortex presents a sparse local file to the reader. Footer and zone-map ranges
 are materialized first; a Cell translator fills data ranges on cache load.
 Missing ranges remain sparse holes until their Cell is loaded.
 
+Async Cell loads merge adjacent or overlapping requested ranges, then split
+them into windows of compressed bytes. Each window holds one shared admission
+slot and its byte budget through the local write. Memory writes use the load
+executor; mmap writes use the local file pool when configured. On cancellation
+or failure, in-flight work drains before the submitted ranges are released.
+Window boundaries do not change Cell pinning or reader decoding.
+
 The production backing is memory or mmap, selected by the normal scalar mmap
 settings. Mmap files are local ephemeral cache artifacts:
 
@@ -444,6 +451,8 @@ Neither backend exposes Cell ids, chunk ids, or file-local offsets to callers.
 | `queryNode.mmap.scalarField` | `false` | QueryNode configuration | Selects mmap rather than memory backing when no field/collection override exists. Disabling it does not disable Vortex; it selects memory backing. |
 | `queryNode.mmap.populate` | `true` | QueryNode startup configuration | Prefaults pages only for ranges filled into the Vortex sparse mmap backing, leaving unmaterialized holes untouched. No effect when mmap backing is not selected. |
 | `queryNode.segcore.tieredStorage.warmup.scalarField` | `sync` | QueryNode/collection warmup policy | `sync`, `async`, or `disable` controls proactive Cell loading. `disable` keeps on-demand loading. |
+| `queryNode.segcore.load.asyncReadEnabled` | `true` | restart QueryNode | Enables async Cell reads independently of warmup policy. When disabled, ranges are filled synchronously. |
+| `queryNode.segcore.load.fieldData.readWindowSizeBytes` | 16 MiB | captured by new translators | Caps compressed bytes per Vortex read. Raw groups whole Cells by estimated loaded bytes and can exceed the target. |
 | `queryNode.segcore.enableVortexScanPushdown` | `true` | refreshable QueryNode setting | When false, Vortex filters use data Scan and normal expression evaluation. |
 
 Configuration changes do not rewrite existing segment files. Schema or mmap
