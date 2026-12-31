@@ -1850,6 +1850,9 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 					return true
 				}
 				segmentID = id
+				if !gc.orphanIndexReclaimable(ctx, segmentID, buildID) {
+					return true
+				}
 			}
 			future := gc.Option.removeObjectPool.Submit(func() (struct{}, error) {
 				if segIdx == nil && !gc.orphanIndexReclaimable(ctx, segmentID, buildID) {
@@ -2003,11 +2006,14 @@ func (gc *GarbageCollector) recycleUnusedIndexFilesV1(ctx context.Context) {
 			return true
 		}
 		d := decide(collectionID, buildID)
-		if !d.missing {
-			if _, listed := d.recorded[file]; listed || d.recorded == nil {
+		if d.missing {
+			if !gc.orphanIndexReclaimable(ctx, segmentID, buildID) {
 				valid++
 				return true
 			}
+		} else if _, listed := d.recorded[file]; listed || d.recorded == nil {
+			valid++
+			return true
 		}
 		futures = append(futures, gc.Option.removeObjectPool.Submit(func() (struct{}, error) {
 			if d.missing && !gc.orphanIndexReclaimable(ctx, segmentID, buildID) {

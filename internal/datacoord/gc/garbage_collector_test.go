@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1020,6 +1021,66 @@ func TestGarbageCollector_recycleUnusedIndexFilesV0_Restore(t *testing.T) {
 	gc.RecycleUnusedIndexFilesV0(ctx)
 	assert.FileExists(t, restoring)
 	assert.NoFileExists(t, flagged)
+}
+
+func TestGarbageCollector_OrphanIndexScheduling(t *testing.T) {
+	for _, version := range []indexpb.IndexStorePathVersion{0, 1} {
+		for _, tc := range []struct {
+			name           string
+			state          commonpb.SegmentState
+			isImporting    bool
+			publishOnStart bool
+			wantTasks      int32
+			wantRemoved    bool
+		}{
+			{name: "importing", state: commonpb.SegmentState_Importing},
+			{name: "import_flag", state: commonpb.SegmentState_Flushed, isImporting: true},
+			{name: "dropped", state: commonpb.SegmentState_Dropped},
+			{name: "orphan", state: commonpb.SegmentState_Flushed, wantTasks: 1, wantRemoved: true},
+			{name: "published_after_submit", state: commonpb.SegmentState_Flushed, publishOnStart: true, wantTasks: 1},
+		} {
+			t.Run(fmt.Sprintf("v%d/%s", version, tc.name), func(t *testing.T) {
+				ctx := t.Context()
+				mt, dm, cm := newGCProtectionFixture(t)
+				mt.Segments.SetSegment(300, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: 300, CollectionID: 100, PartitionID: 200, State: tc.state, IsImporting: tc.isImporting,
+				}))
+				file := metautil.NewIndexPathBuilder(cm.RootPath(), version, 100, 200, 300, 400, 1).BuildFilePath("file")
+				require.NoError(t, cm.Write(ctx, file, []byte("data")))
+				old := time.Now().Add(-2 * time.Hour)
+				require.NoError(t, os.Chtimes(file, old, old))
+
+				// Run after submission but before the worker rechecks the build.
+				tasks := atomic.NewInt32(0)
+				pool := conc.NewPool[struct{}](1, conc.WithPreHandler(func() {
+					tasks.Inc()
+					if tc.publishOnStart {
+						dm.IndexMeta.SegmentBuildInfo.Add(&model.SegmentIndex{
+							BuildID: 400, CollectionID: 100, PartitionID: 200, SegmentID: 300,
+							IndexVersion: 1, IndexStorePathVersion: version, IndexState: commonpb.IndexState_Finished,
+							IndexFileKeys: []string{"file"},
+						})
+					}
+				}))
+				t.Cleanup(pool.Release)
+				gc := &GarbageCollector{Meta: mt, Option: GcTestDomainOption(dm, GcOption{
+					Cli: cm, MissingTolerance: time.Hour, removeObjectPool: pool,
+				})}
+				if metautil.IsCollectionRooted(version) {
+					gc.recycleUnusedIndexFilesV1(ctx)
+				} else {
+					gc.RecycleUnusedIndexFilesV0(ctx)
+				}
+
+				assert.Equal(t, tc.wantTasks, tasks.Load())
+				if tc.wantRemoved {
+					assert.NoFileExists(t, file)
+				} else {
+					assert.FileExists(t, file)
+				}
+			})
+		}
+	}
 }
 
 func TestGarbageCollector_recycleUnusedIndexFilesV1(t *testing.T) {
