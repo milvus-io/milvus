@@ -9,12 +9,71 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	clientset "github.com/milvus-io/milvus/client/v3/membership/valueset"
 	parser "github.com/milvus-io/milvus/internal/parser/planparserv2"
 	pt "github.com/milvus-io/milvus/internal/parser/planparserv2/internal/predicatetest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/valueset"
 )
+
+func TestValueSetPredicateOptimization(t *testing.T) {
+	helper := predicateDomainSchema(t)
+	blob, err := clientset.BuildSigned([]int64{-1, 42})
+	require.NoError(t, err)
+	set, err := valueset.Parse(blob)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, filter string
+		bindings     map[string]*schemapb.TemplateValue
+		sets         map[string]valueset.Set
+	}{
+		{
+			name: "client", filter: "membership_match(x, {ids})",
+			bindings: map[string]*schemapb.TemplateValue{"ids": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: blob}}},
+		},
+		{
+			name: "server", filter: "x in {ids}",
+			sets: map[string]valueset.Set{"ids": set},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configure := pt.Switches(t)
+			attempt := observeParserAttempt(t)
+			var baseline *planpb.ValueSetExpr
+			for _, enabled := range []bool{false, true} {
+				configure(false, enabled)
+				plan, err := parser.CreateRetrievePlanArgs(helper, tc.filter+" and n > 0", tc.bindings,
+					&parser.ParserVisitorArgs{ValueSets: tc.sets, DisallowApproximateMembership: true})
+				require.NoError(t, err)
+				root := plan.GetQuery().GetPredicates()
+				require.Equal(t, planpb.BinaryExpr_LogicalAnd, root.GetBinaryExpr().GetOp())
+				require.True(t, parser.PlanContainsMembershipFilter(plan))
+				require.False(t, parser.PlanContainsMembershipFilterUnsafeForDelete(plan))
+				var leaves []*planpb.ValueSetExpr
+				pt.WalkLogical(root, func(e *planpb.Expr) {
+					if leaf := e.GetValueSetExpr(); leaf != nil {
+						leaves = append(leaves, leaf)
+					}
+				})
+				require.Len(t, leaves, 1)
+				leaf := leaves[0]
+				require.Equal(t, int64(101), leaf.GetColumnInfo().GetFieldId())
+				require.Equal(t, blob, leaf.GetValueBlob())
+				if !enabled {
+					require.Zero(t, attempt.attempts)
+					baseline = proto.Clone(leaf).(*planpb.ValueSetExpr)
+					continue
+				}
+				require.Equal(t, 1, attempt.attempts)
+				require.NoError(t, attempt.err)
+				require.Same(t, attempt.candidate, root, "the optimizer must not fall back")
+				require.True(t, proto.Equal(baseline, leaf))
+			}
+		})
+	}
+}
 
 func buildSchemaWithTimestamptz(t *testing.T) *typeutil.SchemaHelper {
 	fields := []*schemapb.FieldSchema{
