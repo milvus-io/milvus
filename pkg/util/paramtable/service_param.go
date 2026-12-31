@@ -1409,12 +1409,17 @@ Valid values: [auto, enable, disable]`,
 
 // /////////////////////////////////////////////////////////////////////////////
 // --- pulsar ---
+
+// DefaultPulsarMessageReserveSize is the configured reserve before applying the codec minimum.
+const DefaultPulsarMessageReserveSize = 64 << 10
+
 type PulsarConfig struct {
-	Address        ParamItem `refreshable:"false"`
-	Port           ParamItem `refreshable:"false"`
-	WebAddress     ParamItem `refreshable:"false"`
-	WebPort        ParamItem `refreshable:"false"`
-	MaxMessageSize ParamItem `refreshable:"true"`
+	Address            ParamItem `refreshable:"false"`
+	Port               ParamItem `refreshable:"false"`
+	WebAddress         ParamItem `refreshable:"false"`
+	WebPort            ParamItem `refreshable:"false"`
+	MaxMessageSize     ParamItem `refreshable:"true"`
+	MessageReserveSize ParamItem `refreshable:"true"`
 
 	// support auth
 	AuthPlugin ParamItem `refreshable:"false"`
@@ -1432,7 +1437,9 @@ type PulsarConfig struct {
 
 	BacklogAutoClearBytes ParamItem `refreshable:"false"`
 
-	ProducerAccessMode ParamItem `refreshable:"false"`
+	ProducerAccessMode       ParamItem `refreshable:"false"`
+	ProducerCompressionType  ParamItem `refreshable:"false"`
+	ProducerCompressionLevel ParamItem `refreshable:"false"`
 
 	ProducerCreateTimeout ParamItem `refreshable:"true"`
 }
@@ -1504,12 +1511,29 @@ Default value applies when Pulsar is running on the same network with Milvus.`,
 		Key:          "pulsar.maxMessageSize",
 		Version:      "2.0.0",
 		DefaultValue: "2097152",
-		Doc: `The maximum size of each message in Pulsar. Unit: Byte.
-By default, Pulsar can transmit at most 2MB of data in a single message. When the size of inserted data is greater than this value, proxy fragments the data into multiple messages to ensure that they can be transmitted correctly.
-If the corresponding parameter in Pulsar remains unchanged, increasing this configuration will cause Milvus to fail, and reducing it produces no advantage.`,
-		Export: true,
+		Doc:          `Proxy packing threshold in bytes. The Pulsar broker and any Pulsar proxy must allow at least this message size.`,
+		Export:       true,
 	}
 	p.MaxMessageSize.Init(base.mgr)
+
+	p.MessageReserveSize = ParamItem{
+		Key:          "pulsar.messageReserveSize",
+		Version:      "3.0.9",
+		DefaultValue: strconv.Itoa(DefaultPulsarMessageReserveSize),
+		Doc: `Requested reserve in bytes when Proxy packs DML for a compressed Pulsar WAL.
+Proxy subtracts the larger of this value and the codec minimum from maxMessageSize.
+The minimum includes 8192 bytes for metadata plus worst-case compression expansion.
+The examples below give minimum reserves in bytes. All ZSTD levels use the same bound.
+2 MiB limit  | LZ4 16432 | ZSTD 16384
+5 MiB limit  | LZ4 28768 | ZSTD 28672
+8 MiB limit  | LZ4 41104 | ZSTD 40960
+20 MiB limit | LZ4 90449 | ZSTD 90112
+Increase the reserve for extra metadata or encryption overhead because Proxy estimates the plaintext size.
+Values below 8192 or above maxMessageSize minus 16384 fall back to 65536 before applying the codec minimum.
+Proxy preserves at least 16384 bytes for payloads and leaves smaller limits unchanged.`,
+		Export: true,
+	}
+	p.MessageReserveSize.Init(base.mgr)
 
 	p.Tenant = ParamItem{
 		Key:          "pulsar.tenant",
@@ -1604,6 +1628,27 @@ exclusive access is enforced by pulsar broker 2.8.0 or later.`,
 		Export: true,
 	}
 	p.ProducerAccessMode.Init(base.mgr)
+
+	p.ProducerCompressionType = ParamItem{
+		Key:          "pulsar.producerCompressionType",
+		Version:      "3.0.9",
+		DefaultValue: "zstd",
+		Doc: `Compression for new Pulsar WAL producers. Options are zstd, lz4 and none.
+Omitted or invalid values use zstd, including on upgrade. Set none to keep writes uncompressed.
+Restart proxies and streaming nodes after changing the compression type. A level change only requires restarting streaming nodes.`,
+		Export: true,
+	}
+	p.ProducerCompressionType.Init(base.mgr)
+
+	p.ProducerCompressionLevel = ParamItem{
+		Key:          "pulsar.producerCompressionLevel",
+		Version:      "3.0.9",
+		DefaultValue: "default",
+		Doc: `ZSTD compression level. The Pulsar Go client maps faster, default and better to levels 1, 5 and 9 in CGO builds.
+Omitted or invalid values use default. Ignored for lz4 and none.`,
+		Export: true,
+	}
+	p.ProducerCompressionLevel.Init(base.mgr)
 
 	p.ProducerCreateTimeout = ParamItem{
 		Key:          "pulsar.producerCreateTimeout",

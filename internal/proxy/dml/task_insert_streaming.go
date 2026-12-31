@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -254,7 +253,8 @@ func repackInsertDataByPartitionForStreamingService(
 		insertMsg  *msgstream.InsertMsg
 	}
 
-	maxMessageSize := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
+	maxMessageSize, reserved := channelmgr.GetDMLMessageSizeLimit(walName)
+	checkSize := reserved || partialUpdateCAS != nil
 	messages := make([]message.MutableMessage, 0)
 	pending := []pendingInsertPack{{rowOffsets: rowOffsets}}
 	for len(pending) > 0 {
@@ -303,15 +303,14 @@ func repackInsertDataByPartitionForStreamingService(
 			return nil, err
 		}
 
-		// Entity-size packing does not include the streaming header or CAS
-		// metadata. Validate the fully built message and split the original row
-		// offsets again when that final envelope crosses the transport limit.
-		if partialUpdateCAS == nil || msg.EstimateSize() <= maxMessageSize {
+		// The packed estimate includes row IDs, timestamps and message properties.
+		// The Pulsar reserve must cover framing and any encryption overhead.
+		if !checkSize || msg.EstimateSize() <= maxMessageSize {
 			messages = append(messages, msg)
 			continue
 		}
 		if len(pack.rowOffsets) == 1 {
-			return nil, merr.WrapErrParameterTooLarge("single partial update row exceeds max message size")
+			return nil, merr.WrapErrParameterTooLarge("single insert row exceeds max message size")
 		}
 
 		middle := len(pack.rowOffsets) / 2

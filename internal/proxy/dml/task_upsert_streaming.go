@@ -10,6 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -18,7 +19,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -326,6 +326,7 @@ func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) 
 		return merr.WrapErrServiceInternalMsg("partial update CAS metadata snapshot is empty")
 	}
 
+	maxMessageSize, _ := channelmgr.GetDMLMessageSizeLimit(channelmgr.GetActiveWALName())
 	attached := make(map[string]struct{}, len(groups))
 	for _, msg := range messages {
 		if msg.MessageType() != message.MessageTypeInsert {
@@ -339,7 +340,6 @@ func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) 
 		if !message.HasPartialUpdateCAS(msg) {
 			return merr.WrapErrServiceInternalMsg("partial update insert is missing CAS metadata for vchannel %s", vchannel)
 		}
-		maxMessageSize := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
 		messageSize := msg.EstimateSize()
 		if messageSize > maxMessageSize {
 			return merr.WrapErrServiceInternalMsg(
