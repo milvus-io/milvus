@@ -275,7 +275,9 @@ func (i *RestfulInfo) ConsistencyLevel() string {
 	}
 	level, ok := requestutil.GetConsistencyLevelFromRequst(i.req)
 	if ok {
-		return level.String()
+		if name, valid := commonpb.ConsistencyLevel_name[int32(level)]; valid {
+			return name
+		}
 	}
 	return Unknown
 }

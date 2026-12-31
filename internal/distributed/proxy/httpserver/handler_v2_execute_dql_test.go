@@ -423,12 +423,17 @@ func TestExecuteDQLSearchWithoutVectorField(t *testing.T) {
 
 type executeDQLSchemaReads struct {
 	proxy.Cache
-	databases []string
+	databases   []string
+	afterLookup func()
 }
 
 func (c *executeDQLSchemaReads) GetCollectionSchema(ctx context.Context, db, collection string) (*metacache.SchemaInfo, error) {
 	c.databases = append(c.databases, db)
-	return c.Cache.GetCollectionSchema(ctx, db, collection)
+	schema, err := c.Cache.GetCollectionSchema(ctx, db, collection)
+	if c.afterLookup != nil {
+		c.afterLookup()
+	}
+	return schema, err
 }
 
 func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
@@ -446,6 +451,7 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 
 	const username = "execute_dql_reader"
 	cache := proxy.InitEmptyMetaCacheForTest()
+	t.Cleanup(cache.Close)
 	policy := privilege.GetPrivilegeCache()
 	for _, target := range []struct {
 		db, collection, dim, role  string
@@ -623,6 +629,8 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 	require.Equal(t, 10, testutil.CollectAndCount(metrics.ProxyFunctionCall))
 
 	t.Run("retry rechecks a revoked grant", func(t *testing.T) {
+		original := component.search
+		t.Cleanup(func() { component.search, component.runner = original, nil })
 		component.runner = proxy.NewExecuteDQLTestProxy(t, 1, 1)
 		var searches atomic.Int32
 		component.search = func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
@@ -646,6 +654,20 @@ func TestExecuteDQLRoutesAndAuthorizesEachDatabase(t *testing.T) {
 		require.Equal(t, username, reports[2].ctx.Value(hook.GinParamsKey).(*gin.Context).GetString(ContextUsername))
 		require.Len(t, deniedLogs, 3)
 		require.Equal(t, "default/papers", deniedLogs[2])
+	})
+
+	t.Run("alias changes after schema lookup before dispatch", func(t *testing.T) {
+		schemaReads.afterLookup = sync.OnceFunc(func() {
+			cache.SeedCollectionForTest("catalog", "private", 203, "current")
+		})
+		before := len(charges)
+		result := post(t, "catalog", "", `{"search":{"collectionName":"current","data":[[1,0,0]]}},
+			{"search":{"collectionName":"catalog_papers","data":[[1,0,0]]}}`)
+		require.Len(t, result.Data, 2)
+		require.NotNil(t, result.Data[1].Search)
+		require.Zero(t, result.Data[1].Search.Code)
+		require.Len(t, charges, before+1)
+		require.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), result.Data[0].Code, result.Data[0].Message)
 	})
 }
 
