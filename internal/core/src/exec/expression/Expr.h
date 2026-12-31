@@ -1262,10 +1262,29 @@ class SegmentExpr : public Expr {
             v.result = cached_index_chunk_res_;
             v.valid_result = cached_index_chunk_valid_res_;
             v.active_count = active_count_;
-            v.eval_duration_us = eval_duration_us;
+            // The time EvalRowsLeftByJsonStats() took before counts as well.
+            v.eval_duration_us = eval_duration_us + rows_left_us_;
             manager.Put(key, v);
         });
     }
+
+    // Sets res and valid_res for a run of values. Does not read a value that is
+    // not valid.
+    using JsonStatsExecutor = std::function<void(const std::string_view* values,
+                                                 ValidityView valid,
+                                                 size_t size,
+                                                 TargetBitmapView res,
+                                                 TargetBitmapView valid_res)>;
+
+    // Evaluates json_contains or LIKE on the shredded column, for this batch and
+    // only for the rows that the earlier conditions left. Returns null if the
+    // caller has to compute the whole segment: there is no such mask, the full
+    // result is cached or about to be, or the path has no shredded column.
+    VectorPtr
+    EvalRowsLeftByJsonStats(
+        EvalCtx& context,
+        int64_t batch_size,
+        const std::function<JsonStatsExecutor()>& make_executor);
 
     using CacheClock = std::chrono::steady_clock;
 
@@ -3536,7 +3555,7 @@ class SegmentExpr : public Expr {
 
     // Returns true if the expression uses the ScalarIndex cursor.
     // Only ScalarIndex maintains a separate index cursor; PkIndex, TextIndex,
-    // and JsonStats cache full results and slice via data cursor.
+    // and JsonStats use the data cursor.
     bool
     UseIndexCursor() const {
         EnsureExecPathDetermined();
@@ -4071,6 +4090,10 @@ class SegmentExpr : public Expr {
     // Legacy cache fields — TODO: remove after all subclasses migrated to cached_result_.
     // A speculative hit is installed by Eval only after joining prefetch.
     ExprCacheHelper::CachedBitmaps prefetched_json_stats_cache_;
+    // The time EvalRowsLeftByJsonStats() took so far, and whether the cache has
+    // seen it.
+    int64_t rows_left_us_{0};
+    bool rows_left_observed_{false};
     int64_t cached_index_chunk_id_{-1};
     std::shared_ptr<TargetBitmap> cached_index_chunk_res_{nullptr};
     std::shared_ptr<TargetBitmap> cached_index_chunk_valid_res_{nullptr};

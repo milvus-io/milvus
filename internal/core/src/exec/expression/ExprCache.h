@@ -303,9 +303,10 @@ class ExprResCacheManager {
 
     // Observe one real cache-miss evaluation and decide frequency admission
     // before the caller allocates a full-segment result. Count each active-count
-    // snapshot separately. Call at most once per physical expression instance,
-    // not once per batch. Validate segment eligibility under the same config
-    // lock used to stamp the ticket's epoch.
+    // snapshot separately, at most once per physical expression instance and not
+    // once per batch. A call below the latency limit does not count (the ticket
+    // has no epoch) and may be repeated. Validate segment eligibility under the
+    // same config lock used to stamp the ticket's epoch.
     AdmissionTicket
     ObserveMiss(const Key& key,
                 int64_t active_count,

@@ -1091,7 +1091,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
 
     template <typename ExprValueType>
     VectorPtr
-    ExecRangeVisitorImplJsonByStats();
+    ExecRangeVisitorImplJsonByStats(EvalCtx& context);
 
     template <typename T>
     VectorPtr
