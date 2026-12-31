@@ -244,9 +244,9 @@ type SnapshotMeta struct {
 	// segmentProtectionUntil: segmentID -> latest active protection expiry (Unix seconds).
 	// When multiple active-TTL snapshots reference the same segment, the latest expiry wins.
 	SegmentProtectionUntil map[int64]uint64
-	// compactionBlockedCollections: collections with active compaction-protected snapshots
-	// whose RefIndex hasn't been loaded yet. Fail-closed coarse block.
-	CompactionBlockedCollections typeutil.UniqueSet
+	// Latest compaction expiry (Unix seconds) per collection across unloaded
+	// snapshots. The inventory can stay unchanged beyond this deadline.
+	CompactionBlockedCollections map[int64]uint64
 	// ===== GC protection (unconditional on TTL) =====
 	// Legacy snapshots may have a complete build/LOB inventory before
 	// the segment owner scan finishes.
@@ -455,7 +455,7 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.GenericCatalog, chun
 		SnapshotName2ID:              typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[string, UniqueID]](),
 		CollectionID2Snapshots:       typeutil.NewConcurrentMap[UniqueID, typeutil.UniqueSet](),
 		SegmentProtectionUntil:       make(map[int64]uint64),
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
+		CompactionBlockedCollections: make(map[int64]uint64),
 		gcBlockedCollections:         typeutil.NewUniqueSet(),
 		segmentReferencedByGC:        typeutil.NewUniqueSet(),
 		buildIDReferencedByGC:        typeutil.NewUniqueSet(),
@@ -1667,8 +1667,9 @@ func (sm *SnapshotMeta) updateSnapshotCountMetricLocked(collectionID int64, coll
 func (sm *SnapshotMeta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
-	return sm.CompactionBlockedCollections.Contain(collectionID) ||
-		sm.SnapshotPendingCollections.Contain(collectionID)
+	until, blocked := sm.CompactionBlockedCollections[collectionID]
+	return sm.SnapshotPendingCollections.Contain(collectionID) ||
+		(blocked && isProtectionActive(until, uint64(time.Now().Unix())))
 }
 
 // GetActiveCollectionIDs returns the set of collection IDs that have non-Deleting snapshots.
@@ -2085,7 +2086,7 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 	// rebuild derives from snapshotID2Info. Clearing it here would let a concurrent
 	// compaction slip through the GenSnapshot→SaveSnapshot window.
 	sm.SegmentProtectionUntil = make(map[int64]uint64)
-	compactionBlocked := typeutil.NewUniqueSet()
+	compactionBlocked := make(map[int64]uint64)
 	gcBlocked := typeutil.NewUniqueSet()
 	metadataBlocked := typeutil.NewUniqueSet()
 	segRefGC := typeutil.NewUniqueSet()
@@ -2120,7 +2121,8 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 
 		if !loaded {
 			// Fail-closed: active TTL but RefIndex not loaded.
-			compactionBlocked.Insert(info.GetCollectionId())
+			collectionID := info.GetCollectionId()
+			compactionBlocked[collectionID] = max(compactionBlocked[collectionID], protectionUntil)
 			mlog.Info(context.TODO(), "blocking compaction for collection due to unloaded protected snapshot RefIndex",
 				mlog.Int64("snapshotID", id),
 				mlog.Int64("collectionID", info.GetCollectionId()),
@@ -2144,7 +2146,7 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 	}
 	mlog.Info(context.TODO(), "rebuilt all snapshot protection state",
 		mlog.Int("compactionProtectedSegments", len(sm.SegmentProtectionUntil)),
-		mlog.Int("compactionBlockedCollections", sm.CompactionBlockedCollections.Len()),
+		mlog.Int("compactionBlockedCollections", len(sm.CompactionBlockedCollections)),
 		mlog.Int("gcReferencedSegments", sm.segmentReferencedByGC.Len()),
 		mlog.Int("gcReferencedBuildIDs", sm.buildIDReferencedByGC.Len()),
 		mlog.Int("gcBlockedCollections", sm.gcBlockedCollections.Len()))

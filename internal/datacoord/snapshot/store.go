@@ -855,7 +855,7 @@ func (s *hybridSnapshotStore) scanObjectReferences(ctx context.Context, progress
 
 	manifestPaths := progress.data.ManifestPaths
 	formatVersion := int(progress.data.ManifestFormatVersion)
-	// Probe only a failed batch on repeated missing/corrupt objects. Once it
+	// Probe only a failed batch on persistent read or integrity errors. Once it
 	// reads again, revalidate the entire inventory, including a repaired prefix.
 	failBatch := func(start int, paths []string, err error) (*snapshotstorage.SnapshotData, error) {
 		if start == 0 {
@@ -878,17 +878,16 @@ func (s *hybridSnapshotStore) scanObjectReferences(ctx context.Context, progress
 		paths := manifestPaths[start:end]
 		segments, err := s.reader.ReadSegmentManifests(ctx, paths, formatVersion)
 		if err != nil {
-			if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrIoKeyNotFound) {
+			if errors.Is(err, merr.ErrDataIntegrity) || merr.IsNonRetryableErr(err) {
 				return failBatch(start, paths, err)
 			}
 			if !madeProgress && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) && batchSize > 1 {
 				progress.batchSize = max(batchSize/2, 1)
-				progress.probePaths = nil
 			}
 			if len(progress.probePaths) > 0 {
-				// No prefix was verified during a probe. Refresh the metadata
-				// on the next attempt even after a transient read failure.
-				return failBatch(start, paths, err)
+				// A probe has no verified prefix. Keep only the (possibly
+				// reduced) hint so the next attempt rereads the metadata.
+				return failBatch(start, paths[:min(len(paths), progress.batchSize)], err)
 			}
 			return nil, err
 		}

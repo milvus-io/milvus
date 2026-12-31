@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -3465,7 +3466,7 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		require.False(t, sm2.IsSegmentGCBlocked(318, 8999))
 	})
 
-	t.Run("in-place metadata manifest_list repair clears stale scan cache on ErrIoKeyNotFound and recovers", func(t *testing.T) {
+	t.Run("in-place manifest_list repair recovers from missing and denied keys", func(t *testing.T) {
 		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
 		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
 
@@ -3536,10 +3537,26 @@ func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t 
 		sm2.getStore().refScanMu.Unlock()
 		require.False(t, cached, "ErrIoKeyNotFound from manifest read must clear cached metadata")
 
-		// Attempt 2: repair only metadata.json in place at the same path and retry on the same instance.
+		// The replacement key points to a prefix this reader cannot access.
+		denied := strings.Replace(origManifest, "8901.avro", "denied/8901.avro", 1)
+		metaPB.ManifestList[0] = denied
+		badBytes, err = snapshotio.MarshalSnapshotMetadata(metaPB)
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, metaPath, badBytes))
+		denyRead := mockey.Mock((*storage.LocalChunkManager).Read).When(
+			func(reader *storage.LocalChunkManager, _ context.Context, key string) bool {
+				return reader == cm && key == denied
+			}).Return(nil, merr.WrapErrIoPermissionDenied(denied, errors.New("AccessDenied"))).Build()
+		defer denyRead.UnPatch()
+		require.True(t, sm2.loadUnloadedRefIndexes())
+		require.Equal(t, 1, denyRead.MockTimes())
+		require.True(t, ref.IsFailed())
+		require.True(t, sm2.IsSegmentGCBlocked(319, 8999))
+
+		// Repair only metadata.json on the same loader. The old key stays denied.
 		require.NoError(t, cm.Write(ctx, metaPath, origBytes))
 		require.True(t, sm2.loadUnloadedRefIndexes())
-		sm2.RebuildAllSegmentProtection()
+		require.Equal(t, 1, denyRead.MockTimes())
 		require.True(t, ref.IsLoaded())
 		require.True(t, sm2.IsSegmentGCBlocked(319, 8901))
 		require.True(t, sm2.IsSegmentGCBlocked(319, 8911))
@@ -3697,11 +3714,15 @@ func TestSnapshotGCReferenceInventory(t *testing.T) {
 
 func TestSnapshotLegacyGCRecovery(t *testing.T) {
 	paramtable.Init()
+	synctest.Test(t, testSnapshotLegacyGCRecovery)
+}
+
+func testSnapshotLegacyGCRecovery(t *testing.T) {
 	ctx := t.Context()
 	old := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
 	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(old)
 	oldBatch := objectRefScanBatchSize
-	objectRefScanBatchSize = 1
+	objectRefScanBatchSize = 2
 	defer func() { objectRefScanBatchSize = oldBatch }()
 
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
@@ -3721,13 +3742,15 @@ func TestSnapshotLegacyGCRecovery(t *testing.T) {
 	first := legacy.Segments[0]
 	first.ManifestPath = cm.RootPath() + "/insert_log/100/1/1001@1"
 	first.StorageVersion = storage.StorageV3
-	legacy.Segments = append(legacy.Segments, &datapb.SegmentDescription{
-		SegmentId: 1002, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2,
-	})
+	for id := int64(1002); id <= 1004; id++ {
+		legacy.Segments = append(legacy.Segments, &datapb.SegmentDescription{
+			SegmentId: id, PartitionId: 1, NumOfRows: 10, StorageVersion: storage.StorageV2,
+		})
+	}
 	require.NoError(t, writer.SaveSnapshot(ctx, legacy))
 	metaPB := makeLegacySnapshot(t, cm, legacy.SnapshotInfo)
-	require.Len(t, metaPB.ManifestList, 2)
-	head, tail := metaPB.ManifestList[0], metaPB.ManifestList[1]
+	require.Len(t, metaPB.ManifestList, 4)
+	head, tail := metaPB.ManifestList[0], metaPB.ManifestList[3]
 	tailBytes, err := cm.Read(ctx, tail)
 	require.NoError(t, err)
 	require.NoError(t, cm.Remove(ctx, tail))
@@ -3754,16 +3777,20 @@ func TestSnapshotLegacyGCRecovery(t *testing.T) {
 		}).Build()
 	defer patch.UnPatch()
 	require.True(t, sm.loadUnloadedRefIndexes())
-	require.Equal(t, []string{head, tail}, reads)
+	require.Equal(t, metaPB.ManifestList, reads)
 	require.True(t, sm.IsCollectionCompactionBlocked(100))
 	require.True(t, sm.IsBuildIDGCBlocked(-1, 501))
 	require.False(t, sm.IsBuildIDGCBlocked(-1, 599))
 	paths, generation, ready := sm.RetainedManifests()
 	require.True(t, ready)
 	require.Equal(t, []string{first.ManifestPath}, paths[1001])
+	// The missing tail and unchanged inventory must not extend compaction TTL.
+	time.Sleep(time.Hour)
+	require.False(t, sm.IsCollectionCompactionBlocked(100))
 	reads = nil
 	require.True(t, sm.loadUnloadedRefIndexes())
-	require.Equal(t, []string{tail}, reads, "persistent loss must not rescan the prefix")
+	require.Equal(t, metaPB.ManifestList[2:], reads, "persistent loss must not rescan the prefix")
+	require.False(t, sm.IsCollectionCompactionBlocked(100))
 	require.True(t, sm.ManifestGenerationMatches(generation))
 	require.True(t, sm.IsSegmentGCBlocked(100, 1999))
 
@@ -3771,13 +3798,21 @@ func TestSnapshotLegacyGCRecovery(t *testing.T) {
 	require.NoError(t, cm.Write(ctx, tail, []byte("invalid Avro")))
 	reads = nil
 	require.True(t, sm.loadUnloadedRefIndexes())
-	require.Equal(t, []string{tail}, reads)
+	require.Equal(t, metaPB.ManifestList[2:], reads)
 	require.True(t, sm.ManifestGenerationMatches(generation))
 	require.True(t, sm.IsSegmentGCBlocked(100, 1999))
 
-	// A timeout during a probe must not cache stale top-level metadata.
-	probeErr = context.DeadlineExceeded
+	// A denied batch followed by a timeout must shrink the probe without
+	// pinning the old top-level inventory.
+	probeErr = merr.WrapErrIoPermissionDenied(tail, errors.New("AccessDenied"))
 	require.True(t, sm.loadUnloadedRefIndexes())
+	probeErr = context.DeadlineExceeded
+	reads = nil
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.Equal(t, metaPB.ManifestList[2:], reads)
+	reads = nil
+	require.True(t, sm.loadUnloadedRefIndexes())
+	require.Equal(t, metaPB.ManifestList[2:3], reads)
 	probeErr = nil
 	// A damaged top-level inventory must revoke even the partial publication.
 	location := legacy.SnapshotInfo.GetS3Location()

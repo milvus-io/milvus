@@ -940,12 +940,17 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}
 		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
 			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
-		recoveredDomainMetas = dm
-		if err == nil {
-			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
-			recoveredMeta.StreamingNodeCatalog = kvstreamingnode.NewCataLog(s.kv)
+		if err != nil {
+			// A parallel recovery step may fail after the snapshot loader starts.
+			if dm.snapshotMeta != nil {
+				dm.snapshotMeta.Close()
+			}
+			return err
 		}
-		return err
+		recoveredDomainMetas = dm
+		recoveredMeta.PreparationSchema = coordinatorPreparationSchema
+		recoveredMeta.StreamingNodeCatalog = kvstreamingnode.NewCataLog(s.kv)
+		return nil
 	}
 	if err := retry.Do(s.ctx, reloadEtcdFn, retry.Attempts(connMetaMaxRetryTime)); err != nil {
 		return err
@@ -953,6 +958,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	recoveredMeta.PartitionStats = recoveredDomainMetas.partitionStatsMeta
 	defer func() {
 		if s.meta != recoveredMeta {
+			recoveredDomainMetas.snapshotMeta.Close()
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()

@@ -26,9 +26,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/kv/tikv"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -41,6 +43,53 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
+
+func TestInitMeta_ClosesUnpublishedSnapshotLoaders(t *testing.T) {
+	kv := tikv.NewTiKV(globalTestTikv, "snapshot-loader-retry-"+uuid.NewString())
+	t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
+	catalog := datacoord.NewCatalog(kv, "")
+	server := &Server{
+		ctx: t.Context(), kv: kv, broker: broker.NewCoordinatorBroker(nil), catalog: catalog,
+		metaStore: meta.NewMetaStoreWithCollections(catalog, 100),
+	}
+	server.SetDataViewCollectionRecoveryValidator(func(context.Context, int64) (bool, error) { return true, nil })
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+
+	// Each attempt joins its domain loaders before the next attempt starts.
+	var events []string
+	var original func(context.Context, metastore.GenericCatalog, storage.ChunkManager) (*snapshot.SnapshotMeta, error)
+	defer mockey.Mock(snapshot.NewSnapshotMeta).Origin(&original).To(func(ctx context.Context, cat metastore.GenericCatalog, cm storage.ChunkManager) (*snapshot.SnapshotMeta, error) {
+		sm, err := original(ctx, cat, cm)
+		if err == nil {
+			events = append(events, "start")
+			cancel := sm.LoaderCancel
+			sm.LoaderCancel = func() {
+				cancel()
+				events = append(events, "cancel")
+			}
+			t.Cleanup(sm.Close)
+		}
+		return sm, err
+	}).Build().UnPatch()
+
+	// Fail a parallel domain once, then fail after domain recovery succeeds.
+	attempts := 0
+	defer mockey.Mock(analyze.NewAnalyzeMeta).When(func(context.Context, metastore.GenericCatalog) bool {
+		attempts++
+		return attempts == 1
+	}).Return(nil, merr.WrapErrServiceUnavailable("analyze reload failed")).Build().UnPatch()
+	failViews := mockey.Mock(metastore.ListDataViews).Return(nil, retry.Unrecoverable(merr.WrapErrDataIntegrityMsg("invalid DataView catalog"))).Build()
+	err := server.initMeta(cm)
+	failViews.UnPatch()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Nil(t, server.snapshotMeta)
+	require.Equal(t, []string{"start", "cancel", "start", "cancel"}, events)
+
+	require.NoError(t, server.initMeta(cm))
+	defer server.meta.CloseManifestCommitExecutor()
+	require.NotNil(t, server.snapshotMeta)
+	require.Equal(t, []string{"start", "cancel", "start", "cancel", "start"}, events)
+}
 
 func TestInitMetaRecoversIndexInventoryWithoutManifestReads(t *testing.T) {
 	for _, mode := range []string{"writes-off", "writes-on", "dataview-reload", "dataview-failure"} {

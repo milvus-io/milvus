@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -2657,11 +2658,32 @@ func TestSnapshotMeta_RebuildAllSegmentProtection(t *testing.T) {
 		_, exists = sm.SegmentProtectionUntil[1003]
 		assert.False(t, exists)
 		// But snapshot 3's collection should be blocked (fail-closed)
-		assert.True(t, sm.CompactionBlockedCollections.Contain(info3.GetCollectionId()))
+		assert.True(t, sm.IsCollectionCompactionBlocked(info3.GetCollectionId()))
 	})
 }
 
 func TestSnapshotMeta_IsCollectionCompactionBlocked(t *testing.T) {
+	t.Run("latest unloaded expiry and pending intent are independent", func(t *testing.T) {
+		sm := CreateTestSnapshotMetaLoaded(t)
+		defer sm.Close()
+		synctest.Test(t, func(t *testing.T) {
+			now := uint64(time.Now().Unix())
+			for id, expiry := range map[int64]uint64{1: now + 10, 2: now + 20} {
+				sm.SnapshotID2Info.Insert(id, &datapb.SnapshotInfo{Id: id, CollectionId: 100, CompactionExpireTime: expiry})
+				sm.SnapshotID2RefIndex.Insert(id, NewSnapshotRefIndex())
+			}
+			sm.RebuildAllSegmentProtection()
+			time.Sleep(10 * time.Second)
+			assert.True(t, sm.IsCollectionCompactionBlocked(100))
+			sm.SetSnapshotPending(100)
+			time.Sleep(10 * time.Second)
+			assert.True(t, sm.IsCollectionCompactionBlocked(100))
+			sm.ClearSnapshotPending(100)
+			assert.False(t, sm.IsCollectionCompactionBlocked(100))
+			assert.True(t, sm.IsSegmentGCBlocked(100, 999))
+		})
+	})
+
 	t.Run("not blocked when no protected snapshots", func(t *testing.T) {
 		sm := CreateTestSnapshotMetaLoaded(t)
 		assert.False(t, sm.IsCollectionCompactionBlocked(100))
@@ -3404,11 +3426,11 @@ func TestSnapshotMeta_RebuildAllSegmentProtection_UnifiedTwoDimensions(t *testin
 		"only segment 1001 should have precise compaction protection")
 	_, ok := sm.SegmentProtectionUntil[1001]
 	assert.True(t, ok)
-	assert.True(t, sm.CompactionBlockedCollections.Contain(200),
+	assert.Equal(t, now+3600, sm.CompactionBlockedCollections[200],
 		"coll 200 must be compaction-blocked (active TTL + unloaded)")
-	assert.False(t, sm.CompactionBlockedCollections.Contain(100),
+	assert.NotContains(t, sm.CompactionBlockedCollections, int64(100),
 		"coll 100 must NOT be compaction-blocked (both snapshots are loaded)")
-	assert.False(t, sm.CompactionBlockedCollections.Contain(300),
+	assert.NotContains(t, sm.CompactionBlockedCollections, int64(300),
 		"coll 300 must NOT be compaction-blocked (no active TTL)")
 
 	// GC state: every loaded snapshot contributes precise refs regardless of TTL,
