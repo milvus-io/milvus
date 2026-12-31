@@ -26,7 +26,7 @@ func (c *Core) broadcastAlterCollectionForAddField(ctx context.Context, req *mil
 	defer broadcaster.Close()
 
 	// check if the collection is created.
-	coll, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
+	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
 		return err
 	}
@@ -111,7 +111,7 @@ func (c *Core) broadcastAlterCollectionForAddField(ctx context.Context, req *mil
 				Properties: properties,
 			},
 		}).
-		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)

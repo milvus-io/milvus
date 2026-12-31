@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -74,9 +75,20 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 		MustBuildMutable().WithLastConfirmed(id10).WithTimeTick(10).IntoImmutableMessage(id10)
 	observe(createSrc)
 
+	prepHeader := func(taskID int64) *message.PrepareShardSplitMessageHeader {
+		return &message.PrepareShardSplitMessageHeader{
+			CollectionId:         1,
+			SplitTaskId:          taskID,
+			SourceVchannel:       src,
+			TargetVchannels:      []string{target, other},
+			ShardModulus:         2,
+			FirstTargetResidues:  []uint32{0},
+			SecondTargetResidues: []uint32{1},
+		}
+	}
 	id20 := walimplstest.NewTestMessageID(20)
 	prepSrc := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithHeader(prepHeader(2)).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{1}}).
 		MustBuildMutable().WithLastConfirmed(id20).WithTimeTick(20).IntoImmutableMessage(id20)
 	observe(prepSrc)
@@ -84,17 +96,31 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 	srcState := manager.RecoverySnapshot().VChannels[src]
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, srcState.State)
 	require.EqualValues(t, 2, srcState.Split.GetSplitTaskId())
+	require.EqualValues(t, 2, srcState.Split.GetShardModulus())
 	require.True(t, manager.Module(src).vchannelView.IsActive())
-	require.True(t, manager.Module(src).vchannelView.RetainsSplitTargetSegments())
 
 	// GetSchemaVersion succeeds on a SPLIT_SOURCE_PREPARING source serving live reads.
 	srcSchema, err := manager.Module(src).GetSchemaVersion(1, 0)
 	require.NoError(t, err)
 	require.Equal(t, "c", srcSchema.GetSchema().GetName())
 
+	// Fenced and splitted VChannelView states return ShardFenced so Proxy fails over / refreshes routing.
+	for _, fencedState := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+	} {
+		fencedView := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+			Vchannel:       src,
+			State:          fencedState,
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+		})
+		_, fencedErr := fencedView.GetSchemaVersion(1, 0)
+		require.True(t, status.AsStreamingError(fencedErr).IsShardFenced(), fencedState.String())
+	}
+
 	// Target creation via PrepareShardSplit installs SPLIT_TARGET_PREPARING.
 	prepTgt := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(target).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithHeader(prepHeader(2)).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{1}}).
 		MustBuildMutable().WithLastConfirmed(id20).WithTimeTick(20).IntoImmutableMessage(id20)
 	observe(prepTgt)
@@ -172,7 +198,7 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 
 	id35 := walimplstest.NewTestMessageID(35)
 	dupPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithHeader(prepHeader(2)).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{1}}).
 		MustBuildMutable().WithLastConfirmed(id35).WithTimeTick(35).IntoImmutableMessage(id35)
 	observe(dupPrep)
@@ -181,7 +207,7 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 
 	id40 := walimplstest.NewTestMessageID(40)
 	otherPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 99, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithHeader(prepHeader(99)).
 		WithBody(&message.PrepareShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(id40).WithTimeTick(40).IntoImmutableMessage(id40)
 	observe(otherPrep)
@@ -217,7 +243,7 @@ func TestPreparedTargetAndSourceRecovery(t *testing.T) {
 
 	id15 := walimplstest.NewTestMessageID(15)
 	stalePrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: src, TargetVchannels: []string{target, other}}).
+		WithHeader(prepHeader(2)).
 		WithBody(&message.PrepareShardSplitMessageBody{}).
 		MustBuildMutable().WithLastConfirmed(id15).WithTimeTick(15).IntoImmutableMessage(id15)
 	require.False(t, view.observeSplit(t.Context(), stalePrep, splitstate.PrepareFromImmutable(stalePrep)))

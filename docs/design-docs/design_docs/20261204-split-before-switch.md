@@ -7,7 +7,7 @@ Milvus fixes a collection's shard count (`shards_num`) at creation time. When a 
 ### Core Design Principles
 
 1. **Split-Before-Switch with Sub-Second Cutover**:
-   - **Online Preparation**: DataCoord allocates two unused PChannels (`ExcludePChannels: c.PChannelNames`) and broadcasts `PrepareShardSplit`. `S` seals existing mixed growing segments and enters `ShardSplitSourcePreparing`. Proxy groups writes by target shard and tags the WAL envelope property `_st` (`SplitTarget{ordinal, vchannel}`) while still appending to `S`'s single physical WAL, keeping all DML and `CreateSegment` headers untouched (and fully compatible with CMEK payload encryption). DataNode rewrites historical mixed sealed segments via `HashSplitCompaction` into target-pure segments in place. Normal automatic compaction on `S` is paused for the entire split lifecycle.
+   - **Online Preparation**: DataCoord allocates two unused PChannels (`ExcludePChannels: c.PChannelNames`) and broadcasts `PrepareShardSplit` (`AckSyncUp`) carrying self-contained `(shard_modulus, first_target_residues, second_target_residues)`. `S` seals existing mixed growing segments, persists `VChannelSplitState` on its local StreamingNode, and enters `ShardSplitSourcePreparing`. On `ROUTING_STALE`, Proxy queries `S`'s StreamingNode (`GetCollectionSchema(CurrentWrite)`) directly without waiting for RootCoord, patches `WriteRoute` in place, and tags writes with `_st` (`SplitTarget{ordinal, vchannel}`) while still appending to `S`'s single physical WAL, keeping all DML and `CreateSegment` headers untouched (and fully compatible with CMEK payload encryption). Once pre-split growing segments finish L1 publication (`AckSyncUp`), the task enters `Compacting`: automatic ordinary compaction on `S` is disabled (with a commit-time fence for any earlier in-flight mixed compactions, while `_st`-tagged `SortCompaction` remains active) and DataNode rewrites historical mixed sealed segments via `HashSplitCompaction` into target-pure segments in place.
    - **Full Standby `QueryView` Preloading**: Once `S` has zero mixed sealed segments, `T1` and `T2` reuse the existing `QueryView` state machine with an optional parent anchor `SplitSource { parent_vchannel, growing_start_after_timetick (W), switch_time_tick }`:
      - **QueryNode**: preloads target-pure sealed segments (zero-copy sharing columns/indexes on co-located QNs with isolated delete state) and subscribes to `S`'s `TransformLog` starting after `A` (`compacted_transform_start_after_timetick`).
      - **StreamingNode (`ReplicaQueries` / `GrowingRuntime`)**: hot-tails `S`'s WAL from `W` filtered by `_st`, building `T1`/`T2`-pure growing segments in memory (skipping segments already sealed in the `DataView`).
@@ -41,7 +41,7 @@ message SplitTarget {
 
 | Message | Delivery | Scope | Semantics |
 | --- | --- | --- | --- |
-| `PrepareShardSplit` | Replicated broadcast | `[S, T1, T2, control]` | Seals mixed growing segments on `S`, switches `S` to `ShardSplitSourcePreparing`, creates silent `T1`/`T2`, deterministically derives preparing write routing on RootCoord. |
+| `PrepareShardSplit` | Replicated broadcast (`AckSyncUp`) | `[S, T1, T2, control]` | Seals mixed growing segments on `S`, installs self-contained `(shard_modulus, target_residues)` on `S`'s SN and switches `S` to `ShardSplitSourcePreparing`, creates silent `T1`/`T2`, and after pre-split L1 flush completion updates RootCoord routing and persists DataCoord's task at `Compacting`. |
 | `SwitchShardSplit` | Replicated staged ordered broadcast | Stage 1: `[S]` -> Stage 2: `[T1, T2, control]` | Single atomic cutover: Stage 1 fences `S`, seals residual growing for async flush, records `T_switch`, raises read fence; Stage 2 propagates `T_switch` (`_btt`/TSO sync) to `T1`/`T2`, opens writes + Strong reads in place, deterministically switches published routing. |
 | `RetireSplitSource` | Local unreplicable append | `[S]` | Executed after `Draining` completes and `S`'s QueryView is released; stops `S`'s runtime and leaves a compact fence tombstone. |
 
@@ -49,9 +49,8 @@ message SplitTarget {
 
 | State | Responsibility | Next State |
 | --- | --- | --- |
-| `Planning` | Pre-checks (eligibility, live session capabilities, PChannel allocation, CDC peer reachability), persist `ShardSplitTaskInfo` | `Preparing` |
-| `Preparing` | Broadcast `PrepareShardSplit`; disable automatic ordinary compaction on `S` | `Compacting` |
-| `Compacting` | Run `HashSplitCompaction` on all untagged sealed segments on `S` | `Prewarming` |
+| `Preparing` | Pre-checks under collection broadcast lock (eligibility, live session capabilities, PChannel allocation), broadcast `PrepareShardSplit` (`AckSyncUp`) until pre-split mixed L1 segments flush | `Compacting` |
+| `Compacting` | Disable automatic ordinary compaction on `S` (and fence mixed compaction commits); run `HashSplitCompaction` on all untagged sealed segments on `S` | `Prewarming` |
 | `Prewarming` | Publish Standby `DataView` with `SplitSource{parent=S, W, switch=0}`; wait for QN + SN `ReplicaQueries` views `Up` (and live CDC secondaries ready) | `Switching` |
 | `Switching` | Staged ordered broadcast `SwitchShardSplit` (`S -> T1, T2, control`), switch writes & reads in place | `Draining` |
 | `Draining` | Release `S` QueryView; asynchronously flush `<= T_switch` tail growing into `T1`/`T2` and bake residual L0 deletes (fast local cursor advance when live L0 is empty); clear `SplitSource` | `RetiringSource` |

@@ -41,10 +41,13 @@ func TestMixCoordPrepareShardSplitAckCallback(t *testing.T) {
 
 	raw := message.NewPrepareShardSplitMessageBuilderV2().
 		WithHeader(&message.PrepareShardSplitMessageHeader{
-			CollectionId:    42,
-			SplitTaskId:     7,
-			SourceVchannel:  "p0_42v0",
-			TargetVchannels: []string{"p1_42v1", "p2_42v2"},
+			CollectionId:         42,
+			SplitTaskId:          7,
+			SourceVchannel:       "p0_42v0",
+			TargetVchannels:      []string{"p1_42v1", "p2_42v2"},
+			ShardModulus:         2,
+			FirstTargetResidues:  []uint32{0},
+			SecondTargetResidues: []uint32{1},
 		}).
 		WithBody(&message.PrepareShardSplitMessageBody{}).
 		WithBroadcast([]string{"p0_42v0", "p1_42v1", "p2_42v2"}).

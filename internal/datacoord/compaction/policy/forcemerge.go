@@ -81,8 +81,7 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 	}
 
 	segments := policy.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-		return IsNormalManualCompactionCandidate(policy.meta, segment) &&
-			!policy.meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
+		return IsNormalManualCompactionCandidate(policy.meta, segment)
 	}))
 
 	if len(segments) == 0 {

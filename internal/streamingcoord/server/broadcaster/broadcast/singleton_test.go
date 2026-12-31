@@ -158,3 +158,78 @@ func TestStartBroadcastWithResourceKeys(t *testing.T) {
 		assert.Nil(t, api)
 	})
 }
+
+type mockNonBlockingBroadcaster struct {
+	*mock_broadcaster.MockBroadcaster
+	tryFn func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, bool, error)
+}
+
+func (m *mockNonBlockingBroadcaster) TryWithResourceKeys(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, bool, error) {
+	return m.tryFn(ctx, keys...)
+}
+
+func TestTryStartBroadcastWithResourceKeys(t *testing.T) {
+	paramtable.Init()
+	key := message.NewExclusiveCollectionNameResourceKey("default", "c")
+
+	// Canceled context before balancer registration returns context.Canceled immediately.
+	balance.ResetBalancer()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	api, acquired, err := TryStartBroadcastWithResourceKeys(ctx, key)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, acquired)
+	assert.Nil(t, api)
+
+	// NonBlockingBroadcaster delegates directly to TryWithResourceKeys for success, contention, and errors.
+	ResetBroadcaster()
+	snmanager.ResetStreamingNodeManager()
+	mb := newMockBalancerForTest(t)
+	balance.Register(mb)
+	mba := mock_broadcaster.NewMockBroadcastAPI(t)
+	mba.EXPECT().Close().Return().Once()
+	base := mock_broadcaster.NewMockBroadcaster(t)
+	base.EXPECT().Close().Return().Maybe()
+	var tryAcquired bool = true
+	var tryErr error
+	nbb := &mockNonBlockingBroadcaster{
+		MockBroadcaster: base,
+		tryFn: func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, bool, error) {
+			if tryErr != nil || !tryAcquired {
+				return nil, tryAcquired, tryErr
+			}
+			return mba, true, nil
+		},
+	}
+	Register(nbb)
+	t.Cleanup(ResetBroadcaster)
+
+	api, acquired, err = TryStartBroadcastWithResourceKeys(t.Context(), key)
+	assert.NoError(t, err)
+	assert.True(t, acquired)
+	assert.Same(t, mba, api)
+	api.Close()
+
+	tryAcquired = false
+	api, acquired, err = TryStartBroadcastWithResourceKeys(t.Context(), key)
+	assert.NoError(t, err)
+	assert.False(t, acquired)
+	assert.Nil(t, api)
+
+	tryErr = merr.WrapErrServiceNotReadyMsg("not primary")
+	api, acquired, err = TryStartBroadcastWithResourceKeys(t.Context(), key)
+	assert.Nil(t, api)
+	assert.False(t, acquired)
+	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// Plain Broadcaster without NonBlockingBroadcaster falls back to WithResourceKeys.
+	ResetBroadcaster()
+	plain := mock_broadcaster.NewMockBroadcaster(t)
+	plain.EXPECT().Close().Return().Maybe()
+	plain.EXPECT().WithResourceKeys(mock.Anything, key).Return(mba, nil).Once()
+	Register(plain)
+	api, acquired, err = TryStartBroadcastWithResourceKeys(t.Context(), key)
+	assert.NoError(t, err)
+	assert.True(t, acquired)
+	assert.Same(t, mba, api)
+}

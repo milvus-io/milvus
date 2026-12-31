@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
 type lockAppendInterceptor struct {
@@ -28,6 +29,16 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 	}
 	unlock := r.acquireLockGuard(msg)
 	defer unlock()
+
+	// Shard-split write admission runs under the VChannel lock before PKIndexGuard,
+	// RowLock, and TimeTick allocation. Replicated messages and native appends on a
+	// CDC secondary reach the replicate interceptor first so role violations still
+	// report NOT_PRIMARY.
+	if admit := r.splitAdmission(); admit != nil && msg.ReplicateHeader() == nil && !r.isSecondaryReplicateRole() {
+		if err = admit(msg); err != nil {
+			return nil, err
+		}
+	}
 
 	// Primary-key-index admission runs under the shard lifecycle lock and before
 	// RowLock and TimeTick, so same-PK writers are serialized FIFO before
@@ -72,6 +83,18 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 		r.txnManager.FailTxnAtVChannel(vchannel, msg.TimeTick())
 	}
 	return msgID, nil
+}
+
+func (r *lockAppendInterceptor) splitAdmission() func(message.MutableMessage) error {
+	if r.buildParam == nil {
+		return nil
+	}
+	return r.buildParam.SplitAdmission
+}
+
+func (r *lockAppendInterceptor) isSecondaryReplicateRole() bool {
+	return r.buildParam != nil && r.buildParam.ReplicateManager != nil &&
+		r.buildParam.ReplicateManager.Role() == replicateutil.RoleSecondary
 }
 
 func (r *lockAppendInterceptor) pkIndexGuard() interceptors.WriteGuard {

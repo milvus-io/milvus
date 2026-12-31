@@ -234,6 +234,51 @@ func (bm *broadcastTaskManager) WithResourceKeys(ctx context.Context, resourceKe
 	return bm.withResourceKeys(ctx, bm.checkClusterRole, false, resourceKeys...)
 }
 
+// TryWithResourceKeys attempts to acquire the resource keys without blocking.
+// If any requested resource key is currently held by a conflicting broadcast,
+// it returns (nil, false, nil) immediately.
+func (bm *broadcastTaskManager) TryWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if bm.ctx.Err() != nil {
+		return nil, false, broadcastShutdownError(ctx)
+	}
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
+	startLockInstant := time.Now()
+	resourceKeys = bm.appendSharedClusterRK(resourceKeys...)
+	guards, err := bm.resourceKeyLocker.FastLock(resourceKeys...)
+	if err != nil {
+		if errors.Is(err, errFastLockFailed) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	id, err := resource.Resource().IDAllocator().Allocate(ctx)
+	if err != nil {
+		guards.Unlock()
+		return nil, false, merr.Wrapf(err, "allocate new id failed")
+	}
+
+	if err := bm.checkClusterRole(ctx); err != nil {
+		guards.Unlock()
+		return nil, false, err
+	}
+	bm.metrics.ObserveAcquireLockDuration(startLockInstant, guards.ResourceKeys())
+
+	return &broadcasterWithRK{
+		broadcaster:    bm,
+		broadcastID:    id,
+		controlChannel: controlChannel,
+		guards:         guards,
+	}, true, nil
+}
+
 // WithUnreplicableResourceKeys acquires the resource keys for a broadcast that stays in this cluster.
 // The message never leaves this cluster, so the replicate role is not checked.
 func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {

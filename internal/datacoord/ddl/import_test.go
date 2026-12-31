@@ -327,7 +327,7 @@ func TestBroadcastImportRejectsActiveSplitAndSplitRouting(t *testing.T) {
 	pPK := mockey.Mock(index.HasLivePKIndex).Return(false).Build()
 	defer pPK.UnPatch()
 
-	// 1. Active shard split rejects Import consistently with ErrParameterInvalid.
+	// 1. Active shard split rejects Import consistently with ErrOperationNotSupported (InputError).
 	splitActive := true
 	pActive := mockey.Mock((*meta.Meta).HasActiveShardSplit).To(func(*meta.Meta, int64) bool {
 		return splitActive
@@ -335,9 +335,10 @@ func TestBroadcastImportRejectsActiveSplitAndSplitRouting(t *testing.T) {
 	defer pActive.UnPatch()
 
 	_, _, err := cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 1, []string{"p0_100v0"}, "k1", internalpb.ImportVersion_ImportVersionV2)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+	require.Equal(t, merr.InputError, merr.GetErrorType(err))
 
-	// 2. Historically split collection (ShardModulus > 0) rejects Import with ErrParameterInvalid.
+	// 2. Historically split collection (ShardModulus > 0) rejects Import with ErrOperationNotSupported (InputError).
 	splitActive = false
 	mt.AddCollection(&meta.CollectionInfo{
 		ID:            100,
@@ -348,7 +349,21 @@ func TestBroadcastImportRejectsActiveSplitAndSplitRouting(t *testing.T) {
 		ShardModulus:  2,
 	})
 	_, _, err = cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 2, []string{"p1_100v1", "p2_100v2"}, "k2", internalpb.ImportVersion_ImportVersionV2)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+	require.Equal(t, merr.InputError, merr.GetErrorType(err))
+
+	// 3. Concurrent DropCollection (CollectionDropping after lock) rejects Import with ErrCollectionNotFound.
+	dropping := &meta.CollectionInfo{
+		ID:            100,
+		DatabaseName:  "default",
+		Schema:        &schemapb.CollectionSchema{Name: "c1"},
+		State:         etcdpb.CollectionState_CollectionDropping,
+		VChannelNames: []string{"p0_100v0"},
+	}
+	mt.AddCollection(dropping)
+	bc.EXPECT().Close().Return().Once()
+	_, _, err = cb.BroadcastImport(ctx, 100, []int64{1}, nil, nil, 3, []string{"p0_100v0"}, "k3", internalpb.ImportVersion_ImportVersionV2)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
 
 func TestStartBroadcastWithCollectionIDVerifiesIdentityAfterLock(t *testing.T) {
@@ -390,18 +405,18 @@ func TestStartBroadcastWithCollectionIDVerifiesIdentityAfterLock(t *testing.T) {
 	_, err = cb.StartBroadcastWithCollectionID(ctx, 200)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 
-	// 3. Concurrent DropCollection before lock acquisition closes broadcaster and returns ErrCollectionNotFound.
+	// 3. CollectionDropping stays allowed in StartBroadcastWithCollectionID so terminal CommitImport/RollbackImport can drain.
 	mt.AddCollection(baseColl)
 	bc3 := mock_broadcaster.NewMockBroadcastAPI(t)
-	bc3.EXPECT().Close().Return().Once()
 	bc1 = bc3
 	afterLock = func() {
 		dropping := *baseColl
 		dropping.State = etcdpb.CollectionState_CollectionDropping
 		mt.AddCollection(&dropping)
 	}
-	_, err = cb.StartBroadcastWithCollectionID(ctx, 200)
-	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	gotDrop, err := cb.StartBroadcastWithCollectionID(ctx, 200)
+	require.NoError(t, err)
+	require.Same(t, bc3, gotDrop)
 
 	// 4. Collection removed completely before lock acquisition closes broadcaster and returns ErrCollectionNotFound.
 	mt.AddCollection(baseColl)
@@ -413,6 +428,59 @@ func TestStartBroadcastWithCollectionIDVerifiesIdentityAfterLock(t *testing.T) {
 	}
 	_, err = cb.StartBroadcastWithCollectionID(ctx, 200)
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+
+	// 5. TryStartBroadcastWithCollectionID handles contention, post-lock rename/drop, and success.
+	mt.AddCollection(baseColl)
+	var tryAcquired bool
+	var afterTry func()
+	tryBC := mock_broadcaster.NewMockBroadcastAPI(t)
+	tryPatch := mockey.Mock(broadcast.TryStartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, bool, error) {
+		if afterTry != nil {
+			afterTry()
+		}
+		if !tryAcquired {
+			return nil, false, nil
+		}
+		return tryBC, true, nil
+	}).Build()
+	defer tryPatch.UnPatch()
+
+	gotTry, ok, err := cb.TryStartBroadcastWithCollectionID(ctx, 200)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Nil(t, gotTry)
+
+	tryAcquired = true
+	gotTry, ok, err = cb.TryStartBroadcastWithCollectionID(ctx, 200)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Same(t, tryBC, gotTry)
+
+	tryBC2 := mock_broadcaster.NewMockBroadcastAPI(t)
+	tryBC2.EXPECT().Close().Return().Once()
+	tryBC = tryBC2
+	afterTry = func() {
+		renamed := *baseColl
+		renamed.Schema = &schemapb.CollectionSchema{Name: "c_renamed_try"}
+		mt.AddCollection(&renamed)
+	}
+	_, ok, err = cb.TryStartBroadcastWithCollectionID(ctx, 200)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.False(t, ok)
+
+	// 6. StartLocalFlushBroadcast verifies post-lock identity against concurrent RenameCollection.
+	mt.AddCollection(baseColl)
+	localBC := mock_broadcaster.NewMockBroadcastAPI(t)
+	localBC.EXPECT().Close().Return().Once()
+	localPatch := mockey.Mock(broadcast.StartUnreplicableBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		renamed := *baseColl
+		renamed.Schema = &schemapb.CollectionSchema{Name: "c_renamed_flush"}
+		mt.AddCollection(&renamed)
+		return localBC, nil
+	}).Build()
+	defer localPatch.UnPatch()
+	_, err = cb.StartLocalFlushBroadcast(ctx, 200)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }
 
 // --------------------------------

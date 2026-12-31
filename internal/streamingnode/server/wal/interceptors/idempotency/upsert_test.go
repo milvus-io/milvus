@@ -25,9 +25,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -254,50 +251,4 @@ func TestInsertOrUpsertResultRejectsMalformedHeader(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INVAILD_ARGUMENT, status.AsStreamingError(err).Code)
 	}
-}
-
-func TestSplitAdmissionInsertV2UpsertV2AndPrepareGeneration(t *testing.T) {
-	const src = "p_1v0"
-	const dst = "q_1v1"
-	targets := []string{dst, "r_1v2"}
-	preparingSource := splitstate.State{
-		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
-		Split:         &streamingpb.VChannelSplitState{SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets},
-	}
-
-	// Interceptor DoAppend must apply Layer 0 split admission to keyed UpsertMessageV2
-	// before consulting the idempotency window, while letting unkeyed non-txn Upsert
-	// and PrepareShardSplit pass through cleanly.
-	shardMgr := mock_shards.NewMockShardManager(t)
-	shardMgr.EXPECT().SplitState(src).Return(preparingSource).Once()
-	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{MaxSize: 1 << 20}, &interceptors.InterceptorBuildParam{
-		ShardManager: shardMgr,
-	})
-	defer interceptor.Close()
-
-	prep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(src).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 3, SourceVchannel: src, TargetVchannels: targets}).
-		WithBody(&message.PrepareShardSplitMessageBody{}).MustBuildMutable()
-	_, err := interceptor.DoAppend(t.Context(), prep, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		return newTestMessageID(10), nil
-	})
-	require.NoError(t, err)
-
-	upsertKeyedUntagged := message.NewUpsertMessageBuilderV2().WithVChannel(src).
-		WithIdempotencyKey("k-upsert").
-		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
-		WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
-	_, err = interceptor.DoAppend(t.Context(), upsertKeyedUntagged, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("stale keyed untagged upsert must be rejected before window")
-		return nil, nil
-	})
-	require.True(t, status.AsStreamingError(err).IsRoutingStale())
-
-	forwarded := false
-	_, err = interceptor.DoAppend(t.Context(), upsertForTest(src), func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		forwarded = true
-		return newTestMessageID(42), nil
-	})
-	require.NoError(t, err)
-	require.True(t, forwarded)
 }

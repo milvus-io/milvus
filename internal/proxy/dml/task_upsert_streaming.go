@@ -263,19 +263,20 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 					return appendErr
 				}
 				prevTS := ut.routeUpdateTS
+				prevRoute := ut.writeRoute
 				for {
-					info, refreshErr := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
+					info, refreshErr := routeRetry.refreshRefused(ctx, ut.GetMetaCache(), ut.collectionID, ut.vChannels, prevRoute, outcome.refusalErrs)
 					if refreshErr != nil {
 						return refreshErr
 					}
 					ut.useCollectionRoute(info)
-					if prevTS == 0 || info.UpdateTimestamp > prevTS {
+					if info.WriteRoute != prevRoute || prevTS == 0 || info.UpdateTimestamp > prevTS {
 						break
 					}
 				}
 				return appendErr
 			}
-			info, err := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
+			info, err := routeRetry.refreshRefused(ctx, ut.GetMetaCache(), ut.collectionID, ut.vChannels, ut.writeRoute, outcome.refusalErrs)
 			if err != nil {
 				return projectFullUpsertPartialCommitErr(err, false, "upsert split route refresh failed after partial shard commit")
 			}

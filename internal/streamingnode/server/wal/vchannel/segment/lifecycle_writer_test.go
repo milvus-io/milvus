@@ -134,6 +134,4 @@ func TestCommitL1SegmentCarriesConditionalTransformProof(t *testing.T) {
 	meta.SplitTargetVchannel = "p1_10v1"
 	allocReq := buildEnsureGrowingSegmentRequest(meta)
 	require.Equal(t, "p1_10v1", allocReq.GetSplitTargetVchannel())
-	saveReq := buildSaveBinlogPathsRequest(7, meta)
-	require.Equal(t, "p1_10v1", saveReq.GetSplitTargetVchannel())
 }

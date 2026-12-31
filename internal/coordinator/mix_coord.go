@@ -388,6 +388,10 @@ func (s *mixCoordImpl) DropCollectionDataView(ctx context.Context, collectionID 
 	return s.datacoordServer.DropCollectionDataView(ctx, collectionID)
 }
 
+func (s *mixCoordImpl) DropCollectionShardSplit(ctx context.Context, collectionID int64) error {
+	return s.datacoordServer.DropCollectionShardSplit(ctx, collectionID)
+}
+
 func (s *mixCoordImpl) CreateCollectionDataView(ctx context.Context, collectionID int64, vchannels []string) error {
 	_, err := s.datacoordServer.CreateCollectionDataView(ctx, collectionID, vchannels)
 	return err

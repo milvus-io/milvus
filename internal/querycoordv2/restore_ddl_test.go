@@ -17,16 +17,24 @@
 package querycoordv2
 
 import (
+	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestRestoreDDLCallbacks(t *testing.T) {
@@ -64,4 +72,50 @@ func TestRestoreDDLCallbacks(t *testing.T) {
 		}
 		require.Equal(t, expected, testutil.ToFloat64(metrics.RestoreFailedDDLSkipped))
 	}
+}
+
+func TestStartBroadcastWithCollectionIDLock(t *testing.T) {
+	srv := &Server{meta: &meta.Meta{CollectionManager: &meta.CollectionManager{}}}
+	cur := &metacache.CollectionInfo{
+		ID:           100,
+		DatabaseName: "db",
+		Schema:       &schemapb.CollectionSchema{Name: "coll"},
+	}
+	var lookupErr error
+	pGet := mockey.Mock((*meta.CollectionManager).GetCollectionInfo).To(func(_ *meta.CollectionManager, _ typeutil.UniqueID) (*metacache.CollectionInfo, error) {
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return cur, nil
+	}).Build()
+	defer pGet.UnPatch()
+
+	bc := mock_broadcaster.NewMockBroadcastAPI(t)
+	bc.EXPECT().Close().Return().Times(3)
+	var afterLock func()
+	pStart := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		if afterLock != nil {
+			afterLock()
+		}
+		return bc, nil
+	}).Build()
+	defer pStart.UnPatch()
+
+	got, err := srv.startBroadcastWithCollectionIDLock(t.Context(), 100)
+	require.NoError(t, err)
+	got.Close()
+
+	afterLock = func() {
+		cur = &metacache.CollectionInfo{
+			ID:           100,
+			DatabaseName: "db",
+			Schema:       &schemapb.CollectionSchema{Name: "renamed"},
+		}
+	}
+	_, err = srv.startBroadcastWithCollectionIDLock(t.Context(), 100)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	afterLock = func() { lookupErr = merr.ErrCollectionNotFound }
+	_, err = srv.startBroadcastWithCollectionIDLock(t.Context(), 100)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }

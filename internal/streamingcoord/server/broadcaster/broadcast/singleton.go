@@ -46,6 +46,27 @@ func StartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message
 	return broadcaster.WithResourceKeys(ctx, resourceKeys...)
 }
 
+// TryStartBroadcastWithResourceKeys attempts to start a broadcast without
+// waiting on contended resource-key locks. When a conflicting broadcast holds
+// any requested key, it returns (nil, false, nil).
+func TryStartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	b, err := readyBroadcaster(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if nb, ok := b.(broadcaster.NonBlockingBroadcaster); ok {
+		return nb.TryWithResourceKeys(ctx, resourceKeys...)
+	}
+	api, err := b.WithResourceKeys(ctx, resourceKeys...)
+	if err != nil {
+		return nil, false, err
+	}
+	return api, true, nil
+}
+
 // StartUnreplicableBroadcastWithResourceKeys starts a broadcast that stays in this cluster.
 // It is accepted on any replicate role. The message passed to Broadcast must be unreplicable.
 func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {

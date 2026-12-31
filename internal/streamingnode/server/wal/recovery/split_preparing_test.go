@@ -48,9 +48,12 @@ func TestValidateRecoveredViewMetaAllowsPreparingSplitStates(t *testing.T) {
 					},
 				},
 				Split: &streamingpb.VChannelSplitState{
-					SplitTaskId:     7,
-					SourceVchannel:  "p0_10v0",
-					TargetVchannels: []string{"p1_10v1", "p2_10v2"},
+					SplitTaskId:          7,
+					SourceVchannel:       "p0_10v0",
+					TargetVchannels:      []string{"p1_10v1", "p2_10v2"},
+					ShardModulus:         2,
+					FirstTargetResidues:  []uint32{0},
+					SecondTargetResidues: []uint32{1},
 				},
 			},
 		}

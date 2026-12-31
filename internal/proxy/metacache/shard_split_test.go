@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -565,4 +566,107 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		_, err = RefreshCollectionOnce(t.Context(), cache, "db", 12, 5)
 		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	})
+}
+
+func TestPatchPreparingShardSplitPreservesReadVChannelsAndSurvivesEqualTimestampDescribe(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name:   "c",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	}
+	info, err := NewSchemaInfo(schema)
+	require.NoError(t, err)
+	wal, client := &schemaTestWAL{}, &schemaTestClient{}
+	p1 := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer p1.UnPatch()
+	p2 := mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
+	defer p2.UnPatch()
+	p3 := mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
+	defer p3.UnPatch()
+
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	// Seed unsplit 2-shard collection at UpdateTimestamp=50 (ReadVChannels initially nil).
+	unsplitDesc := &milvuspb.DescribeCollectionResponse{
+		Status:               merr.Success(),
+		DbName:               "db",
+		CollectionID:         12,
+		Schema:               schema,
+		ShardsNum:            2,
+		VirtualChannelNames:  []string{"s0", "s1"},
+		PhysicalChannelNames: []string{"p0", "p1"},
+		UpdateTimestamp:      50,
+	}
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(unsplitDesc, nil).Once()
+	initial, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
+	require.NoError(t, err)
+	require.Nil(t, initial.WriteRoute)
+	require.Nil(t, initial.ReadVChannels)
+
+	// Patch s0 -> (a, b) from s0's StreamingNode (before RootCoord DescribeCollection advances).
+	split0 := &streamingpb.VChannelSplitState{
+		SplitTaskId:          1,
+		SourceVchannel:       "s0",
+		TargetVchannels:      []string{"a", "b"},
+		ShardModulus:         4,
+		FirstTargetResidues:  []uint32{0},
+		SecondTargetResidues: []uint32{2},
+	}
+	patched, changed, err := PatchPreparingShardSplit(t.Context(), cache, "db", 12, initial, split0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotNil(t, patched)
+	require.Equal(t, []string{"s0", "s1"}, patched.ReadVChannels, "DQL ReadVChannels must exclude quiet preparing targets")
+	require.Equal(t, []string{"s1", "s0"}, patched.PreferredVChannels())
+	require.Equal(t, "s0", patched.WriteRoute.Target("a").PhysicalWriteVChannel)
+	require.Equal(t, "s0", patched.WriteRoute.Target("b").PhysicalWriteVChannel)
+	require.Equal(t, "s1", patched.WriteRoute.Target("s1").PhysicalWriteVChannel)
+
+	// Idempotent re-patch returns changed=false and the same CollectionInfo without cloning again.
+	samePatched, changed, err := PatchPreparingShardSplit(t.Context(), cache, "db", 12, patched, split0)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Same(t, patched, samePatched)
+
+	// Concurrent pre-ACK DescribeCollection returning the SAME UpdateTimestamp=50 (WriteRoute==nil)
+	// must NOT clobber the SN-patched WriteRoute / ReadVChannels / VChannels!
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(unsplitDesc, nil).Once()
+	refreshedSameTS, err := cache.RefreshCollectionByID(t.Context(), "db", 12, 0)
+	require.NoError(t, err)
+	require.NotNil(t, refreshedSameTS.WriteRoute)
+	require.Equal(t, []string{"s0", "s1"}, refreshedSameTS.ReadVChannels)
+	require.Equal(t, "s0", refreshedSameTS.WriteRoute.Target("a").PhysicalWriteVChannel)
+
+	// Concurrent second-shard split s1 -> (c, d) patches cleanly on top of s0 -> (a, b).
+	split1 := &streamingpb.VChannelSplitState{
+		SplitTaskId:          2,
+		SourceVchannel:       "s1",
+		TargetVchannels:      []string{"c", "d"},
+		ShardModulus:         4,
+		FirstTargetResidues:  []uint32{1},
+		SecondTargetResidues: []uint32{3},
+	}
+	patchedBoth, changed, err := PatchPreparingShardSplit(t.Context(), cache, "db", 12, refreshedSameTS, split1)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, []string{"s0", "s1"}, patchedBoth.ReadVChannels)
+	require.Equal(t, "s1", patchedBoth.WriteRoute.Target("c").PhysicalWriteVChannel)
+	require.Equal(t, "s1", patchedBoth.WriteRoute.Target("d").PhysicalWriteVChannel)
+
+	// Generic Cache fallback (without ApplyPreparingShardSplit) and malformed split state edge cases.
+	type plainCache struct{ Cache }
+	fallbackPatched, changed, err := PatchPreparingShardSplit(t.Context(), plainCache{Cache: cache}, "db", 12, initial, split0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotNil(t, fallbackPatched.WriteRoute)
+
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Once()
+	gotMissing, changed, err := cache.ApplyPreparingShardSplit(t.Context(), "db", 9999, split0)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	require.False(t, changed)
+	require.Nil(t, gotMissing)
+	_, _, err = PatchPreparingShardSplit(t.Context(), cache, "db", 12, patchedBoth, &streamingpb.VChannelSplitState{SourceVchannel: "s0", TargetVchannels: []string{"only_one"}})
+	require.Error(t, err)
 }

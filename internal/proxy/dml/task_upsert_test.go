@@ -631,8 +631,21 @@ func createTestSchema() *schemaInfo {
 	return mustNewSchemaInfo(schema)
 }
 
+type testNoopSplitSchemaClient struct {
+	streaming.SchemaClient
+	getWriteState func(context.Context, string) (streaming.CurrentWriteState, error)
+}
+
+func (c *testNoopSplitSchemaClient) GetCurrentWriteState(ctx context.Context, vc string) (streaming.CurrentWriteState, error) {
+	if c != nil && c.getWriteState != nil {
+		return c.getWriteState(ctx, vc)
+	}
+	return streaming.CurrentWriteState{}, nil
+}
+
 type partialUpdateCASTestWAL struct {
 	streaming.WALAccesser
+	schemaClient    streaming.SchemaClient
 	term            int64
 	resolveErr      error
 	resolveHook     func(string)
@@ -641,6 +654,13 @@ type partialUpdateCASTestWAL struct {
 	appendHook      func(context.Context, ...streamingmessage.MutableMessage) streaming.AppendResponses
 	appended        []streamingmessage.MutableMessage
 	appendedBatches [][]streamingmessage.MutableMessage
+}
+
+func (w *partialUpdateCASTestWAL) SchemaClient() streaming.SchemaClient {
+	if w.schemaClient != nil {
+		return w.schemaClient
+	}
+	return &testNoopSplitSchemaClient{}
 }
 
 func newPartialUpdateCASTestWAL(t *testing.T, term int64) *partialUpdateCASTestWAL {

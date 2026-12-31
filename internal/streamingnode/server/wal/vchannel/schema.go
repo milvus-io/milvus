@@ -22,6 +22,12 @@ func (info *VChannelView) GetSchemaVersion(collectionID int64, version int32) (*
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	if info.meta.GetCollectionInfo().GetCollectionId() != collectionID || !isVChannelOpen(info.meta.GetState()) || info.closingLocked(0) {
+		if info.meta.GetCollectionInfo().GetCollectionId() == collectionID && !info.closingLocked(0) {
+			if state := info.meta.GetState(); state == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED ||
+				state == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+				return nil, status.NewShardFenced("shard %s is %s", info.meta.GetVchannel(), state)
+			}
+		}
 		return nil, status.NewUnrecoverableError("collection %d is not active on vchannel %s", collectionID, info.meta.GetVchannel())
 	}
 	schemas := info.meta.GetCollectionInfo().GetSchemas()

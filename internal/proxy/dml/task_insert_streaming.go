@@ -89,7 +89,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 					committedResps.Responses = append(committedResps.Responses, resp.Responses[i])
 				}
 			}
-			info, err := routeRetry.refresh(ctx, it.GetMetaCache(), collID)
+			info, err := routeRetry.refreshRefused(ctx, it.GetMetaCache(), collID, channelNames, it.writeRoute, outcome.refusalErrs)
 			if err != nil {
 				err = projectPartialCommitErr(err, false, "insert split route refresh failed after partial shard commit")
 				it.result.Status = merr.Status(err)

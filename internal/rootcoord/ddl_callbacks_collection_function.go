@@ -77,7 +77,7 @@ func callAlterCollection(ctx context.Context, c *Core, broadcaster broadcaster.B
 	msg := message.NewAlterCollectionMessageBuilderV2().
 		WithHeader(header).
 		WithBody(body).
-		WithBroadcast(newColl.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(newColl.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, newColl.CollectionID, addedFileResourceIds, err)
@@ -172,7 +172,7 @@ func (c *Core) broadcastAlterCollectionForAlterFunction(ctx context.Context, req
 	}
 	defer broadcaster.Close()
 
-	oldColl, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
+	oldColl, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
 		return err
 	}

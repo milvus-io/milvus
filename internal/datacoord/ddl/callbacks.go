@@ -94,24 +94,46 @@ func (c *Callbacks) StartBroadcastWithCollectionID(ctx context.Context, collecti
 	}
 	dbName := coll.DatabaseName
 	collectionName := coll.Schema.GetName()
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewSharedDBNameResourceKey(dbName), message.NewExclusiveCollectionNameResourceKey(dbName, collectionName))
+	b, err := broadcast.StartBroadcastWithResourceKeys(ctx, message.NewSharedDBNameResourceKey(dbName), message.NewExclusiveCollectionNameResourceKey(dbName, collectionName))
 	if err != nil {
 		return nil, err
 	}
 	coll, err = c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
-		broadcaster.Close()
+		b.Close()
 		return nil, err
 	}
-	if !coll.IsCreated() {
-		broadcaster.Close()
-		return nil, merr.WrapErrCollectionNotFound(collectionID)
-	}
 	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
-		broadcaster.Close()
+		b.Close()
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during broadcast admission", collectionID)
 	}
-	return broadcaster, nil
+	return b, nil
+}
+
+// TryStartBroadcastWithCollectionID attempts to acquire the collection broadcast
+// lock without blocking. When another broadcast holds a conflicting lock, it
+// returns (nil, false, nil) immediately.
+func (c *Callbacks) TryStartBroadcastWithCollectionID(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, bool, error) {
+	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return nil, false, err
+	}
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
+	b, acquired, err := broadcast.TryStartBroadcastWithResourceKeys(ctx, message.NewSharedDBNameResourceKey(dbName), message.NewExclusiveCollectionNameResourceKey(dbName, collectionName))
+	if err != nil || !acquired {
+		return nil, false, err
+	}
+	coll, err = c.Meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		b.Close()
+		return nil, false, err
+	}
+	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
+		b.Close()
+		return nil, false, merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during broadcast admission", collectionID)
+	}
+	return b, true, nil
 }
 
 // StartLocalFlushBroadcast serializes local collection operations on either role.
@@ -122,9 +144,24 @@ func (c *Callbacks) StartLocalFlushBroadcast(ctx context.Context, collectionID i
 	if err != nil {
 		return nil, err
 	}
-	return broadcast.StartUnreplicableBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()))
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
+	b, err := broadcast.StartUnreplicableBroadcastWithResourceKeys(ctx,
+		message.NewSharedDBNameResourceKey(dbName),
+		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName))
+	if err != nil {
+		return nil, err
+	}
+	coll, err = c.Meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
+	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
+		b.Close()
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during local flush admission", collectionID)
+	}
+	return b, nil
 }
 
 // StartBroadcastForRestoreSnapshot starts a broadcast for restore snapshot operations.

@@ -835,7 +835,7 @@ message ChannelWatchInfo {
 
 // Forward-only shard split lifecycle. DropCollection may preempt any state.
 enum ShardSplitTaskState {
-  ShardSplitUnspecified = 0;
+  ShardSplitPlanning = 0;
   ShardSplitPreparing = 1;
   ShardSplitCompacting = 2;
   ShardSplitPrewarming = 3;
@@ -857,8 +857,7 @@ message ShardSplitTaskInfo {
   repeated string target_vchannels = 4; // Ordinal order, immutable for the task.
   ShardSplitTaskState state = 5;
   uint64 switch_time_tick = 6;
-  bool collection_dropping = 7; // Deprecated: collection drop self-cleans via MetaStore hooks.
-  uint64 prepare_time_tick = 8; // Source WAL TimeTick of PrepareShardSplit captured at FastAck.
+  bool collection_dropping = 7;
 }
 
 // Immutable per-plan routing projection for HashSplitCompaction workers and

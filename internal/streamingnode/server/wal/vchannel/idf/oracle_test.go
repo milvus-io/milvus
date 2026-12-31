@@ -272,6 +272,33 @@ func TestOracleManualFlushWaitsForFinalCommit(t *testing.T) {
 	require.NotContains(t, r.growingStore.segments, int64(20))
 	require.Contains(t, r.growingStore.segments, int64(21))
 	require.Equal(t, int64(1), r.currentStats[102].NumRow())
+
+	// PrepareShardSplit on source marks pre-split growing segments flushed (via SealedSegmentIds and < TimeTick),
+	// whereas PrepareShardSplit on a target channel leaves source growing segments untouched.
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 25, 4)}))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 26, 4)}))
+	r.growingStore.segments[25].createTimeTick = 150
+	r.growingStore.segments[26].createTimeTick = 300
+	tgtPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel("v_target").
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId: 1, SplitTaskId: 1, SourceVchannel: "v1", TargetVchannels: []string{"v_target", "v_target2"},
+			SealedSegmentIds: []int64{25, 26},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
+		MustBuildMutable().WithTimeTick(250).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(250))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: tgtPrep}))
+	require.False(t, r.growingStore.segments[25].flushed)
+	require.False(t, r.growingStore.segments[26].flushed)
+
+	srcPrep := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId: 1, SplitTaskId: 1, SourceVchannel: "v1", TargetVchannels: []string{"v_target", "v_target2"},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
+		MustBuildMutable().WithTimeTick(250).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(251))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: srcPrep}))
+	require.True(t, r.growingStore.segments[25].flushed)
+	require.False(t, r.growingStore.segments[26].flushed)
 }
 
 func TestOraclePreservesResolvedEmptyPartitionScope(t *testing.T) {

@@ -2,6 +2,7 @@ package shard
 
 import (
 	"context"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -82,6 +84,61 @@ func (impl *shardInterceptor) handleRestoreSnapshot(ctx context.Context, msg mes
 	impl.shardManager.CreateCollection(created)
 	collectionID := created.Header().GetCollectionId()
 	impl.allocFunctionRunners(collectionID, created.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(collectionID))
+	return id, nil
+}
+
+// The outer VChannel lock covers validation, sealing, append and installing the
+// new split state. Sealing happens before append so the WAL record carries the
+// exact sealed segment set, even on replicated replay where local IDs differ.
+func (impl *shardInterceptor) handleSplit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	control := splitstate.PrepareFromMutable(msg)
+	current := impl.shardManager.SplitState(msg.VChannel())
+	next, err := control.NextPrepare(msg.VChannel(), msg.TimeTick(), current)
+	if err != nil {
+		return nil, err
+	}
+	if next.Equal(current) {
+		// Duplicate PrepareShardSplit retries after an earlier durable append
+		// pass through as no-ops; SealedSegmentIds on the duplicate record is
+		// informational only because the first append already sealed the prefix.
+		return appendOp(ctx, msg)
+	}
+	isSource := msg.VChannel() == control.SourceVChannel
+	creating := !isSource
+	if creating {
+		body := message.MustAsMutablePrepareShardSplitMessageV2(msg).MustBody()
+		if body.GetSchema() == nil {
+			return nil, status.NewInvalidArgument("prepare split on target %s missing schema", msg.VChannel())
+		}
+		if err := impl.shardManager.CheckIfCollectionCanBeCreated(control.CollectionID); err != nil {
+			return nil, status.NewUnrecoverableError(err.Error())
+		}
+	} else if err := impl.shardManager.CheckIfCollectionExists(control.CollectionID); err != nil {
+		return nil, status.NewUnrecoverableError(err.Error())
+	}
+	if isSource {
+		ids, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(control.CollectionID, msg.TimeTick())
+		if err != nil {
+			return nil, err
+		}
+		// Regenerate local segment IDs even for CDC. IDs in the source copy
+		// refer only to the originating cluster.
+		slices.Sort(ids)
+		m := message.MustAsMutablePrepareShardSplitMessageV2(msg)
+		h := m.Header()
+		h.SealedSegmentIds = ids
+		m.OverwriteHeader(h)
+	}
+	id, err := appendOp(ctx, msg)
+	if err != nil {
+		return id, err
+	}
+	if creating {
+		created := splitstate.TargetGenesis(msg.IntoImmutableMessage(id))
+		impl.shardManager.CreateCollection(created)
+		impl.allocFunctionRunners(control.CollectionID, msg.VChannel(), impl.shardManager.GetCollectionSchemaSnapshot(control.CollectionID))
+	}
+	impl.shardManager.SetSplitState(control.CollectionID, next)
 	return id, nil
 }
 

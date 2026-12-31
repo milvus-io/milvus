@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -413,5 +414,82 @@ func TestPKUpdateRejectsSplitCollections(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
 		assertWriteOutcomeUnknownStatus(t, merr.Status(err))
 		require.Nil(t, task.Result())
+	})
+
+	t.Run("Execute prioritizes ambiguous outcome regardless of shard order", func(t *testing.T) {
+		w := newPartialUpdateCASTestWAL(t, 1)
+		w.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			require.Len(t, msgs, 2)
+			return streaming.AppendResponses{Responses: []streaming.AppendResponse{
+				{Error: status.NewRoutingStale("p_10v0")},
+				{Error: status.NewTransactionNotFound(99)},
+			}}
+		}
+		old := streaming.WAL()
+		streaming.SetWALForTest(w)
+		t.Cleanup(func() { streaming.SetWALForTest(old) })
+
+		cache := NewMockCache(t)
+		cache.EXPECT().RemoveCollectionsByID(t.Context(), int64(10)).Return(nil).Once()
+		task := NewUpdateTask(t.Context(), cache, req)
+		task.info = &collectionInfo{CollID: 10}
+		for _, ch := range []string{"p_10v0", "p_10v1"} {
+			task.msgs = append(task.msgs, message.NewUpdateMessageBuilderV2().
+				WithVChannel(ch).
+				WithHeader(&message.UpdateMessageHeader{CollectionId: 10, PartitionId: -1}).
+				WithBody(&message.UpdateMessageBody{}).
+				MustBuildMutable())
+		}
+		err := task.Execute(t.Context())
+		require.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assertWriteOutcomeUnknownStatus(t, merr.Status(err))
+	})
+
+	t.Run("Execute patches cache from SN on RoutingStale without DescribeCollection", func(t *testing.T) {
+		realCache := newTestCache()
+		schema := mustNewSchemaInfo(updateTestSchema(&schemapb.FieldSchema{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32}))
+		var patchedSource string
+		seedPatch := mockey.Mock((*metacache.MetaCache).ApplyPreparingShardSplit).To(func(_ *metacache.MetaCache, _ context.Context, _ string, collID int64, split *streamingpb.VChannelSplitState) (*metacache.CollectionInfo, bool, error) {
+			require.EqualValues(t, 10, collID)
+			patchedSource = split.GetSourceVchannel()
+			return &metacache.CollectionInfo{CollID: 10, Schema: schema, VChannels: []string{"p_10v0"}}, true, nil
+		}).Build()
+		defer seedPatch.UnPatch()
+
+		w2 := newPartialUpdateCASTestWAL(t, 1)
+		w2.schemaClient = &snSplitSchemaClient{
+			stateFn: func(_ context.Context, vchannel string) (streaming.CurrentWriteState, error) {
+				return streaming.CurrentWriteState{
+					VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+					Split: &streamingpb.VChannelSplitState{
+						SplitTaskId:          1,
+						SourceVchannel:       vchannel,
+						TargetVchannels:      []string{"p1_10v1", "p2_10v2"},
+						ShardModulus:         2,
+						FirstTargetResidues:  []uint32{0},
+						SecondTargetResidues: []uint32{1},
+					},
+				}, nil
+			},
+		}
+		w2.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			return streaming.AppendResponses{Responses: []streaming.AppendResponse{{Error: status.NewRoutingStale("p_10v0")}}}
+		}
+		old := streaming.WAL()
+		streaming.SetWALForTest(w2)
+		t.Cleanup(func() { streaming.SetWALForTest(old) })
+
+		task2 := NewUpdateTask(t.Context(), realCache, req)
+		task2.info = &collectionInfo{CollID: 10, VChannels: []string{"p_10v0"}}
+		task2.msgs = []message.MutableMessage{
+			message.NewUpdateMessageBuilderV2().
+				WithVChannel("p_10v0").
+				WithHeader(&message.UpdateMessageHeader{CollectionId: 10, PartitionId: -1}).
+				WithBody(&message.UpdateMessageBody{}).
+				MustBuildMutable(),
+		}
+		err := task2.Execute(t.Context())
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Equal(t, "p_10v0", patchedSource)
 	})
 }

@@ -418,6 +418,9 @@ message PrepareShardSplitMessageHeader {
     string source_vchannel = 3;
     repeated string target_vchannels = 4; // Local names in stable split target ordinal order.
     repeated int64 sealed_segment_ids = 5; // Filled by the local source WAL during append.
+    uint32 shard_modulus = 6; // Post-prepare collection routing modulus owning target residues.
+    repeated uint32 first_target_residues = 7 [packed = true]; // Hash residues assigned to target_vchannels[0].
+    repeated uint32 second_target_residues = 8 [packed = true]; // Hash residues assigned to target_vchannels[1].
 }
 
 message PrepareShardSplitMessageBody {

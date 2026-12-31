@@ -878,8 +878,7 @@ func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.Chan
 	// default filter, select segments which could be compacted
 	filters := []meta.SegmentFilter{
 		meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-			return policy.IsNormalManualCompactionCandidate(t.meta, segment) &&
-				!t.meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
+			return policy.IsNormalManualCompactionCandidate(t.meta, segment)
 		}),
 	}
 

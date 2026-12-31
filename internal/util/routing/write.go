@@ -20,6 +20,7 @@ import (
 	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -173,4 +174,127 @@ func (r *WriteRoute) ChannelNames(legacy []string) []string {
 		return legacy
 	}
 	return r.Channels
+}
+
+// WithPreparingShard patches a single shard's PrepareShardSplit write routing
+// (reported directly by that shard's StreamingNode) onto an existing WriteRoute,
+// or onto legacyVChannels when r == nil. If the exact preparing split is already
+// applied in r, changed is false and r is returned unchanged.
+func (r *WriteRoute) WithPreparingShard(
+	legacyVChannels []string,
+	source string,
+	targets [2]string,
+	shardModulus uint32,
+	firstResidues, secondResidues []uint32,
+) (*WriteRoute, bool, error) {
+	if source == "" || targets[0] == "" || targets[1] == "" ||
+		targets[0] == targets[1] || targets[0] == source || targets[1] == source {
+		return nil, false, merr.WrapErrDataIntegrityMsg("invalid preparing split targets %v for source %q", targets, source)
+	}
+	p0, p1 := funcutil.ToPhysicalChannel(targets[0]), funcutil.ToPhysicalChannel(targets[1])
+	if p0 == "" || p1 == "" || p0 == p1 {
+		return nil, false, merr.WrapErrDataIntegrityMsg("preparing split requires distinct target physical channels, got %q and %q", p0, p1)
+	}
+	splitTargets, err := CompileSplitTargets(shardModulus, firstResidues, secondResidues)
+	if err != nil {
+		return nil, false, err
+	}
+	var baseTable *ShardRoutingTable
+	if r != nil {
+		baseTable = r.Table
+	} else {
+		baseTable, err = Compile(legacyVChannels, nil, 0)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	baseMod := uint32(len(baseTable.slots))
+	newMod := max(baseMod, shardModulus)
+	if newMod%min(baseMod, shardModulus) != 0 {
+		return nil, false, merr.WrapErrDataIntegrityMsg("incompatible shard moduli %d and %d for source %q", baseMod, shardModulus, source)
+	}
+
+	want0 := RouteTarget{LogicalVChannel: targets[0], PhysicalWriteVChannel: source, SplitTargetOrdinal: 0}
+	want1 := RouteTarget{LogicalVChannel: targets[1], PhysicalWriteVChannel: source, SplitTargetOrdinal: 1}
+	if r != nil {
+		alreadyApplied := true
+		for slot := uint32(0); slot < newMod; slot++ {
+			cur := baseTable.LocateByHash(slot)
+			if ord, ok := splitTargets.LocateByHash(slot); ok {
+				want := want0
+				if ord == 1 {
+					want = want1
+				}
+				if cur != want {
+					alreadyApplied = false
+					break
+				}
+			} else if cur.LogicalVChannel == source || cur.PhysicalWriteVChannel == source ||
+				cur.LogicalVChannel == targets[0] || cur.LogicalVChannel == targets[1] {
+				alreadyApplied = false
+				break
+			}
+		}
+		if alreadyApplied {
+			return r, false, nil
+		}
+	}
+
+	if _, dup0 := baseTable.known[targets[0]]; dup0 {
+		return nil, false, merr.WrapErrDataIntegrityMsg("preparing split target %q already exists", targets[0])
+	}
+	if _, dup1 := baseTable.known[targets[1]]; dup1 {
+		return nil, false, merr.WrapErrDataIntegrityMsg("preparing split target %q already exists", targets[1])
+	}
+	wantSource := RouteTarget{LogicalVChannel: source, PhysicalWriteVChannel: source}
+	for slot := uint32(0); slot < newMod; slot++ {
+		cur := baseTable.LocateByHash(slot)
+		if _, ok := splitTargets.LocateByHash(slot); ok {
+			if cur != wantSource {
+				return nil, false, merr.WrapErrDataIntegrityMsg("split residues for %q conflict with owner %q at residue %d", source, cur.LogicalVChannel, slot)
+			}
+		} else if cur.LogicalVChannel == source || cur.PhysicalWriteVChannel == source {
+			return nil, false, merr.WrapErrDataIntegrityMsg("split residues for %q omit residue %d", source, slot)
+		}
+	}
+
+	nextTargets := make([]RouteTarget, 0, len(baseTable.targets)+1)
+	oldToNewSlot := make([]uint16, len(baseTable.targets)+1)
+	for i, tgt := range baseTable.targets {
+		if tgt.LogicalVChannel == source {
+			continue
+		}
+		nextTargets = append(nextTargets, tgt)
+		oldToNewSlot[i+1] = uint16(len(nextTargets))
+	}
+	nextTargets = append(nextTargets, want0)
+	slot0 := uint16(len(nextTargets))
+	nextTargets = append(nextTargets, want1)
+	slot1 := uint16(len(nextTargets))
+
+	nextSlots := make([]uint16, newMod)
+	for slot := uint32(0); slot < newMod; slot++ {
+		if ord, ok := splitTargets.LocateByHash(slot); ok {
+			if ord == 0 {
+				nextSlots[slot] = slot0
+			} else {
+				nextSlots[slot] = slot1
+			}
+		} else {
+			nextSlots[slot] = oldToNewSlot[baseTable.slots[slot%baseMod]]
+		}
+	}
+
+	nextKnown := make(map[string]struct{}, len(baseTable.known)+2)
+	for k := range baseTable.known {
+		nextKnown[k] = struct{}{}
+	}
+	nextKnown[targets[0]] = struct{}{}
+	nextKnown[targets[1]] = struct{}{}
+
+	return NewWriteRoute(&ShardRoutingTable{
+		targets: nextTargets,
+		slots:   nextSlots,
+		known:   nextKnown,
+	}), true, nil
 }

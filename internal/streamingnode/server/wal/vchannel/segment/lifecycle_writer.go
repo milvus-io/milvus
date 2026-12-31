@@ -162,7 +162,6 @@ func buildSaveBinlogPathsRequest(serverID int64, meta *streamingpb.SegmentAssign
 	}
 
 	return &datapb.SaveBinlogPathsRequest{
-		SplitTargetVchannel: meta.SplitTargetVchannel,
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(0),
 			commonpbutil.WithMsgID(0),

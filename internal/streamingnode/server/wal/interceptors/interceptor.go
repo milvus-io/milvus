@@ -95,19 +95,20 @@ type InterceptorBuildParam struct {
 	Context                context.Context // WAL-open context for bounded startup recovery; optional in tests.
 	WriterDone             <-chan struct{} // Closed when the writer seals or shuts down.
 	ChannelInfo            types.PChannelInfo
-	WAL                    *syncutil.Future[wal.WAL]    // The wal final object, can be used after interceptor is ready.
-	LastTimeTickMessage    message.ImmutableMessage     // The last time tick message in wal.
-	LastConfirmedMessageID message.MessageID            // The last confirmed message id in wal.
-	WriteAheadBuffer       *wab.WriteAheadBuffer        // The write ahead buffer for the wal, used to erase the subscription of underlying wal.
-	MVCCManager            *mvcc.MVCCManager            // The MVCC manager for the wal, can be used to get the latest mvcc timetick.
-	InitialRecoverSnapshot *recovery.RecoverySnapshot   // The initial recover snapshot for the wal, used to recover the wal state.
-	RecoveryStorage        recovery.RecoveryStorage     // The recovery storage owned by the wal lifecycle.
-	TxnManager             *txn.TxnManager              // The transaction manager for the wal, used to manage the transactions.
-	ShardManager           shards.ShardManager          // The shard manager for the wal, used to manage the shards, segment assignment, partition.
-	ReplicateManager       replicates.ReplicatesManager // The replicates manager for the wal, used to manage the replicates.
-	PKIndexLookup          PKIndexLookup                // Optional per-vchannel primary key index lookup supplied at WAL open.
-	PKIndexGuard           WriteGuard                   // Optional primary-key-index write guard, installed by shard and taken by lock before RowLock.
-	RowLock                MessageRowLock               // Optional per-write row lock, taken by the lock interceptor.
+	WAL                    *syncutil.Future[wal.WAL]          // The wal final object, can be used after interceptor is ready.
+	LastTimeTickMessage    message.ImmutableMessage           // The last time tick message in wal.
+	LastConfirmedMessageID message.MessageID                  // The last confirmed message id in wal.
+	WriteAheadBuffer       *wab.WriteAheadBuffer              // The write ahead buffer for the wal, used to erase the subscription of underlying wal.
+	MVCCManager            *mvcc.MVCCManager                  // The MVCC manager for the wal, can be used to get the latest mvcc timetick.
+	InitialRecoverSnapshot *recovery.RecoverySnapshot         // The initial recover snapshot for the wal, used to recover the wal state.
+	RecoveryStorage        recovery.RecoveryStorage           // The recovery storage owned by the wal lifecycle.
+	TxnManager             *txn.TxnManager                    // The transaction manager for the wal, used to manage the transactions.
+	ShardManager           shards.ShardManager                // The shard manager for the wal, used to manage the shards, segment assignment, partition.
+	ReplicateManager       replicates.ReplicatesManager       // The replicates manager for the wal, used to manage the replicates.
+	PKIndexLookup          PKIndexLookup                      // Optional per-vchannel primary key index lookup supplied at WAL open.
+	SplitAdmission         func(message.MutableMessage) error // Optional shard-split write admission hook, installed by shard and run by lock before PKIndexGuard/RowLock.
+	PKIndexGuard           WriteGuard                         // Optional primary-key-index write guard, installed by shard and taken by lock before RowLock.
+	RowLock                MessageRowLock                     // Optional per-write row lock, taken by the lock interceptor.
 }
 
 // Clear release the resources in the interceptor build param.

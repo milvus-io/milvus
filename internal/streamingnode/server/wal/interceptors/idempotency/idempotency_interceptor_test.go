@@ -24,12 +24,10 @@ import (
 	idempotencyutils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/utils"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -42,10 +40,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
-
-type noopTestShardManager struct{ shards.ShardManager }
-
-func (noopTestShardManager) SplitState(string) splitstate.State { return splitstate.State{} }
 
 func testWindow(t *testing.T, impl *idempotencyInterceptor, vc string) *Window {
 	w := impl.cache.acquireWindow(vc)
@@ -869,7 +863,7 @@ func TestInterceptorRestoresReplicatedTxnBuffersFromTxnBuffer(t *testing.T) {
 						snapshot.SummaryRecovery = &idempotencyview.RecoverySnapshot{}
 					}
 					interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
-						Context: t.Context(), MVCCManager: mvccManager, ShardManager: noopTestShardManager{}, InitialRecoverSnapshot: snapshot,
+						Context: t.Context(), MVCCManager: mvccManager, InitialRecoverSnapshot: snapshot,
 					}).(*idempotencyInterceptor)
 					defer interceptor.Close()
 					ok := func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -1668,8 +1662,7 @@ func TestInterceptorClearsExpiredTxnInsertResults(t *testing.T) {
 	mvccManager := mvcc.NewMVCCManager(baseTimeTick)
 	mvccManager.ApplyRecoveryBarrier("v1", baseTimeTick)
 	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
-		MVCCManager:  mvccManager,
-		ShardManager: noopTestShardManager{},
+		MVCCManager: mvccManager,
 	})
 	txnCtx := message.TxnContext{TxnID: 1, Keepalive: keepalive}
 	body := newIdempotentInsertMessageWithInsertResult(t, "v1", "txn-key", &messagespb.IdempotentInsertResult{
@@ -1705,9 +1698,8 @@ func TestInterceptorClearsExpiredTxnInsertResultsOnIdleChannel(t *testing.T) {
 		require.NoError(t, txnManager.GracefulClose(context.Background()))
 	})
 	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
-		MVCCManager:  mvccManager,
-		TxnManager:   txnManager,
-		ShardManager: noopTestShardManager{},
+		MVCCManager: mvccManager,
+		TxnManager:  txnManager,
 	})
 	begin, err := message.AsMutableBeginTxnMessageV2(message.NewBeginTxnMessageBuilderV2().
 		WithVChannel("v1").
@@ -1965,7 +1957,6 @@ func TestInterceptorChainSecondaryNativeDuplicateReachesReplicateGate(t *testing
 
 	idempotencyInterceptor := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
 		ReplicateManager: manager,
-		ShardManager:     noopTestShardManager{},
 	})
 	replicateInterceptor := replicate.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 		ReplicateManager: manager,

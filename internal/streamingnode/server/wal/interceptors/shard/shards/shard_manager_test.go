@@ -1130,9 +1130,12 @@ func TestShardManagerPreparingSplitStateAndDropCollection(t *testing.T) {
 	}
 
 	split := &streamingpb.VChannelSplitState{
-		SplitTaskId:     55,
-		SourceVchannel:  src,
-		TargetVchannels: []string{t1, t2},
+		SplitTaskId:          55,
+		SourceVchannel:       src,
+		TargetVchannels:      []string{t1, t2},
+		ShardModulus:         2,
+		FirstTargetResidues:  []uint32{0},
+		SecondTargetResidues: []uint32{1},
 	}
 	mgr := newMgr(t, src, 10, splitstate.State{
 		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
@@ -1140,20 +1143,53 @@ func TestShardManagerPreparingSplitStateAndDropCollection(t *testing.T) {
 	})
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, mgr.SplitState(src).VChannelState)
 
+	// GetWriteState handles missing collection, vchannel mismatch, missing schema, normal/preparing states, and fenced states.
+	_, _, err := mgr.GetWriteState(999, src)
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	_, _, err = mgr.GetWriteState(10, "wrong_vchannel")
+	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	_, _, err = mgr.GetWriteState(10, src)
+	require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, status.AsStreamingError(err).Code, "missing schema returns transient Inner error")
+
+	mgr.mu.Lock()
+	mgr.collections[10].setSchema(&streamingpb.CollectionSchemaOfVChannel{
+		Schema: &schemapb.CollectionSchema{Name: "split_coll", Version: 3},
+		State:  streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL,
+	})
+	mgr.mu.Unlock()
+
+	gotSchema, gotState, err := mgr.GetWriteState(10, src)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, gotSchema.GetVersion())
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, gotState.VChannelState)
+	require.True(t, proto.Equal(split, gotState.Split))
+	require.NotSame(t, split, gotState.Split)
+
 	// CheckIfSegmentCanBeCreated rejects missing partition, stale allocation, and succeeds when onAllocating matches target.
 	assert.ErrorIs(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 99}, 1, t1), ErrPartitionNotFound)
-	err := mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
+	err = mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	pm := mgr.partitionManagers[PartitionUniqueKey{CollectionID: 10, PartitionID: 20}]
 	pm.onAllocating[t1] = make(chan struct{})
 	require.NoError(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1))
 
-	// SetSplitState cancels pending allocations and fences subsequent allocations on target-preparing shard.
+	// SetSplitState cancels pending allocations and fences subsequent allocations & GetWriteState on non-writable states.
 	pending := pm.WaitPendingGrowingSegmentReady(t1)
 	mgr.SetSplitState(10, splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: split})
 	<-pending
 	err = mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
+	for _, fenced := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+	} {
+		mgr.SetSplitState(10, splitstate.State{VChannelState: fenced, Split: split})
+		_, _, err = mgr.GetWriteState(10, src)
+		require.True(t, status.AsStreamingError(err).IsShardFenced(), fenced.String())
+		_, err = mgr.GetWriteSchema(10, src)
+		require.True(t, status.AsStreamingError(err).IsShardFenced(), fenced.String())
+	}
 
 	// DropCollection clears split entry.
 	drop := message.MustAsImmutableDropCollectionMessageV1(

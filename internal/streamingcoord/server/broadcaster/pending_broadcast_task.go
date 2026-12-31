@@ -50,10 +50,22 @@ type pendingBroadcastTask struct {
 func (b *pendingBroadcastTask) Execute(ctx context.Context) error {
 	ctx = message.ExtractTraceContext(ctx, b.msg)
 
+	pending, done := b.FilterPendingMessages(b.pendingMessages)
+	if done {
+		b.pendingMessages = nil
+		return nil
+	}
+	b.pendingMessages = pending
+
 	if err := b.InitializeRecovery(ctx); err != nil {
 		b.Logger().Warn(ctx, "broadcast task initialize recovery failed", mlog.FieldMessage(b.BroadcastMessage()), mlog.Err(err))
 		b.UpdateInstantWithNextBackOff()
 		return err
+	}
+
+	b.pendingMessages, done = b.FilterPendingMessages(b.pendingMessages)
+	if done {
+		return nil
 	}
 
 	if len(b.pendingMessages) > 0 {

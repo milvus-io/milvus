@@ -155,6 +155,12 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 			mlog.FieldSegmentID(segment.GetID()))
 		return nil
 	}
+	if segment.GetSplitTargetVchannel() == "" &&
+		policy.Meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel()) {
+		log.Info(ctx, "skip sort compaction for untagged mixed segment on active shard split source",
+			mlog.FieldSegmentID(segment.GetID()))
+		return nil
+	}
 
 	collectionTTL, err := common.GetCollectionTTL(collection.Properties)
 	if err != nil {
@@ -216,7 +222,8 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 	triggerableSegments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID),
 		meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
 			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) && pk.AllowsSort(seg, policy.Meta.IndexCatalog) &&
-				!policy.Meta.IsSegmentCompactionProtected(seg.GetID())
+				!policy.Meta.IsSegmentCompactionProtected(seg.GetID()) &&
+				(seg.GetSplitTargetVchannel() != "" || !policy.Meta.IsShardSplitSource(seg.GetCollectionID(), seg.GetInsertChannel()))
 		}))
 	if len(triggerableSegments) == 0 {
 		return invisibleViews, visibleViews, nil

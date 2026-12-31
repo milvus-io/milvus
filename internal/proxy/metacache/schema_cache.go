@@ -11,6 +11,7 @@ import (
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -141,6 +142,34 @@ func WaitSplitRefusalBackoff(ctx context.Context, attempt int) error {
 
 type inPlaceCollectionRefresher interface {
 	RefreshCollectionByID(ctx context.Context, database string, collectionID int64, knownTS uint64) (*CollectionInfo, error)
+}
+
+type inPlacePreparingSplitApplier interface {
+	ApplyPreparingShardSplit(ctx context.Context, database string, collectionID int64, split *streamingpb.VChannelSplitState) (*CollectionInfo, bool, error)
+}
+
+// PatchPreparingShardSplit applies one shard's PrepareShardSplit write routing
+// (queried directly from that shard's StreamingNode) onto cached collection
+// metadata without consulting RootCoord.
+func PatchPreparingShardSplit(
+	ctx context.Context,
+	cache Cache,
+	dbName string,
+	collectionID int64,
+	base *CollectionInfo,
+	split *streamingpb.VChannelSplitState,
+) (*CollectionInfo, bool, error) {
+	if applier, ok := cache.(inPlacePreparingSplitApplier); ok {
+		return applier.ApplyPreparingShardSplit(ctx, dbName, collectionID, split)
+	}
+	if base == nil {
+		var err error
+		base, err = cache.GetCollectionInfo(ctx, dbName, "", collectionID)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return base.WithPreparingShardSplit(split)
 }
 
 func RefreshCollectionOnce(ctx context.Context, cache Cache, dbName string, collectionID int64, knownTS uint64) (*CollectionInfo, error) {

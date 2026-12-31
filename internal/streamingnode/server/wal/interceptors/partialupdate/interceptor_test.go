@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -927,7 +926,6 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 			old := gate.SwapTempValue(strconv.FormatBool(enable))
 			defer gate.SwapTempValue(old)
 			manager := mock_shards.NewMockShardManager(t)
-			manager.EXPECT().SplitState("p1_10v0").Return(splitstate.State{}).Maybe()
 			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Maybe()
 			env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager { return manager }, true)
 			require.Equal(t, enable, env.partial.enableCAS)
@@ -997,7 +995,6 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 func TestUpdateBodyDecodedOncePerAppend(t *testing.T) {
 	const channel = "p1_10v0"
 	manager := mock_shards.NewMockShardManager(t)
-	manager.EXPECT().SplitState(channel).Return(splitstate.State{}).Maybe()
 	manager.EXPECT().CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{
 		CollectionId: 10, SchemaVersion: proto.Int32(7),
 	}).Return(int32(7), nil).Times(3)
@@ -1370,13 +1367,6 @@ func newCASInsertMessage(
 type partialUpdateSchemaManagerTarget struct {
 	shards.ShardManager
 	primaryKeyDescriptorGetter
-}
-
-func (t *partialUpdateSchemaManagerTarget) SplitState(vc string) splitstate.State {
-	if t != nil && t.ShardManager != nil {
-		return t.ShardManager.SplitState(vc)
-	}
-	return splitstate.State{}
 }
 
 func withRawPartialUpdateCAS(msg message.MutableMessage, raw string) message.MutableMessage {

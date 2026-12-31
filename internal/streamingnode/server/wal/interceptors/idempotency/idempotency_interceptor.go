@@ -11,13 +11,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	idempotencyutils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/utils"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
@@ -53,7 +51,6 @@ type idempotencyInterceptor struct {
 	// them; a duplicate short-circuit here would otherwise acknowledge data that
 	// is neither persisted nor replicated.
 	replicateRole func() replicateutil.Role
-	splitState    func(string) splitstate.State
 }
 
 func (impl *idempotencyInterceptor) Name() string {
@@ -61,17 +58,10 @@ func (impl *idempotencyInterceptor) Name() string {
 }
 
 func newIdempotencyInterceptor(config WindowConfig) *idempotencyInterceptor {
-	return newIdempotencyInterceptorInternal(config, nil, func(string) splitstate.State { return splitstate.State{} })
+	return newIdempotencyInterceptorWithParam(config, nil)
 }
 
 func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors.InterceptorBuildParam) *idempotencyInterceptor {
-	if param == nil || param.ShardManager == nil {
-		panic("idempotency interceptor requires non-nil ShardManager")
-	}
-	return newIdempotencyInterceptorInternal(config, param, param.ShardManager.SplitState)
-}
-
-func newIdempotencyInterceptorInternal(config WindowConfig, param *interceptors.InterceptorBuildParam, splitStateFn func(string) splitstate.State) *idempotencyInterceptor {
 	var currentTimeTick idempotencyutils.CurrentTimeTickProvider
 	var txnActive idempotencyutils.TxnActiveChecker
 	if param != nil && param.MVCCManager != nil {
@@ -102,7 +92,6 @@ func newIdempotencyInterceptorInternal(config WindowConfig, param *interceptors.
 		txnInsertResultBuffers: idempotencyutils.NewTxnInsertResultBuffers(currentTimeTick, txnActive),
 		txnActive:              txnActive,
 		replicateRole:          replicateRole,
-		splitState:             splitStateFn,
 		config:                 config,
 	}
 	if param != nil && param.InitialRecoverSnapshot != nil {
@@ -193,11 +182,6 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	admission.Lock()
 	defer admission.Unlock()
 	for {
-		if !replicated && !funcutil.IsControlChannel(msg.VChannel()) && !impl.shouldLetReplicateGateHandle(msg) {
-			if err := splitstate.ValidateAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
-				return nil, err
-			}
-		}
 		generation := impl.topologyGeneration
 		waitCtx := interceptors.WithAppendWait(ctx, func(wait func() error) (err error) {
 			admission.Unlock()

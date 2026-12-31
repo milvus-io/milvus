@@ -923,7 +923,7 @@ func (p *UpdateSegmentPack) lock(segmentID int64) bool {
 
 type UpdateOperator func(*UpdateSegmentPack) bool
 
-func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string, splitTarget string) UpdateOperator {
+func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		segment := modPack.Peek(segmentID)
 		if segment == nil {
@@ -933,13 +933,12 @@ func CreateL0Operator(collectionID, partitionID, segmentID int64, channel string
 				mlog.Int64("segmentID", segmentID))
 
 			modPack.Segments[segmentID] = NewSegmentInfo(&datapb.SegmentInfo{
-				ID:                  segmentID,
-				CollectionID:        collectionID,
-				PartitionID:         partitionID,
-				InsertChannel:       channel,
-				SplitTargetVchannel: splitTarget,
-				State:               commonpb.SegmentState_Flushed,
-				Level:               datapb.SegmentLevel_L0,
+				ID:            segmentID,
+				CollectionID:  collectionID,
+				PartitionID:   partitionID,
+				InsertChannel: channel,
+				State:         commonpb.SegmentState_Flushed,
+				Level:         datapb.SegmentLevel_L0,
 			})
 		}
 		return true
@@ -2959,6 +2958,30 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 	// L0 compaction only appends deltalogs to L1/L2 targets without touching L1/L2 binlogs.
 	// So L0 delete compaction is outside the protection's concern and must not be blocked.
 	if t.GetType() != datapb.CompactionType_Level0DeleteCompaction && t.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction {
+		if t.GetType() != datapb.CompactionType_HashSplitCompaction &&
+			m.IsShardSplitSource(t.GetCollectionID(), t.GetChannel()) {
+			allowTargetPureSort := t.GetType() == datapb.CompactionType_SortCompaction && len(t.GetInputSegments()) > 0
+			for _, segmentID := range t.GetInputSegments() {
+				seg := m.Segments.GetSegment(segmentID)
+				if seg == nil || seg.GetSplitTargetVchannel() == "" {
+					allowTargetPureSort = false
+					break
+				}
+			}
+			if !allowTargetPureSort {
+				mlog.Info(m.Ctx, "compaction rejected: channel is an active shard split source",
+					mlog.Int64("planID", t.GetPlanID()),
+					mlog.String("type", t.GetType().String()),
+					mlog.Int64("collectionID", t.GetCollectionID()),
+					mlog.String("channel", t.GetChannel()),
+					mlog.Int64s("inputSegments", t.GetInputSegments()),
+				)
+				return merr.WrapErrCompactionBlocked(
+					fmt.Sprintf("shard (%d, %s) is an active shard split source",
+						t.GetCollectionID(), t.GetChannel()))
+			}
+		}
+
 		// Check if compaction is blocked for this collection (snapshot pending or RefIndex not loaded).
 		if m.IsCollectionCompactionBlocked(t.GetCollectionID()) {
 			mlog.Info(m.Ctx, "compaction rejected: collection has pending snapshot or unloaded RefIndex",
@@ -3080,7 +3103,7 @@ func compactionSegmentIDs(t *datapb.CompactionTask, result *datapb.CompactionPla
 }
 
 func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (newSegments []*SegmentInfo, retErr error) {
-	if m.HasActiveOrHistoricalShardSplit(t.GetCollectionID()) {
+	if m.HasActiveShardSplit(t.GetCollectionID()) {
 		defer m.LockShardSplit(t.GetCollectionID())()
 	}
 	if err := m.checkCompactionSchemaPublication(ctx, t.GetCollectionID(), t.GetSchema()); err != nil {

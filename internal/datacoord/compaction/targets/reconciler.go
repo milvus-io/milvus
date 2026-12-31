@@ -123,9 +123,7 @@ func (reconciler *CompactionTargetReconciler) compactionViews(
 			blocked = reconciler.meta.IsCollectionCompactionBlocked(collectionID)
 			blockedCollections[collectionID] = blocked
 		}
-		if blocked ||
-			reconciler.meta.IsShardSplitSource(collectionID, segment.GetInsertChannel()) ||
-			!policy.IsSharedCompactionSelectable(reconciler.meta, segment) {
+		if blocked || !policy.IsSharedCompactionSelectable(reconciler.meta, segment) {
 			continue
 		}
 		sharedSelectable = append(sharedSelectable, segment)

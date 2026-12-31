@@ -45,17 +45,16 @@ func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey Partiti
 	if err := m.checkIfSegmentCanBeCreated(uniquePartitionKey, segmentID); err != nil {
 		return err
 	}
-	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil {
-		split := m.splits[info.VChannel]
-		if split.Split != nil || split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || splitTarget != "" {
-			switch split.EffectiveState() {
-			case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
-				if m.partitionManagers[uniquePartitionKey].onAllocating[splitTarget] == nil {
-					return status.NewRoutingStale("segment allocation predates split transition")
-				}
-			default:
-				return status.NewShardFenced("cannot allocate on %s", info.VChannel)
+	info := m.collections[uniquePartitionKey.CollectionID]
+	split := m.splits[info.VChannel]
+	if split.Split != nil || split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || splitTarget != "" {
+		switch split.EffectiveState() {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+			if m.partitionManagers[uniquePartitionKey].onAllocating[splitTarget] == nil {
+				return status.NewRoutingStale("segment allocation predates split transition")
 			}
+		default:
+			return status.NewShardFenced("cannot allocate on %s", info.VChannel)
 		}
 	}
 	return nil

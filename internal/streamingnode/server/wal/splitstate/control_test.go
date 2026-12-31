@@ -32,14 +32,20 @@ import (
 
 func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 	c := PrepareControl{
-		CollectionID:   4,
-		SplitTaskID:    7,
-		SourceVChannel: "s",
-		Targets:        []string{"a", "b"},
+		CollectionID:         4,
+		SplitTaskID:          7,
+		SourceVChannel:       "s",
+		Targets:              []string{"a", "b"},
+		ShardModulus:         2,
+		FirstTargetResidues:  []uint32{0},
+		SecondTargetResidues: []uint32{1},
 	}
 	source, err := c.NextPrepare("s", 10, State{})
 	require.NoError(t, err)
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, source.VChannelState)
+	require.EqualValues(t, 2, source.Split.GetShardModulus())
+	require.Equal(t, []uint32{0}, source.Split.GetFirstTargetResidues())
+	require.Equal(t, []uint32{1}, source.Split.GetSecondTargetResidues())
 	_, err = Target(source, "s", nil)
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 	_, err = Target(source, "s", &message.SplitTarget{Ordinal: 1, Vchannel: "primary-b"})
@@ -58,10 +64,13 @@ func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 
 	// A different task cannot overwrite an active split source.
 	other := PrepareControl{
-		CollectionID:   4,
-		SplitTaskID:    8,
-		SourceVChannel: "s",
-		Targets:        []string{"c", "d"},
+		CollectionID:         4,
+		SplitTaskID:          8,
+		SourceVChannel:       "s",
+		Targets:              []string{"c", "d"},
+		ShardModulus:         2,
+		FirstTargetResidues:  []uint32{0},
+		SecondTargetResidues: []uint32{1},
 	}
 	_, err = other.NextPrepare("s", 12, source)
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
@@ -80,10 +89,14 @@ func TestSplitPreparingLifecycleAndOrdinal(t *testing.T) {
 	_, err = Target(State{}, "u", &message.SplitTarget{Ordinal: 0, Vchannel: "a"})
 	require.True(t, status.AsStreamingError(err).IsRoutingStale())
 
-	// Invalid local channel and invalid headers are rejected.
+	// Invalid local channel, invalid headers, and invalid self-contained residues are rejected.
 	_, err = c.NextPrepare("other", 10, State{})
 	require.Error(t, err)
-	_, err = (PrepareControl{SplitTaskID: 0, SourceVChannel: "s", Targets: []string{"a", "b"}}).NextPrepare("s", 10, State{})
+	_, err = (PrepareControl{SplitTaskID: 0, SourceVChannel: "s", Targets: []string{"a", "b"}, ShardModulus: 2, FirstTargetResidues: []uint32{0}, SecondTargetResidues: []uint32{1}}).NextPrepare("s", 10, State{})
+	require.Error(t, err)
+	_, err = (PrepareControl{SplitTaskID: 7, SourceVChannel: "s", Targets: []string{"a", "b"}}).NextPrepare("s", 10, State{})
+	require.Error(t, err)
+	_, err = (PrepareControl{SplitTaskID: 7, SourceVChannel: "s", Targets: []string{"a", "b"}, ShardModulus: 4, FirstTargetResidues: []uint32{0}, SecondTargetResidues: []uint32{0}}).NextPrepare("s", 10, State{})
 	require.Error(t, err)
 }
 
@@ -93,10 +106,13 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 	lcmID := walimplstest.NewTestMessageID(8)
 	prepMut := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel("a").
 		WithHeader(&message.PrepareShardSplitMessageHeader{
-			CollectionId:    4,
-			SplitTaskId:     7,
-			SourceVchannel:  "s",
-			TargetVchannels: []string{"a", "b"},
+			CollectionId:         4,
+			SplitTaskId:          7,
+			SourceVchannel:       "s",
+			TargetVchannels:      []string{"a", "b"},
+			ShardModulus:         4,
+			FirstTargetResidues:  []uint32{1},
+			SecondTargetResidues: []uint32{3},
 		}).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{100}}).
 		MustBuildMutable().WithTimeTick(10).WithLastConfirmed(lcmID)
@@ -106,6 +122,9 @@ func TestControlExtractionAndTargetGenesis(t *testing.T) {
 	ic := PrepareFromImmutable(prepImm)
 	require.EqualValues(t, 7, mc.SplitTaskID)
 	require.EqualValues(t, 7, ic.SplitTaskID)
+	require.EqualValues(t, 4, ic.ShardModulus)
+	require.Equal(t, []uint32{1}, ic.FirstTargetResidues)
+	require.Equal(t, []uint32{3}, ic.SecondTargetResidues)
 
 	srcState, err := ic.NextPrepare("s", 10, State{})
 	require.NoError(t, err)

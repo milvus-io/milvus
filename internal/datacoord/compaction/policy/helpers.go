@@ -343,7 +343,9 @@ func IsNormalManualCompactionSegment(segment *meta.SegmentInfo) bool {
 }
 
 func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
-	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID())
+	return !segment.IsCompacting &&
+		!mt.IsSegmentCompactionProtected(segment.GetID()) &&
+		!mt.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
 }
 
 func IsMixCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {

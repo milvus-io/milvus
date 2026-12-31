@@ -58,13 +58,14 @@ func (c *Core) broadcastAlterCollectionSchema(ctx context.Context, req *milvuspb
 		}
 	}
 
-	broadcaster, err := c.startBroadcastWithCollectionLock(ctx, req.GetDbName(), coll.Name)
+	expectedID, expectedName := coll.CollectionID, coll.Name
+	broadcaster, err := c.startBroadcastWithCollectionLock(ctx, req.GetDbName(), expectedName)
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
 
-	coll, err = c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
+	coll, err = c.getLockedCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), expectedID, expectedName, "AlterCollection")
 	if err != nil {
 		return err
 	}
@@ -203,7 +204,7 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 				BoundFieldIndexes: boundFieldIndexes,
 			},
 		}).
-		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)
@@ -559,7 +560,7 @@ func (c *Core) broadcastAlterCollectionSchemaDrop(ctx context.Context, broadcast
 				Properties: properties,
 			},
 		}).
-		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)

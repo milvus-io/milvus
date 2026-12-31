@@ -156,18 +156,55 @@ func deduplicateUpdatePKs(ids *schemapb.IDs) *schemapb.IDs {
 func (t *UpdateTask) Execute(ctx context.Context) error {
 	resp := streaming.WAL().AppendMessages(ctx, t.msgs...)
 	invalidateMismatchedWriteSchema(ctx, t.GetMetaCache(), t.info.CollID, resp)
+	if len(resp.Responses) != len(t.msgs) {
+		return merr.WrapErrServiceInternalMsg("append response count does not match the submitted messages")
+	}
+	var hasCommitted, hasSplitRefusal, hasFenced bool
+	var staleVChannels []string
+	var unknownErr, otherErr error
+	for i, r := range resp.Responses {
+		if r.Error == nil {
+			hasCommitted = true
+			continue
+		}
+		if isSplitRefusal(r.Error) {
+			hasSplitRefusal = true
+			if status.AsStreamingError(r.Error).IsRoutingStale() {
+				staleVChannels = append(staleVChannels, t.msgs[i].VChannel())
+			} else {
+				hasFenced = true
+			}
+			continue
+		}
+		if status.IsAppendOutcomeUnknown(r.Error) || status.AsStreamingError(r.Error).IsTxnNotFound() {
+			if unknownErr == nil {
+				unknownErr = merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "vchannel=%s", t.msgs[i].VChannel())
+			}
+			continue
+		}
+		if otherErr == nil {
+			otherErr = r.Error
+		}
+	}
+	if hasSplitRefusal {
+		refreshUnsupportedSplitRefusal(ctx, t.GetMetaCache(), t.info.CollID, t.info, staleVChannels, hasFenced)
+		if unknownErr != nil {
+			return unknownErr
+		}
+		if hasCommitted {
+			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "PK-update hit split shard after partial shard commit")
+		}
+		if otherErr != nil {
+			if status.AsStreamingError(otherErr).IsSchemaVersionMismatch() {
+				return merr.ErrCollectionSchemaMismatch
+			}
+			return otherErr
+		}
+		return merr.WrapErrParameterInvalidMsg("PK-update does not support split collections")
+	}
 	if err := unwrapStreamingMutationError(resp, t.msgs); err != nil {
 		if status.AsStreamingError(err).IsSchemaVersionMismatch() {
 			return merr.ErrCollectionSchemaMismatch
-		}
-		if isSplitRefusal(err) {
-			t.GetMetaCache().RemoveCollectionsByID(ctx, t.info.CollID)
-			for _, r := range resp.Responses {
-				if r.Error == nil {
-					return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "PK-update hit split shard after partial shard commit")
-				}
-			}
-			return merr.WrapErrParameterInvalidMsg("PK-update does not support split collections")
 		}
 		return err
 	}

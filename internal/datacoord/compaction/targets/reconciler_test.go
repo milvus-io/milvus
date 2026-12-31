@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -55,38 +54,6 @@ func TestCompactionTargetReconcilerTriggersEligibleRewriteSegments(t *testing.T)
 	}
 	require.ElementsMatch(t, []int64{1, 3, 4}, segmentIDs)
 	require.Equal(t, datapb.TargetState_TARGET_STATE_ACTIVE, targetMeta.GetCompactionTarget(100).GetState())
-}
-
-func TestCompactionTargetReconcilerSkipsShardSplitSourceChannel(t *testing.T) {
-	enableCompactionTargetReconciler(t)
-	ctx := context.Background()
-	record := &datapb.CompactionTarget{
-		TargetID:     100,
-		CollectionID: 1,
-		Intent:       datapb.TargetIntent_INTENT_REWRITE,
-		ExpectedTS:   200,
-		TailLimit:    0,
-		State:        datapb.TargetState_TARGET_STATE_ACTIVE,
-	}
-	targetMeta := NewLoadedCompactionTargetMeta(t, ctx, record)
-	mt := newCompactionTargetReconcilerTestMeta(targetMeta,
-		sortedTargetSegment(1, 1, 10, "ch-split", 0, 199, false),
-		sortedTargetSegment(2, 1, 10, "ch-normal", 0, 199, false),
-	)
-	mt.MetaStore.PutCollection(&metacache.CollectionInfo{
-		ID:            1,
-		VChannelNames: []string{"ch-split", "ch-normal"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
-			{State: etcdpb.ShardState_ShardNormal},
-		},
-	})
-
-	events, err := newCompactionTargetReconcilerForTest(mt).Trigger(ctx)
-	require.NoError(t, err)
-	views := events[policy.TriggerTypeSingle]
-	require.Len(t, views, 1)
-	require.Equal(t, "ch-normal", views[0].GetGroupLabel().Channel)
 }
 
 func TestCompactionTargetReconcilerSatisfiedTargetEmitsNoWork(t *testing.T) {

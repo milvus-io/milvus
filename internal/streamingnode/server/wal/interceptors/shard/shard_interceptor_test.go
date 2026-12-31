@@ -1183,8 +1183,17 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 	})
 	srcInterceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: srcMgr})
 
+	prepHeader := &message.PrepareShardSplitMessageHeader{
+		CollectionId:         71,
+		SplitTaskId:          75,
+		SourceVchannel:       source,
+		TargetVchannels:      targets,
+		ShardModulus:         2,
+		FirstTargetResidues:  []uint32{0},
+		SecondTargetResidues: []uint32{1},
+	}
 	prepSrc := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets}).
+		WithHeader(prepHeader).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).
 		MustBuildMutable().WithTimeTick(20).WithLastConfirmed(id)
 	_, err := srcInterceptor.DoAppend(t.Context(), prepSrc, appendOK)
@@ -1220,13 +1229,13 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 	defer tgtInterceptor.Close()
 
 	noSchema := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(t1).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets}).
+		WithHeader(prepHeader).
 		WithBody(&message.PrepareShardSplitMessageBody{PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(20).WithLastConfirmed(id)
 	_, err = tgtInterceptor.DoAppend(t.Context(), noSchema, appendOK)
 	require.Error(t, err)
 
 	prepTgt := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(t1).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets}).
+		WithHeader(prepHeader).
 		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).
 		MustBuildMutable().WithTimeTick(20).WithLastConfirmed(id)
 	_, err = tgtInterceptor.DoAppend(t.Context(), prepTgt, appendOK)
@@ -1242,7 +1251,10 @@ func TestShardInterceptorPrepareShardSplitAndRouting(t *testing.T) {
 	require.True(t, status.AsStreamingError(err).IsShardFenced())
 
 	// 3. Recovered preparing source routes tagged DML to its target-pure segment.
-	split := &streamingpb.VChannelSplitState{SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets}
+	split := &streamingpb.VChannelSplitState{
+		SplitTaskId: 75, SourceVchannel: source, TargetVchannels: targets,
+		ShardModulus: 2, FirstTargetResidues: []uint32{0}, SecondTargetResidues: []uint32{1},
+	}
 	recMgr := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
 		ChannelInfo: types.PChannelInfo{Name: "p0", Term: 2},
 		WAL:         syncutil.NewFuture[wal.WAL](),

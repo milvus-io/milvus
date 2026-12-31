@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -72,11 +73,39 @@ func TestPreparingSplitWALRejectsStaleSourceAndSilentTarget(t *testing.T) {
 	_, err = source.Append(ctx, message.NewCreateCollectionMessageBuilderV1().WithVChannel(s).WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1, PartitionIds: []int64{2}}).WithBody(&msgpb.CreateCollectionRequest{CollectionSchema: schema}).MustBuildMutable())
 	require.NoError(t, err)
 	prepare := func(w wal.WAL, vc string) {
-		_, e := w.Append(ctx, message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(vc).WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: s, TargetVchannels: targets}).WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{2}}).MustBuildMutable())
+		_, e := w.Append(ctx, message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(vc).WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:         1,
+			SplitTaskId:          2,
+			SourceVchannel:       s,
+			TargetVchannels:      targets,
+			ShardModulus:         2,
+			FirstTargetResidues:  []uint32{0},
+			SecondTargetResidues: []uint32{1},
+		}).WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{2}}).MustBuildMutable())
 		require.NoError(t, e)
 	}
 	prepare(source, s)
 	prepare(target, a)
+
+	// CurrentWrite schema query returns self-contained split state on preparing source and ShardFenced on silent target.
+	type walSchemaReader interface {
+		GetCollectionSchema(context.Context, *streamingpb.StreamingNodeGetCollectionSchemaRequest) (*streamingpb.StreamingNodeGetCollectionSchemaResponse, error)
+	}
+	srcWriteResp, err := wal.Unwrap(source).(walSchemaReader).GetCollectionSchema(ctx, &streamingpb.StreamingNodeGetCollectionSchemaRequest{
+		Vchannel: s,
+		Selector: &streamingpb.StreamingNodeGetCollectionSchemaRequest_CurrentWrite{CurrentWrite: true},
+	})
+	require.NoError(t, err)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, srcWriteResp.GetVchannelState())
+	require.EqualValues(t, 2, srcWriteResp.GetSplit().GetShardModulus())
+	require.Equal(t, []uint32{0}, srcWriteResp.GetSplit().GetFirstTargetResidues())
+	require.Equal(t, []uint32{1}, srcWriteResp.GetSplit().GetSecondTargetResidues())
+
+	_, err = wal.Unwrap(target).(walSchemaReader).GetCollectionSchema(ctx, &streamingpb.StreamingNodeGetCollectionSchemaRequest{
+		Vchannel: a,
+		Selector: &streamingpb.StreamingNodeGetCollectionSchemaRequest_CurrentWrite{CurrentWrite: true},
+	})
+	require.True(t, status.AsStreamingError(err).IsShardFenced())
 	remove := func(w wal.WAL, vc string, target *message.SplitTarget) error {
 		b := message.NewDeleteMessageBuilderV1().WithVChannel(vc).WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1})
 		if target != nil {

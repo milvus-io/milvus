@@ -17,6 +17,7 @@
 package rootcoord
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -25,11 +26,15 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -48,8 +53,8 @@ func TestRootCoordRejectsDDLsDuringActiveShardSplit(t *testing.T) {
 	coll.PhysicalChannelNames = []string{"p0", "p1", "p2"}
 	coll.ShardInfos = map[string]*model.ShardInfo{
 		"p0_100v0": {PChannelName: "p0", VChannelName: "p0_100v0", State: etcdpb.ShardState_ShardSplitSourcePreparing},
-		"p1_100v1": {PChannelName: "p1", VChannelName: "p1_100v1", State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, SplitSourceVChannel: "p0_100v0"},
-		"p2_100v2": {PChannelName: "p2", VChannelName: "p2_100v2", State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}, SplitSourceVChannel: "p0_100v0"},
+		"p1_100v1": {PChannelName: "p1", VChannelName: "p1_100v1", State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		"p2_100v2": {PChannelName: "p2", VChannelName: "p2_100v2", State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
 	}
 	mt.names.createDbIfNotExist(viewTestDBName)
 	mt.aliases.createDbIfNotExist(viewTestDBName)
@@ -137,14 +142,11 @@ func TestRootCoordRejectsDDLsDuringActiveShardSplit(t *testing.T) {
 	require.NoError(t, checkCollectionSplitOperation(nil, "AlterCollection"))
 	require.NoError(t, checkCollectionSplitOperation(&model.Collection{CollectionID: 1}, "AlterCollection"))
 
-	// CreatePartition rejects new partitions when a shard is Fenced during SwitchShardSplit,
-	// while idempotent retries for an already-existing partition continue to succeed.
-	fencedColl := coll.Clone()
-	fencedColl.ShardInfos["p0_100v0"].State = etcdpb.ShardState_ShardFenced
-	mt.setCollectionLocked(fencedColl)
-	existingPartName := fencedColl.Partitions[0].PartitionName
-	mt.partitionName2ID[fencedColl.CollectionID] = map[string]int64{
-		existingPartName: fencedColl.Partitions[0].PartitionID,
+	// CreatePartition remains allowed during Preparing (and idempotently ignores existing partitions),
+	// while post-lock alias repoint to a different collection fails closed with ErrServiceNotReady.
+	existingPartName := coll.Partitions[0].PartitionName
+	mt.partitionName2ID[coll.CollectionID] = map[string]int64{
+		existingPartName: coll.Partitions[0].PartitionID,
 	}
 	existingPartID, err := core.broadcastCreatePartition(ctx, &milvuspb.CreatePartitionRequest{
 		DbName:         viewTestDBName,
@@ -152,12 +154,30 @@ func TestRootCoordRejectsDDLsDuringActiveShardSplit(t *testing.T) {
 		PartitionName:  existingPartName,
 	})
 	require.ErrorIs(t, err, errIgnoerdCreatePartition)
-	require.Equal(t, fencedColl.Partitions[0].PartitionID, existingPartID)
+	require.Equal(t, coll.Partitions[0].PartitionID, existingPartID)
+
+	// Alias repointed between pre-lock lookup and lock acquisition is caught by startBroadcastForCollectionDDL.
+	otherColl := coll.Clone()
+	otherColl.CollectionID = 777
+	otherColl.Name = "other_coll"
+	otherColl.ShardModulus = 0
+	otherColl.ShardInfos = nil
+	mt.names.insert(viewTestDBName, otherColl.Name, otherColl.CollectionID)
+	mt.setCollectionLocked(otherColl)
+	mt.aliases.insert(viewTestDBName, "moving_alias", otherColl.CollectionID)
+
+	patch.UnPatch()
+	repointPatch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		mt.aliases.remove(viewTestDBName, "moving_alias")
+		mt.aliases.insert(viewTestDBName, "moving_alias", coll.CollectionID)
+		return transport, nil
+	}).Build()
+	defer repointPatch.UnPatch()
 
 	_, err = core.broadcastCreatePartition(ctx, &milvuspb.CreatePartitionRequest{
 		DbName:         viewTestDBName,
-		CollectionName: coll.Name,
-		PartitionName:  "new_part",
+		CollectionName: "moving_alias",
+		PartitionName:  "p_new",
 	})
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }
@@ -193,10 +213,13 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 
 	prepRaw := message.NewPrepareShardSplitMessageBuilderV2().
 		WithHeader(&message.PrepareShardSplitMessageHeader{
-			CollectionId:    viewTestCollID,
-			SplitTaskId:     9001,
-			SourceVchannel:  src,
-			TargetVchannels: []string{t1, t2},
+			CollectionId:         viewTestCollID,
+			SplitTaskId:          9001,
+			SourceVchannel:       src,
+			TargetVchannels:      []string{t1, t2},
+			ShardModulus:         2,
+			FirstTargetResidues:  []uint32{0},
+			SecondTargetResidues: []uint32{1},
 		}).
 		WithBody(&message.PrepareShardSplitMessageBody{}).
 		WithBroadcast([]string{src, t1, t2, ctrl}).
@@ -238,12 +261,37 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, etcdpb.ShardState_ShardSplitSourcePreparing, updated.ShardInfos[src].State)
 	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, updated.ShardInfos[t1].State)
-	require.Equal(t, src, updated.ShardInfos[t1].SplitSourceVChannel)
+	require.Equal(t, []uint32{0}, updated.ShardInfos[t1].Residues)
 	require.Equal(t, etcdpb.ShardState_ShardSplitTargetPreparing, updated.ShardInfos[t2].State)
-	require.Equal(t, src, updated.ShardInfos[t2].SplitSourceVChannel)
+	require.Equal(t, []uint32{1}, updated.ShardInfos[t2].Residues)
 
-	// Idempotent replay succeeds without extra AlterCollection calls.
+	// Idempotent replay while CollectionCreated succeeds without extra AlterCollection calls.
 	require.NoError(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes))
+
+	// DropCollection ACK callback cascades DropCollectionShardSplit on mixCoord.
+	var droppedHookID int64
+	core.mixCoord = &splitDropMixCoordStub{
+		MixCoord: core.mixCoord,
+		onDrop: func(_ context.Context, cid int64) error {
+			droppedHookID = cid
+			return nil
+		},
+	}
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Once()
+	catalog.EXPECT().DeleteGrantByCollectionName(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	dropRaw := message.NewDropCollectionMessageBuilderV1().
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: viewTestCollID, DbId: 1}).
+		WithBody(&msgpb.DropCollectionRequest{DbName: viewTestDBName, CollectionName: coll.Name, CollectionID: viewTestCollID}).
+		WithBroadcast([]string{ctrl}).
+		MustBuildBroadcast()
+	ackPatch := mockey.Mock(registry.CallMessageAckCallback).Return(nil).Build()
+	defer ackPatch.UnPatch()
+	ddlCB := &DDLCallback{Core: core}
+	require.NoError(t, ddlCB.dropCollectionV1AckCallback(ctx, message.BroadcastResultDropCollectionMessageV1{
+		Message: message.MustAsBroadcastDropCollectionMessageV1(dropRaw),
+		Results: map[string]*message.AppendResult{ctrl: {TimeTick: 300}},
+	}))
+	require.EqualValues(t, viewTestCollID, droppedHookID)
 
 	// Restoring collection returns ErrServiceNotReady; RestoreFailed/Dropping short-circuit cleanly.
 	restoringColl := mt.collID2Meta[viewTestCollID].Clone()
@@ -260,4 +308,14 @@ func TestPrepareShardSplitAckCallbackAndEdgeCases(t *testing.T) {
 	droppingColl.State = etcdpb.CollectionState_CollectionDropping
 	mt.setCollectionLocked(droppingColl)
 	require.NoError(t, core.PrepareShardSplitV2AckCallback(ctx, prepRes))
+}
+
+type splitDropMixCoordStub struct {
+	types.MixCoord
+	onDrop func(context.Context, int64) error
+}
+
+func (s *splitDropMixCoordStub) DropCollectionDataView(context.Context, int64) error { return nil }
+func (s *splitDropMixCoordStub) DropCollectionShardSplit(ctx context.Context, collectionID int64) error {
+	return s.onDrop(ctx, collectionID)
 }

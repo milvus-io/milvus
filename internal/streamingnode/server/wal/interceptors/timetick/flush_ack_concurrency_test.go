@@ -135,7 +135,7 @@ func newConcurrentAppendInterceptor(t *testing.T, channel string) *timeTickAppen
 	<-transactions.RecoverDone()
 	operator := newTimeTickSyncOperator(&interceptors.InterceptorBuildParam{
 		ChannelInfo: channelInfo, LastTimeTickMessage: lastTick, LastConfirmedMessageID: lastID,
-		MVCCManager: mvcc.NewMVCCManager(0), TxnManager: transactions, ShardManager: noopTestShardManager{},
+		MVCCManager: mvcc.NewMVCCManager(0), TxnManager: transactions,
 	})
 	t.Cleanup(operator.Close)
 	return &timeTickAppendInterceptor{operator: operator, txnManager: transactions}

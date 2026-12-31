@@ -39,7 +39,6 @@ func TestBuilderRestoresOriginalAppendResult(t *testing.T) {
 	for _, ordered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "legacy", true: "ordered"}[ordered], func(t *testing.T) {
 			param := &interceptors.InterceptorBuildParam{
-				ShardManager: noopTestShardManager{},
 				InitialRecoverSnapshot: &recovery.RecoverySnapshot{
 					SummarySnapshots: map[string]*idempotencyview.Snapshot{
 						expiredVChannel: {

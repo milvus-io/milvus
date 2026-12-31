@@ -37,12 +37,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
-	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	pkindexmanifest "github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
 	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -148,7 +149,6 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo) {
 		SourceVchannel:  c.VChannelNames[0],
 		TargetVchannels: []string{"p2_31v2", "p3_31v3"},
 		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
-		PrepareTimeTick: 500,
 	}
 	catalog := newTestTxnCatalog(t)
 	m, dm, err := newMemoryMetaWithDomainMetas(t)
@@ -191,9 +191,9 @@ func TestShardSplitDiscoveryHotShardAndSnapshotProtection(t *testing.T) {
 		change  func(*meta.CollectionInfo)
 		wantErr error
 	}{
-		{"dropping collection", func(c *meta.CollectionInfo) { c.State = etcdpb.CollectionState_CollectionDropping }, merr.ErrParameterInvalid},
+		{"dropping collection", func(c *meta.CollectionInfo) { c.State = etcdpb.CollectionState_CollectionDropping }, merr.ErrCollectionNotFound},
 		{"dropping partition", func(c *meta.CollectionInfo) { c.DroppingPartitions = []int64{4} }, merr.ErrServiceNotReady},
-		{"external fields", func(c *meta.CollectionInfo) { c.Schema.Fields[0].ExternalField = "foreign_id" }, merr.ErrParameterInvalid},
+		{"external fields", func(c *meta.CollectionInfo) { c.Schema.Fields[0].ExternalField = "foreign_id" }, merr.ErrOperationNotSupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *c
@@ -413,15 +413,11 @@ func TestShardSplitOneStepFastAckAdmissionAndObserveAck(t *testing.T) {
 
 	t.Run("pkUpdate enabled", func(t *testing.T) {
 		splitConfig(t, &Params.ProxyCfg.PKUpdateEnabled, "true")
-		require.ErrorIs(t, start(), merr.ErrParameterInvalid)
-	})
-	t.Run("maxShardNum exceeded", func(t *testing.T) {
-		splitConfig(t, &Params.ProxyCfg.MaxShardNum, "2")
-		require.ErrorIs(t, start(), merr.ErrParameterInvalid)
+		require.ErrorIs(t, start(), merr.ErrOperationNotSupported)
 	})
 	t.Run("compaction disabled", func(t *testing.T) {
 		splitConfig(t, &Params.DataCoordCfg.EnableCompaction, "false")
-		require.ErrorContains(t, start(), "ineligible")
+		require.ErrorIs(t, start(), merr.ErrOperationNotSupported)
 	})
 
 	// Snapshot compaction protection blocks SplitShard admission.
@@ -475,19 +471,22 @@ func TestShardSplitOneStepFastAckAdmissionAndObserveAck(t *testing.T) {
 	require.Nil(t, activeSplitTask(t, s, c.ID))
 	broadcastErr = nil
 
-	// One-step SplitShard broadcasts with FastAck (BroadcastAckModeNone) and persists Compacting + PrepareTimeTick on ACK.
+	// SplitShard broadcasts with AckSyncUp and self-contained residue routing, and persists Compacting on ACK.
 	accepted, err := s.SplitShard(ctx, c.ID, source)
 	require.NoError(t, err)
 	require.NotNil(t, capturedMsg)
-	require.Equal(t, message.BroadcastAckModeNone, capturedMsg.BroadcastHeader().AckMode)
+	require.Equal(t, message.BroadcastAckModeSyncUp, capturedMsg.BroadcastHeader().AckMode)
 	require.Equal(t, message.NewCollectionScopedIdempotencyKey(c.ID, "9"), message.IdempotencyKeyOf(capturedMsg))
+	prepHeader := message.MustAsBroadcastPrepareShardSplitMessageV2(capturedMsg).Header()
+	require.EqualValues(t, 4, prepHeader.GetShardModulus())
+	require.Equal(t, []uint32{0}, prepHeader.GetFirstTargetResidues())
+	require.Equal(t, []uint32{2}, prepHeader.GetSecondTargetResidues())
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, accepted.GetState())
-	require.EqualValues(t, 500, accepted.GetPrepareTimeTick())
 	require.NoError(t, s.meta.RecoverShardSplits(ctx, nil))
 	require.True(t, proto.Equal(accepted, activeSplitTask(t, s, c.ID)))
 	require.ErrorContains(t, start(), "already splitting")
 
-	require.NoError(t, s.meta.CleanupDroppedShardSplit(ctx, c.ID))
+	require.NoError(t, s.DropCollectionShardSplit(ctx, c.ID))
 	require.Nil(t, activeSplitTask(t, s, c.ID))
 }
 
@@ -516,14 +515,13 @@ func TestShardSplitObserveAckIdempotencyAndEdgeCases(t *testing.T) {
 	require.ErrorIs(t, s.ObserveShardSplitAck(ctx, message.BroadcastResultPrepareShardSplitMessageV2{}), merr.ErrDataIntegrity)
 	require.ErrorIs(t, s.ObserveShardSplitAck(ctx, buildResult(15, []string{"p2_31v2", "p2_31v3"}, 100)), merr.ErrDataIntegrity)
 
-	// Fresh ACK creates Compacting task with PrepareTimeTick; duplicate ACK is idempotent.
+	// Fresh ACK creates Compacting task; duplicate ACK is idempotent.
 	prep15 := buildResult(15, targets, 777)
 	require.NoError(t, s.ObserveShardSplitAck(ctx, prep15))
 	require.NoError(t, s.ObserveShardSplitAck(ctx, prep15))
 	active := activeSplitTask(t, s, task.CollectionId)
 	require.EqualValues(t, 15, active.GetTaskId())
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, active.GetState())
-	require.EqualValues(t, 777, active.GetPrepareTimeTick())
 
 	// Conflicting task ID on the same active source surfaces ErrDataIntegrity.
 	require.ErrorIs(t, s.ObserveShardSplitAck(ctx, buildResult(16, targets, 888)), merr.ErrDataIntegrity)
@@ -548,43 +546,44 @@ func TestShardSplitObserveAckIdempotencyAndEdgeCases(t *testing.T) {
 	require.Nil(t, activeSplitTask(t, s, task.CollectionId))
 }
 
-func TestShardSplitSelfCleanupOnDropHookAndUnsplitNoOp(t *testing.T) {
+func TestDropCollectionShardSplitCascadeAndTrySplitContention(t *testing.T) {
 	s, task := splitFixture(t)
 	ctx := t.Context()
+	splitConfig(t, &Params.DataCoordCfg.ShardSplitEnable, "true")
 
-	// Unsplit collection drop hook does not enqueue cleanup.
-	s.enqueueDroppedShardSplitCleanup(999999)
-	s.splitDropMu.Lock()
-	require.Empty(t, s.droppedSplitColls)
-	s.splitDropMu.Unlock()
+	// Nil meta Server handles DropCollectionShardSplit safely.
+	require.NoError(t, (&Server{}).DropCollectionShardSplit(ctx, 1))
 
+	// Unsplit collection DropCollectionShardSplit is a no-op; active split task is wiped synchronously.
+	require.NoError(t, s.DropCollectionShardSplit(ctx, 999999))
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
-
-	// Simulate transient error from collectionDropped checker followed by confirmed drop.
-	var checkCalls atomic.Int32
-	s.SetCollectionDroppedChecker(func(_ context.Context, cid int64) (bool, error) {
-		if cid != task.CollectionId {
-			return false, nil
-		}
-		if checkCalls.Add(1) == 1 {
-			return false, context.DeadlineExceeded
-		}
-		return true, nil
-	})
-	s.metaStore = s.meta.MetaStore
-	s.registerDroppedSplitHooks()
-	s.enqueueDroppedShardSplitCleanup(task.CollectionId)
-
-	// First cleanup pass hits transient error and retains the collection in the retry queue.
-	s.cleanupDroppedShardSplits(ctx)
 	require.NotNil(t, activeSplitTask(t, s, task.CollectionId))
-
-	// Second pass confirms drop and removes both active and task records from etcd.
-	s.cleanupDroppedShardSplits(ctx)
+	require.NoError(t, s.DropCollectionShardSplit(ctx, task.CollectionId))
 	require.Nil(t, activeSplitTask(t, s, task.CollectionId))
 	gotTask, err := s.meta.GetShardSplitTask(ctx, task.CollectionId, task.TaskId)
 	require.NoError(t, err)
 	require.Nil(t, gotTask)
+
+	// trySplitShard skips immediately without error when collection broadcast lock is contended.
+	contended := mockey.Mock((*ddl.Callbacks).TryStartBroadcastWithCollectionID).Return(nil, false, nil).Build()
+	gotTry, acquired, err := s.trySplitShard(ctx, task.CollectionId, task.SourceVchannel)
+	contended.UnPatch()
+	require.NoError(t, err)
+	require.False(t, acquired)
+	require.Nil(t, gotTry)
+
+	// trySplitShard also exits cleanly if ShardSplitEnable was toggled false while acquiring lock.
+	bc := mock_broadcaster.NewMockBroadcastAPI(t)
+	bc.EXPECT().Close().Return().Once()
+	acquiredDisable := mockey.Mock((*ddl.Callbacks).TryStartBroadcastWithCollectionID).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, bool, error) {
+		Params.DataCoordCfg.ShardSplitEnable.SwapTempValue("false")
+		return bc, true, nil
+	}).Build()
+	gotTry, acquired, err = s.trySplitShard(ctx, task.CollectionId, task.SourceVchannel)
+	acquiredDisable.UnPatch()
+	require.NoError(t, err)
+	require.False(t, acquired)
+	require.Nil(t, gotTry)
 }
 
 func TestShardSplitAutomaticSchedulingAndUnboundedConcurrency(t *testing.T) {
@@ -595,12 +594,8 @@ func TestShardSplitAutomaticSchedulingAndUnboundedConcurrency(t *testing.T) {
 	splitConfig(t, &Params.DataCoordCfg.ShardSplitCheckInterval, "1")
 	splitConfig(t, &Params.DataCoordCfg.ShardSplitMaxShardRows, "10")
 	splitConfig(t, &Params.RootCoordCfg.DmlChannelNum, "16")
-	oldPoll := splitWaitPollInterval
-	splitWaitPollInterval = 20 * time.Millisecond
-	t.Cleanup(func() { splitWaitPollInterval = oldPoll })
 
-	// Add 6 eligible collections (exceeding old maxConcurrentTasks=4), one with >1024 partitions,
-	// plus one dropping collection with an orphaned split task to verify background cleanup.
+	// Add 6 eligible collections (exceeding old maxConcurrentTasks=4), one with >1024 partitions.
 	const numColls = 6
 	collIDs := make([]int64, numColls)
 	for i := range numColls {
@@ -634,19 +629,6 @@ func TestShardSplitAutomaticSchedulingAndUnboundedConcurrency(t *testing.T) {
 			NumOfRows:                   100,
 		}))
 	}
-
-	dropping := &meta.CollectionInfo{
-		ID: 32, Schema: readinessVectorSchema(), State: etcdpb.CollectionState_CollectionDropping,
-		VChannelNames: []string{"p4_32v0"}, PChannelNames: []string{"p4"},
-	}
-	s.meta.AddCollection(dropping)
-	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, &datapb.ShardSplitTaskInfo{
-		TaskId:          22,
-		CollectionId:    dropping.ID,
-		SourceVchannel:  dropping.VChannelNames[0],
-		TargetVchannels: []string{"p5_32v1", "p6_32v2"},
-		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
-	}))
 	_ = task
 
 	var roleCalls atomic.Int32
@@ -671,7 +653,7 @@ func TestShardSplitAutomaticSchedulingAndUnboundedConcurrency(t *testing.T) {
 		return id, id + 1, nil
 	}).Maybe()
 
-	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(ackSplitBroadcast(s, 300), nil).Build()
+	lock := mockey.Mock((*ddl.Callbacks).TryStartBroadcastWithCollectionID).Return(ackSplitBroadcast(s, 300), true, nil).Build()
 	defer lock.UnPatch()
 
 	loopCtx, cancel := context.WithCancel(ctx)
@@ -685,9 +667,6 @@ func TestShardSplitAutomaticSchedulingAndUnboundedConcurrency(t *testing.T) {
 	splitConfig(t, &Params.DataCoordCfg.ShardSplitEnable, "true")
 
 	require.Eventually(t, func() bool {
-		if activeSplitTask(t, s, dropping.ID) != nil {
-			return false
-		}
 		for _, cid := range collIDs {
 			t := activeSplitTask(t, s, cid)
 			if t == nil || t.GetState() != datapb.ShardSplitTaskState_ShardSplitCompacting {
@@ -698,13 +677,14 @@ func TestShardSplitAutomaticSchedulingAndUnboundedConcurrency(t *testing.T) {
 	}, 6*time.Second, 50*time.Millisecond)
 }
 
-func TestAllocSegmentAndSaveBinlogL0SplitTarget(t *testing.T) {
+func TestAllocSegmentPassThroughAndDDLSplitGuards(t *testing.T) {
 	s, task := splitFixture(t)
 	ctx := t.Context()
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
 	require.NoError(t, s.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
 
-	// AllocSegment stores validated SplitTargetVchannel and is idempotent on retry.
+	// AllocSegment passes SN-stamped SplitTargetVchannel straight through without coordinator split-state locking,
+	// and remains idempotent on retry (including during CollectionDropping so SN EnsureGrowingSegment never stalls).
 	resp, err := s.AllocSegment(ctx, &datapb.AllocSegmentRequest{
 		CollectionId:         task.CollectionId,
 		PartitionId:          12,
@@ -717,7 +697,6 @@ func TestAllocSegmentAndSaveBinlogL0SplitTarget(t *testing.T) {
 	require.NoError(t, merr.Error(resp.GetStatus()))
 	require.Equal(t, task.TargetVchannels[0], resp.GetSegmentInfo().GetSplitTargetVchannel())
 
-	// Retry returns existing segment info directly.
 	retryResp, err := s.AllocSegment(ctx, &datapb.AllocSegmentRequest{
 		CollectionId:         task.CollectionId,
 		PartitionId:          12,
@@ -730,51 +709,21 @@ func TestAllocSegmentAndSaveBinlogL0SplitTarget(t *testing.T) {
 	require.NoError(t, merr.Error(retryResp.GetStatus()))
 	require.Equal(t, task.TargetVchannels[0], retryResp.GetSegmentInfo().GetSplitTargetVchannel())
 
-	wallOwner := mockey.Mock((*snmanager.StreamingNodeManager).GetLatestWALLocated).Return(int64(1), nil).Build()
-	defer wallOwner.UnPatch()
-	mockTriggerManager := compaction.NewMockTriggerManager(t)
-	mockTriggerManager.EXPECT().OnCollectionUpdate(task.CollectionId).Return().Once()
-	s.compactionTriggerManager = mockTriggerManager
-
-	// Active split accepts L0 SaveBinlogPaths with validated SplitTargetVchannel.
-	okL0, err := s.SaveBinlogPaths(ctx, &datapb.SaveBinlogPathsRequest{
-		Base:                &commonpb.MsgBase{SourceID: 1},
-		CollectionID:        task.CollectionId,
-		PartitionID:         12,
-		SegmentID:           7004,
-		Channel:             task.SourceVchannel,
-		SegLevel:            datapb.SegmentLevel_L0,
-		SplitTargetVchannel: task.TargetVchannels[0],
-	})
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(okL0))
-	require.Equal(t, task.TargetVchannels[0], s.meta.GetSegment(ctx, 7004).GetSplitTargetVchannel())
-
-	// Dropping collection rejects new AllocSegment and SaveBinlogPaths L0, and blocks Index DDLs.
+	// Dropping collection still blocks Index DDLs after broadcast lock acquisition.
 	droppingColl := *s.meta.GetCollection(task.CollectionId)
 	droppingColl.State = etcdpb.CollectionState_CollectionDropping
 	s.meta.AddCollection(&droppingColl)
 	dropAlloc, err := s.AllocSegment(ctx, &datapb.AllocSegmentRequest{
-		CollectionId:        task.CollectionId,
-		PartitionId:         12,
-		SegmentId:           7002,
-		Vchannel:            task.SourceVchannel,
-		SplitTargetVchannel: task.TargetVchannels[0],
+		CollectionId:         task.CollectionId,
+		PartitionId:          12,
+		SegmentId:            7002,
+		Vchannel:             task.SourceVchannel,
+		SplitTargetVchannel:  task.TargetVchannels[0],
+		IsCreatedByStreaming: true,
 	})
 	require.NoError(t, err)
-	require.ErrorIs(t, merr.Error(dropAlloc.GetStatus()), merr.ErrCollectionNotFound)
-
-	dropL0, err := s.SaveBinlogPaths(ctx, &datapb.SaveBinlogPathsRequest{
-		Base:                &commonpb.MsgBase{SourceID: 1},
-		CollectionID:        task.CollectionId,
-		PartitionID:         12,
-		SegmentID:           7003,
-		Channel:             task.SourceVchannel,
-		SegLevel:            datapb.SegmentLevel_L0,
-		SplitTargetVchannel: task.TargetVchannels[0],
-	})
-	require.NoError(t, err)
-	require.ErrorIs(t, merr.Error(dropL0), merr.ErrCollectionNotFound)
+	require.NoError(t, merr.Error(dropAlloc.GetStatus()))
+	require.Equal(t, task.TargetVchannels[0], dropAlloc.GetSegmentInfo().GetSplitTargetVchannel())
 
 	bc := mock_broadcaster.NewMockBroadcastAPI(t)
 	bc.EXPECT().Close().Return().Times(3)
@@ -904,7 +853,6 @@ func TestObserveShardSplitAckRetryHydrationAndFrontierSnapshotRouting(t *testing
 	active := s.meta.ActiveShardSplitBySource(task.CollectionId, task.SourceVchannel)
 	require.NotNil(t, active)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, active.GetState())
-	require.EqualValues(t, 555, active.GetPrepareTimeTick())
 	require.True(t, s.meta.HasKnownShardSplitRecords(task.CollectionId))
 
 	// transformFrontierBounds checks PublishedReadVChannels (ignores quiet ShardSplitTargetPreparing targets without checkpoints).
@@ -915,8 +863,8 @@ func TestObserveShardSplitAckRetryHydrationAndFrontierSnapshotRouting(t *testing
 	prepColl.ShardInfos = []*etcdpb.CollectionShardInfo{
 		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
 		{State: etcdpb.ShardState_ShardNormal},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitSourceVchannel: "p0_31v0"},
-		{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitSourceVchannel: "p0_31v0"},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing},
 	}
 	s.meta.AddCollection(&prepColl)
 	require.NoError(t, s.meta.UpdateChannelCheckpoint(ctx, "p0_31v0", &msgpb.MsgPosition{ChannelName: "p0_31v0", MsgID: []byte{1}, Timestamp: 100}))
@@ -955,4 +903,67 @@ func TestObserveShardSplitAckRetryHydrationAndFrontierSnapshotRouting(t *testing
 	require.NoError(t, err)
 	require.Equal(t, []string{"p1_31v1", "p2_31v2"}, snapData.Collection.GetVirtualChannelNames())
 	require.EqualValues(t, 2, snapData.Collection.GetNumShards())
+
+	// GetRecoveryInfoV2 uses PublishedReadVChannels (excluding retired/preparing targets),
+	// GetFlushState handles empty FlushableVChannels, and CreateSnapshot enforces post-lock identity & split guards.
+	s.handler = handler
+	psMeta, err := partitionstats.NewPartitionStatsMeta(ctx, s.meta.Catalog)
+	require.NoError(t, err)
+	s.partitionStatsMeta = psMeta
+	recResp, err := s.GetRecoveryInfoV2(ctx, &datapb.GetRecoveryInfoRequestV2{CollectionID: task.CollectionId})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(recResp.GetStatus()))
+	require.Len(t, recResp.GetChannels(), 2)
+
+	allRetired := retiredColl
+	allRetired.ShardInfos = []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardRetired},
+		{State: etcdpb.ShardState_ShardRetired},
+		{State: etcdpb.ShardState_ShardRetired},
+		{State: etcdpb.ShardState_ShardRetired},
+	}
+	s.meta.AddCollection(&allRetired)
+	flushResp, err := s.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: task.CollectionId, FlushTs: 999})
+	require.NoError(t, err)
+	require.True(t, flushResp.GetFlushed())
+	s.meta.AddCollection(&retiredColl)
+
+	s.snapshotManager = &snapshot.Manager{}
+	pSnap := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.ErrSnapshotNotFound).Build()
+	defer pSnap.UnPatch()
+	var onSnapLock func()
+	pSnapLock := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+		if onSnapLock != nil {
+			onSnapLock()
+		}
+		return &noopBroadcastAPI{}, nil
+	}).Build()
+	defer pSnapLock.UnPatch()
+
+	// Active split rejects CreateSnapshot with ErrServiceNotReady.
+	snapSplitResp, err := s.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{CollectionId: task.CollectionId, Name: "snap1"})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(snapSplitResp), merr.ErrServiceNotReady)
+
+	// Post-lock rename rejects CreateSnapshot with ErrServiceNotReady.
+	onSnapLock = func() {
+		renamed := retiredColl
+		renamed.Schema = proto.CloneOf(retiredColl.Schema)
+		renamed.Schema.Name = "renamed_snap"
+		s.meta.AddCollection(&renamed)
+	}
+	snapRenameResp, err := s.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{CollectionId: task.CollectionId, Name: "snap1"})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(snapRenameResp), merr.ErrServiceNotReady)
+	s.meta.AddCollection(&retiredColl)
+
+	// Post-lock drop rejects CreateSnapshot with ErrCollectionNotFound.
+	onSnapLock = func() {
+		dropping := retiredColl
+		dropping.State = etcdpb.CollectionState_CollectionDropping
+		s.meta.AddCollection(&dropping)
+	}
+	snapDropResp, err := s.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{CollectionId: task.CollectionId, Name: "snap1"})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(snapDropResp), merr.ErrCollectionNotFound)
 }

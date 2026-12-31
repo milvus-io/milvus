@@ -40,7 +40,7 @@ func TestReplicatedRecoveryDefersProjectionUntilKeyedCommit(t *testing.T) {
 				return nil, got.Err()
 			}).Build()
 			defer patch.UnPatch()
-			impl := newIdempotencyInterceptorWithParam(WindowConfig{MaxSize: 1 << 20}, &interceptors.InterceptorBuildParam{Context: ctx, ShardManager: noopTestShardManager{}, InitialRecoverSnapshot: &recovery.RecoverySnapshot{TxnBuffer: buffer}})
+			impl := newIdempotencyInterceptorWithParam(WindowConfig{MaxSize: 1 << 20}, &interceptors.InterceptorBuildParam{Context: ctx, InitialRecoverSnapshot: &recovery.RecoverySnapshot{TxnBuffer: buffer}})
 			defer impl.Close()
 			require.Zero(t, patch.Times(), "WAL construction must not decode an unfinished transaction")
 			commit := withTestReplicateHeader(newKeyedCommit(txn, 1))

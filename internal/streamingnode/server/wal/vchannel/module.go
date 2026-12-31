@@ -938,9 +938,6 @@ func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.Segment
 	if m.vchannelView == nil || !view.TombstonedCleanupReady(physical) {
 		return false
 	}
-	if view.HasSplitTarget() && m.vchannelView.RetainsSplitTargetSegments() {
-		return false
-	}
 	// TombstonedCleanupReady implies the TOMBSTONED state SealedDataVersion
 	// requires, and every view of this module belongs to m.vchannel.
 	if version, sealed := view.SealedDataVersion(m.vchannel); sealed {

@@ -93,7 +93,6 @@ message CollectionShardInfo {
   uint64 last_truncate_time_tick = 1; // the last truncate time tick of the shard, if the shard is not truncated, the value is 0.
   ShardState state = 2;
   repeated uint32 residues = 3;
-  string split_source_vchannel = 4; // parent source vchannel while state is ShardSplitTargetPreparing.
 }
 
 // Only routing fields belong in the image. Other collection properties can change

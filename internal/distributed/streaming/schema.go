@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -25,6 +27,13 @@ type (
 		Version     int32
 		BypassCache bool
 	}
+	// CurrentWriteState pairs a VChannel's live write schema with its WAL split
+	// admission state as returned directly by its primary StreamingNode.
+	CurrentWriteState struct {
+		Schema        *schemautil.SchemaInfo
+		VChannelState streamingpb.VChannelState
+		Split         *streamingpb.VChannelSplitState
+	}
 )
 
 // SchemaClient returns shared immutable SchemaInfo values. Callers must not
@@ -33,6 +42,9 @@ type SchemaClient interface {
 	// GetCurrentWriteSchema caches the current write version and immutable body.
 	// A schema mismatch on append invalidates the selector for the next lookup.
 	GetCurrentWriteSchema(context.Context, GetCurrentWriteSchemaRequest) (*schemautil.SchemaInfo, error)
+	// GetCurrentWriteState queries the primary WAL owner of vchannel directly for
+	// its live write schema and VChannel split state, updating the schema cache.
+	GetCurrentWriteState(ctx context.Context, vchannel string) (CurrentWriteState, error)
 	// GetSchemaVersion resolves an exact retained version, including zero.
 	// BypassCache refreshes only the requested version.
 	GetSchemaVersion(context.Context, GetSchemaVersionRequest) (*schemautil.SchemaInfo, error)
@@ -72,6 +84,7 @@ type schemaClient struct {
 	shards        [schemaCacheShardCount]*schemaClientShard
 	reads         syncutil.FlightGroup[readFlightKey, *schemautil.SchemaInfo]
 	writes        syncutil.FlightGroup[writeFlightKey, *schemautil.SchemaInfo]
+	writeStates   syncutil.FlightGroup[string, CurrentWriteState]
 	ctx           context.Context
 	cancel        context.CancelFunc
 	done          chan struct{}
@@ -304,7 +317,64 @@ func (c *schemaClientShard) cacheSchema(key schemaIdentity, response *schemapb.C
 	return info, nil
 }
 
+func (c *schemaClient) GetCurrentWriteState(ctx context.Context, vchannel string) (CurrentWriteState, error) {
+	if err := ctx.Err(); err != nil {
+		return CurrentWriteState{}, err
+	}
+	if c.ctx.Err() != nil {
+		return CurrentWriteState{}, ErrWALAccesserClosed
+	}
+	_, id, _, err := funcutil.ParseVChannel(vchannel)
+	if err != nil {
+		return CurrentWriteState{}, err
+	}
+	state, err := c.writeStates.Do(ctx, vchannel, func(ctx context.Context) (CurrentWriteState, error) {
+		resp, err := c.getCollectionSchemaResp(ctx, &streamingpb.StreamingNodeGetCollectionSchemaRequest{
+			Vchannel: vchannel,
+			Selector: &streamingpb.StreamingNodeGetCollectionSchemaRequest_CurrentWrite{CurrentWrite: true},
+		})
+		if err != nil {
+			return CurrentWriteState{}, err
+		}
+		schema := resp.GetSchema()
+		identity := schemaIdentity{id, schema.Version}
+		shard := c.shard(id)
+		shard.mu.Lock()
+		body := shard.schemaEntryLocked(identity, false)
+		if current, ok := shard.writeVersions[id]; ok && current.version != unknownWriteSchemaVersion && current.version != schema.Version {
+			delete(shard.writeVersions, id)
+		}
+		shard.mu.Unlock()
+		info, err := shard.cacheSchema(identity, schema, body)
+		if err != nil {
+			return CurrentWriteState{}, err
+		}
+		vcState := resp.GetVchannelState()
+		if vcState == streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN {
+			vcState = streamingpb.VChannelState_VCHANNEL_STATE_NORMAL
+		}
+		return CurrentWriteState{
+			Schema:        info,
+			VChannelState: vcState,
+			Split:         proto.CloneOf(resp.GetSplit()),
+		}, nil
+	})
+	if err != nil {
+		return CurrentWriteState{}, err
+	}
+	state.Split = proto.CloneOf(state.Split)
+	return state, nil
+}
+
 func (c *schemaClient) getCollectionSchema(ctx context.Context, req *streamingpb.StreamingNodeGetCollectionSchemaRequest) (*schemapb.CollectionSchema, error) {
+	resp, err := c.getCollectionSchemaResp(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetSchema(), nil
+}
+
+func (c *schemaClient) getCollectionSchemaResp(ctx context.Context, req *streamingpb.StreamingNodeGetCollectionSchemaRequest) (*streamingpb.StreamingNodeGetCollectionSchemaResponse, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -319,7 +389,7 @@ func (c *schemaClient) getCollectionSchema(ctx context.Context, req *streamingpb
 	if resp.GetSchema() == nil {
 		return nil, merr.WrapErrServiceInternalMsg("streaming returned a nil schema")
 	}
-	return resp.GetSchema(), nil
+	return resp, nil
 }
 
 func (c *schemaClient) invalidateWriteSchema(channel string) {

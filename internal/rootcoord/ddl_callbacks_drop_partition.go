@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPartitionRequest) error {
@@ -40,7 +41,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	}
 	defer broadcaster.Close()
 
-	collMeta, err := c.getCollectionForNonSplitDDL(ctx, in.GetDbName(), in.GetCollectionName(), "DropPartition")
+	collMeta, err := c.meta.GetCollectionByName(ctx, in.GetDbName(), in.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
 		// Is this idempotent?
 		return err
@@ -57,7 +58,10 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 		return errIgnoredDropPartition
 	}
 
-	channels := collMeta.DDLChannels()
+	channels := make([]string, 0, collMeta.ShardsNum)
+	for i := 0; i < int(collMeta.ShardsNum); i++ {
+		channels = append(channels, collMeta.VirtualChannelNames[i])
+	}
 
 	msg := message.NewDropPartitionMessageBuilderV1().
 		WithHeader(&message.DropPartitionMessageHeader{

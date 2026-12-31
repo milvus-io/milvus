@@ -268,19 +268,37 @@ func (m *shardManagerImpl) GetCollectionSchema(collectionID int64, schemaVersion
 	return proto.Clone(collectionInfo.Schema.GetSchema()).(*schemapb.CollectionSchema), nil
 }
 
+// GetWriteState atomically captures the write-admission schema and VChannel split
+// state under one read lock. Non-writable split shards (quiet preparing targets,
+// fenced sources, and retired sources) fail with ShardFenced.
+func (m *shardManagerImpl) GetWriteState(collectionID int64, vchannel string) (*schemapb.CollectionSchema, splitstate.State, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	state := m.splits[vchannel]
+	switch effective := state.EffectiveState(); effective {
+	case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+	default:
+		return nil, splitstate.State{}, status.NewShardFenced("shard %s is %s", vchannel, effective)
+	}
+	collection, ok := m.collections[collectionID]
+	if !ok || collection.VChannel != vchannel {
+		return nil, splitstate.State{}, status.NewUnrecoverableError("collection %d is not present on vchannel %s", collectionID, vchannel)
+	}
+	if collection.Schema.GetSchema() == nil {
+		return nil, splitstate.State{}, status.NewInner("write schema for collection %d is not ready", collectionID)
+	}
+	return proto.Clone(collection.Schema.GetSchema()).(*schemapb.CollectionSchema), splitstate.State{
+		VChannelState: state.EffectiveState(),
+		Split:         proto.CloneOf(state.Split),
+	}, nil
+}
+
 // GetWriteSchema captures the same schema used by insert admission. Recovery's
 // observer may still be behind this write-path state after an ALTER append.
 func (m *shardManagerImpl) GetWriteSchema(collectionID int64, vchannel string) (*schemapb.CollectionSchema, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	collection, ok := m.collections[collectionID]
-	if !ok || collection.VChannel != vchannel {
-		return nil, status.NewUnrecoverableError("collection %d is not present on vchannel %s", collectionID, vchannel)
-	}
-	if collection.Schema.GetSchema() == nil {
-		return nil, status.NewInner("write schema for collection %d is not ready", collectionID)
-	}
-	return proto.Clone(collection.Schema.GetSchema()).(*schemapb.CollectionSchema), nil
+	schema, _, err := m.GetWriteState(collectionID, vchannel)
+	return schema, err
 }
 
 // GetPrimaryKeyDescriptor returns immutable PK schema data without cloning the

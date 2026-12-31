@@ -22,8 +22,11 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -131,6 +134,7 @@ func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName
 
 type splitAppendOutcome struct {
 	refused      map[string]bool
+	refusalErrs  map[string]error
 	err          error
 	hasCommitted bool
 	hasIgnored   bool
@@ -172,16 +176,23 @@ func evaluateSplitAppend(msgs []message.MutableMessage, resp types.AppendRespons
 		}
 		if out.refused == nil {
 			out.refused = map[string]bool{}
+			out.refusalErrs = map[string]error{}
 		}
-		out.refused[msgs[i].VChannel()] = true
+		vc := msgs[i].VChannel()
+		out.refused[vc] = true
+		if prev, exists := out.refusalErrs[vc]; !exists || status.AsStreamingError(reply.Error).IsShardFenced() && !status.AsStreamingError(prev).IsShardFenced() {
+			out.refusalErrs[vc] = reply.Error
+		}
 	}
 	if unknownErr != nil {
 		out.refused = nil
+		out.refusalErrs = nil
 		out.err = unknownErr
 		return out
 	}
 	if otherError != nil {
 		out.refused = nil
+		out.refusalErrs = nil
 		out.err = otherError
 		return out
 	}
@@ -190,6 +201,7 @@ func evaluateSplitAppend(msgs []message.MutableMessage, resp types.AppendRespons
 			completed := reply.Error == nil || (allowIgnore && status.AsStreamingError(reply.Error).IsIgnoredOperation())
 			if completed && out.refused[msgs[i].VChannel()] {
 				out.refused = nil
+				out.refusalErrs = nil
 				out.err = merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "contradictory append results for vchannel %s", msgs[i].VChannel())
 				return out
 			}
@@ -218,6 +230,123 @@ func newSplitRouteRetry(knownUpdateTS uint64) splitRouteRetry {
 
 func (r *splitRouteRetry) refresh(ctx context.Context, cache Cache, collectionID int64) (*collectionInfo, error) {
 	return r.inner.RefreshCollection(ctx, cache, "", collectionID)
+}
+
+// refreshRefused resolves ROUTING_STALE directly from each refused shard's
+// StreamingNode (mirroring AlterCollection's SN write-schema lookup) and only
+// falls back to RootCoord DescribeCollection on SHARD_FENCED or when SN no
+// longer reports VCHANNEL_STATE_SPLIT_SOURCE_PREPARING.
+func (r *splitRouteRetry) refreshRefused(
+	ctx context.Context,
+	cache Cache,
+	collectionID int64,
+	currentVChannels []string,
+	currentRoute *routing.WriteRoute,
+	refusalErrs map[string]error,
+) (*collectionInfo, error) {
+	needCoordRefresh := len(refusalErrs) == 0
+	var staleVChannels []string
+	for vc, err := range refusalErrs {
+		if status.AsStreamingError(err).IsRoutingStale() {
+			staleVChannels = append(staleVChannels, vc)
+		} else {
+			needCoordRefresh = true
+		}
+	}
+	slices.Sort(staleVChannels)
+
+	var info *collectionInfo
+	if needCoordRefresh {
+		var err error
+		info, err = r.refresh(ctx, cache, collectionID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for _, vc := range staleVChannels {
+		if info != nil && info.WriteRoute != nil && info.WriteRoute.Target(vc).LogicalVChannel != vc {
+			continue
+		}
+		state, err := streaming.WAL().SchemaClient().GetCurrentWriteState(ctx, vc)
+		if err != nil || state.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING || state.Split == nil || len(state.Split.GetTargetVchannels()) != 2 {
+			if !needCoordRefresh {
+				return r.refresh(ctx, cache, collectionID)
+			}
+			continue
+		}
+		if currentRoute != nil {
+			targets := [2]string{state.Split.TargetVchannels[0], state.Split.TargetVchannels[1]}
+			if _, changed, checkErr := currentRoute.WithPreparingShard(
+				currentVChannels,
+				state.Split.GetSourceVchannel(),
+				targets,
+				state.Split.GetShardModulus(),
+				state.Split.GetFirstTargetResidues(),
+				state.Split.GetSecondTargetResidues(),
+			); checkErr != nil || !changed {
+				if !needCoordRefresh {
+					return r.refresh(ctx, cache, collectionID)
+				}
+				continue
+			}
+		}
+		base := info
+		if base == nil && len(currentVChannels) > 0 {
+			base = &collectionInfo{
+				CollID:          collectionID,
+				VChannels:       currentVChannels,
+				WriteRoute:      currentRoute,
+				UpdateTimestamp: r.inner.KnownUpdateTS(),
+			}
+		}
+		patched, _, patchErr := metacache.PatchPreparingShardSplit(ctx, cache, "", collectionID, base, state.Split)
+		if patchErr != nil {
+			if !needCoordRefresh {
+				return r.refresh(ctx, cache, collectionID)
+			}
+			continue
+		}
+		info = patched
+	}
+	if info != nil {
+		return info, nil
+	}
+	return r.refresh(ctx, cache, collectionID)
+}
+
+func refreshUnsupportedSplitRefusal(
+	ctx context.Context,
+	cache Cache,
+	collectionID int64,
+	base *collectionInfo,
+	staleVChannels []string,
+	hasFenced bool,
+) {
+	if hasFenced || len(staleVChannels) == 0 {
+		cache.RemoveCollectionsByID(ctx, collectionID)
+		return
+	}
+	slices.Sort(staleVChannels)
+	patchedAny := false
+	cur := base
+	for _, vc := range slices.Compact(staleVChannels) {
+		state, err := streaming.WAL().SchemaClient().GetCurrentWriteState(ctx, vc)
+		if err != nil || state.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING || state.Split == nil {
+			cache.RemoveCollectionsByID(ctx, collectionID)
+			return
+		}
+		patched, _, patchErr := metacache.PatchPreparingShardSplit(ctx, cache, "", collectionID, cur, state.Split)
+		if patchErr != nil || patched == nil || patched.WriteRoute == nil {
+			cache.RemoveCollectionsByID(ctx, collectionID)
+			return
+		}
+		cur = patched
+		patchedAny = true
+	}
+	if !patchedAny {
+		cache.RemoveCollectionsByID(ctx, collectionID)
+	}
 }
 
 func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, attempt int, knownTS uint64) (*collectionInfo, error) {

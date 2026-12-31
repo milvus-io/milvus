@@ -208,9 +208,21 @@ func (*Core) startBroadcastWithCollectionLock(ctx context.Context, dbName string
 // getCollectionForNonSplitDDL resolves a created collection under an already-held
 // DDL broadcast lock and rejects operations incompatible with an active shard split.
 func (c *Core) getCollectionForNonSplitDDL(ctx context.Context, dbName, collectionName, op string) (*model.Collection, error) {
-	coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+	return c.getLockedCollectionForNonSplitDDL(ctx, dbName, collectionName, 0, "", op)
+}
+
+func (c *Core) getLockedCollectionForNonSplitDDL(
+	ctx context.Context,
+	dbName, collectionNameOrAlias string,
+	expectedID int64,
+	expectedName, op string,
+) (*model.Collection, error) {
+	coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, false)
 	if err != nil {
 		return nil, err
+	}
+	if (expectedID != 0 && coll.CollectionID != expectedID) || (expectedName != "" && coll.Name != expectedName) {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %q resolved target changed during broadcast admission", collectionNameOrAlias)
 	}
 	if err := checkCollectionSplitOperation(coll, op); err != nil {
 		return nil, err
@@ -229,13 +241,44 @@ func waitUntilSchemaDropReady(ctx context.Context) error {
 	return nil
 }
 
-// startBroadcastWithAliasOrCollectionLock starts a broadcast with alias or collection lock.
-// Some API like AlterCollection can be called with alias or collection name,
-// so we need to get the real collection name to add resource key lock.
+// startBroadcastWithAliasOrCollectionLock starts a broadcast with alias or collection lock,
+// verifying post-lock collection identity and rejecting DDLs incompatible with an active shard split.
 func (c *Core) startBroadcastWithAliasOrCollectionLock(ctx context.Context, dbName string, collectionNameOrAlias string) (broadcaster.BroadcastAPI, error) {
+	return c.startBroadcastWithVerifiedCollectionLock(ctx, dbName, collectionNameOrAlias, false)
+}
+
+func (c *Core) startBroadcastWithAliasOrCollectionLockAllowSplit(ctx context.Context, dbName string, collectionNameOrAlias string) (broadcaster.BroadcastAPI, error) {
+	return c.startBroadcastWithVerifiedCollectionLock(ctx, dbName, collectionNameOrAlias, true)
+}
+
+func (c *Core) startBroadcastWithVerifiedCollectionLock(
+	ctx context.Context,
+	dbName string,
+	collectionNameOrAlias string,
+	allowActiveSplit bool,
+) (broadcaster.BroadcastAPI, error) {
 	coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, true)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get collection by name")
 	}
-	return c.startBroadcastWithCollectionLock(ctx, dbName, coll.Name)
+	bc, err := c.startBroadcastWithCollectionLock(ctx, dbName, coll.Name)
+	if err != nil {
+		return nil, err
+	}
+	collAfter, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, allowActiveSplit)
+	if err != nil {
+		bc.Close()
+		return nil, err
+	}
+	if (coll.CollectionID != 0 && collAfter.CollectionID != coll.CollectionID) || collAfter.Name != coll.Name {
+		bc.Close()
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %q resolved target changed during broadcast admission", collectionNameOrAlias)
+	}
+	if !allowActiveSplit {
+		if err := checkCollectionSplitOperation(collAfter, "DDL"); err != nil {
+			bc.Close()
+			return nil, err
+		}
+	}
+	return bc, nil
 }

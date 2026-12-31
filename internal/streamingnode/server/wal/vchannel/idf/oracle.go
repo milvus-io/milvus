@@ -727,6 +727,16 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 			}
 		}
 		r.mu.Unlock()
+	case message.MessageTypePrepareShardSplit:
+		if msg.VChannel() == message.MustAsImmutablePrepareShardSplitMessageV2(msg).Header().GetSourceVchannel() {
+			r.mu.Lock()
+			for id, segment := range r.growingStore.segments {
+				if segment.createTimeTick < msg.TimeTick() {
+					r.growingStore.markFlushed(id)
+				}
+			}
+			r.mu.Unlock()
+		}
 	case message.MessageTypeFlush:
 		r.mu.Lock()
 		r.growingStore.markFlushed(message.MustAsImmutableFlushMessageV2(msg).Header().GetSegmentId())

@@ -9,16 +9,12 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -144,10 +140,6 @@ func requireCommitAckerError(t *testing.T, impl *timeTickAppendInterceptor, expe
 	t.Fatal("commit acker did not retain the inner append error")
 }
 
-type noopTestShardManager struct{ shards.ShardManager }
-
-func (noopTestShardManager) SplitState(string) splitstate.State { return splitstate.State{} }
-
 func newTestTimeTickAppendInterceptor(t *testing.T) *timeTickAppendInterceptor {
 	t.Helper()
 	paramtable.Init()
@@ -164,7 +156,6 @@ func newTestTimeTickAppendInterceptor(t *testing.T) *timeTickAppendInterceptor {
 		LastConfirmedMessageID: lastConfirmed,
 		MVCCManager:            mvcc.NewMVCCManager(lastTimeTick.TimeTick()),
 		TxnManager:             txnManager,
-		ShardManager:           noopTestShardManager{},
 	}
 	impl, ok := NewInterceptorBuilder().Build(param).(*timeTickAppendInterceptor)
 	require.True(t, ok)
@@ -248,153 +239,4 @@ func TestTimeTickUpsertBodyCompletion(t *testing.T) {
 			require.Equal(t, message.TxnStateCommitted, session.State())
 		})
 	}
-}
-
-func TestTimeTickBeginAndCommitTxnSplitStateAdmission(t *testing.T) {
-	paramtable.Init()
-	resource.InitForTest(t)
-
-	const vc = "test_10v0"
-	var currentState splitstate.State
-	shardMgr := mock_shards.NewMockShardManager(t)
-	shardMgr.EXPECT().SplitState(vc).RunAndReturn(func(string) splitstate.State {
-		return currentState
-	})
-
-	lastConfirmed := walimplstest.NewTestMessageID(0)
-	lastTimeTick := NewTimeTickMsg(1, lastConfirmed, 0, true).IntoImmutableMessage(lastConfirmed)
-	txnManager := txn.NewTxnManager(types.PChannelInfo{Name: "test"}, nil)
-	<-txnManager.RecoverDone()
-
-	param := &interceptors.InterceptorBuildParam{
-		ChannelInfo:            types.PChannelInfo{Name: "test"},
-		LastTimeTickMessage:    lastTimeTick,
-		LastConfirmedMessageID: lastConfirmed,
-		MVCCManager:            mvcc.NewMVCCManager(lastTimeTick.TimeTick()),
-		TxnManager:             txnManager,
-		ShardManager:           shardMgr,
-	}
-	impl, ok := NewInterceptorBuilder().Build(param).(*timeTickAppendInterceptor)
-	require.True(t, ok)
-	t.Cleanup(impl.Close)
-
-	const t1, t2 = "test_10v1", "test_10v2"
-	splitMeta := &streamingpb.VChannelSplitState{SplitTaskId: 42, SourceVchannel: vc, TargetVchannels: []string{t1, t2}}
-	tag := &message.SplitTarget{Ordinal: 0, Vchannel: t1}
-
-	newOpenCommit := func(st *message.SplitTarget) (message.MutableMessage, *txn.TxnSession) {
-		t.Helper()
-		var txnContext *message.TxnContext
-		begin := message.NewBeginTxnMessageBuilderV2().
-			WithVChannel(vc).
-			WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: time.Second.Milliseconds()}).
-			WithBody(&message.BeginTxnMessageBody{}).
-			MustBuildMutable()
-		ctx := utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{})
-		_, err := impl.DoAppend(ctx, begin, func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
-			txnContext = msg.TxnContext()
-			return walimplstest.NewTestMessageID(1), nil
-		})
-		require.NoError(t, err)
-		session, err := impl.txnManager.GetSessionOfTxn(txnContext.TxnID)
-		require.NoError(t, err)
-		b := message.NewInsertMessageBuilderV2().WithVChannel(vc).
-			WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10}).WithBody(&message.InsertMessageBody{})
-		if st != nil {
-			b = b.WithSplitTarget(st)
-		}
-		_, err = impl.DoAppend(ctx, b.MustBuildMutable().WithTxnContext(*txnContext), func(context.Context, message.MutableMessage) (message.MessageID, error) {
-			return walimplstest.NewTestMessageID(1), nil
-		})
-		require.NoError(t, err)
-		return message.NewCommitTxnMessageBuilderV2().
-			WithVChannel(vc).
-			WithHeader(&message.CommitTxnMessageHeader{}).
-			WithBody(&message.CommitTxnMessageBody{}).
-			MustBuildMutable().
-			WithTxnContext(*txnContext), session
-	}
-
-	// BeginTxn & CommitTxn succeed in NORMAL and SPLIT_SOURCE_PREPARING.
-	for _, tc := range []struct {
-		state splitstate.State
-		tag   *message.SplitTarget
-	}{
-		{state: splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL}},
-		{state: splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: splitMeta}, tag: tag},
-	} {
-		currentState = tc.state
-		commit, session := newOpenCommit(tc.tag)
-		ctx := utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{})
-		_, err := impl.DoAppend(ctx, commit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-			return walimplstest.NewTestMessageID(10), nil
-		})
-		require.NoError(t, err, tc.state.VChannelState.String())
-		require.Equal(t, message.TxnStateCommitted, session.State())
-	}
-
-	// On SPLIT_TARGET_PREPARING, BeginTxn and CommitTxn are rejected before TimeTick allocation.
-	currentState = splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: splitMeta}
-	pendingCommit, openSession := newOpenCommit(tag)
-	mvccBefore := impl.operator.MVCCManager().GetMVCCOfVChannel(vc).Timetick
-
-	currentState = splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: splitMeta}
-	ctx := utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{})
-	begin := message.NewBeginTxnMessageBuilderV2().
-		WithVChannel(vc).
-		WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: time.Second.Milliseconds()}).
-		WithBody(&message.BeginTxnMessageBody{}).
-		MustBuildMutable()
-	_, err := impl.DoAppend(ctx, begin, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("BeginTxn must not reach append on preparing target")
-		return nil, nil
-	})
-	require.True(t, status.AsStreamingError(err).IsShardFenced())
-	require.Zero(t, begin.Properties().ToRawMap()["_tt"])
-
-	_, err = impl.DoAppend(ctx, pendingCommit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("CommitTxn must not reach append on preparing target")
-		return nil, nil
-	})
-	require.True(t, status.AsStreamingError(err).IsShardFenced())
-	require.Equal(t, message.TxnStateInFlight, openSession.State())
-	require.Equal(t, mvccBefore, impl.operator.MVCCManager().GetMVCCOfVChannel(vc).Timetick)
-
-	// Control VChannel skips split-state fencing.
-	ctrlBegin := message.NewBeginTxnMessageBuilderV2().
-		WithVChannel("test_vcchan").
-		WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: time.Second.Milliseconds()}).
-		WithBody(&message.BeginTxnMessageBody{}).
-		MustBuildMutable()
-	_, err = impl.DoAppend(utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{}), ctrlBegin, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		return walimplstest.NewTestMessageID(99), nil
-	})
-	require.NoError(t, err)
-
-	// Authoritative split admission in timetick gates DML and Update before AllocateForAppend.
-	currentState = splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: splitMeta}
-	untaggedInsert := message.NewInsertMessageBuilderV2().WithVChannel(vc).
-		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10}).WithBody(&message.InsertMessageBody{}).MustBuildMutable()
-	_, err = impl.DoAppend(utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{}), untaggedInsert, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("untagged insert must be rejected before append")
-		return nil, nil
-	})
-	require.True(t, status.AsStreamingError(err).IsRoutingStale())
-	require.Zero(t, untaggedInsert.Properties().ToRawMap()["_tt"])
-
-	updateMsg := message.NewUpdateMessageBuilderV2().WithVChannel(vc).
-		WithHeader(&message.UpdateMessageHeader{CollectionId: 10}).WithBody(&message.UpdateMessageBody{}).MustBuildMutable()
-	_, err = impl.DoAppend(utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{}), updateMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		t.Fatal("update during split preparing must be rejected before append")
-		return nil, nil
-	})
-	require.True(t, status.AsStreamingError(err).IsRoutingStale())
-	require.Zero(t, updateMsg.Properties().ToRawMap()["_tt"])
-
-	taggedUpsert := message.NewUpsertMessageBuilderV2().WithVChannel(vc).WithSplitTarget(tag).
-		WithHeader(&message.UpsertMessageHeader{CollectionId: 10}).WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
-	_, err = impl.DoAppend(utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{}), taggedUpsert, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-		return walimplstest.NewTestMessageID(101), nil
-	})
-	require.NoError(t, err)
 }

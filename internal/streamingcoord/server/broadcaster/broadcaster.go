@@ -79,6 +79,13 @@ type Broadcaster interface {
 	Close()
 }
 
+// NonBlockingBroadcaster is an optional capability implemented by the primary
+// task manager so background maintenance loops (such as automatic shard split)
+// can probe resource-key locks without blocking shutdown or unrelated DDLs.
+type NonBlockingBroadcaster interface {
+	TryWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, bool, error)
+}
+
 type BroadcastAPI interface {
 	// Broadcast broadcasts the message to all channels.
 	Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error)

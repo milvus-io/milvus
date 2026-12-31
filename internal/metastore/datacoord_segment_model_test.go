@@ -17,6 +17,7 @@
 package metastore
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestSegmentTypeClearsLegacyFieldLogicalSizes(t *testing.T) {
@@ -93,4 +95,77 @@ func TestSegmentTypeClearsLegacyFieldLogicalSizes(t *testing.T) {
 	require.Empty(t, roundTripped.GetFieldLogicalSizesManifest())  //nolint:staticcheck
 	require.Empty(t, roundTripped.ProtoReflect().GetUnknown())
 	require.Empty(t, roundTripped.GetStats().ProtoReflect().GetUnknown())
+}
+
+type stubGenericCatalog struct {
+	GenericCatalog
+	getFn func(ctx context.Context, t *ModelType, coordinate []string) (any, Revision, error)
+}
+
+func (s *stubGenericCatalog) Get(ctx context.Context, t *ModelType, coordinate []string) (any, Revision, error) {
+	return s.getFn(ctx, t, coordinate)
+}
+
+func TestShardSplitTaskAndActiveModelHelpers(t *testing.T) {
+	task := &datapb.ShardSplitTaskInfo{
+		TaskId:          99,
+		CollectionId:    42,
+		SourceVchannel:  "p0_42v0",
+		TargetVchannels: []string{"p1_42v1", "p2_42v2"},
+		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
+	}
+	require.Equal(t, []string{"42", "99"}, ShardSplitTaskType.Coordinate(task))
+	taskBytes, err := ShardSplitTaskType.Marshal(task)
+	require.NoError(t, err)
+	decodedTask, err := ShardSplitTaskType.Unmarshal([]string{"42", "99"}, taskBytes)
+	require.NoError(t, err)
+	require.EqualValues(t, 99, decodedTask.(*datapb.ShardSplitTaskInfo).GetTaskId())
+
+	active := &ShardSplitActive{CollectionID: 42, SourceVChannel: "p0_42v0", TaskID: 99}
+	require.Equal(t, []string{"42", "p0_42v0"}, ShardSplitActiveType.Coordinate(active))
+	activeBytes, err := ShardSplitActiveType.Marshal(active)
+	require.NoError(t, err)
+	decodedActive, err := ShardSplitActiveType.Unmarshal([]string{"42", "p0_42v0"}, activeBytes)
+	require.NoError(t, err)
+	require.Equal(t, active, decodedActive.(*ShardSplitActive))
+
+	_, err = ShardSplitActiveType.Unmarshal([]string{"42", "p0_42v0"}, []byte("not-an-int"))
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	_, err = ShardSplitActiveType.Unmarshal([]string{"bad", "p0_42v0"}, []byte("99"))
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	_, err = ShardSplitActiveType.Unmarshal([]string{"42", ""}, []byte("99"))
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	require.Equal(t, ActionAdd, AddShardSplitTask(task).Type)
+	require.Equal(t, save(task), SaveShardSplitTask(task))
+	require.Equal(t, ActionAdd, AddShardSplitActive(42, "p0_42v0", 99).Type)
+	require.Equal(t, save(active), SaveShardSplitActive(42, "p0_42v0", 99))
+	require.Equal(t, drop(&ShardSplitActive{CollectionID: 42, SourceVChannel: "p0_42v0"}), DropShardSplitActive(42, "p0_42v0"))
+	require.Equal(t, dropSubtree(ShardSplitTaskType, "42"), DropCollectionShardSplitTasks(42))
+	require.Equal(t, dropSubtree(ShardSplitActiveType, "42"), DropCollectionShardSplitActives(42))
+
+	cat := &stubGenericCatalog{
+		getFn: func(_ context.Context, mt *ModelType, coord []string) (any, Revision, error) {
+			if coord[0] == "404" {
+				return nil, 0, merr.ErrIoKeyNotFound
+			}
+			if mt == ShardSplitTaskType {
+				return task, 7, nil
+			}
+			return active, 8, nil
+		},
+	}
+	gotTask, rev, err := GetShardSplitTask(t.Context(), cat, 42, 99)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, rev)
+	require.Equal(t, task, gotTask)
+	_, _, err = GetShardSplitTask(t.Context(), cat, 404, 99)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+
+	gotActive, rev, err := GetShardSplitActive(t.Context(), cat, 42, "p0_42v0")
+	require.NoError(t, err)
+	require.EqualValues(t, 8, rev)
+	require.Equal(t, active, gotActive)
+	_, _, err = GetShardSplitActive(t.Context(), cat, 404, "p0_42v0")
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 }

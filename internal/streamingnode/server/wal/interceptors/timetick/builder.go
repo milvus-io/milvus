@@ -22,9 +22,6 @@ type interceptorBuilder struct{}
 
 // Build implements Builder.
 func (b *interceptorBuilder) Build(param *interceptors.InterceptorBuildParam) interceptors.Interceptor {
-	if param == nil || param.ShardManager == nil {
-		panic("timetick interceptor requires non-nil ShardManager")
-	}
 	operator := newTimeTickSyncOperator(param)
 	// initialize operation can be async to avoid block the build operation.
 	resource.Resource().TimeTickInspector().RegisterSyncOperator(operator)

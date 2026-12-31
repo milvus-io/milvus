@@ -22,6 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -50,18 +51,24 @@ func (s State) Equal(other State) bool {
 
 // PrepareControl carries the validated header fields of PrepareShardSplitMessageV2.
 type PrepareControl struct {
-	CollectionID   int64
-	SplitTaskID    int64
-	SourceVChannel string
-	Targets        []string
+	CollectionID         int64
+	SplitTaskID          int64
+	SourceVChannel       string
+	Targets              []string
+	ShardModulus         uint32
+	FirstTargetResidues  []uint32
+	SecondTargetResidues []uint32
 }
 
 func prepareFromHeader(h *message.PrepareShardSplitMessageHeader) PrepareControl {
 	return PrepareControl{
-		CollectionID:   h.GetCollectionId(),
-		SplitTaskID:    h.GetSplitTaskId(),
-		SourceVChannel: h.GetSourceVchannel(),
-		Targets:        h.GetTargetVchannels(),
+		CollectionID:         h.GetCollectionId(),
+		SplitTaskID:          h.GetSplitTaskId(),
+		SourceVChannel:       h.GetSourceVchannel(),
+		Targets:              h.GetTargetVchannels(),
+		ShardModulus:         h.GetShardModulus(),
+		FirstTargetResidues:  h.GetFirstTargetResidues(),
+		SecondTargetResidues: h.GetSecondTargetResidues(),
 	}
 }
 
@@ -84,6 +91,9 @@ func (c PrepareControl) NextPrepare(local string, _ uint64, old State) (State, e
 		(!source && !slices.Contains(c.Targets, local)) {
 		return State{}, status.NewInvalidArgument("invalid PrepareShardSplit for local shard %s", local)
 	}
+	if _, err := routing.CompileSplitTargets(c.ShardModulus, c.FirstTargetResidues, c.SecondTargetResidues); err != nil {
+		return State{}, status.NewInvalidArgument("invalid PrepareShardSplit routing for local shard %s: %s", local, err.Error())
+	}
 	if old.Split != nil && old.Split.SplitTaskId == c.SplitTaskID {
 		return old, nil
 	}
@@ -97,9 +107,12 @@ func (c PrepareControl) NextPrepare(local string, _ uint64, old State) (State, e
 	return State{
 		VChannelState: nextState,
 		Split: &streamingpb.VChannelSplitState{
-			SplitTaskId:     c.SplitTaskID,
-			SourceVchannel:  c.SourceVChannel,
-			TargetVchannels: slices.Clone(c.Targets),
+			SplitTaskId:          c.SplitTaskID,
+			SourceVchannel:       c.SourceVChannel,
+			TargetVchannels:      slices.Clone(c.Targets),
+			ShardModulus:         c.ShardModulus,
+			FirstTargetResidues:  slices.Clone(c.FirstTargetResidues),
+			SecondTargetResidues: slices.Clone(c.SecondTargetResidues),
 		},
 	}, nil
 }

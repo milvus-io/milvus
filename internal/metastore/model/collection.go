@@ -69,7 +69,6 @@ type Collection struct {
 type ShardInfo struct {
 	State                pb.ShardState
 	Residues             []uint32
-	SplitSourceVChannel  string
 	PChannelName         string // the pchannel name of the shard, it is the same with the physical channel name.
 	VChannelName         string // the vchannel name of the shard, it is the same with the virtual channel name.
 	LastTruncateTimeTick uint64 // the last truncate time tick of the shard, if the shard is not truncated, the value is 0.
@@ -99,17 +98,6 @@ func (c *Collection) HasActiveShardSplit() bool {
 		case pb.ShardState_ShardSplitSourcePreparing,
 			pb.ShardState_ShardSplitTargetPreparing,
 			pb.ShardState_ShardFenced:
-			return true
-		}
-	}
-	return false
-}
-
-// HasFencedShardSplit reports whether any shard on the collection is currently
-// fenced during SwitchShardSplit.
-func (c *Collection) HasFencedShardSplit() bool {
-	for _, shard := range c.ShardInfos {
-		if shard.State == pb.ShardState_ShardFenced {
 			return true
 		}
 	}
@@ -173,7 +161,6 @@ func (c *Collection) Clone() *Collection {
 			LastTruncateTimeTick: shardInfo.LastTruncateTimeTick,
 			State:                shardInfo.State,
 			Residues:             slices.Clone(shardInfo.Residues),
-			SplitSourceVChannel:  shardInfo.SplitSourceVChannel,
 		}
 	}
 	return &Collection{
@@ -368,7 +355,6 @@ func (coll *Collection) MarshalShardInfos() []*pb.CollectionShardInfo {
 				LastTruncateTimeTick: shard.LastTruncateTimeTick,
 				State:                shard.State,
 				Residues:             slices.Clone(shard.Residues),
-				SplitSourceVchannel:  shard.SplitSourceVChannel,
 			}
 		} else {
 			shardInfos[idx] = &pb.CollectionShardInfo{
@@ -492,7 +478,6 @@ func UnmarshalShardInfos(vchannels, pchannels []string, infos []*pb.CollectionSh
 			LastTruncateTimeTick: info.GetLastTruncateTimeTick(),
 			State:                info.GetState(),
 			Residues:             slices.Clone(info.GetResidues()),
-			SplitSourceVChannel:  info.GetSplitSourceVchannel(),
 		}
 	}
 

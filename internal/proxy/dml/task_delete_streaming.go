@@ -109,6 +109,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 		waves := splitDeleteItemsIntoWaves(items)
 		needSplitRetry := false
+		var waveRefusalErrs map[string]error
 		for waveIdx, wave := range waves {
 			waveMsgs := make([]message.MutableMessage, len(wave))
 			for j, item := range wave {
@@ -162,6 +163,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				}
 			}
 			rows.retryOffsets(retrySlices...)
+			waveRefusalErrs = outcome.refusalErrs
 			needSplitRetry = true
 			break
 		}
@@ -191,7 +193,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			dt.count += committedRows
 			return nil
 		}
-		info, err := routeRetry.refresh(ctx, dt.GetMetaCache(), dt.collectionID)
+		info, err := routeRetry.refreshRefused(ctx, dt.GetMetaCache(), dt.collectionID, dt.vChannels, dt.writeRoute, waveRefusalErrs)
 		if err != nil {
 			if committedAny && triggersAutomaticClientReplay(err) {
 				mlog.Warn(ctx, "delete split route refresh failed after earlier shards committed",

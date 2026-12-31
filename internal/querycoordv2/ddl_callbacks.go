@@ -56,12 +56,23 @@ func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collect
 	if err != nil {
 		return nil, err
 	}
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()),
+	dbName := coll.DatabaseName
+	collectionName := coll.Schema.GetName()
+	b, err := broadcast.StartBroadcastWithResourceKeys(ctx,
+		message.NewSharedDBNameResourceKey(dbName),
+		message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
 	)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
 	}
-	return broadcaster, nil
+	coll, err = c.meta.GetCollectionInfo(collectionID)
+	if err != nil {
+		b.Close()
+		return nil, err
+	}
+	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
+		b.Close()
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during broadcast admission", collectionID)
+	}
+	return b, nil
 }

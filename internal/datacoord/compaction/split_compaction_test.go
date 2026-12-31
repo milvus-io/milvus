@@ -120,4 +120,36 @@ func TestCompactionTriggerGetCandidatesSkipsSplitSourceAndGroupsBySplitTarget(t 
 	require.NoError(t, err)
 	require.Len(t, clusterViews, 1)
 	require.Equal(t, "p1_100v1", clusterViews[0].GetGroupLabel().Channel)
+
+	// SortCompaction skips untagged mixed segments on active split source "p0_100v0",
+	// while keeping post-Prepare _st-tagged pure segments on "p0_100v0" eligible for SortCompaction.
+	sortEnableKey := paramtable.Get().DataCoordCfg.SortCompactionEnable.Key
+	paramtable.Get().Save(sortEnableKey, "true")
+	defer paramtable.Get().Reset(sortEnableKey)
+
+	unsortedMixed := newSeg(20, "p0_100v0", "", datapb.SegmentLevel_L1)
+	unsortedMixed.IsSorted = false
+	unsortedPure := newSeg(21, "p0_100v0", "p2_100v2", datapb.SegmentLevel_L1)
+	unsortedPure.IsSorted = false
+	mt2.Segments.SetSegment(20, unsortedMixed)
+	mt2.Segments.SetSegment(21, unsortedPure)
+
+	_, _, visibleSortViews, _, err := singlePol.TriggerOneCollection(ctx, 100, false)
+	require.NoError(t, err)
+	var sortSegIDs []int64
+	for _, sv := range visibleSortViews {
+		for _, segView := range sv.GetSegmentsView() {
+			sortSegIDs = append(sortSegIDs, segView.ID)
+		}
+	}
+	require.NotContains(t, sortSegIDs, int64(20))
+	require.Contains(t, sortSegIDs, int64(21))
+	require.Nil(t, singlePol.TriggerSegmentSortCompaction(ctx, 20))
+	require.NotNil(t, singlePol.TriggerSegmentSortCompaction(ctx, 21))
+
+	// Centralized policy.IsSharedCompactionSelectable also blocks active split sources across
+	// ForceMerge, BumpSchemaVersion, StorageVersion, and CompactionTargetReconciler.
+	require.False(t, policy.IsSharedCompactionSelectable(mt2, unsortedMixed))
+	require.False(t, policy.IsSharedCompactionSelectable(mt2, unsortedPure))
+	require.True(t, policy.IsSharedCompactionSelectable(mt2, newSeg(11, "p1_100v1", "", datapb.SegmentLevel_L2)))
 }

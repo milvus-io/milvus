@@ -257,7 +257,37 @@ func (b *broadcastTask) State() streamingpb.BroadcastTaskState {
 func (b *broadcastTask) PendingBroadcastMessages() []message.MutableMessage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		return nil
+	}
 	return b.pendingBroadcastMessages()
+}
+
+// FilterPendingMessages drops messages whose VChannel has already been observed
+// or acknowledged, and reports done=true when the task has reached TOMBSTONE or DONE.
+func (b *broadcastTask) FilterPendingMessages(candidates []message.MutableMessage) ([]message.MutableMessage, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		return nil, true
+	}
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	channels := b.header().VChannels
+	filtered := make([]message.MutableMessage, 0, len(candidates))
+	for _, msg := range candidates {
+		idx := findIdxOfVChannel(msg.VChannel(), channels)
+		if idx >= 0 && (b.task.AckedVchannelBitmap[idx] != 0 ||
+			(idx < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[idx].GetTimeTick() != 0) ||
+			(idx < len(b.task.ObservedCheckpoints) && b.task.ObservedCheckpoints[idx].GetTimeTick() != 0)) {
+			continue
+		}
+		filtered = append(filtered, msg)
+	}
+	return filtered, false
 }
 
 // pendingBroadcastMessages returns pending messages without acquiring b.mu.
@@ -376,6 +406,10 @@ func (b *broadcastTask) MarkIgnore(ctx context.Context) error {
 func (b *broadcastTask) InitializeRecovery(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		return nil
+	}
 
 	if err := b.saveTaskIfDirty(ctx, b.Logger()); err != nil {
 		return err
@@ -687,6 +721,11 @@ func findIdxOfVChannel(vchannel string, vchannels []string) int {
 func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]*types.AppendResult) error {
 	// Broadcast operation is done.
 	b.mu.Lock()
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		b.mu.Unlock()
+		return nil
+	}
 	b.ObserveBroadcastDone()
 
 	if b.header().AckMode != message.BroadcastAckModeNone {
@@ -704,6 +743,11 @@ func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]
 	}
 
 	b.mu.Lock()
+	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+		b.mu.Unlock()
+		return nil
+	}
 
 	// because we need to wait for the streamingnode to ack the message,
 	// however, if the message is already write into wal, the message is determined,

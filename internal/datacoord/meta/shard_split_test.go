@@ -47,7 +47,6 @@ func splitMetaFixture(t *testing.T) (*Meta, *datapb.ShardSplitTaskInfo) {
 		SourceVchannel:  "s",
 		TargetVchannels: []string{"a", "b"},
 		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
-		PrepareTimeTick: 123,
 	}
 	m.MetaStore.PutCollection(&CollectionInfo{
 		ID:            19,
@@ -55,8 +54,8 @@ func splitMetaFixture(t *testing.T) (*Meta, *datapb.ShardSplitTaskInfo) {
 		VChannelNames: []string{"s", "a", "b"},
 		ShardInfos: []*etcdpb.CollectionShardInfo{
 			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, SplitSourceVchannel: "s"},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}, SplitSourceVchannel: "s"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
 		},
 	})
 	require.NoError(t, m.SaveShardSplitTask(ctx, nil, tsk))
@@ -69,10 +68,11 @@ func TestShardSplitMetaLifecycleMultiSourceRecoveryAndErrors(t *testing.T) {
 	require.True(t, m.HasKnownShardSplitRecords(task.CollectionId))
 	require.False(t, m.HasKnownShardSplitRecords(9999))
 
-	// Invalid tasks and CAS identity mismatches are rejected cleanly.
-	require.ErrorIs(t, m.SaveShardSplitTask(ctx, nil, nil), merr.ErrParameterInvalid)
-	require.ErrorIs(t, m.SaveShardSplitTask(ctx, nil, &datapb.ShardSplitTaskInfo{TaskId: 1}), merr.ErrParameterInvalid)
-	require.ErrorIs(t, m.SaveShardSplitTask(ctx, &datapb.ShardSplitTaskInfo{CollectionId: 99, TaskId: 90, SourceVchannel: "s"}, task), merr.ErrParameterInvalid)
+	// Invalid tasks and CAS identity mismatches return internal service errors cleanly.
+	require.ErrorIs(t, m.SaveShardSplitTask(ctx, nil, nil), merr.ErrServiceInternal)
+	require.ErrorIs(t, m.SaveShardSplitTask(ctx, nil, &datapb.ShardSplitTaskInfo{TaskId: 1}), merr.ErrServiceInternal)
+	require.ErrorIs(t, m.SaveShardSplitTask(ctx, &datapb.ShardSplitTaskInfo{CollectionId: 99, TaskId: 90, SourceVchannel: "s"}, task), merr.ErrServiceInternal)
+	require.ErrorIs(t, m.EnsurePreparedShardSplitTask(ctx, nil), merr.ErrServiceInternal)
 
 	// Idempotent duplicate create on same source succeeds; conflicting task on same source rejects.
 	require.NoError(t, m.SaveShardSplitTask(ctx, nil, task))
@@ -87,7 +87,6 @@ func TestShardSplitMetaLifecycleMultiSourceRecoveryAndErrors(t *testing.T) {
 		SourceVchannel:  "s2",
 		TargetVchannels: []string{"c", "d"},
 		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
-		PrepareTimeTick: 200,
 	}
 	require.NoError(t, m.SaveShardSplitTask(ctx, nil, task2))
 	require.Len(t, m.ActiveShardSplitsOfCollection(task.CollectionId), 2)
@@ -165,34 +164,17 @@ func TestShardSplitMetaLifecycleMultiSourceRecoveryAndErrors(t *testing.T) {
 	require.Nil(t, gotNil)
 	require.NoError(t, unimplMeta.CleanupDroppedShardSplit(ctx, 19))
 	require.ErrorIs(t, unimplMeta.SaveShardSplitTask(ctx, nil, task), merr.ErrServiceUnimplemented)
+	require.ErrorIs(t, unimplMeta.EnsurePreparedShardSplitTask(ctx, task), merr.ErrServiceUnimplemented)
 }
 
-func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
+func TestCheckShardSplitOperationAndCleanup(t *testing.T) {
 	ctx := t.Context()
 	m, task := splitMetaFixture(t)
 	listed := m.ActiveShardSplits()
 	require.Len(t, listed, 1)
 	listed[0].TargetVchannels[0] = "different"
-	got, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
-	require.NoError(t, err)
-	require.Equal(t, "a", got)
-	// When task != nil, any target outside task.TargetVchannels (even if present in VChannelNames)
-	// must fail closed with ErrDataIntegrity rather than spinning on ErrServiceNotReady.
-	m.MetaStore.PutCollection(&CollectionInfo{
-		ID:            task.CollectionId,
-		State:         etcdpb.CollectionState_CollectionCreated,
-		VChannelNames: []string{"s", "s2", "a", "b"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
-			{State: etcdpb.ShardState_ShardNormal},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitSourceVchannel: "s"},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitSourceVchannel: "s"},
-		},
-	})
-	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "s")
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "s2")
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Equal(t, "a", m.ActiveShardSplitBySource(task.CollectionId, "s").GetTargetVchannels()[0])
+
 	for _, op := range []string{"CreatePartition", "CreateIndex", "DropIndex", "AlterIndex"} {
 		require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, op), op)
 	}
@@ -203,11 +185,10 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 	for _, step := range []struct {
 		state      datapb.ShardSplitTaskState
 		allowIndex bool
-		segmentErr error
 	}{
-		{datapb.ShardSplitTaskState_ShardSplitSwitching, false, nil},
-		{datapb.ShardSplitTaskState_ShardSplitDraining, true, nil},
-		{datapb.ShardSplitTaskState_ShardSplitRetiringSource, true, merr.ErrDataIntegrity},
+		{datapb.ShardSplitTaskState_ShardSplitSwitching, false},
+		{datapb.ShardSplitTaskState_ShardSplitDraining, true},
+		{datapb.ShardSplitTaskState_ShardSplitRetiringSource, true},
 	} {
 		next := proto.CloneOf(task)
 		next.State = step.state
@@ -219,61 +200,17 @@ func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {
 		} else {
 			require.ErrorIs(t, err, merr.ErrServiceNotReady, "CreateIndex in %s", step.state)
 		}
-		_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "b")
-		require.ErrorIs(t, err, step.segmentErr)
 	}
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropCollection"))
-	// Dropping collection state in MetaStore immediately rejects incoming split segments and non-Drop DDLs.
 	m.MetaStore.PutCollection(&CollectionInfo{ID: task.CollectionId, State: etcdpb.CollectionState_CollectionDropping})
-	_, err = m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
-	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	require.ErrorIs(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "CreateIndex"), merr.ErrServiceNotReady)
-}
 
-func TestShardSplitIncomingTargetAfterDropAndStateFallback(t *testing.T) {
-	ctx := t.Context()
-	m, task := splitMetaFixture(t)
 	require.NoError(t, m.CleanupDroppedShardSplit(ctx, task.CollectionId))
 	require.Empty(t, m.ActiveShardSplits())
 	require.False(t, m.HasKnownShardSplitRecords(task.CollectionId))
 	// Second CleanupDroppedShardSplit on unknown collection is a zero-I/O no-op.
 	require.NoError(t, m.CleanupDroppedShardSplit(ctx, task.CollectionId))
 	require.NoError(t, m.CheckShardSplitOperation(ctx, task.CollectionId, "DropPartition"))
-
-	m.MetaStore.RemoveCollection(task.CollectionId)
-	_, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", "a")
-	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
-	for _, tc := range []struct {
-		state   etcdpb.ShardState
-		target  string
-		wantErr error
-	}{
-		{etcdpb.ShardState_ShardNormal, "", nil},
-		{etcdpb.ShardState_ShardNormal, "a", merr.ErrServiceNotReady},
-		{etcdpb.ShardState_ShardSplitSourcePreparing, "", nil},
-		{etcdpb.ShardState_ShardSplitSourcePreparing, "a", merr.ErrServiceNotReady},
-		{etcdpb.ShardState_ShardSplitSourcePreparing, "s", merr.ErrDataIntegrity},
-		{etcdpb.ShardState_ShardSplitSourcePreparing, "s2", merr.ErrDataIntegrity},
-		{etcdpb.ShardState_ShardSplitSourcePreparing, "other-target", merr.ErrDataIntegrity},
-		{etcdpb.ShardState_ShardSplitSourcePreparing, "old-target", merr.ErrDataIntegrity},
-		{etcdpb.ShardState_ShardFenced, "a", merr.ErrDataIntegrity},
-		{etcdpb.ShardState_ShardRetired, "a", merr.ErrDataIntegrity},
-	} {
-		m.MetaStore.PutCollection(&CollectionInfo{
-			ID:            task.CollectionId,
-			State:         etcdpb.CollectionState_CollectionCreated,
-			VChannelNames: []string{"s", "s2", "a", "other-target"},
-			ShardInfos: []*etcdpb.CollectionShardInfo{
-				{State: tc.state},
-				{State: etcdpb.ShardState_ShardNormal},
-				{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitSourceVchannel: "s"},
-				{State: etcdpb.ShardState_ShardSplitTargetPreparing, SplitSourceVchannel: "s2"},
-			},
-		})
-		target, err := m.IncomingShardSplitTarget(ctx, task.CollectionId, "s", tc.target)
-		require.ErrorIs(t, err, tc.wantErr, "%s target=%q", tc.state, tc.target)
-		require.Empty(t, target)
-	}
 }
 
 type ambiguousGenericCatalog struct {
@@ -314,7 +251,7 @@ func (c *ambiguousGenericCatalog) Get(ctx context.Context, t *metastore.ModelTyp
 	return c.GenericCatalog.Get(ctx, t, coordinate)
 }
 
-func TestAmbiguousSplitSaveReadbackAndZeroIOCleanup(t *testing.T) {
+func TestAmbiguousSplitSaveEnsurePreparedAndZeroIOCleanup(t *testing.T) {
 	ctx := t.Context()
 	m, task := splitMetaFixture(t)
 	wrapped := &ambiguousGenericCatalog{GenericCatalog: m.Catalog}
@@ -350,31 +287,30 @@ func TestAmbiguousSplitSaveReadbackAndZeroIOCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, swept)
 
-	// 4. HydrateShardSplitTask reconciles in-memory state when initial creation committed
-	// in etcd under ambiguous timeout + failed readback, and rejects pointer mismatches.
+	// 4. EnsurePreparedShardSplitTask reconciles in-memory state under a single collection lock
+	// when initial creation committed in etcd under ambiguous timeout + failed readback, and rejects pointer mismatches.
 	freshTask := &datapb.ShardSplitTaskInfo{
 		CollectionId:    77,
 		TaskId:          7701,
 		SourceVchannel:  "s77",
 		TargetVchannels: []string{"t77a", "t77b"},
 		State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
-		PrepareTimeTick: 420,
 	}
 	wrapped.failUpdateOnce = true
 	wrapped.failReadbackOnce = true
-	require.ErrorIs(t, m.SaveShardSplitTask(ctx, nil, freshTask), context.DeadlineExceeded)
+	require.ErrorIs(t, m.EnsurePreparedShardSplitTask(ctx, freshTask), context.DeadlineExceeded)
 	require.Nil(t, m.ActiveShardSplitBySource(77, "s77"))
 	require.False(t, m.HasKnownShardSplitRecords(77))
 
-	require.NoError(t, m.HydrateShardSplitTask(ctx, 77, 7701))
-	require.EqualValues(t, 420, m.ActiveShardSplitBySource(77, "s77").GetPrepareTimeTick())
+	require.NoError(t, m.EnsurePreparedShardSplitTask(ctx, freshTask))
+	require.NoError(t, m.EnsurePreparedShardSplitTask(ctx, freshTask)) // in-memory idempotent replay
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, m.ActiveShardSplitBySource(77, "s77").GetState())
 	require.True(t, m.HasKnownShardSplitRecords(77))
 
-	// Conflicting in-memory active task for the same source fails closed.
-	m.splitMu.Lock()
-	m.activeShardSplits[77]["s77"] = &datapb.ShardSplitTaskInfo{CollectionId: 77, TaskId: 9999, SourceVchannel: "s77"}
-	m.splitMu.Unlock()
-	require.ErrorIs(t, m.HydrateShardSplitTask(ctx, 77, 7701), merr.ErrDataIntegrity)
+	// Conflicting task ID on the same active source fails closed.
+	conflictTask := proto.CloneOf(freshTask)
+	conflictTask.TaskId = 9999
+	require.ErrorIs(t, m.EnsurePreparedShardSplitTask(ctx, conflictTask), merr.ErrDataIntegrity)
 
 	// Missing or mismatched active pointer fails closed with ErrDataIntegrity.
 	m.splitMu.Lock()
@@ -382,44 +318,32 @@ func TestAmbiguousSplitSaveReadbackAndZeroIOCleanup(t *testing.T) {
 	m.splitMu.Unlock()
 	rawCat := wrapped.GenericCatalog.(*catalogkv.Catalog)
 	require.NoError(t, rawCat.MetaKv.Save(ctx, "datacoord-meta/shard-split-active/77/s77", "8888"))
-	require.ErrorIs(t, m.HydrateShardSplitTask(ctx, 77, 7701), merr.ErrDataIntegrity)
+	require.ErrorIs(t, m.EnsurePreparedShardSplitTask(ctx, freshTask), merr.ErrDataIntegrity)
 	require.NoError(t, rawCat.MetaKv.Remove(ctx, "datacoord-meta/shard-split-active/77/s77"))
-	require.ErrorIs(t, m.HydrateShardSplitTask(ctx, 77, 7701), merr.ErrDataIntegrity)
+	require.ErrorIs(t, m.EnsurePreparedShardSplitTask(ctx, freshTask), merr.ErrDataIntegrity)
 
-	// Hydrating a completed (Done) historical task marks knownSplitCollections without reactivating it.
+	// Replaying EnsurePreparedShardSplitTask for a completed (Done) historical task marks knownSplitCollections without reactivating it.
 	doneTask := proto.CloneOf(freshTask)
 	doneTask.State = datapb.ShardSplitTaskState_ShardSplitDone
 	require.NoError(t, wrapped.GenericCatalog.UpdateAtomic(ctx, metastore.SaveShardSplitTask(doneTask)))
 	m.splitMu.Lock()
 	delete(m.knownSplitCollections, 77)
 	m.splitMu.Unlock()
-	require.NoError(t, m.HydrateShardSplitTask(ctx, 77, 7701))
+	require.NoError(t, m.EnsurePreparedShardSplitTask(ctx, freshTask))
 	require.False(t, m.HasActiveShardSplit(77))
 	require.True(t, m.HasKnownShardSplitRecords(77))
-	require.ErrorIs(t, (&Meta{}).HydrateShardSplitTask(ctx, 77, 7701), merr.ErrServiceUnimplemented)
 }
 
-func TestHasActiveOrHistoricalShardSplitAndSegmentGrouping(t *testing.T) {
+func TestIsShardSplitSourcePostCompactingFenceAndSegmentGrouping(t *testing.T) {
 	ctx := t.Context()
 	m := NewEmptyTestMeta()
 	m.Ctx = ctx
-	require.False(t, m.HasActiveOrHistoricalShardSplit(10))
+	require.False(t, ((*Meta)(nil)).HasActiveShardSplit(10))
+	require.False(t, ((*Meta)(nil)).HasKnownShardSplitRecords(10))
+	require.False(t, ((*Meta)(nil)).IsShardSplitSource(10, "s0"))
 
-	// Normal unsplit collection with populated ShardInfos (ShardModulus == 0) must return false
-	// so segment allocations, L0 flushes, and compactions stay unlocked/concurrent.
-	m.MetaStore.PutCollection(&CollectionInfo{
-		ID:            10,
-		VChannelNames: []string{"s0", "s1"},
-		ShardModulus:  0,
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardNormal},
-			{State: etcdpb.ShardState_ShardNormal},
-		},
-	})
-	require.False(t, m.HasActiveOrHistoricalShardSplit(10))
-	require.False(t, m.IsShardSplitSource(10, "s0"))
-
-	// Published ShardSplitSourcePreparing / ShardFenced in MetaStore marks IsShardSplitSource even before task save.
+	// RootCoord collection metadata in ShardSplitSourcePreparing alone does NOT disable compaction
+	// before DataCoord enters ShardSplitCompacting.
 	m.MetaStore.PutCollection(&CollectionInfo{
 		ID:            10,
 		VChannelNames: []string{"s0", "s1"},
@@ -429,20 +353,17 @@ func TestHasActiveOrHistoricalShardSplitAndSegmentGrouping(t *testing.T) {
 			{State: etcdpb.ShardState_ShardNormal},
 		},
 	})
-	require.True(t, m.IsShardSplitSource(10, "s0"))
-	require.False(t, m.IsShardSplitSource(10, "s1"))
-	require.True(t, m.HasActiveOrHistoricalShardSplit(10))
+	require.False(t, m.IsShardSplitSource(10, "s0"))
+	require.False(t, m.HasActiveShardSplit(10))
 
-	m.MetaStore.PutCollection(&CollectionInfo{ID: 10, VChannelNames: []string{"s0", "s1"}})
-
-	// CompleteCompactionMutation skips LockShardSplit for unsplit collections: calling it while
-	// holding LockShardSplit(10) must not deadlock.
-	m.Segments.SetSegment(1, NewSegmentInfo(&datapb.SegmentInfo{ID: 1, CollectionID: 10, PartitionID: 2, InsertChannel: "s", State: commonpb.SegmentState_Flushed}))
-	m.Segments.SetSegment(2, NewSegmentInfo(&datapb.SegmentInfo{ID: 2, CollectionID: 10, PartitionID: 2, InsertChannel: "s", SplitTargetVchannel: "a", State: commonpb.SegmentState_Flushed}))
+	// CompleteCompactionMutation skips LockShardSplit when HasActiveShardSplit is false:
+	// calling it while holding LockShardSplit(10) must not deadlock, even on ShardModulus > 0 collections.
+	m.Segments.SetSegment(1, NewSegmentInfo(&datapb.SegmentInfo{ID: 1, CollectionID: 10, PartitionID: 2, InsertChannel: "s0", State: commonpb.SegmentState_Flushed}))
+	m.Segments.SetSegment(2, NewSegmentInfo(&datapb.SegmentInfo{ID: 2, CollectionID: 10, PartitionID: 2, InsertChannel: "s0", SplitTargetVchannel: "a", State: commonpb.SegmentState_Flushed}))
 	unlock := m.LockShardSplit(10)
 	_, err := m.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
 		CollectionID:  10,
-		Channel:       "s",
+		Channel:       "s0",
 		Type:          datapb.CompactionType_MixCompaction,
 		InputSegments: []int64{1, 2},
 		Schema:        &schemapb.CollectionSchema{Name: "c"},
@@ -450,24 +371,46 @@ func TestHasActiveOrHistoricalShardSplitAndSegmentGrouping(t *testing.T) {
 	unlock()
 	require.ErrorIs(t, err, merr.ErrIllegalCompactionPlan)
 
+	// Entering ShardSplitCompacting marks IsShardSplitSource(10, "s0") == true and fences
+	// non-HashSplit / untagged compactions at ValidateSegmentStateBeforeCompleteCompactionMutation,
+	// while still allowing L0 delete compaction and _st-tagged pure SortCompaction.
 	m.splitMu.Lock()
 	m.activeShardSplits = map[int64]map[string]*datapb.ShardSplitTaskInfo{
 		10: {"s0": {CollectionId: 10, TaskId: 1, SourceVchannel: "s0", State: datapb.ShardSplitTaskState_ShardSplitCompacting}},
 	}
 	m.splitMu.Unlock()
-	require.True(t, m.HasActiveOrHistoricalShardSplit(10))
+	require.True(t, m.HasActiveShardSplit(10))
 	require.True(t, m.IsShardSplitSource(10, "s0"))
 	require.False(t, m.IsShardSplitSource(10, "s1"))
 
+	require.ErrorIs(t, m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+		CollectionID:  10,
+		Channel:       "s0",
+		Type:          datapb.CompactionType_MixCompaction,
+		InputSegments: []int64{1},
+	}), merr.ErrCompactionBlocked)
+	require.ErrorIs(t, m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+		CollectionID:  10,
+		Channel:       "s0",
+		Type:          datapb.CompactionType_SortCompaction,
+		InputSegments: []int64{1}, // untagged mixed segment
+	}), merr.ErrCompactionBlocked)
+	require.NoError(t, m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+		CollectionID:  10,
+		Channel:       "s0",
+		Type:          datapb.CompactionType_SortCompaction,
+		InputSegments: []int64{2}, // _st-tagged target-pure segment
+	}))
+	require.NoError(t, m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+		CollectionID:  10,
+		Channel:       "s0",
+		Type:          datapb.CompactionType_Level0DeleteCompaction,
+		InputSegments: []int64{1},
+	}))
+
 	// GetSegmentsChanPart keeps untagged and per-target segments in separate groups.
-	m.Segments.SetSegment(3, NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 10, PartitionID: 2, InsertChannel: "s", SplitTargetVchannel: "b", State: commonpb.SegmentState_Flushed}))
-	m.Segments.SetSegment(4, NewSegmentInfo(&datapb.SegmentInfo{ID: 4, CollectionID: 10, PartitionID: 2, InsertChannel: "s", SplitTargetVchannel: "a", State: commonpb.SegmentState_Flushed}))
+	m.Segments.SetSegment(3, NewSegmentInfo(&datapb.SegmentInfo{ID: 3, CollectionID: 10, PartitionID: 2, InsertChannel: "s0", SplitTargetVchannel: "b", State: commonpb.SegmentState_Flushed}))
+	m.Segments.SetSegment(4, NewSegmentInfo(&datapb.SegmentInfo{ID: 4, CollectionID: 10, PartitionID: 2, InsertChannel: "s0", SplitTargetVchannel: "a", State: commonpb.SegmentState_Flushed}))
 	groups := GetSegmentsChanPart(m, 10)
 	require.Len(t, groups, 3)
-
-	// CreateL0Operator records SplitTargetVchannel on the new L0 segment.
-	pack := &UpdateSegmentPack{Meta: m, Segments: make(map[int64]*SegmentInfo)}
-	require.True(t, CreateL0Operator(10, 2, 100, "s", "a")(pack))
-	require.Equal(t, "a", pack.Segments[100].GetSplitTargetVchannel())
-	require.Equal(t, datapb.SegmentLevel_L0, pack.Segments[100].GetLevel())
 }

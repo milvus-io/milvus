@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -104,7 +105,15 @@ func TestSplitWriteRetriesOnlyRejectedPhysicalTransactions(t *testing.T) {
 
 type splitRefusalWAL struct {
 	streaming.WALAccesser
-	append func([]message.MutableMessage) types.AppendResponses
+	schemaClient streaming.SchemaClient
+	append       func([]message.MutableMessage) types.AppendResponses
+}
+
+func (w *splitRefusalWAL) SchemaClient() streaming.SchemaClient {
+	if w.schemaClient != nil {
+		return w.schemaClient
+	}
+	return &testNoopSplitSchemaClient{}
 }
 
 func (w *splitRefusalWAL) AppendMessages(_ context.Context, msgs ...message.MutableMessage) types.AppendResponses {
@@ -1934,4 +1943,252 @@ func TestColdCacheGetCollectionIDCanceledDuringSplitRefusalRetry(t *testing.T) {
 			require.Less(t, time.Since(start), 400*time.Millisecond, "cold-cache GetCollectionID must abort promptly on ctx cancellation instead of blocking through SplitRefusalRetry")
 		})
 	}
+}
+
+type snSplitSchemaClient struct {
+	streaming.SchemaClient
+	stateFn func(context.Context, string) (streaming.CurrentWriteState, error)
+}
+
+func (c *snSplitSchemaClient) GetCurrentWriteState(ctx context.Context, vchannel string) (streaming.CurrentWriteState, error) {
+	return c.stateFn(ctx, vchannel)
+}
+
+func TestRoutingStalePatchesWriteRouteFromSingleShardSNInOneHopWithoutRootCoord(t *testing.T) {
+	mq := &paramtable.Get().MQCfg.Type
+	previous := mq.SwapTempValue("pulsar")
+	t.Cleanup(func() { mq.SwapTempValue(previous) })
+
+	ids := make([]int64, 16)
+	for i := range ids {
+		ids[i] = int64(500 + i)
+	}
+
+	for _, operation := range []string{"insert", "upsert", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+			root := mocks.NewMockMixCoordClient(t)
+			cache, err := metacache.NewMetaCache(root)
+			require.NoError(t, err)
+			defer cache.Close()
+
+			dbName := ut.upsertMsg.InsertMsg.GetDbName()
+			if dbName == "" {
+				dbName = "default"
+			}
+			// Seed initial unsplit 2-shard collection ["s", "u"] via one DescribeCollection;
+			// subsequent ROUTING_STALE retry MUST NOT issue any further DescribeCollection RPC!
+			root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Status:               merr.Success(),
+				DbName:               dbName,
+				CollectionID:         ut.collectionID,
+				Schema:               ut.schema.CollectionSchema,
+				ShardsNum:            2,
+				VirtualChannelNames:  []string{"s", "u"},
+				PhysicalChannelNames: []string{"p0", "p1"},
+				UpdateTimestamp:      10,
+			}, nil).Once()
+			root.EXPECT().ShowPartitions(mock.Anything, mock.Anything).Return(&milvuspb.ShowPartitionsResponse{
+				Status:               merr.Success(),
+				PartitionNames:       []string{"_default"},
+				PartitionIDs:         []int64{12},
+				CreatedTimestamps:    []uint64{1},
+				CreatedUtcTimestamps: []uint64{1},
+			}, nil).Maybe()
+
+			pSchemaVer := mockey.Mock((*snSplitSchemaClient).GetSchemaVersion).Return(ut.schema, nil).Build()
+			defer pSchemaVer.UnPatch()
+
+			var snCalls int
+			snClient := &snSplitSchemaClient{
+				stateFn: func(_ context.Context, vchannel string) (streaming.CurrentWriteState, error) {
+					snCalls++
+					require.Equal(t, "s", vchannel)
+					return streaming.CurrentWriteState{
+						Schema:        ut.schema,
+						VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+						Split: &streamingpb.VChannelSplitState{
+							SplitTaskId:          88,
+							SourceVchannel:       "s",
+							TargetVchannels:      []string{"a", "b"},
+							ShardModulus:         4,
+							FirstTargetResidues:  []uint32{0},
+							SecondTargetResidues: []uint32{2},
+						},
+					}, nil
+				},
+			}
+
+			alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(2000), nil).Build()
+			defer alloc.UnPatch()
+
+			var attempt int
+			var committed []int64
+			wal := &splitRefusalWAL{
+				schemaClient: snClient,
+				append: func(msgs []message.MutableMessage) types.AppendResponses {
+					resp := types.NewAppendResponseN(len(msgs))
+					for i, msg := range msgs {
+						st := message.SplitTargetOf(msg)
+						if attempt == 0 && msg.VChannel() == "s" {
+							require.Nil(t, st, "attempt 0 sends untagged DML before learning Preparing state")
+							resp.Responses[i].Error = status.NewRoutingStale("s entered SPLIT_SOURCE_PREPARING")
+							continue
+						}
+						if msg.VChannel() == "s" {
+							require.NotNil(t, st, "attempt 1 must tag _st from SN write state")
+							require.Contains(t, []string{"a", "b"}, st.GetVchannel())
+						} else {
+							require.Equal(t, "u", msg.VChannel())
+							require.Nil(t, st)
+						}
+						switch msg.MessageType() {
+						case message.MessageTypeInsert:
+							committed = append(committed, message.MustAsMutableInsertMessageV2(msg).MustBody().GetRows().GetPrimaryKeys().GetIntId().GetData()...)
+						case message.MessageTypeUpsert:
+							committed = append(committed, message.MustAsMutableUpsertMessageV2(msg).MustBody().GetRows().GetPrimaryKeys().GetIntId().GetData()...)
+						case message.MessageTypeDelete:
+							committed = append(committed, message.MustAsMutableDeleteMessageV1(msg).MustBody().GetPrimaryKeys().GetIntId().GetData()...)
+						}
+						resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 300}
+					}
+					attempt++
+					return resp
+				},
+			}
+			pWAL := mockey.Mock(streaming.WAL).Return(wal).Build()
+			defer pWAL.UnPatch()
+
+			initial, err := cache.GetCollectionInfo(t.Context(), dbName, ut.schema.GetName(), ut.collectionID)
+			require.NoError(t, err)
+			require.Nil(t, initial.WriteRoute)
+
+			switch operation {
+			case "insert":
+				it := &InsertTask{
+					baseTask:      baseTask{MetaCache: cache},
+					ctx:           t.Context(),
+					collectionID:  ut.collectionID,
+					routeUpdateTS: initial.UpdateTimestamp,
+					vChannels:     initial.VChannels,
+					writeRoute:    initial.WriteRoute,
+					schema:        ut.schema.CollectionSchema,
+					insertMsg:     ut.upsertMsg.InsertMsg,
+					result:        ut.result,
+				}
+				require.NoError(t, it.Execute(t.Context()))
+			case "upsert":
+				ut.MetaCache = cache
+				ut.routeUpdateTS = initial.UpdateTimestamp
+				ut.vChannels = initial.VChannels
+				ut.writeRoute = initial.WriteRoute
+				ut.req.PartialUpdate = false
+				ut.partialState = nil
+				ut.partialUpdateCASGroups = nil
+				require.NoError(t, ut.Execute(t.Context()))
+			case "delete":
+				dt := &DeleteTask{
+					baseTask:      baseTask{MetaCache: cache},
+					ctx:           t.Context(),
+					ts:            123,
+					collectionID:  ut.collectionID,
+					routeUpdateTS: initial.UpdateTimestamp,
+					req:           &milvuspb.DeleteRequest{DbName: dbName, CollectionName: ut.schema.GetName(), Expr: "pk >= 500"},
+					vChannels:     initial.VChannels,
+					writeRoute:    initial.WriteRoute,
+					primaryKeys:   partialUpdateCASIDs(ids),
+					idAllocator:   &mockIDAllocatorInterface{},
+				}
+				require.NoError(t, dt.Execute(t.Context()))
+			}
+			require.Equal(t, 1, snCalls)
+			require.ElementsMatch(t, ids, committed)
+
+			// Verify MetaCache was patched in place while preserving DQL ReadVChannels = ["s", "u"].
+			cachedAfter, err := cache.GetCollectionInfo(t.Context(), dbName, ut.schema.GetName(), ut.collectionID)
+			require.NoError(t, err)
+			require.NotNil(t, cachedAfter.WriteRoute)
+			require.Equal(t, []string{"s", "u"}, cachedAfter.ReadVChannels)
+		})
+	}
+}
+
+func TestSplitRouteRetrySNFallbackBranches(t *testing.T) {
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	t.Cleanup(func() {
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+	})
+
+	split := &streamingpb.VChannelSplitState{
+		SplitTaskId:          1,
+		SourceVchannel:       "s",
+		TargetVchannels:      []string{"a", "b"},
+		ShardModulus:         2,
+		FirstTargetResidues:  []uint32{0},
+		SecondTargetResidues: []uint32{1},
+	}
+	baseInfo := &collectionInfo{CollID: 19, VChannels: []string{"s"}, UpdateTimestamp: 10}
+	patchedInfo, _, err := baseInfo.WithPreparingShardSplit(split)
+	require.NoError(t, err)
+	switchedInfo := &collectionInfo{CollID: 19, VChannels: []string{"a", "b"}, UpdateTimestamp: 20}
+
+	var snState streaming.CurrentWriteState
+	var snErr error
+	wal := &splitRefusalWAL{
+		schemaClient: &snSplitSchemaClient{
+			stateFn: func(context.Context, string) (streaming.CurrentWriteState, error) {
+				return snState, snErr
+			},
+		},
+	}
+	pWAL := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer pWAL.UnPatch()
+
+	staleErrs := map[string]error{"s": status.NewRoutingStale("stale")}
+
+	// 1. SN returns non-preparing state -> refreshRefused falls back to coord refresh.
+	snState = streaming.CurrentWriteState{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL}
+	cache1 := NewMockCache(t)
+	cache1.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(19)).Return(switchedInfo, nil).Once()
+	r1 := newSplitRouteRetry(10)
+	got, err := r1.refreshRefused(t.Context(), cache1, 19, []string{"s"}, nil, staleErrs)
+	require.NoError(t, err)
+	require.Same(t, switchedInfo, got)
+
+	// 2. currentRoute already has the preparing split (!changed) -> falls back to coord refresh.
+	snState = streaming.CurrentWriteState{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		Split:         split,
+	}
+	cache2 := NewMockCache(t)
+	cache2.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(19)).Return(switchedInfo, nil).Once()
+	r2 := newSplitRouteRetry(10)
+	got, err = r2.refreshRefused(t.Context(), cache2, 19, []string{"s"}, patchedInfo.WriteRoute, staleErrs)
+	require.NoError(t, err)
+	require.Same(t, switchedInfo, got)
+
+	// 3. PatchPreparingShardSplit fails on incompatible split -> falls back to coord refresh.
+	snState = streaming.CurrentWriteState{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		Split: &streamingpb.VChannelSplitState{
+			SourceVchannel:  "unknown_src",
+			TargetVchannels: []string{"a", "b"},
+			ShardModulus:    2,
+		},
+	}
+	cache3 := NewMockCache(t)
+	cache3.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(19)).Return(switchedInfo, nil).Once()
+	r3 := newSplitRouteRetry(10)
+	got, err = r3.refreshRefused(t.Context(), cache3, 19, []string{"s"}, nil, staleErrs)
+	require.NoError(t, err)
+	require.Same(t, switchedInfo, got)
+
+	// 4. refreshUnsupportedSplitRefusal falls back to RemoveCollectionsByID when SN is non-preparing or patch fails.
+	cache4 := NewMockCache(t)
+	cache4.EXPECT().RemoveCollectionsByID(mock.Anything, int64(19)).Return(nil).Times(2)
+	refreshUnsupportedSplitRefusal(t.Context(), cache4, 19, baseInfo, []string{"s"}, false)
+	snState = streaming.CurrentWriteState{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL}
+	refreshUnsupportedSplitRefusal(t.Context(), cache4, 19, baseInfo, []string{"s"}, false)
 }

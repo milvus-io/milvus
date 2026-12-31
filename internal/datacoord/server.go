@@ -205,12 +205,7 @@ type Server struct {
 	// manage ways that data coord access other coord
 	broker broker.Broker
 
-	ddl               *ddl.Callbacks
-	splitWakeCh       chan struct{}
-	splitWakeOnce     sync.Once
-	splitDropHookOnce sync.Once
-	splitDropMu       sync.Mutex
-	droppedSplitColls map[int64]struct{}
+	ddl *ddl.Callbacks
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 

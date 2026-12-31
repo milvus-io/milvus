@@ -126,15 +126,6 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 	return proto.Clone(info.meta).(*streamingpb.VChannelMeta)
 }
 
-// RetainsSplitTargetSegments reports whether split-target segment assignments
-// on this source shard must stay in P_source's catalog until the source shard
-// is tombstoned.
-func (info *VChannelView) RetainsSplitTargetSegments() bool {
-	info.mu.Lock()
-	defer info.mu.Unlock()
-	return info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
-}
-
 // WritePathRecoveryState captures write-path state with a shared, read-only
 // Schema. Callers may retain it across history updates and cleanup, but must
 // not modify the schema or its nested values.
@@ -825,7 +816,7 @@ func (info *VChannelView) observeSplit(ctx context.Context, msg message.Immutabl
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	// Target creation installs the preparation record at this same tick.
-	genesis := info.meta.Split == nil && msg.MessageType() == message.MessageTypePrepareShardSplit && msg.VChannel() != control.SourceVChannel && info.meta.CheckpointTimeTick == msg.TimeTick()
+	genesis := info.meta.Split == nil && msg.VChannel() != control.SourceVChannel && info.meta.CheckpointTimeTick == msg.TimeTick()
 	if !genesis && !info.shouldObserveLocked(msg.TimeTick()) {
 		return false
 	}

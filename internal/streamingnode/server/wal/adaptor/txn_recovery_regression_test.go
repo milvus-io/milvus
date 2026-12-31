@@ -63,8 +63,7 @@ func TestRecoveredTxnSurvivesFreshScannerAndSecondRecovery(t *testing.T) {
 	impl := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 		ChannelInfo: l.Channel(), LastTimeTickMessage: barrier,
 		LastConfirmedMessageID: determineLastConfirmedMessageID(barrier.MessageID(), snapshot.TxnBuffer),
-		TxnManager:             manager, MVCCManager: mvcc.NewMVCCManager(barrier.TimeTick()),
-		ShardManager: &preparationTestShardManager{}, InitialRecoverSnapshot: snapshot,
+		TxnManager:             manager, MVCCManager: mvcc.NewMVCCManager(barrier.TimeTick()), InitialRecoverSnapshot: snapshot,
 	})
 	defer func() {
 		if impl != nil {
@@ -146,7 +145,6 @@ func TestRecoveredTxnSurvivesFreshScannerAndSecondRecovery(t *testing.T) {
 	reopened := timetick.NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
 		ChannelInfo: l.Channel(), LastTimeTickMessage: end, LastConfirmedMessageID: end.MessageID(),
 		TxnManager: txn.NewTxnManager(l.Channel(), nil), MVCCManager: mvcc.NewMVCCManager(end.TimeTick()),
-		ShardManager:           &preparationTestShardManager{},
 		InitialRecoverSnapshot: &recovery.RecoverySnapshot{TxnTombstones: results},
 	})
 	defer reopened.Close()

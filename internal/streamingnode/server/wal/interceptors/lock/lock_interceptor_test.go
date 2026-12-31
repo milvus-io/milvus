@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -23,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 )
 
 const (
@@ -614,4 +616,64 @@ func TestAckModePreservesMessageLockAndTransactionSemantics(t *testing.T) {
 			})
 		}
 	}
+}
+
+type stubReplicateRoleManager struct {
+	replicates.ReplicatesManager
+	role replicateutil.Role
+}
+
+func (s stubReplicateRoleManager) Role() replicateutil.Role { return s.role }
+
+func TestSplitAdmissionRunsBeforePKIndexGuardAndSkipsReplicatedOrSecondary(t *testing.T) {
+	splitErr := status.NewRoutingStale("untagged dml on preparing source")
+	var splitCalls int
+	interceptor := newTestInterceptor()
+	interceptor.buildParam = &interceptors.InterceptorBuildParam{
+		SplitAdmission: func(msg message.MutableMessage) error {
+			require.False(t, interceptor.vchannelLocker.TryLock(testVChannel), "shard lock must be held during SplitAdmission")
+			splitCalls++
+			return splitErr
+		},
+		PKIndexGuard: testWriteGuard(func(context.Context, message.MutableMessage) (context.Context, func(error), error) {
+			t.Fatal("PKIndexGuard must not run when SplitAdmission rejects")
+			return nil, nil, nil
+		}),
+		RowLock: testRowLock(func(context.Context, message.MutableMessage) (context.Context, func(), error) {
+			t.Fatal("RowLock must not run when SplitAdmission rejects")
+			return nil, nil, nil
+		}),
+	}
+
+	// 1. Primary non-replicated DML is rejected by SplitAdmission before PKIndexGuard / RowLock.
+	_, err := interceptor.DoAppend(context.Background(), newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("append must not run when SplitAdmission rejects")
+		return nil, nil
+	})
+	require.ErrorIs(t, err, splitErr)
+	require.Equal(t, 1, splitCalls)
+
+	// 2. Replicated messages skip SplitAdmission so replicate interceptor handles CDC replay.
+	interceptor.buildParam.PKIndexGuard = nil
+	interceptor.buildParam.RowLock = nil
+	srcID := walimplstest.NewTestMessageID(1)
+	repMsg := newLockTestInsertMessage(testVChannel).WithReplicateHeader(&message.ReplicateHeader{
+		ClusterID:              "primary",
+		MessageID:              srcID,
+		LastConfirmedMessageID: srcID,
+		VChannel:               testVChannel,
+	})
+	_, err = interceptor.DoAppend(context.Background(), repMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return srcID, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, splitCalls)
+
+	// 3. Secondary replicate role also skips SplitAdmission (e.g. non-replicated local rejection left to replicate interceptor).
+	interceptor.buildParam.ReplicateManager = stubReplicateRoleManager{role: replicateutil.RoleSecondary}
+	_, err = interceptor.DoAppend(context.Background(), newLockTestInsertMessage(testVChannel), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return srcID, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, splitCalls)
 }

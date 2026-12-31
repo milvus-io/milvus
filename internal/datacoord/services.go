@@ -285,19 +285,6 @@ func (s *Server) AllocSegment(ctx context.Context, req *datapb.AllocSegmentReque
 	if req.GetCollectionId() == 0 || req.GetPartitionId() == 0 || req.GetVchannel() == "" || req.GetSegmentId() == 0 {
 		return &datapb.AllocSegmentResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil
 	}
-	target := req.GetSplitTargetVchannel()
-	if target != "" || s.meta.HasActiveOrHistoricalShardSplit(req.GetCollectionId()) {
-		defer s.meta.LockShardSplit(req.GetCollectionId())()
-		if seg := s.meta.GetSegment(ctx, req.GetSegmentId()); seg != nil {
-			return &datapb.AllocSegmentResponse{Status: merr.Success(), SegmentInfo: seg.SegmentInfo}, nil
-		}
-		var err error
-		target, err = s.meta.IncomingShardSplitTarget(ctx, req.GetCollectionId(), req.GetVchannel(), target)
-		if err != nil {
-			return &datapb.AllocSegmentResponse{Status: merr.Status(err)}, nil
-		}
-	}
-
 	// Alloc new growing segment and return the segment info.
 	segmentInfo, err := s.segmentManager.AllocNewGrowingSegment(
 		ctx,
@@ -306,7 +293,7 @@ func (s *Server) AllocSegment(ctx context.Context, req *datapb.AllocSegmentReque
 			PartitionID:          req.GetPartitionId(),
 			SegmentID:            req.GetSegmentId(),
 			ChannelName:          req.GetVchannel(),
-			SplitTargetVchannel:  target,
+			SplitTargetVchannel:  req.GetSplitTargetVchannel(),
 			StorageVersion:       req.GetStorageVersion(),
 			IsCreatedByStreaming: req.GetIsCreatedByStreaming(),
 			SchemaVersion:        req.GetSchemaVersion(),
@@ -701,18 +688,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 	var flushedVersion *viewpb.DataVersion
 
 	if req.GetSegLevel() == datapb.SegmentLevel_L0 {
-		target := req.GetSplitTargetVchannel()
-		if target != "" || s.meta.HasActiveOrHistoricalShardSplit(req.GetCollectionID()) {
-			defer s.meta.LockShardSplit(req.GetCollectionID())()
-			if s.meta.GetSegment(ctx, req.GetSegmentID()) == nil {
-				var err error
-				target, err = s.meta.IncomingShardSplitTarget(ctx, req.GetCollectionID(), channelName, target)
-				if err != nil {
-					return merr.Status(err), nil
-				}
-			}
-		}
-		operators = append(operators, meta.CreateL0Operator(req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), req.GetChannel(), target))
+		operators = append(operators, meta.CreateL0Operator(req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), req.GetChannel()))
 	} else {
 		seg := s.meta.GetSegment(ctx, req.GetSegmentID())
 		// validate level one segment
@@ -2418,10 +2394,6 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
-	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionId(), "CreateSnapshot"); err != nil {
-		recordDuration = false
-		return merr.Status(err), nil
-	}
 
 	// Re-check collection availability and refresh the routing image while holding
 	// the collection resource lock. DropCollection, RenameCollection, or a shard
@@ -2435,6 +2407,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
 		recordDuration = false
 		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during snapshot admission", req.GetCollectionId())), nil
+	}
+	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionId(), "CreateSnapshot"); err != nil {
+		recordDuration = false
+		return merr.Status(err), nil
 	}
 	// A restore of the snapshot would copy the rows without the writes of the
 	// WAL, so a collection with a primary key index has no snapshot.

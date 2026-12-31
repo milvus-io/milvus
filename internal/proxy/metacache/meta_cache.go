@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -540,6 +541,12 @@ func (m *MetaCache) updateInternal(
 				m.idxMu.Unlock()
 				return prev, nil
 			}
+			// Preserve an SN-learned preparing WriteRoute while RootCoord has not
+			// yet observed PrepareShardSplit's AckSyncUp callback.
+			if prev.UpdateTimestamp == info.UpdateTimestamp && info.WriteRoute == nil && prev.WriteRoute != nil {
+				info.WriteRoute = prev.WriteRoute
+				info.ReadVChannels = prev.ReadVChannels
+			}
 			prevName := prev.Schema.GetName()
 			prevDB := normalizeDBName(prev.DBName)
 			if prevName != "" && (prevDB != bucketDB || prevName != collectionName) {
@@ -841,6 +848,69 @@ func (m *MetaCache) UpdateByID(ctx context.Context, database string, collectionI
 		"",
 		collectionID,
 	)
+}
+
+// WithPreparingShardSplit derives a copy of CollectionInfo with one shard's
+// PrepareShardSplit write routing patched in from StreamingNode write state,
+// preserving the published read shard topology untouched.
+func (info *CollectionInfo) WithPreparingShardSplit(split *streamingpb.VChannelSplitState) (*CollectionInfo, bool, error) {
+	if info == nil || split == nil || len(split.GetTargetVchannels()) != 2 {
+		return nil, false, merr.WrapErrDataIntegrityMsg("incomplete preparing split state")
+	}
+	targets := [2]string{split.TargetVchannels[0], split.TargetVchannels[1]}
+	nextRoute, changed, err := info.WriteRoute.WithPreparingShard(
+		info.VChannels,
+		split.GetSourceVchannel(),
+		targets,
+		split.GetShardModulus(),
+		split.GetFirstTargetResidues(),
+		split.GetSecondTargetResidues(),
+	)
+	if err != nil || !changed {
+		return info, false, err
+	}
+	next := *info
+	next.WriteRoute = nextRoute
+	if next.ReadVChannels == nil {
+		next.ReadVChannels = slices.Clone(info.VChannels)
+	}
+	return &next, true, nil
+}
+
+// ApplyPreparingShardSplit patches a single shard's PrepareShardSplit write
+// routing (learned directly from that shard's StreamingNode) into the cached
+// CollectionInfo in place, loading the base CollectionInfo first on a miss.
+func (m *MetaCache) ApplyPreparingShardSplit(
+	ctx context.Context,
+	database string,
+	collectionID typeutil.UniqueID,
+	split *streamingpb.VChannelSplitState,
+) (*CollectionInfo, bool, error) {
+	base, ok := m.getCollection(database, "", collectionID)
+	if !ok {
+		var err error
+		base, err = m.GetCollectionInfo(ctx, database, "", collectionID)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	m.fillMu.RLock()
+	defer m.fillMu.RUnlock()
+	shard := m.shardFor(collectionID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if node, exists := shard.collections[collectionID]; exists && node.info != nil {
+		patched, changed, err := node.info.WithPreparingShardSplit(split)
+		if err != nil {
+			return nil, false, err
+		}
+		if changed {
+			node.info = patched
+		}
+		node.touch()
+		return patched, changed, nil
+	}
+	return base.WithPreparingShardSplit(split)
 }
 
 // RefreshCollectionByID refreshes collection metadata in-place under fillMu.RLock()

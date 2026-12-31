@@ -26,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -103,6 +102,9 @@ func (m *Meta) ActiveShardSplitBySource(collection int64, source string) *datapb
 
 // HasActiveShardSplit reports whether collection has at least one active split.
 func (m *Meta) HasActiveShardSplit(collection int64) bool {
+	if m == nil {
+		return false
+	}
 	m.splitMu.RLock()
 	n := len(m.activeShardSplits[collection])
 	m.splitMu.RUnlock()
@@ -112,6 +114,9 @@ func (m *Meta) HasActiveShardSplit(collection int64) bool {
 // HasKnownShardSplitRecords reports whether collection has active or historical
 // persisted shard split records requiring catalog cleanup on drop.
 func (m *Meta) HasKnownShardSplitRecords(collection int64) bool {
+	if m == nil {
+		return false
+	}
 	m.splitMu.RLock()
 	_, known := m.knownSplitCollections[collection]
 	active := len(m.activeShardSplits[collection]) > 0
@@ -119,91 +124,17 @@ func (m *Meta) HasKnownShardSplitRecords(collection int64) bool {
 	return known || active
 }
 
-func shardInfoOf(c *CollectionInfo, vchannel string) (*etcdpb.CollectionShardInfo, bool) {
-	if c == nil {
-		return nil, false
-	}
-	for i, ch := range c.VChannelNames {
-		if ch == vchannel {
-			if i < len(c.ShardInfos) {
-				return c.ShardInfos[i], true
-			}
-			return nil, true
-		}
-	}
-	return nil, false
-}
-
-func shardStateOf(c *CollectionInfo, vchannel string) (etcdpb.ShardState, bool) {
-	info, found := shardInfoOf(c, vchannel)
-	if !found || info == nil {
-		return etcdpb.ShardState_ShardNormal, found
-	}
-	return info.GetState(), true
-}
-
-// IsShardSplitSource reports whether (collectionID, vchannel) is the source
-// shard of an active split (either in DataCoord task meta or published routing).
+// IsShardSplitSource reports whether (collectionID, vchannel) has entered
+// DataCoord's active shard split lifecycle (starting at ShardSplitCompacting,
+// decoupled from RootCoord collection routing metadata).
 func (m *Meta) IsShardSplitSource(collectionID int64, vchannel string) bool {
+	if m == nil {
+		return false
+	}
 	m.splitMu.RLock()
-	bySource := m.activeShardSplits[collectionID]
-	_, active := bySource[vchannel]
+	_, active := m.activeShardSplits[collectionID][vchannel]
 	m.splitMu.RUnlock()
-	if active {
-		return true
-	}
-	state, ok := shardStateOf(m.GetCollection(collectionID), vchannel)
-	return ok && (state == etcdpb.ShardState_ShardSplitSourcePreparing || state == etcdpb.ShardState_ShardFenced)
-}
-
-func (m *Meta) HasActiveOrHistoricalShardSplit(collectionID int64) bool {
-	if m.HasActiveShardSplit(collectionID) {
-		return true
-	}
-	if c := m.GetCollection(collectionID); c != nil && c.ShardModulus > 0 {
-		return true
-	}
-	return false
-}
-
-// IncomingShardSplitTarget validates segment allocation/flush split-target
-// metadata while the caller holds LockShardSplit(collectionID).
-func (m *Meta) IncomingShardSplitTarget(_ context.Context, collectionID int64, source, target string) (string, error) {
-	c, err := m.GetCollectionOrNotFound(collectionID)
-	if err != nil {
-		return "", err
-	}
-	if !c.IsCreated() {
-		return "", merr.WrapErrCollectionNotFound(collectionID)
-	}
-	task := m.ActiveShardSplitBySource(collectionID, source)
-	if task != nil && slices.Contains(task.GetTargetVchannels(), target) {
-		if task.GetState() >= datapb.ShardSplitTaskState_ShardSplitRetiringSource {
-			return "", merr.WrapErrDataIntegrityMsg("late source segment after drain completion of shard split %d", task.GetTaskId())
-		}
-		return target, nil
-	}
-	state, found := shardStateOf(c, source)
-	if found && (state == etcdpb.ShardState_ShardRetired ||
-		(state == etcdpb.ShardState_ShardFenced && (task == nil || task.GetState() >= datapb.ShardSplitTaskState_ShardSplitRetiringSource))) {
-		return "", merr.WrapErrDataIntegrityMsg("new segment on retired split source %s", source)
-	}
-	if target == "" {
-		return "", nil
-	}
-	if task == nil && found {
-		if state == etcdpb.ShardState_ShardNormal {
-			return "", merr.WrapErrServiceNotReadyMsg("awaiting PrepareShardSplit acknowledgement on %s", source)
-		}
-		if state == etcdpb.ShardState_ShardSplitSourcePreparing {
-			targetInfo, targetFound := shardInfoOf(c, target)
-			if targetFound && targetInfo.GetState() == etcdpb.ShardState_ShardSplitTargetPreparing &&
-				targetInfo.GetSplitSourceVchannel() == source {
-				return "", merr.WrapErrServiceNotReadyMsg("awaiting PrepareShardSplit acknowledgement on %s", source)
-			}
-		}
-	}
-	return "", merr.WrapErrDataIntegrityMsg("unexpected split target %s for source %s", target, source)
+	return active
 }
 
 func (m *Meta) CheckShardSplitOperation(_ context.Context, collection int64, op string) error {
@@ -368,6 +299,70 @@ func (m *Meta) setInMemoryShardSplitLocked(next *datapb.ShardSplitTaskInfo) {
 	m.activeShardSplits[collID][src] = proto.CloneOf(next)
 }
 
+// EnsurePreparedShardSplitTask idempotently creates or hydrates a newly prepared
+// ShardSplitTaskInfo under a single per-collection lock, reconciling retries
+// after ambiguous catalog RPC timeouts or already-completed historical replays.
+func (m *Meta) EnsurePreparedShardSplitTask(ctx context.Context, next *datapb.ShardSplitTaskInfo) error {
+	cat, err := m.requireGenericSplitCatalog()
+	if err != nil {
+		return err
+	}
+	if next == nil || next.GetSourceVchannel() == "" {
+		return merr.WrapErrServiceInternalMsg("shard split task %d missing source vchannel", next.GetTaskId())
+	}
+	collID := next.GetCollectionId()
+	src := next.GetSourceVchannel()
+	taskID := next.GetTaskId()
+	defer m.LockShardSplit(collID)()
+
+	if cur := m.ActiveShardSplitBySource(collID, src); cur != nil {
+		if cur.GetTaskId() == taskID {
+			return nil
+		}
+		return merr.WrapErrDataIntegrityMsg(
+			"shard (%d, %s) already has active split task %d when acknowledging %d",
+			collID, src, cur.GetTaskId(), taskID,
+		)
+	}
+
+	persisted, _, err := metastore.GetShardSplitTask(ctx, cat, collID, taskID)
+	if err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+		return err
+	}
+	if persisted != nil {
+		if persisted.GetState() != datapb.ShardSplitTaskState_ShardSplitDone {
+			activeRec, _, activeErr := metastore.GetShardSplitActive(ctx, cat, collID, src)
+			if activeErr != nil {
+				if errors.Is(activeErr, merr.ErrIoKeyNotFound) {
+					return merr.WrapErrDataIntegrityMsg("missing active split pointer for (%d, %s) task %d", collID, src, taskID)
+				}
+				return activeErr
+			}
+			if activeRec.TaskID != taskID {
+				return merr.WrapErrDataIntegrityMsg("active split pointer for (%d, %s) points to %d, want %d", collID, src, activeRec.TaskID, taskID)
+			}
+		}
+		m.setInMemoryShardSplitLocked(persisted)
+		return nil
+	}
+
+	if err := cat.UpdateAtomic(ctx,
+		metastore.AddShardSplitTask(next),
+		metastore.AddShardSplitActive(collID, src, taskID),
+	); err != nil {
+		reloaded, _, loadErr := metastore.GetShardSplitTask(ctx, cat, collID, taskID)
+		if loadErr != nil || !proto.Equal(reloaded, next) {
+			return err
+		}
+		activeRec, _, activeErr := metastore.GetShardSplitActive(ctx, cat, collID, src)
+		if activeErr != nil || activeRec.TaskID != taskID {
+			return err
+		}
+	}
+	m.setInMemoryShardSplitLocked(next)
+	return nil
+}
+
 // SaveShardSplitTask persists an atomic CAS split-task creation or state
 // transition via GenericCatalog, reconciling ambiguous RPC responses via direct
 // task readback.
@@ -377,7 +372,7 @@ func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSp
 		return err
 	}
 	if next == nil || next.GetSourceVchannel() == "" {
-		return merr.WrapErrParameterInvalidMsg("shard split task %d missing source vchannel", next.GetTaskId())
+		return merr.WrapErrServiceInternalMsg("shard split task %d missing source vchannel", next.GetTaskId())
 	}
 	collID := next.GetCollectionId()
 	src := next.GetSourceVchannel()
@@ -397,13 +392,21 @@ func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSp
 		}
 	} else {
 		if old.GetCollectionId() != collID || old.GetTaskId() != next.GetTaskId() || old.GetSourceVchannel() != src {
-			return merr.WrapErrParameterInvalidMsg("shard split CAS identity mismatch for task %d", next.GetTaskId())
+			return merr.WrapErrServiceInternalMsg("shard split CAS identity mismatch for task %d", next.GetTaskId())
 		}
 		persisted, taskRev, err := metastore.GetShardSplitTask(ctx, cat, collID, next.GetTaskId())
 		if err != nil {
 			return err
 		}
 		if proto.Equal(persisted, next) {
+			if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
+				if _, _, activeErr := metastore.GetShardSplitActive(ctx, cat, collID, src); activeErr == nil || !errors.Is(activeErr, merr.ErrIoKeyNotFound) {
+					if activeErr != nil {
+						return activeErr
+					}
+					return merr.WrapErrDataIntegrityMsg("terminal split task %d still has active pointer for (%d, %s)", next.GetTaskId(), collID, src)
+				}
+			}
 			m.setInMemoryShardSplitLocked(next)
 			return nil
 		}
@@ -439,53 +442,16 @@ func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSp
 		if loadErr != nil || !proto.Equal(persisted, next) {
 			return err
 		}
-		if next.GetState() != datapb.ShardSplitTaskState_ShardSplitDone {
-			activeRec, _, activeErr := metastore.GetShardSplitActive(ctx, cat, collID, src)
-			if activeErr != nil || activeRec.TaskID != next.GetTaskId() {
+		_, _, activeErr := metastore.GetShardSplitActive(ctx, cat, collID, src)
+		if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
+			if !errors.Is(activeErr, merr.ErrIoKeyNotFound) {
 				return err
 			}
+		} else if activeErr != nil {
+			return err
 		}
 	}
 	m.setInMemoryShardSplitLocked(next)
-	return nil
-}
-
-// HydrateShardSplitTask reconciles in-memory split state from GenericCatalog
-// when a retrying ACK callback finds the task record already persisted after an
-// earlier ambiguous commit and failed readback.
-func (m *Meta) HydrateShardSplitTask(ctx context.Context, collection, taskID int64) error {
-	cat, err := m.requireGenericSplitCatalog()
-	if err != nil {
-		return err
-	}
-	defer m.LockShardSplit(collection)()
-
-	persisted, _, err := metastore.GetShardSplitTask(ctx, cat, collection, taskID)
-	if err != nil {
-		return err
-	}
-	src := persisted.GetSourceVchannel()
-	if persisted.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
-		m.setInMemoryShardSplitLocked(persisted)
-		return nil
-	}
-	if cur := m.ActiveShardSplitBySource(collection, src); cur != nil && cur.GetTaskId() != taskID {
-		return merr.WrapErrDataIntegrityMsg(
-			"shard (%d, %s) already has active split task %d when hydrating %d",
-			collection, src, cur.GetTaskId(), taskID,
-		)
-	}
-	activeRec, _, err := metastore.GetShardSplitActive(ctx, cat, collection, src)
-	if err != nil {
-		if errors.Is(err, merr.ErrIoKeyNotFound) {
-			return merr.WrapErrDataIntegrityMsg("missing active split pointer for (%d, %s) task %d", collection, src, taskID)
-		}
-		return err
-	}
-	if activeRec.TaskID != taskID {
-		return merr.WrapErrDataIntegrityMsg("active split pointer for (%d, %s) points to %d, want %d", collection, src, activeRec.TaskID, taskID)
-	}
-	m.setInMemoryShardSplitLocked(persisted)
 	return nil
 }
 
