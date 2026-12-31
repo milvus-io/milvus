@@ -160,25 +160,16 @@ func (v *MultiAnalyzerBM25FunctionRunner) run(text []string, analyzerName []stri
 		if !typeutil.IsUTF8(text[i]) {
 			return merr.WrapErrParameterInvalidMsg("string data must be utf8 format: %v", text[i])
 		}
-		embeddingMap := map[uint32]float32{}
 
 		analyzer, err := v.getAnalyzer(analyzerName[i], cloneAnalyzers)
 		if err != nil {
 			return err
 		}
 
-		tokenStream, err := analyzer.NewTokenStream(text[i])
+		embeddingMap, err := bm25TermFrequencies(analyzer, text[i])
 		if err != nil {
 			return err
 		}
-
-		for tokenStream.Advance() {
-			token := tokenStream.Token()
-			// TODO More Hash Option
-			hash := typeutil.HashString2LessUint32(token)
-			embeddingMap[hash] += 1
-		}
-		tokenStream.Destroy()
 		dst[i] = embeddingMap
 	}
 	return nil

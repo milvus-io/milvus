@@ -15,6 +15,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "common/common_type_c.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,6 +30,21 @@ typedef struct CToken {
     int64_t position;
     int64_t position_length;
 } CToken;
+
+// Caller-owned scratch space. Each end is a byte offset into data.
+// If a token does not fit, overflow borrows that final token until the
+// next advance or stream destruction. Consume it after the packed tokens.
+typedef struct CTokenBatch {
+    char data[16 * 1024];
+    uint16_t ends[2048];
+    size_t count;
+    const char* overflow;
+    size_t overflow_len;
+    bool done;
+} CTokenBatch;
+
+CStatus
+token_stream_read_batch(CTokenStream stream, CTokenBatch* batch);
 
 void free_token_stream(CTokenStream);
 
