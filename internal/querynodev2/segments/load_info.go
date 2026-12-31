@@ -67,8 +67,7 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 		loadInfo.UseTakeForOutputVector = false
 		return
 	}
-	loadInfo.UseTakeForOutput = cfg.InternalCollectionUseTakeForOutputScalar.GetAsBool()
-	loadInfo.UseTakeForOutputVector = cfg.InternalCollectionUseTakeForOutputVector.GetAsBool()
+	loadInfo.UseTakeForOutput, loadInfo.UseTakeForOutputVector = cfg.ResolveInternalTakeFlags()
 }
 
 // prepareIndexLoadParams injects QueryNode-local index load parameters into each

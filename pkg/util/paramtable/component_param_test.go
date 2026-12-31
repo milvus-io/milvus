@@ -916,7 +916,9 @@ func TestComponentParam_ParquetReaderBackend(t *testing.T) {
 func TestComponentParam_InternalCollectionTakeFallback(t *testing.T) {
 	const legacyKey = "queryNode.internalCollection.useTakeForOutput"
 	params := &ComponentParam{}
-	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
 	scalar := &params.QueryNodeCfg.InternalCollectionUseTakeForOutputScalar
 	vector := &params.QueryNodeCfg.InternalCollectionUseTakeForOutputVector
 	require.Equal(t, "queryNode.internalCollection.useTakeForOutputScalar", scalar.Key)
@@ -926,12 +928,22 @@ func TestComponentParam_InternalCollectionTakeFallback(t *testing.T) {
 
 	check := func(wantScalar, wantVector bool) {
 		t.Helper()
-		require.Equal(t, wantScalar, scalar.GetAsBool())
-		require.Equal(t, wantVector, vector.GetAsBool())
+		gotScalar, gotVector := params.QueryNodeCfg.ResolveInternalTakeFlags()
+		require.Equal(t, wantScalar, gotScalar)
+		require.Equal(t, wantVector, gotVector)
 	}
 	check(false, false)
 	require.NoError(t, params.Save(legacyKey, "true"))
 	check(true, true)
+
+	// A read of the old fallback finishes its cache write after the reload.
+	require.NoError(t, params.Save(legacyKey, "false"))
+	for _, item := range []*ParamItem{scalar, vector} {
+		require.True(t, base.mgr.CASCachedValue(item.Key, "", true))
+	}
+	check(false, false)
+
+	require.NoError(t, params.Save(legacyKey, "true"))
 	require.NoError(t, params.Save(scalar.Key, "false"))
 	check(false, true)
 	require.NoError(t, params.Save(vector.Key, "false"))

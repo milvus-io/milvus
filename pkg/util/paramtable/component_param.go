@@ -5208,6 +5208,14 @@ func (p *queryNodeConfig) ResolveLoadAdmissionLimits(asyncEnabled bool) (budgetB
 	return resolve(&p.LoadTransientBudgetBytes), resolve(&p.LoadAdmissionSlots)
 }
 
+// ResolveInternalTakeFlags reads both switches on load or reopen. GetAsBool
+// can cache a stale fallback after a reload because its cache write checks
+// only the primary key, not the legacy key that supplied the value.
+func (p *queryNodeConfig) ResolveInternalTakeFlags() (scalar, vector bool) {
+	return getAsBool(p.InternalCollectionUseTakeForOutputScalar.GetValue()),
+		getAsBool(p.InternalCollectionUseTakeForOutputVector.GetValue())
+}
+
 func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
 	p.MaterializeCodec = ParamItem{
 		Key:          "queryNode.materialize.codec",
