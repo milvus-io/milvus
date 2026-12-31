@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import math
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -54,6 +55,13 @@ def assert_failed(item, code, *keywords):
     with pytest.raises(MilvusException) as exc:
         item.unwrap()
     assert exc.value is item.error
+
+
+def assert_vector_size_mismatch(item, expected_bytes, actual_bytes):
+    assert_failed(item, 2000, "vector dimension mismatch")
+    match = re.search(r"expected vector size\(byte\) (\d+), actual (\d+)\b", item.error.message, re.IGNORECASE)
+    assert match, item.error
+    assert tuple(map(int, match.groups())) == (expected_bytes, actual_bytes), item.error
 
 
 @pytest.mark.tags(CaseLabel.L1)
@@ -793,7 +801,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         req = search(docs, **q)
         good, bad = await execute(api, [req, search(docs, data=[[1.0]])])
         # In 3.0 the dimension check occurs in segcore, as for ordinary Search.
-        assert_failed(bad, 2000, "vector dimension mismatch", "expected vector size(byte) 8, actual 4")
+        assert_vector_size_mismatch(bad, 8, 4)
         # The typed and ordinary paths share the decoder. Check known rows before comparing them.
         (baseline,) = before
         assert [h["id"] for h in baseline] == ([1300, 1255] if mixed else [1000, 1001])
@@ -1602,7 +1610,7 @@ class TestExecuteDQLSharedIndexes(TestMilvusClientV2Base):
         assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx([4095, 4093, 4094, 4092])
         assert ids(ranged) == [["k4094", "k4093", "k4092"]]
         assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([4094, 4093, 4092])
-        assert_failed(results[-3], 2000, "vector dimension mismatch", "expected vector size(byte) 32, actual 4")
+        assert_vector_size_mismatch(results[-3], 32, 4)
         assert_failed(results[-2], 1100, "metric", "[expected=COSINE]", "[actual=HAMMING]")
         assert ids(results[-1]) == [[1000, 1001]]
 
