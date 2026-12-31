@@ -997,6 +997,8 @@ message CompactionPlan {
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
   HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
+  GlobalStatsCompactionPlan global_stats_compaction = 35;
+  repeated GlobalStatsDiffTarget global_stats_targets = 36;
 }
 
 // Consolidate the selected field diffs into baselines owned by this Global instance.
@@ -1315,6 +1317,8 @@ message ImportRequest {
   plan.Expr rls_check_predicate = 18;
   internal.SnapshotImportL0Source snapshot_l0_source = 19;
   int64 read_basis_bytes = 20; // Before applying the scheduler memory floor.
+  // Empty when a later sort produces the final segment.
+  repeated GlobalStatsDiffTarget global_stats_targets = 21;
 }
 
 message QueryPreImportRequest {
@@ -1368,6 +1372,7 @@ message ImportSegmentInfo {
   // Presence distinguishes an explicit zero-byte measurement from an older
   // worker or non-V3 write that did not measure logical bytes.
   optional int64 logical_write_bytes = 9;
+  repeated GlobalStatsDelta global_stats = 10;
 }
 
 message QueryImportResponse {
@@ -1910,6 +1915,8 @@ message ImportTaskV3Request {
   repeated common.KeyValuePair plugin_context = 8;
   importv3.ImportTaskPlan plan = 9;
   int64 read_basis_bytes = 10; // Before applying the scheduler memory floor.
+  string vchannel = 11;
+  repeated GlobalStatsDiffTarget global_stats_targets = 12;
 }
 
 // ImportTaskV3Result is the result of one ImportTaskV3 run: the single segment
@@ -1927,6 +1934,7 @@ message ImportTaskV3Result {
   // Presence distinguishes an explicit zero-byte measurement from an older
   // worker or non-V3 write that did not measure logical bytes.
   optional int64 logical_write_bytes = 8;
+  repeated GlobalStatsDelta global_stats = 9;
 }
 
 message QueryReshardTaskRequest {

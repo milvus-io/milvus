@@ -217,6 +217,12 @@ func TestLogIDRangeSize(t *testing.T) {
 
 	empty := logIDRangeSize(schema, files(0))
 	assert.Equal(t, int64(1)*binlogNum*expansionFactor, empty)
+
+	schema.Functions = []*schemapb.FunctionSchema{
+		{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{106}},
+		{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{107}},
+	}
+	assert.Equal(t, int64(101)*(9+2+1+2*2)*expansionFactor, logIDRangeSize(schema, files(100)))
 }
 
 // checkFileIDRanges: a range smaller than the file's row count is terminal (the cursor

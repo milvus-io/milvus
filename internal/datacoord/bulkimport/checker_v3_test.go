@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -1001,12 +1002,12 @@ func TestImportV3LogRangeWidth(t *testing.T) {
 	require.Equal(t, int64(1), width, "V3 reserves the manifest only")
 	width, err = importV3LogRangeWidth(v3, 2)
 	require.NoError(t, err)
-	require.Equal(t, int64(3), width, "V3 adds one log per BM25 field")
+	require.Equal(t, int64(5), width, "V3 adds the segment stats and Global diff per BM25 field")
 
 	v2 := &importv3pb.WriterSpec{StorageVersion: storage.StorageV2, Groups: groups}
 	width, err = importV3LogRangeWidth(v2, 2)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), width, "V2 adds one packed binlog per column group")
+	require.Equal(t, int64(7), width, "V2 adds one packed binlog per column group")
 }
 
 // TestBM25OutputFieldCount pins the BM25 output-column count: only BM25
@@ -1017,8 +1018,8 @@ func TestBM25OutputFieldCount(t *testing.T) {
 		{Type: schemapb.FunctionType_MinHash, OutputFieldIds: []int64{200}},
 		{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{103}},
 	}}
-	require.Equal(t, 3, bm25OutputFieldCount(schema))
-	require.Equal(t, 0, bm25OutputFieldCount(&schemapb.CollectionSchema{}))
+	require.Equal(t, 3, importid.BM25OutputFieldCount(schema))
+	require.Equal(t, 0, importid.BM25OutputFieldCount(&schemapb.CollectionSchema{}))
 }
 
 func TestImportCheckerV3CheckCollection(t *testing.T) {

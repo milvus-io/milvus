@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
@@ -237,7 +238,7 @@ func createImportTaskV3(
 		// step instead.
 		return merr.WrapErrImportSysFailedMsg("import v3 job %d has no data timestamp", job.GetJobID())
 	}
-	perSegment, err := importV3LogRangeWidth(writerSpec, bm25OutputFieldCount(job.GetSchema()))
+	perSegment, err := importV3LogRangeWidth(writerSpec, importid.BM25OutputFieldCount(job.GetSchema()))
 	if err != nil {
 		return err
 	}

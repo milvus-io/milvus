@@ -35,6 +35,8 @@ const (
 	// ExternalCopySegment is a fail-closed capability discriminator. Workers
 	// predating foreign-source copy support reject it before decoding the task.
 	ExternalCopySegment Type = "ExternalCopySegment"
+	// GlobalStats schedules consolidation separately while reusing the compaction worker protocol.
+	GlobalStats Type = "GlobalStats"
 	// PKIndexCompaction merges the tables of a primary key index vchannel.
 	PKIndexCompaction Type = "PKIndexCompaction"
 )
@@ -53,5 +55,6 @@ var TypeList = []Type{
 	RefreshExternalCollection,
 	CopySegment,
 	ExternalCopySegment,
+	GlobalStats,
 	PKIndexCompaction,
 }

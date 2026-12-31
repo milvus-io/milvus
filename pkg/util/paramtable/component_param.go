@@ -7029,6 +7029,7 @@ type dataCoordConfig struct {
 	TargetVecIndexVersion          ParamItem `refreshable:"true"`
 	ForceRebuildScalarSegmentIndex ParamItem `refreshable:"true"`
 	TargetScalarIndexVersion       ParamItem `refreshable:"true"`
+	KeepSegmentStats               ParamItem `refreshable:"true"`
 	EnableArraySortIndex           ParamItem `refreshable:"true"`
 	SegmentFlushInterval           ParamItem `refreshable:"true"`
 	BlockingL0EntryNum             ParamItem `refreshable:"true"`
@@ -7066,6 +7067,8 @@ type dataCoordConfig struct {
 	MixCompactionTriggerInterval               ParamItem `refreshable:"false"`
 	L0CompactionTriggerInterval                ParamItem `refreshable:"false"`
 	GlobalCompactionInterval                   ParamItem `refreshable:"false"`
+	GlobalStatsCompactionMaxDiffNum            ParamItem `refreshable:"true"`
+	GlobalStatsCompactionMaxInterval           ParamItem `refreshable:"true"`
 	CompactionExpiryTolerance                  ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionEnabled         ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionTriggerInterval ParamItem `refreshable:"true"`
@@ -7850,6 +7853,30 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 		Doc:          "deprecated",
 	}
 	p.GlobalCompactionInterval.Init(base.mgr)
+
+	p.GlobalStatsCompactionMaxDiffNum = ParamItem{
+		Key:          "dataCoord.compaction.globalStats.maxDiffNum",
+		Version:      "3.0.0",
+		DefaultValue: "16",
+		Doc:          "Trigger Global Stats Compaction when a Global has this many live-partition diffs in total, or maxInterval elapses. Dynamically refreshed; values below 1 are clamped to 1.",
+		Export:       true,
+		Formatter: func(v string) string {
+			return strconv.Itoa(max(1, getAsInt(v)))
+		},
+	}
+	p.GlobalStatsCompactionMaxDiffNum.Init(base.mgr)
+
+	p.GlobalStatsCompactionMaxInterval = ParamItem{
+		Key:          "dataCoord.compaction.globalStats.maxInterval",
+		Version:      "3.0.0",
+		DefaultValue: "3600",
+		Doc:          "When diffs or partition drops are pending, trigger Global Stats Compaction this many seconds after the last consolidation or initial registration. Dynamically refreshed with a minimum of 1. Checked every 30 seconds. Scheduling capacity may delay execution.",
+		Export:       true,
+		Formatter: func(v string) string {
+			return strconv.Itoa(max(1, getAsInt(v)))
+		},
+	}
+	p.GlobalStatsCompactionMaxInterval.Init(base.mgr)
 
 	p.CompactionExpiryTolerance = ParamItem{
 		Key:          "dataCoord.compaction.expiry.tolerance",
@@ -8866,6 +8893,15 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 		Export: true,
 	}
 	p.TargetScalarIndexVersion.Init(base.mgr)
+
+	p.KeepSegmentStats = ParamItem{
+		Key:          "dataCoord.globalStats.keepSegmentStats",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "Keep numeric segment-level BM25 statistics for downgrade after Global Stats activation. Disabling skips redundant files on new compaction, backfill and import outputs. Growing recovery fragments are always retained.",
+		Export:       true,
+	}
+	p.KeepSegmentStats.Init(base.mgr)
 
 	p.EnableArraySortIndex = ParamItem{
 		Key:          "dataCoord.enableArraySortIndex",

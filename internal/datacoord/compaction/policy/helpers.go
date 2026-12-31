@@ -36,7 +36,7 @@ import (
 // HasPendingTruncate also applies to manual compactions, which may bypass
 // the collection's automatic compaction setting.
 func HasPendingTruncate(collectionID int64) bool {
-	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)
+	return meta.HasPendingTruncate(collectionID)
 }
 
 // HasPendingSnapshot protects late-published imports until the snapshot's
@@ -284,7 +284,7 @@ type CompactionInfo struct {
 // if not set, returns global auto compaction config.
 func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
 	// Older coordinators leave this property until truncate AckAll succeeds.
-	if _, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey); ok {
+	if meta.IsCollectionTruncating(properties) {
 		return false, nil
 	}
 	v, ok := common.GetStringValue(properties, common.CollectionAutoCompactionKey)

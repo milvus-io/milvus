@@ -19,11 +19,16 @@ package compaction
 import (
 	"context"
 
+	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -216,4 +221,47 @@ func buildPk2TsMap(pks []storage.PrimaryKey, tss []typeutil.Timestamp) map[any]t
 		pk2Ts[key] = tss[i]
 	}
 	return pk2Ts
+}
+
+// SegmentStorageFields resolves actual stored columns, including old packed files without ChildFields.
+func SegmentStorageFields(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema, storageConfig *indexpb.StorageConfig) (map[int64]struct{}, error) {
+	if segment.GetManifest() != "" {
+		return packed.GetManifestFieldIDs(segment.GetManifest(), storageConfig)
+	}
+	if segment.GetStorageVersion() == storage.StorageV1 {
+		return segmentBinlogFields(segment), nil
+	}
+	// Packed binlogs written by 2.6.0/2.6.1 carry no ChildFields and key FieldID
+	// by column group; the stored fields then come from the file footers.
+	fieldBinlogs := make([]*datapb.FieldBinlog, 0, len(segment.GetFieldBinlogs()))
+	for _, fieldBinlog := range lo.Compact(segment.GetFieldBinlogs()) {
+		fieldBinlogs = append(fieldBinlogs, proto.Clone(fieldBinlog).(*datapb.FieldBinlog))
+	}
+	rootPath := ""
+	if storageConfig != nil {
+		rootPath = storageConfig.GetRootPath()
+	}
+	if err := binlog.DecompressBinLogWithRootPath(rootPath, storage.InsertBinlog,
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), fieldBinlogs); err != nil {
+		return nil, err
+	}
+	return storage.PackedBinlogPresentFields(ctx, fieldBinlogs, schema,
+		storage.WithCollectionID(segment.GetCollectionID()),
+		storage.WithStorageConfig(storageConfig))
+}
+
+// segmentBinlogFields returns the fields of StorageV1 binlogs, whose
+// FieldID is the field id.
+func segmentBinlogFields(segment *datapb.CompactionSegmentBinlogs) map[int64]struct{} {
+	fields := make(map[int64]struct{})
+	for _, fieldBinlog := range segment.GetFieldBinlogs() {
+		if len(fieldBinlog.GetChildFields()) == 0 {
+			fields[fieldBinlog.GetFieldID()] = struct{}{}
+			continue
+		}
+		for _, childFieldID := range fieldBinlog.GetChildFields() {
+			fields[childFieldID] = struct{}{}
+		}
+	}
+	return fields
 }

@@ -268,7 +268,7 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, outputs *import
 	return nil
 }
 
-func (t *L0ImportTask) deleteTask(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+func (t *L0ImportTask) deleteTask(_ context.Context, w *segmentWriter, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
 	pack := new(syncmgr.SyncPack).WithLevel(datapb.SegmentLevel_L0).WithDeleteBatch(batch)
-	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
+	return NewSyncTask(t.allocator, t.metaCaches, w.segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

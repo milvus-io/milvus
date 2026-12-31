@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -275,6 +276,52 @@ func TestBm25StatsCollector_DigestEndToEnd(t *testing.T) {
 	// Test with empty stats
 	_, err := collector.Digest(1, 2, 3, "/tmp", 10, alloc, writer)
 	assert.NoError(t, err)
+}
+
+func TestBM25CompactionSkipsOnlyGlobalFields(t *testing.T) {
+	keep := &paramtable.Get().DataCoordCfg.KeepSegmentStats
+	previous := keep.SwapTempValue("false")
+	t.Cleanup(func() { keep.SwapTempValue(previous) })
+	collector := &Bm25StatsCollector{bm25Stats: map[int64]*BM25Stats{101: NewBM25Stats(), 102: NewBM25Stats()}}
+	opts := DefaultWriterOptions()
+	WithCompactionBM25Stats([]*datapb.GlobalStatsDiffTarget{{FieldId: 101, Format: "map"}})(opts)
+	collector.configure(opts)
+	require.NotContains(t, collector.bm25Stats, int64(101))
+	require.Contains(t, collector.bm25Stats, int64(102))
+}
+
+func TestBM25SegmentFilesFollowGlobalTargets(t *testing.T) {
+	keep := &paramtable.Get().DataCoordCfg.KeepSegmentStats
+	previous := keep.SwapTempValue("false")
+	t.Cleanup(func() { keep.SwapTempValue(previous) })
+	targets := []*datapb.GlobalStatsDiffTarget{{FieldId: 101, Format: "map"}}
+	collector := &Bm25StatsCollector{
+		bm25Stats: map[int64]*BM25Stats{101: NewBM25Stats(), 102: NewBM25Stats()},
+	}
+	opts := DefaultWriterOptions()
+	WithImportBM25Stats(targets)(opts)
+	collector.configure(opts)
+	collector.bm25Stats[101].Append(map[uint32]float32{1: 2})
+	// V3 uses the blobs directly. Import still consumes the full in-memory map.
+	blobs, err := collector.SerializeBlobs()
+	require.NoError(t, err)
+	require.Len(t, blobs, 1)
+	require.Contains(t, blobs, int64(102))
+	require.EqualValues(t, 1, collector.bm25Stats[101].NumRow())
+
+	alloc := allocator.NewLocalAllocator(20, 21)
+	logs, err := collector.Digest(1, 2, 3, "/data", 1, alloc, func(blobs []*Blob) error {
+		require.Len(t, blobs, 1)
+		require.Regexp(t, "/102/20$", blobs[0].Key)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.Contains(t, logs, int64(102))
+	delete(collector.bm25Stats, 102)
+	logs, err = collector.Digest(1, 2, 3, "/data", 1, alloc, nil)
+	require.NoError(t, err)
+	require.Empty(t, logs)
 }
 
 func TestPkStatsCollectorBuilderSelection(t *testing.T) {

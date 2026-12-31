@@ -22,20 +22,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestCompactionSegmentBinlogFieldsUsesChildFields(t *testing.T) {
-	fields := compactionSegmentBinlogFields(&datapb.CompactionSegmentBinlogs{
-		FieldBinlogs: []*datapb.FieldBinlog{
-			{FieldID: 900, ChildFields: []int64{102, 103}},
-			{FieldID: 104},
-		},
-	})
-
-	require.Contains(t, fields, int64(102))
-	require.Contains(t, fields, int64(103))
-	require.Contains(t, fields, int64(104))
-	require.NotContains(t, fields, int64(900))
-}
-
 func TestFilterV1CompactionFieldBinlogs(t *testing.T) {
 	fieldBinlogs := []*datapb.FieldBinlog{
 		nil,

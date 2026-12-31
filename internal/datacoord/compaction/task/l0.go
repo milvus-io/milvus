@@ -474,7 +474,7 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 	}
 
 	segments = append(segments, flushedSegments...)
-	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, nil)
+	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, nil, 0)
 	if err != nil {
 		return nil, err
 	}

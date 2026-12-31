@@ -17,8 +17,6 @@
 package storage
 
 import (
-	"strconv"
-
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 
@@ -222,7 +220,15 @@ func NewPkStatsCollector(
 
 // Bm25StatsCollector collects BM25 statistics
 type Bm25StatsCollector struct {
-	bm25Stats map[int64]*BM25Stats
+	bm25Stats        map[int64]*BM25Stats
+	globalOnlyFields typeutil.UniqueSet
+}
+
+func (c *Bm25StatsCollector) configure(options *rwOptions) {
+	c.globalOnlyFields = options.globalOnlyFields
+	for fieldID := range options.skipBM25Fields {
+		delete(c.bm25Stats, fieldID)
+	}
 }
 
 // Collect collects BM25 statistics from the record
@@ -253,46 +259,20 @@ func (c *Bm25StatsCollector) Digest(
 	allocator allocator.Interface,
 	blobsWriter ChunkedBlobsWriter,
 ) (map[FieldID]*datapb.FieldBinlog, error) {
-	if len(c.bm25Stats) == 0 {
-		return nil, nil
-	}
-
-	// Serialize BM25 stats into blobs
-	blobs := make([]*Blob, 0, len(c.bm25Stats))
-	for fid, stats := range c.bm25Stats {
-		bytes, err := stats.Serialize()
-		if err != nil {
-			return nil, err
-		}
-		blob := &Blob{
-			Key:        strconv.FormatInt(fid, 10), // temporary key, will be replaced below
-			Value:      bytes,
-			RowNum:     stats.NumRow(),
-			MemorySize: int64(len(bytes)),
-		}
-		blobs = append(blobs, blob)
-	}
-
-	// Allocate IDs for stats blobs
-	id, _, err := allocator.Alloc(uint32(len(blobs)))
-	if err != nil {
+	byField, err := c.SerializeBlobs()
+	if err != nil || len(byField) == 0 {
 		return nil, err
 	}
 
-	result := make(map[FieldID]*datapb.FieldBinlog)
-
-	// Process each blob and assign proper paths
-	for _, blob := range blobs {
-		// Parse the field ID from the temporary key
-		fieldID, parseErr := strconv.ParseInt(blob.Key, 10, 64)
-		if parseErr != nil {
-			// This should not happen for BM25 blobs
-			continue
-		}
-
-		blob.Key = metautil.BuildBm25LogPath(rootPath,
-			collectionID, partitionID, segmentID, fieldID, id)
-
+	id, _, err := allocator.Alloc(uint32(len(byField)))
+	if err != nil {
+		return nil, err
+	}
+	blobs := make([]*Blob, 0, len(byField))
+	result := make(map[FieldID]*datapb.FieldBinlog, len(byField))
+	for fieldID, blob := range byField {
+		blob.Key = metautil.BuildBm25LogPath(rootPath, collectionID, partitionID, segmentID, fieldID, id)
+		blobs = append(blobs, blob)
 		result[fieldID] = &datapb.FieldBinlog{
 			FieldID: fieldID,
 			Binlogs: []*datapb.Binlog{
@@ -324,12 +304,17 @@ func (c *Bm25StatsCollector) SerializeBlobs() (map[int64]*Blob, error) {
 	}
 
 	result := make(map[int64]*Blob, len(c.bm25Stats))
+	// Import also uses the in-memory aggregates to produce its Global diffs.
 	for fieldID, stats := range c.bm25Stats {
+		if c.globalOnlyFields.Contain(fieldID) {
+			continue
+		}
 		data, err := stats.Serialize()
 		if err != nil {
 			return nil, err
 		}
 		result[fieldID] = &Blob{
+			RowNum:     stats.NumRow(),
 			Value:      data,
 			MemorySize: int64(len(data)),
 		}

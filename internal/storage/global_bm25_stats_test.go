@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestGlobalBM25ValidateAppend(t *testing.T) {
@@ -79,9 +80,149 @@ func TestGlobalBM25MapRejectsCorruptFiles(t *testing.T) {
 	}
 }
 
+func TestBM25MainAndDiffWidths(t *testing.T) {
+	const maxDF int64 = math.MaxInt32
+	diff := &BM25Stats{numRow: maxDF, numToken: maxDF}
+	diff.rowsWithToken.add(7, math.MaxInt32)
+	narrow := diff.SerializeGlobalMap()
+	require.Len(t, narrow, 28)
+	require.Zero(t, common.Endian.Uint32(narrow))
+	contribution, err := DecodeGlobalBM25Stats(narrow)
+	require.NoError(t, err)
+	require.IsType(t, (*BM25Stats)(nil), contribution)
+
+	for _, subtract := range []bool{false, true} {
+		var main BM25StatsSum
+		main.Accumulate(contribution, subtract)
+		main.Accumulate(contribution, subtract)
+		data, err := main.SerializeMain()
+		require.NoError(t, err)
+		require.Len(t, data, 32)
+		require.EqualValues(t, 1, common.Endian.Uint32(data))
+		want := 2 * maxDF
+		if subtract {
+			want = -want
+		}
+		require.Equal(t, want, int64(common.Endian.Uint64(data[24:])))
+		loaded, err := DecodeGlobalBM25Stats(data)
+		require.NoError(t, err)
+		require.IsType(t, (*BM25StatsSum)(nil), loaded)
+		_, err = main.SignedStats()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		_, err = DecodeBM25StatsMap(data)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		for _, bad := range [][]byte{narrow, data[:19], data[:31], append(bytes.Clone(data), data[20:]...)} {
+			_, err = DecodeBM25Main(bad)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		}
+	}
+}
+
+func TestGlobalBM25SignedConsolidation(t *testing.T) {
+	added := NewBM25Stats()
+	added.Append(map[uint32]float32{7: 2})
+	removed := NewBM25Stats()
+	removed.Minus(added)
+	var sum BM25StatsSum
+	sum.Accumulate(removed, false)
+	signed, err := sum.SignedStats()
+	require.NoError(t, err)
+	require.Equal(t, removed.SerializeGlobalMap(), signed.SerializeGlobalMap())
+	require.ErrorIs(t, sum.ValidateSnapshot(), merr.ErrDataIntegrity)
+	sum.Accumulate(added, false)
+	total, err := sum.SegmentStats()
+	require.NoError(t, err)
+	require.Zero(t, total.NumRow())
+	require.Zero(t, total.NumToken())
+	require.Empty(t, total.rowsWithToken[shardOf(7)])
+	require.Len(t, total.SerializeGlobalMap(), 20)
+}
+
+func TestGlobalBM25AccumulateRowKeepsWideCounts(t *testing.T) {
+	row := typeutil.CreateSparseFloatRow([]uint32{7, 9}, []float32{1 << 62, 1 << 62})
+	for _, subtractFirst := range []bool{false, true} {
+		var sum BM25StatsSum
+		require.NoError(t, sum.AccumulateRow(row, subtractFirst))
+		partial, err := sum.SignedStats()
+		if subtractFirst {
+			require.NoError(t, err)
+			require.Equal(t, int64(math.MinInt64), partial.NumToken())
+		} else {
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		}
+		require.ErrorIs(t, sum.AccumulateRow([]byte{1}, false), merr.ErrDataIntegrity)
+		require.NoError(t, sum.AccumulateRow(row, !subtractFirst))
+		diff, err := sum.SignedStats()
+		require.NoError(t, err)
+		require.True(t, diff.IsZero())
+		require.Empty(t, sum.frequencies)
+	}
+}
+
+func TestGlobalBM25RangeCheckedOnFinalSum(t *testing.T) {
+	one := oneTokenStatsForSelection()
+	maximum := &BM25Stats{numRow: math.MaxInt64, numToken: math.MaxInt64}
+	maximum.rowsWithToken.add(7, math.MaxInt32)
+	expected := maximum.SerializeGlobalMap()
+	for _, subtractFirst := range []bool{false, true} {
+		var sum BM25StatsSum
+		sum.Accumulate(maximum, false)
+		sum.Accumulate(one, subtractFirst)
+		sum.Accumulate(one, !subtractFirst)
+		for _, finish := range []func() (*BM25Stats, error){sum.SignedStats, sum.SegmentStats} {
+			stats, err := finish()
+			require.NoError(t, err)
+			require.Equal(t, expected, stats.SerializeGlobalMap())
+		}
+	}
+	require.Equal(t, expected, maximum.SerializeGlobalMap())
+	for _, counts := range [][3]int64{{math.MinInt64, 0, 0}, {0, math.MinInt64, 0}, {0, 0, math.MinInt32}} {
+		delta := &BM25Stats{numRow: counts[0], numToken: counts[1]}
+		delta.rowsWithToken.add(7, int32(counts[2]))
+		var sum BM25StatsSum
+		sum.Accumulate(delta, true)
+		_, err := sum.SignedStats()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		sum.Accumulate(delta, false)
+		result, err := sum.SegmentStats()
+		require.NoError(t, err)
+		require.True(t, result.IsZero())
+	}
+	// 2*MaxInt32+3 would narrow to a plausible frequency of one.
+	var sum BM25StatsSum
+	maxDF := &BM25Stats{numRow: math.MaxInt32, numToken: math.MaxInt32}
+	maxDF.rowsWithToken.add(7, math.MaxInt32)
+	sum.Accumulate(maxDF, false)
+	sum.Accumulate(maxDF, false)
+	for range 3 {
+		sum.Accumulate(one, false)
+	}
+	require.NoError(t, sum.ValidateSnapshot())
+	require.EqualValues(t, 2*int64(math.MaxInt32)+3, sum.DocumentFrequency(7))
+	_, err := sum.SignedStats()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	// The same wraparound can make overflowing corpus counts look positive.
+	var corpus BM25StatsSum
+	maxCounts := &BM25Stats{numRow: math.MaxInt64, numToken: math.MaxInt64}
+	corpus.Accumulate(maxCounts, false)
+	corpus.Accumulate(maxCounts, false)
+	corpus.Accumulate(&BM25Stats{numRow: 3, numToken: 3}, false)
+	require.ErrorIs(t, corpus.ValidateSnapshot(), merr.ErrDataIntegrity)
+}
+
+func oneTokenStatsForSelection() *BM25Stats {
+	stats := NewBM25Stats()
+	stats.Append(map[uint32]float32{7: 1})
+	return stats
+}
+
 func TestGlobalBM25ObjectPaths(t *testing.T) {
+	require.Equal(t, "/data/global_stats/1/Y2gvYQ/102/1/10", GlobalBM25MainPath("/data", 1, "ch/a", 102, 1, 10))
 	require.Equal(t, "files/global_stats/1/Y2gvYQ/102/123", GlobalBM25DiffPath("files", 1, "ch/a", 102, 123))
 	require.NotEqual(t, GlobalBM25DiffPath("files", 1, "ch/a", 102, 123), GlobalBM25DiffPath("files", 1, "ch/b", 102, 123))
+	require.Equal(t, "files/global_stats/1/Y2gvYQ/102/1/123", GlobalBM25MainPath("files", 1, "ch/a", 102, 1, 123))
+	require.NotEqual(t, GlobalBM25MainPath("files", 1, "ch/a", 102, 1, 123), GlobalBM25MainPath("files", 1, "ch/a", 103, 1, 123))
 }
 
 func TestGlobalBM25ZeroContribution(t *testing.T) {

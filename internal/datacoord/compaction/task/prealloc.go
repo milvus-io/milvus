@@ -28,7 +28,7 @@ import (
 // the segments for compaction, multiplied by an expansion factor.
 // The schema is used to calculate a minimum ID count for V3 manifest segments where
 // binlog metadata may be empty but stats output still requires IDs.
-func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.SegmentInfo, schema *schemapb.CollectionSchema) (*datapb.IDRange, error) {
+func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.SegmentInfo, schema *schemapb.CollectionSchema, globalDiffs int) (*datapb.IDRange, error) {
 	binlogNum := int64(0)
 	for _, s := range segmentInfos {
 		// Insert / delta counts come from Statistics. Stats and BM25
@@ -58,7 +58,8 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 	if binlogNum < minIDsFromSchema {
 		binlogNum = minIDsFromSchema
 	}
-	n := binlogNum * int64(paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt())
+	// Reserve a separate ID for every distinct Global diff in the plan.
+	n := binlogNum*int64(paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt()) + int64(globalDiffs)
 	begin, end, err := allocator.AllocN(n)
 	return &datapb.IDRange{Begin: begin, End: end}, err
 }
