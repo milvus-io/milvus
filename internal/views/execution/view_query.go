@@ -61,7 +61,7 @@ func (q *ViewQuery) Reduce(ctx context.Context) error {
 	case q.chain != nil:
 		q.Output, err = q.chain.Reduce(ctx)
 	case q.plan.IsIgnoreNonPk():
-		q.Output, err = segments.PrepareQueryFields(ctx, t.req, t.collection.Schema(), q.results, q.plan)
+		q.Output, err = segments.PrepareQueryFields(ctx, t.req, t.collection.Schema(), q.results, q.plan, t.plan.GetProjectionItems())
 	default:
 		return t.reduceRetrieved(nil, q.results, q.plan, t.tr)
 	}
