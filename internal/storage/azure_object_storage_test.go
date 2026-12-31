@@ -46,6 +46,14 @@ import (
 )
 
 func TestWaitAzureCopyComplete(t *testing.T) {
+	t.Run("report missing copy destination", func(t *testing.T) {
+		patch := mockey.Mock((*blockblob.Client).GetProperties).Return(blob.GetPropertiesResponse{}, &azcore.ResponseError{ErrorCode: string(bloberror.BlobNotFound), StatusCode: http.StatusNotFound}).Build()
+		defer patch.UnPatch()
+		_, err := waitAzureCopyComplete(context.Background(), new(blockblob.Client), "dst", "source", "copy-id", false)
+		var destErr *objectstore.CopyDestinationError
+		require.ErrorAs(t, err, &destErr)
+		require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	})
 	t.Run("unknown status", func(t *testing.T) {
 		client, _ := mockAzureCopyStatuses(t, []blob.CopyStatusType{"unknown"}, "source", "copy-id", "")
 		_, err := waitAzureCopyComplete(context.Background(), client, "dst", "source", "copy-id", false)

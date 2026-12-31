@@ -790,6 +790,7 @@ func TestAsyncManifestDropColumns(t *testing.T) {
 	base := path.Join(cfg.RootPath, "async_drop_columns", "seg1")
 
 	seed, err := CommitManifestUpdates(MarshalManifestPath(base, 0), cfg, &ManifestUpdates{
+		VoeGroups: []VoeGroup{{Fields: []int64{100, 200}, Files: []string{"shared"}}},
 		ColumnGroups: []ColumnGroupEntry{{
 			Columns: []string{"100"},
 			Format:  "parquet",
@@ -810,6 +811,9 @@ func TestAsyncManifestDropColumns(t *testing.T) {
 	fields, err = GetManifestFieldIDs(dropped.ManifestPath, cfg)
 	require.NoError(t, err)
 	require.NotContains(t, fields, int64(100))
+	groups, err := GetManifestVoeGroups(dropped.ManifestPath, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []VoeGroup{{Fields: []int64{100, 200}, Files: []string{path.Join(base, "_voe", "shared")}}}, groups)
 }
 
 func TestSubmitManifestSnapshotMeta(t *testing.T) {

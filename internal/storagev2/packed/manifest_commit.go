@@ -67,6 +67,7 @@ type ManifestUpdates struct {
 	// descriptors instead of the writer-owned C payload. Staged before
 	// DeltaLogs / Stats, matching the NewFiles ordering.
 	ColumnGroups []ColumnGroupEntry
+	VoeGroups    []VoeGroup
 	// DeltaLogs is the list of delta-log entries to register.
 	DeltaLogs []DeltaLogEntry
 	// Stats is the list of stat entries (bloom filter, bm25, etc.) to
@@ -103,7 +104,7 @@ func (u *ManifestUpdates) isEmpty() bool {
 	if u.NewFiles != nil {
 		return false
 	}
-	return len(u.ColumnGroups) == 0 && len(u.DeltaLogs) == 0 && len(u.Stats) == 0 &&
+	return len(u.ColumnGroups) == 0 && len(u.VoeGroups) == 0 && len(u.DeltaLogs) == 0 && len(u.Stats) == 0 &&
 		len(u.Indexes) == 0 && len(u.DropIndexes) == 0 && len(u.DropColumns) == 0
 }
 
@@ -136,7 +137,7 @@ func CommitManifestUpdates(baseManifestPath string,
 	}
 	if updates.NewFiles == nil && len(updates.ColumnGroups) == 0 && len(updates.DeltaLogs) == 0 &&
 		len(updates.Stats) == 0 && len(updates.Indexes) == 0 && len(dropIndexIDs) == 0 &&
-		len(updates.DropColumns) == 0 {
+		len(updates.DropColumns) == 0 && len(updates.VoeGroups) == 0 {
 		return baseManifestPath, nil
 	}
 
@@ -197,6 +198,12 @@ func applyManifestUpdates(handle C.LoonTransactionHandle, updates *ManifestUpdat
 
 	if err := addColumnGroupEntries(handle, updates.ColumnGroups); err != nil {
 		return err
+	}
+
+	for _, group := range updates.VoeGroups {
+		if err := stageVoeGroup(handle, group); err != nil {
+			return err
+		}
 	}
 
 	for _, entry := range updates.DeltaLogs {

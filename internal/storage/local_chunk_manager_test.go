@@ -824,7 +824,7 @@ func TestLocalCM(t *testing.T) {
 			dstKey := path.Join(localPath, testCopyRoot, "dst", "file")
 
 			err := testCM.Copy(ctx, srcKey, dstKey)
-			assert.Error(t, err)
+			assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 		})
 
 		// Test copy overwrite existing file

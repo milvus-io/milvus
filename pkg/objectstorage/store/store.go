@@ -31,6 +31,14 @@ type CopyRequest struct {
 	Destination Object
 }
 
+// CopyDestinationError identifies a failure observed on the destination
+// before completion was confirmed. A missing destination says nothing about the source.
+type CopyDestinationError struct{ Err error }
+
+func (e *CopyDestinationError) Error() string { return e.Err.Error() }
+
+func (e *CopyDestinationError) Unwrap() error { return e.Err }
+
 // CopySizeError means the destination write completed but its size could not
 // be obtained or validated. Callers must retain the destination for cleanup.
 // Err preserves the underlying failure for error classification.
