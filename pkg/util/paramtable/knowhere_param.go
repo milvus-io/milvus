@@ -28,8 +28,8 @@ type knowhereParamSnapshot struct {
 
 type knowhereConfig struct {
 	Enable         ParamItem  `refreshable:"true"`
-	IndexParam     ParamGroup `refreshable:"true"`
 	MRLRefineRatio ParamItem  `refreshable:"false"`
+	IndexParam     ParamGroup `refreshable:"true"`
 
 	cache    atomic.Pointer[knowhereParamSnapshot]
 	reloadMu sync.Mutex
