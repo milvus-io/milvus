@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -351,6 +353,194 @@ func (s *WriteDedupSuite) TestTTLFieldExpiryAndPartialUpdate() {
 	s.Equal(farFutureUs, gotExpireAtAfter, "pk=6 expire_at must remain preserved after restart")
 }
 
+// TestTTLFieldPurgedEntryEventuallyAndSessionReads is a regression test for
+// ttl_field collections where expired rows remain physically present in a
+// sealed segment on disk (expired ratio below segment auto-compaction
+// threshold) after PKIndex compaction physically purges them past the 7-day
+// grace window. Subsequent re-Insert, Upsert, and Delete emit zero WAL delete
+// rows, yet Eventually and Session reads (powered by Proxy deriving
+// EntityTtlPhysicalTime from BeginTs) must report exact counts with neither
+// duplicate rows nor resurrected deletes.
+func (s *WriteDedupSuite) TestTTLFieldPurgedEntryEventuallyAndSessionReads() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestPKIndexTTLPurgeNonStrong" + funcutil.GenRandomStr()
+	s.createTTLFieldCollection(ctx, collectionName, true)
+
+	now := time.Now().UTC()
+	// Backdate 8 days (> hardcoded 7-day defaultTTLPurgeGrace) so real PKIndex
+	// compaction purges these entries deterministically without any test hook.
+	expired8d := now.Add(-8 * 24 * time.Hour).Format(time.RFC3339Nano)
+	farFuture := now.Add(1 * time.Hour).Format(time.RFC3339Nano)
+
+	// 1. Seed 3 expired rows (pk=1, 2, 3) alongside 100 live rows (pk=1000..1099)
+	//    so the sealed segment's expired ratio (~2.9%) stays well below segment
+	//    TTL auto-compaction threshold and the expired rows remain on disk.
+	const baseLiveRows = 100
+	pks := make([]int64, 0, 3+baseLiveRows)
+	tags := make([]int64, 0, 3+baseLiveRows)
+	tsStrs := make([]string, 0, 3+baseLiveRows)
+	valid := make([]bool, 0, 3+baseLiveRows)
+	for _, pk := range []int64{1, 2, 3} {
+		pks = append(pks, pk)
+		tags = append(tags, pk)
+		tsStrs = append(tsStrs, expired8d)
+		valid = append(valid, true)
+	}
+	for i := 0; i < baseLiveRows; i++ {
+		pk := int64(1000 + i)
+		pks = append(pks, pk)
+		tags = append(tags, pk)
+		tsStrs = append(tsStrs, farFuture)
+		valid = append(valid, true)
+	}
+	seedResp, err := s.rawInsertTTLField(ctx, collectionName, pks, tags, tsStrs, valid)
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(seedResp.GetStatus()), seedResp.GetStatus().GetReason())
+
+	// Flush #1 creates L0 SST #1 and seals the segment containing pk=1, 2, 3.
+	s.flush(ctx, collectionName)
+	manifests := s.waitForManifestAfter(ctx, collectionName, map[string]int64{})
+
+	// 2. Create 3 more L0 SSTs (total 4 == default PKIndexCompactionL0Trigger)
+	//    by inserting one live sentinel row per flush.
+	const sentinelRows = 3
+	for i := 0; i < sentinelRows; i++ {
+		prevVersions := make(map[string]int64, len(manifests))
+		for vch, m := range manifests {
+			prevVersions[vch] = m.GetVersion()
+		}
+		pk := int64(2000 + i)
+		r, err := s.rawInsertTTLField(ctx, collectionName, []int64{pk}, []int64{pk}, []string{farFuture}, []bool{true})
+		s.Require().NoError(err)
+		s.Require().True(merr.Ok(r.GetStatus()), r.GetStatus().GetReason())
+		s.flush(ctx, collectionName)
+		manifests = s.waitForManifestAfter(ctx, collectionName, prevVersions)
+	}
+
+	// 3. Wait for DataCoord's PKIndex compaction inspector (10s interval) to
+	//    compact the 4 L0 SSTs into 1 sorted run and physically purge pk=1, 2, 3.
+	var compacted *pkindexpb.Manifest
+	s.Require().Eventually(func() bool {
+		pointers, err := s.manifestPointers(ctx, collectionName)
+		if err != nil || len(pointers) != 1 {
+			return false
+		}
+		for _, p := range pointers {
+			raw, err := s.Cluster.ChunkManager.Read(ctx, p.GetBodyKey())
+			if err != nil {
+				return false
+			}
+			var m pkindexpb.Manifest
+			if err := proto.Unmarshal(raw, &m); err != nil {
+				return false
+			}
+			if len(m.GetSsts()) == 1 && m.GetSsts()[0].GetSortedRunId() > 0 {
+				compacted = &m
+				return true
+			}
+		}
+		return false
+	}, 45*time.Second, 250*time.Millisecond, "PKIndex L0 compaction must compact 4 SSTs and purge >7d expired entries")
+	s.Require().Equal(int64(baseLiveRows+sentinelRows), compacted.GetSsts()[0].GetNumEntries(),
+		"compacted PKIndex SST must physically purge the 3 expired (>7d) entries while retaining all 103 live rows")
+
+	// 4. Restart StreamingNode so it recovers strictly from the TTL-purged
+	//    compacted manifest (pk=1, 2, 3 physically absent from PKIndex, yet
+	//    still present in the sealed segment on disk).
+	for _, sn := range s.Cluster.GetAllStreamingNodes() {
+		_ = sn.Stop()
+	}
+	s.Cluster.AddStreamingNode()
+	s.waitUntilQueryable(ctx, collectionName)
+
+	// 5. Re-Insert pk=1, Upsert pk=2, and Delete pk=3. Because all three were
+	//    purged from PKIndex, each emits zero WAL delete rows.
+	delBeforeInsert := s.totalWALDeleteRows()
+	insResp, err := s.rawInsertTTLField(ctx, collectionName, []int64{1}, []int64{101}, []string{farFuture}, []bool{true})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(insResp.GetStatus()), insResp.GetStatus().GetReason())
+	s.Equal(delBeforeInsert, s.totalWALDeleteRows(), "Insert of TTL-purged pk=1 must emit zero WAL delete rows")
+
+	delBeforeUpsert := s.totalWALDeleteRows()
+	upsertResp := s.upsertTTLField(ctx, collectionName, []int64{2}, []int64{202}, []string{farFuture}, []bool{true})
+	s.Equal(delBeforeUpsert, s.totalWALDeleteRows(), "Upsert of TTL-purged pk=2 must prune delete effect to zero WAL delete rows")
+
+	delBeforeDelete := s.totalWALDeleteRows()
+	s.deleteFromPartition(ctx, collectionName, "", []int64{3})
+	s.Equal(delBeforeDelete, s.totalWALDeleteRows(), "Delete of TTL-purged pk=3 must be filtered out with zero WAL delete rows")
+
+	const expectedCount = int64(baseLiveRows + sentinelRows + 2) // 100 base + 3 sentinels + pk=1 + pk=2
+	expectedTags := map[int64]int64{1: 101, 2: 202}
+	sessionTs := upsertResp.GetTimestamp()
+
+	// 6. Verify Strong, Session, and Eventually queries all report exact count
+	//    (105) and tags ({1:101, 2:202}) — no duplicate rows for pk=1/pk=2 and
+	//    no resurrected pk=3 from the sealed segment.
+	s.Equal(expectedCount, s.queryCountWithConsistency(ctx, collectionName, commonpb.ConsistencyLevel_Strong, 0))
+	s.Equal(expectedTags, s.queryTagsWithConsistency(ctx, collectionName, []int64{1, 2, 3}, commonpb.ConsistencyLevel_Strong, 0))
+
+	s.Equal(expectedCount, s.queryCountWithConsistency(ctx, collectionName, commonpb.ConsistencyLevel_Session, sessionTs),
+		"Session count(*) must not double-count purged+re-written keys or resurrect purged+deleted keys")
+	s.Equal(expectedTags, s.queryTagsWithConsistency(ctx, collectionName, []int64{1, 2, 3}, commonpb.ConsistencyLevel_Session, sessionTs))
+
+	s.Require().Eventually(func() bool {
+		return s.queryCountWithConsistency(ctx, collectionName, commonpb.ConsistencyLevel_Eventually, 1) == expectedCount
+	}, 20*time.Second, 200*time.Millisecond, "Eventually count(*) must converge to exact count 105 without duplicates or resurrected rows")
+	s.Equal(expectedTags, s.queryTagsWithConsistency(ctx, collectionName, []int64{1, 2, 3}, commonpb.ConsistencyLevel_Eventually, 1))
+}
+
+func (s *WriteDedupSuite) queryCountWithConsistency(ctx context.Context, collectionName string, level commonpb.ConsistencyLevel, guaranteeTs uint64) int64 {
+	queryResp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+		CollectionName:     collectionName,
+		OutputFields:       []string{"count(*)"},
+		ConsistencyLevel:   level,
+		GuaranteeTimestamp: guaranteeTs,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(queryResp.GetStatus()), queryResp.GetStatus().GetReason())
+	for _, field := range queryResp.GetFieldsData() {
+		if field.GetFieldName() == "count(*)" {
+			return field.GetScalars().GetLongData().GetData()[0]
+		}
+	}
+	s.Require().Fail("the query response carries no count(*) field")
+	return 0
+}
+
+func (s *WriteDedupSuite) queryTagsWithConsistency(ctx context.Context, collectionName string, pks []int64, level commonpb.ConsistencyLevel, guaranteeTs uint64) map[int64]int64 {
+	values := make([]string, 0, len(pks))
+	for _, pk := range pks {
+		values = append(values, strconv.FormatInt(pk, 10))
+	}
+	queryResp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+		CollectionName:     collectionName,
+		Expr:               fmt.Sprintf("%s in [%s]", dedupPKField, strings.Join(values, ", ")),
+		OutputFields:       []string{dedupPKField, dedupTagField},
+		ConsistencyLevel:   level,
+		GuaranteeTimestamp: guaranteeTs,
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(queryResp.GetStatus()), queryResp.GetStatus().GetReason())
+
+	var keys, tags []int64
+	for _, field := range queryResp.GetFieldsData() {
+		switch field.GetFieldName() {
+		case dedupPKField:
+			keys = field.GetScalars().GetLongData().GetData()
+		case dedupTagField:
+			tags = field.GetScalars().GetLongData().GetData()
+		}
+	}
+	s.Require().Len(tags, len(keys))
+	tagOf := make(map[int64]int64, len(keys))
+	for i, key := range keys {
+		tagOf[key] = tags[i]
+	}
+	return tagOf
+}
+
 func (s *WriteDedupSuite) queryExpireAt(ctx context.Context, collectionName string, pk int64) (int64, bool) {
 	queryResp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		CollectionName:   collectionName,
@@ -492,7 +682,7 @@ func (s *WriteDedupSuite) rawInsertTTLField(ctx context.Context, collectionName 
 	})
 }
 
-func (s *WriteDedupSuite) upsertTTLField(ctx context.Context, collectionName string, pks, tags []int64, validStrings []string, validData []bool) {
+func (s *WriteDedupSuite) upsertTTLField(ctx context.Context, collectionName string, pks, tags []int64, validStrings []string, validData []bool) *milvuspb.MutationResult {
 	resp, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
 		CollectionName: collectionName,
 		FieldsData: []*schemapb.FieldData{
@@ -525,4 +715,5 @@ func (s *WriteDedupSuite) upsertTTLField(ctx context.Context, collectionName str
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(resp.GetStatus()), resp.GetStatus().GetReason())
+	return resp
 }
