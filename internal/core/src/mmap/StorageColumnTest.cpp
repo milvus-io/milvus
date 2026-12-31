@@ -336,6 +336,54 @@ TEST(StorageColumnTest, CurrentCellKeepsMaskedAndFilteredPositions) {
     EXPECT_TRUE(batch.validity[0]);
     EXPECT_TRUE(batch.data_skipped[0]);
     EXPECT_FALSE(result->NextBatch(&batch));
+
+    auto skip_values = std::make_shared<const detail::ColumnFilter>(
+        detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+        [](int64_t chunk) { return chunk == 0; },
+        /*skipped_validity_required=*/false);
+    for (const auto policy :
+         {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        SCOPED_TRACE(static_cast<int>(policy));
+        int64_t skipped[]{1, 0};
+        const auto before = accessor->takes;
+        auto pruned = column.Take(nullptr,
+                                  {OffsetView::From(skipped, 2),
+                                   TargetType::Int64,
+                                   skip_values,
+                                   policy});
+        if (policy == TakePinPolicy::Batch) {
+            skipped[0] = 2;  // Batch no longer borrows the caller's offsets.
+        }
+        EXPECT_TRUE(pruned->Get<int64_t>(0).data_skipped);
+        EXPECT_TRUE(pruned->GetOwn().data_skipped[1]);
+        EXPECT_EQ(accessor->takes, before);
+        EXPECT_FALSE(pruned->IsValid(0));
+        EXPECT_EQ(accessor->taken, (std::vector<int64_t>{1}));
+        EXPECT_TRUE(pruned->IsValid(1));
+
+        const auto start = accessor->takes;
+        auto mixed = column.Take(
+            nullptr,
+            {options.offsets, TargetType::Int64, skip_values, policy, &view});
+        const auto owned = mixed->GetOwn();
+        EXPECT_EQ(accessor->takes, start + 1);
+        EXPECT_EQ(accessor->taken, (std::vector<int64_t>{2}));
+        EXPECT_TRUE(owned.data_skipped[1]);
+        EXPECT_TRUE(owned.data_skipped[4]);
+        EXPECT_EQ(owned.values.data_as<int64_t>()[3], 30);
+    }
+
+    auto check_first = column.Take(
+        nullptr, {OffsetView::Range(1, 1), TargetType::Int64, skip_values});
+    EXPECT_FALSE(check_first->IsValid(0));
+    const auto reads = accessor->takes;
+    EXPECT_TRUE(check_first->Get<int64_t>(0).data_skipped);
+    EXPECT_EQ(accessor->takes, reads);
+
+    auto validity = column.Take(
+        nullptr, {OffsetView::Range(0, 2), TargetType::None, skip_values});
+    EXPECT_FALSE(validity->GetOwn().validity[1]);
+    EXPECT_EQ(accessor->taken, (std::vector<int64_t>{0, 1}));
 }
 
 TEST(StorageColumnTest, PhysicalFieldsStayOnChunkStorage) {

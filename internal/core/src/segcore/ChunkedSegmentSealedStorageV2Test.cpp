@@ -26,11 +26,14 @@
 #include <arrow/util/base64.h>
 #include <boost/filesystem/operations.hpp>
 #include <folly/CancellationToken.h>
+#include <folly/OperationCancelled.h>
 #include <folly/ScopeGuard.h>
+#include <folly/system/ThreadName.h>
 #include <fmt/core.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <parquet/arrow/writer.h>
+#include <parquet/exception.h>
 #include <parquet/properties.h>
 #include <stdlib.h>
 #include <time.h>
@@ -99,6 +102,7 @@
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/format/vortex/vortex_translater.h"
@@ -324,6 +328,48 @@ AddWarmupProperty(milvus::proto::schema::CollectionSchema& schema_proto,
     prop->set_key(key);
     prop->set_value(value);
 }
+
+// Substitute only after planning so the real reopen chooses the executor
+// and handles an exceptional completion from the loader.
+class FailingColumnLoader final : public milvus_storage::api::ColumnLoader {
+ public:
+    using Result = arrow::Result<milvus_storage::api::LoadedColumns>;
+
+    explicit FailingColumnLoader(std::exception_ptr failure)
+        : failure_(std::move(failure)) {
+    }
+
+    arrow::Result<milvus_storage::api::ColumnDiff>
+    diff(const std::shared_ptr<const milvus_storage::api::Manifest>&)
+        const override {
+        return arrow::Status::NotImplemented("unused");
+    }
+
+    arrow::Result<milvus::cachinglayer::LoadingResourceUsage>
+    estimate(const std::vector<std::string>&) const override {
+        return arrow::Status::NotImplemented("unused");
+    }
+
+    Result
+    load(const std::vector<std::string>&) const override {
+        return arrow::Status::NotImplemented("unused");
+    }
+
+    folly::SemiFuture<Result>
+    load_async(std::vector<std::string>,
+               folly::CancellationToken) const override {
+        return folly::makeSemiFuture().deferValue(
+            [this](folly::Unit) -> Result {
+                thread_name = folly::getCurrentThreadName().value_or("");
+                std::rethrow_exception(failure_);
+            });
+    }
+
+    mutable std::string thread_name;
+
+ private:
+    const std::exception_ptr failure_;
+};
 
 // Hold the first storage open until the test releases it. The storage API
 // drains issued opens on cancellation, so delaying its future lets the test
@@ -1035,6 +1081,31 @@ TEST_P(TestLazyManifest, ColumnLoaderLoadSearchAndReopen) {
         single->load_info, single->diff, single->fields);
     EXPECT_EQ(partial_usage.profile.added_usage.memory_bytes,
               selected_usage->resident.memory_bytes);
+
+    const auto check_failure = [&](std::exception_ptr failure, ErrorCode code) {
+        auto failed = sealed->PrepareLoadPlan(
+            &ctx, &partial_info, nullptr, {partial, nullptr});
+        auto loader = std::make_shared<FailingColumnLoader>(std::move(failure));
+        failed->diff.column_loader = loader;
+        try {
+            sealed->ExecuteLoadPlan(&ctx, *failed);
+            FAIL() << "Expected ColumnLoader failure";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), code);
+        }
+        EXPECT_TRUE(loader->thread_name.starts_with(
+            GetParam() ? "SEGC_ALOAD_" : "MIDD_SEGC_POOL"))
+            << loader->thread_name;
+        EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), initial);
+    };
+    check_failure(std::make_exception_ptr(folly::OperationCancelled()),
+                  ErrorCode::FollyCancel);
+    check_failure(
+        std::make_exception_ptr(
+            ::parquet::ParquetStatusException(milvus_storage::MakeExtendError(
+                milvus_storage::ExtendStatusCode::StorageTransientTimeout,
+                "footer timeout"))),
+        ErrorCode::StorageTransientError);
 
     auto truncated = std::make_shared<milvus_storage::api::ColumnGroups>(
         milvus_storage::api::copy_column_groups(*second.GetColumnGroups()));

@@ -10440,20 +10440,26 @@ ChunkedSegmentSealedImpl::StageColumnsWithLoader(
     }
 
     if (diff.column_loader) {
-        // Storage captured the read mode in the plan. Pass cancellation even
-        // when the underlying reader uses synchronous I/O.
-        auto columns = diff.column_loader
-                           ->load_async(diff.needed_columns,
-                                        op_ctx ? op_ctx->cancellation_token
-                                               : folly::CancellationToken{})
-                           .via(storage::ResolveLoadExecutor(
-                               {}, op_ctx, segment_load_info.GetPriority()))
-                           .get();
+        const auto priority = segment_load_info.GetPriority();
+        // Opening eager columns can block on footer I/O in synchronous mode.
+        auto pool = storage::LoadAsyncReadEnabled()
+                        ? storage::ResolveLoadExecutor({}, op_ctx, priority)
+                        : ThreadPools::GetMiddleLoadExecutor(op_ctx, priority);
+        arrow::Result<milvus_storage::api::LoadedColumns> columns;
+        try {
+            columns = diff.column_loader
+                          ->load_async(diff.needed_columns,
+                                       op_ctx ? op_ctx->cancellation_token
+                                              : folly::CancellationToken{})
+                          .via(std::move(pool))
+                          .get();
+        } catch (const SegcoreError&) {
+            throw;
+        } catch (...) {
+            throw milvus_storage::ToSegcoreError(
+                milvus_storage::StatusFromException(std::current_exception()));
+        }
         if (!columns.ok()) {
-            if (columns.status().IsCancelled()) {
-                throw SegcoreError(ErrorCode::FollyCancel,
-                                   columns.status().ToString());
-            }
             throw milvus_storage::ToSegcoreError(columns.status());
         }
         CheckCancellation(op_ctx, id_, "ColumnLoader::load");

@@ -150,19 +150,43 @@ struct StorageTakeRequest {
     std::vector<std::vector<int64_t>> groups{};
     FixedVector<bool> skipped{};
 
+    bool
+    DeferSkippedValidity() const {
+        return field.is_nullable() && options.filter &&
+               !options.filter->SkippedValidityRequired();
+    }
+
     OwnedTakeData
     Gather(std::optional<size_t> group = std::nullopt,
            bool validity_only = false) const;
 };
 
+// IsValid() must still see real nulls after GetOwn(). Batch results can
+// outlive the input offsets, so retain the skipped rows by position.
+struct DeferredTakeValidity {
+    explicit DeferredTakeValidity(const StorageTakeRequest& request)
+        : source{request.field,
+                 request.accessor,
+                 request.column_name,
+                 request.token,
+                 {}},
+          offsets(request.options.offsets.size, -1) {
+    }
+
+    StorageTakeRequest source;
+    std::vector<int64_t> offsets;
+};
+
 class StorageTakeResult final : public TakeResult {
  public:
-    explicit StorageTakeResult(StorageTakeRequest request)
+    StorageTakeResult(StorageTakeRequest request,
+                      std::unique_ptr<DeferredTakeValidity> deferred)
         : type_(request.field.get_data_type()),
           target_(request.options.target_type),
           count_(request.options.offsets.size),
           mask_(request.options.candidate_mask),
-          request_(std::move(request)) {
+          request_(std::move(request)),
+          deferred_(std::move(deferred)) {
         if (request_->options.pin_policy == TakePinPolicy::Batch) {
             GetOwn();
         }
@@ -258,8 +282,16 @@ class StorageTakeResult final : public TakeResult {
         AssertInfo(!mask_ || (*mask_)[index],
                    "Take position {} was excluded by the candidate mask",
                    index);
-        if (!read_data && request_ && !request_->field.is_nullable()) {
-            return {};
+        if (!read_data) {
+            if (request_ && !request_->field.is_nullable()) {
+                return {};
+            }
+            if (deferred_ && deferred_->offsets[index] >= 0) {
+                auto& source = deferred_->source;
+                source.options.offsets =
+                    OffsetView::Range(deferred_->offsets[index], 1);
+                return {source.Gather().validity[0], false};
+            }
         }
         const auto local = Select(index, read_data);
         return {!data_.validity || data_.validity[local],
@@ -304,6 +336,7 @@ class StorageTakeResult final : public TakeResult {
     const int64_t count_;
     const TargetBitmapView* const mask_;
     mutable std::optional<StorageTakeRequest> request_;
+    const std::unique_ptr<DeferredTakeValidity> deferred_;
     mutable OwnedTakeData data_;
     mutable std::optional<size_t> current_;
     int64_t next_ = 0;
@@ -574,6 +607,7 @@ StorageTakeRequest::Gather(std::optional<size_t> group,
     const auto first = group.value_or(0);
     const auto end = group ? first + 1 : std::max<size_t>(1, groups.size());
     const bool scatter = !skipped.empty() || (!group && !groups.empty());
+    const bool prune_skipped = !field.is_nullable() || DeferSkippedValidity();
     for (auto id = first; id < end; ++id) {
         if (token.isCancellationRequested()) {
             ThrowInfo(ErrorCode::FollyCancel, "Storage take canceled");
@@ -594,8 +628,8 @@ StorageTakeRequest::Gather(std::optional<size_t> group,
                 owner->skipped[dest] = true;
             }
             if ((options.candidate_mask && !(*options.candidate_mask)[pos]) ||
-                (!field.is_nullable() &&
-                 (target == TargetType::None || skip))) {
+                (skip && prune_skipped) ||
+                (!field.is_nullable() && target == TargetType::None)) {
                 continue;
             }
             selected.push_back(options.offsets[pos]);
@@ -694,6 +728,8 @@ StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
         request.skipped.resize(count, false);
     }
 
+    const bool defer_validity = request.DeferSkippedValidity();
+    std::unique_ptr<DeferredTakeValidity> deferred;
     std::unordered_map<size_t, size_t> group_ids;
     size_t group = 0;
     for (int64_t i = 0; i < count; ++i) {
@@ -711,6 +747,13 @@ StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
             const auto id = milvus::GetChunkIDByOffset(offset, *bounds).first;
             if (filter) {
                 request.skipped[i] = options.filter->CanSkipPhysicalCell(id);
+                if (defer_validity && request.skipped[i]) {
+                    if (!deferred) {
+                        deferred =
+                            std::make_unique<DeferredTakeValidity>(request);
+                    }
+                    deferred->offsets[i] = offset;
+                }
             }
             if (split) {
                 group =
@@ -741,7 +784,8 @@ StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
             }
         }
     }
-    return std::make_unique<StorageTakeResult>(std::move(request));
+    return std::make_unique<StorageTakeResult>(std::move(request),
+                                               std::move(deferred));
 }
 
 }  // namespace milvus

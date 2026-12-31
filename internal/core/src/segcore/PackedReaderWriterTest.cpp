@@ -444,6 +444,24 @@ TEST_F(CPackedImportTest, ColumnLoaderReadsPlainAndEncryptedManifests) {
         auto growing = milvus::segcore::CreateGrowingSegment(
             fields, milvus::empty_index_meta, info.segmentid());
         growing->SetLoadInfo(info);
+        if (encrypted) {
+            // A failed key lookup must leave the checkpoint retryable.
+            EXPECT_CALL(*cipher, GetDecryptor(17, 23, "column-edek"))
+                .WillOnce(testing::Throw(::parquet::ParquetStatusException(
+                    milvus_storage::MakeExtendError(
+                        milvus_storage::ExtendStatusCode::
+                            StorageTransientTimeout,
+                        "key request timeout"))))
+                .RetiresOnSaturation();
+            try {
+                growing->Load(trace, &ctx);
+                FAIL() << "Expected encrypted checkpoint load to fail";
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(),
+                          milvus::StorageTransientError);
+            }
+            EXPECT_EQ(growing->get_row_count(), 0);
+        }
         growing->Load(trace, &ctx);
         const auto recovered = growing->GetColumn(value);
         ASSERT_NE(recovered, nullptr);

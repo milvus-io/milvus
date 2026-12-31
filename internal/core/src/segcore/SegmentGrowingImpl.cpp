@@ -87,7 +87,6 @@
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/column_loader.h"
-#include "segcore/storagev2translator/AsyncLoadException.h"
 #include "mmap/Types.h"
 #include "pb/schema.pb.h"
 #include "pb/segcore.pb.h"
@@ -4686,10 +4685,6 @@ SegmentGrowingImpl::LoadCheckpointWithColumnLoader(
         storage::MakeManifestKeyRetriever(schema->has_encryption_zone()));
     const auto unwrap = [](auto result) {
         if (!result.ok()) {
-            if (result.status().IsCancelled()) {
-                throw SegcoreError(ErrorCode::FollyCancel,
-                                   result.status().ToString());
-            }
             throw milvus_storage::ToSegcoreError(result.status());
         }
         return std::move(result).ValueOrDie();
@@ -4789,8 +4784,11 @@ SegmentGrowingImpl::LoadCheckpointWithColumnLoader(
         if (manifest_sizes_complete_ && !columns.empty()) {
             reader_ = columns.begin()->second.reader;
         }
+    } catch (const SegcoreError&) {
+        throw;
     } catch (...) {
-        storagev2translator::detail::RethrowAsyncLoadException();
+        throw milvus_storage::ToSegcoreError(
+            milvus_storage::StatusFromException(std::current_exception()));
     }
     ApplyCheckpointFields(schema, num_rows, results, op_ctx);
 }
