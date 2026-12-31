@@ -45,7 +45,7 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 	}
 	defer broadcaster.Close()
 
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
+	coll, err := c.getCollectionForNonSplitDDL(ctx, req.GetDbName(), req.GetCollectionName(), "AlterCollection")
 	if err != nil {
 		return err
 	}
@@ -137,7 +137,7 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 				Properties: properties,
 			},
 		}).
-		WithBroadcast(coll.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		WithBroadcast(coll.DDLChannels(), message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		rollbackAlterCollectionAnalyzerFileResourceReservation(ctx, c.meta, coll.CollectionID, addedFileResourceIds, err)

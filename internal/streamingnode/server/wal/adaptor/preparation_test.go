@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -38,7 +39,11 @@ func (*preparationTestRunner) Close() { panic("unpatched") }
 
 type preparationTestShardManager struct{ shards.ShardManager }
 
-func (*preparationTestShardManager) WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey) (<-chan struct{}, error) {
+func (*preparationTestShardManager) SplitState(string) splitstate.State {
+	return splitstate.State{}
+}
+
+func (*preparationTestShardManager) WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey, string) (<-chan struct{}, error) {
 	panic("unpatched")
 }
 
@@ -80,7 +85,7 @@ func installPreparationTestInterceptor(t *testing.T, w *walAdaptorImpl) function
 		ChannelInfo: w.Channel(), CurrentClusterID: "local", InitialRecoverSnapshot: &recovery.RecoverySnapshot{},
 	})
 	require.NoError(t, err)
-	param := &interceptors.InterceptorBuildParam{ReplicateManager: rm}
+	param := &interceptors.InterceptorBuildParam{ReplicateManager: rm, ShardManager: &preparationTestShardManager{}}
 	idempotencyInterceptor := idempotency.NewInterceptorBuilder().Build(param)
 	t.Cleanup(redoInterceptor.Close)
 	t.Cleanup(idempotencyInterceptor.Close)

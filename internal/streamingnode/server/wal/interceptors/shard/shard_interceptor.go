@@ -43,6 +43,7 @@ type shardInterceptor struct {
 func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
 		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
+		message.MessageTypePrepareShardSplit:  impl.handleSplit,
 		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
 		message.MessageTypeDropCollection:     impl.handleDropCollection,
 		message.MessageTypeCreateIndex:        impl.handleCreateIndex,
@@ -235,6 +236,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
 	header := insertMsg.Header()
+	splitTarget := message.SplitTargetOf(msg)
 	collectionID := header.GetCollectionId()
 	schemaVersion := header.GetSchemaVersion()
 	correctSchemaVersion, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(header)
@@ -301,6 +303,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
 			PartitionID:  partition.GetPartitionId(),
+			SplitTarget:  splitTarget,
 			ModifiedMetrics: stats.ModifiedMetrics{
 				Rows:       partition.GetRows(),
 				BinarySize: partition.GetBinarySize(),
@@ -492,7 +495,10 @@ func (impl *shardInterceptor) handleAlterCollection(ctx context.Context, msg mes
 func (impl *shardInterceptor) handleCreateSegment(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	createSegmentMsg := message.MustAsMutableCreateSegmentMessageV2(msg)
 	h := createSegmentMsg.Header()
-	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId()}, h.GetSegmentId()); err != nil {
+	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId()}, h.GetSegmentId(), message.SplitTargetOf(msg).GetVchannel()); err != nil {
+		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
+			return nil, err
+		}
 		// The segment can not be created at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
@@ -580,6 +586,7 @@ func (impl *shardInterceptor) Close() {
 type mutableInsertOrUpsert struct {
 	ctx              context.Context
 	header           *message.InsertOrUpsertHeader
+	splitTarget      *message.SplitTarget
 	primary          *schemapb.FieldSchema
 	readRows         func(context.Context) (*message.InsertRows, error)
 	overwriteColumns func([]*schemapb.FieldData)
@@ -681,6 +688,7 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	header := mutable.header
 	collectionID := header.GetCollectionId()
+	mutable.splitTarget = message.SplitTargetOf(msg)
 
 	version, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{CollectionId: collectionID, SchemaVersion: header.SchemaVersion})
 	if errors.Is(err, shards.ErrCollectionSchemaVersionNotMatch) {
@@ -805,7 +813,13 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	requests := make([]*shards.AssignSegmentRequest, len(header.GetPartitions()))
 	for index, partition := range header.GetPartitions() {
 		partition.BinarySize = sizes[index]
-		requests[index] = &shards.AssignSegmentRequest{CollectionID: collectionID, PartitionID: partition.GetPartitionId(), ModifiedMetrics: stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()}, TimeTick: msg.TimeTick()}
+		requests[index] = &shards.AssignSegmentRequest{
+			CollectionID:    collectionID,
+			PartitionID:     partition.GetPartitionId(),
+			SplitTarget:     mutable.splitTarget,
+			ModifiedMetrics: stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()},
+			TimeTick:        msg.TimeTick(),
+		}
 		if session != nil {
 			requests[index].TxnSession = session
 		}

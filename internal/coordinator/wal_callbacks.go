@@ -32,6 +32,7 @@ func RegisterWALCallbacks(s *mixCoordImpl) {
 		mixCoord: s,
 	}
 	walCallback.registerAlterWALCallback()
+	walCallback.registerPrepareShardSplitCallback()
 }
 
 // WALCallback is the callback for WAL-related operations.
@@ -42,6 +43,20 @@ type WALCallback struct {
 // registerAlterWALCallback registers the alter WAL callback.
 func (c *WALCallback) registerAlterWALCallback() {
 	registry.RegisterAlterWALV2AckCallback(c.alterWALV2AckCallback)
+}
+
+func (c *WALCallback) registerPrepareShardSplitCallback() {
+	registry.RegisterPrepareShardSplitV2AckCallback(c.prepareShardSplitV2AckCallback)
+}
+
+func (c *WALCallback) prepareShardSplitV2AckCallback(
+	ctx context.Context,
+	r message.BroadcastResultPrepareShardSplitMessageV2,
+) error {
+	if err := c.mixCoord.rootcoordServer.PrepareShardSplitV2AckCallback(ctx, r); err != nil {
+		return err
+	}
+	return c.mixCoord.datacoordServer.ObserveShardSplitAck(ctx, r)
 }
 
 // alterWALV2AckCallback is the callback function for AlterWAL message ack.

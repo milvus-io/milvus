@@ -52,8 +52,9 @@ func transformFrontierBounds(ctx context.Context, metadata *meta.Meta, imports b
 	if collection == nil {
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d metadata is not ready", collectionID)
 	}
-	bounds := make(map[string]uint64, len(collection.VChannelNames))
-	for _, channel := range collection.VChannelNames {
+	readChannels := collection.PublishedReadVChannels()
+	bounds := make(map[string]uint64, len(readChannels))
+	for _, channel := range readChannels {
 		checkpoint := metadata.GetChannelCheckpoint(channel)
 		if checkpoint == nil || checkpoint.GetTimestamp() == 0 || funcutil.IsDroppedChannelCheckpoint(checkpoint) {
 			return nil, merr.WrapErrServiceNotReadyMsg("Transform checkpoint for %s is not ready", channel)

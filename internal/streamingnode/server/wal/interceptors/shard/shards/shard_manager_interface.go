@@ -3,6 +3,7 @@ package shards
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -12,6 +13,10 @@ type ShardManager interface {
 	mlog.WithLogger
 
 	Channel() types.PChannelInfo
+
+	// SplitState returns immutable local admission metadata for a VChannel.
+	SplitState(vchannel string) splitstate.State
+	SetSplitState(collectionID int64, state splitstate.State)
 
 	CheckIfCollectionCanBeCreated(collectionID int64) error
 
@@ -34,7 +39,7 @@ type ShardManager interface {
 
 	DropPartition(msg message.ImmutableDropPartitionMessageV1)
 
-	CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64) error
+	CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64, splitTarget string) error
 
 	CheckIfSegmentCanBeFlushed(uniquePartitionKey PartitionUniqueKey, segmentID int64) error
 
@@ -52,7 +57,7 @@ type ShardManager interface {
 
 	RecordDelete(vchannel string, timeTick, rows, binarySize uint64)
 
-	WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey) (<-chan struct{}, error)
+	WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey, splitTarget string) (<-chan struct{}, error)
 
 	FlushAndFenceSegmentAllocUntil(collectionID int64, timetick uint64) ([]int64, error)
 

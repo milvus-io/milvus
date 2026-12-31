@@ -205,7 +205,12 @@ type Server struct {
 	// manage ways that data coord access other coord
 	broker broker.Broker
 
-	ddl *ddl.Callbacks
+	ddl               *ddl.Callbacks
+	splitWakeCh       chan struct{}
+	splitWakeOnce     sync.Once
+	splitDropHookOnce sync.Once
+	splitDropMu       sync.Mutex
+	droppedSplitColls map[int64]struct{}
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 
@@ -956,6 +961,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
+	if err := retry.Do(s.ctx, func() error { return recoveredMeta.RecoverShardSplits(s.ctx, s.collectionDropped) }, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -979,7 +987,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
-		return c.ID, c.VChannelNames
+		return c.ID, c.PublishedReadVChannels()
 	})
 	var manager dataview.Manager
 	firstAttempt := true
@@ -1195,6 +1203,7 @@ func (s *Server) startServerLoop() {
 	if Params.DataCoordCfg.EnableCompaction.GetAsBool() {
 		s.startCompaction()
 	}
+	s.startShardSplitLoop(s.serverLoopCtx)
 
 	s.serverLoopWg.Add(2)
 	s.startWatchService(s.serverLoopCtx)

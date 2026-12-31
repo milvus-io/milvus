@@ -23,6 +23,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -136,13 +138,13 @@ func TestShardManager(t *testing.T) {
 	err = m.CheckIfPartitionExists(PartitionUniqueKey{CollectionID: 1, PartitionID: 2})
 	assert.NoError(t, err)
 
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1001)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1001, "")
 	assert.ErrorIs(t, err, ErrSegmentExists)
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 3, PartitionID: 2}, 1001)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 3, PartitionID: 2}, 1001, "")
 	assert.ErrorIs(t, err, ErrCollectionNotFound)
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 4}, 1001)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 4}, 1001, "")
 	assert.ErrorIs(t, err, ErrPartitionNotFound)
-	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1003)
+	err = m.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1003, "")
 	assert.NoError(t, err)
 
 	err = m.CheckIfSegmentCanBeFlushed(PartitionUniqueKey{CollectionID: 1, PartitionID: 2}, 1001)
@@ -200,8 +202,8 @@ func TestShardManager(t *testing.T) {
 		WithTimeTick(600).
 		WithLastConfirmedUseMessageID().
 		IntoImmutableMessage(rmq.NewRmqID(3))
-	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating = make(chan struct{})
-	ch, err := m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10})
+	m.partitionManagers[PartitionUniqueKey{CollectionID: 7, PartitionID: 10}].onAllocating[""] = make(chan struct{})
+	ch, err := m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10}, "")
 	assert.NoError(t, err)
 	select {
 	case <-time.After(10 * time.Millisecond):
@@ -211,7 +213,7 @@ func TestShardManager(t *testing.T) {
 	m.CreateSegment(message.MustAsImmutableCreateSegmentMessageV2(createSegmentMsg))
 	assert.ErrorIs(t, m.CheckIfSegmentCanBeFlushed(PartitionUniqueKey{CollectionID: 7, PartitionID: 10}, 1003), ErrSegmentOnGrowing)
 	<-ch
-	ch, err = m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10})
+	ch, err = m.WaitUntilGrowingSegmentReady(PartitionUniqueKey{CollectionID: 7, PartitionID: 10}, "")
 	assert.NoError(t, err)
 	<-ch
 
@@ -277,7 +279,7 @@ func TestShardManager(t *testing.T) {
 	assert.False(t, m.partitionManagers[PartitionUniqueKey{CollectionID: 4, PartitionID: 5}].GetSegmentManager(1013).IsFlushed())
 
 	// Surviving partitions can accept later Inserts through a new segment.
-	surviving.onAllocating = make(chan struct{})
+	surviving.onAllocating[""] = make(chan struct{})
 	m.CreateSegment(message.MustAsImmutableCreateSegmentMessageV2(
 		message.NewCreateSegmentMessageBuilderV2().
 			WithVChannel("v1").
@@ -1085,4 +1087,82 @@ func TestCollectionInfoSchemaVersion(t *testing.T) {
 		Schema: &schemapb.CollectionSchema{Name: "x", Version: 3},
 	}
 	assert.Equal(t, int32(3), ci.SchemaVersion())
+}
+
+func TestShardManagerPreparingSplitStateAndDropCollection(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+
+	const (
+		src = "p0_10v0"
+		t1  = "p1_10v1"
+		t2  = "p2_10v2"
+	)
+
+	newMgr := func(t *testing.T, vc string, collID int64, st splitstate.State) *shardManagerImpl {
+		t.Helper()
+		w := mock_wal.NewMockWAL(t)
+		w.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+		f := syncutil.NewFuture[wal.WAL]()
+		f.Set(w)
+		mgr := RecoverShardManager(&ShardManagerRecoverParam{
+			ChannelInfo: types.PChannelInfo{Name: "p0", Term: 1},
+			WAL:         f,
+			InitialRecoverSnapshot: &recovery.RecoverySnapshot{
+				Checkpoint: &recovery.WALCheckpoint{TimeTick: 100},
+				WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
+					VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
+						vc: {
+							VChannel:     vc,
+							CollectionID: collID,
+							PartitionIDs: []int64{20},
+							State:        st.VChannelState,
+							Split:        st.Split,
+						},
+					},
+					GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{},
+				},
+			},
+			TxnManager: &mockedTxnManager{},
+		}).(*shardManagerImpl)
+		t.Cleanup(mgr.Close)
+		return mgr
+	}
+
+	split := &streamingpb.VChannelSplitState{
+		SplitTaskId:     55,
+		SourceVchannel:  src,
+		TargetVchannels: []string{t1, t2},
+	}
+	mgr := newMgr(t, src, 10, splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		Split:         split,
+	})
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, mgr.SplitState(src).VChannelState)
+
+	// CheckIfSegmentCanBeCreated rejects missing partition, stale allocation, and succeeds when onAllocating matches target.
+	assert.ErrorIs(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 99}, 1, t1), ErrPartitionNotFound)
+	err := mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
+	require.True(t, status.AsStreamingError(err).IsRoutingStale())
+	pm := mgr.partitionManagers[PartitionUniqueKey{CollectionID: 10, PartitionID: 20}]
+	pm.onAllocating[t1] = make(chan struct{})
+	require.NoError(t, mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1))
+
+	// SetSplitState cancels pending allocations and fences subsequent allocations on target-preparing shard.
+	pending := pm.WaitPendingGrowingSegmentReady(t1)
+	mgr.SetSplitState(10, splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: split})
+	<-pending
+	err = mgr.CheckIfSegmentCanBeCreated(PartitionUniqueKey{CollectionID: 10, PartitionID: 20}, 1, t1)
+	require.True(t, status.AsStreamingError(err).IsShardFenced())
+
+	// DropCollection clears split entry.
+	drop := message.MustAsImmutableDropCollectionMessageV1(
+		message.NewDropCollectionMessageBuilderV1().
+			WithVChannel(src).
+			WithHeader(&message.DropCollectionMessageHeader{CollectionId: 10}).
+			WithBody(&msgpb.DropCollectionRequest{}).
+			MustBuildMutable().WithTimeTick(200).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(20)),
+	)
+	mgr.DropCollection(drop)
+	assert.Empty(t, mgr.SplitState(src))
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/policy"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -124,6 +125,7 @@ func (m *shardManagerImpl) DropCollection(msg message.ImmutableDropCollectionMes
 		return
 	}
 
+	delete(m.splits, msg.VChannel())
 	collectionInfo := m.collections[collectionID]
 	delete(m.collections, collectionID)
 	// remove all partition and segment
@@ -321,4 +323,21 @@ func (m *shardManagerImpl) GetAllCollectionSchemaInfos() map[int64]CollectionSch
 		}
 	}
 	return infos
+}
+
+// SplitState returns a snapshot that stays immutable across subsequent transitions.
+func (m *shardManagerImpl) SplitState(vchannel string) splitstate.State {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.splits[vchannel]
+}
+
+func (m *shardManagerImpl) SetSplitState(collectionID int64, state splitstate.State) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info := m.collections[collectionID]
+	m.splits[info.VChannel] = state
+	for partitionID := range info.PartitionIDs {
+		m.partitionManagers[PartitionUniqueKey{CollectionID: collectionID, PartitionID: partitionID}].cancelPendingAllocations()
+	}
 }

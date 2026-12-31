@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -764,4 +765,32 @@ func TestNormalizeSegment_RePutAfterGCNoClone(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCollectionInfoDDLChannelsAndPublishedReadVChannels(t *testing.T) {
+	unsplit := &CollectionInfo{
+		VChannelNames: []string{"p0_1v0", "p1_1v1"},
+	}
+	assert.Equal(t, []string{"p0_1v0", "p1_1v1"}, unsplit.DDLChannels())
+	assert.Equal(t, []string{"p0_1v0", "p1_1v1"}, unsplit.PublishedReadVChannels())
+
+	coll := &CollectionInfo{
+		VChannelNames: []string{"p0_1v0", "p1_1v1", "p2_1v2"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardRetired},
+			{State: etcdpb.ShardState_ShardNormal},
+		},
+	}
+	assert.Equal(t, []string{"p1_1v1", "p2_1v2"}, coll.DDLChannels())
+
+	preparing := &CollectionInfo{
+		VChannelNames: []string{"p0_1v0", "p1_1v1", "p2_1v2"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
+		},
+	}
+	assert.Equal(t, []string{"p0_1v0"}, preparing.PublishedReadVChannels())
+	assert.Equal(t, []string{"p0_1v0", "p1_1v1", "p2_1v2"}, preparing.DDLChannels())
 }

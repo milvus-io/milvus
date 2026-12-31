@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -441,4 +443,78 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 		gotSegmentIDs = append(gotSegmentIDs, segment.ID)
 	}
 	s.ElementsMatch([]int64{10, 11}, gotSegmentIDs)
+}
+
+func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_SkipsSplitSourceAndGroupsBySplitTarget() {
+	ctx := context.Background()
+	collectionID := int64(2)
+	targetSize := int64(1024 * 2)
+	triggerID := int64(200)
+
+	mt, dm, err := index.NewMemoryMetaWithIndex(s.T())
+	s.Require().NoError(err)
+	policy := NewForceMergeCompactionPolicy(mt, dm.IndexMeta, s.mockAlloc, s.mockHandler)
+	policy.SetTopologyQuerier(s.mockQuerier)
+
+	newSeg := func(id int64, ch, splitTarget string) *meta.SegmentInfo {
+		return &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:                  id,
+				CollectionID:        collectionID,
+				PartitionID:         10,
+				InsertChannel:       ch,
+				SplitTargetVchannel: splitTarget,
+				State:               commonpb.SegmentState_Flushed,
+				Level:               datapb.SegmentLevel_L1,
+				IsSorted:            true,
+				Binlogs:             GenTestBinlogs(1, 10*meta.MB),
+			},
+		}
+	}
+	// Group by SplitTargetVchannel keeps different targets in separate views.
+	grouped := groupByPartitionChannel([]*meta.SegmentInfo{
+		newSeg(1, "ch-0", ""),
+		newSeg(2, "ch-0", "t0"),
+		newSeg(3, "ch-0", "t1"),
+		newSeg(4, "ch-0", "t0"),
+	})
+	s.Require().Len(grouped, 3)
+
+	// Active split source "p0_2v0" is skipped while sibling "p1_2v1" remains eligible,
+	// and topology.NumShards uses PublishedReadVChannels (2), not len(VChannelNames) (4).
+	for _, seg := range []*meta.SegmentInfo{
+		newSeg(10, "p0_2v0", ""),
+		newSeg(11, "p0_2v0", "p2_2v2"),
+		newSeg(20, "p1_2v1", ""),
+		newSeg(21, "p1_2v1", ""),
+	} {
+		mt.Segments.SetSegment(seg.GetID(), seg)
+	}
+	patch := mockey.Mock((*meta.Meta).IsShardSplitSource).To(func(_ *meta.Meta, collID int64, vch string) bool {
+		return collID == collectionID && vch == "p0_2v0"
+	}).Build()
+	defer patch.UnPatch()
+	coll := &meta.CollectionInfo{
+		ID:            collectionID,
+		Schema:        meta.NewTestSchema(),
+		VChannelNames: []string{"p0_2v0", "p1_2v1", "p2_2v2", "p3_2v3"},
+		ShardModulus:  2,
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardNormal, Residues: []uint32{1}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+		},
+	}
+	topology := &view.CollectionTopology{CollectionID: collectionID, NumReplicas: 1}
+	s.mockHandler.EXPECT().GetCollection(mock.Anything, collectionID).Return(coll, nil).Once()
+	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(triggerID, nil).Once()
+	s.mockQuerier.EXPECT().GetCollectionTopology(mock.Anything, collectionID).Return(topology, nil).Once()
+
+	views, gotTriggerID, err := policy.TriggerOneCollection(ctx, collectionID, targetSize)
+	s.Require().NoError(err)
+	s.Equal(triggerID, gotTriggerID)
+	s.Require().Len(views, 1)
+	s.Equal(2, topology.NumShards)
+	s.Equal("p1_2v1", views[0].GetGroupLabel().Channel)
 }

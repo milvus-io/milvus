@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -418,6 +419,30 @@ func (s *BumpSchemaVersionPolicySuite) TestTriggerSkipsSnapshotProtectedSegment(
 	events, err := s.bumpSchemaVersionPolicy.Trigger(ctx)
 	s.NoError(err)
 	s.Empty(events[TriggerTypeBumpSchemaVersion])
+}
+
+func (s *BumpSchemaVersionPolicySuite) TestTriggerSkipsShardSplitSourceSegment() {
+	ctx := context.Background()
+	collID := int64(100)
+	coll := NewBumpSchemaVersionTestCollection(collID, 2)
+	coll.VChannelNames = []string{"ch-1", "ch-2"}
+	coll.ShardInfos = []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{State: etcdpb.ShardState_ShardNormal},
+	}
+	s.bumpSchemaVersionPolicy.meta.MetaStore.PutCollection(coll)
+	seg1 := NewBumpSchemaVersionTestSegment(collID, 101, 1, storage.StorageV3, "manifest")
+	seg1.InsertChannel = "ch-1"
+	seg2 := NewBumpSchemaVersionTestSegment(collID, 102, 1, storage.StorageV3, "manifest")
+	seg2.InsertChannel = "ch-2"
+	s.bumpSchemaVersionPolicy.meta.Segments.SetSegment(101, seg1)
+	s.bumpSchemaVersionPolicy.meta.Segments.SetSegment(102, seg2)
+
+	events, err := s.bumpSchemaVersionPolicy.Trigger(ctx)
+	s.NoError(err)
+	views := events[TriggerTypeBumpSchemaVersion]
+	s.Require().Len(views, 1)
+	s.Equal("ch-2", views[0].GetGroupLabel().Channel)
 }
 
 func (s *BumpSchemaVersionPolicySuite) TestTriggerSkipsExternalCollection() {

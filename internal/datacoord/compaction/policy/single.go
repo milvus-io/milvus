@@ -317,7 +317,8 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 			!segment.GetIsImporting() && // not importing now
 			segment.GetLevel() == datapb.SegmentLevel_L2 && // only support L2 for now
 			!segment.GetIsInvisible() &&
-			!policy.Meta.IsSegmentCompactionProtected(segment.GetID()) // not protected by snapshot
+			!policy.Meta.IsSegmentCompactionProtected(segment.GetID()) && // not protected by snapshot
+			!policy.Meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
 	}))
 
 	for _, group := range partSegments {

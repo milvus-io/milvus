@@ -33,7 +33,7 @@ type upsertReadyShard struct {
 	keys []shards.PartitionUniqueKey
 }
 
-func (s *upsertReadyShard) WaitUntilGrowingSegmentReady(key shards.PartitionUniqueKey) (<-chan struct{}, error) {
+func (s *upsertReadyShard) WaitUntilGrowingSegmentReady(key shards.PartitionUniqueKey, _ string) (<-chan struct{}, error) {
 	s.keys = append(s.keys, key)
 	ready := make(chan struct{})
 	close(ready)
@@ -110,7 +110,7 @@ type blockingReadyShard struct {
 	keys  []shards.PartitionUniqueKey
 }
 
-func (s *blockingReadyShard) WaitUntilGrowingSegmentReady(key shards.PartitionUniqueKey) (<-chan struct{}, error) {
+func (s *blockingReadyShard) WaitUntilGrowingSegmentReady(key shards.PartitionUniqueKey, _ string) (<-chan struct{}, error) {
 	ready := s.ready[len(s.keys)]
 	s.keys = append(s.keys, key)
 	return ready, nil

@@ -35,9 +35,13 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -762,4 +766,107 @@ func TestDescribeCollection_SchemaMatchesDeepCopy(t *testing.T) {
 	}
 	require.NotNil(t, text)
 	assert.Equal(t, schemapb.FieldState_FieldCreating, text.GetState())
+}
+
+func TestApplySplitRoutingPreparePersistsAndPreservesCollection(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	mt := newViewTestMetaTable(t, catalog)
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
+	coll := newViewTestCollection()
+	coll.VirtualChannelNames = []string{src}
+	coll.PhysicalChannelNames = []string{"p0"}
+	coll.ShardsNum = 1
+	coll.ShardModulus = 1
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: pb.ShardState_ShardNormal, Residues: []uint32{0}},
+	}
+	mt.setCollectionLocked(coll)
+	stats := channel.StaticPChannelStatsManager.MustGet()
+	stats.AddVChannel(src)
+	require.ElementsMatch(t, []string{"p0"}, stats.PChannels())
+
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Once()
+
+	// Unknown collection and invalid targets are handled safely.
+	nilView, err := mt.ApplyPrepareShardSplit(t.Context(), 99999, src, [2]string{t1, t2}, 105)
+	require.NoError(t, err)
+	require.Nil(t, nilView)
+	_, err = mt.ApplyPrepareShardSplit(t.Context(), viewTestCollID, src, [2]string{t1, ""}, 107)
+	require.Error(t, err)
+
+	// Prepare registers targets in PChannelStatsManager and keeps published read epoch at 0 (reading src).
+	view, err := mt.ApplyPrepareShardSplit(t.Context(), viewTestCollID, src, [2]string{t1, t2}, 110)
+	require.NoError(t, err)
+	require.Equal(t, viewTestDBName, view.DatabaseName)
+	require.ElementsMatch(t, []string{"p0", "p1", "p2"}, stats.PChannels())
+	now := mt.collID2Meta[viewTestCollID]
+	require.Equal(t, coll.Properties, now.Properties)
+	require.Equal(t, int32(1), now.ShardsNum)
+	require.Equal(t, []string{src}, routing.PublishedReadVChannels(now.VirtualChannelNames, now.MarshalShardInfos()))
+	require.Equal(t, pb.ShardState_ShardSplitSourcePreparing, now.ShardInfos[src].State)
+	require.Equal(t, pb.ShardState_ShardSplitTargetPreparing, now.ShardInfos[t1].State)
+	require.Equal(t, pb.ShardState_ShardSplitTargetPreparing, now.ShardInfos[t2].State)
+
+	// Replaying Prepare is idempotent and does not write catalog again.
+	_, err = mt.ApplyPrepareShardSplit(t.Context(), viewTestCollID, src, [2]string{t1, t2}, 111)
+	require.NoError(t, err)
+}
+
+func TestTruncateCollectionWithRetiredShardAndStatsRecovery(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	mt := newViewTestMetaTable(t, catalog)
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
+	coll := newViewTestCollection()
+	coll.VirtualChannelNames = []string{src, t1, t2}
+	coll.PhysicalChannelNames = []string{"p0", "p1", "p2"}
+	coll.ShardsNum = 2
+	coll.ShardModulus = 2
+	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.CollectionOnTruncatingKey, Value: "true"})
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: pb.ShardState_ShardRetired, LastTruncateTimeTick: 40},
+		t1:  {PChannelName: "p1", VChannelName: t1, State: pb.ShardState_ShardNormal, Residues: []uint32{0}, LastTruncateTimeTick: 40},
+		t2:  {PChannelName: "p2", VChannelName: t2, State: pb.ShardState_ShardNormal, Residues: []uint32{1}, LastTruncateTimeTick: 40},
+	}
+	mt.setCollectionLocked(coll)
+
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Once()
+	truncateMsg := message.MustAsBroadcastTruncateCollectionMessageV2(
+		message.NewTruncateCollectionMessageBuilderV2().
+			WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: viewTestCollID}).
+			WithBody(&message.TruncateCollectionMessageBody{}).
+			WithBroadcast(coll.DDLChannels()).
+			MustBuildBroadcast(),
+	)
+	err := mt.TruncateCollection(t.Context(), message.BroadcastResultTruncateCollectionMessageV2{
+		Message: truncateMsg,
+		Results: map[string]*message.AppendResult{
+			t1: {TimeTick: 910},
+			t2: {TimeTick: 920},
+		},
+	})
+	require.NoError(t, err)
+	updated := mt.collID2Meta[viewTestCollID]
+	require.EqualValues(t, 40, updated.ShardInfos[src].LastTruncateTimeTick)
+	require.EqualValues(t, 910, updated.ShardInfos[t1].LastTruncateTimeTick)
+	require.EqualValues(t, 920, updated.ShardInfos[t2].LastTruncateTimeTick)
+
+	// Startup reload must also exclude retired shards from StaticPChannelStatsManager.
+	catalog.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
+		{ID: 1, Name: util.DefaultDBName},
+		{ID: viewTestDBID, Name: viewTestDBName},
+	}, nil).Once()
+	catalog.EXPECT().ListCollectionsForRecovery(mock.Anything, mock.Anything, mock.Anything).Return(map[int64][]*model.Collection{
+		viewTestDBID: {updated.Clone()},
+	}, nil).Once()
+	catalog.EXPECT().ListAliases(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Times(3)
+	catalog.EXPECT().ListFileResource(mock.Anything).Return([]*internalpb.FileResourceInfo{}, uint64(1), nil).Once()
+	channel.ResetStaticPChannelStatsManager()
+	require.NoError(t, mt.reload())
+	require.ElementsMatch(t, []string{"p1", "p2"}, channel.StaticPChannelStatsManager.MustGet().PChannels())
+}
+
+func TestSplitAckRegistrationAtRootStartup(t *testing.T) {
+	registry.ResetRegistration()
+	t.Cleanup(registry.ResetRegistration)
+	require.NotPanics(t, func() { RegisterDDLCallbacks(&Core{}) })
 }

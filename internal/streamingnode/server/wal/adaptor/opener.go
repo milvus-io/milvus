@@ -415,7 +415,10 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		return nil, err
 	}
 
-	for vchannel := range snapshot.WritePathRecovery.VChannels {
+	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
+		if state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING {
+			continue
+		}
 		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)

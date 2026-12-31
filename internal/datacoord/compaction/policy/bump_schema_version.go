@@ -70,6 +70,7 @@ func (policy *BumpSchemaVersionPolicy) staleFlushedSegments(collectionID int64, 
 		if !isSchemaBumpDataSegment(segment) ||
 			segment.IsCompacting ||
 			policy.meta.IsSegmentCompactionProtected(segment.GetID()) ||
+			policy.meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel()) ||
 			segment.GetSchemaVersion() >= collectionSchemaVersion {
 			return false
 		}

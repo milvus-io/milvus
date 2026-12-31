@@ -304,6 +304,9 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if err != nil {
 		return 0, false, err
 	}
+	if coll.ShardModulus > 0 || c.Meta.HasActiveShardSplit(collectionID) {
+		return 0, false, merr.WrapErrParameterInvalidMsg("import is not supported on collection %d with shard split routing", collectionID)
+	}
 	if coll.Schema.GetName() == "" {
 		return 0, false, merr.WrapErrServiceInternalMsg("collection %d has no canonical schema", collectionID)
 	}

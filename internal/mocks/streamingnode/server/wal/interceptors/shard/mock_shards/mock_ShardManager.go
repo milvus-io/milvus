@@ -6,6 +6,7 @@ import (
 	schemapb "github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	shards "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	utils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	splitstate "github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	mlog "github.com/milvus-io/milvus/pkg/v3/mlog"
 	message "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	types "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -517,17 +518,17 @@ func (_c *MockShardManager_CheckIfPartitionExists_Call) RunAndReturn(run func(sh
 	return _c
 }
 
-// CheckIfSegmentCanBeCreated provides a mock function with given fields: uniquePartitionKey, segmentID
-func (_m *MockShardManager) CheckIfSegmentCanBeCreated(uniquePartitionKey shards.PartitionUniqueKey, segmentID int64) error {
-	ret := _m.Called(uniquePartitionKey, segmentID)
+// CheckIfSegmentCanBeCreated provides a mock function with given fields: uniquePartitionKey, segmentID, splitTarget
+func (_m *MockShardManager) CheckIfSegmentCanBeCreated(uniquePartitionKey shards.PartitionUniqueKey, segmentID int64, splitTarget string) error {
+	ret := _m.Called(uniquePartitionKey, segmentID, splitTarget)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CheckIfSegmentCanBeCreated")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(shards.PartitionUniqueKey, int64) error); ok {
-		r0 = rf(uniquePartitionKey, segmentID)
+	if rf, ok := ret.Get(0).(func(shards.PartitionUniqueKey, int64, string) error); ok {
+		r0 = rf(uniquePartitionKey, segmentID, splitTarget)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -543,13 +544,14 @@ type MockShardManager_CheckIfSegmentCanBeCreated_Call struct {
 // CheckIfSegmentCanBeCreated is a helper method to define mock.On call
 //   - uniquePartitionKey shards.PartitionUniqueKey
 //   - segmentID int64
-func (_e *MockShardManager_Expecter) CheckIfSegmentCanBeCreated(uniquePartitionKey interface{}, segmentID interface{}) *MockShardManager_CheckIfSegmentCanBeCreated_Call {
-	return &MockShardManager_CheckIfSegmentCanBeCreated_Call{Call: _e.mock.On("CheckIfSegmentCanBeCreated", uniquePartitionKey, segmentID)}
+//   - splitTarget string
+func (_e *MockShardManager_Expecter) CheckIfSegmentCanBeCreated(uniquePartitionKey interface{}, segmentID interface{}, splitTarget interface{}) *MockShardManager_CheckIfSegmentCanBeCreated_Call {
+	return &MockShardManager_CheckIfSegmentCanBeCreated_Call{Call: _e.mock.On("CheckIfSegmentCanBeCreated", uniquePartitionKey, segmentID, splitTarget)}
 }
 
-func (_c *MockShardManager_CheckIfSegmentCanBeCreated_Call) Run(run func(uniquePartitionKey shards.PartitionUniqueKey, segmentID int64)) *MockShardManager_CheckIfSegmentCanBeCreated_Call {
+func (_c *MockShardManager_CheckIfSegmentCanBeCreated_Call) Run(run func(uniquePartitionKey shards.PartitionUniqueKey, segmentID int64, splitTarget string)) *MockShardManager_CheckIfSegmentCanBeCreated_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(shards.PartitionUniqueKey), args[1].(int64))
+		run(args[0].(shards.PartitionUniqueKey), args[1].(int64), args[2].(string))
 	})
 	return _c
 }
@@ -559,7 +561,7 @@ func (_c *MockShardManager_CheckIfSegmentCanBeCreated_Call) Return(_a0 error) *M
 	return _c
 }
 
-func (_c *MockShardManager_CheckIfSegmentCanBeCreated_Call) RunAndReturn(run func(shards.PartitionUniqueKey, int64) error) *MockShardManager_CheckIfSegmentCanBeCreated_Call {
+func (_c *MockShardManager_CheckIfSegmentCanBeCreated_Call) RunAndReturn(run func(shards.PartitionUniqueKey, int64, string) error) *MockShardManager_CheckIfSegmentCanBeCreated_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1148,9 +1150,89 @@ func (_c *MockShardManager_RecordDelete_Call) RunAndReturn(run func(string, uint
 	return _c
 }
 
-// WaitUntilGrowingSegmentReady provides a mock function with given fields: uniquePartitionKey
-func (_m *MockShardManager) WaitUntilGrowingSegmentReady(uniquePartitionKey shards.PartitionUniqueKey) (<-chan struct{}, error) {
-	ret := _m.Called(uniquePartitionKey)
+// SetSplitState provides a mock function with given fields: collectionID, state
+func (_m *MockShardManager) SetSplitState(collectionID int64, state splitstate.State) {
+	_m.Called(collectionID, state)
+}
+
+// MockShardManager_SetSplitState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetSplitState'
+type MockShardManager_SetSplitState_Call struct {
+	*mock.Call
+}
+
+// SetSplitState is a helper method to define mock.On call
+//   - collectionID int64
+//   - state splitstate.State
+func (_e *MockShardManager_Expecter) SetSplitState(collectionID interface{}, state interface{}) *MockShardManager_SetSplitState_Call {
+	return &MockShardManager_SetSplitState_Call{Call: _e.mock.On("SetSplitState", collectionID, state)}
+}
+
+func (_c *MockShardManager_SetSplitState_Call) Run(run func(collectionID int64, state splitstate.State)) *MockShardManager_SetSplitState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(splitstate.State))
+	})
+	return _c
+}
+
+func (_c *MockShardManager_SetSplitState_Call) Return() *MockShardManager_SetSplitState_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockShardManager_SetSplitState_Call) RunAndReturn(run func(int64, splitstate.State)) *MockShardManager_SetSplitState_Call {
+	_c.Run(run)
+	return _c
+}
+
+// SplitState provides a mock function with given fields: vchannel
+func (_m *MockShardManager) SplitState(vchannel string) splitstate.State {
+	ret := _m.Called(vchannel)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SplitState")
+	}
+
+	var r0 splitstate.State
+	if rf, ok := ret.Get(0).(func(string) splitstate.State); ok {
+		r0 = rf(vchannel)
+	} else {
+		r0 = ret.Get(0).(splitstate.State)
+	}
+
+	return r0
+}
+
+// MockShardManager_SplitState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SplitState'
+type MockShardManager_SplitState_Call struct {
+	*mock.Call
+}
+
+// SplitState is a helper method to define mock.On call
+//   - vchannel string
+func (_e *MockShardManager_Expecter) SplitState(vchannel interface{}) *MockShardManager_SplitState_Call {
+	return &MockShardManager_SplitState_Call{Call: _e.mock.On("SplitState", vchannel)}
+}
+
+func (_c *MockShardManager_SplitState_Call) Run(run func(vchannel string)) *MockShardManager_SplitState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockShardManager_SplitState_Call) Return(_a0 splitstate.State) *MockShardManager_SplitState_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockShardManager_SplitState_Call) RunAndReturn(run func(string) splitstate.State) *MockShardManager_SplitState_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// WaitUntilGrowingSegmentReady provides a mock function with given fields: uniquePartitionKey, splitTarget
+func (_m *MockShardManager) WaitUntilGrowingSegmentReady(uniquePartitionKey shards.PartitionUniqueKey, splitTarget string) (<-chan struct{}, error) {
+	ret := _m.Called(uniquePartitionKey, splitTarget)
 
 	if len(ret) == 0 {
 		panic("no return value specified for WaitUntilGrowingSegmentReady")
@@ -1158,19 +1240,19 @@ func (_m *MockShardManager) WaitUntilGrowingSegmentReady(uniquePartitionKey shar
 
 	var r0 <-chan struct{}
 	var r1 error
-	if rf, ok := ret.Get(0).(func(shards.PartitionUniqueKey) (<-chan struct{}, error)); ok {
-		return rf(uniquePartitionKey)
+	if rf, ok := ret.Get(0).(func(shards.PartitionUniqueKey, string) (<-chan struct{}, error)); ok {
+		return rf(uniquePartitionKey, splitTarget)
 	}
-	if rf, ok := ret.Get(0).(func(shards.PartitionUniqueKey) <-chan struct{}); ok {
-		r0 = rf(uniquePartitionKey)
+	if rf, ok := ret.Get(0).(func(shards.PartitionUniqueKey, string) <-chan struct{}); ok {
+		r0 = rf(uniquePartitionKey, splitTarget)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(<-chan struct{})
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(shards.PartitionUniqueKey) error); ok {
-		r1 = rf(uniquePartitionKey)
+	if rf, ok := ret.Get(1).(func(shards.PartitionUniqueKey, string) error); ok {
+		r1 = rf(uniquePartitionKey, splitTarget)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1185,13 +1267,14 @@ type MockShardManager_WaitUntilGrowingSegmentReady_Call struct {
 
 // WaitUntilGrowingSegmentReady is a helper method to define mock.On call
 //   - uniquePartitionKey shards.PartitionUniqueKey
-func (_e *MockShardManager_Expecter) WaitUntilGrowingSegmentReady(uniquePartitionKey interface{}) *MockShardManager_WaitUntilGrowingSegmentReady_Call {
-	return &MockShardManager_WaitUntilGrowingSegmentReady_Call{Call: _e.mock.On("WaitUntilGrowingSegmentReady", uniquePartitionKey)}
+//   - splitTarget string
+func (_e *MockShardManager_Expecter) WaitUntilGrowingSegmentReady(uniquePartitionKey interface{}, splitTarget interface{}) *MockShardManager_WaitUntilGrowingSegmentReady_Call {
+	return &MockShardManager_WaitUntilGrowingSegmentReady_Call{Call: _e.mock.On("WaitUntilGrowingSegmentReady", uniquePartitionKey, splitTarget)}
 }
 
-func (_c *MockShardManager_WaitUntilGrowingSegmentReady_Call) Run(run func(uniquePartitionKey shards.PartitionUniqueKey)) *MockShardManager_WaitUntilGrowingSegmentReady_Call {
+func (_c *MockShardManager_WaitUntilGrowingSegmentReady_Call) Run(run func(uniquePartitionKey shards.PartitionUniqueKey, splitTarget string)) *MockShardManager_WaitUntilGrowingSegmentReady_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(shards.PartitionUniqueKey))
+		run(args[0].(shards.PartitionUniqueKey), args[1].(string))
 	})
 	return _c
 }
@@ -1201,7 +1284,7 @@ func (_c *MockShardManager_WaitUntilGrowingSegmentReady_Call) Return(_a0 <-chan 
 	return _c
 }
 
-func (_c *MockShardManager_WaitUntilGrowingSegmentReady_Call) RunAndReturn(run func(shards.PartitionUniqueKey) (<-chan struct{}, error)) *MockShardManager_WaitUntilGrowingSegmentReady_Call {
+func (_c *MockShardManager_WaitUntilGrowingSegmentReady_Call) RunAndReturn(run func(shards.PartitionUniqueKey, string) (<-chan struct{}, error)) *MockShardManager_WaitUntilGrowingSegmentReady_Call {
 	_c.Call.Return(run)
 	return _c
 }

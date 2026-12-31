@@ -295,6 +295,9 @@ func TestDerivedPublishedTopologyAndTransitions(t *testing.T) {
 	if _, _, _, _, _, err := ApplyPrepare(vcs, pcs, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p2_10v3"}); err == nil {
 		t.Fatal("expected same-pchannel target rejection")
 	}
+	if _, _, _, _, _, err := ApplyPrepare(vcs, pcs, nil, 0, "p0_10v0", [2]string{"p1_10v2", "p2_10v3"}); err == nil {
+		t.Fatal("expected overlapping existing-pchannel target rejection")
+	}
 	if _, _, err := ApplySwitch(vcs, nil, 0, "p0_10v0", [2]string{"p2_10v2", "p3_10v3"}); err == nil {
 		t.Fatal("expected uninitialized switch rejection")
 	}
@@ -467,5 +470,116 @@ func TestWriteRouteHashBucketsAndIndexes(t *testing.T) {
 	}
 	if _, err := route.HashIndexes(&schemapb.IDs{}, legacy); !errors.Is(err, merr.ErrServiceInternal) {
 		t.Fatalf("expected ErrServiceInternal on empty IDs, got %v", err)
+	}
+}
+
+func TestActiveDDLChannelsAndFlushableVChannels(t *testing.T) {
+	channels := []string{"norm", "src_prep", "tgt_prep", "fenced", "retired"}
+	infos := []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardNormal},
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing},
+		{State: etcdpb.ShardState_ShardFenced},
+		{State: etcdpb.ShardState_ShardRetired},
+	}
+
+	if got := ActiveDDLChannels(channels, nil); strings.Join(got, ",") != strings.Join(channels, ",") {
+		t.Fatalf("ActiveDDLChannels(nil)=%v, want %v", got, channels)
+	}
+	if got := ActiveDDLChannels(channels, infos); strings.Join(got, ",") != "norm,src_prep,tgt_prep,fenced" {
+		t.Fatalf("ActiveDDLChannels=%v", got)
+	}
+	if got := FlushableVChannels(channels, nil); strings.Join(got, ",") != strings.Join(channels, ",") {
+		t.Fatalf("FlushableVChannels(nil)=%v, want %v", got, channels)
+	}
+	if got := FlushableVChannels(channels, infos); strings.Join(got, ",") != "norm,src_prep,fenced" {
+		t.Fatalf("FlushableVChannels=%v", got)
+	}
+}
+
+func TestSplitSourceVChannelInApplyAndCompile(t *testing.T) {
+	// ApplyPrepare records SplitSourceVchannel on preparing targets, and ApplySwitch clears it.
+	vcs, pcs, infos, mod, changed, err := ApplyPrepare(
+		[]string{"p0_1v0", "p1_1v1"},
+		[]string{"p0", "p1"},
+		nil, 0,
+		"p0_1v0", [2]string{"p2_1v2", "p3_1v3"},
+	)
+	if err != nil || !changed || mod != 4 {
+		t.Fatalf("ApplyPrepare failed: changed=%v mod=%d err=%v", changed, mod, err)
+	}
+	if infos[2].GetSplitSourceVchannel() != "p0_1v0" || infos[3].GetSplitSourceVchannel() != "p0_1v0" {
+		t.Fatalf("expected SplitSourceVchannel=p0_1v0 on preparing targets, got %q, %q",
+			infos[2].GetSplitSourceVchannel(), infos[3].GetSplitSourceVchannel())
+	}
+	switched, changed, err := ApplySwitch(vcs, infos, mod, "p0_1v0", [2]string{"p2_1v2", "p3_1v3"})
+	if err != nil || !changed {
+		t.Fatalf("ApplySwitch failed: changed=%v err=%v", changed, err)
+	}
+	if switched[2].GetSplitSourceVchannel() != "" || switched[3].GetSplitSourceVchannel() != "" {
+		t.Fatalf("expected SplitSourceVchannel cleared after switch, got %q, %q",
+			switched[2].GetSplitSourceVchannel(), switched[3].GetSplitSourceVchannel())
+	}
+	_ = pcs
+
+	// Compile supports multiple concurrent preparing sources when SplitSourceVchannel is explicit.
+	multiTable, err := Compile(
+		[]string{"s0", "s1", "t0a", "t0b", "t1a", "t1b"},
+		[]*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, SplitSourceVchannel: "s0"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}, SplitSourceVchannel: "s0"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}, SplitSourceVchannel: "s1"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{3}, SplitSourceVchannel: "s1"},
+		},
+		4,
+	)
+	if err != nil {
+		t.Fatalf("Compile multi-source failed: %v", err)
+	}
+	if got := multiTable.LocateByHash(0); got != (RouteTarget{LogicalVChannel: "t0a", PhysicalWriteVChannel: "s0", SplitTargetOrdinal: 0}) {
+		t.Fatalf("bucket 0 = %+v", got)
+	}
+	if got := multiTable.LocateByHash(2); got != (RouteTarget{LogicalVChannel: "t0b", PhysicalWriteVChannel: "s0", SplitTargetOrdinal: 1}) {
+		t.Fatalf("bucket 2 = %+v", got)
+	}
+	if got := multiTable.LocateByHash(1); got != (RouteTarget{LogicalVChannel: "t1a", PhysicalWriteVChannel: "s1", SplitTargetOrdinal: 0}) {
+		t.Fatalf("bucket 1 = %+v", got)
+	}
+	if got := multiTable.LocateByHash(3); got != (RouteTarget{LogicalVChannel: "t1b", PhysicalWriteVChannel: "s1", SplitTargetOrdinal: 1}) {
+		t.Fatalf("bucket 3 = %+v", got)
+	}
+
+	// Missing SplitSourceVchannel with >1 preparing sources is rejected.
+	_, err = Compile(
+		[]string{"s0", "s1", "t0a", "t0b", "t1a", "t1b"},
+		[]*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}, SplitSourceVchannel: "s1"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{3}, SplitSourceVchannel: "s1"},
+		},
+		4,
+	)
+	if !errors.Is(err, merr.ErrDataIntegrity) {
+		t.Fatalf("expected ErrDataIntegrity when SplitSourceVchannel omitted with 2 sources, got %v", err)
+	}
+
+	// Mismatched SplitSourceVchannel pointing to non-preparing shard is rejected.
+	_, err = Compile(
+		[]string{"s0", "u", "t0a", "t0b"},
+		[]*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardNormal, Residues: []uint32{1, 3}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}, SplitSourceVchannel: "u"},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}, SplitSourceVchannel: "s0"},
+		},
+		4,
+	)
+	if !errors.Is(err, merr.ErrDataIntegrity) {
+		t.Fatalf("expected ErrDataIntegrity on invalid SplitSourceVchannel, got %v", err)
 	}
 }

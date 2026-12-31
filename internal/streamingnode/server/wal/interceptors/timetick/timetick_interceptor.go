@@ -8,9 +8,11 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -59,7 +61,17 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 	return msgID, err
 }
 
+func (impl *timeTickAppendInterceptor) validateSplitAdmission(msg message.MutableMessage) error {
+	if funcutil.IsControlChannel(msg.VChannel()) {
+		return nil
+	}
+	return splitstate.ValidateAdmission(msg, impl.operator.interceptorBuildParam.ShardManager.SplitState(msg.VChannel()))
+}
+
 func (impl *timeTickAppendInterceptor) doAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
+	if err := impl.validateSplitAdmission(msg); err != nil {
+		return nil, err
+	}
 	finalMsg := msg
 	cm := impl.operator.MVCCManager()
 	defer func() {

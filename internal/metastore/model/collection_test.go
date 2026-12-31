@@ -817,14 +817,62 @@ func TestSchemaView_SharesFields(t *testing.T) {
 func TestSplitCollectionRoundTrip(t *testing.T) {
 	image := MarshalCollectionModel(colModel)
 	image.ShardModulus = 7
-	image.ShardInfos[0] = &pb.CollectionShardInfo{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1, 4}, LastTruncateTimeTick: 2}
+	image.ShardInfos[0] = &pb.CollectionShardInfo{
+		State:                pb.ShardState_ShardSplitTargetPreparing,
+		Residues:             []uint32{1, 4},
+		LastTruncateTimeTick: 2,
+		SplitSourceVchannel:  "src_vch",
+	}
 	collection := UnmarshalCollectionModel(image)
 	for _, copy := range []*Collection{collection, collection.ShallowClone(), collection.Clone()} {
 		got := MarshalCollectionModel(copy)
 		require.Equal(t, image.ShardModulus, got.ShardModulus)
 		require.True(t, proto.Equal(image.ShardInfos[0], got.ShardInfos[0]))
+		require.Equal(t, "src_vch", got.ShardInfos[0].GetSplitSourceVchannel())
 	}
 	clone := collection.Clone()
 	clone.ShardInfos["vch"].Residues[0] = 6
 	require.Equal(t, uint32(1), collection.ShardInfos["vch"].Residues[0])
+
+	// Exercise DDLChannels and UnmarshalShardInfos directly.
+	c := &Collection{
+		VirtualChannelNames:  []string{"s", "u", "t0", "t1"},
+		PhysicalChannelNames: []string{"p0", "p1", "p2", "p3"},
+		ShardInfos: UnmarshalShardInfos(
+			[]string{"s", "u", "t0", "t1"},
+			[]string{"p0", "p1", "p2", "p3"},
+			[]*pb.CollectionShardInfo{
+				{State: pb.ShardState_ShardSplitSourcePreparing},
+				{State: pb.ShardState_ShardNormal, Residues: []uint32{1, 3}},
+				{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+				{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+			},
+		),
+	}
+	require.Equal(t, []string{"s", "u", "t0", "t1"}, c.DDLChannels())
+	c.ShardInfos["s"].State = pb.ShardState_ShardRetired
+	require.Equal(t, []string{"u", "t0", "t1"}, c.DDLChannels())
+	marshaled := c.MarshalShardInfos()
+	require.Len(t, marshaled, 4)
+	require.Equal(t, pb.ShardState_ShardRetired, marshaled[0].GetState())
+	require.Equal(t, []uint32{0}, marshaled[2].GetResidues())
+
+	// Missing ShardInfo entry defaults to empty CollectionShardInfo.
+	delete(c.ShardInfos, "u")
+	require.Zero(t, c.MarshalShardInfos()[1].GetLastTruncateTimeTick())
+
+	// HasActiveShardSplit reports true only for Preparing/Fenced states;
+	// HasFencedShardSplit reports true only for Fenced state.
+	require.True(t, c.HasActiveShardSplit())
+	require.False(t, c.HasFencedShardSplit())
+	c.ShardInfos["t0"].State = pb.ShardState_ShardNormal
+	c.ShardInfos["t1"].State = pb.ShardState_ShardNormal
+	require.False(t, c.HasActiveShardSplit())
+	require.False(t, c.HasFencedShardSplit())
+	c.ShardInfos["s"].State = pb.ShardState_ShardFenced
+	require.True(t, c.HasActiveShardSplit())
+	require.True(t, c.HasFencedShardSplit())
+	c.ShardInfos["s"].State = pb.ShardState_ShardRetired
+	require.False(t, c.HasActiveShardSplit())
+	require.False(t, c.HasFencedShardSplit())
 }

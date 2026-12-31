@@ -1055,3 +1055,57 @@ func TestSegmentFlushWorker_WALUnavailableDuringRetry(t *testing.T) {
 		t.Fatal("timeout waiting for do() to complete")
 	}
 }
+
+func TestSegmentFlushWorker_DoesNotAttachSplitTargetToFlushMessage(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+	channel := types.PChannelInfo{Name: "test_channel", Term: 1}
+	o := mock_utils.NewMockSealOperator(t)
+	o.EXPECT().Channel().Return(channel)
+	o.EXPECT().AsyncFlushSegment(mock.Anything).Return().Maybe()
+	resource.Resource().SegmentStatsManager().RegisterSealOperator(o, nil, nil)
+
+	for _, target := range []string{"", "p1_10v1"} {
+		createBuilder := message.NewCreateSegmentMessageBuilderV2().
+			WithVChannel("p0_10v0").
+			WithHeader(&message.CreateSegmentMessageHeader{
+				CollectionId:   10,
+				PartitionId:    20,
+				SegmentId:      1001,
+				StorageVersion: 2,
+				MaxSegmentSize: 150,
+			}).
+			WithBody(&message.CreateSegmentMessageBody{})
+		if target != "" {
+			createBuilder = createBuilder.WithSplitTarget(&message.SplitTarget{Ordinal: 0, Vchannel: target})
+		}
+		createImm := message.MustAsImmutableCreateSegmentMessageV2(
+			createBuilder.MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(1)),
+		)
+		segment := newSegmentAllocManager(channel, createImm)
+		assert.Equal(t, target, segment.GetSplitTargetVchannel())
+		segment.Flush(policy.PolicyCapacity())
+
+		var appendedMsg message.MutableMessage
+		mockWAL := mock_wal.NewMockWAL(t)
+		mockWAL.EXPECT().Unavailable().Return(make(chan struct{})).Maybe()
+		mockWAL.EXPECT().Append(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, msg message.MutableMessage) (*wal.AppendResult, error) {
+				appendedMsg = msg
+				return &wal.AppendResult{MessageID: rmq.NewRmqID(2), TimeTick: 110}, nil
+			}).Once()
+
+		w := &segmentFlushWorker{
+			txnManager:   &mockedTxnManager{},
+			ctx:          t.Context(),
+			collectionID: 10,
+			vchannel:     "p0_10v0",
+			segment:      segment,
+			wal:          mockWAL,
+		}
+		w.SetLogger(mlog.With())
+		assert.NoError(t, w.doOnce())
+		assert.NotNil(t, appendedMsg)
+		assert.Nil(t, message.SplitTargetOf(appendedMsg))
+	}
+}

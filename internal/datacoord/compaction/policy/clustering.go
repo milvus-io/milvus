@@ -165,7 +165,8 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			!segment.GetIsImporting() && // not importing now
 			segment.GetLevel() != datapb.SegmentLevel_L0 && // ignore level zero segments
 			!segment.GetIsInvisible() &&
-			!policy.Meta.IsSegmentCompactionProtected(segment.GetID()) // not protected by snapshot
+			!policy.Meta.IsSegmentCompactionProtected(segment.GetID()) && // not protected by snapshot
+			!policy.Meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
 	}))
 
 	views := make([]view.CompactionView, 0)

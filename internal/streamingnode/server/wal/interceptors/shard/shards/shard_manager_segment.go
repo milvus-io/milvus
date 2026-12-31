@@ -7,7 +7,9 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -17,6 +19,7 @@ type AssignSegmentRequest struct {
 	PartitionID      int64
 	ModifiedMetrics  stats.ModifiedMetrics
 	RuntimeFlushSize uint64
+	SplitTarget      *message.SplitTarget
 	TimeTick         uint64
 	TxnSession       TxnSession
 }
@@ -35,11 +38,27 @@ func (r *AssignSegmentResult) Ack() {
 }
 
 // CheckIfSegmentCanBeCreated checks if a segment can be created for the specified collection and partition.
-func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64) error {
+func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey PartitionUniqueKey, segmentID int64, splitTarget string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return m.checkIfSegmentCanBeCreated(uniquePartitionKey, segmentID)
+	if err := m.checkIfSegmentCanBeCreated(uniquePartitionKey, segmentID); err != nil {
+		return err
+	}
+	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil {
+		split := m.splits[info.VChannel]
+		if split.Split != nil || split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || splitTarget != "" {
+			switch split.EffectiveState() {
+			case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+				if m.partitionManagers[uniquePartitionKey].onAllocating[splitTarget] == nil {
+					return status.NewRoutingStale("segment allocation predates split transition")
+				}
+			default:
+				return status.NewShardFenced("cannot allocate on %s", info.VChannel)
+			}
+		}
+	}
+	return nil
 }
 
 // checkIfSegmentCanBeCreated checks if a segment can be created for the specified collection and partition.
@@ -143,14 +162,14 @@ func (m *shardManagerImpl) RecordDelete(vchannel string, timeTick, rows, binaryS
 }
 
 // WaitUntilGrowingSegmentReady waits until the growing segment is ready.
-func (m *shardManagerImpl) WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey) (<-chan struct{}, error) {
+func (m *shardManagerImpl) WaitUntilGrowingSegmentReady(uniquePartitionKey PartitionUniqueKey, splitTarget string) (<-chan struct{}, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if err := m.checkIfPartitionExists(uniquePartitionKey); err != nil {
 		return nil, err
 	}
-	return m.partitionManagers[uniquePartitionKey].WaitPendingGrowingSegmentReady(), nil
+	return m.partitionManagers[uniquePartitionKey].WaitPendingGrowingSegmentReady(splitTarget), nil
 }
 
 // FlushAndFenceSegmentAllocUntil flush all segment that contains the message which timetick is less than the incoming timetick.

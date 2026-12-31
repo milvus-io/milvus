@@ -42,12 +42,15 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 	if err != nil {
 		return 0, err
 	}
-	if err := checkGeneralCapacity(ctx, 0, 1, 0, c); err != nil {
-		return 0, err
-	}
 	// idempotency check using partition name index (O(1) instead of O(n))
 	if partitionID, exists := c.meta.GetPartitionIDByName(collMeta.CollectionID, in.GetPartitionName()); exists {
 		return partitionID, errIgnoerdCreatePartition
+	}
+	if collMeta.HasFencedShardSplit() {
+		return 0, merr.WrapErrServiceNotReadyMsg("collection %d is switching shard split: retry CreatePartition", collMeta.CollectionID)
+	}
+	if err := checkGeneralCapacity(ctx, 0, 1, 0, c); err != nil {
+		return 0, err
 	}
 	cfgMaxPartitionNum := Params.RootCoordCfg.MaxPartitionNum.GetAsInt()
 	partitionNum := collMeta.GetPartitionNum(true)
@@ -61,10 +64,7 @@ func (c *Core) broadcastCreatePartition(ctx context.Context, in *milvuspb.Create
 		return 0, merr.Wrap(err, "failed to allocate partition ID")
 	}
 
-	channels := make([]string, 0, collMeta.ShardsNum)
-	for i := 0; i < int(collMeta.ShardsNum); i++ {
-		channels = append(channels, collMeta.VirtualChannelNames[i])
-	}
+	channels := collMeta.DDLChannels()
 	msg := message.NewCreatePartitionMessageBuilderV1().
 		WithHeader(&message.CreatePartitionMessageHeader{
 			CollectionId: collMeta.CollectionID,

@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -415,6 +416,41 @@ func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshOnly() {
 	s.True(ok)
 	s.Len(mixView.GetSegmentsView(), 1)
 	s.Equal(int64(101), mixView.GetSegmentsView()[0].ID)
+}
+
+func (s *StorageVersionUpgradePolicySuite) TestTriggerSkipsShardSplitSourceSegment() {
+	ctx := context.Background()
+	collID := int64(100)
+
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key, "true")
+	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+	defer func() {
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+	}()
+
+	coll := &meta.CollectionInfo{
+		ID:            collID,
+		Schema:        meta.NewTestSchema(),
+		VChannelNames: []string{"ch-split", "ch-normal"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardNormal},
+		},
+	}
+	s.handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(coll, nil)
+	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(1000), nil)
+
+	segSplit := newStorageVersionPolicyTestSegment(collID, 101, storage.StorageV2, "parquet")
+	segSplit.InsertChannel = "ch-split"
+	segNormal := newStorageVersionPolicyTestSegment(collID, 102, storage.StorageV2, "parquet")
+	segNormal.InsertChannel = "ch-normal"
+	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{101: segSplit, 102: segNormal})
+
+	views, err := s.policy.TriggerOneCollection(ctx, collID, 10)
+	s.NoError(err)
+	s.Require().Len(views, 1)
+	s.Equal(int64(102), views[0].GetSegmentsView()[0].ID)
 }
 
 func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshSkipsExternalCollection() {

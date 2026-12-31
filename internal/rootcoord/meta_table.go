@@ -121,6 +121,7 @@ type IMetaTable interface {
 	ListAliases(ctx context.Context, dbName string, collectionName string, ts Timestamp) ([]string, error)
 
 	AlterCollection(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error
+	ApplyPrepareShardSplit(ctx context.Context, collectionID int64, source string, targets [2]string, ts uint64) (*metacache.CollectionInfo, error)
 	// Deprecated: will be removed in the 3.0 after implementing ack sync up semantic.
 	// It will be used to forbid the compaction of current collection when truncate collection operation is in progress.
 	BeginTruncateCollection(ctx context.Context, collectionID UniqueID) error
@@ -374,7 +375,7 @@ func (mt *MetaTable) reload() error {
 	vchannels := make([]string, 0, len(mt.collID2Meta)*2)
 	for _, coll := range mt.collID2Meta {
 		if coll.ReservesName() {
-			vchannels = append(vchannels, coll.VirtualChannelNames...)
+			vchannels = append(vchannels, coll.DDLChannels()...)
 		}
 	}
 	channel.RecoverPChannelStatsManager(vchannels)
@@ -1512,8 +1513,10 @@ func (mt *MetaTable) TruncateCollection(ctx context.Context, result message.Broa
 	newProperties := common.CloneKeyValuePairs(coll.Properties).ToMap()
 	delete(newProperties, common.CollectionOnTruncatingKey)
 	newColl.Properties = common.NewKeyValuePairs(newProperties)
-	for vchannel := range newColl.ShardInfos {
-		newColl.ShardInfos[vchannel].LastTruncateTimeTick = result.Results[vchannel].TimeTick
+	for vchannel, shardInfo := range newColl.ShardInfos {
+		if res, ok := result.Results[vchannel]; ok {
+			shardInfo.LastTruncateTimeTick = res.TimeTick
+		}
 	}
 	ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx1, oldColl, newColl, metastore.MODIFY, newColl.UpdateTimestamp, false); err != nil {
@@ -1605,7 +1608,14 @@ func (mt *MetaTable) GetPChannelInfo(ctx context.Context, pchannel string) *root
 			// streamingnode will get the dropping collection and drop it before streaming arch enabled.
 			continue
 		}
-		if idx := lo.IndexOf(collInfo.PhysicalChannelNames, pchannel); idx >= 0 {
+		for idx, pch := range collInfo.PhysicalChannelNames {
+			if pch != pchannel || idx >= len(collInfo.VirtualChannelNames) {
+				continue
+			}
+			vchannel := collInfo.VirtualChannelNames[idx]
+			if shard := collInfo.ShardInfos[vchannel]; shard != nil && shard.State == pb.ShardState_ShardRetired {
+				continue
+			}
 			partitions := make([]*rootcoordpb.PartitionInfoOnPChannel, 0, len(collInfo.Partitions))
 			for _, part := range collInfo.Partitions {
 				partitions = append(partitions, &rootcoordpb.PartitionInfoOnPChannel{
@@ -1615,7 +1625,7 @@ func (mt *MetaTable) GetPChannelInfo(ctx context.Context, pchannel string) *root
 			resp.Collections = append(resp.Collections, &rootcoordpb.CollectionInfoOnPChannel{
 				CollectionId: collInfo.CollectionID,
 				Partitions:   partitions,
-				Vchannel:     collInfo.VirtualChannelNames[idx],
+				Vchannel:     vchannel,
 				State:        collInfo.State,
 			})
 		}

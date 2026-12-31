@@ -69,9 +69,51 @@ type Collection struct {
 type ShardInfo struct {
 	State                pb.ShardState
 	Residues             []uint32
+	SplitSourceVChannel  string
 	PChannelName         string // the pchannel name of the shard, it is the same with the physical channel name.
 	VChannelName         string // the vchannel name of the shard, it is the same with the virtual channel name.
 	LastTruncateTimeTick uint64 // the last truncate time tick of the shard, if the shard is not truncated, the value is 0.
+}
+
+// DDLChannels includes both sides of a split until source retirement. A
+// retired source retains a WAL tombstone and has no collection/partition runtime.
+func (c *Collection) DDLChannels() []string {
+	if len(c.ShardInfos) == 0 {
+		return slices.Clone(c.VirtualChannelNames)
+	}
+	out := make([]string, 0, len(c.VirtualChannelNames))
+	for _, vc := range c.VirtualChannelNames {
+		if shard, ok := c.ShardInfos[vc]; ok && shard.State == pb.ShardState_ShardRetired {
+			continue
+		}
+		out = append(out, vc)
+	}
+	return out
+}
+
+// HasActiveShardSplit reports whether any shard on the collection is in a
+// non-terminal split transition state (Preparing or Fenced).
+func (c *Collection) HasActiveShardSplit() bool {
+	for _, shard := range c.ShardInfos {
+		switch shard.State {
+		case pb.ShardState_ShardSplitSourcePreparing,
+			pb.ShardState_ShardSplitTargetPreparing,
+			pb.ShardState_ShardFenced:
+			return true
+		}
+	}
+	return false
+}
+
+// HasFencedShardSplit reports whether any shard on the collection is currently
+// fenced during SwitchShardSplit.
+func (c *Collection) HasFencedShardSplit() bool {
+	for _, shard := range c.ShardInfos {
+		if shard.State == pb.ShardState_ShardFenced {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Collection) Available() bool {
@@ -131,6 +173,7 @@ func (c *Collection) Clone() *Collection {
 			LastTruncateTimeTick: shardInfo.LastTruncateTimeTick,
 			State:                shardInfo.State,
 			Residues:             slices.Clone(shardInfo.Residues),
+			SplitSourceVChannel:  shardInfo.SplitSourceVChannel,
 		}
 	}
 	return &Collection{
@@ -286,20 +329,7 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 			PartitionCreatedTimestamp: coll.PartitionCreatedTimestamps[idx],
 		}
 	}
-	shardInfos := make(map[string]*ShardInfo, len(coll.VirtualChannelNames))
-	for idx, channelName := range coll.VirtualChannelNames {
-		var info *pb.CollectionShardInfo
-		if len(coll.ShardInfos) > 0 {
-			info = coll.ShardInfos[idx]
-		}
-		shardInfos[channelName] = &ShardInfo{
-			VChannelName:         channelName,
-			PChannelName:         coll.PhysicalChannelNames[idx],
-			LastTruncateTimeTick: info.GetLastTruncateTimeTick(),
-			State:                info.GetState(),
-			Residues:             slices.Clone(info.GetResidues()),
-		}
-	}
+	shardInfos := UnmarshalShardInfos(coll.VirtualChannelNames, coll.PhysicalChannelNames, coll.ShardInfos)
 
 	return &Collection{
 		CollectionID:         coll.ID,
@@ -328,6 +358,25 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 		ExternalSource:       coll.Schema.ExternalSource,
 		ExternalSpec:         coll.Schema.ExternalSpec,
 	}
+}
+
+func (coll *Collection) MarshalShardInfos() []*pb.CollectionShardInfo {
+	shardInfos := make([]*pb.CollectionShardInfo, len(coll.VirtualChannelNames))
+	for idx, channelName := range coll.VirtualChannelNames {
+		if shard, ok := coll.ShardInfos[channelName]; ok {
+			shardInfos[idx] = &pb.CollectionShardInfo{
+				LastTruncateTimeTick: shard.LastTruncateTimeTick,
+				State:                shard.State,
+				Residues:             slices.Clone(shard.Residues),
+				SplitSourceVchannel:  shard.SplitSourceVChannel,
+			}
+		} else {
+			shardInfos[idx] = &pb.CollectionShardInfo{
+				LastTruncateTimeTick: 0,
+			}
+		}
+	}
+	return shardInfos
 }
 
 // MarshalCollectionModel marshal only collection-related information.
@@ -393,20 +442,7 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		collSchema.StructArrayFields = structArrayFields
 	}
 
-	shardInfos := make([]*pb.CollectionShardInfo, len(coll.VirtualChannelNames))
-	for idx, channelName := range coll.VirtualChannelNames {
-		if shard, ok := coll.ShardInfos[channelName]; ok {
-			shardInfos[idx] = &pb.CollectionShardInfo{
-				LastTruncateTimeTick: shard.LastTruncateTimeTick,
-				State:                shard.State,
-				Residues:             slices.Clone(shard.Residues),
-			}
-		} else {
-			shardInfos[idx] = &pb.CollectionShardInfo{
-				LastTruncateTimeTick: 0,
-			}
-		}
-	}
+	shardInfos := coll.MarshalShardInfos()
 	collectionPb := &pb.CollectionInfo{
 		ID:                   coll.CollectionID,
 		DbId:                 coll.DBID,
@@ -441,4 +477,24 @@ func MarshalCollectionModelWithOption(coll *Collection, opts ...Option) *pb.Coll
 		opt(c)
 	}
 	return marshalCollectionModelWithConfig(coll, c)
+}
+
+func UnmarshalShardInfos(vchannels, pchannels []string, infos []*pb.CollectionShardInfo) map[string]*ShardInfo {
+	shardInfos := make(map[string]*ShardInfo, len(vchannels))
+	for idx, channelName := range vchannels {
+		var info *pb.CollectionShardInfo
+		if idx < len(infos) {
+			info = infos[idx]
+		}
+		shardInfos[channelName] = &ShardInfo{
+			VChannelName:         channelName,
+			PChannelName:         pchannels[idx],
+			LastTruncateTimeTick: info.GetLastTruncateTimeTick(),
+			State:                info.GetState(),
+			Residues:             slices.Clone(info.GetResidues()),
+			SplitSourceVChannel:  info.GetSplitSourceVchannel(),
+		}
+	}
+
+	return shardInfos
 }

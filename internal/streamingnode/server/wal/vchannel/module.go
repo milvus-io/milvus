@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -254,6 +255,17 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	}
 	var seq, upper uint64
 	switch msg.MessageType() {
+	case message.MessageTypePrepareShardSplit:
+		control := splitstate.PrepareFromImmutable(msg)
+		if m.vchannelView == nil && msg.VChannel() != control.SourceVChannel {
+			m.handleCreateCollectionMessage(splitstate.TargetGenesis(msg))
+		}
+		if m.vchannelView != nil {
+			_ = m.vchannelView.observeSplit(ctx, msg, control)
+			if m.vchannelView.IsSplitSourceForTask(msg.VChannel(), control) {
+				m.flushPreSplitSegmentsCreatedBefore(ctx, retained)
+			}
+		}
 	case message.MessageTypeCreateCollection:
 		m.handleCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(msg))
 	case message.MessageTypeRestoreSnapshot:
@@ -621,6 +633,20 @@ func (m *VChannelRecoveryModule) flushAllSegmentsCreatedBefore(
 	}
 }
 
+func (m *VChannelRecoveryModule) flushPreSplitSegmentsCreatedBefore(
+	ctx context.Context,
+	msg message.RetainedImmutableMessage,
+) {
+	for _, view := range m.segments {
+		if view.HasSplitTarget() || view.CreateTimeTick() >= msg.Message().TimeTick() {
+			continue
+		}
+		if view.Flush(ctx, msg) {
+			m.markSegmentUpdatedLocked(view.ID())
+		}
+	}
+}
+
 func (m *VChannelRecoveryModule) shouldObserve(msg message.ImmutableMessage) bool {
 	return msg.VChannel() == m.vchannel || msg.VChannel() == "" || msg.IsPChannelLevel()
 }
@@ -910,6 +936,9 @@ func (m *VChannelRecoveryModule) completeVChannelCleanup(checkpointTimeTick uint
 
 func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.SegmentView, physical uint64) bool {
 	if m.vchannelView == nil || !view.TombstonedCleanupReady(physical) {
+		return false
+	}
+	if view.HasSplitTarget() && m.vchannelView.RetainsSplitTargetSegments() {
 		return false
 	}
 	// TombstonedCleanupReady implies the TOMBSTONED state SealedDataVersion

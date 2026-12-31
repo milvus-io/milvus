@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,11 @@ type (
 	AllocVChannelParam struct {
 		CollectionID int64
 		Num          int
+		// A split cannot share a PChannel with any existing shard of the collection.
+		ExcludePChannels []string
+		// RequireReadyRW skips channels that are unassigned or not in AccessModeRW.
+		RequireReadyRW bool
+		FirstIndex     uint32
 	}
 
 	WatchChannelAssignmentsCallbackParam struct {
@@ -338,6 +344,19 @@ func (cm *ChannelManager) AllocVirtualChannels(ctx context.Context, param AllocV
 	defer cm.cond.L.Unlock()
 
 	availableChannels := cm.sortAvailableChannelsByVChannelCount()
+	if len(param.ExcludePChannels) > 0 || param.RequireReadyRW {
+		excluded := typeutil.NewSet(param.ExcludePChannels...)
+		availableChannels = slices.DeleteFunc(availableChannels, func(candidate withVChannelCount) bool {
+			if excluded.Contain(candidate.id.Name) {
+				return true
+			}
+			if param.RequireReadyRW {
+				meta := cm.channels[candidate.id]
+				return !meta.IsAssigned() || meta.ChannelInfo().AccessMode != types.AccessModeRW
+			}
+			return false
+		})
+	}
 	if len(availableChannels) < param.Num {
 		return nil, status.NewInner("not enough pchannels to allocate, expected: %d, got: %d", param.Num, len(availableChannels))
 	}
@@ -347,7 +366,7 @@ func (cm *ChannelManager) AllocVirtualChannels(ctx context.Context, param AllocV
 		if len(vchannels) >= param.Num {
 			break
 		}
-		vchannels = append(vchannels, funcutil.GetVirtualChannel(channel.id.Name, param.CollectionID, len(vchannels)))
+		vchannels = append(vchannels, funcutil.GetVirtualChannel(channel.id.Name, param.CollectionID, int(param.FirstIndex)+len(vchannels)))
 	}
 	return vchannels, nil
 }

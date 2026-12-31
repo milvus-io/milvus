@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -260,4 +261,62 @@ func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *test
 		require.True(t, status.AsStreamingError(err).IsOnShutdown())
 		require.False(t, waited)
 	})
+}
+
+func TestRedoInterceptorWaitsForSplitTargetGrowingSegmentAndAdmitsFlush(t *testing.T) {
+	const (
+		localSrc = "p0_10v0"
+		localT1  = "p2_10v2"
+	)
+
+	shardMgr := mock_shards.NewMockShardManager(t)
+	allocReady := make(chan struct{})
+	shardMgr.EXPECT().WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey{
+		CollectionID: 10,
+		PartitionID:  20,
+	}, localT1).Return(allocReady, nil).Once()
+
+	interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+		ShardManager: shardMgr,
+	})
+	defer interceptor.Close()
+
+	msg := message.NewUpsertMessageBuilderV2().
+		WithVChannel(localSrc).
+		WithSplitTarget(&message.SplitTarget{Ordinal: 1, Vchannel: localT1}).
+		WithHeader(&message.UpsertMessageHeader{
+			CollectionId: 10,
+			Partitions:   []*message.PartitionSegmentAssignment{{PartitionId: 20, Rows: 1}},
+		}).
+		WithBody(&message.UpsertMessageBody{}).
+		MustBuildMutable()
+
+	waitedOutside := make(chan struct{})
+	ctx := interceptors.WithAppendWait(t.Context(), func(wait func() error) error {
+		close(waitedOutside)
+		return wait()
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := interceptor.DoAppend(ctx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(2), nil
+		})
+		done <- err
+	}()
+	<-waitedOutside
+	close(allocReady)
+	require.NoError(t, <-done)
+
+	// Flush with _st passes through redo without waiting on growing segment readiness.
+	flushMsg := message.NewFlushMessageBuilderV2().
+		WithVChannel(localSrc).
+		WithSplitTarget(&message.SplitTarget{Vchannel: localT1}).
+		WithHeader(&message.FlushMessageHeader{CollectionId: 10, PartitionId: 20, SegmentId: 300}).
+		WithBody(&message.FlushMessageBody{}).
+		MustBuildMutable()
+	id, err := interceptor.DoAppend(t.Context(), flushMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(3), nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, walimplstest.NewTestMessageID(3), id)
 }

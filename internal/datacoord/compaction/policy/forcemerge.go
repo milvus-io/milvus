@@ -81,7 +81,8 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 	}
 
 	segments := policy.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-		return IsNormalManualCompactionCandidate(policy.meta, segment)
+		return IsNormalManualCompactionCandidate(policy.meta, segment) &&
+			!policy.meta.IsShardSplitSource(segment.GetCollectionID(), segment.GetInsertChannel())
 	}))
 
 	if len(segments) == 0 {
@@ -93,7 +94,7 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 	if err != nil {
 		return nil, 0, err
 	}
-	topology.NumShards = len(collection.VChannelNames)
+	topology.NumShards = len(collection.PublishedReadVChannels())
 
 	views := []view.CompactionView{}
 	for label, groups := range groupByPartitionChannel(segments) {
@@ -115,19 +116,26 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 }
 
 func groupByPartitionChannel(segments []*meta.SegmentInfo) map[*view.CompactionGroupLabel][]*meta.SegmentInfo {
-	groups := make(map[view.CompactionGroupLabel][]*meta.SegmentInfo)
+	type groupKey struct {
+		label       view.CompactionGroupLabel
+		splitTarget string
+	}
+	groups := make(map[groupKey][]*meta.SegmentInfo)
 	for _, seg := range segments {
-		label := view.CompactionGroupLabel{
-			CollectionID: seg.GetCollectionID(),
-			PartitionID:  seg.GetPartitionID(),
-			Channel:      seg.GetInsertChannel(),
+		key := groupKey{
+			label: view.CompactionGroupLabel{
+				CollectionID: seg.GetCollectionID(),
+				PartitionID:  seg.GetPartitionID(),
+				Channel:      seg.GetInsertChannel(),
+			},
+			splitTarget: seg.GetSplitTargetVchannel(),
 		}
-		groups[label] = append(groups[label], seg)
+		groups[key] = append(groups[key], seg)
 	}
 
 	result := make(map[*view.CompactionGroupLabel][]*meta.SegmentInfo, len(groups))
-	for label, group := range groups {
-		label := label
+	for key, group := range groups {
+		label := key.label
 		result[&label] = group
 	}
 
