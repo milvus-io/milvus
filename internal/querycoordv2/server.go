@@ -364,7 +364,7 @@ func (s *Server) initMeta() error {
 
 func (s *Server) initObserver() {
 	mlog.Info(s.ctx, "init observers")
-	s.resourceObserver = observers.NewResourceObserver(s.meta)
+	s.resourceObserver = observers.NewResourceObserver(s.meta.ResourceManager)
 
 	if s.fileResourceObserver != nil {
 		s.fileResourceObserver.InitQueryCoord(s.nodeMgr, s.cluster)
@@ -393,6 +393,10 @@ func (s *Server) startQueryCoord() error {
 		return err
 	}
 
+	if err := s.reconcileInitialNodes(); err != nil {
+		mlog.Warn(s.ctx, "resource observer will retry initial membership reconciliation", mlog.Err(err))
+	}
+
 	s.wg.Add(1)
 	go s.watchNodes(revision)
 
@@ -400,6 +404,15 @@ func (s *Server) startQueryCoord() error {
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, s.session.GetServerID())
 	return nil
+}
+
+// At startup the RG catalog can be the only record of a departed worker.
+// Invalidate its QueryView liveness before publishing the new RG membership.
+func (s *Server) reconcileInitialNodes() error {
+	for _, node := range s.meta.OfflineNodeIDs() {
+		s.publishQueryNodeDown(node)
+	}
+	return s.meta.ReconcileNodes(s.ctx)
 }
 
 func (s *Server) startServerLoop() {
@@ -554,10 +567,10 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 		mlog.String("nodeAddr", addr),
 	)
 
+	var changes session.NodeChanges
 	switch event.EventType {
 	case sessionutil.SessionAddEvent:
 		if addr != "" {
-			var staleNodes []*session.NodeInfo
 			for _, existing := range s.nodeMgr.GetAll() {
 				if existing.Addr() != addr {
 					continue
@@ -570,30 +583,18 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 					return
 				}
 				if existing.ID() < nodeID {
-					staleNodes = append(staleNodes, existing)
+					changes.Removed = append(changes.Removed, existing.ID())
 				}
 			}
-			for _, old := range staleNodes {
+			for _, id := range changes.Removed {
 				mlog.Warn(s.ctx, "evict stale node sharing same address with new node",
-					mlog.Int64("oldNodeID", old.ID()),
+					mlog.Int64("oldNodeID", id),
 					mlog.Int64("newNodeID", nodeID),
 					mlog.String("nodeAddr", addr),
 				)
-				s.nodeMgr.Remove(old.ID())
-				s.handleNodeDown(old.ID())
 			}
 		}
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   nodeID,
-			Address:  addr,
-			Hostname: event.Session.HostName,
-			Version:  event.Session.Version,
-			Labels:   event.Session.GetServerLabel(),
-		}))
-		s.handleNodeUp(nodeID)
-		if s.fileResourceObserver != nil && !s.fileResourceObserver.IsEmpty() {
-			s.fileResourceObserver.Notify()
-		}
+		changes.Added = []*session.NodeInfo{nodeInfoFromSession(event.Session)}
 
 	case sessionutil.SessionUpdateEvent:
 		if s.nodeMgr.Get(nodeID) == nil {
@@ -601,8 +602,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 			return
 		}
 		log.Info(s.ctx, "stopping the node")
-		s.nodeMgr.Stopping(nodeID)
-		s.handleNodeStopping(nodeID)
+		changes.Stopping = []int64{nodeID}
 
 	case sessionutil.SessionDelEvent:
 		if s.nodeMgr.Get(nodeID) == nil {
@@ -611,9 +611,25 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 			return
 		}
 		log.Info(s.ctx, "a node down, remove it")
-		s.nodeMgr.Remove(nodeID)
-		s.handleNodeDown(nodeID)
+		changes.Removed = []int64{nodeID}
+	default:
+		return
 	}
+
+	s.applyNodeChanges(changes)
+	if event.EventType == sessionutil.SessionAddEvent && s.fileResourceObserver != nil && !s.fileResourceObserver.IsEmpty() {
+		s.fileResourceObserver.Notify()
+	}
+}
+
+func nodeInfoFromSession(sess *sessionutil.Session) *session.NodeInfo {
+	return session.NewNodeInfo(session.ImmutableNodeInfo{
+		NodeID:   sess.ServerID,
+		Address:  sess.Address,
+		Hostname: sess.HostName,
+		Version:  sess.Version,
+		Labels:   sess.GetServerLabel(),
+	})
 }
 
 // dedupSessionsByAddress indexes sessions by ServerID while discarding stale sessions
@@ -671,54 +687,45 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 		}
 	}
 
-	// first remove all offline nodes
+	var changes session.NodeChanges
 	for _, node := range s.nodeMgr.GetAll() {
-		nodeSession, ok := sessionMap[node.ID()]
+		sess, ok := sessionMap[node.ID()]
 		if !ok {
-			// node in node manager but session not exist, means it's offline
-			s.nodeMgr.Remove(node.ID())
-			s.handleNodeDown(node.ID())
-		} else {
-			if nodeSession.Stopping && !node.IsStoppingState() {
-				// node in node manager but session is stopping, means it's stopping
-				mlog.Warn(s.ctx, "rewatch found old querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(node.ID())
-				s.handleNodeStopping(node.ID())
-			}
-			delete(sessionMap, node.ID())
+			changes.Removed = append(changes.Removed, node.ID())
+			continue
+		}
+		if sess.Stopping && !node.IsStoppingState() {
+			mlog.Warn(s.ctx, "rewatch found old querynode in stopping state", mlog.FieldNodeID(node.ID()))
+			changes.Stopping = append(changes.Stopping, node.ID())
+		}
+		delete(sessionMap, node.ID())
+	}
+	for _, sess := range sessionMap {
+		changes.Added = append(changes.Added, nodeInfoFromSession(sess))
+		if sess.Stopping {
+			mlog.Warn(s.ctx, "rewatch found new querynode in stopping state", mlog.FieldNodeID(sess.ServerID))
+			changes.Stopping = append(changes.Stopping, sess.ServerID)
 		}
 	}
 
-	// then add all on new online nodes
-	for _, nodeSession := range sessionMap {
-		nodeInfo := s.nodeMgr.Get(nodeSession.ServerID)
-		if nodeInfo == nil {
-			s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-				NodeID:   nodeSession.GetServerID(),
-				Address:  nodeSession.GetAddress(),
-				Hostname: nodeSession.HostName,
-				Version:  nodeSession.Version,
-				Labels:   nodeSession.GetServerLabel(),
-			}))
-
-			// call handleNodeUp no matter what state new querynode is in
-			// all component need this op so that stopping balance could work correctly
-			s.handleNodeUp(nodeSession.GetServerID())
-
-			if nodeSession.Stopping {
-				mlog.Warn(s.ctx, "rewatch found new querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(nodeSession.ServerID)
-				s.handleNodeStopping(nodeSession.ServerID)
-			}
-		}
-	}
-
-	// Note: Node manager doesn't persist node list, so after query coord restart, we cannot
-	// update all node statuses in resource manager based on session and node manager's node list.
-	// Therefore, manual status checking of all nodes in resource manager is needed.
-	s.meta.CheckNodesInResourceGroup(s.ctx, s.publishQueryNodeDown)
-
+	// Even an empty relist can reveal stale persisted membership.
+	s.applyNodeChanges(changes)
 	return nil
+}
+
+func (s *Server) applyNodeChanges(changes session.NodeChanges) {
+	// Invalidate QueryView liveness before any reader can observe a removal.
+	for _, id := range changes.Removed {
+		s.publishQueryNodeDown(id)
+	}
+	s.nodeMgr.ApplyChanges(changes)
+	for _, id := range changes.Removed {
+		s.handleNodeDown(id)
+	}
+	for _, node := range changes.Added {
+		s.handleNodeUp(node.ID())
+	}
+	s.meta.NotifyNodeChange()
 }
 
 func (s *Server) handleNodeUp(node int64) {
@@ -728,13 +735,10 @@ func (s *Server) handleNodeUp(node int64) {
 		return
 	}
 
-	s.meta.HandleNodeUp(s.ctx, node)
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
 }
 
 func (s *Server) handleNodeDown(node int64) {
-	s.publishQueryNodeDown(node)
-	s.meta.HandleNodeDown(context.Background(), node)
 	metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues(fmt.Sprint(node))
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
 }
@@ -743,14 +747,6 @@ func (s *Server) publishQueryNodeDown(node int64) {
 	if runtime := s.qviewsRuntime; runtime != nil && runtime.nodePublisher != nil {
 		runtime.nodePublisher.PublishNodeDown(node)
 	}
-}
-
-func (s *Server) handleNodeStopping(node int64) {
-	// mark node as stopping in node manager
-	s.nodeMgr.Stopping(node)
-
-	// mark node as stopping in resource manager
-	s.meta.HandleNodeStopping(context.Background(), node)
 }
 
 func (s *Server) watchLoadConfigChanges() {
