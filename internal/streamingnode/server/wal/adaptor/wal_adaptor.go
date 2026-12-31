@@ -140,7 +140,12 @@ func (w *walAdaptorImpl) ReadReplica() wal.WAL { return w.readSide }
 
 func (w *walAdaptorImpl) Demote() wal.WAL {
 	reader := w.readSide
+	// Wake tailing immediately; writer draining can take seconds.
+	if reader.replicaScanner != nil {
+		reader.replicaScanner.UnbindWriteAheadBuffer(w.param.WriteAheadBuffer)
+	}
 	w.closeWriter()
+	w.releaseWriter()
 	reader.replicaBuffer.SetCacheEnabled(true)
 	reader.startFollowing()
 	return reader
@@ -485,8 +490,11 @@ func (w *walAdaptorImpl) Close() {
 	if w.readSide != nil {
 		w.readSide.Close()
 	}
+	w.releaseWriter()
 }
 
+// closeWriter drains writer operations and stops recovery and interceptors before
+// full retirement may hand off query views and stop the shared replica reader.
 func (w *walAdaptorImpl) closeWriter() {
 	w.cancelWriter()
 	if w.replicaViews != nil {
@@ -537,7 +545,11 @@ func (w *walAdaptorImpl) closeWriter() {
 
 	w.Logger().Info(context.TODO(), "wal close done, close interceptors...")
 	w.interceptorBuildResult.Close()
+}
 
+// releaseWriter runs after the replica reader has either detached (Demote) or
+// closed (Close), so closing WAB cannot start a reader during full retirement.
+func (w *walAdaptorImpl) releaseWriter() {
 	w.Logger().Info(context.TODO(), "close the write ahead buffer...")
 	w.param.WriteAheadBuffer.Close()
 

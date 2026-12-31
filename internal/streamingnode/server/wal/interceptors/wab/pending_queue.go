@@ -11,8 +11,9 @@ import (
 
 // ErrEvicted is returned when the expected message has been evicted.
 var (
-	ErrEvicted = errors.New("message has been evicted")
-	ErrClosed  = errors.New("write ahead buffer is closed")
+	ErrEvicted  = errors.New("message has been evicted")
+	ErrClosed   = errors.New("write ahead buffer is closed")
+	ErrNotReady = errors.New("timetick is not yet in write ahead buffer")
 )
 
 // messageWithOffset is a message with an offset as a unique continuous identifier.

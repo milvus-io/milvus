@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -255,4 +256,94 @@ func createInsertMessage(timetick uint64) message.ImmutableMessage {
 	return msg.WithTimeTick(timetick).IntoImmutableMessage(
 		walimplstest.NewTestMessageID(1),
 	)
+}
+
+func TestWriteAheadBufferTryReadFromExclusiveTimeTick(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("not ready when behind or only ahead via volatile ticks", func(t *testing.T) {
+		wb := NewWriteAheadBuffer("pchannel", mlog.With(), 1024*1024, time.Minute, createTimeTickMessage(10, true))
+		defer wb.Close()
+
+		r, err := wb.TryReadFromExclusiveTimeTick(20)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, ErrNotReady)
+
+		// A fenced writer can keep emitting volatile heartbeats past another term's
+		// durable timetick without advancing lastPersistedTimeTickMessage.
+		wb.Append(nil, createTimeTickMessage(50, false))
+		r, err = wb.TryReadFromExclusiveTimeTick(30)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, ErrNotReady)
+		r, err = wb.TryReadFromExclusiveTimeTick(50)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, ErrNotReady)
+
+		wb.Append([]message.ImmutableMessage{createInsertMessage(55)}, createTimeTickMessage(60, true))
+		r, err = wb.TryReadFromExclusiveTimeTick(60)
+		require.NoError(t, err)
+		require.NotNil(t, r)
+
+		wb.Append([]message.ImmutableMessage{createInsertMessage(65)}, createTimeTickMessage(70, true))
+		msg, err := r.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(65), msg.TimeTick())
+		msg, err = r.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(70), msg.TimeTick())
+	})
+
+	t.Run("same-tick handoff survives queue eviction", func(t *testing.T) {
+		wb := NewWriteAheadBuffer("pchannel", mlog.With(), 1, 0, createTimeTickMessage(10, true))
+		defer wb.Close()
+
+		wb.Append(nil, createTimeTickMessage(20, true))
+		wb.ReleaseThrough(20)
+
+		r, err := wb.TryReadFromExclusiveTimeTick(20)
+		require.NoError(t, err)
+		require.NotNil(t, r)
+
+		wb.Append([]message.ImmutableMessage{createInsertMessage(25)}, createTimeTickMessage(30, true))
+		msg, err := r.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(25), msg.TimeTick())
+		msg, err = r.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(30), msg.TimeTick())
+	})
+
+	t.Run("evicted volatile barriers keep lastPersisted attachable and reject older ticks", func(t *testing.T) {
+		wb := NewWriteAheadBuffer("pchannel", mlog.With(), 1, 0, createTimeTickMessage(10, true))
+		defer wb.Close()
+
+		wb.Append(nil, createTimeTickMessage(20, true))
+		volatileBarrier := message.NewMVCCBarrierMessageBuilderV2().WithAllVChannel().WithNotPersisted().
+			WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"v1"}}).
+			WithBody(&message.MVCCBarrierMessageBody{}).MustBuildMutable().
+			WithTimeTick(25).IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+		wb.Append(nil, volatileBarrier)
+		wb.Append(nil, createTimeTickMessage(30, false))
+		wb.ReleaseThrough(30)
+
+		r, err := wb.TryReadFromExclusiveTimeTick(10)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, ErrEvicted)
+
+		r, err = wb.TryReadFromExclusiveTimeTick(20)
+		require.NoError(t, err)
+		require.NotNil(t, r)
+		msg, err := r.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(30), msg.TimeTick())
+	})
+
+	t.Run("closed buffer returns ErrClosed", func(t *testing.T) {
+		wb := NewWriteAheadBuffer("pchannel", mlog.With(), 1024, time.Minute, createTimeTickMessage(10, true))
+		wb.Close()
+
+		r, err := wb.TryReadFromExclusiveTimeTick(10)
+		require.Nil(t, r)
+		require.ErrorIs(t, err, ErrClosed)
+	})
 }
