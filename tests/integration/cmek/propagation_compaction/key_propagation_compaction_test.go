@@ -229,7 +229,9 @@ func (s *compactionSuite) inspectPropagationText(ctx context.Context, segment *d
 	stats := segment.GetTextStatsLogs()[fieldID]
 	s.Require().NotNil(stats)
 	s.Require().Equal(buildID, stats.GetBuildID())
-	s.Require().NotEmpty(stats.GetFiles())
+	if segment.GetStorageVersion() != 3 || segment.GetManifestPath() == "" {
+		s.Require().NotEmpty(stats.GetFiles())
+	}
 	objects, err := inspector.LocateTextLog(s.Cluster.RootPath(), []*datapb.SegmentInfo{segment}, fieldID, stats.GetCurrentScalarIndexVersion())
 	s.Require().NoError(err)
 	paths := make([]string, 0, len(objects))

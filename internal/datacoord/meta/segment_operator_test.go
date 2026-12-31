@@ -31,6 +31,8 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -163,6 +165,64 @@ func TestFirstPackTransformCoveragePersistence(t *testing.T) {
 	importing := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 1, Level: datapb.SegmentLevel_L1, IsImporting: true}}
 	require.True(t, first(&UpdateSegmentPack{Segments: map[int64]*SegmentInfo{1: importing}}))
 	require.Zero(t, importing.GetTransformStartAfterTimetick(), "import coverage comes from its commit")
+}
+
+func TestUpdateManifestVersionFormatsUnknownAndRetrySafety(t *testing.T) {
+	ctx := context.Background()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	v5 := packed.MarshalManifestPath("/seg/1", 5)
+	v6 := packed.MarshalManifestPath("/seg/1", 6)
+	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1,
+		CollectionID:   100,
+		PartitionID:    10,
+		InsertChannel:  "ch",
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		NumOfRows:      1000,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   v5,
+		Stats: &datapb.Statistics{
+			InsertBinlogCount: 1,
+			InsertBinlogSize:  4096,
+			Formats:           []string{"vortex"},
+		},
+	})))
+
+	// Equal and older manifest versions are no-ops and keep Formats untouched.
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, UpdateManifestVersion(1, 5)))
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, UpdateManifestVersion(1, 3)))
+	require.Equal(t, v5, m.GetSegment(ctx, 1).GetManifestPath())
+	require.Equal(t, []string{"vortex"}, m.GetSegment(ctx, 1).GetStats().GetFormats())
+
+	// Failed catalog commit must leave cached and persisted ManifestPath/Formats untouched.
+	failure := mockey.Mock((*catalogkv.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	t.Cleanup(func() { failure.UnPatch() })
+	require.ErrorIs(t, m.UpdateSegmentsInfo(ctx, UpdateManifestVersion(1, 6)), merr.ErrServiceUnavailable)
+	require.Equal(t, v5, m.GetSegment(ctx, 1).GetManifestPath())
+	require.Equal(t, []string{"vortex"}, m.GetSegment(ctx, 1).GetStats().GetFormats())
+	stored, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.Equal(t, v5, stored[0].GetManifestPath())
+	require.Equal(t, []string{"vortex"}, stored[0].GetStats().GetFormats())
+	failure.UnPatch()
+
+	// Retry forward advance persists version 6 and FormatUnknown atomically.
+	require.NoError(t, m.UpdateSegmentsInfo(ctx, UpdateManifestVersion(1, 6)))
+	require.Equal(t, v6, m.GetSegment(ctx, 1).GetManifestPath())
+	require.Equal(t, []string{storage.FormatUnknown, "vortex"}, m.GetSegment(ctx, 1).GetStats().GetFormats())
+
+	// Real restart reload preserves FormatUnknown with empty Binlogs.
+	recovered, err := NewMeta(ctx, m.Catalog, nil, NewMetaStoreWithCollections(m.Catalog, 100), nil, NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(recovered.CloseManifestCommitExecutor)
+	reloaded := recovered.GetSegment(ctx, 1)
+	require.NotNil(t, reloaded)
+	require.Equal(t, v6, reloaded.GetManifestPath())
+	require.Empty(t, reloaded.GetBinlogs())
+	require.Equal(t, []string{storage.FormatUnknown, "vortex"}, reloaded.GetStats().GetFormats())
 }
 
 func TestUpdateImportSegmentPosition(t *testing.T) {

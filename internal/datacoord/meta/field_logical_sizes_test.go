@@ -265,3 +265,166 @@ func TestFieldLogicalSizesCompactionAdoptionDropsLegacyReports(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallReportedStatsRollingUpgradeBackfill(t *testing.T) {
+	ctx := context.Background()
+	const (
+		collID = int64(2)
+		partID = int64(3)
+	)
+	nativeSchema := &schemapb.CollectionSchema{
+		Name: "native",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		},
+	}
+	v3Binlogs := func() []*datapb.FieldBinlog {
+		return []*datapb.FieldBinlog{
+			{
+				FieldID:     0,
+				ChildFields: []int64{100},
+				Format:      "parquet",
+				Binlogs:     []*datapb.Binlog{{LogID: 1, EntriesNum: 10, MemorySize: 1024}},
+			},
+			{
+				FieldID:     101,
+				ChildFields: []int64{101},
+				Format:      "vortex",
+				Binlogs:     []*datapb.Binlog{{LogID: 2, EntriesNum: 10, MemorySize: 4096}},
+			},
+		}
+	}
+
+	t.Run("backfills missing LoadResource and Formats from Binlogs without mutating input stats", func(t *testing.T) {
+		mt, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		mt.AddCollection(&CollectionInfo{ID: collID, Schema: nativeSchema})
+
+		manifest := packed.MarshalManifestPath("files/insert_log/2/3/501", 1)
+		require.NoError(t, mt.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 501, CollectionID: collID, PartitionID: partID,
+			State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3, NumOfRows: 10,
+		})))
+
+		// Simulate an older pre-8cbb7e0dda9 DataNode shipping Stats without LoadResource or Formats.
+		reported := &datapb.Statistics{
+			InsertBinlogCount: 2,
+			InsertBinlogSize:  5120,
+			TimestampFrom:     100,
+			TimestampTo:       200,
+		}
+		reportedSnapshot := proto.CloneOf(reported)
+
+		require.NoError(t, mt.UpdateSegmentsInfo(ctx,
+			UpdateBinlogsFromSaveBinlogPathsOperator(501, v3Binlogs(), nil, nil, nil),
+			UpdateManifest(501, manifest),
+			UpdateStatusOperator(501, commonpb.SegmentState_Flushed),
+			UpdateSegmentStats(501, reported),
+		))
+
+		// Caller's input stats proto must never be mutated.
+		require.True(t, proto.Equal(reportedSnapshot, reported))
+
+		// In-memory segment carries backfilled LoadResource & Formats and normalizes Binlogs away.
+		memSeg := mt.GetSegment(ctx, 501)
+		require.NotNil(t, memSeg)
+		require.Empty(t, memSeg.GetBinlogs())
+		require.Equal(t, []string{"parquet", "vortex"}, memSeg.GetStats().GetFormats())
+		require.Len(t, memSeg.GetStats().GetLoadResource().GetColumnGroups(), 2)
+		require.EqualValues(t, 1024, memSeg.GetStats().GetLoadResource().GetColumnGroups()[0].GetMemorySize())
+		require.EqualValues(t, 4096, memSeg.GetStats().GetLoadResource().GetColumnGroups()[1].GetMemorySize())
+
+		// Catalog persistence preserves both backfilled fields across restart.
+		persisted, err := metastore.ListSegments(ctx, mt.Catalog, collID, "")
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, []string{"parquet", "vortex"}, persisted[0].GetStats().GetFormats())
+		require.Len(t, persisted[0].GetStats().GetLoadResource().GetColumnGroups(), 2)
+	})
+
+	t.Run("backfills only missing Formats when LoadResource is already present", func(t *testing.T) {
+		mt, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		mt.AddCollection(&CollectionInfo{ID: collID, Schema: nativeSchema})
+
+		manifest := packed.MarshalManifestPath("files/insert_log/2/3/502", 1)
+		require.NoError(t, mt.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 502, CollectionID: collID, PartitionID: partID,
+			State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3, NumOfRows: 10,
+		})))
+
+		// Simulate a pre-6b0e121e939 DataNode shipping LoadResource but omitting Formats.
+		customLR := &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{
+				{GroupId: 0, FieldIds: []int64{100}, MemorySize: 2222},
+				{GroupId: 101, FieldIds: []int64{101}, MemorySize: 8888},
+			},
+		}
+		reported := &datapb.Statistics{
+			InsertBinlogCount: 2,
+			InsertBinlogSize:  11110,
+			LoadResource:      customLR,
+		}
+		reportedSnapshot := proto.CloneOf(reported)
+
+		require.NoError(t, mt.UpdateSegmentsInfo(ctx,
+			UpdateBinlogsFromSaveBinlogPathsOperator(502, v3Binlogs(), nil, nil, nil),
+			UpdateManifest(502, manifest),
+			UpdateStatusOperator(502, commonpb.SegmentState_Flushed),
+			UpdateSegmentStats(502, reported),
+		))
+
+		require.True(t, proto.Equal(reportedSnapshot, reported))
+
+		memSeg := mt.GetSegment(ctx, 502)
+		require.NotNil(t, memSeg)
+		require.Empty(t, memSeg.GetBinlogs())
+		require.Equal(t, []string{"parquet", "vortex"}, memSeg.GetStats().GetFormats())
+		require.True(t, proto.Equal(customLR, memSeg.GetStats().GetLoadResource()), "existing LoadResource must be preserved verbatim")
+
+		persisted, err := metastore.ListSegments(ctx, mt.Catalog, collID, "")
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, []string{"parquet", "vortex"}, persisted[0].GetStats().GetFormats())
+		require.True(t, proto.Equal(customLR, persisted[0].GetStats().GetLoadResource()))
+	})
+
+	t.Run("backfills non-nil empty LoadResourceStatistics from Binlogs", func(t *testing.T) {
+		mt, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		mt.AddCollection(&CollectionInfo{ID: collID, Schema: nativeSchema})
+
+		manifest := packed.MarshalManifestPath("files/insert_log/2/3/503", 1)
+		require.NoError(t, mt.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 503, CollectionID: collID, PartitionID: partID,
+			State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3, NumOfRows: 10,
+		})))
+
+		reported := &datapb.Statistics{
+			InsertBinlogCount: 2,
+			InsertBinlogSize:  5120,
+			LoadResource:      &datapb.LoadResourceStatistics{},
+			Formats:           []string{"parquet", "vortex"},
+		}
+		reportedSnapshot := proto.CloneOf(reported)
+
+		require.NoError(t, mt.UpdateSegmentsInfo(ctx,
+			UpdateBinlogsFromSaveBinlogPathsOperator(503, v3Binlogs(), nil, nil, nil),
+			UpdateManifest(503, manifest),
+			UpdateStatusOperator(503, commonpb.SegmentState_Flushed),
+			UpdateSegmentStats(503, reported),
+		))
+
+		require.True(t, proto.Equal(reportedSnapshot, reported))
+		memSeg := mt.GetSegment(ctx, 503)
+		require.NotNil(t, memSeg)
+		require.Empty(t, memSeg.GetBinlogs())
+		require.Len(t, memSeg.GetStats().GetLoadResource().GetColumnGroups(), 2)
+		require.EqualValues(t, 1024, memSeg.GetStats().GetLoadResource().GetColumnGroups()[0].GetMemorySize())
+		require.EqualValues(t, 4096, memSeg.GetStats().GetLoadResource().GetColumnGroups()[1].GetMemorySize())
+	})
+}

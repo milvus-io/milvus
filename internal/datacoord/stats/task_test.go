@@ -1342,9 +1342,9 @@ func (s *statsTaskSuite) TestSetJobInfoJSONStatsResultManifestHandling() {
 			}
 			if testCase.expectCommit {
 				s.Equal(1, catalogWrites)
-				// The SegmentInfo dual-write keeps paths relative; only the manifest
-				// entry carries the reconstructed absolute form.
-				s.Equal(relativeFiles, segment.GetJsonKeyStats()[500].GetFiles())
+				// V3 segments keep JSON key stats file paths in the manifest only;
+				// SegmentInfo keeps the map entry and scalar metadata with Files cleared.
+				s.Empty(segment.GetJsonKeyStats()[500].GetFiles())
 			} else {
 				s.Equal(0, catalogWrites)
 			}
@@ -1468,6 +1468,7 @@ func (s *statsTaskSuite) TestSetJobInfoTextStatsResultManifestHandling() {
 			}
 			if testCase.expectCommit {
 				s.Equal(1, catalogWrites)
+				s.Empty(segment.GetTextStatsLogs()[500].GetFiles())
 			} else {
 				s.Equal(0, catalogWrites)
 			}

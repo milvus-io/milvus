@@ -26,10 +26,14 @@ type ReadState interface {
 
 type sealedReadState struct {
 	Segment
-	parent     *LocalSegment
-	native     segcore.CSegment
-	fieldSizes map[int64]uint64
-	refs       atomic.Int64
+	parent             *LocalSegment
+	native             segcore.CSegment
+	fieldSizes         map[int64]uint64
+	relatedDataSize    int64
+	hasRelatedDataSize bool
+	binlogSize         int64
+	hasBinlogSize      bool
+	refs               atomic.Int64
 }
 
 func (s *sealedReadState) PKCandidate() pkoracle.Candidate {
@@ -137,6 +141,10 @@ func (read *sealedReadState) validateLoad(ctx context.Context, info *querypb.Seg
 	}
 	manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 	read.fieldSizes, _ = manifest.FieldUncompressedSizes(collection.Schema(), info.GetNumOfRows())
+	read.relatedDataSize = calculateSegmentLogSizeWithManifest(info, manifest)
+	read.hasRelatedDataSize = true
+	read.binlogSize = calculateSegmentMemorySize(info)
+	read.hasBinlogSize = true
 	return nil
 }
 
@@ -147,9 +155,18 @@ func (s *sealedReadState) HasFieldData(fieldID int64) bool {
 // AdoptReadState releases the base's references to columns no live view needs.
 // Existing query forks retain their own immutable published state.
 func (s *LocalSegment) AdoptReadState(state ReadState) error {
-	read := state.(*sealedReadState)
-	if read.parent != s {
+	read, ok := state.(*sealedReadState)
+	if !ok || read == nil || read.parent != s {
 		return merr.WrapErrServiceInternalMsg("read state belongs to another physical segment")
 	}
-	return segcore.AdoptSealedReadState(s.csegment, read.native)
+	if err := segcore.AdoptSealedReadState(s.csegment, read.native); err != nil {
+		return err
+	}
+	if read.hasRelatedDataSize && s.relatedDataSize != nil {
+		s.relatedDataSize.Store(read.relatedDataSize)
+	}
+	if read.hasBinlogSize {
+		s.updateLoadedBinlogSize(read.binlogSize)
+	}
+	return nil
 }

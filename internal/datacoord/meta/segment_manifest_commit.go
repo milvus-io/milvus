@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -797,6 +798,43 @@ func InvalidateReplacedFieldCounts(segmentID int64, columns []string) UpdateOper
 	}
 }
 
+// MarkFormatsUnknown marks segment's Statistics.Formats as incomplete by
+// adding storage.FormatUnknown whenever Formats is non-empty, so a backfill
+// without a full stats projection cannot leave a stale single-format summary
+// that suppresses StorageFormatCompaction.
+func MarkFormatsUnknown(segmentID int64) UpdateOperator {
+	return func(pack *UpdateSegmentPack) bool {
+		segment := pack.Get(segmentID)
+		if segment == nil {
+			return false
+		}
+		return markSegmentFormatsUnknown(segment)
+	}
+}
+
+// MarkReplacedManifestFormatsUnknown marks segment's Statistics.Formats as
+// incomplete when adopting a prebuilt manifest revision. Replaying the
+// already-installed revision is a no-op.
+func MarkReplacedManifestFormatsUnknown(segmentID int64, manifest string) UpdateOperator {
+	return func(pack *UpdateSegmentPack) bool {
+		segment := pack.Get(segmentID)
+		if segment == nil || packed.SameManifestPath(segment.GetManifestPath(), manifest) {
+			return false
+		}
+		return markSegmentFormatsUnknown(segment)
+	}
+}
+
+func markSegmentFormatsUnknown(segment *SegmentInfo) bool {
+	formats := segment.GetStats().GetFormats()
+	if len(formats) == 0 || slices.Contains(formats, storage.FormatUnknown) {
+		return false
+	}
+	segment.Stats.Formats = append(segment.Stats.Formats, storage.FormatUnknown)
+	slices.Sort(segment.Stats.Formats)
+	return true
+}
+
 // clearedStatsForDroppedColumns returns text-index and json-key stats removals
 // (field ID -> nil, the SegmentCatalogMutation retire convention) for every
 // column the commit drops that currently has a stats entry in the segment.
@@ -1177,6 +1215,22 @@ func validateExpectedManifestUsage(commit SegmentManifestCommit) error {
 // onto a segment clone. It is shared by the single-segment applySegmentCatalogMutation
 // and the batch publish operator so both make the exact same field-level changes.
 func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalogMutation) {
+	// Defer manifest JSON decoding until an entry actually carries Files to
+	// clear, skipping decode completely on pure deletes or empty-Files entries.
+	var (
+		manifestChecked bool
+		v3BasePath      string
+		isV3            bool
+	)
+	v3Base := func() (string, bool) {
+		if !manifestChecked {
+			manifestChecked = true
+			if segment.GetStorageVersion() == storage.StorageV3 {
+				v3BasePath, isV3 = storagev2.CommittedManifestBasePath(segment.GetManifestPath())
+			}
+		}
+		return v3BasePath, isV3
+	}
 	// A nil entry value retires the field's stats instead of installing one,
 	// so a commit that drops a column can invalidate its text/json-key stats
 	// atomically with the manifest pointer (see CommitSegmentManifest).
@@ -1189,7 +1243,13 @@ func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalo
 			if segment.TextStatsLogs == nil {
 				segment.TextStatsLogs = make(map[int64]*datapb.TextIndexStats)
 			}
-			segment.TextStatsLogs[fieldID] = proto.Clone(stats).(*datapb.TextIndexStats)
+			cloned := proto.Clone(stats).(*datapb.TextIndexStats)
+			if len(cloned.GetFiles()) > 0 {
+				if basePath, ok := v3Base(); ok && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, cloned.GetFiles()) {
+					cloned.Files = nil
+				}
+			}
+			segment.TextStatsLogs[fieldID] = cloned
 		}
 	}
 	if mutation.JSONKeyStats != nil {
@@ -1201,7 +1261,13 @@ func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalo
 			if segment.JsonKeyStats == nil {
 				segment.JsonKeyStats = make(map[int64]*datapb.JsonKeyStats)
 			}
-			segment.JsonKeyStats[fieldID] = proto.Clone(stats).(*datapb.JsonKeyStats)
+			cloned := proto.Clone(stats).(*datapb.JsonKeyStats)
+			if len(cloned.GetFiles()) > 0 {
+				if basePath, ok := v3Base(); ok && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.JSONKeyStatPrefix, fieldID, cloned.GetFiles()) {
+					cloned.Files = nil
+				}
+			}
+			segment.JsonKeyStats[fieldID] = cloned
 		}
 	}
 	if mutation.State != nil {
