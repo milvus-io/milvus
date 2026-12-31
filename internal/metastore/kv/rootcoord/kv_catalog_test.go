@@ -556,20 +556,64 @@ func TestCatalog_CreatePartitionV2(t *testing.T) {
 	})
 }
 
-func TestCatalog_CreateAliasV2(t *testing.T) {
-	ctx := context.Background()
+func TestCatalog_AliasDatabaseIsolation(t *testing.T) {
+	ctx := t.Context()
+	store := memkv.NewMemoryKV()
+	catalog := NewCatalog(store)
+	const name = "sales"
 
-	snapshot := mocks.NewTxnKV(t)
-	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
+	// Old, unqualified records must neither participate in recovery nor be
+	// removed as a side effect of a database-scoped operation.
+	legacy := map[string]proto.Message{
+		"root-coord/collection-alias/sales": &pb.CollectionInfo{ID: 10, Schema: &schemapb.CollectionSchema{Name: name}},
+		"root-coord/aliases/sales":          &pb.AliasInfo{CollectionId: 20, AliasName: name},
+	}
+	for key, record := range legacy {
+		value, err := proto.Marshal(record)
+		require.NoError(t, err)
+		require.NoError(t, store.Save(ctx, key, string(value)))
+	}
 
-	kc := NewCatalog(snapshot).(*Catalog)
+	check := func(dbID, collectionID int64) {
+		t.Helper()
+		aliases, err := catalog.ListAliases(ctx, dbID, typeutil.MaxTimestamp)
+		require.NoError(t, err)
+		if collectionID == 0 {
+			require.Empty(t, aliases)
+			return
+		}
+		require.Len(t, aliases, 1)
+		require.Equal(t, name, aliases[0].Name)
+		require.Equal(t, dbID, aliases[0].DbID)
+		require.Equal(t, collectionID, aliases[0].CollectionID)
+	}
+	check(util.DefaultDBID, 0)
+	require.NoError(t, catalog.CreateAlias(ctx, &model.Alias{Name: name, CollectionID: 100, DbID: util.DefaultDBID}, 1))
+	other := &model.Alias{Name: name, CollectionID: 200, DbID: testDb}
+	require.NoError(t, catalog.CreateAlias(ctx, other, 2))
+	check(util.DefaultDBID, 100)
+	check(testDb, 200)
+	other.CollectionID = 201
+	require.NoError(t, catalog.AlterAlias(ctx, other, 3))
+	check(testDb, 201)
+	check(util.DefaultDBID, 100)
+	require.NoError(t, catalog.DropAlias(ctx, util.DefaultDBID, name, 4))
+	check(util.DefaultDBID, 0)
+	check(testDb, 201)
 
-	err := kc.CreateAlias(ctx, &model.Alias{}, 0)
-	assert.Error(t, err)
-
-	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	err = kc.CreateAlias(ctx, &model.Alias{}, 0)
-	assert.NoError(t, err)
+	require.NoError(t, catalog.CreateAlias(ctx, &model.Alias{Name: name, CollectionID: 101, DbID: util.DefaultDBID}, 5))
+	require.NoError(t, catalog.DropCollection(ctx, &model.Collection{
+		DBID: testDb, CollectionID: 201, Aliases: []string{name},
+	}, 6))
+	check(testDb, 0)
+	check(util.DefaultDBID, 101)
+	for key, record := range legacy {
+		value, err := store.Load(ctx, key)
+		require.NoError(t, err)
+		expected, err := proto.Marshal(record)
+		require.NoError(t, err)
+		require.Equal(t, string(expected), value)
+	}
 }
 
 func TestCatalog_listPartitionsAfter210(t *testing.T) {
@@ -680,20 +724,23 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 	})
 }
 
-func TestCatalog_AlterAliasV2(t *testing.T) {
-	ctx := context.Background()
+func TestCatalog_AliasKVErrors(t *testing.T) {
+	ctx := t.Context()
+	store := mocks.NewTxnKV(t)
+	catalog := NewCatalog(store)
+	alias := &model.Alias{Name: "sales", CollectionID: 200, DbID: testDb}
+	const prefix = "root-coord/database/aliases/1000/"
+	const key = prefix + "sales"
+	failure := errors.New("KV failure")
+	store.EXPECT().Save(ctx, key, mock.Anything).Return(failure).Twice()
+	store.EXPECT().Remove(ctx, key).Return(failure).Once()
+	store.EXPECT().LoadWithPrefix(ctx, prefix).Return(nil, nil, failure).Once()
 
-	snapshot := mocks.NewTxnKV(t)
-	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
-
-	kc := NewCatalog(snapshot).(*Catalog)
-
-	err := kc.AlterAlias(ctx, &model.Alias{}, 0)
-	assert.Error(t, err)
-
-	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	err = kc.AlterAlias(ctx, &model.Alias{}, 0)
-	assert.NoError(t, err)
+	require.ErrorIs(t, catalog.CreateAlias(ctx, alias, 1), failure)
+	require.ErrorIs(t, catalog.AlterAlias(ctx, alias, 2), failure)
+	require.ErrorIs(t, catalog.DropAlias(ctx, testDb, alias.Name, 3), failure)
+	_, err := catalog.ListAliases(ctx, testDb, 4)
+	require.ErrorIs(t, err, failure)
 }
 
 func Test_dropPartition(t *testing.T) {
@@ -808,188 +855,22 @@ func TestCatalog_DropPartitionV2(t *testing.T) {
 	})
 }
 
-func TestCatalog_DropAliasV2(t *testing.T) {
-	ctx := context.Background()
+func TestCatalog_ListAliases(t *testing.T) {
+	ctx := t.Context()
+	store := memkv.NewMemoryKV()
+	catalog := NewCatalog(store)
+	const prefix = "root-coord/database/aliases/1/"
+	require.NoError(t, store.Save(ctx, prefix+"removed", string(SuffixSnapshotTombstone)))
+	require.NoError(t, store.Save(ctx, prefix+"sales", "invalid protobuf"))
+	_, err := catalog.ListAliases(ctx, util.DefaultDBID, 0)
+	require.Error(t, err)
 
-	snapshot := mocks.NewTxnKV(t)
-	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
-
-	kc := NewCatalog(snapshot).(*Catalog)
-
-	err := kc.DropAlias(ctx, testDb, "alias", 0)
-	assert.Error(t, err)
-
-	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	err = kc.DropAlias(ctx, testDb, "alias", 0)
-	assert.NoError(t, err)
-}
-
-func TestCatalog_listAliasesBefore210(t *testing.T) {
-	t.Run("load failed", func(t *testing.T) {
-		ctx := context.Background()
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return nil, nil, errors.New("mock")
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		_, err := kc.listAliasesBefore210(ctx, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("not in pb format", func(t *testing.T) {
-		ctx := context.Background()
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{"not in pb format"}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		_, err := kc.listAliasesBefore210(ctx, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("normal case", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.CollectionInfo{ID: 100}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{string(value)}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		got, err := kc.listAliasesBefore210(ctx, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(got))
-		assert.Equal(t, int64(100), got[0].CollectionID)
-	})
-}
-
-func TestCatalog_listAliasesAfter210(t *testing.T) {
-	t.Run("load failed", func(t *testing.T) {
-		ctx := context.Background()
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return nil, nil, errors.New("mock")
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		_, err := kc.listAliasesAfter210WithDb(ctx, testDb, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("not in pb format", func(t *testing.T) {
-		ctx := context.Background()
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{"not in pb format"}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		_, err := kc.listAliasesAfter210WithDb(ctx, testDb, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("normal case", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.AliasInfo{CollectionId: 100}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{string(value)}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		got, err := kc.listAliasesAfter210WithDb(ctx, testDb, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(got))
-		assert.Equal(t, int64(100), got[0].CollectionID)
-	})
-}
-
-func TestCatalog_ListAliasesV2(t *testing.T) {
-	t.Run("failed to list aliases before 210", func(t *testing.T) {
-		ctx := context.Background()
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{"not in pb format"}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		_, err := kc.ListAliases(ctx, testDb, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("failed to list aliases after 210", func(t *testing.T) {
-		ctx := context.Background()
-
-		coll := &pb.CollectionInfo{ID: 100, ShardsNum: 50}
-		value, err := proto.Marshal(coll)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			if key == AliasMetaPrefix {
-				return nil, nil, errors.New("mock")
-			}
-
-			if strings.Contains(key, DatabaseMetaPrefix) {
-				return nil, nil, errors.New("mock")
-			}
-			return []string{"key"}, []string{string(value)}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		_, err = kc.ListAliases(ctx, util.NonDBID, 0)
-		assert.Error(t, err)
-
-		_, err = kc.ListAliases(ctx, testDb, 0)
-		assert.Error(t, err)
-	})
-
-	t.Run("normal case", func(t *testing.T) {
-		ctx := context.Background()
-
-		alias := &pb.AliasInfo{CollectionId: 101, AliasName: "alias2"}
-		value2, err := proto.Marshal(alias)
-		assert.NoError(t, err)
-
-		snapshot := mocks.NewTxnKV(t)
-		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			dbStr := fmt.Sprintf("%d", testDb)
-			if strings.Contains(key, dbStr) && strings.Contains(key, Aliases) {
-				return []string{"key1"}, []string{string(value2)}, nil
-			}
-			return []string{}, []string{}, nil
-		})
-
-		kc := NewCatalog(snapshot).(*Catalog)
-
-		got, err := kc.ListAliases(ctx, testDb, 0)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(got))
-		assert.Equal(t, "alias2", got[0].Name)
-	})
+	value, err := proto.Marshal(&pb.AliasInfo{AliasName: "sales", CollectionId: 100, CreatedTime: 42})
+	require.NoError(t, err)
+	require.NoError(t, store.Save(ctx, prefix+"sales", string(value)))
+	got, err := catalog.ListAliases(ctx, util.DefaultDBID, 0)
+	require.NoError(t, err)
+	require.Equal(t, []*model.Alias{{Name: "sales", CollectionID: 100, CreatedTime: 42, DbID: util.DefaultDBID}}, got)
 }
 
 func Test_batchMultiSaveAndRemove(t *testing.T) {

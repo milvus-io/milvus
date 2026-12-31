@@ -54,8 +54,6 @@ func Test_gcLegacyTombstoneBatch(t *testing.T) {
 		FieldMetaPrefix + "/1001/100",
 		StructArrayFieldMetaPrefix + "/1001/200",
 		FunctionMetaPrefix + "/1001/300",
-		AliasMetaPrefix + "/1/alias-x",
-		CollectionAliasMetaPrefix210 + "/alias-y",
 		DBInfoMetaPrefix + "/1001",
 	}
 	for _, k := range tombKeys {
