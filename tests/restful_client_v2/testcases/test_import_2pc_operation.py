@@ -2303,13 +2303,23 @@ class TestImport2PCRestOperation(TestBase):
         }
         return rsp
 
+    @pytest.fixture
+    def authorization_enabled(self):
+        # Probe a separate read-only endpoint. Even auth-disabled runs can supply a token.
+        rsp = CollectionClient(self.endpoint, self.invalid_api_key).collection_list()
+        assert rsp["code"] in (0, 1800), rsp
+        return rsp["code"] == 1800
+
     @staticmethod
-    def _assert_nonexistent_import_job_rejected(rsp):
-        assert rsp["code"] != 0, rsp
-        # With RBAC disabled, DataCoord surfaces "not found"; with RBAC enabled,
-        # Proxy intentionally hides absent job existence behind ErrPrivilegeNotPermitted (1401).
-        msg = str(rsp).lower()
-        assert "not found" in msg or (rsp["code"] == 1401 and "not allowed to access import job" in msg), rsp
+    def _assert_nonexistent_import_job_rejected(rsp, authorization_enabled):
+        msg = rsp["message"].lower()
+        if authorization_enabled:
+            assert rsp["code"] == 1401, rsp
+            assert "not allowed to access import job" in msg, rsp
+            assert "not found" not in msg, rsp
+        else:
+            assert rsp["code"] == 2101, rsp
+            assert "not found" in msg, rsp
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_import_2pc_rest_api_contract_smoke(self):
@@ -4171,7 +4181,7 @@ class TestImport2PCRestOperation(TestBase):
             os.remove(file_path)
 
     @pytest.mark.tags(CaseLabel.L0)
-    def test_import_2pc_nonexistent_numeric_job_commit_and_abort_rejected(self):
+    def test_import_2pc_nonexistent_numeric_job_commit_and_abort_rejected(self, authorization_enabled):
         """
         target: nonexistent import job handling
         method: call commit and abort with a syntactically valid numeric job id that does not exist
@@ -4180,10 +4190,10 @@ class TestImport2PCRestOperation(TestBase):
         nonexistent_job_id = "922337203685477001"
 
         commit_rsp = self.import_job_client.commit_import_job(nonexistent_job_id)
-        self._assert_nonexistent_import_job_rejected(commit_rsp)
+        self._assert_nonexistent_import_job_rejected(commit_rsp, authorization_enabled)
 
         abort_rsp = self.import_job_client.abort_import_job(nonexistent_job_id)
-        self._assert_nonexistent_import_job_rejected(abort_rsp)
+        self._assert_nonexistent_import_job_rejected(abort_rsp, authorization_enabled)
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_import_2pc_consecutive_manual_imports_accumulate_rows(self):
@@ -8598,7 +8608,7 @@ class TestImport2PCRestOperation(TestBase):
             os.remove(file_path)
 
     @pytest.mark.tags(CaseLabel.L0)
-    def test_import_2pc_commit_rejects_invalid_states(self):
+    def test_import_2pc_commit_rejects_invalid_states(self, authorization_enabled):
         """
         target: invalid commit state handling
         method: commit a failed manual import job and a nonexistent numeric job
@@ -8625,7 +8635,7 @@ class TestImport2PCRestOperation(TestBase):
         assert progress_rsp["data"]["state"] == "Failed", progress_rsp
 
         nonexistent_commit_rsp = self.import_job_client.commit_import_job("922337203685477000")
-        self._assert_nonexistent_import_job_rejected(nonexistent_commit_rsp)
+        self._assert_nonexistent_import_job_rejected(nonexistent_commit_rsp, authorization_enabled)
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_import_2pc_failed_job_exposes_actionable_reason_and_no_visible_rows(self):
