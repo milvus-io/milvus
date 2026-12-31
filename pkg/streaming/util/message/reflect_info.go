@@ -88,6 +88,8 @@ const (
 	MessageTypePrepareShardSplit         MessageType = MessageType(messagespb.MessageType_PrepareShardSplit)
 	MessageTypeSwitchShardSplit          MessageType = MessageType(messagespb.MessageType_SwitchShardSplit)
 	MessageTypeRetireSplitSource         MessageType = MessageType(messagespb.MessageType_RetireSplitSource)
+	MessageTypePreparePKIndexBackfill    MessageType = MessageType(messagespb.MessageType_PreparePKIndexBackfill)
+	MessageTypeActivatePKIndex           MessageType = MessageType(messagespb.MessageType_ActivatePKIndex)
 )
 
 // Export extra message type
@@ -241,6 +243,10 @@ type (
 	SwitchShardSplitMessageBody            = messagespb.SwitchShardSplitMessageBody
 	RetireSplitSourceMessageHeader         = messagespb.RetireSplitSourceMessageHeader
 	RetireSplitSourceMessageBody           = messagespb.RetireSplitSourceMessageBody
+	PreparePKIndexBackfillMessageHeader    = messagespb.PreparePKIndexBackfillMessageHeader
+	PreparePKIndexBackfillMessageBody      = messagespb.PreparePKIndexBackfillMessageBody
+	ActivatePKIndexMessageHeader           = messagespb.ActivatePKIndexMessageHeader
+	ActivatePKIndexMessageBody             = messagespb.ActivatePKIndexMessageBody
 )
 
 // Type aliases for UpdateMessageV2
@@ -3466,8 +3472,109 @@ var MustAsBroadcastRetireSplitSourceMessageV2 = MustAsSpecializedBroadcastMessag
 // NewRetireSplitSourceMessageBuilderV2 creates a new message builder for RetireSplitSourceMessageV2
 var NewRetireSplitSourceMessageBuilderV2 = newMutableMessageBuilder[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
 
+// Type aliases for PreparePKIndexBackfillMessageV2
+type (
+	MutablePreparePKIndexBackfillMessageV2           = specializedMutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+	ImmutablePreparePKIndexBackfillMessageV2         = SpecializedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+	OwnedImmutablePreparePKIndexBackfillMessageV2    = SpecializedOwnedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+	RetainedImmutablePreparePKIndexBackfillMessageV2 = SpecializedRetainedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+	BroadcastPreparePKIndexBackfillMessageV2         = SpecializedBroadcastMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+	BroadcastResultPreparePKIndexBackfillMessageV2   = BroadcastResult[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+	AckResultPreparePKIndexBackfillMessageV2         = AckResult[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+)
+
+// MessageTypeWithVersion for PreparePKIndexBackfillMessageV2
+var MessageTypePreparePKIndexBackfillV2 = MessageTypeWithVersion{
+	MessageType: MessageTypePreparePKIndexBackfill,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for PreparePKIndexBackfillMessageV2
+var SpecializedTypePreparePKIndexBackfillV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*PreparePKIndexBackfillMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*PreparePKIndexBackfillMessageHeader)(nil)),
+}
+
+// AsMutablePreparePKIndexBackfillMessageV2 converts a BasicMessage to MutablePreparePKIndexBackfillMessageV2
+var AsMutablePreparePKIndexBackfillMessageV2 = asSpecializedMutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// MustAsMutablePreparePKIndexBackfillMessageV2 converts a BasicMessage to MutablePreparePKIndexBackfillMessageV2, panics on error
+var MustAsMutablePreparePKIndexBackfillMessageV2 = mustAsSpecializedMutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// AsImmutablePreparePKIndexBackfillMessageV2 converts an ImmutableMessage to ImmutablePreparePKIndexBackfillMessageV2
+var AsImmutablePreparePKIndexBackfillMessageV2 = asSpecializedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// MustAsImmutablePreparePKIndexBackfillMessageV2 converts an ImmutableMessage to ImmutablePreparePKIndexBackfillMessageV2, panics on error
+var MustAsImmutablePreparePKIndexBackfillMessageV2 = MustAsSpecializedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// MustAsOwnedImmutablePreparePKIndexBackfillMessageV2 converts an OwnedImmutableMessage to OwnedImmutablePreparePKIndexBackfillMessageV2, panics on error
+var MustAsOwnedImmutablePreparePKIndexBackfillMessageV2 = MustAsSpecializedOwnedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// MustAsRetainedImmutablePreparePKIndexBackfillMessageV2 converts a RetainedImmutableMessage to RetainedImmutablePreparePKIndexBackfillMessageV2, panics on error
+var MustAsRetainedImmutablePreparePKIndexBackfillMessageV2 = MustAsSpecializedRetainedImmutableMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// AsBroadcastPreparePKIndexBackfillMessageV2 converts a BasicMessage to BroadcastPreparePKIndexBackfillMessageV2
+var AsBroadcastPreparePKIndexBackfillMessageV2 = asSpecializedBroadcastMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// MustAsBroadcastPreparePKIndexBackfillMessageV2 converts a BasicMessage to BroadcastPreparePKIndexBackfillMessageV2, panics on error
+var MustAsBroadcastPreparePKIndexBackfillMessageV2 = MustAsSpecializedBroadcastMessage[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// NewPreparePKIndexBackfillMessageBuilderV2 creates a new message builder for PreparePKIndexBackfillMessageV2
+var NewPreparePKIndexBackfillMessageBuilderV2 = newMutableMessageBuilder[*PreparePKIndexBackfillMessageHeader, *PreparePKIndexBackfillMessageBody]
+
+// Type aliases for ActivatePKIndexMessageV2
+type (
+	MutableActivatePKIndexMessageV2           = specializedMutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+	ImmutableActivatePKIndexMessageV2         = SpecializedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+	OwnedImmutableActivatePKIndexMessageV2    = SpecializedOwnedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+	RetainedImmutableActivatePKIndexMessageV2 = SpecializedRetainedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+	BroadcastActivatePKIndexMessageV2         = SpecializedBroadcastMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+	BroadcastResultActivatePKIndexMessageV2   = BroadcastResult[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+	AckResultActivatePKIndexMessageV2         = AckResult[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+)
+
+// MessageTypeWithVersion for ActivatePKIndexMessageV2
+var MessageTypeActivatePKIndexV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeActivatePKIndex,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for ActivatePKIndexMessageV2
+var SpecializedTypeActivatePKIndexV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*ActivatePKIndexMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*ActivatePKIndexMessageHeader)(nil)),
+}
+
+// AsMutableActivatePKIndexMessageV2 converts a BasicMessage to MutableActivatePKIndexMessageV2
+var AsMutableActivatePKIndexMessageV2 = asSpecializedMutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// MustAsMutableActivatePKIndexMessageV2 converts a BasicMessage to MutableActivatePKIndexMessageV2, panics on error
+var MustAsMutableActivatePKIndexMessageV2 = mustAsSpecializedMutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// AsImmutableActivatePKIndexMessageV2 converts an ImmutableMessage to ImmutableActivatePKIndexMessageV2
+var AsImmutableActivatePKIndexMessageV2 = asSpecializedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// MustAsImmutableActivatePKIndexMessageV2 converts an ImmutableMessage to ImmutableActivatePKIndexMessageV2, panics on error
+var MustAsImmutableActivatePKIndexMessageV2 = MustAsSpecializedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// MustAsOwnedImmutableActivatePKIndexMessageV2 converts an OwnedImmutableMessage to OwnedImmutableActivatePKIndexMessageV2, panics on error
+var MustAsOwnedImmutableActivatePKIndexMessageV2 = MustAsSpecializedOwnedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// MustAsRetainedImmutableActivatePKIndexMessageV2 converts a RetainedImmutableMessage to RetainedImmutableActivatePKIndexMessageV2, panics on error
+var MustAsRetainedImmutableActivatePKIndexMessageV2 = MustAsSpecializedRetainedImmutableMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// AsBroadcastActivatePKIndexMessageV2 converts a BasicMessage to BroadcastActivatePKIndexMessageV2
+var AsBroadcastActivatePKIndexMessageV2 = asSpecializedBroadcastMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// MustAsBroadcastActivatePKIndexMessageV2 converts a BasicMessage to BroadcastActivatePKIndexMessageV2, panics on error
+var MustAsBroadcastActivatePKIndexMessageV2 = MustAsSpecializedBroadcastMessage[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
+// NewActivatePKIndexMessageBuilderV2 creates a new message builder for ActivatePKIndexMessageV2
+var NewActivatePKIndexMessageBuilderV2 = newMutableMessageBuilder[*ActivatePKIndexMessageHeader, *ActivatePKIndexMessageBody]
+
 // messageTypeMap make the contriants that one header type can only be used for one message type.
 var messageTypeMap = map[reflect.Type]MessageType{
+	reflect.TypeOf(&messagespb.ActivatePKIndexMessageHeader{}):           MessageTypeActivatePKIndex,
 	reflect.TypeOf(&messagespb.AddFileResourceMessageHeader{}):           MessageTypeAddFileResource,
 	reflect.TypeOf(&messagespb.AlterAliasMessageHeader{}):                MessageTypeAlterAlias,
 	reflect.TypeOf(&messagespb.AlterCollectionMessageHeader{}):           MessageTypeAlterCollection,
@@ -3516,6 +3623,7 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.InsertMessageHeaderV2{}):                  MessageTypeInsert,
 	reflect.TypeOf(&messagespb.MVCCBarrierMessageHeader{}):               MessageTypeMVCCBarrier,
 	reflect.TypeOf(&messagespb.ManualFlushMessageHeader{}):               MessageTypeManualFlush,
+	reflect.TypeOf(&messagespb.PreparePKIndexBackfillMessageHeader{}):    MessageTypePreparePKIndexBackfill,
 	reflect.TypeOf(&messagespb.PrepareShardSplitMessageHeader{}):         MessageTypePrepareShardSplit,
 	reflect.TypeOf(&messagespb.RecoveryBarrierMessageHeader{}):           MessageTypeRecoveryBarrier,
 	reflect.TypeOf(&messagespb.RefreshExternalCollectionMessageHeader{}): MessageTypeRefreshExternalCollection,
@@ -3553,6 +3661,7 @@ type MessageSpecializedType struct {
 
 // messageTypeVersionSpecializedMap maps MessageTypeWithVersion to MessageSpecializedType
 var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecializedType{
+	MessageTypeActivatePKIndexV2:           SpecializedTypeActivatePKIndexV2,
 	MessageTypeAddFileResourceV2:           SpecializedTypeAddFileResourceV2,
 	MessageTypeAlterAliasV2:                SpecializedTypeAlterAliasV2,
 	MessageTypeAlterCollectionV2:           SpecializedTypeAlterCollectionV2,
@@ -3601,6 +3710,7 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeInsertV2:                    SpecializedTypeInsertV2,
 	MessageTypeMVCCBarrierV2:               SpecializedTypeMVCCBarrierV2,
 	MessageTypeManualFlushV2:               SpecializedTypeManualFlushV2,
+	MessageTypePreparePKIndexBackfillV2:    SpecializedTypePreparePKIndexBackfillV2,
 	MessageTypePrepareShardSplitV2:         SpecializedTypePrepareShardSplitV2,
 	MessageTypeRecoveryBarrierV2:           SpecializedTypeRecoveryBarrierV2,
 	MessageTypeRefreshExternalCollectionV2: SpecializedTypeRefreshExternalCollectionV2,
@@ -3622,6 +3732,7 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 
 // messageSpecializedTypeVersionMap maps MessageSpecializedType to MessageTypeWithVersion
 var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWithVersion{
+	SpecializedTypeActivatePKIndexV2:           MessageTypeActivatePKIndexV2,
 	SpecializedTypeAddFileResourceV2:           MessageTypeAddFileResourceV2,
 	SpecializedTypeAlterAliasV2:                MessageTypeAlterAliasV2,
 	SpecializedTypeAlterCollectionV2:           MessageTypeAlterCollectionV2,
@@ -3670,6 +3781,7 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeInsertV2:                    MessageTypeInsertV2,
 	SpecializedTypeMVCCBarrierV2:               MessageTypeMVCCBarrierV2,
 	SpecializedTypeManualFlushV2:               MessageTypeManualFlushV2,
+	SpecializedTypePreparePKIndexBackfillV2:    MessageTypePreparePKIndexBackfillV2,
 	SpecializedTypePrepareShardSplitV2:         MessageTypePrepareShardSplitV2,
 	SpecializedTypeRecoveryBarrierV2:           MessageTypeRecoveryBarrierV2,
 	SpecializedTypeRefreshExternalCollectionV2: MessageTypeRefreshExternalCollectionV2,

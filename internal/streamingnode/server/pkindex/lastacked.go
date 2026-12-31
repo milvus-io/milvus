@@ -45,7 +45,7 @@ import (
 func (c *PChannelIndexManager) LastAcked() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.hadIndex {
+	if !c.hadIndex && len(c.backfillPins) == 0 {
 		return math.MaxUint64
 	}
 	if c.closed {
@@ -67,12 +67,31 @@ func (c *PChannelIndexManager) lastAckedUnclamped() uint64 {
 	return c.lastAckedLocked()
 }
 
+// dirtyMinUnclamped returns the minimum LastCommittedTimeTick among dirty
+// active indexes, capped by lastObserved, and false when no active index is
+// dirty. Backfill pins are deliberately excluded so a long-running backfill on
+// one vchannel does not trigger spurious stall handovers on unrelated dirty
+// indexes.
+func (c *PChannelIndexManager) dirtyMinUnclamped() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k, ok := c.dirty.min()
+	if !ok {
+		return 0, false
+	}
+	v := c.lastObserved.Load()
+	if k < v {
+		return k, true
+	}
+	return v, true
+}
+
 // lastAckedReadOnly returns the same value LastAcked would return without
 // mutating lastAckedMax, for observability.
 func (c *PChannelIndexManager) lastAckedReadOnly() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.hadIndex {
+	if !c.hadIndex && len(c.backfillPins) == 0 {
 		return math.MaxUint64
 	}
 	if c.closed {
@@ -98,6 +117,17 @@ func (c *PChannelIndexManager) lastAckedLocked() uint64 {
 	v := c.lastObserved.Load()
 	if k, ok := c.dirty.min(); ok && k < v {
 		v = k
+	}
+	for _, pin := range c.backfillPins {
+		pinFloor := pin.CutTimeTick
+		if pinFloor > 0 {
+			// AckTracker.CheckpointThroughWithCount is inclusive (<= through),
+			// so pin strictly below T_cut to prevent truncating T_cut itself.
+			pinFloor--
+		}
+		if pinFloor < v {
+			v = pinFloor
+		}
 	}
 	return v
 }

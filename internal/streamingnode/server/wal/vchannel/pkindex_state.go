@@ -19,6 +19,7 @@ package vchannel
 import (
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -29,10 +30,12 @@ import (
 // sees it now.
 type PKIndexState struct {
 	EverWritten streamingpb.VChannelWriteHistory
-	// PKIndex is a copy of the enabled primary key index, nil when not enabled.
+	// PKIndex is a copy of the enabled or backfilling primary key index, nil when not present.
 	PKIndex *streamingpb.PKIndexOfVChannel
 	// Schema is the latest schema of the collection. It is shared and read only.
 	Schema *schemapb.CollectionSchema
+	// VChannelCheckpointTimeTick is the persisted/in-memory checkpoint timetick of the vchannel meta.
+	VChannelCheckpointTimeTick uint64
 }
 
 // ObserveWrite records that rows were written to the vchannel at timetick.
@@ -124,6 +127,118 @@ func (info *VChannelView) ObserveDropIndexMessageV2(msg message.ImmutableDropInd
 	return true
 }
 
+// ObservePreparePKIndexBackfillMessageV2 transitions a vchannel with no
+// existing PK index into PK_INDEX_VCHANNEL_STATE_BACKFILLING at T_cut,
+// persisting cut_message_id = msg.LastConfirmedMessageID() for restart recovery.
+// Returns true if this message established the BACKFILLING entry.
+func (info *VChannelView) ObservePreparePKIndexBackfillMessageV2(
+	msg message.ImmutablePreparePKIndexBackfillMessageV2,
+) bool {
+	header := msg.Header()
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if !info.shouldObserveLocked(msg.TimeTick()) || !info.isNormalLocked() {
+		return false
+	}
+	created := false
+	if info.meta.CollectionInfo.GetPkIndex() == nil {
+		var cutMsgID *commonpb.MessageID
+		if lcm := msg.LastConfirmedMessageID(); lcm != nil {
+			cutMsgID = message.MustMarshalMessageID(lcm)
+		}
+		info.meta.CollectionInfo.PkIndex = &streamingpb.PKIndexOfVChannel{
+			IndexId:            header.GetIndexId(),
+			FieldId:            header.GetFieldId(),
+			CheckpointTimeTick: msg.TimeTick(),
+			State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING,
+			CutMessageId:       cutMsgID,
+		}
+		created = true
+	}
+	info.meta.CheckpointTimeTick = msg.TimeTick()
+	info.dirty = true
+	return created
+}
+
+// ApplyActivatePKIndexOutcome records activation (or failure/deferral) of
+// indexID at activateTT under VChannelView.mu.
+// Guards: requires info.shouldObserveLocked(activateTT) && info.isNormalLocked().
+//   - If activateNow == true (primary CAUGHT_UP, or secondary already CAUGHT_UP):
+//     requires pk != nil && pk.GetIndexId() == indexID;
+//     sets State = PK_INDEX_VCHANNEL_STATE_ACTIVE, ActivateTimeTick = activateTT,
+//     preserves pk.CheckpointTimeTick = T_cut, clears CutMessageId & BackfillFailReason.
+//   - If activateNow == false && deferredSecondary == true (CDC secondary lag):
+//     requires pk != nil && pk.GetIndexId() == indexID;
+//     records ActivateTimeTick = activateTT while keeping State = BACKFILLING and CutMessageId.
+//   - Otherwise (primary failed: duplicate/unsupported/not-prewarmed):
+//     if pk != nil && pk.GetIndexId() == indexID, clears PkIndex = nil so the
+//     vchannel returns to unindexed state cleanly.
+//
+// Always advances info.meta.CheckpointTimeTick = activateTT, sets info.dirty = true,
+// and returns true when VChannelView was mutated.
+func (info *VChannelView) ApplyActivatePKIndexOutcome(
+	indexID int64,
+	activateTT uint64,
+	activateNow bool,
+	deferredSecondary bool,
+	failReason string,
+) bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if !info.shouldObserveLocked(activateTT) || !info.isNormalLocked() {
+		return false
+	}
+	pk := info.meta.CollectionInfo.GetPkIndex()
+	switch {
+	case activateNow:
+		if pk != nil && pk.GetIndexId() == indexID {
+			pk.State = streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE
+			pk.ActivateTimeTick = activateTT
+			pk.CutMessageId = nil
+			pk.BackfillFailReason = ""
+		}
+	case deferredSecondary:
+		if pk != nil && pk.GetIndexId() == indexID {
+			pk.State = streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING
+			pk.ActivateTimeTick = activateTT
+		}
+	default:
+		if pk != nil && pk.GetIndexId() == indexID {
+			info.meta.CollectionInfo.PkIndex = nil
+		}
+	}
+	info.meta.CheckpointTimeTick = activateTT
+	info.dirty = true
+	return true
+}
+
+// MarkBackfillActivated completes a deferred CDC secondary activation once
+// local prewarm reaches CAUGHT_UP past ActivateTimeTick (may be called outside
+// recoveryStorageImpl.mu). Under VChannelView.mu, verifies info.isNormalLocked()
+// AND pk != nil && pk.GetIndexId() == indexID && pk.GetState() == BACKFILLING
+// && pk.GetActivateTimeTick() > 0 (does NOT re-check shouldObserveLocked because
+// info.meta.CheckpointTimeTick is already >= ActivateTimeTick). Sets State = ACTIVE,
+// clears CutMessageId & BackfillFailReason, sets info.dirty = true, and returns true
+// so the caller marks the module dirty and invokes recoveryStorageImpl.notifyPersist().
+func (info *VChannelView) MarkBackfillActivated(indexID int64) bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if !info.isNormalLocked() {
+		return false
+	}
+	pk := info.meta.CollectionInfo.GetPkIndex()
+	if pk == nil || pk.GetIndexId() != indexID ||
+		pk.GetState() != streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING ||
+		pk.GetActivateTimeTick() == 0 {
+		return false
+	}
+	pk.State = streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE
+	pk.CutMessageId = nil
+	pk.BackfillFailReason = ""
+	info.dirty = true
+	return true
+}
+
 // PKIndexState returns the primary key index state of the vchannel, false
 // when the vchannel has no collection info.
 func (info *VChannelView) PKIndexState() (PKIndexState, bool) {
@@ -133,7 +248,10 @@ func (info *VChannelView) PKIndexState() (PKIndexState, bool) {
 	if collection == nil {
 		return PKIndexState{}, false
 	}
-	state := PKIndexState{EverWritten: collection.GetEverWritten()}
+	state := PKIndexState{
+		EverWritten:                collection.GetEverWritten(),
+		VChannelCheckpointTimeTick: info.meta.GetCheckpointTimeTick(),
+	}
 	if pkIndex := collection.GetPkIndex(); pkIndex != nil {
 		state.PKIndex = proto.Clone(pkIndex).(*streamingpb.PKIndexOfVChannel)
 	}
@@ -180,6 +298,45 @@ func (m *VChannelRecoveryModule) handleDropIndexMessage(msg message.ImmutableDro
 	}
 }
 
+func (m *VChannelRecoveryModule) handlePreparePKIndexBackfillMessage(msg message.ImmutablePreparePKIndexBackfillMessageV2) {
+	if m.vchannelView != nil {
+		m.vchannelView.ObservePreparePKIndexBackfillMessageV2(msg)
+	}
+}
+
+// ApplyActivatePKIndexOutcome records the ActivatePKIndex outcome on the
+// vchannel view under m.mu.
+func (m *VChannelRecoveryModule) ApplyActivatePKIndexOutcome(
+	indexID int64,
+	activateTT uint64,
+	activateNow bool,
+	deferredSecondary bool,
+	failReason string,
+) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.removed || m.vchannelView == nil {
+		return false
+	}
+	return m.vchannelView.ApplyActivatePKIndexOutcome(indexID, activateTT, activateNow, deferredSecondary, failReason)
+}
+
+// MarkBackfillActivated completes a deferred CDC secondary activation under m.mu.
+func (m *VChannelRecoveryModule) MarkBackfillActivated(indexID int64) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.removed || m.vchannelView == nil {
+		return false
+	}
+	return m.vchannelView.MarkBackfillActivated(indexID)
+}
+
 // PKIndexState returns the primary key index state of the vchannel, false
 // when the module has no vchannel view.
 func (m *VChannelRecoveryModule) PKIndexState() (PKIndexState, bool) {
@@ -201,4 +358,45 @@ func (m *PChannelRecoveryManager) PKIndexState(vchannel string) (PKIndexState, b
 		return PKIndexState{}, false
 	}
 	return m.Module(vchannel).PKIndexState()
+}
+
+// ApplyActivatePKIndexOutcome applies the ActivatePKIndex decision to vchannel
+// and marks the module dirty when mutated.
+func (m *PChannelRecoveryManager) ApplyActivatePKIndexOutcome(
+	vchannel string,
+	indexID int64,
+	activateTT uint64,
+	activateNow bool,
+	deferredSecondary bool,
+	failReason string,
+) bool {
+	if m == nil {
+		return false
+	}
+	mod := m.Module(vchannel)
+	if mod == nil {
+		return false
+	}
+	changed := mod.ApplyActivatePKIndexOutcome(indexID, activateTT, activateNow, deferredSecondary, failReason)
+	if changed {
+		m.markModuleUpdated(mod)
+	}
+	return changed
+}
+
+// MarkBackfillActivated completes a deferred CDC secondary activation on
+// vchannel and marks the module dirty when mutated.
+func (m *PChannelRecoveryManager) MarkBackfillActivated(vchannel string, indexID int64) bool {
+	if m == nil {
+		return false
+	}
+	mod := m.Module(vchannel)
+	if mod == nil {
+		return false
+	}
+	changed := mod.MarkBackfillActivated(indexID)
+	if changed {
+		m.markModuleUpdated(mod)
+	}
+	return changed
 }

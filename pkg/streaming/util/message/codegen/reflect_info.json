@@ -680,6 +680,26 @@
                 "MessageType": "MessageTypeRetireSplitSource",
                 "Version": 2
             }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.PreparePKIndexBackfillMessageHeader",
+                "BodyType": "messagespb.PreparePKIndexBackfillMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypePreparePKIndexBackfill",
+                "Version": 2
+            }
+        },
+        {
+            "MessageSpecializedType": {
+                "HeaderType": "messagespb.ActivatePKIndexMessageHeader",
+                "BodyType": "messagespb.ActivatePKIndexMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeActivatePKIndex",
+                "Version": 2
+            }
         }
     ]
 }

@@ -506,15 +506,17 @@ var StreamingCoordAssignmentService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	StreamingNodeHandlerService_GetCollectionSchema_FullMethodName    = "/milvus.proto.streaming.StreamingNodeHandlerService/GetCollectionSchema"
-	StreamingNodeHandlerService_ValidateAnalyzer_FullMethodName       = "/milvus.proto.streaming.StreamingNodeHandlerService/ValidateAnalyzer"
-	StreamingNodeHandlerService_SubscribeTransform_FullMethodName     = "/milvus.proto.streaming.StreamingNodeHandlerService/SubscribeTransform"
-	StreamingNodeHandlerService_SubscribeReplicas_FullMethodName      = "/milvus.proto.streaming.StreamingNodeHandlerService/SubscribeReplicas"
-	StreamingNodeHandlerService_RunAnalyzer_FullMethodName            = "/milvus.proto.streaming.StreamingNodeHandlerService/RunAnalyzer"
-	StreamingNodeHandlerService_GetReplicateCheckpoint_FullMethodName = "/milvus.proto.streaming.StreamingNodeHandlerService/GetReplicateCheckpoint"
-	StreamingNodeHandlerService_GetSalvageCheckpoint_FullMethodName   = "/milvus.proto.streaming.StreamingNodeHandlerService/GetSalvageCheckpoint"
-	StreamingNodeHandlerService_Produce_FullMethodName                = "/milvus.proto.streaming.StreamingNodeHandlerService/Produce"
-	StreamingNodeHandlerService_Consume_FullMethodName                = "/milvus.proto.streaming.StreamingNodeHandlerService/Consume"
+	StreamingNodeHandlerService_GetCollectionSchema_FullMethodName       = "/milvus.proto.streaming.StreamingNodeHandlerService/GetCollectionSchema"
+	StreamingNodeHandlerService_ValidateAnalyzer_FullMethodName          = "/milvus.proto.streaming.StreamingNodeHandlerService/ValidateAnalyzer"
+	StreamingNodeHandlerService_SubscribeTransform_FullMethodName        = "/milvus.proto.streaming.StreamingNodeHandlerService/SubscribeTransform"
+	StreamingNodeHandlerService_SubscribeReplicas_FullMethodName         = "/milvus.proto.streaming.StreamingNodeHandlerService/SubscribeReplicas"
+	StreamingNodeHandlerService_RunAnalyzer_FullMethodName               = "/milvus.proto.streaming.StreamingNodeHandlerService/RunAnalyzer"
+	StreamingNodeHandlerService_GetReplicateCheckpoint_FullMethodName    = "/milvus.proto.streaming.StreamingNodeHandlerService/GetReplicateCheckpoint"
+	StreamingNodeHandlerService_GetSalvageCheckpoint_FullMethodName      = "/milvus.proto.streaming.StreamingNodeHandlerService/GetSalvageCheckpoint"
+	StreamingNodeHandlerService_StartBackfillPrewarm_FullMethodName      = "/milvus.proto.streaming.StreamingNodeHandlerService/StartBackfillPrewarm"
+	StreamingNodeHandlerService_QueryBackfillPrewarmState_FullMethodName = "/milvus.proto.streaming.StreamingNodeHandlerService/QueryBackfillPrewarmState"
+	StreamingNodeHandlerService_Produce_FullMethodName                   = "/milvus.proto.streaming.StreamingNodeHandlerService/Produce"
+	StreamingNodeHandlerService_Consume_FullMethodName                   = "/milvus.proto.streaming.StreamingNodeHandlerService/Consume"
 )
 
 // StreamingNodeHandlerServiceClient is the client API for StreamingNodeHandlerService service.
@@ -553,6 +555,13 @@ type StreamingNodeHandlerServiceClient interface {
 	// GetSalvageCheckpoint returns all salvage checkpoints captured during force promote.
 	// Returns an empty list if no force promote has occurred.
 	GetSalvageCheckpoint(ctx context.Context, in *GetSalvageCheckpointRequest, opts ...grpc.CallOption) (*GetSalvageCheckpointResponse, error)
+	// StartBackfillPrewarm idempotently starts loading the R_base manifest and
+	// replaying (T_cut, live] through an independent read-only WAL scanner for a
+	// vchannel in PK_INDEX_VCHANNEL_STATE_BACKFILLING.
+	StartBackfillPrewarm(ctx context.Context, in *StartBackfillPrewarmRequest, opts ...grpc.CallOption) (*StartBackfillPrewarmResponse, error)
+	// QueryBackfillPrewarmState polls the local prewarm progress of a
+	// backfilling vchannel on its current PChannel WAL owner.
+	QueryBackfillPrewarmState(ctx context.Context, in *QueryBackfillPrewarmStateRequest, opts ...grpc.CallOption) (*QueryBackfillPrewarmStateResponse, error)
 	// Produce is a bi-directional streaming RPC to send messages to a channel.
 	// All messages sent to a channel will be assigned a unique messageID.
 	// The messageID is used to identify the message in the channel.
@@ -685,6 +694,24 @@ func (c *streamingNodeHandlerServiceClient) GetSalvageCheckpoint(ctx context.Con
 	return out, nil
 }
 
+func (c *streamingNodeHandlerServiceClient) StartBackfillPrewarm(ctx context.Context, in *StartBackfillPrewarmRequest, opts ...grpc.CallOption) (*StartBackfillPrewarmResponse, error) {
+	out := new(StartBackfillPrewarmResponse)
+	err := c.cc.Invoke(ctx, StreamingNodeHandlerService_StartBackfillPrewarm_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *streamingNodeHandlerServiceClient) QueryBackfillPrewarmState(ctx context.Context, in *QueryBackfillPrewarmStateRequest, opts ...grpc.CallOption) (*QueryBackfillPrewarmStateResponse, error) {
+	out := new(QueryBackfillPrewarmStateResponse)
+	err := c.cc.Invoke(ctx, StreamingNodeHandlerService_QueryBackfillPrewarmState_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *streamingNodeHandlerServiceClient) Produce(ctx context.Context, opts ...grpc.CallOption) (StreamingNodeHandlerService_ProduceClient, error) {
 	stream, err := c.cc.NewStream(ctx, &StreamingNodeHandlerService_ServiceDesc.Streams[2], StreamingNodeHandlerService_Produce_FullMethodName, opts...)
 	if err != nil {
@@ -783,6 +810,13 @@ type StreamingNodeHandlerServiceServer interface {
 	// GetSalvageCheckpoint returns all salvage checkpoints captured during force promote.
 	// Returns an empty list if no force promote has occurred.
 	GetSalvageCheckpoint(context.Context, *GetSalvageCheckpointRequest) (*GetSalvageCheckpointResponse, error)
+	// StartBackfillPrewarm idempotently starts loading the R_base manifest and
+	// replaying (T_cut, live] through an independent read-only WAL scanner for a
+	// vchannel in PK_INDEX_VCHANNEL_STATE_BACKFILLING.
+	StartBackfillPrewarm(context.Context, *StartBackfillPrewarmRequest) (*StartBackfillPrewarmResponse, error)
+	// QueryBackfillPrewarmState polls the local prewarm progress of a
+	// backfilling vchannel on its current PChannel WAL owner.
+	QueryBackfillPrewarmState(context.Context, *QueryBackfillPrewarmStateRequest) (*QueryBackfillPrewarmStateResponse, error)
 	// Produce is a bi-directional streaming RPC to send messages to a channel.
 	// All messages sent to a channel will be assigned a unique messageID.
 	// The messageID is used to identify the message in the channel.
@@ -824,6 +858,12 @@ func (UnimplementedStreamingNodeHandlerServiceServer) GetReplicateCheckpoint(con
 }
 func (UnimplementedStreamingNodeHandlerServiceServer) GetSalvageCheckpoint(context.Context, *GetSalvageCheckpointRequest) (*GetSalvageCheckpointResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetSalvageCheckpoint not implemented")
+}
+func (UnimplementedStreamingNodeHandlerServiceServer) StartBackfillPrewarm(context.Context, *StartBackfillPrewarmRequest) (*StartBackfillPrewarmResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StartBackfillPrewarm not implemented")
+}
+func (UnimplementedStreamingNodeHandlerServiceServer) QueryBackfillPrewarmState(context.Context, *QueryBackfillPrewarmStateRequest) (*QueryBackfillPrewarmStateResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method QueryBackfillPrewarmState not implemented")
 }
 func (UnimplementedStreamingNodeHandlerServiceServer) Produce(StreamingNodeHandlerService_ProduceServer) error {
 	return status.Errorf(codes.Unimplemented, "method Produce not implemented")
@@ -985,6 +1025,42 @@ func _StreamingNodeHandlerService_GetSalvageCheckpoint_Handler(srv interface{}, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _StreamingNodeHandlerService_StartBackfillPrewarm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartBackfillPrewarmRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(StreamingNodeHandlerServiceServer).StartBackfillPrewarm(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: StreamingNodeHandlerService_StartBackfillPrewarm_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(StreamingNodeHandlerServiceServer).StartBackfillPrewarm(ctx, req.(*StartBackfillPrewarmRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _StreamingNodeHandlerService_QueryBackfillPrewarmState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryBackfillPrewarmStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(StreamingNodeHandlerServiceServer).QueryBackfillPrewarmState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: StreamingNodeHandlerService_QueryBackfillPrewarmState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(StreamingNodeHandlerServiceServer).QueryBackfillPrewarmState(ctx, req.(*QueryBackfillPrewarmStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _StreamingNodeHandlerService_Produce_Handler(srv interface{}, stream grpc.ServerStream) error {
 	return srv.(StreamingNodeHandlerServiceServer).Produce(&streamingNodeHandlerServiceProduceServer{stream})
 }
@@ -1063,6 +1139,14 @@ var StreamingNodeHandlerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSalvageCheckpoint",
 			Handler:    _StreamingNodeHandlerService_GetSalvageCheckpoint_Handler,
+		},
+		{
+			MethodName: "StartBackfillPrewarm",
+			Handler:    _StreamingNodeHandlerService_StartBackfillPrewarm_Handler,
+		},
+		{
+			MethodName: "QueryBackfillPrewarmState",
+			Handler:    _StreamingNodeHandlerService_QueryBackfillPrewarmState_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

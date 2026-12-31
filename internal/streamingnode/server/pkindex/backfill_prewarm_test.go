@@ -1,0 +1,1513 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pkindex
+
+import (
+	"context"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
+	"github.com/milvus-io/milvus/internal/pkindex/sst"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+)
+
+type fakeBackfillScanner struct {
+	ch        chan message.ImmutableMessage
+	err       error
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func newFakeBackfillScanner(buf int) *fakeBackfillScanner {
+	return &fakeBackfillScanner{
+		ch:     make(chan message.ImmutableMessage, buf),
+		closed: make(chan struct{}),
+	}
+}
+
+func (s *fakeBackfillScanner) Chan() <-chan message.ImmutableMessage { return s.ch }
+func (s *fakeBackfillScanner) Error() error                          { return s.err }
+func (s *fakeBackfillScanner) Close() error {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+	})
+	return nil
+}
+
+func bfSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Name: "bf_col",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+	}
+}
+
+func bfImm(m message.MutableMessage, tt uint64) message.ImmutableMessage {
+	return m.WithTimeTick(tt).
+		WithLastConfirmed(walimplstest.NewTestMessageID(int64(tt))).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+}
+
+func bfPrepareMsg(vch string, colID, indexID int64, tt uint64, cutID int64) message.ImmutableMessage {
+	return message.NewPreparePKIndexBackfillMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.PreparePKIndexBackfillMessageHeader{
+			DbId:         1,
+			CollectionId: colID,
+			FieldId:      100,
+			IndexId:      indexID,
+			JobId:        99,
+		}).
+		WithBody(&message.PreparePKIndexBackfillMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(tt).
+		WithLastConfirmed(walimplstest.NewTestMessageID(cutID)).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+}
+
+func bfActivateMsg(vch string, colID, indexID int64, tt uint64, replicated bool) message.ImmutableMessage {
+	m := message.NewActivatePKIndexMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.ActivatePKIndexMessageHeader{
+			DbId:         1,
+			CollectionId: colID,
+			FieldId:      100,
+			IndexId:      indexID,
+			JobId:        99,
+		}).
+		WithBody(&message.ActivatePKIndexMessageBody{}).
+		MustBuildMutable()
+	if replicated {
+		m = m.WithReplicateHeader(&message.ReplicateHeader{
+			ClusterID:              "primary",
+			MessageID:              walimplstest.NewTestMessageID(int64(tt)),
+			LastConfirmedMessageID: walimplstest.NewTestMessageID(int64(tt)),
+			TimeTick:               tt,
+			VChannel:               vch,
+		})
+	}
+	return bfImm(m, tt)
+}
+
+func bfInsertV2Msg(vch string, colID, partID int64, tt uint64, pks ...int64) message.ImmutableMessage {
+	rowIDs := make([]int64, len(pks))
+	for i := range pks {
+		rowIDs[i] = int64(10000 + i)
+	}
+	return bfImm(message.NewInsertMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.InsertMessageHeaderV2{
+			CollectionId:  colID,
+			Partitions:    []*message.PartitionSegmentAssignment{{PartitionId: partID, Rows: uint64(len(pks))}},
+			SchemaVersion: proto.Int32(0),
+		}).
+		WithBody(&message.InsertMessageBody{
+			Rows: &message.InsertRows{
+				PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+				RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: rowIDs}},
+			},
+		}).
+		MustBuildMutable(), tt)
+}
+
+func bfUpsertV2Msg(vch string, colID, partID int64, tt uint64, pks []int64, effects []*messagespb.UpsertDeleteEffect) message.ImmutableMessage {
+	rowIDs := make([]int64, len(pks))
+	for i := range pks {
+		rowIDs[i] = int64(20000 + i)
+	}
+	return bfImm(message.NewUpsertMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.UpsertMessageHeader{
+			CollectionId:  colID,
+			Partitions:    []*message.PartitionSegmentAssignment{{PartitionId: partID, Rows: uint64(len(pks))}},
+			SchemaVersion: proto.Int32(0),
+		}).
+		WithBody(&message.UpsertMessageBody{
+			Rows: &message.InsertRows{
+				PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+				RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: rowIDs}},
+			},
+			DeleteEffects: effects,
+		}).
+		MustBuildMutable(), tt)
+}
+
+func bfDeleteMsg(vch string, colID, partID int64, tt uint64, pks ...int64) message.ImmutableMessage {
+	return bfImm(message.NewDeleteMessageBuilderV1().
+		WithVChannel(vch).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID, Rows: uint64(len(pks))}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID: colID,
+			PartitionID:  partID,
+			NumRows:      int64(len(pks)),
+			PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+		}).
+		MustBuildMutable(), tt)
+}
+
+func bfExprDeleteMsg(vch string, colID int64, tt uint64) message.ImmutableMessage {
+	return bfImm(message.NewDeleteMessageBuilderV1().
+		WithVChannel(vch).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID:       colID,
+			PartitionID:        common.AllPartitionsID,
+			SerializedExprPlan: []byte("expr-plan"),
+		}).
+		MustBuildMutable(), tt)
+}
+
+func bfTruncateMsg(vch string, colID int64, tt uint64) message.ImmutableMessage {
+	return bfImm(message.NewTruncateCollectionMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: colID}).
+		WithBody(&message.TruncateCollectionMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func bfDropIndexMsg(vch string, colID int64, tt uint64, indexIDs ...int64) message.ImmutableMessage {
+	return bfImm(message.NewDropIndexMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.DropIndexMessageHeader{
+			CollectionId: colID,
+			IndexIds:     indexIDs,
+			IndexType:    common.KVIndexType,
+		}).
+		WithBody(&message.DropIndexMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func bfDropCollectionMsg(vch string, colID int64, tt uint64) message.ImmutableMessage {
+	return bfImm(message.NewDropCollectionMessageBuilderV1().
+		WithVChannel(vch).
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: colID}).
+		WithBody(&msgpb.DropCollectionRequest{CollectionID: colID}).
+		MustBuildMutable(), tt)
+}
+
+func bfTimeTickMsg(tt uint64) message.ImmutableMessage {
+	return bfImm(message.NewTimeTickMessageBuilderV1().
+		WithHeader(&message.TimeTickMessageHeader{}).
+		WithBody(&msgpb.TimeTickMsg{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_TimeTick, Timestamp: tt}}).
+		WithAllVChannel().
+		MustBuildMutable(), tt)
+}
+
+func bfTxnMsg(t *testing.T, vch string, colID int64, tt uint64) message.ImmutableMessage {
+	t.Helper()
+	txnCtx := message.TxnContext{TxnID: 42, Keepalive: time.Minute}
+	begin := message.NewBeginTxnMessageBuilderV2().WithVChannel(vch).
+		WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).
+		MustBuildMutable().WithTimeTick(tt - 1).WithLastConfirmed(walimplstest.NewTestMessageID(int64(tt - 1))).
+		WithTxnContext(txnCtx).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt*10 + 1)))
+	body := message.NewInsertMessageBuilderV2().WithVChannel(vch).
+		WithHeader(&message.InsertMessageHeaderV2{
+			CollectionId:  colID,
+			Partitions:    []*message.PartitionSegmentAssignment{{PartitionId: 10, Rows: 1}},
+			SchemaVersion: proto.Int32(0),
+		}).
+		WithBody(&message.InsertMessageBody{
+			Rows: &message.InsertRows{
+				PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{777}}}},
+				RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{1}}},
+			},
+		}).
+		MustBuildMutable().WithTimeTick(tt - 1).WithLastConfirmed(walimplstest.NewTestMessageID(int64(tt - 1))).
+		WithTxnContext(txnCtx).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt*10 + 2)))
+	commit := message.NewCommitTxnMessageBuilderV2().WithVChannel(vch).
+		WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).
+		MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(walimplstest.NewTestMessageID(int64(tt))).
+		WithTxnContext(txnCtx).IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt*10 + 3)))
+	txn, err := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin)).
+		Add(body).Build(message.MustAsImmutableCommitTxnMessageV2(commit))
+	require.NoError(t, err)
+	return txn
+}
+
+// buildBaseManifest uploads one Run-1 SST containing entries (pk -> partID, sorted by pk)
+// into env.store and installs Version=1 at cutTT in env.client.
+func buildBaseManifest(t *testing.T, env *testEnv, vch string, colID, indexID int64, cutTT uint64, entries map[int64]int64) ManifestView {
+	t.Helper()
+	basePath := pkroot.SSTBasePath(testStorageRoot, colID, indexID, vch)
+	var ssts []sst.Info
+	if len(entries) > 0 {
+		// Sort keys in ascending encoded order.
+		pks := make([]int64, 0, len(entries))
+		for pk := range entries {
+			pks = append(pks, pk)
+		}
+		for i := 0; i < len(pks); i++ {
+			for j := i + 1; j < len(pks); j++ {
+				if pks[j] < pks[i] {
+					pks[i], pks[j] = pks[j], pks[i]
+				}
+			}
+		}
+		sstID := sst.ID(9001)
+		dir := t.TempDir()
+		w, err := sst.NewWriter(dir, sstID)
+		require.NoError(t, err)
+		for _, pk := range pks {
+			require.NoError(t, w.Add(codec.EncodeInt64PK(pk), codec.EncodePKEntry(codec.PKEntry{PartitionID: entries[pk]})))
+		}
+		info, err := w.Close()
+		require.NoError(t, err)
+		localPath := filepath.Join(dir, sst.FileName(sstID))
+		require.NoError(t, env.store.UploadFile(context.Background(), pkroot.SSTKey(basePath, int64(sstID)), localPath))
+		ssts = append(ssts, info)
+	}
+	view := ManifestView{
+		Version:            1,
+		SSTBasePath:        basePath,
+		CheckpointTimeTick: cutTT,
+		SSTs:               ssts,
+	}
+	env.client.SetManifest(vch, &FakeManifest{
+		View:          view,
+		LastFlushTerm: 0,
+	})
+	return view
+}
+
+// statefulVChannelTracker mimics VChannelView metadata for pkindex.Recovery tests.
+type statefulVChannelTracker struct {
+	mu                sync.Mutex
+	states            map[string]VChannelState
+	applyCalls        int
+	markActivatedCall int
+	persistNotifies   int
+}
+
+func newStatefulVChannelTracker(vch string) *statefulVChannelTracker {
+	return &statefulVChannelTracker{
+		states: map[string]VChannelState{
+			vch: {
+				EverWritten:                streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_WRITTEN,
+				Schema:                     bfSchema(),
+				VChannelCheckpointTimeTick: 1,
+			},
+		},
+	}
+}
+
+func (s *statefulVChannelTracker) get(vch string) (VChannelState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[vch]
+	if !ok {
+		return VChannelState{}, false
+	}
+	if st.PKIndex != nil {
+		st.PKIndex = proto.Clone(st.PKIndex).(*streamingpb.PKIndexOfVChannel)
+	}
+	return st, true
+}
+
+func (s *statefulVChannelTracker) setPrepared(vch string, indexID int64, cutTT uint64, cutMsgID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.states[vch]
+	st.PKIndex = &streamingpb.PKIndexOfVChannel{
+		IndexId:            indexID,
+		FieldId:            100,
+		CheckpointTimeTick: cutTT,
+		State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING,
+		CutMessageId:       message.MustMarshalMessageID(walimplstest.NewTestMessageID(cutMsgID)),
+	}
+	st.VChannelCheckpointTimeTick = cutTT
+	s.states[vch] = st
+}
+
+func (s *statefulVChannelTracker) applyActivate(vch string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, _ string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyCalls++
+	st := s.states[vch]
+	switch {
+	case activateNow:
+		if st.PKIndex != nil && st.PKIndex.GetIndexId() == indexID {
+			st.PKIndex.State = streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE
+			st.PKIndex.ActivateTimeTick = activateTT
+			st.PKIndex.CutMessageId = nil
+		}
+	case deferredSecondary:
+		if st.PKIndex != nil && st.PKIndex.GetIndexId() == indexID {
+			st.PKIndex.ActivateTimeTick = activateTT
+		}
+	default:
+		if st.PKIndex != nil && st.PKIndex.GetIndexId() == indexID {
+			st.PKIndex = nil
+		}
+	}
+	st.VChannelCheckpointTimeTick = activateTT
+	s.states[vch] = st
+	s.persistNotifies++
+}
+
+func (s *statefulVChannelTracker) markActivated(vch string, indexID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.markActivatedCall++
+	st := s.states[vch]
+	if st.PKIndex == nil || st.PKIndex.GetIndexId() != indexID ||
+		st.PKIndex.GetState() != streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING ||
+		st.PKIndex.GetActivateTimeTick() == 0 {
+		return
+	}
+	st.PKIndex.State = streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE
+	st.PKIndex.CutMessageId = nil
+	s.states[vch] = st
+	s.persistNotifies++
+}
+
+func waitPrewarmState(t *testing.T, rec *Recovery, vch string, indexID int64, want streamingpb.BackfillPrewarmState) *streamingpb.QueryBackfillPrewarmStateResponse {
+	t.Helper()
+	var resp *streamingpb.QueryBackfillPrewarmStateResponse
+	require.Eventually(t, func() bool {
+		var err error
+		resp, err = rec.QueryBackfillPrewarmState(context.Background(), &streamingpb.QueryBackfillPrewarmStateRequest{
+			Vchannel: vch,
+			IndexId:  indexID,
+		})
+		require.NoError(t, err)
+		return resp.GetState() == want
+	}, waitTimeout, time.Millisecond)
+	return resp
+}
+
+func TestBackfillPin_HoldsLastAckedOnFreshPChannel(t *testing.T) {
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(50)
+	// No active index and no backfill pin -> math.MaxUint64.
+	require.EqualValues(t, uint64(math.MaxUint64), ch.LastAcked())
+
+	// Register pin at T_cut=100 on a fresh PChannel (!hadIndex).
+	ch.SetBackfillPin("v_a", BackfillPin{
+		CollectionID: 1,
+		IndexID:      10,
+		CutTimeTick:  100,
+	})
+	ch.ObserveTimeTick(200, WALTailSnapshot{CompletedTimeTick: 180})
+	// LastAcked must be strictly T_cut - 1 = 99 (never MaxUint64, never 100).
+	require.EqualValues(t, 99, ch.LastAcked())
+	require.EqualValues(t, 99, ch.lastAckedReadOnly())
+	require.False(t, ch.holdsCheckpointBack(WALTailSnapshot{CompletedTimeTick: 180}),
+		"backfill pin alone must not trigger holdsCheckpointBack stall")
+
+	// Add an unrelated active dirty index on v_b whose committed TT (190) >= CompletedTimeTick (180).
+	b := env.add(ch, "v_b")
+	b.lastCommitted.Store(190)
+	b.markDirty()
+	ch.trackDirty(b)
+	require.False(t, ch.holdsCheckpointBack(WALTailSnapshot{CompletedTimeTick: 180}),
+		"backfill pin on v_a must not cause spurious stall handover on unrelated dirty v_b")
+	require.True(t, ch.holdsCheckpointBack(WALTailSnapshot{CompletedTimeTick: 195}),
+		"real dirty lag on v_b still reports holdsCheckpointBack")
+}
+
+func TestRecover_BackfillingStateOpensZeroEngines(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const vch = "p0_1v0"
+	cutMsgID := walimplstest.NewTestMessageID(77)
+
+	metas := map[string]*streamingpb.VChannelMeta{
+		vch: {
+			Vchannel:           vch,
+			State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+			CheckpointTimeTick: 100,
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+				CollectionId: 1,
+				EverWritten:  streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_WRITTEN,
+				Schemas:      []*streamingpb.CollectionSchemaOfVChannel{{Schema: bfSchema()}},
+				PkIndex: &streamingpb.PKIndexOfVChannel{
+					IndexId:            200,
+					FieldId:            100,
+					CheckpointTimeTick: 100,
+					State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING,
+					CutMessageId:       message.MustMarshalMessageID(cutMsgID),
+				},
+			},
+		},
+	}
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel: types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:     99,
+		},
+		Metas: metas,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	// Zero active engines opened, zero Lookup exposure, zero manifest lookups.
+	dec, _, err := rec.Manager().Lookup(vch)
+	require.NoError(t, err)
+	require.Nil(t, dec)
+	idx, err := rec.Manager().IndexOf(vch)
+	require.NoError(t, err)
+	require.Nil(t, idx)
+	require.Empty(t, env.client.lookups)
+
+	// Backfill pin restored with cut_message_id and holds LastAcked at T_cut - 1 = 99.
+	pin, ok := rec.Manager().BackfillPinOf(vch)
+	require.True(t, ok)
+	require.Equal(t, int64(200), pin.IndexID)
+	require.Equal(t, uint64(100), pin.CutTimeTick)
+	require.True(t, pin.CutMessageID.EQ(cutMsgID))
+	rec.ObserveMessage(ctx, bfTimeTickMsg(150))
+	require.EqualValues(t, 99, rec.LastAcked())
+
+	// QueryBackfillPrewarmState reports NOT_STARTED before StartBackfillPrewarm.
+	qResp, err := rec.QueryBackfillPrewarmState(ctx, &streamingpb.QueryBackfillPrewarmStateRequest{
+		Vchannel: vch,
+		IndexId:  200,
+	})
+	require.NoError(t, err)
+	require.Equal(t, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_NOT_STARTED, qResp.GetState())
+	require.EqualValues(t, 100, qResp.GetReplayedTimeTick())
+}
+
+func TestBackfillPrewarm_TwoPhaseStagingBufferHandoff(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(201)
+		cutTT   = uint64(100)
+	)
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(16)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          90,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+		ApplyActivateOutcome: tracker.applyActivate,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	// Prepare at T_cut=100, live observe advances to 120.
+	tracker.setPrepared(vch, indexID, cutTT, 99)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+	rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+	resp, err := rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel:     vch,
+		CollectionId: colID,
+		IndexId:      indexID,
+		CutTimeTick:  cutTT,
+	})
+	require.NoError(t, err)
+	require.Equal(t, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE, resp.GetState())
+
+	// Wait until Phase 1 sets handoffTT=120.
+	require.Eventually(t, func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		s := rec.prewarms[vch]
+		return s != nil && s.handoffTT == 120
+	}, waitTimeout, time.Millisecond)
+
+	// Concurrent live writes arrive with tt > handoffTT (120) while Phase 2 is still draining scanner!
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 125, 3))
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 130, 4))
+
+	// Feed scanner messages <= handoffTT (110) and barrier at 120.
+	scanner.ch <- bfInsertV2Msg(vch, colID, 10, 110, 2)
+	scanner.ch <- bfTimeTickMsg(120)
+
+	qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+	require.EqualValues(t, 130, qResp.GetReplayedTimeTick())
+
+	// Additional live message after attachedLive=true.
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 135, 5))
+
+	// Activate at T_activate=140.
+	if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 140, false)); after != nil {
+		after(ctx)
+	}
+	outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, 140)
+	require.True(t, ok)
+	require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome)
+
+	// Verify active engine holds R_base (1) + scanner (2) + staging (3, 4) + live (5).
+	activeIdx, err := rec.Manager().IndexOf(vch)
+	require.NoError(t, err)
+	require.NotNil(t, activeIdx)
+	require.True(t, activeIdx.Ready())
+	require.EqualValues(t, cutTT, activeIdx.EnableTimeTick())
+	require.EqualValues(t, 140, activeIdx.ActivateTimeTick())
+	for _, pk := range []int64{1, 2, 3, 4, 5} {
+		require.Equal(t, int64(10), partitionOf(t, activeIdx, pk), "pk %d must be present", pk)
+	}
+	require.False(t, rec.Manager().HasBackfillPin(vch))
+}
+
+func TestBackfillPrewarm_HandoffSkipsAlreadyReplayedLiveMessages(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(202)
+		cutTT   = uint64(100)
+	)
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, nil)
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(16)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          90,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+		ApplyActivateOutcome: tracker.applyActivate,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	tracker.setPrepared(vch, indexID, cutTT, 99)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+	// Volatile TimeTick advances ObservedTimeTick to 200 ahead of runLiveScanner's DML delivery!
+	rec.ObserveVolatileTimeTick(200)
+
+	_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+
+	// Independent scanner replays DML(150, PK=50) and confirms 200 -> attachedLive=true with replayedTT=200.
+	scanner.ch <- bfInsertV2Msg(vch, colID, 10, 150, 50)
+	scanner.ch <- bfTimeTickMsg(200)
+	waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+
+	// Now lagging runLiveScanner delivers the ALREADY-REPLAYED DML(150, PK=50) and a new DML(210, PK=60).
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 150, 50))
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 210, 60))
+
+	// Must NOT fail with false DUPLICATE_PK!
+	qResp, err := rec.QueryBackfillPrewarmState(ctx, &streamingpb.QueryBackfillPrewarmStateRequest{Vchannel: vch, IndexId: indexID})
+	require.NoError(t, err)
+	require.Equal(t, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP, qResp.GetState())
+
+	rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 220, false))
+	outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, 220)
+	require.True(t, ok)
+	require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome)
+	activeIdx, err := rec.Manager().IndexOf(vch)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), partitionOf(t, activeIdx, 50))
+	require.Equal(t, int64(10), partitionOf(t, activeIdx, 60))
+}
+
+func TestBackfillPrewarm_Phase2IdleChannelNoStall(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(203)
+	)
+	// Use real physical timestamps separated by 5 seconds (> 100ms handoff window)
+	// so Phase 1 runs first, scanner receives a single barrier at liveTT, and
+	// Phase 2 must immediately exit without waiting for a second barrier.
+	base := time.Now().Add(-10 * time.Second)
+	cutTT := tsoutil.ComposeTSByTime(base)
+	liveTT := tsoutil.ComposeTSByTime(base.Add(5 * time.Second))
+
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, nil)
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(4)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          cutTT - 1,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+		ApplyActivateOutcome: tracker.applyActivate,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	tracker.setPrepared(vch, indexID, cutTT, 1)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 1))
+	rec.ObserveMessage(ctx, bfTimeTickMsg(liveTT))
+
+	_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+
+	// Send ONLY ONE confirm barrier at liveTT (channel then stays completely idle).
+	scanner.ch <- bfTimeTickMsg(liveTT)
+
+	qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+	require.Equal(t, liveTT, qResp.GetReplayedTimeTick())
+	select {
+	case <-scanner.closed:
+	case <-time.After(waitTimeout):
+		t.Fatal("scanner was not closed after idle-channel Phase 2 fast path")
+	}
+}
+
+func TestBackfillPrewarm_StagingBufferTruncateAndCap(t *testing.T) {
+	t.Run("TruncateCollection during handoff is staged and applied in order", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		const (
+			vch     = "p0_1v0"
+			colID   = int64(1)
+			indexID = int64(204)
+			cutTT   = uint64(100)
+		)
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+		tracker := newStatefulVChannelTracker(vch)
+		scanner := newFakeBackfillScanner(16)
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				return scanner, nil
+			},
+			ApplyActivateOutcome: tracker.applyActivate,
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, indexID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			s := rec.prewarms[vch]
+			return s != nil && s.handoffTT == 120
+		}, waitTimeout, time.Millisecond)
+
+		// Truncate at 125 followed by re-insert of PK=1 (from R_base) at 130 into Part=20!
+		rec.ObserveMessage(ctx, bfTruncateMsg(vch, colID, 125))
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 20, 130, 1))
+
+		scanner.ch <- bfTimeTickMsg(120)
+		waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+
+		rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 140, false))
+		outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, 140)
+		require.True(t, ok)
+		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome)
+		activeIdx, err := rec.Manager().IndexOf(vch)
+		require.NoError(t, err)
+		require.Equal(t, int64(20), partitionOf(t, activeIdx, 1))
+	})
+
+	t.Run("exceeding stagingBuffer cap fails prewarm transiently without blocking", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		const (
+			vch     = "p0_1v0"
+			colID   = int64(1)
+			indexID = int64(205)
+			cutTT   = uint64(100)
+		)
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, nil)
+		tracker := newStatefulVChannelTracker(vch)
+		scanner := newFakeBackfillScanner(16)
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				return scanner, nil
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, indexID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			s := rec.prewarms[vch]
+			return s != nil && s.handoffTT == 120
+		}, waitTimeout, time.Millisecond)
+
+		// Pre-fill stagingBuffer to cap so the next ObserveMessage hits the cap deterministically.
+		rec.mu.Lock()
+		rec.prewarms[vch].stagingBuffer = make([]message.ImmutableMessage, maxBackfillStagingBufferMessages)
+		rec.mu.Unlock()
+
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 125, 1))
+		qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+		require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_TRANSIENT, qResp.GetFailKind())
+		require.Contains(t, qResp.GetFailReason(), "staging buffer cap exceeded")
+	})
+}
+
+func TestActivatePKIndex_RestartReplayDoesNotWipeActiveIndex(t *testing.T) {
+	ctx := context.Background()
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(206)
+		cutTT   = uint64(100)
+		actTT   = uint64(200)
+	)
+
+	t.Run("replay after activation before first handover keeps active index intact", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+		tracker := newStatefulVChannelTracker(vch)
+		tracker.mu.Lock()
+		tracker.states[vch] = VChannelState{
+			EverWritten:                streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_WRITTEN,
+			Schema:                     bfSchema(),
+			VChannelCheckpointTimeTick: actTT,
+			PKIndex: &streamingpb.PKIndexOfVChannel{
+				IndexId:            indexID,
+				FieldId:            100,
+				CheckpointTimeTick: cutTT,
+				State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE,
+				ActivateTimeTick:   actTT,
+			},
+		}
+		tracker.mu.Unlock()
+
+		metas := map[string]*streamingpb.VChannelMeta{
+			vch: {
+				Vchannel:           vch,
+				State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+				CheckpointTimeTick: actTT,
+				CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+					CollectionId: colID,
+					Schemas:      []*streamingpb.CollectionSchemaOfVChannel{{Schema: bfSchema()}},
+					PkIndex: &streamingpb.PKIndexOfVChannel{
+						IndexId:            indexID,
+						FieldId:            100,
+						CheckpointTimeTick: cutTT,
+						State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE,
+						ActivateTimeTick:   actTT,
+					},
+				},
+			},
+		}
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          99,
+				VChannelState: tracker.get,
+			},
+			Metas:                metas,
+			ApplyActivateOutcome: tracker.applyActivate,
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		// Replay Prepare(100), DML(150), Activate(200) from WAL checkpoint 99.
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 150, 2))
+		if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, actTT, false)); after != nil {
+			after(ctx)
+		}
+
+		outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, actTT)
+		require.True(t, ok)
+		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome)
+		require.Zero(t, tracker.applyCalls, "restart replay must not mutate VChannelView")
+		activeIdx, err := rec.Manager().IndexOf(vch)
+		require.NoError(t, err)
+		require.NotNil(t, activeIdx, "live active index must NOT be wiped by ActivatePKIndex replay")
+		require.Equal(t, int64(10), partitionOf(t, activeIdx, 1))
+		require.Equal(t, int64(10), partitionOf(t, activeIdx, 2))
+	})
+
+	t.Run("replay after prior failed activation does not mutate VChannelView", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		tracker := newStatefulVChannelTracker(vch)
+		tracker.mu.Lock()
+		tracker.states[vch] = VChannelState{
+			EverWritten:                streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_WRITTEN,
+			Schema:                     bfSchema(),
+			VChannelCheckpointTimeTick: actTT,
+			PKIndex:                    nil,
+		}
+		tracker.mu.Unlock()
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          99,
+				VChannelState: tracker.get,
+			},
+			ApplyActivateOutcome: tracker.applyActivate,
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, actTT, false))
+		outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, actTT)
+		require.True(t, ok)
+		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_NOT_PREWARMED, outcome)
+		require.Zero(t, tracker.applyCalls)
+	})
+}
+
+func TestApplyBackfill_DuplicatePKDetection(t *testing.T) {
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(207)
+		cutTT   = uint64(100)
+	)
+	for _, tc := range []struct {
+		name string
+		base map[int64]int64
+		msgs []message.ImmutableMessage
+	}{
+		{
+			name: "intra-batch duplicate insert",
+			base: nil,
+			msgs: []message.ImmutableMessage{bfInsertV2Msg(vch, colID, 10, 110, 5, 5)},
+		},
+		{
+			name: "insert colliding with R_base",
+			base: map[int64]int64{42: 10},
+			msgs: []message.ImmutableMessage{bfInsertV2Msg(vch, colID, 10, 110, 42)},
+		},
+		{
+			name: "insert colliding with earlier replay write",
+			base: nil,
+			msgs: []message.ImmutableMessage{
+				bfInsertV2Msg(vch, colID, 10, 110, 99),
+				bfInsertV2Msg(vch, colID, 20, 115, 99),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newTestEnv(t, syncScheduler{})
+			buildBaseManifest(t, env, vch, colID, indexID, cutTT, tc.base)
+			tracker := newStatefulVChannelTracker(vch)
+			scanner := newFakeBackfillScanner(16)
+
+			rec, err := Recover(ctx, env.mgr, RecoveryParam{
+				PChannelConfig: PChannelConfig{
+					PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+					Seed:          90,
+					VChannelState: tracker.get,
+				},
+				OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+					return scanner, nil
+				},
+				ApplyActivateOutcome: tracker.applyActivate,
+			})
+			require.NoError(t, err)
+			require.NoError(t, rec.Run(ctx))
+			defer rec.Close(ctx)
+
+			tracker.setPrepared(vch, indexID, cutTT, 99)
+			rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+			rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+			_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+				Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+			})
+			require.NoError(t, err)
+
+			for _, m := range tc.msgs {
+				scanner.ch <- m
+			}
+			scanner.ch <- bfTimeTickMsg(120)
+
+			qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+			require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_DUPLICATE_PK, qResp.GetFailKind())
+
+			if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 130, false)); after != nil {
+				after(ctx)
+			}
+			outcome, reason, ok := rec.TakeActivateOutcome(vch, indexID, 130)
+			require.True(t, ok)
+			require.Equal(t, pkindexpb.ActivatePKIndexAckResult_DUPLICATE_PK, outcome)
+			require.NotEmpty(t, reason)
+			require.False(t, rec.Manager().HasBackfillPin(vch))
+			st, _ := tracker.get(vch)
+			require.Nil(t, st.PKIndex)
+		})
+	}
+}
+
+func TestApplyBackfill_PartitionScopedDeleteAndUpsert(t *testing.T) {
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(208)
+		cutTT   = uint64(100)
+	)
+	runCase := func(t *testing.T, msgs []message.ImmutableMessage, wantFail bool, wantPart int64) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		// R_base has PK=1 in Part=10.
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+		tracker := newStatefulVChannelTracker(vch)
+		scanner := newFakeBackfillScanner(16)
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				return scanner, nil
+			},
+			ApplyActivateOutcome: tracker.applyActivate,
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, indexID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(150))
+
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+		for _, m := range msgs {
+			scanner.ch <- m
+		}
+		scanner.ch <- bfTimeTickMsg(150)
+
+		if wantFail {
+			qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+			require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_DUPLICATE_PK, qResp.GetFailKind())
+			return
+		}
+		waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+		if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 160, false)); after != nil {
+			after(ctx)
+		}
+		outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, 160)
+		require.True(t, ok)
+		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome)
+		activeIdx, err := rec.Manager().IndexOf(vch)
+		require.NoError(t, err)
+		require.Equal(t, wantPart, partitionOf(t, activeIdx, 1))
+	}
+
+	t.Run("cross-partition single-partition delete does not mask duplicate", func(t *testing.T) {
+		runCase(t, []message.ImmutableMessage{
+			bfDeleteMsg(vch, colID, 20, 110, 1), // wrong partition (PK=1 is in Part=10)
+			bfInsertV2Msg(vch, colID, 20, 120, 1),
+		}, true, 0)
+	})
+
+	t.Run("matching single-partition delete removes PK cleanly", func(t *testing.T) {
+		runCase(t, []message.ImmutableMessage{
+			bfDeleteMsg(vch, colID, 10, 110, 1), // matching partition Part=10
+			bfInsertV2Msg(vch, colID, 20, 120, 1),
+		}, false, 20)
+	})
+
+	t.Run("upsert with AllPartitions delete effect succeeds", func(t *testing.T) {
+		runCase(t, []message.ImmutableMessage{
+			bfUpsertV2Msg(vch, colID, 20, 110, []int64{1}, []*messagespb.UpsertDeleteEffect{{
+				Scope:     &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}},
+				KeySource: &messagespb.UpsertDeleteEffect_AllInsertedKeys{AllInsertedKeys: &messagespb.UpsertAllInsertedKeys{}},
+			}}),
+		}, false, 20)
+	})
+
+	t.Run("upsert with matching PartitionId delete effect succeeds", func(t *testing.T) {
+		runCase(t, []message.ImmutableMessage{
+			bfUpsertV2Msg(vch, colID, 10, 110, []int64{1}, []*messagespb.UpsertDeleteEffect{{
+				Scope:     &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: 10},
+				KeySource: &messagespb.UpsertDeleteEffect_AllInsertedKeys{AllInsertedKeys: &messagespb.UpsertAllInsertedKeys{}},
+			}}),
+		}, false, 10)
+	})
+
+	t.Run("upsert with mismatched PartitionId delete effect detects duplicate against live Part=10", func(t *testing.T) {
+		runCase(t, []message.ImmutableMessage{
+			bfUpsertV2Msg(vch, colID, 20, 110, []int64{1}, []*messagespb.UpsertDeleteEffect{{
+				Scope:     &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: 20},
+				KeySource: &messagespb.UpsertDeleteEffect_AllInsertedKeys{AllInsertedKeys: &messagespb.UpsertAllInsertedKeys{}},
+			}}),
+		}, true, 0)
+	})
+}
+
+func TestApplyBackfill_UnsupportedExprDeleteAndTxnNoPanic(t *testing.T) {
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(209)
+		cutTT   = uint64(100)
+	)
+	for _, tc := range []struct {
+		name string
+		msg  func(t *testing.T) message.ImmutableMessage
+	}{
+		{"serialized expr plan delete", func(t *testing.T) message.ImmutableMessage { return bfExprDeleteMsg(vch, colID, 110) }},
+		{"non-empty transaction", func(t *testing.T) message.ImmutableMessage { return bfTxnMsg(t, vch, colID, 110) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newTestEnv(t, syncScheduler{})
+			buildBaseManifest(t, env, vch, colID, indexID, cutTT, nil)
+			tracker := newStatefulVChannelTracker(vch)
+			scanner := newFakeBackfillScanner(16)
+
+			rec, err := Recover(ctx, env.mgr, RecoveryParam{
+				PChannelConfig: PChannelConfig{
+					PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+					Seed:          90,
+					VChannelState: tracker.get,
+				},
+				OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+					return scanner, nil
+				},
+				ApplyActivateOutcome: tracker.applyActivate,
+			})
+			require.NoError(t, err)
+			require.NoError(t, rec.Run(ctx))
+			defer rec.Close(ctx)
+
+			tracker.setPrepared(vch, indexID, cutTT, 99)
+			rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+			rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+			_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+				Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+			})
+			require.NoError(t, err)
+
+			scanner.ch <- tc.msg(t)
+			scanner.ch <- bfTimeTickMsg(120)
+
+			qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+			require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_UNSUPPORTED_OP, qResp.GetFailKind())
+
+			if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 130, false)); after != nil {
+				after(ctx)
+			}
+			outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, 130)
+			require.True(t, ok)
+			require.Equal(t, pkindexpb.ActivatePKIndexAckResult_UNSUPPORTED_OP, outcome)
+			require.Empty(t, env.fatalList(), "unsupported op during backfill must never crash or trigger OnFatal")
+		})
+	}
+}
+
+func TestActivatePKIndex_WaitObservedWakesWithoutStall(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(200)
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(210)
+		cutTT   = uint64(100)
+		actTT   = uint64(200)
+	)
+	ch.SetBackfillPin(vch, BackfillPin{CollectionID: colID, IndexID: indexID, CutTimeTick: cutTT})
+	_, err := ch.OpenBackfillIndex(ctx, IndexSpec{
+		VChannel:       vch,
+		CollectionID:   colID,
+		IndexID:        indexID,
+		PKDataType:     schemapb.DataType_Int64,
+		EnableTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+
+	// observedTT is exactly actTT (200) on an idle channel, and EnableTimeTick == cutTT (100) < actTT.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- ch.WaitObserved(ctx, vch, actTT)
+	}()
+	select {
+	case werr := <-waitDone:
+		t.Fatalf("WaitObserved woke before promotion: %v", werr)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	idx, err := ch.PromoteBackfillIndex(ctx, vch, indexID, actTT)
+	require.NoError(t, err)
+	require.EqualValues(t, cutTT, idx.EnableTimeTick())
+	require.EqualValues(t, actTT, idx.ActivateTimeTick())
+	require.True(t, idx.Ready())
+
+	select {
+	case werr := <-waitDone:
+		require.NoError(t, werr)
+	case <-time.After(waitTimeout):
+		t.Fatal("WaitObserved stalled after PromoteBackfillIndex")
+	}
+}
+
+func TestCrashRecoveryAfterActivateBeforeFirstHandover(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(211)
+		cutTT   = uint64(100)
+		actTT   = uint64(200)
+	)
+	// Only R_base (at T_cut=100) was committed before the crash.
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+	metas := map[string]*streamingpb.VChannelMeta{
+		vch: {
+			Vchannel:           vch,
+			State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+			CheckpointTimeTick: actTT,
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+				CollectionId: colID,
+				Schemas:      []*streamingpb.CollectionSchemaOfVChannel{{Schema: bfSchema()}},
+				PkIndex: &streamingpb.PKIndexOfVChannel{
+					IndexId:            indexID,
+					FieldId:            100,
+					CheckpointTimeTick: cutTT, // preserved T_cut!
+					State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE,
+					ActivateTimeTick:   actTT,
+				},
+			},
+		},
+	}
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel: types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:     cutTT,
+		},
+		Metas: metas,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	// Replay writes in (T_cut, T_activate]: must NOT be skipped by apply.go:63!
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 120, 2))
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 20, 180, 3))
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 20, 210, 4))
+
+	activeIdx, err := rec.Manager().IndexOf(vch)
+	require.NoError(t, err)
+	waitReady(t, activeIdx)
+	require.Equal(t, int64(10), partitionOf(t, activeIdx, 1))
+	require.Equal(t, int64(10), partitionOf(t, activeIdx, 2))
+	require.Equal(t, int64(20), partitionOf(t, activeIdx, 3))
+	require.Equal(t, int64(20), partitionOf(t, activeIdx, 4))
+}
+
+func TestDropIndexAndDropCollectionDuringBackfill(t *testing.T) {
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(212)
+		cutTT   = uint64(100)
+	)
+	for _, stage := range []string{"LOADING_BASE", "REPLAYING", "CAUGHT_UP"} {
+		for _, dropByCollection := range []bool{false, true} {
+			name := stage
+			if dropByCollection {
+				name += "_DropCollection"
+			} else {
+				name += "_DropIndex"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				env := newTestEnv(t, syncScheduler{})
+				buildBaseManifest(t, env, vch, colID, indexID, cutTT, nil)
+				tracker := newStatefulVChannelTracker(vch)
+				scanner := newFakeBackfillScanner(16)
+
+				lookupBlock := make(chan struct{})
+				if stage == "LOADING_BASE" {
+					env.client.set(func(c *FakeCommitter) { c.lookupBlock = lookupBlock })
+				}
+
+				rec, err := Recover(ctx, env.mgr, RecoveryParam{
+					PChannelConfig: PChannelConfig{
+						PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+						Seed:          90,
+						VChannelState: tracker.get,
+					},
+					OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+						return scanner, nil
+					},
+				})
+				require.NoError(t, err)
+				require.NoError(t, rec.Run(ctx))
+				defer rec.Close(ctx)
+
+				tracker.setPrepared(vch, indexID, cutTT, 99)
+				rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+				rec.ObserveMessage(ctx, bfTimeTickMsg(150))
+				require.EqualValues(t, 99, rec.LastAcked())
+
+				_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+					Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+				})
+				require.NoError(t, err)
+
+				switch stage {
+				case "LOADING_BASE":
+					waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE)
+				case "REPLAYING":
+					waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING)
+				case "CAUGHT_UP":
+					scanner.ch <- bfTimeTickMsg(150)
+					waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+				}
+
+				var dropMsg message.ImmutableMessage
+				if dropByCollection {
+					dropMsg = bfDropCollectionMsg(vch, colID, 160)
+				} else {
+					dropMsg = bfDropIndexMsg(vch, colID, 160, indexID)
+				}
+				after := rec.ObserveMessage(ctx, dropMsg)
+				require.False(t, rec.Manager().HasBackfillPin(vch), "pin must be cleared immediately under observe")
+				// LastAcked unblocks immediately once pin is deleted!
+				require.EqualValues(t, uint64(math.MaxUint64), rec.LastAcked())
+
+				if after != nil {
+					after(ctx)
+				}
+				_, statErr := os.Stat(indexDir(env.root, vch, indexID))
+				require.True(t, os.IsNotExist(statErr), "local backfill dir must be removed after drop")
+			})
+		}
+	}
+}
+
+func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(213)
+		cutTT   = uint64(100)
+		actTT   = uint64(150)
+	)
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(16)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          90,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+		ApplyActivateOutcome:  tracker.applyActivate,
+		MarkBackfillActivated: tracker.markActivated,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	tracker.setPrepared(vch, indexID, cutTT, 99)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+
+	// Replicated ActivatePKIndex arrives BEFORE secondary starts prewarm!
+	if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, actTT, true)); after != nil {
+		after(ctx)
+	}
+	outcome, _, ok := rec.TakeActivateOutcome(vch, indexID, actTT)
+	require.True(t, ok)
+	require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome, "secondary WAL must never stall")
+
+	// Pin stays intact with ActivateTimeTick=150; WAL truncation stays pinned at 99.
+	rec.ObserveMessage(ctx, bfTimeTickMsg(200))
+	require.EqualValues(t, 99, rec.LastAcked())
+	gotActTT, deferred := rec.Manager().HasDeferredBackfillActivation(vch)
+	require.True(t, deferred)
+	require.EqualValues(t, actTT, gotActTT)
+
+	// WaitBackfillActivation blocks even though observedTT=200 > actTT=150.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- rec.Manager().WaitBackfillActivation(ctx, vch, actTT)
+	}()
+	select {
+	case werr := <-waitDone:
+		t.Fatalf("WaitBackfillActivation woke before local prewarm promoted: %v", werr)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	// Start secondary prewarm; scanner replays (100, 200] -> catches up past actTT=150 -> auto-promotes!
+	_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+	scanner.ch <- bfInsertV2Msg(vch, colID, 10, 140, 2)
+	scanner.ch <- bfTimeTickMsg(200)
+
+	select {
+	case werr := <-waitDone:
+		require.NoError(t, werr)
+	case <-time.After(waitTimeout):
+		t.Fatal("WaitBackfillActivation did not wake after secondary auto-promotion")
+	}
+
+	activeIdx, err := rec.Manager().IndexOf(vch)
+	require.NoError(t, err)
+	require.NotNil(t, activeIdx)
+	require.True(t, activeIdx.Ready())
+	require.Equal(t, int64(10), partitionOf(t, activeIdx, 1))
+	require.Equal(t, int64(10), partitionOf(t, activeIdx, 2))
+	require.False(t, rec.Manager().HasBackfillPin(vch))
+
+	tracker.mu.Lock()
+	assert.Equal(t, 1, tracker.markActivatedCall)
+	assert.GreaterOrEqual(t, tracker.persistNotifies, 2, "deferred promotion must trigger persist notification on quiet channel")
+	assert.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, tracker.states[vch].PKIndex.GetState())
+	tracker.mu.Unlock()
+}
+
+func TestStartBackfillPrewarm_IdempotentAndTransientRetry(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(214)
+		cutTT   = uint64(100)
+	)
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(16)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          90,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	tracker.setPrepared(vch, indexID, cutTT, 99)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+	rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+	// First attempt: base manifest not yet visible -> fails with TRANSIENT after bounded retries.
+	_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+	qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+	require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_TRANSIENT, qResp.GetFailKind())
+	// Pin must remain alive across transient failure so retry succeeds!
+	require.True(t, rec.Manager().HasBackfillPin(vch))
+
+	// Install base manifest and retry StartBackfillPrewarm -> succeeds cleanly!
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+	resp, err := rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+	require.Equal(t, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE, resp.GetState())
+
+	scanner.ch <- bfTimeTickMsg(120)
+	waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+
+	// Idempotent second call while CAUGHT_UP returns CAUGHT_UP without restarting.
+	resp2, err := rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+	require.Equal(t, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP, resp2.GetState())
+}

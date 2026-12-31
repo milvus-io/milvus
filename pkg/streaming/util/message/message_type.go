@@ -150,6 +150,12 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	MessageTypeDropIndex: {
 		ExclusiveRequired: true,
 	},
+	MessageTypePreparePKIndexBackfill: {
+		ExclusiveRequired: true,
+	},
+	MessageTypeActivatePKIndex: {
+		ExclusiveRequired: true,
+	},
 	MessageTypeAlterRLSMetadata: {},
 	MessageTypeDropRLSMetadata:  {},
 	MessageTypeFlushAll: {

@@ -42,26 +42,28 @@ type shardInterceptor struct {
 // initOpTable initializes the operation table for the segment interceptor.
 func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
-		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
-		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
-		message.MessageTypeDropCollection:     impl.handleDropCollection,
-		message.MessageTypeCreateIndex:        impl.handleCreateIndex,
-		message.MessageTypeDropIndex:          impl.handleDropIndex,
-		message.MessageTypeCreatePartition:    impl.handleCreatePartition,
-		message.MessageTypeDropPartition:      impl.handleDropPartition,
-		message.MessageTypeInsert:             impl.handleInsertMessage,
-		message.MessageTypeUpsert:             impl.handleInsertOrUpsert,
-		message.MessageTypeDelete:             impl.handleDeleteMessage,
-		message.MessageTypeUpdate:             impl.handleUpdateMessage,
-		message.MessageTypeManualFlush:        impl.handleManualFlushMessage,
-		message.MessageTypeCreateSnapshot:     impl.handleCreateSnapshotMessage,
-		message.MessageTypeSchemaChange:       impl.handleSchemaChange,
-		message.MessageTypeAlterCollection:    impl.handleAlterCollection,
-		message.MessageTypeCreateSegment:      impl.handleCreateSegment,
-		message.MessageTypeFlush:              impl.handleFlushSegment,
-		message.MessageTypeFlushAll:           impl.handleFlushAllMessage,
-		message.MessageTypeAlterWAL:           impl.handleFlushAllMessage,
-		message.MessageTypeTruncateCollection: impl.handleTruncateCollectionMessage,
+		message.MessageTypeCreateCollection:       impl.handleCreateCollection,
+		message.MessageTypeRestoreSnapshot:        impl.handleRestoreSnapshot,
+		message.MessageTypeDropCollection:         impl.handleDropCollection,
+		message.MessageTypeCreateIndex:            impl.handleCreateIndex,
+		message.MessageTypeDropIndex:              impl.handleDropIndex,
+		message.MessageTypePreparePKIndexBackfill: impl.handlePreparePKIndexBackfill,
+		message.MessageTypeActivatePKIndex:        impl.handleActivatePKIndex,
+		message.MessageTypeCreatePartition:        impl.handleCreatePartition,
+		message.MessageTypeDropPartition:          impl.handleDropPartition,
+		message.MessageTypeInsert:                 impl.handleInsertMessage,
+		message.MessageTypeUpsert:                 impl.handleInsertOrUpsert,
+		message.MessageTypeDelete:                 impl.handleDeleteMessage,
+		message.MessageTypeUpdate:                 impl.handleUpdateMessage,
+		message.MessageTypeManualFlush:            impl.handleManualFlushMessage,
+		message.MessageTypeCreateSnapshot:         impl.handleCreateSnapshotMessage,
+		message.MessageTypeSchemaChange:           impl.handleSchemaChange,
+		message.MessageTypeAlterCollection:        impl.handleAlterCollection,
+		message.MessageTypeCreateSegment:          impl.handleCreateSegment,
+		message.MessageTypeFlush:                  impl.handleFlushSegment,
+		message.MessageTypeFlushAll:               impl.handleFlushAllMessage,
+		message.MessageTypeAlterWAL:               impl.handleFlushAllMessage,
+		message.MessageTypeTruncateCollection:     impl.handleTruncateCollectionMessage,
 	}
 }
 
@@ -155,6 +157,39 @@ func (impl *shardInterceptor) handleDropIndex(ctx context.Context, msg message.M
 	header := message.MustAsMutableDropIndexMessageV2(msg).Header()
 	if impl.pkIndex != nil && header.GetIndexType() == common.KVIndexType {
 		impl.pkIndex.onDropIndexAppended(msg.VChannel(), header.GetIndexIds(), msg.TimeTick())
+	}
+	return msgID, nil
+}
+
+// handlePreparePKIndexBackfill seals and fences growing segments at T_cut (matching
+// CreateSnapshot) and registers the vchannel's BACKFILLING write guard while still
+// holding the exclusive vchannel WAL lock.
+func (impl *shardInterceptor) handlePreparePKIndexBackfill(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	header := message.MustAsMutablePreparePKIndexBackfillMessageV2(msg).Header()
+	if _, err := impl.shardManager.FlushAndFenceSegmentAllocUntil(header.GetCollectionId(), msg.TimeTick()); err != nil {
+		return nil, status.NewUnrecoverableError(err.Error())
+	}
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	if impl.pkIndex != nil {
+		impl.pkIndex.onBackfillPrepared(msg.VChannel(), header.GetIndexId(), msg.TimeTick())
+	}
+	return msgID, nil
+}
+
+// handleActivatePKIndex arms the pending-observe barrier on the data vchannel
+// after ActivatePKIndex is appended under the exclusive vchannel WAL lock so
+// subsequent DML waits outside the WAL lock until observe activates the index.
+func (impl *shardInterceptor) handleActivatePKIndex(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	header := message.MustAsMutableActivatePKIndexMessageV2(msg).Header()
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	if impl.pkIndex != nil {
+		impl.pkIndex.onCreateIndexPending(msg.VChannel(), header.GetIndexId(), msg.TimeTick())
 	}
 	return msgID, nil
 }

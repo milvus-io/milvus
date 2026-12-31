@@ -366,3 +366,140 @@ func TestPKIndexStateUpsertAndRestoreSnapshot(t *testing.T) {
 		require.Equal(t, uint64(5), state.PKIndex.GetCheckpointTimeTick())
 	})
 }
+
+func pkStatePrepareBackfill(tt uint64, indexID int64, lastConfirmedID int64) message.ImmutableMessage {
+	return message.NewPreparePKIndexBackfillMessageBuilderV2().
+		WithVChannel(pkStateVChannel).
+		WithHeader(&message.PreparePKIndexBackfillMessageHeader{
+			DbId:         1,
+			CollectionId: 1,
+			FieldId:      pkStateFieldID,
+			IndexId:      indexID,
+			JobId:        99,
+		}).
+		WithBody(&message.PreparePKIndexBackfillMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(tt).
+		WithLastConfirmed(walimplstest.NewTestMessageID(lastConfirmedID)).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+}
+
+func TestObservePrepareAndActivatePKIndex(t *testing.T) {
+	t.Run("prepare persists cut_message_id and activate preserves T_cut", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStateInsert(3),
+			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+		)
+		state, ok := manager.PKIndexState(pkStateVChannel)
+		require.True(t, ok)
+		require.Equal(t, uint64(10), state.VChannelCheckpointTimeTick)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, pkStateIndexID, state.PKIndex.GetIndexId())
+		require.Equal(t, pkStateFieldID, state.PKIndex.GetFieldId())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, state.PKIndex.GetState())
+		require.NotNil(t, state.PKIndex.GetCutMessageId())
+		cutID, err := message.UnmarshalMessageID(state.PKIndex.GetCutMessageId())
+		require.NoError(t, err)
+		require.True(t, cutID.EQ(walimplstest.NewTestMessageID(9)))
+
+		meta := persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, meta.GetCollectionInfo().GetPkIndex().GetState())
+
+		// Second PreparePKIndexBackfill does not overwrite existing BACKFILLING entry.
+		observePKState(t, manager, pkStatePrepareBackfill(12, pkStateIndexID+1, 11))
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.Equal(t, pkStateIndexID, state.PKIndex.GetIndexId())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
+		require.Equal(t, uint64(12), state.VChannelCheckpointTimeTick)
+		persistPKState(manager)
+
+		// Activate at T_activate=20 transitions to ACTIVE while preserving CheckpointTimeTick=T_cut (10).
+		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, true, false, "")
+		require.True(t, changed)
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, state.PKIndex.GetState())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick(), "T_cut must be preserved across activation")
+		require.Equal(t, uint64(20), state.PKIndex.GetActivateTimeTick())
+		require.Nil(t, state.PKIndex.GetCutMessageId())
+		require.Equal(t, uint64(20), state.VChannelCheckpointTimeTick)
+
+		// Module must have been marked dirty so ConsumeDirtySnapshots picks it up.
+		meta = persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, meta.GetCollectionInfo().GetPkIndex().GetState())
+		require.Equal(t, uint64(10), meta.GetCollectionInfo().GetPkIndex().GetCheckpointTimeTick())
+		require.Equal(t, uint64(20), meta.GetCollectionInfo().GetPkIndex().GetActivateTimeTick())
+
+		// Replaying ApplyActivatePKIndexOutcome at <= 20 is ignored.
+		require.False(t, manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, false, "replay"))
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, state.PKIndex.GetState())
+	})
+
+	t.Run("primary failure clears PkIndex cleanly", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+		)
+		persistPKState(manager)
+
+		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, false, "duplicate pk")
+		require.True(t, changed)
+		state, _ := manager.PKIndexState(pkStateVChannel)
+		require.Nil(t, state.PKIndex)
+		require.Equal(t, uint64(20), state.VChannelCheckpointTimeTick)
+		meta := persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Nil(t, meta.GetCollectionInfo().GetPkIndex())
+	})
+
+	t.Run("deferred CDC secondary activation persists ActivateTimeTick and completes via MarkBackfillActivated", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+		)
+		persistPKState(manager)
+
+		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, true, "")
+		require.True(t, changed)
+		state, _ := manager.PKIndexState(pkStateVChannel)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, state.PKIndex.GetState())
+		require.Equal(t, uint64(20), state.PKIndex.GetActivateTimeTick())
+		require.NotNil(t, state.PKIndex.GetCutMessageId())
+		require.Equal(t, uint64(20), state.VChannelCheckpointTimeTick)
+		require.NotNil(t, persistPKState(manager))
+
+		// Complete deferred activation even though VChannelCheckpointTimeTick is already 20.
+		require.True(t, manager.MarkBackfillActivated(pkStateVChannel, pkStateIndexID))
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, state.PKIndex.GetState())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
+		require.Equal(t, uint64(20), state.PKIndex.GetActivateTimeTick())
+		require.Nil(t, state.PKIndex.GetCutMessageId())
+		require.NotNil(t, persistPKState(manager), "MarkBackfillActivated must mark module dirty for persistence")
+
+		// Second call is an idempotent no-op.
+		require.False(t, manager.MarkBackfillActivated(pkStateVChannel, pkStateIndexID))
+	})
+
+	t.Run("MarkBackfillActivated no-ops after DropIndex during BACKFILLING", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+		)
+		require.True(t, manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, true, ""))
+		observePKState(t, manager, pkStateDropIndex(25, common.KVIndexType, pkStateIndexID))
+		state, _ := manager.PKIndexState(pkStateVChannel)
+		require.Nil(t, state.PKIndex)
+		require.False(t, manager.MarkBackfillActivated(pkStateVChannel, pkStateIndexID))
+	})
+}

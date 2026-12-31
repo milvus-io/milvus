@@ -182,3 +182,30 @@ message CreateIndexAckResult {
   }
   Outcome outcome = 1;
 }
+
+// PreparePKIndexBackfillAckResult is attached to the BroadcastAckRequest.extra
+// of a PreparePKIndexBackfill message on each data vchannel.
+message PreparePKIndexBackfillAckResult {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    PREPARED            = 1;
+    ALREADY_EXISTS      = 2;
+    DISABLED            = 3;
+  }
+  Outcome outcome = 1;
+}
+
+// ActivatePKIndexAckResult is attached to the BroadcastAckRequest.extra of an
+// ActivatePKIndex message on each data vchannel.
+message ActivatePKIndexAckResult {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    ACTIVATED           = 1;
+    DUPLICATE_PK        = 2;
+    UNSUPPORTED_OP      = 3;
+    NOT_PREWARMED       = 4;
+    DISABLED            = 5;
+  }
+  Outcome outcome    = 1;
+  string fail_reason = 2;
+}

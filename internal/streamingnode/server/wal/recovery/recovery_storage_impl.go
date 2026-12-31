@@ -200,6 +200,14 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 	}
 }
 
+// WithBackfillScannerOpener supplies an independent read-only ordered WAL
+// scanner opener for primary-key-index backfill prewarm.
+func WithBackfillScannerOpener(opener func(ctx context.Context, vchannel string, startFrom message.MessageID) (snpkindex.BackfillScanner, error)) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) {
+		r.openBackfillScanner = opener
+	}
+}
+
 // InitialCheckpointFromBarrier establishes the first position of a new PChannel.
 func InitialCheckpointFromBarrier(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
 	return &utility.WALCheckpoint{
@@ -307,10 +315,11 @@ type recoveryStorageImpl struct {
 	// creates it in initRecoveryModules, feeds it every persisted message,
 	// starts its installs and handover driver in Run at the barrier, and closes
 	// it in closeRecoveryResources.
-	pkindex       *snpkindex.Recovery
-	nodeScheduler nodescheduler.Scheduler
-	taskScheduler *scopedTaskScheduler
-	dirtyCounter  int // records the message count since last persist snapshot.
+	pkindex             *snpkindex.Recovery
+	openBackfillScanner func(ctx context.Context, vchannel string, startFrom message.MessageID) (snpkindex.BackfillScanner, error)
+	nodeScheduler       nodescheduler.Scheduler
+	taskScheduler       *scopedTaskScheduler
+	dirtyCounter        int // records the message count since last persist snapshot.
 	// used to trigger the recovery persist operation.
 	onFatal                func(error)
 	persistNotifier        chan struct{}
@@ -452,15 +461,27 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 						return snpkindex.VChannelState{}, false
 					}
 					return snpkindex.VChannelState{
-						EverWritten: st.EverWritten,
-						PKIndex:     st.PKIndex,
-						Schema:      st.Schema,
+						EverWritten:                st.EverWritten,
+						PKIndex:                    st.PKIndex,
+						Schema:                     st.Schema,
+						VChannelCheckpointTimeTick: st.VChannelCheckpointTimeTick,
 					}, true
 				},
 			},
-			Metas: vchannels,
-			Sched: r.nodeScheduler,
-			Tail:  r.pkindexTailLocked,
+			Metas:               vchannels,
+			Sched:               r.nodeScheduler,
+			Tail:                r.pkindexTailLocked,
+			OpenBackfillScanner: r.openBackfillScanner,
+			ApplyActivateOutcome: func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string) {
+				if r.vchannelManager.ApplyActivatePKIndexOutcome(vchannel, indexID, activateTT, activateNow, deferredSecondary, failReason) {
+					r.notifyPersist()
+				}
+			},
+			MarkBackfillActivated: func(vchannel string, indexID int64) {
+				if r.vchannelManager.MarkBackfillActivated(vchannel, indexID) {
+					r.notifyPersist()
+				}
+			},
 		})
 		if err != nil {
 			return merr.Wrap(err, "recover the primary key index")
@@ -596,6 +617,10 @@ func (r *recoveryStorageImpl) Metrics() RecoveryMetrics {
 
 func (r *recoveryStorageImpl) VChannelManager() *vchannel.PChannelRecoveryManager {
 	return r.vchannelManager
+}
+
+func (r *recoveryStorageImpl) PKIndex() *snpkindex.Recovery {
+	return r.pkindex
 }
 
 // Close closes the recovery storage and wait the background task stop.

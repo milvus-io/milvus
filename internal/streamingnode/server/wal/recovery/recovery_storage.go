@@ -147,6 +147,10 @@ type RecoveryStorage interface {
 	// VChannelManager returns the PChannel-local vchannel recovery manager.
 	VChannelManager() *vchannel.PChannelRecoveryManager
 
+	// PKIndex returns the primary key index recovery module of the pchannel,
+	// nil when primary key indexing is disabled on this node.
+	PKIndex() *snpkindex.Recovery
+
 	// Close closes the recovery storage.
 	Close()
 }
