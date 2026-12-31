@@ -143,6 +143,186 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 	})
 }
 
+func TestPreImportFileSizes(t *testing.T) {
+	paramtable.Init()
+	cm := mocks2.NewChunkManager(t)
+	cm.EXPECT().Size(mock.Anything, "a.json").Return(int64(8<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "b.csv").Return(int64(2<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "c.parquet").Return(int64(4<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "d.npy").Return(int64(1<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "e.npy").Return(int64(3<<20), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "missing.json").Return(0, errors.New("missing")).Once()
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+	files := []*internalpb.ImportFile{
+		{Id: 1, Paths: []string{"a.json"}},
+		{Id: 2, Paths: []string{"b.csv"}},
+		{Id: 3, Paths: []string{"c.parquet"}},
+		{Id: 4, Paths: []string{"d.npy", "e.npy"}},
+		{Id: 5, Paths: []string{"missing.json"}},
+	}
+	sizes := preImportFileSizes(context.Background(), &meta.Meta{ChunkManager: cm}, job, files)
+	require.Equal(t, map[int64]int64{1: 8 << 20, 2: 2 << 20, 3: 4 << 20, 4: 4 << 20}, sizes)
+}
+
+func TestPreImportFileSizesPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		paths   []string
+		option  string
+		objects map[string][]string
+	}{
+		{
+			name: "backup", paths: []string{"insert", "delta"}, option: importutilv2.BackupFlag,
+			objects: map[string][]string{"insert": {"insert/100/log1", "insert/100/log2"}, "delta": {"delta/log3"}},
+		},
+		{
+			name: "l0", paths: []string{"delta"}, option: importutilv2.L0Import,
+			objects: map[string][]string{"delta": {"delta/log1", "delta/log2", "delta/log3"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := mocks2.NewChunkManager(t)
+			for prefix, objects := range tc.objects {
+				cm.EXPECT().WalkWithPrefix(mock.Anything, prefix, true, mock.Anything).RunAndReturn(
+					func(_ context.Context, _ string, _ bool, walk storage.ChunkObjectWalkFunc) error {
+						for _, object := range objects {
+							if !walk(&storage.ChunkObjectInfo{FilePath: object}) {
+								break
+							}
+						}
+						return nil
+					}).Once()
+				for _, object := range objects {
+					cm.EXPECT().Size(mock.Anything, object).Return(int64(8<<20), nil).Once()
+				}
+			}
+			job := &Job{ImportJob: &datapb.ImportJob{JobID: 1, Options: []*commonpb.KeyValuePair{{Key: tc.option, Value: "true"}}}}
+			files := []*internalpb.ImportFile{{Id: 1, Paths: tc.paths}}
+			require.Equal(t, map[int64]int64{1: 24 << 20}, preImportFileSizes(context.Background(), &meta.Meta{ChunkManager: cm}, job, files))
+		})
+	}
+}
+
+func TestRestorePreImportSizes(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	cm := mocks2.NewChunkManager(t)
+	cm.EXPECT().Size(mock.Anything, "old.json").Return(int64(1024), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "scan.csv").Return(int64(1024), nil).Once()
+	cm.EXPECT().Size(mock.Anything, "missing.json").Return(0, errors.New("missing")).Once()
+	files := []*internalpb.ImportFile{
+		{Id: 1, Paths: []string{"old.json"}},
+		{Id: 2, Paths: []string{"known.json"}},
+		{Id: 3, Paths: []string{"scan.csv"}},
+		{Id: 4, Paths: []string{"footer.parquet"}},
+		{Id: 5, Paths: []string{"missing.json"}},
+	}
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1, Files: files}}
+	im := &Meta{Jobs: map[int64]ImportJob{1: job}}
+	v2 := &PreImportTask{ImportMeta: im}
+	v2.Task.Store(&datapb.PreImportTask{
+		JobID: 1, State: datapb.ImportTaskStateV2_Pending, SegmentTargetBytes: 1 << 30,
+		FileStats: []*datapb.ImportFileStats{{ImportFile: files[0]}, {ImportFile: files[1], FileSize: 2048}},
+	})
+	newScan := func(id int64) *preImportV3Task {
+		return newPreImportTaskV3(&datapb.PreImportTaskV3{
+			JobId: 1, State: datapb.ImportTaskStateV2_Pending, SegmentTargetBytes: 1 << 30,
+			FileStats: []*datapb.ImportV3FileStats{{FileId: id}},
+		}, im)
+	}
+	scan, footer, unavailable := newScan(3), newScan(4), newScan(5)
+	completed := newScan(2)
+	completed.setState(datapb.ImportTaskStateV2_Completed)
+	restoreImportTaskSizes(ctx, &meta.Meta{ChunkManager: cm}, job, []ImportTask{v2, scan, footer, unavailable, completed})
+	require.Equal(t, int64(3072), v2.ioBasis())
+	require.Equal(t, int64(192<<20), v2.GetTaskResource().Memory)
+	require.Equal(t, int64(1024), scan.ioBasis())
+	require.Equal(t, int64(192<<20), scan.GetTaskResource().Memory)
+	require.Zero(t, footer.GetV3FileStats()[0].GetFileSize())
+	require.Zero(t, completed.GetV3FileStats()[0].GetFileSize())
+	require.Equal(t, int64(3<<30), unavailable.GetTaskResource().Memory)
+}
+
+func TestRestoreReshardSizes(t *testing.T) {
+	paramtable.Init()
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+	im := &Meta{Jobs: map[int64]ImportJob{1: job}}
+	stats := newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId: 1, State: datapb.ImportTaskStateV2_Completed,
+		FileStats: []*datapb.ImportV3FileStats{
+			{FileId: 1, TotalMemorySize: 48 << 20, FileSize: 1 << 20},
+			{FileId: 2, FileSize: 16 << 20},
+		},
+	}, im)
+	// All sizes below are in MiB. A partial sum must never reduce admission.
+	for _, tc := range []struct {
+		name                          string
+		input, decoded, basis, memory int64
+		ids                           []int64
+	}{
+		{"current", 256, 192, 256, 768, []int64{1}},
+		{"legacy", 0, 192, 192, 576, []int64{1}},
+		{"preimport", 0, 0, 64, 384, []int64{1, 2}},
+		{"partial", 0, 0, 0, 3072, []int64{1, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := &datapb.ReshardTask{
+				JobId: 1, State: datapb.ImportTaskStateV2_Pending, FileIds: tc.ids,
+				InputBytes: tc.input << 20, DecodedBytes: tc.decoded << 20,
+				SegmentTargetBytes: 1 << 30, FragmentSizeBytes: 128 << 20,
+			}
+			task := newReshardTask(record, im, nil, nil)
+			restoreImportTaskSizes(context.Background(), nil, job, []ImportTask{task, stats})
+			require.Equal(t, tc.basis<<20, record.GetInputBytes())
+			require.Equal(t, tc.decoded<<20, record.GetDecodedBytes())
+			require.Equal(t, tc.memory<<20, task.GetTaskResource().Memory)
+		})
+	}
+}
+
+func TestPreImportFileSizesConcurrent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cm := mocks2.NewChunkManager(t)
+	started := make(chan struct{}, cap(preImportSizeSlots)+1)
+	cm.EXPECT().Size(mock.Anything, "source").RunAndReturn(func(ctx context.Context, _ string) (int64, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}).Times(cap(preImportSizeSlots))
+	files := make([]*internalpb.ImportFile, cap(preImportSizeSlots)+1)
+	for i := range files {
+		files[i] = &internalpb.ImportFile{Id: int64(i + 1), Paths: []string{"source"}}
+	}
+	done := make(chan map[int64]int64, 1)
+	go func() {
+		done <- preImportFileSizes(ctx, &meta.Meta{ChunkManager: cm}, &Job{ImportJob: &datapb.ImportJob{JobID: 1}}, files)
+	}()
+	for range cap(preImportSizeSlots) {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("size lookups did not overlap")
+		}
+	}
+	cancel()
+	require.Empty(t, <-done)
+}
+
+func TestPreImportFileSizesSharedDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cm := mocks2.NewChunkManager(t)
+	cm.EXPECT().Size(mock.Anything, "a.json").RunAndReturn(func(context.Context, string) (int64, error) {
+		cancel()
+		return 0, context.Canceled
+	}).Once()
+	mt := &meta.Meta{ChunkManager: cm}
+	job := &Job{ImportJob: &datapb.ImportJob{JobID: 1}}
+	require.Empty(t, preImportFileSizes(ctx, mt, job, []*internalpb.ImportFile{{Id: 1, Paths: []string{"a.json"}}}))
+	require.Empty(t, preImportFileSizes(ctx, mt, job, []*internalpb.ImportFile{{Id: 2, Paths: []string{"b.json"}}}))
+}
+
 func TestImportUtil_NewPreImportTasks(t *testing.T) {
 	fileGroups := [][]*internalpb.ImportFile{
 		{
@@ -162,11 +342,15 @@ func TestImportUtil_NewPreImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20)
+	fileSizes := map[int64]int64{0: 8 << 20, 1: 16 << 20}
+	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20, fileSizes)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
 	for _, task := range tasks {
 		require.EqualValues(t, 128<<20, task.(*PreImportTask).Task.Load().GetSegmentTargetBytes())
+		for _, stat := range task.GetFileStats() {
+			require.Equal(t, fileSizes[stat.GetImportFile().GetId()], stat.GetFileSize())
+		}
 	}
 }
 

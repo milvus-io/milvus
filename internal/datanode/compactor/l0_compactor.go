@@ -152,7 +152,7 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 	}
 
 	memorySize := t.plan.GetReadBasisBytes()
-	if memorySize <= 0 {
+	if t.compactionParams.TaskMemoryBytes <= 0 && memorySize <= 0 {
 		memorySize = 0
 		for _, segment := range l0Segments {
 			memorySize += taskcost.BinlogBytes(segment.GetDeltalogs())
@@ -428,7 +428,7 @@ func (target *l0Target) bufferDeletes(ctx context.Context, batch *storage.Delete
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, size := storage.DeleteBatchSize(batch.Pks, rows, spill.Share-target.buffer.LogicalBytes)
+		n, size := storage.DeleteBatchSize(batch.Pks, rows, spill.Share-target.buffer.BufferedBytes)
 		if err := target.buffer.Append(spill, size, func() (storage.Record, error) {
 			return batch.SelectRecord(rows[:n], target.input.GetManifest() == "")
 		}, nil); err != nil {
@@ -537,7 +537,7 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, l0MemSize int64, 
 	_, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "L0Compact process")
 	defer span.End()
 
-	budget := taskcost.NewBudget(l0MemSize)
+	budget := taskcost.NewTaskBudget(t.compactionParams.TaskMemoryBytes, l0MemSize)
 	mlog.Info(ctx, "L0 compaction process start")
 	scan := func(pkType schemapb.DataType, visit func(*storage.DeleteBatch) error) error {
 		return compaction.VisitDeleteBatches(ctx, pkType, l0Segments, visit,

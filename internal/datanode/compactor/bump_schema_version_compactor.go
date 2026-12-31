@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
-	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -315,7 +314,7 @@ func validateMaterializationOutputField(functionSchema *schemapb.FunctionSchema,
 
 func (t *bumpSchemaVersionCompactionTask) openRecordReader(segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema) (storage.RecordReader, map[int64]struct{}, error) {
 	reader, existingFields, err := newCompactionSegmentRecordReader(t.ctx, segment, schema, t.compactionParams.StorageConfig,
-		storage.WithBufferSize(taskcost.NewBudget(compactionReadBasis(t.plan)).ReadBatchBytes(1)),
+		storage.WithBufferSize(compactionBudget(t.plan, t.compactionParams.TaskMemoryBytes).ReadBatchBytes(1)),
 		storage.WithCollectionID(segment.GetCollectionID()),
 		storage.WithVersion(segment.GetStorageVersion()),
 		storage.WithDownloader(t.chunkManager.MultiRead),
@@ -658,8 +657,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	if err != nil {
 		return nil, err
 	}
-	basis := compactionReadBasis(t.plan)
-	budget := taskcost.NewBudget(basis)
+	budget := compactionBudget(t.plan, t.compactionParams.TaskMemoryBytes)
 	readBytes := budget.ReadBatchBytes(1)
 	delta, err := compaction.ComposeDeleteFromDeltalogs(t.ctx, pkField.GetDataType(), segment,
 		storage.WithBufferSize(readBytes),
@@ -768,41 +766,34 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}()
 
+	records := storage.NewRecordIterator(reader)
+	defer records.Release()
+	var output storage.RecordOutput
+	defer output.Wait()
 	var readRows int64
 	var writtenRows int64
-	for {
-		record, err := reader.Next()
-		if err != nil {
-			if err == sio.EOF {
-				break
-			}
-			return nil, err
-		}
+	batches := newMaterializedBatches(records.Next, materializer, uint64(writeBytes))
+	defer batches.release()
+	batches.selectRows = func(record storage.Record) (*recordSelection, error) {
 		readRows += int64(record.Len())
-
-		var selection *recordSelection
 		if preMaterializeFilter {
-			selection, err = selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField)
-			if err != nil {
-				return nil, err
-			}
-			if selection != nil && selection.Len() == 0 {
-				continue
-			}
+			return selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField)
 		}
-
-		// record stays owned by the reader (released on its next Next/Close);
-		// only the derived arrays of the wrapped record are cleaned up here.
-		wrapped, err := materializer.WrapWithSelection(record, selection)
+		return nil, nil
+	}
+	for {
+		wrapped, err := batches.Next()
+		if err == sio.EOF {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
 		out := overwriteRecordTimestamps(wrapped, segment.GetCommitTimestamp())
-		if err := writer.Write(out); err != nil {
+		if err := output.Write(out, writer.Write); err != nil {
 			if out != wrapped {
 				out.Release()
 			}
-			cleanupMaterializedRecord(wrapped)
 			return nil, err
 		}
 		if out != wrapped {
@@ -810,9 +801,11 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 
 		writtenRows += int64(wrapped.Len())
-		cleanupMaterializedRecord(wrapped)
 	}
 
+	if err := output.Wait(); err != nil {
+		return nil, err
+	}
 	if readRows != t.plan.GetTotalRows() {
 		return nil, merr.WrapErrDataIntegrityMsg(
 			"schema bump full rewrite segment %d read %d rows, expected %d",
@@ -1053,6 +1046,7 @@ func (l *bumpSchemaVersionWriterLease) Cleanup() {
 }
 
 type bumpSchemaVersionWriterResult struct {
+	batchBytes     uint64
 	writer         bumpSchemaVersionBatchWriter
 	columnGroups   []storagecommon.ColumnGroup
 	storageVersion int64
@@ -1108,7 +1102,7 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 	writerFormat := t.compactionParams.GetStorageFormat()
 	columnGroups = storagecommon.FillColumnGroupFormats(columnGroups, writerFormat)
 	schemaBasedFormats := storagecommon.ColumnGroupFormats(columnGroups, writerFormat)
-	buffer := taskcost.NewBudget(compactionReadBasis(t.plan)).WriteBufferBytes(1)
+	buffer := compactionBudget(t.plan, t.compactionParams.TaskMemoryBytes).WriteBufferBytes(1)
 	var writer bumpSchemaVersionBatchWriter
 	if schemaContainsTextField(schema) {
 		writer, err = storage.NewPartialPackedRecordBatchWriterWithTextRefsAsBinary(basePath, schema, buffer, packed.DefaultMultiPartUploadSize, columnGroups, t.compactionParams.StorageConfig, pluginContext, writerFormat, schemaBasedFormats)
@@ -1126,6 +1120,7 @@ func (t *bumpSchemaVersionCompactionTask) newV3WriterResult(schema *schemapb.Col
 
 	return &bumpSchemaVersionWriterResult{
 		writer:         writer,
+		batchBytes:     uint64(buffer),
 		columnGroups:   columnGroups,
 		storageVersion: segment.GetStorageVersion(),
 		basePath:       basePath,
@@ -1285,25 +1280,30 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 	defer materializer.Close()
 
+	records := storage.NewRecordIterator(reader)
+	defer records.Release()
+	var output storage.RecordOutput
+	defer output.Wait()
 	var totalRows int64
+	read := func() (storage.Record, error) {
+		start := time.Now()
+		record, err := records.Next()
+		readDuration += time.Since(start)
+		return record, err
+	}
+	batches := newMaterializedBatches(read, materializer, writerResult.batchBytes)
+	defer batches.release()
+	// Slice existing function inputs with each compute window, even though
+	// only the newly appended fields are written.
+	batches.inputSchema = inputSchema
+	batches.outputSchema = outputSchema
 	for {
-		readStart := time.Now()
-		record, err := reader.Next()
-		if err != nil {
-			if err == sio.EOF {
-				readDuration += time.Since(readStart)
-				break
-			}
-			span.End()
-			return nil, err
+		start, previousRead := time.Now(), readDuration
+		wrapped, err := batches.Next()
+		computeDuration += time.Since(start) - (readDuration - previousRead)
+		if err == sio.EOF {
+			break
 		}
-		readDuration += time.Since(readStart)
-
-		computeStart := time.Now()
-		// record stays owned by the reader (released on its next Next/Close);
-		// only the derived arrays of the wrapped record are cleaned up here.
-		wrapped, err := materializer.Wrap(record)
-		computeDuration += time.Since(computeStart)
 		if err != nil {
 			span.End()
 			return nil, err
@@ -1313,7 +1313,6 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			outputFieldID := outputField.GetFieldID()
 			outputCol := wrapped.Column(outputFieldID)
 			if outputCol == nil {
-				cleanupMaterializedRecord(wrapped)
 				span.End()
 				if outputField.GetIsFunctionOutput() {
 					return nil, merr.WrapErrFunctionFailedMsg("function output field %d not found in materialized record", outputFieldID)
@@ -1324,7 +1323,6 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			if stats, ok := statsByField[outputFieldID]; ok {
 				bm25MemSize, err := appendBM25StatsFromArrowArray(stats, outputCol)
 				if err != nil {
-					cleanupMaterializedRecord(wrapped)
 					span.End()
 					return nil, err
 				}
@@ -1337,17 +1335,21 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			outputSchema, wrapped, fieldValidElementsByField, fieldValidElementsUnknown)
 
 		writeStart := time.Now()
-		if err := writerResult.writer.Write(wrapped); err != nil {
-			cleanupMaterializedRecord(wrapped)
+		if err := output.Write(wrapped, writerResult.writer.Write); err != nil {
 			span.End()
 			return nil, err
 		}
 		writeDuration += time.Since(writeStart)
 
 		totalRows += int64(wrapped.Len())
-		cleanupMaterializedRecord(wrapped)
 	}
+	writeStart := time.Now()
+	err = output.Wait()
+	writeDuration += time.Since(writeStart)
 	span.End()
+	if err != nil {
+		return nil, err
+	}
 	if totalRows != t.plan.GetTotalRows() {
 		return nil, merr.WrapErrDataIntegrityMsg(
 			"schema bump additive reconciliation read %d rows, expected %d",

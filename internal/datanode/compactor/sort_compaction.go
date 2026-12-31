@@ -215,13 +215,13 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	segment := t.plan.GetSegmentBinlogs()[0]
 	// Sort retains the entire input, even when it exceeds one output segment.
 	basis := t.plan.GetReadBasisBytes()
-	if basis <= 0 {
+	if t.compactionParams.TaskMemoryBytes <= 0 && basis <= 0 {
 		basis = taskcost.InputBytes(taskcost.BinlogBytes(segment.GetFieldBinlogs()), t.plan.GetTotalRows(), t.plan.GetSchema())
 	}
-	if basis <= 0 {
+	if t.compactionParams.TaskMemoryBytes <= 0 && basis <= 0 {
 		basis = compactionTargetSegmentSize(t.plan)
 	}
-	budget := taskcost.NewBudget(basis)
+	budget := taskcost.NewTaskBudget(t.compactionParams.TaskMemoryBytes, basis)
 	writeBytes := budget.WriteBufferBytes(1)
 	writerOpts := []storage.RwOption{
 		storage.WithBufferSize(writeBytes),
@@ -346,7 +346,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		rr.Close()
 		return nil, err
 	}
-	rr = newMaterializedRecordReader(rr, materializer)
+	rr = newMaterializedRecordReader(rr, materializer, uint64(writeBytes))
 	initReaderCost := time.Since(phaseStart)
 
 	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())

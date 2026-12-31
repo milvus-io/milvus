@@ -22,6 +22,7 @@ import (
 	"sync"
 
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -35,9 +36,11 @@ import (
 // RowBatch shares a source batch across destinations without copying rows
 // until the destination has space. The source is immutable during routing.
 type RowBatch struct {
-	schema *schemapb.CollectionSchema
-	data   *storage.InsertData
-	fields []storage.FieldData
+	schema        *schemapb.CollectionSchema
+	data          *storage.InsertData
+	fields        []storage.FieldData
+	encodedArrays []*storage.ArrayFieldData
+	listOffsets   int64
 }
 
 func NewRowBatch(schema *schemapb.CollectionSchema, data *storage.InsertData) *RowBatch {
@@ -45,36 +48,53 @@ func NewRowBatch(schema *schemapb.CollectionSchema, data *storage.InsertData) *R
 	for _, field := range data.Data {
 		b.fields = append(b.fields, field)
 	}
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		if arr, ok := data.Data[field.GetFieldID()].(*storage.ArrayFieldData); ok {
+			if typeutil.IsNativeListArrayField(field) {
+				b.listOffsets += 4
+			} else {
+				b.encodedArrays = append(b.encodedArrays, arr)
+			}
+		}
+	}
 	return b
 }
 
-// Select returns a prefix in source order without copying the source. One
-// indivisible row always makes progress, even at the end of a fragment.
-func (b *RowBatch) Select(rows []int, limit int64) ([]int, int64) {
-	return b.SelectWithSizes(rows, limit, nil)
+// RowSize separates segment and fragment layout from Arrow buffer occupancy.
+type RowSize struct {
+	Logical, Buffered int64
 }
 
-// SelectWithSizes reports logical widths of the selected rows without
-// gathering them or walking their fields a second time.
-func (b *RowBatch) SelectWithSizes(rows []int, limit int64, visit func(int64)) ([]int, int64) {
-	var size int64
+// Select returns a prefix in source order. Keep one indivisible row even
+// when it exceeds an empty buffer. Visit only rows in the returned prefix.
+func (b *RowBatch) Select(rows []int, limit int64, visit func(RowSize)) ([]int, RowSize) {
+	var total RowSize
 	for i, row := range rows {
-		var width int64
+		var size RowSize
 		for _, field := range b.fields {
-			width += int64(field.GetRowSize(row))
+			size.Logical += int64(field.GetRowSize(row))
 			if field.GetNullable() {
-				width++
+				size.Logical++
 			}
 		}
-		if i > 0 && size+width > limit {
-			return rows[:i], size
+		// Native array sizes already charge at least one byte per child,
+		// including booleans. Include the parent List offset as well.
+		size.Buffered = size.Logical + b.listOffsets
+		// Legacy arrays become protobuf blobs. Charge the encoded expansion
+		// and Binary offset to every buffer holding the record.
+		for _, arr := range b.encodedArrays {
+			size.Buffered += int64(max(0, proto.Size(arr.Data[row])+4-arr.GetRowSize(row)))
+		}
+		if i > 0 && size.Buffered > limit-total.Buffered {
+			return rows[:i], total
 		}
 		if visit != nil {
-			visit(width)
+			visit(size)
 		}
-		size += width
+		total.Logical += size.Logical
+		total.Buffered += size.Buffered
 	}
-	return rows, size
+	return rows, total
 }
 
 // Record gathers the selected rows into their final Arrow representation.

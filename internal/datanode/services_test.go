@@ -1776,12 +1776,12 @@ func (s *DataNodeServicesSuite) TestCreateRefreshExternalCollectionTaskReturnsUp
 			},
 		},
 	}
-	task := external.NewRefreshExternalCollectionTask(s.ctx, req)
+	task := external.NewRefreshExternalCollectionTask(s.ctx, req, 0)
 	patched := &datapb.SegmentInfo{ID: 10, CollectionID: 100, NumOfRows: 1}
 
 	gotClusterID := make(chan string, 1)
 	mockNewTask := mockey.Mock(external.NewRefreshExternalCollectionTask).
-		To(func(_ context.Context, gotReq *datapb.RefreshExternalCollectionTaskRequest) *external.RefreshExternalCollectionTask {
+		To(func(_ context.Context, gotReq *datapb.RefreshExternalCollectionTaskRequest, _ int64) *external.RefreshExternalCollectionTask {
 			gotClusterID <- gotReq.GetClusterID()
 			return task
 		}).Build()

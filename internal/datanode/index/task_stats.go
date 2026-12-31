@@ -222,10 +222,10 @@ func (st *statsTask) sort(ctx context.Context, build *util.FieldIndexBuild, colu
 
 	alloc := allocator.NewLocalAllocator(st.req.StartLogID, st.req.EndLogID)
 	inputBytes := st.req.GetReadBasisBytes()
-	if inputBytes <= 0 {
+	if st.resource.Memory <= 0 && inputBytes <= 0 {
 		inputBytes = taskcost.InputBytes(taskcost.BinlogBytes(st.req.GetInsertLogs()), st.req.GetNumRows(), st.req.GetSchema())
 	}
-	budget := taskcost.NewBudget(inputBytes)
+	budget := taskcost.NewTaskBudget(st.resource.Memory, inputBytes)
 	writeBytes := budget.WriteBufferBytes(1)
 	srw, err := storage.NewBinlogRecordWriter(ctx,
 		st.req.GetCollectionID(),

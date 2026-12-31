@@ -166,27 +166,15 @@ func TestReusedLOBs(t *testing.T) {
 	})
 }
 
-// 3.0 rotates between writes when the byte target is reached. Feed the real
-// writer deterministic batches so the split does not depend on Arrow capacity.
+// Force deterministic segment boundaries for the LOB reference checks.
+// Exercise the real writer, rotation and per-segment accounting.
 func compactInBatches(task *mixCompactionTask, rows int) (*datapb.CompactionPlanResult, error) {
 	task.plan.MaxSize = 1
 	task.plan.ReadBasisBytes = 64 << 20
-	var write func(*MultiSegmentWriter, storage.Record) error
-	batches := mockey.Mock((*MultiSegmentWriter).Write).To(func(w *MultiSegmentWriter, r storage.Record) error {
-		for start := 0; start < r.Len(); start += rows {
-			batch, err := storage.SliceRecord(r, int64(start), int64(min(start+rows, r.Len())))
-			if err != nil {
-				return err
-			}
-			err = write(w, batch)
-			batch.Release()
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}).Origin(&write).Build()
-	defer batches.UnPatch()
+	cut := mockey.Mock((*MultiSegmentWriter).cutAtSegmentSize).To(func(_ *MultiSegmentWriter, _ storage.Record, start, end int) int {
+		return min(start+rows, end)
+	}).Build()
+	defer cut.UnPatch()
 	return task.Compact()
 }
 

@@ -32,6 +32,14 @@ func (w *reshardSortedWriter) GetWrittenRowNum() int64 { return int64(len(w.valu
 
 func (w *reshardSortedWriter) GetWrittenPaths(typeutil.UniqueID) string { return w.path }
 
+func TestBucketSeparatesLayoutFromArrayExpansion(t *testing.T) {
+	var b bucket
+	for range 2 {
+		b.indexRow(importv2.RowSize{Logical: 100, Buffered: 1006}, 200)
+	}
+	require.Equal(t, []fragmentSize{{rows: 2, bytes: 200, expansion: 1812}}, b.fragments)
+}
+
 func TestReshardReplayPreservesBucketShare(t *testing.T) {
 	initReshardPipelineParams(t)
 	fix := newReshardPipelineFixture()

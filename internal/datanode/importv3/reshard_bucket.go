@@ -25,10 +25,10 @@ func (in *fragmentInput) close() {
 	}
 }
 
-// The index stores one row count and byte count per sort, independent of
-// IPC record boundaries. It never causes a buffer flush or opens a writer.
+// The index tracks logical bytes for layout and expansion for replay
+// concurrency. It never causes a buffer flush or opens a writer.
 type fragmentSize struct {
-	rows, bytes int64
+	rows, bytes, expansion int64
 }
 
 type bucket struct {
@@ -36,7 +36,8 @@ type bucket struct {
 	fragments []fragmentSize
 }
 
-func (b *bucket) indexRow(width, target int64) {
+func (b *bucket) indexRow(size importv2.RowSize, target int64) {
+	width := size.Logical
 	n := len(b.fragments)
 	if n == 0 || width > target-b.fragments[n-1].bytes {
 		b.fragments = append(b.fragments, fragmentSize{})
@@ -44,6 +45,7 @@ func (b *bucket) indexRow(width, target int64) {
 	last := &b.fragments[len(b.fragments)-1]
 	last.rows++
 	last.bytes += width
+	last.expansion += size.Buffered - width
 }
 
 func (b *bucket) append(w *fragmentWriter, src *importv2.RowBatch, rows []int) error {
@@ -52,10 +54,10 @@ func (b *bucket) append(w *fragmentWriter, src *importv2.RowBatch, rows []int) e
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
-		selected, size := src.SelectWithSizes(rows, w.spill.Share-b.LogicalBytes, func(width int64) {
-			b.indexRow(width, target)
+		selected, size := src.Select(rows, w.spill.Share-b.BufferedBytes, func(size importv2.RowSize) {
+			b.indexRow(size, target)
 		})
-		if err := b.Append(&w.spill, size, func() (storage.Record, error) {
+		if err := b.Append(&w.spill, size.Buffered, func() (storage.Record, error) {
 			return src.Record(selected, false)
 		}, nil); err != nil {
 			return err
@@ -70,7 +72,7 @@ func (w *fragmentWriter) replay() error {
 	var count int
 	for i := range w.buckets {
 		for _, f := range w.buckets[i].fragments {
-			largest = max(largest, f.bytes)
+			largest = max(largest, f.bytes+f.expansion)
 			count++
 		}
 	}

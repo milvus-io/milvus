@@ -20,7 +20,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/numpy"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -135,21 +134,12 @@ func (t *preImportTask) Execute(ctx context.Context) (any, error) {
 // sizeOnlyFile is the backup preimport mode: it expands one ImportFile's object
 // list (the insert prefix plus the optional delta prefix) and sums the object
 // bytes, reading no content. The row count is left 0 and total_memory_size is
-// left unset, because DataCoord only needs the per-file size for reshard BFD.
+// left unset; DataCoord uses the object size for grouping and admission.
 func (t *preImportTask) sizeOnlyFile(ctx context.Context, file *internalpb.ImportFile) (*datapb.ImportV3FileStats, error) {
 	maxSize := paramtable.Get().DataNodeCfg.MaxImportFileSizeInGB.GetAsFloat() * 1024 * 1024 * 1024
 
 	start := time.Now()
-	insertObjects, deltaObjects, err := binlog.ExpandObjects(ctx, t.cm, file.GetPaths())
-	if err != nil {
-		return nil, err
-	}
-	paths := make([]string, 0, len(insertObjects)+len(deltaObjects))
-	for _, fieldPaths := range insertObjects {
-		paths = append(paths, fieldPaths...)
-	}
-	paths = append(paths, deltaObjects...)
-	size, err := storage.GetFilesSize(ctx, paths, t.cm)
+	size, err := importutilv2.GetImportFileSize(ctx, t.cm, file, t.req.GetOptions())
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +157,7 @@ func (t *preImportTask) sizeOnlyFile(ctx context.Context, file *internalpb.Impor
 	}, nil
 }
 
-// countFile computes the exact row count and decoded (logical) size of one
+// countFile computes the exact row count and estimated input size of one
 // source file. Parquet and numpy record the exact row count in metadata, so
 // only the footer/header is read; JSON/CSV have no such metadata and fall
 // through to the row scan.
@@ -175,7 +165,7 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 	maxSize := paramtable.Get().DataNodeCfg.MaxImportFileSizeInGB.GetAsFloat() * 1024 * 1024 * 1024
 
 	start := time.Now()
-	if rows, logicalBytes, fileSize, cheap, err := t.simpleRowCount(ctx, sourceCM, file); err != nil {
+	if rows, inputBytes, fileSize, cheap, err := t.simpleRowCount(ctx, sourceCM, file); err != nil {
 		return nil, err
 	} else if cheap {
 		if fileSize > int64(maxSize) {
@@ -190,7 +180,7 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 			FileId:          file.GetId(),
 			FileSize:        fileSize,
 			TotalRows:       rows,
-			TotalMemorySize: logicalBytes,
+			TotalMemorySize: inputBytes,
 		}, nil
 	}
 
@@ -239,11 +229,10 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 		FileSize:        fileSize,
 		TotalRows:       int64(totalRows),
 		TotalMemorySize: int64(totalSize),
-		DecodedBytes:    int64(totalSize),
 	}, nil
 }
 
-// simpleRowCount returns the exact row count, packing estimate and physical
+// simpleRowCount returns the exact row count, input size estimate and physical
 // size of a columnar file from its metadata, without decoding any data: the parquet
 // footer or the npy header. The fourth return value is false for formats (JSON/CSV)
 // whose exact count requires a scan; the caller then reads the file. Callers on the

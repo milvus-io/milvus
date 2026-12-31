@@ -73,6 +73,17 @@ func (t *reshardTask) getSourceProgress() []*datapb.ReshardSourceProgress {
 }
 
 func newReshardTask(p *datapb.ReshardTask, importMeta ImportMeta, mt *meta.Meta, alloc allocator.Allocator) *reshardTask {
+	// A previous coordinator persisted only measured sizes in field 13.
+	// Never write an estimate back to that field on retry or downgrade.
+	if p.GetInputBytes() == 0 && p.GetDecodedBytes() > 0 {
+		p.InputBytes = p.GetDecodedBytes()
+	}
+	// Pin the sort target when restoring a legacy task, before admission.
+	if p.GetFragmentSizeBytes() == 0 {
+		if size, err := importFragmentSizeBytes(getImportV3Config()); err == nil {
+			p.FragmentSizeBytes = size
+		}
+	}
 	t := &reshardTask{
 		importMeta: importMeta,
 		meta:       mt,
@@ -118,8 +129,7 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 
 func (t *reshardTask) GetTaskSlot() int64 {
-	p := t.task.Load()
-	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes()).Memory)
+	return taskresource.MemorySlots(t.resource().Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
@@ -129,8 +139,12 @@ func (t *reshardTask) GetTaskResource() taskcommon.Resource {
 	if job == nil {
 		return taskresource.Default()
 	}
+	return t.resource()
+}
+
+func (t *reshardTask) resource() taskcommon.Resource {
 	p := t.task.Load()
-	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes())
+	return taskresource.Reshard(p.GetInputBytes(), p.GetSegmentTargetBytes(), p.GetFragmentSizeBytes())
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -224,7 +238,7 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetInputBytes(), p.GetSegmentTargetBytes()),
 		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
 		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
 		PluginContext: pluginContext,
