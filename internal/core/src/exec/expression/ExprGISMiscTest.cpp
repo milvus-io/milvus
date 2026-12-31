@@ -1439,12 +1439,12 @@ TEST_P(ExprTest, TestGeometryNullExprOnGrowingWithRTreeIndex) {
     // which must advance the growing segment's global index cursor
     // (MoveCursorForIndex used to assert sealed-only here).
     {
-        proto::plan::GenericValue upper;
-        upper.set_int64_val(0);
+        proto::plan::GenericValue absent;
+        absent.set_int64_val(-1);
         auto int_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
             expr::ColumnInfo(int64_fid, DataType::INT64),
-            proto::plan::OpType::LessThan,
-            upper,
+            proto::plan::OpType::Equal,
+            absent,
             std::vector<proto::plan::GenericValue>{});
         auto null_expr = std::make_shared<expr::NullExpr>(
             expr::ColumnInfo(geo_fid, DataType::GEOMETRY, {}, true),

@@ -50,8 +50,8 @@ struct GISGroupState {
   std::atomic<bool> coarse_done{false};
 };
 
-class PhyGISCoarseConjunctExpr : public SegmentExpr { std::shared_ptr<GISGroupState> st_; }; // -> indexed bucket (early)
-class PhyGISRefineConjunctExpr : public SegmentExpr { std::shared_ptr<GISGroupState> st_; }; // -> heavy bucket (last)
+class PhyGISCoarseConjunctExpr : public SegmentExpr { std::shared_ptr<GISGroupState> st_; }; // -> with the index ranges (early)
+class PhyGISRefineConjunctExpr : public SegmentExpr { std::shared_ptr<GISGroupState> st_; }; // -> last
 ```
 
 ## 5. Optimizer Rule (mirrors LIKE's `SetLikeIndices` + builds nodes at run time)
@@ -59,7 +59,7 @@ class PhyGISRefineConjunctExpr : public SegmentExpr { std::shared_ptr<GISGroupSt
 1. Walk the conjunction children and recognize "geometry blocks on the same field": either direct GIS leaves (`PhyGISFunctionFilterExpr`), or an AND/OR subtree consisting solely of GIS predicates on that field (record the combination as ⊕).
 2. For each block, build a `GISGroupState` (collect `preds` and `is_and`; construct `query_geom` + `prepared` once up front).
 3. Emit the `Coarse` and `Refine` nodes (sharing the same state) and remove the original GIS nodes from the children.
-4. Bucketing: `Coarse` → `indexed_expr` (early); `Refine` → `heavy_conjunct_expr` (last). Reuses the existing reorder machinery; no new mechanism needed.
+4. Order: `Coarse` runs with the index ranges (early), `Refine` last. Reuses the existing reorder machinery; no new mechanism needed.
 5. Degradation: if a block contains non-geometry siblings, or is nested in a way that cannot be made purely geometric, the block is not split and the original `PhyGISFunctionFilterExpr` is kept (correctness first). Combined with query rewriting that normalizes filters into "scalars AND (same-column ST OR group)", the hit rate is highest.
 
 ## 6. Coarse Node Eval (once per segment + slicing)
@@ -131,7 +131,7 @@ All three wins land at once: consuming `bitmap_input` → exact evaluation only 
 ## 8. Final Shape Inside the Conjunction
 
 ```
-input_order_: [ numeric... , indexed(incl. B_coarse) , string... , heavy scalars... , heavy(B_refine last) , compare... ]
+input_order_: [ index lookups... , numeric... , index ranges(incl. B_coarse) , string... , heavy scalars... , B_refine ]
 ```
 
 The `bitmap_input` chain: `B_coarse` contributes early → intermediate scalars keep narrowing the set → `B_refine` finally receives the smallest set for exact evaluation. `CanSkipFollowingExprs` still applies (when coarse / scalars zero out the result, refine is skipped entirely).

@@ -4759,7 +4759,7 @@ TEST_F(SealedMatchExprTest, OverflowShortcutWithIndexFollowsMovedCursor) {
              "$[sub_int] == 2147483648",
              "2147483648 < $[sub_int] < 2147483649",
          }) {
-        auto result = ExecuteRetrieve("id >= 896 && match_any(struct_array, " +
+        auto result = ExecuteRetrieve("id == 999 && match_any(struct_array, " +
                                       std::string(predicate) + ")");
         ASSERT_NE(result, nullptr);
         EXPECT_EQ(result->offset_size(), 0);

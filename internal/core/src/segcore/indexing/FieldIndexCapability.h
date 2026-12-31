@@ -178,6 +178,8 @@ struct StaticIndexCapability {
     std::string family;
     DataType value_type{DataType::NONE};
     index::ReaderCaps caps;
+    // False for an index that is not open yet.
+    bool incompatible_json_projection_validity{false};
 };
 
 struct CapabilityResolveOption {

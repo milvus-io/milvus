@@ -116,7 +116,7 @@ SetGISGroupStateObserverForTest(GISGroupStateObserver observer);
 
 // Coarse node: runs each predicate's R-Tree query once (segment-level), combines
 // per is_and into coarse_candidates, and emits the per-batch slice. Scheduled
-// EARLY (indexed bucket) so its bitmap prunes other predicates via bitmap_input.
+// EARLY so its bitmap prunes other predicates via bitmap_input.
 class PhyGISCoarseConjunctExpr : public SegmentExpr {
  public:
     PhyGISCoarseConjunctExpr(
@@ -225,7 +225,7 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
 
 // Refine node: consumes bitmap_input (== scalars AND B_coarse), and for each
 // surviving row constructs the row geometry ONCE and evaluates ALL predicates of
-// the block against it (fusion, K->1). Scheduled LAST (heavy bucket).
+// the block against it (fusion, K->1). Scheduled LAST.
 class PhyGISRefineConjunctExpr : public SegmentExpr {
  public:
     PhyGISRefineConjunctExpr(

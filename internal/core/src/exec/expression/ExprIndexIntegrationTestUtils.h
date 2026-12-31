@@ -279,7 +279,8 @@ InstallIndex(segcore::SegmentSealed& segment,
              DataType field_type,
              OpenedIndex opened,
              DataType element_type = DataType::NONE,
-             OpContext** observed = nullptr) {
+             OpContext** observed = nullptr,
+             bool incompatible_json_validity = false) {
     segcore::LoadIndexInfo info{};
     info.field_id = field_id.get();
     info.field_type = field_type;
@@ -300,6 +301,7 @@ InstallIndex(segcore::SegmentSealed& segment,
     // Consumer tests retain a raw column for refinement/fallback. The fixture
     // supplies the load estimate explicitly, as the production boundary does.
     info.load_resource_request = LoadResourceRequest{};
+    info.incompatible_json_projection_validity = incompatible_json_validity;
     segment.LoadIndex(info);
 }
 

@@ -2010,12 +2010,12 @@ TEST(MultiScalarIndexExprTest, ConjunctionReorderingAndLikeFusion) {
             expr::ColumnInfo(pk_fid, DataType::VARCHAR),
             proto::plan::OpType::PrefixMatch,
             StringLiteral("prefix"));
-        // Without a user index on pk_str, pk_prefix_expr stays in str_like_expr
-        // behind other_eq (string_expr) instead of being promoted to indexed_expr.
+        // Without a user index on pk_str, pk_prefix_expr runs like any LIKE,
+        // behind other_eq.
         const auto rendered = RenderReorderedAnd(
             pk_schema, pk_seg.get(), n, pk_prefix_expr, other_eq);
         EXPECT_LT(rendered.find(tag(other_fid)), rendered.find(tag(pk_fid)))
-            << "internal PK index must not promote predicate to indexed_expr: "
+            << "the internal PK index does not serve a prefix LIKE: "
             << rendered;
 
         uint64_t pk_bits = 0;

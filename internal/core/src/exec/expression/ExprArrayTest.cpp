@@ -1806,6 +1806,7 @@ TEST(Expr, TestFloatVectorNullExprUsesGrowingIndexValidity) {
 TEST(Expr, TestFloatVectorNullExprConjunctSkipMovesCursor) {
     auto schema = std::make_shared<Schema>();
     auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto gate_fid = schema->AddDebugField("gate", DataType::INT64);
     auto vector_fid = schema->AddDebugField(
         "embedding", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2, true);
     schema->set_primary_field_id(i64_fid);
@@ -1828,7 +1829,7 @@ TEST(Expr, TestFloatVectorNullExprConjunctSkipMovesCursor) {
     ASSERT_NE(growing_segment, nullptr);
 
     auto gate_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
-        expr::ColumnInfo(i64_fid, DataType::INT64, {}, false),
+        expr::ColumnInfo(gate_fid, DataType::INT64, {}, false),
         proto::plan::OpType::GreaterEqual,
         Int64Value(17));
     auto vector_not_null = MakeVectorNullExpr(

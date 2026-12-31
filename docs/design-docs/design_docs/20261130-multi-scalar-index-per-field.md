@@ -203,7 +203,28 @@ Expressions walk their ranked candidates once, pinning each and checking runtime
 
 ### Conjunction Reordering
 
-`AND`/`OR` child reordering shares the same expression-requirement check over zero-I/O static capabilities instead of the old coarse "field has any index" check. Predicates on a field carrying only an incompatible index (such as `==` on an `NGRAM`-only column) are no longer falsely promoted; single-phase exact pattern lookups (`PrefixMatch` on `TRIE`/`STL_SORT`, anchored `FMINDEX`) promote ahead of unindexed scans; two-phase `LIKE` predicates stay grouped for batch fusion; and cold lazy slots stay unpinned.
+`AND`/`OR` child reordering shares the same expression-requirement check over zero-I/O static capabilities instead of the old coarse "field has any index" check. Predicates on a field carrying only an incompatible index (such as `==` on an `NGRAM`-only column) are no longer falsely promoted; single-phase exact pattern lookups (`PrefixMatch` on `TRIE`/`STL_SORT`, anchored `FMINDEX`) promote ahead of unindexed `VARCHAR` scans; two-phase `LIKE` predicates stay grouped for batch fusion; and cold lazy slots stay unpinned.
+
+`GetEvalOrder` gives each predicate its place, roughly from fast to slow. Most of the slow ones read only the rows that are left, so they gain from running late. `NOT` and nested groups count as their slowest predicate and follow the others of its kind. Apart from that, predicates of the same kind keep the order they come in.
+
+| Order | Predicates | All rows | 0.1% left |
+| --- | --- | --- | --- |
+| 1 | `==`, `!=`, `IN`, contains, `exists` and `IS NULL` with an index or on the primary key; `MATCH_*` if its condition is one of these | 0 to 0.4 ms, `TRIE` 1.8 ms | same |
+| 2 | numbers, `BOOL`, `TIMESTAMPTZ`, `IS NULL` without an index | 0.2 to 0.7 ms | same |
+| 3 | ranges and prefix `LIKE` with an index, geometry with an `RTREE` index (its exact check runs last if an AND can split it) | 0 to 2.3 ms | same |
+| 3 | `IN` on numbers without an index | 0.4 to 3.3 ms | 0.1 to 1 ms |
+| 4 | `VARCHAR` | 1.5 to 7 ms | 1.7 ms |
+| 5 | JSON shredding, except `LIKE`, contains and arithmetic | 0.1 to 6 ms | same |
+| 6 | `text_match`, `phrase_match` | 0 to 11 ms | 0 to 0.3 ms |
+| 7 | arrays, `MATCH_*`, `bloom_match`, `roaring_match` | 7 to 23 ms, `array_length` 0.3 ms | 0.1 to 5 ms |
+| 7 | contains on shredded JSON | 36 to 100 ms | same |
+| 8 | JSON without index or shredding, arithmetic on JSON | 50 to 100 ms | 3 ms |
+| 9 | `LIKE` and regular expressions | 9 ms for 15 characters, 37 ms for 60, 650 ms for 1000 | 2 ms |
+| 9 | `LIKE` on shredded JSON | 10 ms for 14 characters | same |
+| 10 | `TIMESTAMPTZ` with an interval | 120 ms on Linux | same |
+| 10 | exact geometry checks | 110 to 1900 ms | not measured |
+
+The times are for one million rows in memory on an Apple M4 Pro. The last two rows count only the calendar calls and the geometry library, the calendar calls on x86-64. A comparison of two columns counts like one on a column of their type. Predicates of `element_filter` are placed by the type of the elements; those inside `MATCH_*` or `NOT` keep their order.
 
 ## Query-Time Index Hints
 
