@@ -221,7 +221,7 @@ func (h *writerViewControl) applyViewsLocked(batch []handler.ApplyView, seed boo
 		if retireUp {
 			signal = viewpb.QueryViewState_QueryViewStateDown
 		}
-		gate := signal == viewpb.QueryViewState_QueryViewStatePreparing && def.Meta.RequiredStreamingVersion > 0
+		gate := !retired && signal == viewpb.QueryViewState_QueryViewStatePreparing && def.Meta.RequiredStreamingVersion > 0
 		if !gate && !retired {
 			published := def
 			if retireUp {
@@ -248,7 +248,7 @@ func (h *writerViewControl) applyViewsLocked(batch []handler.ApplyView, seed boo
 				err := h.readSide.readQueries.WaitForAssignments(publicationCtx, def.Meta.Vchannel, def.Meta.RequiredStreamingVersion)
 				h.mu.Lock()
 				defer h.mu.Unlock()
-				if retired || publicationCtx.Err() != nil || errors.Is(err, context.Canceled) {
+				if publicationCtx.Err() != nil || errors.Is(err, context.Canceled) {
 					return
 				}
 				if err != nil {

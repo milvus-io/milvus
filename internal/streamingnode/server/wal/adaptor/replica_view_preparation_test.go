@@ -731,25 +731,21 @@ func TestRetiredViewCancelsStalePreparingBeforeReaderVotes(t *testing.T) {
 	sub, _, err := f.control.publisher.Subscribe(2)
 	require.NoError(t, err)
 	defer sub.Close()
-	stopped := make(chan struct{})
-	defer mockey.Mock((*vchannel.ReplicaQueries).WaitForAssignments).To(func(_ *vchannel.ReplicaQueries, ctx context.Context, _ string, _ int64) error {
-		<-ctx.Done()
-		close(stopped)
-		return nil // A concurrent catalog completion can also return success.
+	var waitCalls atomic.Int32
+	defer mockey.Mock((*vchannel.ReplicaQueries).WaitForAssignments).To(func(_ *vchannel.ReplicaQueries, _ context.Context, _ string, _ int64) error {
+		waitCalls.Add(1)
+		return nil
 	}).Build().UnPatch()
 	f.template.Meta.RequiredStreamingVersion = 10
 	f.reports = f.push(qviews.QueryViewStatePreparing)
-	select {
-	case <-stopped:
-	case <-f.ctx.Done():
-		t.Fatal("retired view waited for its reader vote before canceling Preparing")
-	}
+	f.expectPending()
 	sub.Report(&streamingpb.WALQueryViewReport{
 		View:       &viewpb.QueryViewKey{Shard: f.key.ShardID.IntoProto(), Version: f.key.QueryViewVersion.IntoProto()},
 		LocalState: viewpb.QueryViewState_QueryViewStateDown,
 	})
 	f.expectReport(qviews.QueryViewStateDown)
 	f.control.Stop()
+	require.Zero(t, waitCalls.Load(), "retired view must not spawn WaitForAssignments on stale Preparing")
 	latest, state, err := f.control.publisher.Subscribe(2)
 	require.NoError(t, err)
 	defer latest.Close()
