@@ -19,7 +19,6 @@ from common import common_type as ct
 from pymilvus import MilvusClient, MilvusException
 from pymilvus.exceptions import ErrorCode
 from pymilvus.grpc_gen import common_pb2
-from tenacity import Retrying, retry_if_result, stop_after_delay, wait_fixed
 
 
 def _mounted_secret(setting):
@@ -68,16 +67,31 @@ class _RedactedRpcError(grpc.RpcError):
 
 
 def _credential_call(fn, *args, **kwargs):
+    stage = getattr(fn, "__name__", "")
+    if stage not in {
+        "MilvusClient",
+        "AsyncMilvusClient",
+        "connect",
+        "get_server_version",
+        "_admit_external",
+        "create_reader",
+        "create_user",
+        "submit",
+    }:
+        stage = "SDK"
     # SDK frames may contain derived connection keys, gRPC metadata or encoded passwords.
     try:
         return fn(*args, **kwargs)
     except pytest.xfail.Exception:
         raise
-    except pytest.fail.Exception:
+    except pytest.fail.Exception as exc:
         # A retry guard can fail inside an SDK frame containing the external schema.
-        error = pytest.fail.Exception("Credentialed SDK check failed", pytrace=False)
+        message = f"Credentialed {stage} check failed"
+        if str(exc) == "Missing required evidence setting: VECTORLESS_EXTERNAL_CONTRACT":
+            message += " (missing VECTORLESS_EXTERNAL_CONTRACT)"
+        error = pytest.fail.Exception(message, pytrace=False)
     except Exception as exc:
-        message = f"Credentialed SDK call failed ({type(exc).__name__})"
+        message = f"Credentialed {stage} call failed ({type(exc).__name__})"
         if isinstance(exc, MilvusException):
             error = MilvusException(code=exc.code, message=message, compatible_code=exc.compatible_code)
         elif isinstance(exc, grpc.RpcError):
@@ -153,28 +167,38 @@ def _split_endpoint(url):
 
 
 class _ScopedClient:
+    _user_supplied = False
     _password_supplied = False
 
     @pytest.fixture(scope="class", autouse=True)
     def _track_password_option(self, request):
         # Only retain whether the option was supplied, never its value.
         config = request.config
-        supplied = any(
-            str(arg).partition("=")[0] == "--password"
+        supplied = {
+            str(arg).partition("=")[0]
             for args in (
                 config.getini("addopts"),
                 shlex.split(os.getenv("PYTEST_ADDOPTS", "")),
                 config.invocation_params.args,
             )
             for arg in args
-        )
-        with patch.object(request.cls, "_password_supplied", supplied):
+            if str(arg).partition("=")[0] in {"--user", "--password"}
+        }
+        with (
+            patch.object(request.cls, "_user_supplied", "--user" in supplied),
+            patch.object(request.cls, "_password_supplied", "--password" in supplied),
+        ):
             yield
 
     @classmethod
     def _connection_params(cls):
         uri, token = TestMilvusClientV2Base._connection_params()
         token = _Sensitive(token or "")
+        user = cf.param_info.param_user or ""
+        if ((cls._user_supplied or user != ct.default_user) and user.casefold() == "root") or (
+            cf.param_info.param_token and token.partition(":")[0].casefold() == "root"
+        ):
+            pytest.fail("A non-root Milvus identity is required", pytrace=False)
         if not cf.param_info.param_token:
             # An empty token must not opt an anonymous run into the framework's
             # default account or silently pair one override with a default.
@@ -182,13 +206,19 @@ class _ScopedClient:
             has_password = bool(cf.param_info.param_password) and (
                 cf.param_info.param_password != ct.default_password or cls._password_supplied
             )
-            if has_user != has_password:
+            explicit = cls._user_supplied or cls._password_supplied
+            if has_user != has_password or (explicit and not (has_user and has_password)):
                 pytest.fail("Provide a non-default --user with --password or an explicit token", pytrace=False)
             if not has_user:
                 token = _Sensitive("")
         endpoint = _split_endpoint(uri)
         if endpoint.username is not None or endpoint.query or endpoint.fragment or "\\" in uri:
             pytest.fail("Unexpected credentials or parameters in Milvus URI", pytrace=False)
+        # PyMilvus otherwise defaults to localhost or the scheme port and takes only the first path segment.
+        if endpoint.scheme in ("http", "https", "tcp") and (
+            not endpoint.hostname or endpoint.port == 0 or "/" in endpoint.path.strip("/") or ";" in endpoint.path
+        ):
+            pytest.fail("Expected a Milvus host, a valid port and at most one database name", pytrace=False)
         # The shared host/port resolver defaults to HTTP even with --secure.
         secure = str(cf.param_info.param_secure).strip().lower()
         if secure not in {"false", "0", "no", "off", "true", "1", "yes", "on"}:
@@ -205,6 +235,7 @@ class _ScopedClient:
         wrapper = self.connection_wrap
 
         def connect(**kwargs):
+            kwargs["db_name"] = _split_endpoint(kwargs["uri"]).path.strip("/") or "default"
             return _credential_call(wrapper.connection.connect, **kwargs)
 
         with patch.object(wrapper, "connect", connect):
@@ -217,7 +248,7 @@ class _ScopedClient:
         # api_request logs positional credentials, including during teardown.
         client = _credential_call(MilvusClient, uri=uri, token=token, **kwargs)
         try:
-            _credential_call(client.get_server_version, detail=True)
+            _bounded_server_version(client, detail=True)
         except BaseException:
             client.close()
             raise
@@ -252,12 +283,17 @@ def _create_collection_once(client, name, schema, **options):
     return single_send_client.create_collection(name, schema=schema, timeout=30, **options)
 
 
-def _bounded_handler(handler, name, deadline, *reads, before_attempt=None):
+def _bounded_handler(handler, name, deadline, *reads, before_attempt=None, retry_until_deadline=False):
     # Scope polling to one operation. The SDK otherwise retries with the full
     # timeout on every read and omits it altogether for AllocTimestamp.
+    original = handler
     handler = copy(handler)
 
     def bounded_read(method_name):
+        # The SDK caches Connect metadata on its handler. Keep that cache on the live connection.
+        version_probe = method_name == "get_server_version"
+        use_budget = version_probe or retry_until_deadline
+        receiver = original if version_probe else handler
         read = getattr(handler, method_name).__wrapped__
 
         def progress(*args, timeout=None, **kwargs):
@@ -272,7 +308,9 @@ def _bounded_handler(handler, name, deadline, *reads, before_attempt=None):
                 assert now < read_deadline, (name, message)
                 return read_deadline - now
 
-            for attempt in range(3):
+            attempt = 0
+            delay = 0.1
+            while True:
                 if before_attempt is not None:
                     remaining_budget()
                     before_attempt(read_deadline)
@@ -280,21 +318,31 @@ def _bounded_handler(handler, name, deadline, *reads, before_attempt=None):
                     read_deadline = min(deadline, time.monotonic() + timeout)
                 remaining = remaining_budget()
                 try:
-                    result = read(handler, *args, timeout=remaining, **kwargs)
+                    result = read(receiver, *args, timeout=remaining, **kwargs)
                 except (grpc.RpcError, MilvusException) as exc:
                     # Cleanup treats these errors as evidence of absence, subject to the same read deadline.
                     if isinstance(exc, MilvusException) and exc.code in (ErrorCode.COLLECTION_NOT_FOUND, 800, 2600):
                         remaining_budget("Absence check timed out")
                     if method_name == "search" and isinstance(exc, MilvusException) and exc.code == 2027:
                         assert time.monotonic() < read_deadline, (name, "Search rejection timed out")
-                    transient = (
-                        exc.code() == grpc.StatusCode.UNAVAILABLE
-                        if isinstance(exc, grpc.RpcError)
-                        else exc.code == ErrorCode.RATE_LIMIT or exc.compatible_code == common_pb2.RateLimit
-                    )
-                    if not transient or attempt == 2 or time.monotonic() >= read_deadline:
+                    if isinstance(exc, grpc.RpcError):
+                        code = exc.code()
+                        transient = code == grpc.StatusCode.UNAVAILABLE
+                        if use_budget and code in (
+                            grpc.StatusCode.UNKNOWN,
+                            grpc.StatusCode.INTERNAL,
+                            grpc.StatusCode.CANCELLED,
+                        ):
+                            transient = _lost_reply(exc)
+                    else:
+                        transient = exc.code == ErrorCode.RATE_LIMIT or exc.compatible_code == common_pb2.RateLimit
+                    # Polling and cleanup retain their three-attempt cap.
+                    if not transient or (not use_budget and attempt == 2) or time.monotonic() >= read_deadline:
                         raise
-                    time.sleep(min(0.1, max(0, read_deadline - time.monotonic())))
+                    time.sleep(min(delay, max(0, read_deadline - time.monotonic())))
+                    attempt += 1
+                    if use_budget:
+                        delay = min(2, delay * 2)
                 else:
                     remaining_budget()
                     return result
@@ -354,10 +402,22 @@ class _CleanupPoll:
         time.sleep(max(0, wake - now))
 
 
-def _bounded_reader(client, name, deadline, *reads, before_attempt=None):
+def _bounded_reader(client, name, deadline, *reads, before_attempt=None, retry_until_deadline=False):
     reader = copy(client)
-    reader._handler = _bounded_handler(client._get_connection(), name, deadline, *reads, before_attempt=before_attempt)
+    reader._handler = _bounded_handler(
+        client._get_connection(),
+        name,
+        deadline,
+        *reads,
+        before_attempt=before_attempt,
+        retry_until_deadline=retry_until_deadline,
+    )
     return reader
+
+
+def _bounded_server_version(client, *, detail=False):
+    reader = _bounded_reader(client, "server version", time.monotonic() + 30, "get_server_version")
+    return _credential_call(reader.get_server_version, detail=detail, timeout=30)
 
 
 def _flush_delay(client, name, deadline):
@@ -399,7 +459,14 @@ def _wait_for_ready(operation, name, *args, timeout, **kwargs):
     handler = _bounded_handler(client._get_connection(), name, deadline)
     # Only progress queries may retry. A lost submission reply leaves the outcome unknown.
     method = getattr(handler, operation.__name__)
-    setattr(handler, operation.__name__, method.__wrapped__.__get__(handler))
+    once = method.__wrapped__.__get__(handler)
+
+    def submit_index(*args, timeout, **kwargs):
+        # MilvusClient reuses the batch timeout for each index, including after polling.
+        with _operation_budget(name, "create_index", deadline) as left:
+            return once(*args, timeout=min(timeout, left), **kwargs)
+
+    setattr(handler, operation.__name__, submit_index if operation.__name__ == "create_index" else once)
     client._handler = handler
     with _operation_budget(name, operation.__name__, deadline) as remaining:
         getattr(client, operation.__name__)(name, *args, timeout=remaining, **kwargs)
@@ -416,6 +483,12 @@ def _lost_reply(exc):
             code = current.code()
             if code in (grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE):
                 return True
+            # A response without grpc-status leaves the outcome unknown even after a DATA frame.
+            if code == grpc.StatusCode.UNKNOWN:
+                return current.details() in (
+                    "Stream removed (Data frame with END_STREAM flag received)",
+                    "No status received",
+                )
             # Match the peer reset and its C-core status together. Ordinary
             # cancellations, quota errors and INADEQUATE_SECURITY stay terminal.
             reasons = {
@@ -449,14 +522,13 @@ def _service_busy(exc):
 
 def wait_refresh_progress(get_progress, reader, job_id, *, timeout):
     """Poll only the bounded reader and return the terminal response for the caller to validate."""
-    poll = Retrying(
-        stop=stop_after_delay(timeout),
-        wait=wait_fixed(2),
-        retry=retry_if_result(lambda result: result.state not in ("RefreshCompleted", "RefreshFailed")),
-        retry_error_callback=lambda state: state.outcome.result(),
-    )
-    progress = poll(lambda: get_progress(reader, job_id=job_id)[0])
-    assert progress.state in ("RefreshCompleted", "RefreshFailed"), (
-        f"Timed out waiting for refresh job {job_id}, last={progress}"
-    )
-    return progress
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        progress = get_progress(reader, job_id=job_id)[0]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if progress.state in ("RefreshCompleted", "RefreshFailed"):
+            return progress
+        time.sleep(min(2, remaining))
+    raise AssertionError(f"Refresh polling deadline exceeded for job {job_id}")
