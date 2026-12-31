@@ -14,6 +14,7 @@
 //
 
 #include "ThreadPools.h"
+#include "StorageThreadFactory.h"
 
 #include <math.h>
 #include <atomic>
@@ -92,7 +93,10 @@ ThreadPools::GetThreadPool(milvus::ThreadPoolPriority priority) {
         auto result = thread_pool_map.emplace(
             priority,
             std::make_unique<ThreadPool>(
-                coefficient, name, /*order_loads_by_sequence=*/true));
+                coefficient,
+                name,
+                /*order_loads_by_sequence=*/true,
+                storage::MakeStorageThreadFactory(name)));
         auto& pool = *(result.first->second);
         switch (priority) {
             case HIGH:

@@ -80,7 +80,8 @@ constexpr std::chrono::milliseconds kIdleThreadTimeout{2000};
 
 ThreadPool::ThreadPool(float thread_core_coefficient,
                        std::string name,
-                       bool order_loads_by_sequence)
+                       bool order_loads_by_sequence,
+                       std::shared_ptr<folly::ThreadFactory> factory)
     : name_(std::move(name)) {
     int max_threads = ComputeThreadPoolMaxThreads(thread_core_coefficient);
     max_threads_size_.store(max_threads);
@@ -95,7 +96,9 @@ ThreadPool::ThreadPool(float thread_core_coefficient,
     // {1, max_threads} which would pin the pool to a single worker.
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
-    auto factory = std::make_shared<folly::NamedThreadFactory>(name_);
+    if (!factory) {
+        factory = std::make_shared<folly::NamedThreadFactory>(name_);
+    }
     executor_ =
         order_loads_by_sequence
             ? storage::MakeLoadPriorityExecutor(threads, std::move(factory))
