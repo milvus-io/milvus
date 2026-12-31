@@ -117,3 +117,25 @@ func (m *CompactionTaskMeta) HasLegacyWriter(channel string) bool {
 	}
 	return false
 }
+
+// OverlapPlans returns a snapshot so the scheduler never holds a task lock
+// while consulting group state. A missed reservation only delays admission.
+func (m *CompactionTaskMeta) OverlapPlans() map[int64]*datapb.CompactionTask {
+	if m == nil {
+		return nil
+	}
+	m.RLock()
+	defer m.RUnlock()
+	plans := make(map[int64]*datapb.CompactionTask)
+	for id, t := range m.reservations {
+		c := t.GetCoverage()
+		if !c.GetAllowOverlap() || c.GetThrough() == 0 || len(c.GetToken()) == 0 || len(c.GetStarts()) == 0 {
+			continue
+		}
+		switch t.GetType() {
+		case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction:
+			plans[id] = t
+		}
+	}
+	return plans
+}
