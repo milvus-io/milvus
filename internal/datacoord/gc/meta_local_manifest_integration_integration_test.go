@@ -26,18 +26,14 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/storage/localmigrate"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
@@ -79,13 +75,17 @@ func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
 	}
 
 	// Segment GC and partition-level LOB GC may reclaim the canonical files.
-	removePool := conc.NewPool[struct{}](1)
-	t.Cleanup(removePool.Release)
-	gc := &GarbageCollector{Option: GcOption{Cli: f.Cm, RemoveObjectPool: removePool}}
-	dropped := proto.Clone(f.Segment).(*datapb.SegmentInfo)
-	dropped.State = commonpb.SegmentState_Dropped
-	for range 2 {
-		require.NoError(t, gc.RemoveDroppedSegmentFiles(context.Background(), &meta.SegmentInfo{SegmentInfo: dropped}, nil, nil))
+	gc := newDroppedV3GC(t, f.Cm, mt.Segments.GetSegment(3))
+	dropped := gc.Meta.GetSegment(t.Context(), f.Segment.GetID())
+	require.NotNil(t, dropped)
+	io := NewGCManifestReadIO(t)
+	for attempt := range 2 {
+		if attempt > 0 {
+			// Replay the durable marker after the first pass removed the files.
+			require.NoError(t, gc.Meta.AddSegment(t.Context(), dropped))
+		}
+		gc.RecycleDroppedSegment(t.Context(), io, dropped.ID)
+		require.Nil(t, gc.Meta.GetSegment(t.Context(), dropped.ID))
 	}
 	canonicalBase, _, err := packed.UnmarshalManifestPath(f.Segment.GetManifestPath())
 	require.NoError(t, err)
@@ -95,11 +95,13 @@ func TestMigrateDoubleRootPackedReferencesAndGCRetry(t *testing.T) {
 	require.NoError(t, params.Save(params.DataCoordCfg.GCLOBSafetyWindow.Key, "0"))
 	t.Cleanup(func() { require.NoError(t, params.Save(params.DataCoordCfg.GCLOBSafetyWindow.Key, safetyWindow)) })
 	lobGC := newLOBGCContext(gc)
-	orphans := lobGC.scanOrphanLOBFiles(t.Context(), typeutil.NewSet[string]())
+	usedFiles, err := lobGC.collectUsedLOBFiles(t.Context())
+	require.NoError(t, err)
+	orphans := lobGC.scanOrphanLOBFiles(t.Context(), usedFiles)
 	require.Len(t, orphans, 1, "the canonical orphan LOB is offered to the deletion callback")
 	require.True(t, strings.HasPrefix(orphans[0].FilePath, filepath.Join(f.Root, "insert_log/1/2/lobs")+"/"))
 	lobGC.removeOrphanLOBFiles(t.Context(), orphans)
-	require.Empty(t, lobGC.scanOrphanLOBFiles(t.Context(), typeutil.NewSet[string]()))
+	require.Empty(t, lobGC.scanOrphanLOBFiles(t.Context(), usedFiles))
 	// A fresh startup never treats completed renames as sources. GC must not be
 	// undone by restoring old immutable manifests, stats, data or LOB files.
 	for range 2 {

@@ -270,7 +270,7 @@ func buildMinioClient(c *Config, provider string, minVer uint16) (*minio.Client,
 		Creds:        creds,
 		Secure:       secure,
 		Region:       c.Region,
-		Transport:    tr,
+		Transport:    WrapBulkDeleteObserverTransport(tr),
 	})
 	if err != nil {
 		tr.CloseIdleConnections()
