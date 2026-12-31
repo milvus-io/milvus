@@ -1103,8 +1103,10 @@ class SegmentGrowingImpl : public SegmentGrowing {
 // expanded window (> min_batch_rows) down to a multiple of min_batch_rows so
 // inner non-vector feeds do not emit short remainder appends. The byte target
 // is not a total memory bound. If an included field is sparse, keep
-// min_batch_rows because NNZ varies per row. When include_field is empty, all
-// schema fields are considered.
+// min_batch_rows because NNZ varies per row. When include_field is provided, it
+// is invoked only for supported growing vector field types (VECTOR_FLOAT,
+// VECTOR_FLOAT16, VECTOR_BFLOAT16, VECTOR_SPARSE_U32_F32); when empty, all
+// supported vector fields in schema are considered.
 int64_t
 ResolveStagedVectorFeedBatchRows(
     const Schema& schema,

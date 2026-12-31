@@ -1136,10 +1136,8 @@ ResolveStagedVectorFeedBatchRows(
     bool has_vector = false;
     int64_t staged_rows = kStagedVectorFeedMaxRows;
     for (const auto& [field_id, field_meta] : schema.get_fields()) {
-        if (include_field && !include_field(field_id)) {
-            continue;
-        }
         int64_t element_bytes = 0;
+        bool is_sparse = false;
         switch (field_meta.get_data_type()) {
             case DataType::VECTOR_FLOAT:
                 element_bytes = sizeof(float);
@@ -1151,12 +1149,19 @@ ResolveStagedVectorFeedBatchRows(
                 element_bytes = sizeof(bfloat16);
                 break;
             case DataType::VECTOR_SPARSE_U32_F32:
-                // Sparse payload bytes depend on NNZ, not dimension. Keep
-                // the existing feed size when an active sparse growing vector
-                // owner is present until a payload-aware byte budget exists.
-                return min_batch_rows;
+                is_sparse = true;
+                break;
             default:
                 continue;
+        }
+        if (include_field && !include_field(field_id)) {
+            continue;
+        }
+        if (is_sparse) {
+            // Sparse payload bytes depend on NNZ, not dimension. Keep the
+            // existing feed size when an active sparse growing vector owner is
+            // present until a payload-aware byte budget exists.
+            return min_batch_rows;
         }
         has_vector = true;
         const auto dim = std::max<int64_t>(field_meta.get_dim(), 1);
@@ -1188,7 +1193,8 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
     const auto batch_rows =
         std::min<int64_t>(configured_batch_rows, kTextLobIndexBuildBatchSize);
     const auto staged_vector_batch_rows =
-        pending_vector_inputs_.empty()
+        (pending_vector_inputs_.empty() ||
+         raw_ready_end - growing_index_feed_cursor_ <= batch_rows)
             ? batch_rows
             : ResolveStagedVectorFeedBatchRows(
                   *schema, batch_rows, [this](FieldId field_id) {
@@ -1237,8 +1243,10 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
             } else {
                 next_end = std::min<int64_t>(
                     next_end, growing_index_feed_cursor_ + batch_rows);
-                if (pending_it != pending_vector_inputs_.end()) {
-                    next_end = std::min(next_end, pending_it->first);
+                auto next_pending = pending_vector_inputs_.upper_bound(
+                    growing_index_feed_cursor_);
+                if (next_pending != pending_vector_inputs_.end()) {
+                    next_end = std::min(next_end, next_pending->first);
                 }
             }
             if (growing_index_required_flush_end_.has_value() &&
