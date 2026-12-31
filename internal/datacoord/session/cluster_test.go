@@ -2062,3 +2062,169 @@ func TestCopyAttemptQueryPayload(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrNodeNotFound)
 	})
 }
+
+func TestCluster_PKUniqueTasks(t *testing.T) {
+	t.Run("Create sets Hummer properties and rejects non-positive slot", func(t *testing.T) {
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager := NewMockNodeManager(t)
+		mockNodeManager.EXPECT().GetClient(int64(7)).Return(mockClient, nil).Maybe()
+
+		c := NewCluster(mockNodeManager, WithCollectionLabels(func(collectionID int64) (CollectionLabels, bool) {
+			if collectionID == 42 {
+				return CollectionLabels{CollectionName: "coll_pk", DatabaseID: 9, DatabaseName: "db_pk"}, true
+			}
+			return CollectionLabels{}, false
+		}))
+
+		// Non-positive slot must be rejected before RPC.
+		err := c.CreatePKScanSort(7, &pkindexpb.PKScanSortRequest{TaskId: 10, CollectionId: 42, RunId: 1}, 0, taskcommon.Resource{CPU: 2, Memory: 1 << 30})
+		assert.ErrorIs(t, err, merr.ErrServiceInternal)
+
+		var gotProps []taskcommon.Properties
+		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, req *workerpb.CreateTaskRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+				require.NotEmpty(t, req.GetPayload())
+				gotProps = append(gotProps, taskcommon.NewProperties(req.GetProperties()))
+				return merr.Success(), nil
+			}).Times(3)
+
+		res := taskcommon.Resource{CPU: 2, Memory: 256 << 20}
+		require.NoError(t, c.CreatePKScanSort(7, &pkindexpb.PKScanSortRequest{TaskId: 101, CollectionId: 42, RunId: 2}, 8, res))
+		require.NoError(t, c.CreatePKPlanSplit(7, &pkindexpb.PKPlanSplitRequest{TaskId: 102, CollectionId: 42}, 3, 1, res))
+		require.NoError(t, c.CreatePKRangeMerge(7, &pkindexpb.PKRangeMergeRequest{TaskId: 103, CollectionId: 42, RunId: 4}, 8, res))
+
+		require.Len(t, gotProps, 3)
+		wantTypes := []taskcommon.Type{taskcommon.PKScanSort, taskcommon.PKPlanSplit, taskcommon.PKRangeMerge}
+		wantIDs := []int64{101, 102, 103}
+		wantRuns := []int64{2, 3, 4}
+		wantSlots := []int64{8, 1, 8}
+		for i, p := range gotProps {
+			tt, err := p.GetTaskType()
+			require.NoError(t, err)
+			assert.Equal(t, wantTypes[i], tt)
+			id, err := p.GetTaskID()
+			require.NoError(t, err)
+			assert.Equal(t, wantIDs[i], id)
+			assert.Equal(t, wantRuns[i], p.GetTaskVersion())
+			slot, err := p.GetTaskSlot()
+			require.NoError(t, err)
+			assert.Equal(t, wantSlots[i], slot)
+			assert.Equal(t, "42", p[taskcommon.CollectionIDKey])
+			assert.Equal(t, "coll_pk", p[taskcommon.CollectionNameKey])
+			assert.Equal(t, "9", p[taskcommon.DatabaseIDKey])
+			assert.Equal(t, "db_pk", p[taskcommon.DatabaseNameKey])
+			gotRes, err := p.GetTaskResource()
+			require.NoError(t, err)
+			assert.Equal(t, res, gotRes)
+		}
+	})
+
+	t.Run("Query normalizes Hummer missing task, empty Failed payload, Retry, and Finished", func(t *testing.T) {
+		mockey.PatchConvey("QueryPKUniqueTask states", t, func() {
+			cli := &cluster{}
+			var nextResp *workerpb.QueryTaskResponse
+			var nextErr error
+			mockey.Mock((*cluster).queryTask).To(func(_ *cluster, _ int64, _ taskcommon.Properties) (*workerpb.QueryTaskResponse, error) {
+				return nextResp, nextErr
+			}).Build()
+
+			// Hummer unknown task error -> taskcommon.None, nil error.
+			nextResp = nil
+			nextErr = merr.WrapErrServiceInternalMsg("task '501' not found, cluster=by-dev")
+			res, state, reason, err := cli.QueryPKScanSort(7, 501)
+			require.NoError(t, err)
+			assert.Nil(t, res)
+			assert.Equal(t, taskcommon.None, state)
+			assert.Contains(t, reason, "not found")
+
+			// Hummer deleted task error -> taskcommon.None, nil error.
+			nextErr = merr.WrapErrServiceInternalMsg("task '502' deleted, cluster=by-dev")
+			splitRes, state, reason, err := cli.QueryPKPlanSplit(7, 502)
+			require.NoError(t, err)
+			assert.Nil(t, splitRes)
+			assert.Equal(t, taskcommon.None, state)
+			assert.Contains(t, reason, "deleted")
+
+			// Unrelated RPC error stays an error.
+			nextErr = merr.ErrNodeNotFound
+			_, _, _, err = cli.QueryPKRangeMerge(7, 503)
+			assert.ErrorIs(t, err, merr.ErrNodeNotFound)
+
+			// Retry state returns nil payload cleanly.
+			nextErr = nil
+			props := taskcommon.NewProperties(nil)
+			props.AppendTaskState(taskcommon.Retry)
+			props.AppendReason("worker restarted")
+			nextResp = &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props}
+			res, state, reason, err = cli.QueryPKScanSort(7, 501)
+			require.NoError(t, err)
+			assert.Nil(t, res)
+			assert.Equal(t, taskcommon.Retry, state)
+			assert.Equal(t, "worker restarted", reason)
+
+			// Failed with empty payload (Hummer restart after TaskStateFailed) -> (nil, Failed, reason, nil).
+			props = taskcommon.NewProperties(nil)
+			props.AppendTaskState(taskcommon.Failed)
+			props.AppendReason("payload stripped by hummer")
+			nextResp = &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props}
+			mergeRes, state, reason, err := cli.QueryPKRangeMerge(7, 503)
+			require.NoError(t, err)
+			assert.Nil(t, mergeRes)
+			assert.Equal(t, taskcommon.Failed, state)
+			assert.Equal(t, "payload stripped by hummer", reason)
+
+			// Failed with typed payload (code 704, non-retriable).
+			dupPayload, marshalErr := proto.Marshal(&pkindexpb.PKRangeMergeResult{
+				Status:    merr.Status(merr.WrapErrDuplicatePrimaryKeyMsg("dup key 7")),
+				Retriable: false,
+			})
+			require.NoError(t, marshalErr)
+			nextResp = &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props, Payload: dupPayload}
+			mergeRes, state, _, err = cli.QueryPKRangeMerge(7, 503)
+			require.NoError(t, err)
+			require.NotNil(t, mergeRes)
+			assert.Equal(t, taskcommon.Failed, state)
+			assert.Equal(t, merr.Code(merr.ErrDuplicatePrimaryKey), mergeRes.GetStatus().GetCode())
+			assert.False(t, mergeRes.GetRetriable())
+
+			// Finished without payload must error.
+			props = taskcommon.NewProperties(nil)
+			props.AppendTaskState(taskcommon.Finished)
+			nextResp = &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props}
+			_, _, _, err = cli.QueryPKPlanSplit(7, 502)
+			assert.ErrorIs(t, err, merr.ErrServiceInternal)
+
+			// Finished with valid payload.
+			splitPayload, marshalErr := proto.Marshal(&pkindexpb.PKPlanSplitResult{
+				Status:            merr.Success(),
+				SplitKeys:         [][]byte{[]byte("m")},
+				EffectiveReducers: 2,
+			})
+			require.NoError(t, marshalErr)
+			nextResp = &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props, Payload: splitPayload}
+			splitRes, state, _, err = cli.QueryPKPlanSplit(7, 502)
+			require.NoError(t, err)
+			assert.Equal(t, taskcommon.Finished, state)
+			assert.Equal(t, int32(2), splitRes.GetEffectiveReducers())
+			assert.Equal(t, [][]byte{[]byte("m")}, splitRes.GetSplitKeys())
+		})
+	})
+
+	t.Run("Drop dispatches correct task types", func(t *testing.T) {
+		mockey.PatchConvey("DropPKUniqueTask", t, func() {
+			cli := &cluster{}
+			var dropped []taskcommon.Type
+			mockey.Mock((*cluster).dropTask).To(func(_ *cluster, node int64, p taskcommon.Properties) error {
+				assert.Equal(t, int64(7), node)
+				tt, err := p.GetTaskType()
+				require.NoError(t, err)
+				dropped = append(dropped, tt)
+				return nil
+			}).Build()
+			require.NoError(t, cli.DropPKScanSort(7, 1))
+			require.NoError(t, cli.DropPKPlanSplit(7, 2))
+			require.NoError(t, cli.DropPKRangeMerge(7, 3))
+			assert.Equal(t, []taskcommon.Type{taskcommon.PKScanSort, taskcommon.PKPlanSplit, taskcommon.PKRangeMerge}, dropped)
+		})
+	})
+}

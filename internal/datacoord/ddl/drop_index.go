@@ -34,6 +34,9 @@ func (c *Callbacks) dropIndexV2Callback(ctx context.Context, result message.Broa
 	if err := c.IndexMeta.MarkIndexAsDeleted(ctx, header.GetCollectionId(), header.GetIndexIds()); err != nil {
 		return err
 	}
+	if c.OnPKIndexDropped != nil {
+		c.OnPKIndexDropped(header.GetCollectionId(), header.GetIndexIds())
+	}
 	c.Meta.RecomputeDataView(ctx, header.GetCollectionId())
 	return qvresource.PublishIndexes(ctx, header.GetCollectionId())
 }

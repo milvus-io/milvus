@@ -350,8 +350,14 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 	idx.IndexID = indexID
+	if isPKIndexType {
+		// Async PKIndex Backfill starts in InProgress on the control channel;
+		// both Primary and Secondary create the Backfill PKUniqueJob with
+		// deterministic jobID = indexID in createIndexV2AckCallback.
+		idx.State = commonpb.IndexState_InProgress
+	}
 
-	builder := message.NewCreateIndexMessageBuilderV2().
+	msg := message.NewCreateIndexMessageBuilderV2().
 		WithHeader(&message.CreateIndexMessageHeader{
 			DbId:         coll.DatabaseID,
 			CollectionId: req.GetCollectionID(),
@@ -362,31 +368,13 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}).
 		WithBody(&message.CreateIndexMessageBody{
 			FieldIndex: model.MarshalIndexModel(idx),
-		})
-	var msg message.BroadcastMutableMessage
-	if isPKIndexType {
-		// Each streaming node decides at the position of the CreateIndex on
-		// its vchannel whether the vchannel is empty, and acks the decision
-		// after its observe applied the message.
-		msg = builder.WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
-	} else {
-		msg = builder.WithControlChannelBroadcast().MustBuildBroadcast()
-	}
-	broadcastRes, err := broadcaster.Broadcast(ctx, msg)
-	if err != nil {
+		}).
+		WithControlChannelBroadcast().
+		MustBuildBroadcast()
+	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		mlog.Error(ctx, "CreateIndex fail", mlog.Err(err))
 		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 		return merr.Status(err), nil
-	}
-	if isPKIndexType {
-		// Derive the RPC result directly from the broadcast acks (same rule as
-		// the callback) so fast compensating DropIndex + physical GC cannot hide
-		// a Failed state.
-		if err := s.pkIndexCreateResult(req.GetCollectionID(), indexID, broadcastRes); err != nil {
-			mlog.Warn(ctx, "primary key index creation failed", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
-			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
-			return merr.Status(err), nil
-		}
 	}
 	mlog.Info(ctx, "CreateIndex successfully",
 		mlog.String("IndexName", idx.IndexName), mlog.Int64("fieldID", idx.FieldID),
@@ -944,8 +932,8 @@ func newIndexCoverageChecker(indexID int64, segments map[int64]*indexStats) func
 // Row counts retain their current collection-wide perspective.
 func (s *Server) completeIndexInfo(indexInfo *indexpb.IndexInfo, idx *model.Index, segments map[int64]*indexStats, realTime bool, ts Timestamp) {
 	if !index.IsSegmentLevelIndex(idx) {
-		// No segment builds the index. Its state is persisted with the index,
-		// and it covers every row.
+		// No segment builds the index. Its state is persisted with the index;
+		// only report 100% indexed once it has reached Finished.
 		var totalRows int64
 		for _, segment := range segments {
 			if segment.state == commonpb.SegmentState_Flushed || segment.state == commonpb.SegmentState_Flushing {
@@ -953,8 +941,13 @@ func (s *Server) completeIndexInfo(indexInfo *indexpb.IndexInfo, idx *model.Inde
 			}
 		}
 		indexInfo.TotalRows = totalRows
-		indexInfo.IndexedRows = totalRows
-		indexInfo.PendingIndexRows = 0
+		if idx.State == commonpb.IndexState_Finished {
+			indexInfo.IndexedRows = totalRows
+			indexInfo.PendingIndexRows = 0
+		} else {
+			indexInfo.IndexedRows = 0
+			indexInfo.PendingIndexRows = totalRows
+		}
 		indexInfo.State = idx.State
 		indexInfo.IndexStateFailReason = idx.FailReason
 		return
@@ -1157,6 +1150,26 @@ func (s *Server) DescribeIndex(ctx context.Context, req *indexpb.DescribeIndexRe
 
 	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
 	if len(indexes) == 0 {
+		if req.GetIndexName() != "" && s.pkUniqueJobController != nil &&
+			(s.meta == nil || s.meta.GetCollection(req.GetCollectionID()).IsCreated()) {
+			if failed := s.pkUniqueJobController.Meta().LatestFailedBackfill(req.GetCollectionID(), req.GetIndexName()); failed != nil {
+				return &indexpb.DescribeIndexResponse{
+					Status: merr.Success(),
+					IndexInfos: []*indexpb.IndexInfo{{
+						CollectionID: failed.GetCollectionId(),
+						FieldID:      failed.GetFieldId(),
+						IndexName:    failed.GetIndexName(),
+						IndexID:      failed.GetIndexId(),
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: common.KVIndexType},
+							{Key: common.IndexUniqueKey, Value: "true"},
+						},
+						State:                commonpb.IndexState_Failed,
+						IndexStateFailReason: failed.GetFailReason(),
+					}},
+				}, nil
+			}
+		}
 		err := merr.WrapErrIndexNotFound(req.GetIndexName())
 		mlog.RatedWarn(context.TODO(), rate.Limit(60), "DescribeIndex fail", mlog.Err(err))
 		return &indexpb.DescribeIndexResponse{

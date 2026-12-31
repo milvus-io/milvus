@@ -1858,6 +1858,11 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 		mlog.Any("files", in.GetFiles()),
 		mlog.Any("options", importutilv2.RedactOptions(in.GetOptions())))
 
+	if jobID, active := s.HasActivePKUniqueJob(in.GetCollectionID()); active {
+		resp.Status = merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d has an active primary key unique job %d", in.GetCollectionID(), jobID))
+		return resp, nil
+	}
+
 	// Validate timeout before allocating resources
 	// Full validation will happen during broadcast
 	_, err := importutilv2.GetTimeoutTs(in.GetOptions())
@@ -2404,6 +2409,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		recordDuration = false
 		return merr.Status(index.ErrPKIndexRejects("snapshot", req.GetCollectionId())), nil
 	}
+	if jobID, active := s.HasActivePKUniqueJob(req.GetCollectionId()); active {
+		recordDuration = false
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d has an active primary key unique job %d", req.GetCollectionId(), jobID)), nil
+	}
 
 	if current.DatabaseName != dbName || current.Schema.GetName() != collectionName {
 		recordDuration = false
@@ -2723,6 +2732,13 @@ func (s *Server) RestoreSnapshot(ctx context.Context, req *datapb.RestoreSnapsho
 		return &datapb.RestoreSnapshotResponse{
 			Status: merr.Status(err),
 		}, nil
+	}
+	if req.GetSourceCollectionId() > 0 {
+		if jobID, active := s.HasActivePKUniqueJob(req.GetSourceCollectionId()); active {
+			return &datapb.RestoreSnapshotResponse{
+				Status: merr.Status(merr.WrapErrServiceNotReadyMsg("source collection %d has an active primary key unique job %d", req.GetSourceCollectionId(), jobID)),
+			}, nil
+		}
 	}
 
 	if req.GetExternal() {
@@ -3254,6 +3270,9 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 	// broadcast may already be durable.
 	if index.HasLivePKIndex(s.indexMeta, job.GetCollectionID()) && !mayBeDurable() {
 		return index.ErrPKIndexRejects("import commit", job.GetCollectionID())
+	}
+	if activeJobID, active := s.HasActivePKUniqueJob(job.GetCollectionID()); active && !mayBeDurable() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d has an active primary key unique job %d", job.GetCollectionID(), activeJobID)
 	}
 	if err := s.prepareImportPublication(ctx, job); err != nil {
 		return err

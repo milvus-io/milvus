@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message.BroadcastResultCreateIndexMessageV2) error {
@@ -32,23 +33,62 @@ func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message
 	}
 	fieldIndex := result.Message.MustBody().FieldIndex
 	idx := model.UnmarshalIndexModel(fieldIndex)
+	collID := idx.CollectionID
+	fieldID := idx.FieldID
+	indexID := idx.IndexID
+	indexName := idx.IndexName
+
 	if index.IsPKIndex(idx) {
-		// The state of a primary key index is the decision of every data
-		// vchannel at the CreateIndex. The callback reads only the broadcast
-		// result, so a retry writes the same state, on a secondary too.
-		idx.State, idx.FailReason = index.PKIndexStateOf(result.Results)
+		hasDataVChannel := false
+		for vc := range result.Results {
+			if !funcutil.IsControlChannel(vc) {
+				hasDataVChannel = true
+				break
+			}
+		}
+		if hasDataVChannel {
+			// Legacy rolling-upgrade replay of an empty-collection CreateIndex
+			// broadcast on data vchannels: derive state directly from the acks.
+			idx.State, idx.FailReason = index.PKIndexStateOf(result.Results)
+			if err := c.IndexMeta.CreateIndex(ctx, idx); err != nil {
+				return err
+			}
+			if idx.State == commonpb.IndexState_Failed && c.NotifyPKIndexFailed != nil {
+				c.NotifyPKIndexFailed(ctx, collID, indexID)
+			}
+		} else {
+			// Async PKIndex Backfill path (control-channel broadcast):
+			// persist State=InProgress idempotently (never clobbering a Finished
+			// or Deleted state on callback retry) and trigger the Backfill job
+			// with deterministic jobID = indexID on both Primary and Secondary.
+			existing := c.IndexMeta.GetIndexesByID(collID, []int64{indexID})
+			shouldTriggerBackfill := false
+			if len(existing) == 0 {
+				idx.State = commonpb.IndexState_InProgress
+				idx.FailReason = ""
+				if err := c.IndexMeta.CreateIndex(ctx, idx); err != nil {
+					return err
+				}
+				shouldTriggerBackfill = true
+			} else if !existing[0].IsDeleted && existing[0].State == commonpb.IndexState_InProgress {
+				shouldTriggerBackfill = true
+			}
+			if shouldTriggerBackfill && c.OnPKIndexBackfillCreated != nil {
+				if err := c.OnPKIndexBackfillCreated(ctx, collID, fieldID, indexID, indexName); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		if err := c.IndexMeta.CreateIndex(ctx, idx); err != nil {
+			return err
+		}
 	}
-	if err := c.IndexMeta.CreateIndex(ctx, idx); err != nil {
-		return err
-	}
-	if index.IsPKIndex(idx) && idx.State == commonpb.IndexState_Failed && c.NotifyPKIndexFailed != nil {
-		c.NotifyPKIndexFailed(ctx, idx.CollectionID, idx.IndexID)
-	}
-	if err := qvresource.PublishIndexes(ctx, fieldIndex.IndexInfo.CollectionID); err != nil {
+	if err := qvresource.PublishIndexes(ctx, collID); err != nil {
 		return err
 	}
 	select {
-	case c.NotifyIndexChan <- fieldIndex.IndexInfo.CollectionID:
+	case c.NotifyIndexChan <- collID:
 	default:
 	}
 	return nil

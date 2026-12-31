@@ -295,6 +295,15 @@ func (s *mixCoordImpl) WaitForRecovery(ctx context.Context) error {
 	return s.recoveryBarrier.Wait(ctx)
 }
 
+// HasActivePKUniqueJob reports whether collectionID has an active PKUniqueJob
+// (Backfill or Dedup) in DataCoord, consulted by RootCoord DDL guards.
+func (s *mixCoordImpl) HasActivePKUniqueJob(collectionID int64) (int64, bool) {
+	if s.datacoordServer == nil {
+		return 0, false
+	}
+	return s.datacoordServer.HasActivePKUniqueJob(collectionID)
+}
+
 func (s *mixCoordImpl) initKVCreator() {
 	if s.metaKVCreator == nil {
 		if Params.MetaStoreCfg.MetaStoreType.GetValue() == util.MetaStoreTypeTiKV {

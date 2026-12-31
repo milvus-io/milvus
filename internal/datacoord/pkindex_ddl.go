@@ -23,20 +23,25 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/uniquejob"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -45,16 +50,11 @@ import (
 )
 
 // pkIndexStreamingNodeVersions is the session version range of the streaming
-// nodes that handle a primary key index CreateIndex on a data vchannel. It is
+// nodes that support primary key index backfill and activation messages. It is
 // a variable so that tests can change it.
 //
-// The range rejects 2.x streaming nodes only. When the first release that
-// includes the primary key index gets a version, the lower bound must go up to
-// that version. Until then, a 3.0 streaming node without the feature is in the
-// range: if it holds one of the collection's vchannels at CreateIndex time, it
-// acks without a result, index.PKIndexStateOf marks the index Failed, and the
-// index inspector drops it; it does not prevent a Finished index from later
-// migrating onto such an older 3.0 node.
+// The range rejects 2.x streaming nodes. When a release version boundary is
+// finalized for backfill-capable streaming nodes, raise this lower bound.
 var pkIndexStreamingNodeVersions = semver.MustParseRange(">=3.0.0-beta")
 
 // checkPKIndexCreateRequest validates the static schema and param properties of a
@@ -83,12 +83,11 @@ func (s *Server) checkPKIndexCreateRequest(coll *meta.CollectionInfo, req *index
 }
 
 // checkPKIndexCreatePreconditions checks the dynamic preconditions for creating
-// a new KV index: the switch, TTL mutual exclusion, the streaming node versions,
-// and the precheck that the collection is empty. It runs AFTER PlanCreateIndex
-// under the collection lock of the broadcast, so an idempotent retry for an
-// already existing KV index succeeds even on a populated collection. Writes
-// still can race: each streaming node decides again at the position of the
-// CreateIndex.
+// a new KV index via online backfill: feature switch, TTL mutual exclusion,
+// streaming node versions, active PKUniqueJob / DDL mutex guards (Import,
+// CopySegment, CreateSnapshot, ShardSplit), and StorageV3-only segment admission.
+// It runs AFTER PlanCreateIndex under the collection broadcast lock so
+// idempotent retries for an already existing KV index succeed immediately.
 func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, coll *meta.CollectionInfo, req *indexpb.CreateIndexRequest) error {
 	if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg("%s index is disabled, set %s to true to enable it",
@@ -107,12 +106,108 @@ func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, coll *meta
 	if err := s.checkPKIndexStreamingNodeVersions(ctx); err != nil {
 		return err
 	}
-	return s.checkPKIndexCollectionEmpty(ctx, req.GetCollectionID())
+	collID := req.GetCollectionID()
+	if jobID, active := s.HasActivePKUniqueJob(collID); active {
+		return merr.WrapErrServiceNotReadyMsg("collection %d already has an active primary key unique job %d", collID, jobID)
+	}
+	if err := s.checkPKIndexBackfillDDLMutex(ctx, collID); err != nil {
+		return err
+	}
+	return s.checkPKIndexStorageV3Only(ctx, collID)
+}
+
+// checkPKIndexPendingPreconditions re-verifies DDL mutex and StorageV3-only
+// preconditions while a backfill job is PENDING (before broadcasting
+// PreparePKIndexBackfill).
+func (s *Server) checkPKIndexPendingPreconditions(ctx context.Context, collectionID int64) error {
+	if err := s.checkPKIndexBackfillDDLMutex(ctx, collectionID); err != nil {
+		return err
+	}
+	return s.checkPKIndexStorageV3Only(ctx, collectionID)
+}
+
+func (s *Server) checkPKIndexBackfillDDLMutex(ctx context.Context, collectionID int64) error {
+	if s.copySegmentMeta != nil {
+		running := s.copySegmentMeta.CountJobBy(ctx, copysegment.WithCopyJobCollectionID(collectionID),
+			copysegment.WithoutCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted, datapb.CopySegmentJobState_CopySegmentJobFailed))
+		if running > 0 {
+			return merr.WrapErrServiceNotReadyMsg("%s index backfill cannot run while snapshot restore into collection %d is running",
+				common.KVIndexType, collectionID)
+		}
+	}
+	if s.importMeta != nil {
+		unfinished := s.importMeta.CountJobBy(ctx, bulkimport.WithCollectionID(collectionID),
+			bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed))
+		if unfinished > 0 {
+			return merr.WrapErrServiceNotReadyMsg("%s index backfill cannot run while collection %d has %d unfinished import jobs",
+				common.KVIndexType, collectionID, unfinished)
+		}
+	}
+	if broadcast.HasPendingBroadcast(collectionID, message.MessageTypeCreateSnapshot) {
+		return merr.WrapErrServiceNotReadyMsg("%s index backfill cannot run while collection %d has a pending snapshot creation",
+			common.KVIndexType, collectionID)
+	}
+	return s.checkNoActiveShardSplit(ctx, collectionID)
+}
+
+// checkNoActiveShardSplit queries RootCoord's DescribeCollectionInternal (since
+// metacache.CollectionInfo does not carry ShardInfos) and rejects backfill
+// admission while any shard is ShardSplitting or ShardCreating.
+func (s *Server) checkNoActiveShardSplit(ctx context.Context, collectionID int64) error {
+	if s.mixCoord == nil {
+		return nil
+	}
+	resp, err := s.mixCoord.DescribeCollectionInternal(ctx, &milvuspb.DescribeCollectionRequest{
+		CollectionID: collectionID,
+	})
+	if err := merr.CheckRPCCall(resp, err); err != nil {
+		if errors.Is(err, merr.ErrCollectionNotFound) {
+			return err
+		}
+		return merr.WrapErrServiceUnavailableErr(err, "describe collection %d for shard split check", collectionID)
+	}
+	for _, shard := range resp.GetShardInfos() {
+		switch shard.GetState() {
+		case schemapb.ShardState_ShardSplitting, schemapb.ShardState_ShardCreating:
+			return merr.WrapErrServiceNotReadyMsg("collection %d has an active shard split on vchannel %s (state=%s)",
+				collectionID, shard.GetVchannelName(), shard.GetState().String())
+		}
+	}
+	return nil
+}
+
+// checkPKIndexStorageV3Only enforces Milvus 3.1 StorageV3-only backfill
+// admission, rejecting legacy V1/V2 segments with ErrOperationNotSupported.
+func (s *Server) checkPKIndexStorageV3Only(ctx context.Context, collectionID int64) error {
+	if !paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool() {
+		return merr.WrapErrOperationNotSupportedMsg("primary key index backfill requires StorageV3 (common.storage.useLoonFFI=true)")
+	}
+	if s.meta == nil {
+		return nil
+	}
+	segments := s.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
+		return segment.GetState() != commonpb.SegmentState_Dropped &&
+			segment.GetLevel() != datapb.SegmentLevel_L0 &&
+			!segment.GetIsFake()
+	}))
+	for _, seg := range segments {
+		if seg.GetStorageVersion() != storage.StorageV3 {
+			return merr.WrapErrOperationNotSupportedMsg(
+				"primary key index backfill requires StorageV3 segments; segment %d uses storage version %d",
+				seg.GetID(), seg.GetStorageVersion())
+		}
+		if meta.IsFlushState(seg.GetState()) && seg.GetManifestPath() == "" {
+			return merr.WrapErrOperationNotSupportedMsg(
+				"primary key index backfill requires StorageV3 manifest_path on flushed segment %d",
+				seg.GetID())
+		}
+	}
+	return nil
 }
 
 // checkPKIndexStreamingNodeVersions rejects the create while a streaming node
 // is older than pkIndexStreamingNodeVersions, for example in a rolling
-// upgrade. An old node would ack the CreateIndex without a decision.
+// upgrade. An old node would ack without backfill support.
 func (s *Server) checkPKIndexStreamingNodeVersions(ctx context.Context) error {
 	if s.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("the session of datacoord is not ready")
@@ -134,40 +229,6 @@ func (s *Server) checkPKIndexStreamingNodeVersions(ctx context.Context) error {
 	return nil
 }
 
-// checkPKIndexCollectionEmpty is the precheck that the collection is empty.
-// It counts every segment that is not dropped, also a growing or an
-// importing segment, and does not look at row counts: a collection whose rows
-// were all deleted is not empty, as for the write history of a vchannel. A
-// truncate drops the segments, so the collection is empty again after it.
-// It also rejects the create while a snapshot restore copies segments into
-// the collection: the copy adds rows without a write of the WAL.
-func (s *Server) checkPKIndexCollectionEmpty(ctx context.Context, collectionID int64) error {
-	segments := s.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-		return segment.GetState() != commonpb.SegmentState_Dropped
-	}))
-	if len(segments) > 0 {
-		return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, collection %d is not empty (%d segments)",
-			common.KVIndexType, collectionID, len(segments))
-	}
-	if s.copySegmentMeta != nil {
-		running := s.copySegmentMeta.CountJobBy(ctx, copysegment.WithCopyJobCollectionID(collectionID),
-			copysegment.WithoutCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted, datapb.CopySegmentJobState_CopySegmentJobFailed))
-		if running > 0 {
-			return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, a snapshot restore into collection %d is running",
-				common.KVIndexType, collectionID)
-		}
-	}
-	if s.importMeta != nil {
-		unfinished := s.importMeta.CountJobBy(ctx, bulkimport.WithCollectionID(collectionID),
-			bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed))
-		if unfinished > 0 {
-			return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, collection %d has %d unfinished import jobs",
-				common.KVIndexType, collectionID, unfinished)
-		}
-	}
-	return nil
-}
-
 // notifyPKIndexFailed asks the compensation of the index inspector to drop
 // the failed primary key indexes of a collection. It does not block.
 func (s *Server) notifyPKIndexFailed(ctx context.Context, collectionID, indexID int64) {
@@ -179,42 +240,83 @@ func (s *Server) notifyPKIndexFailed(ctx context.Context, collectionID, indexID 
 	}
 }
 
-// pkIndexCreateResult returns the error of the create RPC of the primary key
-// index indexID, after the broadcast returns. It evaluates the broadcast ack
-// results directly using the same PKIndexStateOf rule as the callback so a fast
-// compensating DropIndex + physical index GC removal cannot hide a Failed state.
-// When AppendResults are absent (e.g. legacy test stubs), it falls back to meta
-// lookup and treats a missing index as an error rather than success.
-func (s *Server) pkIndexCreateResult(collectionID, indexID int64, broadcastRes *types.BroadcastAppendResult) error {
-	if broadcastRes != nil && len(broadcastRes.AppendResults) > 0 {
-		results := make(map[string]*message.AppendResult, len(broadcastRes.AppendResults))
-		for vchannel, res := range broadcastRes.AppendResults {
-			if res == nil {
-				results[vchannel] = nil
-				continue
-			}
-			results[vchannel] = &message.AppendResult{
-				MessageID:              res.MessageID,
-				LastConfirmedMessageID: res.LastConfirmedMessageID,
-				TimeTick:               res.TimeTick,
-				Extra:                  res.Extra,
-			}
-		}
-		if state, reason := index.PKIndexStateOf(results); state == commonpb.IndexState_Failed {
-			return merr.WrapErrParameterInvalidMsg("%s", reason)
-		}
+// markPKIndexFailed marks a still-InProgress primary key index Failed before
+// IndexInspector triggers dropFailedPKIndex compensation. If ActivatePKIndex's
+// callback already updated the state or the index is already deleted, this is a
+// no-op.
+func (s *Server) markPKIndexFailed(ctx context.Context, collectionID, indexID int64, reason string) error {
+	if s.indexMeta == nil {
 		return nil
 	}
-	indexes := s.indexMeta.GetIndexesByID(collectionID, []int64{indexID})
-	for _, idx := range indexes {
-		if idx.IndexID == indexID {
-			if idx.State == commonpb.IndexState_Failed {
-				return merr.WrapErrParameterInvalidMsg("%s", idx.FailReason)
-			}
-			return nil
-		}
+	idxs := s.indexMeta.GetIndexesByID(collectionID, []int64{indexID})
+	if len(idxs) == 0 || idxs[0].IsDeleted || idxs[0].State != commonpb.IndexState_InProgress {
+		return nil
 	}
-	return merr.WrapErrParameterInvalidMsg("primary key index %d of collection %d was not created", indexID, collectionID)
+	updated := *idxs[0]
+	updated.State = commonpb.IndexState_Failed
+	updated.FailReason = reason
+	if err := s.indexMeta.AlterIndex(ctx, &updated); err != nil {
+		return err
+	}
+	return qvresource.PublishIndexes(ctx, collectionID)
+}
+
+type serverBackfillBroadcaster struct {
+	s *Server
+}
+
+var _ uniquejob.BackfillBroadcaster = serverBackfillBroadcaster{}
+
+func (b serverBackfillBroadcaster) BroadcastPreparePKIndexBackfill(ctx context.Context, collectionID, fieldID, indexID, jobID int64) error {
+	broadcaster, err := b.s.ddl.StartBroadcastWithCollectionID(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	defer broadcaster.Close()
+
+	coll, err := b.s.meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return err
+	}
+	msg := message.NewPreparePKIndexBackfillMessageBuilderV2().
+		WithHeader(&message.PreparePKIndexBackfillMessageHeader{
+			DbId:         coll.DatabaseID,
+			CollectionId: collectionID,
+			FieldId:      fieldID,
+			IndexId:      indexID,
+			JobId:        jobID,
+		}).
+		WithBody(&message.PreparePKIndexBackfillMessageBody{}).
+		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckBarrier()).
+		MustBuildBroadcast()
+	_, err = broadcaster.Broadcast(ctx, msg)
+	return err
+}
+
+func (b serverBackfillBroadcaster) BroadcastActivatePKIndex(ctx context.Context, collectionID, fieldID, indexID, jobID int64) error {
+	broadcaster, err := b.s.ddl.StartBroadcastWithCollectionID(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	defer broadcaster.Close()
+
+	coll, err := b.s.meta.GetCollectionOrNotFound(collectionID)
+	if err != nil {
+		return err
+	}
+	msg := message.NewActivatePKIndexMessageBuilderV2().
+		WithHeader(&message.ActivatePKIndexMessageHeader{
+			DbId:         coll.DatabaseID,
+			CollectionId: collectionID,
+			FieldId:      fieldID,
+			IndexId:      indexID,
+			JobId:        jobID,
+		}).
+		WithBody(&message.ActivatePKIndexMessageBody{}).
+		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
+		MustBuildBroadcast()
+	_, err = broadcaster.Broadcast(ctx, msg)
+	return err
 }
 
 // buildDropIndexMessage builds the DropIndex of indexIDs of a collection.
@@ -237,9 +339,9 @@ func (s *Server) buildDropIndexMessage(ctx context.Context, collectionID int64, 
 }
 
 // dropFailedPKIndex broadcasts the DropIndex of a primary key index whose
-// CreateIndex failed. It re-reads the index under the collection lock and
-// does nothing when the index is deleted or not Failed, so a repeated call is
-// safe. A collection that is gone needs no drop: the drop of the collection
+// CreateIndex/backfill failed. It re-reads the index under the collection lock
+// and does nothing when the index is deleted or not Failed, so a repeated call
+// is safe. A collection that is gone needs no drop: the drop of the collection
 // marks its indexes deleted. It returns index.ErrNotPrimaryCluster on a secondary.
 func (s *Server) dropFailedPKIndex(ctx context.Context, idx *model.Index) error {
 	role, _, err := ddl.GetReplicationRole(ctx)

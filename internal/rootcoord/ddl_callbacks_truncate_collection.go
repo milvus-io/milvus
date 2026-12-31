@@ -43,6 +43,9 @@ func (c *Core) broadcastTruncateCollection(ctx context.Context, req *milvuspb.Tr
 	if err != nil {
 		return err
 	}
+	if err := c.rejectIfActivePKUniqueJob(coll.CollectionID); err != nil {
+		return err
+	}
 
 	header := &messagespb.TruncateCollectionMessageHeader{
 		DbId:         coll.DBID,
