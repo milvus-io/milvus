@@ -298,7 +298,7 @@ var shardRetirements = map[string]func(context.Context, *Meta) error{
 		return m.DropPartitionSegmentsInChannel(ctx, "ch-0", []int64{10})
 	},
 	"Truncate": func(ctx context.Context, m *Meta) error {
-		return m.TruncateChannelByTime(ctx, "ch-0", 100)
+		return m.TruncateChannelByTime(ctx, 100, "ch-0", 100)
 	},
 }
 
@@ -318,7 +318,7 @@ func TestTruncateWaitsForImportPublication(t *testing.T) {
 	require.True(t, groupHasCommittedImportFence(group))
 	require.False(t, m.GetSegment(ctx, 4).GetIsImporting())
 
-	require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 100))
+	require.NoError(t, m.TruncateChannelByTime(ctx, 100, "ch-0", 100))
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 1).GetState())
 	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 2).GetState())
 	require.Equal(t, commonpb.SegmentState_Importing, m.GetSegment(ctx, 3).GetState())
@@ -329,7 +329,7 @@ func TestTruncateWaitsForImportPublication(t *testing.T) {
 	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, group))
 	require.NoError(t, m.PublishGroup(ctx, group, nil))
 	require.EqualValues(t, 99, m.GetSegment(ctx, 4).GetCommitTimestamp())
-	require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 100))
+	require.NoError(t, m.TruncateChannelByTime(ctx, 100, "ch-0", 100))
 	for _, id := range []int64{2, 3, 4} {
 		require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, id).GetState(), "segment %d", id)
 	}
@@ -344,7 +344,7 @@ func TestTruncateRechecksPreStagedImportUnderWriterLock(t *testing.T) {
 	unlock := sync.OnceFunc(m.LockSegments(2))
 	defer unlock()
 	done := make(chan error, 1)
-	go func() { done <- m.TruncateChannelByTime(ctx, "ch-0", 100) }()
+	go func() { done <- m.TruncateChannelByTime(ctx, 100, "ch-0", 100) }()
 	require.Eventually(t, func() bool {
 		if !m.GetSegmentLocks().TryLock(1) {
 			return true

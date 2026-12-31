@@ -837,7 +837,7 @@ func TestSnapshotLateImportRetirement(t *testing.T) {
 			if operation != "CompactedBeforePin" {
 				commit()
 				if operation == "Truncate" {
-					require.NoError(t, m.TruncateChannelByTime(ctx, admissionChannel, 80))
+					require.NoError(t, m.TruncateChannelByTime(ctx, seg.GetCollectionID(), admissionChannel, 80))
 				} else {
 					require.NoError(t, m.DropPartitionSegmentsInChannel(ctx, admissionChannel, []int64{1}))
 				}

@@ -41,10 +41,11 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 		return dataVersionFromView(base), nil, nil
 	}
 	var segments []LoadableSegment
+	var globals []*viewpb.GlobalStatsInfo
 	if project != nil {
 		changed := state.changed.Listen(syncutil.VersionedListenAtLatest)
 		var err error
-		segments, err = project(ctx, state.id, base)
+		segments, globals, err = m.projectResources(ctx, state.id, base, project)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -59,6 +60,9 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 	if project != nil {
 		if err := rebuildSegments(next, segments); err != nil {
 			return nil, nil, err
+		}
+		if m.globalStatsProjector != nil {
+			BindGlobalStats(next, globals)
 		}
 		if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
 			return nil, nil, err

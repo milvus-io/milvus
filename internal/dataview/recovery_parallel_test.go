@@ -551,9 +551,9 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 	// withoutDataVersion copies the collection fields, and isCanonicalDataView
 	// checks every per-Segment array: a new field must update both.
 	for message, want := range map[proto.Message][]protoreflect.Name{
-		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version", "minimum_handoff_data_version"},
+		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version", "minimum_handoff_data_version", "global_stats_load_info"},
 		&viewpb.DataViewOfShard{}: {
-			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version", "split_source",
+			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version", "split_source", "global_stats",
 		},
 		&viewpb.DataViewOfPartition{}: {
 			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version",
@@ -590,6 +590,12 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		},
 		"stats":    func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
 		"manifest": func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"global-registration": func(v *viewpb.DataViewOfCollection) {
+			v.GlobalStatsLoadInfo = []*viewpb.GlobalStatsInfo{{Format: "map", HasUnresolvedSegments: true}}
+		},
+		"global-ref": func(v *viewpb.DataViewOfCollection) {
+			v.Shards[0].GlobalStats = []*viewpb.FieldGlobalStatsRef{{FieldId: 102, GlobalId: 1}}
+		},
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++
 		},

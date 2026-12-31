@@ -29,12 +29,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -237,6 +239,17 @@ func CeilDiv(value, divisor int64) int64 {
 
 func EnableSortCompaction() bool {
 	return paramtable.Get().DataCoordCfg.EnableSortCompaction.GetAsBool() && paramtable.Get().DataCoordCfg.EnableCompaction.GetAsBool()
+}
+
+// HasPendingTruncate covers the broadcast window before the collection property is visible.
+func HasPendingTruncate(collectionID int64) bool {
+	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)
+}
+
+// IsCollectionTruncating reports whether RootCoord has marked the collection for truncation.
+func IsCollectionTruncating(properties []*commonpb.KeyValuePair) bool {
+	_, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey)
+	return ok
 }
 
 // stringifyBinlogs is used for logging, it's not used for other purposes.

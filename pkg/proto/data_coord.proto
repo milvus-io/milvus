@@ -888,6 +888,8 @@ enum CompactionType {
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
   HashSplitCompaction = 14;
+  GlobalStatsCompaction = 15;
+  UpdateGlobalStatsCompaction = 16;
 }
 
 message CompactionStateRequest {
@@ -996,6 +998,20 @@ message CompactionPlan {
   HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
 }
 
+// Consolidate the selected field diffs into baselines owned by this Global instance.
+message GlobalStatsCompactionPlan {
+  int64 field_id = 1;
+  int64 global_id = 2;
+  reserved 3, 5, 6;
+  int64 input_main = 4;
+  int64 collection_id = 7;
+  repeated int64 input_dropped_partitions = 8;
+  repeated GlobalStatsCompactionPartition partitions = 9;
+  uint64 truncate_tt = 10; // Frozen Global cutoff used by this task.
+  uint64 main_dml_ts = 11; // Maximum DML timestamp of the captured mains.
+  IDRange pre_allocated_file_ids = 12;
+}
+
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
 // group, in the serializable form the datanode ships to DataCoord so DataCoord
 // can re-run the StorageV3 manifest transaction on the current base version.
@@ -1098,6 +1114,11 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  repeated GlobalStatsDelta global_stats = 7;
+  reserved 8;
+  reserved 9;
+  reserved 10;
+  GlobalStatsCompactionResult global_stats_compaction = 11;
 }
 
 message CompactionStateResponse {
@@ -2065,6 +2086,7 @@ message CompactionTask{
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
   HashSplitRouting split_routing = 32; // Retain HashSplitCompaction routing across rescheduling.
+  GlobalStatsCompactionPlan global_stats_compaction = 33;
 }
 
 message PartitionStatsInfo {
@@ -2751,4 +2773,39 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+// Instances with identical input coverage share one physical diff.
+message GlobalStatsDiffTarget {
+  int64 field_id = 1;
+  string format = 2;
+  repeated int64 global_ids = 3;
+  repeated int64 lack_segment_ids = 4;
+}
+
+message GlobalStatsDelta {
+  int64 field_id = 1;
+  reserved 2, 4, 5;
+  reserved "global_id", "function_signature", "file_id";
+  string format = 3;
+  // Shared within the vchannel and field. An empty list reports a computed zero delta.
+  repeated int64 file_ids = 7;
+  repeated int64 target_global_ids = 8; // Compaction targets captured after reserving its inputs.
+  // Segment replacement only. Inputs whose previously uncounted rows this diff covers, even for a zero delta.
+  repeated int64 merged_input_segment_ids = 9;
+}
+
+// Main/diff references are file IDs, not complete object keys.
+message GlobalStatsCompactionPartition {
+  int64 partition_id = 1;
+  int64 input_main = 2;
+  repeated view.GlobalStatsDiff input_diffs = 3;
+  reserved 4;
+}
+
+// Actual baseline produced by the worker; candidate cleanup is fixed by the plan.
+message GlobalStatsCompactionResult {
+  int64 main = 1;
+  map<int64, int64> partition_mains = 2;
+  uint64 truncate_tt = 3;
 }
