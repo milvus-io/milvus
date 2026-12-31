@@ -134,11 +134,11 @@ class PhyTermFilterExpr : public SegmentExpr {
     }
 
     void
-    PrefetchRawData() override;
+    PrefetchRawData(OpContext* ctx) override;
 
     template <typename T>
     void
-    PrefetchRawData();
+    PrefetchRawData(OpContext* ctx);
 
  private:
     template <typename T>

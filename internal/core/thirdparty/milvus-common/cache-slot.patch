@@ -1,0 +1,238 @@
+--- a/cachinglayer/CacheSlot.h
++++ b/cachinglayer/CacheSlot.h
+@@ -36,6 +36,7 @@
+ #include "cachinglayer/LoadingOverhead.h"
+ #include "cachinglayer/Metrics.h"
+ #include "cachinglayer/Translator.h"
++#include "cachinglayer/StreamingTranslator.h"
+ #include "cachinglayer/Utils.h"
+ #include "cachinglayer/lrucache/DList.h"
+ #include "cachinglayer/lrucache/ListNode.h"
+@@ -162,13 +163,22 @@
+     /// Loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
+     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
+     PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
++        return PinCells(ctx, uids, nullptr);
++    }
++
++    // waited is borrowed until completion and records the actual pin decision.
++    folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
++    PinCells(OpContext* ctx, const std::vector<uid_t>& uids, bool* waited, bool speculative = false) {
++        if (waited) {
++            *waited = false;
++        }
+         if (skip_pin_.load(std::memory_order_acquire)) {
+             return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(),
+                                                          std::vector<internal::ListNode::NodePin>());
+         }
+         return folly::makeSemiFutureWith([&] {
+             RecordAccessEvent();
+-            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_).semi();
++            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_, waited, speculative).semi();
+         });
+     }
+
+@@ -218,7 +228,16 @@
+                 }
+             }
+             std::vector<internal::ListNode::NodePin> pins;
+-            pins.push_back(SemiInlineGet(std::move(pin_future)));
++            try {
++                if (!need_load && ctx && ctx->cancellation_token.canBeCancelled() && !pin_future.isReady()) {
++                    pins.push_back(SemiInlineGet(WaitForSharedCell(this->shared_from_this(), ctx->cancellation_token,
++                                                                  std::move(pin_future)).semi()));
++                } else {
++                    pins.push_back(SemiInlineGet(std::move(pin_future)));
++                }
++            } catch (const PrefetchDeferred&) {
++                return SemiInlineGet(PinCells(ctx, {uid}));
++            }
+             if (ctx && storage_usage_tracking_enabled_) {
+                 ctx->storage_usage.scanned_cold_bytes.fetch_add(cell_storage_bytes);
+                 ctx->storage_usage.scanned_total_bytes.fetch_add(cell_storage_bytes);
+@@ -275,6 +294,11 @@
+         return translator_->num_cells();
+     }
+
++    [[nodiscard]] int64_t
++    estimated_cell_bytes(uid_t uid) const {
++        return cells_.at(cell_id_of(uid))->local_storage_bytes();
++    }
++
+     [[nodiscard]] ResourceUsage
+     size_of_cell(cid_t cid) const {
+         return cells_[cid]->loaded_size();
+@@ -326,11 +350,11 @@
+     // Values live in the coroutine frame, including before its first execution.
+     static folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
+     PinCellsImpl(std::shared_ptr<CacheSlot> self, OpContext* ctx, std::vector<cid_t> cids,
+-                 std::chrono::milliseconds timeout) {
++                 std::chrono::milliseconds timeout, bool* waited = nullptr, bool speculative = false) {
+         if (self->skip_pin_.load(std::memory_order_acquire)) {
+             co_return std::make_shared<CellAccessor<CellT>>(self, std::vector<internal::ListNode::NodePin>());
+         }
+-        co_return co_await self->PinInternal(ctx, std::move(cids), timeout);
++        co_return co_await self->PinInternal(ctx, std::move(cids), timeout, waited, speculative);
+     }
+
+     static folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
+@@ -403,8 +427,23 @@
+
+     // The owning pin task retains the slot while this operation is suspended.
+     folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
+-    PinInternal(OpContext* ctx, std::vector<cid_t> cids, std::chrono::milliseconds timeout) {
+-        std::vector<folly::SemiFuture<internal::ListNode::NodePin>> futures;
++    PinInternal(OpContext* ctx, std::vector<cid_t> cids, std::chrono::milliseconds timeout, bool* waited = nullptr, bool speculative = false) {
++        for (;;) {
++            try {
++                co_return co_await PinAttempt(ctx, cids, timeout, waited, speculative);
++            } catch (const PrefetchDeferred&) {
++                if (speculative) throw;
++                if (ctx && ctx->cancellation_token.isCancellationRequested()) {
++                    ThrowInfo(ErrorCode::FollyCancel, "pin cancelled before load admission");
++                }
++            }
++        }
++    }
++
++    folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
++    PinAttempt(OpContext* ctx, const std::vector<cid_t>& cids, std::chrono::milliseconds timeout,
++               bool* waited, bool speculative) {
++        std::vector<std::pair<cid_t, folly::SemiFuture<internal::ListNode::NodePin>>> futures;
+         std::vector<internal::ListNode::NodePin> ready_pins;
+         std::unordered_set<cid_t> need_load_cids;
+         futures.reserve(cids.size());
+@@ -422,7 +461,10 @@
+             if (std::holds_alternative<internal::ListNode::NodePin>(result)) {
+                 ready_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
+             } else {
+-                futures.push_back(std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result)));
++                if (waited) {
++                    *waited = true;
++                }
++                futures.emplace_back(cid, std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result)));
+             }
+             if (need_load) {
+                 need_load_cids.insert(cid);
+@@ -434,13 +476,22 @@
+             }
+         }
+
++        std::exception_ptr speculative_failure;
+         if (!need_load_cids.empty()) {
+             // The claim owner also handles failures while allocating the load task.
+             try {
+-                co_await RunLoad(ctx, need_load_cids, timeout);
++                co_await RunLoad(ctx, need_load_cids, timeout, speculative);
+             } catch (...) {
+-                auto error = folly::exception_wrapper(std::current_exception());
+-                monitor::cache_load_event_fail_total(cell_data_type_, storage_type_).Increment();
++                auto failure = std::current_exception();
++                auto error = folly::exception_wrapper(failure);
++                if (!error.is_compatible_with<PrefetchDeferred>()) {
++                    monitor::cache_load_event_fail_total(cell_data_type_, storage_type_).Increment();
++                }
++                if (speculative) {
++                    // A demand waiter may need a different cell from the failed one.
++                    speculative_failure = failure;
++                    error = folly::make_exception_wrapper<PrefetchDeferred>();
++                }
+                 for (auto cid : need_load_cids) {
+                     cells_[cid]->set_error(error);
+                 }
+@@ -454,26 +505,34 @@
+             all_pins.push_back(std::move(pin));
+         }
+
+-        std::exception_ptr first_error;
+-        for (auto& future : futures) {
++        std::exception_ptr first_error = speculative_failure;
++        for (auto& [cid, future] : futures) {
+             try {
+-                all_pins.push_back(co_await std::move(future));
++                if (ctx && ctx->cancellation_token.canBeCancelled() && !future.isReady()) {
++                    all_pins.push_back(co_await WaitForSharedCell(this->shared_from_this(), ctx->cancellation_token,
++                                                                 std::move(future)));
++                } else {
++                    all_pins.push_back(co_await std::move(future));
++                }
+             } catch (...) {
++                need_load_cids.erase(cid);
+                 if (!first_error) {
+                     first_error = std::current_exception();
+                 }
+             }
+         }
+-        if (first_error) {
+-            std::rethrow_exception(first_error);
+-        }
+-
+         if (ctx && storage_usage_tracking_enabled_) {
+             if (!need_load_cids.empty()) {
+                 std::vector<cid_t> need_load_cids_vec(need_load_cids.begin(), need_load_cids.end());
+                 ctx->storage_usage.scanned_cold_bytes.fetch_add(translator_->cells_storage_bytes(need_load_cids_vec));
+             }
+-            ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
++            if (!first_error) {
++                ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
++            }
++        }
++
++        if (first_error) {
++            std::rethrow_exception(first_error);
+         }
+
+         co_return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(all_pins));
+@@ -517,7 +576,9 @@
+
+     // Retain the reservation until the translator completes; the caller publishes errors.
+     folly::coro::Task<void>
+-    RunLoad(OpContext* ctx, const std::unordered_set<cid_t>& cids, std::chrono::milliseconds timeout) {
++    RunLoad(OpContext* ctx, const std::unordered_set<cid_t>& cids, std::chrono::milliseconds timeout,
++            bool speculative = false) {
++        if (speculative) timeout = std::chrono::milliseconds(0);
+         auto start = std::chrono::steady_clock::now();
+
+         std::vector<cid_t> loading_cids(cids.begin(), cids.end());
+@@ -527,12 +588,27 @@
+                 ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled, stop loading cache cells");
+             }
+             start = std::chrono::steady_clock::now();
+-            auto results = co_await translator_->get_cells_async(ctx, loading_cids);
++            if (auto* streaming = dynamic_cast<StreamingTranslator<CellT>*>(translator_.get())) {
++                // Callbacks may run concurrently. The requested pins retain every published cell
++                // until this load drains, including when another cell fails.
++                std::mutex mutex;
++                std::unordered_set<cid_t> remaining(loading_cids.begin(), loading_cids.end());
++                co_await streaming->load_cells(ctx, loading_cids, [&](cid_t cid, std::unique_ptr<CellT> cell) {
++                    {
++                        std::lock_guard lock(mutex);
++                        AssertInfo(cell && remaining.erase(cid), "unexpected streamed cell {}", cid);
++                    }
++                    cells_.at(cid)->set_cell(std::move(cell), cids.count(cid) != 0);
++                }, speculative);
++                AssertInfo(remaining.empty(), "translator omitted {} cells", remaining.size());
++            } else {
++                auto results = co_await translator_->get_cells_async(ctx, loading_cids);
++                for (auto& result : results) {
++                    cells_[result.first]->set_cell(std::move(result.second), cids.count(result.first) > 0);
++                }
++            }
+             auto latency =
+                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+-            for (auto& result : results) {
+-                cells_[result.first]->set_cell(std::move(result.second), cids.count(result.first) > 0);
+-            }
+             monitor::cache_load_latency_microseconds(cell_data_type_, storage_type_).Observe(latency.count());
+         };
+
+@@ -604,6 +680,9 @@
+         }
+
+         if (!reservation_success) {
++            if (speculative) {
++                throw PrefetchDeferred();
++            }
+             LOG_ERROR(
+                 "[MCL] CacheSlot failed to reserve resource for "
+                 "cells: key={}, cell_ids=[{}], "

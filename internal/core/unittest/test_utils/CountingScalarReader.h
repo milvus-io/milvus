@@ -46,7 +46,7 @@ class CountingScalarReader : public index::IIndexReaderBase,
     }
 
     void
-    Prefetch() const override {
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
         reader_->Prefetch();
     }
 

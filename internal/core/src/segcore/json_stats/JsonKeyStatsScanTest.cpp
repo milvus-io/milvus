@@ -23,8 +23,10 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #include "common/Chunk.h"
+#include "common/PrefetchContext.h"
 #include "exec/expression/UnaryExpr.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "mmap/ChunkedColumn.h"
@@ -54,9 +56,12 @@ class JsonStatsScanTestAccessor {
 namespace milvus::index {
 namespace {
 
+constexpr char kBatchFailure[] = "injected multi-cell load failure";
+
 struct ScanTrace {
     std::atomic<size_t> prefetch_calls{0};
     std::atomic<size_t> load_calls{0};
+    std::atomic<size_t> rejected_batches{0};
     std::atomic<size_t> loaded_cells{0};
     std::vector<int64_t> pinned_chunks;
     std::optional<ScanPinPolicy> pin_policy;
@@ -82,8 +87,8 @@ class CountingChunkTranslator : public TestChunkTranslator {
     get_cells(OpContext* ctx, const std::vector<cid_t>& cells) override {
         ++trace_->load_calls;
         if (trace_->reject_multi_cell_loads && cells.size() > 1) {
-            ThrowInfo(ErrorCode::InsufficientResource,
-                      "injected multi-cell load failure");
+            ++trace_->rejected_batches;
+            ThrowInfo(ErrorCode::InsufficientResource, kBatchFailure);
         }
         trace_->loaded_cells.fetch_add(cells.size());
         return TestChunkTranslator::get_cells(ctx, cells);
@@ -323,23 +328,45 @@ TEST(JsonStatsPrefetchTest, EmptyProjectionSkipsPrefetch) {
 }
 
 TEST(JsonStatsPrefetchTest, DemandLoadsCellsAfterBatchFailure) {
-    auto ints =
-        MakeColumn<int64_t>({1, 2}, {10, 20, 30}, DataType::INT64, true);
-    auto stats = MakeStats(ints.column);
-    JsonStatsScanTestAccessor::AddProjection(
-        *stats, "/n", JSONType::INT64, "n_i", ints.column);
-    ints.trace->reject_multi_cell_loads = true;
-    EXPECT_THROW(stats->PrefetchExistsColumns(nullptr, "/n"), SegcoreError);
-    EXPECT_EQ(ints.trace->loaded_cells.load(), 0);
+    for (bool speculative : {false, true}) {
+        SCOPED_TRACE(speculative);
+        auto ints =
+            MakeColumn<int64_t>({1, 2}, {10, 20, 30}, DataType::INT64, true);
+        auto stats = MakeStats(ints.column);
+        JsonStatsScanTestAccessor::AddProjection(
+            *stats, "/n", JSONType::INT64, "n_i", ints.column);
+        ints.trace->reject_multi_cell_loads = true;
 
-    TargetBitmap valid(3, true);
-    EXPECT_EQ(
-        stats->ExecutorForGettingValid(nullptr, "n_i", TargetBitmapView(valid)),
-        3);
-    EXPECT_TRUE(valid[0]);
-    EXPECT_FALSE(valid[1]);
-    EXPECT_TRUE(valid[2]);
-    EXPECT_EQ(ints.trace->loaded_cells.load(), 2);
+        // Synchronous hints handle the failure in PrefetchColdChunks.
+        // With a speculative context the enclosing expression handles it.
+        if (speculative) {
+            ScopedPrefetchOpContext prefetch(nullptr);
+            try {
+                stats->PrefetchExistsColumns(prefetch.get(), "/n");
+                FAIL() << "Expected the injected batch failure";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(),
+                          ErrorCode::InsufficientResource);
+                EXPECT_NE(std::string_view(error.what()).find(kBatchFailure),
+                          std::string_view::npos);
+            }
+        } else {
+            EXPECT_NO_THROW(stats->PrefetchExistsColumns(nullptr, "/n"));
+        }
+        ASSERT_EQ(ints.trace->rejected_batches.load(), 1);
+        ASSERT_EQ(ints.trace->loaded_cells.load(), 0);
+
+        TargetBitmap valid(3, true);
+        EXPECT_EQ(stats->ExecutorForGettingValid(
+                      nullptr, "n_i", TargetBitmapView(valid)),
+                  3);
+        EXPECT_TRUE(valid[0]);
+        EXPECT_FALSE(valid[1]);
+        EXPECT_TRUE(valid[2]);
+        EXPECT_EQ(ints.trace->pinned_chunks, (std::vector<int64_t>{0, 1}));
+        EXPECT_EQ(ints.trace->load_calls.load(), 3);
+        EXPECT_EQ(ints.trace->loaded_cells.load(), 2);
+    }
 }
 
 TEST(JsonStatsPrefetchTest, MixedNumberTypesAndMissingProjection) {

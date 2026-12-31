@@ -86,6 +86,33 @@ MetricsFor(QueryStage stage) {
 }  // namespace
 
 void
+ObservePrefetchColdBytes(int64_t bytes, bool late) {
+    if (bytes <= 0) {
+        return;
+    }
+    static auto& total =
+        prometheus::BuildCounter()
+            .Name("internal_core_prefetch_cold_bytes_total")
+            .Help(
+                "Storage bytes loaded by speculative cache reads, including "
+                "unused and late reads.")
+            .Register(getPrometheusClient().GetRegistry())
+            .Add({});
+    static auto& late_total =
+        prometheus::BuildCounter()
+            .Name("internal_core_prefetch_late_cold_bytes_total")
+            .Help(
+                "Subset of speculative storage bytes published after the "
+                "segment search sampled its result.")
+            .Register(getPrometheusClient().GetRegistry())
+            .Add({});
+    total.Increment(bytes);
+    if (late) {
+        late_total.Increment(bytes);
+    }
+}
+
+void
 ObserveQueryStage(QueryStage stage,
                   QueryStageClock::duration elapsed,
                   bool failed) {

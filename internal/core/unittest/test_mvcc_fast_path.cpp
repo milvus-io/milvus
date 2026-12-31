@@ -18,7 +18,6 @@
 #include "common/Schema.h"
 #include "exec/QueryContext.h"
 #include "exec/Task.h"
-#include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
 #include "mmap/VirtualPKChunkedColumn.h"
 #include "pb/plan.pb.h"
@@ -231,7 +230,7 @@ TEST_F(MvccFastPathTest, PinnedCommitTimestampGuardsFastPath) {
     }
 }
 
-TEST_F(MvccFastPathTest, AsyncPrefetchUsesPinnedTimestampColumn) {
+TEST_F(MvccFastPathTest, ExplicitPrefetchUsesPinnedTimestampColumn) {
     // Only the prefetch call matters here. The mask reads TimestampData.
     class ProbeColumn : public VirtualPKChunkedColumn {
      public:
@@ -243,8 +242,7 @@ TEST_F(MvccFastPathTest, AsyncPrefetchUsesPinnedTimestampColumn) {
         mutable int calls = 0;
     };
 
-    milvus::test::DriverPrefetchGuard prefetch(true);
-    auto segment = CreateSealedSegment();
+    auto segment = milvus::segcore::CreateSealedSegment(schema_);
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
     auto publish = [&](const std::shared_ptr<ProbeColumn>& column) {
@@ -257,11 +255,10 @@ TEST_F(MvccFastPathTest, AsyncPrefetchUsesPinnedTimestampColumn) {
     auto second = std::make_shared<ProbeColumn>(1, N_);
     auto original = publish(first);
     auto latest = publish(second);
-    // GetOutput waits for prefetch completion before returning.
-    RunMvccPlan(segment.get(), 0, MAX_TIMESTAMP, original);
+    sealed->PrefetchTimestamps(nullptr, original.get());
     EXPECT_EQ(first->calls, 1);
     EXPECT_EQ(second->calls, 0);
-    RunMvccPlan(segment.get(), 0, MAX_TIMESTAMP, latest);
+    sealed->PrefetchTimestamps(nullptr, latest.get());
     EXPECT_EQ(first->calls, 1);
     EXPECT_EQ(second->calls, 1);
 }

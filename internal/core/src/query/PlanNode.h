@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -34,6 +35,7 @@ struct PlanOptions {
     // Non-null when execution features are requested. Operators share their
     // query context's recorder. Segment scans merge theirs into the plan recorder.
     std::shared_ptr<FeatureRecorder> feature_recorder;
+    uint64_t prefetch_group{0};
 };
 
 // Base of all Nodes
@@ -43,7 +45,13 @@ struct PlanNode {
     virtual void
     accept(PlanNodeVisitor&) = 0;
 
-    PlanOptions plan_options_;
+    // One native plan is shared by the segment calls of a Search or Query.
+    PlanOptions plan_options_ = [] {
+        static std::atomic<uint64_t> next{1};
+        PlanOptions options;
+        options.prefetch_group = next.fetch_add(1, std::memory_order_relaxed);
+        return options;
+    }();
 };
 
 using PlanNodePtr = std::unique_ptr<PlanNode>;

@@ -11,10 +11,35 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 
 namespace milvus::monitor {
+
+// Translator storage bytes for completed speculative loads, including cells
+// skipped by demand. Late bytes are a subset of the physical total.
+void
+ObservePrefetchColdBytes(int64_t bytes, bool late = false);
+
+// Shared by a segment search and its detached vector warmers. Each warmer
+// publishes once on exit, even if the rest of its batch failed.
+class VectorPrefetchMetrics {
+ public:
+    void
+    MarkResultSampled() {
+        sampled_.store(true);
+    }
+
+    void
+    Publish(int64_t bytes) const {
+        ObservePrefetchColdBytes(bytes, sampled_.load());
+    }
+
+ private:
+    std::atomic<bool> sampled_{false};
+};
 
 // Fixed instrumentation sites only. Never use request, field or file IDs as labels.
 enum class QueryStage {

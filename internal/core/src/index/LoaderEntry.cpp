@@ -155,6 +155,8 @@ CreateIndexLoader(const LoaderEntry& loader_entry, IndexLoadRequest request) {
         request.options.op_ctx,
         proto::common::LoadPriority::HIGH,
         co_await folly::coro::co_current_cancellation_token);
+    operation.ctx.speculative = request.options.op_ctx != nullptr &&
+                                request.options.op_ctx->speculative;
     const auto& token = operation.ctx.cancellation_token;
     auto source = co_await OpenIndexSource(request, operation);
     SetSourceContext(source, request.options.op_ctx, token);

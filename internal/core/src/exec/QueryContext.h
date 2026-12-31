@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "common/Exception.h"
 #include "common/StructElementOffsets.h"
 #include "common/OpContext.h"
+#include "monitor/QueryMetrics.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
 
@@ -274,6 +276,22 @@ class QueryContext : public Context {
         return op_context_;
     }
 
+    std::shared_ptr<const milvus::monitor::VectorPrefetchMetrics>
+    GetOrCreateVectorPrefetchMetrics() {
+        if (!vector_prefetch_metrics_) {
+            vector_prefetch_metrics_ =
+                std::make_shared<milvus::monitor::VectorPrefetchMetrics>();
+        }
+        return vector_prefetch_metrics_;
+    }
+
+    void
+    MarkSearchResultSampled() const {
+        if (vector_prefetch_metrics_) {
+            vector_prefetch_metrics_->MarkResultSampled();
+        }
+    }
+
     int32_t
     get_consistency_level() {
         return consistency_level_;
@@ -447,6 +465,8 @@ class QueryContext : public Context {
 
     // used for save op context
     milvus::OpContext* op_context_{nullptr};
+    std::shared_ptr<milvus::monitor::VectorPrefetchMetrics>
+        vector_prefetch_metrics_;
 
     int32_t consistency_level_ = 0;
 
