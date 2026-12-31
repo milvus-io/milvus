@@ -143,6 +143,10 @@ func (scr *SearchCommonReduce) ReduceSearchResultData(ctx context.Context, searc
 				fieldsData := searchResultData[sel].FieldsData
 				fieldIdxs := idxComputers[sel].Compute(idx)
 				retSize += typeutil.AppendFieldData(ret.FieldsData, fieldsData, idx, fieldIdxs...)
+				// limit search result to avoid oom
+				if retSize > maxOutputSize {
+					return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
 				typeutil.AppendPKs(ret.Ids, id)
 				ret.Scores = append(ret.Scores, score)
 				if hasElementIndices {
@@ -162,11 +166,6 @@ func (scr *SearchCommonReduce) ReduceSearchResultData(ctx context.Context, searc
 		// 	// return nil, errors.New("the length (topk) between all result of query is different")
 		// }
 		ret.Topks = append(ret.Topks, j)
-
-		// limit search result to avoid oom
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 	log.Debug("skip duplicated search result", zap.Int64("count", skipDupCnt))
 	return ret, nil
@@ -268,6 +267,10 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 					fieldsData := searchResultData[sel].FieldsData
 					fieldIdxs := idxComputers[sel].Compute(idx)
 					retSize += typeutil.AppendFieldData(ret.FieldsData, fieldsData, idx, fieldIdxs...)
+					// limit search result to avoid oom
+					if retSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 					typeutil.AppendPKs(ret.Ids, id)
 					ret.Scores = append(ret.Scores, score)
 					if hasElementIndices {
@@ -285,11 +288,6 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 			offsets[sel]++
 		}
 		ret.Topks = append(ret.Topks, j)
-
-		// limit search result to avoid oom
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 	ret.GroupByFieldValue = gpFieldBuilder.Build()
 	if float64(filteredCount) >= 0.3*float64(groupBound) {

@@ -358,6 +358,10 @@ func reduceSearchResultDataWithGroupBy(ctx context.Context, subSearchResultData 
 				if len(ret.Results.FieldsData) > 0 {
 					fieldIdxs := idxComputers[groupEntity.subSearchIdx].Compute(groupEntity.resultIdx)
 					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, groupEntity.resultIdx, fieldIdxs...)
+					// limit search result to avoid oom
+					if retSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 				}
 				typeutil.AppendPKs(ret.Results.Ids, groupEntity.id)
 				ret.Results.Scores = append(ret.Results.Scores, groupEntity.score)
@@ -374,11 +378,6 @@ func reduceSearchResultDataWithGroupBy(ctx context.Context, subSearchResultData 
 		realTopK = j
 		ret.Results.Topks = append(ret.Results.Topks, realTopK)
 		ret.Results.GroupByFieldValue = gpFieldBuilder.Build()
-
-		// limit search result to avoid oom
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 	ret.Results.TopK = realTopK // realTopK is the topK of the nq-th query
 	if !metric.PositivelyRelated(metricType) {
@@ -441,8 +440,12 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 		}
 	}
 
+	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	subSearchNum := len(subSearchResultData)
 	if subSearchNum == 1 && offset == 0 {
+		if typeutil.CalcFieldDataPayloadSize(subSearchResultData[0].GetFieldsData()...) > maxOutputSize {
+			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+		}
 		// sorting is not needed if there is only one shard and no offset, assigning the result directly.
 		//  we still need to adjust the scores later.
 		ret.Results = subSearchResultData[0]
@@ -469,7 +472,6 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 			idxComputers[i] = typeutil.NewFieldDataIdxComputer(srd.FieldsData)
 		}
 
-		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 		// reducing nq * topk results
 		for i := int64(0); i < nq; i++ {
 			var (
@@ -504,6 +506,10 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 					fieldsData := subSearchResultData[subSearchIdx].FieldsData
 					fieldIdxs := idxComputers[subSearchIdx].Compute(resultDataIdx)
 					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, fieldsData, resultDataIdx, fieldIdxs...)
+					// limit search result to avoid oom
+					if retSize > maxOutputSize {
+						return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+					}
 				}
 				typeutil.CopyPk(ret.Results.Ids, subSearchResultData[subSearchIdx].GetIds(), int(resultDataIdx))
 				ret.Results.Scores = append(ret.Results.Scores, score)
@@ -518,11 +524,6 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 			}
 			realTopK = j
 			ret.Results.Topks = append(ret.Results.Topks, realTopK)
-
-			// limit search result to avoid oom
-			if retSize > maxOutputSize {
-				return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-			}
 		}
 		ret.Results.TopK = realTopK // realTopK is the topK of the nq-th query
 	}

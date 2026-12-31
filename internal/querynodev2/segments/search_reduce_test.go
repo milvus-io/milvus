@@ -2,6 +2,8 @@ package segments
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -9,6 +11,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -419,6 +423,105 @@ func (suite *SearchReduceSuite) TestElementIndices_InconsistentWithData() {
 	_, err := searchReduce.ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{data1, data2}, reduceInfo)
 	suite.Error(err)
 	suite.Contains(err.Error(), "misses element indices")
+}
+
+func (suite *SearchReduceSuite) TestMaxOutputSizeEnforcement() {
+	item := &paramtable.Get().QuotaConfig.MaxOutputSize
+	old := item.GetValue()
+	paramtable.Get().Save(item.Key, strconv.FormatInt(2500, 10))
+	defer paramtable.Get().Save(item.Key, old)
+
+	makeWideResult := func(ids []int64, scores []float32) *schemapb.SearchResultData {
+		vals := make([]string, len(ids))
+		for i := range vals {
+			vals[i] = strings.Repeat("w", 1000)
+		}
+		res := mock_segcore.GenSearchResultData(1, int64(len(ids)), ids, scores, []int64{int64(len(ids))})
+		res.FieldsData = []*schemapb.FieldData{
+			{
+				FieldId: 101,
+				Type:    schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_StringData{
+							StringData: &schemapb.StringArray{Data: vals},
+						},
+					},
+				},
+			},
+		}
+		return res
+	}
+
+	suite.Run("common_reduce_enforces_limit", func() {
+		d1 := makeWideResult([]int64{1, 2, 3}, []float32{9, 7, 5})
+		d2 := makeWideResult([]int64{4, 5, 6}, []float32{8, 6, 4})
+		info := reduce.NewReduceSearchResultInfo(1, 6).WithGroupSize(1)
+		_, err := (&SearchCommonReduce{}).ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{d1, d2}, info)
+		suite.Require().Error(err)
+		suite.ErrorIs(err, merr.ErrParameterInvalid)
+	})
+
+	suite.Run("groupby_enforces_limit", func() {
+		d1 := makeWideResult([]int64{1, 2}, []float32{9, 7})
+		d2 := makeWideResult([]int64{3, 4}, []float32{8, 6})
+		d1.GroupByFieldValue = &schemapb.FieldData{FieldId: 201, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}}}}}
+		d2.GroupByFieldValue = &schemapb.FieldData{FieldId: 201, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{30, 40}}}}}}
+		info := reduce.NewReduceSearchResultInfo(1, 4).WithGroupSize(1).WithGroupByField(201)
+		_, err := (&SearchGroupByReduce{}).ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{d1, d2}, info)
+		suite.Require().Error(err)
+		suite.ErrorIs(err, merr.ErrParameterInvalid)
+	})
+
+	suite.Run("single_result_shortcut_checks_result_data", func() {
+		d1 := makeWideResult([]int64{1, 2, 3}, []float32{9, 7, 5})
+		info := reduce.NewReduceSearchResultInfo(1, 3).WithGroupSize(1)
+		_, err := ReduceSearchResults(context.TODO(), []*internalpb.SearchResults{{ResultData: d1}}, info)
+		suite.Require().Error(err)
+		suite.ErrorIs(err, merr.ErrParameterInvalid)
+	})
+
+	suite.Run("merge_internal_retrieve_returns_input_error", func() {
+		makeRetrieve := func(ids []int64) *internalpb.RetrieveResults {
+			vals := make([]string, len(ids))
+			for i := range vals {
+				vals[i] = strings.Repeat("w", 1000)
+			}
+			ts := make([]int64, len(ids))
+			for i := range ts {
+				ts[i] = int64(i + 1)
+			}
+			return &internalpb.RetrieveResults{
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+				FieldsData: []*schemapb.FieldData{
+					{
+						FieldId: 1, // common.TimeStampField
+						Type:    schemapb.DataType_Int64,
+						Field: &schemapb.FieldData_Scalars{
+							Scalars: &schemapb.ScalarField{
+								Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ts}},
+							},
+						},
+					},
+					{
+						FieldId: 101,
+						Type:    schemapb.DataType_VarChar,
+						Field: &schemapb.FieldData_Scalars{
+							Scalars: &schemapb.ScalarField{
+								Data: &schemapb.ScalarField_StringData{
+									StringData: &schemapb.StringArray{Data: vals},
+								},
+							},
+						},
+					},
+				},
+			}
+		}
+		_, err := MergeInternalRetrieveResult(context.TODO(), []*internalpb.RetrieveResults{makeRetrieve([]int64{1, 2}), makeRetrieve([]int64{3, 4})}, NewMergeParam(4, nil, nil, reduce.IReduceNoOrder))
+		suite.Require().Error(err)
+		suite.ErrorIs(err, merr.ErrParameterInvalid)
+		suite.Equal(merr.InputError, merr.GetErrorType(err))
+	})
 }
 
 func TestSearchReduce(t *testing.T) {

@@ -1071,8 +1071,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetStringData().Data = append(dstScalar.GetStringData().Data, srcScalar.StringData.Data[idx])
 				}
-				/* #nosec G103 */
-				appendSize += int64(unsafe.Sizeof(srcScalar.StringData.Data[idx]))
+				appendSize += int64(len(srcScalar.StringData.Data[idx]))
 			case *schemapb.ScalarField_ArrayData:
 				if dstScalar.GetArrayData() == nil {
 					dstScalar.Data = &schemapb.ScalarField_ArrayData{
@@ -1084,8 +1083,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetArrayData().Data = append(dstScalar.GetArrayData().Data, srcScalar.ArrayData.Data[idx])
 				}
-				/* #nosec G103 */
-				appendSize += int64(unsafe.Sizeof(srcScalar.ArrayData.Data[idx]))
+				appendSize += int64(proto.Size(srcScalar.ArrayData.Data[idx]))
 			case *schemapb.ScalarField_JsonData:
 				if dstScalar.GetJsonData() == nil {
 					dstScalar.Data = &schemapb.ScalarField_JsonData{
@@ -1096,8 +1094,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetJsonData().Data = append(dstScalar.GetJsonData().Data, srcScalar.JsonData.Data[idx])
 				}
-				/* #nosec G103 */
-				appendSize += int64(unsafe.Sizeof(srcScalar.JsonData.Data[idx]))
+				appendSize += int64(len(srcScalar.JsonData.Data[idx]))
 			case *schemapb.ScalarField_TimestamptzData:
 				if dstScalar.GetTimestamptzData() == nil {
 					dstScalar.Data = &schemapb.ScalarField_TimestamptzData{
@@ -1120,7 +1117,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetGeometryData().Data = append(dstScalar.GetGeometryData().Data, srcScalar.GeometryData.Data[idx])
 				}
-				appendSize += int64(unsafe.Sizeof(srcScalar.GeometryData.Data[idx]))
+				appendSize += int64(len(srcScalar.GeometryData.Data[idx]))
 			// just for result
 			case *schemapb.ScalarField_GeometryWktData:
 				if dstScalar.GetGeometryWktData() == nil {
@@ -1132,6 +1129,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstScalar.GetGeometryWktData().Data = append(dstScalar.GetGeometryWktData().Data, srcScalar.GeometryWktData.Data[idx])
 				}
+				appendSize += int64(len(srcScalar.GeometryWktData.Data[idx]))
 			}
 		case *schemapb.FieldData_Vectors:
 			dim := fieldType.Vectors.Dim
@@ -1158,8 +1156,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 						dstBinaryVector := dstVector.Data.(*schemapb.VectorField_BinaryVector)
 						dstBinaryVector.BinaryVector = append(dstBinaryVector.BinaryVector, srcVector.BinaryVector[fieldIdx*(dim/8):(fieldIdx+1)*(dim/8)]...)
 					}
-					/* #nosec G103 */
-					appendSize += int64(unsafe.Sizeof(srcVector.BinaryVector[fieldIdx*(dim/8) : (fieldIdx+1)*(dim/8)]))
+					appendSize += dim / 8
 				}
 			case *schemapb.VectorField_FloatVector:
 				if !isNullRow {
@@ -1174,8 +1171,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 					} else {
 						dstVector.GetFloatVector().Data = append(dstVector.GetFloatVector().Data, srcVector.FloatVector.Data[fieldIdx*dim:(fieldIdx+1)*dim]...)
 					}
-					/* #nosec G103 */
-					appendSize += int64(unsafe.Sizeof(srcVector.FloatVector.Data[fieldIdx*dim : (fieldIdx+1)*dim]))
+					appendSize += dim * 4
 				}
 			case *schemapb.VectorField_Float16Vector:
 				if !isNullRow {
@@ -1189,8 +1185,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 						dstFloat16Vector := dstVector.Data.(*schemapb.VectorField_Float16Vector)
 						dstFloat16Vector.Float16Vector = append(dstFloat16Vector.Float16Vector, srcVector.Float16Vector[fieldIdx*(dim*2):(fieldIdx+1)*(dim*2)]...)
 					}
-					/* #nosec G103 */
-					appendSize += int64(unsafe.Sizeof(srcVector.Float16Vector[fieldIdx*(dim*2) : (fieldIdx+1)*(dim*2)]))
+					appendSize += dim * 2
 				}
 			case *schemapb.VectorField_Bfloat16Vector:
 				if !isNullRow {
@@ -1204,8 +1199,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 						dstBfloat16Vector := dstVector.Data.(*schemapb.VectorField_Bfloat16Vector)
 						dstBfloat16Vector.Bfloat16Vector = append(dstBfloat16Vector.Bfloat16Vector, srcVector.Bfloat16Vector[fieldIdx*(dim*2):(fieldIdx+1)*(dim*2)]...)
 					}
-					/* #nosec G103 */
-					appendSize += int64(unsafe.Sizeof(srcVector.Bfloat16Vector[fieldIdx*(dim*2) : (fieldIdx+1)*(dim*2)]))
+					appendSize += dim * 2
 				}
 			case *schemapb.VectorField_SparseFloatVector:
 				if !isNullRow {
@@ -1233,8 +1227,7 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 						dstInt8Vector := dstVector.Data.(*schemapb.VectorField_Int8Vector)
 						dstInt8Vector.Int8Vector = append(dstInt8Vector.Int8Vector, srcVector.Int8Vector[fieldIdx*dim:(fieldIdx+1)*dim]...)
 					}
-					/* #nosec G103 */
-					appendSize += int64(unsafe.Sizeof(srcVector.Int8Vector[fieldIdx*dim : (fieldIdx+1)*dim]))
+					appendSize += dim
 				}
 			case *schemapb.VectorField_VectorArray:
 				if dstVector.GetVectorArray() == nil {
@@ -1248,11 +1241,92 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 				} else {
 					dstVector.GetVectorArray().Data = append(dstVector.GetVectorArray().Data, srcVector.VectorArray.Data[fieldIdx])
 				}
+				appendSize += int64(proto.Size(srcVector.VectorArray.Data[fieldIdx]))
 			}
 		}
 	}
 
 	return
+}
+
+// CalcFieldDataPayloadSize returns the total payload byte size across fields,
+// using the same per-type accounting rules as AppendFieldData.
+func CalcFieldDataPayloadSize(fields ...*schemapb.FieldData) int64 {
+	var total int64
+	for _, fd := range fields {
+		if fd == nil {
+			continue
+		}
+		switch field := fd.Field.(type) {
+		case *schemapb.FieldData_Scalars:
+			if field.Scalars == nil {
+				continue
+			}
+			switch data := field.Scalars.Data.(type) {
+			case *schemapb.ScalarField_BoolData:
+				total += int64(len(data.BoolData.GetData()))
+			case *schemapb.ScalarField_IntData:
+				total += int64(len(data.IntData.GetData())) * 4
+			case *schemapb.ScalarField_LongData:
+				total += int64(len(data.LongData.GetData())) * 8
+			case *schemapb.ScalarField_FloatData:
+				total += int64(len(data.FloatData.GetData())) * 4
+			case *schemapb.ScalarField_DoubleData:
+				total += int64(len(data.DoubleData.GetData())) * 8
+			case *schemapb.ScalarField_TimestamptzData:
+				total += int64(len(data.TimestamptzData.GetData())) * 8
+			case *schemapb.ScalarField_StringData:
+				for _, s := range data.StringData.GetData() {
+					total += int64(len(s))
+				}
+			case *schemapb.ScalarField_ArrayData:
+				for _, elem := range data.ArrayData.GetData() {
+					total += int64(proto.Size(elem))
+				}
+			case *schemapb.ScalarField_JsonData:
+				for _, b := range data.JsonData.GetData() {
+					total += int64(len(b))
+				}
+			case *schemapb.ScalarField_GeometryData:
+				for _, b := range data.GeometryData.GetData() {
+					total += int64(len(b))
+				}
+			case *schemapb.ScalarField_GeometryWktData:
+				for _, s := range data.GeometryWktData.GetData() {
+					total += int64(len(s))
+				}
+			}
+		case *schemapb.FieldData_Vectors:
+			if field.Vectors == nil {
+				continue
+			}
+			switch data := field.Vectors.Data.(type) {
+			case *schemapb.VectorField_BinaryVector:
+				total += int64(len(data.BinaryVector))
+			case *schemapb.VectorField_FloatVector:
+				total += int64(len(data.FloatVector.GetData())) * 4
+			case *schemapb.VectorField_Float16Vector:
+				total += int64(len(data.Float16Vector))
+			case *schemapb.VectorField_Bfloat16Vector:
+				total += int64(len(data.Bfloat16Vector))
+			case *schemapb.VectorField_Int8Vector:
+				total += int64(len(data.Int8Vector))
+			case *schemapb.VectorField_SparseFloatVector:
+				for _, row := range data.SparseFloatVector.GetContents() {
+					total += int64(len(row))
+				}
+			case *schemapb.VectorField_VectorArray:
+				for _, elem := range data.VectorArray.GetData() {
+					total += int64(proto.Size(elem))
+				}
+			}
+		case *schemapb.FieldData_StructArrays:
+			if field.StructArrays != nil {
+				total += CalcFieldDataPayloadSize(field.StructArrays.GetFields()...)
+			}
+		}
+	}
+	return total
 }
 
 func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, rowIndices ...[]int64) {
