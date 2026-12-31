@@ -57,6 +57,7 @@
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/lob_column/lob_reference.h"
+#include "monitor/Monitor.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
@@ -453,7 +454,7 @@ TEST(TextMatch, WhitespaceDistinguishesNulFromPrefixAndEscape) {
     index.create_reader(milvus::index::SetBitsetSealed);
     for (size_t i = 0; i < docs.size(); ++i) {
         TargetBitmap hits(docs.size());
-        index.match_query(docs[i], 1, &hits);
+        index.text_match(docs[i], false, 1).match_into(hits);
         ASSERT_EQ(hits.count(), 1);
         EXPECT_TRUE(hits[i]);
     }
@@ -2051,6 +2052,74 @@ TEST(TextMatch, GrowingReadThatMustSeeItsRowsCommitsThem) {
                       Rows{1});
         }
         EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 2);
+    }
+}
+
+TEST(TextMatch, GrowingSparseFilterRespectsReadConsistency) {
+    using proto::common::ConsistencyLevel;
+    ScopedSegcoreConfigRestore restore;
+    SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+        60 * 60 * 1000);
+    const auto enabled = OPTIMIZE_EXPR_ENABLED.exchange(true);
+    auto reset =
+        folly::makeGuard([&] { OPTIMIZE_EXPR_ENABLED.store(enabled); });
+
+    auto schema = GenTestSchema();
+    const FieldId text(101);
+    constexpr int64_t batch = 16;
+    std::vector<proto::plan::GenericValue> keys(3);
+    keys[0].set_int64_val(1);
+    keys[1].set_int64_val(batch + 1);
+    keys[2].set_int64_val(batch + 2);
+    auto pk = std::make_shared<expr::TermFilterExpr>(
+        expr::ColumnInfo(FieldId(100), DataType::INT64), std::move(keys));
+    for (auto op : {OpType::TextMatch, OpType::PhraseMatch}) {
+        SCOPED_TRACE(proto::plan::OpType_Name(op));
+        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+        for (int64_t begin = 0; begin < 2 * batch; begin += batch) {
+            auto data = DataGen(schema, batch, 42, begin);
+            auto* fields = data.raw_->mutable_fields_data();
+            auto* ids = fields->at(0).mutable_scalars()->mutable_long_data();
+            auto* titles =
+                fields->at(1).mutable_scalars()->mutable_string_data();
+            for (int64_t i = 0; i < batch; ++i) {
+                data.row_ids_[i] = begin + i;
+                ids->set_data(i, begin + i);
+                titles->set_data(i, i == 2 ? "boston" : "new york");
+            }
+            seg->PreInsert(batch);
+            seg->Insert(begin,
+                        batch,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.raw_);
+            if (begin == 0) {
+                seg->GetTextIndex(nullptr, text)
+                    .get()
+                    ->EnsureAddedDocumentsVisible();
+            }
+        }
+        auto leaf = GetMatchExpr(
+            schema, "new york", op, op == OpType::TextMatch ? 2 : 0);
+        auto filter = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID,
+            std::make_shared<expr::LogicalBinaryExpr>(
+                expr::LogicalBinaryExpr::OpType::And, pk, leaf->filter()));
+        // Only the first batch is published until a Strong read requests both.
+        const auto& lookups =
+            ::milvus::monitor::internal_text_match_lookup_docs_total;
+        for (auto level :
+             {ConsistencyLevel::Bounded, ConsistencyLevel::Strong}) {
+            const auto before = lookups.Value();
+            auto hits = ExecuteQueryExpr(
+                filter, seg.get(), 2 * batch, MAX_TIMESTAMP, level);
+            ASSERT_EQ(hits.size(), 2 * batch);
+            EXPECT_EQ(lookups.Value() - before, 3);
+            EXPECT_EQ(hits.count(), level == ConsistencyLevel::Strong ? 2 : 1);
+            EXPECT_TRUE(hits[1]);
+            EXPECT_EQ(bool(hits[batch + 1]), level == ConsistencyLevel::Strong);
+            EXPECT_FALSE(hits[batch + 2]);
+        }
     }
 }
 

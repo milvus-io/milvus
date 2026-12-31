@@ -11,7 +11,11 @@
 
 #pragma once
 
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <boost/filesystem.hpp>
 
 #include "cachinglayer/Manager.h"
@@ -19,6 +23,52 @@
 #include "index/IndexStats.h"
 
 namespace milvus::index {
+
+enum class TextQueryKind { Match, Phrase, Fuzzy };
+
+// One evaluation on one reader. Each query owns its text and reuses
+// its own execution state. Construction does not open or analyze anything.
+class TextMatchQuery {
+ public:
+    TextMatchQuery(TextQueryKind kind,
+                   std::string_view text,
+                   uint32_t parameter);
+    ~TextMatchQuery();
+
+    TextMatchQuery(const TextMatchQuery&) = delete;
+    TextMatchQuery&
+    operator=(const TextMatchQuery&) = delete;
+
+    const TextQueryKind kind;
+    const std::string text;
+    // Minimum should match, phrase slop or maximum edit distance.
+    const uint32_t parameter;
+
+ private:
+    friend class TextMatchIndex;
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// Row or element coordinates. By default, match the full visible prefix.
+// A length requests every row of [start, start + length). Alternatively,
+// a mask selects slots at start + i, or offsets[i] when provided.
+// Offsets can repeat and arrive in any order. Both views are borrowed.
+struct TextMatchInput {
+    int64_t covered;
+    int64_t visible;
+    int64_t start = 0;
+    std::span<const int32_t> offsets{};
+    TargetBitmapView mask{};
+    std::optional<size_t> length{};
+};
+
+struct TextMatchResult {
+    TargetBitmap hits;
+    TargetBitmap valid;
+    // Published prefix in document (or element) coordinates.
+    int64_t covered = 0;
+};
 
 using stdclock = std::chrono::high_resolution_clock;
 class TextMatchIndex : public InvertedIndexTantivy<std::string> {
@@ -103,6 +153,11 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     void
     RegisterAnalyzer(const char* analyzer_name, const char* analyzer_params);
 
+    // Full requests return visible bits. Selections can decline to the full
+    // result path. Reuse the same query to keep a stable searcher across batches.
+    std::optional<TextMatchResult>
+    Match(TextMatchQuery& query, const TextMatchInput& input);
+
     TargetBitmap
     MatchQuery(const std::string& query, uint32_t min_should_match);
 
@@ -113,8 +168,11 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     FuzzyMatchQuery(const std::string& query, uint32_t max_edit_distance);
 
  private:
+    void
+    RefreshReader();
+
     TargetBitmap
-    PrepareBitset();
+    MatchAll(const std::string& query, bool phrase, uint32_t parameter);
 
     bool
     shouldTriggerCommit();

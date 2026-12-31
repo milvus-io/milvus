@@ -29,6 +29,7 @@
 #include "exec/expression/Element.h"
 #include "index/Meta.h"
 #include "index/ScalarIndex.h"
+#include "index/TextMatchIndex.h"
 #include "segcore/SegmentInterface.h"
 #include "query/Utils.h"
 #include "common/RegexQuery.h"
@@ -1188,7 +1189,7 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     CanUseIndexForArray();
 
     VectorPtr
-    ExecTextMatch(const OffsetVector* offsets);
+    ExecTextMatch(EvalCtx& context);
 
     std::optional<VectorPtr>
     ExecNgramMatch(EvalCtx& context);
@@ -1218,6 +1219,21 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     PinWrapper<index::NgramInvertedIndex*> pinned_ngram_index_{nullptr};
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
     bool enable_sub_expr_cache_write_{true};
+
+    // One pin and one query for the whole sequence of candidate batches.
+    // The query must be destroyed before its reader is unpinned.
+    struct TextMatchState {
+        PinWrapper<index::TextMatchIndex*> reader;
+        index::TextMatchQuery query;
+
+        TextMatchState(PinWrapper<index::TextMatchIndex*> pin,
+                       index::TextQueryKind kind,
+                       std::string_view text,
+                       uint32_t parameter)
+            : reader(std::move(pin)), query(kind, text, parameter) {
+        }
+    };
+    std::unique_ptr<TextMatchState> text_match_;
 
     // Cached regex objects — constructed once per segment, reused across batches.
     bool regex_cache_inited_{false};
