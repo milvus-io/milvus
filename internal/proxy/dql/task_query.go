@@ -95,6 +95,8 @@ type QueryTask struct {
 
 	internalTask         bool
 	reQuery              bool
+	ttlTimestamp         Timestamp
+	snapshotTimestamp    Timestamp
 	allQueryCnt          int64
 	totalRelatedDataSize int64
 	mustUsePartitionKey  bool
@@ -990,23 +992,28 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.GuaranteeTimestamp = guaranteeTs
-	// Extract physical time for entity-level TTL (issue #47413)
-	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
-	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 	// need modify mvccTs and guaranteeTs for iterator specially
-	if t.queryParams.isIterator && t.request.GetGuaranteeTimestamp() > 0 {
+	if t.snapshotTimestamp != 0 {
+		t.MvccTimestamp = t.snapshotTimestamp
+		t.GuaranteeTimestamp = t.snapshotTimestamp
+	} else if t.queryParams.isIterator && t.request.GetGuaranteeTimestamp() > 0 {
 		t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
 		t.GuaranteeTimestamp = t.request.GetGuaranteeTimestamp()
 	}
 	t.IsIterator = queryParams.isIterator
 
+	ttlTimestamp := t.effectiveTTLTimestamp()
+	// Extract physical time for entity-level TTL (issue #47413)
+	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
+	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+
 	if collectionInfo.CollectionTTL != 0 {
-		physicalTime := tsoutil.PhysicalTime(t.GetBase().GetTimestamp())
+		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
 		expireTime := physicalTime.Add(-time.Duration(collectionInfo.CollectionTTL))
 		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
 		// preventing overflow, abort
-		if t.CollectionTtlTimestamps > t.GetBase().GetTimestamp() {
-			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", t.GetBase().GetTimestamp(), collectionInfo.CollectionTTL)
+		if t.CollectionTtlTimestamps > ttlTimestamp {
+			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", ttlTimestamp, collectionInfo.CollectionTTL)
 		}
 	}
 	deadline, ok := t.TraceCtx().Deadline()
@@ -1019,7 +1026,8 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		mlog.Uint64("guarantee_ts", guaranteeTs),
 		mlog.Uint64("mvcc_ts", t.GetMvccTimestamp()),
 		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
-		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps),
+		mlog.Uint64("entity_ttl_physical_time", t.EntityTtlPhysicalTime))
 	return nil
 }
 
@@ -1250,6 +1258,26 @@ func (t *QueryTask) formatTimeFields(ctx context.Context) error {
 
 // MarkInternal excludes synthesized reads from request-level phase observation.
 func (t *QueryTask) MarkInternal() { t.internalTask = true }
+
+// SetSnapshotTimestamp pins an internal query (without channelsMvcc) to a
+// specific MVCC, guarantee, and TTL snapshot timestamp without enabling
+// iterator reduce semantics.
+func (t *QueryTask) SetSnapshotTimestamp(ts Timestamp) {
+	t.snapshotTimestamp = ts
+}
+
+func (t *QueryTask) effectiveTTLTimestamp() Timestamp {
+	if t.ttlTimestamp != 0 {
+		return t.ttlTimestamp
+	}
+	if t.snapshotTimestamp != 0 {
+		return t.snapshotTimestamp
+	}
+	if t.queryParams.isIterator && t.MvccTimestamp != 0 {
+		return t.MvccTimestamp
+	}
+	return t.BeginTs()
+}
 
 func (t *QueryTask) IsInternalTask() bool { return t.internalTask || t.reQuery }
 

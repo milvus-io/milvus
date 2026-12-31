@@ -238,6 +238,8 @@ func TestSearchTask_RequeryKeepsSearchTimestamp(t *testing.T) {
 	ctx := context.Background()
 	searchTime := time.Unix(1_700_000_000, 0)
 	searchTS := tsoutil.ComposeTSByTime(searchTime)
+	snapshotTime := searchTime.Add(-2 * time.Minute)
+	snapshotTS := tsoutil.ComposeTSByTime(snapshotTime)
 	schedulerTS := tsoutil.ComposeTSByTime(searchTime.Add(2 * time.Second))
 	collectionTTL := time.Hour
 	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
@@ -259,25 +261,65 @@ func TestSearchTask_RequeryKeepsSearchTimestamp(t *testing.T) {
 		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
 	})
 
-	// With a fresh requery timestamp, Strong only moves the collection TTL
-	// cutoff; Bounded also moves the guarantee and the entity TTL cutoff.
+	// With a fresh requery timestamp, both Strong and Bounded move the
+	// collection and entity TTL cutoffs; Bounded also moves the guarantee.
+	// On subsequent search iterator pages (snapshotTS < searchTS < schedulerTS),
+	// Search evaluates TTL at snapshotTS while requery keeps IsIterator=false,
+	// so requery must carry snapshotTS as its TTL cutoff too.
 	for _, tc := range []struct {
-		name          string
-		level         commonpb.ConsistencyLevel
-		guaranteeTime time.Time
+		name              string
+		level             commonpb.ConsistencyLevel
+		isIterator        bool
+		mvccTS            uint64
+		guaranteeTime     time.Time
+		wantGuaranteeTime time.Time
+		wantTTLTime       time.Time
 	}{
-		{name: "strong", level: commonpb.ConsistencyLevel_Strong, guaranteeTime: searchTime},
-		{name: "bounded", level: commonpb.ConsistencyLevel_Bounded, guaranteeTime: searchTime.Add(-gracefulTime)},
+		{
+			name:              "strong",
+			level:             commonpb.ConsistencyLevel_Strong,
+			guaranteeTime:     searchTime,
+			wantGuaranteeTime: searchTime,
+			wantTTLTime:       searchTime,
+		},
+		{
+			name:              "bounded",
+			level:             commonpb.ConsistencyLevel_Bounded,
+			guaranteeTime:     searchTime.Add(-gracefulTime),
+			wantGuaranteeTime: searchTime.Add(-gracefulTime),
+			wantTTLTime:       searchTime,
+		},
+		{
+			name:              "iterator subsequent page strong",
+			level:             commonpb.ConsistencyLevel_Strong,
+			isIterator:        true,
+			mvccTS:            snapshotTS,
+			guaranteeTime:     snapshotTime,
+			wantGuaranteeTime: snapshotTime,
+			wantTTLTime:       snapshotTime,
+		},
+		{
+			name:              "iterator subsequent page bounded",
+			level:             commonpb.ConsistencyLevel_Bounded,
+			isIterator:        true,
+			mvccTS:            snapshotTS,
+			guaranteeTime:     snapshotTime,
+			wantGuaranteeTime: searchTime.Add(-gracefulTime),
+			wantTTLTime:       snapshotTime,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requeryTask = nil
 			searchTask := &SearchTask{
-				ctx: ctx,
+				ctx:        ctx,
+				isIterator: tc.isIterator,
 				SearchRequest: &internalpb.SearchRequest{
 					Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Search, Timestamp: searchTS},
 					CollectionID:       collectionID,
 					ConsistencyLevel:   tc.level,
 					GuaranteeTimestamp: tsoutil.ComposeTSByTime(tc.guaranteeTime),
+					MvccTimestamp:      tc.mvccTS,
+					IsIterator:         tc.isIterator,
 				},
 				request: &milvuspb.SearchRequest{CollectionName: collectionName},
 				schema:  schema,
@@ -297,10 +339,11 @@ func TestSearchTask_RequeryKeepsSearchTimestamp(t *testing.T) {
 			requeryTask.SetTs(schedulerTS)
 			require.NoError(t, requeryTask.PreExecute(ctx))
 
+			require.False(t, requeryTask.GetIsIterator())
 			require.Equal(t, searchTS, requeryTask.BeginTs())
-			require.Equal(t, tsoutil.ComposeTSByTime(tc.guaranteeTime), requeryTask.GetGuaranteeTimestamp())
-			require.Equal(t, tsoutil.ComposeTSByTime(searchTime.Add(-collectionTTL)), requeryTask.GetCollectionTtlTimestamps())
-			require.Equal(t, uint64(tc.guaranteeTime.UnixMilli()*1000), requeryTask.GetEntityTtlPhysicalTime())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.wantGuaranteeTime), requeryTask.GetGuaranteeTimestamp())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.wantTTLTime.Add(-collectionTTL)), requeryTask.GetCollectionTtlTimestamps())
+			require.Equal(t, uint64(tc.wantTTLTime.UnixMilli()*1000), requeryTask.GetEntityTtlPhysicalTime())
 		})
 	}
 }

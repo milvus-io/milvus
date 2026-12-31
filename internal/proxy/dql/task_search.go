@@ -386,9 +386,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.GuaranteeTimestamp = guaranteeTs
-	// Extract physical time for entity-level TTL (issue #47413)
-	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
-	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 	t.ConsistencyLevel = consistencyLevel
 	if t.isIterator && t.request.GetGuaranteeTimestamp() > 0 {
 		t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
@@ -405,13 +402,18 @@ func (t *SearchTask) PreExecute(ctx context.Context) error {
 		t.Username = username
 	}
 
+	ttlTimestamp := t.effectiveTTLTimestamp()
+	// Extract physical time for entity-level TTL (issue #47413)
+	physicalTimeMs, _ := tsoutil.ParseHybridTs(ttlTimestamp)
+	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+
 	if collectionInfo.CollectionTTL != 0 {
-		physicalTime := tsoutil.PhysicalTime(t.GetBase().GetTimestamp())
+		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
 		expireTime := physicalTime.Add(-time.Duration(collectionInfo.CollectionTTL))
 		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
 		// preventing overflow, abort
-		if t.CollectionTtlTimestamps > t.GetBase().GetTimestamp() {
-			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", t.GetBase().GetTimestamp(), collectionInfo.CollectionTTL)
+		if t.CollectionTtlTimestamps > ttlTimestamp {
+			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", ttlTimestamp, collectionInfo.CollectionTTL)
 		}
 	}
 
@@ -426,8 +428,16 @@ func (t *SearchTask) PreExecute(ctx context.Context) error {
 		mlog.Bool("use_default_consistency", useDefaultConsistency),
 		mlog.Any("consistency level", consistencyLevel),
 		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
-		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps),
+		mlog.Uint64("entity_ttl_physical_time", t.EntityTtlPhysicalTime))
 	return nil
+}
+
+func (t *SearchTask) effectiveTTLTimestamp() Timestamp {
+	if t.isIterator && t.MvccTimestamp != 0 {
+		return t.MvccTimestamp
+	}
+	return t.BeginTs()
 }
 
 func (t *SearchTask) checkNq(ctx context.Context) (int64, error) {

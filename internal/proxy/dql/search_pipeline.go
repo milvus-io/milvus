@@ -1254,6 +1254,7 @@ type requeryOperator struct {
 	outputFieldNames []string
 
 	timestamp          uint64
+	ttlTimestamp       uint64
 	dbName             string
 	collectionName     string
 	collectionID       int64
@@ -1318,6 +1319,7 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		traceCtx:           t.TraceCtx(),
 		outputFieldNames:   outputFieldNames.Collect(),
 		timestamp:          t.BeginTs(),
+		ttlTimestamp:       t.effectiveTTLTimestamp(),
 		dbName:             dbName,
 		collectionName:     collectionName,
 		collectionID:       t.GetCollectionID(),
@@ -1412,6 +1414,7 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 		preferredNodes: preferredNodes,
 		fastSkip:       true,
 		reQuery:        true,
+		ttlTimestamp:   op.ttlTimestamp,
 		node:           op.node,
 		chMgr:          op.node.ChMgr(),
 	}

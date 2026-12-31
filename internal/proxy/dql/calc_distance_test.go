@@ -20,6 +20,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,6 +41,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -577,8 +580,9 @@ func TestApplyCalcDistanceToPlan_DynamicAndPkCollision(t *testing.T) {
 // taskmodel.QueryRunner, returning a canned QueryResults for the internal
 // reference-vector query of resolveExpressionVector.
 type mockQueryRunner struct {
-	results *milvuspb.QueryResults
-	err     error
+	results  *milvuspb.QueryResults
+	err      error
+	captured *QueryTask
 }
 
 func (m *mockQueryRunner) GetMetaCache() metacache.Cache        { return nil }
@@ -591,7 +595,10 @@ func (m *mockQueryRunner) CheckClusterPrivilege(context.Context, interface{}, st
 	return nil
 }
 
-func (m *mockQueryRunner) ExecuteQuery(context.Context, taskmodel.Task, trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+func (m *mockQueryRunner) ExecuteQuery(_ context.Context, qt taskmodel.Task, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+	if queryTask, ok := qt.(*QueryTask); ok {
+		m.captured = queryTask
+	}
 	return m.results, segcore.StorageCost{}, m.err
 }
 
@@ -762,6 +769,88 @@ func TestResolveExpressionVector(t *testing.T) {
 		_, err := task.resolveExpressionVector(ctx, "pk == 1", "vec", 4, nil)
 		require.Error(t, err)
 	})
+}
+
+func TestResolveExpressionVector_IteratorSnapshotTimestamp(t *testing.T) {
+	const (
+		collectionName = "cd"
+		collectionID   = int64(100)
+	)
+	ctx := context.Background()
+	beginTime := time.Unix(1_700_000_000, 0)
+	beginTS := tsoutil.ComposeTSByTime(beginTime)
+	snapshotTime := beginTime.Add(-2 * time.Minute)
+	snapshotTS := tsoutil.ComposeTSByTime(snapshotTime)
+	schedulerTS := tsoutil.ComposeTSByTime(beginTime.Add(2 * time.Second))
+	collectionTTL := time.Hour
+	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+
+	res := exprResults(vectorFieldData(schemapb.DataType_FloatVector, &schemapb.VectorField{
+		Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}}},
+	}))
+	outer := expressionQueryTask(res)
+	info := &collectionInfo{
+		CollID:        collectionID,
+		Schema:        outer.schema,
+		CollectionTTL: uint64(collectionTTL),
+	}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, collectionID, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionSchema, outer.schema, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+
+	for _, tc := range []struct {
+		name          string
+		isIterator    bool
+		reqGuarantee  uint64
+		wantGuarantee uint64
+		wantMvcc      uint64
+		wantTTLTime   time.Time
+	}{
+		{
+			name:          "iterator subsequent page bounded",
+			isIterator:    true,
+			reqGuarantee:  snapshotTS,
+			wantGuarantee: snapshotTS,
+			wantMvcc:      snapshotTS,
+			wantTTLTime:   snapshotTime,
+		},
+		{
+			name:          "iterator first page bounded",
+			isIterator:    true,
+			reqGuarantee:  0,
+			wantGuarantee: tsoutil.ComposeTSByTime(beginTime.Add(-gracefulTime)),
+			wantMvcc:      0,
+			wantTTLTime:   beginTime,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockQueryRunner{results: res}
+			task := expressionQueryTask(res)
+			task.baseTask = baseTask{MetaCache: newTestCache()}
+			task.node = runner
+			task.Base.Timestamp = beginTS
+			task.request.CollectionName = collectionName
+			task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
+			task.request.GuaranteeTimestamp = tc.reqGuarantee
+			task.queryParams = &queryParams{isIterator: tc.isIterator}
+
+			_, err := task.resolveExpressionVector(ctx, "pk == 1", "vec", 4, nil)
+			require.NoError(t, err)
+			require.NotNil(t, runner.captured)
+
+			inner := runner.captured
+			require.NoError(t, inner.OnEnqueue())
+			inner.SetTs(schedulerTS)
+			require.NoError(t, inner.PreExecute(ctx))
+
+			require.False(t, inner.GetIsIterator())
+			require.Equal(t, beginTS, inner.BeginTs())
+			require.Equal(t, tc.wantGuarantee, inner.GetGuaranteeTimestamp())
+			require.Equal(t, tc.wantMvcc, inner.GetMvccTimestamp())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.wantTTLTime.Add(-collectionTTL)), inner.GetCollectionTtlTimestamps())
+			require.Equal(t, uint64(tc.wantTTLTime.UnixMilli()*1000), inner.GetEntityTtlPhysicalTime())
+		})
+	}
 }
 
 // TestRewriteCalcDistanceColumn pins the zero-row rewrite in PostExecute: a
