@@ -23,6 +23,16 @@ except ImportError:
     sys.exit(1)
 
 
+REPORT_COMMANDS = {"analyze", "metadata", "vector"}
+
+
+def _batch_output_path(output_dir, object_name, command):
+    if not output_dir:
+        return None
+    extension = "txt" if command in REPORT_COMMANDS else "json"
+    return os.path.join(output_dir, f"{Path(object_name).stem}_{command}_result.{extension}")
+
+
 class MinioParquetAnalyzer:
     """Integrated MinIO and Parquet Analyzer"""
     
@@ -273,7 +283,7 @@ class MinioParquetAnalyzer:
             cmd = [sys.executable, str(self.cli_script), command, local_path]
             
             # Add optional arguments
-            if output_file:
+            if output_file and command not in REPORT_COMMANDS:
                 cmd.extend(["--output", output_file])
             if rows != 10:
                 cmd.extend(["--rows", str(rows)])
@@ -290,7 +300,12 @@ class MinioParquetAnalyzer:
             result['stdout'] = process.stdout
             result['stderr'] = process.stderr
             
+            if process.stdout:
+                print(process.stdout, end="")
+
             if process.returncode == 0:
+                if output_file and command in REPORT_COMMANDS:
+                    Path(output_file).write_text(process.stdout, encoding="utf-8")
                 result['success'] = True
                 print("✅ Analysis completed successfully")
             else:
@@ -345,11 +360,7 @@ class MinioParquetAnalyzer:
             print(f"📊 Processing file {i}/{len(parquet_files)}: {file_info['name']}")
             print(f"📏 Size: {file_info['size_mb']:.2f} MB")
             
-            # Determine output file
-            output_file = None
-            if output_dir:
-                base_name = Path(file_info['name']).stem
-                output_file = os.path.join(output_dir, f"{base_name}_{command}_result.json")
+            output_file = _batch_output_path(output_dir, file_info['name'], command)
             
             # Analyze the file
             result = self.download_and_analyze(
@@ -615,15 +626,12 @@ class MinioParquetAnalyzer:
         # Run analysis for selected files
         print(f"\n🚀 Starting analysis for {len(selected_files)} selected files...")
         
+        os.makedirs(output_dir, exist_ok=True)
         results = []
         for i, file_name in enumerate(selected_files, 1):
             print(f"\n📊 Processing file {i}/{len(selected_files)}: {file_name}")
             
-            # Determine output file
-            output_file = None
-            if output_dir:
-                base_name = Path(file_name).stem
-                output_file = os.path.join(output_dir, f"{base_name}_{selected_command}_result.json")
+            output_file = _batch_output_path(output_dir, file_name, selected_command)
             
             result = self.download_and_analyze(
                 bucket_name, file_name, selected_command, output_file, verbose=verbose
@@ -711,7 +719,7 @@ Examples:
     parser.add_argument("--command", "-c", choices=["analyze", "metadata", "vector", "export", "data"],
                        default="analyze", help="Analysis command (default: analyze)")
     parser.add_argument("--output", help="Output file path (for single file analysis)")
-    parser.add_argument("--output-dir", help="Output directory (for batch analysis)")
+    parser.add_argument("--output-dir", help="Batch output directory (.txt reports, .json for export and data)")
     parser.add_argument("--rows", "-r", type=int, default=10, help="Number of rows to export (for data command)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     parser.add_argument("--keep-local", action="store_true", help="Keep downloaded files locally")
@@ -781,7 +789,7 @@ Examples:
             args.bucket, "", args.command, args.output_dir, args.verbose
         )
         
-        if not results:
+        if not any(result["success"] for result in results):
             sys.exit(1)
     elif args.object:
         if not args.bucket:
