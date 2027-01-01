@@ -59,7 +59,14 @@ func (idx gpuIVFFlatIndex) Params() map[string]string {
 	}
 }
 
+// Deprecated: Use [NewGPUIvfFlatIndex] instead.
 func NewGPUIVPFlatIndex(metricType MetricType) Index {
+	return NewGPUIvfFlatIndex(metricType)
+}
+
+// NewGPUIvfFlatIndex creates a GPU_IVF_FLAT index.
+// Use [WithExtraIndexParams] to set nlist.
+func NewGPUIvfFlatIndex(metricType MetricType) Index {
 	return gpuIVFFlatIndex{
 		baseIndex: baseIndex{
 			metricType: metricType,
@@ -90,7 +97,14 @@ func (idx gpuIVFPQIndex) Params() map[string]string {
 	return result
 }
 
+// Deprecated: Use [NewGPUIvfPQIndex] instead.
 func NewGPUIVPPQIndex(metricType MetricType) Index {
+	return NewGPUIvfPQIndex(metricType)
+}
+
+// NewGPUIvfPQIndex creates a GPU_IVF_PQ index.
+// Use [WithExtraIndexParams] to set nlist, m, and nbits.
+func NewGPUIvfPQIndex(metricType MetricType) Index {
 	return gpuIVFPQIndex{
 		baseIndex: baseIndex{
 			metricType: metricType,
