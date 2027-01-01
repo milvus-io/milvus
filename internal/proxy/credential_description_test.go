@@ -276,3 +276,48 @@ func TestUpdateCredentialPasswordValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateCredentialRejectsWhitespacePaddedUsername(t *testing.T) {
+	paramtable.Init()
+
+	for _, username := range []string{" bob179", "bob179 ", " bob179 "} {
+		t.Run(username, func(t *testing.T) {
+			mixCoord := mocks.NewMockMixCoordClient(t)
+			mixCoord.On("CreateCredential", mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+			node := &Proxy{mixCoord: mixCoord}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+			status, err := node.CreateCredential(context.Background(), &milvuspb.CreateCredentialRequest{
+				Username: username,
+				Password: crypto.Base64Encode("password"),
+			})
+
+			require.NoError(t, err)
+			assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+			mixCoord.AssertNotCalled(t, "CreateCredential", mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func TestUpdateCredentialRejectsWhitespacePaddedUsername(t *testing.T) {
+	paramtable.Init()
+
+	description := "updated user description"
+	for _, username := range []string{" bob179", "bob179 ", " bob179 "} {
+		t.Run(username, func(t *testing.T) {
+			mixCoord := mocks.NewMockMixCoordClient(t)
+			mixCoord.On("UpdateCredential", mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+			node := &Proxy{mixCoord: mixCoord}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+			status, err := node.UpdateCredential(context.Background(), &milvuspb.UpdateCredentialRequest{
+				Username:    username,
+				Description: &description,
+			})
+
+			require.NoError(t, err)
+			assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+			mixCoord.AssertNotCalled(t, "UpdateCredential", mock.Anything, mock.Anything)
+		})
+	}
+}
