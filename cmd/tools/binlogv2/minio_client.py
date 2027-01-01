@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 import json
 
+if __package__:
+    from .filename_filter import matches_contains
+else:
+    from filename_filter import matches_contains
+
 try:
     from minio import Minio
     from minio.error import S3Error
@@ -157,38 +162,7 @@ class MinioParquetAnalyzer:
         Returns:
             Filtered list of objects
         """
-        def evaluate_expression(expr: str, obj_name: str) -> bool:
-            """Evaluate a single expression for an object name"""
-            expr = expr.strip()
-            
-            # Handle parentheses first
-            if '(' in expr and ')' in expr:
-                # Find the innermost parentheses
-                start = expr.rfind('(')
-                end = expr.find(')', start)
-                if start != -1 and end != -1:
-                    # Extract the content inside parentheses
-                    inner_expr = expr[start+1:end]
-                    # Evaluate the inner expression
-                    inner_result = evaluate_expression(inner_expr, obj_name)
-                    # Replace the parentheses expression with the result
-                    new_expr = expr[:start] + ('true' if inner_result else 'false') + expr[end+1:]
-                    return evaluate_expression(new_expr, obj_name)
-            
-            # Handle AND logic (&)
-            if '&' in expr:
-                parts = [p.strip() for p in expr.split('&')]
-                return all(evaluate_expression(part, obj_name) for part in parts)
-            
-            # Handle OR logic (,)
-            if ',' in expr:
-                parts = [p.strip() for p in expr.split(',')]
-                return any(evaluate_expression(part, obj_name) for part in parts)
-            
-            # Single keyword
-            return expr in obj_name
-        
-        return [obj for obj in objects if evaluate_expression(contains_expr, obj['name'])]
+        return [obj for obj in objects if matches_contains(contains_expr, obj['name'])]
 
     def download_file(self, bucket_name: str, object_name: str, local_path: str = None) -> Optional[str]:
         """
