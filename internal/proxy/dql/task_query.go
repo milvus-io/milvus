@@ -101,16 +101,20 @@ type QueryTask struct {
 	// requery that fetches vectors after a search, the retrieval an upsert does
 	// to read the rows it replaces, and the retrieval a search-by-primary-key
 	// turns into. The feature usage counters describe what users ask for, so
-	// they are skipped for these; counting them would report one user request
-	// as two, and would move counters the user never set (the synthesized
-	// request pins its own consistency level and output fields).
+	// these tasks never set countFeatures; counting them would report one user
+	// request as two, and would move counters the user never set (the
+	// synthesized request pins its own consistency level and output fields).
 	internalTask bool
+	// countFeatures is set only on the first task built for a user request, so
+	// a retry of the request adds nothing.
+	countFeatures bool
 	// features accumulates this request's counters during PreExecute and is
 	// flushed once when it returns, however it returns, so a request the Proxy
 	// rejects part-way is counted as completely as one it accepts -- the same
 	// rule as the search task. collectFeatures is decided once at the top of
-	// PreExecute; when it is false featureSink is nil and every hook returns
-	// on its first line.
+	// PreExecute: counting is on for the process and this is the first task
+	// built for the user request. When it is false featureSink is nil and every
+	// hook returns on its first line.
 	features             featureusage.FeatureSet
 	collectFeatures      bool
 	allQueryCnt          int64
@@ -156,9 +160,17 @@ func (t *QueryTask) Result() *milvuspb.QueryResults {
 // MarkInternal flags a query the Proxy synthesizes to serve another request
 // (a search requery, an upsert read-back, the PK-search conversion). Its
 // request options and expressions are not the user's, so the query-side
-// feature counters must not see them.
+// feature counters must not see them. Counting is enabled separately, by
+// SetCountFeatures(true) on the first task of a user request.
 func (t *QueryTask) MarkInternal() {
 	t.internalTask = true
+}
+
+// SetCountFeatures marks the first task built for a user request. Retries
+// build further tasks for the same request and leave it false, so one user
+// request moves each feature counter at most once.
+func (t *QueryTask) SetCountFeatures(v bool) {
+	t.countFeatures = v
 }
 
 // BindReadSchema fixes an internal read to its parent operation's schema. A
@@ -811,7 +823,7 @@ func (t *QueryTask) featureSink() *featureusage.FeatureSet {
 }
 
 func (t *QueryTask) PreExecute(ctx context.Context) error {
-	t.collectFeatures = !t.internalTask && featureusage.Enabled()
+	t.collectFeatures = t.countFeatures && featureusage.Enabled()
 	if t.collectFeatures {
 		defer t.features.HitAll()
 	}

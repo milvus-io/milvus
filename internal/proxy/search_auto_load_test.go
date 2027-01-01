@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
@@ -1098,6 +1099,77 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 	rate, err := rateCol.Rate(internalpb.RateType_DQLQuery.String(), ratelimitutil.DefaultWindow)
 	require.NoError(t, err)
 	require.InDelta(t, 1/float64(ratelimitutil.DefaultWindow/ratelimitutil.DefaultGranularity), rate, 1e-9)
+}
+
+func TestDQLQueryRetryCountsFeaturesOnce(t *testing.T) {
+	enableAutoLoad(t)
+	enabled := featureusage.Enabled()
+	t.Cleanup(func() { featureusage.SetEnabled(enabled) })
+	featureusage.SetEnabled(true)
+	counted := func() int64 {
+		for _, entry := range featureusage.Snapshot() {
+			if entry.GetName() == featureusage.FeatureNotReturnAllMeta.Name() {
+				return entry.GetValue()
+			}
+		}
+		require.Fail(t, "feature is missing from the snapshot")
+		return 0
+	}
+
+	node := &Proxy{metaCache: &MetaCache{}}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	collector, err := ratelimitutil.NewRateCollector(ratelimitutil.DefaultWindow, ratelimitutil.DefaultGranularity, false)
+	require.NoError(t, err)
+	previous := rateCol
+	rateCol = collector
+	t.Cleanup(func() { rateCol = previous })
+	ready := mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
+	defer ready.UnPatch()
+	// PreExecute marks the request fields and then stops at this lookup.
+	lookup := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(0), merr.WrapErrCollectionNotFound("feature_usage")).Build()
+	defer lookup.UnPatch()
+
+	for _, tc := range []struct {
+		name     string
+		failures []error
+	}{
+		{name: "NoRetry"},
+		{name: "ViewRefresh", failures: []error{merr.ErrQueryViewNotReady, merr.ErrQueryViewNotReady}},
+		{name: "AutoLoad", failures: []error{merr.ErrCollectionNotLoaded}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := counted()
+			calls := 0
+			query := mockey.Mock((*Proxy).query).To(func(_ *Proxy, ctx context.Context, qt *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+				calls++
+				require.ErrorIs(t, qt.PreExecute(ctx), merr.ErrCollectionNotFound)
+				if calls == 1 {
+					require.EqualValues(t, 1, counted()-before, "the first attempt counts")
+				}
+				if calls <= len(tc.failures) {
+					err := merr.Wrap(tc.failures[calls-1], "retry query")
+					return &milvuspb.QueryResults{Status: merr.Status(err)}, segcore.StorageCost{}, err
+				}
+				return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
+			}).Build()
+			defer query.UnPatch()
+
+			resp, err := node.Query(context.Background(), &milvuspb.QueryRequest{DbName: "db", CollectionName: "feature_usage", NotReturnAllMeta: true})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			require.Equal(t, len(tc.failures)+1, calls)
+			require.EqualValues(t, 1, counted()-before)
+		})
+	}
+
+	t.Run("InternalTask", func(t *testing.T) {
+		qt := NewQueryTask(context.Background(), node, &milvuspb.QueryRequest{DbName: "db", CollectionName: "feature_usage", NotReturnAllMeta: true}, nil,
+			&internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}}, node.GetMetaCache(), false)
+		qt.MarkInternal()
+		before := counted()
+		require.ErrorIs(t, qt.PreExecute(context.Background()), merr.ErrCollectionNotFound)
+		require.Equal(t, before, counted())
+	})
 }
 
 func TestSearchPostExecuteViewRetry(t *testing.T) {

@@ -3748,9 +3748,11 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
+	countFeatures := true
 	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isQueryIteratorRequest(request), func(ctx context.Context) (bool, error) {
 		var err error
-		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
+		result, usageBytes, err = node.executeQuery(ctx, request, reporting, countFeatures)
+		countFeatures = false
 		return false, merr.CheckRPCCall(result, err)
 	})
 	if err != nil {
@@ -3772,7 +3774,9 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	return result, nil
 }
 
-func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, reporting requestUsage) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
+// countFeatures carries the same meaning as in search: only the first task
+// built for a user request moves the feature counters.
+func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, reporting requestUsage, countFeatures bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	qt := NewQueryTask(ctx, node, request, nil, &internalpb.RetrieveRequest{
@@ -3785,6 +3789,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 		QueryLabel:            metrics.QueryLabel,
 		CollectQueryReadUsage: reporting.collectRead,
 	}, node.GetMetaCache(), paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool())
+	qt.SetCountFeatures(countFeatures)
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.QueryResults{

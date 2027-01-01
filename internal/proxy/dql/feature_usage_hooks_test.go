@@ -876,6 +876,28 @@ func TestFeatureUsageHooksExecBits(t *testing.T) {
 	})
 }
 
+// Execution features follow the same switch as the request features: only the
+// first task of a user query asks for them, a retry does not.
+func TestQueryTaskExecBitsFollowCountFeatures(t *testing.T) {
+	featureusage.SetEnabled(true)
+	t.Cleanup(func() { featureusage.SetEnabled(true) })
+	schema := createTestSchema()
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(42), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"p0": 17}, nil)
+
+	for _, count := range []bool{true, false} {
+		task := &QueryTask{
+			ctx: t.Context(), baseTask: baseTask{MetaCache: newTestCache()},
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+			request:         &milvuspb.QueryRequest{CollectionName: schema.Name, Expr: "id > 0", OutputFields: []string{"id"}},
+		}
+		task.SetCountFeatures(count)
+		require.NoError(t, task.PreExecute(t.Context()))
+		assert.Equal(t, count, task.plan.GetPlanOptions().GetCollectFeatureBits())
+	}
+}
+
 // Wrappers that count one class of features on its own, for the tests; the
 // tasks mark into their own set and flush once.
 
