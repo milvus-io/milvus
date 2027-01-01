@@ -148,15 +148,14 @@ TEST(JsonSortKeyTest, ExponentsAreExactUpToTheBounds) {
 
 TEST(JsonSortKeyTest, NumbersBeyondTheExponentBoundsHaveNoKey) {
     for (const std::string sign : {"", "-"}) {
-        for (const std::string& number :
-             {std::string("1e2147483647"),
-              std::string("9e2147483647"),
-              std::string("1e2147483648"),
-              std::string("0.1e2147483648"),
-              std::string("9e-2147483650"),
-              std::string("1e-2147483650"),
-              "1e" + std::string(200, '9'),
-              "1e-" + std::string(200, '9')}) {
+        for (const std::string& number : {std::string("1e2147483647"),
+                                          std::string("9e2147483647"),
+                                          std::string("1e2147483648"),
+                                          std::string("0.1e2147483648"),
+                                          std::string("9e-2147483650"),
+                                          std::string("1e-2147483650"),
+                                          "1e" + std::string(200, '9'),
+                                          "1e-" + std::string(200, '9')}) {
             std::string key = "unchanged";
             EXPECT_FALSE(AppendJsonNumberSortKey(sign + number, key))
                 << sign << number;

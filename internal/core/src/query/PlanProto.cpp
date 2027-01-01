@@ -680,9 +680,9 @@ BuildOrderByProjectNode(const proto::plan::QueryPlanNode& query,
             json_sort_keys.push_back(
                 {column.id,
                  FieldId(source.field_id()),
-                 milvus::Json::pointer(std::vector<std::string>(
-                     source.nested_path().begin(),
-                     source.nested_path().end()))});
+                 milvus::Json::pointer(
+                     std::vector<std::string>(source.nested_path().begin(),
+                                              source.nested_path().end()))});
         }
         if (is_new) {
             project_ids.push_back(column.id);

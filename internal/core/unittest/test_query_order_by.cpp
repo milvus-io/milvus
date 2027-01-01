@@ -1023,8 +1023,7 @@ TEST_P(QueryOrderByJsonPathTest, MixedValuesAndNullPlacement) {
     });
     const auto run = [&](int64_t limit, bool ascending, bool nulls_first) {
         auto plan = MakePlan(limit);
-        AddPathKey(
-            plan, kFirstKey, meta_, {"price"}, ascending, nulls_first);
+        AddPathKey(plan, kFirstKey, meta_, {"price"}, ascending, nulls_first);
         return Pks(*Run(*segment, schema_, plan));
     };
 
@@ -1177,9 +1176,8 @@ TEST_P(QueryOrderByJsonPathTest, NumberWithoutSortKeyFailsTheQuery) {
 
     // Rows that the filter excludes and paths that are not sort keys do not
     // matter.
-    auto* range = plan.mutable_query()
-                      ->mutable_predicates()
-                      ->mutable_unary_range_expr();
+    auto* range =
+        plan.mutable_query()->mutable_predicates()->mutable_unary_range_expr();
     range->mutable_column_info()->set_field_id(rank_.get());
     range->mutable_column_info()->set_data_type(proto::schema::DataType::Int64);
     range->set_op(proto::plan::OpType::GreaterThan);
