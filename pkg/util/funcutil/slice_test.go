@@ -77,15 +77,13 @@ func Test_SliceSetEqual(t *testing.T) {
 	}
 
 	for _, test := range cases {
-		switch test.s1.(type) {
-		case string:
-			if got := SliceSetEqual(test.s1.([]string), test.s2.([]string)); got != test.want {
-				t.Errorf("SliceSetEqual(%v, %v) = %v", test.s1, test.s2, test.want)
-			}
-		case int:
-			if got := SliceSetEqual(test.s1.([]int), test.s2.([]int)); got != test.want {
-				t.Errorf("SliceSetEqual(%v, %v) = %v", test.s1, test.s2, test.want)
-			}
+		switch s1 := test.s1.(type) {
+		case []string:
+			assert.Equal(t, test.want, SliceSetEqual(s1, test.s2.([]string)), "SliceSetEqual(%v, %v)", s1, test.s2)
+		case []int:
+			assert.Equal(t, test.want, SliceSetEqual(s1, test.s2.([]int)), "SliceSetEqual(%v, %v)", s1, test.s2)
+		default:
+			t.Fatalf("unexpected slice type %T", test.s1)
 		}
 	}
 }
