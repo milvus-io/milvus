@@ -300,3 +300,68 @@ func TestBroadcastAckExtraPKIndexBackfill(t *testing.T) {
 		require.NotEmpty(t, actRes.GetFailReason())
 	})
 }
+
+func TestWithBackfillScannerOpenerPropagatesToStagedPKIndex(t *testing.T) {
+	ctx := context.Background()
+	r := newAckExtraStorage(t)
+	env := snpkindex.NewFakeEnv(t, t.TempDir())
+	// Stage-time initRecoveryModules creates r.pkindex while openBackfillScanner is still nil.
+	rec, err := snpkindex.Recover(ctx, env.Manager, snpkindex.RecoveryParam{
+		PChannelConfig: snpkindex.PChannelConfig{
+			PChannel: types.PChannelInfo{Name: "p1", Term: 2},
+			VChannelState: func(vch string) (snpkindex.VChannelState, bool) {
+				st, ok := r.vchannelManager.PKIndexState(vch)
+				if !ok {
+					return snpkindex.VChannelState{}, false
+				}
+				return snpkindex.VChannelState{
+					EverWritten:                st.EverWritten,
+					PKIndex:                    st.PKIndex,
+					Schema:                     st.Schema,
+					VChannelCheckpointTimeTick: st.VChannelCheckpointTimeTick,
+				}, true
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	t.Cleanup(func() { rec.Close(ctx) })
+	r.pkindex = rec
+
+	// Prepare backfill on v1 so StartBackfillPrewarm reaches the opener check.
+	prep := newAckExtraPrepareBackfill(t, "v1", 7, 10)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	owner := tracker.Track(prep)
+	dispatch := owner.Clone()
+	after, err := r.observeModulesMessage(ctx, dispatch)
+	dispatch.Release()
+	owner.Release()
+	require.NoError(t, err)
+	if after != nil {
+		after(ctx)
+	}
+
+	// Before WithBackfillScannerOpener is applied, StartBackfillPrewarm rejects with unavailable opener.
+	_, err = r.pkindex.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel:     "v1",
+		CollectionId: 1,
+		IndexId:      7,
+		CutTimeTick:  10,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "backfill scanner opener is unavailable")
+
+	// Simulating FrozenSnapshot.Recover applying opts after Stage must propagate the opener into r.pkindex.
+	WithBackfillScannerOpener(func(context.Context, string, message.MessageID) (snpkindex.BackfillScanner, error) {
+		return nil, errors.New("test scanner sentinel")
+	})(r)
+
+	resp, err := r.pkindex.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel:     "v1",
+		CollectionId: 1,
+		IndexId:      7,
+		CutTimeTick:  10,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+}

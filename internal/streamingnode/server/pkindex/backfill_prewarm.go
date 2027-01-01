@@ -424,6 +424,7 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 	}
 	sess.replayedTT = replayedTT
 	sess.state = streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING
+	opener := r.openBackfillScanner
 	r.mu.Unlock()
 
 	// Stage 2: REPLAYING — independent read-only ordered WAL scanner.
@@ -431,7 +432,11 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 		failAndClose(errors.Wrap(pkroot.ErrCorrupted, "missing cut_message_id for backfill scanner"))
 		return
 	}
-	scanner, err := r.openBackfillScanner(ctx, sess.vchannel, sess.cutMsgID)
+	if opener == nil {
+		failAndClose(errors.Wrap(pkroot.ErrUnavailable, "backfill scanner opener is unavailable"))
+		return
+	}
+	scanner, err := opener(ctx, sess.vchannel, sess.cutMsgID)
 	if err != nil {
 		failAndClose(err)
 		return

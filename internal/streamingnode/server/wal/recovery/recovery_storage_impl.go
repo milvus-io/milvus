@@ -202,9 +202,15 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 
 // WithBackfillScannerOpener supplies an independent read-only ordered WAL
 // scanner opener for primary-key-index backfill prewarm.
+// When applied during FrozenSnapshot.Recover after Stage already initialized
+// r.pkindex, propagate the opener into r.pkindex so backfill prewarm remains
+// available after PChannel failover or StreamingNode restart.
 func WithBackfillScannerOpener(opener func(ctx context.Context, vchannel string, startFrom message.MessageID) (snpkindex.BackfillScanner, error)) RecoveryStorageOption {
 	return func(r *recoveryStorageImpl) {
 		r.openBackfillScanner = opener
+		if r.pkindex != nil {
+			r.pkindex.SetOpenBackfillScanner(opener)
+		}
 	}
 }
 

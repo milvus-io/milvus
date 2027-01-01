@@ -541,3 +541,13 @@ func (r *Recovery) LastAcked() uint64 { return r.m.LastAcked() }
 // Manager returns the index of the pchannel. The WAL recovery puts it in the
 // recovery snapshot for the write path, which uses it and does not own it.
 func (r *Recovery) Manager() *PChannelIndexManager { return r.m }
+
+// SetOpenBackfillScanner installs or replaces the independent read-only WAL
+// scanner opener used by StartBackfillPrewarm. Called when FrozenSnapshot.Recover
+// applies WAL-open options to a pre-staged RecoveryStorage whose pkindex module
+// was already initialized during Stage.
+func (r *Recovery) SetOpenBackfillScanner(opener func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)) {
+	r.mu.Lock()
+	r.openBackfillScanner = opener
+	r.mu.Unlock()
+}
