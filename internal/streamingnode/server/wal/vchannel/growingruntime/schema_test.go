@@ -51,7 +51,7 @@ func TestRecoveredGrowingSegmentUsesItsOwnSchema(t *testing.T) {
 	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: latest})
 	require.NoError(t, err)
 	defer collection.Release()
-	segment, err := newGrowingSegmentFromVisible(t.Context(), collection, walview.VisibleSegment{SegmentID: 10, PartitionID: 1, Schema: original})
+	segment, err := newGrowingSegmentFromVisible(t.Context(), collection, walview.VisibleSegment{SegmentID: 10, PartitionID: 1, Schema: original}, nil)
 	require.NoError(t, err)
 	defer segment.release()
 	require.NoError(t, segment.ensureCSegment(50))

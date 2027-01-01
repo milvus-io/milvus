@@ -83,11 +83,10 @@ schema.add_field("title_ko", DataType.VARCHAR, max_length=4096,
 Use the analyzed field as the input to a BM25 function with a sparse vector
 output. Pass `with_detail=True` to `run_analyzer` to inspect positions and offsets.
 
-For `enable_match=True` on live writes, use locally provisioned dictionaries.
-Growing text writers depend on the StreamingNode's global resource map.
-Validation on one node cannot guarantee another node will resolve a remote
-file. A writer initialization failure during live WAL application can panic
-the StreamingNode even with `on_error: empty`. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
+For `enable_match=True`, each StreamingNode fetches the resources bound to the
+schema before it opens a growing text writer. A recovered segment uses the
+schema from its original allocation, even after an ALTER. Keep the registered
+files available in Milvus storage so a node with an empty cache can recover.
 
 A field binds to the FileResource ID during schema validation. Its
 `system_resource` can coexist with an independent `user_dictionary`.

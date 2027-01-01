@@ -377,11 +377,21 @@ HTTP(S) downloads during registration and native Lindera initialization.
 Pre-staged archives and reads from Milvus storage remain available.
 Preserve each version's unique filename and digest while its schemas exist.
 An administrator can also register that filename from the FileResource
-source root. RunAnalyzer and BM25 use the existing FileResource bindings
-to load the archive from Milvus storage. Growing text writers rely on the
-node's global mapping. A missing dictionary during live writer initialization
-can panic a StreamingNode. Use preinstalled dictionaries for live text
-matching. See [#56816](https://github.com/milvus-io/milvus/issues/56816).
+source root. RunAnalyzer, BM25 and growing text writers use the schema's
+FileResource bindings to load the archive from Milvus storage.
+
+For `enable_match` fields, including StructArray subfields, the StreamingNode
+prepares each analyzer with the local resource map before publishing the
+write schema. Each growing writer clones its analyzer. Segments keep the
+bindings of their allocation schema through delayed initialization and WAL
+recovery. Read schemas also retain bindings for lazy field creation. The
+idle cache timer starts when the last consumer releases the resource.
+
+A failed preparation during recovery fails the runtime build. During live
+replay, the affected VChannel pauses before applying the ALTER and retries
+preparation outside the dispatcher. Later events stay ordered behind it.
+Restore the missing file in storage to allow the channel to progress.
+Closing the runtime cancels the wait.
 
 The native `DictionaryCache` shares each model while any analyzer uses it.
 On lookup, each backend retains the two most recently used idle entries

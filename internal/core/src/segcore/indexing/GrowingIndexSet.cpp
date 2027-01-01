@@ -37,6 +37,7 @@
 #include "segcore/IndexConfigGenerator.h"
 #include "segcore/InsertRecord.h"
 #include "storage/MmapManager.h"
+#include "tantivy/tokenizer.h"
 
 namespace milvus::segcore {
 namespace {
@@ -353,7 +354,9 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                                const VectorBase* field_raw_data) const {
     if (field_meta.enable_match()) {
         const auto unique_id = UniqueFieldId(segment_id, field_meta.get_id());
-        const auto analyzer_params = field_meta.get_analyzer_params();
+        const auto* prepared = field_meta.prepared_analyzer();
+        const auto analyzer_params =
+            prepared ? std::string{} : field_meta.get_analyzer_params();
         const bool elements = field_meta.uses_element_text_domain();
         return Appender(
             field_meta.get_id(),
@@ -364,7 +367,8 @@ GrowingIndexSet::StageAppender(const FieldMeta& field_meta,
                 analyzer_params.c_str(),
                 elements ? DataType::VARCHAR : field_meta.get_data_type(),
                 segcore_config.get_growing_text_commit_interval_ms(),
-                elements ? index::Domain::Element : index::Domain::Row));
+                elements ? index::Domain::Element : index::Domain::Row,
+                prepared ? prepared->NativeHandle() : nullptr));
     }
 
     if (field_meta.get_data_type() == DataType::GEOMETRY &&

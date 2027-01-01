@@ -532,7 +532,8 @@ RustResult tantivy_create_text_writer(const char *field_name,
                                       uintptr_t num_threads,
                                       uintptr_t overall_memory_budget_in_bytes,
                                       bool in_ram,
-                                      bool enable_background_merge);
+                                      bool enable_background_merge,
+                                      const void *prepared_analyzer);
 
 void tantivy_set_log_level(const char *level);
 

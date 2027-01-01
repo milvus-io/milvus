@@ -2,9 +2,9 @@ use log::info;
 use std::sync::Arc;
 
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
+use tantivy::tokenizer::TextAnalyzer;
 use tantivy::Index;
 
-use crate::analyzer::create_analyzer;
 use crate::error::Result;
 
 use super::IndexWriterWrapperImpl;
@@ -27,8 +27,7 @@ impl IndexWriterWrapperImpl {
         field_name: &str,
         path: &str,
         analyzer_name: &str,
-        analyzer_params: &str,
-        analyzer_extra_info: &str,
+        analyzer: TextAnalyzer,
         num_threads: usize,
         overall_memory_budget_in_bytes: usize,
         in_ram: bool,
@@ -38,8 +37,6 @@ impl IndexWriterWrapperImpl {
             "create text index writer, field_name: {}, tantivy_index_version 7, enable_background_merge: {}",
             field_name, enable_background_merge
         );
-
-        let analyzer = create_analyzer(analyzer_params, analyzer_extra_info)?;
 
         let (schema, field) = build_text_schema(field_name, analyzer_name);
         let index = if in_ram {
