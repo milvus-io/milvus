@@ -474,7 +474,7 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 	}
 	if !failed {
 		body := result.Message.MustBody()
-		if body.Updates.AlterLoadConfig != nil {
+		if body.Updates.AlterLoadConfig != nil && !keepsLocalReplicas(result.Message.ReplicateHeader()) {
 			err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
 				body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
 			if err != nil {
