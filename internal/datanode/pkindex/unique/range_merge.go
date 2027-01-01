@@ -176,7 +176,7 @@ func runRangeMerge(
 	}
 
 	// Cancel in-flight uploads on merge failure without canceling task ctx, so
-	// Executor preserves the exact underlying merge error (e.g. ErrDuplicatePrimaryKey 704).
+	// Executor preserves the exact underlying merge error (e.g. ErrDuplicatePrimaryKey 113).
 	uploadCtx, cancelUpload := context.WithCancel(ctx)
 	defer cancelUpload()
 	up := pkcompaction.StartUploader(uploadCtx, scoped, req.GetSstBasePath(), outDir)

@@ -514,7 +514,7 @@ func (e *Executor) cleanupScratch(t *task) error {
 
 // QueryScanSort returns the state and typed result for a PKScanSort task.
 // When state == Failed, result.Status carries the inner typed merr status
-// (e.g. code 704 for ErrDuplicatePrimaryKey).
+// (e.g. code 113 for ErrDuplicatePrimaryKey).
 func (e *Executor) QueryScanSort(clusterID string, taskID int64) (taskcommon.State, string, *pkindexpb.PKScanSortResult, bool) {
 	t, ok := e.lookupAndTouch(taskKey{clusterID: clusterID, taskID: taskID, taskType: taskcommon.PKScanSort})
 	if !ok {
@@ -578,7 +578,7 @@ func (e *Executor) QueryPlanSplit(clusterID string, taskID int64) (taskcommon.St
 
 // QueryRangeMerge returns the state and typed result for a PKRangeMerge task.
 // When state == Failed, result.Status carries the inner typed merr status
-// (e.g. code 704 for ErrDuplicatePrimaryKey).
+// (e.g. code 113 for ErrDuplicatePrimaryKey).
 func (e *Executor) QueryRangeMerge(clusterID string, taskID int64) (taskcommon.State, string, *pkindexpb.PKRangeMergeResult, bool) {
 	t, ok := e.lookupAndTouch(taskKey{clusterID: clusterID, taskID: taskID, taskType: taskcommon.PKRangeMerge})
 	if !ok {

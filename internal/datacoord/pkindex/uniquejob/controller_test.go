@@ -1198,7 +1198,7 @@ func TestController_HummerFailureSimulation(t *testing.T) {
 		assert.Equal(t, pkindexpb.PKTaskState_PK_TASK_STATE_FINISHED, h.meta.GetTask(211, logicalID).GetState())
 	})
 
-	t.Run("Failed with empty payload rotates and recovers 704 (capped at 3)", func(t *testing.T) {
+	t.Run("Failed with empty payload rotates and recovers 113 (capped at 3)", func(t *testing.T) {
 		h := setupScanning(t, 212)
 		logicalID := ScanLogicalID("ch0_10v0", 0)
 		queryCount := 0
@@ -1208,7 +1208,7 @@ func TestController_HummerFailureSimulation(t *testing.T) {
 				// Simulate Hummer restart stripping Failed payload.
 				return nil, taskcommon.Failed, "hummer lost failed payload", nil
 			}
-			// Third attempt recovers real typed duplicate PK 704 error!
+			// Third attempt recovers real typed duplicate PK 113 error!
 			return &pkindexpb.PKScanSortResult{
 				Status:    merr.Status(merr.WrapErrDuplicatePrimaryKeyMsg("dup pk 99")),
 				Retriable: false,

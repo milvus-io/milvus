@@ -250,7 +250,7 @@ func TestActivatePKIndexV2AckCallback_ExclusiveIndexStateMutation(t *testing.T) 
 		assert.Equal(t, commonpb.IndexState_Finished, idxs[0].State)
 	})
 
-	t.Run("DUPLICATE_PK transitions index to Failed with 704 and notifies compensation", func(t *testing.T) {
+	t.Run("DUPLICATE_PK transitions index to Failed with 113 and notifies compensation", func(t *testing.T) {
 		cb, indexMeta := newBackfillCallbackTestFixture(t)
 		seedInProgressIndex(t, indexMeta)
 

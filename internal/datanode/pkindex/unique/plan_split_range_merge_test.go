@@ -386,12 +386,12 @@ func TestRangeMergeCrossBatchDuplicatePKFailFast(t *testing.T) {
 	require.Equal(t, taskcommon.Failed, state)
 	require.Contains(t, reason, "duplicate primary key")
 	require.False(t, res.GetRetriable())
-	require.Equal(t, int32(704), res.GetStatus().GetCode())
+	require.Equal(t, int32(113), res.GetStatus().GetCode())
 	require.Equal(t, "true", res.GetStatus().GetExtraInfo()["is_input_error"])
 	require.ErrorIs(t, merr.Error(res.GetStatus()), merr.ErrDuplicatePrimaryKey)
 	require.Empty(t, res.GetRBaseOutputs())
 
-	// Scratch dir must be deleted immediately on Failed(704) before any DropTask.
+	// Scratch dir must be deleted immediately on Failed(113) before any DropTask.
 	require.NoDirExists(t, exec.taskDir("c1", 77, 2))
 	require.Zero(t, exec.DiskReserved())
 	require.Zero(t, exec.Slots())

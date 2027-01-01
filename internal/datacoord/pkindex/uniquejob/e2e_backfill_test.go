@@ -1543,9 +1543,9 @@ func TestBackfillE2E_CleanStorageV3Collection(t *testing.T) {
 }
 
 // Scenario (b): Batch-internal duplicate PK -> PKScanSort fails fast with
-// ErrDuplicatePrimaryKey (704), outer QueryTaskResponse.Status == Success,
+// ErrDuplicatePrimaryKey (113), outer QueryTaskResponse.Status == Success,
 // zero data mutation, staging cleaned, DataViewRef released, backfillPin cleared.
-func TestBackfillE2E_BatchInternalDuplicatePK704(t *testing.T) {
+func TestBackfillE2E_BatchInternalDuplicatePK113(t *testing.T) {
 	h := newE2EBackfillHarness(t, 2, 4)
 
 	seg := h.addV3Segment(1001, e2ePart1, []int64{10, 20, 42, 30, 42, 50}, nil)
@@ -1556,7 +1556,7 @@ func TestBackfillE2E_BatchInternalDuplicatePK704(t *testing.T) {
 
 	require.Equal(t, pkindexpb.PKJobState_PK_JOB_STATE_FAILED, job.GetState())
 	require.Equal(t, merr.Code(merr.ErrDuplicatePrimaryKey), job.GetFailCode())
-	require.True(t, h.dnCluster.observedOuterOKOnFailed, "Hummer contract: outer QueryTaskResponse.Status must be Success on Failed(704)")
+	require.True(t, h.dnCluster.observedOuterOKOnFailed, "Hummer contract: outer QueryTaskResponse.Status must be Success on Failed(113)")
 	require.Equal(t, int64(0), h.dvMgr.activeRefs.Load(), "DataViewRefs must be released on failure")
 	require.True(t, h.droppedIdx.Load(), "CleanupOnFail must notify dropFailedPKIndex")
 	require.False(t, h.snRec.Manager().HasBackfillPin(e2eVChannel), "backfillPin must be cleared on rollback")
@@ -1569,8 +1569,8 @@ func TestBackfillE2E_BatchInternalDuplicatePK704(t *testing.T) {
 
 // Scenario (c): Cross-batch duplicate PK across 2 clean StorageV3 batches ->
 // PKScanSort passes on both batches, PKPlanSplit succeeds, PKRangeMerge fails
-// fast with ErrDuplicatePrimaryKey (704) + clean rollback.
-func TestBackfillE2E_CrossBatchDuplicatePK704(t *testing.T) {
+// fast with ErrDuplicatePrimaryKey (113) + clean rollback.
+func TestBackfillE2E_CrossBatchDuplicatePK113(t *testing.T) {
 	h := newE2EBackfillHarness(t, 1, 4)
 
 	// Two internally clean segments sharing duplicate PK 15.
@@ -1593,10 +1593,10 @@ func TestBackfillE2E_CrossBatchDuplicatePK704(t *testing.T) {
 
 // Scenario (d): (T_cut, T_activate] prewarm-window duplicate Insert -> R_base
 // is clean and InstallBase succeeds, then real StreamingNode BackfillPrewarm
-// replays a WAL Insert colliding with R_base key 7 -> fails fast with 704 +
+// replays a WAL Insert colliding with R_base key 7 -> fails fast with 113 +
 // lossless rollback (backfillPin cleared, index dropped, DataViewRefs released,
 // original segments untouched).
-func TestBackfillE2E_PrewarmWindowDuplicatePK704Rollback(t *testing.T) {
+func TestBackfillE2E_PrewarmWindowDuplicatePK113Rollback(t *testing.T) {
 	h := newE2EBackfillHarness(t, 1, 2)
 
 	h.addV3Segment(1001, e2ePart1, seqRange(1, 20), nil)
@@ -1626,7 +1626,7 @@ func TestBackfillE2E_PrewarmWindowDuplicatePK704Rollback(t *testing.T) {
 //  2. QueryTask returning taskcommon.Retry rotates attempt_task_id + output_sst_id
 //     and exits old attempt cleanly via taskcommon.None before completing;
 //  3. QueryTask returning Failed + empty Payload (Hummer restart after TaskStateFailed)
-//     rotates attempt_task_id and re-derives structured ErrDuplicatePrimaryKey (704).
+//     rotates attempt_task_id and re-derives structured ErrDuplicatePrimaryKey (113).
 func TestBackfillE2E_HummerRetryAndEmptyPayloadRestart(t *testing.T) {
 	t.Run("RetryRotationRecoversCleanJob", func(t *testing.T) {
 		h := newE2EBackfillHarness(t, 1, 2)
@@ -1668,11 +1668,11 @@ func TestBackfillE2E_HummerRetryAndEmptyPayloadRestart(t *testing.T) {
 		}
 	})
 
-	t.Run("EmptyFailedPayloadRestartRecovers704", func(t *testing.T) {
+	t.Run("EmptyFailedPayloadRestartRecovers113", func(t *testing.T) {
 		h := newE2EBackfillHarness(t, 1, 2)
 		h.addV3Segment(1001, e2ePart1, []int64{1, 2, 99, 3, 99}, nil)
 
-		// Simulate Hummer restart stripping Payload after TaskStateFailed(704).
+		// Simulate Hummer restart stripping Payload after TaskStateFailed(113).
 		h.dnCluster.injectEmptyFailedOnce[taskcommon.PKScanSort] = true
 
 		require.NoError(t, h.ctrl.CreateBackfillJob(context.Background(), e2eCollID, e2eFieldID, e2eIndexID, "pk_idx"))
@@ -1681,7 +1681,7 @@ func TestBackfillE2E_HummerRetryAndEmptyPayloadRestart(t *testing.T) {
 		require.Equal(t, pkindexpb.PKJobState_PK_JOB_STATE_FAILED, job.GetState())
 		require.Equal(t, 1, h.dnCluster.emptyFailedInjectCount)
 		require.Equal(t, merr.Code(merr.ErrDuplicatePrimaryKey), job.GetFailCode(),
-			"controller must rotate attempt_task_id on empty-payload Failed and recover structured 704")
+			"controller must rotate attempt_task_id on empty-payload Failed and recover structured 113")
 		require.Equal(t, 2, len(h.sched.dispatched[taskcommon.PKScanSort]))
 	})
 }

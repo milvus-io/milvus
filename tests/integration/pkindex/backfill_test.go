@@ -189,7 +189,7 @@ func (s *BackfillSuite) TestBackfillPopulatedVarChar() {
 }
 
 // TestBackfillDuplicatePKBatchInternal verifies that a duplicate primary key
-// inside a single StorageV3 segment fails fast in PKScanSortTask with 704 /
+// inside a single StorageV3 segment fails fast in PKScanSortTask with 113 /
 // duplicate primary key, mutates zero data, cleans up the failed index so
 // collection-wide DescribeIndex shows no live PKIndex while named DescribeIndex
 // reports IndexState_Failed, and allows a clean retry after the duplicate is

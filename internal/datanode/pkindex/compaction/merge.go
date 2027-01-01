@@ -82,7 +82,7 @@ type MergeOptions struct {
 	// DropTombstones drops a kept entry whose value is a tombstone.
 	DropTombstones bool
 	// RejectDuplicates causes MergeWithOptions to fail fast with
-	// merr.ErrDuplicatePrimaryKey (704) when the same key appears in more than
+	// merr.ErrDuplicatePrimaryKey (113) when the same key appears in more than
 	// one source (used by Backfill range merge and external sort spill merge).
 	RejectDuplicates bool
 }
@@ -101,7 +101,7 @@ func Merge(ctx context.Context, sources []Source, ops []Operator, dropTombstones
 // MergeWithOptions writes the entries of sources, newest source first, to out
 // in key order according to opts. When opts.RejectDuplicates is true, encountering
 // any duplicate key across sources immediately aborts with
-// merr.ErrDuplicatePrimaryKey (704).
+// merr.ErrDuplicatePrimaryKey (113).
 func MergeWithOptions(ctx context.Context, sources []Source, ops []Operator, opts MergeOptions, out Output, progress *atomic.Int64) (Stats, error) {
 	var stats Stats
 	iters := make([]*sst.Iter, 0, len(sources))

@@ -174,10 +174,10 @@ func TestPKUniqueHummerEmptyPayloadAndMalformedRequests(t *testing.T) {
 	require.ErrorIs(t, merr.Error(status), merr.ErrServiceInternal)
 }
 
-func TestPKUniqueHummerOuterStatusSuccessOnFailed704(t *testing.T) {
-	// CRITICAL Hummer invariant #2: On a Failed(704) duplicate-PK task,
+func TestPKUniqueHummerOuterStatusSuccessOnFailed113(t *testing.T) {
+	// CRITICAL Hummer invariant #2: On a Failed(113) duplicate-PK task,
 	// outer QueryTaskResponse.Status MUST ALWAYS be merr.Success(), while inner
-	// result.Status carries ErrDuplicatePrimaryKey (code 704, InputError, Retriable=false).
+	// result.Status carries ErrDuplicatePrimaryKey (code 113, InputError, Retriable=false).
 	root := t.TempDir()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	baseStore := objstore.New(cm)
@@ -233,7 +233,7 @@ func TestPKUniqueHummerOuterStatusSuccessOnFailed704(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 
 	// Outer QueryTaskResponse.Status MUST be Success (code 0)!
-	require.True(t, merr.Ok(resp.GetStatus()), "outer QueryTaskResponse.Status MUST be Success on Failed(704), got %v", resp.GetStatus())
+	require.True(t, merr.Ok(resp.GetStatus()), "outer QueryTaskResponse.Status MUST be Success on Failed(113), got %v", resp.GetStatus())
 	resProps := taskcommon.NewProperties(resp.GetProperties())
 	st, err := resProps.GetTaskState()
 	require.NoError(t, err)
@@ -242,7 +242,7 @@ func TestPKUniqueHummerOuterStatusSuccessOnFailed704(t *testing.T) {
 
 	inner := &pkindexpb.PKRangeMergeResult{}
 	require.NoError(t, proto.Unmarshal(resp.GetPayload(), inner))
-	require.Equal(t, int32(704), inner.GetStatus().GetCode())
+	require.Equal(t, int32(113), inner.GetStatus().GetCode())
 	require.Equal(t, "true", inner.GetStatus().GetExtraInfo()["is_input_error"])
 	require.False(t, inner.GetStatus().GetRetriable())
 	require.False(t, inner.GetRetriable())
@@ -272,7 +272,7 @@ func TestPKUniqueHummerOuterStatusSuccessOnFailed704(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, taskcommon.None, afterState)
 
-	// Also verify PKScanSort Failed(704) keeps outer QueryTaskResponse.Status == Success.
+	// Also verify PKScanSort Failed(113) keeps outer QueryTaskResponse.Status == Success.
 	scanSchema := &schemapb.CollectionSchema{
 		Name: "dup_scan_test",
 		Fields: []*schemapb.FieldSchema{
@@ -327,10 +327,10 @@ func TestPKUniqueHummerOuterStatusSuccessOnFailed704(t *testing.T) {
 		s, sErr := taskcommon.NewProperties(scanResp.GetProperties()).GetTaskState()
 		return sErr == nil && s == taskcommon.Failed
 	}, 10*time.Second, 10*time.Millisecond)
-	require.True(t, merr.Ok(scanResp.GetStatus()), "outer QueryTaskResponse.Status MUST be Success on PKScanSort Failed(704)")
+	require.True(t, merr.Ok(scanResp.GetStatus()), "outer QueryTaskResponse.Status MUST be Success on PKScanSort Failed(113)")
 	scanInner := &pkindexpb.PKScanSortResult{}
 	require.NoError(t, proto.Unmarshal(scanResp.GetPayload(), scanInner))
-	require.Equal(t, int32(704), scanInner.GetStatus().GetCode())
+	require.Equal(t, int32(113), scanInner.GetStatus().GetCode())
 	require.Equal(t, "true", scanInner.GetStatus().GetExtraInfo()["is_input_error"])
 	require.False(t, scanInner.GetRetriable())
 }

@@ -735,7 +735,7 @@ func TestScanSortExternalSortSpillAndDuplicateFailFast(t *testing.T) {
 		}
 	})
 
-	t.Run("cross-run duplicate PK fails fast with 704", func(t *testing.T) {
+	t.Run("cross-run duplicate PK fails fast with 113", func(t *testing.T) {
 		req := &pkindexpb.PKScanSortRequest{
 			TaskId: 2, RunId: 1, JobId: 1, Mode: pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
 			CollectionId: 300, Vchannel: "v0", Schema: schema, CutTimestamp: 500,
@@ -749,12 +749,12 @@ func TestScanSortExternalSortSpillAndDuplicateFailFast(t *testing.T) {
 		state, _, res := waitScanSortTerminal(t, exec, "c1", 2)
 		require.Equal(t, taskcommon.Failed, state)
 		require.False(t, res.GetRetriable())
-		require.Equal(t, int32(704), res.GetStatus().GetCode())
+		require.Equal(t, int32(113), res.GetStatus().GetCode())
 		require.Equal(t, "true", res.GetStatus().GetExtraInfo()["is_input_error"])
 		require.ErrorIs(t, merr.Error(res.GetStatus()), merr.ErrDuplicatePrimaryKey)
 	})
 
-	t.Run("intra-buffer duplicate PK fails fast with 704", func(t *testing.T) {
+	t.Run("intra-buffer duplicate PK fails fast with 113", func(t *testing.T) {
 		req := &pkindexpb.PKScanSortRequest{
 			TaskId: 3, RunId: 1, JobId: 1, Mode: pkindexpb.PKJobMode_PK_JOB_MODE_BACKFILL,
 			CollectionId: 300, Vchannel: "v0", Schema: schema, CutTimestamp: 500,
@@ -767,7 +767,7 @@ func TestScanSortExternalSortSpillAndDuplicateFailFast(t *testing.T) {
 		state, _, res := waitScanSortTerminal(t, exec, "c1", 3)
 		require.Equal(t, taskcommon.Failed, state)
 		require.False(t, res.GetRetriable())
-		require.Equal(t, int32(704), res.GetStatus().GetCode())
+		require.Equal(t, int32(113), res.GetStatus().GetCode())
 		require.ErrorIs(t, merr.Error(res.GetStatus()), merr.ErrDuplicatePrimaryKey)
 	})
 }

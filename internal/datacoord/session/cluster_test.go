@@ -2173,7 +2173,7 @@ func TestCluster_PKUniqueTasks(t *testing.T) {
 			assert.Equal(t, taskcommon.Failed, state)
 			assert.Equal(t, "payload stripped by hummer", reason)
 
-			// Failed with typed payload (code 704, non-retriable).
+			// Failed with typed payload (code 113, non-retriable).
 			dupPayload, marshalErr := proto.Marshal(&pkindexpb.PKRangeMergeResult{
 				Status:    merr.Status(merr.WrapErrDuplicatePrimaryKeyMsg("dup key 7")),
 				Retriable: false,

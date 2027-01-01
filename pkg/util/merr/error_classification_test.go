@@ -111,7 +111,6 @@ func TestSentinelErrorTypeClassification(t *testing.T) {
 		"CollectionLoaded":          ErrCollectionLoaded,
 		"ResourceGroupNotFound":     ErrResourceGroupNotFound,
 		"IndexDuplicate":            ErrIndexDuplicate,
-		"DuplicatePrimaryKey":       ErrDuplicatePrimaryKey,
 		"PrivilegeNotPermitted":     ErrPrivilegeNotPermitted,
 		"PrivilegeGroupInvalidName": ErrPrivilegeGroupInvalidName,
 		"NeedAuthenticate":          ErrNeedAuthenticate,
@@ -153,7 +152,7 @@ func TestSentinelErrorTypeClassification(t *testing.T) {
 	wantInputCodes := []int32{
 		102, 104, 105, 107, 108, 109, 113, // Collection: num limit / loaded / illegal schema / vector clustering key / replicate mode / schema mismatch / duplicate primary key
 		300, 301, 302, 303, // ResourceGroup
-		702, 704, // IndexDuplicate, DuplicatePrimaryKey
+		702,      // IndexDuplicate
 		801, 802, // Database: num limit / invalid name
 		1100, 1101, 1102, // Parameter: invalid / missing / too large
 		1400, 1401, 1402, // Privilege

@@ -315,7 +315,7 @@ message PKScanSortRequest {
 }
 
 message PKScanSortResult {
-  common.Status status                = 1; // Inner typed status (e.g. code=704 on duplicate PK)
+  common.Status status                = 1; // Inner typed status (e.g. code=113 on duplicate PK)
   bool retriable                      = 2;
   int64 entries_processed             = 3;
   SSTRef coarse_sst                   = 4; // Reuses SSTRef; nil when 0 live rows
@@ -379,7 +379,7 @@ message PKRangeMergeRequest {
 }
 
 message PKRangeMergeResult {
-  common.Status status    = 1; // Inner typed status (e.g. code=704 on duplicate PK)
+  common.Status status    = 1; // Inner typed status (e.g. code=113 on duplicate PK)
   bool retriable          = 2;
   int64 entries_processed = 3;
 
@@ -427,7 +427,7 @@ message PKUniqueJobMeta {
   int64 field_id                          = 7;  // Backfill
   view.DataVersion source_data_version    = 8;  // Collection-level summary version
   string fail_reason                      = 9;
-  int32 fail_code                         = 10; // Preserves merr code (e.g. 704)
+  int32 fail_code                         = 10; // Preserves merr code (e.g. 113)
   int64 create_ts                         = 11; // Unix ms
   int64 update_ts                         = 12; // Unix ms
   int64 timeout_ts                        = 13; // Unix ms (0 = no hard timeout)

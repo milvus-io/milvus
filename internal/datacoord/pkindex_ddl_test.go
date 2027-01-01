@@ -550,7 +550,7 @@ func TestPKIndexDescribeIndexNamedFallbackAfterDropFailed(t *testing.T) {
 	require.Len(t, indexes, 1)
 	idx := indexes[0]
 
-	// Mark backfill job FAILED (704) and drop the failed index immediately.
+	// Mark backfill job FAILED (113) and drop the failed index immediately.
 	job := s.pkUniqueJobController.Meta().GetJob(idx.IndexID)
 	require.NotNil(t, job)
 	job.State = pkindexpb.PKJobState_PK_JOB_STATE_FAILED

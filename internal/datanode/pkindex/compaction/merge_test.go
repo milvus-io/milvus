@@ -299,14 +299,14 @@ func TestMergeWithOptionsRejectDuplicates(t *testing.T) {
 	require.Equal(t, [][2]string{{"a", "va"}, {"b", "vb"}, {"c", "vc"}, {"d", "vd"}}, out.kv)
 	require.Equal(t, Stats{Read: 4, Dropped: 0, Written: 4}, stats)
 
-	// Duplicate key across sources fails fast with ErrDuplicatePrimaryKey (704).
+	// Duplicate key across sources fails fast with ErrDuplicatePrimaryKey (113).
 	dupA := writeTable(t, dir, 3, "a", "va", "b", "vb1", "z", "vz")
 	dupB := writeTable(t, dir, 4, "b", "vb2", "c", "vc")
 	out = &memOutput{}
 	stats, err = MergeWithOptions(context.Background(), []Source{dupA, dupB}, nil, MergeOptions{RejectDuplicates: true}, out, nil)
 	require.Error(t, err)
 	require.True(t, cerrors.Is(err, merr.ErrDuplicatePrimaryKey), "got %v", err)
-	require.Equal(t, int32(704), merr.Code(err))
+	require.Equal(t, int32(113), merr.Code(err))
 	require.Equal(t, merr.InputError, merr.GetErrorType(err))
 	require.False(t, merr.IsRetryableErr(err))
 	// Must fail fast upon hitting the duplicate "b", before reading "c" or "z".

@@ -1901,7 +1901,7 @@ type PKScanSortResult struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Status           *commonpb.Status `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"` // Inner typed status (e.g. code=704 on duplicate PK)
+	Status           *commonpb.Status `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"` // Inner typed status (e.g. code=113 on duplicate PK)
 	Retriable        bool             `protobuf:"varint,2,opt,name=retriable,proto3" json:"retriable,omitempty"`
 	EntriesProcessed int64            `protobuf:"varint,3,opt,name=entries_processed,json=entriesProcessed,proto3" json:"entries_processed,omitempty"`
 	CoarseSst        *SSTRef          `protobuf:"bytes,4,opt,name=coarse_sst,json=coarseSst,proto3" json:"coarse_sst,omitempty"` // Reuses SSTRef; nil when 0 live rows
@@ -2356,7 +2356,7 @@ type PKRangeMergeResult struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Status           *commonpb.Status `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"` // Inner typed status (e.g. code=704 on duplicate PK)
+	Status           *commonpb.Status `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"` // Inner typed status (e.g. code=113 on duplicate PK)
 	Retriable        bool             `protobuf:"varint,2,opt,name=retriable,proto3" json:"retriable,omitempty"`
 	EntriesProcessed int64            `protobuf:"varint,3,opt,name=entries_processed,json=entriesProcessed,proto3" json:"entries_processed,omitempty"`
 	// Backfill outputs: ascending key order, sorted_run_id = 1
@@ -2569,7 +2569,7 @@ type PKUniqueJobMeta struct {
 	FieldId           int64                        `protobuf:"varint,7,opt,name=field_id,json=fieldId,proto3" json:"field_id,omitempty"`                                // Backfill
 	SourceDataVersion *viewpb.DataVersion          `protobuf:"bytes,8,opt,name=source_data_version,json=sourceDataVersion,proto3" json:"source_data_version,omitempty"` // Collection-level summary version
 	FailReason        string                       `protobuf:"bytes,9,opt,name=fail_reason,json=failReason,proto3" json:"fail_reason,omitempty"`
-	FailCode          int32                        `protobuf:"varint,10,opt,name=fail_code,json=failCode,proto3" json:"fail_code,omitempty"`    // Preserves merr code (e.g. 704)
+	FailCode          int32                        `protobuf:"varint,10,opt,name=fail_code,json=failCode,proto3" json:"fail_code,omitempty"`    // Preserves merr code (e.g. 113)
 	CreateTs          int64                        `protobuf:"varint,11,opt,name=create_ts,json=createTs,proto3" json:"create_ts,omitempty"`    // Unix ms
 	UpdateTs          int64                        `protobuf:"varint,12,opt,name=update_ts,json=updateTs,proto3" json:"update_ts,omitempty"`    // Unix ms
 	TimeoutTs         int64                        `protobuf:"varint,13,opt,name=timeout_ts,json=timeoutTs,proto3" json:"timeout_ts,omitempty"` // Unix ms (0 = no hard timeout)

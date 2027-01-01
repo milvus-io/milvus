@@ -150,8 +150,8 @@ func parsePKUniqueCreateProps(properties taskcommon.Properties, taskType taskcom
 //
 // CRITICAL Hummer invariant: Hummer inspects outer resp.Status to distinguish
 // transport/RPC errors (JobStateRetry) from task-level terminal failures.
-// Putting ErrDuplicatePrimaryKey (704) into outer resp.Status would cause
-// Hummer to retry a deterministic 704 failure indefinitely. Instead, outer
+// Putting ErrDuplicatePrimaryKey (113) into outer resp.Status would cause
+// Hummer to retry a deterministic 113 failure indefinitely. Instead, outer
 // Status is always Success and inner result.Status carries the typed merr error.
 func wrapPKUniqueQueryResult(result proto.Message, state taskcommon.State, reason string) (*workerpb.QueryTaskResponse, error) {
 	payload, err := proto.Marshal(result)
