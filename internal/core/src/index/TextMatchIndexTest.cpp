@@ -79,6 +79,7 @@
 #include "test_utils/DataGen.h"
 #include "test_utils/ManifestTestUtil.h"
 #include "test_utils/GenExprProto.h"
+#include "test_utils/SegcoreConfigUtils.h"
 #include "test_utils/storage_test_utils.h"
 
 using namespace milvus;
@@ -1311,7 +1312,8 @@ TEST(TextMatch, BuildIndexFromFieldDataMultiBatchNullable) {
                                          "milvus_tokenizer",
                                          "{}",
                                          /*enable_background_merge=*/true);
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->CreateReader(milvus::index::SetBitsetGrowing,
+                        /*manual_reload=*/true);
     index->RegisterAnalyzer("milvus_tokenizer", "{}");
 
     index->BuildIndexFromFieldData(field_datas, true /* nullable */);
@@ -1641,7 +1643,8 @@ TEST(TextMatch, BuildIndexFromFieldDataSingleBatchNullable) {
                                          "milvus_tokenizer",
                                          "{}",
                                          /*enable_background_merge=*/true);
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->CreateReader(milvus::index::SetBitsetGrowing,
+                        /*manual_reload=*/true);
     index->RegisterAnalyzer("milvus_tokenizer", "{}");
 
     index->BuildIndexFromFieldData(field_datas, true);
@@ -1678,7 +1681,8 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
                                          "{}",
                                          /*enable_background_merge=*/true);
     index->Commit();
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    index->CreateReader(milvus::index::SetBitsetGrowing,
+                        /*manual_reload=*/true);
     index->RegisterAnalyzer("milvus_tokenizer", "{}");
 
     const std::vector<std::string> batch1 = {"new york", "paris"};
@@ -1704,6 +1708,74 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
     ASSERT_EQ(second_res.size(), 2);
     ASSERT_FALSE(second_res[0]);
     ASSERT_FALSE(second_res[1]);
+
+    // A strict read must bypass the interval for the second batch.
+    index->EnsureAddedDocumentsVisible();
+    auto fresh = index->MatchQuery("tokyo", 1);
+    ASSERT_EQ(fresh.size(), 3);
+    EXPECT_TRUE(fresh[2]);
+}
+
+// Inserts refresh a growing reader once per commit interval. The rows added
+// after the last refresh are left to the next read, and a read that finds
+// another read publishing them must wait for it.
+TEST(TextMatch, GrowingReadsStartedTogetherSeeAllRows) {
+    class Index : public index::TextMatchIndex {
+     public:
+        using TextMatchIndex::TextMatchIndex;
+        // Searches the current view. MatchQuery() would refresh it first.
+        size_t
+        CountInView(const std::string& term) {
+            TargetBitmap hits(Count());
+            wrapper_->match_query(term, 1, &hits);
+            return hits.count();
+        }
+    };
+    Index index(/*commit_interval_in_ms=*/1,
+                "reads_started_together",
+                "milvus_tokenizer",
+                "{}",
+                /*enable_background_merge=*/true);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
+    index.RegisterAnalyzer("milvus_tokenizer", "{}");
+
+    const std::string text = "york";
+    int64_t rows = 0;
+    index.AddTextsGrowing(1, &text, nullptr, rows++);
+    ASSERT_EQ(index.MatchQuery(text, 1).count(), 1);
+
+    constexpr int kReaders = 8;
+    for (int round = 0; round < 10; ++round) {
+        for (int i = 0; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            index.AddTextsGrowing(1, &text, nullptr, rows++);
+        }
+        // The interval passed before each insert, so no read was needed.
+        EXPECT_EQ(index.CountInView(text), rows) << "round " << round;
+        // This row arrives inside the interval, so a read has to commit it.
+        index.AddTextsGrowing(1, &text, nullptr, rows++);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        std::atomic<int> ready{0};
+        std::array<size_t, kReaders> seen{};
+        std::vector<std::thread> readers;
+        for (int i = 0; i < kReaders; ++i) {
+            readers.emplace_back([&, i] {
+                ++ready;
+                while (ready.load() < kReaders) {
+                    std::this_thread::yield();
+                }
+                seen[i] = index.MatchQuery(text, 1).count();
+            });
+        }
+        for (auto& reader : readers) {
+            reader.join();
+        }
+        for (const auto count : seen) {
+            EXPECT_EQ(count, rows) << "round " << round;
+        }
+    }
 }
 
 TEST(TextMatch, GrowingHitsAreLimitedToTheCollectedPrefix) {
@@ -1718,7 +1790,7 @@ TEST(TextMatch, GrowingHitsAreLimitedToTheCollectedPrefix) {
     };
     IndexWithCount index(60000, "coverage", "milvus_tokenizer", "{}", false);
     index.Commit();
-    index.CreateReader(milvus::index::SetBitsetGrowing);
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
     const std::array<std::string, 3> texts{"new york", "", "new york"};
     const std::array<bool, 3> valid{true, false, true};
     index.AddTextsGrowing(texts.size(), texts.data(), valid.data(), 0);
@@ -1938,6 +2010,112 @@ TEST(TextMatch, GrowingIndexAheadOfActiveCount) {
         ASSERT_TRUE(result[2]);   // "football, swimming"
         ASSERT_TRUE(result[3]);   // "football, rugby"
         ASSERT_TRUE(result[4]);   // "football, cricket"
+    }
+}
+
+// Regression test for https://github.com/milvus-io/milvus/issues/56440
+// The text index of a growing segment commits inserted rows on an interval. Only
+// Bounded and Eventually reads may miss the rows that wait for it. A delete by
+// filter depends on that too: it looks up the primary keys with a Strong read,
+// and a row that this read misses is never deleted.
+TEST(TextMatch, GrowingReadThatMustSeeItsRowsCommitsThem) {
+    using proto::common::ConsistencyLevel;
+    const FieldId text(101);
+    auto schema = GenTestSchema();
+
+    // Rows 0 and 1 are committed. Rows 2 and 3 have the same texts and wait for
+    // a commit interval that does not end during the test.
+    auto make_segment = [&] {
+        ScopedSegcoreConfigRestore restore;
+        SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+            60 * 60 * 1000);
+        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+        for (int64_t begin : {0, 2}) {
+            auto data = DataGen(schema, 2, 0, begin);
+            auto* strings = data.raw_->mutable_fields_data()
+                                ->at(1)
+                                .mutable_scalars()
+                                ->mutable_string_data()
+                                ->mutable_data();
+            strings->at(0) = "football, basketball";
+            strings->at(1) = "swimming";
+            data.row_ids_[0] = begin;
+            data.row_ids_[1] = begin + 1;
+            seg->PreInsert(2);
+            seg->Insert(begin,
+                        2,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.raw_);
+            // Publish only the first batch so this is a steady-state read.
+            if (begin == 0) {
+                seg->GetTextIndex(nullptr, text).get()->Reload();
+            }
+            EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 2);
+        }
+        return seg;
+    };
+    auto rows = [](const BitsetType& bits) {
+        std::vector<int64_t> hits;
+        for (size_t i = 0; i < bits.size(); ++i) {
+            if (bits[i]) {
+                hits.push_back(i);
+            }
+        }
+        return hits;
+    };
+    using Rows = std::vector<int64_t>;
+
+    struct Predicate {
+        OpType op;
+        std::string query;
+        int64_t extra;
+    };
+    const std::vector<Predicate> predicates{
+        {OpType::TextMatch, "football", 1},
+        {OpType::TextMatch, "football basketball", 2},
+        {OpType::PhraseMatch, "football basketball", 0},
+        {OpType::PhraseMatch, "basketball football", 2},
+        {OpType::TextMatchFuzzy, "footbal", 1},
+    };
+    for (const auto& [op, query, extra] : predicates) {
+        SCOPED_TRACE(proto::plan::OpType_Name(op) + " " + query);
+        auto match = GetMatchExpr(schema, query, op, extra);
+        auto no_match = GetNotMatchExpr(schema, query, op, extra);
+
+        for (auto level : {ConsistencyLevel::Strong,
+                           ConsistencyLevel::Session,
+                           ConsistencyLevel::Customized}) {
+            SCOPED_TRACE(proto::common::ConsistencyLevel_Name(level));
+            for (const auto& [expr, expected] :
+                 {std::pair{match, Rows{0, 2}},
+                  std::pair{no_match, Rows{1, 3}}}) {
+                auto seg = make_segment();
+                EXPECT_EQ(rows(ExecuteQueryExpr(
+                              expr, seg.get(), 4, MAX_TIMESTAMP, level)),
+                          expected);
+                EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 4);
+            }
+
+            // A newer reader must still respect an older query snapshot.
+            auto seg = make_segment();
+            EXPECT_EQ(rows(ExecuteQueryExpr(match, seg.get(), 2, 1, level)),
+                      Rows{0});
+        }
+
+        // The waiting rows neither match nor fail to match.
+        auto seg = make_segment();
+        for (auto level :
+             {ConsistencyLevel::Bounded, ConsistencyLevel::Eventually}) {
+            SCOPED_TRACE(proto::common::ConsistencyLevel_Name(level));
+            EXPECT_EQ(rows(ExecuteQueryExpr(
+                          match, seg.get(), 4, MAX_TIMESTAMP, level)),
+                      Rows{0});
+            EXPECT_EQ(rows(ExecuteQueryExpr(
+                          no_match, seg.get(), 4, MAX_TIMESTAMP, level)),
+                      Rows{1});
+        }
+        EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 2);
     }
 }
 

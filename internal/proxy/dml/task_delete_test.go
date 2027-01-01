@@ -786,6 +786,21 @@ func (s *DeleteRunnerSuite) TestInitFailure() {
 	})
 }
 
+func TestDeleteQueryConsistencyLevel(t *testing.T) {
+	for _, req := range []*milvuspb.DeleteRequest{{}, {ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}} {
+		t.Run(req.GetConsistencyLevel().String(), func(t *testing.T) {
+			dr := DeleteRunner{req: req}
+			qn := mocks.NewMockQueryNodeClient(t)
+			stop := errors.New("stop after checking the request")
+			qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Run(func(_ context.Context, in *querypb.QueryRequest, _ ...grpc.CallOption) {
+				assert.Equal(t, req.GetConsistencyLevel(), in.GetReq().GetConsistencyLevel())
+			}).Return(nil, stop).Once()
+			exec := dr.getStreamingQueryAndDelteFunc(nil, nil)
+			require.ErrorIs(t, exec(t.Context(), 1, qn, "ch"), stop)
+		})
+	}
+}
+
 func TestDeleteRunner_Run(t *testing.T) {
 	streaming.SetupNoopWALForTest()
 	ctx, cancel := context.WithCancel(context.Background())

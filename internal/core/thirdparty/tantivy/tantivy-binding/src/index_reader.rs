@@ -51,6 +51,25 @@ impl IndexReaderWrapper {
     }
 
     pub fn from_index(index: Arc<Index>, set_bitset: SetBitsetFn) -> Result<IndexReaderWrapper> {
+        IndexReaderWrapper::from_index_with_policy(
+            index,
+            set_bitset,
+            ReloadPolicy::OnCommitWithDelay,
+        )
+    }
+
+    pub fn from_index_snapshot(
+        index: Arc<Index>,
+        set_bitset: SetBitsetFn,
+    ) -> Result<IndexReaderWrapper> {
+        IndexReaderWrapper::from_index_with_policy(index, set_bitset, ReloadPolicy::Manual)
+    }
+
+    fn from_index_with_policy(
+        index: Arc<Index>,
+        set_bitset: SetBitsetFn,
+        reload_policy: ReloadPolicy,
+    ) -> Result<IndexReaderWrapper> {
         let field = index.schema().fields().next().unwrap().0;
         let schema = index.schema();
         let field_name = String::from(schema.get_field_name(field));
@@ -63,7 +82,7 @@ impl IndexReaderWrapper {
 
         let reader = index
             .reader_builder()
-            .reload_policy(ReloadPolicy::OnCommitWithDelay) // OnCommitWithDelay serve for growing segment.
+            .reload_policy(reload_policy)
             .try_into()?;
         reader.reload()?;
 
@@ -612,6 +631,56 @@ mod test {
     use crate::util::set_bitset;
 
     use super::IndexReaderWrapper;
+
+    #[test]
+    fn growing_text_reader_only_publishes_on_explicit_reload() {
+        use std::{sync::mpsc, time::Duration};
+
+        use tantivy::directory::{Directory, WatchCallback};
+
+        use crate::{index_writer::IndexWriterWrapper, TantivyIndexVersion};
+
+        let mut writer = IndexWriterWrapper::create_text_writer(
+            "text",
+            "",
+            "default",
+            "{}",
+            "",
+            1,
+            15 * 1024 * 1024,
+            true,
+            true,
+            TantivyIndexVersion::V7,
+        )
+        .unwrap();
+        writer.commit().unwrap();
+        let manual = writer.create_snapshot_reader(set_bitset).unwrap();
+        let ordinary = writer.create_reader(set_bitset).unwrap();
+        // The directory calls watchers in registration order. Wait for the
+        // ordinary reader to finish each automatic reload without sleeping.
+        let (done, ready) = mpsc::channel();
+        let _watch = ordinary
+            .index
+            .directory()
+            .watch(WatchCallback::new(move || {
+                let _ = done.send(());
+            }))
+            .unwrap();
+
+        for (id, word) in ["first", "second"].into_iter().enumerate() {
+            writer.add(word, Some(id as i64)).unwrap();
+            writer.commit().unwrap();
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let term = tantivy::Term::from_field_text(manual.field, word);
+            let hits =
+                |reader: &IndexReaderWrapper| reader.reader.searcher().doc_freq(&term).unwrap();
+            assert_eq!(hits(&ordinary), 1);
+            assert_eq!(hits(&manual), 0);
+            manual.reload().unwrap();
+            assert_eq!(hits(&manual), 1);
+        }
+    }
 
     #[test]
     pub fn test_escape_regex() {

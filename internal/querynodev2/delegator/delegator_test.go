@@ -3599,6 +3599,7 @@ func TestHybridSearchPartialResultConcurrentPruning(t *testing.T) {
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.QueryNodeCfg.EnableSegmentPrune.Key, "true"))
 	worker1.EXPECT().SearchSegments(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *querypb.SearchRequest) (*internalpb.SearchResults, error) {
+		assert.Equal(t, commonpb.ConsistencyLevel_Eventually, req.GetReq().GetConsistencyLevel())
 		plan := &planpb.PlanNode{}
 		assert.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), plan))
 		pk := plan.GetVectorAnns().GetPredicates().GetUnaryRangeExpr().GetValue().GetInt64Val()

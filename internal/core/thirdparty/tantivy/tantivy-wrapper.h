@@ -215,10 +215,13 @@ struct TantivyIndexWrapper {
 
     // create reader.
     void
-    create_reader(SetBitsetFn set_bitset) {
+    create_reader(SetBitsetFn set_bitset, bool manual_reload = false) {
         if (writer_ != nullptr) {
             auto res = RustResultWrapper(
-                tantivy_create_reader_from_writer(writer_, set_bitset));
+                manual_reload
+                    ? tantivy_create_snapshot_reader_from_writer(writer_,
+                                                                 set_bitset)
+                    : tantivy_create_reader_from_writer(writer_, set_bitset));
             AssertInfo(res.result_->success,
                        "failed to create reader from writer: {}",
                        res.result_->error);

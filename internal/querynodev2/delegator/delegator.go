@@ -744,6 +744,7 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 				OutputFieldsId:          req.GetReq().GetOutputFieldsId(),
 				MvccTimestamp:           req.GetReq().GetMvccTimestamp(),
 				GuaranteeTimestamp:      req.GetReq().GetGuaranteeTimestamp(),
+				ConsistencyLevel:        req.GetReq().GetConsistencyLevel(),
 				TimeoutTimestamp:        req.GetReq().GetTimeoutTimestamp(),
 				Nq:                      subReq.GetNq(),
 				Topk:                    subReq.GetTopk(),

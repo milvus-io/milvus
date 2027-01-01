@@ -298,13 +298,25 @@ TextMatchIndex::AddTextsGrowing(size_t n,
                 null_offset_.end(), null_offsets.begin(), null_offsets.end());
         }
     }
-    wrapper_->add_data(texts, n, offset_begin);
-    if (n > 0) {
-        added_count_.fetch_add(static_cast<int64_t>(n),
-                               std::memory_order_release);
+    {
+        // Adding documents and committing both mutate the same Tantivy writer.
+        std::lock_guard lock(mtx_);
+        wrapper_->add_data(texts, n, offset_begin);
+        if (n > 0) {
+            added_count_.fetch_add(static_cast<int64_t>(n),
+                                   std::memory_order_release);
+        }
     }
     if (shouldTriggerCommit()) {
         Commit();
+        // Nothing else refreshes the reader while no text query runs. These rows
+        // are already committed, so a failure must not fail the insert: the next
+        // read reloads again.
+        try {
+            Reload();
+        } catch (const std::exception& e) {
+            LOG_WARN("failed to refresh the growing text index: {}", e.what());
+        }
     }
 }
 
@@ -470,8 +482,8 @@ TextMatchIndex::Reload() {
 }
 
 void
-TextMatchIndex::CreateReader(SetBitsetFn set_bitset) {
-    wrapper_->create_reader(set_bitset);
+TextMatchIndex::CreateReader(SetBitsetFn set_bitset, bool manual_reload) {
+    wrapper_->create_reader(set_bitset, manual_reload);
 }
 
 void
@@ -480,35 +492,48 @@ TextMatchIndex::RegisterAnalyzer(const char* analyzer_name,
     wrapper_->register_tokenizer(analyzer_name, analyzer_params);
 }
 
+void
+TextMatchIndex::EnsureAddedDocumentsVisible() {
+    // Counts track documents, not a contiguous row prefix. Inserts can finish
+    // out of order and a struct array row can contribute multiple documents.
+    EnsureDocumentsVisible(added_count_.load(std::memory_order_acquire));
+}
+
+void
+TextMatchIndex::EnsureDocumentsVisible(int64_t required) {
+    if (reloaded_count_.load(std::memory_order_acquire) >= required) {
+        return;
+    }
+
+    // Commit() and Reload() use try_lock for periodic maintenance. A read
+    // requiring visibility must wait for the writer and recheck both stages.
+    std::lock_guard lock(mtx_);
+    if (committed_count_.load(std::memory_order_acquire) < required) {
+        const auto target = added_count_.load(std::memory_order_acquire);
+        wrapper_->commit();
+        committed_count_.store(target, std::memory_order_release);
+        last_commit_time_.store(stdclock::now());
+    }
+    if (reloaded_count_.load(std::memory_order_acquire) < required) {
+        const auto committed = committed_count_.load(std::memory_order_acquire);
+        wrapper_->reload();
+        reloaded_count_.store(committed, std::memory_order_release);
+    }
+}
+
 // Refresh a growing index if due, then allocate the result bitset. Shared by
 // the text-index query methods so the commit/reload logic lives in one place.
 TargetBitmap
 TextMatchIndex::PrepareBitset() {
     if (commit_interval_in_ms_ != std::numeric_limits<int64_t>::max()) {
-        const bool initial_publish =
-            reloaded_count_.load(std::memory_order_acquire) == 0 &&
-            added_count_.load(std::memory_order_acquire) > 0;
-        if (initial_publish) {
-            std::unique_lock<std::mutex> lck(mtx_);
-            const auto target = added_count_.load(std::memory_order_acquire);
-            if (committed_count_.load(std::memory_order_acquire) < target) {
-                wrapper_->commit();
-                committed_count_.store(target, std::memory_order_release);
-                last_commit_time_.store(stdclock::now());
-            }
-            const auto committed =
-                committed_count_.load(std::memory_order_acquire);
-            if (reloaded_count_.load(std::memory_order_acquire) < committed) {
-                wrapper_->reload();
-                reloaded_count_.store(committed, std::memory_order_release);
-            }
-        } else if (shouldTriggerCommit()) {
-            Commit();
-            Reload();
-        } else if (committed_count_.load(std::memory_order_acquire) >
-                   reloaded_count_.load(std::memory_order_acquire)) {
-            Reload();
-        }
+        // If another thread is refreshing the reader, wait for it. Rows added
+        // right before inserts stopped are only published by a later read, so
+        // the current view can miss rows far older than the commit interval.
+        const bool commit_due =
+            reloaded_count_.load(std::memory_order_acquire) == 0 ||
+            shouldTriggerCommit();
+        const auto& required = commit_due ? added_count_ : committed_count_;
+        EnsureDocumentsVisible(required.load(std::memory_order_acquire));
     }
     return TargetBitmap{static_cast<size_t>(Count())};
 }
