@@ -749,3 +749,92 @@ def test_recovery_continuation_schema_error_leaves_no_empty_journal(monkeypatch,
 
     assert not journal_path.exists()
     assert not lock_path.exists()
+
+
+def _make_existing_collection_client(monkeypatch, fields, load_side_effect, create_index_side_effect=None):
+    client = Mock()
+    client.has_collection.return_value = True
+    client.describe_collection.return_value = {
+        "collection_name": "Checker__zNJ4Zme1",
+        "fields": fields,
+        "enable_dynamic_field": True,
+    }
+    client.list_indexes.return_value = ["float_vector"]
+    client.describe_index.return_value = {"field_name": "float_vector"}
+    client.load_collection.side_effect = load_side_effect
+    if create_index_side_effect is not None:
+        client.create_index.side_effect = create_index_side_effect
+    client.get_collection_stats.return_value = {"row_count": 3000}
+    monkeypatch.setattr(checker_mod, "MilvusClient", Mock(return_value=client))
+    return client
+
+
+def _existing_collection_fields():
+    return [
+        {"name": "int64", "type": checker_mod.DataType.INT64, "is_primary": True, "params": {}},
+        {"name": "float_vector", "type": checker_mod.DataType.FLOAT_VECTOR, "params": {"dim": 128}},
+        {
+            "name": "new_vec__wSwYALQm",
+            "type": checker_mod.DataType.FLOAT_VECTOR,
+            "nullable": True,
+            "params": {"dim": 128},
+        },
+    ]
+
+
+def test_checker_init_indexes_unindexed_dynamic_vector_field_and_retries_load(monkeypatch):
+    load_err = RuntimeError(
+        "code=1100, message=there is no vector index on field: [new_vec__wSwYALQm], please create index firstly"
+    )
+    client = _make_existing_collection_client(
+        monkeypatch,
+        _existing_collection_fields(),
+        load_side_effect=[load_err, None],
+    )
+
+    checker = checker_mod.Checker(collection_name="Checker__zNJ4Zme1", insert_data=False)
+
+    assert checker.c_name == "Checker__zNJ4Zme1"
+    assert client.load_collection.call_count == 2
+    client.create_index.assert_called_once()
+    created_params = client.create_index.call_args.kwargs["index_params"]
+    created_param = list(created_params)[0].to_dict()
+    assert created_param["field_name"] == "new_vec__wSwYALQm"
+    assert created_param["index_type"] == "FLAT"
+    assert created_param["metric_type"] == "COSINE"
+
+
+def test_checker_init_ignores_already_exists_race_for_dynamic_vector_index(monkeypatch):
+    load_err = RuntimeError("there is no vector index on field: [new_vec__wSwYALQm], please create index firstly")
+    client = _make_existing_collection_client(
+        monkeypatch,
+        _existing_collection_fields(),
+        load_side_effect=[load_err, None],
+        create_index_side_effect=RuntimeError("index already exist"),
+    )
+
+    checker_mod.Checker(collection_name="Checker__zNJ4Zme1", insert_data=False)
+
+    assert client.create_index.call_count == 1
+    assert client.load_collection.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "there is no vector index on field: [float_vector], please create index firstly",
+        "there is no vector index on field: [float_vector new_vec__wSwYALQm], please create index firstly",
+    ],
+)
+def test_checker_init_fails_loudly_when_non_dynamic_vector_field_unindexed(monkeypatch, error_message):
+    client = _make_existing_collection_client(
+        monkeypatch,
+        _existing_collection_fields(),
+        load_side_effect=RuntimeError(error_message),
+    )
+
+    with pytest.raises(RuntimeError, match="Failed to load collection Checker__zNJ4Zme1"):
+        checker_mod.Checker(collection_name="Checker__zNJ4Zme1", insert_data=False)
+
+    client.create_index.assert_not_called()
+    assert client.load_collection.call_count == 1

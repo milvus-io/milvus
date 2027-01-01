@@ -46,6 +46,27 @@ event_lock = threading.Lock()
 request_lock = threading.Lock()
 _insert_pk_lock = threading.Lock()
 _last_insert_pk_by_scale = {}
+_DYNAMIC_VECTOR_FIELD_PREFIX = "new_vec_"
+_UNINDEXED_VECTOR_FIELD_RE = re.compile(r"there is no vector index on field:\s*\[([^\]]+)\]")
+
+
+def _extract_unindexed_dynamic_vector_fields(err, float_vector_field_names):
+    """Return unindexed dynamically-added vector fields from a load error, or [].
+
+    Only returns fields when every unindexed field reported by Milvus is a
+    dynamically-added ``new_vec_*`` float vector field (from AddVectorFieldChecker),
+    so missing indexes on original schema vector fields still fail loudly.
+    """
+    match = _UNINDEXED_VECTOR_FIELD_RE.search(str(err))
+    if not match:
+        return []
+    reported = [field for field in re.split(r"[\s,]+", match.group(1).strip()) if field]
+    if not reported:
+        return []
+    allowed = set(float_vector_field_names)
+    if all(field.startswith(_DYNAMIC_VECTOR_FIELD_PREFIX) and field in allowed for field in reported):
+        return reported
+    return []
 
 
 def _allocate_insert_pks(count, scale):
@@ -866,7 +887,43 @@ class Checker:
                 )
                 log.debug(f"Loaded collection {c_name} with replica_number={self.replica_number}")
             except Exception as e:
-                raise RuntimeError(f"Failed to load collection {c_name}") from e
+                missing_dynamic_vec_fields = (
+                    _extract_unindexed_dynamic_vector_fields(e, self.float_vector_field_names)
+                    if collection_exists
+                    else []
+                )
+                if not missing_dynamic_vec_fields:
+                    raise RuntimeError(f"Failed to load collection {c_name}") from e
+                log.warning(
+                    f"Existing collection {c_name} has unindexed dynamically-added vector fields "
+                    f"{missing_dynamic_vec_fields}; creating FLAT indexes before retrying load"
+                )
+                for f in missing_dynamic_vec_fields:
+                    try:
+                        index_params = IndexParams()
+                        index_params.add_index(field_name=f, index_type="FLAT", metric_type="COSINE")
+                        self.milvus_client.create_index(
+                            collection_name=c_name,
+                            index_params=index_params,
+                            timeout=timeout,
+                        )
+                    except Exception as idx_e:
+                        if "already exist" not in str(idx_e).lower():
+                            raise RuntimeError(
+                                f"Failed to create index for dynamically-added field {f} in collection {c_name}"
+                            ) from idx_e
+                try:
+                    self.milvus_client.load_collection(
+                        collection_name=c_name,
+                        replica_number=self.replica_number,
+                        timeout=timeout,
+                    )
+                    log.debug(
+                        f"Loaded collection {c_name} with replica_number={self.replica_number} "
+                        f"after indexing {missing_dynamic_vec_fields}"
+                    )
+                except Exception as retry_e:
+                    raise RuntimeError(f"Failed to load collection {c_name}") from retry_e
         else:
             log.warning(
                 f"No vector index created for collection {c_name}, skipping load. You may need to create indexes and load manually."
