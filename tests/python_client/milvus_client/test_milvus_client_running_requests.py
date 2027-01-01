@@ -1138,64 +1138,15 @@ class TestRunningRequestsLifecycle:
             assert cancel([request_id, request_id], row.proxy_id) == ([], [request_id], [])
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize(
-        "exit_kind",
-        ["deadline", pytest.param("disconnect", marks=pytest.mark.xdist_group("running_request_lifecycle"))],
-    )
+    @pytest.mark.parametrize("exit_kind", ["deadline", "disconnect"])
+    @pytest.mark.xdist_group("running_request_lifecycle")
     def test_client_exit_removes_running_request(
-        self, exit_kind, management_clients, monkeypatch, request, running_requests_endpoint, token
+        self, exit_kind, clean_lifecycle_dataset, management_clients, monkeypatch, running_requests_endpoint, token
     ):
-        _, operator = management_clients
-        if exit_kind == "deadline":
-            collection = f"running_requests_client_exit_{uuid4().hex}"
-            # The larger deadline workload can take longer to drop on distributed CI.
-            dataset = search_collection(operator, collection, rows=150_000, drop_timeout=120)
-        else:
-            collection, shared_vectors, _ = request.getfixturevalue("clean_lifecycle_dataset")
-            dataset = nullcontext(shared_vectors)
-
-        with dataset as vectors:
-            deadline_seconds = 3 if exit_kind == "deadline" else 90
-            request_users = {}
-            task_owners = {}
-            for _ in range(2):
-                completed_in = self._check_client_exit(
-                    management_clients,
-                    collection,
-                    vectors,
-                    running_requests_endpoint,
-                    token,
-                    monkeypatch,
-                    exit_kind,
-                    deadline_seconds,
-                    request_users=request_users,
-                    task_owners=task_owners,
-                )
-                if completed_in is None:
-                    return
-                # Leave enough time to observe the RPC, but expire before its measured completion.
-                deadline_seconds = max(0.1, completed_in * 0.75)
-            pytest.fail("Search completed normally before both client deadlines")
-
-    def _check_client_exit(
-        self,
-        management_clients,
-        collection,
-        vectors,
-        running_requests_endpoint,
-        token,
-        monkeypatch,
-        exit_kind,
-        deadline_seconds,
-        *,
-        request_users=None,
-        task_owners=None,
-    ) -> float | None:
-        """Return the wire duration only when a normal Search beat the deadline."""
-        if request_users is None:
-            request_users = {}
-        if task_owners is None:
-            task_owners = {}
+        collection, vectors, _ = clean_lifecycle_dataset
+        deadline_seconds = 3 if exit_kind == "deadline" else 90
+        request_users = {}
+        task_owners = {}
         database = running_requests_database(running_requests_endpoint)
         app, operator = management_clients
         expr = "id >= 0"
@@ -1229,6 +1180,8 @@ class TestRunningRequestsLifecycle:
                     expr,
                     client_request_id=trace_id,
                     timeout=deadline_seconds,
+                    # Outlast the deadline and the 10 seconds allowed for the request to leave the registry.
+                    hold_seconds=60 if exit_kind == "deadline" else None,
                 )
                 search.add_done_callback(lambda _: ready.set())
                 assert ready.wait(30), "Search RPC was not issued"
@@ -1277,24 +1230,8 @@ class TestRunningRequestsLifecycle:
                                 observed_live = True
                                 break
                         poll.pause(observed=attempt_request_id is not None)
-                    # A normal return is not evidence of a deadline. Only this path
-                    # may use a fresh trace and a shorter deadline on the same table.
                     error = search.exception(timeout=95)
-                    if error is None:
-                        (wire_call,) = calls
-                        wire_response = wire_call.result()
-                        check_status(wire_response.status)
-                        assert_search_response_shape(wire_response, len(vectors))
-                        assert_completed_search(vectors, search.result(), path="flat", row_count=150_000)
-                        ((rpc_timeout, elapsed),) = rpc_timings
-                        assert rpc_timeout == deadline_seconds and elapsed < deadline_seconds, rpc_timings
-                        assert not management_records(
-                            operator,
-                            collection_name=collection,
-                            expected_owners=observed_owners,
-                            owners=task_owners,
-                        )
-                        return elapsed
+                    assert error is not None, "Search completed normally before its client deadline"
                     # Report a failed Search or response check before diagnosing an unobserved deadline.
                     if isinstance(error, grpc.RpcError):
                         assert error.code() == grpc.StatusCode.DEADLINE_EXCEEDED, error
@@ -1385,7 +1322,6 @@ class TestRunningRequestsLifecycle:
                 pytest.fail(
                     f"Requests remained registered after {exit_kind}: {[item.request_id for item in remaining]}"
                 )
-        return None
 
     @pytest.mark.xdist_group("running_request_lifecycle")
     @pytest.mark.tags(CaseLabel.L1)

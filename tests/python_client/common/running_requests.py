@@ -15,7 +15,7 @@ from ipaddress import IPv6Address
 from math import isfinite
 from ssl import SSLCertVerificationError
 from threading import Lock
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 from uuid import uuid4
 from xml.etree.ElementTree import ParseError
@@ -32,6 +32,7 @@ from minio import Minio
 from minio.error import InvalidResponseError, S3Error, ServerError
 from pymilvus import DataType, Function, FunctionType, MilvusClient, MilvusException
 from pymilvus.client.types import IndexState
+from pymilvus.client.utils import mkts_from_unixtime
 from pymilvus.decorators import IGNORE_RETRY_CODES
 from pymilvus.grpc_gen import common_pb2, milvus_pb2
 from urllib3.util.ssl_match_hostname import CertificateError
@@ -921,7 +922,6 @@ def search_collection(
     index_type="FLAT",
     rows=ROWS,
     on_insert=None,
-    drop_timeout=30,
     database=None,
     db_children=None,
 ):
@@ -949,7 +949,7 @@ def search_collection(
             app,
             collection,
             owner,
-            timeout=drop_timeout,
+            timeout=30,
             uncertain=not create_resolved,
             database=database,
             db_children=db_children,
@@ -1081,8 +1081,15 @@ def management_clients(running_requests_endpoint, token):
         yield tuple(clients)
 
 
-def search_for_management(client, collection, vectors, expr, *, client_request_id=None, timeout=DQL_TIMEOUT):
+def search_for_management(
+    client, collection, vectors, expr, *, client_request_id=None, timeout=DQL_TIMEOUT, hold_seconds=None
+):
     options = {} if client_request_id is None else {"client_request_id": client_request_id}
+    if hold_seconds is not None:
+        # The server waits for a future timestamp before any node scans. The Search stays
+        # registered without taking execution slots from the cases that share the cluster.
+        options["consistency_level"] = "Customized"
+        options["guarantee_timestamp"] = mkts_from_unixtime(time() + hold_seconds)
     return client.search(
         collection,
         vectors,
