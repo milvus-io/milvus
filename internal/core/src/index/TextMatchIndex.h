@@ -116,6 +116,11 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     FuzzyMatchQuery(const std::string& query, uint32_t max_edit_distance);
 
  private:
+    // Commit and reload under the writer lock until the reader covers at least
+    // `required` documents. Waits if another thread is already doing it.
+    void
+    EnsureDocumentsVisible(int64_t required);
+
     TargetBitmap
     PrepareBitset();
 

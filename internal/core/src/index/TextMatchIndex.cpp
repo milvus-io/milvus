@@ -311,6 +311,14 @@ TextMatchIndex::AddTextsGrowing(size_t n,
     }
     if (shouldTriggerCommit()) {
         Commit();
+        // Nothing else refreshes the reader while no text query runs. These rows
+        // are already committed, so a failure must not fail the insert: the next
+        // read reloads again.
+        try {
+            Reload();
+        } catch (const std::exception& e) {
+            LOG_WARN("failed to refresh the growing text index: {}", e.what());
+        }
     }
 }
 
@@ -529,7 +537,11 @@ void
 TextMatchIndex::EnsureAddedDocumentsVisible() {
     // Counts track documents, not a contiguous row prefix. Inserts can finish
     // out of order and a struct array row can contribute multiple documents.
-    const auto required = added_count_.load(std::memory_order_acquire);
+    EnsureDocumentsVisible(added_count_.load(std::memory_order_acquire));
+}
+
+void
+TextMatchIndex::EnsureDocumentsVisible(int64_t required) {
     if (reloaded_count_.load(std::memory_order_acquire) >= required) {
         return;
     }
@@ -555,18 +567,14 @@ TextMatchIndex::EnsureAddedDocumentsVisible() {
 TargetBitmap
 TextMatchIndex::PrepareBitset() {
     if (commit_interval_in_ms_ != std::numeric_limits<int64_t>::max()) {
-        const bool initial_publish =
-            reloaded_count_.load(std::memory_order_acquire) == 0 &&
-            added_count_.load(std::memory_order_acquire) > 0;
-        if (initial_publish) {
-            EnsureAddedDocumentsVisible();
-        } else if (shouldTriggerCommit()) {
-            Commit();
-            Reload();
-        } else if (committed_count_.load(std::memory_order_acquire) >
-                   reloaded_count_.load(std::memory_order_acquire)) {
-            Reload();
-        }
+        // If another thread is refreshing the reader, wait for it. Rows added
+        // right before inserts stopped are only published by a later read, so
+        // the current view can miss rows far older than the commit interval.
+        const bool commit_due =
+            reloaded_count_.load(std::memory_order_acquire) == 0 ||
+            shouldTriggerCommit();
+        const auto& required = commit_due ? added_count_ : committed_count_;
+        EnsureDocumentsVisible(required.load(std::memory_order_acquire));
     }
     return TargetBitmap{static_cast<size_t>(Count())};
 }
