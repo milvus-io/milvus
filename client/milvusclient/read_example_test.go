@@ -28,6 +28,24 @@ import (
 	"github.com/milvus-io/milvus/client/v3/milvusclient"
 )
 
+func ExampleSearchOptionBuilder() {
+	// Return the builder so callers can refine a shared search configuration.
+	productSearch := func(vector entity.FloatVector) *milvusclient.SearchOptionBuilder {
+		return milvusclient.NewSearchOption("products", 10, []entity.Vector{vector}).
+			WithANNSField("embedding").
+			WithOutputFields("name")
+	}
+
+	var opt milvusclient.SearchOption = productSearch(entity.FloatVector{0.1, 0.2}).
+		WithFilter("price < 50")
+	req, err := opt.Request()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(req.GetCollectionName(), req.GetOutputFields(), req.GetDsl())
+	// Output: products [name] price < 50
+}
+
 func ExampleClient_Search_basic() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

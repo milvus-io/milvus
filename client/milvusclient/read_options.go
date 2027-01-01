@@ -59,9 +59,12 @@ type SearchOption interface {
 	Request() (*milvuspb.SearchRequest, error)
 }
 
-var _ SearchOption = (*searchOption)(nil)
+var _ SearchOption = (*SearchOptionBuilder)(nil)
 
-type searchOption struct {
+// SearchOptionBuilder configures a [Client.Search] request. Initialize it with
+// [NewSearchOption] or [NewSearchByIDsOption] before use. The zero value
+// does not contain an ANN request.
+type SearchOptionBuilder struct {
 	annRequest                 *AnnRequest
 	collectionName             string
 	partitionNames             []string
@@ -455,7 +458,7 @@ func (r *AnnRequest) WithFunctionScore(fs *entity.FunctionScore) *AnnRequest {
 // The returned request is NOT a snapshot of slice-valued template parameters:
 // it aliases the caller's backing arrays (see WithTemplateParam). Treat it as
 // valid only while those slices are unmodified.
-func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
+func (opt *SearchOptionBuilder) Request() (*milvuspb.SearchRequest, error) {
 	request, err := opt.annRequest.searchRequest()
 	if err != nil {
 		return nil, err
@@ -511,7 +514,7 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 	return request, nil
 }
 
-func (opt *searchOption) WithPartitions(partitionNames ...string) *searchOption {
+func (opt *SearchOptionBuilder) WithPartitions(partitionNames ...string) *SearchOptionBuilder {
 	opt.partitionNames = partitionNames
 	return opt
 }
@@ -519,22 +522,22 @@ func (opt *searchOption) WithPartitions(partitionNames ...string) *searchOption 
 // WithNamespace sets the collection namespace on the request.
 //
 // Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
-func (opt *searchOption) WithNamespace(namespace string) *searchOption {
+func (opt *SearchOptionBuilder) WithNamespace(namespace string) *SearchOptionBuilder {
 	opt.namespace = &namespace
 	return opt
 }
 
-func (opt *searchOption) WithRLSPrincipal(principal string) *searchOption {
+func (opt *SearchOptionBuilder) WithRLSPrincipal(principal string) *SearchOptionBuilder {
 	opt.rlsPrincipal = principal
 	return opt
 }
 
-func (opt *searchOption) WithSkipRLS(skip bool) *searchOption {
+func (opt *SearchOptionBuilder) WithSkipRLS(skip bool) *SearchOptionBuilder {
 	opt.skipRLS = skip
 	return opt
 }
 
-func (opt *searchOption) WithFilter(expr string) *searchOption {
+func (opt *SearchOptionBuilder) WithFilter(expr string) *SearchOptionBuilder {
 	opt.annRequest.WithFilter(expr)
 	return opt
 }
@@ -549,55 +552,55 @@ func (opt *searchOption) WithFilter(expr string) *searchOption {
 //	after Request() changes an already-returned protobuf message.
 //
 // Pass a copy if the caller intends to keep writing to the slice.
-func (opt *searchOption) WithTemplateParam(key string, val any) *searchOption {
+func (opt *SearchOptionBuilder) WithTemplateParam(key string, val any) *SearchOptionBuilder {
 	opt.annRequest.WithTemplateParam(key, val)
 	return opt
 }
 
-func (opt *searchOption) WithOffset(offset int) *searchOption {
+func (opt *SearchOptionBuilder) WithOffset(offset int) *SearchOptionBuilder {
 	opt.annRequest.WithOffset(offset)
 	return opt
 }
 
-func (opt *searchOption) WithOutputFields(fieldNames ...string) *searchOption {
+func (opt *SearchOptionBuilder) WithOutputFields(fieldNames ...string) *SearchOptionBuilder {
 	opt.outputFields = fieldNames
 	return opt
 }
 
-func (opt *searchOption) WithConsistencyLevel(consistencyLevel entity.ConsistencyLevel) *searchOption {
+func (opt *SearchOptionBuilder) WithConsistencyLevel(consistencyLevel entity.ConsistencyLevel) *SearchOptionBuilder {
 	opt.consistencyLevel = consistencyLevel
 	opt.useDefaultConsistencyLevel = false
 	return opt
 }
 
-func (opt *searchOption) WithANNSField(annsField string) *searchOption {
+func (opt *SearchOptionBuilder) WithANNSField(annsField string) *SearchOptionBuilder {
 	opt.annRequest.WithANNSField(annsField)
 	return opt
 }
 
-func (opt *searchOption) WithGroupByField(groupByField string) *searchOption {
+func (opt *SearchOptionBuilder) WithGroupByField(groupByField string) *SearchOptionBuilder {
 	opt.annRequest.WithGroupByField(groupByField)
 	return opt
 }
 
-func (opt *searchOption) WithGroupSize(groupSize int) *searchOption {
+func (opt *SearchOptionBuilder) WithGroupSize(groupSize int) *SearchOptionBuilder {
 	opt.annRequest.WithGroupSize(groupSize)
 	return opt
 }
 
-func (opt *searchOption) WithStrictGroupSize(strictGroupSize bool) *searchOption {
+func (opt *SearchOptionBuilder) WithStrictGroupSize(strictGroupSize bool) *SearchOptionBuilder {
 	opt.annRequest.WithStrictGroupSize(strictGroupSize)
 	return opt
 }
 
-func (opt *searchOption) WithIgnoreGrowing(ignoreGrowing bool) *searchOption {
+func (opt *SearchOptionBuilder) WithIgnoreGrowing(ignoreGrowing bool) *SearchOptionBuilder {
 	opt.annRequest.WithIgnoreGrowing(ignoreGrowing)
 	return opt
 }
 
 // WithRoundDecimal sets the number of decimal places scores are rounded to.
 // The default is -1 (no rounding).
-func (opt *searchOption) WithRoundDecimal(roundDecimal int) *searchOption {
+func (opt *SearchOptionBuilder) WithRoundDecimal(roundDecimal int) *SearchOptionBuilder {
 	opt.annRequest.WithRoundDecimal(roundDecimal)
 	return opt
 }
@@ -605,7 +608,7 @@ func (opt *searchOption) WithRoundDecimal(roundDecimal int) *searchOption {
 // WithTimezone sets the IANA time zone ID used to render timestamptz output
 // fields. The default is the collection timezone. Standalone search only; the
 // server reads timezone from the hybrid main request params.
-func (opt *searchOption) WithTimezone(timezone string) *searchOption {
+func (opt *SearchOptionBuilder) WithTimezone(timezone string) *SearchOptionBuilder {
 	opt.timezone = timezone
 	return opt
 }
@@ -613,7 +616,7 @@ func (opt *searchOption) WithTimezone(timezone string) *searchOption {
 // WithTimeFields sets a comma-separated list of time-field elements to extract
 // from timestamptz output fields, e.g. "year, month, day". The server renders
 // the listed components into the result. Standalone search only.
-func (opt *searchOption) WithTimeFields(timeFields string) *searchOption {
+func (opt *SearchOptionBuilder) WithTimeFields(timeFields string) *SearchOptionBuilder {
 	opt.timeFields = timeFields
 	return opt
 }
@@ -621,39 +624,39 @@ func (opt *searchOption) WithTimeFields(timeFields string) *searchOption {
 // WithOrderByFields sorts search hits by the given scalar fields, each spec
 // "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc). Standalone
 // search only; order_by is not supported for hybrid search.
-func (opt *searchOption) WithOrderByFields(fields ...string) *searchOption {
+func (opt *SearchOptionBuilder) WithOrderByFields(fields ...string) *SearchOptionBuilder {
 	opt.orderByFields = fields
 	return opt
 }
 
 // WithHighlighter configures the search highlighter. Standalone search only;
 // the server does not propagate per-leg highlighters on hybrid search yet.
-func (opt *searchOption) WithHighlighter(highlighter entity.Highlighter) *searchOption {
+func (opt *SearchOptionBuilder) WithHighlighter(highlighter entity.Highlighter) *SearchOptionBuilder {
 	opt.highlighter = highlighter
 	return opt
 }
 
-func (opt *searchOption) WithAnnParam(ap index.AnnParam) *searchOption {
+func (opt *SearchOptionBuilder) WithAnnParam(ap index.AnnParam) *SearchOptionBuilder {
 	opt.annRequest.WithAnnParam(ap)
 	return opt
 }
 
-func (opt *searchOption) WithSearchParam(key, value string) *searchOption {
+func (opt *SearchOptionBuilder) WithSearchParam(key, value string) *SearchOptionBuilder {
 	opt.annRequest.WithSearchParam(key, value)
 	return opt
 }
 
-func (opt *searchOption) WithSearchAggregation(agg *SearchAggregation) *searchOption {
+func (opt *SearchOptionBuilder) WithSearchAggregation(agg *SearchAggregation) *SearchOptionBuilder {
 	opt.searchAggregation = agg
 	return opt
 }
 
-func (opt *searchOption) WithFunctionReranker(fr *entity.Function) *searchOption {
+func (opt *SearchOptionBuilder) WithFunctionReranker(fr *entity.Function) *SearchOptionBuilder {
 	opt.annRequest.WithFunctionReranker(fr)
 	return opt
 }
 
-func (opt *searchOption) WithFunctionScore(fs *entity.FunctionScore) *searchOption {
+func (opt *SearchOptionBuilder) WithFunctionScore(fs *entity.FunctionScore) *SearchOptionBuilder {
 	opt.annRequest.WithFunctionScore(fs)
 	return opt
 }
@@ -661,8 +664,8 @@ func (opt *searchOption) WithFunctionScore(fs *entity.FunctionScore) *searchOpti
 // NewSearchOption creates a new search option for traditional vector search.
 // Provide the query vectors to search for similar vectors in the collection.
 // For search by primary key IDs, use NewSearchByIDsOption instead.
-func NewSearchOption(collectionName string, limit int, vectors []entity.Vector) *searchOption {
-	return &searchOption{
+func NewSearchOption(collectionName string, limit int, vectors []entity.Vector) *SearchOptionBuilder {
+	return &SearchOptionBuilder{
 		annRequest:                 NewAnnRequest("", limit, vectors...),
 		collectionName:             collectionName,
 		useDefaultConsistencyLevel: true,
@@ -673,7 +676,7 @@ func NewSearchOption(collectionName string, limit int, vectors []entity.Vector) 
 // NewSearchByIDsOption creates a new search option for searching by primary key IDs.
 // When using this option, the search will use the provided IDs to fetch vectors
 // internally and perform ANN search with those vectors.
-func NewSearchByIDsOption(collectionName string, limit int, ids column.Column) *searchOption {
+func NewSearchByIDsOption(collectionName string, limit int, ids column.Column) *SearchOptionBuilder {
 	opt := NewSearchOption(collectionName, limit, nil)
 	opt.annRequest.WithIDs(ids)
 	return opt
