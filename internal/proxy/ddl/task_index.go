@@ -894,18 +894,52 @@ func (dit *DescribeIndexTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
-	schema, err := dit.GetMetaCache().GetCollectionSchema(ctx, dit.GetDbName(), dit.GetCollectionName())
+// Use the same collection ID as the index RPC. An alias may have been
+// reassigned since PreExecute resolved it.
+func getIndexReadSchema(ctx context.Context, cache Cache, dbName string, collectionID UniqueID) (*typeutil.SchemaHelper, error) {
+	info, err := cache.GetCollectionInfo(ctx, dbName, "", collectionID)
 	if err != nil {
-		mlog.Error(ctx, "failed to get collection schema", mlog.Err(err))
-		return merr.Wrap(err, "failed to get collection schema")
+		mlog.Error(ctx, "failed to get collection schema", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+		return nil, merr.Wrap(err, "failed to get collection schema")
+	}
+	return info.Schema.SchemaHelper, nil
+}
+
+// DataCoord can register a bound index before its output field is published.
+// Only expose indexes whose fields exist in this request's read schema.
+func visibleIndexField(ctx context.Context, schema *typeutil.SchemaHelper, info *indexpb.IndexInfo) *schemapb.FieldSchema {
+	field, err := schema.GetFieldFromID(info.GetFieldID())
+	if err != nil {
+		mlog.RatedWarn(ctx, 1, "skipping index whose field is absent from the read schema",
+			mlog.FieldCollectionID(info.GetCollectionID()), mlog.Int32("schemaVersion", schema.GetVersion()),
+			mlog.FieldFieldID(info.GetFieldID()), mlog.FieldIndexID(info.GetIndexID()))
+		return nil
+	}
+	return field
+}
+
+func (dit *DescribeIndexTask) indexNotFound() error {
+	var err error
+	if name := dit.GetIndexName(); name != "" {
+		err = merr.WrapErrIndexNotFound(name)
+	} else {
+		err = merr.WrapErrIndexNotFoundForCollection(dit.GetCollectionName())
+	}
+	dit.result.Status = merr.Status(err)
+	return err
+}
+
+func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
+	schema, err := getIndexReadSchema(ctx, dit.GetMetaCache(), dit.GetDbName(), dit.collectionID)
+	if err != nil {
+		return err
 	}
 
 	fieldName := dit.GetFieldName()
 	var targetField *schemapb.FieldSchema
 	var targetNestedPath string
 	if fieldName != "" {
-		targetField, targetNestedPath, err = resolveTargetField(schema.SchemaHelper, dit.GetCollectionName(), fieldName)
+		targetField, targetNestedPath, err = resolveTargetField(schema, dit.GetCollectionName(), fieldName)
 		if err != nil {
 			dit.result = &milvuspb.DescribeIndexResponse{Status: merr.Status(err)}
 			return err
@@ -925,38 +959,35 @@ func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
 	dit.result = &milvuspb.DescribeIndexResponse{}
 	dit.result.Status = resp.GetStatus()
 
-	err = merr.Error(resp.GetStatus())
-	if err != nil {
-		if errors.Is(err, merr.ErrIndexNotFound) && len(dit.GetIndexName()) == 0 {
-			err = merr.WrapErrIndexNotFoundForCollection(dit.GetCollectionName())
-			dit.result.Status = merr.Status(err)
+	if err := merr.Error(resp.GetStatus()); err != nil {
+		if errors.Is(err, merr.ErrIndexNotFound) && dit.GetIndexName() == "" {
+			return dit.indexNotFound()
 		}
 		return err
 	}
 
 	// Filter to the requested field here so both gRPC and RESTful callers share the same logic.
+	infos := resp.GetIndexInfos()
 	if targetField != nil {
-		filtered := filterIndexInfosByField(resp.GetIndexInfos(), targetField, targetNestedPath, true)
-		if len(filtered) == 0 {
-			if len(dit.GetIndexName()) > 0 {
-				err = merr.WrapErrIndexNotFound(dit.GetIndexName())
-				dit.result.Status = merr.Status(err)
-				return err
+		infos = filterIndexInfosByField(infos, targetField, targetNestedPath, true)
+		if len(infos) == 0 {
+			if dit.GetIndexName() != "" {
+				return dit.indexNotFound()
 			}
-			// Only field_name was specified: return an empty list so callers such as
-			// ListIndexes(WithFieldName(...)) see no error when other fields have indexes.
-			return nil
+			// A field-only filter returns an empty list if another field has a
+			// visible index. Hidden indexes must not affect that decision.
+			for _, info := range resp.GetIndexInfos() {
+				if visibleIndexField(ctx, schema, info) != nil {
+					return nil
+				}
+			}
 		}
-		// narrow the list the enrichment below walks, so the per-index field/params
-		// decoration only runs over this field's indexes
-		resp.IndexInfos = filtered
 	}
 
-	for _, indexInfo := range resp.IndexInfos {
-		field, err := schema.SchemaHelper.GetFieldFromID(indexInfo.FieldID)
-		if err != nil {
-			mlog.Error(ctx, "failed to get collection field", mlog.Err(err))
-			return merr.WrapErrParameterInvalidMsg("failed to get collection field: %d", indexInfo.FieldID)
+	for _, indexInfo := range infos {
+		field := visibleIndexField(ctx, schema, indexInfo)
+		if field == nil {
+			continue
 		}
 		params := indexInfo.GetUserIndexParams()
 		if params == nil {
@@ -988,7 +1019,11 @@ func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
 		}
 		dit.result.IndexDescriptions = append(dit.result.IndexDescriptions, desc)
 	}
-	return err
+	// Match the no-index response from DataCoord when all returned indexes are hidden.
+	if len(resp.GetIndexInfos()) > 0 && len(dit.result.IndexDescriptions) == 0 {
+		return dit.indexNotFound()
+	}
+	return nil
 }
 
 func (dit *DescribeIndexTask) PostExecute(ctx context.Context) error {
@@ -1060,12 +1095,10 @@ func (dit *GetIndexStatisticsTask) PreExecute(ctx context.Context) error {
 }
 
 func (dit *GetIndexStatisticsTask) Execute(ctx context.Context) error {
-	schema, err := dit.GetMetaCache().GetCollectionSchema(ctx, dit.GetDbName(), dit.GetCollectionName())
+	schema, err := getIndexReadSchema(ctx, dit.GetMetaCache(), dit.GetDbName(), dit.collectionID)
 	if err != nil {
-		mlog.Error(ctx, "failed to get collection schema", mlog.String("collection_name", dit.GetCollectionName()), mlog.Err(err))
-		return merr.Wrap(err, "failed to get collection schema")
+		return err
 	}
-	schemaHelper := schema.SchemaHelper
 
 	resp, err := dit.mixCoord.GetIndexStatistics(ctx, &indexpb.GetIndexStatisticsRequest{
 		CollectionID: dit.collectionID, IndexName: dit.IndexName,
@@ -1076,10 +1109,9 @@ func (dit *GetIndexStatisticsTask) Execute(ctx context.Context) error {
 	dit.result = &milvuspb.GetIndexStatisticsResponse{}
 	dit.result.Status = resp.GetStatus()
 	for _, indexInfo := range resp.IndexInfos {
-		field, err := schemaHelper.GetFieldFromID(indexInfo.FieldID)
-		if err != nil {
-			mlog.Error(ctx, "failed to get collection field", mlog.Int64("field_id", indexInfo.FieldID), mlog.Err(err))
-			return merr.WrapErrParameterInvalidMsg("failed to get collection field: %d", indexInfo.FieldID)
+		field := visibleIndexField(ctx, schema, indexInfo)
+		if field == nil {
+			continue
 		}
 		params := indexInfo.GetUserIndexParams()
 		if params == nil {
@@ -1099,7 +1131,12 @@ func (dit *GetIndexStatisticsTask) Execute(ctx context.Context) error {
 		}
 		dit.result.IndexDescriptions = append(dit.result.IndexDescriptions, desc)
 	}
-	return err
+	if len(resp.IndexInfos) > 0 && len(dit.result.IndexDescriptions) == 0 {
+		err := merr.WrapErrIndexNotFound(dit.GetIndexName())
+		dit.result.Status = merr.Status(err)
+		return err
+	}
+	return nil
 }
 
 func (dit *GetIndexStatisticsTask) PostExecute(ctx context.Context) error {

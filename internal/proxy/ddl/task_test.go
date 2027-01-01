@@ -3744,9 +3744,9 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 	)
 
 	cache := NewMockCache(t)
-	cache.EXPECT().GetCollectionID(mock.Anything, dbName, collectionName).Return(collectionID, nil).Maybe()
-	cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, collectionName).Return(
-		mustNewSchemaInfo(&schemapb.CollectionSchema{
+	cache.EXPECT().GetCollectionInfo(mock.Anything, dbName, "", collectionID).Return(&collectionInfo{
+		CollID: collectionID,
+		Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{
 			Name:               collectionName,
 			EnableDynamicField: true,
 			Fields: []*schemapb.FieldSchema{
@@ -3754,7 +3754,8 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 				{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
 				{FieldID: dynFieldID, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
 			},
-		}), nil).Maybe()
+		}),
+	}, nil).Maybe()
 
 	allIndexes := []*indexpb.IndexInfo{
 		{
@@ -3791,7 +3792,8 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 		}, nil).Once()
 		ctx := context.Background()
 		task := &DescribeIndexTask{
-			baseTask: baseTask{MetaCache: cache},
+			baseTask:     baseTask{MetaCache: cache},
+			collectionID: collectionID,
 			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
 				Base:           commonpbutil.NewMsgBase(),
 				DbName:         dbName,
@@ -3840,15 +3842,17 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 
 	t.Run("unindexed scalar field returns empty list when only other fields have indexes", func(t *testing.T) {
 		nonDynCache := NewMockCache(t)
-		nonDynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "other_field_indexed").Return(
-			mustNewSchemaInfo(&schemapb.CollectionSchema{
+		nonDynCache.EXPECT().GetCollectionInfo(mock.Anything, dbName, "", collectionID).Return(&collectionInfo{
+			CollID: collectionID,
+			Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{
 				Name: "other_field_indexed",
 				Fields: []*schemapb.FieldSchema{
 					{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 					{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
 					{FieldID: 105, Name: "age", DataType: schemapb.DataType_Int64},
 				},
-			}), nil).Times(2)
+			}),
+		}, nil).Twice()
 
 		vecOnly := []*indexpb.IndexInfo{{
 			CollectionID: collectionID,
@@ -3867,7 +3871,8 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 		}, nil).Once()
 		ctx := context.Background()
 		task := &DescribeIndexTask{
-			baseTask: baseTask{MetaCache: nonDynCache},
+			baseTask:     baseTask{MetaCache: nonDynCache},
+			collectionID: collectionID,
 			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
 				Base:           commonpbutil.NewMsgBase(),
 				DbName:         dbName,
@@ -3888,7 +3893,8 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 			IndexInfos: vecOnly,
 		}, nil).Once()
 		namedTask := &DescribeIndexTask{
-			baseTask: baseTask{MetaCache: nonDynCache},
+			baseTask:     baseTask{MetaCache: nonDynCache},
+			collectionID: collectionID,
 			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
 				Base:           commonpbutil.NewMsgBase(),
 				DbName:         dbName,
@@ -3906,18 +3912,21 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 
 	t.Run("non-existent field on non-dynamic collection fails before DescribeIndex RPC", func(t *testing.T) {
 		nonDynCache := NewMockCache(t)
-		nonDynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "static_coll").Return(
-			mustNewSchemaInfo(&schemapb.CollectionSchema{
+		nonDynCache.EXPECT().GetCollectionInfo(mock.Anything, dbName, "", collectionID).Return(&collectionInfo{
+			CollID: collectionID,
+			Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{
 				Name: "static_coll",
 				Fields: []*schemapb.FieldSchema{
 					{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 					{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
 				},
-			}), nil).Once()
+			}),
+		}, nil).Once()
 		mixCoord := mocks.NewMockMixCoordClient(t)
 		ctx := context.Background()
 		task := &DescribeIndexTask{
-			baseTask: baseTask{MetaCache: nonDynCache},
+			baseTask:     baseTask{MetaCache: nonDynCache},
+			collectionID: collectionID,
 			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
 				Base:           commonpbutil.NewMsgBase(),
 				DbName:         dbName,
@@ -4608,7 +4617,9 @@ func Test_AlterIndexTask_VisibleOnLoadedCollectionAndUnambiguousEmptyIndexName(t
 
 		arrCache := NewMockCache(t)
 		arrCache.EXPECT().GetCollectionID(mock.Anything, dbName, arrCollName).Return(collectionID, nil).Maybe()
-		arrCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, arrCollName).Return(arrSchema, nil).Times(4)
+		arrCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, arrCollName).Return(arrSchema, nil).Times(3)
+		arrCache.EXPECT().GetCollectionInfo(mock.Anything, dbName, "", collectionID).
+			Return(&collectionInfo{CollID: collectionID, Schema: arrSchema}, nil).Once()
 
 		// Strict mock: none of DropIndex / DescribeIndex / GetIndexState / GetIndexBuildProgress
 		// may invoke MixCoord for an ARRAY element path.
@@ -4749,7 +4760,9 @@ func Test_AlterIndexTask_VisibleOnLoadedCollectionAndUnambiguousEmptyIndexName(t
 
 		dynCache := NewMockCache(t)
 		dynCache.EXPECT().GetCollectionID(mock.Anything, dbName, dynCollName).Return(dynCollID, nil).Maybe()
-		dynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, dynCollName).Return(dynSchema, nil).Times(2)
+		dynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, dynCollName).Return(dynSchema, nil).Once()
+		dynCache.EXPECT().GetCollectionInfo(mock.Anything, dbName, "", dynCollID).
+			Return(&collectionInfo{CollID: dynCollID, Schema: dynSchema}, nil).Once()
 
 		mixCoord := mocks.NewMockMixCoordClient(t)
 		mixCoord.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: dynCollID}).Return(&indexpb.DescribeIndexResponse{
