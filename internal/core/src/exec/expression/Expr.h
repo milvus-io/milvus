@@ -706,8 +706,7 @@ class SegmentExpr : public Expr {
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
                 const query::PlanOptions& plan_options = {},
-                const segcore::SegmentReadSnapshot* snapshot = nullptr,
-                bool defer_scan_init = false)
+                const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
           snapshot_(snapshot),
@@ -725,9 +724,6 @@ class SegmentExpr : public Expr {
             fmt::format("expr batch size should greater than zero, but now: {}",
                         batch_size_));
         InitSegmentExpr();
-        if (!defer_scan_init) {
-            InitDataScanResources();
-        }
     }
 
     virtual ~SegmentExpr();
@@ -757,18 +753,12 @@ class SegmentExpr : public Expr {
         // Index-only fallbacks must not change if a later load publishes field data.
         has_field_data_at_init_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
                                             : segment_->HasFieldData(field_id_);
-    }
 
-    // Preparing a lazy column can open its manifest. An expression that may
-    // become constant can wait until DetermineExecPath knows if it needs data.
-    void
-    InitDataScanResources() {
+        // Do not Prepare() the column here: that opens a lazy column group,
+        // and the path chosen later may never read it. NumRows() is known
+        // without opening.
         auto [column, view] = CaptureDataScanResources();
         skip_view_ = std::move(view);
-        if (has_field_data_at_init_ && column &&
-            segment_->type() == SegmentType::Sealed) {
-            column->Prepare(op_ctx_);
-        }
         has_data_rows_at_init_ = has_field_data_at_init_ &&
                                  (segment_->type() == SegmentType::Growing
                                       ? active_count_ > 0
@@ -872,6 +862,9 @@ class SegmentExpr : public Expr {
         if (chunk_col == nullptr) {
             return {};
         }
+        // The layout reads below take no context, so open a lazy column group
+        // here, where the query can still cancel it.
+        col->Prepare(op_ctx_);
         const int64_t num_chunks = chunk_col->num_chunks();
         if (num_chunks <= 1) {
             return {};
