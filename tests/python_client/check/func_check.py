@@ -818,8 +818,7 @@ class ResponseChecker:
     def check_permission_deny(res, actual=True):
         assert actual is False
         if isinstance(res, Error):
-            msg = res.message.lower()
-            assert "permission deny" in msg or "privilege not permitted" in msg, res
+            assert "permission deny" in res.message.lower(), res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False

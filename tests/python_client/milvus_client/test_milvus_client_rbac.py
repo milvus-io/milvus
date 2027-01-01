@@ -2032,12 +2032,13 @@ class TestMilvusClientRbacAdvance(_TestMilvusClientRbacTrackedBase):
 
         # try to drop default role (should fail)
         error_msg = f"the role[{role_name}] is a default role, which can't be dropped"
-        self.drop_role(
+        error, _ = self.drop_role(
             client,
             role_name=role_name,
             check_task=CheckTasks.err_res,
             check_items={ct.err_code: 1401, ct.err_msg: error_msg},
         )
+        assert error.code == 1401, error
 
         # verify role still exists
         roles, _ = self.list_roles(client)
@@ -2199,7 +2200,12 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         )
         self.create_role(user_client, role_name=role_name, check_task=CheckTasks.check_permission_deny)
         self.drop_user(user_client, user_name=user_name, check_task=CheckTasks.check_permission_deny)
-        self.drop_role(user_client, role_name="admin", check_task=CheckTasks.check_permission_deny)
+        # A built-in role would be protected even if the permission check were missing.
+        self.create_role(client, role_name=role_name)
+        self.drop_role(user_client, role_name=role_name, check_task=CheckTasks.check_permission_deny)
+        roles, _ = self.list_roles(client)
+        assert role_name in roles
+
         self.grant_privilege(user_client, "admin", "Global", "All", "*", check_task=CheckTasks.check_permission_deny)
         self.revoke_privilege(user_client, "admin", "Global", "All", "*", check_task=CheckTasks.check_permission_deny)
         self.grant_role(
