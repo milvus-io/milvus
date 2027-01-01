@@ -45,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -81,8 +82,8 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 			job.IdMappings = append(job.IdMappings, &datapb.CopySegmentIDMapping{SourceSegmentId: s.ID + 100, TargetSegmentId: s.ID, PartitionId: s.PartitionID})
 		}
 		require.NoError(t, copies.AddJob(ctx, job))
-		snapshot := &snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "snapshot"}}}
-		mockey.Mock((*restoreSnapshotSource).ReadSnapshotData).Return(snapshot, nil).Build()
+		schema := &schemapb.CollectionSchema{Name: "target"}
+		m.AddCollection(&meta.CollectionInfo{ID: 200, Schema: schema, State: etcdpb.CollectionState_CollectionRestoring})
 		allocations := mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(1000), int64(1002), nil).Build()
 		mockey.Mock((*compaction.Inspector).HasCompactionTask).Return(true).Build()
 		submissions := 0
@@ -99,6 +100,7 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 		plans := taskMeta.GetCompactionTasksByTriggerID(100)
 		require.Len(t, plans, 2)
 		for _, plan := range plans {
+			require.True(t, proto.Equal(schema, plan.GetSchema()))
 			task := ctask.NewL0CompactionTask(plan, nil, m, taskMeta)
 			task.LookupRestoreJob = func(ctx context.Context, id int64) *datapb.CopySegmentJob {
 				return copies.GetJob(ctx, id).(*Job).CopySegmentJob
@@ -150,6 +152,7 @@ func TestRestoreL0MaterializationResumesFixedPlans(t *testing.T) {
 			}
 		}
 		require.NotNil(t, retried)
+		require.True(t, proto.Equal(schema, retried.GetSchema()))
 		require.Equal(t, datapb.CompactionTaskState_unknown, retried.GetTerminalState(), "a new attempt must not inherit the failed terminal state")
 		retryTask := ctask.NewL0CompactionTask(retried, nil, m, taskMeta)
 		require.NoError(t, retryTask.UpdateAndSaveTaskMeta(ctask.SetState(datapb.CompactionTaskState_meta_saved)))
@@ -202,7 +205,7 @@ func TestRestoreL0RequiresSuccessfulTerminalState(t *testing.T) {
 				require.NoError(t, copies.AddJob(ctx, job))
 				m.Segments.SetSegment(1, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1, CollectionID: 200, InsertChannel: "v1", PartitionID: -1, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed, IsImporting: true}))
 				require.NoError(t, taskMeta.SaveCompactionTask(ctx, &datapb.CompactionTask{PlanID: 77, TriggerID: 100, Type: datapb.CompactionType_RestoreLevel0DeleteCompaction, State: test.state, TerminalState: test.terminal}))
-				mockey.Mock(loadCopySnapshot).Return(&snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{}}, nil).Build()
+				m.AddCollection(&meta.CollectionInfo{ID: 200, Schema: &schemapb.CollectionSchema{Name: "target"}, State: etcdpb.CollectionState_CollectionRestoring})
 				submit := mockey.Mock((*compaction.Inspector).EnqueueCompaction).To(func(_ *compaction.Inspector, plan *datapb.CompactionTask) error {
 					require.EqualValues(t, 77, plan.GetPlanID())
 					require.Equal(t, datapb.CompactionTaskState_unknown, plan.GetTerminalState())
@@ -225,7 +228,6 @@ func TestRestoreL0AdmissionRetry(t *testing.T) {
 		ctx := t.Context()
 		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 		store := metacache.NewMetaStore(nil)
-		source := &restoreSnapshotSource{}
 		m := &meta.Meta{MetaStore: store, Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store)}
 		taskMeta, err := ctask.NewCompactionTaskMeta(ctx, catalog)
 		require.NoError(t, err)
@@ -234,7 +236,7 @@ func TestRestoreL0AdmissionRetry(t *testing.T) {
 		job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
 		job.IdMappings = []*datapb.CopySegmentIDMapping{{TargetSegmentId: 1}}
 		require.NoError(t, copies.AddJob(ctx, job))
-		c := &Checker{CompactionTasks: taskMeta, SnapshotSource: source, Ctx: ctx, Meta: m, CopyMeta: copies, alloc: &restoreAllocatorTarget{}}
+		c := &Checker{CompactionTasks: taskMeta, Ctx: ctx, Meta: m, CopyMeta: copies, alloc: &restoreAllocatorTarget{}}
 		_, err = c.materializeRestoreDeletes(job)
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 		m.Segments.SetSegment(1, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1, Level: datapb.SegmentLevel_L1}))
@@ -242,11 +244,9 @@ func TestRestoreL0AdmissionRetry(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ready, "a snapshot without L0 needs no materialization")
 		m.Segments.SetSegment(1, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1, Level: datapb.SegmentLevel_L0, InsertChannel: "v1"}))
-		snapshotRead := mockey.Mock(loadCopySnapshot).Return(nil, merr.ErrServiceUnavailable).Build()
 		_, err = c.materializeRestoreDeletes(job)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		snapshotRead.UnPatch()
-		mockey.Mock(loadCopySnapshot).Return(&snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{}}, nil).Build()
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound, "a missing target returns ErrCollectionNotFound")
+		m.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionId(), Schema: &schemapb.CollectionSchema{Name: "target"}, State: etcdpb.CollectionState_CollectionRestoring})
 		allocation := mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(0), int64(0), merr.ErrServiceUnavailable).Build()
 		_, err = c.materializeRestoreDeletes(job)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
@@ -277,6 +277,104 @@ func TestRestoreL0AdmissionRetry(t *testing.T) {
 		require.Equal(t, 1, allocation.Times())
 		require.Equal(t, 1, tracked.Times())
 	})
+}
+
+func TestRestoreL0MaterializationWithoutExternalSource(t *testing.T) {
+	paramtable.Init()
+	original := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 2, CollectionId: 1},
+		Collection:   &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "source"}, NumPartitions: 1},
+	}
+	fingerprint, err := snapshotstorage.SnapshotFingerprint(original)
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name string
+		data *snapshotstorage.SnapshotData
+		err  error
+	}{
+		{name: "source deleted", err: merr.WrapErrIoKeyNotFound("snapshots/1/metadata/2.json")},
+		{name: "source changed", data: &snapshotstorage.SnapshotData{
+			SnapshotInfo: original.SnapshotInfo,
+			Collection:   &datapb.CollectionDescription{Schema: original.Collection.Schema, NumPartitions: 2},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mockey.PatchConvey("a fully copied restore no longer needs its source", t, func() {
+				ctx := t.Context()
+				task := CreateTestCopyTask(200, 1).(*Task)
+				mappings := []*datapb.CopySegmentIDMapping{
+					{SourceSegmentId: 101, TargetSegmentId: 1, PartitionId: 10},
+					{SourceSegmentId: 102, TargetSegmentId: 2, PartitionId: 10},
+				}
+				copied := proto.Clone(task.Task.Load()).(*datapb.CopySegmentTask)
+				copied.State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+				copied.IdMappings = mappings
+				task.Task.Store(copied)
+				copies, m := NewCopySegmentTaskTestMeta(t, task)
+				job := NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+				job.CollectionId = 200
+				job.CreatesCollection = true
+				job.External = true
+				job.SnapshotS3Location = "s3://source/root/snapshots/1/metadata/2.json"
+				job.SnapshotFingerprint = fingerprint
+				job.IdMappings = mappings
+				require.NoError(t, copies.AddJob(ctx, job))
+				for id, level := range map[int64]datapb.SegmentLevel{1: datapb.SegmentLevel_L1, 2: datapb.SegmentLevel_L0} {
+					require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+						ID: id, CollectionID: 200, PartitionID: 10, InsertChannel: "v1", Level: level,
+						State: commonpb.SegmentState_Flushed, IsImporting: true,
+					})))
+				}
+				// A restart drops the cached snapshot.
+				copies, err := NewCopySegmentMeta(ctx, m.Catalog, m, nil, &restoreSnapshotSource{}, nil)
+				require.NoError(t, err)
+				taskMeta, err := ctask.NewCompactionTaskMeta(ctx, m.Catalog)
+				require.NoError(t, err)
+
+				mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build()
+				sourceRead := mockey.Mock((*restoreSnapshotSource).ReadExternalSnapshotDataWithChunkManager).Return(test.data, test.err).Build()
+				mockey.Mock((*restoreCollectionTarget).IsCollectionDropped).Return(false, nil).Build()
+				publish := mockey.Mock((*restoreCollectionTarget).CompleteRestoreCollection).Return(nil).Build()
+				mockey.Mock((*restoreAllocatorTarget).AllocN).Return(int64(1000), int64(1001), nil).Build()
+				var submitted []*datapb.CompactionTask
+				mockey.Mock((*compaction.Inspector).EnqueueCompaction).To(func(_ *compaction.Inspector, plan *datapb.CompactionTask) error {
+					submitted = append(submitted, plan)
+					return taskMeta.SaveCompactionTask(ctx, proto.Clone(plan).(*datapb.CompactionTask))
+				}).Build()
+				checker := &Checker{
+					Ctx: ctx, Meta: m, CopyMeta: copies, SnapshotSource: &restoreSnapshotSource{}, CollectionRestorer: &restoreCollectionTarget{},
+					Compactions: &compaction.Inspector{}, CompactionTasks: taskMeta, alloc: &restoreAllocatorTarget{},
+				}
+
+				checker.checkCopyingJob(copies.GetJob(ctx, 100))
+				require.Empty(t, submitted, "no plan without the target collection")
+				require.Empty(t, copies.GetJob(ctx, 100).(*Job).GetRestoreCompactionPlans())
+
+				schema := &schemapb.CollectionSchema{Name: "target", Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				}}
+				m.AddCollection(&meta.CollectionInfo{
+					ID: 200, Schema: proto.Clone(schema).(*schemapb.CollectionSchema), State: etcdpb.CollectionState_CollectionRestoring,
+				})
+				checker.checkCopyingJob(copies.GetJob(ctx, 100))
+				require.Len(t, submitted, 1)
+				require.Equal(t, datapb.CompactionType_RestoreLevel0DeleteCompaction, submitted[0].GetType())
+				require.EqualValues(t, 1000, submitted[0].GetPlanID())
+				require.Equal(t, []int64{2}, submitted[0].GetInputSegments())
+				require.True(t, proto.Equal(schema, submitted[0].GetSchema()))
+				require.Zero(t, sourceRead.Times())
+				require.Zero(t, publish.Times())
+
+				done := proto.Clone(submitted[0]).(*datapb.CompactionTask)
+				done.State, done.TerminalState = datapb.CompactionTaskState_cleaned, datapb.CompactionTaskState_completed
+				require.NoError(t, taskMeta.SaveCompactionTask(ctx, done))
+				checker.checkCopyingJob(copies.GetJob(ctx, 100))
+				require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copies.GetJob(ctx, 100).GetState())
+				require.Equal(t, 1, publish.Times())
+				require.False(t, m.GetSegment(ctx, 1).GetIsImporting())
+			})
+		})
+	}
 }
 
 func TestRestoreSegmentRetainsEffectiveInsertTime(t *testing.T) {
