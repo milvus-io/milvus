@@ -753,7 +753,6 @@ func TestPKIndexCreateTTLMutualExclusion(t *testing.T) {
 		for _, val := range []string{"0", "-1"} {
 			t.Run("ttl="+val, func(t *testing.T) {
 				s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-				rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 				coll := s.meta.GetCollection(pkTestCollectionID)
 				coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: val}}
 				status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
