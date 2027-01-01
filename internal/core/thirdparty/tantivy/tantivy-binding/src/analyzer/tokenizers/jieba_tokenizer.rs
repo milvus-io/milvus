@@ -31,27 +31,48 @@ pub struct JiebaTokenizer {
     tokenizer: Arc<jieba_rs::Jieba>,
 }
 
-pub struct JiebaTokenStream {
-    tokens: Vec<Token>,
-    index: usize,
+struct TokenSpan {
+    offset_from: usize,
+    offset_to: usize,
+    position: usize,
+    position_length: usize,
 }
 
-impl TokenStream for JiebaTokenStream {
+/// Borrows the input text, which must outlive the stream.
+///
+/// Call `token()` or `token_mut()` only after `advance()` returns `true`.
+/// The stream reuses one token, so token views are valid only until the
+/// next `advance()` or until the stream is dropped.
+pub struct JiebaTokenStream<'a> {
+    text: &'a str,
+    spans: std::vec::IntoIter<TokenSpan>,
+    token: Token,
+}
+
+impl TokenStream for JiebaTokenStream<'_> {
     fn advance(&mut self) -> bool {
-        if self.index < self.tokens.len() {
-            self.index += 1;
-            true
-        } else {
-            false
-        }
+        let Some(span) = self.spans.next() else {
+            return false;
+        };
+
+        // Filters may have mutated any field of the previous token.
+        self.token.offset_from = span.offset_from;
+        self.token.offset_to = span.offset_to;
+        self.token.position = span.position;
+        self.token.position_length = span.position_length;
+        self.token.text.clear();
+        self.token
+            .text
+            .push_str(&self.text[span.offset_from..span.offset_to]);
+        true
     }
 
     fn token(&self) -> &Token {
-        &self.tokens[self.index - 1]
+        &self.token
     }
 
     fn token_mut(&mut self) -> &mut Token {
-        &mut self.tokens[self.index - 1]
+        &mut self.token
     }
 }
 
@@ -205,7 +226,7 @@ impl JiebaTokenizer {
         })
     }
 
-    fn tokenize(&self, text: &str) -> Vec<Token> {
+    fn token_spans(&self, text: &str) -> Vec<TokenSpan> {
         let mut indices = text.char_indices().collect::<Vec<_>>();
         indices.push((text.len(), '\0'));
         let ori_tokens = match self.mode {
@@ -219,30 +240,32 @@ impl JiebaTokenizer {
             }
         };
 
-        let mut tokens = Vec::with_capacity(ori_tokens.len());
+        let mut spans = Vec::with_capacity(ori_tokens.len());
         for token in ori_tokens {
             let (position, position_length) = match self.position_mode {
                 PositionMode::Char => (token.start, token.end - token.start),
-                PositionMode::Token => (tokens.len(), 1),
+                PositionMode::Token => (spans.len(), 1),
             };
-            tokens.push(Token {
+            spans.push(TokenSpan {
                 offset_from: indices[token.start].0,
                 offset_to: indices[token.end].0,
                 position,
-                text: String::from(&text[(indices[token.start].0)..(indices[token.end].0)]),
                 position_length,
             });
         }
-        tokens
+        spans
     }
 }
 
 impl Tokenizer for JiebaTokenizer {
-    type TokenStream<'a> = JiebaTokenStream;
+    type TokenStream<'a> = JiebaTokenStream<'a>;
 
-    fn token_stream(&mut self, text: &str) -> JiebaTokenStream {
-        let tokens = self.tokenize(text);
-        JiebaTokenStream { tokens, index: 0 }
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> JiebaTokenStream<'a> {
+        JiebaTokenStream {
+            text,
+            spans: self.token_spans(text).into_iter(),
+            token: Token::default(),
+        }
     }
 }
 
@@ -256,6 +279,68 @@ mod tests {
 
     use tantivy::tokenizer::TokenStream;
     use tantivy::tokenizer::Tokenizer;
+
+    fn assert_tokens_after_filter_mutation(
+        mode: &str,
+        position_mode: &str,
+        expected: &[(&str, usize, usize, usize, usize)],
+    ) {
+        let params = json::json!({
+            "dict": ["南京市", "南京", "长江"],
+            "mode": mode,
+            "position_mode": position_mode,
+            "hmm": false
+        });
+        let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
+        let mut tokenizer =
+            JiebaTokenizer::from_json(params.as_object().unwrap(), &mut helper).unwrap();
+        let mut stream = tokenizer.token_stream("南京市长江");
+
+        for &(text, from, to, position, length) in expected {
+            assert!(stream.advance());
+            let token = stream.token_mut();
+            assert_eq!(token.text, text);
+            assert_eq!((token.offset_from, token.offset_to), (from, to));
+            assert_eq!((token.position, token.position_length), (position, length));
+
+            // A downstream filter may rewrite the current token in place.
+            token.text.push_str("filtered");
+            token.offset_from = usize::MAX;
+            token.offset_to = usize::MAX;
+            token.position = usize::MAX;
+            token.position_length = usize::MAX;
+        }
+        assert!(!stream.advance());
+    }
+
+    #[test]
+    fn test_jieba_search_tokens_after_filter_mutation() {
+        assert_tokens_after_filter_mutation(
+            "search",
+            "char",
+            &[
+                ("南京", 0, 6, 0, 2),
+                ("南京市", 0, 9, 0, 3),
+                ("长江", 9, 15, 3, 2),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_jieba_exact_tokens_after_filter_mutation() {
+        assert_tokens_after_filter_mutation(
+            "exact",
+            "token",
+            &[("南京市", 0, 9, 0, 1), ("长江", 9, 15, 1, 1)],
+        );
+    }
+
+    #[test]
+    fn test_jieba_empty_stream() {
+        let mut tokenizer = JiebaTokenizer::new();
+        let mut stream = tokenizer.token_stream("");
+        assert!(!stream.advance());
+    }
 
     #[test]
     fn test_jieba_tokenizer() {
