@@ -4,7 +4,6 @@ import (
 	"context"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -69,8 +68,6 @@ type viewOperation struct {
 	cancel            context.CancelFunc
 	command           handler.ApplyView
 	isSeedUp          bool
-	isSeedCleanup     bool
-	cleanupDone       atomic.Bool
 	observeMu         sync.Mutex
 	local             chan qviews.QueryViewAtWorkNode
 	publication       <-chan struct{}
@@ -81,11 +78,6 @@ type viewOperation struct {
 // Both the shard and the assignment waiter can report. Replacing the queued
 // result must never block a shard callback on the coordinator.
 func (op *viewOperation) observe(result qviews.QueryViewAtWorkNode) {
-	// A replay can arrive after OnDropped but before coordinate runs.
-	// Publish completion here without acquiring h.mu under the shard lock.
-	if op.isSeedCleanup && result.State() == qviews.QueryViewStateDropped {
-		op.cleanupDone.Store(true)
-	}
 	op.observeMu.Lock()
 	defer op.observeMu.Unlock()
 	select {
@@ -117,7 +109,6 @@ type writerViewControl struct {
 	// An entry tracks a published or in-flight Up until its fenced deletion.
 	// A failed RPC can leave the catalog outcome unknown.
 	up                   map[qviews.QueryViewKey]bool
-	seedCleanups         map[qviews.QueryViewKey]bool
 	authoritativeRetired map[qviews.QueryViewKey]bool
 	readSide             *roWALAdaptorImpl
 }
@@ -128,7 +119,6 @@ func newWriterViewControl(ctx context.Context, r *roWALAdaptorImpl, p *replica.P
 		catalog: catalog, ctx: ctx, cancel: cancel, publisher: p, readSide: r,
 		operations:           make(map[qviews.QueryViewKey]*viewOperation),
 		up:                   make(map[qviews.QueryViewKey]bool),
-		seedCleanups:         make(map[qviews.QueryViewKey]bool),
 		authoritativeRetired: make(map[qviews.QueryViewKey]bool),
 	}
 	for _, v := range durable {
@@ -168,9 +158,10 @@ func (h *writerViewControl) applyViewsLocked(batch []handler.ApplyView, seed boo
 		committed, mayBeUp := h.up[key]
 		activate := target == viewpb.QueryViewState_QueryViewStatePreparing || target == viewpb.QueryViewState_QueryViewStateUp
 		previous := h.operations[key]
-		if !seed && activate && h.seedCleanups[key] && !h.authoritativeRetired[key] && !mayBeUp && previous != nil && !previous.cleanupDone.Load() {
-			// The orphan release still owns its callback. Reject the conflicting
-			// replay immediately, before publishing or starting an assignment wait.
+		if !seed && activate && !mayBeUp && !h.authoritativeRetired[key] && h.readSide.readViews.IsReleasing(key) {
+			// An orphan release, possibly started by an earlier writer, still owns
+			// its callback. Reject the conflicting replay immediately, before
+			// publishing or starting an assignment wait.
 			if cmd.OnReport != nil {
 				def.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
 				cmd.OnReport(qviews.NewQueryViewAtWorkNodeFromProto(def))
@@ -183,15 +174,9 @@ func (h *writerViewControl) applyViewsLocked(batch []handler.ApplyView, seed boo
 		ctx, cancel := context.WithCancel(h.ctx)
 		op := &viewOperation{
 			ctx: ctx, cancel: cancel, command: cmd, local: make(chan qviews.QueryViewAtWorkNode, 1),
-			isSeedUp:      seed && target == viewpb.QueryViewState_QueryViewStateUp,
-			isSeedCleanup: seed && target == viewpb.QueryViewState_QueryViewStateDropped,
+			isSeedUp: seed && target == viewpb.QueryViewState_QueryViewStateUp,
 		}
 		h.operations[key] = op
-		if op.isSeedCleanup {
-			h.seedCleanups[key] = true
-		} else {
-			delete(h.seedCleanups, key)
-		}
 		if !seed && (target == viewpb.QueryViewState_QueryViewStateDown || target == viewpb.QueryViewState_QueryViewStateDropped) {
 			h.authoritativeRetired[key] = true
 			h.readSide.readViews.ClearCommittedUpFence(key)
@@ -377,7 +362,6 @@ func (h *writerViewControl) coordinate(op *viewOperation, committed, retireUp bo
 		h.mu.Lock()
 		if op.ctx.Err() == nil {
 			if state == qviews.QueryViewStateDropped {
-				delete(h.seedCleanups, key)
 				delete(h.authoritativeRetired, key)
 			}
 			if retireUp && state == qviews.QueryViewStateDropped {

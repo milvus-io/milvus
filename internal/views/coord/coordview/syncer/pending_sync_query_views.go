@@ -209,7 +209,9 @@ func (p *pendingSyncQueryViews) closeTiming() {
 }
 
 func (t *syncTiming) ack(target, reported qviews.QueryViewState) {
-	if reported == qviews.QueryViewStateUnrecoverable {
+	activating := target == qviews.QueryViewStatePreparing || target == qviews.QueryViewStateUp
+	retired := reported == qviews.QueryViewStateDown || reported == qviews.QueryViewStateDropped
+	if reported == qviews.QueryViewStateUnrecoverable || (activating && retired) {
 		t.finish(stage.Error)
 		return
 	}

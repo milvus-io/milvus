@@ -297,6 +297,22 @@ func (h *SNQueryViewHandler) ClearCommittedUpFence(key qviews.QueryViewKey) {
 	}
 }
 
+// IsReleasing reports whether the local instance of a view is still being
+// released. On a WAL replica this handler outlives the writer, so the answer
+// stays valid across role changes.
+func (h *SNQueryViewHandler) IsReleasing(key qviews.QueryViewKey) bool {
+	h.mu.Lock()
+	shard := h.shards[key.ShardID]
+	h.mu.Unlock()
+	if shard == nil {
+		return false
+	}
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	entry := shard.views[key.QueryViewVersion]
+	return entry != nil && entry.sm.State() == qviews.QueryViewStateDropping
+}
+
 // IsNonEquivalentReplacement reports whether candidate replaces an older Up or
 // recovering committed Up view on the same shard across schema, load info, or
 // minimum_handoff_data_version boundaries.

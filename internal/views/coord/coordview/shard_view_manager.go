@@ -909,7 +909,8 @@ func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, t
 
 		before := sm.State()
 		resourceProgress := sm.reportMakesProgress(resp)
-		if resp.State() == qviews.QueryViewStateUnrecoverable || (sm == m.preparingView && resp.State() == qviews.QueryViewStateUp) {
+		lost := (before == qviews.QueryViewStatePreparing || before == qviews.QueryViewStateReady) && nodeLostView(resp.State())
+		if lost || resp.State() == qviews.QueryViewStateUnrecoverable || (sm == m.preparingView && resp.State() == qviews.QueryViewStateUp) {
 			m.revokePromotion(sm == m.preparingView)
 		}
 		sm.OnNodeStateReported(resp)
@@ -937,7 +938,7 @@ func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, t
 		m.publishStatsLocked()
 
 		_, exists := m.views[version]
-		completed := !exists || syncResponseCompletesTarget(target.State(), resp.State())
+		completed := !exists || lost || syncResponseCompletesTarget(target.State(), resp.State())
 		m.submitDirtyEvent(event)
 		m.mu.Unlock()
 		return completed
