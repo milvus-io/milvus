@@ -1194,9 +1194,14 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedCASMessage(t *testing
 	)
 	require.NoError(t, err)
 	require.Len(t, unsplit, 1)
+	task.partialUpdateCASGroups = groups
+	require.NoError(t, task.attachPartialUpdateCAS(unsplit))
+
+	// A lower limit takes effect at CAS validation, even for an already packed message.
 	maxMessageSize := unsplit[0].EstimateSize() - 1
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().PulsarCfg.MaxMessageSize.Key, strconv.Itoa(maxMessageSize)))
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().PulsarCfg.MaxMessageSize.Key) })
+	require.ErrorIs(t, task.attachPartialUpdateCAS(unsplit), merr.ErrServiceInternal)
 
 	msgs, err := repackInsertDataForStreamingService(
 		context.Background(),
@@ -1210,6 +1215,7 @@ func TestRepackInsertDataForStreamingServiceSplitsOversizedCASMessage(t *testing
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
+	require.NoError(t, task.attachPartialUpdateCAS(msgs))
 
 	rowIDs := make([]int64, 0, len(pks))
 	for _, msg := range msgs {
@@ -1294,6 +1300,72 @@ func TestRepackInsertDataByPartitionForStreamingServicePropagatesPackingError(t 
 		streamingmessage.WALNamePulsar,
 	)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestRepackInsertDataByPartitionForStreamingServicePulsarReserve(t *testing.T) {
+	const limit = 256 << 10
+	p := &paramtable.Get().PulsarCfg
+	defer p.MaxMessageSize.SwapTempValue(p.MaxMessageSize.SwapTempValue(strconv.Itoa(limit)))
+	defer p.ProducerCompressionType.SwapTempValue(p.ProducerCompressionType.SwapTempValue("none"))
+
+	row := strings.Repeat("a", 16<<10)
+	insert := &msgstream.InsertMsg{
+		BaseMsg: msgstream.BaseMsg{HashValues: []uint32{0, 0}},
+		InsertRequest: &msgpb.InsertRequest{
+			Base: &commonpb.MsgBase{}, CollectionID: 100, NumRows: 2,
+			RowIDs: []int64{101, 102}, Timestamps: []uint64{12345, 12345},
+			FieldsData: []*schemapb.FieldData{testutils.NewVarCharFieldDataWithValue("name", []string{row, row})},
+		},
+	}
+	pack := func(offsets ...int) ([]streamingmessage.MutableMessage, error) {
+		return repackInsertDataByPartitionForStreamingService(t.Context(), 200, "_default", offsets, "v0", insert, nil, 1, nil, streamingmessage.WALNamePulsar)
+	}
+	msgs, err := pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	// The packed estimate includes row IDs and timestamps that the field
+	// estimate leaves out. Accept the exact estimate and split one byte over.
+	size := msgs[0].EstimateSize()
+	p.ProducerCompressionType.SwapTempValue("zstd")
+	defer p.MessageReserveSize.SwapTempValue(p.MessageReserveSize.SwapTempValue(strconv.Itoa(limit - size)))
+	msgs, err = pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	budget := size - 1
+	p.MessageReserveSize.SwapTempValue(strconv.Itoa(limit - budget))
+	msgs, err = pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 2)
+	for i, msg := range msgs {
+		require.LessOrEqual(t, msg.EstimateSize(), budget)
+		body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
+		require.Equal(t, []int64{insert.RowIDs[i]}, body.RowIDs)
+	}
+	p.ProducerCompressionType.SwapTempValue("none")
+	msgs, err = pack(0, 1)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Greater(t, msgs[0].EstimateSize(), budget)
+
+	p.ProducerCompressionType.SwapTempValue("lz4")
+	insert.FieldsData[0].GetScalars().GetStringData().Data[0] = strings.Repeat("x", budget-1)
+	msgs, err = pack(0)
+	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+	require.Nil(t, msgs)
+
+	// An int64 array can be much smaller on the wire than its estimated
+	// 8 bytes per element. Use the packed estimate to check the row.
+	array := testutils.NewArrayFieldDataWithValue("values", []*schemapb.ScalarField{{
+		Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: make([]int64, budget/8+1)}},
+	}})
+	array.GetScalars().GetArrayData().ElementType = schemapb.DataType_Int64
+	insert.FieldsData = []*schemapb.FieldData{array}
+	msgs, err = pack(0)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	require.Less(t, msgs[0].EstimateSize(), budget)
 }
 
 func TestRepackInsertDataByPartitionForStreamingServicePreservesEntityPackingOrder(t *testing.T) {

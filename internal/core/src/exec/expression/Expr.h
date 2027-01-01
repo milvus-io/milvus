@@ -340,6 +340,43 @@ class Expr : public std::enable_shared_from_this<Expr> {
         }
     }
 
+    // Whether a sequential (non-offset) Eval of this subtree depends on
+    // EvalCtx::get_bitmap_input(), the mask of rows or elements an earlier
+    // clause still needs. A caller that has to build that mask in this
+    // subtree's coordinates (PhyMatchFilterExpr projects row candidates onto
+    // elements) skips the work when this returns false. The subtree then
+    // evaluates its whole batch, including a batch in which the mask excludes
+    // every row.
+    //
+    // Returning true is always safe: it only keeps the mask coming. So the
+    // default is true, and a class returns false only for the paths where
+    // both hold:
+    //  - its own Eval ignores the mask;
+    //  - its Eval cannot fail because of a row's value. Callers use the mask
+    //    to skip a batch in which no row is left, so a row an earlier clause
+    //    excluded never reaches the expression in such a batch. An expression
+    //    that can throw on a value, like INT64_MIN / -1, would turn that row
+    //    into a query error.
+    // A class whose Eval stops meeting either condition on such a path must
+    // update its override in the same change.
+    // The answer must not change after the execution path is determined.
+    virtual bool
+    ConsumesBitmapInput() const {
+        return true;
+    }
+
+    // ConsumesBitmapInput() of a node that only hands the mask on to its
+    // inputs, possibly narrowed, and makes no other use of it.
+    bool
+    AnyInputConsumesBitmapInput() const {
+        for (const auto& input : inputs_) {
+            if (input == nullptr || input->ConsumesBitmapInput()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     virtual bool
     IsSource() const {
         return false;
@@ -3286,6 +3323,23 @@ class SegmentExpr : public Expr {
     SetExecuteAllAtOnce() override {
         batch_size_ = active_count_;
         execute_all_at_once_ = true;
+    }
+
+    // For the ConsumesBitmapInput() override of a leaf whose sequential
+    // dispatch on a scalar value is: PkIndex -> pk index, ScalarIndex ->
+    // index reader, anything else -> raw scan. The two index branches answer
+    // from the index alone. The raw scan reads the mask, and so do the JSON
+    // and ARRAY branches of these leaves on several paths, so those count as
+    // consuming. `value_type` is the type the leaf dispatches on (the element
+    // type for an element-level column).
+    bool
+    ScalarDispatchConsumesBitmapInput(DataType value_type) const {
+        if (value_type == DataType::JSON || value_type == DataType::ARRAY) {
+            return true;
+        }
+        EnsureExecPathDetermined();
+        return exec_path_ != ExprExecPath::PkIndex &&
+               exec_path_ != ExprExecPath::ScalarIndex;
     }
 
     // Returns true if the expression uses the ScalarIndex cursor.

@@ -10,6 +10,9 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 #include "segcore/token_stream_c.h"
 
+#include <cstring>
+#include <iterator>
+
 #include "common/CGoCatch.h"
 #include "tantivy-binding.h"
 #include "token-stream.h"
@@ -38,4 +41,36 @@ token_stream_get_token_view(CTokenStream token_stream) {
     }
     CGO_CATCH_AND_LOG("token_stream_get_token_view")
     return CToken{};
+}
+
+CStatus
+token_stream_read_batch(CTokenStream stream, CTokenBatch* batch) {
+    static_assert(sizeof(CTokenBatch::data) <= UINT16_MAX);
+    try {
+        auto* tokens = static_cast<milvus::tantivy::TokenStream*>(stream);
+        size_t bytes = 0;
+        batch->count = 0;
+        batch->overflow = nullptr;
+        batch->overflow_len = 0;
+        batch->done = false;
+        while (batch->count < std::size(batch->ends)) {
+            if (!tokens->advance()) {
+                batch->done = true;
+                break;
+            }
+            const auto token = tokens->get_token_view();
+            if (token.token_len > sizeof(batch->data) - bytes) {
+                // Leave the stream on this token, even if it exceeds an
+                // entire batch. The caller consumes it before advancing.
+                batch->overflow = token.token;
+                batch->overflow_len = token.token_len;
+                break;
+            }
+            std::memcpy(batch->data + bytes, token.token, token.token_len);
+            bytes += token.token_len;
+            batch->ends[batch->count++] = static_cast<uint16_t>(bytes);
+        }
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
 }

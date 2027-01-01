@@ -9,6 +9,46 @@ The WAL backend is the durable storage layer for WAL entries. Each PChannel maps
 - **Woodpecker**: Milvus-native log storage (zilliztech/woodpecker). Supports writer fencing via `ErrFenced`.
 - **RocksMQ (RMQ)**: In-process RocksDB-backed queue for standalone deployment. No network overhead but single-node only.
 
+## Pulsar WAL compression
+
+StreamingNode reads `pulsar.producerCompressionType` and `pulsar.producerCompressionLevel`
+when it creates a Pulsar WAL producer. Omitting both keys enables `zstd` with the
+`default` preset (level 5 in the pinned CGO client), including on upgrade.
+An invalid ZSTD level also falls back to `default`. Select `faster` for level 1
+or `better` for level 9. The `lz4` and `none` types ignore the level.
+Set the type to `none` to keep new writes uncompressed. Keep the type consistent
+on Proxy and StreamingNode and restart both after changing it. A level change
+only requires restarting StreamingNode. When the limit is close to the broker
+limit, upgrade Proxy first when enabling compression. Disable compression on
+StreamingNode before removing the Proxy allowance.
+
+In 3.0, Proxy repacks DML before StreamingNode appends it. Packing and
+partial-update CAS validation read the current size limit independently.
+CAS validation uses one limit for all insert messages. If a configuration
+change lowers the limit below the size of a packed message, Proxy rejects
+that attempt before submitting it to the WAL.
+
+For compressed Pulsar writes, Proxy subtracts the larger of
+`pulsar.messageReserveSize` (64 KiB by default) and the codec minimum from
+`pulsar.maxMessageSize`. The minimum includes 8 KiB for metadata plus the
+codec's worst-case expansion at the configured limit. All ZSTD levels use
+the same bound. See `configs/milvus.yaml` for examples at different limits.
+The client includes per-record metadata
+in the compressed batch and copies the first record's properties to the
+outer metadata. After packing rows, Proxy checks the insert with `EstimateSize()`.
+This counts the body before encryption and the raw property keys and values.
+Allow space in the reserve for framing and any expansion from encryption.
+Delete packing uses a per-key estimate. Other WALs and `none` keep their
+previous thresholds. The 16 KiB minimum payload takes precedence at very small
+limits, which can leave less than the requested headroom.
+
+This is a packing allowance. It cannot bound function outputs that StreamingNode
+may add to the body before append. It does not apply to messages bypassing
+Proxy DML packing. Keep the configured limit within the broker limit.
+The Pulsar reader decodes each entry using its metadata. Compressed and
+uncompressed entries can share a topic, and each cluster in a CDC topology
+chooses its own settings.
+
 ## WALImpls Interface
 
 All backends implement the same interface:

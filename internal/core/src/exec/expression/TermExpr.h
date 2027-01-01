@@ -93,6 +93,13 @@ class PhyTermFilterExpr : public SegmentExpr {
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
     }
 
+    bool
+    ConsumesBitmapInput() const override {
+        return ScalarDispatchConsumesBitmapInput(
+            expr_->column_.element_level_ ? expr_->column_.element_type_
+                                          : expr_->column_.data_type_);
+    }
+
     void
     DetermineExecPath() override;
 

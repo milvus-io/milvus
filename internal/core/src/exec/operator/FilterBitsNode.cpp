@@ -269,6 +269,14 @@ PhyFilterBitsNode::GetOutput() {
         return std::make_shared<RowVector>(std::move(col_res));
     }
 
+    // The loop appends one batch at a time until the bitmaps cover the
+    // remaining rows. Appending past capacity reallocates to the exact new
+    // size and copies the whole prefix, so reserve the final size once.
+    const auto rows_to_process = static_cast<size_t>(
+        std::max<int64_t>(need_process_rows_ - num_processed_rows_, 0));
+    bitset.reserve(rows_to_process);
+    valid_bitset.reserve(rows_to_process);
+
     while (num_processed_rows_ < need_process_rows_) {
         exprs_->Eval(0, 1, true, eval_ctx, results_);
 

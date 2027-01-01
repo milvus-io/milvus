@@ -2,6 +2,8 @@ package dml
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cockroachdb/errors"
@@ -25,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -147,6 +150,41 @@ func TestDeleteTask_PreExecuteSkipsNamespaceValidationWhenUnset(t *testing.T) {
 		req: &milvuspb.DeleteRequest{},
 	}
 	assert.NoError(t, dt.PreExecute(context.Background()))
+}
+
+func TestRepackDeleteMsgByHashPulsarReserve(t *testing.T) {
+	cfg := paramtable.Get()
+	defer cfg.MQCfg.Type.SwapTempValue(cfg.MQCfg.Type.SwapTempValue("pulsar"))
+	p := &cfg.PulsarCfg
+	defer p.ProducerCompressionType.SwapTempValue(p.ProducerCompressionType.SwapTempValue("lz4"))
+	defer p.MaxMessageSize.SwapTempValue(p.MaxMessageSize.SwapTempValue(strconv.Itoa(256 << 10)))
+	defer p.MessageReserveSize.SwapTempValue(p.MessageReserveSize.SwapTempValue(strconv.Itoa(224 << 10)))
+
+	pack := func(keys ...string) (map[uint32][]*msgstream.DeleteMsg, int64, error) {
+		ids := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: keys}}}
+		return repackDeleteMsgByHash(t.Context(), ids, []string{"v0"}, allocator.NewLocalAllocator(100, 102),
+			1000, 1, "collection", 2, "partition", "default", nil, nil)
+	}
+	keys := []string{strings.Repeat("a", 20<<10), strings.Repeat("b", 20<<10)}
+	got, rows, err := pack(keys...)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), rows)
+	require.Len(t, got[0], 2)
+	for i, msg := range got[0] {
+		require.Equal(t, []string{keys[i]}, msg.PrimaryKeys.GetStrId().GetData())
+		require.Equal(t, []uint64{1000}, msg.Timestamps)
+		require.Equal(t, int64(100+i), msg.Base.MsgID)
+	}
+
+	got, rows, err = pack(strings.Repeat("x", 33<<10))
+	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+	require.Nil(t, got)
+	require.Zero(t, rows)
+
+	cfg.MQCfg.Type.SwapTempValue("kafka")
+	got, _, err = pack(keys...)
+	require.NoError(t, err)
+	require.Len(t, got[0], 1)
 }
 
 func TestDeleteTask_Execute(t *testing.T) {
