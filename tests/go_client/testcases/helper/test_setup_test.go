@@ -198,10 +198,10 @@ func TestManagementBaseURL(t *testing.T) {
 }
 
 func TestGetServerConfig(t *testing.T) {
+	withTestConnectionFlags(t, "http://milvus.example:19530", "", "flag-user", "flag-pass", "token-user:token-pass")
 	configKey := "queryNode.internalCollection.useTakeForOutput"
 
-	t.Run("success", func(t *testing.T) {
-		withTestAddr(t, "http://milvus.example:19530")
+	t.Run("token overrides user and password", func(t *testing.T) {
 		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
 			require.Equal(t, http.MethodGet, req.Method)
 			require.Equal(t, "milvus.example:9091", req.URL.Host)
@@ -210,8 +210,8 @@ func TestGetServerConfig(t *testing.T) {
 			require.Equal(t, "true", req.Header.Get("X-Milvus-Admin-Request"))
 			u, p, ok := req.BasicAuth()
 			require.True(t, ok)
-			require.Equal(t, GetUser(), u)
-			require.Equal(t, GetPassword(), p)
+			require.Equal(t, "token-user", u)
+			require.Equal(t, "token-pass", p)
 			return managementResponse(http.StatusOK,
 				`{"configs":[{"key":"`+configKey+`","value":"true"}]}`), nil
 		})
@@ -270,11 +270,11 @@ func TestGetServerConfig(t *testing.T) {
 }
 
 func TestAlterServerConfig(t *testing.T) {
+	withTestConnectionFlags(t, "http://milvus.example:19530", "", "flag-user", "flag-pass", "")
 	configKey := "queryNode.internalCollection.useTakeForOutput"
 
-	t.Run("success returns previous value", func(t *testing.T) {
+	t.Run("empty token uses user and password and returns previous value", func(t *testing.T) {
 		var postSeen bool
-		withTestAddr(t, "http://milvus.example:19530")
 		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
 			switch req.Method {
 			case http.MethodGet:
@@ -287,8 +287,8 @@ func TestAlterServerConfig(t *testing.T) {
 				require.Equal(t, "true", req.Header.Get("X-Milvus-Admin-Request"))
 				u, p, ok := req.BasicAuth()
 				require.True(t, ok)
-				require.Equal(t, GetUser(), u)
-				require.Equal(t, GetPassword(), p)
+				require.Equal(t, "flag-user", u)
+				require.Equal(t, "flag-pass", p)
 				body, err := io.ReadAll(req.Body)
 				require.NoError(t, err)
 				require.JSONEq(t,
