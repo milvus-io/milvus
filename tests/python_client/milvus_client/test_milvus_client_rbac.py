@@ -22,8 +22,8 @@ prefix = "client_rbac"
 
 def _teardown_rbac(test_instance):
     """Teardown only users, roles, privilege groups, and databases created by this test."""
-    users = list(getattr(test_instance, "_rbac_users", []))
-    roles = list(getattr(test_instance, "_rbac_roles", []))
+    users = list(test_instance.tear_down_user_names)
+    roles = list(test_instance.tear_down_role_names)
     priv_groups = list(getattr(test_instance, "_rbac_privilege_groups", []))
     dbs = list(getattr(test_instance, "_rbac_databases", []))
     if not (users or roles or priv_groups or dbs):
@@ -130,39 +130,9 @@ class _TestMilvusClientRbacTrackedBase(TestMilvusClientV2Base):
     skip_global_role_cleanup = True
 
     def setup_method(self, method):
-        self._rbac_users = []
-        self._rbac_roles = []
         self._rbac_privilege_groups = []
         self._rbac_databases = []
         super().setup_method(method)
-
-    def create_user(self, client, user_name, password, timeout=None, check_task=None, check_items=None, **kwargs):
-        res, check = super().create_user(
-            client, user_name, password, timeout=timeout, check_task=check_task, check_items=check_items, **kwargs
-        )
-        if (
-            not isinstance(res, (Error, Exception))
-            and isinstance(user_name, str)
-            and user_name
-            and user_name != ct.default_user
-        ):
-            if user_name not in self._rbac_users:
-                self._rbac_users.append(user_name)
-        return res, check
-
-    def create_role(self, client, role_name, timeout=None, check_task=None, check_items=None, **kwargs):
-        res, check = super().create_role(
-            client, role_name, timeout=timeout, check_task=check_task, check_items=check_items, **kwargs
-        )
-        if (
-            not isinstance(res, (Error, Exception))
-            and isinstance(role_name, str)
-            and role_name
-            and role_name not in ["admin", "public"]
-        ):
-            if role_name not in self._rbac_roles:
-                self._rbac_roles.append(role_name)
-        return res, check
 
     def create_privilege_group(
         self, client, privilege_group, timeout=None, check_task=None, check_items=None, **kwargs
