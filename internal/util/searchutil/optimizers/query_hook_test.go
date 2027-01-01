@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/mocks/util/searchutil/mock_optimizers"
+	"github.com/milvus-io/milvus/internal/util/searchutil/planview"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -20,6 +21,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// Tuning tests supply their own filter flags and skip filter selection.
+func tuneRequest(ctx context.Context, req *querypb.SearchRequest, hook QueryHook, segments int, second bool, dim int64, index string) (*querypb.SearchRequest, error) {
+	view, err := planview.Decode(req.GetReq().GetSerializedExprPlan())
+	if err != nil {
+		return nil, err
+	}
+	return req, OptimizeSearchParams(ctx, req, &SearchPlan{view: view}, hook, segments, second, dim, index)
+}
 
 type QueryHookSuite struct {
 	suite.Suite
@@ -70,25 +80,25 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(getPlan(100, 101))
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 				IsTopkReduce:       true,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 50, true, false, `{"param": 2}`)
 
 		bs, err = proto.Marshal(getPlan(50, -1))
 		suite.Require().NoError(err)
-		req, err = OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err = tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 				IsTopkReduce:       true,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 50, false, true, `{"param": 2}`)
 	})
@@ -111,12 +121,12 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 	})
@@ -138,13 +148,13 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 				IsTopkReduce:       true,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 	})
@@ -173,12 +183,12 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		suite.Require().NoError(err)
 
 		for _, isSecondStageSearch := range []bool{false, true} {
-			req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+			req, err := tuneRequest(ctx, &querypb.SearchRequest{
 				Req: &internalpb.SearchRequest{
 					SerializedExprPlan: bs,
 					IsTopkReduce:       true,
 				},
-			}, nil, 2, isSecondStageSearch, func(int64) int64 { return 512 }, "TEST_INDEX")
+			}, nil, 2, isSecondStageSearch, 512, "TEST_INDEX")
 			suite.NoError(err)
 			suite.JSONEq(`{"default_param":0.5,"request_param":16}`, suite.getQueryInfo(req).GetSearchParams())
 			suite.False(req.GetReq().GetIsTopkReduce())
@@ -188,11 +198,11 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		mockHook.EXPECT().Run(mock.Anything).Run(func(params map[string]any) {
 			params[common.SearchParamKey] = `{"default_param":0.8,"hook_param":32}`
 		}).Return(nil)
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 			},
-		}, mockHook, 2, false, func(int64) int64 { return 512 }, "TEST_INDEX")
+		}, mockHook, 2, false, 512, "TEST_INDEX")
 		suite.NoError(err)
 		suite.JSONEq(`{"default_param":0.8,"hook_param":32}`, suite.getQueryInfo(req).GetSearchParams())
 	})
@@ -216,12 +226,12 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.Equal(bs, req.GetReq().GetSerializedExprPlan())
 	})
@@ -233,10 +243,10 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		suite.queryHook = mockHook
 		defer func() { suite.queryHook = nil }()
 
-		_, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		_, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req:             &internalpb.SearchRequest{},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.Error(err)
 	})
 
@@ -266,11 +276,11 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		_, err = OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		_, err = tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 			},
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.Error(err)
 	})
 
@@ -312,16 +322,13 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 				SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(fieldID int64) int64 {
-			suite.EqualValues(100, fieldID)
-			return 512
-		}, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 		suite.verifyGlobalRefineRatios(req, 4, 2)
@@ -360,13 +367,13 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 				SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 		suite.verifyGlobalRefineRatios(req, 0, 0)
@@ -407,13 +414,13 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		bs, err := proto.Marshal(plan)
 		suite.Require().NoError(err)
 
-		req, err := OptimizeSearchParams(ctx, &querypb.SearchRequest{
+		req, err := tuneRequest(ctx, &querypb.SearchRequest{
 			Req: &internalpb.SearchRequest{
 				SerializedExprPlan: bs,
 				SearchType:         internalpb.SearchType_DEFAULT,
 			},
 			TotalChannelNum: 2,
-		}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+		}, suite.queryHook, 2, false, 512, "")
 		suite.NoError(err)
 		suite.verifyQueryInfo(req, 100, false, false, `{"param": 1}`)
 		suite.verifyGlobalRefineRatios(req, 0, 0)
@@ -445,11 +452,11 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 		suite.Require().NoError(err)
 
 		suite.Panics(func() {
-			_, _ = OptimizeSearchParams(ctx, &querypb.SearchRequest{
+			_, _ = tuneRequest(ctx, &querypb.SearchRequest{
 				Req: &internalpb.SearchRequest{
 					SerializedExprPlan: bs,
 				},
-			}, suite.queryHook, 2, false, func(int64) int64 { return 512 }, "")
+			}, suite.queryHook, 2, false, 512, "")
 		})
 	})
 }
@@ -491,7 +498,7 @@ func (suite *QueryHookSuite) TestPluralGroupByDisablesANNOptimizations() {
 		IsTopkReduce: true, IsRecallEvaluation: true,
 	}}
 	hook := &groupByHook{}
-	optimized, err := OptimizeSearchParams(suite.T().Context(), req, hook, 2, false, func(int64) int64 { return 512 }, "")
+	optimized, err := tuneRequest(suite.T().Context(), req, hook, 2, false, 512, "")
 	suite.Require().NoError(err)
 	suite.Equal(false, hook.params[common.WithOptimizeKey])
 	suite.NotContains(hook.params, common.SearchTopkRatioKey)
@@ -579,7 +586,7 @@ func TestShouldUseTwoStageSearch(t *testing.T) {
 					SearchType: test.searchType,
 				},
 			}
-			if got := ShouldUseTwoStageSearch(req, test.effectiveSegmentNum); got != test.want {
+			if got := shouldUseTwoStageSearch(req, test.effectiveSegmentNum); got != test.want {
 				t.Fatalf("ShouldUseTwoStageSearch() = %v, want %v", got, test.want)
 			}
 		})
@@ -673,7 +680,7 @@ func (suite *QueryHookSuite) checkStrictGroupServerSettings(singular int64, plur
 				hook = h
 			}
 			cfg.Save(sKey, "per_group")
-			req, err := OptimizeSearchParams(context.Background(), makeRequest(true, raw), hook, 1, false, nil, "")
+			req, err := tuneRequest(context.Background(), makeRequest(true, raw), hook, 1, false, 0, "")
 			suite.Require().NoError(err)
 			values := readParams(req)
 			suite.Equal(`"per_group"`, string(values[common.StrictGroupStrategyKey]))
@@ -681,26 +688,26 @@ func (suite *QueryHookSuite) checkStrictGroupServerSettings(singular int64, plur
 			suite.Equal(`"0.5"`, string(values["text"]))
 			// Updating config affects a later request, not the serialized snapshot.
 			cfg.Save(sKey, "original")
-			next, err := OptimizeSearchParams(context.Background(), makeRequest(true, raw), nil, 1, false, nil, "")
+			next, err := tuneRequest(context.Background(), makeRequest(true, raw), nil, 1, false, 0, "")
 			suite.Require().NoError(err)
 			suite.Equal(`"original"`, string(readParams(next)[common.StrictGroupStrategyKey]))
 			suite.Equal(`"per_group"`, string(readParams(req)[common.StrictGroupStrategyKey]))
 		}
 	}
 	cfg.Reset(sKey)
-	defaultReq, err := OptimizeSearchParams(context.Background(), makeRequest(true, "{}"), nil, 1, false, nil, "")
+	defaultReq, err := tuneRequest(context.Background(), makeRequest(true, "{}"), nil, 1, false, 0, "")
 	suite.Require().NoError(err)
 	suite.Equal(`"per_group"`, string(readParams(defaultReq)[common.StrictGroupStrategyKey]))
 	// Both strategies are server controlled.
 	for _, strategy := range []string{"per_group", "original"} {
 		cfg.Save(sKey, strategy)
-		req, err := OptimizeSearchParams(context.Background(), makeRequest(true, raw), nil, 1, false, nil, "")
+		req, err := tuneRequest(context.Background(), makeRequest(true, raw), nil, 1, false, 0, "")
 		suite.Require().NoError(err)
 		suite.Equal(strconv.Quote(strategy), string(readParams(req)[common.StrictGroupStrategyKey]))
 	}
 	cfg.Reset(sKey)
 	// Caller-controlled values are removed even on non-strict queries.
-	plain, err := OptimizeSearchParams(context.Background(), makeRequest(false, raw), nil, 1, false, nil, "")
+	plain, err := tuneRequest(context.Background(), makeRequest(false, raw), nil, 1, false, 0, "")
 	suite.Require().NoError(err)
 	suite.NotContains(readParams(plain), common.StrictGroupStrategyKey)
 	for key, badValues := range map[string][]string{
@@ -708,13 +715,13 @@ func (suite *QueryHookSuite) checkStrictGroupServerSettings(singular int64, plur
 	} {
 		for _, value := range badValues {
 			cfg.Save(key, value)
-			_, err := OptimizeSearchParams(context.Background(), makeRequest(true, "{}"), nil, 1, false, nil, "")
+			_, err := tuneRequest(context.Background(), makeRequest(true, "{}"), nil, 1, false, 0, "")
 			suite.ErrorIs(err, merr.ErrServiceUnavailable)
 			cfg.Reset(key)
 		}
 	}
 	for _, raw := range []string{"invalid", "[]", "1"} {
-		_, err := OptimizeSearchParams(context.Background(), makeRequest(true, raw), nil, 1, false, nil, "")
+		_, err := tuneRequest(context.Background(), makeRequest(true, raw), nil, 1, false, 0, "")
 		suite.Error(err)
 	}
 }
@@ -730,12 +737,12 @@ func (suite *QueryHookSuite) TestStrictGroupConfigSnapshotLogsWeight() {
 		SearchParams: `{"private_payload":"must-not-be-logged"}`,
 	}
 	suite.Require().NoError(cfg.Save(weightKey, "50"))
-	_, err := applyStrictGroupSettings(context.Background(), info)
+	err := applyStrictGroupSettings(context.Background(), info)
 	suite.Require().NoError(err)
 	suite.NotContains(sink.String(), "strict_group_config_snapshot")
 
 	mlog.SetLevel(mlog.DebugLevel)
-	_, err = applyStrictGroupSettings(context.Background(), info)
+	err = applyStrictGroupSettings(context.Background(), info)
 	suite.Require().NoError(err)
 	suite.Contains(sink.String(), "strict_group_config_snapshot")
 	suite.Contains(sink.String(), "[DEBUG]")
@@ -747,13 +754,13 @@ func (suite *QueryHookSuite) TestStrictGroupConfigSnapshotLogsWeight() {
 	suite.NotContains(sink.String(), "phase1_max_candidates")
 
 	suite.Require().NoError(cfg.Save(weightKey, "0"))
-	_, err = applyStrictGroupSettings(context.Background(), info)
+	err = applyStrictGroupSettings(context.Background(), info)
 	suite.Require().NoError(err)
 	suite.Contains(sink.String(), "[phase1_candidate_weight=0]")
 
 	mlog.SetLevel(mlog.InfoLevel)
 	before := strings.Count(sink.String(), "strict_group_config_snapshot")
-	_, err = applyStrictGroupSettings(context.Background(), info)
+	err = applyStrictGroupSettings(context.Background(), info)
 	suite.Require().NoError(err)
 	suite.Equal(before, strings.Count(sink.String(), "strict_group_config_snapshot"))
 }
@@ -778,9 +785,8 @@ func (suite *QueryHookSuite) TestStrictGroupPhase1AndRefineSettings() {
 			if previous != nil {
 				before = previous.SearchParams
 			}
-			changed, err := applyStrictGroupSettings(context.Background(), info)
+			err := applyStrictGroupSettings(context.Background(), info)
 			suite.Require().NoError(err)
-			suite.True(changed)
 			var values map[string]json.RawMessage
 			suite.Require().NoError(json.Unmarshal([]byte(info.SearchParams), &values))
 			suite.Equal(weight, string(values[common.StrictGroupPhase1CandidateWeightKey]))
@@ -795,7 +801,7 @@ func (suite *QueryHookSuite) TestStrictGroupPhase1AndRefineSettings() {
 					GroupByFieldId: 101, GroupSize: 1, StrictGroupSize: strict,
 					SearchParams: `{"strict_group_phase1_candidate_weight":5,"strict_group_skip_refine":true}`,
 				}
-				_, err = applyStrictGroupSettings(context.Background(), ineligible)
+				err = applyStrictGroupSettings(context.Background(), ineligible)
 				suite.Require().NoError(err)
 				suite.Equal("{}", ineligible.SearchParams)
 			}
@@ -807,7 +813,7 @@ func (suite *QueryHookSuite) TestStrictGroupPhase1AndRefineSettings() {
 	} {
 		for _, value := range bad {
 			cfg.Save(key, value)
-			_, err := applyStrictGroupSettings(context.Background(), &planpb.QueryInfo{
+			err := applyStrictGroupSettings(context.Background(), &planpb.QueryInfo{
 				GroupByFieldId: 101, GroupSize: 3, StrictGroupSize: true,
 			})
 			suite.ErrorIs(err, merr.ErrServiceUnavailable)

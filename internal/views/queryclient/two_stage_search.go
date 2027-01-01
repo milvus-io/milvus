@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -126,40 +125,27 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 	return nil
 }
 
-// Older planners can label element filters as ordinary row filters. Leave
-// malformed plans to OptimizeSearchParams for validation before dispatch.
-func supportsFilterOnly(serializedPlan []byte) bool {
-	var plan planpb.PlanNode
-	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
-}
-
 func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
 	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
 		return req, nil
 	}
 	candidate := shallowcopy.Message(req)
-	var skipTwoStage bool
-	if subIndex >= 0 || info == nil || info.GetSealedSegmentCount() == 0 {
-		if err := optimizers.SanitizeSearchRequestInternalParams(candidate); err != nil {
-			return nil, err
-		}
-	} else {
-		var err error
-		skipTwoStage, err = optimizers.ResolveSearchFilterStrategy(
-			ctx,
-			&querypb.SearchRequest{Req: candidate},
-			s.queryHook,
-			info.GetIndexType(),
-			func(fid int64) []string { return info.GetFieldIndexTypes()[fid].GetIndexTypes() },
-		)
+	applyPolicy := subIndex < 0 && info.GetSealedSegmentCount() > 0
+	prepared, err := optimizers.PrepareSearchPlan(candidate, applyPolicy, s.queryHook, info.GetIndexType(),
+		func(fid int64) []string { return info.GetFieldIndexTypes()[fid].GetIndexTypes() })
+	if err != nil {
+		return nil, err
+	}
+	searchReq := &querypb.SearchRequest{Req: candidate, TotalChannelNum: channelNum}
+	effective := effectiveSealedSegmentNum(s.queryHook, info, candidate.GetTopk())
+	var filterOnly bool
+	if info.GetSealedSegmentCount() > 0 {
+		filterOnly, err = prepared.PrepareFilterOnly(searchReq, effective)
 		if err != nil {
 			return nil, err
 		}
 	}
-	effective := effectiveSealedSegmentNum(s.queryHook, info, candidate.GetTopk())
-	if !skipTwoStage && info.GetSealedSegmentCount() > 0 &&
-		optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: candidate}, effective) &&
-		supportsFilterOnly(candidate.GetSerializedExprPlan()) {
+	if filterOnly {
 		counts, err := s.filterSearch(ctx, plan, shardID, candidate, subIndex, stage)
 		if err != nil {
 			return nil, err
@@ -170,16 +156,14 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 		}
 	}
 	// Tuning replaces the serialized plan and flags. The vector payload stays read-only.
-	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
-		Req: candidate, TotalChannelNum: max(1, channelNum),
-	}, s.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
-	if err != nil {
+	if err := optimizers.OptimizeSearchParams(ctx, searchReq, prepared, s.queryHook,
+		effective, stage.options != nil, info.GetVectorDim(), info.GetIndexType()); err != nil {
 		return nil, err
 	}
 	stage.completed = stage.options != nil
-	stage.isTopkReduce = optimized.Req.GetIsTopkReduce()
-	stage.isRecallEvaluation = optimized.Req.GetIsRecallEvaluation()
-	return optimized.Req, nil
+	stage.isTopkReduce = candidate.GetIsTopkReduce()
+	stage.isRecallEvaluation = candidate.GetIsRecallEvaluation()
+	return candidate, nil
 }
 
 func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, req *internalpb.SearchRequest, subIndex int, stage *twoStageSearch) ([]int64, error) {

@@ -141,6 +141,62 @@ func TestConvertHybridSearchPairsSubFunctionScore(t *testing.T) {
 	assert.Same(t, request.FunctionScore, searchRequest.GetFunctionScore())
 }
 
+func TestHybridSearchPredicateReuse(t *testing.T) {
+	paramtable.Init()
+	t.Run("same literal filter with independent scorers", func(t *testing.T) {
+		request := newSubBoostHybridRequest(t)
+		for _, sub := range request.Requests {
+			sub.Dsl = "pk in [1,2,3]"
+		}
+		request.Requests[1].FunctionScore = boostFunctionScore()
+		task, err := newSubBoostSearchTask(t, request)
+		require.NoError(t, err)
+		left, right := subSearchPlan(t, task, 0), subSearchPlan(t, task, 1)
+		expr := left.GetVectorAnns().GetPredicates()
+		require.Len(t, expr.GetTermExpr().GetValues(), 3)
+		require.True(t, proto.Equal(expr, right.GetVectorAnns().GetPredicates()))
+		require.Empty(t, left.GetScorers())
+		require.Len(t, right.GetScorers(), 1)
+
+		// Serialized plans cannot demonstrate whether parsing was shared.
+		planning := &hybridPlanning{}
+		build := func(i int) *planpb.VectorANNS {
+			t.Helper()
+			sub := request.Requests[i]
+			p, _, _, _, _, _, err := task.tryGeneratePlan(sub.SearchParams, sub.Dsl, nil, planning, sub.FunctionScore, sub.FunctionScore != nil)
+			require.NoError(t, err)
+			return p.GetVectorAnns()
+		}
+		a, b := build(0), build(1)
+		require.Same(t, a.GetPredicates(), b.GetPredicates())
+		require.NotSame(t, a.GetQueryInfo(), b.GetQueryInfo())
+	})
+
+	for _, bind := range []bool{false, true} {
+		name := "different literal filters"
+		if bind {
+			name = "same template with different parameters"
+		}
+		t.Run(name, func(t *testing.T) {
+			request := newSubBoostHybridRequest(t)
+			request.Requests[0].Dsl = "pk >= 4"
+			request.Requests[1].Dsl = "pk >= 5"
+			if bind {
+				for i, sub := range request.Requests {
+					sub.Dsl = "pk >= {threshold}"
+					sub.ExprTemplateValues = map[string]*schemapb.TemplateValue{"threshold": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: int64(i + 4)}}}
+				}
+			}
+			task, err := newSubBoostSearchTask(t, request)
+			require.NoError(t, err)
+			for i := range request.Requests {
+				expr := subSearchPlan(t, task, i).GetVectorAnns().GetPredicates()
+				require.EqualValues(t, i+4, expr.GetUnaryRangeExpr().GetValue().GetInt64Val())
+			}
+		})
+	}
+}
+
 func TestHybridSubFunctionScorePlan(t *testing.T) {
 	paramtable.Init()
 

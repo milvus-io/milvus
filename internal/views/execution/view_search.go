@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/searchutil/planview"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -27,6 +28,23 @@ type PreparedViewSearch struct {
 	chains              *preparedQueryNodeFunctionChains
 	memberReadUsage     []*internalpb.QueryReadUsage
 	collectHitLocations bool
+	Scheduling          SearchScheduling
+}
+
+// SearchScheduling preserves only the decisions needed after the Go plan is released.
+type SearchScheduling struct {
+	GlobalRefine bool
+	AllowNQMerge bool
+}
+
+func searchSchedulingFor(plan *planpb.PlanNode, nq int64) SearchScheduling {
+	info := plan.GetVectorAnns().GetQueryInfo()
+	// Iterator V2 requires NQ=1. Strict grouping uses different controls at NQ=1.
+	strictSingle := nq == 1 && info.GetStrictGroupSize() && info.GetGroupSize() > 1
+	return SearchScheduling{
+		GlobalRefine: info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0,
+		AllowNQMerge: info.GetSearchIteratorV2Info() == nil && !strictSingle && len(plan.GetQuerynodeFunctionChains()) == 0,
+	}
 }
 
 func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, selected []segments.Segment, nodeID int64) (*PreparedViewSearch, error) {
@@ -143,6 +161,19 @@ func (l0 *preparedL0Rerank) readFieldIDs() []int64 {
 	return fields
 }
 
+// Read metering needs the fields referenced by the full filter. Function
+// chains and scheduling only need the rest of the plan, including scorer filters.
+func searchPlanForPreparation(serialized []byte, collect bool) (*planpb.PlanNode, error) {
+	if collect {
+		return extractPlanWithScorers(serialized)
+	}
+	view, err := planview.Decode(serialized)
+	if err != nil {
+		return nil, err
+	}
+	return view.Plan, nil
+}
+
 func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedViewSearch, err error) {
 	if err := t.combinePlaceHolderGroups(); err != nil {
 		return nil, err
@@ -162,7 +193,7 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 	collect := selected != nil && t.req.GetReq().GetCollectSearchReadUsage()
 	var plan *planpb.PlanNode
 	if !filterOnly || collect {
-		plan, err = extractPlanWithScorers(t.req.GetReq().GetSerializedExprPlan())
+		plan, err = searchPlanForPreparation(t.req.GetReq().GetSerializedExprPlan(), collect)
 		if err != nil {
 			if filterOnly {
 				return nil, merr.Wrap(err, "parse search plan for read metering")
@@ -171,6 +202,7 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 		}
 	}
 	if !filterOnly {
+		prepared.Scheduling = searchSchedulingFor(plan, t.req.GetReq().GetNq())
 		prepared.chains, err = prepareQueryNodeFunctionChainsFromPlan(plan, t.collection.Schema())
 		if err != nil {
 			return nil, err
