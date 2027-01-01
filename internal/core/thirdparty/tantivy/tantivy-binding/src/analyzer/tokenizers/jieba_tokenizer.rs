@@ -38,6 +38,11 @@ struct TokenSpan {
     position_length: usize,
 }
 
+/// Borrows the input text, which must outlive the stream.
+///
+/// Call `token()` or `token_mut()` only after `advance()` returns `true`.
+/// The stream reuses one token, so token views are valid only until the
+/// next `advance()` or until the stream is dropped.
 pub struct JiebaTokenStream<'a> {
     text: &'a str,
     spans: std::vec::IntoIter<TokenSpan>,
@@ -275,11 +280,15 @@ mod tests {
     use tantivy::tokenizer::TokenStream;
     use tantivy::tokenizer::Tokenizer;
 
-    #[test]
-    fn test_jieba_search_tokens_after_filter_mutation() {
+    fn assert_tokens_after_filter_mutation(
+        mode: &str,
+        position_mode: &str,
+        expected: &[(&str, usize, usize, usize, usize)],
+    ) {
         let params = json::json!({
             "dict": ["南京市", "南京", "长江"],
-            "mode": "search",
+            "mode": mode,
+            "position_mode": position_mode,
             "hmm": false
         });
         let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
@@ -287,11 +296,7 @@ mod tests {
             JiebaTokenizer::from_json(params.as_object().unwrap(), &mut helper).unwrap();
         let mut stream = tokenizer.token_stream("南京市长江");
 
-        for (text, from, to, position, length) in [
-            ("南京", 0, 6, 0, 2),
-            ("南京市", 0, 9, 0, 3),
-            ("长江", 9, 15, 3, 2),
-        ] {
+        for &(text, from, to, position, length) in expected {
             assert!(stream.advance());
             let token = stream.token_mut();
             assert_eq!(token.text, text);
@@ -299,9 +304,41 @@ mod tests {
             assert_eq!((token.position, token.position_length), (position, length));
 
             // A downstream filter may rewrite the current token in place.
-            token.reset();
             token.text.push_str("filtered");
+            token.offset_from = usize::MAX;
+            token.offset_to = usize::MAX;
+            token.position = usize::MAX;
+            token.position_length = usize::MAX;
         }
+        assert!(!stream.advance());
+    }
+
+    #[test]
+    fn test_jieba_search_tokens_after_filter_mutation() {
+        assert_tokens_after_filter_mutation(
+            "search",
+            "char",
+            &[
+                ("南京", 0, 6, 0, 2),
+                ("南京市", 0, 9, 0, 3),
+                ("长江", 9, 15, 3, 2),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_jieba_exact_tokens_after_filter_mutation() {
+        assert_tokens_after_filter_mutation(
+            "exact",
+            "token",
+            &[("南京市", 0, 9, 0, 1), ("长江", 9, 15, 1, 1)],
+        );
+    }
+
+    #[test]
+    fn test_jieba_empty_stream() {
+        let mut tokenizer = JiebaTokenizer::new();
+        let mut stream = tokenizer.token_stream("");
         assert!(!stream.advance());
     }
 
