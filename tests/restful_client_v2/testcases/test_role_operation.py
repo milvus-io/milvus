@@ -176,7 +176,7 @@ class TestRolePrivilegeV2AndNegative(TestBase):
         """
         target: verify creating an already-existing role fails
         method: create role twice with the same name
-        expected: first succeeds, second returns non-zero error
+        expected: first succeeds, second reports the duplicate role
         """
         role_name = gen_unique_str("rest_dup_role")
         created = False
@@ -185,7 +185,7 @@ class TestRolePrivilegeV2AndNegative(TestBase):
             assert rsp["code"] == 0, rsp
             created = True
             rsp = self.role_client.role_create({"roleName": role_name})
-            assert rsp["code"] != 0, rsp
+            assert rsp["code"] == 1100 and "already exists" in rsp["message"], rsp
         finally:
             if created:
                 self.role_client.role_drop({"roleName": role_name})
@@ -195,7 +195,10 @@ class TestRolePrivilegeV2AndNegative(TestBase):
         """
         target: verify dropping built-in roles admin and public is rejected
         method: call role_drop on admin and public
-        expected: returns non-zero error
+        expected: default role protection rejects the drop and both roles remain
         """
         rsp = self.role_client.role_drop({"roleName": role_name})
-        assert rsp["code"] != 0, rsp
+        assert rsp["code"] == 1401 and "default role" in rsp["message"], rsp
+        rsp = self.role_client.role_list()
+        assert rsp["code"] == 0, rsp
+        assert {"admin", "public"}.issubset(rsp["data"]), rsp
