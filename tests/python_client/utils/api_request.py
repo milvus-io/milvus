@@ -12,6 +12,12 @@ from utils.util_log import test_log as log
 log_row_length = 100  # Reduced from 300 to minimize log size
 
 
+def _log_kwargs(kwargs):
+    masked = {key: "***" if key in {"password", "token"} else value for key, value in kwargs.items()}
+    text = str(masked)
+    return text[:log_row_length] + "......" if len(text) > log_row_length else text
+
+
 def api_request_catch():
     def wrapper(func):
         def inner_wrapper(*args, **kwargs):
@@ -46,13 +52,11 @@ def api_request(_list, **kwargs):
     if isinstance(_list, list):
         func = _list[0]
         if callable(func):
+            arg = _list[1:]
             if kwargs.get("enable_traceback", True):
-                arg = _list[1:]
                 arg_str = str(arg)
                 log_arg = arg_str[0:log_row_length] + "......" if len(arg_str) > log_row_length else arg_str
-                log_kwargs = (
-                    str(kwargs)[0:log_row_length] + "......" if len(str(kwargs)) > log_row_length else str(kwargs)
-                )
+                log_kwargs = _log_kwargs(kwargs)
                 log.debug("(api_request)  : [%s] args: %s, kwargs: %s" % (func.__qualname__, log_arg, log_kwargs))
             return func(*arg, **kwargs)
     return False, False
@@ -65,9 +69,7 @@ def logger_interceptor():
                 arg = arg[1:]
                 arg_str = str(arg)
                 log_arg = arg_str[0:log_row_length] + "......" if len(arg_str) > log_row_length else arg_str
-                log_kwargs = (
-                    str(kwargs)[0:log_row_length] + "......" if len(str(kwargs)) > log_row_length else str(kwargs)
-                )
+                log_kwargs = _log_kwargs(kwargs)
                 log.debug("(api_request)  : [%s] args: %s, kwargs: %s" % (func.__name__, log_arg, log_kwargs))
 
         def log_response(res, **kwargs):

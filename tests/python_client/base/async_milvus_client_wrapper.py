@@ -34,7 +34,9 @@ class AsyncMilvusClientWrapper:
 
         """ In order to distinguish the same name of collection """
         func_name = sys._getframe().f_code.co_name
-        res, is_succ = api_request([AsyncMilvusClient, uri, user, password, db_name, token, timeout], **kwargs)
+        res, is_succ = api_request(
+            [AsyncMilvusClient, uri, user], password=password, db_name=db_name, token=token, timeout=timeout, **kwargs
+        )
         self.async_milvus_client = res if is_succ else None
         check_result = ResponseChecker(res, func_name, check_task, check_items, is_succ, **kwargs).run()
         return res, check_result

@@ -66,7 +66,9 @@ class TestMilvusClientV2Base(Base):
     ):
         self.active_trace = active_trace
         func_name = sys._getframe().f_code.co_name
-        res, is_succ = api_request([MilvusClient, uri, user, password, db_name, token, timeout], **kwargs)
+        res, is_succ = api_request(
+            [MilvusClient, uri, user], password=password, db_name=db_name, token=token, timeout=timeout, **kwargs
+        )
         # self.milvus_client = res if is_succ else None
         check_result = ResponseChecker(
             res,

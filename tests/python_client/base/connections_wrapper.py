@@ -41,7 +41,9 @@ class ApiConnectionsWrapper:
         **kwargs,
     ):
         func_name = sys._getframe().f_code.co_name
-        response, succ = api_request([self.connection.connect, alias, user, password, db_name, token], **kwargs)
+        response, succ = api_request(
+            [self.connection.connect, alias, user], password=password, db_name=db_name, token=token, **kwargs
+        )
         check_result = ResponseChecker(
             response,
             func_name,
