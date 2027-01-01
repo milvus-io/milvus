@@ -116,6 +116,66 @@ fn fixed_regex_filters_preserve_substring_matching() {
 }
 
 #[test]
+fn removepunct_standalone_preserves_word_internal_punctuation() {
+    let input = "don't buy 3.5kg from u.s.a, see modash.io / b.com！";
+    let mut baseline = create_analyzer(r#"{"tokenizer":"icu"}"#, "").unwrap();
+    let mut standalone = create_analyzer(
+        r#"{"tokenizer":"icu","filter":[{"type":"removepunct","mode":"standalone"}]}"#,
+        "",
+    )
+    .unwrap();
+    let kept = collect(&mut standalone, input);
+    assert_eq!(
+        kept.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+        [
+            "don't",
+            "buy",
+            "3.5kg",
+            "from",
+            "u.s.a",
+            "see",
+            "modash.io",
+            "b.com"
+        ]
+    );
+    // Positions and byte offsets must still refer to the original ICU stream.
+    let expected: Vec<_> = collect(&mut baseline, input)
+        .into_iter()
+        .filter(|t| !matches!(t.text.as_str(), " " | "," | "/" | "！"))
+        .collect();
+    assert_eq!(kept, expected);
+
+    assert_eq!(
+        texts(
+            json!({"tokenizer":"whitespace", "filter":[{"type":"removepunct","mode":"standalone"}]}),
+            "... -prefix suffix! ，！？ foo-bar"
+        ),
+        ["-prefix", "suffix!", "foo-bar"]
+    );
+}
+
+#[test]
+fn removepunct_defaults_to_contains_and_rejects_invalid_modes() {
+    for filter in [
+        json!("removepunct"),
+        json!({"type": "removepunct"}),
+        json!({"type": "removepunct", "mode": "contains"}),
+    ] {
+        assert_eq!(
+            texts(
+                json!({"tokenizer":"whitespace", "filter":[filter]}),
+                "foo-bar ... plain 中文！"
+            ),
+            ["plain"]
+        );
+    }
+    for mode in [json!("unknown"), json!(1), json!(null)] {
+        let config = json!({"tokenizer":"icu","filter":[{"type":"removepunct","mode":mode}]});
+        assert!(create_analyzer(&config.to_string(), "").is_err());
+    }
+}
+
+#[test]
 fn fixed_regex_filters_preserve_filter_order() {
     assert_eq!(
         texts(

@@ -1,11 +1,36 @@
 use super::fixed_regex::FixedRegex;
+use crate::error::{Result, TantivyBindingError};
 use once_cell::sync::Lazy;
 use regex_automata::meta::Regex;
+use serde_json as json;
 use tantivy::tokenizer::{Token, TokenFilter, TokenStream, Tokenizer};
 
 static PUNCT_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"[\p{Punct}\s]+").unwrap());
+static STANDALONE_PUNCT_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\A[\p{Punct}\s]+\z").unwrap());
 
-pub struct RemovePunctFilter;
+/// The string filter "removepunct" and the object form without a mode both use
+/// the historical substring match. Set "mode" to "standalone" to keep words
+/// like "don't" and "3.5kg" intact when the tokenizer emits them as one token.
+#[derive(Default)]
+pub enum RemovePunctFilter {
+    #[default]
+    Contains,
+    Standalone,
+}
+
+impl RemovePunctFilter {
+    pub fn from_json(params: &json::Map<String, json::Value>) -> Result<Self> {
+        match params.get("mode") {
+            None => Ok(Self::default()),
+            Some(mode) if mode == "contains" => Ok(Self::Contains),
+            Some(mode) if mode == "standalone" => Ok(Self::Standalone),
+            Some(_) => Err(TantivyBindingError::InvalidArgument(
+                "removepunct mode must be 'contains' or 'standalone'".to_string(),
+            )),
+        }
+    }
+}
 
 pub struct RemovePunctFilterStream<'a, T> {
     regex: &'a mut FixedRegex,
@@ -16,9 +41,13 @@ impl TokenFilter for RemovePunctFilter {
     type Tokenizer<T: Tokenizer> = RemovePunctFilterWrapper<T>;
 
     fn transform<T: Tokenizer>(self, tokenizer: T) -> RemovePunctFilterWrapper<T> {
+        let regex = match self {
+            Self::Contains => &PUNCT_REGEX,
+            Self::Standalone => &STANDALONE_PUNCT_REGEX,
+        };
         RemovePunctFilterWrapper {
             inner: tokenizer,
-            regex: FixedRegex::new(&PUNCT_REGEX),
+            regex: FixedRegex::new(regex),
         }
     }
 }
