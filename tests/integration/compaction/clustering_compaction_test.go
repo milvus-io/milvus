@@ -272,6 +272,99 @@ func (s *ClusteringCompactionSuite) TestClusteringCompaction() {
 	mlog.Info(context.TODO(), "TestClusteringCompaction succeed")
 }
 
+// TestClusteringCompactionDuringMixCompaction requests a major compaction while
+// a mix compaction holds every segment. The response must say that no plan
+// started. With the trigger of the mix compaction in it, the client would wait
+// for that one and take it for a finished clustering compaction.
+func (s *ClusteringCompactionSuite) TestClusteringCompactionDuringMixCompaction() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	c := s.Cluster
+
+	const (
+		dim     = 128
+		batches = 3
+		rows    = 3000
+	)
+	collectionName := "TestClusteringCompactionDuringMix" + funcutil.GenRandomStr()
+	marshaledSchema, err := proto.Marshal(ConstructScalarClusteringSchema(collectionName, dim, true))
+	s.Require().NoError(err)
+	status, err := c.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+		CollectionName: collectionName,
+		Schema:         marshaledSchema,
+		ShardsNum:      common.DefaultShardsNum,
+	})
+	s.Require().NoError(merr.CheckRPCCall(status, err))
+
+	for range batches {
+		insertResult, err := c.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
+			CollectionName: collectionName,
+			FieldsData: []*schemapb.FieldData{
+				integration.NewInt64FieldData("clustering", rows),
+				integration.NewFloatVectorFieldData(integration.FloatVecField, rows, dim),
+			},
+			HashKeys: integration.GenerateHashKeys(rows),
+			NumRows:  rows,
+		})
+		s.Require().NoError(merr.CheckRPCCall(insertResult, err))
+		flushResp, err := c.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{collectionName}})
+		s.Require().NoError(merr.CheckRPCCall(flushResp, err))
+		s.WaitForFlush(ctx, flushResp.GetCollSegIDs()[collectionName].GetData(), flushResp.GetCollFlushTs()[collectionName], "", collectionName)
+	}
+	status, err = c.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
+		CollectionName: collectionName,
+		FieldName:      integration.FloatVecField,
+		IndexName:      "_default",
+		ExtraParams:    integration.ConstructIndexParam(dim, integration.IndexFaissIvfFlat, metric.L2),
+	})
+	s.Require().NoError(merr.CheckRPCCall(status, err))
+	s.WaitForIndexBuilt(ctx, collectionName, integration.FloatVecField)
+	s.WaitForNoExecutingCompaction(ctx, collectionName)
+
+	compact := func(major bool) *milvuspb.ManualCompactionResponse {
+		resp, err := c.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{
+			CollectionName:  collectionName,
+			MajorCompaction: major,
+		})
+		s.Require().NoError(merr.CheckRPCCall(resp, err))
+		return resp
+	}
+
+	// Without a DataNode the mix compaction keeps its segments until one is back.
+	s.Require().NoError(c.DefaultDataNode().Stop())
+	mix := compact(false)
+	s.Require().Positive(mix.GetCompactionPlanCount())
+	s.RequireCompactionPlans(ctx, mix.GetCompactionID(), commonpb.CompactionType_CompactionTypeMix)
+	major := compact(true)
+	s.Require().EqualValues(-1, major.GetCompactionID(), "mix compaction %d holds every segment", mix.GetCompactionID())
+	s.Require().Zero(major.GetCompactionPlanCount())
+	state, err := c.MilvusClient.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: mix.GetCompactionID()})
+	s.Require().NoError(merr.CheckRPCCall(state, err))
+	s.Require().Equal(commonpb.CompactionState_Executing, state.GetState())
+
+	c.AddDataNode()
+	s.WaitForNoExecutingCompaction(ctx, collectionName)
+	s.RequireCompactionSucceeded(ctx, mix.GetCompactionID(), commonpb.CompactionType_CompactionTypeMix)
+
+	major = compact(true)
+	s.Require().Positive(major.GetCompactionPlanCount())
+	s.RequireCompactionPlans(ctx, major.GetCompactionID(), commonpb.CompactionType_CompactionTypeClustering)
+	s.WaitForNoExecutingCompaction(ctx, collectionName)
+	plans := s.RequireCompactionSucceeded(ctx, major.GetCompactionID(), commonpb.CompactionType_CompactionTypeClustering)
+
+	var segmentIDs []int64
+	for _, plan := range plans {
+		segmentIDs = append(segmentIDs, plan.GetTargets()...)
+	}
+	segments, err := c.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{SegmentIDs: segmentIDs})
+	s.Require().NoError(merr.CheckRPCCall(segments, err))
+	var totalRows int64
+	for _, segment := range segments.GetInfos() {
+		totalRows += segment.GetNumOfRows()
+	}
+	s.EqualValues(batches*rows, totalRows)
+}
+
 func ConstructScalarClusteringSchema(collection string, dim int, autoID bool, fields ...*schemapb.FieldSchema) *schemapb.CollectionSchema {
 	// if fields are specified, construct it
 	if len(fields) > 0 {

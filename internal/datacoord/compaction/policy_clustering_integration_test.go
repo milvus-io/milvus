@@ -260,6 +260,7 @@ func (s *ClusteringCompactionPolicySuite) TestTriggerOneCollectionNoClusteringKe
 		TriggerID:    1,
 		PlanID:       10,
 		CollectionID: 100,
+		Type:         datapb.CompactionType_ClusteringCompaction,
 		State:        datapb.CompactionTaskState_executing,
 	})
 
@@ -281,6 +282,7 @@ func (s *ClusteringCompactionPolicySuite) TestTriggerOneCollectionCompacting() {
 		TriggerID:    1,
 		PlanID:       10,
 		CollectionID: 100,
+		Type:         datapb.CompactionType_ClusteringCompaction,
 		State:        datapb.CompactionTaskState_executing,
 	})
 
@@ -313,6 +315,7 @@ func (s *ClusteringCompactionPolicySuite) TestCollectionIsClusteringCompacting()
 			{datapb.CompactionTaskState_indexing, true, 1},
 			{datapb.CompactionTaskState_cleaned, false, 1},
 			{datapb.CompactionTaskState_meta_saved, true, 1},
+			{datapb.CompactionTaskState_statistic, true, 1},
 		}
 
 		for _, test := range tests {
@@ -325,6 +328,7 @@ func (s *ClusteringCompactionPolicySuite) TestCollectionIsClusteringCompacting()
 					TriggerID:    1,
 					PlanID:       10,
 					CollectionID: collID,
+					Type:         datapb.CompactionType_ClusteringCompaction,
 					State:        test.state,
 				})
 
@@ -334,6 +338,162 @@ func (s *ClusteringCompactionPolicySuite) TestCollectionIsClusteringCompacting()
 			})
 		}
 	})
+}
+
+func (s *ClusteringCompactionPolicySuite) TestCollectionIsClusteringCompactingOtherTriggers() {
+	tests := []struct {
+		name         string
+		tasks        []*datapb.CompactionTask
+		isCompacting bool
+		triggerID    int64
+	}{
+		{
+			name: "only mix compaction is running",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_executing},
+			},
+		},
+		{
+			name: "newer mix compaction does not hide active clustering",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_indexing},
+				{TriggerID: 2, Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_executing},
+			},
+			isCompacting: true,
+			triggerID:    1,
+		},
+		{
+			name: "newer completed clustering does not hide active clustering",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_analyzing},
+				{TriggerID: 2, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_completed},
+			},
+			isCompacting: true,
+			triggerID:    1,
+		},
+		{
+			name: "all clustering tasks are terminal despite running mix compaction",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_failed},
+				{TriggerID: 2, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_completed},
+				{TriggerID: 3, Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_executing},
+			},
+			triggerID: 2,
+		},
+		{
+			name: "unfinished partition keeps the clustering trigger active",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, PartitionID: 10, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_completed},
+				{TriggerID: 1, PartitionID: 11, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_meta_saved},
+			},
+			isCompacting: true,
+			triggerID:    1,
+		},
+		{
+			name: "latest active clustering trigger is reused",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_executing},
+				{TriggerID: 2, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_pipelining},
+			},
+			isCompacting: true,
+			triggerID:    2,
+		},
+		{
+			name: "mix task in the same trigger is not a clustering task",
+			tasks: []*datapb.CompactionTask{
+				{TriggerID: 1, Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_completed},
+				{TriggerID: 1, Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_executing},
+			},
+			triggerID: 1,
+		},
+	}
+
+	const collID = int64(19530)
+	for _, test := range tests {
+		s.Run(test.name, func() {
+			compactionTaskMeta := ctask.NewTestCompactionTaskMeta(s.T())
+			clusteringPolicy := policy.NewClusteringCompactionPolicy(&meta.Meta{}, compactionTaskMeta, nil, nil, nil)
+			for i, task := range test.tasks {
+				task.PlanID = int64(i + 10)
+				task.CollectionID = collID
+				s.Require().NoError(compactionTaskMeta.SaveCompactionTask(context.Background(), task))
+			}
+
+			compacting, triggerID := clusteringPolicy.CollectionIsClusteringCompacting(collID)
+			s.Equal(test.isCompacting, compacting)
+			s.Equal(test.triggerID, triggerID)
+		})
+	}
+}
+
+// A manual clustering request must never get the trigger of a running mix
+// compaction back as though the request had been accepted. It takes the
+// segments that the mix compaction leaves, if any.
+func (s *ClusteringCompactionPolicySuite) TestManualClusteringCompactionDuringMixCompaction() {
+	tests := []struct {
+		name   string
+		level  datapb.SegmentLevel
+		busy   []int64
+		inputs []int64
+	}{
+		{"mix holds every segment", datapb.SegmentLevel_L1, []int64{300, 301, 302}, nil},
+		{"mix holds a part of the segments", datapb.SegmentLevel_L1, []int64{300}, []int64{301, 302}},
+		// A busy L2 segment prevents partial clustering.
+		{"mix holds an L2 segment", datapb.SegmentLevel_L2, []int64{300}, nil},
+	}
+	for _, test := range tests {
+		s.Run(test.name, func() {
+			s.SetupTest()
+			ctx := context.Background()
+			label := &view.CompactionGroupLabel{CollectionID: 100, PartitionID: 10, Channel: "ch-1"}
+			collection := &meta.CollectionInfo{ID: label.CollectionID, Schema: newTestScalarClusteringKeySchema()}
+			s.handler.EXPECT().GetCollection(mock.Anything, collection.ID).Return(collection, nil)
+			segmentIDs := []int64{300, 301, 302}
+			for _, segmentID := range segmentIDs {
+				segment := policy.GenTestSegmentInfo(label, segmentID, test.level, commonpb.SegmentState_Flushed)
+				segment.NumOfRows = 100
+				segment.Binlogs = policy.GenTestBinlogs(1, meta.MB)
+				s.meta.Segments.SetSegment(segmentID, segment)
+			}
+			mixTask := &datapb.CompactionTask{
+				TriggerID:     1,
+				PlanID:        10,
+				CollectionID:  label.CollectionID,
+				PartitionID:   label.PartitionID,
+				Channel:       label.Channel,
+				Type:          datapb.CompactionType_MixCompaction,
+				State:         datapb.CompactionTaskState_executing,
+				InputSegments: test.busy,
+			}
+			requireInputs := func(expected []int64) {
+				views, triggerID, err := s.clusteringCompactionPolicy.TriggerOneCollection(ctx, collection.ID, true)
+				s.Require().NoError(err)
+				s.Positive(triggerID)
+				s.NotEqual(mixTask.TriggerID, triggerID)
+				if len(expected) == 0 {
+					s.Empty(views)
+					return
+				}
+				s.Require().Len(views, 1)
+				s.Equal(triggerID, views[0].GetTriggerID())
+				s.Equal(label, views[0].GetGroupLabel())
+				inputs := make([]int64, 0, len(expected))
+				for _, segment := range views[0].GetSegmentsView() {
+					inputs = append(inputs, segment.ID)
+				}
+				s.ElementsMatch(expected, inputs)
+			}
+
+			s.Require().NoError(s.compactionTaskMeta.SaveCompactionTask(ctx, mixTask))
+			s.meta.SetSegmentsCompacting(ctx, test.busy, true)
+			requireInputs(test.inputs)
+
+			mixTask.State = datapb.CompactionTaskState_completed
+			s.Require().NoError(s.compactionTaskMeta.SaveCompactionTask(ctx, mixTask))
+			s.meta.SetSegmentsCompacting(ctx, test.busy, false)
+			requireInputs(segmentIDs)
+		})
+	}
 }
 
 func (s *ClusteringCompactionPolicySuite) TestTriggerOneCollectionNormal() {
