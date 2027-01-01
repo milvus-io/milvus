@@ -19,7 +19,9 @@ package proxy
 import (
 	"fmt"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -401,4 +403,136 @@ func TestRateLimiter(t *testing.T) {
 		err = simpleLimiter.Check(-1, nil, internalpb.RateType_DDLDB, 0)
 		assert.NoError(t, err)
 	})
+}
+
+func TestSimpleLimiterUnchangedRatesKeepTokenDebt(t *testing.T) {
+	bak := Params.QuotaConfig.QuotaAndLimitsEnabled.GetValue()
+	Params.Save(Params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true")
+	t.Cleanup(func() {
+		Params.Save(Params.QuotaConfig.QuotaAndLimitsEnabled.Key, bak)
+	})
+
+	const dbID, collectionID, partitionID = int64(1), int64(2), int64(3)
+	newRequest := func(limiters map[internalpb.RateScope]*proxypb.Limiter) *proxypb.LimiterNode {
+		return &proxypb.LimiterNode{
+			Limiter: limiters[internalpb.RateScope_Cluster],
+			Children: map[int64]*proxypb.LimiterNode{dbID: {
+				Limiter: limiters[internalpb.RateScope_Database],
+				Children: map[int64]*proxypb.LimiterNode{collectionID: {
+					Limiter: limiters[internalpb.RateScope_Collection],
+					Children: map[int64]*proxypb.LimiterNode{partitionID: {
+						Limiter: limiters[internalpb.RateScope_Partition],
+					}},
+				}},
+			}},
+		}
+	}
+
+	for _, scope := range []internalpb.RateScope{
+		internalpb.RateScope_Cluster,
+		internalpb.RateScope_Database,
+		internalpb.RateScope_Collection,
+		internalpb.RateScope_Partition,
+	} {
+		t.Run(scope.String(), func(t *testing.T) {
+			simpleLimiter := NewSimpleLimiter(0, 0)
+			search := func() error {
+				return simpleLimiter.Check(dbID, map[int64][]int64{collectionID: {partitionID}}, internalpb.RateType_DQLSearch, 4)
+			}
+			limited := newRequest(map[internalpb.RateScope]*proxypb.Limiter{
+				scope: {Rates: []*internalpb.Rate{{Rt: internalpb.RateType_DQLSearch, R: 0.001}}},
+			})
+
+			// The first search is admitted and leaves a debt that takes over an hour to repay.
+			assert.NoError(t, simpleLimiter.SetRates(limited))
+			assert.NoError(t, search())
+			assert.ErrorIs(t, search(), merr.ErrServiceRateLimit)
+
+			assert.NoError(t, simpleLimiter.SetRates(limited))
+			assert.ErrorIs(t, search(), merr.ErrServiceRateLimit)
+
+			// Removing the quota falls back to the unlimited default.
+			assert.NoError(t, simpleLimiter.SetRates(newRequest(nil)))
+			assert.NoError(t, search())
+		})
+	}
+}
+
+func TestSimpleLimiterCheckDoesNotWaitForSetRates(t *testing.T) {
+	bak := Params.QuotaConfig.QuotaAndLimitsEnabled.GetValue()
+	Params.Save(Params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true")
+	t.Cleanup(func() {
+		Params.Save(Params.QuotaConfig.QuotaAndLimitsEnabled.Key, bak)
+	})
+
+	simpleLimiter := NewSimpleLimiter(0, 0)
+	simpleLimiter.setRatesMu.Lock()
+	defer simpleLimiter.setRatesMu.Unlock()
+
+	checked := make(chan error, 1)
+	go func() {
+		checked <- simpleLimiter.Check(util.InvalidDBID, nil, internalpb.RateType_DDLDB, 1)
+	}()
+
+	select {
+	case err := <-checked:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("rate limit check waited for SetRates")
+	}
+}
+
+func TestSimpleLimiterConcurrentCheckAndSetRates(t *testing.T) {
+	bak := Params.QuotaConfig.QuotaAndLimitsEnabled.GetValue()
+	Params.Save(Params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true")
+	t.Cleanup(func() {
+		Params.Save(Params.QuotaConfig.QuotaAndLimitsEnabled.Key, bak)
+	})
+
+	simpleLimiter := NewSimpleLimiter(0, 0)
+	request := newCollectionLimiterNode(map[int64]*proxypb.LimiterNode{
+		1: {
+			Limiter: &proxypb.Limiter{
+				Rates: []*internalpb.Rate{{
+					Rt: internalpb.RateType_DMLInsert,
+					R:  0,
+				}},
+				States: []milvuspb.QuotaState{milvuspb.QuotaState_DenyToWrite},
+				Codes:  []commonpb.ErrorCode{commonpb.ErrorCode_ForceDeny},
+			},
+			Children: make(map[int64]*proxypb.LimiterNode),
+		},
+	})
+
+	assert.NoError(t, simpleLimiter.SetRates(request))
+
+	const iterations = 1000
+	setRatesErr := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if err := simpleLimiter.SetRates(request); err != nil {
+				setRatesErr <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if !assert.ErrorIs(t, simpleLimiter.Check(0, map[int64][]int64{1: nil}, internalpb.RateType_DMLInsert, 1), merr.ErrServiceQuotaExceeded) {
+				return
+			}
+			states, _ := simpleLimiter.GetQuotaStates()
+			assert.Contains(t, states, milvuspb.QuotaState_DenyToWrite)
+		}
+	}()
+	wg.Wait()
+	select {
+	case err := <-setRatesErr:
+		assert.NoError(t, err)
+	default:
+	}
 }
