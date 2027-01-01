@@ -119,7 +119,7 @@ func (o *groupedAggregateOrder) bind(m *agg.AggregationFieldMap) {
 }
 
 func (o *groupedAggregateOrder) pipeline(name string, schema *schemapb.CollectionSchema, groupIDs []int64, aggregates []*planpb.Aggregate,
-	outputMap *agg.AggregationFieldMap, limit, offset int64, rescan agg.AggregateRescan,
+	outputMap *agg.AggregationFieldMap, limit, offset int64, rescan *agg.AggregateRescan,
 ) (*QueryPipeline, error) {
 	if err := outputMap.ValidateLayout(len(groupIDs), aggregates); err != nil {
 		return nil, err

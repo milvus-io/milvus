@@ -493,7 +493,7 @@ func TestPercentilePageRescan(t *testing.T) {
 				require.NoError(t, err)
 				return reducer.ReduceForFinal(ctx, partials)
 			}
-			pipeline, err := NewQueryPipeline(schema, tc.limit, tc.offset, reduce.IReduceNoOrder, tc.order, []int64{100, 102}, compiled.Physical, mapping, nil, rescan, nil)
+			pipeline, err := NewQueryPipeline(schema, tc.limit, tc.offset, reduce.IReduceNoOrder, tc.order, []int64{100, 102}, compiled.Physical, mapping, nil, &agg.AggregateRescan{Run: rescan}, nil)
 			require.NoError(t, err)
 			// One bucket per group leaves the median open.
 			result, err := pipeline.Execute(t.Context(), []*internalpb.RetrieveResults{

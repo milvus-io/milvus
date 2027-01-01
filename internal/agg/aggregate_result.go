@@ -14,7 +14,11 @@ import (
 )
 
 // AggregateRescan runs operator-provided follow-up physical plans on retained views.
-type AggregateRescan func(context.Context, []*planpb.Aggregate) (*FinalAggregationResult, error)
+type AggregateRescan struct {
+	// CheckSize sees each encoded aggregate's size before large keys are copied.
+	CheckSize func([]int) error
+	Run       func(context.Context, []*planpb.Aggregate) (*FinalAggregationResult, error)
+}
 
 // RowSelector ranks rows by their sort keys and returns the indices of the first
 // topK rows in rank order. Without keys, it keeps the order of the rows.
@@ -38,7 +42,7 @@ func bindBatchFinalizer(b []aggregateOutputBinding) (batchFinalizer, error) {
 }
 
 type batchFinalizer interface {
-	FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescan AggregateRescan, requested []int) ([]*schemapb.FieldData, error)
+	FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescan *AggregateRescan, requested []int) ([]*schemapb.FieldData, error)
 }
 
 // Reject definite overflows before expansion. Proxy checks the exact response
@@ -61,7 +65,7 @@ func (m *AggregationFieldMap) checkOutputSize(rows int) error {
 //
 // Every column position here is logical. Only logicalColumns uses physical ones.
 func (m *AggregationFieldMap) FinalizeOrdered(ctx context.Context, r *FinalAggregationResult, order []int,
-	limit, offset int64, rescan AggregateRescan, selectRows RowSelector,
+	limit, offset int64, rescan *AggregateRescan, selectRows RowSelector,
 ) ([]*schemapb.FieldData, error) {
 	rows, err := r.rowCount()
 	if err != nil {
@@ -99,7 +103,7 @@ func (m *AggregationFieldMap) FinalizeOrdered(ctx context.Context, r *FinalAggre
 // group, they are computed here too, so that one candidate scan serves them all.
 // The percentile limit is checked here once for all percentiles, before any scan.
 func (m *AggregationFieldMap) evaluateSortKeys(ctx context.Context, r *FinalAggregationResult, order []int,
-	rows, pageRows int, rescan AggregateRescan,
+	rows, pageRows int, rescan *AggregateRescan,
 ) ([]*schemapb.FieldData, error) {
 	var batch []int
 	for i := range m.batchWidth {
@@ -133,7 +137,7 @@ func selectPage(ctx context.Context, evaluated []*schemapb.FieldData, order []in
 // evaluated are copied instead, because computing them again could need another
 // candidate scan.
 func (m *AggregationFieldMap) finalizeOutputs(ctx context.Context, r *FinalAggregationResult, evaluated []*schemapb.FieldData,
-	indices []int, rescan AggregateRescan,
+	indices []int, rescan *AggregateRescan,
 ) ([]*schemapb.FieldData, error) {
 	page, err := r.SelectRows(indices)
 	if err != nil {
@@ -169,7 +173,7 @@ func (m *AggregationFieldMap) batchStart() int { return m.keyCount + len(m.core.
 // logicalColumns maps the physical columns of r to the logical layout. It returns
 // the group keys, the scalar results listed in positions and the batch results
 // listed in batch. Both lists hold logical positions. The other columns are nil.
-func (m *AggregationFieldMap) logicalColumns(ctx context.Context, r *FinalAggregationResult, positions, batch []int, rescan AggregateRescan) ([]*schemapb.FieldData, error) {
+func (m *AggregationFieldMap) logicalColumns(ctx context.Context, r *FinalAggregationResult, positions, batch []int, rescan *AggregateRescan) ([]*schemapb.FieldData, error) {
 	batchStart := m.batchStart()
 	columns := make([]*schemapb.FieldData, batchStart+m.batchWidth)
 	copy(columns, r.fieldDatas[:m.keyCount])
