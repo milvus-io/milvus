@@ -1562,6 +1562,7 @@ class TestCollectionWithAuth(TestBase):
         expected: create collection failed
         """
         name = gen_collection_name()
+        self.name = name
         dim = 128
         illegal_client = CollectionClient(self.endpoint, "illegal_api_key")
         payload = {
