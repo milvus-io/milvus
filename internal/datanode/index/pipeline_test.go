@@ -24,10 +24,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -85,6 +92,67 @@ func TestPipelineWaitingBuildRetainsSlots(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return task.GetState() == expected && sched.TaskQueue.GetUsingSlot() == 0
 			}, 5*time.Second, time.Millisecond)
+		})
+	}
+}
+
+type loadCountingIndex struct {
+	emptyIndex
+	loads, deletes atomic.Int32
+}
+
+func (i *loadCountingIndex) LoadData() error { i.loads.Add(1); return nil }
+func (i *loadCountingIndex) Delete() error   { i.deletes.Add(1); return nil }
+
+func TestPipelineCancelDuringBuilderCreation(t *testing.T) {
+	createErr := errors.New("create builder failed")
+	for _, tc := range []struct {
+		name      string
+		cancel    bool
+		createErr error
+		loads     int32
+		state     commonpb.IndexState
+		reason    string
+	}{
+		{name: "not canceled", loads: 1, state: commonpb.IndexState_Finished},
+		{name: "canceled", cancel: true, state: commonpb.IndexState_Retry, reason: errCancel.Error()},
+		{name: "canceled and failed", cancel: true, createErr: createErr, state: commonpb.IndexState_Retry, reason: createErr.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched := newPipelineScheduler(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			builder := &loadCountingIndex{}
+			create := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+				func(context.Context, *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+					if tc.cancel {
+						cancel()
+					}
+					if tc.createErr != nil {
+						return nil, tc.createErr
+					}
+					return builder, nil
+				}).Build()
+			defer create.UnPatch()
+
+			manager, info := NewTaskManager(context.Background()), &IndexTaskInfo{}
+			manager.LoadOrStoreIndexTask("cluster", 1, info)
+			require.NoError(t, sched.TaskQueue.Enqueue(NewIndexBuildTask(ctx, cancel, &workerpb.CreateJobRequest{
+				ClusterID: "cluster", BuildID: 1, CollectionID: 1, TaskSlot: 1,
+				Field:         &schemapb.FieldSchema{FieldID: 101, DataType: schemapb.DataType_FloatVector},
+				IndexParams:   []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}},
+				StorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()},
+			}, nil, manager, info, nil, taskcommon.Resource{CPU: 1, Memory: 64})))
+			require.Eventually(t, func() bool {
+				return manager.LoadIndexTaskState("cluster", 1) == tc.state &&
+					sched.TaskQueue.GetUsingSlot() == 0 && sched.TaskQueue.GetUsingResource().IsZero()
+			}, 5*time.Second, time.Millisecond)
+
+			require.Equal(t, tc.reason, manager.GetIndexTaskInfo("cluster", 1).FailReason)
+			require.Equal(t, tc.loads, builder.loads.Load())
+			if tc.cancel && tc.createErr == nil {
+				require.EqualValues(t, 1, builder.deletes.Load())
+			}
 		})
 	}
 }
