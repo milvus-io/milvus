@@ -9,6 +9,7 @@ from ml_dtypes import bfloat16
 # from common.code_mapping import ErrorCode, ErrorMessage
 from pymilvus import Collection, DataType, Partition, ResourceGroupInfo, Role
 from pymilvus.client.types import CompactionPlans
+from pymilvus.exceptions import DescribeCollectionException
 from utils.util_log import test_log as log
 
 _CONSISTENCY_LEVEL_NAMES = {
@@ -131,7 +132,7 @@ class ResponseChecker:
 
         elif self.check_task == CheckTasks.check_permission_deny:
             # Collection interface response check
-            result = self.check_permission_deny(self.response, self.succ)
+            result = self.check_permission_deny(self.response, self.succ, self.func_name)
 
         elif self.check_task == CheckTasks.check_auth_failure:
             # connection interface response check
@@ -815,10 +816,17 @@ class ResponseChecker:
         return True
 
     @staticmethod
-    def check_permission_deny(res, actual=True):
+    def check_permission_deny(res, actual=True, func_name=None):
         assert actual is False
         if isinstance(res, Error):
-            assert "permission deny" in res.message.lower(), res
+            # PyMilvus may be denied while fetching the schema before sending Insert.
+            schema_denied = (
+                func_name == "insert"
+                and res.exception_type is DescribeCollectionException
+                and res.code == 1401
+                and res.message == "not allowed to access collection: privilege not permitted"
+            )
+            assert schema_denied or "permission deny" in res.message.lower(), res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False
