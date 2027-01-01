@@ -253,6 +253,8 @@ func (opt *restoreExternalSnapshotOption) RequestTimeout() time.Duration {
 	return opt.requestTimeout
 }
 
+// NewRestoreExternalSnapshotOption creates an option for [Client.RestoreExternalSnapshot].
+// Chain WithDbName, WithExternalSpec, or WithRequestTimeout to customize the request.
 func NewRestoreExternalSnapshotOption(targetCollectionName string, snapshotMetadataURI string) *restoreExternalSnapshotOption {
 	return &restoreExternalSnapshotOption{
 		targetCollectionName: targetCollectionName,
@@ -260,6 +262,7 @@ func NewRestoreExternalSnapshotOption(targetCollectionName string, snapshotMetad
 	}
 }
 
+// ExportSnapshotOption builds an ExportSnapshot request.
 type ExportSnapshotOption interface {
 	Request() *milvuspb.ExportSnapshotRequest
 	RequestTimeout() time.Duration
@@ -307,6 +310,8 @@ func (opt *exportSnapshotOption) RequestTimeout() time.Duration {
 	return opt.requestTimeout
 }
 
+// NewExportSnapshotOption creates an option for [Client.ExportSnapshot].
+// Chain WithDbName, WithExternalSpec, or WithRequestTimeout to customize the request.
 func NewExportSnapshotOption(name string, collectionName string, targetS3Path string) *exportSnapshotOption {
 	return &exportSnapshotOption{
 		name:           name,
@@ -315,6 +320,7 @@ func NewExportSnapshotOption(name string, collectionName string, targetS3Path st
 	}
 }
 
+// GetExportSnapshotStateOption builds a GetExportSnapshotState request.
 type GetExportSnapshotStateOption interface {
 	Request() *milvuspb.GetExportSnapshotStateRequest
 }
@@ -330,6 +336,7 @@ func (opt *getExportSnapshotStateOption) Request() *milvuspb.GetExportSnapshotSt
 	}
 }
 
+// NewGetExportSnapshotStateOption creates an option for [Client.GetExportSnapshotState].
 func NewGetExportSnapshotStateOption(jobID int64) *getExportSnapshotStateOption {
 	return &getExportSnapshotStateOption{jobID: jobID}
 }
