@@ -1716,6 +1716,68 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
     EXPECT_TRUE(fresh[2]);
 }
 
+// Inserts refresh a growing reader once per commit interval. The rows added
+// after the last refresh are left to the next read, and a read that finds
+// another read publishing them must wait for it.
+TEST(TextMatch, GrowingReadsStartedTogetherSeeAllRows) {
+    class Index : public index::TextMatchIndex {
+     public:
+        using TextMatchIndex::TextMatchIndex;
+        // Searches the current view. MatchQuery() would refresh it first.
+        size_t
+        CountInView(const std::string& term) {
+            TargetBitmap hits(Count());
+            wrapper_->match_query(term, 1, &hits);
+            return hits.count();
+        }
+    };
+    Index index(/*commit_interval_in_ms=*/1,
+                "reads_started_together",
+                "milvus_tokenizer",
+                "{}",
+                /*enable_background_merge=*/true);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
+    index.RegisterAnalyzer("milvus_tokenizer", "{}");
+
+    const std::string text = "york";
+    int64_t rows = 0;
+    index.AddTextsGrowing(1, &text, nullptr, rows++);
+    ASSERT_EQ(index.MatchQuery(text, 1).count(), 1);
+
+    constexpr int kReaders = 8;
+    for (int round = 0; round < 10; ++round) {
+        for (int i = 0; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            index.AddTextsGrowing(1, &text, nullptr, rows++);
+        }
+        // The interval passed before each insert, so no read was needed.
+        EXPECT_EQ(index.CountInView(text), rows) << "round " << round;
+        // This row arrives inside the interval, so a read has to commit it.
+        index.AddTextsGrowing(1, &text, nullptr, rows++);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        std::atomic<int> ready{0};
+        std::array<size_t, kReaders> seen{};
+        std::vector<std::thread> readers;
+        for (int i = 0; i < kReaders; ++i) {
+            readers.emplace_back([&, i] {
+                ++ready;
+                while (ready.load() < kReaders) {
+                    std::this_thread::yield();
+                }
+                seen[i] = index.MatchQuery(text, 1).count();
+            });
+        }
+        for (auto& reader : readers) {
+            reader.join();
+        }
+        for (const auto count : seen) {
+            EXPECT_EQ(count, rows) << "round " << round;
+        }
+    }
+}
+
 TEST(TextMatch, GrowingHitsAreLimitedToTheCollectedPrefix) {
     class IndexWithCount : public index::TextMatchIndex {
      public:
