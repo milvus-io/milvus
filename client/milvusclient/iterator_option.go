@@ -28,25 +28,28 @@ import (
 
 type SearchIteratorOption interface {
 	// SearchOption returns the search configuration for the iterator.
-	SearchOption() *searchOption
+	SearchOption() *SearchOptionBuilder
 	// Limit returns the overall limit of entries to iterate
 	Limit() int64
 	// ValidateParams performs the static params validation
 	ValidateParams() error
 }
 
+// Keep the embedded field private while promoting the builder's methods.
+type searchOption = SearchOptionBuilder
+
 type searchIteratorOption struct {
 	*searchOption
 	iteratorLimit int64
 }
 
-func (opt *searchIteratorOption) SearchOption() *searchOption {
+func (opt *searchIteratorOption) SearchOption() *SearchOptionBuilder {
 	return opt.searchOption
 }
 
 // cloneForIterator isolates the fields changed by the probe and page requests.
 // Query inputs such as the vectors are read-only and can be shared.
-func (opt *searchOption) cloneForIterator(batchSize int) *searchOption {
+func (opt *SearchOptionBuilder) cloneForIterator(batchSize int) *SearchOptionBuilder {
 	clone := *opt
 	ann := *opt.annRequest
 	ann.searchParam = maps.Clone(ann.searchParam)
@@ -55,7 +58,7 @@ func (opt *searchOption) cloneForIterator(batchSize int) *searchOption {
 	return &clone
 }
 
-func (opt *searchOption) setIteratorBatchSize(batchSize int) {
+func (opt *SearchOptionBuilder) setIteratorBatchSize(batchSize int) {
 	opt.annRequest.topK = batchSize
 	opt.WithSearchParam(IteratorSearchBatchSizeKey, strconv.Itoa(batchSize))
 }

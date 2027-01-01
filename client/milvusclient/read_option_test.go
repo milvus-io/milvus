@@ -624,14 +624,14 @@ func (s *SearchOptionSuite) TestSearchAggregationOption() {
 }
 
 func (s *SearchOptionSuite) TestSearchAggregationRejectsConflictingOptions() {
-	base := func() *searchOption {
+	base := func() *SearchOptionBuilder {
 		return NewSearchOption("coll", 10, []entity.Vector{entity.FloatVector([]float32{0.1, 0.2})}).
 			WithSearchAggregation(NewSearchAggregation([]string{"brand"}, 3))
 	}
 
 	cases := []struct {
 		name string
-		opt  *searchOption
+		opt  *SearchOptionBuilder
 		msg  string
 	}{
 		{

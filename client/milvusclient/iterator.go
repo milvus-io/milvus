@@ -59,7 +59,7 @@ type SearchIterator interface {
 
 type searchIteratorV2 struct {
 	client *Client
-	option *searchOption
+	option *SearchOptionBuilder
 	schema *entity.Schema
 	limit  int64
 	db     string

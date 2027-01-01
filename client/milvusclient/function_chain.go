@@ -33,7 +33,7 @@ func (r *AnnRequest) WithFunctionChains(chains ...*functionchain.FunctionChain) 
 	return r
 }
 
-func (opt *searchOption) WithFunctionChains(chains ...*functionchain.FunctionChain) *searchOption {
+func (opt *SearchOptionBuilder) WithFunctionChains(chains ...*functionchain.FunctionChain) *SearchOptionBuilder {
 	opt.annRequest.WithFunctionChains(chains...)
 	return opt
 }
