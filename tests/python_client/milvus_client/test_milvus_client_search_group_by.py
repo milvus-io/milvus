@@ -1343,6 +1343,7 @@ class TestSearchGroupByIndependent(TestMilvusClientV2Base):
             pytest.param([1, 2, 3, 4], [], 1, 2, 0, None, [1, 3], id="single-segment"),
             pytest.param([1, 2], [3], 1, 2, 0, None, [1, 3], id="no-competing-group"),
             pytest.param([1, 2], [3, 4], 1, 2, 0, None, [1, 3], id="better-member-in-second-segment"),
+            pytest.param([1, 2], [3, 4, 5], 1, 2, 0, None, [1, 3], id="winning-group-ranked-third-in-second-segment"),
             pytest.param([1, 2], [3, 4], 1, 2, 0, 2, [1, 3], id="filter-leaves-exactly-two"),
             pytest.param([1, 2], [4], 1, 2, 0, 2, [1], id="only-one-eligible-member"),
             pytest.param([1, 2, 8], [3, 4], 1, 3, 0, None, [1, 3, 2], id="group-size-three"),
