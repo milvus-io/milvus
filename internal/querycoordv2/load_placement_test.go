@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	ext "github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -157,8 +158,12 @@ func TestLoadCollectionBroadcastAppliesTheCompletedPlacement(t *testing.T) {
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load naming one resource group carries the other's placement", t, func() {
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+			func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+				coll, err := s.meta.GetCollectionInfo(collectionID)
+				return stubBroadcaster{}, coll, err
+			},
+		).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_1": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(loadedIn(collectionID, "rg_0")).Build()
 		mockey.Mock((*Server).generateAlterLoadConfigMessageForLoadCollection).To(
@@ -263,8 +268,12 @@ func TestLoadCollectionBroadcastOfABareRequestKeepsThePlacementItAsksFor(t *test
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load naming no resource group states the whole placement", t, func() {
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+			func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+				coll, err := s.meta.GetCollectionInfo(collectionID)
+				return stubBroadcaster{}, coll, err
+			},
+		).Build()
 		mockey.Mock(utils.AssignReplica).
 			Return(map[string]int{meta.DefaultResourceGroupName: 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(loadedIn(collectionID, "rg_a")).Build()
@@ -305,8 +314,12 @@ func TestLoadPartitionsBroadcastOfABareRequestIsNotRefused(t *testing.T) {
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a bare load_partitions on a collection loaded elsewhere", t, func() {
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+			func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+				coll, err := s.meta.GetCollectionInfo(collectionID)
+				return stubBroadcaster{}, coll, err
+			},
+		).Build()
 		mockey.Mock(utils.AssignReplica).
 			Return(map[string]int{meta.DefaultResourceGroupName: 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
@@ -347,8 +360,12 @@ func TestLoadPartitionsBroadcastOfAScopedRequestCarriesTheSiblings(t *testing.T)
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a load_partitions naming one resource group carries the other's placement", t, func() {
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+			func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+				coll, err := s.meta.GetCollectionInfo(collectionID)
+				return stubBroadcaster{}, coll, err
+			},
+		).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_b": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
 		mockey.Mock(job.GenerateAlterLoadConfigMessage).To(
@@ -398,8 +415,12 @@ func TestAStockLoadCollectionBroadcastStatesTheWholePlacement(t *testing.T) {
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a stock load naming one resource group states the whole placement", t, func() {
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+			func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+				coll, err := s.meta.GetCollectionInfo(collectionID)
+				return stubBroadcaster{}, coll, err
+			},
+		).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_1": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(loadedIn(collectionID, "rg_0")).Build()
 		mockey.Mock((*Server).generateAlterLoadConfigMessageForLoadCollection).To(
@@ -437,8 +458,12 @@ func TestAStockLoadPartitionsBroadcastStatesTheWholePlacement(t *testing.T) {
 	}
 	var captured *capturedPlacement
 	mockey.PatchConvey("a stock load_partitions naming one resource group states the whole placement", t, func() {
-		mockey.Mock((*Server).startBroadcastWithCollectionIDLock).
-			Return(stubBroadcaster{}, nil).Build()
+		mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+			func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+				coll, err := s.meta.GetCollectionInfo(collectionID)
+				return stubBroadcaster{}, coll, err
+			},
+		).Build()
 		mockey.Mock(utils.AssignReplica).Return(map[string]int{"rg_b": 1}, nil).Build()
 		mockey.Mock((*Server).getCurrentLoadConfig).Return(current).Build()
 		mockey.Mock(job.GenerateAlterLoadConfigMessage).To(

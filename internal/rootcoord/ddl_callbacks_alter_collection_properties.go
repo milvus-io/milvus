@@ -253,6 +253,14 @@ func findRestrictedLoadedAlter(
 	return restricted
 }
 
+func isCollectionLoadedInStore(collectionID int64) (bool, error) {
+	res := qvresource.Resource()
+	if res == nil || res.LoadConfigs == nil {
+		return false, merr.WrapErrServiceUnavailableMsg("load config store not initialized")
+	}
+	return res.LoadConfigs.Contains(collectionID), nil
+}
+
 func validateCollectionLoadedForAlterProperties(
 	ctx context.Context,
 	collectionID int64,
@@ -261,7 +269,14 @@ func validateCollectionLoadedForAlterProperties(
 	deleteKeys []string,
 ) error {
 	restricted := findRestrictedLoadedAlter(properties, deleteKeys, common.IsWarmupKey)
-	if restricted.empty() || !qvresource.Resource().LoadConfigs.Contains(collectionID) {
+	if restricted.empty() {
+		return nil
+	}
+	loaded, err := isCollectionLoadedInStore(collectionID)
+	if err != nil {
+		return err
+	}
+	if !loaded {
 		return nil
 	}
 
@@ -289,7 +304,14 @@ func validateCollectionLoadedForAlterFieldProperties(
 	deleteKeys []string,
 ) error {
 	restricted := findRestrictedLoadedAlter(properties, deleteKeys, common.IsFieldWarmupKey)
-	if restricted.empty() || !qvresource.Resource().LoadConfigs.Contains(collectionID) {
+	if restricted.empty() {
+		return nil
+	}
+	loaded, err := isCollectionLoadedInStore(collectionID)
+	if err != nil {
+		return err
+	}
+	if !loaded {
 		return nil
 	}
 

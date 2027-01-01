@@ -109,6 +109,16 @@ func TestAlterCollectionRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
 	require.ErrorIs(t, rpcErr, merr.ErrCollectionLoaded)
 	require.ErrorContains(t, rpcErr, "can not delete warmup.scalarField properties if collection loaded")
 
+	// No-op mmap alter (same value) on a loaded collection must still be rejected, matching Proxy.
+	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		DbName:         dbName,
+		CollectionName: collectionName,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "false"}},
+	})
+	rpcErr = merr.CheckRPCCall(resp, err)
+	require.ErrorIs(t, rpcErr, merr.ErrCollectionLoaded)
+	require.ErrorContains(t, rpcErr, "can not alter mmap properties if collection loaded")
+
 	// Verify metadata was not modified by any rejected alter.
 	collAfter, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
@@ -124,6 +134,21 @@ func TestAlterCollectionRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
 	})
 	require.NoError(t, merr.CheckRPCCall(resp, err))
 	assertDescription(t, ctx, core, dbName, collectionName, "updated-desc")
+
+	// Simulate a concurrent ReleaseCollection withdrawing desired state via StopPlanning
+	// before AlterCollection acquires the lock: Contains flips false, so alter succeeds.
+	qvresource.Resource().LoadConfigs.StopPlanning(coll.CollectionID)
+	resp, err = core.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
+		DbName:         dbName,
+		CollectionName: collectionName,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	collAfterRelease, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+	require.NoError(t, err)
+	mmapVal, ok = common.GetStringValue(collAfterRelease.Properties, common.MmapEnabledKey)
+	require.True(t, ok)
+	require.Equal(t, "true", mmapVal)
 }
 
 func TestAlterCollectionFieldRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
@@ -203,6 +228,17 @@ func TestAlterCollectionFieldRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
 	require.ErrorIs(t, rpcErr, merr.ErrCollectionLoaded)
 	require.ErrorContains(t, rpcErr, "can not drop collection field properties if collection loaded")
 
+	// No-op field mmap alter (same value) on a loaded collection must still be rejected.
+	resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+		DbName:         dbName,
+		CollectionName: collectionName,
+		FieldName:      fieldName,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "false"}},
+	})
+	rpcErr = merr.CheckRPCCall(resp, err)
+	require.ErrorIs(t, rpcErr, merr.ErrCollectionLoaded)
+	require.ErrorContains(t, rpcErr, "can not alter collection field properties if collection loaded")
+
 	// Field properties remain unchanged.
 	assertFieldProperties(t, ctx, core, dbName, collectionName, fieldName, common.MmapEnabledKey, "false")
 	assertFieldProperties(t, ctx, core, dbName, collectionName, fieldName, common.WarmupKey, common.WarmupDisable)
@@ -234,6 +270,59 @@ func TestAlterCollectionFieldRejectsMmapAndWarmupWhenLoaded(t *testing.T) {
 		nil,
 		[]string{common.WarmupVectorFieldKey},
 	))
+
+	// After StopPlanning withdraws desired load state, field mmap alters succeed.
+	qvresource.Resource().LoadConfigs.StopPlanning(coll.CollectionID)
+	resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
+		DbName:         dbName,
+		CollectionName: collectionName,
+		FieldName:      fieldName,
+		Properties:     []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+	})
+	require.NoError(t, merr.CheckRPCCall(resp, err))
+	assertFieldProperties(t, ctx, core, dbName, collectionName, fieldName, common.MmapEnabledKey, "true")
+}
+
+func TestValidateCollectionLoadedFailsClosedWhenLoadConfigsUninitialized(t *testing.T) {
+	ctx := context.Background()
+	orig := qvresource.Resource()
+	t.Cleanup(func() { qvresource.Init(orig) })
+
+	for _, tc := range []struct {
+		name string
+		res  *qvresource.Resources
+	}{
+		{name: "nil_resources", res: nil},
+		{name: "nil_load_configs", res: &qvresource.Resources{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qvresource.Init(tc.res)
+
+			err := validateCollectionLoadedForAlterProperties(
+				ctx, 100, "coll",
+				[]*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}, nil,
+			)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.ErrorContains(t, err, "load config store not initialized")
+
+			err = validateCollectionLoadedForAlterFieldProperties(
+				ctx, 100, "coll",
+				[]*commonpb.KeyValuePair{{Key: common.WarmupKey, Value: common.WarmupSync}}, nil,
+			)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.ErrorContains(t, err, "load config store not initialized")
+
+			// Non-restricted alters bypass LoadConfigs and remain unaffected.
+			require.NoError(t, validateCollectionLoadedForAlterProperties(
+				ctx, 100, "coll",
+				[]*commonpb.KeyValuePair{{Key: common.CollectionDescription, Value: "desc"}}, nil,
+			))
+			require.NoError(t, validateCollectionLoadedForAlterFieldProperties(
+				ctx, 100, "coll",
+				[]*commonpb.KeyValuePair{{Key: "custom_key", Value: "custom_val"}}, nil,
+			))
+		})
+	}
 }
 
 type aliasLockTestMeta struct {
