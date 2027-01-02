@@ -19,7 +19,6 @@ package http
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	netpprof "net/http/pprof"
@@ -31,6 +30,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/internal/http/healthz"
+	"github.com/milvus-io/milvus/internal/http/response"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/eventlog"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -136,17 +136,12 @@ func mustBeGated(pattern string) bool {
 	return false
 }
 
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"msg": msg})
-}
-
 func registerDefaults() {
 	Register(&Handler{
 		Path: LogLevelRouterPath,
 		HandlerFunc: func(w http.ResponseWriter, req *http.Request) {
 			level := mlog.GetAtomicLevel()
+			w.Header().Set("Content-Type", "application/json")
 			level.ServeHTTP(w, req)
 		},
 		// zap's AtomicLevel handler serves both GET and PUT, and the whole
@@ -231,13 +226,11 @@ func RegisterStopComponent(triggerComponentStop func(role string) error) {
 			mlog.Info(ctx, "start to trigger component stop", mlog.String("role", truncateForLog(role)))
 			if err := triggerComponentStop(role); err != nil {
 				mlog.Warn(ctx, "failed to trigger component stop", mlog.Err(err))
-				w.WriteHeader(http.StatusInternalServerError)
-				fmt.Fprintf(w, `{"msg": "failed to trigger component stop, %s"}`, err.Error())
+				response.Message(w, http.StatusInternalServerError, "failed to trigger component stop, "+err.Error())
 				return
 			}
 			mlog.Info(ctx, "finish to trigger component stop", mlog.String("role", truncateForLog(role)))
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"msg": "OK"}`))
+			response.Message(w, http.StatusOK, "OK")
 		},
 		// /management/stop can DoS a running component. /management/check/ready
 		// below stays open because k8s probes cannot present credentials.
@@ -259,14 +252,12 @@ func RegisterCheckComponentReady(checkActive func(role string) error) {
 				mlog.String("role", truncateForLog(role)))
 			if err := checkActive(role); err != nil {
 				mlog.RatedWarn(ctx, 1.0, "failed to check component ready", mlog.Err(err))
-				w.WriteHeader(http.StatusInternalServerError)
-				fmt.Fprintf(w, `{"msg": "failed to to check component ready, %s"}`, err.Error())
+				response.Message(w, http.StatusInternalServerError, "failed to check component ready, "+err.Error())
 				return
 			}
 			mlog.RatedDebug(ctx, 1.0, "finish to check component ready",
 				mlog.String("role", truncateForLog(role)))
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"msg": "OK"}`))
+			response.Message(w, http.StatusOK, "OK")
 		},
 	})
 }

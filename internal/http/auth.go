@@ -24,6 +24,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/milvus-io/milvus/internal/http/response"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -283,7 +284,7 @@ func wrapAdminAuth(next http.Handler, route string, document bool) http.Handler 
 				if document && decision.Status == http.StatusUnauthorized {
 					WriteBasicAuthChallenge(w)
 				}
-				writeJSONError(w, decision.Status, decision.Message)
+				response.Message(w, decision.Status, decision.Message)
 				return
 			}
 			req = decision.AuthenticatedRequest(req)

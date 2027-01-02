@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	management "github.com/milvus-io/milvus/internal/http"
+	"github.com/milvus-io/milvus/internal/http/response"
 	"github.com/milvus-io/milvus/internal/json"
 	walbalancer "github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
@@ -93,7 +94,7 @@ func (s *mixCoordImpl) GetDatacoordGCStatus(w http.ResponseWriter, req *http.Req
 	resp, err := s.datacoordServer.GetGcStatus(req.Context())
 	if err != nil {
 		logger.Info(req.Context(), "failed to GetGcStatus", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to get garbage collection status: %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to get garbage collection status: "+err.Error())
 		return
 	}
 
@@ -112,9 +113,7 @@ func (s *mixCoordImpl) GetDatacoordGCStatus(w http.ResponseWriter, req *http.Req
 		jsonResponse.TimeRemaining = resp.GetTimeRemainingSeconds()
 	}
 	logger.Info(req.Context(), "GetGcStatus success", mlog.Any("resp", jsonResponse))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(jsonResponse)
+	response.JSON(w, http.StatusOK, jsonResponse)
 }
 
 func (s *mixCoordImpl) ControlDatacoordGC(w http.ResponseWriter, req *http.Request) {
@@ -129,7 +128,7 @@ func (s *mixCoordImpl) ControlDatacoordGC(w http.ResponseWriter, req *http.Reque
 	// Parses the JSON from the request body.
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		logger.Info(req.Context(), "ControlDataCoordGC failed to decode body", mlog.Err(err))
-		http.Error(w, `{"msg": "Invalid request body"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
@@ -151,7 +150,7 @@ func (s *mixCoordImpl) ControlDatacoordGC(w http.ResponseWriter, req *http.Reque
 		gcCommand = datapb.GcCommand_Resume
 	default:
 		logger.Info(req.Context(), "ControlDataCoordGC invalid status value", mlog.Any("status", requestBody.Status))
-		http.Error(w, `{"msg": "Invalid status value. Use 'suspended', 'resumed' or 'active'."}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid status value. Use 'suspended', 'resumed' or 'active'.")
 		return
 	}
 
@@ -163,14 +162,13 @@ func (s *mixCoordImpl) ControlDatacoordGC(w http.ResponseWriter, req *http.Reque
 	err = merr.CheckRPCCall(resp, err)
 	if err != nil {
 		logger.Info(req.Context(), "ControlDataCoordGC GcControl failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to control garbage collection: %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to control garbage collection: "+err.Error())
 		return
 	}
 
 	logger.Info(req.Context(), "ControlDataCoordGC GcControl success", mlog.String("gcCommand", gcCommand.String()))
 
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // HandleStreamingNodes lists registered StreamingNodes and their freeze state.
@@ -203,8 +201,7 @@ func (s *mixCoordImpl) HandleStreamingNodes(w http.ResponseWriter, req *http.Req
 		infos = append(infos, nodeResponse{ID: node.ServerID, Address: node.Address, State: state})
 	}
 	sort.Slice(infos, func(i, j int) bool { return infos[i].ID < infos[j].ID })
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(struct {
+	response.JSON(w, http.StatusOK, struct {
 		Msg       string         `json:"msg"`
 		NodeInfos []nodeResponse `json:"nodeInfos"`
 	}{Msg: "OK", NodeInfos: infos})
@@ -229,30 +226,24 @@ func (s *mixCoordImpl) ListBatchQueryNodes(w http.ResponseWriter, req *http.Requ
 	resp, err := s.getQueryNodes(req.Context())
 	if err != nil {
 		logger.Info(req.Context(), "ListBatchQueryNodes failed to list query nodes", mlog.Err(err))
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to list query node, %s"}`, err.Error())
+		response.Message(w, http.StatusInternalServerError, "failed to list query node, "+err.Error())
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	// skip marshal status to output
+	// Omit the RPC status from the HTTP response.
 	resp.Status = nil
-	bytes, err := json.Marshal(resp)
-	if err != nil {
-		logger.Info(req.Context(), "ListBatchQueryNodes failed to encode response", mlog.Err(err))
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"msg": "failed to list query node, %s"}`, err.Error())
+	if err := response.JSON(w, http.StatusOK, resp); err != nil {
+		logger.Warn(req.Context(), "ListBatchQueryNodes failed to write response", mlog.Err(err))
 		return
 	}
-	logger.Info(req.Context(), "ListBatchQueryNodes success", mlog.Any("response", string(bytes)))
-	w.Write(bytes)
+	logger.Info(req.Context(), "ListBatchQueryNodes success", mlog.Stringer("response", resp))
 }
 
 // GetStreamingNodeDistribution returns confirmed WAL assignments for an SN.
 func (s *mixCoordImpl) GetStreamingNodeDistribution(w http.ResponseWriter, req *http.Request) {
 	nodeID, err := strconv.ParseInt(req.URL.Query().Get("node_id"), 10, 64)
 	if err != nil || nodeID <= 0 {
-		writeJSONError(w, "invalid node_id", http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "invalid node_id")
 		return
 	}
 	assignment, err := streaming.WAL().Balancer().GetWALDistribution(req.Context(), nodeID)
@@ -265,8 +256,7 @@ func (s *mixCoordImpl) GetStreamingNodeDistribution(w http.ResponseWriter, req *
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(struct {
+	response.JSON(w, http.StatusOK, struct {
 		ChannelNames     []string `json:"channel_names"`
 		SealedSegmentIDs []string `json:"sealed_segmentIDs"`
 	}{ChannelNames: names, SealedSegmentIDs: []string{}})
@@ -278,14 +268,14 @@ func (s *mixCoordImpl) GetBatchNodeDistribution(w http.ResponseWriter, req *http
 	logger := mlog.With(mlog.String("Scope", "Rolling"))
 	if err := req.ParseForm(); err != nil { //nolint:gosec // internal admin endpoint
 		logger.Info(req.Context(), "GetBatchNodeDistribution failed to parse form", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to parse form data, %s"}`, err.Error()), http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "failed to parse form data, "+err.Error())
 		return
 	}
 
 	nodeID, err := strconv.ParseInt(req.FormValue("node_id"), 10, 64) //nolint:gosec // internal admin endpoint
 	if err != nil {
 		logger.Info(req.Context(), "GetBatchNodeDistribution failed to parse form", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to get query node distribution, invalid node_id: %s"}`, err.Error()), http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "failed to get query node distribution, invalid node_id: "+err.Error())
 		return
 	}
 
@@ -297,7 +287,7 @@ func (s *mixCoordImpl) GetBatchNodeDistribution(w http.ResponseWriter, req *http
 	err = merr.CheckRPCCall(resp, err2)
 	if err != nil {
 		logger.Info(req.Context(), "GetBatchNodeDistribution GetQueryNodeDistribution failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to get query node distribution, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to get query node distribution, "+err.Error())
 		return
 	}
 
@@ -314,11 +304,8 @@ func (s *mixCoordImpl) GetBatchNodeDistribution(w http.ResponseWriter, req *http
 			return strconv.FormatInt(id, 10)
 		}),
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(dist); err != nil {
-		logger.Warn(req.Context(), "GetBatchNodeDistribution failed to encode response", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to encode response, %s"}`, err.Error()), http.StatusInternalServerError)
+	if err := response.JSON(w, http.StatusOK, dist); err != nil {
+		logger.Warn(req.Context(), "GetBatchNodeDistribution failed to write response", mlog.Err(err))
 		return
 	}
 	logger.Info(req.Context(), "GetBatchNodeDistribution success", mlog.Any("response", dist))
@@ -332,7 +319,7 @@ func (s *mixCoordImpl) HandleBatchBalanceStatus(w http.ResponseWriter, req *http
 	case http.MethodPut:
 		s.controlBatchBalanceStatus(w, req)
 	default:
-		http.Error(w, `{"msg": "Method not allowed"}`, http.StatusMethodNotAllowed)
+		response.Message(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
@@ -355,7 +342,7 @@ func (s *mixCoordImpl) getBatchBalanceStatus(w http.ResponseWriter, req *http.Re
 	isActive, err := s.getQueryCoordBalanceActive(req.Context())
 	if err != nil {
 		logger.Warn(req.Context(), "getBatchBalanceStatus getQueryCoordBalance failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to check balance status, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to check balance status, "+err.Error())
 		return
 	}
 
@@ -365,9 +352,7 @@ func (s *mixCoordImpl) getBatchBalanceStatus(w http.ResponseWriter, req *http.Re
 	}
 	logger.Info(req.Context(), "getBatchBalanceStatus success", mlog.Any("response", balanceStatus))
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, `{"msg": "OK", "status": "%v"}`, balanceStatus)
+	response.JSON(w, http.StatusOK, map[string]string{"msg": "OK", "status": balanceStatus})
 }
 
 func (s *mixCoordImpl) controlBatchBalanceStatus(w http.ResponseWriter, req *http.Request) {
@@ -380,7 +365,7 @@ func (s *mixCoordImpl) controlBatchBalanceStatus(w http.ResponseWriter, req *htt
 	// Decode the JSON from the request body.
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		logger.Warn(req.Context(), "ControlBatchBalanceStatus failed to decode request", mlog.Err(err))
-		http.Error(w, `{"msg": "Invalid request body"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
@@ -402,19 +387,17 @@ func (s *mixCoordImpl) controlBatchBalanceStatus(w http.ResponseWriter, req *htt
 		errMsg = "failed to resume balance"
 	default:
 		logger.Warn(req.Context(), "ControlBatchBalanceStatus invalid status", mlog.String("status", requestBody.Status))
-		http.Error(w, `{"msg": "Invalid status value. Use 'suspended', 'resumed' or 'active'."}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid status value. Use 'suspended', 'resumed' or 'active'.")
 		return
 	}
 	err = merr.CheckRPCCall(resp, err)
 	if err != nil {
 		logger.Warn(req.Context(), "ControlBatchBalanceStatus failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "%s, %s"}`, errMsg, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, errMsg+", "+err.Error())
 		return
 	}
 	logger.Info(req.Context(), "ControlBatchBalanceStatus success")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // HandleStreamingBalanceStatus is the main handler for the unified endpoint.
@@ -425,7 +408,7 @@ func (s *mixCoordImpl) HandleStreamingBalanceStatus(w http.ResponseWriter, req *
 	case http.MethodPut:
 		s.controlStreamingBalanceStatus(w, req)
 	default:
-		http.Error(w, `{"msg": "Method not allowed"}`, http.StatusMethodNotAllowed)
+		response.Message(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
@@ -435,8 +418,7 @@ func (s *mixCoordImpl) getStreamingBalanceStatus(w http.ResponseWriter, req *htt
 	if !paramtable.Get().StreamingCfg.WALBalancerPolicyAllowRebalance.GetAsBool() {
 		state = "suspended"
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"msg": "OK", "status": state})
+	response.JSON(w, http.StatusOK, map[string]string{"msg": "OK", "status": state})
 }
 
 func (s *mixCoordImpl) controlStreamingBalanceStatus(w http.ResponseWriter, req *http.Request) {
@@ -444,7 +426,7 @@ func (s *mixCoordImpl) controlStreamingBalanceStatus(w http.ResponseWriter, req 
 		Status string `json:"status"`
 	}
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 	var enabled bool
@@ -454,15 +436,14 @@ func (s *mixCoordImpl) controlStreamingBalanceStatus(w http.ResponseWriter, req 
 	case "resumed", "active":
 		enabled = true
 	default:
-		writeJSONError(w, "Invalid status value. Use 'suspended', 'resumed' or 'active'.", http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid status value. Use 'suspended', 'resumed' or 'active'.")
 		return
 	}
 	if err := walbalancer.SetRebalanceEnabled(enabled); err != nil {
 		writeStreamingManagementError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // HandleStreamingNodeStatus is the main handler that dispatches requests
@@ -474,7 +455,7 @@ func (s *mixCoordImpl) HandleStreamingNodeStatus(w http.ResponseWriter, req *htt
 	case http.MethodPut:
 		s.handlePutStreamingNodeStatus(w, req)
 	default:
-		http.Error(w, `{"msg": "Method not allowed"}`, http.StatusMethodNotAllowed)
+		response.Message(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
@@ -484,7 +465,7 @@ func (s *mixCoordImpl) handleGetStreamingNodeStatus(w http.ResponseWriter, req *
 	// Parse the request form to access URL query parameters.
 	if err := req.ParseForm(); err != nil { //nolint:gosec // internal admin endpoint
 		logger.Info(req.Context(), "handleGetStreamingNodeStatus parse form failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to parse form, %s"}`, err.Error()), http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "failed to parse form, "+err.Error())
 		return
 	}
 
@@ -492,14 +473,14 @@ func (s *mixCoordImpl) handleGetStreamingNodeStatus(w http.ResponseWriter, req *
 	nodeIDStr := req.Form.Get("node_id")
 	if nodeIDStr == "" {
 		logger.Info(req.Context(), "handleGetStreamingNodeStatus missing node_id")
-		http.Error(w, `{"msg": "node_id query parameter is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "node_id query parameter is required")
 		return
 	}
 
 	nodeID, err := strconv.ParseInt(nodeIDStr, 10, 64)
 	if err != nil || nodeID <= 0 {
 		logger.Info(req.Context(), "handleGetStreamingNodeStatus invalid node_id", mlog.Err(err))
-		http.Error(w, `{"msg": "Invalid node_id parameter"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid node_id parameter")
 		return
 	}
 
@@ -511,7 +492,7 @@ func (s *mixCoordImpl) handleGetStreamingNodeStatus(w http.ResponseWriter, req *
 	frozenNodeIDs, err := streaming.WAL().Balancer().GetFrozenNodeIDs(req.Context())
 	if err != nil {
 		logger.Info(req.Context(), "handleGetStreamingNodeStatus getFrozenNodeIDs failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to get frozen nodes, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to get frozen nodes, "+err.Error())
 		return
 	}
 	logger.Info(req.Context(), "handleGetStreamingNodeStatus getFrozenNodeIDs", mlog.Any("frozen nodes", frozenNodeIDs))
@@ -532,9 +513,7 @@ func (s *mixCoordImpl) handleGetStreamingNodeStatus(w http.ResponseWriter, req *
 		Status: status,
 	}
 	logger.Info(req.Context(), "handleGetStreamingNodeStatus success", mlog.Any("responseBody", responseBody))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(responseBody)
+	response.JSON(w, http.StatusOK, responseBody)
 }
 
 // handlePutNodeStatus handles PUT requests to update a node's status.
@@ -546,13 +525,13 @@ func (s *mixCoordImpl) handlePutStreamingNodeStatus(w http.ResponseWriter, req *
 	logger := mlog.With(mlog.String("Scope", "Rolling"))
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		logger.Info(req.Context(), "handlePutStreamingNodeStatus json decoder failed", mlog.Err(err))
-		http.Error(w, `{"msg": "Invalid request body"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	if requestBody.NodeID <= 0 {
 		logger.Info(req.Context(), "handlePutStreamingNodeStatus missing node_id")
-		http.Error(w, `{"msg": "node_id is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "node_id is required")
 		return
 	}
 
@@ -569,7 +548,7 @@ func (s *mixCoordImpl) handlePutStreamingNodeStatus(w http.ResponseWriter, req *
 		errMsg = "failed to activate streaming node"
 	default:
 		logger.Info(req.Context(), "handlePutStreamingNodeStatus invalid status value", mlog.Any("status", requestBody.Status))
-		http.Error(w, `{"msg": "Invalid status value. Use 'suspended' or 'active'."}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid status value. Use 'suspended' or 'active'.")
 		return
 	}
 
@@ -579,9 +558,7 @@ func (s *mixCoordImpl) handlePutStreamingNodeStatus(w http.ResponseWriter, req *
 		return
 	}
 	logger.Info(req.Context(), "handlePutStreamingNodeStatus success", mlog.Any("status", requestBody.Status))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // Scheduling status is meaningful only for a registered StreamingNode.
@@ -595,7 +572,7 @@ func (s *mixCoordImpl) HandleBatchNodeStatus(w http.ResponseWriter, req *http.Re
 	case http.MethodPut:
 		s.handlePutBatchNodeStatus(w, req)
 	default:
-		http.Error(w, `{"msg": "Method not allowed"}`, http.StatusMethodNotAllowed)
+		response.Message(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
 }
 
@@ -605,7 +582,7 @@ func (s *mixCoordImpl) handleGetBatchNodeStatus(w http.ResponseWriter, req *http
 	// Parse the request form to access URL query parameters.
 	if err := req.ParseForm(); err != nil { //nolint:gosec // internal admin endpoint
 		logger.Warn(req.Context(), "handleGetBatchNodeStatus", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to parse form, %s"}`, err.Error()), http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "failed to parse form, "+err.Error())
 		return
 	}
 
@@ -613,14 +590,14 @@ func (s *mixCoordImpl) handleGetBatchNodeStatus(w http.ResponseWriter, req *http
 	nodeIDStr := req.Form.Get("node_id")
 	if nodeIDStr == "" {
 		logger.Warn(req.Context(), "handleGetBatchNodeStatus missing node_id")
-		http.Error(w, `{"msg": "node_id query parameter is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "node_id query parameter is required")
 		return
 	}
 
 	nodeID, err := strconv.ParseInt(nodeIDStr, 10, 64)
 	if err != nil {
 		logger.Info(req.Context(), "handleGetBatchNodeStatus invalid node_id", mlog.Err(err))
-		http.Error(w, `{"msg": "Invalid node_id parameter"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid node_id parameter")
 		return
 	}
 
@@ -628,7 +605,7 @@ func (s *mixCoordImpl) handleGetBatchNodeStatus(w http.ResponseWriter, req *http
 	isSuspended, err := s.queryCoordServer.IsNodeSuspended(req.Context(), nodeID)
 	if err != nil {
 		logger.Info(req.Context(), "handleGetBatchNodeStatus queryCoord IsNodeSuspended", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to get node status, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to get node status, "+err.Error())
 		return
 	}
 
@@ -645,9 +622,7 @@ func (s *mixCoordImpl) handleGetBatchNodeStatus(w http.ResponseWriter, req *http
 		Status: status,
 	}
 	logger.Info(req.Context(), "handleGetBatchNodeStatus success", mlog.Any("responseBody", responseBody))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(responseBody)
+	response.JSON(w, http.StatusOK, responseBody)
 }
 
 func (s *mixCoordImpl) handleQueryNodeStatusUpdate(ctx context.Context, nodeID int64, status string) error {
@@ -689,13 +664,13 @@ func (s *mixCoordImpl) handlePutBatchNodeStatus(w http.ResponseWriter, req *http
 
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		logger.Info(req.Context(), "handlePutBatchNodeStatus json decoder failed", mlog.Err(err))
-		http.Error(w, `{"msg": "Invalid request body"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	if requestBody.NodeID == 0 {
 		logger.Info(req.Context(), "handlePutBatchNodeStatus missing node_id")
-		http.Error(w, `{"msg": "node_id is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "node_id is required")
 		return
 	}
 
@@ -705,18 +680,16 @@ func (s *mixCoordImpl) handlePutBatchNodeStatus(w http.ResponseWriter, req *http
 		// Handle errors returned by the helper function
 		if strings.Contains(err.Error(), "invalid status value") {
 			logger.Info(req.Context(), "handlePutBatchNodeStatus invalid status", mlog.Err(err))
-			http.Error(w, `{"msg": "Invalid status value. Use 'suspended', 'resumed' or 'active'."}`, http.StatusBadRequest)
+			response.Message(w, http.StatusBadRequest, "Invalid status value. Use 'suspended', 'resumed' or 'active'.")
 			return
 		}
 		logger.Info(req.Context(), "handlePutBatchNodeStatus queryCoord handleQueryNodeStatus", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "%s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	logger.Info(req.Context(), "handlePutBatchNodeStatus success", mlog.Any("status", requestBody.Status))
 	// Success response
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 func (s *mixCoordImpl) TransferBatchSegment(w http.ResponseWriter, req *http.Request) {
@@ -730,14 +703,14 @@ func (s *mixCoordImpl) TransferBatchSegment(w http.ResponseWriter, req *http.Req
 	// Decodes the JSON from the request body.
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		logger.Info(req.Context(), "TransferBatchSegment json decoder failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "Invalid request body, %s"}`, err.Error()), http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body, "+err.Error())
 		return
 	}
 
 	// Check if the mandatory field is provided.
 	if requestBody.SourceNodeID == 0 {
 		logger.Info(req.Context(), "TransferBatchSegment missing source_node_id")
-		http.Error(w, `{"msg": "source_node_id is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "source_node_id is required")
 		return
 	}
 
@@ -767,13 +740,11 @@ func (s *mixCoordImpl) TransferBatchSegment(w http.ResponseWriter, req *http.Req
 	err = merr.CheckRPCCall(resp, err)
 	if err != nil {
 		logger.Info(req.Context(), "TransferBatchSegment failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to transfer segment, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to transfer segment, "+err.Error())
 		return
 	}
 	logger.Info(req.Context(), "TransferBatchSegment success")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // TransferStreamingChannel transfers WAL ownership; node freeze state is managed separately.
@@ -781,7 +752,7 @@ func (s *mixCoordImpl) TransferStreamingChannel(w http.ResponseWriter, req *http
 	logger := mlog.With(mlog.String("Scope", "Rolling"))
 	if req.Method != http.MethodPost {
 		logger.Info(req.Context(), "TransferStreamingChannel invalid method")
-		http.Error(w, `{"msg": "Method not allowed"}`, http.StatusMethodNotAllowed)
+		response.Message(w, http.StatusMethodNotAllowed, "Method not allowed")
 		return
 	}
 
@@ -794,13 +765,13 @@ func (s *mixCoordImpl) TransferStreamingChannel(w http.ResponseWriter, req *http
 
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		logger.Info(req.Context(), "TransferStreamingChannel json decoder failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "Invalid request body, %s"}`, err.Error()), http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body, "+err.Error())
 		return
 	}
 
 	if requestBody.SourceNodeID == 0 {
 		logger.Info(req.Context(), "TransferStreamingChannel missing source_node_id")
-		http.Error(w, `{"msg": "source_node_id is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "source_node_id is required")
 		return
 	}
 
@@ -829,20 +800,18 @@ func (s *mixCoordImpl) TransferStreamingChannel(w http.ResponseWriter, req *http
 	err = merr.CheckRPCCall(resp, err)
 	if err != nil {
 		logger.Info(req.Context(), "TransferStreamingChannel failed", mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to transfer channel, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to transfer channel, "+err.Error())
 		return
 	}
 	logger.Info(req.Context(), "TransferStreamingChannel success")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // HandleAlterWAL handles POST requests to alter the Write-Ahead Log (WAL) implementation.
 // This endpoint broadcasts an AlterWALMessage to all active pChannels to switch WAL across the cluster.
 func (s *mixCoordImpl) HandleAlterWAL(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
-		http.Error(w, `{"msg": "Method not allowed, use POST"}`, http.StatusMethodNotAllowed)
+		response.Message(w, http.StatusMethodNotAllowed, "Method not allowed, use POST")
 		return
 	}
 
@@ -856,27 +825,27 @@ func (s *mixCoordImpl) HandleAlterWAL(w http.ResponseWriter, req *http.Request) 
 	if err := json.NewDecoder(req.Body).Decode(&requestBody); err != nil {
 		// Decoder errors may quote request keys and credential values.
 		logger.Info(req.Context(), "HandleAlterWAL failed to decode request body")
-		http.Error(w, `{"msg": "Invalid request body"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
 	if requestBody.TargetWALName == "" {
 		logger.Info(req.Context(), "HandleAlterWAL missing target_wal_name")
-		http.Error(w, `{"msg": "target_wal_name is required"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "target_wal_name is required")
 		return
 	}
 
 	targetWAL := message.NewWALName(strings.ToLower(requestBody.TargetWALName))
 	if targetWAL == message.WALNameUnknown {
 		logger.Info(req.Context(), "HandleAlterWAL unknown target_wal_name")
-		http.Error(w, `{"msg": "unknown target_wal_name"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "unknown target_wal_name")
 		return
 	}
 
 	if targetWAL == message.WALNameRocksmq && !paramtable.IsStandalone() {
 		logger.Info(req.Context(), "HandleAlterWAL rocksmq is only valid in standalone mode",
 			mlog.String("role", paramtable.GetRole()))
-		http.Error(w, `{"msg": "rocksmq WAL is only valid in standalone mode"}`, http.StatusBadRequest)
+		response.Message(w, http.StatusBadRequest, "rocksmq WAL is only valid in standalone mode")
 		return
 	}
 
@@ -890,9 +859,7 @@ func (s *mixCoordImpl) HandleAlterWAL(w http.ResponseWriter, req *http.Request) 
 			logger.Info(req.Context(), "HandleAlterWAL target WAL is same as current mq.type",
 				mlog.String("currentMQType", currentMQType),
 				mlog.String("targetWAL", requestBody.TargetWALName))
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			fmt.Fprintf(w, `{"msg": "target WAL type '%s' is already configured, no change needed"}`, currentMQType)
+			response.Message(w, http.StatusOK, fmt.Sprintf("target WAL type '%s' is already configured, no change needed", currentMQType))
 			return
 		}
 	}
@@ -907,14 +874,12 @@ func (s *mixCoordImpl) HandleAlterWAL(w http.ResponseWriter, req *http.Request) 
 		logger.Info(req.Context(), "HandleAlterWAL failed to broadcast AlterWALMessage",
 			mlog.String("targetWAL", requestBody.TargetWALName),
 			mlog.Err(err))
-		http.Error(w, fmt.Sprintf(`{"msg": "failed to broadcast AlterWALMessage, %s"}`, err.Error()), http.StatusInternalServerError)
+		response.Message(w, http.StatusInternalServerError, "failed to broadcast AlterWALMessage, "+err.Error())
 		return
 	}
 
 	logger.Info(req.Context(), "HandleAlterWAL success", mlog.String("targetWAL", requestBody.TargetWALName))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"msg": "OK"}`))
+	response.Message(w, http.StatusOK, "OK")
 }
 
 // broadcastAlterWALMessage broadcasts an AlterWALMessage to all active pChannels.
@@ -994,7 +959,7 @@ func newAlterWALBroadcastMessage(
 //	Legacy single format: {"key": "config.key", "value": "value"}
 func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
-		writeJSONError(writer, "Method not allowed, use POST", http.StatusMethodNotAllowed)
+		response.Message(writer, http.StatusMethodNotAllowed, "Method not allowed, use POST")
 		return
 	}
 
@@ -1017,7 +982,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 	if err := json.NewDecoder(request.Body).Decode(&requestBody); err != nil {
 		// Decoder errors may quote request keys and credential values.
 		logger.Info(request.Context(), "HandleAlterConfig failed to decode request body")
-		writeJSONError(writer, "Invalid request body", http.StatusBadRequest)
+		response.Message(writer, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
@@ -1028,7 +993,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 
 	if len(requestBody.Configs) == 0 {
 		logger.Info(request.Context(), "HandleAlterConfig no configs provided")
-		writeJSONError(writer, "configs array is required and cannot be empty", http.StatusBadRequest)
+		response.Message(writer, http.StatusBadRequest, "configs array is required and cannot be empty")
 		return
 	}
 
@@ -1042,7 +1007,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 	for _, config := range requestBody.Configs {
 		if config.Key == "" {
 			logger.Info(request.Context(), "HandleAlterConfig config missing key")
-			writeJSONError(writer, "all configs must have a non-empty key", http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, "all configs must have a non-empty key")
 			return
 		}
 
@@ -1052,7 +1017,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 		// and logging; it does not add a write restriction.
 		if _, exists := seen[config.Key]; exists {
 			logger.Info(request.Context(), "HandleAlterConfig duplicate key found")
-			writeJSONError(writer, fmt.Sprintf("duplicate key found: %s", config.Key), http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, fmt.Sprintf("duplicate key found: %s", config.Key))
 			return
 		}
 		seen[config.Key] = struct{}{}
@@ -1065,16 +1030,16 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 		normalizedKey := pkgconfig.FormatKey(config.Key)
 		if strings.Contains(normalizedKey, "mqtype") {
 			logger.Info(request.Context(), "HandleAlterConfig attempted to modify mqtype")
-			writeJSONError(writer, fmt.Sprintf("mqtype configuration cannot be modified through this endpoint. Please use the alterWAL endpoint instead. Invalid key: %s", config.Key), http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, fmt.Sprintf("mqtype configuration cannot be modified through this endpoint. Please use the alterWAL endpoint instead. Invalid key: %s", config.Key))
 			return
 		}
 
 		if normalizedKey == pkgconfig.FormatKey(paramtable.Get().CommonCfg.CredentialBrokerAllowedEndpoints.Key) {
-			writeJSONError(writer, "credentialBrokerAllowedEndpoints cannot be modified through this endpoint; set it in the configuration file and restart", http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, "credentialBrokerAllowedEndpoints cannot be modified through this endpoint; set it in the configuration file and restart")
 			return
 		}
 		if normalizedKey == pkgconfig.FormatKey(paramtable.Get().CommonCfg.AllowExternalTableServerIdentity.Key) {
-			writeJSONError(writer, "allowExternalTableServerIdentity cannot be modified through this endpoint; set it in the configuration file and restart", http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, "allowExternalTableServerIdentity cannot be modified through this endpoint; set it in the configuration file and restart")
 			return
 		}
 
@@ -1086,14 +1051,14 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 		// never takes effect and nothing says so.
 		if normalizedKey == pkgconfig.FormatKey(paramtable.Get().CommonCfg.AdminAuthEnabled.Key) {
 			logger.Info(request.Context(), "HandleAlterConfig attempted to modify the management auth gate")
-			writeJSONError(writer, fmt.Sprintf("%s cannot be modified through this endpoint; set it in the configuration file. Invalid key: %s", paramtable.Get().CommonCfg.AdminAuthEnabled.Key, config.Key), http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, fmt.Sprintf("%s cannot be modified through this endpoint; set it in the configuration file. Invalid key: %s", paramtable.Get().CommonCfg.AdminAuthEnabled.Key, config.Key))
 			return
 		}
 
 		// Check if the configuration is immutable - immutable keys cannot be modified
 		if paramMgr.IsImmutable(config.Key) {
 			logger.Info(request.Context(), "HandleAlterConfig attempted to modify immutable config")
-			writeJSONError(writer, fmt.Sprintf("immutable configuration cannot be modified through this endpoint. Invalid key: %s", config.Key), http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, fmt.Sprintf("immutable configuration cannot be modified through this endpoint. Invalid key: %s", config.Key))
 			return
 		}
 
@@ -1105,7 +1070,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 		if normalizedKey == normalizedPasswordHashAlgorithmKey && value != crypto.PasswordHashBcrypt && value != crypto.PasswordHashPBKDF2SHA512 {
 			err := merr.WrapErrParameterInvalidMsg("%s must be %q or %q", passwordHashAlgorithmKey,
 				crypto.PasswordHashBcrypt, crypto.PasswordHashPBKDF2SHA512)
-			writeJSONError(writer, err.Error(), http.StatusBadRequest)
+			response.Message(writer, http.StatusBadRequest, err.Error())
 			return
 		}
 		configsToUpdate[config.Key] = value
@@ -1115,7 +1080,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 	etcdSource, ok := paramMgr.GetEtcdSource()
 	if !ok {
 		logger.Info(request.Context(), "HandleAlterConfig failed, etcd source not enabled")
-		writeJSONError(writer, "etcd source is not enabled", http.StatusInternalServerError)
+		response.Message(writer, http.StatusInternalServerError, "etcd source is not enabled")
 		return
 	}
 
@@ -1127,7 +1092,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 			mlog.Int("updateCount", len(configsToUpdate)),
 			mlog.Int("deleteCount", len(keysToDelete)),
 			mlog.Err(err))
-		writeJSONError(writer, fmt.Sprintf("failed to atomically alter configurations in etcd: %s", err.Error()), http.StatusInternalServerError)
+		response.Message(writer, http.StatusInternalServerError, fmt.Sprintf("failed to atomically alter configurations in etcd: %s", err.Error()))
 		return
 	}
 
@@ -1135,7 +1100,7 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 		mlog.Int("updateCount", len(configsToUpdate)),
 		mlog.Int("deleteCount", len(keysToDelete)))
 
-	writeJSONResponse(writer, http.StatusOK, map[string]string{"msg": "OK"})
+	response.Message(writer, http.StatusOK, "OK")
 }
 
 // HandleGetConfig handles GET requests to retrieve paramtable configuration.
@@ -1148,13 +1113,13 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 //	{"configs": [{"key": "k1", "value": "v1", "source": "EtcdSource"}, {"key": "k2", "error": "key not found"}]}
 func (s *mixCoordImpl) HandleGetConfig(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet {
-		writeJSONError(writer, "Method not allowed, use GET", http.StatusMethodNotAllowed)
+		response.Message(writer, http.StatusMethodNotAllowed, "Method not allowed, use GET")
 		return
 	}
 
 	keysParam := request.URL.Query().Get("keys")
 	if keysParam == "" {
-		writeJSONError(writer, "query parameter 'keys' is required", http.StatusBadRequest)
+		response.Message(writer, http.StatusBadRequest, "query parameter 'keys' is required")
 		return
 	}
 
@@ -1188,27 +1153,13 @@ func (s *mixCoordImpl) HandleGetConfig(writer http.ResponseWriter, request *http
 	}
 
 	if len(results) == 0 {
-		writeJSONError(writer, "no valid keys provided", http.StatusBadRequest)
+		response.Message(writer, http.StatusBadRequest, "no valid keys provided")
 		return
 	}
 
-	writeJSONResponse(writer, http.StatusOK, map[string]interface{}{
+	response.JSON(writer, http.StatusOK, map[string]interface{}{
 		"configs": results,
 	})
-}
-
-// writeJSONError writes a JSON error response with proper escaping.
-func writeJSONError(w http.ResponseWriter, msg string, statusCode int) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(map[string]string{"msg": msg})
-}
-
-// writeJSONResponse writes a JSON response with proper escaping.
-func writeJSONResponse(w http.ResponseWriter, statusCode int, resp interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(resp)
 }
 
 func writeStreamingManagementError(w http.ResponseWriter, err error) {
@@ -1216,7 +1167,7 @@ func writeStreamingManagementError(w http.ResponseWriter, err error) {
 	if errors.Is(err, merr.ErrNodeNotFound) {
 		code = http.StatusNotFound
 	}
-	writeJSONError(w, err.Error(), code)
+	response.Message(w, code, err.Error())
 }
 
 func checkStreamingNode(ctx context.Context, nodeID int64) error {

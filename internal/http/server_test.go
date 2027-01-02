@@ -95,6 +95,49 @@ func TestManagementHTTPHandlerPreservesLegacyMuxOnlyWhileGateIsOff(t *testing.T)
 		"pprof-disabled mode historically used only the private mux")
 }
 
+func TestComponentManagementResponses(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.CommonCfg.AdminAuthEnabled.Key
+	require.NoError(t, params.Save(key, "false"))
+	t.Cleanup(func() { params.Reset(key) })
+
+	previous := metricsServer
+	metricsServer = http.NewServeMux()
+	t.Cleanup(func() { metricsServer = previous })
+
+	const reason = "component \"proxy\"\nnot ready"
+	check := func(role string) error {
+		if role == "proxy" {
+			return errors.New(reason)
+		}
+		return nil
+	}
+	RegisterStopComponent(check)
+	RegisterCheckComponentReady(check)
+
+	for _, tc := range []struct {
+		path   string
+		status int
+		msg    string
+	}{
+		{RouteTriggerStopPath, http.StatusOK, "OK"},
+		{RouteTriggerStopPath + "?role=proxy", http.StatusInternalServerError, "failed to trigger component stop, " + reason},
+		{RouteCheckComponentReady, http.StatusOK, "OK"},
+		{RouteCheckComponentReady + "?role=proxy", http.StatusInternalServerError, "failed to check component ready, " + reason},
+	} {
+		t.Run(strings.TrimPrefix(tc.path, "/management/"), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			metricsServer.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, "application/json", rec.Result().Header.Get("Content-Type"))
+			var body map[string]string
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			require.Equal(t, tc.msg, body["msg"])
+		})
+	}
+}
+
 func TestConfigureEventlogListenerModeFollowsFlag(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
@@ -183,6 +226,7 @@ func (suite *HTTPServerTestSuite) TestDefaultLogHandler() {
 
 	body, err := io.ReadAll(resp.Body)
 	suite.Require().NoError(err)
+	suite.Equal("application/json", resp.Header.Get("Content-Type"))
 	suite.Equal("{\"level\":\"error\"}\n", string(body))
 	suite.Equal(mlog.ErrorLevel, mlog.GetLevel())
 }
@@ -207,6 +251,7 @@ func (suite *HTTPServerTestSuite) TestHealthzHandler() {
 	suite.Nil(err)
 	defer resp.Body.Close()
 	body, _ = io.ReadAll(resp.Body)
+	suite.Equal("application/json", resp.Header.Get("Content-Type"))
 	suite.Equal("{\"state\":\"OK\",\"detail\":[{\"name\":\"m1\",\"code\":1}]}", string(body))
 
 	healthz.SetComponentNum(2)
