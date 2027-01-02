@@ -30,6 +30,10 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -2037,4 +2041,687 @@ func (s *statsTaskSuite) TestCoordinatorCompletionDeadlineReachesCatalog() {
 	s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 	s.Equal(version, st.GetVersion())
 	s.NotNil(stm.GetStatsTask(s.taskID))
+}
+
+func (s *statsTaskSuite) TestQueryTaskForPublication_DecouplesAndRetries() {
+	setInitialState := func(stm *StatsTaskMeta, state indexpb.JobState) *indexpb.StatsTask {
+		t := stm.GetStatsTask(s.taskID)
+		cloned := &indexpb.StatsTask{
+			CollectionID:  t.GetCollectionID(),
+			PartitionID:   t.GetPartitionID(),
+			SegmentID:     t.GetSegmentID(),
+			InsertChannel: t.GetInsertChannel(),
+			TaskID:        t.GetTaskID(),
+			SubJobType:    t.GetSubJobType(),
+			Version:       t.GetVersion(),
+			NodeID:        100,
+			State:         state,
+		}
+		stm.tasks.Insert(s.taskID, cloned)
+		return cloned
+	}
+
+	s.Run("finished result deferred to async callback and retries transient failure", func() {
+		mt, stm := s.newMeta()
+		taskProto := setInitialState(stm, indexpb.JobState_JobStateInProgress)
+
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+		mt.Catalog = catalog
+
+		st := newStatsTask(taskProto, 1, mt, stm, nil, nil, nil)
+		st.ctx = context.Background()
+
+		cluster := session.NewMockCluster(s.T())
+		res := &workerpb.StatsResults{
+			Results: []*workerpb.StatsResult{{
+				TaskID:       s.taskID,
+				State:        indexpb.JobState_JobStateFinished,
+				CollectionID: s.collID,
+				PartitionID:  s.partID,
+				SegmentID:    s.segID,
+				JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+					101: {FieldID: 101, BuildID: s.taskID, Version: 1, Files: []string{"file1"}},
+				},
+			}},
+		}
+		cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(res, nil).Twice()
+
+		// Synchronous poll returns a callback without mutating meta yet.
+		publish := st.QueryTaskForPublication(cluster)
+		s.NotNil(publish)
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+
+		// First publication fails transiently; state remains InProgress and worker is not dropped.
+		catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(merr.ErrServiceUnavailable).Once()
+		publish()
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		cluster.AssertNotCalled(s.T(), "DropStats", mock.Anything, mock.Anything)
+
+		// Second poll & publication succeeds (1 segment update + 1 stats task state update).
+		publish2 := st.QueryTaskForPublication(cluster)
+		s.NotNil(publish2)
+		catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Twice()
+		publish2()
+		s.Equal(indexpb.JobState_JobStateFinished, st.GetState())
+	})
+
+	s.Run("recovered Retry flips to InProgress only on transient error and respects ManifestCommitOutcome", func() {
+		for _, tc := range []struct {
+			name         string
+			err          error
+			wantState    indexpb.JobState
+			expectFailed bool
+		}{
+			{name: "transient service unavailable preserves worker result", err: merr.ErrServiceUnavailable, wantState: indexpb.JobState_JobStateInProgress},
+			{name: "transient loon error preserves worker result", err: merr.Wrap(objectstorage.ErrLoonTransient, "throttled"), wantState: indexpb.JobState_JobStateInProgress},
+			{name: "NOT_COMMITTED with ErrLoonTransient preserves worker result", err: &packed.ManifestCommitError{Outcome: packed.ManifestNotCommitted, Err: objectstorage.ErrLoonTransient}, wantState: indexpb.JobState_JobStateInProgress},
+			{name: "UNKNOWN with ErrLoonPermanent must not mark Failed", err: &packed.ManifestCommitError{Outcome: packed.ManifestCommitUnknown, Err: objectstorage.ErrLoonPermanent}, wantState: indexpb.JobState_JobStateRetry},
+			{name: "bare ErrLoonPermanent without NOT_COMMITTED proof must not mark Failed", err: objectstorage.ErrLoonPermanent, wantState: indexpb.JobState_JobStateRetry},
+			{name: "deadline exceeded preserves worker result", err: context.DeadlineExceeded, wantState: indexpb.JobState_JobStateInProgress},
+			{name: "context canceled does not mark Failed", err: context.Canceled, wantState: indexpb.JobState_JobStateRetry},
+			{name: "generic ResourceExhausted quota is not permanent request-too-large", err: status.Error(codes.ResourceExhausted, "etcdserver: mvcc: database space exceeded"), wantState: indexpb.JobState_JobStateRetry},
+			{name: "ambiguous error keeps Retry without failing", err: errors.New("ambiguous transport error"), wantState: indexpb.JobState_JobStateRetry},
+			{name: "NOT_COMMITTED with ErrLoonPermanent marks Failed", err: &packed.ManifestCommitError{Outcome: packed.ManifestNotCommitted, Err: objectstorage.ErrLoonPermanent}, wantState: indexpb.JobState_JobStateFailed, expectFailed: true},
+			{name: "permanent etcd request too large marks Failed", err: rpctypes.ErrRequestTooLarge, wantState: indexpb.JobState_JobStateFailed, expectFailed: true},
+			{name: "stringified etcd request too large marks Failed", err: merr.WrapErrIoFailedReason(rpctypes.ErrRequestTooLarge.Error()), wantState: indexpb.JobState_JobStateFailed, expectFailed: true},
+			{name: "permanent input error marks Failed", err: merr.ErrParameterInvalid, wantState: indexpb.JobState_JobStateFailed, expectFailed: true},
+		} {
+			s.Run(tc.name, func() {
+				mt, stm := s.newMeta()
+				taskProto := setInitialState(stm, indexpb.JobState_JobStateRetry)
+				catalog := catalogmocks.NewGenericCatalog(s.T())
+				stm.catalog = catalog
+				mt.Catalog = catalog
+
+				st := newStatsTask(taskProto, 1, mt, stm, nil, nil, nil)
+				st.ctx = context.Background()
+
+				cluster := session.NewMockCluster(s.T())
+				cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(&workerpb.StatsResults{
+					Results: []*workerpb.StatsResult{{
+						TaskID:       s.taskID,
+						State:        indexpb.JobState_JobStateFinished,
+						CollectionID: s.collID,
+						PartitionID:  s.partID,
+						SegmentID:    s.segID,
+						JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+							101: {FieldID: 101, BuildID: s.taskID, Version: 1, Files: []string{"file1"}},
+						},
+					}},
+				}, nil).Once()
+
+				publish := st.QueryTaskForPublication(cluster)
+				s.NotNil(publish)
+				catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(tc.err).Once()
+				if tc.expectFailed {
+					catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
+				}
+				publish()
+				s.Equal(tc.wantState, st.GetState())
+			})
+		}
+	})
+
+	s.Run("inProgress permanent uncommitted error marks Failed and frees slot while transient uncommitted retries", func() {
+		mt, stm := s.newMeta()
+		taskProto := setInitialState(stm, indexpb.JobState_JobStateInProgress)
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+		mt.Catalog = catalog
+
+		st := newStatsTask(taskProto, 1, mt, stm, nil, nil, nil)
+		st.ctx = context.Background()
+
+		cluster := session.NewMockCluster(s.T())
+		res := &workerpb.StatsResults{
+			Results: []*workerpb.StatsResult{{
+				TaskID:       s.taskID,
+				State:        indexpb.JobState_JobStateFinished,
+				CollectionID: s.collID,
+				PartitionID:  s.partID,
+				SegmentID:    s.segID,
+				JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+					101: {FieldID: 101, BuildID: s.taskID, Version: 1, Files: []string{"file1"}},
+				},
+			}},
+		}
+		cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(res, nil).Twice()
+
+		// First attempt hits definitively uncommitted transient ErrLoonTransient:
+		// stays InProgress without setting hadAmbiguousPublish or dropping worker job.
+		pub1 := st.QueryTaskForPublication(cluster)
+		s.NotNil(pub1)
+		catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(
+			&packed.ManifestCommitError{Outcome: packed.ManifestNotCommitted, Err: objectstorage.ErrLoonTransient},
+		).Once()
+		pub1()
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		s.False(st.hadAmbiguousPublish.Load())
+
+		// Second attempt hits ErrRequestTooLarge: persists Failed so finishCheck drops worker task and frees slot.
+		pub2 := st.QueryTaskForPublication(cluster)
+		s.NotNil(pub2)
+		catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(rpctypes.ErrRequestTooLarge).Once()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
+		pub2()
+		s.Equal(indexpb.JobState_JobStateFailed, st.GetState())
+	})
+
+	s.Run("failed state published asynchronously with cancelable ctx", func() {
+		mt, stm := s.newMeta()
+		taskProto := setInitialState(stm, indexpb.JobState_JobStateInProgress)
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+
+		ctx, cancel := context.WithCancel(context.Background())
+		st := newStatsTask(taskProto, 1, mt, stm, nil, nil, nil)
+		st.ctx = ctx
+
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(&workerpb.StatsResults{
+			Results: []*workerpb.StatsResult{{
+				TaskID:     s.taskID,
+				State:      indexpb.JobState_JobStateFailed,
+				FailReason: "boom",
+			}},
+		}, nil).Once()
+
+		publish := st.QueryTaskForPublication(cluster)
+		s.NotNil(publish)
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+
+		// Cancel context before publication runs; skips starting terminal Failed KV write.
+		cancel()
+		publish()
+		catalog.AssertNotCalled(s.T(), "Update", mock.Anything, mock.Anything)
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+	})
+
+	s.Run("stale result discarded inside async callback", func() {
+		mt, stm := s.newMeta()
+		taskProto := setInitialState(stm, indexpb.JobState_JobStateInProgress)
+		seg := mt.Segments.GetSegment(s.segID).Clone()
+		seg.ManifestPath = `{"base_path":"root/1/2/3","ver":2}`
+		mt.Segments.SetSegment(s.segID, seg)
+
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+		mt.Catalog = catalog
+
+		st := newStatsTask(taskProto, 1, mt, stm, nil, nil, nil)
+		st.ctx = context.Background()
+
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(&workerpb.StatsResults{
+			Results: []*workerpb.StatsResult{{
+				TaskID:       s.taskID,
+				State:        indexpb.JobState_JobStateFinished,
+				CollectionID: s.collID,
+				PartitionID:  s.partID,
+				SegmentID:    s.segID,
+				BaseManifest: `{"base_path":"root/1/2/3","ver":1}`,
+				JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+					101: {FieldID: 101, BuildID: s.taskID, Version: 1, Files: []string{"file1"}},
+				},
+			}},
+		}, nil).Once()
+
+		publish := st.QueryTaskForPublication(cluster)
+		s.NotNil(publish)
+		// Neither DropStats nor DropStatsTask runs during synchronous poll.
+		cluster.AssertNotCalled(s.T(), "DropStats", mock.Anything, mock.Anything)
+		s.NotNil(stm.GetStatsTask(s.taskID))
+
+		cluster.EXPECT().DropStats(int64(100), s.taskID).Return(nil).Once()
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.DropOf(metastore.StatsTaskType)).Return(nil).Once()
+		publish()
+		s.Equal(indexpb.JobState_JobStateNone, st.GetState())
+		s.Nil(stm.GetStatsTask(s.taskID))
+	})
+}
+
+func (s *statsTaskSuite) TestCreateTaskOnWorker_FreshOpContextAndCompensation() {
+	s.Run("InProgress write uses lifecycle ctx without short RequestTimeoutSeconds truncation", func() {
+		origTimeout := Params.DataCoordCfg.RequestTimeoutSeconds.SwapTempValue("1")
+		defer Params.DataCoordCfg.RequestTimeoutSeconds.SwapTempValue(origTimeout)
+
+		mt, stm := s.newMeta()
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+		mt.Catalog = catalog
+
+		handler := meta.NewNMockHandler(s.T())
+		handler.EXPECT().GetCollection(mock.Anything, s.collID).RunAndReturn(func(ctx context.Context, _ int64) (*meta.CollectionInfo, error) {
+			// Exhaust the preparation timeout budget before CreateStats runs.
+			<-ctx.Done()
+			return &meta.CollectionInfo{
+				ID: s.collID,
+				Schema: &schemapb.CollectionSchema{
+					Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}},
+				},
+			}, nil
+		}).Once()
+		alloc := allocator.NewMockAllocator(s.T())
+		alloc.EXPECT().AllocN(mock.Anything).Return(int64(1), int64(100), nil).Once()
+
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().CreateStats(int64(10), mock.Anything, mock.Anything).Return(nil).Once()
+
+		// UpdateVersion (1st Save) + UpdateTaskStateWithContext(InProgress) (2nd Save):
+		// KV write must NOT carry the short 1s RequestTimeoutSeconds deadline.
+		catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).RunAndReturn(func(gotCtx context.Context, _ ...metastore.UpdateAction) error {
+			s.NoError(gotCtx.Err())
+			_, hasDeadline := gotCtx.Deadline()
+			s.False(hasDeadline, "post-CreateStats KV write must use lifecycle ctx so etcd's own requestTimeout applies")
+			return nil
+		}).Twice()
+
+		st := newStatsTask(stm.GetStatsTask(s.taskID), 1, mt, stm, handler, alloc, index.NewIndexEngineVersionManager())
+		st.ctx = context.Background()
+		st.CreateTaskOnWorker(10, cluster, st.GetTaskResource())
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+	})
+
+	s.Run("InProgress write failure resets to Init clearing NodeID only when DropStats succeeds", func() {
+		for _, dropErr := range []error{nil, errors.New("worker unreachable")} {
+			name := "drop_succeeds_resets_init"
+			if dropErr != nil {
+				name = "drop_fails_keeps_in_progress"
+			}
+			s.Run(name, func() {
+				mt, stm := s.newMeta()
+				catalog := catalogmocks.NewGenericCatalog(s.T())
+				stm.catalog = catalog
+				mt.Catalog = catalog
+
+				handler := meta.NewNMockHandler(s.T())
+				handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+					ID: s.collID,
+					Schema: &schemapb.CollectionSchema{
+						Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}},
+					},
+				}, nil).Once()
+				alloc := allocator.NewMockAllocator(s.T())
+				alloc.EXPECT().AllocN(mock.Anything).Return(int64(1), int64(100), nil).Once()
+
+				cluster := session.NewMockCluster(s.T())
+				cluster.EXPECT().CreateStats(int64(10), mock.Anything, mock.Anything).Return(nil).Once()
+				cluster.EXPECT().DropStats(int64(10), s.taskID).Return(dropErr).Once()
+
+				// 1st Save: UpdateVersion succeeds (persists NodeID=10)
+				catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
+				// 2nd Save: UpdateTaskStateWithContext(InProgress) fails
+				catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(merr.ErrServiceUnavailable).Once()
+				if dropErr == nil {
+					// 3rd Save: resetTask writes Init with NodeID=0 using lifecycle ctx
+					catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).RunAndReturn(func(gotCtx context.Context, _ ...metastore.UpdateAction) error {
+						s.NoError(gotCtx.Err())
+						return nil
+					}).Once()
+				}
+
+				st := newStatsTask(stm.GetStatsTask(s.taskID), 1, mt, stm, handler, alloc, index.NewIndexEngineVersionManager())
+				st.ctx = context.Background()
+				st.CreateTaskOnWorker(10, cluster, st.GetTaskResource())
+				if dropErr == nil {
+					s.Equal(indexpb.JobState_JobStateInit, st.GetState())
+					s.Zero(st.GetNodeID())
+					s.Zero(stm.GetStatsTask(s.taskID).GetNodeID())
+				} else {
+					s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+					s.Equal(int64(10), st.GetNodeID())
+					s.Equal(int64(10), stm.GetStatsTask(s.taskID).GetNodeID())
+				}
+			})
+		}
+	})
+}
+
+func (s *statsTaskSuite) TestPublishFinishedResult_AmbiguousPublishStaysInProgressConservatively() {
+	setup := func() (*StatsTask, *meta.Meta, *StatsTaskMeta, *catalogmocks.GenericCatalog, *workerpb.StatsResult, string, string) {
+		root := s.T().TempDir()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		basePath := filepath.Join(root, fmt.Sprintf("insert_log/%d/%d/%d", s.collID, s.partID, s.segID))
+		v1Manifest := packed.MarshalManifestPath(basePath, 1)
+		statsDir := filepath.Join(basePath, "_stats/json_stats.500/shared_key_index")
+		s.Require().NoError(os.MkdirAll(statsDir, 0o755))
+
+		committedFile := filepath.Join(statsDir, "late_committed_uuid.parquet")
+		s.Require().NoError(os.WriteFile(committedFile, []byte("live-v2"), 0o600))
+
+		mt, stm := s.newMeta()
+		mt.ChunkManager = cm
+		collSchema := &schemapb.CollectionSchema{
+			ExternalSource: "s3://external",
+			ExternalSpec:   `{"format":"parquet"}`,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 500, Name: "json", DataType: schemapb.DataType_JSON, ExternalField: "col_json"},
+			},
+		}
+		s.Require().True(typeutil.IsExternalCollection(collSchema))
+		mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: collSchema})
+
+		cachedSeg := mt.Segments.GetSegment(s.segID).Clone()
+		cachedSeg.State = commonpb.SegmentState_Flushed
+		cachedSeg.StorageVersion = storage.StorageV3
+		cachedSeg.ManifestPath = v1Manifest
+		cachedSeg.JsonKeyStats = nil
+		mt.Segments.SetSegment(s.segID, cachedSeg)
+
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+		mt.Catalog = catalog
+		taskProto := &indexpb.StatsTask{
+			CollectionID: s.collID,
+			PartitionID:  s.partID,
+			SegmentID:    s.segID,
+			TaskID:       s.taskID,
+			Version:      1,
+			SubJobType:   indexpb.StatsSubJob_JsonKeyIndexJob,
+			NodeID:       100,
+			State:        indexpb.JobState_JobStateInProgress,
+			CanRecycle:   true,
+		}
+		stm.tasks.Insert(s.taskID, proto.Clone(taskProto).(*indexpb.StatsTask))
+		st := newStatsTask(proto.Clone(taskProto).(*indexpb.StatsTask), 1, mt, stm, nil, nil, nil)
+		st.ctx = context.Background()
+		s.Require().True(st.shouldCleanupRejectedStatsResultFiles())
+
+		result := &workerpb.StatsResult{
+			TaskID:       s.taskID,
+			State:        indexpb.JobState_JobStateFinished,
+			CollectionID: s.collID,
+			PartitionID:  s.partID,
+			SegmentID:    s.segID,
+			BaseManifest: v1Manifest,
+			JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
+				500: {
+					FieldID:                500,
+					BuildID:                s.taskID,
+					Version:                1,
+					JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion,
+					Files:                  []string{"shared_key_index/late_committed_uuid.parquet"},
+				},
+			},
+		}
+		return st, mt, stm, catalog, result, v1Manifest, committedFile
+	}
+
+	s.Run("round 1 timeout followed by round 2 NotCommitted permanent stays InProgress with zero deletions and zero cache mutation", func() {
+		st, mt, _, _, result, v1Manifest, committedFile := setup()
+
+		var removeCalls, notifyCalls int
+		mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(
+			func(_ *storage.LocalChunkManager, _ context.Context, _ string) error {
+				removeCalls++
+				return nil
+			},
+		).Build()
+		defer mockRemove.UnPatch()
+
+		mockNotify := mockey.Mock((*meta.Meta).NotifyQueryViewSegmentUpdates).To(
+			func(_ *meta.Meta, _ context.Context, _ []*meta.SegmentInfo) {
+				notifyCalls++
+			},
+		).Build()
+		defer mockNotify.UnPatch()
+
+		// Round 1: ambiguous deadline exceeded -> marks hadAmbiguousPublish = true.
+		mockCommitTimeout := mockey.Mock((*meta.Meta).CommitSegmentManifest).Return(context.DeadlineExceeded).Build()
+		st.publishFinishedResult(context.Background(), session.NewMockCluster(s.T()), result)
+		mockCommitTimeout.UnPatch()
+		s.True(st.hadAmbiguousPublish.Load())
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+
+		// Round 2: NotCommitted + ErrLoonPermanent after prior ambiguous publish
+		// MUST stay InProgress, perform zero deletions, and NEVER mutate the
+		// in-memory segment cache.
+		mockCommitPerm := mockey.Mock((*meta.Meta).CommitSegmentManifest).Return(
+			&packed.ManifestCommitError{Outcome: packed.ManifestNotCommitted, Err: objectstorage.ErrLoonPermanent},
+		).Build()
+		defer mockCommitPerm.UnPatch()
+
+		st.publishFinishedResult(context.Background(), session.NewMockCluster(s.T()), result)
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		s.Equal(0, removeCalls, "hadAmbiguousPublish must delete zero files")
+		s.Equal(0, notifyCalls, "hadAmbiguousPublish must never mutate or notify segment cache")
+		s.Equal(v1Manifest, mt.Segments.GetSegment(s.segID).GetManifestPath(), "in-memory segment cache must remain untouched")
+		s.Nil(mt.Segments.GetSegment(s.segID).GetJsonKeyStats())
+		_, err := os.Stat(committedFile)
+		s.NoError(err)
+	})
+
+	s.Run("recovered task with hadAmbiguousPublish hitting NotCommitted permanent stays InProgress with zero deletions and zero cache mutation", func() {
+		st, mt, _, _, result, v1Manifest, committedFile := setup()
+		st.hadAmbiguousPublish.Store(true)
+
+		var removeCalls, notifyCalls int
+		mockCommitPerm := mockey.Mock((*meta.Meta).CommitSegmentManifest).Return(
+			&packed.ManifestCommitError{Outcome: packed.ManifestNotCommitted, Err: objectstorage.ErrLoonPermanent},
+		).Build()
+		defer mockCommitPerm.UnPatch()
+		mockRemove := mockey.Mock((*storage.LocalChunkManager).Remove).To(
+			func(_ *storage.LocalChunkManager, _ context.Context, _ string) error {
+				removeCalls++
+				return nil
+			},
+		).Build()
+		defer mockRemove.UnPatch()
+		mockNotify := mockey.Mock((*meta.Meta).NotifyQueryViewSegmentUpdates).To(
+			func(_ *meta.Meta, _ context.Context, _ []*meta.SegmentInfo) {
+				notifyCalls++
+			},
+		).Build()
+		defer mockNotify.UnPatch()
+
+		st.publishFinishedResult(context.Background(), session.NewMockCluster(s.T()), result)
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		s.Equal(0, removeCalls)
+		s.Equal(0, notifyCalls)
+		s.Equal(v1Manifest, mt.Segments.GetSegment(s.segID).GetManifestPath())
+		_, err := os.Stat(committedFile)
+		s.NoError(err)
+	})
+}
+
+func (s *statsTaskSuite) TestReconcileAmbiguousStateWrite_BeforeWorkerQueryAndReset() {
+	setup := func() (*StatsTask, *StatsTaskMeta, *catalogmocks.GenericCatalog) {
+		mt, stm := s.newMeta()
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		stm.catalog = catalog
+		mt.Catalog = catalog
+
+		taskProto := &indexpb.StatsTask{
+			CollectionID: s.collID,
+			PartitionID:  s.partID,
+			SegmentID:    s.segID,
+			TaskID:       s.taskID,
+			Version:      2,
+			SubJobType:   indexpb.StatsSubJob_JsonKeyIndexJob,
+			NodeID:       100,
+			State:        indexpb.JobState_JobStateInProgress,
+			CanRecycle:   true,
+		}
+		stm.tasks.Insert(s.taskID, proto.Clone(taskProto).(*indexpb.StatsTask))
+
+		st := newStatsTask(proto.Clone(taskProto).(*indexpb.StatsTask), 1, mt, stm, nil, nil, nil)
+		st.ctx = context.Background()
+		st.hadAmbiguousStateWrite.Store(true)
+		return st, stm, catalog
+	}
+
+	durableFailed := func() *indexpb.StatsTask {
+		return &indexpb.StatsTask{
+			CollectionID: s.collID,
+			PartitionID:  s.partID,
+			SegmentID:    s.segID,
+			TaskID:       s.taskID,
+			Version:      2,
+			SubJobType:   indexpb.StatsSubJob_JsonKeyIndexJob,
+			NodeID:       100,
+			State:        indexpb.JobState_JobStateFailed,
+			FailReason:   "permanent uncommitted error",
+			CanRecycle:   true,
+		}
+	}
+
+	// Verify all three worker-error/reset paths (DN down ErrNodeNotFound, Retry, None)
+	// are intercepted at QueryTaskForPublication entry before QueryStats or resetTask.
+	for _, scenario := range []string{"dn_down_ErrNodeNotFound", "worker_Retry", "worker_None"} {
+		s.Run(scenario, func() {
+			st, stm, catalog := setup()
+			cluster := session.NewMockCluster(s.T())
+			catalog.EXPECT().Get(mock.Anything, metastore.StatsTaskType, []string{fmt.Sprintf("%d", s.taskID)}).Return(
+				durableFailed(), metastore.Revision(5), nil,
+			).Once()
+
+			pub := st.QueryTaskForPublication(cluster)
+			s.Nil(pub)
+			s.Equal(indexpb.JobState_JobStateFailed, st.GetState())
+			s.Equal(indexpb.JobState_JobStateFailed, stm.GetStatsTask(s.taskID).GetState())
+			s.False(st.hadAmbiguousStateWrite.Load())
+			cluster.AssertNotCalled(s.T(), "QueryStats", mock.Anything, mock.Anything)
+			cluster.AssertNotCalled(s.T(), "DropStats", mock.Anything, mock.Anything)
+		})
+	}
+
+	s.Run("durable read failure keeps InProgress and blocks resetTask without writing Init", func() {
+		st, stm, catalog := setup()
+		cluster := session.NewMockCluster(s.T())
+		catalog.EXPECT().Get(mock.Anything, metastore.StatsTaskType, []string{fmt.Sprintf("%d", s.taskID)}).Return(
+			nil, metastore.Revision(0), merr.ErrServiceUnavailable,
+		).Twice()
+
+		pub := st.QueryTaskForPublication(cluster)
+		s.Nil(pub)
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		s.True(st.hadAmbiguousStateWrite.Load())
+		cluster.AssertNotCalled(s.T(), "QueryStats", mock.Anything, mock.Anything)
+
+		// Direct resetTask also reconciles and refuses to overwrite etcd on read failure.
+		st.resetTask(context.Background(), "worker gone")
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		s.Equal(indexpb.JobState_JobStateInProgress, stm.GetStatsTask(s.taskID).GetState())
+	})
+
+	s.Run("direct resetTask reconciles durable Failed without overwriting back to Init", func() {
+		st, stm, catalog := setup()
+		catalog.EXPECT().Get(mock.Anything, metastore.StatsTaskType, []string{fmt.Sprintf("%d", s.taskID)}).Return(
+			durableFailed(), metastore.Revision(6), nil,
+		).Once()
+
+		st.resetTask(context.Background(), "worker returned Retry/None")
+		s.Equal(indexpb.JobState_JobStateFailed, st.GetState())
+		s.Equal(indexpb.JobState_JobStateFailed, stm.GetStatsTask(s.taskID).GetState())
+		s.False(st.hadAmbiguousStateWrite.Load())
+	})
+
+	s.Run("when durable state is still InProgress, clears flag and proceeds to worker query", func() {
+		st, stm, catalog := setup()
+		durableInProgress := proto.Clone(stm.GetStatsTask(s.taskID)).(*indexpb.StatsTask)
+		catalog.EXPECT().Get(mock.Anything, metastore.StatsTaskType, []string{fmt.Sprintf("%d", s.taskID)}).Return(
+			durableInProgress, metastore.Revision(6), nil,
+		).Once()
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(&workerpb.StatsResults{
+			Results: []*workerpb.StatsResult{{TaskID: s.taskID, State: indexpb.JobState_JobStateInProgress}},
+		}, nil).Once()
+
+		s.Nil(st.QueryTaskForPublication(cluster))
+		s.False(st.hadAmbiguousStateWrite.Load())
+		s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+	})
+}
+
+func (s *statsTaskSuite) TestQueryTaskForPublication_SetJobInfoUsesLifecycleContextWithoutShortTimeout() {
+	origTimeout := Params.DataCoordCfg.RequestTimeoutSeconds.SwapTempValue("1")
+	defer Params.DataCoordCfg.RequestTimeoutSeconds.SwapTempValue(origTimeout)
+
+	for _, isV3 := range []bool{false, true} {
+		name := "v2_UpdateSegmentsInfo"
+		if isV3 {
+			name = "v3_CommitSegmentManifest"
+		}
+		s.Run(name, func() {
+			mt, stm := s.newMeta()
+			seg := mt.Segments.GetSegment(s.segID).Clone()
+			if isV3 {
+				seg.StorageVersion = storage.StorageV3
+				seg.ManifestPath = packed.MarshalManifestPath("/tmp/base", 1)
+			} else {
+				seg.StorageVersion = storage.StorageV2
+				seg.ManifestPath = ""
+			}
+			mt.Segments.SetSegment(s.segID, seg)
+
+			catalog := catalogmocks.NewGenericCatalog(s.T())
+			stm.catalog = catalog
+			mt.Catalog = catalog
+			taskProto := &indexpb.StatsTask{
+				CollectionID: s.collID,
+				PartitionID:  s.partID,
+				SegmentID:    s.segID,
+				TaskID:       s.taskID,
+				SubJobType:   indexpb.StatsSubJob_TextIndexJob,
+				NodeID:       100,
+				State:        indexpb.JobState_JobStateInProgress,
+			}
+			stm.tasks.Insert(s.taskID, taskProto)
+			lifeCtx, lifeCancel := context.WithCancel(context.Background())
+			defer lifeCancel()
+			st := newStatsTask(taskProto, 1, mt, stm, nil, nil, nil)
+			st.ctx = lifeCtx
+
+			cluster := session.NewMockCluster(s.T())
+			cluster.EXPECT().QueryStats(int64(100), mock.Anything).Return(&workerpb.StatsResults{
+				Results: []*workerpb.StatsResult{{
+					TaskID:       s.taskID,
+					State:        indexpb.JobState_JobStateFinished,
+					CollectionID: s.collID,
+					PartitionID:  s.partID,
+					SegmentID:    s.segID,
+					TextStatsLogs: map[int64]*datapb.TextIndexStats{
+						101: {FieldID: 101, BuildID: s.taskID, Version: 1, Files: []string{"file1"}},
+					},
+				}},
+			}, nil).Twice()
+
+			var observedCtx context.Context
+			if isV3 {
+				m := mockey.Mock((*meta.Meta).CommitSegmentManifest).To(func(_ *meta.Meta, ctx context.Context, _ meta.SegmentManifestCommit) error {
+					observedCtx = ctx
+					return ctx.Err()
+				}).Build()
+				defer m.UnPatch()
+			} else {
+				m := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).To(func(_ *meta.Meta, ctx context.Context, _ ...meta.UpdateOperator) error {
+					observedCtx = ctx
+					return ctx.Err()
+				}).Build()
+				defer m.UnPatch()
+			}
+			catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.StatsTaskType)).Return(nil).Once()
+
+			// 1. Live lifecycle ctx -> both V2 UpdateSegmentsInfo and V3 CommitSegmentManifest
+			// receive the task lifecycle ctx without a short 1s RequestTimeoutSeconds deadline.
+			pub := st.QueryTaskForPublication(cluster)
+			s.Require().NotNil(pub)
+			pub()
+			s.Require().NotNil(observedCtx)
+			_, hasDeadline := observedCtx.Deadline()
+			s.False(hasDeadline, "SetJobInfo must use lifecycle ctx without short 1s RequestTimeoutSeconds truncation")
+			s.Equal(indexpb.JobState_JobStateFinished, st.GetState())
+
+			// 2. Canceled lifecycle ctx before publish -> aborts before invoking SetJobInfo and does not mark Failed.
+			st.SetState(indexpb.JobState_JobStateInProgress, "")
+			observedCtx = nil
+			pub2 := st.QueryTaskForPublication(cluster)
+			s.Require().NotNil(pub2)
+			lifeCancel()
+			pub2()
+			s.Nil(observedCtx, "canceled lifecycle ctx must abort before invoking SetJobInfo")
+			s.Equal(indexpb.JobState_JobStateInProgress, st.GetState())
+		})
+	}
 }

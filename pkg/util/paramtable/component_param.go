@@ -7173,6 +7173,7 @@ type dataCoordConfig struct {
 	IndexNodeID                 ParamItem `refreshable:"false"`
 	TaskScheduleInterval        ParamItem `refreshable:"false"`
 	MaxInProgressIndexTasks     ParamItem `refreshable:"true"`
+	MaxInProgressStatsTasks     ParamItem `refreshable:"true"`
 	TaskRetryBackoffInterval    ParamItem `refreshable:"true"`
 	TaskRetryBackoffMaxInterval ParamItem `refreshable:"true"`
 	TaskSlowThreshold           ParamItem `refreshable:"true"`
@@ -8756,6 +8757,15 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.MaxInProgressIndexTasks.Init(base.mgr)
+
+	p.MaxInProgressStatsTasks = ParamItem{
+		Key:          "dataCoord.scheduler.maxInProgressStatsTasks",
+		Version:      "3.1.0",
+		DefaultValue: "512",
+		Doc:          "Maximum number of InProgress stats tasks and in-flight dispatch reservations tracked by MixCoord. Non-positive values disable the limit. Lowering it does not cancel running tasks.",
+		Export:       true,
+	}
+	p.MaxInProgressStatsTasks.Init(base.mgr)
 
 	p.TaskRetryBackoffInterval = ParamItem{
 		Key:          "dataCoord.taskRetryBackoffInterval",

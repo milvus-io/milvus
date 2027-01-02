@@ -1645,7 +1645,7 @@ func TestGlobalScheduler_BlockedPublication(t *testing.T) {
 			s.checkPool.Release()
 			s.checkPool = conc.NewPool[struct{}](1)
 			defer s.checkPool.Release()
-			s.publishSlots = make(chan struct{}, slots)
+			s.indexPublish.slots = make(chan struct{}, slots)
 			defer s.Stop()
 			entered := make(chan struct{})
 			blocked, release := context.WithCancel(t.Context())
@@ -1682,13 +1682,13 @@ func TestGlobalScheduler_BlockedPublication(t *testing.T) {
 				require.Zero(t, second.queries)
 			}
 			require.True(t, s.nextChecks.Contain(3))
-			require.Len(t, s.publishSlots, 1)
+			require.Len(t, s.indexPublish.slots, 1)
 			first.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
 
 			release()
 			s.publishWG.Wait()
 			require.False(t, s.tasks.Contain(1))
-			require.Empty(t, s.publishSlots)
+			require.Empty(t, s.indexPublish.slots)
 			if slots == 1 {
 				s.RemoveTask(3)
 				checkPublicationRound(t, s.check)
@@ -1702,7 +1702,7 @@ func TestGlobalScheduler_BlockedPublication(t *testing.T) {
 func TestGlobalScheduler_PublicationFairness(t *testing.T) {
 	s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
 	defer s.Stop()
-	s.publishSlots = make(chan struct{}, 1)
+	s.indexPublish.slots = make(chan struct{}, 1)
 	s.queryPollInterval = 0 // even a failed publication is due again next round
 	var snapshot []Task
 	var builds []*publicationTestTask
@@ -1798,7 +1798,7 @@ func TestGlobalScheduler_PublicationLifecycle(t *testing.T) {
 			release()
 			awaitSchedulerSignal(t, done)
 			s.publishWG.Wait()
-			require.Empty(t, s.publishSlots)
+			require.Empty(t, s.indexPublish.slots)
 			if action == "stop" {
 				require.True(t, s.runningTasks.Contain(1))
 				require.True(t, s.nextChecks.Contain(1))
@@ -1821,7 +1821,11 @@ func TestGlobalScheduler_StopJoinsInFlightQueryBeforePublication(t *testing.T) {
 		defer s.Stop()
 		require.Equal(t, schedulerConcurrency, s.execPool.Cap())
 		require.Equal(t, schedulerConcurrency, s.checkPool.Cap())
-		require.Equal(t, schedulerConcurrency, cap(s.publishSlots))
+		require.Equal(t, schedulerConcurrency, cap(s.indexPublish.slots))
+		require.Nil(t, s.indexPublish.sem)
+		manifestConc := max(1, paramtable.Get().DataCoordCfg.ManifestCommitConcurrency.GetAsInt())
+		require.Equal(t, min(schedulerConcurrency, max(64, manifestConc*2)), cap(s.statsPublish.slots))
+		require.Equal(t, max(1, manifestConc/2), cap(s.statsPublish.sem))
 	})
 
 	for _, tc := range []struct {
@@ -1912,7 +1916,7 @@ func TestGlobalScheduler_StopJoinsInFlightQueryBeforePublication(t *testing.T) {
 			} else {
 				require.False(t, s.tasks.Contain(1))
 			}
-			require.Empty(t, s.publishSlots)
+			require.Empty(t, s.indexPublish.slots)
 			require.True(t, s.mu.TryLock(1), "per-task lock must be released after aborted publication")
 			s.mu.Unlock(1)
 		})
@@ -2091,7 +2095,7 @@ func TestGlobalScheduler_StopOrdersCancelWithPublicationAdmission(t *testing.T) 
 
 		p := newBuild(1)
 		var published atomic.Bool
-		require.False(t, s.startPublication(p, func() { published.Store(true) }, func() {}))
+		require.False(t, s.startPublication(p, &s.indexPublish, func() { published.Store(true) }, func() {}))
 		require.False(t, published.Load())
 	})
 
@@ -2110,7 +2114,7 @@ func TestGlobalScheduler_StopOrdersCancelWithPublicationAdmission(t *testing.T) 
 			go func() {
 				defer close(admitDone)
 				<-start
-				if s.startPublication(p, func() {
+				if s.startPublication(p, &s.indexPublish, func() {
 					published.Store(true)
 				}, func() {
 					released.Store(true)

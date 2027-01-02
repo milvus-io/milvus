@@ -2062,3 +2062,32 @@ func TestCopyAttemptQueryPayload(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrNodeNotFound)
 	})
 }
+
+func TestCluster_StatsWithContextCancellation(t *testing.T) {
+	mockClient := mocks.NewMockDataNodeClient(t)
+	mockNodeManager := NewMockNodeManager(t)
+	mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil).Maybe()
+	c := NewCluster(mockNodeManager).(ContextStatsCluster)
+
+	// Pre-canceled context returns immediately without invoking RPC.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.QueryStatsWithContext(canceledCtx, 1, &workerpb.QueryJobsRequest{TaskIDs: []int64{10}})
+	require.ErrorIs(t, err, context.Canceled)
+	err = c.DropStatsWithContext(canceledCtx, 1, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	mockClient.AssertNotCalled(t, "QueryTask", mock.Anything, mock.Anything)
+	mockClient.AssertNotCalled(t, "DropTask", mock.Anything, mock.Anything)
+
+	// In-flight cancellation aborts QueryStatsWithContext immediately.
+	ctx, cancelInFlight := context.WithCancel(context.Background())
+	mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).RunAndReturn(
+		func(rpcCtx context.Context, _ *workerpb.QueryTaskRequest, _ ...grpc.CallOption) (*workerpb.QueryTaskResponse, error) {
+			cancelInFlight()
+			<-rpcCtx.Done()
+			return nil, rpcCtx.Err()
+		},
+	).Once()
+	_, err = c.QueryStatsWithContext(ctx, 1, &workerpb.QueryJobsRequest{TaskIDs: []int64{10}})
+	require.ErrorIs(t, err, context.Canceled)
+}

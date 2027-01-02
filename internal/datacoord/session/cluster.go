@@ -223,9 +223,29 @@ func (c *cluster) createTask(nodeID int64, in proto.Message, properties taskcomm
 	return merr.CheckRPCCall(status, err)
 }
 
+// ContextStatsCluster is an optional extension of Cluster that propagates
+// caller cancellation context into worker QueryStats and DropStats RPCs so
+// background reconcilers stop promptly on coordinator shutdown.
+type ContextStatsCluster interface {
+	QueryStatsWithContext(ctx context.Context, nodeID int64, in *workerpb.QueryJobsRequest) (*workerpb.StatsResults, error)
+	DropStatsWithContext(ctx context.Context, nodeID int64, taskID int64) error
+}
+
+var _ ContextStatsCluster = (*cluster)(nil)
+
 func (c *cluster) queryTask(nodeID int64, properties taskcommon.Properties) (*workerpb.QueryTaskResponse, error) {
+	return c.queryTaskWithContext(context.Background(), nodeID, properties)
+}
+
+func (c *cluster) queryTaskWithContext(parentCtx context.Context, nodeID int64, properties taskcommon.Properties) (*workerpb.QueryTaskResponse, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
 	timeout := paramtable.Get().DataCoordCfg.RequestTimeoutSeconds.GetAsDuration(time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	cli, err := c.nm.GetClient(nodeID)
 	if err != nil {
@@ -243,8 +263,18 @@ func (c *cluster) queryTask(nodeID int64, properties taskcommon.Properties) (*wo
 }
 
 func (c *cluster) dropTask(nodeID int64, properties taskcommon.Properties) error {
+	return c.dropTaskWithContext(context.Background(), nodeID, properties)
+}
+
+func (c *cluster) dropTaskWithContext(parentCtx context.Context, nodeID int64, properties taskcommon.Properties) error {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return err
+	}
 	timeout := paramtable.Get().DataCoordCfg.RequestTimeoutSeconds.GetAsDuration(time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	cli, err := c.nm.GetClient(nodeID)
 	if err != nil {
@@ -786,11 +816,15 @@ func (c *cluster) CreateStats(nodeID int64, in *workerpb.CreateStatsRequest, res
 }
 
 func (c *cluster) QueryStats(nodeID int64, in *workerpb.QueryJobsRequest) (*workerpb.StatsResults, error) {
+	return c.QueryStatsWithContext(context.Background(), nodeID, in)
+}
+
+func (c *cluster) QueryStatsWithContext(ctx context.Context, nodeID int64, in *workerpb.QueryJobsRequest) (*workerpb.StatsResults, error) {
 	reqProperties := taskcommon.NewProperties(nil)
 	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	reqProperties.AppendTaskID(in.GetTaskIDs()[0])
 	reqProperties.AppendType(taskcommon.Stats)
-	resp, err := c.queryTask(nodeID, reqProperties)
+	resp, err := c.queryTaskWithContext(ctx, nodeID, reqProperties)
 	if err != nil {
 		return nil, err
 	}
@@ -842,11 +876,15 @@ func (c *cluster) QueryStats(nodeID int64, in *workerpb.QueryJobsRequest) (*work
 }
 
 func (c *cluster) DropStats(nodeID int64, taskID int64) error {
+	return c.DropStatsWithContext(context.Background(), nodeID, taskID)
+}
+
+func (c *cluster) DropStatsWithContext(ctx context.Context, nodeID int64, taskID int64) error {
 	properties := taskcommon.NewProperties(nil)
 	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	properties.AppendTaskID(taskID)
 	properties.AppendType(taskcommon.Stats)
-	return c.dropTask(nodeID, properties)
+	return c.dropTaskWithContext(ctx, nodeID, properties)
 }
 
 func (c *cluster) CreateAnalyze(nodeID int64, in *workerpb.AnalyzeRequest, resource taskcommon.Resource) error {

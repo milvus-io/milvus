@@ -446,6 +446,24 @@ func TestAsyncManifestNativeCommitFailureIsUnknown(t *testing.T) {
 	require.Equal(t, ManifestCommitUnknown, commitErr.Outcome)
 }
 
+// Failures during manifest open (before submitCommit) must carry an explicit
+// ManifestNotCommitted outcome while preserving the underlying error chain.
+func TestAsyncManifestOpenFailureIsNotCommitted(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	io := NewManifestIOContext(1)
+	defer io.Close()
+
+	// Opening a non-existent positive version fails in loon_transaction_open_async
+	// before submitCommit is ever reached.
+	got, err := CommitManifestUpdatesWithResultAsync(context.Background(), io, MarshalManifestPath(path.Join(cfg.RootPath, "missing-segment"), 5), cfg,
+		&ManifestUpdates{Indexes: []ManifestIndexInfo{{ColumnName: "100", IndexName: "index", IndexType: "FLAT", Path: "artifact", FieldID: 100, IndexID: 1, BuildID: 2}}})
+	require.Empty(t, got.ManifestPath)
+	require.Nil(t, got.HasIndexes)
+	var commitErr *ManifestCommitError
+	require.ErrorAs(t, err, &commitErr)
+	require.Equal(t, ManifestNotCommitted, commitErr.Outcome)
+}
+
 func TestAsyncManifestCloseWakesAdmissionWaiters(t *testing.T) {
 	io := NewManifestIOContext(1)
 	require.NoError(t, io.acquire(context.Background()))

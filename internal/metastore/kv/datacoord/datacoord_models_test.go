@@ -298,6 +298,35 @@ func TestExportSnapshotTasks(t *testing.T) {
 	require.Len(t, jobs, 1, "tasks are removed before their owning job")
 }
 
+func TestGetStatsTask(t *testing.T) {
+	ctx := context.Background()
+	metakv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(metakv, "")
+
+	task := &indexpb.StatsTask{
+		TaskID:       42,
+		Version:      3,
+		CollectionID: 1,
+		PartitionID:  2,
+		SegmentID:    3,
+		SubJobType:   indexpb.StatsSubJob_JsonKeyIndexJob,
+		State:        indexpb.JobState_JobStateFailed,
+		FailReason:   "permanent error",
+		CanRecycle:   true,
+	}
+	require.NoError(t, catalog.Update(ctx, metastore.SaveStatsTask(task)))
+
+	gotTask, err := metastore.GetStatsTask(ctx, catalog, 42)
+	require.NoError(t, err)
+	require.Equal(t, indexpb.JobState_JobStateFailed, gotTask.GetState())
+	require.Equal(t, int64(3), gotTask.GetVersion())
+	require.Equal(t, "permanent error", gotTask.GetFailReason())
+
+	require.NoError(t, catalog.Update(ctx, metastore.DropStatsTask(42)))
+	_, err = metastore.GetStatsTask(ctx, catalog, 42)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+}
+
 // catalogCompactionTargetMemoryKV is an in-memory MetaKv for catalog tests.
 type catalogCompactionTargetMemoryKV struct {
 	memkv.MemoryKV

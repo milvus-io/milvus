@@ -128,6 +128,16 @@ func SaveStatsTask(task *indexpb.StatsTask) UpdateAction { return save(task) }
 
 func DropStatsTask(taskID int64) UpdateAction { return drop(&indexpb.StatsTask{TaskID: taskID}) }
 
+// GetStatsTask loads the durable StatsTask record for taskID directly from
+// catalog. A missing record fails with merr.ErrIoKeyNotFound.
+func GetStatsTask(ctx context.Context, c GenericCatalog, taskID int64) (*indexpb.StatsTask, error) {
+	v, _, err := c.Get(ctx, StatsTaskType, []string{id(taskID)})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*indexpb.StatsTask), nil
+}
+
 // External collection refresh. A job is the failover anchor of its tasks:
 // compose task writes before the job write in one Update, so the job lands
 // last on the chunked fallback.

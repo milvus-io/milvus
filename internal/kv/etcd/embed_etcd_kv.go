@@ -383,7 +383,7 @@ func (kv *EmbedEtcdKV) Save(ctx context.Context, key, value string) error {
 	ctx1, cancel := getContextWithTimeout(ctx, kv.requestTimeout)
 	defer cancel()
 	_, err := kv.client.Put(ctx1, key, value)
-	return merr.WrapErrIoFailed(key, err)
+	return markRequestTooLarge(err, merr.WrapErrIoFailed(key, err))
 }
 
 // SaveBytes saves the key-value pair.
@@ -392,7 +392,7 @@ func (kv *EmbedEtcdKV) SaveBytes(ctx context.Context, key string, value []byte) 
 	ctx1, cancel := getContextWithTimeout(ctx, kv.requestTimeout)
 	defer cancel()
 	_, err := kv.client.Put(ctx1, key, string(value))
-	return merr.WrapErrIoFailed(key, err)
+	return markRequestTooLarge(err, merr.WrapErrIoFailed(key, err))
 }
 
 // SaveBytesWithLease is a function to put value in etcd with etcd lease options.
@@ -401,7 +401,7 @@ func (kv *EmbedEtcdKV) SaveBytesWithLease(ctx context.Context, key string, value
 	ctx1, cancel := getContextWithTimeout(ctx, kv.requestTimeout)
 	defer cancel()
 	_, err := kv.client.Put(ctx1, key, string(value), clientv3.WithLease(id))
-	return merr.WrapErrIoFailed(key, err)
+	return markRequestTooLarge(err, merr.WrapErrIoFailed(key, err))
 }
 
 // MultiSave saves the key-value pairs in a transaction.
@@ -417,7 +417,7 @@ func (kv *EmbedEtcdKV) MultiSave(ctx context.Context, kvs map[string]string) err
 	_, err := kv.client.Txn(ctx1).If().Then(ops...).Commit()
 	if err != nil {
 		// Preserve the same IO contract and driver cause as external etcd.
-		return merr.WrapErrIoFailedErr(err, "failed to execute transaction")
+		return markRequestTooLarge(err, merr.WrapErrIoFailedErr(err, "failed to execute transaction"))
 	}
 	return nil
 }
@@ -434,7 +434,7 @@ func (kv *EmbedEtcdKV) MultiSaveBytes(ctx context.Context, kvs map[string][]byte
 
 	_, err := kv.client.Txn(ctx1).If().Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		return markRequestTooLarge(err, merr.WrapErrIoFailedErr(err, "failed to execute transaction"))
 	}
 	return nil
 }
@@ -502,7 +502,7 @@ func (kv *EmbedEtcdKV) MultiSaveAndRemove(ctx context.Context, saves map[string]
 
 	resp, err := kv.client.Txn(ctx1).If(cmps...).Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		return markRequestTooLarge(err, merr.WrapErrIoFailedErr(err, "failed to execute transaction"))
 	}
 
 	if !resp.Succeeded {
@@ -528,7 +528,7 @@ func (kv *EmbedEtcdKV) MultiSaveBytesAndRemove(ctx context.Context, saves map[st
 
 	_, err := kv.client.Txn(ctx1).If().Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		return markRequestTooLarge(err, merr.WrapErrIoFailedErr(err, "failed to execute transaction"))
 	}
 	return nil
 }
@@ -572,7 +572,7 @@ func (kv *EmbedEtcdKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves m
 
 	resp, err := kv.client.Txn(ctx1).If(cmps...).Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		return markRequestTooLarge(err, merr.WrapErrIoFailedErr(err, "failed to execute transaction"))
 	}
 
 	if !resp.Succeeded {
@@ -597,7 +597,7 @@ func (kv *EmbedEtcdKV) MultiSaveBytesAndRemoveWithPrefix(ctx context.Context, sa
 
 	_, err := kv.client.Txn(ctx1).If().Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		return markRequestTooLarge(err, merr.WrapErrIoFailedErr(err, "failed to execute transaction"))
 	}
 	return nil
 }
@@ -614,7 +614,7 @@ func (kv *EmbedEtcdKV) CompareVersionAndSwap(ctx context.Context, key string, ve
 			version)).
 		Then(clientv3.OpPut(kv.GetPath(key), target)).Commit()
 	if err != nil {
-		return false, merr.WrapErrIoFailed(key, err)
+		return false, markRequestTooLarge(err, merr.WrapErrIoFailed(key, err))
 	}
 	return resp.Succeeded, nil
 }
@@ -631,7 +631,7 @@ func (kv *EmbedEtcdKV) CompareVersionAndSwapBytes(ctx context.Context, key strin
 			version)).
 		Then(clientv3.OpPut(kv.GetPath(key), string(target), opts...)).Commit()
 	if err != nil {
-		return false, merr.WrapErrIoFailed(key, err)
+		return false, markRequestTooLarge(err, merr.WrapErrIoFailed(key, err))
 	}
 	return resp.Succeeded, nil
 }

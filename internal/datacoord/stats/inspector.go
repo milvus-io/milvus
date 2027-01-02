@@ -32,15 +32,22 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	taskcommon "github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+const (
+	deferredReconcileBatchSize   = 64
+	deferredReconcileConcurrency = 16
 )
 
 type StatsInspector interface {
@@ -73,10 +80,17 @@ type Inspector struct {
 	statsTaskMeta *StatsTaskMeta
 
 	scheduler           task.GlobalScheduler
+	cluster             session.Cluster
 	allocator           allocator.Allocator
 	handler             meta.Handler
 	compactionInspector compaction.CompactionInspector
 	ievm                index.IndexEngineVersionManager
+
+	deferredMu             sync.Mutex
+	deferredReconcileTasks map[UniqueID]*StatsTask
+	deferredOrder          []UniqueID
+	deferredInFlight       map[UniqueID]struct{}
+	deferredTaskLock       *lock.KeyLock[UniqueID]
 }
 
 func NewStatsInspector(ctx context.Context,
@@ -91,21 +105,38 @@ func NewStatsInspector(ctx context.Context,
 ) *Inspector {
 	ctx, cancel := context.WithCancel(ctx)
 	return &Inspector{
-		ctx:                 ctx,
-		cancel:              cancel,
-		loopWg:              sync.WaitGroup{},
-		notifyStatsChan:     notifyStatsChan,
-		notifiedStatsSegsCh: make(chan struct{}, 1),
-		notifiedStatsSegs:   typeutil.NewUniqueSet(),
-		pendingStatsSegs:    typeutil.NewUniqueSet(),
-		mt:                  mt,
-		statsTaskMeta:       statsTaskMeta,
-		scheduler:           scheduler,
-		allocator:           allocator,
-		handler:             handler,
-		compactionInspector: compactionInspector,
-		ievm:                ievm,
+		ctx:                    ctx,
+		cancel:                 cancel,
+		loopWg:                 sync.WaitGroup{},
+		notifyStatsChan:        notifyStatsChan,
+		notifiedStatsSegsCh:    make(chan struct{}, 1),
+		notifiedStatsSegs:      typeutil.NewUniqueSet(),
+		pendingStatsSegs:       typeutil.NewUniqueSet(),
+		mt:                     mt,
+		statsTaskMeta:          statsTaskMeta,
+		scheduler:              scheduler,
+		allocator:              allocator,
+		handler:                handler,
+		compactionInspector:    compactionInspector,
+		ievm:                   ievm,
+		deferredReconcileTasks: make(map[UniqueID]*StatsTask),
+		deferredInFlight:       make(map[UniqueID]struct{}),
+		deferredTaskLock:       lock.NewKeyLock[UniqueID](),
 	}
+}
+
+func (si *Inspector) SetCluster(cluster session.Cluster) {
+	si.cluster = cluster
+}
+
+func (si *Inspector) getCluster() session.Cluster {
+	if si.cluster != nil {
+		return si.cluster
+	}
+	if cp, ok := si.scheduler.(task.ClusterProvider); ok {
+		return cp.Cluster()
+	}
+	return nil
 }
 
 // notifyStatsSegments queues segments for the next notification round.
@@ -158,9 +189,10 @@ func (si *Inspector) Start() {
 	si.warnDeprecatedThrottleConfigs()
 	si.ReloadFromMeta()
 	si.requeuePendingStatsSegments(si.getStatsCandidateSegments(si.ctx, si.mt.GetCollections()...)...)
-	si.loopWg.Add(2)
+	si.loopWg.Add(3)
 	go si.triggerStatsTaskLoop()
 	go si.cleanupStatsTasksLoop()
+	go si.reconcileDeferredLoop()
 }
 
 // warnDeprecatedThrottleConfigs tells operators whose config still carries the
@@ -200,6 +232,12 @@ func (si *Inspector) Stop() {
 }
 
 func (si *Inspector) ReloadFromMeta() {
+	// Guard capped dispatch while restoring Init and InProgress tasks in
+	// arbitrary map order.
+	if gate, ok := si.scheduler.(task.RecoveryGate); ok {
+		finish := gate.BeginRecovery(taskcommon.Stats)
+		defer finish()
+	}
 	tasks := si.statsTaskMeta.GetAllTasks()
 	for _, st := range tasks {
 		if st.GetState() != indexpb.JobState_JobStateInit &&
@@ -217,15 +255,245 @@ func (si *Inspector) ReloadFromMeta() {
 			coll := si.getCollection(segment.GetCollectionID())
 			taskSlot = ctask.CalculateStatsTaskSlot(si.estimateStatsTaskSize(coll, segment, st.GetSubJobType()))
 		}
-		si.scheduler.Enqueue(newStatsTask(
-			proto.Clone(st).(*indexpb.StatsTask),
+		cloned := proto.Clone(st).(*indexpb.StatsTask)
+		if cloned.GetState() == indexpb.JobState_JobStateInit && cloned.GetNodeID() != 0 {
+			// A previous coordinator bound this task to a worker via UpdateVersion
+			// before InProgress persisted (or failed to confirm DropStats before
+			// shutdown). Reconcile against that worker first instead of dispatching
+			// a duplicate attempt to another node.
+			cloned.State = indexpb.JobState_JobStateInProgress
+		}
+		statsTask := newStatsTask(
+			cloned,
 			taskSlot,
 			si.mt,
 			si.statsTaskMeta,
 			si.handler,
 			si.allocator,
 			si.ievm,
-		))
+		)
+		statsTask.ctx = si.ctx
+		statsTask.onDeferReconcile = si.deferReconcileTask
+		if cloned.GetState() == indexpb.JobState_JobStateInProgress ||
+			cloned.GetState() == indexpb.JobState_JobStateRetry {
+			// A previous coordinator incarnation may have issued an ambiguous
+			// publish attempt before restart.
+			statsTask.hadAmbiguousPublish.Store(true)
+		}
+		si.scheduler.Enqueue(statsTask)
+	}
+}
+
+func (si *Inspector) deferReconcileTask(st *StatsTask) {
+	if st == nil || si.ctx.Err() != nil {
+		return
+	}
+	cloned := newStatsTask(
+		proto.Clone(st.StatsTask).(*indexpb.StatsTask),
+		st.GetTaskSlot(),
+		st.Meta,
+		st.statsTaskMeta,
+		st.handler,
+		st.allocator,
+		st.ievm,
+	)
+	cloned.ctx = si.ctx
+	cloned.onDeferReconcile = si.deferReconcileTask
+	cloned.hadAmbiguousPublish.Store(st.hadAmbiguousPublish.Load())
+	cloned.hadAmbiguousStateWrite.Store(st.hadAmbiguousStateWrite.Load())
+	cloned.deferredReconcile.Store(true)
+
+	si.deferredMu.Lock()
+	if si.deferredReconcileTasks == nil {
+		si.deferredReconcileTasks = make(map[UniqueID]*StatsTask)
+	}
+	if si.deferredInFlight == nil {
+		si.deferredInFlight = make(map[UniqueID]struct{})
+	}
+	taskID := cloned.GetTaskID()
+	_, alreadyTracked := si.deferredReconcileTasks[taskID]
+	si.deferredReconcileTasks[taskID] = cloned
+	if !alreadyTracked {
+		if _, inFlight := si.deferredInFlight[taskID]; !inFlight {
+			si.deferredOrder = append(si.deferredOrder, taskID)
+		}
+	}
+	si.deferredMu.Unlock()
+}
+
+func (si *Inspector) hasDeferredReconcile(taskID UniqueID) bool {
+	si.deferredMu.Lock()
+	_, ok := si.deferredReconcileTasks[taskID]
+	si.deferredMu.Unlock()
+	return ok
+}
+
+func (si *Inspector) getDeferredTaskLock() *lock.KeyLock[UniqueID] {
+	si.deferredMu.Lock()
+	defer si.deferredMu.Unlock()
+	if si.deferredTaskLock == nil {
+		si.deferredTaskLock = lock.NewKeyLock[UniqueID]()
+	}
+	return si.deferredTaskLock
+}
+
+// selectDeferredBatch pops up to deferredReconcileBatchSize live, non-in-flight
+// tasks from the head of the strict FIFO deferredOrder queue and marks them in
+// deferredInFlight so continuous high-ID arrivals can never starve older tasks.
+func (si *Inspector) selectDeferredBatch() []*StatsTask {
+	si.deferredMu.Lock()
+	defer si.deferredMu.Unlock()
+
+	if len(si.deferredOrder) == 0 {
+		return nil
+	}
+	if si.deferredInFlight == nil {
+		si.deferredInFlight = make(map[UniqueID]struct{})
+	}
+
+	batch := make([]*StatsTask, 0, min(deferredReconcileBatchSize, len(si.deferredOrder)))
+	head := 0
+	for head < len(si.deferredOrder) && len(batch) < deferredReconcileBatchSize {
+		id := si.deferredOrder[head]
+		head++
+		st, ok := si.deferredReconcileTasks[id]
+		if !ok {
+			continue
+		}
+		if _, inFlight := si.deferredInFlight[id]; inFlight {
+			continue
+		}
+		si.deferredInFlight[id] = struct{}{}
+		batch = append(batch, st)
+	}
+	if head == len(si.deferredOrder) {
+		si.deferredOrder = nil
+	} else {
+		remaining := len(si.deferredOrder) - head
+		copy(si.deferredOrder, si.deferredOrder[head:])
+		si.deferredOrder = si.deferredOrder[:remaining]
+	}
+	return batch
+}
+
+// releaseUnstartedDeferred clears deferredInFlight and returns any batch items
+// that were not dispatched (due to ctx cancellation) to the tail of deferredOrder.
+func (si *Inspector) releaseUnstartedDeferred(unstarted []*StatsTask) {
+	if len(unstarted) == 0 {
+		return
+	}
+	si.deferredMu.Lock()
+	defer si.deferredMu.Unlock()
+	for _, st := range unstarted {
+		taskID := st.GetTaskID()
+		delete(si.deferredInFlight, taskID)
+		if _, ok := si.deferredReconcileTasks[taskID]; ok {
+			si.deferredOrder = append(si.deferredOrder, taskID)
+		}
+	}
+}
+
+func (si *Inspector) reconcileOneDeferredTask(ctx context.Context, cluster session.Cluster, st *StatsTask) {
+	taskID := st.GetTaskID()
+	taskLock := si.getDeferredTaskLock()
+	taskLock.Lock(taskID)
+	defer taskLock.Unlock(taskID)
+
+	done := false
+	defer func() {
+		si.deferredMu.Lock()
+		delete(si.deferredInFlight, taskID)
+		if cur, ok := si.deferredReconcileTasks[taskID]; ok {
+			if done && cur == st {
+				delete(si.deferredReconcileTasks, taskID)
+			} else {
+				si.deferredOrder = append(si.deferredOrder, taskID)
+			}
+		}
+		si.deferredMu.Unlock()
+	}()
+
+	if ctx.Err() != nil {
+		return
+	}
+	si.deferredMu.Lock()
+	cur, ok := si.deferredReconcileTasks[taskID]
+	si.deferredMu.Unlock()
+	if !ok || cur != st {
+		return
+	}
+
+	var requeue *StatsTask
+	done, requeue = st.reconcileDeferredTask(ctx, cluster)
+	if !done {
+		return
+	}
+	if requeue != nil && si.scheduler != nil && ctx.Err() == nil {
+		// Remove from deferredReconcileTasks before Enqueue while holding
+		// taskLock so DropStatsTask cannot race past the re-enqueue.
+		si.deferredMu.Lock()
+		if cur, ok := si.deferredReconcileTasks[taskID]; ok && cur == st {
+			delete(si.deferredReconcileTasks, taskID)
+		}
+		si.deferredMu.Unlock()
+		si.scheduler.Enqueue(requeue)
+	}
+}
+
+// processDeferredReconciles processes one bounded FIFO batch of deferred tasks
+// concurrently (up to deferredReconcileConcurrency), completely isolated from
+// GC (cleanupStatsTasksLoop) and globalTaskScheduler execution slots.
+func (si *Inspector) processDeferredReconciles(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	cluster := si.getCluster()
+	if cluster == nil {
+		return
+	}
+	batch := si.selectDeferredBatch()
+	if len(batch) == 0 {
+		return
+	}
+
+	sem := make(chan struct{}, deferredReconcileConcurrency)
+	var wg sync.WaitGroup
+	for i, st := range batch {
+		select {
+		case <-ctx.Done():
+			si.releaseUnstartedDeferred(batch[i:])
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(st *StatsTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			si.reconcileOneDeferredTask(ctx, cluster, st)
+		}(st)
+	}
+	wg.Wait()
+}
+
+// reconcileDeferredLoop runs deferred stats publication reconciliation in its
+// own goroutine, decoupled from cleanupStatsTasksLoop (GC) so slow worker RPCs
+// never stall metadata garbage collection.
+func (si *Inspector) reconcileDeferredLoop() {
+	mlog.Info(si.ctx, "start reconcileDeferredLoop...")
+	defer si.loopWg.Done()
+
+	ticker := time.NewTicker(getStatsReconcileInterval())
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-si.ctx.Done():
+			mlog.Warn(si.ctx, "DataCoord context done, exit reconcileDeferredLoop...")
+			return
+		case <-ticker.C:
+			si.processDeferredReconciles(si.ctx)
+		}
 	}
 }
 
@@ -453,7 +721,7 @@ func (si *Inspector) canSubmitStatsTask(subJobType indexpb.StatsSubJob) bool {
 	return true
 }
 
-// cleanupStatsTasks clean up the finished/failed stats tasks
+// cleanupStatsTasks clean up the finished/failed stats tasks.
 func (si *Inspector) cleanupStatsTasksLoop() {
 	mlog.Info(si.ctx, "start cleanupStatsTasksLoop...")
 	defer si.loopWg.Done()
@@ -560,7 +828,10 @@ func (si *Inspector) submitStatsTask(originSegment *meta.SegmentInfo, targetSegm
 		}
 		return err
 	}
-	si.scheduler.Enqueue(newStatsTask(proto.Clone(t).(*indexpb.StatsTask), taskSlot, si.mt, si.statsTaskMeta, si.handler, si.allocator, si.ievm))
+	statsTask := newStatsTask(proto.Clone(t).(*indexpb.StatsTask), taskSlot, si.mt, si.statsTaskMeta, si.handler, si.allocator, si.ievm)
+	statsTask.ctx = si.ctx
+	statsTask.onDeferReconcile = si.deferReconcileTask
+	si.scheduler.Enqueue(statsTask)
 	mlog.Info(si.ctx,
 		"submit stats task success", mlog.FieldTaskID(taskID),
 		mlog.String("subJobType", subJobType.String()),
@@ -579,17 +850,43 @@ func (si *Inspector) GetStatsTask(originSegmentID int64, subJobType indexpb.Stat
 }
 
 func (si *Inspector) DropStatsTask(originSegmentID int64, subJobType indexpb.StatsSubJob) error {
-	task := si.statsTaskMeta.GetStatsTaskBySegmentID(originSegmentID, subJobType)
-	if task == nil {
+	t := si.statsTaskMeta.GetStatsTaskBySegmentID(originSegmentID, subJobType)
+	if t == nil {
 		return nil
 	}
-	si.scheduler.AbortAndRemoveTask(task.GetTaskID())
-	if err := si.statsTaskMeta.MarkTaskCanRecycle(task.GetTaskID()); err != nil {
+	taskID := t.GetTaskID()
+	si.scheduler.AbortAndRemoveTask(taskID)
+
+	taskLock := si.getDeferredTaskLock()
+	taskLock.Lock(taskID)
+	si.deferredMu.Lock()
+	deferredTask, wasDeferred := si.deferredReconcileTasks[taskID]
+	delete(si.deferredReconcileTasks, taskID)
+	si.deferredMu.Unlock()
+	if wasDeferred {
+		nodeID := deferredTask.GetNodeID()
+		if nodeID == 0 {
+			nodeID = t.GetNodeID()
+		}
+		if nodeID != 0 {
+			if cluster := si.getCluster(); cluster != nil {
+				_ = dropStatsOnWorker(si.ctx, cluster, nodeID, taskID)
+			}
+		}
+	} else {
+		// Close the race where a concurrent reconcileOneDeferredTask removed
+		// the task from deferredReconcileTasks and re-enqueued it into the
+		// scheduler just before we acquired taskLock.
+		si.scheduler.AbortAndRemoveTask(taskID)
+	}
+	err := si.statsTaskMeta.MarkTaskCanRecycle(taskID)
+	taskLock.Unlock(taskID)
+	if err != nil {
 		return err
 	}
 
 	mlog.Info(si.ctx, "statsJobManager drop stats task success", mlog.FieldSegmentID(originSegmentID),
-		mlog.FieldTaskID(task.GetTaskID()), mlog.String("subJobType", subJobType.String()))
+		mlog.FieldTaskID(taskID), mlog.String("subJobType", subJobType.String()))
 	return nil
 }
 

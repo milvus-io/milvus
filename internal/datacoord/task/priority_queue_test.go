@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 )
 
 func TestFIFOQueue_Push(t *testing.T) {
@@ -148,10 +150,61 @@ func TestPriorityQueueMixedOrder(t *testing.T) {
 	q.Remove(5)
 	q.Remove(4)
 	assert.EqualValues(t, 1, q.Pop().GetTaskID())
-	assert.EqualValues(t, 2, q.PopNonIndex().GetTaskID())
-	assert.EqualValues(t, 6, q.PopNonIndex().GetTaskID())
-	assert.Nil(t, q.PopNonIndex())
+	assert.EqualValues(t, 2, q.PopFiltered(true, false).GetTaskID())
+	assert.EqualValues(t, 6, q.PopFiltered(true, false).GetTaskID())
+	assert.Nil(t, q.PopFiltered(true, false))
 	assert.EqualValues(t, 3, q.Pop().GetTaskID())
 	assert.EqualValues(t, 7, q.Pop().GetTaskID())
 	assert.Nil(t, q.Pop())
+}
+
+func TestPriorityQueueThreeHeapsAndLocalCandidates(t *testing.T) {
+	q := NewPriorityQueuePolicy()
+	mk := func(id int64, kind taskcommon.Type) *admissionTask {
+		t := newBuild(id)
+		t.kind = kind
+		return t
+	}
+	q.Push(mk(10, taskcommon.Index))
+	q.Push(mk(2, taskcommon.Stats))
+	q.Push(mk(5, taskcommon.Compaction))
+	q.Push(mk(1, taskcommon.Index))
+	q.Push(mk(8, taskcommon.Stats))
+	q.Push(mk(3, taskcommon.Import))
+
+	total, indexes, stats := q.Counts()
+	assert.Equal(t, 6, total)
+	assert.Equal(t, 2, indexes)
+	assert.Equal(t, 2, stats)
+	assert.Equal(t, 2, q.TaskCountByType(taskcommon.Index))
+	assert.Equal(t, 2, q.TaskCountByType(taskcommon.Stats))
+	assert.Equal(t, 1, q.TaskCountByType(taskcommon.Compaction))
+	assert.Equal(t, 1, q.TaskCountByType(taskcommon.Import))
+
+	// Skip both Index and Stats: only other heap tasks come out in ID order.
+	assert.EqualValues(t, 3, q.PopFiltered(true, true).GetTaskID())
+	// Skip only Stats: Index(1) beats Compaction(5).
+	assert.EqualValues(t, 1, q.PopFiltered(false, true).GetTaskID())
+	// Skip only Index: Stats(2) beats Compaction(5).
+	assert.EqualValues(t, 2, q.PopFiltered(true, false).GetTaskID())
+	// Unfiltered: Compaction(5), then Stats(8), then Index(10).
+	assert.EqualValues(t, 5, q.Pop().GetTaskID())
+	assert.EqualValues(t, 8, q.Pop().GetTaskID())
+	assert.EqualValues(t, 10, q.Pop().GetTaskID())
+	assert.Nil(t, q.Pop())
+
+	// LocalCandidates rotates through stats heap in bounded 128-task windows.
+	for id := int64(1); id <= 300; id++ {
+		q.Push(mk(id, taskcommon.Stats))
+	}
+	q.Push(mk(1000, taskcommon.Compaction))
+	firstWindow := q.LocalCandidates(false, true, false)
+	assert.Len(t, firstWindow, 128)
+	secondWindow := q.LocalCandidates(false, true, false)
+	assert.Len(t, secondWindow, 128)
+	thirdWindow := q.LocalCandidates(false, true, false)
+	assert.Len(t, thirdWindow, 44)
+	// When workerBlocked is also set, other heap is included alongside the stats window.
+	withWorker := q.LocalCandidates(false, true, true)
+	assert.Len(t, withWorker, 129)
 }
