@@ -31,6 +31,10 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	pkindexservice "github.com/milvus-io/milvus/internal/datacoord/pkindex/service"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -38,6 +42,8 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
@@ -309,4 +315,111 @@ func TestInitPKIndexWiresCompaction(t *testing.T) {
 	ids, err := s.pkindexCompaction.InFlightOutputs(ctx, 1, 2, vchannel)
 	require.NoError(t, err)
 	assert.Zero(t, ids)
+}
+
+type fakePKIndexCipher struct {
+	hook.Cipher
+	keys map[int64][]byte
+}
+
+func (f *fakePKIndexCipher) GetUnsafeKey(ezID, _ int64) []byte {
+	return f.keys[ezID]
+}
+
+func TestPKIndexPluginContext(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nil meta fails closed", func(t *testing.T) {
+		s := &Server{}
+		ezID, pluginCtx, err := s.pkindexPluginContext(ctx, 100)
+		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Zero(t, ezID)
+		require.Nil(t, pluginCtx)
+	})
+
+	t.Run("missing collection and missing schema fail closed", func(t *testing.T) {
+		mt := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 101})
+		s := &Server{meta: mt}
+
+		_, _, err := s.pkindexPluginContext(ctx, 999)
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+
+		_, _, err = s.pkindexPluginContext(ctx, 101)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
+
+	t.Run("plaintext collection returns zero ezID and nil plugin context", func(t *testing.T) {
+		restore := hookutil.SetTestCipher(nil)
+		defer restore()
+		mt := meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID:     200,
+			Schema: &schemapb.CollectionSchema{Name: "plain"},
+		})
+		s := &Server{meta: mt}
+		ezID, pluginCtx, err := s.pkindexPluginContext(ctx, 200)
+		require.NoError(t, err)
+		require.Zero(t, ezID)
+		require.Nil(t, pluginCtx)
+	})
+
+	t.Run("encrypted collection populates ezID and cipher.ezk", func(t *testing.T) {
+		cipher := &fakePKIndexCipher{keys: map[int64][]byte{42: []byte("ezk-secret-42")}}
+		restore := hookutil.SetTestCipher(cipher)
+		defer restore()
+		mt := meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID: 300,
+			Schema: &schemapb.CollectionSchema{
+				Name: "enc",
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.EncryptionEzIDKey, Value: "42"},
+				},
+			},
+		})
+		s := &Server{meta: mt}
+		ezID, pluginCtx, err := s.pkindexPluginContext(ctx, 300)
+		require.NoError(t, err)
+		require.EqualValues(t, 42, ezID)
+		require.Len(t, pluginCtx, 1)
+		require.Equal(t, hookutil.CipherConfigUnsafeEZK, pluginCtx[0].GetKey())
+		require.NotEmpty(t, pluginCtx[0].GetValue())
+	})
+
+	t.Run("encrypted collection fails closed when cipher missing or key revoked", func(t *testing.T) {
+		mt := meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID: 301,
+			Schema: &schemapb.CollectionSchema{
+				Name: "enc",
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.EncryptionEzIDKey, Value: "42"},
+				},
+			},
+		})
+		s := &Server{meta: mt}
+
+		restore := hookutil.SetTestCipher(nil)
+		_, _, err := s.pkindexPluginContext(ctx, 301)
+		restore()
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+
+		restore = hookutil.SetTestCipher(&fakePKIndexCipher{keys: map[int64][]byte{}})
+		_, _, err = s.pkindexPluginContext(ctx, 301)
+		restore()
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	})
+
+	t.Run("malformed ezID property fails closed", func(t *testing.T) {
+		mt := meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID: 302,
+			Schema: &schemapb.CollectionSchema{
+				Name: "bad_ez",
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.EncryptionEzIDKey, Value: "not-a-number"},
+				},
+			},
+		})
+		s := &Server{meta: mt}
+		_, _, err := s.pkindexPluginContext(ctx, 302)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
 }

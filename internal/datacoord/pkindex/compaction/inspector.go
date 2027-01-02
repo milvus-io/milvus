@@ -32,9 +32,10 @@ import (
 )
 
 const (
-	inspectInterval       = 10 * time.Second
-	failureCooldown       = 600 * time.Second
-	manifestLookupTimeout = 10 * time.Second
+	inspectInterval        = 10 * time.Second
+	failureCooldown        = 600 * time.Second
+	keyUnavailableCooldown = 20 * time.Second
+	manifestLookupTimeout  = 10 * time.Second
 )
 
 // Inspector plans compactions. It keeps a summary of every manifest it was
@@ -44,14 +45,15 @@ const (
 // and the source of the in-flight outputs of the GC. It re-reads the
 // configuration on every inspection.
 type Inspector struct {
-	ctx        context.Context
-	taskCtx    context.Context // the parent context: tasks outlive Close
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	loadConfig func() Config
-	alloc      IDAllocator
-	committer  Committer
-	sched      task.GlobalScheduler
+	ctx             context.Context
+	taskCtx         context.Context // the parent context: tasks outlive Close
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	loadConfig      func() Config
+	alloc           IDAllocator
+	committer       Committer
+	sched           task.GlobalScheduler
+	pluginContextOf PluginContextProvider
 
 	mu        sync.Mutex
 	summaries map[manifest.Target]*summary
@@ -61,14 +63,15 @@ type Inspector struct {
 }
 
 // New returns an inspector that is not running. Call Start.
-func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler) *Inspector {
+func New(ctx context.Context, loadConfig func() Config, alloc IDAllocator, committer Committer, sched task.GlobalScheduler, pluginContextOf PluginContextProvider) *Inspector {
 	loopCtx, cancel := context.WithCancel(ctx)
 	return &Inspector{
 		ctx: loopCtx, taskCtx: ctx, cancel: cancel, loadConfig: loadConfig, alloc: alloc, committer: committer, sched: sched,
-		summaries: map[manifest.Target]*summary{},
-		dirty:     map[manifest.Target]struct{}{},
-		cooldown:  map[manifest.Target]time.Time{},
-		table:     newTaskTable(),
+		pluginContextOf: pluginContextOf,
+		summaries:       map[manifest.Target]*summary{},
+		dirty:           map[manifest.Target]struct{}{},
+		cooldown:        map[manifest.Target]time.Time{},
+		table:           newTaskTable(),
 	}
 }
 
@@ -108,13 +111,18 @@ func (i *Inspector) ManifestChanged(_ context.Context, m *pkindexpb.Manifest) {
 }
 
 // ManifestDropped removes the summary, dirty mark and cooldown of a dropped
-// index on a vchannel (see manifest.Observer).
+// index on a vchannel, and cancels any Init task still holding a slot in the
+// table (see manifest.Observer).
 func (i *Inspector) ManifestDropped(_ context.Context, target manifest.Target) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	delete(i.summaries, target)
 	delete(i.dirty, target)
 	delete(i.cooldown, target)
+	t := i.table.get(target)
+	i.mu.Unlock()
+	if t != nil {
+		t.cancelDropped("manifest dropped")
+	}
 }
 
 func (i *Inspector) observe(m *pkindexpb.Manifest, now time.Time) {
@@ -283,7 +291,7 @@ func (i *Inspector) launch(target manifest.Target, cfg Config, now time.Time) bo
 	if i.ctx.Err() != nil {
 		return false
 	}
-	t := newTask(i.taskCtx, p, begin, begin+1, cfg, i.alloc, i.committer, i.onTerminal)
+	t := newTask(i.taskCtx, p, begin, begin+1, cfg, i.alloc, i.committer, i.pluginContextOf, i.onTerminal)
 	i.mu.Lock()
 	ok = i.table.add(t)
 	if ok {
@@ -309,7 +317,11 @@ func (i *Inspector) onTerminal(t *Task) {
 	i.table.remove(t.taskID)
 	if i.summaries[t.target] != nil {
 		if state == taskcommon.Failed {
-			i.cooldown[t.target] = time.Now().Add(failureCooldown)
+			cooldown := failureCooldown
+			if t.isKeyUnavailable() {
+				cooldown = keyUnavailableCooldown
+			}
+			i.cooldown[t.target] = time.Now().Add(cooldown)
 		}
 		i.dirty[t.target] = struct{}{}
 	}

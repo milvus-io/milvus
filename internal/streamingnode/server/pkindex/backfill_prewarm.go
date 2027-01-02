@@ -84,6 +84,7 @@ type backfillPrewarmSession struct {
 	vchannel     string
 	collectionID int64
 	indexID      int64
+	ezID         int64
 	cutTT        uint64
 	cutMsgID     message.MessageID
 	pkFieldID    int64
@@ -241,6 +242,11 @@ func (r *Recovery) StartBackfillPrewarm(
 			r.mu.Unlock()
 			return nil, status.NewUnrecoverableError("unsupported primary key data type %s on vchannel %s", dt, vchannel)
 		}
+		ezID, err := parseCollectionEzID(vchState.Schema.GetProperties())
+		if err != nil {
+			r.mu.Unlock()
+			return nil, status.NewUnrecoverableError("parse encryption zone on vchannel %s: %v", vchannel, err)
+		}
 
 		// Cancel any stale prewarm left from a different index ID and wait for
 		// its goroutine to exit before detaching or removing r.prewarms[vchannel].
@@ -272,6 +278,7 @@ func (r *Recovery) StartBackfillPrewarm(
 			vchannel:     vchannel,
 			collectionID: pin.CollectionID,
 			indexID:      pin.IndexID,
+			ezID:         ezID,
 			cutTT:        pin.CutTimeTick,
 			cutMsgID:     pin.CutMessageID,
 			pkFieldID:    pkField.GetFieldID(),
@@ -508,6 +515,7 @@ func (r *Recovery) loadAndInstallBase(
 		VChannel:       sess.vchannel,
 		CollectionID:   sess.collectionID,
 		IndexID:        sess.indexID,
+		EzID:           sess.ezID,
 		PKDataType:     sess.pkDataType,
 		EnableTimeTick: sess.cutTT,
 	})

@@ -68,6 +68,12 @@ func (tb *taskTable) has(target manifest.Target) bool {
 	return ok
 }
 
+func (tb *taskTable) get(target manifest.Target) *Task {
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+	return tb.byVC[target]
+}
+
 func (tb *taskTable) len() int {
 	tb.mu.RLock()
 	defer tb.mu.RUnlock()
