@@ -6838,6 +6838,51 @@ func (s *SearchPipelineSuite) TestCompareJSONValuesMixedTypes() {
 	s.Equal(1, cmp) // "10" > "\"hello\"" because '1' > '"'
 }
 
+func (s *SearchPipelineSuite) TestOrderByOperatorNaN() {
+	nan, inf := math.NaN(), math.Inf(1)
+	nan32, inf32 := float32(nan), float32(inf)
+	for _, field := range []*schemapb.FieldData{
+		testutils.NewFloatFieldDataWithValue("price", []float32{nan32, inf32, 3, 0, nan32, -inf32, nan32}),
+		testutils.NewDoubleFieldDataWithValue("price", []float64{nan, inf, 3, 0, nan, -inf, nan}),
+	} {
+		typeutil.SetFieldDataValidData(field, []bool{true, true, true, false, true, true, true})
+		// Among NaNs, rank moves ID 1 behind IDs 7 and 5, which stay in hit order.
+		result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+			Ids:    testSearchResultIDs(1, 2, 3, 4, 7, 6, 5),
+			Scores: []float32{7, 6, 5, 4, 3, 2, 1},
+			Topks:  []int64{7},
+			FieldsData: []*schemapb.FieldData{
+				field,
+				testutils.NewInt64FieldDataWithValue("rank", []int64{2, 3, 0, 0, 1, 0, 1}),
+			},
+		}}
+		for _, tc := range []struct {
+			name       string
+			ascending  bool
+			nullsFirst bool
+			want       []int64
+		}{
+			{"asc_nulls_first", true, true, []int64{4, 6, 3, 2, 7, 5, 1}},
+			{"asc_nulls_last", true, false, []int64{6, 3, 2, 7, 5, 1, 4}},
+			{"desc_nulls_first", false, true, []int64{4, 7, 5, 1, 2, 3, 6}},
+			{"desc_nulls_last", false, false, []int64{7, 5, 1, 2, 3, 6, 4}},
+		} {
+			s.Run(field.GetType().String()+"/"+tc.name, func() {
+				op := &orderByOperator{
+					orderByFields: []OrderByField{
+						{FieldName: "price", Ascending: tc.ascending, NullsFirst: tc.nullsFirst},
+						{FieldName: "rank", Ascending: true},
+					},
+					groupByFieldId: -1,
+				}
+				outputs, err := op.run(context.Background(), s.span, proto.CloneOf(result))
+				s.Require().NoError(err)
+				s.Equal(tc.want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+			})
+		}
+	}
+}
+
 // Test orderByOperator with Float field type
 func (s *SearchPipelineSuite) TestOrderByOperatorFloatField() {
 	result := &milvuspb.SearchResults{
