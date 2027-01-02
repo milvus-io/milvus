@@ -291,6 +291,7 @@ const (
 	// FeatureExecuteDQL: one ExecuteDQL batch, over gRPC or the RESTful API.
 	// Each Search operation in the batch also counts as a search.
 	FeatureExecuteDQL
+	FeatureQueryAggApproxCountDistinct
 	numFeatures // must be last
 )
 
@@ -516,6 +517,8 @@ var featureNames = [numFeatures]string{
 	FeatureQueryAggVariance:    "query_aggregation=variance",
 	FeatureQueryAggStddev:      "query_aggregation=stddev",
 	FeatureExecuteDQL:          "execute_dql",
+
+	FeatureQueryAggApproxCountDistinct: "query_aggregation=approx_count_distinct",
 }
 
 // Role is the node role that owns a counter. Every role's GetFeatureUsage
@@ -744,6 +747,8 @@ func QueryAggregationFeature(op string) (f Feature, ok bool) {
 	switch op {
 	case "count":
 		return FeatureQueryAggCount, true
+	case "approx_count_distinct":
+		return FeatureQueryAggApproxCountDistinct, true
 	case "sum":
 		return FeatureQueryAggSum, true
 	case "min":

@@ -244,6 +244,15 @@ set( FETCHCONTENT_BASE_DIR ${MILVUS_BINARY_DIR}/3rdparty_download )
 set( FETCHCONTENT_QUIET OFF )
 include( ThirdPartyPackages )
 
+# DataSketches HLL is header-only. Do not configure its other sketches or tests.
+FetchContent_Declare(datasketches
+    URL https://codeload.github.com/apache/datasketches-cpp/tar.gz/refs/tags/5.3.1
+    URL_HASH SHA256=aff0b524eb0607bdd28102137fa3c701560faeb4654af4ba108a9f312dc4ffd3
+    SOURCE_SUBDIR hll/include)
+FetchContent_MakeAvailable(datasketches)
+include_directories(SYSTEM ${datasketches_SOURCE_DIR}/common/include
+                           ${datasketches_SOURCE_DIR}/hll/include)
+
 # **************************** Compiler arguments ****************************
 message( STATUS "Building Milvus CPU version" )
 

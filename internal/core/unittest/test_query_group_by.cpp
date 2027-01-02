@@ -977,7 +977,7 @@ TEST_P(QueryAggTest, PercentileGlobalReturnsArrayColumn) {
     }
 }
 
-TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
+TEST_P(QueryAggTest, ArrayAggregatePlanMarksPayloadQuotaScope) {
     auto field_id = field_map_[int64_field];
     proto::plan::PlanNode percentile_plan_node;
     auto* percentile_query = percentile_plan_node.mutable_query();
@@ -989,7 +989,15 @@ TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
     auto percentile_plan =
         milvus::query::ProtoParser(schema_).CreateRetrievePlan(
             percentile_plan_node);
-    EXPECT_TRUE(percentile_plan->plan_node_->has_percentile_);
+    EXPECT_TRUE(percentile_plan->plan_node_->has_array_aggregate_);
+
+    percentile->set_op(proto::plan::hll);
+    auto hll_plan = milvus::query::ProtoParser(schema_).CreateRetrievePlan(
+        percentile_plan_node);
+    EXPECT_TRUE(hll_plan->plan_node_->has_array_aggregate_);
+    percentile->set_input_type(proto::schema::Float);
+    EXPECT_ANY_THROW(milvus::query::ProtoParser(schema_).CreateRetrievePlan(
+        percentile_plan_node));
 
     proto::plan::PlanNode sum_plan_node;
     auto* sum_query = sum_plan_node.mutable_query();
@@ -999,7 +1007,7 @@ TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
     sum->set_field_id(field_id.get());
     auto sum_plan =
         milvus::query::ProtoParser(schema_).CreateRetrievePlan(sum_plan_node);
-    EXPECT_FALSE(sum_plan->plan_node_->has_percentile_);
+    EXPECT_FALSE(sum_plan->plan_node_->has_array_aggregate_);
 }
 
 // Partial groups are not the query result. The output limit applies to the page

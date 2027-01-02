@@ -26,6 +26,7 @@ var physicalFactories = map[planpb.AggregateOp]physicalFactory{
 	planpb.AggregateOp_max:  {bind: orderedOperator},
 	planpb.AggregateOp_mean: {bind: varianceOperator},
 	planpb.AggregateOp_m2:   {bind: varianceOperator},
+	planpb.AggregateOp_hll:  {bind: hllOperator},
 	planpb.AggregateOp_percentile: {
 		bind:   percentileOperator,
 		retain: func(s columnState) retainedColumn { return s.(*percentileState).rows },
@@ -36,6 +37,7 @@ var mergeFunctions = map[planpb.AggregateMergeRule_Function][]mergeSignature{
 	planpb.AggregateMergeRule_ADD:        {unarySignature(planpb.AggregateOp_sum, mergeSum), unarySignature(planpb.AggregateOp_count, mergeSum)},
 	planpb.AggregateMergeRule_MINIMUM:    {unarySignature(planpb.AggregateOp_min, mergeOrdered)},
 	planpb.AggregateMergeRule_MAXIMUM:    {unarySignature(planpb.AggregateOp_max, mergeOrdered)},
+	planpb.AggregateMergeRule_HLL_UNION:  {unarySignature(planpb.AggregateOp_hll, mergeHLL)},
 	planpb.AggregateMergeRule_PERCENTILE: {unarySignature(planpb.AggregateOp_percentile, mergePercentile)},
 	planpb.AggregateMergeRule_VARIANCE:   {{inputs: []planpb.AggregateOp{planpb.AggregateOp_mean, planpb.AggregateOp_count, planpb.AggregateOp_m2}, outputs: []int{0, 2}, apply: mergeVariance}},
 }

@@ -50,6 +50,7 @@ enum	milvus.proto.milvus.WriteCondition.Op.GT
 enum	milvus.proto.milvus.WriteCondition.Op.GTE
 enum	milvus.proto.milvus.WriteCondition.Op.OP_UNSPECIFIED
 enum	milvus.proto.plan.AggregateMergeRule.Function.ADD
+enum	milvus.proto.plan.AggregateMergeRule.Function.HLL_UNION
 enum	milvus.proto.plan.AggregateMergeRule.Function.MAXIMUM
 enum	milvus.proto.plan.AggregateMergeRule.Function.MINIMUM
 enum	milvus.proto.plan.AggregateMergeRule.Function.PERCENTILE
@@ -57,6 +58,7 @@ enum	milvus.proto.plan.AggregateMergeRule.Function.UNKNOWN
 enum	milvus.proto.plan.AggregateMergeRule.Function.VARIANCE
 enum	milvus.proto.plan.AggregateOp.avg
 enum	milvus.proto.plan.AggregateOp.count
+enum	milvus.proto.plan.AggregateOp.hll
 enum	milvus.proto.plan.AggregateOp.m2
 enum	milvus.proto.plan.AggregateOp.max
 enum	milvus.proto.plan.AggregateOp.mean

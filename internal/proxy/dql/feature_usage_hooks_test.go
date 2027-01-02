@@ -698,6 +698,12 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 		assert.Equal(t, map[string]int64{"query_aggregation=stddev": 1}, delta(before, counterSnapshot()))
 	})
 
+	t.Run("approx_count_distinct counts once per query across fields", func(t *testing.T) {
+		before := counterSnapshot()
+		recordQueryAggregationFeatures(aggregatesOf(t, "approx_count_distinct(age)", "APPROX_COUNT_DISTINCT(score)"))
+		assert.Equal(t, map[string]int64{"query_aggregation=approx_count_distinct": 1}, delta(before, counterSnapshot()))
+	})
+
 	t.Run("query aggregation: avg counts as avg, not sum and count", func(t *testing.T) {
 		before := counterSnapshot()
 		recordQueryAggregationFeatures(aggregatesOf(t, "avg(age)", "max(age)", "MAX(score)"))

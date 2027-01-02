@@ -324,7 +324,7 @@ func (s *Suite) TestAggregationAndOrdering() {
 	ctx := context.Background()
 	s.ensureCollection(ctx)
 
-	for _, op := range []string{"count", "sum", "min", "max", "avg"} {
+	for _, op := range []string{"count", "sum", "min", "max", "avg", "approx_count_distinct"} {
 		s.Run("query_aggregation="+op, func() {
 			arg := pkField
 			if op == "count" {

@@ -211,3 +211,4 @@ counter	proxy	calc_distance
 counter	proxy	query_aggregation=variance
 counter	proxy	query_aggregation=stddev
 counter	proxy	execute_dql
+counter	proxy	query_aggregation=approx_count_distinct

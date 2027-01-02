@@ -294,13 +294,25 @@ func extractSegcoreResult(
 			return nil, err
 		}
 	}
-	if agg.RequiresSelection(req.GetReq().GetAggregates()) {
-		if err := CheckAggregationOutputSize(merged); err != nil {
+	return checkArrayAggregateOutput(req.GetReq(), merged)
+}
+
+// Array aggregate payloads can grow across segments even if each segment
+// fits the quota. Group keys and ordinary projected arrays are not partials.
+func checkArrayAggregateOutput(req *internalpb.RetrieveRequest, result *segcorepb.RetrieveResults) (*segcorepb.RetrieveResults, error) {
+	if len(req.GetAggregates()) == 0 {
+		return result, nil
+	}
+	for i, field := range result.GetFieldsData() {
+		if i < len(req.GetGroupByFieldIds()) || field.GetType() != schemapb.DataType_Array {
+			continue
+		}
+		if err := CheckAggregationOutputSize(result); err != nil {
 			return nil, err
 		}
+		break
 	}
-
-	return merged, nil
+	return result, nil
 }
 
 // RunDelegatorQueryPipeline is the single entry point for Delegator-level query reduction.
@@ -412,7 +424,8 @@ func emptySegcoreResult(req *querypb.QueryRequest, schema *schemapb.CollectionSc
 		if err != nil {
 			return nil, err
 		}
-		return &segcorepb.RetrieveResults{FieldsData: wire.FieldsData, AllRetrieveCount: wire.AllRetrieveCount}, nil
+		result := &segcorepb.RetrieveResults{FieldsData: wire.FieldsData, AllRetrieveCount: wire.AllRetrieveCount}
+		return checkArrayAggregateOutput(req.GetReq(), result)
 	}
 
 	empty := &segcorepb.RetrieveResults{}

@@ -1,7 +1,9 @@
 package segments
 
 import (
+	"encoding/hex"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,10 +11,12 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -81,4 +85,97 @@ func TestEmptyQNGlobalIdentityProjectsValidity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []bool{false}, result.FieldsData[0].GetValidData())
 	require.Equal(t, []bool{true}, result.FieldsData[1].GetValidData())
+}
+
+func TestHLLQueryNodePartials(t *testing.T) {
+	schema := testQueryPipelineSchema()
+	op, err := agg.NewAggregate("approx_count_distinct", 101, "estimate", schemapb.DataType_Int64)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{op})
+	require.NoError(t, err)
+	req := buildQueryReqForDelegator(-1, nil, nil, nil, plan.Physical)
+	m, err := plan.FieldMap([]string{"estimate"}, nil)
+	require.NoError(t, err)
+	col := nativeHLLColumn(t)
+	part := &segcorepb.RetrieveResults{FieldsData: []*schemapb.FieldData{col}}
+	for _, tc := range []struct {
+		inputs []*segcorepb.RetrieveResults
+		want   int64
+	}{
+		{nil, 0}, {[]*segcorepb.RetrieveResults{part}, 3}, {[]*segcorepb.RetrieveResults{part, part}, 3},
+	} {
+		result, _, err := RunQNQueryPipeline(t.Context(), req, schema, nil, tc.inputs, nil, nil, nil, &segcore.RetrievePlan{})
+		require.NoError(t, err)
+		require.Len(t, result.FieldsData, 1)
+		require.Equal(t, schemapb.DataType_Array, result.FieldsData[0].GetType())
+		require.Equal(t, schemapb.DataType_Int64, result.FieldsData[0].GetScalars().GetArrayData().GetElementType())
+		out, err := m.Finalize(result.FieldsData)
+		require.NoError(t, err)
+		require.Equal(t, []int64{tc.want}, out[0].GetScalars().GetLongData().Data)
+	}
+}
+
+func nativeHLLColumn(t *testing.T) *schemapb.FieldData {
+	t.Helper()
+	// A native compact HLL_8 cell with three distinct integer values.
+	wire, err := hex.DecodeString("08161a25421f0a1b1a190a171482829ce0b080c2810881f9f6b2a083afe805d9c99d5f10058a010101")
+	require.NoError(t, err)
+	col := new(schemapb.FieldData)
+	require.NoError(t, proto.Unmarshal(wire, col))
+	return col
+}
+
+func TestHLLQNOutputLimitAfterMerge(t *testing.T) {
+	table := paramtable.Get()
+	key := table.QuotaConfig.MaxOutputSize.Key
+	original := table.QuotaConfig.MaxOutputSize.GetValue()
+	t.Cleanup(func() { require.NoError(t, table.Save(key, original)) })
+	setLimit := func(n int) { require.NoError(t, table.Save(key, strconv.Itoa(n))) }
+
+	schema := testQueryPipelineSchema()
+	hll, err := agg.NewAggregate("approx_count_distinct", 101, "estimate", schemapb.DataType_Int64)
+	require.NoError(t, err)
+	sum, err := agg.NewAggregate("sum", 101, "total", schemapb.DataType_Int64)
+	require.NoError(t, err)
+	run := func(ops []agg.LogicalAggregate, keys []int64, inputs ...*segcorepb.RetrieveResults) (*segcorepb.RetrieveResults, error) {
+		plan, err := agg.CompileAggregationPlan(ops)
+		require.NoError(t, err)
+		req := buildQueryReqForDelegator(-1, nil, nil, keys, plan.Physical)
+		result, _, err := RunQNQueryPipeline(t.Context(), req, schema, nil, inputs, nil, nil, nil, &segcore.RetrievePlan{})
+		return result, err
+	}
+
+	// Both segments fit separately. The merged groups exceed the same quota.
+	grouped := func(id int64) *segcorepb.RetrieveResults {
+		return &segcorepb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+			makeInt64Field(100, "pk", []int64{id}), nativeHLLColumn(t),
+		}}
+	}
+	ops, keys := []agg.LogicalAggregate{hll}, []int64{100}
+	a, b := grouped(1), grouped(2)
+	setLimit(0)
+	merged, err := run(ops, keys, a, b)
+	require.NoError(t, err)
+	size := proto.Size(merged)
+	require.Greater(t, size, max(proto.Size(a), proto.Size(b)))
+	setLimit(size)
+	_, err = run(ops, keys, a, b)
+	require.NoError(t, err)
+	setLimit(size - 1)
+	_, err = run(ops, keys, a)
+	require.NoError(t, err)
+	_, err = run(ops, keys, a, b)
+	require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
+
+	// Cover empty global identity, mixed physical columns, and scalar-only output.
+	setLimit(1)
+	_, err = run(ops, nil)
+	require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
+	total := makeInt64Field(0, "", []int64{42})
+	_, err = run([]agg.LogicalAggregate{sum, hll}, nil, &segcorepb.RetrieveResults{
+		FieldsData: []*schemapb.FieldData{total, nativeHLLColumn(t)},
+	})
+	require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
+	_, err = run([]agg.LogicalAggregate{sum}, nil, &segcorepb.RetrieveResults{FieldsData: []*schemapb.FieldData{total}})
+	require.NoError(t, err)
 }
