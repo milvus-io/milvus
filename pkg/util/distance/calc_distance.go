@@ -141,6 +141,13 @@ func CalcFloatDistance(dim int64, left, right []float32, metric string) ([]float
 	leftNum := int64(len(left)) / dim
 	rightNum := int64(len(right)) / dim
 
+	// A single reference vector has no other left rows to run in parallel.
+	if leftNum == 1 {
+		result := make([]float32, rightNum)
+		CalcFFBatch(dim, left, 0, right, metricUpper, &result)
+		return result, nil
+	}
+
 	distArray := make([]float32, leftNum*rightNum)
 
 	// Multi-threads to calculate distance. TODO: avoid too many go routines

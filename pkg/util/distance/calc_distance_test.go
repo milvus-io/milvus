@@ -165,6 +165,37 @@ func Test_CalcCosine(t *testing.T) {
 	assert.Equal(t, float32(0), distance)
 }
 
+func TestCalcFloatDistanceSingleReference(t *testing.T) {
+	left := []float32{3, 4}
+	right := []float32{3, 4, -4, 3, 0, 0}
+	for _, tc := range []struct {
+		metric string
+		want   []float32
+	}{
+		{"l2", []float32{0, 50, 25}},
+		{"ip", []float32{25, 0, 0}},
+		{"cosine", []float32{1, 0, 0}},
+	} {
+		t.Run(tc.metric, func(t *testing.T) {
+			got, err := CalcFloatDistance(2, left, right, tc.metric)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func BenchmarkCalcFloatDistanceSingleReference(b *testing.B) {
+	const dim = 128
+	left := CreateFloatArray(1, dim)
+	right := CreateFloatArray(32, dim)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := CalcFloatDistance(dim, left, right, L2); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func Test_CalcFloatDistance(t *testing.T) {
 	var dim int64 = 128
 	var leftNum int64 = 10
