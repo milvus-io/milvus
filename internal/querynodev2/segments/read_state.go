@@ -5,13 +5,17 @@ import (
 	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // ReadState owns one immutable set of sealed columns/indexes and shares the
@@ -29,6 +33,7 @@ type sealedReadState struct {
 	parent             *LocalSegment
 	native             segcore.CSegment
 	fieldSizes         map[int64]uint64
+	indexes            []*IndexedFieldInfo
 	relatedDataSize    int64
 	hasRelatedDataSize bool
 	binlogSize         int64
@@ -78,6 +83,92 @@ func (s *sealedReadState) RowNum() int64 {
 
 func (s *sealedReadState) MemSize() int64 {
 	return s.native.MemSize()
+}
+
+func (s *sealedReadState) GetIndexByID(indexID int64) *IndexedFieldInfo {
+	if s.indexes == nil {
+		return s.parent.GetIndexByID(indexID)
+	}
+	for _, info := range s.indexes {
+		if info.IndexInfo.GetIndexID() == indexID {
+			return cloneIndexedFieldInfo(info)
+		}
+	}
+	return nil
+}
+
+func (s *sealedReadState) GetIndex(fieldID int64) []*IndexedFieldInfo {
+	if s.indexes == nil {
+		return s.parent.GetIndex(fieldID)
+	}
+	var result []*IndexedFieldInfo
+	for _, info := range s.indexes {
+		if info.IndexInfo.GetFieldID() == fieldID {
+			result = append(result, cloneIndexedFieldInfo(info))
+		}
+	}
+	return result
+}
+
+func (s *sealedReadState) ExistIndex(fieldID int64) bool {
+	if s.indexes == nil {
+		return s.parent.ExistIndex(fieldID)
+	}
+	for _, info := range s.indexes {
+		if info.IndexInfo.GetFieldID() == fieldID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sealedReadState) Indexes() []*IndexedFieldInfo {
+	if s.indexes == nil {
+		return s.parent.Indexes()
+	}
+	result := make([]*IndexedFieldInfo, 0, len(s.indexes))
+	for _, info := range s.indexes {
+		result = append(result, cloneIndexedFieldInfo(info))
+	}
+	return result
+}
+
+func (s *sealedReadState) IsLazyLoad() bool {
+	if s.indexes == nil {
+		return s.parent.IsLazyLoad()
+	}
+	return false
+}
+
+func (s *sealedReadState) ResetIndexesLazyLoad(bool) {}
+
+func buildLoadedFieldIndexes(info *querypb.SegmentLoadInfo, collection *Collection) []*IndexedFieldInfo {
+	indexInfos := info.GetIndexInfos()
+	result := make([]*IndexedFieldInfo, 0, len(indexInfos))
+	if len(indexInfos) == 0 {
+		return result
+	}
+	var schema *schemapb.CollectionSchema
+	if collection != nil {
+		schema = collection.Schema()
+	}
+	for _, indexInfo := range indexInfos {
+		if indexInfo == nil || len(indexInfo.GetIndexFilePaths()) == 0 {
+			continue
+		}
+		if schema != nil && typeutil.FindFieldSchemaByID(schema, indexInfo.GetFieldID()) == nil {
+			continue
+		}
+		cloned := proto.Clone(indexInfo).(*querypb.FieldIndexInfo)
+		result = append(result, &IndexedFieldInfo{
+			FieldBinlog: &datapb.FieldBinlog{
+				FieldID: cloned.GetFieldID(),
+			},
+			IndexInfo: cloned,
+			IsLoaded:  true,
+		})
+	}
+	return result
 }
 
 // PinInitialReadState forks a freshly loaded base with the same schema and load scope.
@@ -141,6 +232,7 @@ func (read *sealedReadState) validateLoad(ctx context.Context, info *querypb.Seg
 	}
 	manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 	read.fieldSizes, _ = manifest.FieldUncompressedSizes(collection.Schema(), info.GetNumOfRows())
+	read.indexes = buildLoadedFieldIndexes(info, collection)
 	read.relatedDataSize = calculateSegmentLogSizeWithManifest(info, manifest)
 	read.hasRelatedDataSize = true
 	read.binlogSize = calculateSegmentMemorySize(info)
@@ -152,15 +244,21 @@ func (s *sealedReadState) HasFieldData(fieldID int64) bool {
 	return s.native.HasFieldData(fieldID)
 }
 
-// AdoptReadState releases the base's references to columns no live view needs.
+// AdoptReadState releases the base's references to columns no live view needs
+// and updates the base's index metadata to match the adopted read state.
 // Existing query forks retain their own immutable published state.
 func (s *LocalSegment) AdoptReadState(state ReadState) error {
 	read, ok := state.(*sealedReadState)
 	if !ok || read == nil || read.parent != s {
 		return merr.WrapErrServiceInternalMsg("read state belongs to another physical segment")
 	}
+	s.adoptMu.Lock()
+	defer s.adoptMu.Unlock()
 	if err := segcore.AdoptSealedReadState(s.csegment, read.native); err != nil {
 		return err
+	}
+	if read.indexes != nil {
+		s.replaceFieldIndexes(read.indexes)
 	}
 	if read.hasRelatedDataSize && s.relatedDataSize != nil {
 		s.relatedDataSize.Store(read.relatedDataSize)

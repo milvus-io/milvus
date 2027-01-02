@@ -365,6 +365,8 @@ type LocalSegment struct {
 	lastDeltaTimestamp *atomic.Uint64
 	fields             *typeutil.ConcurrentMap[int64, *FieldInfo]
 	fieldIndexes       *typeutil.ConcurrentMap[int64, *IndexedFieldInfo] // indexID -> IndexedFieldInfo
+	fieldIndexesMu     sync.RWMutex
+	adoptMu            sync.Mutex
 	fieldJSONStats     map[int64]*querypb.JsonStatsInfo
 	fieldJSONStatsMu   sync.RWMutex
 }
@@ -567,11 +569,15 @@ func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
 }
 
 func (s *LocalSegment) GetIndexByID(indexID int64) *IndexedFieldInfo {
+	s.fieldIndexesMu.RLock()
+	defer s.fieldIndexesMu.RUnlock()
 	info, _ := s.fieldIndexes.Get(indexID)
 	return info
 }
 
 func (s *LocalSegment) GetIndex(fieldID int64) []*IndexedFieldInfo {
+	s.fieldIndexesMu.RLock()
+	defer s.fieldIndexesMu.RUnlock()
 	var info []*IndexedFieldInfo
 	s.fieldIndexes.Range(func(key int64, value *IndexedFieldInfo) bool {
 		if value.IndexInfo.FieldID == fieldID {
@@ -583,6 +589,8 @@ func (s *LocalSegment) GetIndex(fieldID int64) []*IndexedFieldInfo {
 }
 
 func (s *LocalSegment) ExistIndex(fieldID int64) bool {
+	s.fieldIndexesMu.RLock()
+	defer s.fieldIndexesMu.RUnlock()
 	contain := false
 	s.fieldIndexes.Range(func(key int64, value *IndexedFieldInfo) bool {
 		if value.IndexInfo.FieldID == fieldID {
@@ -612,12 +620,38 @@ func (s *LocalSegment) HasFieldData(fieldID int64) bool {
 }
 
 func (s *LocalSegment) Indexes() []*IndexedFieldInfo {
+	s.fieldIndexesMu.RLock()
+	defer s.fieldIndexesMu.RUnlock()
 	var result []*IndexedFieldInfo
 	s.fieldIndexes.Range(func(key int64, value *IndexedFieldInfo) bool {
 		result = append(result, value)
 		return true
 	})
 	return result
+}
+
+func (s *LocalSegment) replaceFieldIndexes(indexes []*IndexedFieldInfo) {
+	next := typeutil.NewConcurrentMap[int64, *IndexedFieldInfo]()
+	for _, info := range indexes {
+		if info == nil || info.IndexInfo == nil {
+			continue
+		}
+		next.Insert(info.IndexInfo.GetIndexID(), cloneIndexedFieldInfo(info))
+	}
+	s.fieldIndexesMu.Lock()
+	s.fieldIndexes = next
+	s.fieldIndexesMu.Unlock()
+}
+
+func cloneIndexedFieldInfo(info *IndexedFieldInfo) *IndexedFieldInfo {
+	if info == nil {
+		return nil
+	}
+	return &IndexedFieldInfo{
+		FieldBinlog: info.FieldBinlog,
+		IndexInfo:   info.IndexInfo,
+		IsLoaded:    info.IsLoaded,
+	}
 }
 
 func (s *LocalSegment) IsLazyLoad() bool {

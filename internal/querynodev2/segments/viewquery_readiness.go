@@ -12,6 +12,8 @@ import (
 // Call after loading/reopening, before acknowledging the requesting view.
 func (s *LocalSegment) ValidateQueryViewFields(collection *Collection) error {
 	return s.validateQueryViewFields(collection, s.HasFieldData, func(id int64) bool {
+		s.fieldIndexesMu.RLock()
+		defer s.fieldIndexesMu.RUnlock()
 		indexed := false
 		s.fieldIndexes.Range(func(_ int64, index *IndexedFieldInfo) bool {
 			indexed = queryViewHasIndexFiles(index.IndexInfo, id)

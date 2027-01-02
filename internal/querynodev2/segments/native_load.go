@@ -250,6 +250,7 @@ func (segment *LocalSegment) loadSealed(ctx context.Context, loadInfo *querypb.S
 	}
 
 	return measureLoadPhase(sealedPostLoadStage, func() error {
+		segment.fieldIndexesMu.Lock()
 		for _, indexInfo := range loadInfo.IndexInfos {
 			segment.fieldIndexes.Insert(indexInfo.GetIndexID(), &IndexedFieldInfo{
 				FieldBinlog: &datapb.FieldBinlog{
@@ -259,6 +260,7 @@ func (segment *LocalSegment) loadSealed(ctx context.Context, loadInfo *querypb.S
 				IsLoaded:  true,
 			})
 		}
+		segment.fieldIndexesMu.Unlock()
 
 		// TODO: Revisit the legacy entry-count repair (#23654). The field indexes
 		// above retain field IDs without the binlogs that patchEntryNumber checks.
@@ -287,6 +289,7 @@ func recordLoadedSegmentSize(ctx context.Context, local *LocalSegment) {
 func (segment *LocalSegment) patchEntryNumber(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, cm storage.ChunkManager) error {
 	var needReset bool
 
+	segment.fieldIndexesMu.RLock()
 	segment.fieldIndexes.Range(func(indexID int64, info *IndexedFieldInfo) bool {
 		for _, info := range info.FieldBinlog.GetBinlogs() {
 			if info.GetEntriesNum() == 0 {
@@ -296,6 +299,7 @@ func (segment *LocalSegment) patchEntryNumber(ctx context.Context, loadInfo *que
 		}
 		return true
 	})
+	segment.fieldIndexesMu.RUnlock()
 	if !needReset {
 		return nil
 	}
@@ -337,6 +341,7 @@ func (segment *LocalSegment) patchEntryNumber(ctx context.Context, loadInfo *que
 	}
 
 	var err error
+	segment.fieldIndexesMu.Lock()
 	segment.fieldIndexes.Range(func(indexID int64, info *IndexedFieldInfo) bool {
 		if len(info.FieldBinlog.GetBinlogs()) != len(counts) {
 			err = merr.WrapErrDataIntegrityMsg("rowID & index binlog number not matched")
@@ -347,6 +352,7 @@ func (segment *LocalSegment) patchEntryNumber(ctx context.Context, loadInfo *que
 		}
 		return true
 	})
+	segment.fieldIndexesMu.Unlock()
 	return err
 }
 
