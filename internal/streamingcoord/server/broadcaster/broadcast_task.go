@@ -24,12 +24,19 @@ import (
 
 // newBroadcastTaskFromProto creates a new broadcast task from the proto.
 func newBroadcastTaskFromProto(proto *streamingpb.BroadcastTask, metrics *broadcasterMetrics, ackCallbackScheduler *ackCallbackScheduler) *broadcastTask {
-	msg := message.NewBroadcastMutableMessageBeforeAppend(proto.Message.Payload, proto.Message.Properties)
+	properties := proto.Message.Properties
+	binding := properties[ddlProperty]
+	if binding != "" {
+		properties = maps.Clone(properties)
+		delete(properties, ddlProperty)
+	}
+	msg := message.NewBroadcastMutableMessageBeforeAppend(proto.Message.Payload, properties)
 	m := metrics.NewBroadcastTask(msg.MessageType(), proto.GetState(), msg.BroadcastHeader().ResourceKeys.Collect())
 
 	fixAckInfoFromProto(proto, len(msg.BroadcastHeader().VChannels))
 
 	bt := &broadcastTask{
+		ddlBinding:             binding,
 		mu:                     sync.Mutex{},
 		taskMetricsGuard:       m,
 		msg:                    msg,
@@ -117,6 +124,7 @@ func newBroadcastTaskFromImmutableMessage(msg message.ImmutableMessage, metrics 
 
 // broadcastTask is the state of the broadcast task.
 type broadcastTask struct {
+	ddlBinding string // immutable, local to this cluster
 	mlog.Binder
 	*taskMetricsGuard
 
@@ -174,7 +182,7 @@ func (b *broadcastTask) BroadcastResult() (message.BroadcastMutableMessage, map[
 }
 
 // broadcastResult zips the vchannels of the task with their acked checkpoints.
-// Returns acked=false and a nil result when any vchannel has no checkpoint yet.
+// Returns false if any checkpoint is missing or cannot be decoded.
 // Caller must hold b.mu.
 func (b *broadcastTask) broadcastResult() (message.BroadcastMutableMessage, map[string]*types.AppendResult, bool) {
 	vchannels := b.header().VChannels
@@ -193,9 +201,23 @@ func (b *broadcastTask) broadcastResult() (message.BroadcastMutableMessage, map[
 		if cp == nil || cp.TimeTick == 0 {
 			return b.msg, nil, false
 		}
+		// Legacy ACKs may have no message IDs. Validate any IDs that are
+		// present before using a recovered result to answer an RPC.
+		var id, confirmed message.MessageID
+		var err error
+		if cp.MessageId != nil {
+			if id, err = message.UnmarshalMessageID(cp.MessageId); err != nil {
+				return b.msg, nil, false
+			}
+		}
+		if cp.LastConfirmedMessageId != nil {
+			if confirmed, err = message.UnmarshalMessageID(cp.LastConfirmedMessageId); err != nil {
+				return b.msg, nil, false
+			}
+		}
 		result[vchannel] = &types.AppendResult{
-			MessageID:              message.MustUnmarshalMessageID(cp.MessageId),
-			LastConfirmedMessageID: message.MustUnmarshalMessageID(cp.LastConfirmedMessageId),
+			MessageID:              id,
+			LastConfirmedMessageID: confirmed,
 			TimeTick:               cp.TimeTick,
 			AckDataVersion:         proto.CloneOf(cp.AckDataVersion),
 			Extra:                  cp.GetExtra(),
@@ -263,8 +285,8 @@ func (b *broadcastTask) PendingBroadcastMessages() []message.MutableMessage {
 // pendingBroadcastMessages returns pending messages without acquiring b.mu.
 // Caller must hold b.mu.
 func (b *broadcastTask) pendingBroadcastMessages() []message.MutableMessage {
-	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, b.task.Message.Properties)
-	msgs := msg.SplitIntoMutableMessage()
+	// Split the WAL message, never the catalog envelope with the local DDL binding.
+	msgs := b.msg.SplitIntoMutableMessage()
 	// Observed copies are awaiting consumption in their original WAL.
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
@@ -392,8 +414,8 @@ func (b *broadcastTask) GetImmutableMessageFromVChannel(vchannel string) message
 }
 
 func (b *broadcastTask) getImmutableMessageFromVChannel(vchannel string, result *types.AppendResult) message.ImmutableMessage {
-	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, b.task.Message.Properties)
-	msgs := msg.SplitIntoMutableMessage()
+	// Split the WAL message, never the catalog envelope with the local DDL binding.
+	msgs := b.msg.SplitIntoMutableMessage()
 	for _, msg := range msgs {
 		if msg.VChannel() == vchannel {
 			timetick := uint64(0)
@@ -599,9 +621,14 @@ func (b *broadcastTask) BlockUntilDone(ctx context.Context, shutdown <-chan stru
 	case <-shutdown:
 		return nil, broadcastShutdownError(ctx)
 	case <-b.done:
-		_, result := b.BroadcastResult()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		_, result, ok := b.broadcastResult()
+		if !ok {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid ACK checkpoints for completed broadcast %d", b.header().BroadcastID)
+		}
 		return &types.BroadcastAppendResult{
-			BroadcastID:   b.Header().BroadcastID,
+			BroadcastID:   b.header().BroadcastID,
 			AppendResults: result,
 		}, nil
 	}

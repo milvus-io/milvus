@@ -26,8 +26,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 )
 
 // Handlers handles http requests
@@ -125,6 +127,16 @@ func (h *Handlers) handleDummy(c *gin.Context) (interface{}, error) {
 	return h.proxy.Dummy(c, &req)
 }
 
+func legacyDDLContext(c *gin.Context, method string, req any) context.Context {
+	user := c.GetString(ContextUsername)
+	var db string
+	if getter, ok := req.(requestutil.DBNameGetter); ok {
+		db = getter.GetDbName()
+	}
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), user, db)
+	return ddlrequest.Ingress(ctx, "legacy/"+method, req)
+}
+
 func (h *Handlers) handleCreateCollection(c *gin.Context) (interface{}, error) {
 	wrappedReq := WrappedCreateCollectionRequest{}
 	err := shouldBind(c, &wrappedReq)
@@ -144,7 +156,7 @@ func (h *Handlers) handleCreateCollection(c *gin.Context) (interface{}, error) {
 		ConsistencyLevel: wrappedReq.ConsistencyLevel,
 		Properties:       wrappedReq.Properties,
 	}
-	return h.proxy.CreateCollection(c, req)
+	return h.proxy.CreateCollection(legacyDDLContext(c, "CreateCollection", req), req)
 }
 
 func (h *Handlers) handleDropCollection(c *gin.Context) (interface{}, error) {
@@ -153,7 +165,7 @@ func (h *Handlers) handleDropCollection(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.DropCollection(c, &req)
+	return h.proxy.DropCollection(legacyDDLContext(c, "DropCollection", &req), &req)
 }
 
 func (h *Handlers) handleHasCollection(c *gin.Context) (interface{}, error) {
@@ -183,7 +195,7 @@ func (h *Handlers) handleLoadCollection(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.LoadCollection(c, &req)
+	return h.proxy.LoadCollection(legacyDDLContext(c, "LoadCollection", &req), &req)
 }
 
 func (h *Handlers) handleReleaseCollection(c *gin.Context) (interface{}, error) {
@@ -192,7 +204,7 @@ func (h *Handlers) handleReleaseCollection(c *gin.Context) (interface{}, error) 
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.ReleaseCollection(c, &req)
+	return h.proxy.ReleaseCollection(legacyDDLContext(c, "ReleaseCollection", &req), &req)
 }
 
 func (h *Handlers) handleGetCollectionStatistics(c *gin.Context) (interface{}, error) {
@@ -219,7 +231,7 @@ func (h *Handlers) handleCreatePartition(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.CreatePartition(c, &req)
+	return h.proxy.CreatePartition(legacyDDLContext(c, "CreatePartition", &req), &req)
 }
 
 func (h *Handlers) handleDropPartition(c *gin.Context) (interface{}, error) {
@@ -228,7 +240,7 @@ func (h *Handlers) handleDropPartition(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.DropPartition(c, &req)
+	return h.proxy.DropPartition(legacyDDLContext(c, "DropPartition", &req), &req)
 }
 
 func (h *Handlers) handleHasPartition(c *gin.Context) (interface{}, error) {
@@ -246,7 +258,7 @@ func (h *Handlers) handleLoadPartitions(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.LoadPartitions(c, &req)
+	return h.proxy.LoadPartitions(legacyDDLContext(c, "LoadPartitions", &req), &req)
 }
 
 func (h *Handlers) handleReleasePartitions(c *gin.Context) (interface{}, error) {
@@ -255,7 +267,7 @@ func (h *Handlers) handleReleasePartitions(c *gin.Context) (interface{}, error) 
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.ReleasePartitions(c, &req)
+	return h.proxy.ReleasePartitions(legacyDDLContext(c, "ReleasePartitions", &req), &req)
 }
 
 func (h *Handlers) handleGetPartitionStatistics(c *gin.Context) (interface{}, error) {
@@ -282,7 +294,7 @@ func (h *Handlers) handleCreateAlias(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.CreateAlias(c, &req)
+	return h.proxy.CreateAlias(legacyDDLContext(c, "CreateAlias", &req), &req)
 }
 
 func (h *Handlers) handleDropAlias(c *gin.Context) (interface{}, error) {
@@ -291,7 +303,7 @@ func (h *Handlers) handleDropAlias(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.DropAlias(c, &req)
+	return h.proxy.DropAlias(legacyDDLContext(c, "DropAlias", &req), &req)
 }
 
 func (h *Handlers) handleAlterAlias(c *gin.Context) (interface{}, error) {
@@ -300,7 +312,7 @@ func (h *Handlers) handleAlterAlias(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.AlterAlias(c, &req)
+	return h.proxy.AlterAlias(legacyDDLContext(c, "AlterAlias", &req), &req)
 }
 
 func (h *Handlers) handleCreateIndex(c *gin.Context) (interface{}, error) {
@@ -309,7 +321,7 @@ func (h *Handlers) handleCreateIndex(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.CreateIndex(c, &req)
+	return h.proxy.CreateIndex(legacyDDLContext(c, "CreateIndex", &req), &req)
 }
 
 func (h *Handlers) handleDescribeIndex(c *gin.Context) (interface{}, error) {
@@ -345,7 +357,7 @@ func (h *Handlers) handleDropIndex(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.DropIndex(c, &req)
+	return h.proxy.DropIndex(legacyDDLContext(c, "DropIndex", &req), &req)
 }
 
 func (h *Handlers) handleInsert(c *gin.Context) (interface{}, error) {
@@ -419,7 +431,7 @@ func (h *Handlers) handleFlush(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.Flush(c, &req)
+	return h.proxy.Flush(legacyDDLContext(c, "Flush", &req), &req)
 }
 
 func (h *Handlers) handleGetFlushState(c *gin.Context) (interface{}, error) {
@@ -524,7 +536,7 @@ func (h *Handlers) handleImport(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.Import(c, &req)
+	return h.proxy.Import(legacyDDLContext(c, "Import", &req), &req)
 }
 
 func (h *Handlers) handleGetImportState(c *gin.Context) (interface{}, error) {
@@ -551,7 +563,7 @@ func (h *Handlers) handleCreateCredential(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.CreateCredential(c, &req)
+	return h.proxy.CreateCredential(legacyDDLContext(c, "CreateCredential", &req), &req)
 }
 
 func (h *Handlers) handleUpdateCredential(c *gin.Context) (interface{}, error) {
@@ -560,7 +572,7 @@ func (h *Handlers) handleUpdateCredential(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.UpdateCredential(c, &req)
+	return h.proxy.UpdateCredential(legacyDDLContext(c, "UpdateCredential", &req), &req)
 }
 
 func (h *Handlers) handleDeleteCredential(c *gin.Context) (interface{}, error) {
@@ -569,7 +581,7 @@ func (h *Handlers) handleDeleteCredential(c *gin.Context) (interface{}, error) {
 	if err != nil {
 		return nil, badRequestf(err, "parse body failed")
 	}
-	return h.proxy.DeleteCredential(c, &req)
+	return h.proxy.DeleteCredential(legacyDDLContext(c, "DeleteCredential", &req), &req)
 }
 
 func (h *Handlers) handleListCredUsers(c *gin.Context) (interface{}, error) {

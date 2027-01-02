@@ -90,10 +90,11 @@ func (s *Server) RegisterGRPCService(grpcServer *grpc.Server) {
 
 // Close closes the streamingcoord server.
 func (s *Server) Stop() {
-	s.logger.Info(context.TODO(), "start close balancer...")
-	balance.Release()
+	// Keep channel assignments and ACK delivery available while draining DDL.
 	s.logger.Info(context.TODO(), "start close broadcaster...")
 	broadcast.Release()
+	s.logger.Info(context.TODO(), "start close balancer...")
+	balance.Release()
 	s.logger.Info(context.TODO(), "release streamingcoord resource...")
 	resource.Release()
 	s.logger.Info(context.TODO(), "streamingcoord server stopped")

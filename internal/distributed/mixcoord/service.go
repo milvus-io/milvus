@@ -66,6 +66,7 @@ type Server struct {
 	mixCoord        types.MixCoordComponent
 	allocatorsReady <-chan struct{}
 	recoveryDone    <-chan struct{}
+	ddlInterceptor  grpc.UnaryServerInterceptor
 	grpcServer      *grpc.Server
 	listener        *netutil.NetListener
 	grpcErrChan     chan error
@@ -104,9 +105,17 @@ func NewServer(ctx context.Context, factory dependency.Factory) (*Server, error)
 	s.mixCoord = mixCoordServer
 	s.allocatorsReady = mixCoordServer.AllocatorsReady()
 	s.recoveryDone = mixCoordServer.RecoveryDone()
+	s.ddlInterceptor = mixCoordServer.InterceptDDL
 	mixCoordClient, _ := mix.NewClient(ctx1)
 	s.mixCoordClient = mixCoordClient
 	return s, nil
+}
+
+func (s *Server) interceptDDL(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if s.ddlInterceptor == nil {
+		return handler(ctx, req)
+	}
+	return s.ddlInterceptor(ctx, req, info, handler)
 }
 
 func (s *Server) Prepare() error {
@@ -208,6 +217,7 @@ func (s *Server) initGrpcServer() {
 				}
 				return s.serverID.Load()
 			}),
+			s.interceptDDL,
 		)),
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			mlog.StreamServerInterceptor(typeutil.MixCoordRole),

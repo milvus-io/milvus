@@ -173,6 +173,7 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 	core := &mixCoordImpl{
 		ctx:              ctx,
 		cancel:           cancel,
+		ddls:             newDDLDispatcher(),
 		streamingCoord:   &streamingcoord.Server{},
 		queryCoordServer: &querycoordv2.Server{},
 		rootcoordServer:  &rootcoord.Core{},
@@ -187,6 +188,7 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 	}
 	streamStop := mockey.Mock((*streamingcoord.Server).Stop).To(func(*streamingcoord.Server) {
 		checkAbnormal()
+		assert.True(t, typeutil.IsChanClosed(core.ddls.stopped), "DDL admission must stop before StreamingCoord")
 	}).Build()
 	defer streamStop.UnPatch()
 	queryStop := mockey.Mock((*querycoordv2.Server).Stop).Return(nil).Build()
@@ -203,7 +205,7 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 
 	core.UpdateStateCode(commonpb.StateCode_Healthy)
 	// Stop must mark the component unhealthy before it reaches GracefulStop.
-	core.posixCleanupCancel = checkAbnormal
+	core.cleanupCancel = checkAbnormal
 	require.NoError(t, core.Stop())
 	require.Equal(t, 2, checks)
 	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
@@ -269,7 +271,7 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 		assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 		assert.False(t, onActiveCalled)
 		assert.False(t, mgrRouteCalled)
-		assert.Nil(t, core.posixCleanupCancel)
+		assert.Nil(t, core.cleanupCancel)
 		core.OnActive(func() {
 			onActiveCalled = true
 		})
@@ -293,7 +295,7 @@ func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
 			rootcoordServer:  &rootcoord.Core{},
 			recoveryBarrier:  newRecoveryBarrier(),
 		}
-		defer core.stopPosixCleanupTask()
+		defer core.stopCleanupTask()
 		core.UpdateStateCode(commonpb.StateCode_StandBy)
 
 		onActiveCalls := 0

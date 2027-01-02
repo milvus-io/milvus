@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -207,6 +208,11 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, b broadcaster
 	// The durable broadcast owns the recipe and resource reservations even if
 	// the caller stopped waiting. Its callback creates the asynchronous job.
 	owned = false
+	if ddlrequest.Current(ctx) != nil {
+		// Retry the registered broadcast before reporting its job ID.
+		// The callback acquires each cluster's source pin using that ID.
+		return jobID, err
+	}
 	return jobID, nil
 }
 

@@ -3175,17 +3175,26 @@ func (c *Core) AddFileResource(ctx context.Context, req *milvuspb.AddFileResourc
 	if err := c.broadcastAddFileResource(ctx, req); err != nil {
 		return merr.Status(err), nil
 	}
-	if c.fileResourceObserver != nil {
-		if err := c.fileResourceObserver.Sync(); err != nil {
-			c.fileResourceObserver.Notify()
-			return merr.Status(merr.Wrap(err, "add file resource success but some node sync failed")), nil
-		}
+	if err := c.SyncFileResources("add"); err != nil {
+		return merr.Status(err), nil
 	}
 
 	ctxLog.Debug(ctx, method+" success")
 	metrics.RootCoordDDLReqCounter.WithLabelValues(method, metrics.SuccessLabel).Inc()
 	metrics.RootCoordDDLReqLatency.WithLabelValues(method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	return merr.Success(), nil
+}
+
+// SyncFileResources completes the post-ACK stage, including when the
+// original coordinator stopped between the metadata commit and this sync.
+func (c *Core) SyncFileResources(action string) error {
+	if c.fileResourceObserver != nil {
+		if err := c.fileResourceObserver.Sync(); err != nil {
+			c.fileResourceObserver.Notify()
+			return merr.Wrapf(err, "%s file resource success but some node sync failed", action)
+		}
+	}
+	return nil
 }
 
 // RemoveFileResource remove file resource from rootcoord
@@ -3203,10 +3212,9 @@ func (c *Core) RemoveFileResource(ctx context.Context, req *milvuspb.RemoveFileR
 	if err != nil {
 		return merr.Status(err), nil
 	}
-	if removed && c.fileResourceObserver != nil {
-		if err := c.fileResourceObserver.Sync(); err != nil {
-			c.fileResourceObserver.Notify()
-			return merr.Status(merr.Wrap(err, "remove file resource success but some node sync failed")), nil
+	if removed {
+		if err := c.SyncFileResources("remove"); err != nil {
+			return merr.Status(err), nil
 		}
 	}
 

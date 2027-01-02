@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -579,7 +580,10 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 func (t *CreateCollectionTask) Execute(ctx context.Context) error {
 	var err error
 	t.result, err = t.mixCoord.CreateCollection(ctx, t.CreateCollectionRequest)
-	return merr.CheckRPCCall(t.result, err)
+	if err := merr.CheckRPCCall(t.result, err); err != nil {
+		return err
+	}
+	return ddlrequest.BindCreatedCollection(ctx, t.result)
 }
 
 func (t *CreateCollectionTask) PostExecute(ctx context.Context) error {
@@ -2317,6 +2321,13 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 	if err := resolveCollectionInfo(); err != nil {
 		return err
 	}
+	// Match the resolved target before checking mutable load/schema state.
+	t.result = ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return t.mixCoord.AlterCollection(ctx, t.AlterCollectionRequest)
+	})
+	if t.result != nil {
+		return merr.Error(t.result)
+	}
 	collSchema := collInfo.Schema
 
 	if len(t.GetProperties()) > 0 {
@@ -2483,6 +2494,9 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *AlterCollectionTask) Execute(ctx context.Context) error {
+	if t.result != nil {
+		return merr.Error(t.result)
+	}
 	var err error
 	t.result, err = t.mixCoord.AlterCollection(ctx, t.AlterCollectionRequest)
 	if err = merr.CheckRPCCall(t.result, err); err != nil {
@@ -2896,6 +2910,14 @@ func (t *CreatePartitionTask) Execute(ctx context.Context) (err error) {
 	t.result = resp.Status
 	if err := merr.CheckRPCCall(t.result, err); err != nil {
 		return err
+	}
+	// The ACK callback already added the original (collection ID, partition
+	// ID) to QueryViews. Resolving the name again after failover could pair
+	// that partition with a different collection. Keep the legacy sync for
+	// coordinators that do not advertise this guarantee.
+	if t.result.GetExtraInfo()[ddlrequest.PartitionPublished] == "true" {
+		delete(t.result.ExtraInfo, ddlrequest.PartitionPublished)
+		return nil
 	}
 	collectionID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.GetCollectionName())
 	if err != nil {
@@ -3356,6 +3378,9 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 
 	log.Debug(ctx, "LoadCollectionTask Execute")
 	if err != nil {
+		return err
+	}
+	if err := ddlrequest.CheckCreatedCollection(ctx, collID); err != nil {
 		return err
 	}
 

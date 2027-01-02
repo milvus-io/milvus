@@ -502,7 +502,9 @@ func (kv *EmbedEtcdKV) MultiSaveAndRemove(ctx context.Context, saves map[string]
 
 	resp, err := kv.client.Txn(ctx1).If(cmps...).Then(ops...).Commit()
 	if err != nil {
-		return merr.WrapErrIoFailedReason("failed to execute transaction", err.Error())
+		// Preserve the driver cause as in etcdKV.executeTxn. A rejected
+		// transaction and a lost commit response require different recovery.
+		return merr.WrapErrIoFailedErr(err, "failed to execute transaction")
 	}
 
 	if !resp.Succeeded {

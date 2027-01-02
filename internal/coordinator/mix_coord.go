@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/adminauth"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -64,6 +65,7 @@ type mixCoordImpl struct {
 	queryCoordServer *querycoordv2.Server
 	datacoordServer  *datacoord.Server
 	streamingCoord   *streamingcoord.Server
+	ddls             *ddlDispatcher
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -103,11 +105,11 @@ type mixCoordImpl struct {
 	// its manager when datacoord starts.
 	pkindexService *pkindexservice.Service
 
-	// POSIX directory cleanup task
-	posixCleanupCancel    context.CancelFunc
-	posixCleanupWg        sync.WaitGroup
-	posixCleanupStartOnce sync.Once
-	posixCleanupStopOnce  sync.Once
+	// POSIX directory and DDL receipt cleanup task
+	cleanupCancel    context.CancelFunc
+	cleanupWg        sync.WaitGroup
+	cleanupStartOnce sync.Once
+	cleanupStopOnce  sync.Once
 
 	// file resource observer
 	fileResourceObserver *FileResourceObserver
@@ -129,6 +131,7 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 		queryCoordServer: queryCoordServer,
 		factory:          factory,
 		recoveryBarrier:  recoveryBarrier,
+		ddls:             newDDLDispatcher(),
 		pkindexService:   pkindexservice.New(),
 	}, nil
 }
@@ -188,6 +191,9 @@ func (s *mixCoordImpl) activateFunc() error {
 func (s *mixCoordImpl) initInternal() error {
 	// Create catalog and MetaStore — MetaStore owns the catalog.
 	metaKV := s.metaKVCreator()
+	// Shutdown can race activation of a standby. The admission gate
+	// already exists, while the store is only read after recovery.
+	s.ddls.store = metaKV
 	var metaRootPath string
 	if Params.MetaStoreCfg.MetaStoreType.GetValue() == util.MetaStoreTypeTiKV {
 		metaRootPath = Params.TiKVCfg.MetaRootPath.GetValue()
@@ -326,7 +332,7 @@ func (s *mixCoordImpl) startAndUpdateHealthy() bool {
 	}
 	// task-creation feature counters (see internal/featureusage)
 	featureusage.SetEnabled(Params.CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
-	s.startPosixCleanupTask()
+	s.startCleanupTask()
 	s.startTiKVGCWorker()
 	RegisterMgrRoute(s)
 
@@ -446,22 +452,22 @@ func (s *mixCoordImpl) checkExpiredPOSIXDIR() {
 	}
 }
 
-func (s *mixCoordImpl) startPosixCleanupTask() {
-	s.posixCleanupStartOnce.Do(func() {
-		ctx, cancel := context.WithCancel(s.ctx) //nolint:gosec // cancel is stored and called in stopPosixCleanupTask
-		s.posixCleanupCancel = cancel
+func (s *mixCoordImpl) startCleanupTask() {
+	s.cleanupStartOnce.Do(func() {
+		ctx, cancel := context.WithCancel(s.ctx) //nolint:gosec // cancel is stored and called in stopCleanupTask
+		s.cleanupCancel = cancel
 
-		s.posixCleanupWg.Add(1)
-		go s.posixCleanupLoop(ctx)
+		s.cleanupWg.Add(1)
+		go s.cleanupLoop(ctx)
 	})
 }
 
-func (s *mixCoordImpl) stopPosixCleanupTask() {
-	s.posixCleanupStopOnce.Do(func() {
-		if s.posixCleanupCancel != nil {
-			s.posixCleanupCancel()
+func (s *mixCoordImpl) stopCleanupTask() {
+	s.cleanupStopOnce.Do(func() {
+		if s.cleanupCancel != nil {
+			s.cleanupCancel()
 		}
-		s.posixCleanupWg.Wait()
+		s.cleanupWg.Wait()
 	})
 }
 
@@ -477,21 +483,26 @@ func (s *mixCoordImpl) startTiKVGCWorker() {
 	s.stopTiKVGC = tikv.StartGCWorker(s.ctx, s.tikvCli)
 }
 
-func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
-	defer s.posixCleanupWg.Done()
+func (s *mixCoordImpl) cleanupLoop(ctx context.Context) {
+	defer s.cleanupWg.Done()
 
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
-	mlog.Info(ctx, "POSIX directory cleanup task started")
+	mlog.Info(ctx, "POSIX directory and DDL receipt cleanup task started")
 
 	for {
 		select {
 		case <-ctx.Done():
-			mlog.Info(ctx, "POSIX directory cleanup task stopped")
+			mlog.Info(ctx, "POSIX directory and DDL receipt cleanup task stopped")
 			return
 		case <-ticker.C:
 			s.checkExpiredPOSIXDIR()
+			if s.ddls != nil {
+				if err := ddlrequest.Collect(ctx, s.ddls.store); err != nil {
+					mlog.Warn(ctx, "failed to collect expired DDL receipts", mlog.Err(err))
+				}
+			}
 		}
 	}
 }
@@ -509,7 +520,7 @@ func (s *mixCoordImpl) Stop() error {
 		}
 	}()
 
-	s.stopPosixCleanupTask()
+	s.stopCleanupTask()
 	if s.stopTiKVGC != nil {
 		s.stopTiKVGC()
 	}
@@ -566,6 +577,7 @@ func (s *mixCoordImpl) initSession() error {
 	if err := s.session.Init(typeutil.MixCoordRole, s.address, true); err != nil {
 		return err
 	}
+	s.session.ServerLabels[ddlrequest.CapabilityLabel] = "1"
 	s.session.SetEnableActiveStandBy(true)
 	// Mark session as MixCoord mode so individual coordinator Stop() calls won't cancel it.
 	// MixCoord owns the session lifecycle and stops it after all coordinators have stopped.
@@ -612,6 +624,9 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 
 func (s *mixCoordImpl) GracefulStop() {
 	s.UpdateStateCode(commonpb.StateCode_Abnormal)
+	if s.ddls != nil {
+		s.ddls.stop()
+	}
 	if s.streamingCoord != nil {
 		s.streamingCoord.Stop()
 		s.streamingCoord = nil

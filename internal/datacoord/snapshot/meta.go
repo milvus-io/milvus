@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -384,6 +385,11 @@ func (sm *SnapshotMeta) saveSnapshotInfoLocked(ctx context.Context, current, upd
 			sm.pinSyncRequired[current.GetId()] = struct{}{}
 			sm.pinMu.Unlock()
 			return current, true, err
+		}
+		// Reconciliation repairs local pin indexes. Matching snapshot
+		// bytes alone cannot confirm ownership of a reservation.
+		if op := ddlrequest.Current(ctx); op != nil && op.Uncertain {
+			return persisted, exists, err
 		}
 		if !exists || proto.Equal(persisted, updated) || (current.GetState() != updated.GetState() && persisted.GetState() == datapb.SnapshotState_SnapshotStateDeleting) {
 			return persisted, exists, nil
@@ -2182,9 +2188,32 @@ func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotI
 		return 0, 0, merr.WrapErrSnapshotNotFound(name, "snapshot is being deleted")
 	}
 
+	expires := time.Now().UnixMilli() + ttlSeconds*1000
+	renew := false
 	if pinID == 0 {
+		// An export retry can reuse only the exact active pin on
+		// the original snapshot. A replacement can have the same name.
+		if op := ddlrequest.Current(ctx); op != nil && op.PinID != 0 {
+			if op.SnapshotID != current.GetId() {
+				return 0, 0, ddlrequest.Conflict()
+			}
+			if slices.Contains(current.GetPinIds(), op.PinID) && sm.IsPinActive(op.PinID) {
+				// Recovery starts a new job deadline. Extend the same pin
+				// under the reservation CAS, never shorten or duplicate it.
+				if old := current.GetPinExpireAtMs()[op.PinID]; old <= 0 || old >= expires {
+					return op.PinID, countActivePins(current), nil
+				}
+				pinID, renew = op.PinID, true
+			}
+		}
 		var err error
-		pinID, err = sm.generatePinID(current)
+		if !renew {
+			pinID, err = sm.generatePinID(current)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+		ctx, err = ddlrequest.WithPin(ctx, current.GetId(), pinID)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -2195,12 +2224,14 @@ func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotI
 	}
 
 	updated := cloneSnapshotInfo(current)
-	updated.PinIds = append(updated.PinIds, pinID)
+	if !renew {
+		updated.PinIds = append(updated.PinIds, pinID)
+	}
 	if updated.PinExpireAtMs == nil {
 		updated.PinExpireAtMs = make(map[int64]int64)
 	}
 	if ttlSeconds > 0 {
-		updated.PinExpireAtMs[pinID] = time.Now().UnixMilli() + ttlSeconds*1000
+		updated.PinExpireAtMs[pinID] = expires
 	}
 
 	persisted, stillExists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
@@ -2221,6 +2252,27 @@ func (sm *SnapshotMeta) pinSnapshot(ctx context.Context, collectionID, snapshotI
 		mlog.Int("pinCount", len(updated.GetPinIds())),
 		mlog.Int("activePins", active))
 	return pinID, active, nil
+}
+
+// ReconcilePins refreshes both indexes after a receipt proves a pin change
+// durable. Never recreate a snapshot or pin from an old reply: an unpin or
+// drop may already have superseded it.
+func (sm *SnapshotMeta) ReconcilePins(ctx context.Context, id int64) error {
+	if _, ok := sm.SnapshotID2Info.Get(id); !ok {
+		return nil
+	}
+	lock := sm.getPinLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	current, ok := sm.SnapshotID2Info.Get(id)
+	if !ok {
+		return nil
+	}
+	if sm.getStore().payloadCatalog == nil {
+		return merr.WrapErrServiceInternalMsg("snapshot catalog does not support pin reconciliation")
+	}
+	_, _, err := sm.reconcileSnapshotInfoLocked(ctx, current, false)
+	return err
 }
 
 // HasActivePins reports whether the named snapshot currently has any
@@ -2384,6 +2436,14 @@ func (sm *SnapshotMeta) UnpinSnapshot(ctx context.Context, pinID int64) (int64, 
 	updated.PinIds = newPinIds
 	delete(updated.PinExpireAtMs, pinID)
 
+	if op := ddlrequest.Current(ctx); op != nil && op.Method == datapb.DataCoord_UnpinSnapshotData_FullMethodName {
+		op.SnapshotID, op.PinID = snapshotID, pinID
+		var err error
+		ctx, err = ddlrequest.WithResult(ctx, merr.Success())
+		if err != nil {
+			return 0, "", 0, err
+		}
+	}
 	persisted, stillExists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
 	if err != nil {
 		return current.GetCollectionId(), current.GetName(), 0, err

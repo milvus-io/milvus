@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -372,6 +373,10 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	} else {
 		msg = builder.WithControlChannelBroadcast().MustBuildBroadcast()
 	}
+	status := createIndexSuccessStatus(idx.IndexName, isJSON, req.GetIndexParams())
+	if err := ddlrequest.Prepare(ctx, status); err != nil {
+		return merr.Status(err), nil
+	}
 	broadcastRes, err := broadcaster.Broadcast(ctx, msg)
 	if err != nil {
 		mlog.Error(ctx, "CreateIndex fail", mlog.Err(err))
@@ -392,7 +397,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		mlog.String("IndexName", idx.IndexName), mlog.Int64("fieldID", idx.FieldID),
 		mlog.Int64("IndexID", idx.IndexID))
 	metrics.IndexRequestCounter.WithLabelValues(metrics.SuccessLabel).Inc()
-	return createIndexSuccessStatus(idx.IndexName, isJSON, req.GetIndexParams()), nil
+	return status, nil
 }
 
 // sortParamsByKey sorts each of lists by key in place. AlterIndex rebuilds

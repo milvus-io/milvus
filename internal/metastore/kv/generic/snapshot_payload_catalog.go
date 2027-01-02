@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -222,20 +223,26 @@ func (kc *Catalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datap
 		return kc.SaveSnapshot(ctx, updated)
 	}
 	infoKey := buildSnapshotKey(updated.GetCollectionId(), updated.GetId())
+	w := ddlrequest.PendingWrite(ctx)
 	expectedBytes, err := kc.snapshotCompareBytes(ctx, expected)
 	if err != nil {
+		if w != nil && errors.Is(err, predicates.ErrNotMet) {
+			return w.Confirm(ctx, kc.MetaKv, err)
+		}
 		return err
 	}
 	updatedBytes, err := marshalSnapshotInfo(updated)
 	if err != nil {
 		return err
 	}
-	err = kc.MetaKv.MultiSaveAndRemove(
-		ctx,
-		map[string]string{infoKey: string(updatedBytes)},
-		nil,
-		predicates.ValueEqual(infoKey, string(expectedBytes)),
-	)
+	saves := map[string]string{infoKey: string(updatedBytes)}
+	expectedInfo := predicates.ValueEqual(infoKey, string(expectedBytes))
+	if w != nil {
+		// A keyed write cannot fall back to two separate saves.
+		saves[w.Key] = w.Value
+		return w.Confirm(ctx, kc.MetaKv, kc.MetaKv.MultiSaveAndRemove(ctx, saves, nil, expectedInfo, w.Guard))
+	}
+	err = kc.MetaKv.MultiSaveAndRemove(ctx, saves, nil, expectedInfo)
 	if isPredicatesUnsupported(err) {
 		current, exists, loadErr := kc.LoadSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
 		if loadErr != nil {

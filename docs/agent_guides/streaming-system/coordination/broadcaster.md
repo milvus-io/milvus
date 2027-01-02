@@ -52,9 +52,9 @@ There is no unscoped key: `WithIdempotencyKey` takes an `IdempotencyKey`, which 
 
 **What the caller now owes, in exchange:** the scope axis and the lock axis are no longer the same thing. The serialization guarantee above holds only if the exclusive lock the broadcast takes actually covers the object the key is scoped to. Import satisfies this (collection scope, `ExclusiveCollectionName` on that collection); an adopter that scopes to one object while locking another gets no serialization, and two concurrent same-key requests can both miss. This is a documented obligation, not an enforced one.
 
-The broadcaster runs no admission check of its own, so **everything a caller validates runs before the lookup**. A caller enforcing a limit that its own original request is still counted against will therefore reject that request's retry, and the retry cannot recover the original `broadcastID` -- import's `dataCoord.import.maxImportJobNum` is exactly such a limit. The contract for a client is to retry the same key once the limit frees up; minting a fresh key on the rejection is what duplicates the work.
+When a caller relies only on the WAL `_ik` index, **its validation runs before that lookup**. Identified Proxy writes also use the earlier MixCoord lookup described below. A caller enforcing a limit that its own original request is still counted against will therefore reject that request's retry, and the retry cannot recover the original `broadcastID` -- import's `dataCoord.import.maxImportJobNum` is exactly such a limit. The contract for a client is to retry the same key once the limit frees up; minting a fresh key on the rejection is what duplicates the work.
 
-**The one case that rule does not cover is a failed original.** The duplicate branch resolves a key to the original ID without consulting that job's state, so if the original ended `Failed`, every retry under the same key returns that same failed ID for the rest of the window and the client never makes progress. That is ordinary idempotency semantics -- the key names an attempt that did happen -- but it is the one situation where a fresh key is the correct move rather than the duplicating one. A client that generalizes the rule above will spin instead. `ImportV2` logs the original job's state on every dedup hit so an operator can tell a key stuck this way from one waiting on a healthy job.
+**The one case that rule does not cover is a failed original.** The duplicate branch resolves a key to the original ID without consulting that job's state, so if the original ended `Failed`, every retry under the same key returns that same failed ID for the rest of the window and the client never makes progress. That is ordinary idempotency semantics -- the key names an attempt that did happen -- but it is the one situation where a fresh key is the correct move rather than the duplicating one. A client that generalizes the rule above will spin instead. `ImportV2` logs the original job's state on a handler-level dedup hit so an operator can tell a key stuck this way from one waiting on a healthy job.
 
 The index lives and dies with the task entry. Tombstones are eligible for deletion
 only after every participating WAL checkpoint has passed the broadcast.
@@ -68,6 +68,75 @@ retention; `maxLifetime` is neither a minimum nor an upper bound on the
 idempotency window.
 
 Replicated tasks are indexed too: the query path is unreachable on a secondary (`WithResourceKeys` rejects non-primary clusters), and indexing there lets a promoted secondary honor pre-failover keys.
+
+### Retrying a Proxy write across MixCoord failover
+
+Proxy assigns an identity after authentication, before request mutation.
+Without a caller key it lasts for one incoming request. A caller key also
+binds the authenticated principal, effective database, operation and input.
+An explicit database takes precedence over the connection default.
+Cluster-wide gRPC operations ignore the connection default. The Proxy client
+derives one identity per write RPC and step, including each collection
+in Flush and each index in REST CreateCollection. A multi-collection Flush
+binds the ordered list of resolved collection IDs before the first write,
+including aliases. A different input for a bound key fails.
+
+Resolve REST defaults before fingerprinting the input. In particular,
+RestoreSnapshot defaults the source and destination databases independently.
+For REST CreateCollection, the first write returns the original collection ID
+from the broadcast or the matching existing collection. Proxy checks this ID
+before each CreateIndex and LoadCollection so an unfinished step cannot
+follow a name reused by another collection.
+
+Import follows its collection ID across renames. Its existing WAL key scopes
+the raw caller key to the collection, even across users. Choose distinct
+keys across users on the same collection. A broadcast already bound to
+another principal's DDL identity rejects that key while the binding is live.
+
+MixCoord advertises support in its session. Old clients and old servers
+keep their existing contracts. A logical RPC cannot switch between peers
+with different capabilities during a retry. A lookup answered locally for
+a legacy peer does not start the retry window or bind the first write to
+that peer. Complete the rollout before
+relying on replay across requests, and drain pending writes before downgrade.
+
+For a caller-supplied key, Proxy can query a final status after authorization
+and before checking mutable state such as a field name, collection load
+state or the old password on a credential update. When the write binds a
+collection ID, resolve it before the lookup as well. Only an explicit
+miss continues to normal validation. A field-based DropIndex that finds no
+index records its successful no-op before replying. Both modes run under
+the same per-key lock as the write and bypass the write handler. Proxy sends
+no writable payload and never sends either mode to legacy peers.
+
+MixCoord checks the active owner, broadcast index and any relevant receipt
+before re-entering a handler. The pending task carries the binding and prepared
+result fields on a detached catalog copy. WAL and replication continue to use
+the original message. A retry waits for the callback and durable TOMBSTONE.
+It recovers IDs and positions from the original message and checkpoints, and
+evaluates the original primary-key index ACKs. File distribution and partial
+partition release must finish their post-ACK work before returning success.
+
+A successful no-op also needs a durable answer, or a repeated drop could
+delete a replacement. These answers and post-ACK results use conditional
+MetaKV receipts. Pin changes and export job creation commit the receipt in
+the same transaction as the business record. An export reservation identifies
+a source pin only. A retry extends the original pin if necessary to cover
+the new job deadline and still needs the final job ID. A failed Flush part
+write leaves the manifest unpublished. A transient storage error resumes
+from the broadcast before retrying the result write. For in-cluster
+restore, the broadcast supplies the job ID and snapshot generation. The ACK
+callback pins that generation locally on each cluster using the job ID.
+Request bindings and receipts stay local to the cluster that accepted the
+request. They do not deduplicate a resubmission after a CDC switchover.
+
+Register each new write RPC's response constructor, post-ACK requirement
+and supported preflight modes together in `internal/util/ddlrequest/methods.go`.
+Check `TestDDLRegistry`, caller fan-out, validation before the RPC, any
+pre-broadcast side effects, business failures after ACK, and the response
+reconstruction in `internal/coordinator/ddl_request.go`. Exercise retries
+through the public entry point, including changed inputs and replacement
+objects. See `TestDDLRetry` for live failover.
 
 ## Tombstone GC: TTL, eligible count, and persisted WAL checkpoints
 
@@ -85,10 +154,20 @@ checkpointEligible(T) = for every VChannel v in T's broadcast header:
     persistedCheckpoint[ToPhysicalChannel(v)].TimeTick
         > T.AckedCheckpoints[v].TimeTick
 
+0. Exclude locally bound DDL tasks younger than ddlrequest.Retention.
 1. Delete checkpoint-eligible tombstones whose age >= maxLifetime.
 2. If the remaining checkpoint-eligible count exceeds maxCount,
    delete the smallest BroadcastIDs until that count is at most maxCount.
 ```
+
+Automatic retries stop after five minutes per logical RPC. Local DDL
+tombstones and receipts have an eleven-minute retention floor covering a
+caller resubmission within five minutes, its transport retries and clock skew.
+The exception is an input rejection before registration under a Proxy-generated
+key. It protects only one transport retry window plus clock skew (six minutes).
+Absent or ambiguous transport metadata keeps the full retention period.
+A new submission beyond the window has no deduplication guarantee.
+Count pressure can temporarily exceed maxCount during this protection period.
 
 TimeTick is the PChannel's LSN. Use each receiving channel's local broadcast
 TimeTick, including CChannel; neither the source replication TimeTick nor
@@ -231,6 +310,13 @@ See [Import commit ownership](../../../design-docs/design_docs/wal/broadcast_ack
 Each ResourceKey has: **Domain** (resource type), **Key** (entity identifier), **Shared** (read vs exclusive). Local broadcasts acquire SharedCluster unless they already specify a cluster key.
 
 Domains: `Cluster`, `DBName`, `CollectionName`, `Privilege`, `SnapshotName`.
+
+Shutdown cancels admission, including channel and resource-key waits.
+An exclusive cluster guard waits briefly for admitted broadcasts while ACK,
+observation and callbacks remain active. The drain reserves time for gRPC
+and component shutdown. An interrupted identified RPC returns Unavailable
+so Proxy can rediscover MixCoord and retry with the same key. A registered
+task retains ownership of its resources even if the RPC stops waiting.
 
 ForcePromote retains ExclusiveCluster in the same resource-lock domain as other
 broadcasts. Local Flush does not wait for source transactions, so promotion needs

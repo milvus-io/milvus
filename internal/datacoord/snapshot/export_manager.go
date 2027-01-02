@@ -18,6 +18,7 @@ package snapshot
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,8 +33,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metastore"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -183,6 +186,33 @@ func (m *SnapshotExportManager) hasActivePin(pinID int64) bool {
 		m.snapshotManager.snapshotMeta.IsPinActive(pinID)
 }
 
+// ReconcileJob handles a CreateJob committed just after a timed-out write
+// and its confirmation read. Existing or already collected jobs are final.
+func (m *SnapshotExportManager) ReconcileJob(ctx context.Context, id int64) error {
+	meta := m.meta
+	meta.locks.Lock(id)
+	defer meta.locks.Unlock(id)
+	if _, ok := meta.jobs.Get(id); ok {
+		return nil
+	}
+	value, _, err := meta.catalog.Get(ctx, metastore.ExportSnapshotJobType, []string{strconv.FormatInt(id, 10)})
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	job, ok := value.(*datapb.ExportSnapshotJob)
+	if !ok || job.GetJobId() != id {
+		return merr.WrapErrDataIntegrityMsg("unexpected snapshot export job for receipt %d", id)
+	}
+	if err := meta.loadJob(ctx, job); err != nil {
+		return err
+	}
+	m.Wake()
+	return nil
+}
+
 func (m *SnapshotExportManager) Submit(
 	ctx context.Context,
 	collectionID int64,
@@ -227,6 +257,9 @@ func (m *SnapshotExportManager) Submit(
 
 	timeout := Params.DataCoordCfg.SnapshotExportJobTimeout.GetAsDuration(time.Second)
 	pinTTL := int64((snapshotExportPinTTL(timeout) + time.Second - 1) / time.Second)
+	// Include the time spent persisting (or renewing) the pin in the
+	// deadline so the job cannot outlive its protection after a slow CAS.
+	startTime := time.Now()
 	pinID, activePins, err := m.snapshotManager.snapshotMeta.PinSnapshot(
 		ctx,
 		collectionID,
@@ -238,7 +271,6 @@ func (m *SnapshotExportManager) Submit(
 	}
 	copysegment.SetSnapshotActivePinsGauge(collectionID, snapshotName, activePins)
 
-	startTime := time.Now()
 	job := &snapshotExportJobView{
 		record: &datapb.ExportSnapshotJob{
 			JobId:          jobID,
@@ -254,7 +286,16 @@ func (m *SnapshotExportManager) Submit(
 			PinId:          pinID,
 		},
 	}
-	if err := m.meta.CreateJob(ctx, job); err != nil {
+	jobCtx, err := ddlrequest.WithResult(ctx, &datapb.ExportSnapshotResponse{Status: merr.Success(), JobId: jobID})
+	if err == nil {
+		err = m.meta.CreateJob(jobCtx, job)
+	}
+	if err != nil {
+		if op := ddlrequest.Current(ctx); op != nil && op.Uncertain {
+			// A committed job and its receipt own the pin. A later attempt
+			// can resume an uncommitted reservation or return the saved ID.
+			return 0, err
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotPinCleanupTimeout)
 		defer cancel()
 		canUnpin := true

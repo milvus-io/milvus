@@ -35,7 +35,6 @@ import (
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/keepalive"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -45,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -647,23 +647,12 @@ func (c *ClientBase[T]) call(ctx context.Context, caller func(client T) (any, er
 		// reset counter
 		c.ctxCounter.Store(0)
 
-		var status *commonpb.Status
-		switch res := ret.(type) {
-		case *commonpb.Status:
-			status = res
-		case interface{ GetStatus() *commonpb.Status }:
-			status = res.GetStatus()
-		// streaming call
-		case grpc.ClientStream:
-			status = merr.Status(nil)
-		default:
-			// it will directly return the result
-			log.Warn(ctx, "unknown return type", mlog.Any("return", ret))
+		if _, stream := ret.(grpc.ClientStream); stream {
 			return false, nil
 		}
-
-		if status == nil {
-			log.Warn(ctx, "status is nil, please fix it", mlog.Stack("stack"))
+		status, ok := requestutil.GetStatusFromResponse(ret)
+		if !ok {
+			log.Warn(ctx, "missing RPC response status", mlog.Stack("stack"))
 			return false, nil
 		}
 

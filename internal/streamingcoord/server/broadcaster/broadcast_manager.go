@@ -14,6 +14,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -23,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -38,6 +40,13 @@ func RecoverBroadcaster(ctx context.Context) (Broadcaster, error) {
 	}
 	if err := checkLegacyNamespaceBroadcastTasks(ctx, tasks); err != nil {
 		return nil, err
+	}
+	for _, task := range tasks {
+		if value, ok := task.GetMessage().GetProperties()[ddlProperty]; ok {
+			if _, _, err := ddlrequest.ParseBinding(value); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return newBroadcastTaskManager(tasks), nil
 }
@@ -149,7 +158,10 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 	tombstoneIDs := make([]uint64, 0, len(recoveryTasks))
 	idxOfKeys := newIdempotencyIndex()
 	managerCtx, cancel := context.WithCancel(context.Background())
+	admission, stopAdmission := context.WithCancel(managerCtx)
 	m := &broadcastTaskManager{
+		admission:         admission,
+		stopAdmission:     stopAdmission,
 		lifetime:          typeutil.NewLifetime(),
 		ctx:               managerCtx,
 		cancel:            cancel,
@@ -196,6 +208,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 		// Rebuild the idempotency index across EVERY state, tombstones included:
 		// a tombstoned task is exactly what a late retry must still hit.
 		idxOfKeys.Add(task.IdempotencyScope(), task.Header().BroadcastID)
+		idxOfKeys.Add(task.ddlScope(), task.Header().BroadcastID)
 	}
 
 	m.broadcastScheduler = newBroadcasterScheduler(pendingTasks, logger)
@@ -212,9 +225,13 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 type broadcastTaskManager struct {
 	mlog.Binder
 
-	lifetime *typeutil.Lifetime
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// Admission stops before the scheduler and ACK lifetime. Already admitted
+	// broadcasts keep their locks until their tombstones are durable.
+	admission     context.Context
+	stopAdmission context.CancelFunc
+	lifetime      *typeutil.Lifetime
+	ctx           context.Context
+	cancel        context.CancelFunc
 	// mu protects task membership and the idempotency index. Never acquire a
 	// published task's lock while holding mu; immutable task attributes are safe.
 	mu                 *sync.Mutex
@@ -237,80 +254,56 @@ func (bm *broadcastTaskManager) WithResourceKeys(ctx context.Context, resourceKe
 // WithUnreplicableResourceKeys acquires the resource keys for a broadcast that stays in this cluster.
 // The message never leaves this cluster, so the replicate role is not checked.
 func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
-	// A Flush retry can reach the old coordinator while gRPC is draining.
-	// Its previous task may still hold the collection lock until recovery.
-	if bm.ctx.Err() != nil {
-		return nil, broadcastShutdownError(ctx)
-	}
 	return bm.withResourceKeys(ctx, func(ctx context.Context) error { return ctx.Err() }, true, resourceKeys...)
 }
 
 // withResourceKeys acquires the resource keys, then checks the cluster with checkCluster.
 func (bm *broadcastTaskManager) withResourceKeys(ctx context.Context, checkCluster func(context.Context) error, unreplicable bool, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
-	controlChannel, err := cchannel.Get(ctx)
+	// Only preparation is canceled by draining. The RPC context still owns
+	// the wait for any broadcast that has already passed admission.
+	if bm.admission.Err() != nil {
+		return nil, broadcastShutdownError(ctx)
+	}
+	admission, cancel := contextutil.MergeContext(ctx, bm.admission)
+	defer cancel()
+	controlChannel, err := cchannel.Get(admission)
 	if err != nil {
+		if bm.admission.Err() != nil || ctx.Err() != nil {
+			return nil, broadcastShutdownError(ctx)
+		}
 		return nil, err
 	}
-
 	startLockInstant := time.Now()
-	resourceKeys = bm.appendSharedClusterRK(resourceKeys...)
-	guards := bm.resourceKeyLocker.Lock(resourceKeys...)
-
-	id, err := resource.Resource().IDAllocator().Allocate(ctx)
-	if err != nil {
+	guards, err := bm.resourceKeyLocker.LockContext(admission, bm.appendSharedClusterRK(resourceKeys...)...)
+	if err == nil {
+		var id uint64
+		id, err = resource.Resource().IDAllocator().Allocate(admission)
+		if err != nil {
+			err = merr.Wrap(err, "allocate broadcast id")
+		} else {
+			err = checkCluster(admission)
+		}
+		if err == nil && bm.admission.Err() == nil && ctx.Err() == nil {
+			bm.metrics.ObserveAcquireLockDuration(startLockInstant, guards.ResourceKeys())
+			return &broadcasterWithRK{
+				broadcaster:    bm,
+				broadcastID:    id,
+				controlChannel: controlChannel,
+				unreplicable:   unreplicable,
+				guards:         guards,
+			}, nil
+		}
 		guards.Unlock()
-		return nil, merr.Wrapf(err, "allocate new id failed")
 	}
-
-	if err := checkCluster(ctx); err != nil {
-		// unlock the guards if the cluster check fails.
-		guards.Unlock()
-		return nil, err
+	if bm.admission.Err() != nil || ctx.Err() != nil {
+		return nil, broadcastShutdownError(ctx)
 	}
-	bm.metrics.ObserveAcquireLockDuration(startLockInstant, guards.ResourceKeys())
-
-	return &broadcasterWithRK{
-		broadcaster:    bm,
-		broadcastID:    id,
-		controlChannel: controlChannel,
-		unreplicable:   unreplicable,
-		guards:         guards,
-	}, nil
+	return nil, err
 }
 
-// WithSecondaryClusterResourceKey acquires an exclusive cluster-level resource key
-// and verifies the cluster is secondary. Returns error if the cluster is primary.
-// This is used for force promote operations that should only be executed on secondary clusters.
+// WithSecondaryClusterResourceKey serializes ForcePromote with every DDL.
 func (bm *broadcastTaskManager) WithSecondaryClusterResourceKey(ctx context.Context) (BroadcastAPI, error) {
-	controlChannel, err := cchannel.Get(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	id, err := resource.Resource().IDAllocator().Allocate(ctx)
-	if err != nil {
-		return nil, merr.Wrapf(err, "allocate new id failed")
-	}
-
-	startLockInstant := time.Now()
-	// Acquire an exclusive cluster resource key to block all other broadcasts
-	resourceKeys := []message.ResourceKey{message.NewExclusiveClusterResourceKey()}
-	guards := bm.resourceKeyLocker.Lock(resourceKeys...)
-
-	// Check if the cluster is secondary
-	if err := bm.checkClusterRoleSecondary(ctx); err != nil {
-		// unlock the guards if the cluster role is not secondary.
-		guards.Unlock()
-		return nil, err
-	}
-	bm.metrics.ObserveAcquireLockDuration(startLockInstant, guards.ResourceKeys())
-
-	return &broadcasterWithRK{
-		broadcaster:    bm,
-		broadcastID:    id,
-		controlChannel: controlChannel,
-		guards:         guards,
-	}, nil
+	return bm.withResourceKeys(ctx, bm.checkClusterRoleSecondary, false, message.NewExclusiveClusterResourceKey())
 }
 
 // checkClusterRole checks if the cluster status is primary, otherwise return error.
@@ -392,6 +385,16 @@ func (bm *broadcastTaskManager) broadcast(
 		// two requests raced a rename.
 		guards.Unlock()
 
+		if op := ddlrequest.Current(ctx); op != nil && task.ddlBinding != "" {
+			owner, _, err := ddlrequest.ParseBinding(task.ddlBinding)
+			if err != nil {
+				return nil, errors.Mark(err, ErrBroadcastTaskNotCreated)
+			}
+			if owner != op.Identity {
+				return nil, errors.Mark(ddlrequest.Conflict(), ErrBroadcastTaskNotCreated)
+			}
+			op.Registered = true
+		}
 		// Wait for the owner to reach the state a non-duplicate caller returns from:
 		// ack callback done. The owner is not serialized behind this caller's
 		// resource lock on the two paths that can observe it mid-flight -- a retry
@@ -525,10 +528,39 @@ func (bm *broadcastTaskManager) DropTombstones(ctx context.Context, broadcastIDs
 	return nil
 }
 
-// Close cancels in-flight requests before waiting for them to exit. An ACK
+// drain cancels blocked admission, then waits on the same cluster key every
+// local broadcast holds. ACKs, Observe and callbacks use an independent
+// lifetime and can still release those guards. No waiter survives a timeout.
+func (bm *broadcastTaskManager) drain(ctx context.Context) error {
+	bm.stopAdmission()
+	g, err := bm.resourceKeyLocker.LockContext(ctx, message.NewExclusiveClusterResourceKey())
+	if err != nil {
+		return err
+	}
+	g.Unlock()
+	return nil
+}
+
+// MixCoord stops gRPC after the broadcaster. Long-lived streams can consume
+// the full gRPC timeout. Keep most of the remaining time for component cleanup.
+func drainBudget(total, grpcTimeout time.Duration) time.Duration {
+	return min(2*time.Second, max(0, total-grpcTimeout)/4)
+}
+
+// Close cancels outstanding requests after bounded draining. An ACK
 // callback whose result was not persisted can run again after recovery, so
 // callbacks must tolerate retries even when they already produced side effects.
 func (bm *broadcastTaskManager) Close() {
+	if bm.stopAdmission != nil {
+		params := paramtable.Get()
+		budget := drainBudget(params.RootCoordCfg.GracefulStopTimeout.GetAsDuration(time.Second),
+			params.ProxyGrpcServerCfg.GracefulStopTimeout.GetAsDuration(time.Second))
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		if err := bm.drain(ctx); err != nil {
+			bm.Logger().Info(ctx, "broadcast drain timed out, leaving pending tasks for recovery", mlog.Err(err))
+		}
+		cancel()
+	}
 	bm.lifetime.SetState(typeutil.LifetimeStateStopped)
 	bm.cancel()
 	// Cancel the queue before waiting for requests: a request can be blocked
@@ -568,10 +600,16 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	// cannot drift apart. It touches no shared state, so it is derived outside the
 	// lock.
 	scope := idempotencyScopeOfMessage(msg)
+	op := ddlrequest.Current(ctx)
 
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
 
+	if op != nil {
+		if ownerID, ok := bm.idempotencyIndex.Get("ddl/" + op.Key); ok {
+			return bm.tasks[ownerID], false
+		}
+	}
 	if ownerID, ok := bm.idempotencyIndex.Get(scope); ok {
 		if t, ok := bm.tasks[ownerID]; ok {
 			return t, false
@@ -596,6 +634,11 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	bm.tasks[broadcastID] = newIncomingTask
 	newIncomingTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(scope, broadcastID)
+	if op != nil {
+		newIncomingTask.bindDDL(op)
+		bm.idempotencyIndex.Add(newIncomingTask.ddlScope(), broadcastID)
+		op.Registered = true
+	}
 	return newIncomingTask, true
 }
 
@@ -645,6 +688,7 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	for _, broadcastID := range broadcastIDs {
 		if t, ok := bm.tasks[broadcastID]; ok {
 			bm.idempotencyIndex.Remove(t.IdempotencyScope(), broadcastID)
+			bm.idempotencyIndex.Remove(t.ddlScope(), broadcastID)
 			if t.pending != nil {
 				t.pending.remove(t.collectionID, broadcastID)
 			}

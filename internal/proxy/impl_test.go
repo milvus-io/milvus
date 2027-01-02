@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -76,6 +77,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestDDLReplayBeforeProxyValidation(t *testing.T) {
+	paramtable.Init()
+	node := &Proxy{mixCoord: &grpcmixcoordclient.Client{}}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(util.HeaderIdempotencyKey, "retry"))
+	// There is no meta cache or scheduler. A hit must not inspect current
+	// collection state or enqueue a write.
+	field := &milvuspb.AlterCollectionFieldRequest{CollectionName: "orders"}
+	function := &milvuspb.AlterCollectionFunctionRequest{CollectionName: "orders"}
+	drop := &milvuspb.DropPartitionRequest{CollectionName: "orders", PartitionName: "old"}
+	defer mockey.Mock((*grpcmixcoordclient.Client).AlterCollectionField).Return(merr.Success(), nil).Build().UnPatch()
+	defer mockey.Mock((*grpcmixcoordclient.Client).AlterCollectionFunction).Return(merr.Success(), nil).Build().UnPatch()
+	defer mockey.Mock((*grpcmixcoordclient.Client).DropPartition).Return(merr.Success(), nil).Build().UnPatch()
+	require.NoError(t, merr.CheckRPCCall(node.AlterCollectionField(ddlrequest.Ingress(ctx, "AlterCollectionField", field), field)))
+	require.NoError(t, merr.CheckRPCCall(node.AlterCollectionFunction(ddlrequest.Ingress(ctx, "AlterCollectionFunction", function), function)))
+	require.NoError(t, merr.CheckRPCCall(node.DropPartition(ddlrequest.Ingress(ctx, "DropPartition", drop), drop)))
+}
 
 // TestProxy_InvalidateCollectionMetaCache_AliasScanGating locks in the
 // holder-scan fallback fingerprint: ONLY Create/AlterAlias broadcasts WITHOUT

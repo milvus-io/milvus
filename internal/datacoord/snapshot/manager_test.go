@@ -6134,11 +6134,7 @@ func testRestoreSnapshotCMEKAdmission(t *testing.T, local bool) {
 			}
 			broadcastRestore := mockey.Mock((*Manager).broadcastRestoreCollection).Return(int64(77), nil).Build()
 			defer broadcastRestore.UnPatch()
-			closed := 0
 			phase0 := &meta.CaptureBroadcastAPI{}
-			defer mockey.Mock((*meta.CaptureBroadcastAPI).Close).To(func(*meta.CaptureBroadcastAPI) {
-				closed++
-			}).Build().UnPatch()
 			ctx := context.Background()
 			var jobID int64
 			var err error
@@ -6156,7 +6152,7 @@ func testRestoreSnapshotCMEKAdmission(t *testing.T, local bool) {
 					func(context.Context, string, string) (broadcaster.BroadcastAPI, error) { return phase0, nil },
 					nil, nil, nil)
 			}
-			require.Equal(t, 1, closed)
+			require.EqualValues(t, 1, phase0.CloseCount.Load())
 			if tc.want == nil {
 				require.NoError(t, err)
 				require.Equal(t, int64(77), jobID)

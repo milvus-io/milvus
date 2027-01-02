@@ -162,10 +162,10 @@ func (m *MockBroadcastAPIImpl) Close() {
 	}
 }
 
-// captureBroadcastAPI is a BroadcastAPI mock that records the message passed
-// to Broadcast so a test can assert its broadcast target vchannels.
+// CaptureBroadcastAPI records the broadcast and the number of lock releases.
 type CaptureBroadcastAPI struct {
-	Captured message.BroadcastMutableMessage
+	Captured   message.BroadcastMutableMessage
+	CloseCount atomic.Int32
 }
 
 func (c *CaptureBroadcastAPI) Broadcast(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
@@ -173,7 +173,7 @@ func (c *CaptureBroadcastAPI) Broadcast(_ context.Context, msg message.Broadcast
 	return &types.BroadcastAppendResult{BroadcastID: 1}, nil
 }
 
-func (c *CaptureBroadcastAPI) Close() {}
+func (c *CaptureBroadcastAPI) Close() { c.CloseCount.Add(1) }
 
 // withSegmentIndexManifestWrites flips
 // dataCoord.index.writeSegmentIndexToManifest for one test and restores it

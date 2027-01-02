@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -88,6 +89,11 @@ func NewHandlersV1(proxyComponent types.ProxyComponent) *HandlersV1 {
 	h.interceptors = append(h.interceptors,
 		// check database
 		func(ctx context.Context, ginCtx *gin.Context, req any, handler func(reqCtx context.Context, req any) (any, error)) (any, error) {
+			// DropCollection checks both the database and the collection
+			// after looking up a previous result. Either may be gone.
+			if _, drop := req.(*milvuspb.DropCollectionRequest); drop {
+				return handler(ctx, req)
+			}
 			value, ok := requestutil.GetDbNameFromRequest(req)
 			if !ok {
 				return handler(ctx, req)
@@ -305,7 +311,8 @@ func (h *HandlersV1) createCollection(c *gin.Context) {
 	}
 	req.Schema = schema
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
+	ctx = ddlrequest.Ingress(ctx, "v1/CreateCollection", httpReq)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
 		return h.proxy.CreateCollection(reqCtx, req.(*milvuspb.CreateCollectionRequest))
 	})
@@ -459,9 +466,18 @@ func (h *HandlersV1) dropCollection(c *gin.Context) {
 	}
 	c.Set(ContextRequest, req)
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
+	ctx = ddlrequest.Ingress(ctx, "v1/DropCollection", httpReq)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
-		has, err := h.hasCollection(ctx, c, httpReq.DbName, httpReq.CollectionName)
+		if st := ddlrequest.Lookup(reqCtx, func(ctx context.Context) (*commonpb.Status, error) {
+			return h.proxy.DropCollection(ctx, req.(*milvuspb.DropCollectionRequest))
+		}); st != nil {
+			return st, nil
+		}
+		if err := h.checkDatabase(reqCtx, c, httpReq.DbName); err != nil {
+			return nil, err
+		}
+		has, err := h.hasCollection(reqCtx, c, httpReq.DbName, httpReq.CollectionName)
 		if err != nil {
 			return nil, RestRequestInterceptorErr
 		}

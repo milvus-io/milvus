@@ -18,11 +18,13 @@ package ddl
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -37,12 +39,20 @@ func (t *FlushTask) Execute(ctx context.Context) error {
 	channelCps := make(map[string]*msgpb.MsgPosition)
 
 	mlog.Info(ctx, "flushTaskByStreamingService.Execute", mlog.Int("collectionNum", len(t.CollectionNames)))
-	for _, collName := range t.CollectionNames {
-		collID, err := t.GetMetaCache().GetCollectionID(t.ctx, t.DbName, collName)
+	ids := make([]int64, len(t.CollectionNames))
+	for i, name := range t.CollectionNames {
+		id, err := t.GetMetaCache().GetCollectionID(t.ctx, t.DbName, name)
 		if err != nil {
 			return err
 		}
-
+		ids[i] = id
+	}
+	ctx = ddlrequest.WithFlushTargets(ctx, ids)
+	// Two aliases can resolve to one collection. ManualFlush already has
+	// one WAL key per (task ID, collection ID), so share the first step.
+	steps := make(map[int64]string, len(ids))
+	for i, collName := range t.CollectionNames {
+		collID := ids[i]
 		// DataCoord broadcasts ManualFlush to all collection VChannels and waits
 		// for consuming-side L1 and L0 completion before returning.
 		flushReq := &datapb.FlushRequest{
@@ -52,7 +62,12 @@ func (t *FlushTask) Execute(ctx context.Context) error {
 			),
 			CollectionID: collID,
 		}
-		resp, err := t.mixCoord.Flush(ctx, flushReq)
+		step, seen := steps[collID]
+		if !seen {
+			step = strconv.Itoa(i)
+			steps[collID] = step
+		}
+		resp, err := t.mixCoord.Flush(ddlrequest.WithStep(ctx, step), flushReq)
 		if err = merr.CheckRPCCall(resp, err); err != nil {
 			return merr.Wrap(err, "failed to call flush to data coordinator")
 		}

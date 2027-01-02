@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
@@ -548,6 +549,9 @@ func (node *Proxy) DropCollection(ctx context.Context, request *milvuspb.DropCol
 
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-DropCollection")
 	defer sp.End()
+	if ddlrequest.RequestMode(ctx) == ddlrequest.LookupOnly {
+		return node.mixCoord.DropCollection(ctx, request)
+	}
 	method := "DropCollection"
 	tr := timerecord.NewTimeRecorder(method)
 
@@ -879,6 +883,11 @@ func (node *Proxy) AddCollectionField(ctx context.Context, request *milvuspb.Add
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AddCollectionField")
 	defer sp.End()
 
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AddCollectionField(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
 	dresp, err := node.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: request.DbName, CollectionName: request.CollectionName})
 
 	if err := merr.CheckRPCCall(dresp, err); err != nil {
@@ -934,6 +943,11 @@ func (node *Proxy) AddCollectionStructField(ctx context.Context, request *milvus
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AddCollectionStructField")
 	defer sp.End()
 
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AddCollectionStructField(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
 	dresp, err := node.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: request.DbName, CollectionName: request.CollectionName})
 	if err := merr.CheckRPCCall(dresp, err); err != nil {
 		return merr.Status(err), nil
@@ -994,6 +1008,12 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-AlterCollectionSchema")
 	defer sp.End()
 
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		resp, err := node.mixCoord.AlterCollectionSchema(ctx, request)
+		return resp.GetAlterStatus(), err
+	}); st != nil {
+		return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: st}, nil
+	}
 	dresp, err := node.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: request.DbName, CollectionName: request.CollectionName})
 	if err := merr.CheckRPCCall(dresp, err); err != nil {
 		return &milvuspb.AlterCollectionSchemaResponse{
@@ -1301,6 +1321,12 @@ func (node *Proxy) AlterCollectionFunction(ctx context.Context, request *milvusp
 	defer sp.End()
 	method := "AlterCollectionFunction"
 	tr := timerecord.NewTimeRecorder(method)
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AlterCollectionFunction(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
+
 	task := NewAlterCollectionFunctionTask(ctx, node, request)
 	mlog.Info(ctx, rpcReceived(method))
 
@@ -1357,6 +1383,12 @@ func (node *Proxy) AlterCollectionField(ctx context.Context, request *milvuspb.A
 	defer sp.End()
 	method := "AlterCollectionField"
 	tr := timerecord.NewTimeRecorder(method)
+
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.AlterCollectionField(ctx, request)
+	}); st != nil {
+		return st, nil
+	}
 
 	// Check for external collection - alter field is not supported
 	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "alter field"); err != nil {
@@ -1456,6 +1488,12 @@ func (node *Proxy) CreatePartition(ctx context.Context, request *milvuspb.Create
 func (node *Proxy) DropPartition(ctx context.Context, request *milvuspb.DropPartitionRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
+	}
+
+	if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+		return node.mixCoord.DropPartition(ctx, request)
+	}); st != nil {
+		return st, nil
 	}
 
 	// Check for external collection - drop partition is not supported
@@ -5171,6 +5209,13 @@ func (node *Proxy) UpdateCredential(ctx context.Context, req *milvuspb.UpdateCre
 			return merr.Status(err), nil
 		}
 
+		// A completed password change invalidates its own old-password check.
+		if st := ddlrequest.Lookup(ctx, func(ctx context.Context) (*commonpb.Status, error) {
+			return node.mixCoord.UpdateCredential(ctx, updateCredReq)
+		}); st != nil {
+			return st, nil
+		}
+
 		skipPasswordVerify := false
 		if currentUser, _ := GetCurUserFromContext(ctx); currentUser != "" {
 			for _, s := range Params.CommonCfg.SuperUsers.GetAsStrings() {
@@ -5556,12 +5601,15 @@ func (node *Proxy) OperatePrivilegeV2(ctx context.Context, req *milvuspb.Operate
 		mlog.Warn(context.TODO(), "fail to operate privilege", mlog.Err(err))
 		return merr.Status(err), nil
 	}
+	if !merr.Ok(result) {
+		return result, nil
+	}
 	relatedPrivileges := util.RelatedPrivileges[util.PrivilegeNameForMetastore(req.Grantor.Privilege.Name)]
 	if len(relatedPrivileges) != 0 {
 		for _, relatedPrivilege := range relatedPrivileges {
 			relatedReq := proto.Clone(request).(*milvuspb.OperatePrivilegeRequest)
 			relatedReq.Entity.Grantor.Privilege.Name = util.PrivilegeNameForAPI(relatedPrivilege)
-			result, err = node.mixCoord.OperatePrivilege(ctx, relatedReq)
+			result, err = node.mixCoord.OperatePrivilege(ddlrequest.WithStep(ctx, relatedPrivilege), relatedReq)
 			if err != nil {
 				mlog.Warn(context.TODO(), "fail to operate related privilege", mlog.String("related_privilege", relatedPrivilege), mlog.Err(err))
 				return merr.Status(err), nil
@@ -5616,12 +5664,15 @@ func (node *Proxy) OperatePrivilege(ctx context.Context, req *milvuspb.OperatePr
 		mlog.Warn(context.TODO(), "fail to operate privilege", mlog.Err(err))
 		return merr.Status(err), nil
 	}
+	if !merr.Ok(result) {
+		return result, nil
+	}
 	relatedPrivileges := util.RelatedPrivileges[util.PrivilegeNameForMetastore(req.Entity.Grantor.Privilege.Name)]
 	if len(relatedPrivileges) != 0 {
 		for _, relatedPrivilege := range relatedPrivileges {
 			relatedReq := proto.Clone(req).(*milvuspb.OperatePrivilegeRequest)
 			relatedReq.Entity.Grantor.Privilege.Name = util.PrivilegeNameForAPI(relatedPrivilege)
-			result, err = node.mixCoord.OperatePrivilege(ctx, relatedReq)
+			result, err = node.mixCoord.OperatePrivilege(ddlrequest.WithStep(ctx, relatedPrivilege), relatedReq)
 			if err != nil {
 				mlog.Warn(context.TODO(), "fail to operate related privilege", mlog.String("related_privilege", relatedPrivilege), mlog.Err(err))
 				return merr.Status(err), nil
