@@ -4271,6 +4271,7 @@ dependencies = [
  "sudachi",
  "tantivy 0.21.1",
  "tantivy 0.23.0",
+ "tantivy-fst 0.5.0",
  "tar",
  "tempfile",
  "tokio",
