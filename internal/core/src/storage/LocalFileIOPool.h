@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 
+#include "common/LoadSchedulingPriority.h"
 #include "folly/Executor.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/coro/Task.h"
@@ -34,12 +35,15 @@ namespace milvus::storage {
 // submitting new work. The disabled pool uses the selected async executor.
 folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
+                    LoadSchedulingPriority priority);
+
+folly::coro::Task<void>
+RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);
 
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform
-// blocking syscalls instead of EventBase-driven asynchronous I/O. FileWriter
-// remains synchronous; callers outside this pool use their own execution threads.
+// blocking syscalls. Synchronous writers still run on the calling thread.
 class LocalFileIOPool {
  public:
     // Returns the process-wide local-file executor.

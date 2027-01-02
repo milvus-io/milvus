@@ -341,9 +341,8 @@ AppendMemory(const uint8_t* data,
                "null data for non-empty artifact entry");
     size_t offset = 0;
     while (offset < size) {
-        ThrowIfCancelled(cancellation_token, "artifact file materialization");
         const auto chunk = std::min(kCopyBufferSize, size - offset);
-        output.Write(data + offset, chunk);
+        output.Write(data + offset, chunk, cancellation_token);
         offset += chunk;
     }
     ThrowIfCancelled(cancellation_token, "artifact file materialization");
@@ -962,11 +961,13 @@ class V1RemoteSource::Impl {
 
     // Stream decoded physical slices into an already-open staged output.
     folly::coro::Task<void>
-    Append(std::string_view name, FileWriter& output) {
-        co_await ReadPayload(
-            name, [&](const uint8_t* data, size_t bytes, size_t) {
-                AppendMemory(data, bytes, output, cancellation_token);
-            });
+    Append(std::string_view name,
+           FileWriter& output,
+           const folly::CancellationToken& token) {
+        co_await ReadPayload(name,
+                             [&](const uint8_t* data, size_t bytes, size_t) {
+                                 AppendMemory(data, bytes, output, token);
+                             });
     }
 
     void
@@ -1094,8 +1095,8 @@ V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
         FileWriter output(
             staged.Staging(),
             io::GetPriorityFromLoadPriority(impl_->load_priority));
-        co_await impl_->Append(name, output);
-        output.Finish();
+        co_await impl_->Append(name, output, token);
+        output.Finish(token);
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
 
@@ -1121,9 +1122,9 @@ V1RemoteSource::ReadEntriesToLocalFileAsync(
             staged.Staging(),
             io::GetPriorityFromLoadPriority(impl_->load_priority));
         for (const auto& name : names) {
-            co_await impl_->Append(name, output);
+            co_await impl_->Append(name, output, token);
         }
-        output.Finish();
+        output.Finish(token);
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
 
@@ -1164,8 +1165,8 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
             FileWriter output(
                 staged.back().Staging(),
                 io::GetPriorityFromLoadPriority(impl_->load_priority));
-            co_await impl_->Append(name, output);
-            output.Finish();
+            co_await impl_->Append(name, output, token);
+            output.Finish(token);
         }
         ThrowIfCancelled(token, "V1/V2 artifact directory publication");
         CommitAll(staged);

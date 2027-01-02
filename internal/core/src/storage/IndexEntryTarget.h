@@ -74,7 +74,10 @@ struct IndexFileTarget {
     }
     // Writes a non-overlapping range using the shared write limiter.
     void
-    WriteAt(size_t offset, const void* data, size_t bytes);
+    WriteAt(size_t offset,
+            const void* data,
+            size_t bytes,
+            const folly::CancellationToken& token = {});
     // Closes the writer, retaining ownership for failure cleanup.
     void
     Finish();

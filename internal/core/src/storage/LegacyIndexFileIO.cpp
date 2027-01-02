@@ -199,7 +199,7 @@ WriteTargetAsync(const EntryTarget& target,
                 ThrowIfCancelled(token, "LegacyIndexFileIO::WriteTarget");
                 const auto start = std::chrono::steady_clock::now();
                 disk->staging->WriteAt(
-                    disk->offset + offset, bytes.data(), bytes.size());
+                    disk->offset + offset, bytes.data(), bytes.size(), token);
                 monitor::internal_storage_write_disk_duration.Observe(
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)

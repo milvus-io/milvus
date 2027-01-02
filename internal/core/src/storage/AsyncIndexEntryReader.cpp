@@ -623,7 +623,8 @@ TryReadContiguous(
                     ThrowIfCancelled(token, "write adjacent index entries");
                     file->staging->WriteAt(0,
                                            buffer.data() + piece.destination,
-                                           piece.source->plaintext_size);
+                                           piece.source->plaintext_size,
+                                           token);
                     file->staging->Finish();
                 }
             }
@@ -763,7 +764,8 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                                          "AsyncIndexEntryReader::WriteSlice");
                         file->staging->WriteAt(file->offset + slice.offset,
                                                buffer.data(),
-                                               buffer.size());
+                                               buffer.size(),
+                                               cancellation_token);
                     },
                     priority);
             }

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
+#include "storage/LoadPriority.h"
 #include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 
@@ -30,6 +31,13 @@ namespace milvus::storage {
 folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority) {
+    return RunLocalFileIOAsync(std::move(operation),
+                               ToLoadSchedulingPriority(priority));
+}
+
+folly::coro::Task<void>
+RunLocalFileIOAsync(std::function<void()> operation,
+                    LoadSchedulingPriority priority) {
     auto run = [&]() -> folly::coro::Task<void> {
         operation();
         co_return;

@@ -22,17 +22,23 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 #include "common/EasyAssert.h"
+#include "folly/coro/Task.h"
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "pb/common.pb.h"
+#include "storage/AsyncFileIO.h"
 
 namespace milvus::storage {
 
@@ -88,10 +94,14 @@ class WriteRateLimiter {
               int32_t low_priority_ratio) {
         ValidateConfig(refill_period_us, avg_bps, max_burst_bps);
         refill_period_us = std::max<int64_t>(1000, refill_period_us);
-        const auto refill_bytes =
-            std::max<int64_t>(1, avg_bps * refill_period_us / 1000000);
-        const auto expire_periods = std::max<int64_t>(
-            1, max_burst_bps * refill_period_us / 1000000 / refill_bytes);
+        const auto per_period = [refill_period_us](int64_t rate) {
+            const auto bytes =
+                static_cast<__int128>(rate) * refill_period_us / 1000000;
+            return static_cast<int64_t>(std::clamp<__int128>(
+                bytes, 1, std::numeric_limits<int64_t>::max()));
+        };
+        const auto refill_bytes = per_period(avg_bps);
+        const auto expire_periods = per_period(max_burst_bps) / refill_bytes;
         const std::array<int32_t, 3> ratios = {
             high_priority_ratio, middle_priority_ratio, low_priority_ratio};
 
@@ -106,7 +116,9 @@ class WriteRateLimiter {
         refill_period_us_ = refill_period_us;
         refill_bytes_per_period_ = refill_bytes;
         expire_periods_ = expire_periods;
+        capacity_ = refill_bytes * expire_periods;
         available_bytes_ = 0;
+        advance_bytes_ = 0;
         last_refill_time_ = std::chrono::steady_clock::now();
         for (size_t i = 0; i < ratios.size(); ++i) {
             priority_ratio_[i].store(ratios[i], std::memory_order_relaxed);
@@ -126,63 +138,66 @@ class WriteRateLimiter {
             low_priority_ratio);
     }
 
+    bool
+    IsLimited(Priority priority) const {
+        return priority_ratio_[static_cast<size_t>(priority)].load(
+                   std::memory_order_relaxed) > 0;
+    }
+
     size_t
     Acquire(size_t bytes,
             size_t alignment_bytes = 1,
             Priority priority = Priority::MIDDLE) {
         // Disabled priorities read no bucket state. Recheck under the lock
         // before consuming credit from a possibly reconfigured bucket.
-        const auto& ratio = priority_ratio_[static_cast<size_t>(priority)];
-        if (ratio.load(std::memory_order_relaxed) <= 0) {
+        if (!IsLimited(priority)) {
             return bytes;
         }
 
         std::lock_guard lock(mutex_);
-        const auto amplification_ratio = ratio.load(std::memory_order_relaxed);
+        const auto amplification_ratio =
+            priority_ratio_[static_cast<size_t>(priority)].load(
+                std::memory_order_relaxed);
         if (amplification_ratio <= 0) {
             return bytes;
         }
 
-        // calculate the available bytes by delta periods
-        std::chrono::steady_clock::time_point now =
-            std::chrono::steady_clock::now();
-        // steady_clock is monotonic, so the time delta is always >= 0
-        auto delta_periods = static_cast<int>(
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 now - last_refill_time_)
-                .count() /
-            refill_period_us_);
-        // early return if the time delta is less than the refill period and
-        // the available bytes is less than the alignment bytes
-        if (delta_periods == 0 && available_bytes_ < alignment_bytes) {
-            return 0;
+                .count();
+        const uint64_t periods = elapsed / refill_period_us_;
+        const size_t ratio = amplification_ratio;
+        // Buffered refills must preserve enough room for the largest aligned
+        // charge seen since Configure, even with a smaller burst setting.
+        capacity_ =
+            std::max(capacity_,
+                     alignment_bytes / ratio + (alignment_bytes % ratio != 0));
+        if (periods > 0) {
+            const size_t refill = refill_bytes_per_period_;
+            const size_t needed = capacity_ + advance_bytes_;
+            // Cap elapsed credit before multiplication, including after a long idle.
+            const auto credit =
+                periods > needed / refill ? needed : periods * refill;
+            const auto repayment = std::min(credit, advance_bytes_);
+            advance_bytes_ -= repayment;
+            available_bytes_ =
+                std::min(capacity_, available_bytes_ + (credit - repayment));
+            last_refill_time_ +=
+                std::chrono::microseconds(periods * refill_period_us_);
         }
-        if (delta_periods > expire_periods_) {
-            available_bytes_ += expire_periods_ * refill_bytes_per_period_;
-        } else {
-            available_bytes_ += delta_periods * refill_bytes_per_period_;
-        }
-        // keep the available bytes in the range of [0, refill_bytes_per_period_ *
-        // expire_periods_]
-        available_bytes_ = std::min(
-            available_bytes_,
-            static_cast<size_t>(refill_bytes_per_period_ * expire_periods_));
-
-        // calculate the allowed bytes with amplification ratio
-        auto ret = std::min(bytes, available_bytes_ * amplification_ratio);
-        // align the allowed bytes to the alignment bytes
-        ret = (ret / alignment_bytes) * alignment_bytes;
-        // update available_bytes_ by removing the amplification ratio, the updated
-        // value is always >= 0
-        available_bytes_ -= ret / amplification_ratio;
-
-        // update the last refill time only if delta_periods > 0
-        if (delta_periods > 0) {
-            last_refill_time_ = now;
-        }
-
+        auto ret =
+            available_bytes_ > bytes / ratio ? bytes : available_bytes_ * ratio;
+        ret -= ret % alignment_bytes;
+        available_bytes_ -= ret / ratio + (ret % ratio != 0);
         return ret;
     }
+
+    // After repeated misses, borrow one refill or one aligned block.
+    // All limited priorities repay the same outstanding advance.
+    size_t
+    TryAdvance(size_t bytes, size_t alignment, Priority priority);
 
     size_t
     GetRateLimitPeriod() const {
@@ -208,30 +223,69 @@ class WriteRateLimiter {
     std::chrono::steady_clock::time_point last_refill_time_ =
         std::chrono::steady_clock::now();
     size_t available_bytes_ = 0;
+    size_t capacity_ = refill_bytes_per_period_ * expire_periods_;
+    size_t advance_bytes_ = 0;
     std::array<std::atomic<int32_t>, 3> priority_ratio_ = {-1, -1, -1};
     mutable std::mutex mutex_;
 };
 
 }  // namespace io
 
-/**
- * FileWriter is a class that sequentially writes data to new files, designed
- * specifically for saving temporary data downloaded from remote storage. It
- * supports both buffered and direct I/O. All methods execute synchronously on
- * the calling thread. FileWriter is not thread-safe, so you should take care of
- * the thread safety when using the same FileWriter object in multiple threads.
- * For now, only QueryNode uses FileWriter to write data to files. If you want
- * to use it in DataNode, you need to add it to the configuration.
- *
- * The basic usage is:
- *
- * auto file_writer = FileWriter("path/to/file", io::Priority::MIDDLE);
- * file_writer.Write(data, size);
- * ...
- * file_writer.Write(data, size);
- * file_writer.Finish();
- */
-class FileWriter {
+class SequentialFileWriter;
+class PositionedFileWriter;
+
+namespace detail {
+
+// Only the two writers own a descriptor. Closing detaches it even on error.
+class FileHandle {
+    friend class storage::SequentialFileWriter;
+    friend class storage::PositionedFileWriter;
+    friend class storage::FileWriterTestAccessor;
+
+    FileHandle(std::string filename, io::Priority priority, bool direct);
+    ~FileHandle();
+    FileHandle(const FileHandle&) = delete;
+    FileHandle&
+    operator=(const FileHandle&) = delete;
+
+    int
+    OpenFlags() const;
+    void
+    SetOpenResult(int fd);
+    void
+    Open();
+    folly::coro::Task<void>
+    OpenAsync(AsyncFileIO::Backend backend);
+    const AsyncFileIO*
+    Ring() const {
+        return io_.UsingIoUring() ? &io_ : nullptr;
+    }
+    folly::coro::Task<void>
+    WriteAt(size_t offset,
+            const void* data,
+            size_t size,
+            const AsyncFileIO* ring = nullptr) const;
+    void
+    WriteAll(size_t offset, const void* data, size_t size) const;
+    int
+    TruncateAndClose(size_t size);
+    void
+    CheckCloseResult(int result) const;
+    int
+    Close() noexcept;
+
+    const std::string filename_;
+    const io::Priority priority_;
+    const bool direct_;
+    AsyncFileIO io_{AsyncFileIO::Backend::Pool, {}};
+    int fd_{-1};
+};
+
+}  // namespace detail
+
+// Appends are serialized by the caller. The final block stays buffered
+// until the next append or Finish().
+class SequentialFileWriter {
  public:
     enum class WriteMode : uint8_t { BUFFERED = 0, DIRECT = 1 };
 
@@ -245,23 +299,35 @@ class FileWriter {
     static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
     // Deferred loads can reserve a capacity before the global defaults change.
-    explicit FileWriter(
+    explicit SequentialFileWriter(
         std::string filename,
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<size_t> reserved_buffer_size = std::nullopt);
 
-    ~FileWriter();
+    [[nodiscard]] static folly::coro::Task<
+        std::unique_ptr<SequentialFileWriter>>
+    OpenAsync(std::string filename,
+              io::Priority priority = io::Priority::MIDDLE,
+              AsyncFileIO::Backend backend = AsyncFileIO::Backend::Pool,
+              std::optional<size_t> reserved_buffer_size = std::nullopt);
 
-    // Synchronously appends bytes on the calling thread.
     void
     SetFdatasyncOnFinish();
 
     void
-    Write(const void* data, size_t size);
+    Write(const void* data,
+          size_t size,
+          const folly::CancellationToken& token = {});
+
+    // Borrow data until completion. Appends and Finish must not overlap.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAsync(const void* data, size_t size);
 
     // Flushes pending bytes, closes the file, and returns its logical size.
     size_t
-    Finish();
+    Finish(const folly::CancellationToken& token = {});
+    [[nodiscard]] folly::coro::Task<size_t>
+    FinishAsync();
 
     // Publish the mode and per-writer buffer size in bytes for new writers.
     static void
@@ -276,99 +342,97 @@ class FileWriter {
  private:
     friend class FileWriterTestAccessor;
 
-    void
-    WriteInternal(const void* data, size_t nbyte);
-
-    void
-    SyncFileData();
-
-    void
-    FlushWithDirectIO();
-
-    void
-    FlushWithBufferedIO();
+    struct Settings {
+        WriteMode mode;
+        size_t capacity;
+    };
+    static Settings
+    GetSettings(std::optional<size_t> reserved_buffer_size);
+    SequentialFileWriter(std::string filename,
+                         io::Priority priority,
+                         Settings settings);
 
     bool
-    PositionedWrite(const void* data, size_t nbyte, size_t file_offset);
-
+    TryBuffer(const void* data, size_t size);
+    folly::coro::Task<size_t>
+    FinishImpl(const AsyncFileIO* ring);
+    folly::coro::Task<void>
+    WriteBlocks(std::span<const char> input, const AsyncFileIO* ring = nullptr);
+    std::span<const char>
+    NextBlock(std::span<const char>& input);
     void
-    PositionedWriteWithCheck(const void* data,
-                             size_t nbyte,
-                             size_t file_offset);
-
+    CheckAppendSize(size_t bytes) const;
     void
-    Cleanup() noexcept;
-
-    int fd_{-1};
-    std::string filename_{""};
-    size_t file_size_{0};
-
-    // for direct io
-    bool use_direct_io_{false};
-    void* aligned_buf_{nullptr};
-    size_t capacity_{0};
-    size_t offset_{0};
-    bool fdatasync_on_finish_{false};
-    // set when a write, truncate or sync failed: the file's contents are no
-    // longer what the caller wrote, so Finish() must not report success
-    bool write_failed_{false};
-    // Used by FileWriterTestAccessor to block the sync point deterministically.
-    std::function<int()> sync_file_data_hook_for_test_;
-
+    FailAppend();
+    folly::coro::Task<void>
+    AppendBlock(const void* data, size_t size, const AsyncFileIO* ring);
+    int
+    SyncFileData();
     static size_t
     NormalizeBufferSize(size_t buffer_size);
 
     static std::mutex config_mutex_;
-    static WriteMode
-        mode_;  // The write mode, which can be 'buffered' (default) or 'direct'.
+    static WriteMode mode_;
     static size_t buffer_size_;
 
-    // for rate limiter
-    io::Priority priority_;
-    io::WriteRateLimiter& rate_limiter_;
+    const size_t capacity_;
+    std::unique_ptr<void, decltype(&std::free)> buffer_;
+    detail::FileHandle file_;
+    size_t file_size_{0};
+    size_t buffered_{0};
+    bool fdatasync_on_finish_{false};
+    bool write_failed_{false};
+    std::function<int()> sync_file_data_hook_for_test_;
 };
 
+// Existing synchronous callers also use FileWriter for configuration.
+using FileWriter = SequentialFileWriter;
+
+// Concurrent writes must target disjoint ranges. Finish only after all
+// writes have completed. Unwritten ranges remain holes.
 class PositionedFileWriter {
  public:
-    // A specified mode is pinned for this file. Otherwise retain the existing
-    // priority/global policy (HIGH is buffered; other priorities use GetMode()).
     explicit PositionedFileWriter(
         std::string filename,
         size_t file_size,
         io::Priority priority = io::Priority::MIDDLE,
         std::optional<FileWriter::WriteMode> mode = std::nullopt);
 
-    ~PositionedFileWriter();
-
-    PositionedFileWriter(const PositionedFileWriter&) = delete;
-    PositionedFileWriter&
-    operator=(const PositionedFileWriter&) = delete;
+    [[nodiscard]] static folly::coro::Task<
+        std::unique_ptr<PositionedFileWriter>>
+    OpenAsync(std::string filename,
+              size_t file_size,
+              io::Priority priority = io::Priority::MIDDLE,
+              AsyncFileIO::Backend backend = AsyncFileIO::Backend::Pool,
+              std::optional<FileWriter::WriteMode> mode = std::nullopt);
 
     void
-    WriteAt(size_t file_offset, const void* data, size_t size);
+    WriteAt(size_t file_offset,
+            const void* data,
+            size_t size,
+            const folly::CancellationToken& token = {});
+    // Borrow the writer and input until the task completes, including cancellation.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAtAsync(size_t file_offset, const void* data, size_t size);
 
     size_t
     Finish();
+    [[nodiscard]] folly::coro::Task<size_t>
+    FinishAsync();
 
  private:
-    void
-    WriteBufferedAt(size_t file_offset, const void* data, size_t size);
+    struct DeferOpen {};
+    PositionedFileWriter(DeferOpen,
+                         std::string filename,
+                         size_t file_size,
+                         io::Priority priority,
+                         std::optional<FileWriter::WriteMode> mode);
 
     void
-    WriteDirectAlignedAt(size_t file_offset, const void* data, size_t size);
+    ValidateWrite(size_t file_offset, const void* data, size_t size) const;
 
-    void
-    Cleanup() noexcept;
-
-    int fd_{-1};
-    std::string filename_{""};
-    size_t file_size_{0};
-    FileWriter::WriteMode mode_{FileWriter::WriteMode::BUFFERED};
-    bool use_direct_io_{false};
-    bool finished_{false};
-
-    io::Priority priority_;
-    io::WriteRateLimiter& rate_limiter_;
+    const size_t file_size_;
+    detail::FileHandle file_;
 };
 
 }  // namespace milvus::storage
