@@ -3001,3 +3001,29 @@ func TestFieldIndexIDByFieldSkipsPKIndex(t *testing.T) {
 	}
 	assert.Equal(t, map[int64]int64{101: 20}, fieldIndexIDByField(infos))
 }
+
+func TestCheckIndexParams(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{
+		Name: "c",
+		Fields: []*schemapb.FieldSchema{
+			{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+		},
+	}
+	check := func(field, indexType string, properties ...*commonpb.KeyValuePair) error {
+		return CheckIndexParams(context.Background(), schema, properties, &milvuspb.CreateIndexRequest{
+			FieldName:   field,
+			ExtraParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}},
+		}, nil)
+	}
+
+	assert.NoError(t, check("vec", AutoIndexName))
+	assert.NoError(t, check("pk", indexparamcheck.IndexSTLSORT))
+	assert.ErrorContains(t, check("vec", indexparamcheck.IndexSTLSORT), "invalid")
+
+	// A name outside the schema is a key of the dynamic field, if there is one.
+	assert.ErrorContains(t, check("other", indexparamcheck.IndexINVERTED), "non-exist field: other")
+	schema.EnableDynamicField = true
+	assert.NoError(t, check("other", indexparamcheck.IndexINVERTED))
+}

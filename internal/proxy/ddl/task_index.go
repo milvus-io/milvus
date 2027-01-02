@@ -584,6 +584,65 @@ func (cit *CreateIndexTask) getIndexedFieldAndFunction(ctx context.Context) erro
 	return nil
 }
 
+// CheckIndexParams runs the checks of CreateIndexTask against a collection that
+// does not exist yet. A caller that creates a collection together with its
+// indexes uses it to reject a bad index before the collection is created.
+func CheckIndexParams(
+	ctx context.Context,
+	schema *schemapb.CollectionSchema,
+	collectionProperties []*commonpb.KeyValuePair,
+	req *milvuspb.CreateIndexRequest,
+	checkVecIndexWithDataType func(name string, dataType, elementType schemapb.DataType) bool,
+) error {
+	if err := validateIndexName(req.GetIndexName()); err != nil {
+		return err
+	}
+
+	field := findIndexedField(schema, req.GetFieldName())
+	if field == nil {
+		if schema.GetEnableDynamicField() {
+			// CreateIndex resolves the name to a key of the dynamic field.
+			return nil
+		}
+		return merr.WrapErrParameterInvalidMsg("cannot create index on non-exist field: %s", req.GetFieldName())
+	}
+
+	cit := &CreateIndexTask{
+		ctx:                       ctx,
+		req:                       req,
+		fieldSchema:               field,
+		collectionProperties:      collectionProperties,
+		checkVecIndexWithDataType: checkVecIndexWithDataType,
+	}
+	if field.GetIsFunctionOutput() {
+		for _, function := range schema.GetFunctions() {
+			if funcutil.SliceContain(function.GetOutputFieldNames(), field.GetName()) {
+				cit.functionSchema = function
+				break
+			}
+		}
+	}
+	return cit.parseIndexParams(ctx)
+}
+
+// findIndexedField looks a field up by the name CreateIndex takes, which is
+// structName[fieldName] for a struct sub-field.
+func findIndexedField(schema *schemapb.CollectionSchema, name string) *schemapb.FieldSchema {
+	for _, field := range schema.GetFields() {
+		if field.GetName() == name {
+			return field
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		for _, field := range structField.GetFields() {
+			if typeutil.ConcatStructFieldName(structField.GetName(), field.GetName()) == name {
+				return field
+			}
+		}
+	}
+	return nil
+}
+
 func checkTrain(ctx context.Context, field *schemapb.FieldSchema, indexParams map[string]string, checkVecIndexWithDataType func(name string, dataType, elementType schemapb.DataType) bool) error {
 	indexType := indexParams[common.IndexTypeKey]
 

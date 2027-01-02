@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy"
+	"github.com/milvus-io/milvus/internal/proxy/ddl"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -2981,6 +2982,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 
 	var schema []byte
 	var err error
+	var collSchema *schemapb.CollectionSchema
 	fieldNames := map[string]bool{}
 	partitionsNum := int64(-1)
 	quickCreateVectorDataType := schemapb.DataType_FloatVector
@@ -3134,7 +3136,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			ExternalSpec:       httpReq.GetExternalSpec(),
 		})
 	} else {
-		collSchema := schemapb.CollectionSchema{
+		collSchema = &schemapb.CollectionSchema{
 			Name:               httpReq.CollectionName,
 			AutoID:             httpReq.Schema.AutoId,
 			Fields:             []*schemapb.FieldSchema{},
@@ -3268,7 +3270,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 				fieldNames[qualified] = true
 			}
 		}
-		schema, err = proto.Marshal(&collSchema)
+		schema, err = proto.Marshal(collSchema)
 	}
 	if err != nil {
 		mlog.Warn(ctx, "high level restful api, marshal collection schema fail", mlog.Err(err), requestLogField)
@@ -3365,6 +3367,40 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 		}
 	}
 
+	// Check every index before the collection is created: a bad one rejected by
+	// CreateIndex afterwards would leave the collection behind without an index.
+	createIndexReqs := make([]*milvuspb.CreateIndexRequest, 0, len(httpReq.IndexParams))
+	if len(httpReq.Schema.Fields) > 0 {
+		for _, indexParam := range httpReq.IndexParams {
+			if _, ok := fieldNames[indexParam.FieldName]; !ok {
+				HTTPAbortReturn(c, http.StatusOK, gin.H{
+					HTTPReturnCode:    merr.Code(merr.ErrMissingRequiredParameters),
+					HTTPReturnMessage: merr.ErrMissingRequiredParameters.Error() + ", error: `" + indexParam.FieldName + "` hasn't defined in schema",
+				})
+				return nil, merr.ErrMissingRequiredParameters
+			}
+			createIndexReq := &milvuspb.CreateIndexRequest{
+				DbName:         dbName,
+				CollectionName: httpReq.CollectionName,
+				FieldName:      indexParam.FieldName,
+				IndexName:      indexParam.IndexName,
+			}
+			createIndexReq.ExtraParams, err = convertToExtraParams(indexParam)
+			if err == nil {
+				err = ddl.CheckIndexParams(ctx, collSchema, req.Properties, createIndexReq, proxy.CheckVecIndexWithDataTypeExist)
+			}
+			if err != nil {
+				mlog.Warn(ctx, "high level restful api, create collection with invalid index params", mlog.Err(err), requestLogField)
+				HTTPAbortReturn(c, http.StatusOK, gin.H{
+					HTTPReturnCode:    merr.Code(err),
+					HTTPReturnMessage: err.Error(),
+				})
+				return nil, err
+			}
+			createIndexReqs = append(createIndexReqs, createIndexReq)
+		}
+	}
+
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateCollection", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.CreateCollection(reqCtx, req.(*milvuspb.CreateCollectionRequest))
 	})
@@ -3394,31 +3430,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			HTTPReturn(c, http.StatusOK, wrapperReturnDefault())
 			return nil, nil
 		}
-		for _, indexParam := range httpReq.IndexParams {
-			if _, ok := fieldNames[indexParam.FieldName]; !ok {
-				HTTPAbortReturn(c, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(merr.ErrMissingRequiredParameters),
-					HTTPReturnMessage: merr.ErrMissingRequiredParameters.Error() + ", error: `" + indexParam.FieldName + "` hasn't defined in schema",
-				})
-				return nil, merr.ErrMissingRequiredParameters
-			}
-			createIndexReq := &milvuspb.CreateIndexRequest{
-				DbName:         dbName,
-				CollectionName: httpReq.CollectionName,
-				FieldName:      indexParam.FieldName,
-				IndexName:      indexParam.IndexName,
-				ExtraParams:    []*commonpb.KeyValuePair{{Key: common.MetricTypeKey, Value: indexParam.MetricType}},
-			}
-			createIndexReq.ExtraParams, err = convertToExtraParams(indexParam)
-			if err != nil {
-				// will not happen
-				mlog.Warn(ctx, "high level restful api, convertToExtraParams fail", mlog.Err(err), requestLogField)
-				HTTPAbortReturn(c, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(err),
-					HTTPReturnMessage: err.Error(),
-				})
-				return resp, err
-			}
+		for _, createIndexReq := range createIndexReqs {
 			statusResponse, err := h.wrapperProxyWithLimit(ctx, c, createIndexReq, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateIndex", false, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 				return h.proxy.CreateIndex(ctx, req.(*milvuspb.CreateIndexRequest))
 			})
@@ -3426,7 +3438,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 				return statusResponse, err
 			}
 			if status, ok := statusResponse.(*commonpb.Status); ok && status.GetReason() != "" {
-				indexHints = append(indexHints, fmt.Sprintf("field %q, index %q: %s", indexParam.FieldName, indexParam.IndexName, status.GetReason()))
+				indexHints = append(indexHints, fmt.Sprintf("field %q, index %q: %s", createIndexReq.FieldName, createIndexReq.IndexName, status.GetReason()))
 			}
 		}
 	}
