@@ -67,6 +67,25 @@ func (c *PChannelIndexManager) lastAckedUnclamped() uint64 {
 	return c.lastAckedLocked()
 }
 
+// dirtyMinUnclamped returns the minimum LastCommittedTimeTick among dirty
+// active indexes, capped by lastObserved, and false when no active index is
+// dirty. Backfill pins are deliberately excluded so a long-running backfill on
+// one vchannel does not trigger spurious stall handovers on unrelated dirty
+// indexes.
+func (c *PChannelIndexManager) dirtyMinUnclamped() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k, ok := c.dirty.min()
+	if !ok {
+		return 0, false
+	}
+	v := c.lastObserved.Load()
+	if k < v {
+		return k, true
+	}
+	return v, true
+}
+
 // lastAckedReadOnly returns the same value LastAcked would return without
 // mutating lastAckedMax, for observability.
 func (c *PChannelIndexManager) lastAckedReadOnly() uint64 {
@@ -130,12 +149,20 @@ func (c *PChannelIndexManager) trackDirty(idx *Index) {
 }
 
 // refreshDirty removes idx from the heap when it is no longer dirty, and
-// otherwise updates its key.
+// otherwise updates its key. While a promoted backfilled Index still has an
+// unsatisfied post-activation truncation floor (for example after an earlier
+// size/L0 handover committed below flushTargetTT), it stays marked dirty so
+// the explicit flush at flushTargetTT still fires on a quiet vchannel.
 func (c *PChannelIndexManager) refreshDirty(idx *Index) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.attachedLocked(idx) {
 		return
+	}
+	if floor, ok := c.postActivateTruncateFloors[idx.vchannel]; ok &&
+		floor.indexID == idx.indexID &&
+		idx.LastCommittedTimeTick() < floor.flushTargetTT {
+		idx.markDirty()
 	}
 	if !idx.dirty() {
 		c.dirty.remove(idx)

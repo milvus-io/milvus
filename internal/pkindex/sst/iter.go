@@ -30,6 +30,7 @@ type Iter struct {
 	name      string
 	reader    *Reader
 	it        sstable.Iterator
+	lower     []byte
 	key       []byte
 	value     []byte
 	err       error
@@ -47,14 +48,32 @@ func (r *Reader) NewIter() (*Iter, error) {
 	return &Iter{name: r.name, reader: r, it: it}, nil
 }
 
-// First moves to the first entry and reports whether there is one. An error is
-// final: First does not restart the walk after one.
+// First moves to the first entry (or first entry >= lower for a range iterator)
+// and reports whether there is one. An error is final: First does not restart
+// the walk after one.
 func (it *Iter) First() bool {
 	if it.checkOpen() {
 		return false
 	}
 	it.exhausted = false
+	if it.lower != nil {
+		return it.load(it.it.SeekGE(it.lower, 0))
+	}
 	return it.load(it.it.First())
+}
+
+// SeekGE moves to the first entry whose key is >= key under Comparer (clamped
+// to lower for a range iterator) and reports whether there is one. An error is
+// final: SeekGE does not restart the walk after one.
+func (it *Iter) SeekGE(key []byte) bool {
+	if it.checkOpen() {
+		return false
+	}
+	it.exhausted = false
+	if it.lower != nil && Comparer.Compare(key, it.lower) < 0 {
+		key = it.lower
+	}
+	return it.load(it.it.SeekGE(key, 0))
 }
 
 // Next moves to the next entry and reports whether there is one. After the

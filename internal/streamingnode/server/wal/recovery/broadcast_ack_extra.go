@@ -21,15 +21,16 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 // broadcastAckExtraLocked returns the result that the ack of msg carries, nil
-// for most messages. Only a primary key index CreateIndex on a data vchannel
-// carries one: the outcome of the index on the vchannel. It runs right after
-// the modules observed msg, under r.mu, so the vchannel meta holds the
-// decision at msg.
+// for most messages. Primary-key-index lifecycle messages on data vchannels
+// (CreateIndex(KV), PreparePKIndexBackfill, ActivatePKIndex) carry their
+// per-vchannel outcome. It runs right after the modules observed msg, under
+// r.mu, so the vchannel meta and pkindex module hold the decision at msg.
 //
 // A replayed CreateIndex can get a different outcome than its first ack when
 // the vchannel meta was persisted ahead of the global checkpoint and a later
@@ -37,22 +38,65 @@ import (
 // ack of each vchannel, and the DropIndex exists only after the callback of
 // the CreateIndex, so after every vchannel acked.
 func (r *recoveryStorageImpl) broadcastAckExtraLocked(msg message.ImmutableMessage) *anypb.Any {
-	if msg.MessageType() != message.MessageTypeCreateIndex || funcutil.IsControlChannel(msg.VChannel()) {
+	if funcutil.IsControlChannel(msg.VChannel()) {
 		return nil
 	}
-	header := message.MustAsImmutableCreateIndexMessageV2(msg).Header()
-	if header.GetIndexType() != common.KVIndexType {
+	switch msg.MessageType() {
+	case message.MessageTypeCreateIndex:
+		header := message.MustAsImmutableCreateIndexMessageV2(msg).Header()
+		if header.GetIndexType() != common.KVIndexType {
+			return nil
+		}
+		outcome := pkindexpb.CreateIndexAckResult_NOT_EMPTY
+		if state, ok := r.vchannelManager.PKIndexState(msg.VChannel()); ok &&
+			state.PKIndex.GetIndexId() == header.GetIndexId() &&
+			state.PKIndex.GetCheckpointTimeTick() == msg.TimeTick() {
+			outcome = pkindexpb.CreateIndexAckResult_ENABLED
+		}
+		extra, err := anypb.New(&pkindexpb.CreateIndexAckResult{Outcome: outcome})
+		if err != nil {
+			panic(err) // the marshal of a fixed message can not fail.
+		}
+		return extra
+
+	case message.MessageTypePreparePKIndexBackfill:
+		header := message.MustAsImmutablePreparePKIndexBackfillMessageV2(msg).Header()
+		outcome := pkindexpb.PreparePKIndexBackfillAckResult_ALREADY_EXISTS
+		if r.pkindex == nil {
+			outcome = pkindexpb.PreparePKIndexBackfillAckResult_DISABLED
+		} else if state, ok := r.vchannelManager.PKIndexState(msg.VChannel()); ok &&
+			state.PKIndex != nil &&
+			state.PKIndex.GetIndexId() == header.GetIndexId() &&
+			state.PKIndex.GetState() == streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING &&
+			state.PKIndex.GetCheckpointTimeTick() == msg.TimeTick() {
+			outcome = pkindexpb.PreparePKIndexBackfillAckResult_PREPARED
+		}
+		extra, err := anypb.New(&pkindexpb.PreparePKIndexBackfillAckResult{Outcome: outcome})
+		if err != nil {
+			panic(err) // the marshal of a fixed message can not fail.
+		}
+		return extra
+
+	case message.MessageTypeActivatePKIndex:
+		header := message.MustAsImmutableActivatePKIndexMessageV2(msg).Header()
+		res := &pkindexpb.ActivatePKIndexAckResult{
+			Outcome: pkindexpb.ActivatePKIndexAckResult_DISABLED,
+		}
+		if r.pkindex != nil {
+			if outcome, reason, ok := r.pkindex.TakeActivateOutcome(msg.VChannel(), header.GetIndexId(), msg.TimeTick()); ok {
+				res.Outcome = outcome
+				res.FailReason = reason
+			} else {
+				res.Outcome = pkindexpb.ActivatePKIndexAckResult_NOT_PREWARMED
+			}
+		}
+		extra, err := anypb.New(res)
+		if err != nil {
+			panic(err) // the marshal of a fixed message can not fail.
+		}
+		return extra
+
+	default:
 		return nil
 	}
-	outcome := pkindexpb.CreateIndexAckResult_NOT_EMPTY
-	if state, ok := r.vchannelManager.PKIndexState(msg.VChannel()); ok &&
-		state.PKIndex.GetIndexId() == header.GetIndexId() &&
-		state.PKIndex.GetCheckpointTimeTick() == msg.TimeTick() {
-		outcome = pkindexpb.CreateIndexAckResult_ENABLED
-	}
-	extra, err := anypb.New(&pkindexpb.CreateIndexAckResult{Outcome: outcome})
-	if err != nil {
-		panic(err) // the marshal of a fixed message can not fail.
-	}
-	return extra
 }

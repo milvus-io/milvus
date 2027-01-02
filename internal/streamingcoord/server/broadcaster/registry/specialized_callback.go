@@ -45,9 +45,11 @@ var (
 	RegisterDropAliasV2AckCallback  = registerMessageAckCallback[*message.DropAliasMessageHeader, *message.DropAliasMessageBody]
 
 	// Index
-	RegisterCreateIndexV2AckCallback = registerMessageAckCallback[*message.CreateIndexMessageHeader, *message.CreateIndexMessageBody]
-	RegisterAlterIndexV2AckCallback  = registerMessageAckCallback[*message.AlterIndexMessageHeader, *message.AlterIndexMessageBody]
-	RegisterDropIndexV2AckCallback   = registerMessageAckCallback[*message.DropIndexMessageHeader, *message.DropIndexMessageBody]
+	RegisterCreateIndexV2AckCallback            = registerMessageAckCallback[*message.CreateIndexMessageHeader, *message.CreateIndexMessageBody]
+	RegisterAlterIndexV2AckCallback             = registerMessageAckCallback[*message.AlterIndexMessageHeader, *message.AlterIndexMessageBody]
+	RegisterDropIndexV2AckCallback              = registerMessageAckCallback[*message.DropIndexMessageHeader, *message.DropIndexMessageBody]
+	RegisterPreparePKIndexBackfillV2AckCallback = registerMessageAckCallback[*message.PreparePKIndexBackfillMessageHeader, *message.PreparePKIndexBackfillMessageBody]
+	RegisterActivatePKIndexV2AckCallback        = registerMessageAckCallback[*message.ActivatePKIndexMessageHeader, *message.ActivatePKIndexMessageBody]
 
 	// RBAC
 	RegisterAlterUserV2AckCallback           = registerMessageAckCallback[*message.AlterUserMessageHeader, *message.AlterUserMessageBody]
@@ -122,9 +124,11 @@ func resetMessageAckCallbacks() {
 		message.MessageTypeDropAliasV2:  syncutil.NewFuture[messageInnerAckCallback](),
 
 		// Index
-		message.MessageTypeCreateIndexV2: syncutil.NewFuture[messageInnerAckCallback](),
-		message.MessageTypeAlterIndexV2:  syncutil.NewFuture[messageInnerAckCallback](),
-		message.MessageTypeDropIndexV2:   syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeCreateIndexV2:            syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeAlterIndexV2:             syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeDropIndexV2:              syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypePreparePKIndexBackfillV2: syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeActivatePKIndexV2:        syncutil.NewFuture[messageInnerAckCallback](),
 
 		// RBAC
 		message.MessageTypeAlterUserV2:           syncutil.NewFuture[messageInnerAckCallback](),

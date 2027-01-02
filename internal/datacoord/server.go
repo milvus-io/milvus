@@ -51,6 +51,7 @@ import (
 	pkcompaction "github.com/milvus-io/milvus/internal/datacoord/pkindex/compaction"
 	pkindexgc "github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	pkindexservice "github.com/milvus-io/milvus/internal/datacoord/pkindex/service"
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/uniquejob"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
@@ -138,21 +139,22 @@ type Server struct {
 	segmentManager                      segment.Manager
 	allocator                           allocator.Allocator
 	// self host id allocator, to avoid get unique id from rootcoord
-	idAllocator       *globalIDAllocator.GlobalIDAllocator
-	nodeManager       session.NodeManager
-	cluster2          session.Cluster
-	mixCoord          types.MixCoord
-	garbageCollector  *gc.GarbageCollector
-	gcOpt             gc.GcOption
-	pkindexService    *pkindexservice.Service
-	pkindexGC         *pkindexgc.GC
-	handler           meta.Handler
-	importMeta        bulkimport.ImportMeta
-	importInspector   bulkimport.ImportInspector
-	importChecker     bulkimport.ImportChecker
-	importCheckerV3   bulkimport.ImportChecker
-	importJobLock     *lock.KeyLock[int64]
-	pkindexCompaction *pkcompaction.Inspector
+	idAllocator           *globalIDAllocator.GlobalIDAllocator
+	nodeManager           session.NodeManager
+	cluster2              session.Cluster
+	mixCoord              types.MixCoord
+	garbageCollector      *gc.GarbageCollector
+	gcOpt                 gc.GcOption
+	pkindexService        *pkindexservice.Service
+	pkindexGC             *pkindexgc.GC
+	handler               meta.Handler
+	importMeta            bulkimport.ImportMeta
+	importInspector       bulkimport.ImportInspector
+	importChecker         bulkimport.ImportChecker
+	importCheckerV3       bulkimport.ImportChecker
+	importJobLock         *lock.KeyLock[int64]
+	pkindexCompaction     *pkcompaction.Inspector
+	pkUniqueJobController *uniquejob.Controller
 
 	indexInfo indexInfoCache
 
@@ -547,19 +549,29 @@ func (s *Server) initSegmentChangeCleaner() {
 //     datanodes etcd watch, etcd alive check and flush completed status check
 //  4. set server state to Healthy
 func (s *Server) Start() error {
-	s.startDataCoord()
+	if err := s.startDataCoord(); err != nil {
+		return err
+	}
 	mlog.Info(s.ctx, "DataCoord startup successfully")
 
 	return nil
 }
 
-func (s *Server) startDataCoord() {
+func (s *Server) startDataCoord() error {
 	s.startTaskScheduler()
 	// Reconcile orphan import segments and re-enqueue in-flight import tasks
 	// before the checkers start and before the state turns Healthy: the scan
 	// must not race producers that persist a segment before its owner record
 	// (snapshot restore pre-registration, V2 import segment allocation).
 	s.importInspector.Reload()
+	// Reload PKUniqueJobs and re-acquire per-vchannel DataViewRefs BEFORE
+	// startServerLoop launches garbageCollector and pkindexGC.
+	if s.pkUniqueJobController != nil {
+		if err := s.pkUniqueJobController.Reload(s.ctx); err != nil {
+			mlog.Error(s.ctx, "failed to reload pk unique job controller", mlog.Err(err))
+			return err
+		}
+	}
 	s.startServerLoop()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	// The first prewarm round reads the recovered metadata through a healthy
@@ -568,6 +580,16 @@ func (s *Server) startDataCoord() {
 		s.talonPrewarmInspector.Start()
 	}
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, s.session.GetServerID())
+	return nil
+}
+
+// HasActivePKUniqueJob reports whether collectionID has a non-terminal
+// PKUniqueJob (Backfill or Dedup) in flight.
+func (s *Server) HasActivePKUniqueJob(collectionID int64) (int64, bool) {
+	if s.pkUniqueJobController == nil {
+		return 0, false
+	}
+	return s.pkUniqueJobController.Meta().HasActiveJob(collectionID)
 }
 
 func (s *Server) GetServerID() int64 {
@@ -1224,6 +1246,9 @@ func (s *Server) startServerLoop() {
 	if s.pkindexCompaction != nil {
 		s.pkindexCompaction.Start()
 	}
+	if s.pkUniqueJobController != nil {
+		s.pkUniqueJobController.Start()
+	}
 
 	s.statsTaskMeta.StartCleanupDeprecatedSortTasks(s.serverLoopCtx, &s.serverLoopWg)
 }
@@ -1545,6 +1570,10 @@ func (s *Server) Stop() error {
 	if s.pkindexCompaction != nil {
 		s.pkindexCompaction.Close()
 		mlog.Info(s.ctx, "datacoord primary key index compaction inspector stopped")
+	}
+	if s.pkUniqueJobController != nil {
+		s.pkUniqueJobController.Close()
+		mlog.Info(s.ctx, "datacoord primary key unique job controller stopped")
 	}
 	if s.snapshotExportManager != nil {
 		s.snapshotExportManager.Close()

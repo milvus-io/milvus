@@ -339,7 +339,11 @@ func (t *clusteringCompactionTask) init() error {
 
 	t.primaryKeyField = pkField
 	t.clusteringKeyField = clusteringKeyField
-	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+	if t.plan.GetDisableTtlFilter() {
+		t.ttlFieldID = -1
+	} else {
+		t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+	}
 	t.isVectorClusteringKey = typeutil.IsVectorType(t.clusteringKeyField.DataType)
 	t.currentTime = time.Now()
 	t.readBasis = compactionReadBasis(t.plan)
@@ -667,7 +671,13 @@ func (t *clusteringCompactionTask) mappingSegment(
 	if err != nil {
 		return err
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
+	entityFilter := compaction.NewEntityFilter(
+		delta,
+		t.plan.GetCollectionTtl(),
+		t.currentTime,
+		segment.GetCommitTimestamp(),
+		compaction.WithDisableTTLFilter(t.plan.GetDisableTtlFilter()),
+	)
 
 	mappingStats := &clusteringpb.ClusteringCentroidIdMappingStats{}
 	if t.isVectorClusteringKey {
@@ -1038,7 +1048,13 @@ func (t *clusteringCompactionTask) scalarAnalyzeSegment(
 	defer span.End()
 	processStart := time.Now()
 
-	expiredFilter := compaction.NewEntityFilter(nil, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
+	expiredFilter := compaction.NewEntityFilter(
+		nil,
+		t.plan.GetCollectionTtl(),
+		t.currentTime,
+		segment.GetCommitTimestamp(),
+		compaction.WithDisableTTLFilter(t.plan.GetDisableTtlFilter()),
+	)
 	requiredFields := typeutil.NewSet[int64]()
 	requiredFields.Insert(0, 1, t.primaryKeyField.GetFieldID(), t.clusteringKeyField.GetFieldID())
 	if t.ttlFieldID >= common.StartOfUserFieldID {

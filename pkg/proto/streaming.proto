@@ -419,6 +419,15 @@ service StreamingNodeHandlerService {
     // Returns an empty list if no force promote has occurred.
     rpc GetSalvageCheckpoint(GetSalvageCheckpointRequest) returns (GetSalvageCheckpointResponse) {}
 
+    // StartBackfillPrewarm idempotently starts loading the R_base manifest and
+    // replaying (T_cut, live] through an independent read-only WAL scanner for a
+    // vchannel in PK_INDEX_VCHANNEL_STATE_BACKFILLING.
+    rpc StartBackfillPrewarm(StartBackfillPrewarmRequest) returns (StartBackfillPrewarmResponse) {};
+
+    // QueryBackfillPrewarmState polls the local prewarm progress of a
+    // backfilling vchannel on its current PChannel WAL owner.
+    rpc QueryBackfillPrewarmState(QueryBackfillPrewarmStateRequest) returns (QueryBackfillPrewarmStateResponse) {};
+
     // Produce is a bi-directional streaming RPC to send messages to a channel.
     // All messages sent to a channel will be assigned a unique messageID.
     // The messageID is used to identify the message in the channel.
@@ -903,11 +912,23 @@ enum VChannelWriteHistory {
     VCHANNEL_WRITE_HISTORY_WRITTEN = 2; // stays WRITTEN even if all rows are deleted later.
 }
 
-// PKIndexOfVChannel is the primary key index that is enabled on a vchannel.
+// PKIndexVChannelState tracks whether a vchannel's primary key index is live
+// or still being backfilled/prewarmed. Zero value preserves backward
+// compatibility with existing ACTIVE records persisted before backfill existed.
+enum PKIndexVChannelState {
+    PK_INDEX_VCHANNEL_STATE_ACTIVE      = 0;
+    PK_INDEX_VCHANNEL_STATE_BACKFILLING = 1;
+}
+
+// PKIndexOfVChannel is the primary key index that is enabled or backfilling on a vchannel.
 message PKIndexOfVChannel {
     int64 index_id = 1;
     int64 field_id = 2;
-    uint64 checkpoint_time_tick = 3; // The timetick of the CreateIndex that enabled the index. The replay does not apply the messages at or before it to the index.
+    uint64 checkpoint_time_tick = 3; // T_create (empty create) or T_cut (backfill). Retained across activation for crash replay.
+    PKIndexVChannelState state = 4;  // 0 = ACTIVE (default), 1 = BACKFILLING.
+    uint64 activate_time_tick = 5;   // T_activate once ActivatePKIndex is observed; 0 for legacy empty-collection indexes.
+    common.MessageID cut_message_id = 6; // PreparePKIndexBackfill LastConfirmedMessageID; survives SN restart for scanner open.
+    string backfill_fail_reason = 7; // Optional diagnostic message recorded if backfill fails before cleanup.
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.
@@ -1510,4 +1531,50 @@ message TransformUpdateBlock {
 
 message TransformUpdateEntry {
     repeated TransformUpdateBlock blocks = 1;
+}
+
+enum BackfillPrewarmState {
+    BACKFILL_PREWARM_STATE_UNKNOWN      = 0;
+    BACKFILL_PREWARM_STATE_NOT_STARTED  = 1;
+    BACKFILL_PREWARM_STATE_LOADING_BASE = 2;
+    BACKFILL_PREWARM_STATE_REPLAYING    = 3;
+    BACKFILL_PREWARM_STATE_CAUGHT_UP    = 4;
+    BACKFILL_PREWARM_STATE_FAILED       = 5;
+}
+
+enum BackfillPrewarmFailKind {
+    BACKFILL_PREWARM_FAIL_KIND_NONE           = 0;
+    BACKFILL_PREWARM_FAIL_KIND_DUPLICATE_PK   = 1;
+    BACKFILL_PREWARM_FAIL_KIND_UNSUPPORTED_OP = 2;
+    BACKFILL_PREWARM_FAIL_KIND_CORRUPTED      = 3;
+    BACKFILL_PREWARM_FAIL_KIND_TRANSIENT      = 4;
+}
+
+message StartBackfillPrewarmRequest {
+    PChannelInfo pchannel = 1;
+    string vchannel       = 2;
+    int64 collection_id   = 3;
+    int64 index_id        = 4;
+    uint64 cut_time_tick  = 5;
+}
+
+message StartBackfillPrewarmResponse {
+    BackfillPrewarmState state        = 1;
+    BackfillPrewarmFailKind fail_kind = 2;
+    string fail_reason                = 3;
+}
+
+message QueryBackfillPrewarmStateRequest {
+    PChannelInfo pchannel = 1;
+    string vchannel       = 2;
+    int64 collection_id   = 3;
+    int64 index_id        = 4;
+}
+
+message QueryBackfillPrewarmStateResponse {
+    BackfillPrewarmState state        = 1;
+    uint64 replayed_time_tick         = 2;
+    uint64 observed_time_tick         = 3;
+    BackfillPrewarmFailKind fail_kind = 4;
+    string fail_reason                = 5;
 }

@@ -17,7 +17,11 @@
 package datacoord
 
 import (
+	"context"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/uniquejob"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 )
 
@@ -49,8 +53,32 @@ func newDDLCallbacks(s *Server) *ddl.Callbacks {
 		Broker:                           s.broker,
 		NotifyIndexChan:                  s.notifyIndexChan,
 		NotifyPKIndexFailed:              s.notifyPKIndexFailed,
-		CreateImportJobFromAck:           s.createImportJobFromAck,
-		StageImportChange:                s.stageImportChangeFromSource,
-		GetImportLoadDemandRecorder:      s.getImportLoadDemandRecorder,
+		HasActivePKUniqueJob:             s.HasActivePKUniqueJob,
+		OnPKIndexBackfillCreated: func(ctx context.Context, collectionID, fieldID, indexID int64, indexName string) error {
+			if s.pkUniqueJobController == nil {
+				return nil
+			}
+			return s.pkUniqueJobController.CreateBackfillJob(ctx, collectionID, fieldID, indexID, indexName)
+		},
+		OnPKIndexBackfillPrepared: func(ctx context.Context, collectionID, fieldID, indexID, jobID int64, acks []uniquejob.VChannelPrepareAck, failCode int32, failReason string) error {
+			if s.pkUniqueJobController == nil {
+				return nil
+			}
+			return s.pkUniqueJobController.OnPrepareBackfillAck(ctx, collectionID, fieldID, indexID, jobID, acks, failCode, failReason)
+		},
+		OnPKIndexBackfillActivated: func(ctx context.Context, collectionID, indexID, jobID int64, state commonpb.IndexState, failCode int32, failReason string, activatedVChannels []string) error {
+			if s.pkUniqueJobController == nil {
+				return nil
+			}
+			return s.pkUniqueJobController.OnActivateBackfillAck(ctx, collectionID, indexID, jobID, state, failCode, failReason, activatedVChannels)
+		},
+		OnPKIndexDropped: func(collectionID int64, indexIDs []int64) {
+			if s.pkUniqueJobController != nil {
+				s.pkUniqueJobController.OnIndexDropped(collectionID, indexIDs)
+			}
+		},
+		CreateImportJobFromAck:      s.createImportJobFromAck,
+		StageImportChange:           s.stageImportChangeFromSource,
+		GetImportLoadDemandRecorder: s.getImportLoadDemandRecorder,
 	}}
 }

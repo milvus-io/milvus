@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/uniquejob"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -50,6 +52,11 @@ type Deps struct {
 	Broker                           broker.Broker
 	NotifyIndexChan                  chan UniqueID
 	NotifyPKIndexFailed              func(ctx context.Context, collectionID, indexID int64)
+	HasActivePKUniqueJob             func(collectionID int64) (int64, bool)
+	OnPKIndexBackfillCreated         func(ctx context.Context, collectionID, fieldID, indexID int64, indexName string) error
+	OnPKIndexBackfillPrepared        func(ctx context.Context, collectionID, fieldID, indexID, jobID int64, acks []uniquejob.VChannelPrepareAck, failCode int32, failReason string) error
+	OnPKIndexBackfillActivated       func(ctx context.Context, collectionID, indexID, jobID int64, state commonpb.IndexState, failCode int32, failReason string, activatedVChannels []string) error
+	OnPKIndexDropped                 func(collectionID int64, indexIDs []int64)
 	// CreateImportJobFromAck creates the import job of an acked ImportMessageV1.
 	CreateImportJobFromAck      func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
 	StageImportChange           func(context.Context, bulkimport.ImportJob, string, []int64, uint64, model.SegmentChangeSource) (bool, error)
@@ -69,6 +76,8 @@ func (c *Callbacks) RegisterIndexCallbacks() {
 	registry.RegisterCreateIndexV2AckCallback(c.createIndexV2AckCallback)
 	registry.RegisterAlterIndexV2AckCallback(c.alterIndexV2AckCallback)
 	registry.RegisterDropIndexV2AckCallback(c.dropIndexV2Callback)
+	registry.RegisterPreparePKIndexBackfillV2AckCallback(c.PreparePKIndexBackfillV2AckCallback)
+	registry.RegisterActivatePKIndexV2AckCallback(c.ActivatePKIndexV2AckCallback)
 }
 
 func (c *Callbacks) RegisterSnapshotCallbacks() {

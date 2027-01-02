@@ -61,6 +61,24 @@ func (s *timedStore) UploadFile(ctx context.Context, key, path string) error {
 	return transferError(ctx, s.Store.UploadFile(ctx, key, path))
 }
 
+func (s *timedStore) ForScope(scope pkindex.CipherScope) pkindex.Store {
+	return &timedStore{Store: pkindex.ScopeStore(s.Store, scope), timeout: s.timeout}
+}
+
+func (s *timedStore) WithCipher(cipher pkindex.Cipher) pkindex.ScopedStore {
+	if scoped, ok := s.Store.(pkindex.ScopedStore); ok {
+		return &timedStore{Store: scoped.WithCipher(cipher), timeout: s.timeout}
+	}
+	return s
+}
+
+func (s *timedStore) WithCipherProvider(provider func() pkindex.Cipher) pkindex.ScopedStore {
+	if scoped, ok := s.Store.(pkindex.ScopedStore); ok {
+		return &timedStore{Store: scoped.WithCipherProvider(provider), timeout: s.timeout}
+	}
+	return s
+}
+
 func transferError(ctx context.Context, err error) error {
 	if err == nil {
 		// Local writes can finish after the deadline without observing ctx.

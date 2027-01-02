@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -50,6 +52,13 @@ const (
 // IDAllocator allocates IDs within one cluster and honors ctx cancellation.
 type IDAllocator func(ctx context.Context, n int64) (begin int64, end int64, err error)
 
+// PluginContextProvider resolves the encryption zone ID and storage plugin
+// context for a collection before dispatching a compaction task to a worker.
+// It returns (0, nil, nil) for plaintext collections, a positive ezID with a
+// non-empty plugin context for encrypted collections, or an error when the
+// collection metadata or encryption key cannot be resolved.
+type PluginContextProvider func(ctx context.Context, collectionID int64) (ezID int64, pluginCtx []*commonpb.KeyValuePair, err error)
+
 // Committer is the manifest manager as the compaction uses it.
 type Committer interface {
 	Current(ctx context.Context, t manifest.Target, observedVersion int64) (*pkindexpb.Manifest, error)
@@ -64,14 +73,15 @@ type Committer interface {
 // not block.
 type Task struct {
 	plan
-	ctx         context.Context
-	taskID      int64
-	sortedRunID int64
-	cfg         Config
-	alloc       IDAllocator
-	committer   Committer
-	onTerminal  func(*Task)
-	times       *taskcommon.Times
+	ctx             context.Context
+	taskID          int64
+	sortedRunID     int64
+	cfg             Config
+	alloc           IDAllocator
+	committer       Committer
+	pluginContextOf PluginContextProvider
+	onTerminal      func(*Task)
+	times           *taskcommon.Times
 
 	mu        sync.Mutex
 	state     taskcommon.State
@@ -86,14 +96,18 @@ type Task struct {
 	// commitBackoff is the wait that follows the next unavailable commit.
 	nextCommitAt  time.Time
 	commitBackoff time.Duration
+
+	keyUnavailable bool
+	dropped        atomic.Bool
+	terminalOnce   sync.Once
 }
 
 // newTask returns a task in Init with no node. See Task for the rules of
 // onTerminal.
-func newTask(ctx context.Context, p plan, taskID, sortedRunID int64, cfg Config, alloc IDAllocator, committer Committer, onTerminal func(*Task)) *Task {
+func newTask(ctx context.Context, p plan, taskID, sortedRunID int64, cfg Config, alloc IDAllocator, committer Committer, pluginContextOf PluginContextProvider, onTerminal func(*Task)) *Task {
 	return &Task{
 		plan: p, ctx: ctx, taskID: taskID, sortedRunID: sortedRunID, cfg: cfg, alloc: alloc, committer: committer,
-		onTerminal: onTerminal, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
+		pluginContextOf: pluginContextOf, onTerminal: onTerminal, times: taskcommon.NewTimes(), state: taskcommon.Init, nodeID: nullNodeID,
 	}
 }
 
@@ -150,10 +164,38 @@ func (t *Task) logFields(fields ...mlog.Field) []mlog.Field {
 // retry never reuses an ID range: the node of an earlier attempt may still
 // write objects under the old IDs.
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	if t.dropped.Load() {
+		t.fail("manifest dropped")
+		return
+	}
 	n := outputIDCount(t.inputBytes, t.cfg.TargetFileSize)
 	if n > math.MaxUint32 {
 		t.fail(fmt.Sprintf("output ID reservation exceeds %d: input bytes %d, target file size %d", uint64(math.MaxUint32), t.inputBytes, t.cfg.TargetFileSize))
 		return
+	}
+	var (
+		ezID      int64
+		pluginCtx []*commonpb.KeyValuePair
+	)
+	if t.pluginContextOf != nil {
+		var err error
+		ezID, pluginCtx, err = t.pluginContextOf(t.ctx, t.target.CollectionID)
+		if err != nil {
+			if !merr.IsMilvusError(err) || merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) || errors.Is(err, pkindex.ErrUnavailable) {
+				t.failKeyUnavailable(fmt.Sprintf("encryption context unavailable: %v", err))
+				return
+			}
+			t.fail(fmt.Sprintf("cannot resolve encryption context: %v", err))
+			return
+		}
+		if ezID < 0 {
+			t.fail(fmt.Sprintf("invalid negative ezID %d", ezID))
+			return
+		}
+		if ezID > 0 && len(pluginCtx) == 0 {
+			t.failKeyUnavailable(fmt.Sprintf("missing plugin context for encrypted collection ezID %d", ezID))
+			return
+		}
 	}
 	begin, end, err := t.alloc(t.ctx, n)
 	if err != nil {
@@ -165,12 +207,17 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		Inputs: t.inputs, SortedRunId: t.sortedRunID, OutputIdBegin: begin, OutputIdEnd: end,
 		TargetFileSize: t.cfg.TargetFileSize, DropTombstones: t.dropTombstones,
 		StorageConfig: compaction.CreateStorageConfig(),
+		PluginContext: pluginCtx, EzId: ezID,
 	}
 	if err := cluster.CreatePKIndexCompaction(nodeID, req, t.cfg.TaskSlot, resource); err != nil {
 		mlog.Warn(t.ctx, "pkindex compaction cannot be created on the node", t.logFields(mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
 	}
 	t.mu.Lock()
+	if t.state != taskcommon.Init {
+		t.mu.Unlock()
+		return
+	}
 	t.state, t.nodeID, t.idBegin, t.idEnd = taskcommon.InProgress, nodeID, begin, end
 	t.nextCommitAt, t.commitBackoff = time.Time{}, 0
 	t.mu.Unlock()
@@ -322,6 +369,37 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 	}
 }
 
+func (t *Task) isKeyUnavailable() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.keyUnavailable
+}
+
+func (t *Task) failKeyUnavailable(reason string) {
+	t.mu.Lock()
+	t.state, t.reason, t.keyUnavailable = taskcommon.Failed, reason, true
+	t.mu.Unlock()
+	mlog.Warn(t.ctx, "pkindex compaction failed due to unavailable encryption context", t.logFields(mlog.String("reason", reason))...)
+	t.end()
+}
+
+// cancelDropped marks the task dropped after its manifest is removed. If the
+// task is still in Init (never dispatched or waiting for retry), it transitions
+// to Failed immediately so its Inspector concurrency slot is released without
+// blocking on the scheduler lock.
+func (t *Task) cancelDropped(reason string) {
+	t.dropped.Store(true)
+	t.mu.Lock()
+	if t.state != taskcommon.Init {
+		t.mu.Unlock()
+		return
+	}
+	t.state, t.reason = taskcommon.Failed, reason
+	t.mu.Unlock()
+	mlog.Info(t.ctx, "pkindex compaction canceled after manifest drop", t.logFields(mlog.String("reason", reason))...)
+	t.end()
+}
+
 func (t *Task) fail(reason string) {
 	t.mu.Lock()
 	t.state, t.reason = taskcommon.Failed, reason
@@ -331,7 +409,9 @@ func (t *Task) fail(reason string) {
 }
 
 func (t *Task) end() {
-	if t.onTerminal != nil {
-		t.onTerminal(t)
-	}
+	t.terminalOnce.Do(func() {
+		if t.onTerminal != nil {
+			t.onTerminal(t)
+		}
+	})
 }

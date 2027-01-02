@@ -7139,6 +7139,15 @@ type dataCoordConfig struct {
 	PKIndexCompactionMaxInputTables        ParamItem `refreshable:"true"`
 	PKIndexCompactionMaxConcurrent         ParamItem `refreshable:"true"`
 	PKIndexCompactionTargetFileSize        ParamItem `refreshable:"true"`
+	PKUniqueScanBatchSegments              ParamItem `refreshable:"true"`
+	PKUniqueMaxScanBatches                 ParamItem `refreshable:"true"`
+	PKUniqueBackfillReducers               ParamItem `refreshable:"true"`
+	PKUniqueScanSortSlotUsage              ParamItem `refreshable:"true"`
+	PKUniquePlanSplitSlotUsage             ParamItem `refreshable:"true"`
+	PKUniqueRangeMergeSlotUsage            ParamItem `refreshable:"true"`
+	PKUniqueTargetFileSize                 ParamItem `refreshable:"true"`
+	PKUniqueJobTimeoutSeconds              ParamItem `refreshable:"true"`
+	PKUniqueFailedJobRetainSeconds         ParamItem `refreshable:"true"`
 	GCMissingTolerance                     ParamItem `refreshable:"false"`
 	GCDropTolerance                        ParamItem `refreshable:"false"`
 	GCRemoveConcurrent                     ParamItem `refreshable:"false"`
@@ -8352,6 +8361,87 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.PKIndexCompactionTargetFileSize.Init(base.mgr)
+
+	p.PKUniqueScanBatchSegments = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.scanBatchSegments",
+		Version:      "3.1.0-beta",
+		DefaultValue: "32",
+		Doc:          "Target maximum number of StorageV3 segments scanned per PKScanSortTask batch.",
+		Export:       true,
+	}
+	p.PKUniqueScanBatchSegments.Init(base.mgr)
+
+	p.PKUniqueMaxScanBatches = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.maxScanBatches",
+		Version:      "3.1.0-beta",
+		DefaultValue: "32",
+		Doc:          "Maximum number of PKScanSortTask batches (Coarse-SSTs) per vchannel.",
+		Export:       true,
+	}
+	p.PKUniqueMaxScanBatches.Init(base.mgr)
+
+	p.PKUniqueBackfillReducers = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.backfillReducers",
+		Version:      "3.1.0-beta",
+		DefaultValue: "32",
+		Doc:          "Target number of PKRangeMergeTask reducers per vchannel for PKIndex backfill.",
+		Export:       true,
+	}
+	p.PKUniqueBackfillReducers.Init(base.mgr)
+
+	p.PKUniqueScanSortSlotUsage = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.scanSortSlotUsage",
+		Version:      "3.1.0-beta",
+		DefaultValue: "8",
+		Doc:          "Explicit positive slot usage assigned to each PKScanSortTask.",
+		Export:       true,
+	}
+	p.PKUniqueScanSortSlotUsage.Init(base.mgr)
+
+	p.PKUniquePlanSplitSlotUsage = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.planSplitSlotUsage",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1",
+		Doc:          "Explicit positive slot usage assigned to each PKPlanSplitTask.",
+		Export:       true,
+	}
+	p.PKUniquePlanSplitSlotUsage.Init(base.mgr)
+
+	p.PKUniqueRangeMergeSlotUsage = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.rangeMergeSlotUsage",
+		Version:      "3.1.0-beta",
+		DefaultValue: "8",
+		Doc:          "Explicit positive slot usage assigned to each PKRangeMergeTask.",
+		Export:       true,
+	}
+	p.PKUniqueRangeMergeSlotUsage.Init(base.mgr)
+
+	p.PKUniqueTargetFileSize = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.targetFileSize",
+		Version:      "3.1.0-beta",
+		DefaultValue: "33554432",
+		Doc:          "Target SST output file size for R_base tables built by PKRangeMergeTask, unit: byte.",
+		Export:       true,
+	}
+	p.PKUniqueTargetFileSize.Init(base.mgr)
+
+	p.PKUniqueJobTimeoutSeconds = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.jobTimeoutSeconds",
+		Version:      "3.1.0-beta",
+		DefaultValue: "14400",
+		Doc:          "Hard timeout for a PKUniqueJob in seconds (0 disables hard timeout).",
+		Export:       true,
+	}
+	p.PKUniqueJobTimeoutSeconds.Init(base.mgr)
+
+	p.PKUniqueFailedJobRetainSeconds = ParamItem{
+		Key:          "dataCoord.pkindex.uniqueJob.failedJobRetainSeconds",
+		Version:      "3.1.0-beta",
+		DefaultValue: "3600",
+		Doc:          "Retention duration in seconds for failed PKUniqueJob metadata exposed to named DescribeIndex lookups.",
+		Export:       true,
+	}
+	p.PKUniqueFailedJobRetainSeconds.Init(base.mgr)
 
 	p.GCScanIntervalInHour = ParamItem{
 		Key:          "dataCoord.gc.scanInterval",
@@ -9657,6 +9747,11 @@ type dataNodeConfig struct {
 	PKIndexCompactionTerminalTaskTTL ParamItem `refreshable:"false"`
 	PKIndexCompactionParallelism     ParamItem `refreshable:"false"`
 	PKIndexCompactionDiskMargin      ParamItem `refreshable:"false"`
+	PKUniqueScanSortParallelism      ParamItem `refreshable:"false"`
+	PKUniquePlanSplitParallelism     ParamItem `refreshable:"false"`
+	PKUniqueRangeMergeParallelism    ParamItem `refreshable:"false"`
+	PKUniqueScanSortMemoryBudget     ParamItem `refreshable:"true"`
+	PKUniqueTerminalTaskTTL          ParamItem `refreshable:"false"`
 
 	FlowGraphMaxQueueLength           ParamItem `refreshable:"false"`
 	FlowGraphMaxParallelism           ParamItem `refreshable:"false"`
@@ -9776,6 +9871,51 @@ func (p *dataNodeConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.PKIndexCompactionDiskMargin.Init(base.mgr)
+
+	p.PKUniqueScanSortParallelism = ParamItem{
+		Key:          "dataNode.pkindex.unique.scanSortParallelism",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Maximum number of PKScanSort tasks that run concurrently on one DataNode.",
+		Export:       true,
+	}
+	p.PKUniqueScanSortParallelism.Init(base.mgr)
+
+	p.PKUniquePlanSplitParallelism = ParamItem{
+		Key:          "dataNode.pkindex.unique.planSplitParallelism",
+		Version:      "3.1.0-beta",
+		DefaultValue: "16",
+		Doc:          "Maximum number of PKPlanSplit tasks that run concurrently on one DataNode.",
+		Export:       true,
+	}
+	p.PKUniquePlanSplitParallelism.Init(base.mgr)
+
+	p.PKUniqueRangeMergeParallelism = ParamItem{
+		Key:          "dataNode.pkindex.unique.rangeMergeParallelism",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Maximum number of PKRangeMerge tasks that run concurrently on one DataNode.",
+		Export:       true,
+	}
+	p.PKUniqueRangeMergeParallelism.Init(base.mgr)
+
+	p.PKUniqueScanSortMemoryBudget = ParamItem{
+		Key:          "dataNode.pkindex.unique.scanSortMemoryBudget",
+		Version:      "3.1.0-beta",
+		DefaultValue: "536870912",
+		Doc:          "In-memory sort buffer budget per PKScanSortTask before spilling a temporary run SST, unit: byte.",
+		Export:       true,
+	}
+	p.PKUniqueScanSortMemoryBudget.Init(base.mgr)
+
+	p.PKUniqueTerminalTaskTTL = ParamItem{
+		Key:          "dataNode.pkindex.unique.terminalTaskTTL",
+		Version:      "3.1.0-beta",
+		DefaultValue: "300",
+		Doc:          "Retention duration in seconds for finished or failed PKUnique task metadata before eviction, unit: second.",
+		Export:       true,
+	}
+	p.PKUniqueTerminalTaskTTL.Init(base.mgr)
 
 	p.FlowGraphMaxQueueLength = ParamItem{
 		Key:          "dataNode.dataSync.flowGraph.maxQueueLength",

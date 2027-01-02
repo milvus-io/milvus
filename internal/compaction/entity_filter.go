@@ -16,8 +16,19 @@ type EntityFilter interface {
 	GetMissingDeleteCount() int
 }
 
-func NewEntityFilter(deletedPkTs map[interface{}]typeutil.Timestamp, ttl int64, currTime time.Time, commitTs typeutil.Timestamp) EntityFilter {
-	return newEntityFilter(deletedPkTs, ttl, currTime, commitTs)
+type EntityFilterOption func(*EntityFilterImpl)
+
+// WithDisableTTLFilter disables both relative collection TTL (ttl) and
+// schema-field TTL (expirationTimeMicros) filtering while keeping deltalog
+// delete filtering active.
+func WithDisableTTLFilter(disable bool) EntityFilterOption {
+	return func(f *EntityFilterImpl) {
+		f.disableTTLFilter = disable
+	}
+}
+
+func NewEntityFilter(deletedPkTs map[interface{}]typeutil.Timestamp, ttl int64, currTime time.Time, commitTs typeutil.Timestamp, opts ...EntityFilterOption) EntityFilter {
+	return newEntityFilter(deletedPkTs, ttl, currTime, commitTs, opts...)
 }
 
 type EntityFilterImpl struct {
@@ -29,28 +40,38 @@ type EntityFilterImpl struct {
 	// actual write time). isEntityExpired and isEntityDeleted both use
 	// max(row_ts, commitTs) so that no row is prematurely expired and no
 	// pre-commit delete is applied.
-	commitTs typeutil.Timestamp
+	commitTs         typeutil.Timestamp
+	disableTTLFilter bool
 
 	expiredCount int
 	deletedCount int
 }
 
-func newEntityFilter(deletedPkTs map[interface{}]typeutil.Timestamp, ttl int64, currTime time.Time, commitTs typeutil.Timestamp) *EntityFilterImpl {
+func newEntityFilter(deletedPkTs map[interface{}]typeutil.Timestamp, ttl int64, currTime time.Time, commitTs typeutil.Timestamp, opts ...EntityFilterOption) *EntityFilterImpl {
 	if deletedPkTs == nil {
 		deletedPkTs = make(map[interface{}]typeutil.Timestamp)
 	}
-	return &EntityFilterImpl{
+	f := &EntityFilterImpl{
 		deletedPkTs: deletedPkTs,
 		ttl:         ttl,
 		currentTime: currTime,
 		commitTs:    commitTs,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	return f
 }
 
 func (filter *EntityFilterImpl) Filtered(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) bool {
 	if filter.isEntityDeleted(pk, ts) {
 		filter.deletedCount++
 		return true
+	}
+	if filter.disableTTLFilter {
+		return false
 	}
 
 	// Filtering expired entity

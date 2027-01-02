@@ -392,7 +392,7 @@ func (idx *Index) upload(ctx context.Context, p *pendingHandover) (*pendingHando
 	defer func() { observeHandoverDuration(stageUpload, start) }()
 	nodeID := paramtable.GetStringNodeID()
 	for _, ref := range p.request.AddSSTs {
-		if err := cfg.Store.UploadFile(ctx, pkroot.SSTKey(idx.sstStore.sstBasePath, int64(ref.ID)), p.local[ref.ID]); err != nil {
+		if err := idx.sstStore.remote.UploadFile(ctx, pkroot.SSTKey(idx.sstStore.sstBasePath, int64(ref.ID)), p.local[ref.ID]); err != nil {
 			return nil, wrapStageErr(stageUpload, err)
 		}
 		metrics.StreamingNodePKIndexHandoverUploadedSSTsTotal.WithLabelValues(nodeID).Inc()

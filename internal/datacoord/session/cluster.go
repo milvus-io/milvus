@@ -140,6 +140,29 @@ type Cluster interface {
 	// DropPKIndexCompaction drops a primary key index compaction task.
 	// A non-nil error is a transport failure, or a node that cannot be reached (merr.ErrNodeNotFound).
 	DropPKIndexCompaction(nodeID int64, taskID int64) error
+
+	// CreatePKScanSort creates a PKUniqueJob scan-and-sort task on nodeID.
+	CreatePKScanSort(nodeID int64, in *pkindexpb.PKScanSortRequest, slot int64, resource taskcommon.Resource) error
+	// QueryPKScanSort queries a PKUniqueJob scan-and-sort task on nodeID.
+	// Unknown/deleted Hummer tasks are normalized to (nil, taskcommon.None, reason, nil).
+	// Failed tasks with an empty payload (e.g. after Hummer restart) return (nil, taskcommon.Failed, reason, nil).
+	QueryPKScanSort(nodeID int64, taskID int64) (*pkindexpb.PKScanSortResult, taskcommon.State, string, error)
+	// DropPKScanSort drops a PKUniqueJob scan-and-sort task on nodeID.
+	DropPKScanSort(nodeID int64, taskID int64) error
+
+	// CreatePKPlanSplit creates a PKUniqueJob split-planning task on nodeID.
+	CreatePKPlanSplit(nodeID int64, in *pkindexpb.PKPlanSplitRequest, runID, slot int64, resource taskcommon.Resource) error
+	// QueryPKPlanSplit queries a PKUniqueJob split-planning task on nodeID.
+	QueryPKPlanSplit(nodeID int64, taskID int64) (*pkindexpb.PKPlanSplitResult, taskcommon.State, string, error)
+	// DropPKPlanSplit drops a PKUniqueJob split-planning task on nodeID.
+	DropPKPlanSplit(nodeID int64, taskID int64) error
+
+	// CreatePKRangeMerge creates a PKUniqueJob range-merge task on nodeID.
+	CreatePKRangeMerge(nodeID int64, in *pkindexpb.PKRangeMergeRequest, slot int64, resource taskcommon.Resource) error
+	// QueryPKRangeMerge queries a PKUniqueJob range-merge task on nodeID.
+	QueryPKRangeMerge(nodeID int64, taskID int64) (*pkindexpb.PKRangeMergeResult, taskcommon.State, string, error)
+	// DropPKRangeMerge drops a PKUniqueJob range-merge task on nodeID.
+	DropPKRangeMerge(nodeID int64, taskID int64) error
 }
 
 var _ Cluster = (*cluster)(nil)
@@ -1169,4 +1192,153 @@ func (c *cluster) DropPKIndexCompaction(nodeID int64, taskID int64) error {
 		return merr.Wrapf(err, "drop pkindex compaction %d on node %d", taskID, nodeID)
 	}
 	return nil
+}
+
+func pkUniqueProperties(taskType taskcommon.Type, taskID int64) taskcommon.Properties {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(taskID)
+	properties.AppendType(taskType)
+	return properties
+}
+
+func (c *cluster) createPKUniqueTask(
+	nodeID int64,
+	taskType taskcommon.Type,
+	in proto.Message,
+	taskID, collectionID, runID, slot int64,
+	resource taskcommon.Resource,
+) error {
+	if slot <= 0 {
+		return merr.WrapErrServiceInternalMsg("%s task %d requires positive task_slot, got %d", taskType, taskID, slot)
+	}
+	properties := pkUniqueProperties(taskType, taskID)
+	properties.AppendTaskSlot(slot)
+	properties.AppendTaskVersion(runID)
+	properties.AppendTaskResource(resource)
+	c.appendCollection(properties, collectionID)
+	if err := c.createTask(nodeID, in, properties); err != nil {
+		return merr.Wrapf(err, "create %s %d on node %d", taskType, taskID, nodeID)
+	}
+	return nil
+}
+
+// isHummerTaskMissingErr recognizes Hummer's RPC error replies when a task is
+// unknown or already deleted, so QueryPK* normalizes them to taskcommon.None
+// identically to a direct DataNode.
+func isHummerTaskMissingErr(err error, taskID int64) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, fmt.Sprintf("task '%d' not found", taskID)) ||
+		strings.Contains(msg, fmt.Sprintf("task '%d' deleted", taskID))
+}
+
+func queryPKUniqueTask[T proto.Message](
+	c *cluster,
+	nodeID int64,
+	taskType taskcommon.Type,
+	taskID int64,
+	newResult func() T,
+) (T, taskcommon.State, string, error) {
+	var zero T
+	resp, err := c.queryTask(nodeID, pkUniqueProperties(taskType, taskID))
+	if err != nil {
+		if isHummerTaskMissingErr(err, taskID) {
+			return zero, taskcommon.None, err.Error(), nil
+		}
+		return zero, taskcommon.None, "", merr.Wrapf(err, "query %s %d on node %d", taskType, taskID, nodeID)
+	}
+	resProperties := taskcommon.NewProperties(resp.GetProperties())
+	state, err := resProperties.GetTaskState()
+	if err != nil {
+		return zero, taskcommon.None, "", merr.Wrapf(err, "query %s %d on node %d", taskType, taskID, nodeID)
+	}
+	reason := resProperties.GetTaskReason()
+	switch state {
+	case taskcommon.None, taskcommon.Init, taskcommon.Retry:
+		return zero, state, reason, nil
+	case taskcommon.InProgress:
+		result := newResult()
+		if len(resp.GetPayload()) > 0 {
+			if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+				return zero, taskcommon.None, "", merr.WrapErrServiceInternalErr(err, "unmarshal the progress of %s %d on node %d", taskType, taskID, nodeID)
+			}
+		}
+		return result, state, reason, nil
+	case taskcommon.Finished:
+		if len(resp.GetPayload()) == 0 {
+			return zero, taskcommon.None, "", merr.WrapErrServiceInternalMsg("%s %d on node %d: %s state without payload", taskType, taskID, nodeID, state.String())
+		}
+		result := newResult()
+		if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+			return zero, taskcommon.None, "", merr.WrapErrServiceInternalErr(err, "unmarshal the result of %s %d on node %d", taskType, taskID, nodeID)
+		}
+		return result, state, reason, nil
+	case taskcommon.Failed:
+		// Hummer strips ResultPayload before etcd persistence and only restores
+		// Finished payloads after restart, so a Failed reply may have an empty
+		// payload. Surface (nil, Failed, reason, nil) so the caller can rotate
+		// attempt_task_id instead of poll-looping forever.
+		if len(resp.GetPayload()) == 0 {
+			return zero, taskcommon.Failed, reason, nil
+		}
+		result := newResult()
+		if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+			return zero, taskcommon.None, "", merr.WrapErrServiceInternalErr(err, "unmarshal the failed result of %s %d on node %d", taskType, taskID, nodeID)
+		}
+		return result, state, reason, nil
+	default:
+		return zero, state, reason, nil
+	}
+}
+
+func (c *cluster) dropPKUniqueTask(nodeID int64, taskType taskcommon.Type, taskID int64) error {
+	if err := c.dropTask(nodeID, pkUniqueProperties(taskType, taskID)); err != nil {
+		return merr.Wrapf(err, "drop %s %d on node %d", taskType, taskID, nodeID)
+	}
+	return nil
+}
+
+func (c *cluster) CreatePKScanSort(nodeID int64, in *pkindexpb.PKScanSortRequest, slot int64, resource taskcommon.Resource) error {
+	return c.createPKUniqueTask(nodeID, taskcommon.PKScanSort, in, in.GetTaskId(), in.GetCollectionId(), in.GetRunId(), slot, resource)
+}
+
+func (c *cluster) QueryPKScanSort(nodeID int64, taskID int64) (*pkindexpb.PKScanSortResult, taskcommon.State, string, error) {
+	return queryPKUniqueTask(c, nodeID, taskcommon.PKScanSort, taskID, func() *pkindexpb.PKScanSortResult {
+		return &pkindexpb.PKScanSortResult{}
+	})
+}
+
+func (c *cluster) DropPKScanSort(nodeID int64, taskID int64) error {
+	return c.dropPKUniqueTask(nodeID, taskcommon.PKScanSort, taskID)
+}
+
+func (c *cluster) CreatePKPlanSplit(nodeID int64, in *pkindexpb.PKPlanSplitRequest, runID, slot int64, resource taskcommon.Resource) error {
+	return c.createPKUniqueTask(nodeID, taskcommon.PKPlanSplit, in, in.GetTaskId(), in.GetCollectionId(), runID, slot, resource)
+}
+
+func (c *cluster) QueryPKPlanSplit(nodeID int64, taskID int64) (*pkindexpb.PKPlanSplitResult, taskcommon.State, string, error) {
+	return queryPKUniqueTask(c, nodeID, taskcommon.PKPlanSplit, taskID, func() *pkindexpb.PKPlanSplitResult {
+		return &pkindexpb.PKPlanSplitResult{}
+	})
+}
+
+func (c *cluster) DropPKPlanSplit(nodeID int64, taskID int64) error {
+	return c.dropPKUniqueTask(nodeID, taskcommon.PKPlanSplit, taskID)
+}
+
+func (c *cluster) CreatePKRangeMerge(nodeID int64, in *pkindexpb.PKRangeMergeRequest, slot int64, resource taskcommon.Resource) error {
+	return c.createPKUniqueTask(nodeID, taskcommon.PKRangeMerge, in, in.GetTaskId(), in.GetCollectionId(), in.GetRunId(), slot, resource)
+}
+
+func (c *cluster) QueryPKRangeMerge(nodeID int64, taskID int64) (*pkindexpb.PKRangeMergeResult, taskcommon.State, string, error) {
+	return queryPKUniqueTask(c, nodeID, taskcommon.PKRangeMerge, taskID, func() *pkindexpb.PKRangeMergeResult {
+		return &pkindexpb.PKRangeMergeResult{}
+	})
+}
+
+func (c *cluster) DropPKRangeMerge(nodeID int64, taskID int64) error {
+	return c.dropPKUniqueTask(nodeID, taskcommon.PKRangeMerge, taskID)
 }

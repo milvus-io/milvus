@@ -848,3 +848,118 @@ func TestSubmitManifestSnapshotMeta(t *testing.T) {
 	require.Equal(t, result.TextIndexStats, files.TextIndexStats)
 	require.Equal(t, result.JSONKeyStats, files.JSONKeyStats)
 }
+
+func TestSubmitManifestUpdates_IdempotentDeltaLogs(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	io := NewManifestIOContext(2)
+	defer io.Close()
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name      string
+		deltaPath func(base string) string
+	}{
+		{
+			name:      "segment_rooted_delta",
+			deltaPath: func(base string) string { return path.Join(base, "_delta", "101") },
+		},
+		{
+			name:      "external_delta_log_path",
+			deltaPath: func(_ string) string { return path.Join(cfg.RootPath, "delta_log", "1", "2", "3", "101") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := path.Join(cfg.RootPath, "insert_log", "1", "2", tc.name)
+			delta1 := tc.deltaPath(base)
+
+			// Committing duplicates onto version 0 writes only one entry and reports no pre-existing paths.
+			initialInput := []DeltaLogEntry{
+				{Path: delta1, NumEntries: 10},
+				{Path: delta1, NumEntries: 10},
+			}
+			initialUpdates := &ManifestUpdates{DeltaLogs: append([]DeltaLogEntry(nil), initialInput...)}
+			first, err := CommitManifestUpdatesWithResultAsync(ctx, io, MarshalManifestPath(base, ManifestEarliest), cfg, initialUpdates)
+			require.NoError(t, err)
+			require.Equal(t, initialInput, initialUpdates.DeltaLogs, "caller updates must not be mutated")
+			require.Empty(t, first.ExistingDeltaPaths)
+
+			paths, err := GetDeltaLogPathsFromManifest(first.ManifestPath, cfg)
+			require.NoError(t, err)
+			require.Equal(t, []string{delta1}, paths)
+
+			// Re-submitting the already-present delta log must be a no-op with no new revision.
+			retryInput := []DeltaLogEntry{{Path: delta1, NumEntries: 10}}
+			retryUpdates := &ManifestUpdates{DeltaLogs: append([]DeltaLogEntry(nil), retryInput...)}
+			second, err := CommitManifestUpdatesWithResultAsync(ctx, io, first.ManifestPath, cfg, retryUpdates)
+			require.NoError(t, err)
+			require.Equal(t, first.ManifestPath, second.ManifestPath, "re-submitting existing deltalogs must not create a new manifest revision")
+			require.Equal(t, map[string]struct{}{delta1: {}}, second.ExistingDeltaPaths)
+			require.Equal(t, retryInput, retryUpdates.DeltaLogs, "caller updates must remain immutable")
+
+			// A respelled pointer for the same revision keeps its exact text on a no-op.
+			_, ver, err := UnmarshalManifestPath(first.ManifestPath)
+			require.NoError(t, err)
+			respelled := fmt.Sprintf(`{"base_path":%q,"ver":%d}`, base, ver)
+			third, err := CommitManifestUpdatesWithResultAsync(ctx, io, respelled, cfg, retryUpdates)
+			require.NoError(t, err)
+			require.Equal(t, respelled, third.ManifestPath)
+			require.Equal(t, map[string]struct{}{delta1: {}}, third.ExistingDeltaPaths)
+		})
+	}
+}
+
+func TestSubmitManifestUpdates_PartialDuplicateDeltaLogs(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	io := NewManifestIOContext(2)
+	defer io.Close()
+	ctx := context.Background()
+
+	base := path.Join(cfg.RootPath, "insert_log", "1", "2", "partial_dup_async")
+	delta1 := path.Join(base, "_delta", "201")
+	delta2 := path.Join(base, "_delta", "202")
+
+	first, err := CommitManifestUpdatesWithResultAsync(ctx, io, MarshalManifestPath(base, ManifestEarliest), cfg, &ManifestUpdates{
+		DeltaLogs: []DeltaLogEntry{{Path: delta1, NumEntries: 50}},
+	})
+	require.NoError(t, err)
+	require.Empty(t, first.ExistingDeltaPaths)
+
+	_, v1, err := UnmarshalManifestPath(first.ManifestPath)
+	require.NoError(t, err)
+
+	// Submit [delta1, delta2, delta2]: only delta2 should be appended once, while
+	// ExistingDeltaPaths reports delta1 and caller's slice remains untouched.
+	mixedInput := []DeltaLogEntry{
+		{Path: delta1, NumEntries: 50},
+		{Path: delta2, NumEntries: 30},
+		{Path: delta2, NumEntries: 30},
+	}
+	mixedUpdates := &ManifestUpdates{DeltaLogs: append([]DeltaLogEntry(nil), mixedInput...)}
+	second, err := CommitManifestUpdatesWithResultAsync(ctx, io, first.ManifestPath, cfg, mixedUpdates)
+	require.NoError(t, err)
+	require.Equal(t, mixedInput, mixedUpdates.DeltaLogs, "caller updates must remain immutable")
+	require.Equal(t, map[string]struct{}{delta1: {}}, second.ExistingDeltaPaths)
+
+	_, v2, err := UnmarshalManifestPath(second.ManifestPath)
+	require.NoError(t, err)
+	require.Equal(t, v1+1, v2)
+
+	paths, err := GetDeltaLogPathsFromManifest(second.ManifestPath, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1, delta2}, paths)
+
+	// Combining an already-existing delta log with a non-delta update still commits
+	// the other update without duplicating delta1 and reports ExistingDeltaPaths.
+	statFile := path.Join(base, "_stats", "bloom_filter.100", "1")
+	withStat, err := CommitManifestUpdatesWithResultAsync(ctx, io, second.ManifestPath, cfg, &ManifestUpdates{
+		DeltaLogs: []DeltaLogEntry{{Path: delta1, NumEntries: 50}},
+		Stats:     []StatEntry{{Key: "bloom_filter.100", Files: []string{statFile}}},
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, second.ManifestPath, withStat.ManifestPath)
+	require.Equal(t, map[string]struct{}{delta1: {}}, withStat.ExistingDeltaPaths)
+
+	paths, err = GetDeltaLogPathsFromManifest(withStat.ManifestPath, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1, delta2}, paths)
+}

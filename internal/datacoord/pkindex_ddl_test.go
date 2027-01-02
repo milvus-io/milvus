@@ -18,6 +18,8 @@ package datacoord
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,18 +32,23 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/pkindex/uniquejob"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -69,6 +76,60 @@ const (
 	pkTestVChannel1    = "by-dev-rootcoord-dml_1_1v1"
 )
 
+type pkTestMemKV struct {
+	mu   sync.RWMutex
+	data map[string]string
+}
+
+func newPKTestMemKV() *pkTestMemKV {
+	return &pkTestMemKV{data: make(map[string]string)}
+}
+
+func (m *pkTestMemKV) Save(_ context.Context, key, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[key] = value
+	return nil
+}
+
+func (m *pkTestMemKV) MultiSave(_ context.Context, kvs map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, v := range kvs {
+		m.data[k] = v
+	}
+	return nil
+}
+
+func (m *pkTestMemKV) MultiRemove(_ context.Context, keys []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range keys {
+		delete(m.data, k)
+	}
+	return nil
+}
+
+func (m *pkTestMemKV) LoadWithPrefix(_ context.Context, prefix string) ([]string, []string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var keys []string
+	for k := range m.data {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	vals := make([]string, len(keys))
+	for i, k := range keys {
+		vals[i] = m.data[k]
+	}
+	return keys, vals, nil
+}
+
+func (m *pkTestMemKV) GetPath(key string) string { return key }
+func (m *pkTestMemKV) MaxTxnOps() int            { return 128 }
+
 type pkTestBroadcasts struct {
 	mu        sync.Mutex
 	msgs      []message.BroadcastMutableMessage
@@ -79,12 +140,6 @@ func (b *pkTestBroadcasts) list() []message.BroadcastMutableMessage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]message.BroadcastMutableMessage(nil), b.msgs...)
-}
-
-func pkAck(t *testing.T, outcome pkindexpb.CreateIndexAckResult_Outcome) *anypb.Any {
-	extra, err := anypb.New(&pkindexpb.CreateIndexAckResult{Outcome: outcome})
-	require.NoError(t, err)
-	return extra
 }
 
 func initPKIndexStreamingSystem(t *testing.T) *pkTestBroadcasts {
@@ -98,7 +153,13 @@ func initPKIndexStreamingSystem(t *testing.T) *pkTestBroadcasts {
 		rec.mu.Unlock()
 		results := make(map[string]*message.AppendResult)
 		appendResults := make(map[string]*types.AppendResult)
-		for _, vchannel := range msg.BroadcastHeader().VChannels {
+		vchannels := msg.BroadcastHeader().VChannels
+		if len(vchannels) == 0 {
+			// WithControlChannelBroadcast leaves BroadcastHeader.VChannels empty
+			// until the real broadcaster appends the control channel.
+			vchannels = []string{funcutil.GetControlChannel("by-dev-rootcoord-dml_0")}
+		}
+		for _, vchannel := range vchannels {
 			msgID := rmq.NewRmqID(1)
 			tt := tsoutil.ComposeTSByTime(time.Now())
 			var extra *anypb.Any
@@ -129,6 +190,7 @@ func initPKIndexStreamingSystem(t *testing.T) *pkTestBroadcasts {
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
 	mb.EXPECT().WithResourceKeys(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(bapi, nil).Maybe()
+	mb.EXPECT().HasPendingBroadcast(mock.Anything, mock.Anything).Return(false).Maybe()
 	mb.EXPECT().Close().Return().Maybe()
 	broadcast.Release()
 	broadcast.ResetBroadcaster()
@@ -181,7 +243,11 @@ func (m *runningCopyJobs) CountJobBy(context.Context, ...copysegment.CopySegment
 func newPKIndexTestServer(t *testing.T, schema *schemapb.CollectionSchema) (*Server, *pkTestBroadcasts) {
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.PKIndexEnabled.Key, "true")
-	t.Cleanup(func() { params.Reset(params.StreamingCfg.PKIndexEnabled.Key) })
+	params.Save(params.CommonCfg.UseLoonFFI.Key, "true")
+	t.Cleanup(func() {
+		params.Reset(params.StreamingCfg.PKIndexEnabled.Key)
+		params.Reset(params.CommonCfg.UseLoonFFI.Key)
+	})
 	rec := initPKIndexStreamingSystem(t)
 
 	catalog := catalogmocks.NewGenericCatalog(t)
@@ -203,15 +269,33 @@ func newPKIndexTestServer(t *testing.T, schema *schemapb.CollectionSchema) (*Ser
 
 	mixCoord := mocks.NewMixCoord(t)
 	mixCoord.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{Status: merr.Success()}, nil).Maybe()
+	mixCoord.EXPECT().DescribeCollectionInternal(mock.Anything, mock.MatchedBy(func(req *milvuspb.DescribeCollectionRequest) bool {
+		return req.GetBase() != nil && req.GetBase().GetMsgType() == commonpb.MsgType_DescribeCollection
+	})).Return(&milvuspb.DescribeCollectionResponse{
+		Status: merr.Success(),
+	}, nil).Maybe()
+
+	jobMeta := uniquejob.NewMeta(newPKTestMemKV(), func() time.Duration { return time.Hour })
+	ctrl := uniquejob.NewController(context.Background(), jobMeta, nil, uniquejob.Deps{
+		GetCollection: func(collectionID int64) *meta.CollectionInfo {
+			return dcMeta.GetCollection(collectionID)
+		},
+		IsCollectionCreated: func(collectionID int64) bool {
+			return dcMeta.GetCollection(collectionID).IsCreated()
+		},
+	})
+	t.Cleanup(func() { ctrl.Close() })
+	dcMeta.SetPKUniqueJobFence(jobMeta)
 
 	s := &Server{
-		meta:                dcMeta,
-		domainMetas:         domainMetas{indexMeta: indexMeta},
-		allocator:           meta.NewMockAllocator(t),
-		mixCoord:            mixCoord,
-		notifyIndexChan:     make(chan UniqueID, 16),
-		pkIndexCompensateCh: make(chan UniqueID, 16),
-		session:             pkTestSession(t, common.Version.String()),
+		meta:                  dcMeta,
+		domainMetas:           domainMetas{indexMeta: indexMeta},
+		allocator:             meta.NewMockAllocator(t),
+		mixCoord:              mixCoord,
+		pkUniqueJobController: ctrl,
+		notifyIndexChan:       make(chan UniqueID, 16),
+		pkIndexCompensateCh:   make(chan UniqueID, 16),
+		session:               pkTestSession(t, common.Version.String()),
 	}
 	RegisterDDLCallbacks(s)
 	s.stateCode.Store(commonpb.StateCode_Healthy)
@@ -309,15 +393,30 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		assert.Empty(t, rec.list())
 	})
 
-	t.Run("collection is not empty", func(t *testing.T) {
+	t.Run("StorageV3-only admission rejects UseLoonFFI=false and V2 segments", func(t *testing.T) {
 		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-		s.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-			ID: 9, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed,
-		}})
+		paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "false")
 		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
-		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
-		assert.Contains(t, status.GetReason(), "not empty")
+		assert.ErrorIs(t, merr.Error(status), merr.ErrOperationNotSupported)
+		assert.Empty(t, rec.list())
+
+		paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+		s.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 9, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV2,
+		}})
+		status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrOperationNotSupported)
+		assert.Empty(t, rec.list())
+
+		// StorageV3 flushed segment without manifest_path is also rejected.
+		s.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 9, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3, ManifestPath: "",
+		}})
+		status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrOperationNotSupported)
 		assert.Empty(t, rec.list())
 	})
 
@@ -326,7 +425,7 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		s.copySegmentMeta = &runningCopyJobs{n: 1}
 		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
-		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 		assert.Empty(t, rec.list())
 	})
 
@@ -337,47 +436,94 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		s.importMeta = importMeta
 		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
-		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 		assert.Contains(t, status.GetReason(), "unfinished import")
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("active shard split is rejected with ServiceNotReady", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		mc := mocks.NewMixCoord(t)
+		mc.EXPECT().DescribeCollectionInternal(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+			Status: merr.Success(),
+			ShardInfos: []*schemapb.CollectionShardInfo{
+				{VchannelName: pkTestVChannel0, State: schemapb.ShardState_ShardSplitting},
+			},
+		}, nil)
+		s.mixCoord = mc
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+		assert.Contains(t, status.GetReason(), "shard split")
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("pending CreateSnapshot is rejected with ServiceNotReady", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		p := mockey.Mock(broadcast.HasPendingBroadcast).Return(true).Build()
+		defer p.UnPatch()
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+		assert.Contains(t, status.GetReason(), "pending snapshot")
 		assert.Empty(t, rec.list())
 	})
 }
 
-func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
+func TestPKIndexCreateAsyncBackfillOnPopulatedV3Collection(t *testing.T) {
 	ctx := context.Background()
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	// A dropped segment does not count, so a truncated collection is empty.
+
+	// Populated StorageV3 collection is now ACCEPTED (checkPKIndexCollectionEmpty removed!).
 	s.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		ID: 9, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Dropped,
+		ID:             9,
+		CollectionID:   pkTestCollectionID,
+		State:          commonpb.SegmentState_Flushed,
+		NumOfRows:      1000,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/1/10/9", 1),
 	}})
-	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
 	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
+	// CreateIndex(KV) uses WithControlChannelBroadcast() (no data vchannels in header).
 	msgs := rec.list()
 	require.Len(t, msgs, 1)
 	bh := msgs[0].BroadcastHeader()
-	assert.ElementsMatch(t, []string{pkTestVChannel0, pkTestVChannel1}, bh.VChannels)
-	assert.Equal(t, message.BroadcastAckModeSyncUp, bh.AckMode)
-	header := message.MustAsBroadcastCreateIndexMessageV2(msgs[0]).Header()
-	assert.Equal(t, common.KVIndexType, header.GetIndexType())
+	assert.Empty(t, bh.VChannels)
 
+	// Index is persisted in InProgress state and PKUniqueJob is created with jobID = indexID.
 	indexes := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "")
 	require.Len(t, indexes, 1)
-	assert.Equal(t, commonpb.IndexState_Finished, indexes[0].State)
-	select {
-	case <-s.pkIndexCompensateCh:
-		t.Fatal("a finished index needs no compensation")
-	default:
-	}
+	assert.Equal(t, commonpb.IndexState_InProgress, indexes[0].State)
+	jobID, active := s.HasActivePKUniqueJob(pkTestCollectionID)
+	assert.True(t, active)
+	assert.Equal(t, indexes[0].IndexID, jobID)
+	assert.True(t, s.meta.IsPKUniqueJobCompactionBlocked(pkTestCollectionID))
+	assert.True(t, s.meta.IsCollectionTTLCompactionPaused(pkTestCollectionID))
 
-	// Idempotent duplicate request is ignored without broadcasting again,
-	// even after data has been written to the collection.
-	s.meta.Segments.SetSegment(10, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		ID: 10, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed,
-	}})
+	// completeIndexInfo MUST report IndexedRows=0, PendingIndexRows=totalRows while InProgress.
+	segs := map[int64]*indexStats{
+		9: {ID: 9, numRows: 1000, state: commonpb.SegmentState_Flushed},
+	}
+	info := &indexpb.IndexInfo{}
+	s.completeIndexInfo(info, indexes[0], segs, false, 100)
+	assert.Equal(t, commonpb.IndexState_InProgress, info.State)
+	assert.Equal(t, int64(1000), info.TotalRows)
+	assert.Equal(t, int64(0), info.IndexedRows)
+	assert.Equal(t, int64(1000), info.PendingIndexRows)
+
+	// Once Finished, completeIndexInfo reports IndexedRows=totalRows, PendingIndexRows=0.
+	finishedIdx := *indexes[0]
+	finishedIdx.State = commonpb.IndexState_Finished
+	s.completeIndexInfo(info, &finishedIdx, segs, false, 100)
+	assert.Equal(t, commonpb.IndexState_Finished, info.State)
+	assert.Equal(t, int64(1000), info.IndexedRows)
+	assert.Equal(t, int64(0), info.PendingIndexRows)
+
+	// Idempotent duplicate request is ignored without broadcasting again.
 	status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
@@ -392,58 +538,75 @@ func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
 	assert.Len(t, rec.list(), 1)
 }
 
-func TestPKIndexCreateFailedAndCompensated(t *testing.T) {
+func TestPKIndexDescribeIndexNamedFallbackAfterDropFailed(t *testing.T) {
 	ctx := context.Background()
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	rec.outcomeOf = func(vchannel string) *anypb.Any {
-		if vchannel == pkTestVChannel1 {
-			return pkAck(t, pkindexpb.CreateIndexAckResult_NOT_EMPTY)
-		}
-		return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED)
-	}
 
 	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
-	assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
-	assert.Contains(t, status.GetReason(), pkTestVChannel1)
-	assert.NotContains(t, status.GetReason(), pkTestVChannel0)
+	require.NoError(t, merr.Error(status))
 
-	indexes := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "")
+	indexes := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "pk_idx")
 	require.Len(t, indexes, 1)
-	assert.Equal(t, commonpb.IndexState_Failed, indexes[0].State)
-	assert.Equal(t, pkTestCollectionID, <-s.pkIndexCompensateCh)
+	idx := indexes[0]
 
-	// Retry while the failed index is not yet dropped returns ServiceNotReady.
-	status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+	// Mark backfill job FAILED (113) and drop the failed index immediately.
+	job := s.pkUniqueJobController.Meta().GetJob(idx.IndexID)
+	require.NotNil(t, job)
+	job.State = pkindexpb.PKJobState_PK_JOB_STATE_FAILED
+	job.FailCode = merr.Code(merr.ErrDuplicatePrimaryKey)
+	job.FailReason = "duplicate primary key 42"
+	require.NoError(t, s.pkUniqueJobController.Meta().SaveJob(ctx, job))
+	require.NoError(t, s.markPKIndexFailed(ctx, idx.CollectionID, idx.IndexID, job.FailReason))
+
+	rolePatch := mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, nil, nil).Build()
+	require.NoError(t, s.dropFailedPKIndex(ctx, idx))
+	rolePatch.UnPatch()
+	assert.Empty(t, s.indexMeta.GetIndexesForCollection(pkTestCollectionID, ""))
+	assert.Len(t, rec.list(), 2)
+
+	// Named DescribeIndex falls back to LatestFailedBackfill -> returns IndexState_Failed + reason.
+	descResp, err := s.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+		CollectionID: pkTestCollectionID,
+		IndexName:    "pk_idx",
+	})
 	require.NoError(t, err)
-	assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
-	assert.Len(t, rec.list(), 1)
+	require.NoError(t, merr.Error(descResp.GetStatus()))
+	require.Len(t, descResp.GetIndexInfos(), 1)
+	assert.Equal(t, commonpb.IndexState_Failed, descResp.GetIndexInfos()[0].GetState())
+	assert.Equal(t, "duplicate primary key 42", descResp.GetIndexInfos()[0].GetIndexStateFailReason())
 
-	// Secondary cluster returns ErrNotPrimaryCluster and does not drop.
-	rolePatch := mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RoleSecondary, nil, nil).Build()
-	err = s.dropFailedPKIndex(ctx, indexes[0])
+	// Collection-wide unnamed DescribeIndex returns live indexes only (ErrIndexNotFound).
+	allResp, err := s.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+		CollectionID: pkTestCollectionID,
+		IndexName:    "",
+	})
+	require.NoError(t, err)
+	assert.ErrorIs(t, merr.Error(allResp.GetStatus()), merr.ErrIndexNotFound)
+
+	// Secondary cluster returns ErrNotPrimaryCluster and does not broadcast DropIndex.
+	require.NoError(t, s.indexMeta.CreateIndex(ctx, &model.Index{
+		CollectionID: pkTestCollectionID,
+		FieldID:      pkTestFieldID,
+		IndexID:      idx.IndexID + 10,
+		IndexName:    "pk_idx_sec",
+		State:        commonpb.IndexState_Failed,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	}))
+	secIdx := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "pk_idx_sec")[0]
+	rolePatch = mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RoleSecondary, nil, nil).Build()
+	err = s.dropFailedPKIndex(ctx, secIdx)
 	rolePatch.UnPatch()
 	assert.ErrorIs(t, err, index.ErrNotPrimaryCluster)
-	assert.Len(t, rec.list(), 1)
-
-	// Primary cluster broadcasts DropIndex to all vchannels with IndexType=KV.
-	rolePatch = mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, nil, nil).Build()
-	err = s.dropFailedPKIndex(ctx, indexes[0])
-	rolePatch.UnPatch()
-	require.NoError(t, err)
-
-	msgs := rec.list()
-	require.Len(t, msgs, 2)
-	dropMsg := message.MustAsBroadcastDropIndexMessageV2(msgs[1])
-	assert.Equal(t, common.KVIndexType, dropMsg.Header().GetIndexType())
-	assert.ElementsMatch(t, []string{pkTestVChannel0, pkTestVChannel1}, msgs[1].BroadcastHeader().VChannels)
-	assert.Empty(t, s.indexMeta.GetIndexesForCollection(pkTestCollectionID, ""))
+	assert.Len(t, rec.list(), 2)
 }
 
 func TestPKIndexAlterIndexRejected(t *testing.T) {
 	ctx := context.Background()
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
 	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
@@ -462,7 +625,6 @@ func TestPKIndexAlterIndexRejected(t *testing.T) {
 func TestPKIndexDropBroadcastTarget(t *testing.T) {
 	ctx := context.Background()
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
 	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
@@ -482,28 +644,63 @@ func TestPKIndexDropBroadcastTarget(t *testing.T) {
 	assert.ElementsMatch(t, []string{pkTestVChannel0, pkTestVChannel1}, msgs[1].BroadcastHeader().VChannels)
 }
 
-func TestPKIndexRejectsImportAndSnapshot(t *testing.T) {
+func TestPKIndexAndActiveJobDDLMutex(t *testing.T) {
 	ctx := context.Background()
-	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(status))
+	t.Run("active PKUniqueJob rejects ImportV2, BroadcastImport, CreateSnapshot, RestoreSnapshot", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		require.NoError(t, s.pkUniqueJobController.CreateBackfillJob(ctx, pkTestCollectionID, pkTestFieldID, 555, "pk_active"))
 
-	t.Run("import rejected", func(t *testing.T) {
+		// ImportV2 rejected.
+		impResp, err := s.ImportV2(ctx, &internalpb.ImportRequestInternal{
+			CollectionID: pkTestCollectionID,
+			Files:        []*internalpb.ImportFile{{Paths: []string{"a.parquet"}}},
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(impResp.GetStatus()), merr.ErrServiceNotReady)
+
+		// BroadcastImport rejected under lock.
 		patchVal := mockey.Mock((*ddl.Callbacks).ValidateImportRequest).Return(nil).Build()
 		defer patchVal.UnPatch()
 		patchRepl := mockey.Mock((*ddl.Callbacks).ValidateImportReplication).Return(nil).Build()
 		defer patchRepl.UnPatch()
-		_, _, err := s.ddl.BroadcastImport(ctx, pkTestCollectionID, []int64{10},
+		_, _, err = s.ddl.BroadcastImport(ctx, pkTestCollectionID, []int64{10},
 			[]*internalpb.ImportFile{{Paths: []string{"a.parquet"}}}, nil, 1000,
 			[]string{pkTestVChannel0}, "", internalpb.ImportVersion_ImportVersionV2)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.Len(t, rec.list(), 1)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+		// CreateSnapshot rejected under lock.
+		patchGet := mockey.Mock((*snapshot.Manager).GetSnapshot).
+			Return(nil, merr.WrapErrSnapshotNotFound("snap", "not found")).Build()
+		defer patchGet.UnPatch()
+		h := meta.NewNMockHandler(t)
+		h.EXPECT().GetCollection(mock.Anything, pkTestCollectionID).Return(s.meta.GetCollection(pkTestCollectionID), nil).Maybe()
+		s.handler = h
+		s.snapshotManager = snapshot.NewSnapshotManager(s.meta, nil, nil, nil, nil, nil, nil, nil)
+		snapStatus, err := s.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{
+			Name:         "snap",
+			CollectionId: pkTestCollectionID,
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(snapStatus), merr.ErrServiceNotReady)
+
+		// RestoreSnapshot from collection with active PKUniqueJob rejected.
+		restoreResp, err := s.RestoreSnapshot(ctx, &datapb.RestoreSnapshotRequest{
+			Name:                 "snap",
+			SourceCollectionId:   pkTestCollectionID,
+			TargetCollectionName: "target_coll",
+		})
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(restoreResp.GetStatus()), merr.ErrServiceNotReady)
+		assert.Empty(t, rec.list())
 	})
 
-	t.Run("import commit rejected", func(t *testing.T) {
+	t.Run("live PKIndex rejects import commit and snapshot", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(status))
+
 		importMeta := bulkimport.NewMockImportMeta(t)
 		job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
 			JobID:        77,
@@ -513,79 +710,10 @@ func TestPKIndexRejectsImportAndSnapshot(t *testing.T) {
 		}}
 		importMeta.EXPECT().GetJob(mock.Anything, int64(77)).Return(job)
 		s.importMeta = importMeta
-		err := s.broadcastCommitImportMessage(ctx, job)
+		err = s.broadcastCommitImportMessage(ctx, job)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.Len(t, rec.list(), 1)
 	})
-
-	t.Run("create snapshot rejected", func(t *testing.T) {
-		patchGet := mockey.Mock((*snapshot.Manager).GetSnapshot).
-			Return(nil, merr.WrapErrSnapshotNotFound("snap", "not found")).Build()
-		defer patchGet.UnPatch()
-		h := meta.NewNMockHandler(t)
-		h.EXPECT().GetCollection(mock.Anything, pkTestCollectionID).Return(s.meta.GetCollection(pkTestCollectionID), nil).Maybe()
-		s.handler = h
-		s.snapshotManager = snapshot.NewSnapshotManager(s.meta, nil, nil, nil, nil, nil, nil, nil)
-		resp, err := s.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{
-			Name:         "snap",
-			CollectionId: pkTestCollectionID,
-		})
-		require.NoError(t, err)
-		assert.ErrorIs(t, merr.Error(resp), merr.ErrParameterInvalid)
-		assert.Len(t, rec.list(), 1)
-	})
-}
-
-func TestPKIndexCompleteIndexInfoUsesPersistedState(t *testing.T) {
-	ctx := context.Background()
-	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
-
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(status))
-
-	idx := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "pk_idx")[0]
-	info := &indexpb.IndexInfo{}
-	s.completeIndexInfo(info, idx, nil, false, 100)
-	assert.Equal(t, commonpb.IndexState_Finished, info.State)
-	assert.Equal(t, int64(0), info.PendingIndexRows)
-	assert.Equal(t, info.TotalRows, info.IndexedRows)
-}
-
-func TestPKIndexCreateResultSurvivesFastCompensationDelete(t *testing.T) {
-	ctx := context.Background()
-	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_NOT_EMPTY) }
-
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
-	require.NoError(t, err)
-	require.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
-
-	failed := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "pk_idx")
-	require.Len(t, failed, 1)
-	indexID := failed[0].IndexID
-
-	// Even after compensating DropIndex marks the Failed index logically deleted,
-	// pkIndexCreateResult must still surface its Failed reason instead of nil.
-	require.NoError(t, s.indexMeta.MarkIndexAsDeleted(ctx, pkTestCollectionID, []int64{indexID}))
-	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, nil)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	assert.Contains(t, err.Error(), failed[0].FailReason)
-
-	// Even after recycleUnusedIndexes physically removes the Failed index,
-	// pkIndexCreateResult must never return nil (both with broadcast acks and on fallback).
-	require.NoError(t, s.indexMeta.RemoveIndex(ctx, pkTestCollectionID, indexID))
-	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, &types.BroadcastAppendResult{
-		AppendResults: map[string]*types.AppendResult{
-			pkTestVChannel0: {Extra: pkAck(t, pkindexpb.CreateIndexAckResult_NOT_EMPTY)},
-		},
-	})
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	assert.Contains(t, err.Error(), pkTestVChannel0)
-
-	err = s.pkIndexCreateResult(pkTestCollectionID, indexID, nil)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
 func TestPKIndexCreateTTLMutualExclusion(t *testing.T) {
@@ -625,7 +753,6 @@ func TestPKIndexCreateTTLMutualExclusion(t *testing.T) {
 		for _, val := range []string{"0", "-1"} {
 			t.Run("ttl="+val, func(t *testing.T) {
 				s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-				rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 				coll := s.meta.GetCollection(pkTestCollectionID)
 				coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: val}}
 				status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))

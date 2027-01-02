@@ -5,7 +5,10 @@ package milvus.proto.pkindex;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb";
 
 import "common.proto";
+import "data_coord.proto";
 import "index_coord.proto";
+import "schema.proto";
+import "view.proto";
 
 // Manifest is the durable state of one primary key index on one vchannel.
 // The body is stored in object storage. etcd stores only a ManifestPointer.
@@ -147,6 +150,10 @@ message CompactionRequest {
   index.StorageConfig storage_config = 11;
   // The ID of the primary key index.
   int64 index_id = 12;
+  // CMEK plugin context (e.g., CipherConfigUnsafeEZK) for pooled workers.
+  repeated common.KeyValuePair plugin_context = 13;
+  // Encryption zone ID for CMEK SST encryption; 0 means plaintext.
+  int64 ez_id = 14;
 }
 
 // CompactionResult is the payload of a QueryTask of type PKIndexCompaction.
@@ -181,4 +188,298 @@ message CreateIndexAckResult {
     DISABLED = 3;
   }
   Outcome outcome = 1;
+}
+
+// PreparePKIndexBackfillAckResult is attached to the BroadcastAckRequest.extra
+// of a PreparePKIndexBackfill message on each data vchannel.
+message PreparePKIndexBackfillAckResult {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    PREPARED            = 1;
+    ALREADY_EXISTS      = 2;
+    DISABLED            = 3;
+  }
+  Outcome outcome = 1;
+}
+
+// ActivatePKIndexAckResult is attached to the BroadcastAckRequest.extra of an
+// ActivatePKIndex message on each data vchannel.
+message ActivatePKIndexAckResult {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    ACTIVATED           = 1;
+    DUPLICATE_PK        = 2;
+    UNSUPPORTED_OP      = 3;
+    NOT_PREWARMED       = 4;
+    DISABLED            = 5;
+  }
+  Outcome outcome    = 1;
+  string fail_reason = 2;
+}
+
+// ---------------- Shared Enums & Value Types (PKUniqueJob) ----------------
+
+enum PKJobMode {
+  PK_JOB_MODE_UNSPECIFIED = 0;
+  PK_JOB_MODE_BACKFILL    = 1;
+  PK_JOB_MODE_DEDUP       = 2;
+}
+
+enum PKJobState {
+  PK_JOB_STATE_UNSPECIFIED    = 0;
+  PK_JOB_STATE_PENDING        = 1;
+  PK_JOB_STATE_PREPARING      = 2;
+  PK_JOB_STATE_SCANNING       = 3;
+  PK_JOB_STATE_PLANNING_SPLIT = 4;
+  PK_JOB_STATE_MERGING        = 5;
+  PK_JOB_STATE_INSTALLING     = 6;  // Backfill
+  PK_JOB_STATE_PREWARMING     = 7;  // Backfill
+  PK_JOB_STATE_ACTIVATING     = 8;  // Backfill
+  PK_JOB_STATE_COMPLETED      = 9;
+  PK_JOB_STATE_FAILED         = 10;
+  // Reserved for PR 3 Dedup states:
+  // 11 = PK_JOB_STATE_SAME_TS_COMPACTING
+  // 12 = PK_JOB_STATE_COMMITTING
+  // 13 = PK_JOB_STATE_CONVERGING
+}
+
+enum PKTaskKind {
+  PK_TASK_KIND_UNSPECIFIED = 0;
+  PK_TASK_KIND_SCAN_SORT   = 1;
+  PK_TASK_KIND_PLAN_SPLIT  = 2;
+  PK_TASK_KIND_RANGE_MERGE = 3;
+}
+
+enum PKTaskState {
+  PK_TASK_STATE_UNSPECIFIED = 0;
+  PK_TASK_STATE_INIT        = 1;
+  PK_TASK_STATE_IN_PROGRESS = 2;
+  PK_TASK_STATE_FINISHED    = 3;
+  PK_TASK_STATE_FAILED      = 4;
+}
+
+// CipherContext encapsulates CMEK credentials and encryption zone ID shared by
+// all 3 generic PKUniqueJob worker task requests.
+message CipherContext {
+  // Passed to hookutil.RegisterEZsFromPluginContext on pooled/DataNode workers.
+  repeated common.KeyValuePair plugin_context = 1;
+  // 0 = plaintext; > 0 = Seekable PKSSTENC V1 encryption zone ID.
+  int64 ez_id = 2;
+}
+
+// SegmentScanInput describes one StorageV3 L1/L2 segment for PKScanSortTask.
+// Deliberately minimal (4 fields); never reuses CompactionSegmentBinlogs.
+message SegmentScanInput {
+  int64 segment_id        = 1;
+  int64 partition_id      = 2;
+  string manifest_path    = 3; // StorageV3 Loon manifest (columns + L1 DeltaLogs)
+  uint64 commit_timestamp = 4; // For tsoutil.EffectiveTimestamp
+}
+
+// L0DeltaInput describes one VChannel L0 delete segment (either V3 manifest-backed
+// or legacy V1 FieldBinlog-backed) with explicit partition scoping.
+message L0DeltaInput {
+  int64 segment_id                    = 1;
+  int64 partition_id                  = 2; // common.AllPartitionsID (-1) or specific partitionID
+  string manifest_path                = 3; // non-empty for StorageV3 manifest-backed L0 segments
+  repeated data.FieldBinlog deltalogs = 4; // non-empty for legacy V1 L0 segments
+}
+
+// ---------------- Task 1: PKScanSortTask ----------------
+
+message PKScanSortRequest {
+  int64 task_id         = 1;
+  int64 run_id          = 2;
+  int64 job_id          = 3;
+  PKJobMode mode        = 4;
+  int64 collection_id   = 5;
+  int64 index_id        = 6; // Backfill only
+  string vchannel       = 7;
+
+  // Column-projected schema containing only {RowID, TS, PK[, TTL]}.
+  schema.CollectionSchema schema = 8;
+  uint64 cut_timestamp  = 9; // T_cut or T_dedup
+
+  repeated SegmentScanInput segments = 10;
+  repeated L0DeltaInput l0_segments  = 11; // VChannel L0 deletes <= cut_timestamp (V3 manifest or V1)
+
+  // <root>/pk_index/_staging/<collID>/<jobID>/<vchannel>/{backfill,dedup}
+  // Output object key: <staging_sst_base_path>/<output_sst_id>.sst
+  string staging_sst_base_path = 12;
+  int64 output_sst_id          = 13;
+  int64 anchor_sample_bytes    = 14; // Default 1 MiB
+  int64 anchor_max_bytes       = 15; // Default 64 KiB
+
+  index.StorageConfig storage_config = 16;
+  CipherContext cipher_context       = 17;
+}
+
+message PKScanSortResult {
+  common.Status status                = 1; // Inner typed status (e.g. code=113 on duplicate PK)
+  bool retriable                      = 2;
+  int64 entries_processed             = 3;
+  SSTRef coarse_sst                   = 4; // Reuses SSTRef; nil when 0 live rows
+  map<int64, int64> live_rows_per_seg = 5;
+}
+
+// ---------------- Task 2: PKPlanSplitTask ----------------
+
+message PKPlanSplitRequest {
+  int64 task_id         = 1;
+  int64 job_id          = 2;
+  PKJobMode mode        = 3;
+  int64 collection_id   = 4;
+  string vchannel       = 5;
+
+  string staging_sst_base_path = 6;
+  repeated SSTRef coarse_ssts  = 7; // Up to W <= 32 Coarse-SSTs
+  int32 target_reducers        = 8; // Backfill=32, Dedup=8~16
+
+  index.StorageConfig storage_config = 9;
+  CipherContext cipher_context       = 10;
+}
+
+message PKPlanSplitResult {
+  common.Status status      = 1;
+  bool retriable            = 2;
+  // Strictly increasing split keys, len = effective_reducers - 1, each <= 128 B
+  // (held in DataCoord memory splitCache only; NEVER persisted to etcd).
+  repeated bytes split_keys = 3;
+  int32 effective_reducers  = 4; // R_eff <= target_reducers
+}
+
+// ---------------- Task 3: PKRangeMergeTask ----------------
+
+message PKRangeMergeRequest {
+  int64 task_id         = 1;
+  int64 run_id          = 2;
+  int64 job_id          = 3;
+  PKJobMode mode        = 4;
+  int64 collection_id   = 5;
+  int64 index_id        = 6; // Backfill only
+  string vchannel       = 7;
+
+  string staging_sst_base_path = 8;
+  repeated SSTRef coarse_ssts  = 9;  // Overlapping Coarse-SSTs for [range_start, range_end)
+  bytes range_start            = 10; // Inclusive lower bound; empty = -inf
+  bytes range_end              = 11; // Exclusive upper bound; empty = +inf
+
+  // Backfill fields
+  string sst_base_path   = 12; // <root>/pk_index/<collID>/<indexID>/<vchannel>/sst
+  int64 sorted_run_id    = 13; // Fixed to 1 (R_base)
+  int64 output_id_begin  = 14; // Preallocated SST ID range [begin, end)
+  int64 output_id_end    = 15;
+  int64 target_file_size = 16; // Default 32 MiB
+
+  // Tags 17..21 reserved for PR 3 Dedup fields
+  // (pk_data_type=17, log_id_begin=18, log_id_end=19, target_segments=20, rowid_spill_prefix=21).
+
+  index.StorageConfig storage_config = 22;
+  CipherContext cipher_context       = 23;
+}
+
+message PKRangeMergeResult {
+  common.Status status    = 1; // Inner typed status (e.g. code=113 on duplicate PK)
+  bool retriable          = 2;
+  int64 entries_processed = 3;
+
+  // Backfill outputs: ascending key order, sorted_run_id = 1
+  repeated SSTRef r_base_outputs = 4;
+
+  // Tags 5..7 reserved for PR 3 Dedup outputs
+  // (delta_logs_by_seg=5, dropped_rows_by_seg=6, same_ts_victims=7).
+}
+
+// ---------------- DataCoord etcd Persistence Protos ----------------
+
+// VChannelJobState holds per-vchannel lightweight progress inside PKUniqueJobMeta.
+// Never persists split_keys or target_segment_ids.
+message VChannelJobState {
+  string vchannel                               = 1;
+  uint64 cut_timestamp                          = 2;
+  string staging_sst_base_path                  = 3;
+  repeated int64 l0_segment_ids                 = 4;
+  map<int64, int64> live_rows_per_seg           = 5;
+
+  // Backfill fields
+  repeated SSTRef r_base_outputs                = 6;  // Persisted on MERGING -> INSTALLING
+  bool manifest_installed                       = 7;
+  bool prewarmed                                = 8;
+  bool activated                                = 9;
+  bytes cut_message_id                          = 10; // WAL cut msgID for SN prewarm/recovery
+  view.DataVersion vchannel_source_data_version = 11; // Per-shard AckDataVersion pinned at AckBarrier
+
+  // Tags 20..26 reserved for PR 3 Dedup fields
+  // (drop_segment_ids=20, same_ts_plan_ids=21, committed_seg_ids=22,
+  //  pending_delta_logs_by_seg=23, spill_paths=24, extra_import_segment_ids=25,
+  //  pending_delta_cleanups=26).
+}
+
+// PKUniqueJobMeta is persisted at datacoord-meta/pk-job/<collectionID>/<jobID>.
+// Uses source_data_version / per-shard vchannel_source_data_version (NO target_segment_ids).
+message PKUniqueJobMeta {
+  int64 job_id                            = 1;
+  PKJobMode mode                          = 2;
+  PKJobState state                        = 3;
+  int64 collection_id                     = 4;
+  int64 index_id                          = 5;  // Backfill
+  string index_name                       = 6;  // Backfill
+  int64 field_id                          = 7;  // Backfill
+  view.DataVersion source_data_version    = 8;  // Collection-level summary version
+  string fail_reason                      = 9;
+  int32 fail_code                         = 10; // Preserves merr code (e.g. 113)
+  int64 create_ts                         = 11; // Unix ms
+  int64 update_ts                         = 12; // Unix ms
+  int64 timeout_ts                        = 13; // Unix ms (0 = no hard timeout)
+  map<string, VChannelJobState> vchannels = 14;
+
+  // Tags 20..22 reserved for PR 3 Dedup fields
+  // (target_data_version=20, total_rows_scanned=21, total_rows_dropped=22).
+}
+
+message ScanSortTaskMeta {
+  int32 batch_index                   = 1;
+  repeated int64 segment_ids          = 2;
+  int64 output_sst_id                 = 3;
+  SSTRef coarse_sst                   = 4;
+  map<int64, int64> live_rows_per_seg = 5;
+  int64 entries_processed             = 6;
+}
+
+message PlanSplitTaskMeta {
+  int32 target_reducers    = 1;
+  int32 effective_reducers = 2;
+}
+
+message RangeMergeTaskMeta {
+  int32 reducer_index       = 1;
+  int64 output_id_begin     = 2;
+  int64 output_id_end       = 3;
+  PKRangeMergeResult result = 4;
+
+  // Tags 20..23 reserved for PR 3 Dedup fields
+  // (log_id_begin=20, log_id_end=21, stale_cleanups=22, dedup_result=23).
+}
+
+// PKTaskMeta is persisted at datacoord-meta/pk-task/<jobID>/<logical_id>.
+// Separates stable logical_id (bounded W + 1 + R_eff per vchannel) from
+// attempt_task_id (rotated on every Hummer Retry/None/dispatch error).
+message PKTaskMeta {
+  string logical_id        = 1; // e.g. "<vc>/scan/0", "<vc>/split", "<vc>/merge/0"
+  int64 job_id             = 2;
+  string vchannel          = 3;
+  PKTaskKind kind          = 4;
+  int64 attempt_task_id    = 5; // Rotated per attempt; sent as taskcommon.TaskIDKey
+  int64 run_id             = 6; // Monotonic retry counter; sent as taskcommon.TaskVersionKey
+  PKTaskState state        = 7;
+  int64 node_id            = 8;
+  string fail_reason       = 9;
+  int32 fail_code          = 10;
+  int64 task_slot          = 11;
+  bool retriable           = 12;
+  oneof detail {
+    ScanSortTaskMeta scan_sort     = 13;
+    PlanSplitTaskMeta plan_split   = 14;
+    RangeMergeTaskMeta range_merge = 15;
+  }
 }

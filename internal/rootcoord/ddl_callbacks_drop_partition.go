@@ -30,6 +30,19 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+type pkUniqueJobGuard interface {
+	HasActivePKUniqueJob(collectionID int64) (int64, bool)
+}
+
+func (c *Core) rejectIfActivePKUniqueJob(collectionID int64) error {
+	if guard, ok := c.mixCoord.(pkUniqueJobGuard); ok {
+		if jobID, active := guard.HasActivePKUniqueJob(collectionID); active {
+			return merr.WrapErrServiceNotReadyMsg("collection %d has an active primary key unique job %d", collectionID, jobID)
+		}
+	}
+	return nil
+}
+
 func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPartitionRequest) error {
 	if in.GetPartitionName() == Params.CommonCfg.DefaultPartitionName.GetValue() {
 		return merr.WrapErrParameterInvalidMsg("default partition cannot be deleted")
@@ -44,6 +57,9 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	collMeta, err := c.meta.GetCollectionByName(ctx, in.GetDbName(), in.GetCollectionName(), typeutil.MaxTimestamp, false)
 	if err != nil {
 		// Is this idempotent?
+		return err
+	}
+	if err := c.rejectIfActivePKUniqueJob(collMeta.CollectionID); err != nil {
 		return err
 	}
 

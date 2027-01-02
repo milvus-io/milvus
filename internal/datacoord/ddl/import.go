@@ -299,6 +299,11 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if index.HasLivePKIndex(c.IndexMeta, collectionID) {
 		return 0, false, index.ErrPKIndexRejects("import", collectionID)
 	}
+	if c.HasActivePKUniqueJob != nil {
+		if activeJobID, active := c.HasActivePKUniqueJob(collectionID); active {
+			return 0, false, merr.WrapErrServiceNotReadyMsg("collection %d has an active primary key unique job %d", collectionID, activeJobID)
+		}
+	}
 
 	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {

@@ -9,15 +9,18 @@ import (
 // pendingDrop is a runtime close, never a catalog state. before fences metadata
 // publication while later schema/partition observations continue in meta.
 type pendingDrop struct {
-	partitionID int64 // zero closes the whole VChannel
-	timeTick    uint64
-	before      *streamingpb.VChannelMeta
+	partitionID   int64 // zero closes the whole VChannel
+	timeTick      uint64
+	before        *streamingpb.VChannelMeta
+	beforeVersion uint64
 }
 
 func (info *VChannelView) beginDropLocked(partitionID int64, timeTick uint64) {
 	info.pendingDrops = append(info.pendingDrops, pendingDrop{
-		partitionID: partitionID, timeTick: timeTick,
-		before: proto.Clone(info.meta).(*streamingpb.VChannelMeta),
+		partitionID:   partitionID,
+		timeTick:      timeTick,
+		before:        proto.Clone(info.meta).(*streamingpb.VChannelMeta),
+		beforeVersion: info.metaVersion,
 	})
 }
 
@@ -41,6 +44,13 @@ func (info *VChannelView) stableMetaLocked() *streamingpb.VChannelMeta {
 		return info.pendingDrops[0].before
 	}
 	return info.meta
+}
+
+func (info *VChannelView) stableVersionLocked() uint64 {
+	if len(info.pendingDrops) > 0 {
+		return info.pendingDrops[0].beforeVersion
+	}
+	return info.metaVersion
 }
 
 // CompleteDrop installs the oldest close only after its owner has joined all

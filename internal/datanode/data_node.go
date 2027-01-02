@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	pkcompaction "github.com/milvus-io/milvus/internal/datanode/pkindex/compaction"
+	pkunique "github.com/milvus-io/milvus/internal/datanode/pkindex/unique"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
@@ -91,6 +92,7 @@ type DataNode struct {
 
 	compactionExecutor compactor.Executor
 	pkindexCompaction  *pkcompaction.Executor
+	pkUniqueExecutor   *pkunique.Executor
 
 	etcdCli *clientv3.Client
 	address string
@@ -221,6 +223,12 @@ func (node *DataNode) Init() error {
 			return
 		}
 
+		if err := node.initPKUniqueExecutor(); err != nil {
+			log.Error(node.ctx, "init primary key unique executor failed", mlog.Err(err))
+			initError = err
+			return
+		}
+
 		err := index.InitSegcore(serverID)
 		if err != nil {
 			initError = err
@@ -258,6 +266,10 @@ func (node *DataNode) Start() error {
 
 		if node.pkindexCompaction != nil {
 			node.pkindexCompaction.Start()
+		}
+
+		if node.pkUniqueExecutor != nil {
+			node.pkUniqueExecutor.Start()
 		}
 
 		go node.importScheduler.Start()
@@ -333,6 +345,7 @@ func (node *DataNode) Stop() error {
 		}
 
 		node.closePKIndexCompaction()
+		node.closePKUniqueExecutor()
 
 		if node.externalCollectionManager != nil {
 			node.externalCollectionManager.Close()

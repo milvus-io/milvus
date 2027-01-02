@@ -49,10 +49,31 @@ type Writer struct {
 	entries int64
 }
 
+// WriterOption configures how a Writer constructs an SST.
+type WriterOption func(*writerConfig)
+
+type writerConfig struct {
+	anchor AnchorConfig
+}
+
+// WithAnchorCollector attaches an opt-in Pebble TablePropertyCollector that
+// samples bounded order-preserving anchors into UserProperties["pkindex.anchors.v1"].
+func WithAnchorCollector(cfg AnchorConfig) WriterOption {
+	return func(c *writerConfig) {
+		c.anchor = cfg
+	}
+}
+
 // NewWriter creates a Writer for table id, producing <dir>/<id>.sst. It writes
 // to a temporary name first, so a crash mid-write cannot leave a short file
 // under the name the ID promises.
-func NewWriter(dir string, id ID) (*Writer, error) {
+func NewWriter(dir string, id ID, opts ...WriterOption) (*Writer, error) {
+	var cfg writerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	tmp, err := os.CreateTemp(dir, FileName(id)+".tmp-*")
 	if err != nil {
 		return nil, pkindex.MarkIO(err, "create temp sst in %s", dir)
@@ -66,12 +87,18 @@ func NewWriter(dir string, id ID) (*Writer, error) {
 		os.Remove(tmpPath)
 		return nil, pkindex.MarkIO(err, "open temp sst %s", tmpPath)
 	}
+	wo := PebbleOptions().MakeWriterOptions(0, TableFormat)
+	if cfg.anchor.Enabled {
+		anchorCfg := cfg.anchor
+		wo.TablePropertyCollectors = append(wo.TablePropertyCollectors, func() sstable.TablePropertyCollector {
+			return newAnchorCollector(anchorCfg)
+		})
+	}
 	return &Writer{
 		id:      id,
 		path:    filepath.Join(dir, FileName(id)),
 		tmpPath: tmpPath,
-		w: sstable.NewWriter(objstorageprovider.NewFileWritable(f),
-			PebbleOptions().MakeWriterOptions(0, TableFormat)),
+		w:       sstable.NewWriter(objstorageprovider.NewFileWritable(f), wo),
 	}, nil
 }
 

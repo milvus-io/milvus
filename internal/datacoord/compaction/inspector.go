@@ -620,6 +620,85 @@ func (c *Inspector) AbortRestoreCompactions(ctx context.Context, jobID int64) er
 	return nil
 }
 
+// AbortCollectionCompactions removes queued compaction tasks, aborts active
+// compaction tasks in GlobalScheduler and compactionTaskMeta, and reports
+// whether all compaction activity and IsCompacting segment flags on
+// collectionID have fully drained.
+func (c *Inspector) AbortCollectionCompactions(ctx context.Context, collectionID int64) (bool, error) {
+	if c.queueTasks != nil {
+		c.queueTasks.RemoveAll(func(t ctask.CompactionTask) bool {
+			plan := t.GetTaskProto()
+			if plan.GetCollectionID() != collectionID {
+				return false
+			}
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+			c.meta.SetSegmentsCompacting(ctx, plan.GetInputSegments(), false)
+			return true
+		})
+	}
+	if c.compactionTaskMeta != nil {
+		for _, tasks := range c.compactionTaskMeta.GetCompactionTasks() {
+			for _, plan := range tasks {
+				if plan.GetCollectionID() != collectionID || ctask.IsCompactionTaskCleaned(plan) {
+					continue
+				}
+				id := plan.GetPlanID()
+				c.executingGuard.Lock()
+				if task, ok := c.removeExecutingTaskLocked(id); ok {
+					metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(task.GetTaskProto().GetNodeID()), plan.GetType().String(), metrics.Executing).Dec()
+				}
+				c.executingGuard.Unlock()
+				if c.scheduler != nil {
+					c.scheduler.AbortAndRemoveTask(id)
+				}
+				c.cleaningGuard.Lock()
+				delete(c.cleaningTasks, id)
+				c.cleaningGuard.Unlock()
+				cloned := proto.CloneOf(plan)
+				cloned.State = datapb.CompactionTaskState_cleaned
+				cloned.TerminalState = datapb.CompactionTaskState_failed
+				cloned.FailReason = "aborted by pk unique job"
+				if err := c.compactionTaskMeta.SaveCompactionTask(ctx, cloned); err != nil {
+					return false, err
+				}
+				c.meta.SetSegmentsCompacting(ctx, cloned.GetInputSegments(), false)
+			}
+		}
+	}
+
+	for _, t := range c.collectInFlightScheduleTasks() {
+		if t.GetTaskProto().GetCollectionID() == collectionID {
+			return false, nil
+		}
+	}
+	c.executingGuard.RLock()
+	for _, t := range c.executingTasks {
+		if t.GetTaskProto().GetCollectionID() == collectionID {
+			c.executingGuard.RUnlock()
+			return false, nil
+		}
+	}
+	c.executingGuard.RUnlock()
+	c.cleaningGuard.RLock()
+	for _, t := range c.cleaningTasks {
+		if t.GetTaskProto().GetCollectionID() == collectionID {
+			c.cleaningGuard.RUnlock()
+			return false, nil
+		}
+	}
+	c.cleaningGuard.RUnlock()
+
+	if c.meta != nil {
+		compacting := c.meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
+			return seg.GetState() != commonpb.SegmentState_Dropped && seg.IsCompacting
+		}))
+		if len(compacting) > 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (c *Inspector) addExecutingTaskLocked(t ctask.CompactionTask) {
 	planID := t.GetTaskProto().GetPlanID()
 	ch := t.GetTaskProto().GetChannel()
@@ -872,6 +951,9 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 // recovery path and must never be re-stamped or have its reservations rolled back
 // by EnqueueCompaction's new-task failure handling.
 func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
+	if c.meta.IsPKUniqueJobCompactionBlocked(t.GetCollectionID()) {
+		return nil, merr.WrapErrCompactionPlanConflict("collection has an active pk unique job")
+	}
 	// A visible sort changes the segment ID and clears CommitTimestamp.
 	// Recheck at admission in case a snapshot started after policy selection.
 	if t.GetType() == datapb.CompactionType_SortCompaction && policy.HasPendingSnapshot(t.GetCollectionID()) {

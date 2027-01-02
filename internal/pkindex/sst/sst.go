@@ -33,6 +33,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Extension is the file extension of a pkindex SST file.
@@ -97,11 +98,22 @@ func ReadInfo(id ID, path string) (Info, error) {
 }
 
 // MarkPebbleErr categorizes a failure reported by pebble's sstable reader or
-// writer, adding no context of its own: pebble reports a file whose bytes do
-// not parse as ErrCorruption, and everything else these calls can fail with is
-// a disk failure. The engine package classifies its own pebble errors through
-// this, so that one rule covers both.
+// writer, adding no context of its own: errors already categorized by pkindex
+// or merr (for example remote OpenReadable ErrUnavailable / ErrCorrupted or
+// ErrDuplicatePrimaryKey) pass through unchanged, pebble.ErrCorruption becomes
+// ErrCorrupted, and any other uncategorized failure is treated as local disk
+// ErrIO. The engine package classifies its own pebble errors through this, so
+// that one rule covers both.
 func MarkPebbleErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pkindex.ErrCorrupted) ||
+		errors.Is(err, pkindex.ErrUnavailable) ||
+		errors.Is(err, pkindex.ErrIO) ||
+		merr.IsMilvusError(err) {
+		return err
+	}
 	if errors.Is(err, pebble.ErrCorruption) {
 		return errors.Mark(err, pkindex.ErrCorrupted)
 	}

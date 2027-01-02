@@ -111,6 +111,7 @@ func TestEnqueueCompactionRejectsDurableGroup(t *testing.T) {
 		State: datapb.CompactionTaskState_executing, InputSegments: []int64{1}, CreateTs: 123,
 	}
 	before := proto.Clone(plan)
+	mt.EXPECT().IsPKUniqueJobCompactionBlocked(mock.Anything).Return(false).Maybe()
 	mt.EXPECT().GetCompactionChangeGroup(plan).Return(&model.SegmentChangeGroup{GroupID: 10}, nil).Once()
 	// No allocator/catalog is installed: duplicate admission must stop before
 	// stamping a new create time, saving task state or releasing group parents.

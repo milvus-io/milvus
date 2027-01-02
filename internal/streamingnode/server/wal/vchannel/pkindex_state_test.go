@@ -366,3 +366,413 @@ func TestPKIndexStateUpsertAndRestoreSnapshot(t *testing.T) {
 		require.Equal(t, uint64(5), state.PKIndex.GetCheckpointTimeTick())
 	})
 }
+
+func pkStatePrepareBackfill(tt uint64, indexID int64, lastConfirmedID int64) message.ImmutableMessage {
+	return message.NewPreparePKIndexBackfillMessageBuilderV2().
+		WithVChannel(pkStateVChannel).
+		WithHeader(&message.PreparePKIndexBackfillMessageHeader{
+			DbId:         1,
+			CollectionId: 1,
+			FieldId:      pkStateFieldID,
+			IndexId:      indexID,
+			JobId:        99,
+		}).
+		WithBody(&message.PreparePKIndexBackfillMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(tt).
+		WithLastConfirmed(walimplstest.NewTestMessageID(lastConfirmedID)).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+}
+
+func TestObservePrepareAndActivatePKIndex(t *testing.T) {
+	t.Run("ObserveMessage alone flushes without persisting BACKFILLING when PKIndex is disabled", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStateInsert(3),
+			pkStatePrepareBackfill(10, pkStateIndexID, 9),
+		)
+		state, ok := manager.PKIndexState(pkStateVChannel)
+		require.True(t, ok)
+		require.Nil(t, state.PKIndex, "ObserveMessage must not install BACKFILLING when ObservePreparePKIndexBackfill is not called")
+	})
+
+	t.Run("prepare persists cut_message_id and activate preserves T_cut", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep1 := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStateInsert(3),
+			prep1,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep1)))
+		state, ok := manager.PKIndexState(pkStateVChannel)
+		require.True(t, ok)
+		require.Equal(t, uint64(10), state.VChannelCheckpointTimeTick)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, pkStateIndexID, state.PKIndex.GetIndexId())
+		require.Equal(t, pkStateFieldID, state.PKIndex.GetFieldId())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, state.PKIndex.GetState())
+		require.NotNil(t, state.PKIndex.GetCutMessageId())
+		cutID, err := message.UnmarshalMessageID(state.PKIndex.GetCutMessageId())
+		require.NoError(t, err)
+		require.True(t, cutID.EQ(walimplstest.NewTestMessageID(9)))
+
+		meta := persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, meta.GetCollectionInfo().GetPkIndex().GetState())
+
+		// Second PreparePKIndexBackfill does not overwrite existing BACKFILLING entry.
+		prep2 := pkStatePrepareBackfill(12, pkStateIndexID+1, 11)
+		observePKState(t, manager, prep2)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep2)))
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.Equal(t, pkStateIndexID, state.PKIndex.GetIndexId())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
+		require.Equal(t, uint64(12), state.VChannelCheckpointTimeTick)
+		persistPKState(manager)
+
+		// Activate at T_activate=20 transitions to ACTIVE while preserving CheckpointTimeTick=T_cut (10).
+		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, true, false, "")
+		require.True(t, changed)
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, state.PKIndex.GetState())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick(), "T_cut must be preserved across activation")
+		require.Equal(t, uint64(20), state.PKIndex.GetActivateTimeTick())
+		require.Nil(t, state.PKIndex.GetCutMessageId())
+		require.Equal(t, uint64(20), state.VChannelCheckpointTimeTick)
+
+		// Module must have been marked dirty so ConsumeDirtySnapshots picks it up.
+		meta = persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, meta.GetCollectionInfo().GetPkIndex().GetState())
+		require.Equal(t, uint64(10), meta.GetCollectionInfo().GetPkIndex().GetCheckpointTimeTick())
+		require.Equal(t, uint64(20), meta.GetCollectionInfo().GetPkIndex().GetActivateTimeTick())
+
+		// Replaying ApplyActivatePKIndexOutcome at <= 20 is ignored.
+		require.False(t, manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, false, "replay"))
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, state.PKIndex.GetState())
+	})
+
+	t.Run("primary failure clears PkIndex cleanly", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			prep,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
+		persistPKState(manager)
+
+		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, false, "duplicate pk")
+		require.True(t, changed)
+		state, _ := manager.PKIndexState(pkStateVChannel)
+		require.Nil(t, state.PKIndex)
+		require.Equal(t, uint64(20), state.VChannelCheckpointTimeTick)
+		meta := persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Nil(t, meta.GetCollectionInfo().GetPkIndex())
+	})
+
+	t.Run("deferred CDC secondary activation persists ActivateTimeTick and completes via MarkBackfillActivated", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			prep,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
+		persistPKState(manager)
+
+		changed := manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, true, "")
+		require.True(t, changed)
+		state, _ := manager.PKIndexState(pkStateVChannel)
+		require.NotNil(t, state.PKIndex)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, state.PKIndex.GetState())
+		require.Equal(t, uint64(20), state.PKIndex.GetActivateTimeTick())
+		require.NotNil(t, state.PKIndex.GetCutMessageId())
+		require.Equal(t, uint64(20), state.VChannelCheckpointTimeTick)
+		require.NotNil(t, persistPKState(manager))
+
+		// Complete deferred activation even though VChannelCheckpointTimeTick is already 20.
+		require.True(t, manager.MarkBackfillActivated(pkStateVChannel, pkStateIndexID))
+		state, _ = manager.PKIndexState(pkStateVChannel)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, state.PKIndex.GetState())
+		require.Equal(t, uint64(10), state.PKIndex.GetCheckpointTimeTick())
+		require.Equal(t, uint64(20), state.PKIndex.GetActivateTimeTick())
+		require.Nil(t, state.PKIndex.GetCutMessageId())
+		require.NotNil(t, persistPKState(manager), "MarkBackfillActivated must mark module dirty for persistence")
+
+		// Second call is an idempotent no-op.
+		require.False(t, manager.MarkBackfillActivated(pkStateVChannel, pkStateIndexID))
+	})
+
+	t.Run("MarkBackfillActivated no-ops after DropIndex during BACKFILLING", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			prep,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
+		require.True(t, manager.ApplyActivatePKIndexOutcome(pkStateVChannel, pkStateIndexID, 20, false, true, ""))
+		observePKState(t, manager, pkStateDropIndex(25, common.KVIndexType, pkStateIndexID))
+		state, _ := manager.PKIndexState(pkStateVChannel)
+		require.Nil(t, state.PKIndex)
+		require.False(t, manager.MarkBackfillActivated(pkStateVChannel, pkStateIndexID))
+	})
+}
+
+func pkStateCreatePartition(tt uint64, partID int64) message.ImmutableMessage {
+	return pkStateImmutable(message.NewCreatePartitionMessageBuilderV1().
+		WithVChannel(pkStateVChannel).
+		WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1, PartitionId: partID}).
+		WithBody(&msgpb.CreatePartitionRequest{CollectionID: 1, PartitionID: partID}).
+		MustBuildMutable(), tt)
+}
+
+func pkStateDropPartition(tt uint64, partID int64) message.ImmutableMessage {
+	return pkStateImmutable(message.NewDropPartitionMessageBuilderV1().
+		WithVChannel(pkStateVChannel).
+		WithHeader(&message.DropPartitionMessageHeader{CollectionId: 1, PartitionId: partID}).
+		WithBody(&msgpb.DropPartitionRequest{CollectionID: 1, PartitionID: partID}).
+		MustBuildMutable(), tt)
+}
+
+func pkStateActivate(tt uint64, indexID int64) message.ImmutableMessage {
+	return pkStateImmutable(message.NewActivatePKIndexMessageBuilderV2().
+		WithVChannel(pkStateVChannel).
+		WithHeader(&message.ActivatePKIndexMessageHeader{
+			DbId:         1,
+			CollectionId: 1,
+			FieldId:      pkStateFieldID,
+			IndexId:      indexID,
+			JobId:        99,
+		}).
+		WithBody(&message.ActivatePKIndexMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func TestVChannelView_MetaVersionGuardsPendingPersistHolds(t *testing.T) {
+	t.Run("interleaved CreatePartition snapshot does not prematurely release MarkBackfillActivatedWithHold", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			prep,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
+		require.NotNil(t, persistPKState(manager))
+
+		// CreatePartition(25) advances CheckpointTimeTick past activateTT=20 while
+		// PkIndex is still BACKFILLING with ActivateTimeTick=0.
+		observePKState(t, manager, pkStateCreatePartition(25, 200))
+		inFlightSnaps := manager.ConsumeDirtySnapshots()
+		require.Len(t, inFlightSnaps, 1)
+
+		// While the CreatePartition(25) snapshot is in flight, MarkBackfillActivatedWithHold
+		// flips PkIndex to ACTIVE (activateTT=20) with a tracked hold.
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		actOwner := tracker.Track(pkStateActivate(20, pkStateIndexID))
+		hold := actOwner.Clone()
+		require.True(t, manager.MarkBackfillActivatedWithHold(pkStateVChannel, pkStateIndexID, 20, hold))
+		hold.Release()
+		released := make(chan struct{}, 1)
+		actOwner.RegisterExclusiveCallback(func() { released <- struct{}{} })
+
+		// Completing the earlier CreatePartition(25) snapshot (still BACKFILLING) MUST NOT
+		// release actOwner even though snapshot.CheckpointTimeTick (25) >= activateTT (20)!
+		inFlightSnaps[0].MarkPersisted()
+		select {
+		case <-released:
+			t.Fatal("hold released prematurely by CreatePartition snapshot carrying BACKFILLING")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		// Persisting the next snapshot (which carries State=ACTIVE and non-regressing CheckpointTimeTick=25)
+		// MUST release actOwner immediately.
+		meta := persistPKState(manager)
+		require.NotNil(t, meta)
+		require.Equal(t, uint64(25), meta.GetCheckpointTimeTick())
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, meta.GetCollectionInfo().GetPkIndex().GetState())
+		require.Equal(t, uint64(20), meta.GetCollectionInfo().GetPkIndex().GetActivateTimeTick())
+		select {
+		case <-released:
+		case <-time.After(time.Second):
+			t.Fatal("hold was not released after State=ACTIVE snapshot persisted")
+		}
+		actOwner.Release()
+	})
+
+	t.Run("pendingDrop before-snapshot does not falsely advance persistedMetaVersion", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStateCreatePartition(5, 200),
+			prep,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
+		require.NotNil(t, persistPKState(manager))
+
+		// Begin a DropPartition (creates a pendingDrop capturing beforeVersion while L0 hasn't materialized 15).
+		mod := manager.Module(pkStateVChannel)
+		require.NotNil(t, mod)
+		dropMsg := pkStateDropPartition(15, 200)
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		dropOwner := tracker.Track(dropMsg)
+		dropRetained := dropOwner.Clone()
+		_, err := mod.ObserveMessage(context.Background(), dropRetained)
+		require.NoError(t, err)
+		dropRetained.Release()
+
+		// Now mutate info.meta via MarkBackfillActivatedWithHold while pendingDrop is still active.
+		actOwner := tracker.Track(pkStateActivate(20, pkStateIndexID))
+		hold := actOwner.Clone()
+		require.True(t, manager.MarkBackfillActivatedWithHold(pkStateVChannel, pkStateIndexID, 20, hold))
+		hold.Release()
+		released := make(chan struct{}, 1)
+		actOwner.RegisterExclusiveCallback(func() { released <- struct{}{} })
+
+		// Persisting while pendingDrop is open writes pendingDrop.before (still BACKFILLING)
+		// and MUST NOT release actOwner!
+		beforeMeta := persistPKState(manager)
+		require.NotNil(t, beforeMeta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, beforeMeta.GetCollectionInfo().GetPkIndex().GetState())
+		select {
+		case <-released:
+			t.Fatal("hold released prematurely by pendingDrop before-snapshot carrying BACKFILLING")
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		// Completing the pendingDrop exposes info.meta (State=ACTIVE); persisting it releases actOwner.
+		mod.markL0Materialized(15)
+		afterMeta := persistPKState(manager)
+		require.NotNil(t, afterMeta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, afterMeta.GetCollectionInfo().GetPkIndex().GetState())
+		select {
+		case <-released:
+		case <-time.After(time.Second):
+			t.Fatal("hold was not released after post-drop State=ACTIVE snapshot persisted")
+		}
+		actOwner.Release()
+		dropOwner.Release()
+	})
+
+	t.Run("post-activation pendingDrop mirrors State=ACTIVE into before-snapshot so FlushBarrier cannot deadlock", func(t *testing.T) {
+		manager := newPKStateManager(t, nil)
+		prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+		observePKState(t, manager,
+			pkStateCreateCollection(t, 1),
+			pkStateCreatePartition(5, 200),
+			prep,
+		)
+		require.True(t, manager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(prep)))
+		require.NotNil(t, persistPKState(manager))
+
+		// DropPartition(25) arrives AFTER ActivatePKIndex(20) while handover is still in flight.
+		mod := manager.Module(pkStateVChannel)
+		require.NotNil(t, mod)
+		dropMsg := pkStateDropPartition(25, 200)
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		dropOwner := tracker.Track(dropMsg)
+		dropRetained := dropOwner.Clone()
+		_, err := mod.ObserveMessage(context.Background(), dropRetained)
+		require.NoError(t, err)
+		dropRetained.Release()
+
+		// Handover finishes and calls MarkBackfillActivatedWithHold(activateTT=20 < dropTT=25).
+		actOwner := tracker.Track(pkStateActivate(20, pkStateIndexID))
+		hold := actOwner.Clone()
+		require.True(t, manager.MarkBackfillActivatedWithHold(pkStateVChannel, pkStateIndexID, 20, hold))
+		hold.Release()
+		released := make(chan struct{}, 1)
+		actOwner.RegisterExclusiveCallback(func() { released <- struct{}{} })
+
+		// Persisting while DropPartition(25) is STILL pending MUST write State=ACTIVE
+		// (keeping partition 200 NORMAL) and release actOwner immediately without waiting
+		// for CompleteDrop(25)!
+		preDropMeta := persistPKState(manager)
+		require.NotNil(t, preDropMeta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, preDropMeta.GetCollectionInfo().GetPkIndex().GetState())
+		require.Equal(t, uint64(20), preDropMeta.GetCollectionInfo().GetPkIndex().GetActivateTimeTick())
+		require.Equal(t, uint64(20), preDropMeta.GetCheckpointTimeTick())
+		for _, p := range preDropMeta.GetCollectionInfo().GetPartitions() {
+			if p.GetPartitionId() == 200 {
+				require.Equal(t, streamingpb.PartitionState_PARTITION_STATE_NORMAL, p.GetState(),
+					"partition 200 must stay NORMAL in pre-drop snapshot until CompleteDrop")
+			}
+		}
+		select {
+		case <-released:
+		case <-time.After(time.Second):
+			t.Fatal("hold was not released when post-activation pendingDrop before-snapshot persisted State=ACTIVE")
+		}
+		actOwner.Release()
+
+		// Completing DropPartition(25) subsequently tombstones partition 200 while keeping PKIndex ACTIVE.
+		mod.markL0Materialized(25)
+		postDropMeta := persistPKState(manager)
+		require.NotNil(t, postDropMeta)
+		require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, postDropMeta.GetCollectionInfo().GetPkIndex().GetState())
+		for _, p := range postDropMeta.GetCollectionInfo().GetPartitions() {
+			if p.GetPartitionId() == 200 {
+				require.Equal(t, streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED, p.GetState())
+			}
+		}
+		dropOwner.Release()
+	})
+
+	t.Run("Step-0b crash replay clears or defers pendingBackfill without regressing CheckpointTimeTick", func(t *testing.T) {
+		for _, deferredSecondary := range []bool{false, true} {
+			manager := newPKStateManager(t, nil)
+			prep := pkStatePrepareBackfill(10, pkStateIndexID, 9)
+			observePKState(t, manager,
+				pkStateCreateCollection(t, 1),
+				prep,
+				pkStateCreatePartition(25, 200),
+			)
+			// Persist state with CheckpointTimeTick=25 > activateTT=20 and BACKFILLING(ActivateTimeTick=0).
+			require.NotNil(t, manager.Module(pkStateVChannel))
+			require.True(t, manager.Module(pkStateVChannel).vchannelView.ObservePreparePKIndexBackfillMessageV2(
+				message.MustAsImmutablePreparePKIndexBackfillMessageV2(pkStatePrepareBackfill(26, pkStateIndexID, 9)),
+			))
+			observePKState(t, manager, pkStateCreatePartition(30, 201))
+			require.NotNil(t, persistPKState(manager))
+
+			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+			actOwner := tracker.Track(pkStateActivate(28, pkStateIndexID))
+			hold := actOwner.Clone()
+			require.True(t, manager.ApplyActivatePKIndexOutcomeWithHold(pkStateVChannel, pkStateIndexID, 28, false, deferredSecondary, "crash replay", hold))
+			hold.Release()
+			released := make(chan struct{}, 1)
+			actOwner.RegisterExclusiveCallback(func() { released <- struct{}{} })
+
+			select {
+			case <-released:
+				t.Fatal("hold released before crash-replay VChannelMeta update persisted")
+			case <-time.After(15 * time.Millisecond):
+			}
+
+			meta := persistPKState(manager)
+			require.NotNil(t, meta)
+			require.Equal(t, uint64(30), meta.GetCheckpointTimeTick(), "CheckpointTimeTick must not regress")
+			if deferredSecondary {
+				require.NotNil(t, meta.GetCollectionInfo().GetPkIndex())
+				require.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING, meta.GetCollectionInfo().GetPkIndex().GetState())
+				require.Equal(t, uint64(28), meta.GetCollectionInfo().GetPkIndex().GetActivateTimeTick())
+			} else {
+				require.Nil(t, meta.GetCollectionInfo().GetPkIndex())
+			}
+			select {
+			case <-released:
+			case <-time.After(time.Second):
+				t.Fatal("hold was not released after crash-replay VChannelMeta persisted")
+			}
+			actOwner.Release()
+		}
+	})
+}

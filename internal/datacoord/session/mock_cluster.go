@@ -366,6 +366,154 @@ func (_c *MockCluster_CreatePKIndexCompaction_Call) RunAndReturn(run func(int64,
 	return _c
 }
 
+// CreatePKPlanSplit provides a mock function with given fields: nodeID, in, runID, slot, resource
+func (_m *MockCluster) CreatePKPlanSplit(nodeID int64, in *pkindexpb.PKPlanSplitRequest, runID int64, slot int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, runID, slot, resource)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreatePKPlanSplit")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *pkindexpb.PKPlanSplitRequest, int64, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, runID, slot, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_CreatePKPlanSplit_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreatePKPlanSplit'
+type MockCluster_CreatePKPlanSplit_Call struct {
+	*mock.Call
+}
+
+// CreatePKPlanSplit is a helper method to define mock.On call
+//   - nodeID int64
+//   - in *pkindexpb.PKPlanSplitRequest
+//   - runID int64
+//   - slot int64
+//   - resource taskcommon.Resource
+func (_e *MockCluster_Expecter) CreatePKPlanSplit(nodeID interface{}, in interface{}, runID interface{}, slot interface{}, resource interface{}) *MockCluster_CreatePKPlanSplit_Call {
+	return &MockCluster_CreatePKPlanSplit_Call{Call: _e.mock.On("CreatePKPlanSplit", nodeID, in, runID, slot, resource)}
+}
+
+func (_c *MockCluster_CreatePKPlanSplit_Call) Run(run func(nodeID int64, in *pkindexpb.PKPlanSplitRequest, runID int64, slot int64, resource taskcommon.Resource)) *MockCluster_CreatePKPlanSplit_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*pkindexpb.PKPlanSplitRequest), args[2].(int64), args[3].(int64), args[4].(taskcommon.Resource))
+	})
+	return _c
+}
+
+func (_c *MockCluster_CreatePKPlanSplit_Call) Return(_a0 error) *MockCluster_CreatePKPlanSplit_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_CreatePKPlanSplit_Call) RunAndReturn(run func(int64, *pkindexpb.PKPlanSplitRequest, int64, int64, taskcommon.Resource) error) *MockCluster_CreatePKPlanSplit_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// CreatePKRangeMerge provides a mock function with given fields: nodeID, in, slot, resource
+func (_m *MockCluster) CreatePKRangeMerge(nodeID int64, in *pkindexpb.PKRangeMergeRequest, slot int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, slot, resource)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreatePKRangeMerge")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *pkindexpb.PKRangeMergeRequest, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, slot, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_CreatePKRangeMerge_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreatePKRangeMerge'
+type MockCluster_CreatePKRangeMerge_Call struct {
+	*mock.Call
+}
+
+// CreatePKRangeMerge is a helper method to define mock.On call
+//   - nodeID int64
+//   - in *pkindexpb.PKRangeMergeRequest
+//   - slot int64
+//   - resource taskcommon.Resource
+func (_e *MockCluster_Expecter) CreatePKRangeMerge(nodeID interface{}, in interface{}, slot interface{}, resource interface{}) *MockCluster_CreatePKRangeMerge_Call {
+	return &MockCluster_CreatePKRangeMerge_Call{Call: _e.mock.On("CreatePKRangeMerge", nodeID, in, slot, resource)}
+}
+
+func (_c *MockCluster_CreatePKRangeMerge_Call) Run(run func(nodeID int64, in *pkindexpb.PKRangeMergeRequest, slot int64, resource taskcommon.Resource)) *MockCluster_CreatePKRangeMerge_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*pkindexpb.PKRangeMergeRequest), args[2].(int64), args[3].(taskcommon.Resource))
+	})
+	return _c
+}
+
+func (_c *MockCluster_CreatePKRangeMerge_Call) Return(_a0 error) *MockCluster_CreatePKRangeMerge_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_CreatePKRangeMerge_Call) RunAndReturn(run func(int64, *pkindexpb.PKRangeMergeRequest, int64, taskcommon.Resource) error) *MockCluster_CreatePKRangeMerge_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// CreatePKScanSort provides a mock function with given fields: nodeID, in, slot, resource
+func (_m *MockCluster) CreatePKScanSort(nodeID int64, in *pkindexpb.PKScanSortRequest, slot int64, resource taskcommon.Resource) error {
+	ret := _m.Called(nodeID, in, slot, resource)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreatePKScanSort")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, *pkindexpb.PKScanSortRequest, int64, taskcommon.Resource) error); ok {
+		r0 = rf(nodeID, in, slot, resource)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_CreatePKScanSort_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreatePKScanSort'
+type MockCluster_CreatePKScanSort_Call struct {
+	*mock.Call
+}
+
+// CreatePKScanSort is a helper method to define mock.On call
+//   - nodeID int64
+//   - in *pkindexpb.PKScanSortRequest
+//   - slot int64
+//   - resource taskcommon.Resource
+func (_e *MockCluster_Expecter) CreatePKScanSort(nodeID interface{}, in interface{}, slot interface{}, resource interface{}) *MockCluster_CreatePKScanSort_Call {
+	return &MockCluster_CreatePKScanSort_Call{Call: _e.mock.On("CreatePKScanSort", nodeID, in, slot, resource)}
+}
+
+func (_c *MockCluster_CreatePKScanSort_Call) Run(run func(nodeID int64, in *pkindexpb.PKScanSortRequest, slot int64, resource taskcommon.Resource)) *MockCluster_CreatePKScanSort_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(*pkindexpb.PKScanSortRequest), args[2].(int64), args[3].(taskcommon.Resource))
+	})
+	return _c
+}
+
+func (_c *MockCluster_CreatePKScanSort_Call) Return(_a0 error) *MockCluster_CreatePKScanSort_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_CreatePKScanSort_Call) RunAndReturn(run func(int64, *pkindexpb.PKScanSortRequest, int64, taskcommon.Resource) error) *MockCluster_CreatePKScanSort_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // CreatePreImport provides a mock function with given fields: nodeID, in, taskSlot, resource
 func (_m *MockCluster) CreatePreImport(nodeID int64, in *datapb.PreImportRequest, taskSlot int64, resource taskcommon.Resource) error {
 	ret := _m.Called(nodeID, in, taskSlot, resource)
@@ -934,6 +1082,147 @@ func (_c *MockCluster_DropPKIndexCompaction_Call) Return(_a0 error) *MockCluster
 }
 
 func (_c *MockCluster_DropPKIndexCompaction_Call) RunAndReturn(run func(int64, int64) error) *MockCluster_DropPKIndexCompaction_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropPKPlanSplit provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) DropPKPlanSplit(nodeID int64, taskID int64) error {
+	ret := _m.Called(nodeID, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropPKPlanSplit")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, int64) error); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_DropPKPlanSplit_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropPKPlanSplit'
+type MockCluster_DropPKPlanSplit_Call struct {
+	*mock.Call
+}
+
+// DropPKPlanSplit is a helper method to define mock.On call
+//   - nodeID int64
+//   - taskID int64
+func (_e *MockCluster_Expecter) DropPKPlanSplit(nodeID interface{}, taskID interface{}) *MockCluster_DropPKPlanSplit_Call {
+	return &MockCluster_DropPKPlanSplit_Call{Call: _e.mock.On("DropPKPlanSplit", nodeID, taskID)}
+}
+
+func (_c *MockCluster_DropPKPlanSplit_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_DropPKPlanSplit_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_DropPKPlanSplit_Call) Return(_a0 error) *MockCluster_DropPKPlanSplit_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_DropPKPlanSplit_Call) RunAndReturn(run func(int64, int64) error) *MockCluster_DropPKPlanSplit_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropPKRangeMerge provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) DropPKRangeMerge(nodeID int64, taskID int64) error {
+	ret := _m.Called(nodeID, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropPKRangeMerge")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, int64) error); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_DropPKRangeMerge_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropPKRangeMerge'
+type MockCluster_DropPKRangeMerge_Call struct {
+	*mock.Call
+}
+
+// DropPKRangeMerge is a helper method to define mock.On call
+//   - nodeID int64
+//   - taskID int64
+func (_e *MockCluster_Expecter) DropPKRangeMerge(nodeID interface{}, taskID interface{}) *MockCluster_DropPKRangeMerge_Call {
+	return &MockCluster_DropPKRangeMerge_Call{Call: _e.mock.On("DropPKRangeMerge", nodeID, taskID)}
+}
+
+func (_c *MockCluster_DropPKRangeMerge_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_DropPKRangeMerge_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_DropPKRangeMerge_Call) Return(_a0 error) *MockCluster_DropPKRangeMerge_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_DropPKRangeMerge_Call) RunAndReturn(run func(int64, int64) error) *MockCluster_DropPKRangeMerge_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropPKScanSort provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) DropPKScanSort(nodeID int64, taskID int64) error {
+	ret := _m.Called(nodeID, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropPKScanSort")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(int64, int64) error); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockCluster_DropPKScanSort_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropPKScanSort'
+type MockCluster_DropPKScanSort_Call struct {
+	*mock.Call
+}
+
+// DropPKScanSort is a helper method to define mock.On call
+//   - nodeID int64
+//   - taskID int64
+func (_e *MockCluster_Expecter) DropPKScanSort(nodeID interface{}, taskID interface{}) *MockCluster_DropPKScanSort_Call {
+	return &MockCluster_DropPKScanSort_Call{Call: _e.mock.On("DropPKScanSort", nodeID, taskID)}
+}
+
+func (_c *MockCluster_DropPKScanSort_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_DropPKScanSort_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_DropPKScanSort_Call) Return(_a0 error) *MockCluster_DropPKScanSort_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCluster_DropPKScanSort_Call) RunAndReturn(run func(int64, int64) error) *MockCluster_DropPKScanSort_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1549,6 +1838,225 @@ func (_c *MockCluster_QueryPKIndexCompaction_Call) Return(_a0 *pkindexpb.Compact
 }
 
 func (_c *MockCluster_QueryPKIndexCompaction_Call) RunAndReturn(run func(int64, int64) (*pkindexpb.CompactionResult, indexpb.JobState, string, error)) *MockCluster_QueryPKIndexCompaction_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// QueryPKPlanSplit provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) QueryPKPlanSplit(nodeID int64, taskID int64) (*pkindexpb.PKPlanSplitResult, indexpb.JobState, string, error) {
+	ret := _m.Called(nodeID, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for QueryPKPlanSplit")
+	}
+
+	var r0 *pkindexpb.PKPlanSplitResult
+	var r1 indexpb.JobState
+	var r2 string
+	var r3 error
+	if rf, ok := ret.Get(0).(func(int64, int64) (*pkindexpb.PKPlanSplitResult, indexpb.JobState, string, error)); ok {
+		return rf(nodeID, taskID)
+	}
+	if rf, ok := ret.Get(0).(func(int64, int64) *pkindexpb.PKPlanSplitResult); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*pkindexpb.PKPlanSplitResult)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(int64, int64) indexpb.JobState); ok {
+		r1 = rf(nodeID, taskID)
+	} else {
+		r1 = ret.Get(1).(indexpb.JobState)
+	}
+
+	if rf, ok := ret.Get(2).(func(int64, int64) string); ok {
+		r2 = rf(nodeID, taskID)
+	} else {
+		r2 = ret.Get(2).(string)
+	}
+
+	if rf, ok := ret.Get(3).(func(int64, int64) error); ok {
+		r3 = rf(nodeID, taskID)
+	} else {
+		r3 = ret.Error(3)
+	}
+
+	return r0, r1, r2, r3
+}
+
+// MockCluster_QueryPKPlanSplit_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryPKPlanSplit'
+type MockCluster_QueryPKPlanSplit_Call struct {
+	*mock.Call
+}
+
+// QueryPKPlanSplit is a helper method to define mock.On call
+//   - nodeID int64
+//   - taskID int64
+func (_e *MockCluster_Expecter) QueryPKPlanSplit(nodeID interface{}, taskID interface{}) *MockCluster_QueryPKPlanSplit_Call {
+	return &MockCluster_QueryPKPlanSplit_Call{Call: _e.mock.On("QueryPKPlanSplit", nodeID, taskID)}
+}
+
+func (_c *MockCluster_QueryPKPlanSplit_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_QueryPKPlanSplit_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_QueryPKPlanSplit_Call) Return(_a0 *pkindexpb.PKPlanSplitResult, _a1 indexpb.JobState, _a2 string, _a3 error) *MockCluster_QueryPKPlanSplit_Call {
+	_c.Call.Return(_a0, _a1, _a2, _a3)
+	return _c
+}
+
+func (_c *MockCluster_QueryPKPlanSplit_Call) RunAndReturn(run func(int64, int64) (*pkindexpb.PKPlanSplitResult, indexpb.JobState, string, error)) *MockCluster_QueryPKPlanSplit_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// QueryPKRangeMerge provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) QueryPKRangeMerge(nodeID int64, taskID int64) (*pkindexpb.PKRangeMergeResult, indexpb.JobState, string, error) {
+	ret := _m.Called(nodeID, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for QueryPKRangeMerge")
+	}
+
+	var r0 *pkindexpb.PKRangeMergeResult
+	var r1 indexpb.JobState
+	var r2 string
+	var r3 error
+	if rf, ok := ret.Get(0).(func(int64, int64) (*pkindexpb.PKRangeMergeResult, indexpb.JobState, string, error)); ok {
+		return rf(nodeID, taskID)
+	}
+	if rf, ok := ret.Get(0).(func(int64, int64) *pkindexpb.PKRangeMergeResult); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*pkindexpb.PKRangeMergeResult)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(int64, int64) indexpb.JobState); ok {
+		r1 = rf(nodeID, taskID)
+	} else {
+		r1 = ret.Get(1).(indexpb.JobState)
+	}
+
+	if rf, ok := ret.Get(2).(func(int64, int64) string); ok {
+		r2 = rf(nodeID, taskID)
+	} else {
+		r2 = ret.Get(2).(string)
+	}
+
+	if rf, ok := ret.Get(3).(func(int64, int64) error); ok {
+		r3 = rf(nodeID, taskID)
+	} else {
+		r3 = ret.Error(3)
+	}
+
+	return r0, r1, r2, r3
+}
+
+// MockCluster_QueryPKRangeMerge_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryPKRangeMerge'
+type MockCluster_QueryPKRangeMerge_Call struct {
+	*mock.Call
+}
+
+// QueryPKRangeMerge is a helper method to define mock.On call
+//   - nodeID int64
+//   - taskID int64
+func (_e *MockCluster_Expecter) QueryPKRangeMerge(nodeID interface{}, taskID interface{}) *MockCluster_QueryPKRangeMerge_Call {
+	return &MockCluster_QueryPKRangeMerge_Call{Call: _e.mock.On("QueryPKRangeMerge", nodeID, taskID)}
+}
+
+func (_c *MockCluster_QueryPKRangeMerge_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_QueryPKRangeMerge_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_QueryPKRangeMerge_Call) Return(_a0 *pkindexpb.PKRangeMergeResult, _a1 indexpb.JobState, _a2 string, _a3 error) *MockCluster_QueryPKRangeMerge_Call {
+	_c.Call.Return(_a0, _a1, _a2, _a3)
+	return _c
+}
+
+func (_c *MockCluster_QueryPKRangeMerge_Call) RunAndReturn(run func(int64, int64) (*pkindexpb.PKRangeMergeResult, indexpb.JobState, string, error)) *MockCluster_QueryPKRangeMerge_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// QueryPKScanSort provides a mock function with given fields: nodeID, taskID
+func (_m *MockCluster) QueryPKScanSort(nodeID int64, taskID int64) (*pkindexpb.PKScanSortResult, indexpb.JobState, string, error) {
+	ret := _m.Called(nodeID, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for QueryPKScanSort")
+	}
+
+	var r0 *pkindexpb.PKScanSortResult
+	var r1 indexpb.JobState
+	var r2 string
+	var r3 error
+	if rf, ok := ret.Get(0).(func(int64, int64) (*pkindexpb.PKScanSortResult, indexpb.JobState, string, error)); ok {
+		return rf(nodeID, taskID)
+	}
+	if rf, ok := ret.Get(0).(func(int64, int64) *pkindexpb.PKScanSortResult); ok {
+		r0 = rf(nodeID, taskID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*pkindexpb.PKScanSortResult)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(int64, int64) indexpb.JobState); ok {
+		r1 = rf(nodeID, taskID)
+	} else {
+		r1 = ret.Get(1).(indexpb.JobState)
+	}
+
+	if rf, ok := ret.Get(2).(func(int64, int64) string); ok {
+		r2 = rf(nodeID, taskID)
+	} else {
+		r2 = ret.Get(2).(string)
+	}
+
+	if rf, ok := ret.Get(3).(func(int64, int64) error); ok {
+		r3 = rf(nodeID, taskID)
+	} else {
+		r3 = ret.Error(3)
+	}
+
+	return r0, r1, r2, r3
+}
+
+// MockCluster_QueryPKScanSort_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryPKScanSort'
+type MockCluster_QueryPKScanSort_Call struct {
+	*mock.Call
+}
+
+// QueryPKScanSort is a helper method to define mock.On call
+//   - nodeID int64
+//   - taskID int64
+func (_e *MockCluster_Expecter) QueryPKScanSort(nodeID interface{}, taskID interface{}) *MockCluster_QueryPKScanSort_Call {
+	return &MockCluster_QueryPKScanSort_Call{Call: _e.mock.On("QueryPKScanSort", nodeID, taskID)}
+}
+
+func (_c *MockCluster_QueryPKScanSort_Call) Run(run func(nodeID int64, taskID int64)) *MockCluster_QueryPKScanSort_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCluster_QueryPKScanSort_Call) Return(_a0 *pkindexpb.PKScanSortResult, _a1 indexpb.JobState, _a2 string, _a3 error) *MockCluster_QueryPKScanSort_Call {
+	_c.Call.Return(_a0, _a1, _a2, _a3)
+	return _c
+}
+
+func (_c *MockCluster_QueryPKScanSort_Call) RunAndReturn(run func(int64, int64) (*pkindexpb.PKScanSortResult, indexpb.JobState, string, error)) *MockCluster_QueryPKScanSort_Call {
 	_c.Call.Return(run)
 	return _c
 }

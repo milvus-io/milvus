@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // A re-report of the current revision in another spelling (sorted keys, extra
@@ -953,4 +955,319 @@ func TestApplySegmentCatalogTypedFields_V3ClearsFilesWithoutMutatingInput(t *tes
 		assert.Equal(t, []string{base + "/_stats/text_index.101/b.bin"}, segBad.TextStatsLogs[101].GetFiles())
 		assert.Equal(t, []string{"shared_key_index/0"}, segBad.JsonKeyStats[102].GetFiles())
 	})
+}
+
+func newLocalManifestStorageConfig(t *testing.T) *indexpb.StorageConfig {
+	t.Helper()
+	paramtable.Init()
+	pt := paramtable.Get()
+	pt.Save(pt.CommonCfg.StorageType.Key, "local")
+	dir := t.TempDir()
+	pt.Save(pt.LocalStorageCfg.Path.Key, dir)
+	t.Cleanup(func() {
+		pt.Reset(pt.CommonCfg.StorageType.Key)
+		pt.Reset(pt.LocalStorageCfg.Path.Key)
+	})
+	return &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+}
+
+func TestCommitSegmentManifests_V3RestartDeltaLogIdempotency(t *testing.T) {
+	ctx := context.Background()
+	cfg := newLocalManifestStorageConfig(t)
+
+	simulateRestart := func(m *Meta, segID int64) {
+		cur := m.GetSegment(ctx, segID).Clone()
+		// StorageV3 AlterSegments skips persisting per-FieldBinlog KVs, so after
+		// DataCoord restarts only ManifestPath and persisted Stats survive.
+		cur.Deltalogs = nil
+		m.Segments.SetSegment(segID, cur)
+	}
+
+	t.Run("batch CommitSegmentManifests", func(t *testing.T) {
+		const segID int64 = 5001
+		basePath := path.Join(cfg.RootPath, "insert_log", "1", "10", "5001")
+		initialManifest, err := packed.CommitManifestUpdates(
+			packed.MarshalManifestPath(basePath, packed.ManifestEarliest),
+			cfg,
+			&packed.ManifestUpdates{
+				ColumnGroups: []packed.ColumnGroupEntry{{
+					Columns: []string{"100"},
+					Format:  "parquet",
+					Files:   []packed.ColumnGroupFileEntry{{Path: path.Join(basePath, "_data", "100.parquet"), EndIndex: 100}},
+				}},
+			},
+		)
+		require.NoError(t, err)
+
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             segID,
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			NumOfRows:      100,
+			ManifestPath:   initialManifest,
+		})))
+
+		delta1Path := path.Join(basePath, "_delta", "9001")
+		delta2Path := path.Join(basePath, "_delta", "9002")
+
+		// Attempt 1: commit delta1 (50 rows).
+		deltalogs1 := []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024}},
+		}}
+		entries1, err := BuildL0V3DeltaLogEntries(segID, deltalogs1)
+		require.NoError(t, err)
+		require.NoError(t, m.CommitSegmentManifests(ctx, []SegmentManifestCommit{{
+			SegmentID:     segID,
+			StorageConfig: cfg,
+			Mutation: ManifestMutation{
+				Type:    ManifestMutationCommitUpdates,
+				Updates: &packed.ManifestUpdates{DeltaLogs: entries1},
+			},
+			CatalogMutation: SegmentCatalogMutation{
+				Deltalogs: deltalogs1,
+			},
+		}}))
+
+		afterFirst := m.GetSegment(ctx, segID)
+		require.NotEqual(t, initialManifest, afterFirst.GetManifestPath())
+		require.EqualValues(t, 50, afterFirst.GetStats().GetDeleteNumRows())
+		require.EqualValues(t, 1, afterFirst.GetStats().GetDeltaBinlogCount())
+		require.EqualValues(t, 1024, afterFirst.GetStats().GetDeltaBinlogSize())
+		// Caller's LogPath must remain intact even after commit succeeds.
+		require.Equal(t, delta1Path, deltalogs1[0].GetBinlogs()[0].GetLogPath())
+
+		manifestAfterFirst := afterFirst.GetManifestPath()
+		paths, err := packed.GetDeltaLogPathsFromManifest(manifestAfterFirst, cfg)
+		require.NoError(t, err)
+		require.Equal(t, []string{delta1Path}, paths)
+
+		// Simulate DataCoord restart: in-memory Deltalogs cleared, Stats & ManifestPath preserved.
+		simulateRestart(m, segID)
+
+		// Retry 1 with [delta1]: no new manifest revision and zero double-counting of Stats.
+		require.NoError(t, m.CommitSegmentManifests(ctx, []SegmentManifestCommit{{
+			SegmentID:     segID,
+			StorageConfig: cfg,
+			Mutation: ManifestMutation{
+				Type:    ManifestMutationCommitUpdates,
+				Updates: &packed.ManifestUpdates{DeltaLogs: entries1},
+			},
+			CatalogMutation: SegmentCatalogMutation{
+				Deltalogs: deltalogs1,
+			},
+		}}))
+
+		afterRetry1 := m.GetSegment(ctx, segID)
+		require.Equal(t, manifestAfterFirst, afterRetry1.GetManifestPath(), "retry of existing delta must not create a new revision")
+		require.EqualValues(t, 50, afterRetry1.GetStats().GetDeleteNumRows())
+		require.EqualValues(t, 1, afterRetry1.GetStats().GetDeltaBinlogCount())
+		require.EqualValues(t, 1024, afterRetry1.GetStats().GetDeltaBinlogSize())
+
+		paths, err = packed.GetDeltaLogPathsFromManifest(afterRetry1.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Equal(t, []string{delta1Path}, paths)
+
+		// Simulate another restart and retry with partial overlap [delta1, delta2 (30 rows), delta2 (dup)].
+		simulateRestart(m, segID)
+		deltalogsMixed := []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{
+				{LogID: 9001, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024},
+				{LogID: 9002, LogPath: delta2Path, EntriesNum: 30, MemorySize: 512},
+				{LogID: 9002, LogPath: delta2Path, EntriesNum: 30, MemorySize: 512},
+			},
+		}}
+		entriesMixed, err := BuildL0V3DeltaLogEntries(segID, deltalogsMixed)
+		require.NoError(t, err)
+		require.NoError(t, m.CommitSegmentManifests(ctx, []SegmentManifestCommit{{
+			SegmentID:     segID,
+			StorageConfig: cfg,
+			Mutation: ManifestMutation{
+				Type:    ManifestMutationCommitUpdates,
+				Updates: &packed.ManifestUpdates{DeltaLogs: entriesMixed},
+			},
+			CatalogMutation: SegmentCatalogMutation{
+				Deltalogs: deltalogsMixed,
+			},
+		}}))
+
+		afterRetry2 := m.GetSegment(ctx, segID)
+		require.NotEqual(t, manifestAfterFirst, afterRetry2.GetManifestPath())
+		require.EqualValues(t, 80, afterRetry2.GetStats().GetDeleteNumRows())
+		require.EqualValues(t, 2, afterRetry2.GetStats().GetDeltaBinlogCount())
+		require.EqualValues(t, 1536, afterRetry2.GetStats().GetDeltaBinlogSize())
+
+		paths, err = packed.GetDeltaLogPathsFromManifest(afterRetry2.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Equal(t, []string{delta1Path, delta2Path}, paths)
+	})
+
+	t.Run("single-segment CommitSegmentManifest", func(t *testing.T) {
+		const segID int64 = 5002
+		basePath := path.Join(cfg.RootPath, "insert_log", "1", "10", "5002")
+		initialManifest, err := packed.CommitManifestUpdates(
+			packed.MarshalManifestPath(basePath, packed.ManifestEarliest),
+			cfg,
+			&packed.ManifestUpdates{
+				ColumnGroups: []packed.ColumnGroupEntry{{
+					Columns: []string{"100"},
+					Format:  "parquet",
+					Files:   []packed.ColumnGroupFileEntry{{Path: path.Join(basePath, "_data", "100.parquet"), EndIndex: 100}},
+				}},
+			},
+		)
+		require.NoError(t, err)
+
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             segID,
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			NumOfRows:      100,
+			ManifestPath:   initialManifest,
+		})))
+
+		delta1Path := path.Join(basePath, "_delta", "9101")
+		delta2Path := path.Join(basePath, "_delta", "9102")
+		deltalogs1 := []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogID: 9101, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024}},
+		}}
+		entries1, err := BuildL0V3DeltaLogEntries(segID, deltalogs1)
+		require.NoError(t, err)
+		require.NoError(t, m.CommitSegmentManifest(ctx, SegmentManifestCommit{
+			SegmentID:     segID,
+			StorageConfig: cfg,
+			Mutation: ManifestMutation{
+				Type:    ManifestMutationCommitUpdates,
+				Updates: &packed.ManifestUpdates{DeltaLogs: entries1},
+			},
+			CatalogMutation: SegmentCatalogMutation{Deltalogs: deltalogs1},
+		}))
+
+		manifest1 := m.GetSegment(ctx, segID).GetManifestPath()
+		simulateRestart(m, segID)
+
+		// Replay [delta1, delta2] via single-segment CommitSegmentManifest.
+		deltalogs2 := []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{
+				{LogID: 9101, LogPath: delta1Path, EntriesNum: 50, MemorySize: 1024},
+				{LogID: 9102, LogPath: delta2Path, EntriesNum: 30, MemorySize: 512},
+			},
+		}}
+		entries2, err := BuildL0V3DeltaLogEntries(segID, deltalogs2)
+		require.NoError(t, err)
+		require.NoError(t, m.CommitSegmentManifest(ctx, SegmentManifestCommit{
+			SegmentID:     segID,
+			StorageConfig: cfg,
+			Mutation: ManifestMutation{
+				Type:    ManifestMutationCommitUpdates,
+				Updates: &packed.ManifestUpdates{DeltaLogs: entries2},
+			},
+			CatalogMutation: SegmentCatalogMutation{Deltalogs: deltalogs2},
+		}))
+
+		updated := m.GetSegment(ctx, segID)
+		require.NotEqual(t, manifest1, updated.GetManifestPath())
+		require.EqualValues(t, 80, updated.GetStats().GetDeleteNumRows())
+		require.EqualValues(t, 2, updated.GetStats().GetDeltaBinlogCount())
+		paths, err := packed.GetDeltaLogPathsFromManifest(updated.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Equal(t, []string{delta1Path, delta2Path}, paths)
+	})
+}
+
+func TestCommitSegmentManifests_CallerDeltalogPathsUnmutatedOnRetry(t *testing.T) {
+	ctx := context.Background()
+	cfg := newLocalManifestStorageConfig(t)
+
+	for _, tc := range []struct {
+		name  string
+		segID int64
+		batch bool
+	}{
+		{name: "single_segment_UpdateAtomic_retry", segID: 5010, batch: false},
+		{name: "batch_Update_retry", segID: 5011, batch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			basePath := path.Join(cfg.RootPath, "insert_log", "1", "10", tc.name)
+			initialManifest, err := packed.CommitManifestUpdates(
+				packed.MarshalManifestPath(basePath, packed.ManifestEarliest),
+				cfg,
+				&packed.ManifestUpdates{
+					ColumnGroups: []packed.ColumnGroupEntry{{
+						Columns: []string{"100"},
+						Format:  "parquet",
+						Files:   []packed.ColumnGroupFileEntry{{Path: path.Join(basePath, "_data", "100.parquet"), EndIndex: 50}},
+					}},
+				},
+			)
+			require.NoError(t, err)
+
+			m, err := NewMemoryMeta(t)
+			require.NoError(t, err)
+			require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+				ID:             tc.segID,
+				State:          commonpb.SegmentState_Flushed,
+				StorageVersion: storage.StorageV3,
+				NumOfRows:      50,
+				ManifestPath:   initialManifest,
+			})))
+
+			deltaPath := path.Join(basePath, "_delta", "9201")
+			callerDeltalogs := []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 9201, LogPath: deltaPath, EntriesNum: 20, MemorySize: 256}},
+			}}
+			entries, err := BuildL0V3DeltaLogEntries(tc.segID, callerDeltalogs)
+			require.NoError(t, err)
+
+			commit := SegmentManifestCommit{
+				SegmentID:     tc.segID,
+				StorageConfig: cfg,
+				Mutation: ManifestMutation{
+					Type:    ManifestMutationCommitUpdates,
+					Updates: &packed.ManifestUpdates{DeltaLogs: entries},
+				},
+				CatalogMutation: SegmentCatalogMutation{
+					Deltalogs: callerDeltalogs,
+				},
+			}
+
+			// Attempt 1: inject catalog write failure.
+			injectedErr := merr.WrapErrServiceUnavailableMsg("injected catalog failure")
+			methodName := "UpdateAtomic"
+			if tc.batch {
+				methodName = "Update"
+			}
+			failPatch := mockey.Mock(mockey.GetMethod(m.Catalog, methodName)).Return(injectedErr).Build()
+			if tc.batch {
+				err = m.CommitSegmentManifests(ctx, []SegmentManifestCommit{commit})
+			} else {
+				err = m.CommitSegmentManifest(ctx, commit)
+			}
+			failPatch.UnPatch()
+			require.ErrorIs(t, err, injectedErr)
+
+			// Caller's LogPath must NOT have been zeroed by applyL0Deltalogs's clearBinlogPaths.
+			require.Equal(t, deltaPath, callerDeltalogs[0].GetBinlogs()[0].GetLogPath())
+			require.Equal(t, initialManifest, m.GetSegment(ctx, tc.segID).GetManifestPath())
+			require.EqualValues(t, 0, m.GetSegment(ctx, tc.segID).GetStats().GetDeleteNumRows())
+
+			// Attempt 2 with the exact same caller slice succeeds cleanly.
+			if tc.batch {
+				err = m.CommitSegmentManifests(ctx, []SegmentManifestCommit{commit})
+			} else {
+				err = m.CommitSegmentManifest(ctx, commit)
+			}
+			require.NoError(t, err)
+			require.Equal(t, deltaPath, callerDeltalogs[0].GetBinlogs()[0].GetLogPath(), "caller LogPath must remain intact after retry success")
+
+			updated := m.GetSegment(ctx, tc.segID)
+			require.NotEqual(t, initialManifest, updated.GetManifestPath())
+			require.EqualValues(t, 20, updated.GetStats().GetDeleteNumRows())
+			require.EqualValues(t, 1, updated.GetStats().GetDeltaBinlogCount())
+			require.Empty(t, updated.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath(), "internal segment copy still elides LogPath")
+		})
+	}
 }

@@ -19,16 +19,20 @@ package pkindex
 import (
 	"context"
 	"os"
+	"strconv"
 	"sync"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -44,6 +48,15 @@ const defaultManifestReadConcurrency = 64
 // manifestLookupBatch is the number of refs in one GetRecoveryManifests
 // call. The tests lower it.
 var manifestLookupBatch = MaxRecoveryManifests
+
+// BackfillScanner is the minimal read-only ordered WAL scanner interface used
+// by backfill prewarm (satisfied directly by wal.Scanner without creating an
+// import cycle between server/pkindex and server/wal).
+type BackfillScanner interface {
+	Chan() <-chan message.ImmutableMessage
+	Error() error
+	Close() error
+}
 
 // RecoveryParam is what the WAL recovery gives the recovery of the primary key index.
 type RecoveryParam struct {
@@ -62,6 +75,21 @@ type RecoveryParam struct {
 	// handover triggers with it. Nil means an unknown tail, which never
 	// starts a handover by size.
 	Tail func() WALTailSnapshot
+	// OpenBackfillScanner opens an independent read-only ordered WAL scanner
+	// scoped to vchannel starting at startFrom (via roWALAdaptorImpl.Read).
+	OpenBackfillScanner func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)
+	// ApplyActivateOutcome updates VChannelView metadata on ActivatePKIndex
+	// and triggers recoveryStorageImpl.notifyPersist() when dirty changed.
+	ApplyActivateOutcome func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string)
+	// MarkBackfillActivated transitions VChannelView metadata from BACKFILLING
+	// to ACTIVE once the promoted backfilled Index commits its first
+	// post-activation handover covering activateTT (and WALCheckpoint), and
+	// persists the updated VChannelMeta before releasing ActivatePKIndex ACK.
+	MarkBackfillActivated func(vchannel string, indexID int64, activateTT uint64)
+	// OnBackfillActivationAborted releases any pending ActivatePKIndex ACK hold
+	// when DropIndex or DropCollection drops a promoted backfilled Index before
+	// its first post-activation handover completes.
+	OnBackfillActivationAborted func(vchannel string, indexID int64)
 }
 
 // target is one indexed vchannel during the recovery.
@@ -78,12 +106,18 @@ type target struct {
 // barrier, and Close in every case. One goroutine calls Run and Close, Close
 // last. Close is idempotent; Run after Close fails.
 type Recovery struct {
-	mgr     *Manager
-	m       *PChannelIndexManager
-	sched   nodescheduler.Scheduler
-	tail    func() WALTailSnapshot
-	onFatal func(error)
-	logger  *mlog.Logger
+	mgr                         *Manager
+	m                           *PChannelIndexManager
+	sched                       nodescheduler.Scheduler
+	tail                        func() WALTailSnapshot
+	onFatal                     func(error)
+	openBackfillScanner         func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)
+	applyActivateOutcome        func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string)
+	markBackfillActivated       func(vchannel string, indexID int64, activateTT uint64)
+	onBackfillActivationAborted func(vchannel string, indexID int64)
+	logger                      *mlog.Logger
+
+	prewarmWG sync.WaitGroup
 
 	mu       sync.Mutex
 	targets  map[string]*target // by vchannel
@@ -95,6 +129,15 @@ type Recovery struct {
 	// does not move the observed time tick, see fail.
 	stopped bool
 	closed  bool
+	// lastLiveMsgTT tracks the highest TimeTick delivered to observe() so
+	// backfill prewarm Phase 1 handoff never misses an already-delivered DML
+	// before its enclosing TimeTick barrier.
+	lastLiveMsgTT uint64
+	// prewarms tracks active or failed backfill prewarm sessions by vchannel.
+	prewarms map[string]*backfillPrewarmSession
+	// lastActivateOutcome stores the per-vchannel ActivatePKIndex decision
+	// consumed immediately by recoveryStorageImpl.broadcastAckExtraLocked.
+	lastActivateOutcome map[string]activateOutcome
 	// wipe holds the vchannels whose local data is not trusted after a
 	// corruption error. Close removes their local directories, so the next
 	// open starts from the manifest.
@@ -113,15 +156,21 @@ func Recover(ctx context.Context, mgr *Manager, p RecoveryParam) (*Recovery, err
 		return nil, errClosed("pchannel " + p.PChannel.Name)
 	}
 	r := &Recovery{
-		mgr:     mgr,
-		m:       m,
-		sched:   p.Sched,
-		tail:    p.Tail,
-		onFatal: p.OnFatal,
-		logger:  mlog.With(mlog.FieldModule("pkindex-recovery"), mlog.FieldPChannel(p.PChannel.Name), mlog.Int64("term", p.PChannel.Term)),
-		targets: make(map[string]*target),
-		wipe:    make(map[string]struct{}),
-		handles: make(map[string]nodescheduler.TaskHandle),
+		mgr:                         mgr,
+		m:                           m,
+		sched:                       p.Sched,
+		tail:                        p.Tail,
+		onFatal:                     p.OnFatal,
+		openBackfillScanner:         p.OpenBackfillScanner,
+		applyActivateOutcome:        p.ApplyActivateOutcome,
+		markBackfillActivated:       p.MarkBackfillActivated,
+		onBackfillActivationAborted: p.OnBackfillActivationAborted,
+		logger:                      mlog.With(mlog.FieldModule("pkindex-recovery"), mlog.FieldPChannel(p.PChannel.Name), mlog.Int64("term", p.PChannel.Term)),
+		targets:                     make(map[string]*target),
+		prewarms:                    make(map[string]*backfillPrewarmSession),
+		lastActivateOutcome:         make(map[string]activateOutcome),
+		wipe:                        make(map[string]struct{}),
+		handles:                     make(map[string]nodescheduler.TaskHandle),
 	}
 	if r.sched == nil {
 		r.sched = mgr.cfg.Sched
@@ -134,12 +183,35 @@ func Recover(ctx context.Context, mgr *Manager, p RecoveryParam) (*Recovery, err
 			r.logger.Error(context.TODO(), "primary key index recovery failed, no handler marks the WAL unavailable", mlog.Err(err))
 		}
 	}
+	m.onActivationDurable = r.markBackfillActivated
 	for vchannel, meta := range p.Metas {
 		if meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || meta.GetCollectionInfo() == nil {
 			continue
 		}
 		pk := meta.GetCollectionInfo().GetPkIndex()
 		if pk == nil {
+			continue
+		}
+		if pk.GetState() == streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING {
+			// BACKFILLING restores only the 0-RAM WAL truncation pin and
+			// cut_message_id anchor; no Pebble engine is opened until
+			// StartBackfillPrewarm is explicitly invoked.
+			var cutMsgID message.MessageID
+			if rawID := pk.GetCutMessageId(); rawID != nil {
+				var err error
+				cutMsgID, err = message.UnmarshalMessageID(rawID)
+				if err != nil {
+					r.Close(ctx)
+					return nil, merr.Wrapf(err, "unmarshal cut_message_id for backfilling vchannel %s", vchannel)
+				}
+			}
+			r.m.SetBackfillPin(vchannel, BackfillPin{
+				CollectionID:     meta.GetCollectionInfo().GetCollectionId(),
+				IndexID:          pk.GetIndexId(),
+				CutTimeTick:      pk.GetCheckpointTimeTick(),
+				CutMessageID:     cutMsgID,
+				ActivateTimeTick: pk.GetActivateTimeTick(),
+			})
 			continue
 		}
 		schemas := meta.GetCollectionInfo().GetSchemas()
@@ -173,18 +245,50 @@ func (r *Recovery) openIndex(ctx context.Context, vchannel string, collectionID 
 	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
 		return merr.WrapErrServiceInternalMsg("primary key of collection %d has the unsupported data type %s", collectionID, dt)
 	}
+	ezID, err := parseCollectionEzID(schema.GetProperties())
+	if err != nil {
+		return merr.Wrapf(err, "parse encryption zone of collection %d", collectionID)
+	}
 	idx, _, err := r.m.OpenIndex(ctx, IndexSpec{
-		VChannel:       vchannel,
-		CollectionID:   collectionID,
-		IndexID:        pk.GetIndexId(),
-		PKDataType:     dt,
-		EnableTimeTick: pk.GetCheckpointTimeTick(),
+		VChannel:         vchannel,
+		CollectionID:     collectionID,
+		IndexID:          pk.GetIndexId(),
+		EzID:             ezID,
+		PKDataType:       dt,
+		EnableTimeTick:   pk.GetCheckpointTimeTick(),
+		ActivateTimeTick: pk.GetActivateTimeTick(),
 	})
 	if err != nil {
 		return errors.Wrapf(err, "open the primary key index %d of vchannel %s", pk.GetIndexId(), vchannel)
 	}
 	r.targets[vchannel] = &target{idx: idx, pkFieldID: pkField.GetFieldID(), pkDataType: dt}
 	return nil
+}
+
+// parseCollectionEzID extracts the optional collection encryption zone ID from
+// schema properties. It fails closed on malformed, non-positive, or duplicate
+// cipher.ezID entries so an encrypted collection cannot silently downgrade to
+// plaintext.
+func parseCollectionEzID(properties []*commonpb.KeyValuePair) (int64, error) {
+	var (
+		ezID  int64
+		found bool
+	)
+	for _, prop := range properties {
+		if prop.GetKey() != common.EncryptionEzIDKey {
+			continue
+		}
+		if found {
+			return 0, merr.WrapErrParameterInvalidMsg("duplicate %s property in collection schema", common.EncryptionEzIDKey)
+		}
+		parsed, err := strconv.ParseInt(prop.GetValue(), 10, 64)
+		if err != nil || parsed <= 0 {
+			return 0, merr.WrapErrParameterInvalidMsg("invalid %s property value %q in collection schema", common.EncryptionEzIDKey, prop.GetValue())
+		}
+		ezID = parsed
+		found = true
+	}
+	return ezID, nil
 }
 
 // lookupManifests reads the manifests of the indexed vchannels. A vchannel
@@ -279,6 +383,25 @@ func (r *Recovery) readManifests(ctx context.Context, committer Committer, found
 				return struct{}{}, errors.Wrapf(err, "read the manifest of vchannel %s", vchannel)
 			}
 			t.idx.setCommitted(view)
+			// A backfilled index that activated before its first post-activation
+			// handover must mount R_base before WAL replay so single-partition
+			// Deletes and partition-scoped Upserts in (T_cut, T_activate) can
+			// verify PKEntry.PartitionID against R_base via eng.MultiGet.
+			if actTT := t.idx.ActivateTimeTick(); actTT > 0 && view.CheckpointTimeTick < actTT {
+				if err := retry.Do(readCtx, func() error {
+					err := t.idx.installBaseForBackfill(readCtx, view)
+					if errors.Is(err, pkroot.ErrCorrupted) {
+						r.markWipe(vchannel)
+					}
+					if err != nil {
+						return unrecoverableIfFatal(err)
+					}
+					return nil
+				}, opts...); err != nil {
+					cancelReads()
+					return struct{}{}, errors.Wrapf(err, "install base manifest of backfilled vchannel %s", vchannel)
+				}
+			}
 			return struct{}{}, nil
 		}))
 	}
@@ -393,7 +516,13 @@ func (r *Recovery) Close(ctx context.Context) {
 	r.closed = true
 	handles := r.handles
 	r.handles = nil
+	prewarms := r.prewarms
+	r.prewarms = nil
 	r.mu.Unlock()
+	for _, sess := range prewarms {
+		sess.cancel()
+	}
+	r.prewarmWG.Wait()
 	for _, h := range handles {
 		h.Cancel()
 	}
@@ -451,6 +580,23 @@ func errorClass(err error) string {
 // PChannelIndexManager.LastAcked.
 func (r *Recovery) LastAcked() uint64 { return r.m.LastAcked() }
 
+// BlocksTruncate reports whether truncating the physical WAL at
+// (cpTimeTick, cpMsgID) would discard records still required by an active
+// backfill pin or a promoted backfilled Index awaiting its first handover.
+func (r *Recovery) BlocksTruncate(cpTimeTick uint64, cpMsgID message.MessageID) bool {
+	return r.m.BlocksTruncate(cpTimeTick, cpMsgID)
+}
+
 // Manager returns the index of the pchannel. The WAL recovery puts it in the
 // recovery snapshot for the write path, which uses it and does not own it.
 func (r *Recovery) Manager() *PChannelIndexManager { return r.m }
+
+// SetOpenBackfillScanner installs or replaces the independent read-only WAL
+// scanner opener used by StartBackfillPrewarm. Called when FrozenSnapshot.Recover
+// applies WAL-open options to a pre-staged RecoveryStorage whose pkindex module
+// was already initialized during Stage.
+func (r *Recovery) SetOpenBackfillScanner(opener func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)) {
+	r.mu.Lock()
+	r.openBackfillScanner = opener
+	r.mu.Unlock()
+}

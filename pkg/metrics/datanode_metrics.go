@@ -439,6 +439,14 @@ var (
 			Help:      "number of primary key index compaction tasks running on the node",
 		}, []string{nodeIDLabelName})
 
+	DataNodePKUniqueTaskRunning = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataNodeRole,
+			Name:      "pkindex_unique_task_running",
+			Help:      "number of primary key unique job tasks running on the node by task type",
+		}, []string{nodeIDLabelName, "task_type"})
+
 	DataNodeTaskResource = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -563,6 +571,7 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeImportV3ReshardRows)
 	registry.MustRegister(DataNodeImportV3ReshardStageLatency)
 	registry.MustRegister(DataNodePKIndexCompactionRunning)
+	registry.MustRegister(DataNodePKUniqueTaskRunning)
 
 	registry.MustRegister(DataNodeTaskResource)
 	registry.MustRegister(&dataNodePoolMetricsCollector{})

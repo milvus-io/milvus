@@ -79,6 +79,11 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 		if collection == nil || HasPendingTruncateOrSnapshot(collID) {
 			continue
 		}
+		if policy.Meta.IsPKUniqueJobCompactionBlocked(collID) {
+			mlog.Info(ctx, "skip l0 compaction for collection due to active pk unique job compaction block",
+				mlog.FieldCollectionID(collID))
+			continue
+		}
 		if collection.IsExternal() {
 			mlog.Info(ctx, "skip l0 compaction for external collection", mlog.FieldCollectionID(collID))
 			continue
@@ -110,6 +115,10 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 	log := mlog.With(mlog.FieldCollectionID(collectionID))
 	log.Info(ctx, "start trigger collection l0 compaction")
 	if HasPendingTruncateOrSnapshot(collectionID) {
+		return nil, 0, nil
+	}
+	if policy.Meta.IsPKUniqueJobCompactionBlocked(collectionID) {
+		log.Info(ctx, "skip trigger l0 compaction for collection due to active pk unique job compaction block")
 		return nil, 0, nil
 	}
 	collection := policy.Meta.GetCollection(collectionID)

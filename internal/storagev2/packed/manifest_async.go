@@ -531,6 +531,10 @@ func transactionManifest(txn C.LoonTransactionHandle) (*C.LoonManifest, error) {
 type ManifestUpdateResult struct {
 	ManifestPath string
 	HasIndexes   *bool
+	// ExistingDeltaPaths holds every DeltaLogEntry.Path from updates.DeltaLogs
+	// that was already present in the opened base manifest revision (0 extra S3 GETs).
+	// Callers use it to skip already-applied deltalogs during catalog Stats accumulation.
+	ExistingDeltaPaths map[string]struct{}
 }
 
 // SubmitManifestUpdates waits only for admission, then chains native open and
@@ -570,13 +574,17 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 			finish(ManifestUpdateResult{}, result.err)
 			return
 		}
-		changed, hasIndexes, err := applyAsyncManifestUpdates(result.transaction, baseManifestPath, updates)
+		changed, hasIndexes, existingDeltaPaths, err := applyAsyncManifestUpdates(result.transaction, baseManifestPath, updates)
 		if err != nil {
 			finish(ManifestUpdateResult{}, err)
 			return
 		}
 		if !changed {
-			finish(ManifestUpdateResult{baseManifestPath, hasIndexes}, nil)
+			finish(ManifestUpdateResult{
+				ManifestPath:       baseManifestPath,
+				HasIndexes:         hasIndexes,
+				ExistingDeltaPaths: existingDeltaPaths,
+			}, nil)
 			return
 		}
 		// Keep the original admission slot and transaction until commit completes.
@@ -588,7 +596,11 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 				return
 			}
 			manifestPath := CommittedManifestPath(baseManifest.BasePath, committed, size, config.GetStorageType())
-			finish(ManifestUpdateResult{manifestPath, hasIndexes}, nil)
+			finish(ManifestUpdateResult{
+				ManifestPath:       manifestPath,
+				HasIndexes:         hasIndexes,
+				ExistingDeltaPaths: existingDeltaPaths,
+			}, nil)
 		})
 		if err != nil {
 			finish(ManifestUpdateResult{}, err)
@@ -602,49 +614,64 @@ func SubmitManifestUpdates(ctx context.Context, io *ManifestIOContext, baseManif
 
 // OVERWRITE applies mutations to this transaction's exact read revision, even
 // when conflict retries allocate a newer version. Reuse that in-memory snapshot
-// both for drop validation and for the final index-presence projection.
-func applyAsyncManifestUpdates(txn C.LoonTransactionHandle, manifestPath string, updates *ManifestUpdates) (bool, *bool, error) {
+// for drop validation, delta-log deduplication, and the final index-presence projection.
+func applyAsyncManifestUpdates(txn C.LoonTransactionHandle, manifestPath string, updates *ManifestUpdates) (bool, *bool, map[string]struct{}, error) {
 	var columns []string
 	if updates.NewFiles != nil {
 		columns = updates.NewFiles.invalidatedIndexColumns()
 	}
-	var indexes []ManifestIndexInfo
-	if len(updates.DropIndexes) > 0 || ((len(columns) > 0 || len(updates.DropColumns) > 0) && len(updates.Indexes) == 0) {
+	needIndexes := len(updates.DropIndexes) > 0 || ((len(columns) > 0 || len(updates.DropColumns) > 0) && len(updates.Indexes) == 0)
+	var (
+		indexes            []ManifestIndexInfo
+		existingDeltaPaths map[string]struct{}
+	)
+	effectiveUpdates := updates
+	if needIndexes || len(updates.DeltaLogs) > 0 {
 		manifest, err := transactionManifest(txn)
 		if err != nil {
-			return false, nil, err
+			return false, nil, nil, err
 		}
 		defer C.loon_manifest_destroy(manifest)
-		indexes, err = manifestIndexInfos(manifest, manifestPath)
-		if err != nil {
-			return false, nil, err
-		}
-		if len(updates.DropColumns) > 0 && len(updates.Indexes) == 0 {
-			// Storage only invalidates indexes when the dropped column exists
-			// in the transaction's base revision.
-			columns = slices.Clone(columns)
-			err = visitManifestColumnNames(manifestPath, &manifest.column_groups, func(column string) error {
-				if slices.Contains(updates.DropColumns, column) {
-					columns = append(columns, column)
-				}
-				return nil
-			})
+		if needIndexes {
+			indexes, err = manifestIndexInfos(manifest, manifestPath)
 			if err != nil {
-				return false, nil, err
+				return false, nil, nil, err
 			}
+			if len(updates.DropColumns) > 0 && len(updates.Indexes) == 0 {
+				// Storage only invalidates indexes when the dropped column exists
+				// in the transaction's base revision.
+				columns = slices.Clone(columns)
+				err = visitManifestColumnNames(manifestPath, &manifest.column_groups, func(column string) error {
+					if slices.Contains(updates.DropColumns, column) {
+						columns = append(columns, column)
+					}
+					return nil
+				})
+				if err != nil {
+					return false, nil, nil, err
+				}
+			}
+		}
+		if len(updates.DeltaLogs) > 0 {
+			var filtered []DeltaLogEntry
+			filtered, existingDeltaPaths, err = filterExistingDeltaLogs(manifestPath, manifest, updates.DeltaLogs)
+			if err != nil {
+				return false, nil, nil, err
+			}
+			copied := *updates
+			copied.DeltaLogs = filtered
+			effectiveUpdates = &copied
 		}
 	}
 	drops, err := resolveManifestIndexDrops(manifestPath, indexes, updates.DropIndexes)
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	hasIndexes := manifestIndexesAfterUpdates(indexes, updates, drops, columns)
-	if updates.NewFiles == nil && len(updates.ColumnGroups) == 0 && len(updates.DeltaLogs) == 0 &&
-		len(updates.Stats) == 0 && len(updates.Indexes) == 0 && len(drops) == 0 &&
-		len(updates.DropColumns) == 0 {
-		return false, hasIndexes, nil
+	if !effectiveUpdates.hasEffectiveChanges(drops) {
+		return false, hasIndexes, existingDeltaPaths, nil
 	}
-	return true, hasIndexes, applyManifestUpdates(txn, updates, drops)
+	return true, hasIndexes, existingDeltaPaths, applyManifestUpdates(txn, effectiveUpdates, drops)
 }
 
 func manifestIndexesAfterUpdates(indexes []ManifestIndexInfo, updates *ManifestUpdates, drops []int64, invalidatedColumns []string) *bool {

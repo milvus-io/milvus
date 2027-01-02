@@ -126,6 +126,10 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 		return nil, 0, nil
 	}
 	log := mlog.With(mlog.FieldCollectionID(collectionID))
+	if policy.Meta.IsCollectionCompactionBlocked(collectionID) {
+		log.Info(ctx, "skip collection clustering compaction because collection compaction is blocked")
+		return nil, 0, nil
+	}
 	log.Info(ctx, "start trigger collection clustering compaction")
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
 	if err != nil {

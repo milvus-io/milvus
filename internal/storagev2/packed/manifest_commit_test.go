@@ -1388,3 +1388,61 @@ func TestExternalPatchRetriesOrphanedColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, bindings, stats[ExternalStructBindingsStatKey].Metadata)
 }
+
+func TestCommitManifestUpdates_SyncIdempotentDeltaLogs(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "insert_log", "1", "2", "sync_idempotent_delta")
+	delta1 := path.Join(base, "_delta", "301")
+	delta2 := path.Join(base, "_delta", "302")
+
+	// Initial commit with intra-call duplicate commits only one entry.
+	initialInput := []DeltaLogEntry{
+		{Path: delta1, NumEntries: 40},
+		{Path: delta1, NumEntries: 40},
+	}
+	initialUpdates := &ManifestUpdates{DeltaLogs: append([]DeltaLogEntry(nil), initialInput...)}
+	first, err := CommitManifestUpdates(MarshalManifestPath(base, ManifestEarliest), cfg, initialUpdates)
+	require.NoError(t, err)
+	require.Equal(t, initialInput, initialUpdates.DeltaLogs, "caller updates must remain immutable")
+
+	paths, err := GetDeltaLogPathsFromManifest(first, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1}, paths)
+
+	// Exact retry returns the base manifest verbatim without bumping the version.
+	retryInput := []DeltaLogEntry{{Path: delta1, NumEntries: 40}}
+	retryUpdates := &ManifestUpdates{DeltaLogs: append([]DeltaLogEntry(nil), retryInput...)}
+	unchanged, err := CommitManifestUpdates(first, cfg, retryUpdates)
+	require.NoError(t, err)
+	require.Equal(t, first, unchanged)
+	require.Equal(t, retryInput, retryUpdates.DeltaLogs)
+
+	// Partial overlap [delta1, delta2, delta2] commits only delta2 once.
+	mixedInput := []DeltaLogEntry{
+		{Path: delta1, NumEntries: 40},
+		{Path: delta2, NumEntries: 25},
+		{Path: delta2, NumEntries: 25},
+	}
+	mixedUpdates := &ManifestUpdates{DeltaLogs: append([]DeltaLogEntry(nil), mixedInput...)}
+	second, err := CommitManifestUpdates(first, cfg, mixedUpdates)
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+	require.Equal(t, mixedInput, mixedUpdates.DeltaLogs)
+
+	paths, err = GetDeltaLogPathsFromManifest(second, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1, delta2}, paths)
+
+	// Existing delta paired with a StatEntry commits the stat without duplicating delta1.
+	statFile := path.Join(base, "_stats", "bloom_filter.100", "2")
+	withStat, err := CommitManifestUpdates(second, cfg, &ManifestUpdates{
+		DeltaLogs: []DeltaLogEntry{{Path: delta1, NumEntries: 40}},
+		Stats:     []StatEntry{{Key: "bloom_filter.100", Files: []string{statFile}}},
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, second, withStat)
+
+	paths, err = GetDeltaLogPathsFromManifest(withStat, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{delta1, delta2}, paths)
+}

@@ -185,6 +185,10 @@ type WALAccesser interface {
 	// SchemaClient returns schema access backed by streaming discovery.
 	SchemaClient() SchemaClient
 
+	// PKIndexBackfillClient returns the primary-key-index backfill prewarm
+	// unary RPC client backed by streaming discovery.
+	PKIndexBackfillClient() PKIndexBackfillClient
+
 	// Replicate returns the replicate service of the wal.
 	Replicate() ReplicateService
 

@@ -1129,6 +1129,16 @@ dataCoord:
       maxInputTables: 64 # Maximum number of flushed tables in one compaction.
       maxConcurrent: 16 # Maximum number of compaction tasks in flight across all vchannels.
       targetFileSize: 33554432 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
+    uniqueJob:
+      scanBatchSegments: 32 # Target maximum number of StorageV3 segments scanned per PKScanSortTask batch.
+      maxScanBatches: 32 # Maximum number of PKScanSortTask batches (Coarse-SSTs) per vchannel.
+      backfillReducers: 32 # Target number of PKRangeMergeTask reducers per vchannel for PKIndex backfill.
+      scanSortSlotUsage: 8 # Explicit positive slot usage assigned to each PKScanSortTask.
+      planSplitSlotUsage: 1 # Explicit positive slot usage assigned to each PKPlanSplitTask.
+      rangeMergeSlotUsage: 8 # Explicit positive slot usage assigned to each PKRangeMergeTask.
+      targetFileSize: 33554432 # Target SST output file size for R_base tables built by PKRangeMergeTask, unit: byte.
+      jobTimeoutSeconds: 14400 # Hard timeout for a PKUniqueJob in seconds (0 disables hard timeout).
+      failedJobRetainSeconds: 3600 # Retention duration in seconds for failed PKUniqueJob metadata exposed to named DescribeIndex lookups.
   snapshot:
     inlineV3MetadataEnabled: false # Inline eligible StorageV3 segment metadata in snapshot metadata.json when dataCoord.index.writeSegmentIndexToManifest is enabled. Enable only after upgrading all snapshot readers.
     enableSmallSnapshotOptimize: false # Store eligible small snapshot metadata payloads in MetaKV instead of object storage. Enable only after all DataCoord nodes support MetaKV snapshot reads.
@@ -1255,6 +1265,12 @@ dataNode:
       terminalTaskTTL: 600 # A finished or failed compaction task that no coordinator queried for this time is deleted, unit: second.
       parallelism: 4 # Maximum number of compaction tasks that run at once on one node.
       diskMargin: 1073741824 # A task is accepted only when the free local disk covers twice its input bytes plus this margin, unit: byte.
+    unique:
+      scanSortParallelism: 4 # Maximum number of PKScanSort tasks that run concurrently on one DataNode.
+      planSplitParallelism: 16 # Maximum number of PKPlanSplit tasks that run concurrently on one DataNode.
+      rangeMergeParallelism: 4 # Maximum number of PKRangeMerge tasks that run concurrently on one DataNode.
+      scanSortMemoryBudget: 536870912 # In-memory sort buffer budget per PKScanSortTask before spilling a temporary run SST, unit: byte.
+      terminalTaskTTL: 300 # Retention duration in seconds for finished or failed PKUnique task metadata before eviction, unit: second.
   dataSync:
     flowGraph:
       maxQueueLength: 16 # Maximum length of task queue in flowgraph

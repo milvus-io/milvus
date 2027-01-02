@@ -79,6 +79,8 @@ enum MessageType {
     SwitchShardSplit             = 54;
     RetireSplitSource            = 55;
     Update                       = 56;
+    PreparePKIndexBackfill       = 57;
+    ActivatePKIndex              = 58;
 
     // AlterWAL is used to alter the wal configuration to the current cluster.
     AlterWAL             = 700;
@@ -1217,3 +1219,29 @@ message RemoveFileResourceMessageBody {
     int64 resource_id = 1;
     string name = 2;
 }
+
+// PreparePKIndexBackfillMessageHeader establishes T_cut for an online
+// primary-key-index backfill. ExclusiveRequired on data VChannels;
+// BroadcastAckModeBarrier; replicable (no _ur).
+message PreparePKIndexBackfillMessageHeader {
+    int64 db_id         = 1;
+    int64 collection_id = 2;
+    int64 field_id      = 3;
+    int64 index_id      = 4;
+    int64 job_id        = 5;
+}
+
+message PreparePKIndexBackfillMessageBody {}
+
+// ActivatePKIndexMessageHeader atomically switches a prewarmed primary key
+// index from BACKFILLING to ACTIVE at T_activate. ExclusiveRequired on data
+// VChannels; BroadcastAckModeSyncUp; replicable (no _ur).
+message ActivatePKIndexMessageHeader {
+    int64 db_id         = 1;
+    int64 collection_id = 2;
+    int64 field_id      = 3;
+    int64 index_id      = 4;
+    int64 job_id        = 5;
+}
+
+message ActivatePKIndexMessageBody {}

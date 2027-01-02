@@ -120,7 +120,9 @@ func (l *testPKIndexLookup) closeAll() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, t := range l.targets {
-		t.Decider.Close()
+		if t.Decider != nil {
+			t.Decider.Close()
+		}
 	}
 }
 
@@ -1130,6 +1132,8 @@ func (l *openingPKIndexLookup) OnCreateIndexPending(vchannel string, indexID int
 	}{vchannel: vchannel, indexID: indexID, tt: tt})
 }
 
+func (l *openingPKIndexLookup) OnBackfillPrepared(string, int64, uint64) {}
+
 func (l *openingPKIndexLookup) OnDropIndexAppended(vchannel string, indexIDs []int64, tt uint64) {
 	l.dropped = append(l.dropped, struct {
 		vchannel string
@@ -1713,4 +1717,164 @@ func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
 		dedup.Int64PK(0), dedup.Int64PK(1), dedup.Int64PK(2), dedup.Int64PK(3),
 	}))
 	assert.Equal(t, 0, dedup.InflightLenForTest(target.Decider))
+}
+
+type recordingBackfillDDLHandler struct {
+	*testPKIndexLookup
+	mu            sync.Mutex
+	preparedCalls []struct {
+		vch     string
+		indexID int64
+		tt      uint64
+	}
+	pendingCalls []struct {
+		vch     string
+		indexID int64
+		tt      uint64
+	}
+}
+
+func (h *recordingBackfillDDLHandler) OnCreateIndexPending(vchannel string, indexID int64, tt uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pendingCalls = append(h.pendingCalls, struct {
+		vch     string
+		indexID int64
+		tt      uint64
+	}{vchannel, indexID, tt})
+}
+
+func (h *recordingBackfillDDLHandler) OnBackfillPrepared(vchannel string, indexID int64, tt uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.preparedCalls = append(h.preparedCalls, struct {
+		vch     string
+		indexID int64
+		tt      uint64
+	}{vchannel, indexID, tt})
+}
+
+func (h *recordingBackfillDDLHandler) OnDropIndexAppended(string, []int64, uint64) {}
+
+func TestBackfillingWriteGuard(t *testing.T) {
+	const vch = "p_bf_guard_v0"
+	impl, lookup, sm := newPKTestShardInterceptor(t, "", schemapb.DataType_Int64)
+	lookup.mu.Lock()
+	lookup.targets[vch] = interceptors.PKIndexTarget{Backfilling: true}
+	lookup.mu.Unlock()
+	ctx := context.Background()
+
+	t.Run("ordinary Insert V2 passes through without probing", func(t *testing.T) {
+		msg := newPKTestInsertV2(vch, 1, 10, []int64{1, 2}, nil)
+		_, release, err := impl.pkIndex.Acquire(ctx, msg)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		release(nil)
+	})
+
+	t.Run("ordinary Upsert V2 passes through without probing", func(t *testing.T) {
+		msg := newPKTestUpsertV2(vch, 1, 10, []int64{1}, nil, nil)
+		_, release, err := impl.pkIndex.Acquire(ctx, msg)
+		require.NoError(t, err)
+		release(nil)
+	})
+
+	t.Run("PK-list Delete passes through without probing", func(t *testing.T) {
+		msg := newPKTestDeleteV1(vch, 1, 10, []int64{1, 2})
+		_, release, err := impl.pkIndex.Acquire(ctx, msg)
+		require.NoError(t, err)
+		release(nil)
+	})
+
+	t.Run("SerializedExprPlan Delete rejected with UnrecoverableError", func(t *testing.T) {
+		msg := message.NewDeleteMessageBuilderV1().
+			WithVChannel(vch).
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).
+			WithBody(&msgpb.DeleteRequest{
+				CollectionID:       1,
+				PartitionID:        common.AllPartitionsID,
+				SerializedExprPlan: []byte("expr"),
+			}).
+			MustBuildMutable()
+		_, _, err := impl.pkIndex.Acquire(ctx, msg)
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	})
+
+	t.Run("transactional Insert, Upsert, and Delete rejected with UnrecoverableError", func(t *testing.T) {
+		txn := message.TxnContext{TxnID: 9}
+		for _, msg := range []message.MutableMessage{
+			newPKTestInsertV2(vch, 1, 10, []int64{1}, nil).WithTxnContext(txn),
+			newPKTestUpsertV2(vch, 1, 10, []int64{1}, nil, nil).WithTxnContext(txn),
+			newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{1}).WithTxnContext(txn),
+		} {
+			_, _, err := impl.pkIndex.Acquire(ctx, msg)
+			require.Error(t, err)
+			assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		}
+	})
+
+	t.Run("legacy Insert V1 rejected with UnrecoverableError", func(t *testing.T) {
+		msg := message.NewInsertMessageBuilderV1().
+			WithVChannel(vch).
+			WithHeader(&message.InsertMessageHeader{CollectionId: 1}).
+			WithBody(&msgpb.InsertRequest{CollectionID: 1}).
+			MustBuildMutable()
+		_, _, err := impl.pkIndex.Acquire(ctx, msg)
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	})
+
+	t.Run("PreparePKIndexBackfill and ActivatePKIndex handlers wire flush and DDL hooks", func(t *testing.T) {
+		rec := &recordingBackfillDDLHandler{testPKIndexLookup: newTestPKIndexLookup()}
+		param := &interceptors.InterceptorBuildParam{
+			ShardManager:  sm,
+			PKIndexLookup: rec,
+		}
+		shardImpl := NewInterceptorBuilder().Build(param).(*shardInterceptor)
+		defer shardImpl.Close()
+
+		sm.EXPECT().FlushAndFenceSegmentAllocUntil(int64(1), uint64(100)).Return([]int64{10}, nil).Once()
+		prepMsg := message.NewPreparePKIndexBackfillMessageBuilderV2().
+			WithVChannel(vch).
+			WithHeader(&message.PreparePKIndexBackfillMessageHeader{
+				DbId:         1,
+				CollectionId: 1,
+				FieldId:      100,
+				IndexId:      55,
+				JobId:        99,
+			}).
+			WithBody(&message.PreparePKIndexBackfillMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(100)
+		_, err := shardImpl.DoAppend(ctx, prepMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(100), nil
+		})
+		require.NoError(t, err)
+		require.Len(t, rec.preparedCalls, 1)
+		assert.Equal(t, vch, rec.preparedCalls[0].vch)
+		assert.Equal(t, int64(55), rec.preparedCalls[0].indexID)
+		assert.Equal(t, uint64(100), rec.preparedCalls[0].tt)
+
+		actMsg := message.NewActivatePKIndexMessageBuilderV2().
+			WithVChannel(vch).
+			WithHeader(&message.ActivatePKIndexMessageHeader{
+				DbId:         1,
+				CollectionId: 1,
+				FieldId:      100,
+				IndexId:      55,
+				JobId:        99,
+			}).
+			WithBody(&message.ActivatePKIndexMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(200)
+		_, err = shardImpl.DoAppend(ctx, actMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(200), nil
+		})
+		require.NoError(t, err)
+		require.Len(t, rec.pendingCalls, 1)
+		assert.Equal(t, vch, rec.pendingCalls[0].vch)
+		assert.Equal(t, int64(55), rec.pendingCalls[0].indexID)
+		assert.Equal(t, uint64(200), rec.pendingCalls[0].tt)
+	})
 }

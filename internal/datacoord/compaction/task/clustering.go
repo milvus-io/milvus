@@ -416,6 +416,7 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 	if err != nil {
 		return nil, err
 	}
+	disableTTL := taskProto.GetDisableTtlFilter() || t.meta.IsCollectionTTLCompactionPaused(taskProto.GetCollectionID())
 	plan := &datapb.CompactionPlan{
 		PlanID:                    taskProto.GetPlanID(),
 		StartTime:                 taskProto.GetStartTime(),
@@ -434,6 +435,10 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		MaxSize:                   taskProto.GetMaxSize(),
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
+		DisableTtlFilter:          disableTTL,
+	}
+	if disableTTL {
+		plan.CollectionTtl = 0
 	}
 
 	taskSchema := taskProto.GetSchema()

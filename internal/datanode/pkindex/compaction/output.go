@@ -39,6 +39,23 @@ var (
 
 var errOutputIDsExhausted = errors.New("pkindex compaction ran out of output ids")
 
+// SplitOutput writes merged entries to SSTs of about maxBytes each, with IDs
+// allocated sequentially from [idBegin, idEnd). Exported for reuse by
+// internal/datanode/pkindex/unique.
+type SplitOutput = splitOutput
+
+// NewSplitOutput constructs a SplitOutput writing SSTs under dir with IDs in
+// [idBegin, idEnd) and calling onClose (if non-nil) as each SST closes.
+func NewSplitOutput(dir string, idBegin, idEnd, maxBytes int64, onClose func(sst.Info) error) *SplitOutput {
+	return &splitOutput{
+		dir:      dir,
+		nextID:   idBegin,
+		endID:    idEnd,
+		maxBytes: maxBytes,
+		onClose:  onClose,
+	}
+}
+
 // splitOutput writes the merged entries to tables of about maxBytes on disk
 // each (the estimated size: the pending data block is counted before
 // compression and the filter block is not counted), with IDs from [nextID, endID)
@@ -110,13 +127,44 @@ func (o *splitOutput) Finish() ([]sst.Info, error) {
 	return o.infos, nil
 }
 
-// Abort discards the open table, if any.
+// Abort discards the open table, if any, and removes any closed local SSTs
+// that were not handed off to an asynchronous uploader. When an onClose
+// uploader is attached, callers must cancel and Finish the uploader before
+// removing the output directory so in-flight uploads are not unlinked out from
+// under UploadFile.
 func (o *splitOutput) Abort() {
 	o.aborted = true
 	if o.w != nil {
 		o.w.Abort()
 		o.w = nil
 	}
+	if o.onClose == nil {
+		for _, info := range o.infos {
+			_ = os.Remove(filepath.Join(o.dir, sst.FileName(info.ID)))
+		}
+	}
+	o.infos = nil
+}
+
+// Uploader uploads closed SSTs asynchronously while the merge writes the next
+// table. Exported for reuse by internal/datanode/pkindex/unique.
+type Uploader = uploader
+
+// StartUploader starts a pipelined uploader targeting basePath under store.
+func StartUploader(ctx context.Context, store Store, basePath, dir string) *Uploader {
+	return startUploader(ctx, store, basePath, dir)
+}
+
+// Enqueue hands a closed table to the uploader. It returns the first upload
+// failure, an error after Finish, or ctx.Err() if ctx ends while full.
+func (u *uploader) Enqueue(info sst.Info) error {
+	return u.enqueue(info)
+}
+
+// Finish waits for queued uploads to drain and returns the first failure.
+// Call it exactly once on every path.
+func (u *uploader) Finish() error {
+	return u.finish()
 }
 
 // uploader uploads closed tables while the merge writes the next one. The

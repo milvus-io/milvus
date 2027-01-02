@@ -68,6 +68,10 @@ type WriteGuard interface {
 type PKIndexTarget struct {
 	Decider    dedup.Decider
 	PKDataType schemapb.DataType
+	// Backfilling is true between PreparePKIndexBackfill and ActivatePKIndex:
+	// Decider is nil (ordinary DML passes through without probing), while
+	// SerializedExprPlan Delete, transactional DML, and legacy Insert V1 are rejected.
+	Backfilling bool
 }
 
 // PKIndexLookup resolves the active primary key index target for a vchannel.

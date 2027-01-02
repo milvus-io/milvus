@@ -5,6 +5,7 @@ package mock_recovery
 import (
 	context "context"
 
+	pkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	recovery "github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	vchannel "github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	mock "github.com/stretchr/testify/mock"
@@ -144,6 +145,53 @@ func (_c *MockRecoveryStorage_Metrics_Call) Return(_a0 recovery.RecoveryMetrics)
 }
 
 func (_c *MockRecoveryStorage_Metrics_Call) RunAndReturn(run func() recovery.RecoveryMetrics) *MockRecoveryStorage_Metrics_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// PKIndex provides a mock function with no fields
+func (_m *MockRecoveryStorage) PKIndex() *pkindex.Recovery {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for PKIndex")
+	}
+
+	var r0 *pkindex.Recovery
+	if rf, ok := ret.Get(0).(func() *pkindex.Recovery); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*pkindex.Recovery)
+		}
+	}
+
+	return r0
+}
+
+// MockRecoveryStorage_PKIndex_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'PKIndex'
+type MockRecoveryStorage_PKIndex_Call struct {
+	*mock.Call
+}
+
+// PKIndex is a helper method to define mock.On call
+func (_e *MockRecoveryStorage_Expecter) PKIndex() *MockRecoveryStorage_PKIndex_Call {
+	return &MockRecoveryStorage_PKIndex_Call{Call: _e.mock.On("PKIndex")}
+}
+
+func (_c *MockRecoveryStorage_PKIndex_Call) Run(run func()) *MockRecoveryStorage_PKIndex_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockRecoveryStorage_PKIndex_Call) Return(_a0 *pkindex.Recovery) *MockRecoveryStorage_PKIndex_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockRecoveryStorage_PKIndex_Call) RunAndReturn(run func() *pkindex.Recovery) *MockRecoveryStorage_PKIndex_Call {
 	_c.Call.Return(run)
 	return _c
 }

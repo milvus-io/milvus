@@ -33,27 +33,31 @@ import (
 
 // IndexSpec describes one primary key index on a vchannel.
 type IndexSpec struct {
-	VChannel       string
-	CollectionID   int64
-	IndexID        int64
-	PKDataType     schemapb.DataType
-	EnableTimeTick uint64
+	VChannel         string
+	CollectionID     int64
+	IndexID          int64
+	EzID             int64
+	PKDataType       schemapb.DataType
+	EnableTimeTick   uint64
+	ActivateTimeTick uint64
 }
 
 // Index is the primary key index of one vchannel on a streaming node. It owns
 // the engine, the write path decider on top of it, the local SST store, and
 // the handover state of the vchannel.
 type Index struct {
-	ch             *PChannelIndexManager
-	vchannel       string
-	collectionID   int64
-	indexID        int64
-	pkDataType     schemapb.DataType
-	enableTimeTick uint64
-	eng            *engine.Engine
-	decider        dedup.Decider
-	sstStore       *sstStore
-	logger         *mlog.Logger
+	ch               *PChannelIndexManager
+	vchannel         string
+	collectionID     int64
+	indexID          int64
+	ezID             int64
+	pkDataType       schemapb.DataType
+	enableTimeTick   uint64
+	activateTimeTick atomic.Uint64
+	eng              *engine.Engine
+	decider          dedup.Decider
+	sstStore         *sstStore
+	logger           *mlog.Logger
 
 	// ctx is canceled when the Index closes.
 	ctx      context.Context
@@ -144,15 +148,20 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 		mlog.FieldIndexID(spec.IndexID),
 	)
 	sstBasePath := pkroot.SSTBasePath(cfg.StorageRootPath, spec.CollectionID, spec.IndexID, spec.VChannel)
+	remote := pkroot.ScopeStore(cfg.Store, pkroot.CipherScope{
+		EzID:         spec.EzID,
+		CollectionID: spec.CollectionID,
+	})
 	idx := &Index{
 		ch:             ch,
 		vchannel:       spec.VChannel,
 		collectionID:   spec.CollectionID,
 		indexID:        spec.IndexID,
+		ezID:           spec.EzID,
 		pkDataType:     spec.PKDataType,
 		enableTimeTick: spec.EnableTimeTick,
 		eng:            eng,
-		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, ch.m.downloadPool, logger),
+		sstStore:       newSSTStore(sstDir, sstBasePath, remote, ch.m.downloadPool, logger),
 		logger:         logger,
 		ctx:            idxCtx,
 		cancel:         cancel,
@@ -160,6 +169,7 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*
 		ready:          make(chan struct{}),
 		schedule:       handoverSchedule{backoff: ch.newBackoff()},
 	}
+	idx.activateTimeTick.Store(spec.ActivateTimeTick)
 	// The decider only reads the engine; the observe of the WAL recovery writes
 	// it through Apply.
 	idx.decider = dedup.New(spec.VChannel, eng, dedup.Config{Ready: idx.ready})
@@ -187,11 +197,23 @@ func (idx *Index) CollectionID() int64 { return idx.collectionID }
 // IndexID returns the index ID of the Index.
 func (idx *Index) IndexID() int64 { return idx.indexID }
 
+// EzID returns the encryption zone ID of the Index, or 0 when plaintext.
+func (idx *Index) EzID() int64 { return idx.ezID }
+
 // PKDataType returns the primary key data type of the Index.
 func (idx *Index) PKDataType() schemapb.DataType { return idx.pkDataType }
 
-// EnableTimeTick returns the time tick of the CreateIndex that enabled the Index.
+// EnableTimeTick returns the time tick of the CreateIndex or
+// PreparePKIndexBackfill that established the Index.
 func (idx *Index) EnableTimeTick() uint64 { return idx.enableTimeTick }
+
+// ActivateTimeTick returns the time tick of the ActivatePKIndex that activated
+// a backfilled Index, or 0 for a legacy empty-collection index.
+func (idx *Index) ActivateTimeTick() uint64 { return idx.activateTimeTick.Load() }
+
+// setActivateTimeTick records the activation time tick when a prewarmed
+// backfilled index is atomically promoted to active.
+func (idx *Index) setActivateTimeTick(tt uint64) { idx.activateTimeTick.Store(tt) }
 
 // Decider returns the write path decider of the vchannel. The WAL interceptor
 // decides every write through it.

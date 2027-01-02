@@ -422,9 +422,14 @@ func (m *CompactionTriggerManager) saveManualRewriteCompactionTarget(ctx context
 	if m.meta == nil {
 		return 0, merr.WrapErrServiceInternal("data coord meta is not initialized")
 	}
-	if m.meta.IsCollectionCompactionBlocked(req.GetCollectionID()) {
+	if m.meta.IsSnapshotCompactionBlocked(req.GetCollectionID()) {
 		return 0, merr.WrapErrCompactionBlocked(fmt.Sprintf(
 			"collection %d has pending snapshot or unloaded snapshot RefIndex",
+			req.GetCollectionID()))
+	}
+	if m.meta.IsPKUniqueJobCompactionBlocked(req.GetCollectionID()) {
+		return 0, merr.WrapErrCompactionBlocked(fmt.Sprintf(
+			"collection %d has an active primary key unique job",
 			req.GetCollectionID()))
 	}
 	targetMeta := m.compactionTargetMeta
@@ -632,6 +637,7 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		LastStateStartTime:     now,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
 		MaxSize:                expectedSegmentSize,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 	if ctx.Err() != nil {
 		return
@@ -708,6 +714,7 @@ func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Conte
 		MaxSize:                expectedSize,
 		MaxSegmentRows:         maxRows,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 	if ctx.Err() != nil {
 		return
@@ -879,6 +886,7 @@ func (m *CompactionTriggerManager) SubmitForceMergeViewToScheduler(ctx context.C
 		LastStateStartTime:     now,
 		MaxSize:                forceMergeView.GetTargetSegmentSize(),
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 
 	if ctx.Err() != nil {
@@ -954,6 +962,7 @@ func (m *CompactionTriggerManager) SubmitBumpSchemaVersionViewToScheduler(ctx co
 		LastStateStartTime:     now,
 		MaxSize:                expectedSize,
 		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
+		DisableTtlFilter:       m.meta != nil && m.meta.IsCollectionTTLCompactionPaused(collection.ID),
 	}
 	if ctx.Err() != nil {
 		return

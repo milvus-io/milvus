@@ -75,3 +75,84 @@ func TestObjectKeysWithIndexID(t *testing.T) {
 		assert.False(t, ok, bad)
 	}
 }
+
+func TestStagingPathBuildersAndIsolation(t *testing.T) {
+	roots := []struct {
+		name     string
+		rootPath string
+		wantRoot string
+	}{
+		{name: "s3", rootPath: "files", wantRoot: "files/pk_index/_staging"},
+		{name: "s3_trailing_slash", rootPath: "files/", wantRoot: "files/pk_index/_staging"},
+		{name: "local", rootPath: "/var/lib/milvus/data", wantRoot: "/var/lib/milvus/data/pk_index/_staging"},
+		{name: "local_trailing_slash", rootPath: "/var/lib/milvus/data/", wantRoot: "/var/lib/milvus/data/pk_index/_staging"},
+		{name: "empty_root", rootPath: "", wantRoot: "pk_index/_staging"},
+	}
+
+	const (
+		collID   int64 = 449
+		jobID    int64 = 9001
+		segID    int64 = 777
+		runID    int64 = 3
+		vchannel       = "by-dev-rootcoord-dml_0_449v0"
+	)
+
+	for _, tc := range roots {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantRoot, StagingRootDir(tc.rootPath))
+			assert.Equal(t, tc.wantRoot+"/449/9001", StagingJobDir(tc.rootPath, collID, jobID))
+
+			backfillBase := StagingSSTBasePath(tc.rootPath, collID, jobID, vchannel, StagingModeBackfill)
+			assert.Equal(t, tc.wantRoot+"/449/9001/"+vchannel+"/backfill", backfillBase)
+			backfillSST := SSTKey(backfillBase, 12)
+			assert.Equal(t, backfillBase+"/12.sst", backfillSST)
+			sstID, ok := ParseSSTKey(backfillBase, backfillSST)
+			assert.True(t, ok)
+			assert.Equal(t, int64(12), sstID)
+
+			dedupBase := StagingSSTBasePath(tc.rootPath, collID, jobID, vchannel, StagingModeDedup)
+			assert.Equal(t, tc.wantRoot+"/449/9001/"+vchannel+"/dedup", dedupBase)
+			dedupSST := SSTKey(dedupBase, 34)
+
+			assert.Equal(t, tc.wantRoot+"/449/9001/rowid_drop", StagingRowIDDropDir(tc.rootPath, collID, jobID))
+			dropKey := StagingRowIDDropKey(tc.rootPath, collID, jobID, segID, runID)
+			assert.Equal(t, tc.wantRoot+"/449/9001/rowid_drop/777-3.binlog", dropKey)
+
+			for _, key := range []string{backfillSST, dedupSST, dropKey} {
+				gotColl, gotJob, ok := ParseStagingObject(tc.rootPath, key)
+				assert.True(t, ok, key)
+				assert.Equal(t, collID, gotColl)
+				assert.Equal(t, jobID, gotJob)
+
+				// Prove isolation from whole-index GC (index_gc.go):
+				// ParseIndexDir must reject any _staging/ directory or object key.
+				_, _, idxOK := ParseIndexDir(tc.rootPath, key)
+				assert.False(t, idxOK, "ParseIndexDir must reject staging key: %s", key)
+			}
+			_, _, idxOK := ParseIndexDir(tc.rootPath, tc.wantRoot+"/449")
+			assert.False(t, idxOK, "ParseIndexDir must reject _staging/<collectionID>")
+			_, _, idxOK = ParseIndexDir(tc.rootPath, tc.wantRoot+"/449/")
+			assert.False(t, idxOK, "ParseIndexDir must reject _staging/<collectionID>/")
+		})
+	}
+
+	// Negative ParseStagingObject cases (root confinement & malformed keys).
+	for _, bad := range []string{
+		"other/pk_index/_staging/449/9001/v0/backfill/1.sst",
+		"files/pk_index/449/101/v0/sst/1.sst",
+		"files/pk_index/_staging/449/9001",
+		"files/pk_index/_staging/449/9001/",
+		"files/pk_index/_staging/0/9001/v0/backfill/1.sst",
+		"files/pk_index/_staging/-1/9001/v0/backfill/1.sst",
+		"files/pk_index/_staging/449/0/v0/backfill/1.sst",
+		"files/pk_index/_staging/449/-5/v0/backfill/1.sst",
+		"files/pk_index/_staging/+449/9001/v0/backfill/1.sst",
+		"files/pk_index/_staging/0449/9001/v0/backfill/1.sst",
+		"files/pk_index/_staging/bad/9001/v0/backfill/1.sst",
+		"files/pk_index/_staging/449/bad/v0/backfill/1.sst",
+		"files/pk_index/_staging/orphan.tmp",
+	} {
+		_, _, ok := ParseStagingObject("files", bad)
+		assert.False(t, ok, bad)
+	}
+}
