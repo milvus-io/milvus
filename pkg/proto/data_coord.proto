@@ -994,6 +994,9 @@ message CompactionPlan {
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
   HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
+  // Present only when DataCoord can apply schema drops in a manifest delta.
+  // False drops metadata only. True rewrites surviving columns of affected groups.
+  optional bool rewrite_dropped_field_groups = 35;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1034,6 +1037,9 @@ message ManifestStatEntry {
 message SegmentManifestDelta {
   repeated ManifestColumnGroup column_groups = 1;
   repeated ManifestStatEntry stats = 2;
+  // Retired physical field IDs. Surviving columns rewritten without changing
+  // their values appear in column_groups and retain their indexes.
+  repeated int64 dropped_field_ids = 3;
 }
 
 message CompactionSegment {

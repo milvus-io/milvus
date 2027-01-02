@@ -21,6 +21,7 @@ import (
 	sio "io"
 	"math"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -772,6 +773,18 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPersist
 		s.Equal(3, column.Len())
 		s.Equal(3, column.NullN())
 	}
+
+	// Drop the whole struct from the new revision. Each child occupies
+	// its own group, so even rewrite mode needs no reader or output files.
+	s.task.plan.SegmentBinlogs[0].Manifest = manifest
+	s.task.plan.Schema.StructArrayFields = nil
+	rewrite := true
+	s.task.plan.RewriteDroppedFieldGroups = &rewrite
+	drop, err := s.task.Compact()
+	s.Require().NoError(err)
+	delta := drop.GetSegments()[0].GetManifestDelta()
+	s.ElementsMatch([]int64{201, 202, 203}, delta.GetDroppedFieldIds())
+	s.Empty(delta.GetColumnGroups())
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestAdditiveReconciliationPrefillsMissingFunctionInput() {
@@ -1560,7 +1573,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestEmptySegmentWithMissingFieldU
 		100:                   {},
 		101:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	additiveCalled := false
@@ -1593,7 +1606,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestEmptySegmentWithDroppedFieldS
 		102:                   {},
 		droppedFieldID:        {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	fullRewriteCalled := false
@@ -2007,7 +2020,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpPhysicalDiffInclude
 		100:                   {},
 		101:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	diff, err := s.task.schemaBumpDecision()
@@ -2035,7 +2048,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpPhysicalDiffSkipsPr
 	existingFields := map[int64]struct{}{
 		common.RowIDField: {}, common.TimeStampField: {}, 100: {}, 101: {}, 102: {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	diff, err := s.task.schemaBumpDecision()
@@ -2163,7 +2176,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpPhysicalDiffRejects
 		100:                   {},
 		101:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	_, err := s.task.schemaBumpDecision()
@@ -2187,7 +2200,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaBumpRejectsDuplicateFun
 		101:                   {},
 		102:                   {},
 	}
-	manifestPatch := mockey.Mock(packed.GetManifestFieldIDs).Return(existingFields, nil).Build()
+	manifestPatch := mockey.Mock(packed.GetSchemaBumpFields).Return(existingFields, nil, nil).Build()
 	defer manifestPatch.UnPatch()
 
 	result, err := s.task.Compact()
@@ -2400,4 +2413,98 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestMissingFunctionInputSchemaInc
 	s.Equal([]int64{101, 103}, lo.Map(inputSchema.GetFields(), func(field *schemapb.FieldSchema, _ int) int64 {
 		return field.GetFieldID()
 	}))
+}
+
+func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaDropMetadataOnly() { s.checkSchemaDrop(false) }
+func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaDropRewrite()      { s.checkSchemaDrop(true) }
+
+func (s *BumpSchemaVersionCompactionTaskSuite) checkSchemaDrop(rewrite bool) {
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+	fields := append(schemaBumpBaseFields(), &schemapb.FieldSchema{FieldID: 103, Name: "drop", DataType: schemapb.DataType_Int64}, &schemapb.FieldSchema{FieldID: 104, Name: "keep", DataType: schemapb.DataType_Int64})
+	s.initSegBufferForSchemaBumpWithFields(100, fields, func(i int, value map[int64]interface{}) {
+		value[103] = int64(i)
+		value[104] = int64(30 + i)
+	})
+	s.finishBumpSchemaVersionSegment()
+	plan := s.task.plan
+	plan.Schema = &schemapb.CollectionSchema{Fields: append(schemaBumpBaseFields(), fields[5])}
+	plan.RewriteDroppedFieldGroups = &rewrite
+	plan.PreAllocatedSegmentIDs = nil
+	input := plan.SegmentBinlogs[0]
+	config := s.task.GetStorageConfig()
+	before, err := packed.ReadManifestColumnGroups(input.GetManifest(), config)
+	s.Require().NoError(err)
+	var survivors []string
+	for _, group := range before {
+		if slices.Contains(group.Columns, "103") {
+			for _, name := range group.Columns {
+				if name != "103" {
+					survivors = append(survivors, name)
+				}
+			}
+		}
+	}
+	s.Require().GreaterOrEqual(len(survivors), 2, "%v", before)
+	s.Require().Greater(len(before), 1)
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	seg := result.GetSegments()[0]
+	s.Equal(input.GetSegmentID(), seg.GetSegmentID())
+	s.EqualValues(3, seg.GetNumOfRows())
+	s.Empty(seg.GetManifest())
+	delta := seg.GetManifestDelta()
+	s.Equal([]int64{103}, delta.GetDroppedFieldIds())
+	updates := &packed.ManifestUpdates{DropColumns: []string{"103"}, ColumnGroups: packed.ColumnGroupEntriesFromProto(delta.GetColumnGroups())}
+	if rewrite {
+		s.Require().Len(updates.ColumnGroups, 1)
+		s.ElementsMatch(survivors, updates.ColumnGroups[0].Columns)
+		updates.RewrittenColumns = survivors
+		s.Positive(seg.GetStats().GetInsertBinlogSize())
+	} else {
+		s.Empty(updates.ColumnGroups)
+		s.Nil(seg.GetStats())
+	}
+	manifest, err := packed.CommitManifestUpdates(seg.GetBaseManifest(), config, updates)
+	s.Require().NoError(err)
+	after, err := packed.ReadManifestColumnGroups(manifest, config)
+	s.Require().NoError(err)
+	for _, group := range after {
+		s.NotContains(group.Columns, "103")
+		for _, old := range before {
+			if slices.Contains(old.Columns, group.Columns[0]) {
+				s.Equal(rewrite && slices.Contains(old.Columns, "103"), old.Files[0].Path != group.Files[0].Path)
+			}
+		}
+	}
+	snapshot, err := packed.ReadManifestColumnGroups(input.GetManifest(), config)
+	s.Require().NoError(err)
+	s.Equal(before, snapshot)
+	reader, err := storage.NewManifestRecordReader(context.Background(), manifest, plan.Schema, storage.WithCollectionID(1), storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(config))
+	s.Require().NoError(err)
+	defer reader.Close()
+	record, err := reader.Next()
+	s.Require().NoError(err)
+	s.Equal([]int64{100, 101, 102}, record.Column(100).(*array.Int64).Int64Values())
+	s.Equal("test string 2", record.Column(101).(*array.String).Value(2))
+	s.Equal([]int64{30, 31, 32}, record.Column(104).(*array.Int64).Int64Values())
+}
+
+func (s *BumpSchemaVersionCompactionTaskSuite) TestSchemaDropWithMissingBM25() {
+	s.prepareBumpSchemaVersionCompactionWithDroppedField()
+	rewrite := true
+	s.task.plan.RewriteDroppedFieldGroups = &rewrite
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	seg := result.GetSegments()[0]
+	s.Equal(s.task.plan.SegmentBinlogs[0].GetSegmentID(), seg.GetSegmentID())
+	s.EqualValues(3, seg.GetNumOfRows())
+	delta := seg.GetManifestDelta()
+	s.Equal([]int64{103}, delta.GetDroppedFieldIds())
+	s.NotEmpty(delta.GetStats())
+	var columns []string
+	for _, g := range delta.GetColumnGroups() {
+		columns = append(columns, g.GetColumns()...)
+	}
+	s.Contains(columns, "102")
+	s.NotContains(columns, "103")
 }

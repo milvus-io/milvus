@@ -2306,6 +2306,72 @@ func TestBumpUTAdditiveTextLOBRoundTrip(t *testing.T) {
 	require.Equal(t, preLob, listLobFiles(t, fix), "LOB blob files must stay byte-identical")
 }
 
+func TestBumpUTDropInlineTextKeepsUnrelatedLOBs(t *testing.T) {
+	setupBumpUTEnv(t)
+	fix := buildBumpFixture(t,
+		withSourceFields(
+			&schemapb.FieldSchema{FieldID: 105, Name: "inline", DataType: schemapb.DataType_Text},
+			&schemapb.FieldSchema{FieldID: 106, Name: "external", DataType: schemapb.DataType_Text},
+		),
+		withFillValue(func(i int, _ uint64, v map[int64]any) {
+			v[105], v[106] = "short", bumpFxLobText(i)
+		}),
+		withTextLOBSource(105, 106), withTargetDroppedField(105))
+	fix.task.plan.RewriteDroppedFieldGroups = proto.Bool(false)
+	lobs := mustManifestLobFiles(t, fix, fix.sourceManifest)
+	require.NotEmpty(t, lobs)
+	for _, lob := range lobs {
+		require.EqualValues(t, 106, lob.FieldID)
+	}
+	seg := runCompact(t, fix)
+	require.Equal(t, fix.segment.GetSegmentID(), seg.GetSegmentID())
+	require.Equal(t, []int64{105}, seg.GetManifestDelta().GetDroppedFieldIds())
+	require.Empty(t, seg.GetManifestDelta().GetColumnGroups())
+}
+
+func TestBumpUTDropTextWithLOBs(t *testing.T) {
+	const dropped, kept = 105, 106
+	for _, rewrite := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rewrite=%t", rewrite), func(t *testing.T) {
+			setupBumpUTEnv(t)
+			fix := buildBumpFixture(t,
+				withSourceFields(
+					&schemapb.FieldSchema{FieldID: dropped, Name: "dropped", DataType: schemapb.DataType_Text},
+					&schemapb.FieldSchema{FieldID: kept, Name: "kept", DataType: schemapb.DataType_Text},
+				),
+				withFillValue(func(i int, _ uint64, v map[int64]any) {
+					v[dropped], v[kept] = bumpFxLobText(i), bumpFxLobText(i+10)
+				}),
+				withTextLOBSource(dropped, kept), withTargetDroppedField(dropped))
+			fix.task.plan.RewriteDroppedFieldGroups = proto.Bool(rewrite)
+			before := mustManifestLobFiles(t, fix, fix.sourceManifest)
+			require.NotEmpty(t, readLOBPayloads(t, fix, fix.sourceManifest, dropped))
+			seg := runCompact(t, fix)
+			require.NotEqual(t, fix.segment.GetSegmentID(), seg.GetSegmentID())
+			require.Nil(t, seg.GetManifestDelta())
+			after := mustManifestLobFiles(t, fix, seg.GetManifest())
+			require.NotEmpty(t, after)
+			for _, lob := range after {
+				require.EqualValues(t, kept, lob.FieldID)
+			}
+			require.Equal(t, before, mustManifestLobFiles(t, fix, fix.sourceManifest))
+			require.Equal(t, readLOBPayloads(t, fix, fix.sourceManifest, kept), readLOBPayloads(t, fix, seg.GetManifest(), kept))
+
+			// A later nullable field has no physical column yet. Read metering
+			// can attribute zero bytes only when the manifest is complete.
+			schema := proto.CloneOf(fix.targetSchema)
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 107, Name: "later", DataType: schemapb.DataType_Int64, Nullable: true})
+			manifest, err := packed.OpenLoadManifest(t.Context(), seg.GetManifest(), fix.cfg)
+			require.NoError(t, err)
+			defer manifest.Close()
+			sizes, complete := manifest.FieldUncompressedSizes(schema, seg.GetNumOfRows())
+			require.True(t, complete)
+			require.Contains(t, sizes, int64(107))
+			require.Zero(t, sizes[107])
+		})
+	}
+}
+
 // [LOB2][S0] full rewrite with deletes: every KEPT row's LOB reference must
 // survive byte-identically (a dangling reference is silent data loss under
 // REUSE_ALL), and the LOB blob files stay intact.

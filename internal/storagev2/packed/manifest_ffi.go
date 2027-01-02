@@ -638,6 +638,41 @@ func GetManifestFieldIDs(manifestPath string, storageConfig *indexpb.StorageConf
 	return manifestFieldIDsFromColumnGroups(manifestPath, &manifest.column_groups)
 }
 
+// GetSchemaBumpFields reads physical columns and external TEXT owners from
+// the same revision. The target schema no longer identifies a dropped TEXT
+// field, and inline-only TEXT has no LOB references to retire.
+func GetSchemaBumpFields(path string, config *indexpb.StorageConfig) (columns, lobFields map[int64]struct{}, err error) {
+	manifest, err := GetManifestHandle(path, config)
+	if err != nil {
+		return nil, nil, err
+	}
+	if manifest == nil {
+		return nil, nil, merr.WrapErrDataIntegrityMsg("nil manifest for %s", path)
+	}
+	defer C.loon_manifest_destroy(manifest)
+	columns, err = manifestFieldIDsFromColumnGroups(path, &manifest.column_groups)
+	if err != nil {
+		return nil, nil, err
+	}
+	lobFields, err = manifestLOBFieldIDs(manifest)
+	return columns, lobFields, err
+}
+
+func manifestLOBFieldIDs(manifest *C.LoonManifest) (map[int64]struct{}, error) {
+	files := &manifest.lob_files
+	if files.num_files == 0 {
+		return nil, nil
+	}
+	if files.files == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest LOB array missing for %d files", files.num_files)
+	}
+	fields := make(map[int64]struct{})
+	for _, file := range unsafe.Slice(files.files, int(files.num_files)) {
+		fields[int64(file.field_id)] = struct{}{}
+	}
+	return fields, nil
+}
+
 func manifestFieldIDsFromColumnGroups(manifestPath string, cgroups *C.LoonColumnGroups) (map[int64]struct{}, error) {
 	fields := make(map[int64]struct{})
 	err := visitManifestColumnNames(manifestPath, cgroups, func(columnName string) error {

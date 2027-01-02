@@ -137,6 +137,38 @@ func UpdateTransactionStat(handle C.LoonTransactionHandle, stat StatEntry) error
 	return HandleLoonFFIResult(result)
 }
 
+// SchemaDropManifest contains the parts of one revision needed to validate
+// and commit an in-place field removal.
+type SchemaDropManifest struct {
+	Groups    []ColumnGroupEntry
+	Stats     map[string]ManifestStat
+	LOBFields map[int64]struct{}
+}
+
+func ReadSchemaDropManifest(path string, config *indexpb.StorageConfig) (*SchemaDropManifest, error) {
+	manifest, err := GetManifestHandle(path, config)
+	if err != nil {
+		return nil, err
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("nil manifest for %s", path)
+	}
+	defer C.loon_manifest_destroy(manifest)
+	groups, err := columnGroupEntriesFromC(&manifest.column_groups)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := decodeManifestStats(manifest, path)
+	if err != nil {
+		return nil, err
+	}
+	lobFields, err := manifestLOBFieldIDs(manifest)
+	if err != nil {
+		return nil, err
+	}
+	return &SchemaDropManifest{Groups: groups, Stats: stats, LOBFields: lobFields}, nil
+}
+
 // GetManifestStats reads all stats from a manifest.
 // Returns map[statKey]ManifestStat with paths and metadata for each key.
 func GetManifestStats(
@@ -256,6 +288,15 @@ func decodeManifestStats(cManifest *C.LoonManifest, manifestPath string) (map[st
 			}
 		}
 
+		// Loon can overwrite a stat but cannot erase its key. Schema drops
+		// clear both files and metadata for retired field stats. Keep other
+		// entries, including metadata-only external struct bindings.
+		if fileCount == 0 && metaCount == 0 {
+			prefix, _, ok := ParseStatKey(key)
+			if ok && (prefix == "bm25" || prefix == "text_index" || prefix == "json_stats") {
+				continue
+			}
+		}
 		result[key] = ManifestStat{
 			Paths:      paths,
 			FileSize:   int64(fileSizes[i]),

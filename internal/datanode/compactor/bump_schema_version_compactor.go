@@ -22,6 +22,7 @@ import (
 	"fmt"
 	sio "io"
 	"path"
+	"strconv"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -72,6 +73,8 @@ type bumpSchemaVersionCompactionTask struct {
 type schemaBumpPhysicalDiff struct {
 	existingFields       map[int64]struct{}
 	droppedFieldIDs      []int64
+	dropsLOB             bool
+	rewriteGroups        [][]*schemapb.FieldSchema
 	absentOrdinaryFields []*schemapb.FieldSchema
 	missingOutputFields  []*schemapb.FieldSchema
 	missingFunctions     []*schemapb.FunctionSchema
@@ -81,6 +84,9 @@ func (d *schemaBumpPhysicalDiff) appendedFields() []*schemapb.FieldSchema {
 	fields := make([]*schemapb.FieldSchema, 0, len(d.absentOrdinaryFields)+len(d.missingOutputFields))
 	fields = append(fields, d.absentOrdinaryFields...)
 	fields = append(fields, d.missingOutputFields...)
+	for _, group := range d.rewriteGroups {
+		fields = append(fields, group...)
+	}
 	return fields
 }
 
@@ -117,10 +123,11 @@ func (t *bumpSchemaVersionCompactionTask) Compact() (*datapb.CompactionPlanResul
 	)
 
 	var result *datapb.CompactionPlanResult
-	// Dropped physical fields always require a replacement rewrite. Zero-row
-	// segments still route to additive reconciliation, which rejects them as a
-	// data-integrity error rather than writing an empty materialized record.
-	if len(diff.droppedFieldIDs) > 0 {
+	// Loon's drop_column leaves external TEXT references in the manifest.
+	// A replacement carries forward only the surviving fields' LOB files.
+	if len(diff.droppedFieldIDs) > 0 && !diff.dropsLOB && t.plan.GetEnableManifestDelta() && t.plan.RewriteDroppedFieldGroups != nil {
+		result, err = t.runSchemaDrop(ctx, diff)
+	} else if len(diff.droppedFieldIDs) > 0 {
 		result, err = t.runFullSchemaRewrite(diff.existingFields)
 	} else if len(diff.absentOrdinaryFields) == 0 && len(diff.missingOutputFields) == 0 {
 		result = t.runSchemaVersionBumpOnly()
@@ -133,6 +140,66 @@ func (t *bumpSchemaVersionCompactionTask) Compact() (*datapb.CompactionPlanResul
 	}
 
 	log.Info(ctx, "schema bump compact done", mlog.Duration("compact cost", time.Since(compactStart)))
+	return result, nil
+}
+
+// runSchemaDrop preserves every physical row and its offset, including deleted
+// and expired rows. Only regular compaction may filter them and move offsets.
+func (t *bumpSchemaVersionCompactionTask) runSchemaDrop(ctx context.Context, diff *schemaBumpPhysicalDiff) (*datapb.CompactionPlanResult, error) {
+	segment := t.plan.GetSegmentBinlogs()[0]
+	writes := *diff
+	writes.droppedFieldIDs = nil
+	if t.plan.GetRewriteDroppedFieldGroups() {
+		groups, err := packed.ReadManifestColumnGroups(segment.GetManifest(), t.compactionParams.StorageConfig)
+		if err != nil {
+			return nil, err
+		}
+		drops := typeutil.NewSet(diff.droppedFieldIDs...)
+		for _, group := range groups {
+			var survivors []*schemapb.FieldSchema
+			touched := false
+			for _, name := range group.Columns {
+				id, err := strconv.ParseInt(name, 10, 64)
+				if err != nil {
+					return nil, merr.WrapErrDataIntegrity(err, "invalid schema bump column name")
+				}
+				if drops.Contain(id) {
+					touched = true
+					continue
+				}
+				field := typeutil.GetField(t.plan.GetSchema(), id)
+				if field == nil {
+					return nil, merr.WrapErrDataIntegrityMsg("missing schema for physical column %d", id)
+				}
+				survivors = append(survivors, field)
+			}
+			if touched && len(survivors) > 0 {
+				writes.rewriteGroups = append(writes.rewriteGroups, survivors)
+			}
+		}
+	}
+	if len(writes.rewriteGroups) == 0 && len(writes.absentOrdinaryFields) == 0 && len(writes.missingOutputFields) == 0 {
+		return &datapb.CompactionPlanResult{
+			PlanID: t.GetPlanID(),
+			State:  datapb.CompactionTaskState_completed,
+			Type:   t.plan.GetType(),
+			Segments: []*datapb.CompactionSegment{{
+				SegmentID:      segment.GetSegmentID(),
+				NumOfRows:      t.plan.GetTotalRows(),
+				Channel:        segment.GetInsertChannel(),
+				StorageVersion: segment.GetStorageVersion(),
+				BaseManifest:   segment.GetManifest(),
+				ManifestDelta:  &datapb.SegmentManifestDelta{DroppedFieldIds: diff.droppedFieldIDs},
+			}},
+		}, nil
+	}
+	// A segment can lag multiple DDLs. Write additions and survivor groups
+	// in one pass and publish both together with the drops.
+	result, err := t.runAdditivePhysicalReconciliation(ctx, &writes)
+	if err != nil {
+		return nil, err
+	}
+	result.Segments[0].ManifestDelta.DroppedFieldIds = diff.droppedFieldIDs
 	return result, nil
 }
 
@@ -332,7 +399,7 @@ func (t *bumpSchemaVersionCompactionTask) openRecordReader(segment *datapb.Compa
 func (t *bumpSchemaVersionCompactionTask) schemaBumpDecision() (*schemaBumpPhysicalDiff, error) {
 	segment := t.plan.GetSegmentBinlogs()[0]
 	schema := t.plan.GetSchema()
-	existingFields, err := compactionSegmentStorageFields(t.ctx, segment, schema, t.compactionParams.StorageConfig)
+	existingFields, lobFields, err := packed.GetSchemaBumpFields(segment.GetManifest(), t.compactionParams.StorageConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -346,9 +413,14 @@ func (t *bumpSchemaVersionCompactionTask) schemaBumpDecision() (*schemaBumpPhysi
 		return nil, err
 	}
 
+	dropped := droppedSchemaFieldIDs(schema, existingFields)
 	return &schemaBumpPhysicalDiff{
-		existingFields:       existingFields,
-		droppedFieldIDs:      droppedSchemaFieldIDs(schema, existingFields),
+		existingFields:  existingFields,
+		droppedFieldIDs: dropped,
+		dropsLOB: lo.SomeBy(dropped, func(id int64) bool {
+			_, ok := lobFields[id]
+			return ok
+		}),
 		absentOrdinaryFields: absentOrdinarySchemaFields(schema, existingFields, functionOutputFields),
 		missingOutputFields:  missingOutputFields,
 		missingFunctions:     missingFunctions,
@@ -484,21 +556,28 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 		}
 		readFields = append(readFields, field)
 	}
-	// Every additive pass reads one stable system column so batches retain row
-	// cardinality even when all logical function inputs are newly added fields.
-	anchor := typeutil.GetField(t.plan.GetSchema(), common.RowIDField)
-	if _, ok := diff.existingFields[common.RowIDField]; !ok || anchor == nil {
-		anchor = nil
-		if _, ok := diff.existingFields[common.TimeStampField]; ok {
-			anchor = typeutil.GetField(t.plan.GetSchema(), common.TimeStampField)
+	// A survivor already provides a physical anchor for row cardinality.
+	if len(diff.rewriteGroups) > 0 {
+		for _, group := range diff.rewriteGroups {
+			for _, field := range group {
+				addReadField(field)
+			}
 		}
+	} else {
+		anchor := typeutil.GetField(t.plan.GetSchema(), common.RowIDField)
+		if _, ok := diff.existingFields[common.RowIDField]; !ok || anchor == nil {
+			anchor = nil
+			if _, ok := diff.existingFields[common.TimeStampField]; ok {
+				anchor = typeutil.GetField(t.plan.GetSchema(), common.TimeStampField)
+			}
+		}
+		if anchor == nil {
+			return nil, nil, merr.WrapErrDataIntegrityMsg(
+				"schema bump additive reconciliation requires a physical RowID or Timestamp anchor")
+		}
+		// Anchor was selected from existingFields above, so it is physically present.
+		addReadField(anchor)
 	}
-	if anchor == nil {
-		return nil, nil, merr.WrapErrDataIntegrityMsg(
-			"schema bump additive reconciliation requires a physical RowID or Timestamp anchor")
-	}
-	// Anchor was selected from existingFields above, so it is physically present.
-	addReadField(anchor)
 	for _, field := range inputSchema.GetFields() {
 		addReadField(field)
 	}
@@ -1060,16 +1139,29 @@ type bumpSchemaVersionWriterResult struct {
 	statsBlobSize int64
 }
 
-func (t *bumpSchemaVersionCompactionTask) setupWriter(outputFields []*schemapb.FieldSchema, segment *datapb.CompactionSegmentBinlogs, collectionID int64) (*bumpSchemaVersionWriterResult, error) {
+func (t *bumpSchemaVersionCompactionTask) setupWriter(outputFields []*schemapb.FieldSchema, diff *schemaBumpPhysicalDiff, segment *datapb.CompactionSegmentBinlogs, collectionID int64) (*bumpSchemaVersionWriterResult, error) {
 	outputSchema := &schemapb.CollectionSchema{Fields: outputFields}
 	newColumnGroups := make([]storagecommon.ColumnGroup, 0, len(outputFields))
-	for i, outputField := range outputFields {
+	// appendedFields emits newly added columns first, then the surviving
+	// members of each affected group in their original order.
+	added := len(diff.absentOrdinaryFields) + len(diff.missingOutputFields)
+	for i, outputField := range outputFields[:added] {
 		outputFieldID := outputField.GetFieldID()
 		newColumnGroups = append(newColumnGroups, storagecommon.ColumnGroup{
 			GroupID: outputFieldID,
 			Columns: []int{i},
 			Fields:  []int64{outputFieldID},
 		})
+	}
+
+	for _, fields := range diff.rewriteGroups {
+		group := storagecommon.ColumnGroup{GroupID: fields[0].GetFieldID()}
+		for _, field := range fields {
+			group.Fields = append(group.Fields, field.GetFieldID())
+			group.Columns = append(group.Columns, added)
+			added++
+		}
+		newColumnGroups = append(newColumnGroups, group)
 	}
 
 	basePath, existingVersion, err := packed.UnmarshalManifestPath(segment.GetManifest())
@@ -1196,7 +1288,7 @@ func (t *bumpSchemaVersionCompactionTask) buildNewInsertLogsV3(writerResult *bum
 			Format:      columnGroup.Format,
 			Binlogs: []*datapb.Binlog{
 				{
-					MemorySize: int64(fieldMemorySizes[fieldID]),
+					MemorySize: materializedGroupSize(columnGroup, fieldMemorySizes),
 					EntriesNum: totalRows,
 					LogID:      logIDStart + int64(i),
 				},
@@ -1208,9 +1300,8 @@ func (t *bumpSchemaVersionCompactionTask) buildNewInsertLogsV3(writerResult *bum
 }
 
 func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx context.Context, diff *schemaBumpPhysicalDiff) (*datapb.CompactionPlanResult, error) {
-	// Additive reconciliation reports a Statistics INCREMENT, which is only
-	// valid because this path appends columns and never removes them. Dropped
-	// fields must go to runFullSchemaRewrite, which ships absolute statistics.
+	// Report the increment for written groups only. The drop path attaches
+	// retirements separately for DataCoord to reconcile against the base.
 	if len(diff.droppedFieldIDs) > 0 {
 		return nil, merr.WrapErrServiceInternalMsg(
 			"schema bump additive reconciliation cannot run with dropped fields, planID = %d, droppedFieldIDs = %v",
@@ -1252,7 +1343,7 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 	defer reader.Close()
 
-	writerResult, err := t.setupWriter(outputFields, segment, collectionID)
+	writerResult, err := t.setupWriter(outputFields, diff, segment, collectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1272,7 +1363,8 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	outputSchema := &schemapb.CollectionSchema{Fields: outputFields}
 	var fieldValidElementsByField map[int64]int64
 	var fieldValidElementsUnknown map[int64]struct{}
-	for _, outputFieldID := range outputFieldIDs {
+	for _, outputField := range diff.missingOutputFields {
+		outputFieldID := outputField.GetFieldID()
 		if isBM25MaterializedOutputField(t.plan.GetSchema(), outputFieldID) {
 			statsByField[outputFieldID] = storage.NewBM25Stats()
 		}

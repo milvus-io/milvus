@@ -49,4 +49,5 @@ trace collector in `observation`.
   manifest revision so a user index cannot satisfy a system reader assertion.
 - Cross-check DataCoord metadata against Storage V3 manifests, index files,
   stats and object digests. Check that unrelated artifacts survive publication
-  and that replacement segments retire obsolete field references.
+  and that dropping BM25 outputs preserves the segment, PK build and original
+  data files while retiring the output column, stats and index.
