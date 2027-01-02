@@ -196,10 +196,14 @@ the queue when the request is enqueued.`,
 
 	p.ReadTimeout = ParamItem{
 		Key:          "proxy.http.readTimeout",
-		DefaultValue: "0s",
+		DefaultValue: "30s",
 		Version:      "2.6.0",
-		Doc:          "HTTP server timeout for reading the entire request, including the body. 0 disables this timeout",
-		Export:       true,
+		Doc: `RESTful (HTTP/1.x) budget for reading one request's body, counted from when the handler starts. 0 disables it.
+Applied per request through http.ResponseController in httpserver.WrapWithBodyDeadline, not through
+http.Server.ReadTimeout, because the shared-port http.Server also carries external gRPC and Server.ReadTimeout would
+cut long-running gRPC RPCs. Already-negotiated HTTP/2 (gRPC) is never affected. The Request-Timeout header does not
+raise this budget. It only bounds reading the body; it does not cancel a request whose body was fully read.`,
+		Export: true,
 	}
 	p.ReadTimeout.Init(base.mgr)
 
@@ -207,8 +211,12 @@ the queue when the request is enqueued.`,
 		Key:          "proxy.http.writeTimeout",
 		DefaultValue: "0s",
 		Version:      "2.6.0",
-		Doc:          "HTTP server timeout for handling requests and writing responses. 0 disables this timeout",
-		Export:       true,
+		Doc: `RESTful (HTTP/1.x) deadline for finishing the response, counted from when the handler starts, so it also
+covers handler processing time. 0 disables it. Applied per request through http.ResponseController in
+httpserver.WrapWithBodyDeadline, not through http.Server.WriteTimeout, for the same gRPC reason as readTimeout.
+If set, it must be larger than the longest Request-Timeout header any client sends (and than
+proxy.http.requestTimeoutMs): a request still running at this deadline has its connection dropped with no response.`,
+		Export: true,
 	}
 	p.WriteTimeout.Init(base.mgr)
 
