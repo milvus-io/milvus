@@ -1852,3 +1852,212 @@ func TestStartBackfillPrewarm_IdempotentAndTransientRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP, resp2.GetState())
 }
+
+func TestBackfillPrewarm_Phase2TimeoutFailsTransiently(t *testing.T) {
+	origTimeout := backfillPhase2Timeout
+	backfillPhase2Timeout = 40 * time.Millisecond
+	t.Cleanup(func() { backfillPhase2Timeout = origTimeout })
+
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(215)
+		cutTT   = uint64(100)
+	)
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(16)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          90,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	tracker.setPrepared(vch, indexID, cutTT, 99)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+	// Advance live ObservedTimeTick just slightly above cutTT so Phase 1 exits
+	// immediately into Phase 2, then leave scanner silent (stalled quiet channel).
+	rec.ObserveMessage(ctx, bfTimeTickMsg(105))
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+
+	_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+
+	qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+	require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_TRANSIENT, qResp.GetFailKind())
+	require.Contains(t, qResp.GetFailReason(), "phase 2 handoff timed out")
+	// Pin stays alive and scanner was closed so coordinator can retry cleanly.
+	require.True(t, rec.Manager().HasBackfillPin(vch))
+	select {
+	case <-scanner.closed:
+	case <-time.After(waitTimeout):
+		t.Fatal("scanner was not closed after phase 2 timeout")
+	}
+}
+
+func TestBackfillPrewarm_OutOfLockBatchedStagingDrainAndRoundCap(t *testing.T) {
+	t.Run("out-of-lock drain preserves order across concurrent live appends", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		const (
+			vch     = "p0_1v0"
+			colID   = int64(1)
+			indexID = int64(216)
+			cutTT   = uint64(100)
+		)
+		tracker := newStatefulVChannelTracker(vch)
+		scanner := newFakeBackfillScanner(16)
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				return scanner, nil
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, indexID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(105))
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+
+		// Hold Phase 2 open until live observe appends messages > handoffTT into stagingBuffer.
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			s := rec.prewarms[vch]
+			return s != nil && s.handoffTT >= 105
+		}, waitTimeout, time.Millisecond)
+
+		// Stage ordered mutations > handoffTT (105):
+		// #106 deletes PK 1 (from R_base), #107 re-inserts PK 1 in partition 20, #108 inserts PK 2.
+		// Strict ordering during out-of-lock drain MUST allow #107 after #106 without DUPLICATE_PK.
+		rec.ObserveMessage(ctx, bfDeleteMsg(vch, colID, common.AllPartitionsID, 106, 1))
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 20, 107, 1))
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 20, 108, 2))
+
+		// Release scanner through handoffTT = 105 and immediately stream concurrent
+		// live inserts while attachLiveFromStaging is draining out-of-lock.
+		scanner.ch <- bfTimeTickMsg(105)
+		for tt := uint64(109); tt <= 118; tt++ {
+			rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 30, tt, int64(tt)))
+		}
+		rec.ObserveMessage(ctx, bfTimeTickMsg(119))
+
+		qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+		require.EqualValues(t, 119, qResp.GetReplayedTimeTick())
+
+		// Activate and verify every staged + concurrent live mutation landed in exact order.
+		if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 120, false)); after != nil {
+			after(ctx)
+		}
+		outcome, reason, ok := rec.TakeActivateOutcome(vch, indexID, 120)
+		require.True(t, ok)
+		require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome, "reason=%s", reason)
+
+		activeIdx, err := rec.Manager().IndexOf(vch)
+		require.NoError(t, err)
+		require.NotNil(t, activeIdx)
+		require.Equal(t, int64(20), partitionOf(t, activeIdx, 1))
+		require.Equal(t, int64(20), partitionOf(t, activeIdx, 2))
+		for pk := int64(109); pk <= 118; pk++ {
+			require.Equal(t, int64(30), partitionOf(t, activeIdx, pk), "pk %d must survive concurrent handoff drain", pk)
+		}
+	})
+
+	t.Run("non-converging drain round cap fails transiently and allows retry", func(t *testing.T) {
+		origRounds := maxBackfillStagingDrainRounds
+		maxBackfillStagingDrainRounds = 0
+		t.Cleanup(func() { maxBackfillStagingDrainRounds = origRounds })
+
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		const (
+			vch     = "p0_1v0"
+			colID   = int64(1)
+			indexID = int64(217)
+			cutTT   = uint64(100)
+		)
+		tracker := newStatefulVChannelTracker(vch)
+		scanner1 := newFakeBackfillScanner(16)
+		scanner2 := newFakeBackfillScanner(16)
+		openCalls := 0
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				openCalls++
+				if openCalls == 1 {
+					return scanner1, nil
+				}
+				return scanner2, nil
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, indexID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(105))
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			s := rec.prewarms[vch]
+			return s != nil && s.handoffTT >= 105
+		}, waitTimeout, time.Millisecond)
+
+		// Stage one message > handoffTT while maxBackfillStagingDrainRounds == 0.
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 20, 106, 2))
+		scanner1.ch <- bfTimeTickMsg(105)
+
+		qResp := waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED)
+		require.Equal(t, streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_TRANSIENT, qResp.GetFailKind())
+		require.Contains(t, qResp.GetFailReason(), "did not converge")
+		require.True(t, rec.Manager().HasBackfillPin(vch))
+
+		// Restore round budget and retry StartBackfillPrewarm -> recovers cleanly.
+		maxBackfillStagingDrainRounds = origRounds
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+		scanner2.ch <- bfInsertV2Msg(vch, colID, 20, 106, 2)
+		scanner2.ch <- bfTimeTickMsg(106)
+		waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+	})
+}

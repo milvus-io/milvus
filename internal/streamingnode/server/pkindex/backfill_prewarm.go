@@ -58,6 +58,20 @@ const (
 	backfillBaseLoadMaxAttempts = 5
 )
 
+var (
+	// backfillPhase2Timeout bounds how long Phase 2 waits for the independent WAL
+	// scanner to reach handoffTT before failing transiently (prevents a stalled
+	// scanner on a quiet channel from waiting for the outer job timeout). Declared
+	// as var so unit tests can shorten it.
+	backfillPhase2Timeout = 30 * time.Second
+
+	// maxBackfillStagingDrainRounds bounds the out-of-lock batched stagingBuffer
+	// drain loops during handoff so sustained extreme write traffic cannot spin
+	// forever; exceeding the cap fails transiently for clean coordinator retry.
+	// Declared as var so unit tests can exercise the cap deterministically.
+	maxBackfillStagingDrainRounds = 8
+)
+
 // Unexported in-process sentinels caught inside backfill_prewarm.go and
 // translated to typed protobuf enums (BackfillPrewarmFailKind /
 // ActivatePKIndexAckResult.Outcome); never returned directly over gRPC.
@@ -380,52 +394,20 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 	}
 
 	// Stage 1: LOADING_BASE — fetch R_base manifest, open engine, install base SSTs.
-	view, err := r.loadBaseManifest(ctx, sess)
+	var (
+		replayedTT uint64
+		opener     func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)
+		proceed    bool
+		err        error
+	)
+	openedIdx, replayedTT, opener, proceed, err = r.loadAndInstallBase(ctx, sess)
 	if err != nil {
 		failAndClose(err)
 		return
 	}
-	if view.CheckpointTimeTick < sess.cutTT {
-		failAndClose(errors.Wrapf(pkroot.ErrCorrupted,
-			"base manifest checkpoint %d is below backfill cut %d", view.CheckpointTimeTick, sess.cutTT))
+	if !proceed {
 		return
 	}
-
-	idx, err := r.m.OpenBackfillIndex(ctx, IndexSpec{
-		VChannel:       sess.vchannel,
-		CollectionID:   sess.collectionID,
-		IndexID:        sess.indexID,
-		PKDataType:     sess.pkDataType,
-		EnableTimeTick: sess.cutTT,
-	})
-	if err != nil {
-		failAndClose(err)
-		return
-	}
-	openedIdx = idx
-	r.mu.Lock()
-	if r.closed || r.prewarms[sess.vchannel] != sess || ctx.Err() != nil {
-		r.mu.Unlock()
-		return
-	}
-	sess.idx = idx
-	r.mu.Unlock()
-
-	if err := r.installBaseWithRetry(ctx, idx, view); err != nil {
-		failAndClose(err)
-		return
-	}
-
-	replayedTT := max(sess.cutTT, view.CheckpointTimeTick)
-	r.mu.Lock()
-	if r.closed || r.prewarms[sess.vchannel] != sess || sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE {
-		r.mu.Unlock()
-		return
-	}
-	sess.replayedTT = replayedTT
-	sess.state = streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING
-	opener := r.openBackfillScanner
-	r.mu.Unlock()
 
 	// Stage 2: REPLAYING — independent read-only ordered WAL scanner.
 	if sess.cutMsgID == nil {
@@ -450,8 +432,110 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 	}
 	defer closeScanner()
 
+	// Phase 1: replay until physically close to live observe.
 	var lastConfirmBarrierTT uint64
-	shouldEnterPhase1 := func(curTT uint64) bool {
+	replayedTT, lastConfirmBarrierTT, proceed, err = r.replayUntilNearLive(ctx, sess, openedIdx, scanner, replayedTT)
+	if err != nil {
+		failAndClose(err)
+		return
+	}
+	if !proceed {
+		return
+	}
+
+	// Phase 2: anchor handoffTT so live observe buffers > handoffTT, then drain scanner <= handoffTT.
+	var handoffTT uint64
+	replayedTT, handoffTT, proceed, err = r.drainScannerToHandoff(ctx, sess, openedIdx, scanner, replayedTT, lastConfirmBarrierTT)
+	if err != nil {
+		failAndClose(err)
+		return
+	}
+	if !proceed {
+		return
+	}
+
+	// Close scanner strictly OUTSIDE r.mu before draining stagingBuffer.
+	closeScanner()
+
+	// Batched out-of-lock drain of stagingBuffer, then atomic live attachment.
+	attachedLive, err = r.attachLiveFromStaging(ctx, sess, openedIdx, max(replayedTT, handoffTT))
+	if err != nil {
+		failAndClose(err)
+	}
+}
+
+// loadAndInstallBase executes Stage 1 (LOADING_BASE): fetches the installed
+// R_base manifest, opens the isolated local backfill Index, installs its base
+// SSTs, and transitions the session to REPLAYING. It returns openedIdx even on
+// error/cancel so the caller's defer always cleans up an opened Index.
+func (r *Recovery) loadAndInstallBase(
+	ctx context.Context,
+	sess *backfillPrewarmSession,
+) (
+	openedIdx *Index,
+	replayedTT uint64,
+	opener func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error),
+	proceed bool,
+	err error,
+) {
+	view, err := r.loadBaseManifest(ctx, sess)
+	if err != nil {
+		return nil, 0, nil, false, err
+	}
+	if view.CheckpointTimeTick < sess.cutTT {
+		return nil, 0, nil, false, errors.Wrapf(pkroot.ErrCorrupted,
+			"base manifest checkpoint %d is below backfill cut %d", view.CheckpointTimeTick, sess.cutTT)
+	}
+
+	idx, err := r.m.OpenBackfillIndex(ctx, IndexSpec{
+		VChannel:       sess.vchannel,
+		CollectionID:   sess.collectionID,
+		IndexID:        sess.indexID,
+		PKDataType:     sess.pkDataType,
+		EnableTimeTick: sess.cutTT,
+	})
+	if err != nil {
+		return nil, 0, nil, false, err
+	}
+	openedIdx = idx
+
+	r.mu.Lock()
+	if r.closed || r.prewarms[sess.vchannel] != sess || ctx.Err() != nil {
+		r.mu.Unlock()
+		return openedIdx, 0, nil, false, nil
+	}
+	sess.idx = idx
+	r.mu.Unlock()
+
+	if err := r.installBaseWithRetry(ctx, idx, view); err != nil {
+		return openedIdx, 0, nil, false, err
+	}
+
+	replayedTT = max(sess.cutTT, view.CheckpointTimeTick)
+	r.mu.Lock()
+	if r.closed || r.prewarms[sess.vchannel] != sess || sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_LOADING_BASE {
+		r.mu.Unlock()
+		return openedIdx, 0, nil, false, nil
+	}
+	sess.replayedTT = replayedTT
+	sess.state = streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING
+	opener = r.openBackfillScanner
+	r.mu.Unlock()
+	return openedIdx, replayedTT, opener, true, nil
+}
+
+// replayUntilNearLive executes Stage 2 Phase 1: replays WAL messages for
+// sess.vchannel from the independent scanner until replayedTT is within
+// backfillHandoffWindow of live ObservedTimeTick.
+func (r *Recovery) replayUntilNearLive(
+	ctx context.Context,
+	sess *backfillPrewarmSession,
+	idx *Index,
+	scanner BackfillScanner,
+	replayedTT uint64,
+) (uint64, uint64, bool, error) {
+	var lastConfirmBarrierTT uint64
+	shouldEnterPhase2 := func(curTT uint64) bool {
 		liveObs := r.m.ObservedTimeTick()
 		if curTT >= liveObs {
 			return true
@@ -460,19 +544,16 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 		return gap < backfillHandoffWindow
 	}
 
-	// Phase 1: replay until physically close to live observe.
-	for !shouldEnterPhase1(replayedTT) {
+	for !shouldEnterPhase2(replayedTT) {
 		select {
 		case <-ctx.Done():
-			return
+			return replayedTT, lastConfirmBarrierTT, false, nil
 		case msg, ok := <-scanner.Chan():
 			if !ok {
 				if serr := scanner.Error(); serr != nil {
-					failAndClose(serr)
-					return
+					return replayedTT, lastConfirmBarrierTT, false, serr
 				}
-				failAndClose(merr.WrapErrServiceUnavailableMsg("backfill scanner closed unexpectedly during phase 1"))
-				return
+				return replayedTT, lastConfirmBarrierTT, false, merr.WrapErrServiceUnavailableMsg("backfill scanner closed unexpectedly during phase 1")
 			}
 			if message.IsTimeTickConfirmBarrier(msg) {
 				if msg.TimeTick() > lastConfirmBarrierTT {
@@ -485,49 +566,66 @@ func (r *Recovery) runBackfillPrewarm(sess *backfillPrewarmSession) {
 				continue
 			}
 			if msg.VChannel() == sess.vchannel && msg.TimeTick() > replayedTT && msg.TimeTick() > sess.cutTT {
-				if err := r.applyBackfillMessage(ctx, sess, msg); err != nil {
-					failAndClose(err)
-					return
+				if err := r.applyBackfillMessage(ctx, sess, idx, msg); err != nil {
+					return replayedTT, lastConfirmBarrierTT, false, err
 				}
 				replayedTT = msg.TimeTick()
 				r.updatePrewarmReplayedTT(sess, replayedTT)
 			}
 		}
 	}
+	return replayedTT, lastConfirmBarrierTT, true, nil
+}
 
-	// Phase 1 -> Phase 2 handoff anchor: from this point on, ObserveMessage
-	// captures every message on vchannel with tt > handoffTT into stagingBuffer.
+// drainScannerToHandoff executes Stage 2 Phase 2: pins handoffTT under r.mu so
+// live ObserveMessage buffers messages with tt > handoffTT into stagingBuffer,
+// then drains the independent scanner up through handoffTT with a bounded timeout.
+func (r *Recovery) drainScannerToHandoff(
+	ctx context.Context,
+	sess *backfillPrewarmSession,
+	idx *Index,
+	scanner BackfillScanner,
+	replayedTT uint64,
+	lastConfirmBarrierTT uint64,
+) (uint64, uint64, bool, error) {
 	r.mu.Lock()
 	if r.closed || r.prewarms[sess.vchannel] != sess ||
 		sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING || ctx.Err() != nil {
 		r.mu.Unlock()
-		return
+		return replayedTT, 0, false, nil
 	}
 	handoffTT := max(r.lastLiveMsgTT, r.m.ObservedTimeTick(), replayedTT)
 	sess.handoffTT = handoffTT
 	sess.replayedTT = replayedTT
 	r.mu.Unlock()
 
-	// Phase 2: drain scanner through handoffTT.
-	// Idle-channel fast path: if scanner already confirmed >= handoffTT, skip waiting.
-phase2:
+	if lastConfirmBarrierTT >= handoffTT {
+		// Idle-channel fast path: scanner already confirmed >= handoffTT.
+		return replayedTT, handoffTT, true, nil
+	}
+
+	timer := time.NewTimer(backfillPhase2Timeout)
+	defer timer.Stop()
+
 	for lastConfirmBarrierTT < handoffTT {
 		select {
 		case <-ctx.Done():
-			return
+			return replayedTT, handoffTT, false, nil
+		case <-timer.C:
+			return replayedTT, handoffTT, false, merr.WrapErrServiceUnavailableMsg(
+				"backfill phase 2 handoff timed out after %s waiting for scanner to reach handoffTT %d on vchannel %s",
+				backfillPhase2Timeout, handoffTT, sess.vchannel)
 		case msg, ok := <-scanner.Chan():
 			if !ok {
 				if serr := scanner.Error(); serr != nil {
-					failAndClose(serr)
-					return
+					return replayedTT, handoffTT, false, serr
 				}
-				failAndClose(merr.WrapErrServiceUnavailableMsg("backfill scanner closed unexpectedly during phase 2"))
-				return
+				return replayedTT, handoffTT, false, merr.WrapErrServiceUnavailableMsg("backfill scanner closed unexpectedly during phase 2")
 			}
 			if msg.TimeTick() > handoffTT {
 				// Strictly ordered delivery guarantees all messages <= handoffTT
 				// have been delivered; messages > handoffTT belong to stagingBuffer.
-				break phase2
+				return replayedTT, handoffTT, true, nil
 			}
 			if message.IsTimeTickConfirmBarrier(msg) {
 				if msg.TimeTick() > lastConfirmBarrierTT {
@@ -541,57 +639,81 @@ phase2:
 					r.updatePrewarmReplayedTT(sess, replayedTT)
 				}
 				if lastConfirmBarrierTT >= handoffTT {
-					break phase2
+					return replayedTT, handoffTT, true, nil
 				}
 				continue
 			}
 			if msg.VChannel() == sess.vchannel && msg.TimeTick() > replayedTT && msg.TimeTick() > sess.cutTT {
-				if err := r.applyBackfillMessage(ctx, sess, msg); err != nil {
-					failAndClose(err)
-					return
+				if err := r.applyBackfillMessage(ctx, sess, idx, msg); err != nil {
+					return replayedTT, handoffTT, false, err
 				}
 				replayedTT = msg.TimeTick()
 				r.updatePrewarmReplayedTT(sess, replayedTT)
 			}
 		}
 	}
+	return replayedTT, handoffTT, true, nil
+}
 
-	// Close scanner strictly OUTSIDE r.mu before draining stagingBuffer.
-	closeScanner()
-
-	r.mu.Lock()
-	if r.closed || r.prewarms[sess.vchannel] != sess ||
-		sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING || ctx.Err() != nil {
-		r.mu.Unlock()
-		return
-	}
-	sess.replayedTT = max(replayedTT, handoffTT)
-	staged := sess.stagingBuffer
-	sess.stagingBuffer = nil
-	for _, m := range staged {
-		if m.TimeTick() <= sess.replayedTT {
-			continue
-		}
-		if err := r.applyBackfillMessage(ctx, sess, m); err != nil {
-			kind, reason := classifyBackfillErr(err)
-			r.failPrewarmLocked(sess, kind, reason)
+// attachLiveFromStaging drains stagingBuffer in out-of-lock batches (holding
+// r.mu only for O(1) slice swaps) so Pebble writes never stall the PChannel-wide
+// runLiveScanner loop, then atomically marks the session CAUGHT_UP + attachedLive
+// once stagingBuffer is observed empty under r.mu.
+func (r *Recovery) attachLiveFromStaging(
+	ctx context.Context,
+	sess *backfillPrewarmSession,
+	idx *Index,
+	replayedTT uint64,
+) (bool, error) {
+	for round := 0; round <= maxBackfillStagingDrainRounds; round++ {
+		r.mu.Lock()
+		if r.closed || r.prewarms[sess.vchannel] != sess ||
+			sess.state != streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING || ctx.Err() != nil {
 			r.mu.Unlock()
-			return
+			return false, nil
 		}
-		sess.replayedTT = m.TimeTick()
-	}
-	sess.attachedLive = true
-	attachedLive = true
-	sess.state = streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP
-	r.logger.Info(ctx, "backfill prewarm caught up and attached to live observe",
-		mlog.FieldVChannel(sess.vchannel),
-		mlog.FieldCollectionID(sess.collectionID),
-		mlog.FieldIndexID(sess.indexID),
-		mlog.Uint64("replayedTT", sess.replayedTT))
+		if replayedTT > sess.replayedTT {
+			sess.replayedTT = replayedTT
+		}
+		if len(sess.stagingBuffer) == 0 {
+			sess.replayedTT = max(sess.replayedTT, replayedTT, r.lastLiveMsgTT)
+			sess.attachedLive = true
+			sess.state = streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP
+			r.logger.Info(ctx, "backfill prewarm caught up and attached to live observe",
+				mlog.FieldVChannel(sess.vchannel),
+				mlog.FieldCollectionID(sess.collectionID),
+				mlog.FieldIndexID(sess.indexID),
+				mlog.Uint64("replayedTT", sess.replayedTT),
+				mlog.Int("drainRounds", round))
+			// Complete deferred CDC secondary activation immediately if already past ActivateTimeTick.
+			r.maybePromoteDeferredSecondaryLocked(ctx, sess)
+			r.mu.Unlock()
+			return true, nil
+		}
+		if round == maxBackfillStagingDrainRounds {
+			r.mu.Unlock()
+			return false, merr.WrapErrServiceUnavailableMsg(
+				"staging buffer did not converge after %d out-of-lock drain rounds on vchannel %s",
+				maxBackfillStagingDrainRounds, sess.vchannel)
+		}
+		staged := sess.stagingBuffer
+		sess.stagingBuffer = nil
+		r.mu.Unlock()
 
-	// Complete deferred CDC secondary activation immediately if already past ActivateTimeTick.
-	r.maybePromoteDeferredSecondaryLocked(ctx, sess)
-	r.mu.Unlock()
+		for _, m := range staged {
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			if m.TimeTick() <= replayedTT {
+				continue
+			}
+			if err := r.applyBackfillMessage(ctx, sess, idx, m); err != nil {
+				return false, err
+			}
+			replayedTT = m.TimeTick()
+		}
+	}
+	return false, nil
 }
 
 func (r *Recovery) loadBaseManifest(ctx context.Context, sess *backfillPrewarmSession) (ManifestView, error) {
@@ -704,7 +826,7 @@ func (r *Recovery) observeBackfillMessageLocked(ctx context.Context, msg message
 	if msg.TimeTick() <= sess.replayedTT {
 		return nil
 	}
-	if err := r.applyBackfillMessage(ctx, sess, msg); err != nil {
+	if err := r.applyBackfillMessage(ctx, sess, sess.idx, msg); err != nil {
 		kind, reason := classifyBackfillErr(err)
 		oldIdx := sess.idx
 		sess.idx = nil
@@ -922,10 +1044,13 @@ func (r *Recovery) observeActivatePKIndex(
 // prewarming Index while strictly enforcing primary key uniqueness (detecting
 // duplicates against R_base, prior replay writes, and intra-batch repeats) and
 // partition-scoped delete accuracy via 9-byte PKEntry decoding.
-func (r *Recovery) applyBackfillMessage(ctx context.Context, sess *backfillPrewarmSession, msg message.ImmutableMessage) error {
+//
+// Callers executing outside r.mu pass their local openedIdx reference rather
+// than reading sess.idx so concurrent cancellation cannot race on sess.idx.
+func (r *Recovery) applyBackfillMessage(ctx context.Context, sess *backfillPrewarmSession, idx *Index, msg message.ImmutableMessage) error {
 	switch msg.MessageType() {
 	case message.MessageTypeTruncateCollection:
-		_, err := sess.idx.Reset(ctx, msg.TimeTick())
+		_, err := idx.Reset(ctx, msg.TimeTick())
 		return err
 	case message.MessageTypeTxn:
 		txn := message.AsImmutableTxnMessage(msg)
@@ -934,9 +1059,9 @@ func (r *Recovery) applyBackfillMessage(ctx context.Context, sess *backfillPrewa
 		}
 		return errors.Wrapf(errBackfillUnsupportedOp, "transactional write at timetick %d on vchannel %s", msg.TimeTick(), msg.VChannel())
 	case message.MessageTypeDelete:
-		return r.applyBackfillDelete(ctx, sess, msg)
+		return r.applyBackfillDelete(ctx, idx, msg)
 	case message.MessageTypeInsert, message.MessageTypeUpsert:
-		return r.applyBackfillInsertOrUpsert(ctx, sess, msg)
+		return r.applyBackfillInsertOrUpsert(ctx, sess, idx, msg)
 	default:
 		return nil
 	}
@@ -980,7 +1105,7 @@ func filterPartitionMatchedDeletes(
 	return matched, nil
 }
 
-func (r *Recovery) applyBackfillDelete(ctx context.Context, sess *backfillPrewarmSession, msg message.ImmutableMessage) error {
+func (r *Recovery) applyBackfillDelete(ctx context.Context, idx *Index, msg message.ImmutableMessage) error {
 	del := message.MustAsImmutableDeleteMessageV1(msg)
 	body, err := del.Body(ctx)
 	if err != nil {
@@ -1002,7 +1127,7 @@ func (r *Recovery) applyBackfillDelete(ctx context.Context, sess *backfillPrewar
 	}
 
 	if body.GetPartitionID() != common.AllPartitionsID {
-		pks, err = filterPartitionMatchedDeletes(ctx, sess.idx.eng, body.GetPartitionID(), pks)
+		pks, err = filterPartitionMatchedDeletes(ctx, idx.eng, body.GetPartitionID(), pks)
 		if err != nil {
 			return err
 		}
@@ -1014,10 +1139,10 @@ func (r *Recovery) applyBackfillDelete(ctx context.Context, sess *backfillPrewar
 	for i, pk := range pks {
 		muts[i] = engine.Mutation{Key: pk.Encode(), Delete: true}
 	}
-	return sess.idx.write(ctx, muts)
+	return idx.write(ctx, muts)
 }
 
-func (r *Recovery) applyBackfillInsertOrUpsert(ctx context.Context, sess *backfillPrewarmSession, msg message.ImmutableMessage) error {
+func (r *Recovery) applyBackfillInsertOrUpsert(ctx context.Context, sess *backfillPrewarmSession, idx *Index, msg message.ImmutableMessage) error {
 	var (
 		puts              []Put
 		allPartDeletes    []dedup.PK
@@ -1127,7 +1252,7 @@ func (r *Recovery) applyBackfillInsertOrUpsert(ctx context.Context, sess *backfi
 		deletedInBatch[string(k)] = struct{}{}
 	}
 	for _, pd := range partScopedDeletes {
-		matched, err := filterPartitionMatchedDeletes(ctx, sess.idx.eng, pd.partitionID, pd.pks)
+		matched, err := filterPartitionMatchedDeletes(ctx, idx.eng, pd.partitionID, pd.pks)
 		if err != nil {
 			return err
 		}
@@ -1156,7 +1281,7 @@ func (r *Recovery) applyBackfillInsertOrUpsert(ctx context.Context, sess *backfi
 	}
 
 	if len(probeKeys) > 0 {
-		vals, err := sess.idx.eng.MultiGet(ctx, probeKeys)
+		vals, err := idx.eng.MultiGet(ctx, probeKeys)
 		if err != nil {
 			return err
 		}
@@ -1179,7 +1304,7 @@ func (r *Recovery) applyBackfillInsertOrUpsert(ctx context.Context, sess *backfi
 	if len(muts) == 0 {
 		return nil
 	}
-	return sess.idx.write(ctx, muts)
+	return idx.write(ctx, muts)
 }
 
 func classifyBackfillErr(err error) (streamingpb.BackfillPrewarmFailKind, string) {
