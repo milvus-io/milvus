@@ -427,7 +427,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 			CollectionId:         100,
 			State:                indexpb.JobState_JobStateInit,
 			ExternalSource:       "s3://bucket/path",
-			ExternalSpec:         "iceberg",
+			ExternalSpec:         `{"format":"iceberg-table"}`,
 			OwnershipPlanVersion: planVersion,
 			OwnedSegmentIds:      ownedSegmentIDs,
 		}
@@ -436,7 +436,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		ms := metacache.NewMetaStore(nil)
 		ms.PutCollection(&meta.CollectionInfo{
 			ID:         100,
-			Schema:     &schemapb.CollectionSchema{Name: "test_coll"},
+			Schema:     &schemapb.CollectionSchema{Name: "test_coll", ExternalSpec: protoTask.ExternalSpec},
 			Partitions: []int64{10},
 		})
 		segments := meta.NewSegmentsInfo(ms)
@@ -653,6 +653,35 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		// The request carries the task's price so the worker books it.
 		assert.Equal(t, taskresource.ExternalRefresh(), cluster.refreshResource)
 	})
+
+	for _, tc := range []struct {
+		name, from, to, source string
+		reuse                  bool
+	}{
+		{"snapshot only", "lance-table", "lance-table", "s3://bucket/path", true},
+		{"change source", "deltalake-table", "deltalake-table", "s3://bucket/other", false},
+		{"change table format", "lance-table", "deltalake-table", "s3://bucket/path", false},
+		{"leave table", "lance-table", "parquet", "s3://bucket/path", false},
+		{"enter table", "parquet", "lance-table", "s3://bucket/path", false},
+		{"paimon to parquet", "paimon-table", "parquet", "s3://bucket/path", false},
+		{"iceberg to paimon", "iceberg-table", "paimon-table", "s3://bucket/other", false},
+		{"iceberg source only", "iceberg-table", "iceberg-table", "s3://bucket/other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, refreshMeta, cluster := newOwnershipTask(t, externalRefreshOwnershipPlanVersion, []int64{1})
+			task.ExternalSpec = `{"format":"` + tc.to + `"}`
+			schema := task.mt.GetCollection(100).Schema
+			schema.ExternalSource = tc.source
+			schema.ExternalSpec = `{"format":"` + tc.from + `"}`
+			if tc.name == "snapshot only" {
+				task.ExternalSpec = `{"format":"lance-table","snapshot_id":2}`
+			}
+			task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
+			require.NotNil(t, cluster.refreshReq)
+			require.Equal(t, tc.reuse, len(cluster.refreshReq.GetCurrentSegments()) > 0)
+			require.Equal(t, []int64{1}, refreshMeta.GetTask(1001).GetOwnedSegmentIds())
+		})
+	}
 
 	t.Run("persists_owned_segment_base_manifests", func(t *testing.T) {
 		task, refreshMeta, cluster := newOwnershipTask(
@@ -2529,4 +2558,29 @@ func TestApplyExternalRefreshConcurrentIndex(t *testing.T) {
 		)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	})
+}
+
+func TestRefreshRevisionFence(t *testing.T) {
+	seg := newTestExternalRefreshSegment(10, 100, 10)
+	store := newTestCollections(seg.CollectionID)
+	mt := &meta.Meta{MetaStore: store, Segments: meta.NewSegmentsInfo(store), Catalog: &StubCatalog{}}
+	mt.Segments.SetSegment(seg.ID, meta.NewSegmentInfo(seg))
+	bases := map[int64]string{seg.ID: seg.ManifestPath}
+	apply := func(version int64) error {
+		patch := proto.Clone(seg).(*datapb.SegmentInfo)
+		patch.ManifestPath = packed.MarshalManifestPath("new", version)
+		return applyExternalCollectionSegmentUpdateWithBaseAtFence(t.Context(), mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{patch}, bases, nil)
+	}
+	done := make(chan error, 2)
+	for _, v := range []int64{2, 3} {
+		go func() { done <- apply(v) }()
+	}
+	first, second := <-done, <-done
+	require.NotEqual(t, first == nil, second == nil)
+	winner := mt.Segments.GetSegment(seg.ID).GetManifestPath()
+	_, version, err := packed.UnmarshalManifestPath(winner)
+	require.NoError(t, err)
+	require.NoError(t, apply(version))
+	require.NoError(t, applyExternalCollectionSegmentUpdateWithBaseAtFence(t.Context(), mt, seg.CollectionID, 0, []int64{seg.ID}, []int64{seg.ID}, nil, bases, nil))
+	require.Equal(t, winner, mt.Segments.GetSegment(seg.ID).GetManifestPath())
 }

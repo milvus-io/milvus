@@ -368,16 +368,13 @@ func (t *RefreshExternalCollectionTask) GetKeptSegmentIDs() []int64 {
 	return t.keptSegmentIDs
 }
 
-// fragmentKey identifies the L1 data fragment. Delete overlays are handled as
-// manifest-only updates so L0 changes do not force a new target segment ID.
-// Existing file ranges are immutable by the external-table contract; overwrite
-// is unsupported. Paimon additionally keys on its snapshot/delete descriptor.
-func fragmentKey(f packed.Fragment) string {
-	return packed.FragmentIdentity(f)
-}
-
 // buildCurrentSegmentFragments builds segment to fragments mapping from current segments
 func (t *RefreshExternalCollectionTask) buildCurrentSegmentFragments(ctx context.Context) (packed.SegmentFragments, error) {
+	// Fingerprint matching reads the ordered groups directly. Struct bindings are
+	// checked by missingExternalColumns for reuse candidates.
+	if t.parsedSpec != nil && supportsFingerprintReuse(t.parsedSpec.Format) {
+		return nil, nil
+	}
 	if t.milvusTableFieldIDMapping != nil {
 		// Validate prior bindings before classifying any segment, even when new
 		// source fragments will replace it.
@@ -415,23 +412,25 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 	t.updatedSegments = nil
 	t.validatedStructFiles = nil
 
-	// Build new fragment map using composite key (FilePath + StartRow + EndRow)
-	// This is necessary because a single file can be split into multiple fragments
-	// with different row ranges, and they must be tracked independently
-	newFragmentMap := make(map[string]packed.Fragment)
+	var format string
+	if t.parsedSpec != nil {
+		format = t.parsedSpec.Format
+	}
+	tablePlan, err := planRefresh(format, newFragments)
+	if err != nil {
+		return nil, err
+	}
+
+	fingerprinted := supportsFingerprintReuse(format)
 	inputFilePaths := make(map[string]struct{})
 	var inputRows int64
 	for _, f := range newFragments {
-		key := fragmentKey(f)
-		newFragmentMap[key] = f
 		inputRows += f.RowCount
 		if f.FilePath != "" {
 			inputFilePaths[f.FilePath] = struct{}{}
 		}
 	}
 
-	// Track which fragments are used by kept segments (use composite key)
-	usedFragments := make(map[string]bool)
 	var keptSegments []*datapb.SegmentInfo
 	var patchedSegments []*datapb.SegmentInfo
 	// Reason counters count baseline segments. A segment can increment multiple
@@ -442,7 +441,7 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 	missingColumnPatchedSegments := 0
 
 	var outputColumns []string
-	if t.hasFunctions() && (t.parsedSpec == nil || t.parsedSpec.Format != externalspec.FormatMilvusTable) {
+	if t.hasFunctions() && format != externalspec.FormatMilvusTable {
 		var err error
 		outputColumns, err = functionOutputColumnNames(t.req.GetSchema())
 		if err != nil {
@@ -468,33 +467,46 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 			return nil, err
 		}
 		fragments := currentSegmentFragments[seg.GetID()]
-		allFragmentsExist := true
-		matchedNewFragments := make([]packed.Fragment, 0, len(fragments))
-
-		// Check if all fragments of this segment still exist
-		for _, f := range fragments {
-			key := fragmentKey(f)
-			newFragment, exists := newFragmentMap[key]
-			if !exists {
-				allFragmentsExist = false
-				removedFragmentSegments++
-				taskLog.Info(ctx, "Fragment removed from segment",
-					mlog.FieldSegmentID(seg.GetID()),
-					mlog.String("updateReason", "removed_fragment"),
-					mlog.String("filePath", f.FilePath),
-					mlog.Int64("startRow", f.StartRow),
-					mlog.Int64("endRow", f.EndRow))
-				break
+		var matched []int
+		var groups []packed.ColumnGroupEntry
+		if fingerprinted {
+			var err error
+			matched, groups, err = t.matchTableSegment(tablePlan, seg)
+			if err != nil {
+				return nil, err
 			}
-			matchedNewFragments = append(matchedNewFragments, newFragment)
-		}
+			if len(matched) == 0 {
+				continue
+			}
+		} else {
+			matched = make([]int, 0, len(fragments))
 
-		if !allFragmentsExist {
-			// Segment invalidated - its remaining fragments become orphans
-			taskLog.Info(ctx, "Segment invalidated due to removed fragments",
-				mlog.FieldSegmentID(seg.GetID()),
-				mlog.String("updateReason", "removed_fragment"))
-			continue
+			// Check if all fragments of this segment still exist
+			for _, f := range fragments {
+				if err := ensureContext(ctx); err != nil {
+					return nil, err
+				}
+				pos, exists := tablePlan.positions[packed.FragmentIdentity(f, format)]
+				if !exists {
+					removedFragmentSegments++
+					taskLog.Info(ctx, "Fragment removed from segment",
+						mlog.FieldSegmentID(seg.GetID()),
+						mlog.String("updateReason", "removed_fragment"),
+						mlog.String("filePath", f.FilePath),
+						mlog.Int64("startRow", f.StartRow),
+						mlog.Int64("endRow", f.EndRow))
+					break
+				}
+				matched = append(matched, pos)
+			}
+
+			if len(matched) != len(fragments) {
+				// Segment invalidated - its remaining fragments become orphans
+				taskLog.Info(ctx, "Segment invalidated due to removed fragments",
+					mlog.FieldSegmentID(seg.GetID()),
+					mlog.String("updateReason", "removed_fragment"))
+				continue
+			}
 		}
 
 		reusableSegment := true
@@ -521,22 +533,21 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 		if err != nil {
 			return nil, err
 		}
+		needFragments := format == externalspec.FormatMilvusTable || (fingerprinted && plan.hasSchemaChanges())
+		matchedNewFragments := tablePlan.consume(matched, needFragments)
 		shouldRefreshDeltalogs, err := t.shouldRefreshMilvusTableDeltalogs(seg, fragments, matchedNewFragments)
 		if err != nil {
 			return nil, err
 		}
-		restoreMilvusTableColumns := len(plan.missingPhysicalColumns) > 0 && t.parsedSpec != nil &&
-			t.parsedSpec.Format == externalspec.FormatMilvusTable
+		restoreMilvusTableColumns := len(plan.missingPhysicalColumns) > 0 && format == externalspec.FormatMilvusTable
 		needsMilvusTableRefresh := shouldRefreshDeltalogs || restoreMilvusTableColumns
-		needsOrdinaryColumnPatch := (len(plan.missingPhysicalColumns) > 0 || len(plan.structBindings) > 0) && !restoreMilvusTableColumns
 
-		for _, f := range fragments {
-			if err := ensureContext(ctx); err != nil {
-				return nil, err
-			}
-			usedFragments[fragmentKey(f)] = true
+		if fingerprinted {
+			fragments = matchedNewFragments
+			plan.fileProperties = tablePlan.propertyUpdates(groups, matched)
 		}
 
+		needsOrdinaryColumnPatch := (plan.hasSchemaChanges() || len(plan.fileProperties) > 0) && !restoreMilvusTableColumns
 		if !needsMilvusTableRefresh && !needsOrdinaryColumnPatch {
 			keptSegments = append(keptSegments, seg)
 			taskLog.Debug(ctx, "Segment kept unchanged",
@@ -561,12 +572,11 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 
 	// Collect orphan fragments (new + from invalidated segments)
 	var orphanFragments []packed.Fragment
-	for _, f := range newFragments {
+	for i, f := range newFragments {
 		if err := ensureContext(ctx); err != nil {
 			return nil, err
 		}
-		key := fragmentKey(f)
-		if !usedFragments[key] {
+		if !tablePlan.used[i] {
 			orphanFragments = append(orphanFragments, f)
 		}
 	}
@@ -725,6 +735,9 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 				}
 				patchedSegments[pf.idx] = patched
 				pi := pendingPatches[pf.idx]
+				if !pi.plan.hasSchemaChanges() {
+					continue
+				}
 				missingColumnPatchedSegments++
 				taskLog.Info(ctx, "Segment patched with missing external columns",
 					mlog.FieldSegmentID(pi.seg.GetID()),
@@ -775,7 +788,7 @@ func (t *RefreshExternalCollectionTask) organizeSegments(
 		mlog.Int("keptSegments", len(keptSegments)),
 		mlog.Int("patchedSegments", len(patchedSegments)),
 		mlog.Int("newSegments", len(createdSegments)),
-		mlog.Int("invalidatedSegments", removedFragmentSegments+missingFunctionOutputSegments),
+		mlog.Int("invalidatedSegments", len(t.req.GetCurrentSegments())-len(keptSegments)-len(patchedSegments)),
 		mlog.Int("orphanFragments", len(orphanFragments)),
 		mlog.Int("removedFragmentSegments", removedFragmentSegments),
 		mlog.Int("missingFunctionOutputSegments", missingFunctionOutputSegments),
@@ -857,8 +870,13 @@ func coveredFieldsFromChildFields(seg *datapb.SegmentInfo) map[int64]struct{} {
 }
 
 type externalColumnPatchPlan struct {
+	fileProperties         []packed.ColumnGroupEntry
 	missingPhysicalColumns []string
 	structBindings         map[string]string
+}
+
+func (p externalColumnPatchPlan) hasSchemaChanges() bool {
+	return len(p.missingPhysicalColumns) > 0 || len(p.structBindings) > 0
 }
 
 func (t *RefreshExternalCollectionTask) missingExternalColumns(ctx context.Context, seg *datapb.SegmentInfo) (externalColumnPatchPlan, error) {
@@ -1069,7 +1087,8 @@ func (t *RefreshExternalCollectionTask) patchSegmentWithAvg(
 ) (*datapb.SegmentInfo, int64, error) {
 	var patched *datapb.SegmentInfo
 	var externalAvg int64
-	if len(plan.missingPhysicalColumns) == 0 && reuseExternalAvg == nil {
+	// When file properties change, sample from the new snapshot after commit.
+	if len(plan.missingPhysicalColumns) == 0 && len(plan.fileProperties) == 0 && reuseExternalAvg == nil {
 		var err error
 		patched, externalAvg, err = t.rebuildSegmentFakeBinlogsWithAvg(ctx, seg, seg.GetManifestPath(), nil)
 		if err != nil {
@@ -1084,9 +1103,13 @@ func (t *RefreshExternalCollectionTask) patchSegmentWithAvg(
 		fragments,
 		plan.structBindings,
 		t.req.GetStorageConfig(),
+		plan.fileProperties...,
 	)
 	if err != nil {
 		return nil, 0, merr.Wrapf(err, "failed to append manifest columns for segment %d", seg.GetID())
+	}
+	if !plan.hasSchemaChanges() && len(seg.GetBinlogs()) > 0 {
+		patched = proto.Clone(seg).(*datapb.SegmentInfo)
 	}
 	if patched != nil {
 		patched.ManifestPath = newManifestPath

@@ -202,6 +202,7 @@ func TestManifestColumnGroupsToFragments_DeduplicatesByPathRange(t *testing.T) {
 func TestManifestColumnGroupsToFragments_KeepsDifferentPaimonSnapshots(t *testing.T) {
 	groups := []manifestColumnGroup{
 		{
+			Format:  externalspec.FormatPaimonTable,
 			Columns: []string{"id"},
 			Fragments: []Fragment{{
 				FilePath: "same.parquet", StartRow: 0, EndRow: 7, RowCount: 7,
@@ -209,6 +210,7 @@ func TestManifestColumnGroupsToFragments_KeepsDifferentPaimonSnapshots(t *testin
 			}},
 		},
 		{
+			Format:  externalspec.FormatPaimonTable,
 			Columns: []string{"vector"},
 			Fragments: []Fragment{{
 				FilePath: "same.parquet", StartRow: 0, EndRow: 7, RowCount: 7,
@@ -219,17 +221,18 @@ func TestManifestColumnGroupsToFragments_KeepsDifferentPaimonSnapshots(t *testin
 
 	fragments := manifestColumnGroupsToFragments(groups)
 	require.Len(t, fragments, 2)
-	assert.NotEqual(t, FragmentIdentity(fragments[0]), FragmentIdentity(fragments[1]))
+	assert.NotEqual(t, FragmentIdentity(fragments[0], externalspec.FormatPaimonTable), FragmentIdentity(fragments[1], externalspec.FormatPaimonTable))
 }
 
-func TestFragmentIdentityIgnoresNonPaimonProperties(t *testing.T) {
+func TestParquetFragmentIdentityIgnoresProperties(t *testing.T) {
 	first := Fragment{FilePath: "data.parquet", StartRow: 0, EndRow: 10}
 	second := first
 	second.Properties = map[string]string{"metadata": `[{"path":"delete.parquet"}]`, "file_size": "100"}
-	assert.Equal(t, FragmentIdentity(first), FragmentIdentity(second))
+	assert.Equal(t, FragmentIdentity(first, externalspec.FormatParquet), FragmentIdentity(second, externalspec.FormatParquet))
 }
 
 func TestPaimonDirectFileIdentityIsStableAcrossSnapshots(t *testing.T) {
+	const format = externalspec.FormatPaimonTable
 	base := Fragment{
 		FilePath: "s3://bucket/table/bucket-0/data-1.parquet",
 		StartRow: 0,
@@ -248,7 +251,7 @@ func TestPaimonDirectFileIdentityIsStableAcrossSnapshots(t *testing.T) {
 	snapshotTwo.Properties = map[string]string{
 		"metadata": `{"version":1,"read_path":"direct-file","bucket":1,"snapshot_id":2,"record_count":10}`,
 	}
-	assert.Equal(t, FragmentIdentity(snapshotOne), FragmentIdentity(snapshotTwo))
+	assert.Equal(t, FragmentIdentity(snapshotOne, format), FragmentIdentity(snapshotTwo, format))
 
 	// Future fields are conservatively part of the read identity. Only the
 	// snapshot id is intentionally ignored for direct files.
@@ -257,14 +260,14 @@ func TestPaimonDirectFileIdentityIsStableAcrossSnapshots(t *testing.T) {
 		"metadata": `{"version":1,"read_path":"direct-file","bucket":1,"snapshot_id":2,"record_count":10,` +
 			`"reader_semantics":"v2"}`,
 	}
-	assert.NotEqual(t, FragmentIdentity(snapshotTwo), FragmentIdentity(futureSemantics))
+	assert.NotEqual(t, FragmentIdentity(snapshotTwo, format), FragmentIdentity(futureSemantics, format))
 
 	// Community ColumnGroupFile properties outside the Paimon descriptor also
 	// remain part of the identity.
 	withFileSize := snapshotTwo
 	withFileSize.Properties = maps.Clone(snapshotTwo.Properties)
 	withFileSize.Properties["file_size"] = "123"
-	assert.NotEqual(t, FragmentIdentity(snapshotTwo), FragmentIdentity(withFileSize))
+	assert.NotEqual(t, FragmentIdentity(snapshotTwo, format), FragmentIdentity(withFileSize, format))
 
 	// Any deletion-vector change is a physical state change and must break
 	// the identity: a new deletion vector...
@@ -273,7 +276,7 @@ func TestPaimonDirectFileIdentityIsStableAcrossSnapshots(t *testing.T) {
 		"metadata": `{"version":1,"read_path":"direct-file","bucket":1,"snapshot_id":2,"record_count":8,` +
 			`"deletion_file":{"path":"s3://bucket/table/index/dv-1","offset":1,"length":24,"cardinality":2}}`,
 	}
-	assert.NotEqual(t, FragmentIdentity(snapshotOne), FragmentIdentity(withDeletion))
+	assert.NotEqual(t, FragmentIdentity(snapshotOne, format), FragmentIdentity(withDeletion, format))
 
 	// ...or a rewritten deletion vector (same cardinality, different region).
 	movedDeletion := base
@@ -281,12 +284,12 @@ func TestPaimonDirectFileIdentityIsStableAcrossSnapshots(t *testing.T) {
 		"metadata": `{"version":1,"read_path":"direct-file","bucket":1,"snapshot_id":3,"record_count":8,` +
 			`"deletion_file":{"path":"s3://bucket/table/index/dv-2","offset":40,"length":24,"cardinality":2}}`,
 	}
-	assert.NotEqual(t, FragmentIdentity(withDeletion), FragmentIdentity(movedDeletion))
+	assert.NotEqual(t, FragmentIdentity(withDeletion, format), FragmentIdentity(movedDeletion, format))
 
 	// A different row range or file path is a different fragment.
 	otherRange := snapshotOne
 	otherRange.StartRow, otherRange.EndRow = 10, 20
-	assert.NotEqual(t, FragmentIdentity(snapshotOne), FragmentIdentity(otherRange))
+	assert.NotEqual(t, FragmentIdentity(snapshotOne, format), FragmentIdentity(otherRange, format))
 
 	// Data-split descriptors bind their pinned snapshot by design, so their
 	// identity must keep changing with the snapshot.
@@ -298,17 +301,17 @@ func TestPaimonDirectFileIdentityIsStableAcrossSnapshots(t *testing.T) {
 	dataSplitTwo.Properties = map[string]string{
 		"metadata": `{"version":1,"read_path":"data-split","snapshot_id":2,"record_count":10,"payload":"BBB"}`,
 	}
-	assert.NotEqual(t, FragmentIdentity(dataSplitOne), FragmentIdentity(dataSplitTwo))
+	assert.NotEqual(t, FragmentIdentity(dataSplitOne, format), FragmentIdentity(dataSplitTwo, format))
 
-	// Non-Paimon metadata (no read_path field) keeps the path/range identity.
+	// An Iceberg descriptor uses a different identity from a Paimon direct file.
 	iceberg := base
 	iceberg.Properties = map[string]string{"metadata": `{"manifest":"v2"}`}
-	assert.NotEqual(t, FragmentIdentity(iceberg), FragmentIdentity(snapshotOne))
+	assert.NotEqual(t, FragmentIdentity(iceberg, externalspec.FormatIcebergTable), FragmentIdentity(snapshotOne, format))
 
 	// Direct-file fragments with identical physical state dedup to one.
 	duplicated := manifestColumnGroupsToFragments([]manifestColumnGroup{
-		{Columns: []string{"id"}, Fragments: []Fragment{snapshotOne}},
-		{Columns: []string{"vector"}, Fragments: []Fragment{snapshotTwo}},
+		{Format: format, Columns: []string{"id"}, Fragments: []Fragment{snapshotOne}},
+		{Format: format, Columns: []string{"vector"}, Fragments: []Fragment{snapshotTwo}},
 	})
 	assert.Len(t, duplicated, 1)
 }
@@ -353,7 +356,7 @@ func TestColumnsToAppend_SkipsExistingSameFragments(t *testing.T) {
 	requested := []string{"id", "score"}
 	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
 
-	columns, err := columnsToAppend(existing, requested, fragments)
+	columns, err := columnsToAppend(existing, requested, fragments, externalspec.FormatParquet)
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"score"}, columns)
 }
@@ -370,7 +373,7 @@ func TestColumnsToAppendRejectsExistingDifferentFragments(t *testing.T) {
 	requested := []string{"id"}
 	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
 
-	_, err := columnsToAppend(existing, requested, fragments)
+	_, err := columnsToAppend(existing, requested, fragments, externalspec.FormatParquet)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "already exists with different fragments")
 }
@@ -393,7 +396,7 @@ func TestColumnsToAppendRejectsDuplicateExistingColumnWithDifferentFragments(t *
 	requested := []string{"id"}
 	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
 
-	_, err := columnsToAppend(existing, requested, fragments)
+	_, err := columnsToAppend(existing, requested, fragments, externalspec.FormatParquet)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "column id already exists with different fragments")
 }
@@ -402,7 +405,7 @@ func TestColumnsToAppend_DeduplicatesDuplicateRequestedMissingColumns(t *testing
 	requested := []string{"score", "id", "score", "id"}
 	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
 
-	columns, err := columnsToAppend(nil, requested, fragments)
+	columns, err := columnsToAppend(nil, requested, fragments, externalspec.FormatParquet)
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"score", "id"}, columns)
 }

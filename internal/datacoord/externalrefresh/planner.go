@@ -227,7 +227,7 @@ func externalRefreshOwnershipKey(format, filePath string, properties map[string]
 	if readPath == packed.PaimonDataSplitReadPath {
 		// DataSplits share a table path but carry distinct immutable descriptors.
 		// Leave row ranges unset: ownership is per entry, not per fragment range.
-		key.splitIdentity = packed.FragmentIdentity(packed.Fragment{FilePath: filePath, Properties: properties})
+		key.splitIdentity = packed.FragmentIdentity(packed.Fragment{FilePath: filePath, Properties: properties}, format)
 	}
 	return key, nil
 }

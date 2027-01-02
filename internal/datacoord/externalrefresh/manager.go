@@ -374,6 +374,23 @@ func (m *Manager) cleanupExploreTempForJob(jobID int64) {
 	}
 }
 
+// descriptorRefresh identifies tables whose immutable files can be reopened
+// with a different native version while retaining the physical segment.
+func descriptorRefresh(format string) bool {
+	return format == externalspec.FormatLanceTable || format == externalspec.FormatDeltaLakeTable
+}
+
+// Different formats can interpret the same file range differently.
+// Lance and Delta also require fresh segments when the source changes.
+// Snapshot changes within the same table remain eligible for reuse.
+func requiresTableRebuild(schema *schemapb.CollectionSchema, source, format string) bool {
+	bound, err := externalspec.ParseExternalSpec(schema.GetExternalSpec())
+	if err != nil {
+		return true
+	}
+	return bound.Format != format || (descriptorRefresh(format) && schema.GetExternalSource() != source)
+}
+
 // applyFinishedJobSegments validates durable task results against the published
 // ownership plan, aggregates them, and applies the complete result as one
 // job-level metadata mutation.
@@ -429,6 +446,13 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 			baselineSegmentIDs = append(baselineSegmentIDs, segmentID)
 		}
 	}
+
+	spec, err := externalspec.ParseExternalSpec(job.GetExternalSpec())
+	if err != nil {
+		return err
+	}
+	refreshDescriptors := descriptorRefresh(spec.Format)
+
 	// Validate that every baseline classification came from its owner task while
 	// allowing newly allocated segment IDs that are outside the baseline.
 	keptSet := make(map[int64]struct{})
@@ -489,6 +513,9 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 				if _, kept := keptSet[segment.GetID()]; kept {
 					return merr.WrapErrServiceInternalMsg("segment %d cannot be both kept and updated", segment.GetID())
 				}
+				if refreshDescriptors && task.GetOwnedSegmentBaseManifests()[segment.GetID()] == "" {
+					return merr.WrapErrServiceUnavailableMsg("missing dispatched base for external segment %d", segment.GetID())
+				}
 				classifiedBaselineCount++
 				patchedSegmentCount++
 			} else {
@@ -537,6 +564,14 @@ func (m *Manager) applyFinishedJobSegments(ctx context.Context, job *datapb.Exte
 		mlog.Int64("baselineRows", baselineRows),
 		mlog.Int64("refreshedRows", refreshedRows),
 		mlog.Int64("rowDelta", refreshedRows-baselineRows))
+
+	// A full replacement may change the binding. Retained IDs may not.
+	if len(keptSegments) > 0 || patchedSegmentCount > 0 {
+		current := m.mt.GetCollection(job.GetCollectionId())
+		if current != nil && requiresTableRebuild(current.Schema, job.GetExternalSource(), spec.Format) {
+			return merr.WrapErrServiceUnavailableMsg("external table source or format changed during refresh")
+		}
+	}
 
 	// Intentionally allow the collection schema to advance while tasks are
 	// running. For the current additive-only scope, an older-schema refresh can
