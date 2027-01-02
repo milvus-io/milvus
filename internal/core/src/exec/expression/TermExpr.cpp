@@ -575,6 +575,9 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
                                        std::string_view,
                                        ValueType>;
     auto real_batch_size = GetNextBatchSize();
+    if (real_batch_size == 0) {
+        return nullptr;
+    }
 
     auto pointer = milvus::index::JsonPointer(expr_->column_.nested_path_);
     if (!arg_inited_) {
@@ -731,8 +734,8 @@ PhyTermFilterExpr::ExecJsonInVariableByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
