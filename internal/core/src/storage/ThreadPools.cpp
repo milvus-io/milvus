@@ -15,6 +15,7 @@
 
 #include "ThreadPools.h"
 #include "storage/LoadScheduling.h"
+#include "storage/AsyncLoadExecutor.h"
 
 #include <math.h>
 #include <atomic>
@@ -241,7 +242,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     ExecutorPtr pool(
         priority == MIDDLE
             ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()
-            : new folly::CPUThreadPoolExecutor(threads, factory),
+            : storage::MakeLoadFIFOExecutor(threads, factory).release(),
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));
     const auto metrics = MetricsFor(priority);
@@ -290,6 +291,16 @@ ThreadPools::SetMiddleSchedulingWeights(std::array<size_t, 3> weights) {
     }
 }
 
+size_t
+ThreadPools::GetHighWorkerLimit() {
+    std::shared_lock lock(mutex_);
+    const auto it = thread_pool_map.find(HIGH);
+    return it == thread_pool_map.end()
+               ? static_cast<size_t>(ComputeThreadPoolMaxThreads(
+                     HIGH_PRIORITY_THREAD_CORE_COEFFICIENT.load()))
+               : it->second->numThreads();
+}
+
 void
 ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
                               float ratio) {
@@ -302,8 +313,14 @@ ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
     size = ClampThreadPoolMaxThreads(size);
     auto is_load_pool = priority == ThreadPoolPriority::HIGH ||
                         priority == ThreadPoolPriority::LOW;
+    const auto readers =
+        static_cast<int64_t>(storage::GetQueryReadWorkerLimit());
+    const bool mirror_high = priority == HIGH && readers > 0;
     folly::CPUThreadPoolExecutor* pool = nullptr;
-    {
+    if (mirror_high) {
+        // The foreground pool may already be in use before HIGH's first read.
+        pool = &GetExecutor(HIGH);
+    } else {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         // Publish with creation excluded so lazy pools see the latest ratio.
         if (priority == MIDDLE) {
@@ -322,8 +339,12 @@ ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
     auto old_size = pool->numThreads();
     auto old_load_workers =
         is_load_pool ? GetLoadExecutorWorkers() : int64_t{0};
-    auto new_load_workers =
-        is_load_pool ? old_load_workers - static_cast<int64_t>(old_size) + size
+    // Reserve capacity for both pools before growth. Release it only
+    // after the retiring workers have finished on shrink.
+    const auto new_readers = mirror_high ? size : readers;
+    const auto new_load_workers =
+        is_load_pool ? old_load_workers - static_cast<int64_t>(old_size) +
+                           size - readers + new_readers
                      : old_load_workers;
     if (new_load_workers > old_load_workers &&
         !UpdateLoadOverheadControllers(new_load_workers)) {
@@ -335,12 +356,15 @@ ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
         return;
     }
 
+    if (new_readers != readers) {
+        storage::ResizeQueryReadWorkers(static_cast<size_t>(size));
+    }
     pool->setNumThreads(static_cast<size_t>(size));
     if (auto* capacity = MetricsFor(priority).capacity) {
         capacity->Set(size);
     }
     if (is_load_pool) {
-        load_executor_workers_.store(new_load_workers);
+        load_executor_workers_.store(new_load_workers - new_readers);
     }
 
     if (is_load_pool && new_load_workers <= old_load_workers &&
@@ -356,9 +380,13 @@ ThreadPools::ResizeThreadPool(milvus::ThreadPoolPriority priority,
 
 int64_t
 ThreadPools::GetLoadExecutorWorkers() {
+    // The cache tracks only resizable HIGH and LOW capacity. Query
+    // readers may be published after the first sizing call at startup.
+    const auto readers =
+        static_cast<int64_t>(storage::GetQueryReadWorkerLimit());
     auto cached_workers = load_executor_workers_.load();
     if (cached_workers >= 0) {
-        return cached_workers;
+        return cached_workers + readers;
     }
 
     auto& high = GetExecutor(ThreadPoolPriority::HIGH);
@@ -367,9 +395,9 @@ ThreadPools::GetLoadExecutorWorkers() {
                            static_cast<int64_t>(low.numThreads());
     if (load_executor_workers_.compare_exchange_strong(cached_workers,
                                                        initial_workers)) {
-        return initial_workers;
+        return initial_workers + readers;
     }
-    return cached_workers;
+    return cached_workers + readers;
 }
 
 }  // namespace milvus

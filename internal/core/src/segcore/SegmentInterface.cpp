@@ -30,6 +30,7 @@
 #include "Utils.h"
 #include "bitset/bitset.h"
 #include "common/Consts.h"
+#include "storage/AsyncLoadExecutor.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/GeometryCache.h"
@@ -471,7 +472,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into FillTargetEntry so the
     // take()/Arrow-convert path can short-circuit on abort.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+    fte_op_ctx.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
     fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
@@ -940,7 +941,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into the take() + Arrow-convert
     // path so RetrieveByOffsets on external fields can short-circuit.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+    fte_op_ctx.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
     fte_op_ctx.cancellation_token = cancel_token;
     FillTargetEntryWithSnapshot(snapshot,
                                 trace_ctx,
@@ -1180,7 +1181,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             continue;
         }
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+        op_ctx.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
         auto sibling =
             bulk_subscript(&op_ctx, sibling_id, row_ids.data(), count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
@@ -1221,7 +1222,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             lengths[i] = range.second - range.first;
         }
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
+        op_ctx.runtime_load_priority = milvus::storage::RetrieveLoadPriority();
         auto sibling = bulk_subscript(&op_ctx, sibling_id, row_ids, count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
         return CreateNullStructSubFieldDataArray(

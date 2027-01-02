@@ -1311,9 +1311,8 @@ GetRuntimeLimits(int64_t storage_version) {
                           : 0;
     const auto workers = ReadWorkers(async_load, sync_workers, slots);
     const auto async_workers =
-        async_load
-            ? static_cast<uint64_t>(storage::GetAsyncLoadThreadPoolSize())
-            : 0;
+        async_load ? static_cast<uint64_t>(storage::GetAsyncLoadWorkerLimit())
+                   : 0;
     const auto local_workers =
         async_load ? storage::LocalFileIOPool::GetInstance().GetWorkerCount()
                    : 0;

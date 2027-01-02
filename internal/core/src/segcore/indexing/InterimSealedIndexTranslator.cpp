@@ -299,6 +299,7 @@ InterimSealedIndexTranslator::get_cells(
     CheckCancellation(
         ctx, segment_id_, "InterimSealedIndexTranslator::get_cells()");
 
+    vec_data_->Prepare(ctx);
     const auto num_chunks = vec_data_->num_chunks();
     AssertInfo(num_chunks >= 0,
                "interim vector column has a negative chunk count");

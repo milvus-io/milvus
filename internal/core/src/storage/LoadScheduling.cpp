@@ -581,7 +581,41 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
     return folly::Executor::MID_PRI;
 }
 
+// Only HIGH and LOW are leaf read queues. MIDDLE coordinators can wait
+// synchronously on those reads and must stay on their own executor.
+class StorageReadExecutor final : public folly::CPUThreadPoolExecutor {
+ public:
+    using folly::CPUThreadPoolExecutor::CPUThreadPoolExecutor;
+};
+
 }  // namespace
+
+folly::Executor::KeepAlive<>
+BindLoadWorker(ThreadPoolPriority fallback,
+               LoadSchedulingPriority priority,
+               uint64_t sequence_id,
+               size_t* concurrency) {
+    const bool enabled = QueryLoadExecutorsEnabled();
+    if (enabled && priority == LoadSchedulingPriority::Urgent) {
+        if (concurrency) {
+            *concurrency = GetQueryReadWorkerLimit();
+        }
+        return ResolveLoadExecutor(
+            GetQuerySyncExecutor(), priority, sequence_id);
+    }
+    auto& pool = ThreadPools::GetExecutor(fallback);
+    if (concurrency) {
+        *concurrency = pool.numThreads();
+    }
+    return folly::getKeepAliveToken(&pool);
+}
+
+std::unique_ptr<folly::CPUThreadPoolExecutor>
+MakeLoadFIFOExecutor(std::pair<size_t, size_t> threads,
+                     std::shared_ptr<folly::ThreadFactory> thread_factory) {
+    return std::make_unique<StorageReadExecutor>(threads,
+                                                 std::move(thread_factory));
+}
 
 std::array<size_t, 3>
 GetLoadSchedulingWeights() {
@@ -667,8 +701,14 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
         }
         executor = bound->BaseExecutor();
     }
-    if (!executor) {
-        executor = GetDefaultAsyncLoadExecutor();
+    executor = SelectAsyncLoadExecutor(
+        std::move(executor), load_priority == LoadSchedulingPriority::Urgent);
+    // Explicit MIDDLE callbacks may synchronously join HIGH/LOW reads.
+    // Only redirect the leaf queues.
+    if (load_priority == LoadSchedulingPriority::Urgent &&
+        QueryLoadExecutorsEnabled() &&
+        dynamic_cast<StorageReadExecutor*>(executor.get())) {
+        executor = GetQuerySyncExecutor();
     }
     auto priority = ExecutorPriority(load_priority);
     // Default/external queues retain the original two-class HIGH mapping.

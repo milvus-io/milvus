@@ -33,12 +33,15 @@ RunLegacyLoad(LegacyIndexSource& source,
               milvus::OpContext* context) {
     auto options = fixed_options;
     options.op_ctx = context;
-    const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
+    const auto priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            context, LoadSchedulingPriority::High);
     auto set_context = [](storage::FileSource& source,
-                          proto::common::LoadPriority priority,
-                          folly::CancellationToken token) {
+                          LoadSchedulingPriority priority,
+                          folly::CancellationToken token,
+                          uint64_t sequence_id) {
         if (auto* remote = dynamic_cast<storage::V1RemoteSource*>(&source)) {
-            remote->SetLoadContext(priority, std::move(token));
+            remote->SetLoadContext(priority, std::move(token), sequence_id);
         }
     };
     const auto operation_token =
@@ -47,11 +50,14 @@ RunLegacyLoad(LegacyIndexSource& source,
         operation_token, co_await folly::coro::co_current_cancellation_token);
     auto run = [&]() -> folly::coro::Task<Result> {
         storage::ThrowIfCancelled(token, "load legacy index");
-        set_context(*source.source, priority, token);
+        set_context(*source.source,
+                    priority,
+                    token,
+                    context ? context->sequence_id : 0);
         // Detach this call's token on both success and failure so a cancelled
         // attempt cannot poison a later sequential Load on the same source.
         auto reset = folly::makeGuard([&] {
-            set_context(*source.source, proto::common::LoadPriority::HIGH, {});
+            set_context(*source.source, LoadSchedulingPriority::High, {}, 0);
         });
         auto reader = co_await load(*source.source, options, source.use_async);
         AssertInfo(reader != nullptr, "Legacy loader returned null result");

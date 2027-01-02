@@ -25,6 +25,7 @@
 
 #include "folly/CancellationToken.h"
 #include "storage/IndexData.h"
+#include "common/LoadSchedulingPriority.h"
 #include "storage/FileManager.h"
 #include "storage/ChunkManager.h"
 #include "storage/Types.h"
@@ -62,11 +63,12 @@ class MemFileManagerImpl : public FileManagerImpl {
                       milvus::proto::common::LoadPriority priority,
                       folly::CancellationToken token = {});
 
-    // Awaits bounded HIGH/LOW batches; issued reads drain on every failure.
+    // Preserve foreground placement for synchronous V1/V2 downloads.
     folly::coro::Task<std::map<std::string, std::unique_ptr<DataCodec>>>
     LoadIndexToMemoryAsync(const std::vector<std::string>& remote_files,
-                           milvus::proto::common::LoadPriority priority,
-                           folly::CancellationToken token = {});
+                           LoadSchedulingPriority priority,
+                           folly::CancellationToken token = {},
+                           uint64_t sequence_id = 0);
 
     std::vector<FieldDataPtr>
     CacheRawDataToMemory(const Config& config);

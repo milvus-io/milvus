@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include "segcore/retrieve_result_export_c.h"
+#include "storage/AsyncLoadExecutor.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
@@ -330,7 +331,7 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                                                materialized) {
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::LoadSchedulingPriority::High;
+                    milvus::storage::RetrieveLoadPriority();
                 auto read_lease =
                     AcquireSegmentReadLease(materialized.segment, cancel_token);
                 // Capture the request-scoped read snapshot once per segment so

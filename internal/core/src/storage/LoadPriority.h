@@ -33,6 +33,13 @@ ToLoadSchedulingPriority(int32_t configured_priority) noexcept {
 }
 
 // Two-class readers service Urgent as High.
+inline constexpr proto::common::LoadPriority
+ToIOLoadPriority(LoadSchedulingPriority priority) noexcept {
+    return priority == LoadSchedulingPriority::Low
+               ? proto::common::LoadPriority::LOW
+               : proto::common::LoadPriority::HIGH;
+}
+
 inline proto::common::LoadPriority
 ResolveLoadPriority(const OpContext* ctx,
                     proto::common::LoadPriority configured_priority =
@@ -40,9 +47,7 @@ ResolveLoadPriority(const OpContext* ctx,
     const auto priority =
         cachinglayer::LoadAdmissionController::ResolvePriority(
             ctx, ToLoadSchedulingPriority(configured_priority));
-    return priority == LoadSchedulingPriority::Low
-               ? proto::common::LoadPriority::LOW
-               : proto::common::LoadPriority::HIGH;
+    return ToIOLoadPriority(priority);
 }
 
 }  // namespace milvus

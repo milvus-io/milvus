@@ -230,6 +230,13 @@ EncodeAndUploadIndexSlice(ChunkManager* chunk_manager,
                           std::string object_key,
                           std::shared_ptr<CPluginContext> plugin_context);
 
+std::unique_ptr<DataCodec>
+DownloadAndDeserialize(ChunkManager* chunk_manager,
+                       bool is_field_data,
+                       std::optional<proto::schema::TypeSchema> array_type,
+                       const std::string& file,
+                       folly::CancellationToken cancel_token);
+
 std::vector<folly::SemiFuture<std::unique_ptr<DataCodec>>>
 GetObjectData(
     ChunkManager* remote_chunk_manager,

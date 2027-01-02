@@ -116,6 +116,8 @@
 #include "segcore/SegmentResourceEstimator.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
+#include <cstdlib>
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/LoadConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/search_result_export_c.h"
@@ -1030,6 +1032,20 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
             ASSERT_NE(slot, nullptr);
             if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 EXPECT_FALSE(column->IsMaterialized());
+                folly::CancellationSource cancel;
+                cancel.requestCancellation();
+                OpContext cancelled(cancel.getToken());
+                cancelled.runtime_load_priority =
+                    LoadSchedulingPriority::Urgent;
+                try {
+                    (void)slot->CreateReader(&cancelled)->Count();
+                    FAIL() << "cancelled interim reader must not materialize "
+                              "the source";
+                } catch (const SegcoreError& err) {
+                    EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+                }
+                EXPECT_FALSE(column->IsMaterialized());
+                op_ctx.runtime_load_priority = LoadSchedulingPriority::Urgent;
             } else if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
                 EXPECT_TRUE(column->IsMaterialized());
             }
@@ -1087,6 +1103,18 @@ TEST_P(TestLazyManifest, LazyManifestNullableVectorMaterializesOnRetrieve) {
     ASSERT_NE(proxy, nullptr);
     ASSERT_TRUE(proxy->IsLazy());
     ASSERT_FALSE(proxy->IsMaterialized());
+
+    folly::CancellationSource source;
+    source.requestCancellation();
+    OpContext cancelled(source.getToken());
+    cancelled.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    try {
+        segment_impl->prefetch_vector(&cancelled, vec);
+        FAIL() << "cancelled prefetch should not open the lazy reader";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_FALSE(proxy->IsMaterialized());
 
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
@@ -2348,6 +2376,10 @@ TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
 }
 
 TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
+    // The opt-in test must run in its own process.
+    if (std::getenv("MILVUS_TEST_QUERY_LOAD_POOLS")) {
+        storage::InitializeQueryLoadExecutors();
+    }
     auto policies =
         cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
     policies.scalarFieldCacheWarmupPolicy =
@@ -2418,7 +2450,9 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  LoadSchedulingPriority::High);
+                                  storage::QueryLoadExecutorsEnabled()
+                                      ? LoadSchedulingPriority::Urgent
+                                      : LoadSchedulingPriority::High);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -6472,6 +6506,29 @@ TEST_P(TestChunkSegmentStorageV2, DupPkAcrossChunkBoundary) {
                               : PkType(int_pk_data[dup_begin]);
     const int64_t b = dup_end;  // first row after the run (distinct PKs)
 
+    // All sorted lookups must observe the query before preparing or
+    // pinning chunks, including when the column is already resident.
+    {
+        folly::CancellationSource source;
+        source.requestCancellation();
+        OpContext cancelled(source.getToken());
+        cancelled.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        BitsetType bits(RowCount(), false);
+        BitsetTypeView view(bits);
+        EXPECT_THROW(segment->pk_range(
+                         &cancelled, proto::plan::OpType::Equal, dup, view),
+                     SegcoreError);
+        EXPECT_THROW(
+            segment->pk_binary_range(&cancelled, dup, true, dup, true, view),
+            SegcoreError);
+        IdArray ids;
+        if (pk_is_string) {
+            ids.mutable_str_id()->add_data(std::get<std::string>(dup));
+        } else {
+            ids.mutable_int_id()->add_data(std::get<int64_t>(dup));
+        }
+        EXPECT_THROW(segment->search_ids(bits, ids, &cancelled), SegcoreError);
+    }
     // 1. pk == X  (segment-level pk_range, used by UnaryExpr on sorted pk)
     {
         BitsetType bitset(RowCount(), false);
