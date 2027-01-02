@@ -71,6 +71,41 @@ class SharedValidityBitmap {
             return words_ ? words_->capacity() * sizeof(uint64_t) : 0;
         }
 
+        // Whether row `row` (below Count()) holds a value.
+        bool
+        IsValid(size_t row) const noexcept {
+            if (!words_) {
+                return true;
+            }
+            const auto word = row / kWordBits;
+            const auto bits =
+                word < count_ / kWordBits ? (*words_)[word] : tail_;
+            return (bits >> (row % kWordBits)) & 1;
+        }
+
+        // Add the rows of [start, start + out.size()) that hold a value. All of
+        // them are below Count().
+        void
+        AddTo(TargetBitmapView out, size_t start) const {
+            if (!words_) {
+                out.set();
+                return;
+            }
+            // Read complete words only. The rest is in our private tail word.
+            const auto end = start + out.size();
+            const auto full =
+                std::clamp(count_ / kWordBits * kWordBits, start, end) - start;
+            out.inplace_or(
+                TargetBitmapView(
+                    const_cast<uint64_t*>(words_->data()), start, full),
+                full);
+            for (auto i = full; i < out.size(); ++i) {
+                if (IsValid(start + i)) {
+                    out.set(i);
+                }
+            }
+        }
+
         TargetBitmap
         ToBitmap() const {
             // The constructor sets padding bits to 1 as well. Copy complete

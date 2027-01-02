@@ -14,20 +14,28 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
 
+#include "common/Common.h"
 #include "common/FieldData.h"
 #include "common/LoadInfo.h"
 #include "common/Schema.h"
 #include "common/Utils.h"
+#include "exec/expression/ExprCache.h"
+#include "folly/ScopeGuard.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "index/contracts/query/INullReader.h"
 #include "knowhere/comp/index_param.h"
+#include "monitor/Monitor.h"
 #include "pb/plan.pb.h"
 #include "plan/PlanNode.h"
 #include "query/PlanProto.h"
@@ -42,6 +50,79 @@
 #include "common/TypesPlanPb.h"
 
 namespace milvus::segcore::text_test {
+
+inline void
+RunWithIsolatedExpressionCache(const std::function<void()>& test_case) {
+    // The manager has no configuration snapshot API or public constructor.
+    // Re-execution isolates its singleton, configuration, entries and metrics
+    // from the parent test process, including fatal assertion exits.
+    const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+    auto restore_style = folly::makeGuard(
+        [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            test_case();
+            // GoogleTest prints nothing in this process, but reports what it
+            // writes to stderr when it fails.
+            const auto& result = *::testing::UnitTest::GetInstance()
+                                      ->current_test_info()
+                                      ->result();
+            for (int i = 0; i < result.total_part_count(); ++i) {
+                const auto& part = result.GetTestPartResult(i);
+                if (part.failed()) {
+                    std::cerr << part.file_name() << ":" << part.line_number()
+                              << ": " << part.message() << std::endl;
+                }
+            }
+            std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+// Has the expression cache keep every result that takes at least this long.
+inline void
+ConfigureCache(int64_t min_eval_duration_us, uint8_t admission_threshold = 1) {
+    exec::CacheConfig config;
+    config.mode = exec::CacheMode::Memory;
+    config.admission_threshold = admission_threshold;
+    config.mem_min_eval_duration_us = min_eval_duration_us;
+    AssertInfo(exec::ExprResCacheManager::Instance().SetConfig(config),
+               "cannot configure the expression cache");
+    exec::ExprResCacheManager::Instance().Clear();
+}
+
+// Runs `body` with the expression cache on, in a process of its own.
+inline void
+ExpectPassesWithCache(const std::function<void()>& body) {
+    RunWithIsolatedExpressionCache([&] {
+        ConfigureCache(0);
+        exec::ExprResCacheManager::SetEnabled(true);
+        body();
+    });
+}
+
+// Compare the optimized filter with an unoptimized full-result reference.
+class ScopedDisableTextMatchCandidates {
+ public:
+    ScopedDisableTextMatchCandidates()
+        : saved_(OPTIMIZE_EXPR_ENABLED.exchange(false)) {
+    }
+    ~ScopedDisableTextMatchCandidates() {
+        OPTIMIZE_EXPR_ENABLED.store(saved_);
+    }
+
+ private:
+    bool saved_;
+};
+
+// Rows and elements that text and phrase matches have evaluated without a
+// segment-wide query.
+inline double
+TextMatchLookups() {
+    return milvus::monitor::internal_text_match_lookup_docs_total.Value();
+}
 
 inline std::shared_ptr<milvus_storage::api::Properties>
 get_default_local_storage_config() {
@@ -232,7 +313,7 @@ ExpectOnlyTextMatchHit(const index::ITextMatchReader& reader,
                        const std::string& term,
                        int64_t expected,
                        int64_t rows) {
-    const auto hits = reader.MatchQuery(term, 1);
+    const auto hits = index::test::TextHits(reader, term);
     ASSERT_EQ(hits.size(), rows);
     for (int64_t row = 0; row < rows; ++row)
         EXPECT_EQ(hits[row], row == expected) << term << "/" << row;

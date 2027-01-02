@@ -26,6 +26,7 @@
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "knowhere/comp/index_param.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
@@ -188,7 +189,7 @@ TEST_F(SchemaReopenTest, ReopenBuildsTextIndexForNewEnableMatchField) {
 
     // No explicit Commit/Reload: Reopen already made the backfill visible.
     // No default value -> all rows null, nothing matches.
-    EXPECT_EQ(index->MatchQuery("anything", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*index, "anything").count(), 0);
     auto* null_reader =
         dynamic_cast<const milvus::index::INullReader*>(&pw.Reader());
     ASSERT_NE(null_reader, nullptr);
@@ -242,8 +243,9 @@ TEST_F(SchemaReopenTest, ReopenTextIndexIndexesDefaultValueForOldRows) {
     ASSERT_NE(index, nullptr);
 
     // No explicit Commit/Reload: every old row carries the default text.
-    EXPECT_EQ(index->MatchQuery("default", 1).count(), static_cast<size_t>(N));
-    EXPECT_EQ(index->MatchQuery("absent-token", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*index, "default").count(),
+              static_cast<size_t>(N));
+    EXPECT_EQ(index::test::TextHits(*index, "absent-token").count(), 0);
     auto* null_reader =
         dynamic_cast<const milvus::index::INullReader*>(&pw.Reader());
     ASSERT_NE(null_reader, nullptr);
@@ -303,7 +305,7 @@ TEST_F(SchemaReopenTest, ReopenBuildsTextIndexesForMultipleNewFields) {
     auto* null_index =
         dynamic_cast<const milvus::index::ITextMatchReader*>(&null_pw.Reader());
     ASSERT_NE(null_index, nullptr);
-    EXPECT_EQ(null_index->MatchQuery("anything", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*null_index, "anything").count(), 0);
     auto* null_reader =
         dynamic_cast<const milvus::index::INullReader*>(&null_pw.Reader());
     ASSERT_NE(null_reader, nullptr);
@@ -314,7 +316,7 @@ TEST_F(SchemaReopenTest, ReopenBuildsTextIndexesForMultipleNewFields) {
     auto* default_index = dynamic_cast<const milvus::index::ITextMatchReader*>(
         &default_pw.Reader());
     ASSERT_NE(default_index, nullptr);
-    EXPECT_EQ(default_index->MatchQuery("default", 1).count(),
+    EXPECT_EQ(index::test::TextHits(*default_index, "default").count(),
               static_cast<size_t>(N));
     auto* default_null_reader =
         dynamic_cast<const milvus::index::INullReader*>(&default_pw.Reader());
@@ -653,10 +655,10 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextIndexWithDefaultValue) {
         dynamic_cast<const milvus::index::INullReader*>(&pw.Reader());
     ASSERT_NE(null_reader, nullptr);
 
-    auto match_default = index->MatchQuery("default", 1);
+    auto match_default = index::test::TextHits(*index, "default");
     ASSERT_EQ(match_default.size(), static_cast<size_t>(N));
     EXPECT_EQ(match_default.count(), static_cast<size_t>(N));
-    EXPECT_EQ(index->MatchQuery("absent-token", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*index, "absent-token").count(), 0);
     auto not_null = null_reader->IsNotNull();
     ASSERT_EQ(not_null.size(), static_cast<size_t>(N));
     EXPECT_EQ(not_null.count(), static_cast<size_t>(N));
@@ -697,12 +699,12 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextIndexWithDefaultValue) {
         dynamic_cast<const milvus::index::INullReader*>(&pw_after.Reader());
     ASSERT_NE(null_after, nullptr);
 
-    auto match_alpha = index_after->MatchQuery("alpha", 1);
+    auto match_alpha = index::test::TextHits(*index_after, "alpha");
     ASSERT_EQ(match_alpha.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(match_alpha.count(), 1);
     EXPECT_TRUE(match_alpha[N]);
 
-    auto match_default_after = index_after->MatchQuery("default", 1);
+    auto match_default_after = index::test::TextHits(*index_after, "default");
     ASSERT_EQ(match_default_after.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(match_default_after.count(), static_cast<size_t>(N + 1));
     for (int64_t i = 0; i < N; ++i) {
@@ -764,7 +766,7 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextIndexNullableWithoutDefault) {
         dynamic_cast<const milvus::index::INullReader*>(&pw.Reader());
     ASSERT_NE(null_reader, nullptr);
 
-    EXPECT_EQ(index->MatchQuery("anything", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*index, "anything").count(), 0);
     auto not_null = null_reader->IsNotNull();
     ASSERT_EQ(not_null.size(), static_cast<size_t>(N));
     EXPECT_EQ(not_null.count(), 0);
@@ -797,12 +799,12 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextIndexNullableWithoutDefault) {
         dynamic_cast<const milvus::index::INullReader*>(&pw_after.Reader());
     ASSERT_NE(null_after, nullptr);
 
-    auto match_reload = index_after->MatchQuery("reload", 1);
+    auto match_reload = index::test::TextHits(*index_after, "reload");
     ASSERT_EQ(match_reload.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(match_reload.count(), 1);
     EXPECT_TRUE(match_reload[N]);
 
-    auto match_needle = index_after->MatchQuery("needle", 1);
+    auto match_needle = index::test::TextHits(*index_after, "needle");
     ASSERT_EQ(match_needle.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(match_needle.count(), 1);
     EXPECT_TRUE(match_needle[N + 2]);
@@ -919,9 +921,9 @@ TEST_F(SchemaReopenTest, LoadGrowingPhysicallyPresentTextFieldNoDoubleIndex) {
     auto* existing_null =
         dynamic_cast<const milvus::index::INullReader*>(&existing_pw.Reader());
     ASSERT_NE(existing_null, nullptr);
-    EXPECT_EQ(existing_index->MatchQuery("present", 1).count(),
+    EXPECT_EQ(index::test::TextHits(*existing_index, "present").count(),
               static_cast<size_t>(N / 2));
-    EXPECT_EQ(existing_index->MatchQuery("unused", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*existing_index, "unused").count(), 0);
     auto existing_valid = existing_null->IsNotNull();
     ASSERT_EQ(existing_valid.size(), static_cast<size_t>(N));
     EXPECT_EQ(existing_valid.count(), static_cast<size_t>(N / 2));
@@ -936,7 +938,7 @@ TEST_F(SchemaReopenTest, LoadGrowingPhysicallyPresentTextFieldNoDoubleIndex) {
     auto* added_null =
         dynamic_cast<const milvus::index::INullReader*>(&added_pw.Reader());
     ASSERT_NE(added_null, nullptr);
-    EXPECT_EQ(added_index->MatchQuery("backfilled", 1).count(),
+    EXPECT_EQ(index::test::TextHits(*added_index, "backfilled").count(),
               static_cast<size_t>(N));
     EXPECT_EQ(added_null->IsNotNull().count(), static_cast<size_t>(N));
 }
@@ -999,7 +1001,7 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextTypeFieldEnableMatch) {
     auto* null_reader =
         dynamic_cast<const milvus::index::INullReader*>(&pw.Reader());
     ASSERT_NE(null_reader, nullptr);
-    EXPECT_EQ(index->MatchQuery("anything", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*index, "anything").count(), 0);
     auto not_null = null_reader->IsNotNull();
     ASSERT_EQ(not_null.size(), static_cast<size_t>(N));
     EXPECT_EQ(not_null.count(), 0);
@@ -1014,7 +1016,7 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextTypeFieldEnableMatch) {
     auto* default_null =
         dynamic_cast<const milvus::index::INullReader*>(&default_pw.Reader());
     ASSERT_NE(default_null, nullptr);
-    EXPECT_EQ(default_index->MatchQuery("default", 1).count(),
+    EXPECT_EQ(index::test::TextHits(*default_index, "default").count(),
               static_cast<size_t>(N));
     auto default_not_null = default_null->IsNotNull();
     ASSERT_EQ(default_not_null.size(), static_cast<size_t>(N));
@@ -1053,7 +1055,7 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextTypeFieldEnableMatch) {
         dynamic_cast<const milvus::index::INullReader*>(&pw_after.Reader());
     ASSERT_NE(null_after, nullptr);
 
-    auto match = index_after->MatchQuery("lob", 1);
+    auto match = index::test::TextHits(*index_after, "lob");
     ASSERT_EQ(match.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(match.count(), 1);
     EXPECT_TRUE(match[N]);
@@ -1075,10 +1077,11 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextTypeFieldEnableMatch) {
         &default_pw_after.Reader());
     ASSERT_NE(default_null_after, nullptr);
 
-    auto default_match = default_index_after->MatchQuery("default", 1);
+    auto default_match = index::test::TextHits(*default_index_after, "default");
     ASSERT_EQ(default_match.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(default_match.count(), static_cast<size_t>(N));
-    auto override_match = default_index_after->MatchQuery("override", 1);
+    auto override_match =
+        index::test::TextHits(*default_index_after, "override");
     ASSERT_EQ(override_match.size(), static_cast<size_t>(N + M));
     EXPECT_EQ(override_match.count(), 1);
     EXPECT_TRUE(override_match[N]);
@@ -1169,7 +1172,7 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsStructArrayVarcharTextIndex) {
         dynamic_cast<const milvus::index::INullReader*>(&pw.Reader());
     ASSERT_NE(null_reader, nullptr);
 
-    EXPECT_EQ(index->MatchQuery("anything", 1).count(), 0);
+    EXPECT_EQ(index::test::TextHits(*index, "anything").count(), 0);
     auto not_null = null_reader->IsNotNull();
     ASSERT_EQ(not_null.size(), static_cast<size_t>(E));
     EXPECT_EQ(not_null.count(), 0);
@@ -1218,7 +1221,7 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsStructArrayVarcharTextIndex) {
         dynamic_cast<const milvus::index::INullReader*>(&pw_after.Reader());
     ASSERT_NE(null_after, nullptr);
 
-    auto match = index_after->MatchQuery("struct", 1);
+    auto match = index::test::TextHits(*index_after, "struct");
     ASSERT_EQ(match.size(), static_cast<size_t>(E + 2));
     EXPECT_EQ(match.count(), 1);
     EXPECT_TRUE(match[E]);

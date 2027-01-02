@@ -1,17 +1,31 @@
-use std::ffi::c_void;
+use std::{ffi::c_void, sync::Arc};
 
 use tantivy::{
-    query::{BooleanQuery, PhraseQuery},
+    query::{BooleanQuery, MatchRule, PreparedMatch},
     tokenizer::{TextAnalyzer, TokenStream},
-    Term,
+    TantivyError, Term,
 };
 
 use crate::{
-    analyzer::standard_analyzer, error::TantivyBindingError, index_reader::IndexReaderWrapper,
+    analyzer::standard_analyzer,
+    error::{Result, TantivyBindingError},
+    index_reader::IndexReaderWrapper,
 };
-use crate::{
-    bitset_wrapper::BitsetWrapper, direct_bitset_collector::DirectBitsetCollector, error::Result,
-};
+
+pub(crate) fn match_error(error: TantivyError) -> TantivyBindingError {
+    match error {
+        // The row range and the bitmaps come from the caller, not the end user.
+        TantivyError::InvalidArgument(reason) => TantivyBindingError::InternalError(reason),
+        // Term dictionary and posting reads previously returned io::Error
+        // directly. Preserve the distinct NotFound code across the C ABI.
+        TantivyError::IoError(err) => {
+            let err =
+                Arc::try_unwrap(err).unwrap_or_else(|err| std::io::Error::new(err.kind(), err));
+            TantivyBindingError::IOError(err)
+        }
+        other => other.into(),
+    }
+}
 
 impl IndexReaderWrapper {
     // Tokenize `q` with the field's analyzer (falling back to the standard one)
@@ -34,39 +48,18 @@ impl IndexReaderWrapper {
         terms
     }
 
-    // split the query string into multiple tokens using index's default tokenizer,
-    // and then execute the disconjunction of term query.
-    pub(crate) fn match_query(&self, q: &str, bitset: *mut c_void) -> Result<()> {
-        let terms: Vec<Term> = self.tokenize_terms(q).into_iter().map(|(_, t)| t).collect();
-        let collector = DirectBitsetCollector {
-            bitset_wrapper: BitsetWrapper::new(bitset, self.set_bitset),
-            terms: terms.clone(),
-        };
-        let query = BooleanQuery::new_multiterms_query(terms);
-        let searcher = self.reader.searcher();
-        searcher
-            .search(&query, &collector)
-            .map_err(TantivyBindingError::TantivyError)
-    }
-
-    pub(crate) fn match_query_with_minimum(
-        &self,
-        q: &str,
-        min_should_match: usize,
-        bitset: *mut c_void,
-    ) -> Result<()> {
-        use tantivy::query::{Occur, TermQuery};
-        use tantivy::schema::IndexRecordOption;
-        let mut subqueries: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
-        for (_, term) in self.tokenize_terms(q) {
-            subqueries.push((
-                Occur::Should,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
-        }
-        let effective_min = std::cmp::max(1, min_should_match);
-        let query = BooleanQuery::with_minimum_required_clauses(subqueries, effective_min);
-        self.search(&query, bitset)
+    pub(crate) fn prepare_text_match(&self, q: &str, rule: MatchRule) -> Result<PreparedMatch> {
+        let prepared = PreparedMatch::new(
+            self.reader.searcher(),
+            self.field,
+            self.tokenize_terms(q),
+            rule,
+        )
+        .map_err(match_error)?;
+        Ok(match self.id_field {
+            Some(field) => prepared.with_row_id_field(field),
+            None => prepared,
+        })
     }
 
     // tokenize the query and OR a fuzzy (edit-distance) term query per token.
@@ -85,43 +78,20 @@ impl IndexReaderWrapper {
                 max_edit_distance
             )));
         }
-        // An edit distance of 0 is exactly a term match. Take the cheaper
-        // multiterms path instead of building a Levenshtein automaton per token.
-        if max_edit_distance == 0 {
-            return self.match_query(q, bitset);
-        }
-        use tantivy::query::FuzzyTermQuery;
-        let distance = max_edit_distance as u8;
-        let queries: Vec<Box<dyn tantivy::query::Query>> = self
-            .tokenize_terms(q)
-            .into_iter()
-            .map(|(_, term)| {
-                Box::new(FuzzyTermQuery::new(term, distance, true))
-                    as Box<dyn tantivy::query::Query>
-            })
-            .collect();
-        // A pure disjunction (OR) over the per-token fuzzy queries.
-        let query = BooleanQuery::union(queries);
+        use tantivy::query::{FuzzyTermQuery, Query};
+        let terms = self.tokenize_terms(q).into_iter().map(|(_, term)| term);
+        let query = if max_edit_distance == 0 {
+            BooleanQuery::new_multiterms_query(terms.collect())
+        } else {
+            let queries = terms
+                .map(|term| {
+                    Box::new(FuzzyTermQuery::new(term, max_edit_distance as u8, true))
+                        as Box<dyn Query>
+                })
+                .collect();
+            BooleanQuery::union(queries)
+        };
         self.search(&query, bitset)
-    }
-
-    // split the query string into multiple tokens using index's default tokenizer,
-    // and then execute the disconjunction of term query.
-    pub(crate) fn phrase_match_query(&self, q: &str, slop: u32, bitset: *mut c_void) -> Result<()> {
-        let mut terms_with_offset = self.tokenize_terms(q);
-        // An analyzer can emit a token twice at one position. One copy is enough,
-        // and PhraseQuery would read its posting list once for each copy.
-        terms_with_offset.sort_unstable();
-        terms_with_offset.dedup();
-        if terms_with_offset.len() <= 1 {
-            // tantivy will panic when terms.len() <= 1, so we forward to text match instead.
-            let terms: Vec<Term> = terms_with_offset.into_iter().map(|(_, t)| t).collect();
-            let query = BooleanQuery::new_multiterms_query(terms);
-            return self.search(&query, bitset);
-        }
-
-        let phrase_query = PhraseQuery::new_with_offset_and_slop(terms_with_offset, slop);
-        self.search(&phrase_query, bitset)
     }
 
     pub(crate) fn register_tokenizer(&self, tokenizer_name: String, tokenizer: TextAnalyzer) {
@@ -133,9 +103,36 @@ impl IndexReaderWrapper {
 mod tests {
     use std::{collections::HashSet, ffi::c_void};
 
+    use tantivy::query::MatchRule::{self, AtLeast, Phrase};
     use tempfile::TempDir;
 
-    use crate::{index_writer::IndexWriterWrapper, util::set_bitset, TantivyIndexVersion};
+    use crate::{
+        array::{free_rust_result, RustResult, Value},
+        error::TantivyBindingErrorCode,
+        index_reader::IndexReaderWrapper,
+        index_reader_text_c::{
+            tantivy_free_text_match, tantivy_prepare_text_match, tantivy_text_match, TextBitmap,
+        },
+        index_writer::IndexWriterWrapper,
+        util::set_bitset,
+        TantivyIndexVersion,
+    };
+
+    impl IndexReaderWrapper {
+        pub(crate) fn matching_rows(&self, text: &str, rule: MatchRule) -> HashSet<u32> {
+            let count = self.count().unwrap();
+            let mut words = vec![0; (count as usize).div_ceil(64)];
+            assert!(self
+                .prepare_text_match(text, rule)
+                .unwrap()
+                .match_into(0, None, &mut words, count as usize)
+                .unwrap());
+            (0..count)
+                .filter(|&row| words[row as usize / 64] & (1 << (row % 64)) != 0)
+                .collect()
+        }
+    }
+
     #[test]
     fn test_tokenizer_position_mode_phrase_match_after_reopen() {
         use crate::{analyzer::create_analyzer, index_reader::IndexReaderWrapper};
@@ -192,14 +189,7 @@ mod tests {
                             },
                         ),
                     ] {
-                        let mut result: HashSet<u32> = HashSet::new();
-                        reader
-                            .phrase_match_query(
-                                "alpha beta",
-                                slop,
-                                &mut result as *mut _ as *mut c_void,
-                            )
-                            .unwrap();
+                        let result = reader.matching_rows("alpha beta", Phrase { slop });
                         assert_eq!(
                             result,
                             expected.into_iter().collect(),
@@ -254,10 +244,7 @@ mod tests {
                     ),
                     ("a 🔥 b", if mode == "token" { vec![2, 3] } else { vec![3] }),
                 ] {
-                    let mut result: HashSet<u32> = HashSet::new();
-                    reader
-                        .phrase_match_query(query, 0, &mut result as *mut _ as *mut c_void)
-                        .unwrap();
+                    let result = reader.matching_rows(query, Phrase { slop: 0 });
                     assert_eq!(result, expected.into_iter().collect(), "{mode}: {query}");
                 }
             }
@@ -288,21 +275,15 @@ mod tests {
 
         writer.commit().unwrap();
 
-        let slop = 1;
         let reader = writer.create_reader(set_bitset).unwrap();
-        let mut res: HashSet<u32> = HashSet::new();
-        reader
-            .phrase_match_query("网球滑雪", slop, &mut res as *mut _ as *mut c_void)
-            .unwrap();
-        assert_eq!(res, vec![0].into_iter().collect::<HashSet<u32>>());
-
-        let slop = 2;
-        let mut res: HashSet<u32> = HashSet::new();
-        let reader = writer.create_reader(set_bitset).unwrap();
-        reader
-            .phrase_match_query("网球滑雪", slop, &mut res as *mut _ as *mut c_void)
-            .unwrap();
-        assert_eq!(res, vec![0, 1].into_iter().collect::<HashSet<u32>>());
+        assert_eq!(
+            reader.matching_rows("网球滑雪", Phrase { slop: 1 }),
+            HashSet::from([0])
+        );
+        assert_eq!(
+            reader.matching_rows("网球滑雪", Phrase { slop: 2 }),
+            HashSet::from([0, 1])
+        );
     }
 
     // jieba also emits the parts of a long word, and the pinyin filter spells out
@@ -350,10 +331,7 @@ mod tests {
             writer.commit().unwrap();
             let reader = writer.create_reader(set_bitset).unwrap();
             for slop in [0, 1] {
-                let mut hits: HashSet<u32> = HashSet::new();
-                reader
-                    .phrase_match_query(phrase, slop, &mut hits as *mut _ as *mut c_void)
-                    .unwrap();
+                let hits = reader.matching_rows(phrase, Phrase { slop });
                 assert_eq!(
                     hits,
                     expected.iter().copied().collect(),
@@ -395,10 +373,7 @@ mod tests {
             ("六 八", vec![4]),
             ("六七 八", vec![5]),
         ] {
-            let mut hits: HashSet<u32> = HashSet::new();
-            reader
-                .phrase_match_query(phrase, 0, &mut hits as *mut _ as *mut c_void)
-                .unwrap();
+            let hits = reader.matching_rows(phrase, Phrase { slop: 0 });
             assert_eq!(hits, expected.into_iter().collect(), "{phrase}");
         }
     }
@@ -427,15 +402,12 @@ mod tests {
 
         let reader = writer.create_reader(set_bitset).unwrap();
 
-        let mut res: HashSet<u32> = HashSet::new();
-        reader
-            .match_query("hello world", &mut res as *mut _ as *mut c_void)
-            .unwrap();
+        let res = reader.matching_rows("hello world", AtLeast(1));
         assert_eq!(res, (0..100000).collect::<HashSet<u32>>());
     }
 
     #[test]
-    fn test_min_should_match_match_query() {
+    fn test_minimum_should_match() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut writer = IndexWriterWrapper::create_text_writer(
             "text",
@@ -461,33 +433,19 @@ mod tests {
 
         let reader = writer.create_reader(set_bitset).unwrap();
 
-        // min=1 behaves like union of tokens
-        let mut res: HashSet<u32> = HashSet::new();
-        reader
-            .match_query_with_minimum("a b", 1, &mut res as *mut _ as *mut c_void)
-            .unwrap();
-        assert_eq!(res, vec![0, 1, 2, 4].into_iter().collect::<HashSet<u32>>());
-
-        // min=2 requires at least two tokens
-        res.clear();
-        reader
-            .match_query_with_minimum("a b c", 2, &mut res as *mut _ as *mut c_void)
-            .unwrap();
-        assert_eq!(res, vec![0, 1, 2, 4].into_iter().collect::<HashSet<u32>>());
-
-        // min=3 requires all three tokens
-        res.clear();
-        reader
-            .match_query_with_minimum("a b c", 3, &mut res as *mut _ as *mut c_void)
-            .unwrap();
-        assert_eq!(res, vec![4].into_iter().collect::<HashSet<u32>>());
-
-        // large min should yield empty
-        res.clear();
-        reader
-            .match_query_with_minimum("a b c", 10, &mut res as *mut _ as *mut c_void)
-            .unwrap();
-        assert!(res.is_empty());
+        assert_eq!(
+            reader.matching_rows("a b", AtLeast(1)),
+            HashSet::from([0, 1, 2, 4])
+        );
+        assert_eq!(
+            reader.matching_rows("a b c", AtLeast(2)),
+            HashSet::from([0, 1, 2, 4])
+        );
+        assert_eq!(
+            reader.matching_rows("a b c", AtLeast(3)),
+            HashSet::from([4])
+        );
+        assert!(reader.matching_rows("a b c", AtLeast(10)).is_empty());
     }
 
     #[test]
@@ -528,6 +486,15 @@ mod tests {
             .unwrap();
         assert!(res.is_empty());
 
+        reader
+            .fuzzy_match_query(
+                "apple allergy apple",
+                0,
+                std::ptr::from_mut(&mut res).cast(),
+            )
+            .unwrap();
+        assert_eq!(res, HashSet::from([0, 2]));
+
         // distance 2 still matches only "allergy"; "allergic" is distance 3 away.
         res.clear();
         reader
@@ -549,5 +516,327 @@ mod tests {
         assert!(reader
             .fuzzy_match_query("alergy", 256, &mut res as *mut _ as *mut c_void)
             .is_err());
+    }
+    // A reader over one document per text, committed every `per_segment` texts
+    // so that the index has several tantivy segments.
+    fn text_reader(texts: &[String], per_segment: usize) -> IndexReaderWrapper {
+        text_reader_with("", texts, per_segment)
+    }
+
+    fn text_reader_with(
+        analyzer_params: &str,
+        texts: &[String],
+        per_segment: usize,
+    ) -> IndexReaderWrapper {
+        let dir = TempDir::new().unwrap();
+        let mut writer = IndexWriterWrapper::create_text_writer(
+            "text",
+            dir.path().to_str().unwrap(),
+            "default",
+            analyzer_params,
+            "",
+            1,
+            50_000_000,
+            false,
+            false,
+            TantivyIndexVersion::default_version(),
+        )
+        .unwrap();
+        for (row, text) in texts.iter().enumerate() {
+            writer.add(text.as_str(), Some(row as i64)).unwrap();
+            if row % per_segment == per_segment - 1 {
+                writer.commit().unwrap();
+            }
+        }
+        writer.commit().unwrap();
+        writer.create_reader(set_bitset).unwrap()
+    }
+
+    fn assert_handled(result: RustResult) {
+        assert!(result.success && matches!(result.value, Value::U32(1)));
+        free_rust_result(result);
+    }
+
+    fn assert_error(result: RustResult, code: TantivyBindingErrorCode) {
+        assert!(!result.success);
+        assert_eq!(result.error_code, code);
+        free_rust_result(result);
+    }
+
+    fn bitmap(words: &mut [u64], bit_len: usize) -> TextBitmap {
+        TextBitmap {
+            words: words.as_mut_ptr(),
+            word_count: words.len(),
+            bit_len,
+        }
+    }
+
+    struct Prepared(*mut c_void);
+
+    impl Prepared {
+        fn new(reader: &mut IndexReaderWrapper, q: &str, phrase: bool, parameter: u32) -> Self {
+            let query = if q.is_empty() {
+                std::ptr::null()
+            } else {
+                q.as_ptr().cast()
+            };
+            let result = unsafe {
+                tantivy_prepare_text_match(
+                    std::ptr::from_mut(reader).cast(),
+                    query,
+                    q.len(),
+                    phrase,
+                    parameter,
+                )
+            };
+            assert!(result.success);
+            let Value::Ptr(ptr) = result.value else {
+                panic!("expected a prepared match")
+            };
+            assert!(!ptr.is_null());
+            free_rust_result(result);
+            Self(ptr)
+        }
+
+        fn all(&mut self, words: &mut [u64], bits: usize) -> RustResult {
+            unsafe { tantivy_text_match(self.0, 0, std::ptr::null(), bitmap(words, bits)) }
+        }
+
+        /// Returns whether the index can address rows.
+        fn range(&mut self, start: u32, want: &[u64], words: &mut [u64], bits: usize) -> bool {
+            assert_eq!(want.len(), bits.div_ceil(64));
+            let output = bitmap(words, bits);
+            let result = unsafe { tantivy_text_match(self.0, start, want.as_ptr(), output) };
+            assert!(result.success);
+            let Value::U32(answered @ 0..=1) = result.value else {
+                panic!("expected a flag")
+            };
+            free_rust_result(result);
+            answered == 1
+        }
+    }
+
+    impl Drop for Prepared {
+        fn drop(&mut self) {
+            unsafe { tantivy_free_text_match(self.0) }
+        }
+    }
+
+    // Both outputs must agree for analyzers that stack tokens at a position.
+    #[test]
+    fn prepared_phrase_with_stacked_tokens() {
+        let decompounder = r#"{"tokenizer": "standard", "filter": [{"type": "decompounder", "word_list": ["bank"]}]}"#;
+        let pinyin = r#"{"tokenizer": "jieba", "filter": ["pinyin"]}"#;
+        for (analyzer, texts, phrases) in [
+            (
+                decompounder,
+                ["bank", "bankbank", "bank bank"],
+                ["bankbank", "bank bank"],
+            ),
+            (
+                pinyin,
+                ["我在上海市工作", "伤害是", "自暴自弃"],
+                ["上海市", "自暴自弃"],
+            ),
+        ] {
+            let mut reader = text_reader_with(analyzer, &texts.map(String::from), 3);
+            for phrase in phrases {
+                for slop in [0, 1] {
+                    let mut prepared = Prepared::new(&mut reader, phrase, true, slop);
+                    let mut range = [0];
+                    let mut full = [0];
+                    assert!(prepared.range(0, &[7], &mut range, 3));
+                    assert_handled(prepared.all(&mut full, 3));
+                    assert_ne!(full, [0], "{phrase} slop {slop}");
+                    assert_eq!(range, full, "{phrase} slop {slop}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_match_over_two_segments() {
+        let mut docs = vec!["green".to_owned(); 130];
+        for i in [0, 63, 129] {
+            docs[i] = "red blue".into();
+        }
+        docs[64] = "red extra blue".into();
+        docs[127] = "blue red".into();
+        docs[128] = "red red".into();
+        let mut reader = text_reader(&docs, 65);
+        assert_eq!(reader.reader.searcher().segment_readers().len(), 2);
+        for (phrase, q, arg, expected) in [
+            (
+                false,
+                "red blue red",
+                0,
+                &[0usize, 63, 64, 127, 128, 129][..],
+            ),
+            (false, "red red absent", 2, &[0, 63, 64, 127, 128, 129]),
+            (false, "red red blue absent", 3, &[0, 63, 64, 127, 129]),
+            (false, "red blue", 2, &[0, 63, 64, 127, 129]),
+            (false, "missing", 1, &[]),
+            (true, "red blue", 0, &[0, 63, 129]),
+            (true, "red blue", 1, &[0, 63, 64, 129]),
+            (true, "red red", 0, &[128]),
+            (true, "blue", 0, &[0, 63, 64, 127, 129]),
+            (true, "", 0, &[]),
+        ] {
+            // Preserve previous hits, tail padding and the spare capacity.
+            let mut words = [4u64, 0, 1 << 63, 0xdead_beef];
+            let mut want = words;
+            for &id in expected {
+                want[id / 64] |= 1u64 << (id % 64);
+            }
+            let mut prepared = Prepared::new(&mut reader, q, phrase, arg);
+            assert_handled(prepared.all(&mut words, docs.len()));
+            assert_eq!(words, want, "{q} / {arg}");
+        }
+    }
+
+    #[test]
+    fn prepared_range_then_full_uses_the_same_snapshot() {
+        use TantivyBindingErrorCode::Internal;
+        let mut docs = vec!["red".to_owned(); 130];
+        docs[65] = "blue".into();
+        let mut reader = text_reader(&docs, 65);
+        let mut prepared = Prepared::new(&mut reader, "red", false, 1);
+        drop(reader);
+
+        // Rows 60, 65 and 124. Extra wanted bits must not leak into the
+        // padding or skip hits at the start of the next chunk.
+        let mut words = [2, 1 << 60, 0xdead_beef];
+        assert!(prepared.range(60, &[(1 << 5) | 1, u64::MAX], &mut words, 65));
+        assert_eq!(words, [3, (1 << 60) | 1, 0xdead_beef]);
+        let mut tail = [0];
+        assert!(prepared.range(125, &[u64::MAX], &mut tail, 5));
+        assert_eq!(tail, [0b11111]);
+
+        // Full output must cover all rows, not just a range.
+        words = [0; 3];
+        assert_error(prepared.all(&mut words, 65), Internal);
+        assert_eq!(words, [0; 3]);
+        assert_handled(prepared.all(&mut words, 130));
+        assert_eq!(words, [u64::MAX, u64::MAX ^ 2, 3]);
+    }
+
+    #[test]
+    fn prepared_match_validates_ffi_buffers() {
+        use std::ptr::{from_mut, null, null_mut};
+        use TantivyBindingErrorCode::{Internal, InvalidArgument};
+
+        let mut reader = text_reader(&vec!["red".to_owned(); 65], 65);
+        let ptr = from_mut(&mut reader).cast();
+        let query = b"red".as_ptr().cast();
+        for (p, q, len, code) in [
+            (null_mut(), query, 3, Internal),
+            (ptr, null(), 3, InvalidArgument),
+            (ptr, query, usize::MAX, InvalidArgument),
+            (ptr, b"\xff".as_ptr().cast(), 1, InvalidArgument),
+        ] {
+            assert_error(
+                unsafe { tantivy_prepare_text_match(p, q, len, false, 1) },
+                code,
+            );
+        }
+
+        let prepared = Prepared::new(&mut reader, "red", false, 1);
+        let mut buf = [3u64, 5];
+        let out = buf.as_mut_ptr();
+        let misaligned = out.cast::<u8>().wrapping_add(1).cast();
+        for (words, word_count, bit_len) in [
+            (null_mut(), 2, 65),
+            (misaligned, 2, 65),
+            (out, 1, 65),
+            (out, 2, 64),
+            (out, usize::MAX, 65),
+            (out, 2, usize::MAX),
+        ] {
+            let output = TextBitmap {
+                words,
+                word_count,
+                bit_len,
+            };
+            assert_error(
+                unsafe { tantivy_text_match(prepared.0, 0, null(), output) },
+                Internal,
+            );
+            assert_eq!(buf, [3, 5]);
+        }
+        for (start, want) in [(1, null()), (0, misaligned.cast_const())] {
+            let output = bitmap(&mut buf, 65);
+            assert_error(
+                unsafe { tantivy_text_match(prepared.0, start, want, output) },
+                Internal,
+            );
+        }
+        assert_eq!(buf, [3, 5]);
+        let empty = || TextBitmap {
+            words: null_mut(),
+            word_count: 0,
+            bit_len: 0,
+        };
+        unsafe {
+            // A null mask requests the full snapshot, even for zero bits.
+            // A non-null empty mask selects an empty chunk.
+            let want = std::ptr::dangling::<u64>();
+            assert_error(tantivy_text_match(null_mut(), 0, want, empty()), Internal);
+            assert_error(tantivy_text_match(null_mut(), 0, null(), empty()), Internal);
+            assert_error(tantivy_text_match(prepared.0, 0, null(), empty()), Internal);
+            assert_handled(tantivy_text_match(prepared.0, 0, want, empty()));
+            let mut reader = text_reader(&[], 1);
+            let mut no_terms = Prepared::new(&mut reader, "", false, 0);
+            assert_handled(no_terms.all(&mut [], 0));
+            tantivy_free_text_match(null_mut());
+        }
+    }
+
+    #[test]
+    fn prepared_match_maps_v5_rows_in_full_results_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut writer = IndexWriterWrapper::create_text_writer(
+            "text",
+            path,
+            "default",
+            "",
+            "",
+            1,
+            50_000_000,
+            false,
+            false,
+            TantivyIndexVersion::V5,
+        )
+        .unwrap();
+        for (row, text) in [
+            (5, "senior engineer"),
+            (17, "sales lead"),
+            (42, "staff engineer"),
+        ] {
+            writer.add(text, Some(row)).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut reader = IndexReaderWrapper::load(path, false, set_bitset).unwrap();
+        let mut words = [0x0100u64];
+        let mut missing = Prepared::new(&mut reader, "missing", false, 1);
+        // Reject an undersized bitmap even if the term is absent.
+        assert_error(
+            missing.all(&mut words, 2),
+            TantivyBindingErrorCode::Internal,
+        );
+        let mut term = Prepared::new(&mut reader, "engineer", false, 1);
+        assert!(!term.range(0, &[u64::MAX], &mut words, 43));
+        assert_eq!(words, [0x0100]);
+        assert_handled(term.all(&mut words, 43));
+        assert_eq!(words, [0x0100 | (1 << 5) | (1 << 42)]);
+
+        let mut phrase = Prepared::new(&mut reader, "staff engineer", true, 0);
+        words = [0x0100];
+        assert!(!phrase.range(0, &[u64::MAX], &mut words, 43));
+        // Three local docs do not imply that the mapped ids fit in three bits.
+        assert_error(phrase.all(&mut words, 3), TantivyBindingErrorCode::Internal);
+        assert_eq!(words, [0x0100]);
+        assert_handled(phrase.all(&mut words, 43));
+        assert_eq!(words, [0x0100 | (1 << 42)]);
     }
 }

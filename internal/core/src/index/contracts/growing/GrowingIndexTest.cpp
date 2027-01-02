@@ -37,6 +37,7 @@
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/growing/GrowingVectorSource.h"
 #include "index/growing/KnowhereGrowingVectorIndex.h"
@@ -321,7 +322,7 @@ TEST(GrowingIndexContractTest, TextElementCountIsIndependentOfRowCoverage) {
     EXPECT_EQ(pin.Reader().CoordDomain(), Domain::Element);
     EXPECT_TRUE(pin.Reader().Caps().nested);
     const auto& text = dynamic_cast<const ITextMatchReader&>(pin.Reader());
-    auto hits = text.PhraseMatchQuery("new york", 99);
+    auto hits = TextHits(text, "new york", TextQueryKind::Phrase, 99);
     ASSERT_EQ(hits.size(), 3);
     EXPECT_FALSE(hits[0]);
     EXPECT_TRUE(hits[1]);
@@ -370,7 +371,7 @@ TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {
     const auto* first_nulls = dynamic_cast<const INullReader*>(&first.Reader());
     ASSERT_NE(first_text, nullptr);
     ASSERT_NE(first_nulls, nullptr);
-    auto first_hits = first_text->MatchQuery("beta", 1);
+    auto first_hits = TextHits(*first_text, "beta");
     ASSERT_EQ(first_hits.size(), 3);
     EXPECT_TRUE(first_hits[0]);
     EXPECT_FALSE(first_hits[1]);
@@ -403,12 +404,12 @@ TEST(GrowingIndexContractTest, AppendOwnsInputAndFlushPublishesCompletePrefix) {
     EXPECT_EQ(latest.Reader().Count(), 4);
     EXPECT_EQ(first.CoveredRowEnd(), 3);
     EXPECT_EQ(first.Reader().Count(), 3);
-    first_hits = first_text->MatchQuery("beta", 1);
+    first_hits = TextHits(*first_text, "beta");
     EXPECT_EQ(first_hits.size(), 3);
     const auto* latest_text =
         dynamic_cast<const ITextMatchReader*>(&latest.Reader());
     ASSERT_NE(latest_text, nullptr);
-    auto latest_hits = latest_text->MatchQuery("beta", 1);
+    auto latest_hits = TextHits(*latest_text, "beta");
     ASSERT_EQ(latest_hits.size(), 4);
     EXPECT_TRUE(latest_hits[3]);
     owner.Flush();
@@ -437,7 +438,7 @@ TEST(GrowingIndexContractTest,
     EXPECT_EQ(latest.CoveredRowEnd(), 4);
     EXPECT_EQ(latest.Reader().Count(), 4);
     const auto& reader = dynamic_cast<const TextIndexReader&>(latest.Reader());
-    const auto hits = reader.PhraseMatchQuery("red blue", 0);
+    const auto hits = TextHits(reader, "red blue", TextQueryKind::Phrase, 0);
     ASSERT_EQ(hits.size(), 4);
     EXPECT_EQ(hits.count(), 1);
     EXPECT_TRUE(hits[2]);

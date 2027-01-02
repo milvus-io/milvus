@@ -1115,7 +1115,13 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     PreCheckOverflow(int64_t batch_size, OffsetVector* input = nullptr);
 
     VectorPtr
-    ExecTextMatch(const OffsetVector* offsets);
+    ExecTextMatch(EvalCtx& context);
+
+    // Count a cache miss that was answered without a full result. The cache
+    // applies its usual rules: return whether this evaluation is slow enough and
+    // came back often enough to compute the full result and keep it.
+    bool
+    TextMatchBelongsInCache();
 
     std::optional<VectorPtr>
     ExecNgramMatch(EvalCtx& context);
@@ -1159,6 +1165,12 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
     SingleElement value_arg_;
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
     bool enable_sub_expr_cache_write_{true};
+
+    // Reused until the expression has a complete cached result.
+    std::unique_ptr<index::ITextMatchQuery> text_match_query_;
+    // Time it has taken without a complete result.
+    int64_t text_match_us_{0};
+    bool text_match_observed_{false};
 
     // Cached regex objects — constructed once per segment, reused across batches.
     bool regex_cache_inited_{false};

@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 #include <type_traits>
+#include <utility>
 
 #include "common/EasyAssert.h"
 #include "tantivy-error.h"
@@ -53,6 +54,64 @@ guess_data_type() {
               "guess_data_type: unsupported data type: {}",
               typeid(T).name());
 }
+
+inline TextBitmap
+BorrowTextBitmap(TargetBitmap& bitmap) {
+    static_assert(std::is_same_v<TargetBitmap::data_type, uint64_t>);
+    return {bitmap.data(), bitmap.size_in_elements(), bitmap.size()};
+}
+
+// One tokenized query and its reader snapshot. Use on one thread at a time.
+class TextMatch {
+ public:
+    TextMatch(void* reader,
+              std::string_view text,
+              bool phrase,
+              uint32_t parameter) {
+        auto res = RustResultWrapper(tantivy_prepare_text_match(
+            reader, text.data(), text.size(), phrase, parameter));
+        AssertTantivyOk(
+            res, "failed to prepare text match: {}", res.result_->error);
+        AssertInfo(res.result_->value.tag == Value::Tag::Ptr &&
+                       res.result_->value.ptr._0 != nullptr,
+                   "preparing a text match returned no handle");
+        handle_.reset(res.result_->value.ptr._0);
+    }
+
+    // No selection writes the entire snapshot. Otherwise bit i in both
+    // bitmaps is row start + i. A mapped reader can decline a selection.
+    bool
+    match_into(TargetBitmap& hits,
+               uint32_t start = 0,
+               TargetBitmapView wanted = {}) {
+        AssertInfo(
+            wanted.empty() ||
+                (wanted.data() != hits.data() && wanted.offset() == 0 &&
+                 wanted.size() == hits.size()),
+            "text match needs distinct, aligned bitmaps of the same size");
+        auto res = RustResultWrapper(
+            tantivy_text_match(handle_.get(),
+                               start,
+                               wanted.empty() ? nullptr : wanted.data(),
+                               BorrowTextBitmap(hits)));
+        AssertTantivyOk(res, "TextMatch.match_into: {}", res.result_->error);
+        const auto& value = res.result_->value;
+        AssertInfo(
+            value.tag == Value::Tag::U32 &&
+                (value.u32._0 == 1 || (!wanted.empty() && value.u32._0 == 0)),
+            "TextMatch.match_into: invalid result");
+        return value.u32._0 != 0;
+    }
+
+ private:
+    struct Deleter {
+        void
+        operator()(void* handle) const noexcept {
+            tantivy_free_text_match(handle);
+        }
+    };
+    std::unique_ptr<void, Deleter> handle_;
+};
 
 // TODO: should split this into IndexWriter & IndexReader.
 struct TantivyIndexWrapper {
@@ -998,30 +1057,9 @@ struct TantivyIndexWrapper {
             "TantivyIndexWrapper.regex_match_query: invalid result type");
     }
 
-    void
-    match_query(std::string_view query,
-                uintptr_t min_should_match,
-                void* bitset) {
-        auto array = tantivy_match_query(
-            reader_, query.data(), query.size(), min_should_match, bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(
-            res, "TantivyIndexWrapper.match_query: {}", res.result_->error);
-        AssertInfo(res.result_->value.tag == Value::Tag::None,
-                   "TantivyIndexWrapper.match_query: invalid result type");
-    }
-
-    void
-    phrase_match_query(std::string_view query, uint32_t slop, void* bitset) {
-        auto array = tantivy_phrase_match_query(
-            reader_, query.data(), query.size(), slop, bitset);
-        auto res = RustResultWrapper(array);
-        AssertTantivyOk(res,
-                        "TantivyIndexWrapper.phrase_match_query: {}",
-                        res.result_->error);
-        AssertInfo(
-            res.result_->value.tag == Value::Tag::None,
-            "TantivyIndexWrapper.phrase_match_query: invalid result type");
+    TextMatch
+    text_match(std::string_view text, bool phrase, uint32_t parameter) const {
+        return TextMatch(reader_, text, phrase, parameter);
     }
 
     void

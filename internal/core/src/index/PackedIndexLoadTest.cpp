@@ -33,6 +33,7 @@
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "storage/EntryStreamUtils.h"
@@ -340,7 +341,7 @@ TEST(ScalarIndexV3AsyncTest, TextMatchesAndNulls) {
             OpenV3(backend, SerializeV3(*artifact), {.row_count = 4}, true);
         const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
         ASSERT_NE(text, nullptr);
-        ExpectHits(text->MatchQuery("alpha", 1), 4, {0, 2});
+        ExpectHits(TextHits(*text, "alpha"), 4, {0, 2});
         const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
         ASSERT_NE(nulls, nullptr);
         ExpectHits(nulls->IsNull(), 4, {3});

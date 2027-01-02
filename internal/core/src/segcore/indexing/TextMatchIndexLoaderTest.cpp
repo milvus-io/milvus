@@ -37,6 +37,7 @@
 #include "index/contracts/Registry.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadScheduling.h"
@@ -93,12 +94,12 @@ CheckTextReader(const index::IIndexReaderBase& reader) {
     const auto* nulls = dynamic_cast<const index::INullReader*>(&reader);
     ASSERT_NE(text, nullptr);
     ASSERT_NE(nulls, nullptr);
-    const auto alpha = text->MatchQuery("alpha", 1);
+    const auto alpha = index::test::TextHits(*text, "alpha");
     ASSERT_EQ(alpha.size(), 3);
     EXPECT_TRUE(alpha[0]);
     EXPECT_FALSE(alpha[1]);
     EXPECT_FALSE(alpha[2]);
-    const auto beta = text->MatchQuery("beta", 1);
+    const auto beta = index::test::TextHits(*text, "beta");
     EXPECT_EQ(beta.count(), 1);
     EXPECT_TRUE(beta[2]);
     const auto is_null = nulls->IsNull();

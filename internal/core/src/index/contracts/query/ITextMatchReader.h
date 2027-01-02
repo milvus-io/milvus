@@ -17,6 +17,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string_view>
 
 #include "common/Types.h"
@@ -28,20 +31,49 @@
 
 namespace milvus::index {
 
+enum class TextQueryKind { Match, Phrase, Fuzzy };
+
+// Row or element coordinates. By default, match the full visible prefix.
+// A mask selects slots at start + i, or offsets[i] when provided. Offsets can
+// repeat and arrive in any order. Both views are borrowed, and an empty one
+// counts as not provided.
+struct TextMatchInput {
+    int64_t covered;
+    int64_t visible;
+    int64_t start = 0;
+    std::span<const int32_t> offsets{};
+    TargetBitmapView mask{};
+};
+
+struct TextMatchResult {
+    TargetBitmap hits;
+    TargetBitmap valid;
+};
+
+// One tokenized query on the snapshot of the reader that prepared it. It keeps
+// its place in the posting lists, so use it on one thread at a time.
+class ITextMatchQuery {
+ public:
+    virtual ~ITextMatchQuery() = default;
+
+    // Without a selection, return all visible bits. A selection returns one bit
+    // per slot in input order, or nullopt if only the full result is available.
+    // Masked slots are (false, true). Evaluated rows in [covered, visible)
+    // are UNKNOWN (false, false).
+    virtual std::optional<TextMatchResult>
+    Match(const TextMatchInput& input) = 0;
+};
+
 class ITextMatchReader {
  public:
     virtual ~ITextMatchReader() = default;
 
-    // 1 = hit; output has Count() bits in the reader's coordinate domain.
-    virtual TargetBitmap
-    MatchQuery(std::string_view query, uint32_t min_should_match) const = 0;
-
-    virtual TargetBitmap
-    PhraseMatchQuery(std::string_view query, uint32_t slop) const = 0;
-
-    virtual TargetBitmap
-    FuzzyMatchQuery(std::string_view query,
-                    uint32_t max_edit_distance) const = 0;
+    // The parameter is the minimum should match, the phrase slop or the maximum
+    // edit distance. The query can outlive the reader.
+    virtual std::unique_ptr<ITextMatchQuery>
+    Prepare(TextQueryKind kind,
+            std::string_view text,
+            uint32_t parameter) const = 0;
 };
 
 }  // namespace milvus::index

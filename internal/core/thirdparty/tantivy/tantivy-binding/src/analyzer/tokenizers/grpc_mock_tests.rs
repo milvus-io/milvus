@@ -2,11 +2,11 @@
 //! generates only the client, so implement just the single server method here.
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::ffi::c_void;
 use std::future::{ready, Ready};
 use std::task::{Context, Poll};
 
 use serde_json::json;
+use tantivy::query::MatchRule::{AtLeast, Phrase};
 use tantivy::tokenizer::TextAnalyzer;
 use tempfile::TempDir;
 use tonic::body::Body;
@@ -85,13 +85,10 @@ fn check_writer(params: &str, version: TantivyIndexVersion, fallback_rows: &[u32
     .unwrap();
     writer.add("before", Some(0)).unwrap();
     writer.commit().unwrap();
-    let mut found = HashSet::<u32>::new();
-    let bits = &mut found as *mut _ as *mut c_void;
     if version == TantivyIndexVersion::V7 {
         // Growing snapshots share the tokenizer registry with the writer.
         let snapshot = writer.create_snapshot_reader(set_bitset).unwrap();
-        snapshot.match_query(BAD_INPUT, bits).unwrap();
-        assert!(found.is_empty());
+        assert!(snapshot.matching_rows(BAD_INPUT, AtLeast(1)).is_empty());
     }
 
     // Empty and failed values retain their rows. Either side of a failed
@@ -110,18 +107,19 @@ fn check_writer(params: &str, version: TantivyIndexVersion, fallback_rows: &[u32
     assert_eq!(reader.count().unwrap(), 5);
     reader.register_tokenizer("test".into(), create_analyzer(params, "").unwrap());
     // A successful empty RPC must never produce the configured fallback.
-    reader.match_query("empty", bits).unwrap();
-    reader.phrase_match_query("empty", 0, bits).unwrap();
-    reader.fuzzy_match_query("empty", 1, bits).unwrap();
+    assert!(reader.matching_rows("empty", AtLeast(1)).is_empty());
+    assert!(reader.matching_rows("empty", Phrase { slop: 0 }).is_empty());
+    let mut found = HashSet::<u32>::new();
+    reader
+        .fuzzy_match_query("empty", 1, std::ptr::from_mut(&mut found).cast())
+        .unwrap();
     assert!(found.is_empty());
     for query in [BAD_INPUT, "fallback"] {
-        found.clear();
-        reader.phrase_match_query(query, 0, bits).unwrap();
+        let found = reader.matching_rows(query, Phrase { slop: 0 });
         assert_eq!(found, fallback_rows.iter().copied().collect::<HashSet<_>>());
     }
     for (query, id) in [("before", 0u32), ("first", 2), ("last", 2), ("after", 4)] {
-        found.clear();
-        reader.phrase_match_query(query, 0, bits).unwrap();
+        let found = reader.matching_rows(query, Phrase { slop: 0 });
         assert_eq!(found, HashSet::from([id]));
     }
 }

@@ -16,6 +16,7 @@
 #include "index/Families.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/query/ITextMatchReader.h"
+#include "index/test_utils/TextMatch.h"
 #include "storage/test_utils/TextPublicationTestUtils.h"
 
 namespace milvus::storage {
@@ -70,7 +71,7 @@ TEST(TextArtifactPublicationTest, LegacyAndPackedPublishRelativeTextLogNames) {
         const auto* text =
             dynamic_cast<const index::ITextMatchReader*>(reader.get());
         ASSERT_NE(text, nullptr);
-        const auto hits = text->MatchQuery("alpha", 1);
+        const auto hits = index::test::TextHits(*text, "alpha");
         ASSERT_EQ(hits.size(), 3);
         EXPECT_TRUE(hits[0]);
         EXPECT_FALSE(hits[1]);

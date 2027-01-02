@@ -82,7 +82,7 @@ iterators and borrowed storage views must retain their exact storage pin for the
 | `IScalarPredicateReader.h` | Point and range queries; string inputs are `string_view`s borrowed for the duration of the call |
 | `INullReader.h` | Null queries, independent of point queries; no separate caps bit |
 | `IPatternMatchReader.h` | String pattern matching and the adapter for typed readers; exactness and the per-call cost guard are expressed separately |
-| `ITextMatchReader.h` | Tokenized full-text queries; supporting text match does not imply supporting null queries |
+| `ITextMatchReader.h` | `Prepare` returns a tokenized text, phrase or fuzzy query. Its `Match` evaluates all rows or only the selected ones and returns validity with the hits, so no separate `INullReader` interface is needed. |
 | `INgramReader.h` | ngram candidate superset; the consumer reads the raw values and verifies them exactly |
 | `ISpatialReader.h` | MBR candidate superset; the consumer verifies the exact relation or distance against the raw geometry |
 | `IScalarValueReader.h` | Reverse lookup; `Lookup` returns owned data, and the `Gather` callback may briefly borrow views |
@@ -115,9 +115,20 @@ Rust protobuf once before either reader call; malformed payloads throw there.
 
 ## Bitmaps, NULL, and coverage boundaries
 
-- In a scalar query bitmap, 1 means a hit. The bitmap size must equal the reader's `Count()`
-  exactly, and coordinates are determined by `CoordDomain()`. This convention does not describe the
-  shape of vector search results.
+- In a scalar query bitmap, 1 means a hit. Scalar bitmaps have exactly `Count()` bits in the
+  reader's `CoordDomain()`, except for text matches. Vector search has its own result shapes.
+- `ITextMatchReader::Prepare` tokenizes a query once and returns an `ITextMatchQuery` on the
+  reader's snapshot. Its `Match` returns `TextMatchResult` with parallel `hits` and `valid`
+  bitmaps. The caller supplies `covered` and `visible` in row or element coordinates. Evaluated
+  positions in `[covered, visible)` are `UNKNOWN`.
+  - By default the result covers `visible` rows or elements, clipped at `covered`. Only
+    complete results are eligible for the expression cache.
+  - Alternatively supply a mask or offsets. The result follows the input slots, including
+    repeated offsets. Masked-out slots contain `(0, 1)` placeholders. An all-zero mask
+    selects nothing.
+  - If a selection returns `std::nullopt`, use the cached full result or call `Match` without a
+    selection and slice the result. This covers legacy row mappings and fuzzy queries. The query
+    addresses logical rows within a segment, independent of physical storage chunks.
 - `INullReader::IsNull()` and `IsNotNull()` answer only for the exact `Count()` and coordinate
   domain of the same reader; the reader does not receive the consumer's active row count and does
   not synthesize validity for rows outside its own domain.
@@ -127,7 +138,7 @@ Rust protobuf once before either reader call; malformed payloads throw there.
   coordinates and is independent of `Reader::Count()`. Null rows count toward coverage; a nested
   reader's element count, the largest completed offset, or the cumulative append count cannot stand
   in for coverage.
-- The consumer is responsible for splicing reader results into the query-visible range
+- For other scalar predicates, the consumer splices reader results into the query-visible range
   `[0, active)`. For `[covered, active)`, the tail's data and validity can be computed exactly only
   when a semantically equivalent raw evaluator exists and the raw data is readable; otherwise the
   tail must remain `UNKNOWN (data=0, valid=0)`. A candidate operation may temporarily set the tail
@@ -309,9 +320,7 @@ Reader `Count()`. No scalar index version or new file format is required solely 
   query-visible row prefix; otherwise the whole query takes the raw vector fallback, and an ANN
   prefix must not be spliced with an uncovered tail. When ANN is used, search, iterator, value
   lookup, and raw refine are all limited to the same query-visible prefix and hold the same pin.
-- Growing scalar/text/spatial consumers merge the covered prefix and the uncovered tail as described
-  in the "Bitmaps, NULL, and coverage boundaries" section. When the corresponding raw evaluator is
-  missing, they fail closed to `UNKNOWN`; they must not assume that every capability has a raw
-  fallback.
+- Growing scalar, text and spatial queries follow the coverage rules in "Bitmaps, NULL, and
+  coverage boundaries". Without an exact raw evaluator, uncovered positions remain `UNKNOWN`.
 - Growing initialization, append, commit, and publication do not consume an Artifact; published
   records are managed by `IGrowingIndex`.

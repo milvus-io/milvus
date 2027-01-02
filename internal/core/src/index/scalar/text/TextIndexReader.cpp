@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "common/EasyAssert.h"
 #include "storage/artifact/LocalDirectory.h"
@@ -316,30 +318,170 @@ TextIndexReader::ValueType() const {
     return index_->Metadata().value_type;
 }
 
-TargetBitmap
-TextIndexReader::MatchQuery(std::string_view query,
-                            uint32_t min_should_match) const {
-    const auto& storage = GetStorage();
-    TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->match_query(query, min_should_match, &bitset);
-    return bitset;
+namespace {
+
+class TextIndexQuery final : public ITextMatchQuery {
+ public:
+    TextIndexQuery(std::shared_ptr<const TextIndexStorage> storage,
+                   TextQueryKind kind,
+                   std::string_view text,
+                   uint32_t parameter)
+        : storage_(std::move(storage)),
+          kind_(kind),
+          text_(text),
+          parameter_(parameter) {
+        // Only a positive edit distance needs the automaton.
+        if (kind != TextQueryKind::Fuzzy || parameter == 0) {
+            match_ = storage_->engine_->text_match(
+                text,
+                kind == TextQueryKind::Phrase,
+                kind == TextQueryKind::Fuzzy ? 1 : parameter);
+        }
+    }
+
+    std::optional<TextMatchResult>
+    Match(const TextMatchInput& input) override;
+
+ private:
+    TextMatchResult
+    FullResult(int64_t covered, int64_t visible);
+
+    const std::shared_ptr<const TextIndexStorage> storage_;
+    const TextQueryKind kind_;
+    const std::string text_;
+    const uint32_t parameter_;
+    std::optional<milvus::tantivy::TextMatch> match_;
+};
+
+TextMatchResult
+TextIndexQuery::FullResult(int64_t covered, int64_t visible) {
+    // Tantivy writes the entire pinned snapshot, which may be newer than the
+    // visible prefix. Validity belongs to that same snapshot.
+    TargetBitmap hits(static_cast<size_t>(storage_->count_));
+    if (match_) {
+        match_->match_into(hits);
+    } else {
+        storage_->engine_->fuzzy_match_query(text_, parameter_, &hits);
+    }
+    auto valid = storage_->validity_.ToBitmap();
+    if (covered != storage_->count_) {
+        hits.resize(covered);
+        valid.resize(covered);
+    }
+    if (covered < visible) {
+        hits.resize(visible, false);
+        valid.resize(visible, false);
+    }
+    return {std::move(hits), std::move(valid)};
 }
 
-TargetBitmap
-TextIndexReader::PhraseMatchQuery(std::string_view query, uint32_t slop) const {
-    const auto& storage = GetStorage();
-    TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->phrase_match_query(query, slop, &bitset);
-    return bitset;
+std::optional<TextMatchResult>
+TextIndexQuery::Match(const TextMatchInput& input) {
+    const auto& [covered, visible, start, offsets, mask] = input;
+    AssertInfo(
+        covered >= 0 && covered <= visible && covered <= storage_->count_,
+        "invalid text match range: covered {}, visible {}, indexed {}",
+        covered,
+        visible,
+        storage_->count_);
+    if (offsets.empty() && mask.empty()) {
+        return FullResult(covered, visible);
+    }
+    const auto size = offsets.empty() ? mask.size() : offsets.size();
+    AssertInfo(offsets.empty()
+                   ? start >= 0 && start <= visible &&
+                         size <= static_cast<size_t>(visible - start)
+                   : mask.empty() || mask.size() == size,
+               "invalid text match selection");
+    if (kind_ == TextQueryKind::Fuzzy) {
+        return std::nullopt;
+    }
+
+    TextMatchResult result{TargetBitmap(size, false), TargetBitmap(size, true)};
+    // Documents from `covered` on are NULL, even if the index holds them.
+    const auto& validity = storage_->validity_;
+    if (offsets.empty()) {
+        const auto indexed =
+            static_cast<size_t>(std::clamp<int64_t>(covered - start, 0, size));
+        // Borrow aligned masks directly. Only shifted or clipped masks
+        // need to be copied before Tantivy reads them.
+        auto wanted = mask;
+        TargetBitmap copy;
+        if (indexed < size || mask.offset() != 0) {
+            copy = TargetBitmap(mask);
+            copy.reset(indexed, size - indexed);
+            wanted = copy.view();
+        }
+        if (!match_->match_into(result.hits, start, wanted)) {
+            return std::nullopt;
+        }
+        if (indexed < size || !validity.AllValid()) {
+            // Slots that are not wanted stay valid.
+            result.valid = TargetBitmap(mask);
+            result.valid.flip();
+            validity.AddTo(result.valid.view(0, indexed), start);
+        }
+    } else {
+        // Offsets can repeat and arrive in any order. Go through them by
+        // document, one block of documents at a time.
+        std::vector<uint32_t> slots;
+        slots.reserve(size);
+        for (size_t i = 0; i < size; ++i) {
+            if (!mask.empty() && !mask[i]) {
+                continue;
+            }
+            AssertInfo(offsets[i] >= 0 && offsets[i] < visible,
+                       "offset {} is outside {} documents",
+                       offsets[i],
+                       visible);
+            const bool indexed = offsets[i] < covered;
+            result.valid[i] = indexed && validity.IsValid(offsets[i]);
+            if (indexed) {
+                slots.push_back(i);
+            }
+        }
+        std::sort(slots.begin(), slots.end(), [&](uint32_t a, uint32_t b) {
+            return offsets[a] < offsets[b];
+        });
+        constexpr int32_t kMaxSpan = 8192;
+        TargetBitmap wanted;
+        TargetBitmap found;
+        for (size_t i = 0; i < slots.size();) {
+            // Keep both ends tight, so that the next span goes on in the
+            // posting lists instead of going back.
+            const auto first = offsets[slots[i]];
+            auto end = i + 1;
+            while (end < slots.size() &&
+                   offsets[slots[end]] - first < kMaxSpan) {
+                ++end;
+            }
+            const auto span = offsets[slots[end - 1]] - first + 1;
+            wanted.resize(span);
+            found.resize(span);
+            for (auto j = i; j < end; ++j) {
+                wanted.set(offsets[slots[j]] - first);
+            }
+            if (!match_->match_into(found, first, wanted.view())) {
+                return std::nullopt;
+            }
+            for (; i < end; ++i) {
+                result.hits[slots[i]] = found[offsets[slots[i]] - first];
+            }
+            wanted.reset();
+            found.reset();
+        }
+    }
+    return result;
 }
 
-TargetBitmap
-TextIndexReader::FuzzyMatchQuery(std::string_view query,
-                                 uint32_t max_edit_distance) const {
-    const auto& storage = GetStorage();
-    TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->fuzzy_match_query(query, max_edit_distance, &bitset);
-    return bitset;
+}  // namespace
+
+std::unique_ptr<ITextMatchQuery>
+TextIndexReader::Prepare(TextQueryKind kind,
+                         std::string_view text,
+                         uint32_t parameter) const {
+    return std::make_unique<TextIndexQuery>(
+        GetStorage(), kind, text, parameter);
 }
 
 std::shared_ptr<const SharedValidityBitmap::Snapshot>

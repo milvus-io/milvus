@@ -60,9 +60,9 @@ class IIndexReaderBase {
     virtual Domain
     CoordDomain() const = 0;
 
-    // Cardinality in this reader's coordinate domain. Predicate bitmaps have this
-    // size: element count for nested indexes, row count for row-level indexes.
-    // The consumer, not the index, folds element results to rows.
+    // Indexed elements for nested indexes or indexed rows for row-level indexes.
+    // Text match bitmaps use the requested visible or batch size instead.
+    // The consumer folds element results to rows.
     virtual int64_t
     Count() const = 0;
 
