@@ -127,7 +127,8 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 				continue
 			}
 			switch name {
-			case "--fixed-strings", "--ignore-case", "--case-sensitive", "--word-regexp", "--line-regexp", "--count", "--files-with-matches", "--only-matching":
+			case "--fixed-strings", "--ignore-case", "--case-sensitive", "--word-regexp", "--line-regexp",
+				"--count", "--files-with-matches", "--only-matching", "--line-number":
 				if hasValue {
 					return nil, merr.WrapErrParameterInvalidMsg("grep option %s does not accept a value", name)
 				}
@@ -135,6 +136,9 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 				return nil, merr.WrapErrParameterInvalidMsg("unsupported grep option %q at token starting byte %d", name, t.start)
 			}
 			switch name {
+			case "--line-number":
+				// Details always include line numbers. Summary modes have no line items.
+				continue
 			case "--only-matching":
 				spec.onlyMatching = true
 			case "--count":
@@ -174,6 +178,8 @@ func Parse(arguments string, maxArgumentBytes int64) (*Spec, error) {
 				}
 				err = setCount(value[j], count)
 				j = len(value)
+			case 'n':
+				continue // Same as --line-number.
 			case 'o':
 				spec.onlyMatching = true
 			case 'c':

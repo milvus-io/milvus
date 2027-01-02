@@ -1696,8 +1696,8 @@ class TestMilvusClientGrepValidationIndependent(TestMilvusClientV2Base):
             ("--count=true -e error", 1100, "does not accept a value"),
             ("--files-with-matches=1 -e error", 1100, "does not accept a value"),
             ("--count-matches -e error", 1100, 'unsupported grep option "--count-matches"'),
-            ("-n -e error", 1100, "unsupported grep option -n"),
-            ("--line-number -e error", 1100, 'unsupported grep option "--line-number"'),
+            ("-n", 1101, "requires at least one -e/--regexp pattern"),
+            ("--line-number=true -e error", 1100, "does not accept a value"),
             ("-S -e error", 1100, "unsupported grep option -S"),
             ("--smart-case -e error", 1100, 'unsupported grep option "--smart-case"'),
             ("-M-1 -e error", 1100, "grep max-columns must be an unsigned decimal integer"),
@@ -2564,6 +2564,7 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
             ("-A 10 -e 'err err'", {601: [phrase, blank, context_line("err\n", 4, 17), after]}),
             ("-B 10 -e 'err err'", {601: [before, phrase]}),
             ("-C 1 -e err", both),
+            ("-nC1 -e err", both),
             ("--after-context=1 --before-context=1 -e err", both),
             ("-C 1 -A 0 -e err", leading),
             ("-m 1 -A 1 -e err", {601: [double, blank], 602: [first, middle]}),
@@ -2643,9 +2644,11 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         exists = {4: {}, 5: {}, 11: {}, 12: {}}
         for args, expected in [
             ("-c -e error -e timeout", counts),
+            ("-cn -e error -e timeout", counts),
             ("--count -C 2 -e error -e timeout", counts),
             ("-c -m 1 -e error -e timeout", capped),
             ("-l -e error", exists),
+            ("--line-number -l -e error", exists),
             ("--files-with-matches -A 2 -e error", exists),
             ("-cl -e error", exists),
             ("-lc -e error", exists),
@@ -2704,6 +2707,7 @@ class TestMilvusClientGrepSemanticsSealedAndGrowing(GrepBase):
         dot = {9: [detail("a.b", 1, 0, [(0, 3)])], 15: [detail("aXb", 1, 0, [(0, 3)])]}
         option_groups = [
             (["-e a.b", "--regexp a.b"], dot),
+            (["-n -e error", "--line-number -e error"], literal),
             (["-F -e a.b", "--fixed-strings --regexp a.b"], {9: dot[9]}),
             (
                 [

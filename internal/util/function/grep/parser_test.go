@@ -37,6 +37,11 @@ func TestParse(t *testing.T) {
 		{`--fixed-strings --ignore-case --case-sensitive --line-regexp --regexp a`, Spec{patterns: []string{"a"}, patternKind: PatternLiteral, boundary: BoundaryLine}},
 		{`--word-regexp --regexp=a`, Spec{patterns: []string{"a"}, boundary: BoundaryWord}},
 		{`-i -s -e a -i`, Spec{patterns: []string{"a"}, caseMode: CaseInsensitive}},
+		{`-n -e a`, Spec{patterns: []string{"a"}}},
+		{`--line-number -e a`, Spec{patterns: []string{"a"}}},
+		{`-in -e a`, Spec{patterns: []string{"a"}, caseMode: CaseInsensitive}},
+		{`-nnC2 -e a --line-number`, Spec{patterns: []string{"a"}, beforeContext: 2, afterContext: 2}},
+		{`-e -n --regexp --line-number`, Spec{patterns: []string{"-n", "--line-number"}}},
 		{`-e -C -e--help --regexp=-P`, Spec{patterns: []string{"-C", "--help", "-P"}}},
 		{`-e "" --regexp='' -e a -e a --`, Spec{patterns: []string{"", "", "a", "a"}}},
 		{`-Foe foo`, Spec{patterns: []string{"foo"}, patternKind: PatternLiteral, onlyMatching: true}},
@@ -46,6 +51,7 @@ func TestParse(t *testing.T) {
 		{`-oc -e a`, Spec{patterns: []string{"a"}, resultMode: ResultCount, onlyMatching: true}},
 		{`-l -co -e a`, Spec{patterns: []string{"a"}, resultMode: ResultExists, onlyMatching: true}},
 		{`-oM128 -e a`, Spec{patterns: []string{"a"}, onlyMatching: true, maxColumns: 128}},
+		{`-onM128 -e a --line-number`, Spec{patterns: []string{"a"}, onlyMatching: true, maxColumns: 128}},
 		{`-M1 --max-columns=0 -e a`, Spec{patterns: []string{"a"}}},
 		{`-M1 --max-columns=+18446744073709551615 -e a`, Spec{patterns: []string{"a"}, maxColumns: ^uint64(0)}},
 		{`-FF -ww -e a`, Spec{patterns: []string{"a"}, patternKind: PatternLiteral, boundary: BoundaryWord}},
@@ -142,6 +148,7 @@ func TestParseRejectsUnsupportedAndMalformedArguments(t *testing.T) {
 		`--no-fixed-strings -F -e a`, `--passthrough -e a`, `--regexp-file=file`,
 		`-h -e a`, `--help -e a`, `-V -e a`, `--version -e a`, `--unknown -e a`,
 		`--reg=a`, `--ignore-case=false -e a`, `--fixed-strings= -e a`,
+		`--line-number=true -e a`, `--line-number= -e a`, `-n=1 -e a`, `-nU -e a`,
 		`-e a file.txt`, `-e a -- -i`, `rg -e a`, `a`, `-`,
 		`-e 'abc`, `-e "abc`, "-e abc\\", "-e \x00", "-e \xff", "-e 'a\nb'", "-e a\\\nb",
 	} {
@@ -156,7 +163,10 @@ func TestParseRejectsUnsupportedAndMalformedArguments(t *testing.T) {
 			}
 		})
 	}
-	for _, input := range []string{"", " \t\n", "--", "-i", "-e", "--regexp", "-Fie", "-e a -M", "-e a -m0 --max-columns", "-c -e a -oM"} {
+	for _, input := range []string{
+		"", " \t\n", "--", "-i", "-n", "--line-number", "-e", "--regexp", "-Fie",
+		"-e a -M", "-e a -m0 --max-columns", "-c -e a -oM",
+	} {
 		spec, err := Parse(input, 65536)
 		if spec != nil || !errors.Is(err, merr.ErrParameterMissing) {
 			t.Fatalf("%q: got %#v, %v", input, spec, err)
@@ -196,6 +206,7 @@ func TestParseArgumentBytes(t *testing.T) {
 func TestParseZeroMaxCountSkipsLiteralLFValidation(t *testing.T) {
 	for _, input := range []string{
 		"-m0 -e 'a\nb'", "-e 'a\nb' -m0", "--regexp='a\nb' --max-count=+0", "-m=0 -e='a\nb'",
+		"-nm0 -e 'a\nb' --line-number",
 		"-Fm1 -e 'a\nb' -im=+0", "-m0 -m1 -m0 -e 'a\nb'", "-m0 -e ok -e 'a\nb'",
 	} {
 		spec, err := Parse(input, 65536)
@@ -214,6 +225,7 @@ func TestParseZeroMaxCountSkipsLiteralLFValidation(t *testing.T) {
 	}
 	for _, input := range []string{
 		"-m0 -e 'a\nb' --unknown", "-m0 -e 'a\nb' -A -1", "-m0 -e 'a\nb' extra",
+		"-m0 -e 'a\nb' --line-number=true",
 		"-m0 -e 'a\nb' --regexp", "-m0 -e \x00", "-m0 -e \xff",
 	} {
 		if spec, err := Parse(input, 65536); spec != nil || err == nil {
@@ -373,6 +385,8 @@ func TestParseSummaryModes(t *testing.T) {
 		{"--count -e hit", ResultCount},
 		{"-l -e hit", ResultExists},
 		{"--files-with-matches -e hit", ResultExists},
+		{"-cn -e hit", ResultCount},
+		{"-ln -e hit", ResultExists},
 		{"-cl -e hit", ResultExists},
 		{"-lc -e hit", ResultExists},
 		{"--files-with-matches --count -e hit", ResultExists},
