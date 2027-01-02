@@ -19,6 +19,7 @@ package querycoordv2
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -52,16 +53,42 @@ func (c *DDLCallbacks) registerResourceGroupCallbacks() {
 
 // startBroadcastWithCollectionIDLock starts a broadcast with collection id lock.
 func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collectionID int64) (broadcaster.BroadcastAPI, error) {
-	coll, err := c.meta.GetCollectionInfo(collectionID)
-	if err != nil {
-		return nil, err
+	bc, _, err := c.startBroadcastWithCollectionIDLockAndGetCollection(ctx, collectionID)
+	return bc, err
+}
+
+// startBroadcastWithCollectionIDLockAndGetCollection starts a broadcast with
+// the collection lock for collectionID and returns the collection metadata
+// resolved under that lock. If a concurrent RenameCollection changes the
+// collection's database or name before the lock is acquired, it releases the
+// stale lock and retries until the locked resource keys match.
+func (c *Server) startBroadcastWithCollectionIDLockAndGetCollection(
+	ctx context.Context,
+	collectionID int64,
+) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		preColl, err := c.meta.GetCollectionInfo(collectionID)
+		if err != nil {
+			return nil, nil, err
+		}
+		bc, err := broadcast.StartBroadcastWithResourceKeys(ctx,
+			message.NewSharedDBNameResourceKey(preColl.DatabaseName),
+			message.NewExclusiveCollectionNameResourceKey(preColl.DatabaseName, preColl.Schema.GetName()),
+		)
+		if err != nil {
+			return nil, nil, merr.Wrap(err, "failed to start broadcast with collection lock")
+		}
+		coll, err := c.meta.GetCollectionInfo(collectionID)
+		if err != nil {
+			bc.Close()
+			return nil, nil, err
+		}
+		if coll.DatabaseName == preColl.DatabaseName && coll.Schema.GetName() == preColl.Schema.GetName() {
+			return bc, coll, nil
+		}
+		bc.Close()
 	}
-	broadcaster, err := broadcast.StartBroadcastWithResourceKeys(ctx,
-		message.NewSharedDBNameResourceKey(coll.DatabaseName),
-		message.NewExclusiveCollectionNameResourceKey(coll.DatabaseName, coll.Schema.GetName()),
-	)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
-	}
-	return broadcaster, nil
 }

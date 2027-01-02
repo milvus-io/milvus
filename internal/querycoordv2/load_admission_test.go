@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -154,7 +155,12 @@ func (f *admissionFixture) loadCollection(t *testing.T, req *querypb.LoadCollect
 	s.qviewsRuntime = &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}
 	defer mockey.Mock((*loadmgr.LoadConfigStore).GetConfig).Return(f.current).Build().UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
-	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+		func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+			coll, err := s.meta.GetCollectionInfo(collectionID)
+			return stubBroadcaster{}, coll, err
+		},
+	).Build()
 	defer broadcast.UnPatch()
 	admission := mockey.Mock(utils.AssignReplica).To(
 		func(ctx context.Context, m *meta.Meta, resourceGroups []string, replicaNumber int32, checkNodeNum bool) (map[string]int, error) {
@@ -175,7 +181,12 @@ func (f *admissionFixture) loadPartitions(t *testing.T, req *querypb.LoadPartiti
 	s := &Server{meta: f.meta, broker: f.broker, qviewsRuntime: &qviewsRuntime{loadConfigStore: &loadmgr.LoadConfigStore{}}}
 	defer mockey.Mock((*loadmgr.LoadConfigStore).GetConfig).Return(f.current).Build().UnPatch()
 	var origin func(context.Context, *meta.Meta, []string, int32, bool) (map[string]int, error)
-	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(stubBroadcaster{}, nil).Build()
+	broadcast := mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+		func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+			coll, err := s.meta.GetCollectionInfo(collectionID)
+			return stubBroadcaster{}, coll, err
+		},
+	).Build()
 	defer broadcast.UnPatch()
 	admission := mockey.Mock(utils.AssignReplica).To(
 		func(ctx context.Context, m *meta.Meta, resourceGroups []string, replicaNumber int32, checkNodeNum bool) (map[string]int, error) {

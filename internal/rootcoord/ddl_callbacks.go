@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -224,4 +225,38 @@ func (c *Core) startBroadcastWithAliasOrCollectionLock(ctx context.Context, dbNa
 		return nil, merr.Wrap(err, "failed to get collection by name")
 	}
 	return c.startBroadcastWithCollectionLock(ctx, dbName, coll.Name)
+}
+
+// startBroadcastWithAliasOrCollectionLockAndGetCollection starts a broadcast
+// with the collection lock for collectionNameOrAlias and returns the collection
+// resolved under that lock. If a concurrent AlterAlias or collection rename/recreate
+// changed the resolved target before the lock was acquired, it releases the
+// stale lock and retries until the locked collection matches.
+func (c *Core) startBroadcastWithAliasOrCollectionLockAndGetCollection(
+	ctx context.Context,
+	dbName string,
+	collectionNameOrAlias string,
+) (broadcaster.BroadcastAPI, *model.Collection, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		preColl, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, true)
+		if err != nil {
+			return nil, nil, merr.Wrap(err, "failed to get collection by name")
+		}
+		bc, err := c.startBroadcastWithCollectionLock(ctx, dbName, preColl.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		coll, err := c.meta.GetCollectionByName(ctx, dbName, collectionNameOrAlias, typeutil.MaxTimestamp, false)
+		if err != nil {
+			bc.Close()
+			return nil, nil, err
+		}
+		if coll.Name == preColl.Name && coll.CollectionID == preColl.CollectionID {
+			return bc, coll, nil
+		}
+		bc.Close()
+	}
 }
