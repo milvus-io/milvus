@@ -396,7 +396,9 @@ class TestConnectionOperation(TestcaseBase):
         """
 
         # create connection that param of alias is not exist
-        self.connection_wrap.connect(alias="test_alias_name", host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias="test_alias_name", host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # add connection with diff params after that alias has been created
         err_msg = cem.ConnDiffConf % "test_alias_name"
@@ -419,7 +421,11 @@ class TestConnectionOperation(TestcaseBase):
         """
         # create connection that param of alias is default
         self.connection_wrap.connect(
-            alias=DefaultConfig.DEFAULT_USING, host=host, port=port, check_task=ct.CheckTasks.ccr
+            alias=DefaultConfig.DEFAULT_USING,
+            host=host,
+            port=port,
+            token=cf.param_info.param_token,
+            check_task=ct.CheckTasks.ccr,
         )
 
         # add connection after that alias has been created
@@ -443,7 +449,9 @@ class TestConnectionOperation(TestcaseBase):
         """
 
         # add a new connection and connect
-        self.connection_wrap.connect(alias="test_alias_name", host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias="test_alias_name", host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # disconnect the connection
         self.connection_wrap.disconnect(alias="test_alias_name")
@@ -475,7 +483,9 @@ class TestConnectionOperation(TestcaseBase):
         """
 
         # create connection that param of alias is not exist
-        self.connection_wrap.connect(alias="test_alias_name", host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias="test_alias_name", host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # disconnect alias is exist
         self.connection_wrap.remove_connection(alias="test_alias_name")
@@ -569,7 +579,12 @@ class TestConnectionOperation(TestcaseBase):
         self.connection_wrap.add_connection(default={"host": host, "port": port})
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=DefaultConfig.DEFAULT_USING, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=DefaultConfig.DEFAULT_USING,
+            user=cf.param_info.param_user,
+            password=cf.param_info.param_password,
+            check_task=ct.CheckTasks.ccr,
+        )
 
         # list all connections and check the response
         self.connection_wrap.list_connections(
@@ -580,7 +595,13 @@ class TestConnectionOperation(TestcaseBase):
         self.connection_wrap.get_connection_addr(
             alias=DefaultConfig.DEFAULT_USING,
             check_task=ct.CheckTasks.ccr,
-            check_items={ct.dict_content: {"address": f"{host}:{port}", "user": "", "db_name": "default"}},
+            check_items={
+                ct.dict_content: {
+                    "address": f"{host}:{port}",
+                    "user": cf.param_info.param_user,
+                    "db_name": "default",
+                }
+            },
         )
 
     @pytest.mark.tags(ct.CaseLabel.L1)
@@ -596,7 +617,12 @@ class TestConnectionOperation(TestcaseBase):
         self.connection_wrap.add_connection(default={"host": host, "port": port})
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=connect_name, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name,
+            user=cf.param_info.param_user,
+            password=cf.param_info.param_password,
+            check_task=ct.CheckTasks.ccr,
+        )
 
         # get the object of alias
         res_obj1 = self.connection_wrap.has_connection(
@@ -604,7 +630,14 @@ class TestConnectionOperation(TestcaseBase):
         )[0]
 
         # connect twice with the same params
-        self.connection_wrap.connect(alias=connect_name, host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name,
+            host=host,
+            port=port,
+            user=cf.param_info.param_user,
+            password=cf.param_info.param_password,
+            check_task=ct.CheckTasks.ccr,
+        )
 
         # get the object of alias
         res_obj2 = self.connection_wrap.has_connection(
@@ -634,7 +667,9 @@ class TestConnectionOperation(TestcaseBase):
         """
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=connect_name, host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name, host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # get the object of alias
         self.connection_wrap.has_connection(
@@ -735,7 +770,12 @@ class TestConnectionOperation(TestcaseBase):
         self.connection_wrap.add_connection(default={"host": host, "port": port})
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=DefaultConfig.DEFAULT_USING, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=DefaultConfig.DEFAULT_USING,
+            user=cf.param_info.param_user,
+            password=cf.param_info.param_password,
+            check_task=ct.CheckTasks.ccr,
+        )
 
         # get the object of alias
         self.connection_wrap.has_connection(
@@ -764,7 +804,13 @@ class TestConnectionOperation(TestcaseBase):
         self.connection_wrap.get_connection_addr(
             alias=DefaultConfig.DEFAULT_USING,
             check_task=ct.CheckTasks.ccr,
-            check_items={ct.dict_content: {"address": f"{host}:{port}", "user": "", "db_name": "default"}},
+            check_items={
+                ct.dict_content: {
+                    "address": f"{host}:{port}",
+                    "user": cf.param_info.param_user,
+                    "db_name": "default",
+                }
+            },
         )
 
     @pytest.mark.tags(ct.CaseLabel.L1)
@@ -782,7 +828,9 @@ class TestConnectionOperation(TestcaseBase):
         self.connection_wrap.add_connection(test_alias_name={"host": host, "port": port})
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=test_alias_name, host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=test_alias_name, host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # list all connections and check the response
         self.connection_wrap.list_connections(
@@ -853,7 +901,9 @@ class TestConnectionOperation(TestcaseBase):
         """
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=connect_name, host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name, host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # remove the connection that is not exist
         self.connection_wrap.remove_connection(alias=connect_name)
@@ -877,7 +927,9 @@ class TestConnectionOperation(TestcaseBase):
         """
 
         # successfully created default connection
-        self.connection_wrap.connect(alias=connect_name, host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name, host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # disconnect alias is exist
         self.connection_wrap.disconnect(alias=connect_name)
@@ -921,7 +973,11 @@ class TestConnectionOperation(TestcaseBase):
 
         # successfully created default connection
         self.connection_wrap.connect(
-            alias=DefaultConfig.DEFAULT_USING, host=host, port=port, check_task=ct.CheckTasks.ccr
+            alias=DefaultConfig.DEFAULT_USING,
+            host=host,
+            port=port,
+            token=cf.param_info.param_token,
+            check_task=ct.CheckTasks.ccr,
         )
 
         # init collection successfully
@@ -939,7 +995,11 @@ class TestConnectionOperation(TestcaseBase):
 
         # successfully created default connection
         self.connection_wrap.connect(
-            alias=DefaultConfig.DEFAULT_USING, host=host, port=port, check_task=ct.CheckTasks.ccr
+            alias=DefaultConfig.DEFAULT_USING,
+            host=host,
+            port=port,
+            token=cf.param_info.param_token,
+            check_task=ct.CheckTasks.ccr,
         )
 
         # drop collection success
@@ -960,7 +1020,9 @@ class TestConnect(TestcaseBase):
         expected: status ok after disconnected
         """
         # successfully created default connection
-        self.connection_wrap.connect(alias=connect_name, host=host, port=port, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name, host=host, port=port, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
         # disconnect alias is exist
         self.connection_wrap.disconnect(alias=connect_name)
@@ -979,7 +1041,9 @@ class TestConnect(TestcaseBase):
         """
 
         uri = f"{protocol}://{host}:{port}"
-        self.connection_wrap.connect(alias=connect_name, uri=uri, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name, uri=uri, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
     @pytest.mark.tags(ct.CaseLabel.L2)
     @pytest.mark.parametrize("protocol", ["ftp"])
@@ -1011,7 +1075,9 @@ class TestConnect(TestcaseBase):
         expected: connected is True
         """
         address = f"{host}:{port}"
-        self.connection_wrap.connect(alias=connect_name, address=address, check_task=ct.CheckTasks.ccr)
+        self.connection_wrap.connect(
+            alias=connect_name, address=address, token=cf.param_info.param_token, check_task=ct.CheckTasks.ccr
+        )
 
     @pytest.mark.tags(ct.CaseLabel.RBAC)
     @pytest.mark.parametrize("connect_name", [DefaultConfig.DEFAULT_USING])

@@ -1234,7 +1234,7 @@ def _permission_denied(error):
 class TestMilvusClientStructArraySchemaRbac(StructArrayTestBase):
     skip_global_role_cleanup = True
 
-    @pytest.mark.tags(CaseLabel.L3, CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("operation", ["add", "drop", "alter"])
     def test_struct_schema_permissions_grant_and_revoke(self, operation):
         """

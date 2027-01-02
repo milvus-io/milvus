@@ -3877,6 +3877,7 @@ class TestMinHashBulkImport(TestMilvusClientV2Base):
             url=url,
             collection_name=collection_name,
             files=batch_files,
+            api_key=cf.param_info.param_token,
         )
 
         job_id = resp.json()["data"]["jobId"]
@@ -3888,7 +3889,7 @@ class TestMinHashBulkImport(TestMilvusClientV2Base):
         while time.time() - start_time < timeout:
             time.sleep(5)
 
-            resp = get_import_progress(url=url, job_id=job_id)
+            resp = get_import_progress(url=url, job_id=job_id, api_key=cf.param_info.param_token)
             state = resp.json()["data"]["state"]
             progress = resp.json()["data"].get("progress", 0)
 

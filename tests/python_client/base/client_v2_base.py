@@ -66,7 +66,9 @@ class TestMilvusClientV2Base(Base):
     ):
         self.active_trace = active_trace
         func_name = sys._getframe().f_code.co_name
-        res, is_succ = api_request([MilvusClient, uri, user, password, db_name, token, timeout], **kwargs)
+        res, is_succ = api_request(
+            [MilvusClient, uri, user], password=password, db_name=db_name, token=token, timeout=timeout, **kwargs
+        )
         # self.milvus_client = res if is_succ else None
         check_result = ResponseChecker(
             res,
@@ -1023,13 +1025,14 @@ class TestMilvusClientV2Base(Base):
         timeout = TIMEOUT if timeout is None else timeout
         kwargs.update({"timeout": timeout})
         func_name = sys._getframe().f_code.co_name
-        res, check = api_request([client.create_user, user_name, password], **kwargs)
+        res, check = api_request([client.create_user, user_name], password=password, **kwargs)
+        # An unexpected success still needs cleanup even if the checker raises.
+        if check and isinstance(user_name, str) and user_name and user_name != ct.default_user:
+            if user_name not in self.tear_down_user_names:
+                self.tear_down_user_names.append(user_name)
         check_result = ResponseChecker(
             res, func_name, check_task, check_items, check, user_name=user_name, password=password, **kwargs
         ).run()
-        # track for per-instance teardown; avoids cross-worker drops under -n
-        if check is True and check_task is None and user_name not in self.tear_down_user_names:
-            self.tear_down_user_names.append(user_name)
         return res, check_result
 
     @trace()
@@ -1102,12 +1105,12 @@ class TestMilvusClientV2Base(Base):
         kwargs.update({"timeout": timeout})
         func_name = sys._getframe().f_code.co_name
         res, check = api_request([client.create_role, role_name], **kwargs)
+        if check and isinstance(role_name, str) and role_name and role_name not in ("admin", "public"):
+            if role_name not in self.tear_down_role_names:
+                self.tear_down_role_names.append(role_name)
         check_result = ResponseChecker(
             res, func_name, check_task, check_items, check, role_name=role_name, **kwargs
         ).run()
-        # track for per-instance teardown; avoids cross-worker drops under -n
-        if check is True and check_task is None and role_name not in self.tear_down_role_names:
-            self.tear_down_role_names.append(role_name)
         return res, check_result
 
     @trace()
@@ -1242,6 +1245,17 @@ class TestMilvusClientV2Base(Base):
 
         func_name = sys._getframe().f_code.co_name
         res, check = api_request([client.create_privilege_group, privilege_group], **kwargs)
+        # Register successful creations before an expected-error assertion can raise.
+        tracked = getattr(self, "_rbac_privilege_groups", None)
+        if (
+            check
+            and tracked is not None
+            and isinstance(privilege_group, str)
+            and privilege_group
+            and privilege_group not in ct.built_in_privilege_groups
+            and privilege_group not in tracked
+        ):
+            tracked.append(privilege_group)
         check_result = ResponseChecker(
             res, func_name, check_task, check_items, check, privilege_group=privilege_group, **kwargs
         ).run()

@@ -1,34 +1,16 @@
 import time
 
 import pytest
+from api.milvus import CollectionClient
 from base.testbase import TestBase
-from pymilvus import connections
+from pymilvus import MilvusClient
 from utils.constant import CaseLabel
+from utils.rbac import register_cleanup
 from utils.utils import gen_collection_name, gen_unique_str
 
 
 class TestUserE2E(TestBase):
-    def teardown_method(self):
-        # because role num is limited, so we need to delete all roles after test
-        rsp = self.role_client.role_list()
-        all_roles = rsp["data"]
-        # delete all roles except default roles
-        for role in all_roles:
-            if role.startswith("role") and role in self.role_client.role_names:
-                payload = {"roleName": role}
-                # revoke privilege from role
-                rsp = self.role_client.role_describe(role)
-                for d in rsp["data"]:
-                    payload = {
-                        "roleName": role,
-                        "objectType": d["objectType"],
-                        "objectName": d["objectName"],
-                        "privilege": d["privilege"],
-                    }
-                    self.role_client.role_revoke(payload)
-                self.role_client.role_drop(payload)
-
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L0, CaseLabel.RBAC)
     def test_user_e2e(self):
         # list user before create
 
@@ -66,62 +48,80 @@ class TestUserE2E(TestBase):
         finally:
             # drop user
             payload = {"userName": user_name}
-            self.user_client.user_drop(payload)
+            rsp = self.user_client.user_drop(payload)
+            assert rsp["code"] == 0, rsp
 
         rsp = self.user_client.user_list()
         assert user_name not in rsp["data"]
 
-    @pytest.mark.tags(CaseLabel.RBAC)
-    def test_user_binding_role(self):
+    @pytest.mark.tags(CaseLabel.L0, CaseLabel.RBAC)
+    def test_user_binding_role(self, request):
         # create user
         user_name = gen_unique_str("user")
         password = "12345678"
+        role_name = gen_unique_str("role")
+        collection_name = gen_collection_name()
         payload = {"userName": user_name, "password": password}
         rsp = self.user_client.user_create(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.user_client.user_drop, {"userName": user_name})
         # list user after create
         rsp = self.user_client.user_list()
         assert user_name in rsp["data"]
         # create role
-        role_name = gen_unique_str("role")
         payload = {
             "roleName": role_name,
         }
         rsp = self.role_client.role_create(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.role_client.role_drop, payload)
         # privilege to role
         payload = {"roleName": role_name, "objectType": "Global", "objectName": "*", "privilege": "All"}
         rsp = self.role_client.role_grant(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.role_client.role_revoke, payload)
         # bind role to user
         payload = {"userName": user_name, "roleName": role_name}
         rsp = self.user_client.user_grant(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.user_client.user_revoke, payload)
         # describe user roles
         rsp = self.user_client.user_describe(user_name)
+        assert rsp["code"] == 0, rsp
         rsp = self.role_client.role_describe(role_name)
+        assert rsp["code"] == 0, rsp
 
-        # test user has privilege with pymilvus
+        # test user has privilege with pymilvus MilvusClient
         uri = self.user_client.endpoint
-        connections.connect(alias="test", uri=f"{uri}", token=f"{user_name}:{password}")
+        user_milvus_client = MilvusClient(uri=f"{uri}", token=f"{user_name}:{password}")
+        request.addfinalizer(user_milvus_client.close)
+        assert isinstance(user_milvus_client.list_collections(), list)
         # wait to make sure user has been updated
         time.sleep(5)
 
         # create collection with user
-        collection_name = gen_collection_name()
         payload = {
             "collectionName": collection_name,
             "schema": {
                 "fields": [
                     {"fieldName": "book_id", "dataType": "Int64", "isPrimary": True, "elementTypeParams": {}},
                     {"fieldName": "word_count", "dataType": "Int64", "elementTypeParams": {}},
-                    {"fieldName": "book_describe", "dataType": "VarChar", "elementTypeParams": {"max_length": "256"}},
+                    {
+                        "fieldName": "book_describe",
+                        "dataType": "VarChar",
+                        "elementTypeParams": {"max_length": "256"},
+                    },
                     {"fieldName": "book_intro", "dataType": "FloatVector", "elementTypeParams": {"dim": "128"}},
                 ]
             },
         }
-        self.collection_client.api_key = f"{user_name}:{password}"
-        rsp = self.collection_client.collection_create(payload)
-        assert rsp["code"] == 0
+        user_collection_client = CollectionClient(self.endpoint, f"{user_name}:{password}")
+        rsp = user_collection_client.collection_create(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.collection_client.collection_drop, {"collectionName": collection_name})
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestUserNegative(TestBase):
     def test_create_user_with_short_password(self):
         # list user before create
@@ -134,7 +134,7 @@ class TestUserNegative(TestBase):
         rsp = self.user_client.user_create(payload)
         assert rsp["code"] == 1100
 
-    def test_create_user_twice(self):
+    def test_create_user_twice(self, request):
         # list user before create
 
         rsp = self.user_client.user_list()
@@ -142,10 +142,9 @@ class TestUserNegative(TestBase):
         user_name = gen_unique_str("user")
         password = "12345678"
         payload = {"userName": user_name, "password": password}
-        for i in range(2):
-            rsp = self.user_client.user_create(payload)
-            if i == 0:
-                assert rsp["code"] == 0
-            else:
-                assert rsp["code"] == 1100
-                assert "user already exists" in rsp["message"]
+        rsp = self.user_client.user_create(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.user_client.user_drop, {"userName": user_name})
+        rsp = self.user_client.user_create(payload)
+        assert rsp["code"] == 1100, rsp
+        assert "user already exists" in rsp["message"]

@@ -33,6 +33,8 @@ extraConfigFiles:
         enablev2: true
         # enable storage v3
         useLoonFFI: true
+      security:
+        authorizationEnabled: true
     dataCoord:
       targetVecIndexVersion: 11
       forceRebuildScalarSegmentIndex: true

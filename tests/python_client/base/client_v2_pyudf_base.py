@@ -29,9 +29,12 @@ class PyUDFClientBase(TestMilvusClientV2Base):
 
         endpoint = request.config.getoption("--pyudf-management-endpoint")
         assert endpoint, "requires --pyudf-management-endpoint pointing to the coordinator management service"
+        token = request.config.getoption("--token") or cf.param_info.param_token
         response = requests.get(
             endpoint.rstrip("/") + "/management/config/get",
             params={"keys": key},
+            headers={"X-Milvus-Admin-Request": "true"},
+            auth=tuple(token.split(":", 1)) if token and ":" in token else None,
             timeout=10,
         )
         response.raise_for_status()

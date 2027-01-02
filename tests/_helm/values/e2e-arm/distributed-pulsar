@@ -75,6 +75,8 @@ extraConfigFiles:
         enablev2: true
         # enable storage v3
         useLoonFFI: true
+      security:
+        authorizationEnabled: true
     dataNode:
       storage:
         format: vortex

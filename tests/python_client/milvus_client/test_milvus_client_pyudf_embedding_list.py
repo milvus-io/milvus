@@ -275,7 +275,14 @@ class TestMilvusClientPyUDFEmbeddingList(TestMilvusClientV2Base):
         endpoint = request.config.getoption("--pyudf-management-endpoint")
         assert endpoint, "requires the coordinator --pyudf-management-endpoint"
         key = "indexCoord.segment.minSegmentNumRowsToEnableIndex"
-        response = requests.get(endpoint.rstrip("/") + "/management/config/get", params={"keys": key}, timeout=10)
+        token = request.config.getoption("--token") or cf.param_info.param_token
+        response = requests.get(
+            endpoint.rstrip("/") + "/management/config/get",
+            params={"keys": key},
+            headers={"X-Milvus-Admin-Request": "true"},
+            auth=tuple(token.split(":", 1)) if token and ":" in token else None,
+            timeout=10,
+        )
         response.raise_for_status()
         config = response.json()["configs"][0]
         assert config["key"] == key, config

@@ -23,6 +23,10 @@ def simplify_list(lst):
     return lst
 
 
+def _sensitive_key(key):
+    return key.lower().replace("_", "") in {"authorization", "password", "newpassword", "oldpassword", "token"}
+
+
 def simplify_dict(d):
     if d is None:
         d = {}
@@ -31,7 +35,9 @@ def simplify_dict(d):
         d = {keys[0]: d[keys[0]], "...": "...", keys[-1]: d[keys[-1]]}
     simplified = {}
     for k, v in d.items():
-        if isinstance(v, list):
+        if _sensitive_key(k):
+            simplified[k] = "***"
+        elif isinstance(v, list):
             simplified[k] = simplify_list(
                 [
                     simplify_dict(item)
@@ -67,7 +73,13 @@ def build_curl_command(method, url, headers, data=None, params=None):
 
 
 def logger_request_response(response, url, tt, headers, data, str_data, str_response, method, params=None):
-    # save data to jsonl file
+    headers = simplify_dict(headers)
+    if isinstance(params, dict):
+        params = simplify_dict(params)
+    # User endpoints may echo credential values in validation errors.
+    omit_response = "/users/" in url
+    if omit_response:
+        str_response = "***"
 
     data_dict = json.loads(data) if data else {}
     data_dict_simple = simplify_dict(data_dict)
@@ -81,12 +93,13 @@ def logger_request_response(response, url, tt, headers, data, str_data, str_resp
                         "headers": headers,
                         "params": params,
                         "data": data_dict_simple,
-                        "response": response.json(),
+                        "response": "***" if omit_response else response.json(),
                     }
                 )
                 + "\n"
             )
     data = json.dumps(data_dict_simple, indent=4)
+    response_text = "***" if omit_response else response.text
     try:
         if response.status_code == 200:
             if ("code" in response.json() and response.json()["code"] == 0) or (
@@ -98,15 +111,15 @@ def logger_request_response(response, url, tt, headers, data, str_data, str_resp
 
             else:
                 logger.debug(
-                    f"\nmethod: {method}, \nurl: {url}, \ncost time: {tt}, \nheader: {headers}, \npayload: {data}, \nresponse: {response.text}"
+                    f"\nmethod: {method}, \nurl: {url}, \ncost time: {tt}, \nheader: {headers}, \npayload: {data}, \nresponse: {response_text}"
                 )
         else:
             logger.debug(
-                f"method: \nmethod: {method}, \nurl: {url}, \ncost time: {tt}, \nheader: {headers}, \npayload: {data}, \nresponse: {response.text}"
+                f"method: \nmethod: {method}, \nurl: {url}, \ncost time: {tt}, \nheader: {headers}, \npayload: {data}, \nresponse: {response_text}"
             )
     except Exception as e:
         logger.debug(
-            f"method: \nmethod: {method}, \nurl: {url}, \ncost time: {tt}, \nheader: {headers}, \npayload: {data}, \nresponse: {response.text}, \nerror: {e}"
+            f"method: \nmethod: {method}, \nurl: {url}, \ncost time: {tt}, \nheader: {headers}, \npayload: {data}, \nresponse: {response_text}, \nerror: {e}"
         )
 
 

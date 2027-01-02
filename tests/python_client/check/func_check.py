@@ -9,6 +9,7 @@ from ml_dtypes import bfloat16
 # from common.code_mapping import ErrorCode, ErrorMessage
 from pymilvus import Collection, DataType, Partition, ResourceGroupInfo, Role
 from pymilvus.client.types import CompactionPlans
+from pymilvus.exceptions import DescribeCollectionException
 from utils.util_log import test_log as log
 
 _CONSISTENCY_LEVEL_NAMES = {
@@ -42,6 +43,8 @@ class Error:
         self.exception_type = type(error)
         self.code = getattr(error, "code", -1)
         self.message = getattr(error, "message", str(error))
+        cause = getattr(error, "__cause__", None)
+        self.cause_message = str(cause) if cause is not None else ""
 
     def __str__(self):
         return f"Error(code={self.code}, message={self.message})"
@@ -129,7 +132,7 @@ class ResponseChecker:
 
         elif self.check_task == CheckTasks.check_permission_deny:
             # Collection interface response check
-            result = self.check_permission_deny(self.response, self.succ)
+            result = self.check_permission_deny(self.response, self.succ, self.func_name)
 
         elif self.check_task == CheckTasks.check_auth_failure:
             # connection interface response check
@@ -813,10 +816,14 @@ class ResponseChecker:
         return True
 
     @staticmethod
-    def check_permission_deny(res, actual=True):
+    def check_permission_deny(res, actual=True, func_name=None):
         assert actual is False
         if isinstance(res, Error):
-            assert "permission deny" in res.message
+            if func_name == "insert":
+                assert res.exception_type is not DescribeCollectionException, res
+                assert "PrivilegeInsert: permission deny" in res.message, res
+            else:
+                assert "permission deny" in res.message.lower(), res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False
@@ -826,7 +833,8 @@ class ResponseChecker:
     def check_auth_failure(res, actual=True):
         assert actual is False
         if isinstance(res, Error):
-            assert "auth check failure" in res.message
+            combined = f"{res.message} {getattr(res, 'cause_message', '')}".lower()
+            assert "auth check failure" in combined or "unauthenticated" in combined, res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False

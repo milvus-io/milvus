@@ -4700,8 +4700,7 @@ class TestMilvusClientSnapshotAlias(TestMilvusClientSnapshotBase):
         self.drop_collection(client, clean_target)
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-@pytest.mark.xdist_group(name="snapshot_rbac_serial")
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
     """
     Test RBAC v2 privilege enforcement for snapshot operations.
@@ -4783,7 +4782,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         self.create_snapshot(client, snapshot_name, collection_name)
         return collection_name, snapshot_name
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_create_denied_without_privilege(self, host, port):
         """
         target: verify CreateSnapshot is denied without privilege
@@ -4800,7 +4799,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         snapshot_name = cf.gen_unique_str(prefix)
         self.create_snapshot(user_client, snapshot_name, collection_name, check_task=CheckTasks.check_permission_deny)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_create_allowed_after_grant_v2(self, host, port):
         """
         target: verify CreateSnapshot succeeds after granting privilege via v2 API
@@ -4835,7 +4834,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_drop_denied_without_privilege(self, host, port):
         """
         target: verify DropSnapshot is denied without privilege
@@ -4853,7 +4852,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_drop_allowed_after_grant_v2(self, host, port):
         """
         target: verify DropSnapshot succeeds after granting privilege via v2 API
@@ -4872,7 +4871,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # should succeed
         self.drop_snapshot(user_client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_list_denied_without_privilege(self, host, port):
         """
         target: verify ListSnapshots is denied without privilege
@@ -4890,7 +4889,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_list_allowed_after_grant_v2(self, host, port):
         """
         target: verify ListSnapshots succeeds after granting privilege via v2 API
@@ -4913,7 +4912,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_describe_denied_without_privilege(self, host, port):
         """
         target: verify DescribeSnapshot is denied without privilege
@@ -4931,7 +4930,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_describe_allowed_after_grant_v2(self, host, port):
         """
         target: verify DescribeSnapshot succeeds after granting privilege via v2 API
@@ -4954,7 +4953,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_restore_denied_without_privilege(self, host, port):
         """
         target: verify RestoreSnapshot is denied without privilege
@@ -4979,7 +4978,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_restore_allowed_after_grant_v2(self, host, port):
         """
         target: verify RestoreSnapshot succeeds after granting privilege via v2 API
@@ -5004,7 +5003,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         self.drop_snapshot(client, snapshot_name, collection_name)
         self.drop_collection(client, restored_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_revoke_privilege_v2_then_denied(self, host, port):
         """
         target: verify operation is denied after revoking privilege via v2 API
@@ -5040,7 +5039,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         snapshot_name2 = cf.gen_unique_str(prefix)
         self.create_snapshot(user_client, snapshot_name2, collection_name, check_task=CheckTasks.check_permission_deny)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_v2_privilege_group_collection_readonly(self, host, port):
         """
         target: verify CollectionReadOnly v2 privilege group grants read snapshot ops
@@ -5081,7 +5080,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_v2_privilege_group_collection_readwrite(self, host, port):
         """
         target: verify CollectionReadWrite v2 privilege group grants CRUD snapshot ops
@@ -5133,7 +5132,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # drop should succeed
         self.drop_snapshot(user_client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_v2_privilege_group_collection_admin(self, host, port):
         """
         target: verify CollectionAdmin v2 privilege group grants all snapshot ops
@@ -5170,7 +5169,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         self.drop_snapshot(client, snapshot_name, collection_name)
         self.drop_collection(client, restored_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_admin_role_has_full_access(self, host, port):
         """
         target: verify built-in admin role has full snapshot access
@@ -5218,7 +5217,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         self.drop_snapshot(admin_client, snapshot_name, collection_name)
         self.drop_collection(client, restored_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_multiple_privileges_granular_v2(self, host, port):
         """
         target: verify granular privilege combination works correctly via v2 API
@@ -5258,7 +5257,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_public_role_has_no_access(self, host, port):
         """
         target: verify public role has no snapshot privileges by default
@@ -5295,7 +5294,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_pin_denied_without_privilege(self, host, port):
         """
         target: verify PinSnapshotData is denied without the privilege
@@ -5312,7 +5311,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_pin_allowed_after_grant_v2(self, host, port):
         """
         target: verify PinSnapshotData succeeds after granting the privilege via v2 API
@@ -5339,7 +5338,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
 
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_snapshot_unpin_denied_without_privilege(self, host, port):
         """
         target: verify UnpinSnapshotData is denied without the privilege
@@ -5357,7 +5356,7 @@ class TestMilvusClientSnapshotRbac(TestMilvusClientSnapshotBase):
         # cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_restore_revoke_privilege_v2_then_denied(self, host, port):
         """
         target: verify restore is denied after revoking RestoreSnapshot via v2 API

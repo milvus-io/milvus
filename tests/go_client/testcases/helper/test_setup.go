@@ -216,6 +216,19 @@ func managementBaseURL() string {
 	return fmt.Sprintf("http://%s", net.JoinHostPort(host, "9091"))
 }
 
+func attachManagementAuth(req *http.Request) {
+	u, p := GetUser(), GetPassword()
+	if t := strings.TrimSpace(GetToken()); t != "" {
+		if tokenUser, tokenPassword, ok := strings.Cut(t, ":"); ok {
+			u, p = tokenUser, tokenPassword
+		}
+	}
+	if u != "" || p != "" {
+		req.SetBasicAuth(u, p)
+	}
+	req.Header.Set("X-Milvus-Admin-Request", "true")
+}
+
 // AlterServerConfig changes a Milvus server config via the management HTTP API.
 // It returns the previous value so the caller can restore it.
 // If the management API is unreachable, it returns ("", error).
@@ -224,9 +237,14 @@ func AlterServerConfig(key, value string) (string, error) {
 	prev, _ := GetServerConfig(key)
 
 	body, _ := json.Marshal(map[string]string{"key": key, "value": value})
+	req, err := http.NewRequest(http.MethodPost, managementBaseURL()+"/management/config/alter", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	attachManagementAuth(req)
 	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Post(managementBaseURL()+"/management/config/alter",
-		"application/json", bytes.NewReader(body))
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("management API unreachable: %w", err)
 	}
@@ -241,8 +259,13 @@ func AlterServerConfig(key, value string) (string, error) {
 
 // GetServerConfig reads a config value from the management API.
 func GetServerConfig(key string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, managementBaseURL()+"/management/config/get?keys="+url.QueryEscape(key), nil)
+	if err != nil {
+		return "", err
+	}
+	attachManagementAuth(req)
 	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Get(managementBaseURL() + "/management/config/get?keys=" + url.QueryEscape(key))
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}

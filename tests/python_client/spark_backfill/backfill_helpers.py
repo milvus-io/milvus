@@ -668,10 +668,18 @@ def remove_object_prefix(minio_client, bucket: str, prefix: str) -> None:
         minio_client.remove_object(bucket, item.object_name)
 
 
-def commit_backfill_result(management_endpoint: str, result_path: str, timeout: int = 120) -> tuple[int, dict]:
+def commit_backfill_result(
+    management_endpoint: str, result_path: str, timeout: int = 120, token: str | None = None
+) -> tuple[int, dict]:
+    if token is None:
+        from common.common_func import param_info
+
+        token = param_info.param_token
     response = requests.get(
         f"{management_endpoint}/management/datacoord/backfill/commit",
         params={"result_path": result_path},
+        headers={"X-Milvus-Admin-Request": "true"},
+        auth=tuple(token.split(":", 1)) if token and ":" in token else None,
         timeout=timeout,
     )
     try:

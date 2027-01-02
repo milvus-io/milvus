@@ -160,6 +160,21 @@ func (opt *YourNewOption) TWithNewParam2(value int) *YourNewOption {
 
 ## Running Tests
 
+The default suite requires a dedicated Milvus instance with
+`common.security.authorizationEnabled: true` and administrator credentials.
+It runs the RBAC cases and `TestConnectInvalidCredentials` without extra build
+tags. CI must run this default selection so disabled authentication fails the job.
+
+For a local server with authentication disabled, explicitly skip only the
+credential test and the tests defined in the two RBAC files. Run this from
+`tests/go_client`. The filter applies to this invocation only.
+
+```bash
+rbac_tests=$(sed -n 's/^func \(Test[[:alnum:]_]*\)(.*/\1/p' \
+  testcases/rbac_test.go testcases/file_resource_rbac_test.go | paste -sd '|' -)
+go test -skip "^(TestConnectInvalidCredentials|$rbac_tests)$" ./testcases/...
+```
+
 ```bash
 # Run all tests
 go test ./testcases/...

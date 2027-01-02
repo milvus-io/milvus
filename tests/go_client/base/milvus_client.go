@@ -36,8 +36,12 @@ func LoggingUnaryInterceptor() grpc.UnaryClientInterceptor {
 		_method := strings.Split(method, "/")
 		_methodShortName := _method[len(_method)-1]
 
-		// Marshal request
+		// Never serialize credentials or RBAC backups, even for truncated logs.
 		marshalWithFallback := func(v interface{}, fallbackMsg string) string {
+			switch _methodShortName {
+			case "CreateCredential", "UpdateCredential", "BackupRBAC", "RestoreRBAC":
+				return "***"
+			}
 			dataJSON, err := json.Marshal(v)
 			if err != nil {
 				mlog.Error(ctx, "Failed to marshal", mlog.Err(err))

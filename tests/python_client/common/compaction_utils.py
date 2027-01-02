@@ -461,17 +461,18 @@ def _mixcoord_settings(keys, timeout):
     try:
         payload = management_get(path, params, timeout, endpoint)
     except requests.HTTPError as exc:
-        # Some Helm runners invoke pytest directly with only the service FQDN.
+        # Helm runners pass either service.namespace or the full Kubernetes DNS name.
         # Standalone serves this route itself. A distributed Proxy returns 404.
         if endpoint or os.getenv("MILVUS_MANAGEMENT_URI") or exc.response is None or exc.response.status_code != 404:
             raise
         address = urlsplit(exc.response.url)
         host = address.hostname or ""
         remaining = deadline - time.monotonic()
-        if not re.fullmatch(r"[a-z0-9-]+-milvus\.[a-z0-9-]+\.svc\.cluster\.local", host) or remaining <= 0:
+        match = re.fullmatch(r"([a-z0-9-]+-milvus)\.([a-z0-9-]+)(?:\.svc\.cluster\.local)?", host)
+        if not match or remaining <= 0:
             raise
-        service, namespace = host.split(".", 1)
-        endpoint = f"{address.scheme}://{service}-mixcoord.{namespace}:9091"
+        service, namespace = match.groups()
+        endpoint = f"{address.scheme}://{service}-mixcoord.{namespace}.svc.cluster.local:9091"
         payload = management_get(path, params, remaining, endpoint)
     return payload["configs"]
 
