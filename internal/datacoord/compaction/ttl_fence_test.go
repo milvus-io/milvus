@@ -499,7 +499,7 @@ func TestTTLCompactionFence_BlocksExpiryAndL0(t *testing.T) {
 		alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Once()
 		inspector := NewCompactionInspector(mt, plans, nil, nil, nil, nil, nil, alloc, nil, nil, nil, index.NewTestVersionManager())
 
-		err = inspector.EnqueueCompaction(&datapb.CompactionTask{
+		blockedL0 := &datapb.CompactionTask{
 			PlanID:        8001,
 			TriggerID:     1,
 			Type:          datapb.CompactionType_Level0DeleteCompaction,
@@ -507,11 +507,18 @@ func TestTTLCompactionFence_BlocksExpiryAndL0(t *testing.T) {
 			PartitionID:   10,
 			Channel:       "ch-1",
 			InputSegments: []int64{601},
-		})
+		}
+		err = inspector.EnqueueCompaction(blockedL0)
+		require.ErrorIs(t, err, merr.ErrCompactionPlanConflict)
+		assert.Contains(t, err.Error(), "active pk unique job")
+		assert.False(t, mt.GetSegment(ctx, 601).IsCompacting)
+		assert.Zero(t, inspector.queueTasks.Len())
+
+		// Recovery/direct claim path also enforces the fence via ValidateSegmentStateBeforeCompleteCompactionMutation.
+		err = inspector.claimCompactionInputs(blockedL0)
 		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
 		assert.Contains(t, err.Error(), "active primary key unique job")
 		assert.False(t, mt.GetSegment(ctx, 601).IsCompacting)
-		assert.Zero(t, inspector.queueTasks.Len())
 
 		err = inspector.EnqueueCompaction(&datapb.CompactionTask{
 			PlanID:        8002,
