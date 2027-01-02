@@ -32,6 +32,7 @@
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorLoadParamUtils.h"
 #include "index/vector/VectorParamUtils.h"
+#include "knowhere/comp/index_param.h"
 #include "knowhere/emb_list_utils.h"
 #include "nlohmann/json.hpp"
 
@@ -265,6 +266,27 @@ ParseIdMapMmapMetadata(const Config& params, NormalizedLoadMetadata& result) {
     result.id_map_mmap.enable_o2i =
         ReadLenientIdMapMmapFlag(params, ENABLE_MMAP_O2I_MAP);
     result.knowhere_config = params;
+}
+
+inline Config
+PrepareDiskLoadConfig(const NormalizedLoadMetadata& params,
+                      std::optional<int32_t> load_threads,
+                      const std::string& prefix,
+                      bool enable_mmap) {
+    auto config = params.knowhere_config;
+    config.erase(MMAP_FILE_PATH);
+    // Cardinal controls DiskANN's in-memory data with its own enable_disk_mmap
+    // option. Preserve both explicit values and the backend default.
+    config[ENABLE_MMAP] = enable_mmap;
+    config[DISK_ANN_PREFIX_PATH] = prefix;
+    if (params.index_type == knowhere::IndexEnum::INDEX_DISKANN) {
+        config[DISK_ANN_PREPARE_WARM_UP] = false;
+        config[DISK_ANN_PREPARE_USE_BFS_CACHE] = false;
+        AssertInfo(load_threads.has_value(),
+                   "validated DiskANN load thread count is missing");
+        config[DISK_ANN_THREADS_NUM] = *load_threads;
+    }
+    return config;
 }
 
 inline void

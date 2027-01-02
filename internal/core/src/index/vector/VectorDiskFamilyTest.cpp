@@ -58,6 +58,7 @@
 #include "index/vector/VectorDiskArtifact.h"
 #include "index/vector/VectorDiskBuilder.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadUtils.h"
 #include "index/vector/VectorMemLoader.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "knowhere/index/index_factory.h"
@@ -1141,6 +1142,26 @@ TEST(VectorDiskFamilyTest, Float16BuildLoadSearch) {
 
 TEST(VectorDiskFamilyTest, BFloat16BuildLoadSearch) {
     RunOrdinaryDiskSearch<bfloat16>(false);
+}
+
+TEST(VectorDiskFamilyTest, DiskMmapIsIndependentOfVectorIndexMmap) {
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap);
+        vector_load_params::NormalizedLoadMetadata params;
+        params.index_type = knowhere::IndexEnum::INDEX_DISKANN;
+        params.knowhere_config[MMAP_FILE_PATH] = "/stale";
+        auto config = vector_load_params::PrepareDiskLoadConfig(
+            params, 2, "/index", mmap);
+        EXPECT_FALSE(config.contains("enable_disk_mmap"));
+        EXPECT_FALSE(config.contains(MMAP_FILE_PATH));
+        EXPECT_EQ(config.at(ENABLE_MMAP), mmap);
+
+        params.knowhere_config["enable_disk_mmap"] = !mmap;
+        config = vector_load_params::PrepareDiskLoadConfig(
+            params, 2, "/index", mmap);
+        EXPECT_EQ(config.at("enable_disk_mmap"), !mmap);
+        EXPECT_EQ(config.at(ENABLE_MMAP), mmap);
+    }
 }
 
 TEST(VectorDiskFamilyTest, MmapCapabilityAndSearch) {
