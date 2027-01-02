@@ -14,13 +14,13 @@
 //
 
 #include "ThreadPools.h"
+#include "StorageThreadFactory.h"
 #include "storage/LoadScheduling.h"
 
 #include <math.h>
 #include <atomic>
 #include <chrono>
 
-#include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <mutex>
 #include <utility>
 
@@ -237,7 +237,7 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
         << " and max worker num:" << max_threads;
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
-    auto factory = std::make_shared<folly::NamedThreadFactory>(name);
+    auto factory = storage::MakeStorageThreadFactory(name);
     ExecutorPtr pool(
         priority == MIDDLE
             ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()

@@ -246,7 +246,7 @@ TEST(AsyncLoadExecutorTest, LocalPrioritySurvivesLegacyRebinding) {
               LoadSchedulingPriority::Low);
 }
 
-TEST(AsyncLoadExecutorTest, DefaultWorkersUseNice19ForBothPriorities) {
+TEST(AsyncLoadExecutorTest, DefaultWorkersUseNice10ForBothPriorities) {
     const int caller_nice = getpriority(PRIO_PROCESS, 0);
     auto worker_nice = [](folly::Executor::KeepAlive<> executor) {
         std::promise<int> result;
@@ -257,7 +257,7 @@ TEST(AsyncLoadExecutorTest, DefaultWorkersUseNice19ForBothPriorities) {
     };
     for (const auto priority : {proto::common::LoadPriority::HIGH,
                                 proto::common::LoadPriority::LOW}) {
-        EXPECT_EQ(worker_nice(ResolveLoadExecutor({}, priority)), 19);
+        EXPECT_EQ(worker_nice(ResolveLoadExecutor({}, priority)), 10);
     }
     EXPECT_EQ(getpriority(PRIO_PROCESS, 0), caller_nice);
 
@@ -297,7 +297,7 @@ TEST(AsyncLoadExecutorTest, ResizesExistingExecutorWithQueuedWork) {
     });
     executor->add([&]() {
 #ifdef __linux__
-        EXPECT_EQ(getpriority(PRIO_PROCESS, 0), 19);
+        EXPECT_EQ(getpriority(PRIO_PROCESS, 0), 10);
 #endif
         first_started.set_value();
         released.wait();
@@ -308,7 +308,7 @@ TEST(AsyncLoadExecutorTest, ResizesExistingExecutorWithQueuedWork) {
               std::future_status::ready);
     executor->add([&]() {
 #ifdef __linux__
-        EXPECT_EQ(getpriority(PRIO_PROCESS, 0), 19);
+        EXPECT_EQ(getpriority(PRIO_PROCESS, 0), 10);
 #endif
         second_started.set_value();
         released.wait();
