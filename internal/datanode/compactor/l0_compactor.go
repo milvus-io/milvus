@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -528,6 +529,17 @@ func (t *LevelZeroCompactionTask) applyBFInParallel(
 	return hits, ctx.Err()
 }
 
+// Match BinlogIO.Download's retry policy without retrying any visited batch.
+func (t *LevelZeroCompactionTask) readDeltalogRange(ctx context.Context, path string, off, length int64) ([]byte, error) {
+	var header []byte
+	err := retry.Do(ctx, func() error {
+		var err error
+		header, err = t.cm.ReadAt(ctx, path, off, length)
+		return err
+	})
+	return header, err
+}
+
 func (t *LevelZeroCompactionTask) process(ctx context.Context, l0MemSize int64, targetSegments []*datapb.CompactionSegmentBinlogs,
 	l0Segments []*datapb.CompactionSegmentBinlogs,
 ) ([]*datapb.CompactionSegment, error) {
@@ -540,6 +552,7 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, l0MemSize int64, 
 		return compaction.VisitDeleteBatches(ctx, pkType, l0Segments, visit,
 			storage.WithBufferSize(budget.ReadBatchBytes(1)),
 			storage.WithDownloader(t.Download),
+			storage.WithDeltalogReadAt(t.readDeltalogRange),
 			storage.WithPluginContext(t.pluginContext),
 			storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	}

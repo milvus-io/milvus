@@ -54,20 +54,23 @@ func newDeltalogOneFieldReader(blobs []*Blob) (*DeserializeReaderImpl[*DeleteLog
 		},
 		nil,
 		MakeBlobsReader(blobs))
-	return NewDeserializeReader(reader, func(r Record, v []*DeleteLog) error {
-		for i := 0; i < r.Len(); i++ {
-			if v[i] == nil {
-				v[i] = &DeleteLog{}
-			}
-			// retrieve the only field
-			a := r.(*compositeRecord).recs[0].(*array.String)
-			strVal := a.Value(i)
-			if err := v[i].Parse(strVal); err != nil {
-				return err
-			}
+	return NewDeserializeReader(reader, deserializeSingleFieldDeletes), nil
+}
+
+func deserializeSingleFieldDeletes(r Record, entries []*DeleteLog) error {
+	values, ok := r.Column(0).(*array.String)
+	if !ok || values.NullN() != 0 {
+		return merr.WrapErrDataIntegrityMsg("invalid single-field deltalog column")
+	}
+	for i := range entries {
+		if entries[i] == nil {
+			entries[i] = &DeleteLog{}
 		}
-		return nil
-	}), nil
+		if err := entries[i].Parse(values.Value(i)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Both legacy encodings upload one contiguous blob. Reserve the header
@@ -712,7 +715,10 @@ func VisitDeltalog(ctx context.Context, reader RecordReader, pkType schemapb.Dat
 			keys = slices.Grow(keys[:0], n)[:n]
 		}
 		if jsonLog {
-			values := rec.(*compositeRecord).recs[0].(*array.String)
+			values, ok := rec.Column(0).(*array.String)
+			if !ok || values.NullN() != 0 {
+				return merr.WrapErrDataIntegrityMsg("invalid single-field deltalog column")
+			}
 			batch.raw = values
 			for i := range n {
 				var entry DeleteLog
@@ -753,6 +759,9 @@ func VisitDeltalog(ctx context.Context, reader RecordReader, pkType schemapb.Dat
 			for i := range n {
 				batch.Tss[i] = Timestamp(timestamps.Value(i))
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := visit(&batch); err != nil {
 			return err
@@ -830,6 +839,12 @@ func (r *deleteLogToRecordReader) Next() (Record, error) {
 		return nil, err
 	}
 
+	for _, dl := range deleteLogs {
+		if dl.Pk.Type() != r.pkType {
+			return nil, merr.WrapErrDataIntegrityMsg("unexpected delete key type %s", dl.Pk.Type())
+		}
+	}
+
 	// Build Arrow arrays from DeleteLog entries
 	allocator := mallocator.NewMallocator()
 	numRows := len(deleteLogs)
@@ -892,6 +907,7 @@ func (r *deleteLogToRecordReader) SetNeededFields(_ typeutil.Set[int64]) {}
 func (r *deleteLogToRecordReader) Close() error {
 	if r.current != nil {
 		r.current.Release()
+		r.current = nil
 	}
 	return r.reader.Close()
 }

@@ -63,6 +63,8 @@ type rwOptions struct {
 	bufferSize           int64
 	chunkReadConcurrency int
 	downloader           downloaderFn
+	deltalogReadAt       func(context.Context, string, int64, int64) ([]byte, error)
+	deltalogEntries      int64
 	uploader             uploaderFn
 	multiPartUploadSize  int64
 	columnGroups         []storagecommon.ColumnGroup
@@ -892,6 +894,12 @@ func NewDeltalogReader(
 	for _, opt := range option {
 		opt(rwOptions)
 	}
+	return newDeltalogReader(ctx, pkType, paths, rwOptions)
+}
+
+func newDeltalogReader(ctx context.Context, pkType schemapb.DataType, paths []string, rwOptions *rwOptions,
+	packedOpts ...packed.ReaderOption,
+) (RecordReader, error) {
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
@@ -930,7 +938,7 @@ func NewDeltalogReader(
 				path := paths[pathPos]
 				pathPos++
 				return newPackedRecordReader([]string{path}, schema, rwOptions.bufferSize, rwOptions.storageConfig,
-					rwOptions.pluginContext, rwOptions.externalReader)
+					rwOptions.pluginContext, rwOptions.externalReader, packedOpts...)
 			},
 		}, nil
 	default:
@@ -1025,12 +1033,12 @@ func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragm
 		if entriesNum <= 0 {
 			return nil, merr.WrapErrServiceInternal(fmt.Sprintf("deltalog %s has non-positive entries num %d", path, entriesNum))
 		}
-		fragments = append(fragments, packed.Fragment{
-			FilePath: path,
-			StartRow: 0,
-			EndRow:   entriesNum,
-			RowCount: entriesNum,
-		})
+		fragments = append(fragments, deltalogFragment(path, entriesNum))
 	}
 	return fragments, nil
+}
+
+// Row offsets belong to this file, even when a reader spans multiple files.
+func deltalogFragment(path string, entries int64) packed.Fragment {
+	return packed.Fragment{FilePath: path, StartRow: 0, EndRow: entries, RowCount: entries}
 }

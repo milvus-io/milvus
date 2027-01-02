@@ -17,6 +17,8 @@
 
 #include <arrow/c/bridge.h>
 #include <arrow/status.h>
+#include <parquet/arrow/schema.h>
+#include <parquet/properties.h>
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
@@ -32,6 +34,7 @@
 #include "common/EasyAssert.h"
 #include "common/type_c.h"
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/packed/reader.h"
@@ -207,6 +210,66 @@ NewPackedReader(char** paths,
             reader_properties,
             milvus::storage::GetArrowReaderProperties(eager_prebuffer));
         *c_packed_reader = reader.release();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+ValidatePackedDeltalog(CPackedReader c_packed_reader) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        // The general packed reader projects fields by ID. Missing fields
+        // can yield nulls or even immediate EOF, and projecting 0 and 1 out
+        // of an insert file would mistake RowID for a user primary key.
+        auto* reader = static_cast<milvus_storage::PackedRecordBatchReader*>(
+            c_packed_reader);
+        auto metadata = reader->file_metadata(0);
+        if (!metadata) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing packed deltalog columns");
+        }
+        const auto groups = metadata->GetGroupFieldIDList();
+        const auto& footer = metadata->GetParquetMetadata();
+        if (groups.num_groups() != 1 || groups.GetFieldIDList(0).size() != 2 ||
+            groups.GetFieldIDList(0).Get(0) != 0 ||
+            groups.GetFieldIDList(0).Get(1) != 1 ||
+            footer->num_columns() != 2 || footer->num_rows() <= 0 ||
+            metadata->num_row_groups() != footer->num_row_groups()) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Invalid packed deltalog column or row groups");
+        }
+        // Check the physical schema before Arrow exports any buffers under
+        // the requested schema. All metadata is from the already open file.
+        std::shared_ptr<arrow::Schema> physical;
+        auto status =
+            parquet::arrow::FromParquetSchema(footer->schema(),
+                                              parquet::ArrowReaderProperties(),
+                                              footer->key_value_metadata(),
+                                              &physical);
+        auto requested = reader->schema();
+        if (!status.ok() || physical->num_fields() != 2 ||
+            requested->num_fields() != 2 ||
+            !physical->field(0)->type()->Equals(requested->field(0)->type()) ||
+            physical->field(1)->type()->id() != arrow::Type::INT64) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Invalid packed deltalog primary key or timestamp type");
+        }
+        auto remaining = footer->num_rows();
+        for (int i = 0; i < footer->num_row_groups(); ++i) {
+            const auto rows = footer->RowGroup(i)->num_rows();
+            if (rows <= 0 || rows > remaining ||
+                metadata->GetRowGroupMetadata(i).row_num() != rows) {
+                ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                          "Packed deltalog row count mismatch in group {}",
+                          i);
+            }
+            remaining -= rows;
+        }
+        if (remaining != 0) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Packed deltalog row groups do not cover all rows");
+        }
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

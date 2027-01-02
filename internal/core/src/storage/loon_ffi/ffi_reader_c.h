@@ -81,7 +81,9 @@ NewPackedFFIReaderWithManifest(const LoonManifest* loon_manifest,
  * @brief Creates a new packed FFI reader from explicit column groups.
  *
  * This is used when the caller already has the physical file layout, such as
- * StorageV3 deltalogs from a manifest. The reader uses the same property
+ * StorageV3 deltalogs from a manifest. For a single physical file, schema
+ * may be NULL to read the named columns with their stored types.
+ * The reader uses the same property
  * injection and CMEK path as NewPackedFFIReaderWithManifest.
  */
 CStatus

@@ -199,6 +199,13 @@ func readDescriptorEventData(buffer io.Reader) (*descriptorEventData, error) {
 	if err := binary.Read(buffer, common.Endian, &event.ExtraLength); err != nil {
 		return nil, err
 	}
+	// The length comes from the file. Reject corrupt lengths before allocating.
+	if event.ExtraLength < 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("negative descriptor extras length %d", event.ExtraLength)
+	}
+	if b, ok := buffer.(interface{ Len() int }); ok && int(event.ExtraLength) > b.Len() {
+		return nil, merr.WrapErrDataIntegrityMsg("descriptor extras exceed remaining binlog bytes")
+	}
 	event.ExtraBytes = make([]byte, event.ExtraLength)
 	if err := binary.Read(buffer, common.Endian, &event.ExtraBytes); err != nil {
 		return nil, err
