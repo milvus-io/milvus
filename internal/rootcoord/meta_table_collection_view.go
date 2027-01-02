@@ -89,7 +89,7 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 		}
 	}
 	schema := collectionSchemaPB(coll, dbName)
-	return &metacache.CollectionInfo{
+	info := &metacache.CollectionInfo{
 		ID:                    coll.CollectionID,
 		Schema:                schema,
 		State:                 state,
@@ -107,6 +107,8 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 		ShardsNum:             shardsNum,
 		ConsistencyLevel:      coll.ConsistencyLevel,
 	}
+	info.CacheSchemaFlags()
+	return info
 }
 
 // CollectionSource returns the view of MetaTable that DataCoord and

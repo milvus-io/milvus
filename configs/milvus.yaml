@@ -1044,6 +1044,8 @@ dataCoord:
     scheduleInterval: 500 # The time interval in milliseconds for scheduling compaction tasks. If the configuration setting is below 100ms, it will be adjusted upwards to 100ms
     mix:
       triggerInterval: 60 # The time interval in seconds to trigger mix compaction
+    fullFallback:
+      interval: 1800 # Target full fallback sweep cycle in seconds for quiescent collections. Non-positive values fall back to the default (1800s).
     levelzero:
       triggerInterval: 10 # The time interval in seconds for trigger L0 compaction
       forceTrigger:
@@ -1103,6 +1105,7 @@ dataCoord:
     multiScalarIndex:
       enable: false # Whether one scalar field may carry several indexes.
       maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
+    reconcileInterval: 1800 # Periodic full reconcile interval in seconds for IndexInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
     interval: 3600 # The interval at which data coord performs garbage collection, unit: second.
@@ -1237,6 +1240,8 @@ dataCoord:
   # sorted requires physical ordering and uses the existing sort scheduler.
   # none disables the PK readiness gate and keeps existing sort scheduling.
   segmentPKReadyPolicy: auto
+  stats:
+    reconcileInterval: 1800 # Periodic full reconcile interval in seconds for StatsInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.
   indexTaskPendingLimit: 4096 # Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred

@@ -765,3 +765,74 @@ func TestNormalizeSegment_RePutAfterGCNoClone(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionInfo_SchemaFlagsCache(t *testing.T) {
+	normalSchema := &schemapb.CollectionSchema{
+		Name: "normal",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		},
+	}
+	richSchema := &schemapb.CollectionSchema{
+		Name: "rich",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "txt", DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}},
+			},
+			{FieldID: 102, Name: "meta", DataType: schemapb.DataType_JSON},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				FieldID: 200,
+				Name:    "ext_struct",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 201, Name: "sub", DataType: schemapb.DataType_Int64, ExternalField: "ext_col"},
+				},
+			},
+		},
+	}
+
+	// Uncached raw struct literal still computes accurately.
+	raw := &CollectionInfo{ID: 1, Schema: richSchema}
+	assert.True(t, raw.IsExternal())
+	assert.True(t, raw.HasTextMatchField())
+	assert.True(t, raw.HasJSONField())
+
+	// PutCollection populates cache without mutating the caller's struct.
+	s := NewMetaStore(nil)
+	s.PutCollection(&CollectionInfo{ID: 1, Schema: normalSchema})
+	got, ok := s.GetCollection(1)
+	require.True(t, ok)
+	assert.NotZero(t, got.schemaFlags&collectionSchemaFlagsCached)
+	assert.False(t, got.IsExternal())
+	assert.False(t, got.HasTextMatchField())
+	assert.False(t, got.HasJSONField())
+
+	// Schema replacement + CacheSchemaFlags refreshes cached flags.
+	updated := *got
+	updated.Schema = richSchema
+	updated.CacheSchemaFlags()
+	assert.True(t, updated.IsExternal())
+	assert.True(t, updated.HasTextMatchField())
+	assert.True(t, updated.HasJSONField())
+	// Original snapshot remains immutable.
+	assert.False(t, got.IsExternal())
+	assert.False(t, got.HasTextMatchField())
+	assert.False(t, got.HasJSONField())
+
+	// Clearing Schema returns false even when schemaFlags were previously cached,
+	// and struct copies without Schema compare equal (no hidden schema pointer field).
+	cleared := updated
+	cleared.Schema = nil
+	assert.False(t, cleared.IsExternal())
+	assert.False(t, cleared.HasTextMatchField())
+	assert.False(t, cleared.HasJSONField())
+
+	other := CollectionInfo{ID: 1, Schema: richSchema}
+	other.CacheSchemaFlags()
+	other.Schema = nil
+	assert.Equal(t, cleared, other)
+}

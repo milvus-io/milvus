@@ -2329,7 +2329,7 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		},
 	}
 
-	seedCollections(handler.s, &meta.CollectionInfo{
+	collection := meta.CollectionInfo{
 		ID:                 200,
 		Schema:             schema,
 		ShardsNum:          1,
@@ -2337,7 +2337,8 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 		VChannelNames:      []string{"ch-1"},
 		Partitions:         []int64{0},
 		PartitionIDsByName: map[string]int64{"_default": 0},
-	})
+	}
+	seedCollections(handler.s, &collection)
 
 	positions := []*msgpb.MsgPosition{
 		{ChannelName: "ch-1", Timestamp: 1000, MsgID: []byte{1}},

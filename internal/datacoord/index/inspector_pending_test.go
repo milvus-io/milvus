@@ -502,6 +502,50 @@ func TestIndexPendingLimitCollectionOverflow(t *testing.T) {
 	require.EqualValues(t, 8, allocated.Load())
 }
 
+func TestIndexReconcileIntervalRefreshDefersWhileFull(t *testing.T) {
+	i, _ := newPendingInspector(t, "1")
+	synctest.Test(t, func(t *testing.T) {
+		i.notifyIndexChan = make(chan int64, 1)
+		i.notifiedIndexSegsCh = make(chan struct{}, 1)
+		checkInterval := &Params.DataCoordCfg.TaskCheckInterval
+		defer checkInterval.SwapTempValue(checkInterval.SwapTempValue("5"))
+		reconcileInterval := &Params.DataCoordCfg.IndexReconcileInterval
+		defer reconcileInterval.SwapTempValue(reconcileInterval.SwapTempValue("60"))
+
+		var scans atomic.Int32
+		var scan func(*IndexInspector, context.Context, ...meta.SegmentFilter) []UniqueID
+		patch := mockey.Mock((*IndexInspector).getUnIndexTaskSegments).Origin(&scan).To(
+			func(inspector *IndexInspector, ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
+				if inspector == i && len(filters) == 0 {
+					scans.Add(1)
+				}
+				return scan(inspector, ctx, filters...)
+			}).Build()
+		defer patch.UnPatch()
+
+		i.notifyIndexSegments(1)
+		i.wg.Add(1)
+		go i.createIndexForSegmentLoop(i.ctx)
+		defer i.Stop()
+		synctest.Wait()
+		require.EqualValues(t, 1, scans.Load(), "startup")
+		require.Equal(t, 1, i.scheduler.GetPendingTaskCount(taskcommon.Index))
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		reconcileInterval.SwapTempValue("2")
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 1, scans.Load(), "the shortened interval cannot scan while admission is full")
+
+		Params.DataCoordCfg.IndexTaskPendingLimit.SwapTempValue("9")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 2, scans.Load(), "refill must run the deferred scan before the next reconcile tick")
+		require.Equal(t, 8, i.scheduler.GetPendingTaskCount(taskcommon.Index))
+	})
+}
+
 func TestIndexCollectionOverflowCooldown(t *testing.T) {
 	// Keep the scheduler's worker pools outside the bubble. Only the loop's
 	// channels and timers need to participate in virtual time.

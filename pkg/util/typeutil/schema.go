@@ -3220,7 +3220,7 @@ func IsExternalCollection(schema *schemapb.CollectionSchema) bool {
 	if schema == nil {
 		return false
 	}
-	for _, field := range GetAllFieldSchemas(schema) {
+	for _, field := range schema.GetFields() {
 		if field.GetExternalField() != "" {
 			return true
 		}
@@ -3228,6 +3228,11 @@ func IsExternalCollection(schema *schemapb.CollectionSchema) bool {
 	for _, structField := range schema.GetStructArrayFields() {
 		if structField.GetExternalField() != "" {
 			return true
+		}
+		for _, field := range structField.GetFields() {
+			if field.GetExternalField() != "" {
+				return true
+			}
 		}
 	}
 	return false

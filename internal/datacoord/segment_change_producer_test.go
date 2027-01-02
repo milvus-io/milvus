@@ -446,8 +446,10 @@ func TestSegmentChangeExternalRefreshMembership(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	const origin uint64 = 123
 	m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": origin})
-	m.GetCollection(10).Schema = readinessExternalSchema()
-	m.GetCollection(10).Partitions = []int64{100}
+	updated := *m.GetCollection(10)
+	updated.Schema = readinessExternalSchema()
+	updated.Partitions = []int64{100}
+	m.AddCollection(&updated)
 	incoming := &datapb.SegmentInfo{
 		ID: 1001, CollectionID: 10, NumOfRows: 84, StorageVersion: 3, ManifestPath: packed.MarshalManifestPath("/private/tmp/external/10/100/1001", 1),
 		Binlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: 1001, EntriesNum: 84}}}},
@@ -506,8 +508,10 @@ func TestGetSegmentsByStatesDuringPublication(t *testing.T) {
 		}},
 		{"external_refresh", 8000, func(t *testing.T) *meta.Meta {
 			m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": 123})
-			m.GetCollection(10).Schema = readinessExternalSchema()
-			m.GetCollection(10).Partitions = []int64{100}
+			updated := *m.GetCollection(10)
+			updated.Schema = readinessExternalSchema()
+			updated.Partitions = []int64{100}
+			m.AddCollection(&updated)
 			require.NoError(t, externalrefresh.ApplySegmentUpdateWithGroupForTest(t.Context(), m, 10, 8000, []int64{2001, 2002}, nil, []*datapb.SegmentInfo{{
 				ID: 1001, CollectionID: 10, NumOfRows: 84, StorageVersion: 3, ManifestPath: packed.MarshalManifestPath("/private/tmp/external/10/100/1001", 1),
 				Binlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: 1001, EntriesNum: 84}}}},
@@ -563,8 +567,10 @@ func TestSegmentChangeExternalRefreshMixedPatchKeepsLegacyApply(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	const origin uint64 = 123
 	m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": origin})
-	m.GetCollection(10).Schema = readinessExternalSchema()
-	m.GetCollection(10).Partitions = []int64{100}
+	updated := *m.GetCollection(10)
+	updated.Schema = readinessExternalSchema()
+	updated.Partitions = []int64{100}
+	m.AddCollection(&updated)
 	patch := &datapb.SegmentInfo{
 		ID: 2002, CollectionID: 10, NumOfRows: 42,
 		ManifestPath: packed.MarshalManifestPath("/private/tmp/external/10/100/2002", 2),

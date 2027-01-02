@@ -39,6 +39,7 @@ func (m *Meta) CollectionForPreparation(ctx context.Context, collection *Collect
 	prepared := *collection
 	prepared.Schema = schema
 	prepared.Properties = schema.GetProperties()
+	prepared.CacheSchemaFlags()
 	return &prepared, nil
 }
 

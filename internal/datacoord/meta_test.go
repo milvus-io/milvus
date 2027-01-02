@@ -93,11 +93,9 @@ func TestGetCompactableSegmentGroupByCollection(t *testing.T) {
 	sm.SetSnapshotPending(100)
 
 	groups := m.GetCompactableSegmentGroupByCollection()
-	require.Len(t, groups, 3)
-	assert.Contains(t, groups, int64(200))
-	assert.Empty(t, groups[200])
-	assert.Contains(t, groups, int64(300))
-	assert.Empty(t, groups[300])
+	require.Len(t, groups, 1)
+	assert.NotContains(t, groups, int64(200))
+	assert.NotContains(t, groups, int64(300))
 	require.Len(t, groups[100], 2)
 	assert.ElementsMatch(t, []int64{1, 10}, lo.Map(groups[100], func(segment *meta.SegmentInfo, _ int) int64 {
 		assert.Equal(t, datapb.SegmentLevel_L0, segment.GetLevel())

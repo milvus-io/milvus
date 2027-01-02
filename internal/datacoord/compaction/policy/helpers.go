@@ -49,19 +49,59 @@ func HasPendingTruncateOrSnapshot(collectionID int64) bool {
 	return broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection, message.MessageTypeCreateSnapshot)
 }
 
-func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
-	if coll == nil || HasPendingTruncateOrSnapshot(coll.ID) {
+// IsCollectionAutoCompactionExplicitlyDisabled reports whether coll itself
+// permanently opts out of automatic compaction (external collection or an
+// explicit collection.autoCompaction.enabled=false/invalid property),
+// independent of the global DataCoordCfg.EnableAutoCompaction switch.
+func IsCollectionAutoCompactionExplicitlyDisabled(coll *meta.CollectionInfo) bool {
+	if coll == nil {
 		return false
 	}
 	if coll.IsExternal() {
-		mlog.Debug(context.TODO(), "collection auto compaction disabled for external collection", mlog.FieldCollectionID(coll.ID))
-		return false
+		return true
 	}
-	enabled, err := GetCollectionAutoCompactionEnabled(coll.Properties)
+	if v, ok := common.GetStringValue(coll.Properties, common.CollectionAutoCompactionKey); ok {
+		enabled, err := strconv.ParseBool(v)
+		return err != nil || !enabled
+	}
+	return false
+}
+
+// CheckCollectionAutoCompaction reports whether automatic compaction is enabled
+// for coll and, when disabled, whether it is only temporarily blocked by an
+// in-flight truncate/snapshot broadcast or a legacy collection.on.truncating
+// property. Permanent disablement (external collection, explicit collection
+// property false, or global auto compaction disabled) takes precedence over
+// temporary blocks. Evaluating all conditions in a single pass avoids a TOCTOU
+// window where a broadcast completes between separate checks.
+func CheckCollectionAutoCompaction(coll *meta.CollectionInfo) (enabled bool, temporarilyBlocked bool) {
+	if coll == nil {
+		return false, false
+	}
+	if coll.IsExternal() {
+		mlog.Debug(context.TODO(), "collection auto compaction disabled for external collection", mlog.FieldCollectionID(coll.ID))
+		return false, false
+	}
+	configEnabled, err := isCollectionAutoCompactionConfigEnabled(coll.Properties)
 	if err != nil {
 		mlog.Warn(context.TODO(), "collection properties auto compaction not valid, returning false", mlog.Err(err))
-		return false
+		return false, false
 	}
+	if !configEnabled {
+		return false, false
+	}
+	// Older coordinators leave this property until truncate AckAll succeeds.
+	if _, ok := common.GetStringValue(coll.Properties, common.CollectionOnTruncatingKey); ok {
+		return false, true
+	}
+	if HasPendingTruncateOrSnapshot(coll.ID) {
+		return false, true
+	}
+	return true, false
+}
+
+func IsCollectionAutoCompactionEnabled(coll *meta.CollectionInfo) bool {
+	enabled, _ := CheckCollectionAutoCompaction(coll)
 	return enabled
 }
 
@@ -280,13 +320,7 @@ type CompactionInfo struct {
 	MergeInfos      map[int64]*milvuspb.CompactionMergeInfo
 }
 
-// getCollectionAutoCompactionEnabled returns whether auto compaction for collection is enabled.
-// if not set, returns global auto compaction config.
-func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
-	// Older coordinators leave this property until truncate AckAll succeeds.
-	if _, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey); ok {
-		return false, nil
-	}
+func isCollectionAutoCompactionConfigEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
 	v, ok := common.GetStringValue(properties, common.CollectionAutoCompactionKey)
 	if ok {
 		enabled, err := strconv.ParseBool(v)
@@ -296,6 +330,16 @@ func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bo
 		return enabled, nil
 	}
 	return Params.DataCoordCfg.EnableAutoCompaction.GetAsBool(), nil
+}
+
+// getCollectionAutoCompactionEnabled returns whether auto compaction for collection is enabled.
+// if not set, returns global auto compaction config.
+func GetCollectionAutoCompactionEnabled(properties []*commonpb.KeyValuePair) (bool, error) {
+	// Older coordinators leave this property until truncate AckAll succeeds.
+	if _, ok := common.GetStringValue(properties, common.CollectionOnTruncatingKey); ok {
+		return false, nil
+	}
+	return isCollectionAutoCompactionConfigEnabled(properties)
 }
 
 func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMergeInfo {

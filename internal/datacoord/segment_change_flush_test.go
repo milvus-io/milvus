@@ -49,7 +49,7 @@ func newStreamingFlushTestWithRows(t *testing.T, rows int64) (*Server, *datapb.S
 	s.allocator = meta.NewMockAllocator(t)
 	scalar.FieldID, scalar.IndexName = 20, "scalar_index"
 	scalar.IndexParams = []*commonpb.KeyValuePair{{Key: "index_type", Value: "STL_SORT"}}
-	collection := s.meta.GetCollection(1)
+	collection := *s.meta.GetCollection(1)
 	collection.VChannelNames = []string{"lineage_channel"}
 	for _, field := range parent.Binlogs {
 		for _, binlog := range field.Binlogs {
@@ -58,7 +58,7 @@ func newStreamingFlushTestWithRows(t *testing.T, rows int64) (*Server, *datapb.S
 	}
 	m, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	m.AddCollection(collection)
+	m.AddCollection(&collection)
 	m.IndexCatalog = s.indexMeta
 	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(parent)))
 	manager := dataview.NewManager(m.Catalog, nil)
