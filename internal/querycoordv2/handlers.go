@@ -243,7 +243,6 @@ func (s *Server) tryGetNodesMetrics(ctx context.Context, req *milvuspb.GetMetric
 			if err != nil {
 				mlog.Warn(ctx, "failed to get metric from QueryNode",
 					mlog.Int64("nodeID", node.ID()))
-				return
 			}
 			retCh <- &metricResp{
 				resp: resp,
