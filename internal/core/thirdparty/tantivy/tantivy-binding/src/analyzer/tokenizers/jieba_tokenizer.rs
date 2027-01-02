@@ -1,17 +1,33 @@
 use core::{option::Option::Some, result::Result::Ok};
 use jieba_rs;
-use lazy_static::lazy_static;
 use serde_json as json;
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 
 use super::position_mode::PositionMode;
 use crate::analyzer::options::FileResourcePathHelper;
 use crate::error::{Result, TantivyBindingError};
 
-lazy_static! {
-    static ref JIEBA: Arc<jieba_rs::Jieba> = Arc::new(jieba_rs::Jieba::new());
+type Dictionary = OnceLock<jieba_rs::Jieba>;
+
+// Pin the same initialization slot before waiting. Even a short-lived
+// validation may drop its tokenizer before a waiting constructor resumes.
+fn acquire_slot(cache: &Mutex<Weak<Dictionary>>) -> Arc<Dictionary> {
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = cached.upgrade() {
+        return slot;
+    }
+    let slot = Arc::new(Dictionary::new());
+    *cached = Arc::downgrade(&slot);
+    slot
+}
+
+fn default_dictionary() -> Arc<Dictionary> {
+    static DEFAULT: Mutex<Weak<Dictionary>> = Mutex::new(Weak::new());
+    let slot = acquire_slot(&DEFAULT);
+    slot.get_or_init(jieba_rs::Jieba::new);
+    slot
 }
 
 static EXTEND_DEFAULT_DICT: &str = include_str!("../data/jieba/dict.txt.big");
@@ -28,7 +44,7 @@ pub struct JiebaTokenizer {
     mode: JiebaMode,
     hmm: bool,
     position_mode: PositionMode,
-    tokenizer: Arc<jieba_rs::Jieba>,
+    tokenizer: Arc<Dictionary>,
 }
 
 pub struct JiebaTokenStream {
@@ -145,7 +161,7 @@ impl JiebaTokenizer {
             mode: JiebaMode::Search,
             hmm: true,
             position_mode: PositionMode::Char,
-            tokenizer: JIEBA.clone(),
+            tokenizer: default_dictionary(),
         }
     }
 
@@ -161,6 +177,19 @@ impl JiebaTokenizer {
             ));
         }
         let (words, system_dict) = get_jieba_dict(params)?;
+
+        // add_word and load_dict mutate the dictionary. Only share unmodified defaults.
+        if system_dict.as_deref() == Some("_default_")
+            && words.is_empty()
+            && !params.contains_key("extra_dict_file")
+        {
+            return Ok(Self {
+                mode,
+                hmm: get_jieba_hmm(params)?,
+                position_mode,
+                tokenizer: default_dictionary(),
+            });
+        }
 
         let mut tokenizer =
             system_dict.map_or(Ok(jieba_rs::Jieba::empty()), |name| match name.as_str() {
@@ -201,21 +230,23 @@ impl JiebaTokenizer {
             mode: mode,
             hmm: hmm,
             position_mode,
-            tokenizer: Arc::new(tokenizer),
+            tokenizer: Arc::new(Dictionary::from(tokenizer)),
         })
     }
 
     fn tokenize(&self, text: &str) -> Vec<Token> {
         let mut indices = text.char_indices().collect::<Vec<_>>();
         indices.push((text.len(), '\0'));
+        let dictionary = self
+            .tokenizer
+            .get()
+            .expect("dictionary initialized at construction");
         let ori_tokens = match self.mode {
             JiebaMode::Exact => {
-                self.tokenizer
-                    .tokenize(text, jieba_rs::TokenizeMode::Default, self.hmm)
+                dictionary.tokenize(text, jieba_rs::TokenizeMode::Default, self.hmm)
             }
             JiebaMode::Search => {
-                self.tokenizer
-                    .tokenize(text, jieba_rs::TokenizeMode::Search, self.hmm)
+                dictionary.tokenize(text, jieba_rs::TokenizeMode::Search, self.hmm)
             }
         };
 
@@ -256,6 +287,84 @@ mod tests {
 
     use tantivy::tokenizer::TokenStream;
     use tantivy::tokenizer::Tokenizer;
+
+    #[test]
+    fn test_jieba_waiters_pin_initialization_until_last_release() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Barrier, Mutex, Weak};
+
+        // Isolate the cache from parallel tests using the process-wide default.
+        let cache = Mutex::new(Weak::new());
+        let builds = AtomicUsize::new(0);
+        let ready = Barrier::new(8);
+        for expected in 1..=2 {
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let slot = super::acquire_slot(&cache);
+                        // All consumers join before anyone initializes. Each
+                        // drops its handle immediately, as validate_analyzer does.
+                        ready.wait();
+                        slot.get_or_init(|| {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            jieba_rs::Jieba::empty()
+                        });
+                    });
+                }
+            });
+            assert_eq!(builds.load(Ordering::SeqCst), expected);
+            assert!(cache.lock().unwrap().upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn test_jieba_shared_default_dictionary() {
+        let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
+        let make = |params: json::Value, helper: &mut FileResourcePathHelper| {
+            JiebaTokenizer::from_json(params.as_object().unwrap(), helper).unwrap()
+        };
+        let object = make(json::json!({"type":"jieba"}), &mut helper);
+        let exact = make(
+            json::json!({
+                "type":"jieba", "dict":["_default_"], "mode":"exact",
+                "position_mode":"token", "hmm":false
+            }),
+            &mut helper,
+        );
+        assert!(Arc::ptr_eq(&object.tokenizer, &exact.tokenizer));
+        let plain = JiebaTokenizer::new();
+        assert!(Arc::ptr_eq(&object.tokenizer, &plain.tokenizer));
+        assert!(matches!(exact.mode, super::JiebaMode::Exact));
+        assert!(!exact.hmm);
+        assert_eq!(exact.position_mode, super::PositionMode::Token);
+        let text = "南京市长江大桥，Milvus 123";
+        assert_eq!(plain.tokenize(text), object.tokenize(text));
+    }
+
+    #[test]
+    fn test_jieba_custom_dictionaries_stay_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("words.txt");
+        let word = "米尔维斯向量引擎";
+        std::fs::write(&path, format!("{word} 1000000 n\n")).unwrap();
+        let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
+        helper.test_root = Some(dir.path().to_owned());
+        let plain = JiebaTokenizer::new();
+        let baseline = plain.tokenize(word);
+        for params in [
+            json::json!({"type":"jieba","dict":["_default_",word]}),
+            json::json!({"type":"jieba","extra_dict_file":{"type":"local","path":path}}),
+        ] {
+            let custom =
+                JiebaTokenizer::from_json(params.as_object().unwrap(), &mut helper).unwrap();
+            assert!(!Arc::ptr_eq(&plain.tokenizer, &custom.tokenizer));
+            assert!(custom.tokenize(word).iter().any(|token| token.text == word));
+            assert_eq!(plain.tokenize(word), baseline);
+        }
+        let empty = json::json!({"type":"jieba","dict":[]});
+        let empty = JiebaTokenizer::from_json(empty.as_object().unwrap(), &mut helper).unwrap();
+        assert!(!Arc::ptr_eq(&plain.tokenizer, &empty.tokenizer));
+    }
 
     #[test]
     fn test_jieba_tokenizer() {
