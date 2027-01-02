@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"strconv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -214,21 +215,49 @@ func calculateSegmentLogSize(segmentLoadInfo *querypb.SegmentLoadInfo) int64 {
 }
 
 func calculateSegmentMemorySize(segmentLoadInfo *querypb.SegmentLoadInfo) int64 {
+	if segmentLoadInfo == nil {
+		return 0
+	}
+	hasManifest := segmentLoadInfo.GetManifestPath() != ""
+	stats := segmentLoadInfo.GetStats()
 	segmentSize := int64(0)
 
-	for _, fieldBinlog := range segmentLoadInfo.BinlogPaths {
-		segmentSize += getBinlogDataMemorySize(fieldBinlog)
+	if len(segmentLoadInfo.BinlogPaths) > 0 {
+		for _, fieldBinlog := range segmentLoadInfo.BinlogPaths {
+			segmentSize = addSaturatedInt64(segmentSize, getBinlogDataMemorySize(fieldBinlog))
+		}
+	} else if hasManifest && stats != nil && stats.GetInsertBinlogSize() > 0 {
+		segmentSize = addSaturatedInt64(segmentSize, stats.GetInsertBinlogSize())
 	}
 
-	for _, fieldBinlog := range segmentLoadInfo.Statslogs {
-		segmentSize += getBinlogDataMemorySize(fieldBinlog)
+	if len(segmentLoadInfo.Statslogs) > 0 {
+		for _, fieldBinlog := range segmentLoadInfo.Statslogs {
+			segmentSize = addSaturatedInt64(segmentSize, getBinlogDataMemorySize(fieldBinlog))
+		}
+	} else if hasManifest && stats != nil && stats.GetStatsBinlogSize() > 0 {
+		segmentSize = addSaturatedInt64(segmentSize, stats.GetStatsBinlogSize())
 	}
 
+	deltaSize := int64(0)
 	for _, fieldBinlog := range segmentLoadInfo.Deltalogs {
-		segmentSize += getBinlogDataMemorySize(fieldBinlog)
+		deltaSize = addSaturatedInt64(deltaSize, getBinlogDataMemorySize(fieldBinlog))
 	}
+	if hasManifest && stats != nil && stats.GetDeltaBinlogSize() > deltaSize {
+		deltaSize = stats.GetDeltaBinlogSize()
+	}
+	segmentSize = addSaturatedInt64(segmentSize, deltaSize)
 
 	return segmentSize
+}
+
+func addSaturatedInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 func getFieldSizeFromFieldBinlog(fieldBinlog *datapb.FieldBinlog) int64 {

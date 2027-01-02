@@ -4,10 +4,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -126,6 +129,61 @@ func TestGetSegmentRelatedDataSize(t *testing.T) {
 		segment.EXPECT().Type().Return(SegmentTypeGrowing)
 		segment.EXPECT().MemSize().Return(int64(100))
 		assert.EqualValues(t, 100, GetSegmentRelatedDataSize(segment))
+	})
+}
+
+func TestCalculateSegmentMemorySizeV3ManifestAndStats(t *testing.T) {
+	t.Run("V3 post-restart empty or partial deltalogs falls back to Stats DeltaBinlogSize for binlogSize", func(t *testing.T) {
+		infoEmptyDelta := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("/tmp/seg", 1),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 10000,
+				StatsBinlogSize:  500,
+				DeltaBinlogSize:  1200,
+			},
+		}
+		require.EqualValues(t, 11700, calculateSegmentMemorySize(infoEmptyDelta))
+
+		infoPartialDelta := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("/tmp/seg", 1),
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{MemorySize: 400}},
+			}},
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 10000,
+				StatsBinlogSize:  500,
+				DeltaBinlogSize:  1200,
+			},
+		}
+		require.EqualValues(t, 11700, calculateSegmentMemorySize(infoPartialDelta))
+	})
+
+	t.Run("non-empty BinlogPaths win over Stats InsertBinlogSize", func(t *testing.T) {
+		info := &querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("/tmp/seg", 1),
+			BinlogPaths: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{MemorySize: 3000}, {MemorySize: 4000}},
+			}},
+			// Statslogs are never packed for manifest segments, so their size comes from Stats.
+			Stats: &datapb.Statistics{InsertBinlogSize: 10000, StatsBinlogSize: 500},
+		}
+		require.EqualValues(t, 7500, calculateSegmentMemorySize(info))
+	})
+
+	t.Run("segments without a manifest or without Stats keep the legacy calculation", func(t *testing.T) {
+		require.Zero(t, calculateSegmentMemorySize(nil))
+		require.Zero(t, calculateSegmentMemorySize(&querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV2,
+			Stats:          &datapb.Statistics{InsertBinlogSize: 10000, StatsBinlogSize: 500, DeltaBinlogSize: 1200},
+		}))
+		require.EqualValues(t, 400, calculateSegmentMemorySize(&querypb.SegmentLoadInfo{
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("/tmp/seg", 1),
+			Deltalogs:      []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 400}}}},
+		}))
 	})
 }
 
