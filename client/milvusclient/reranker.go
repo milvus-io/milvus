@@ -16,6 +16,8 @@ const (
 	weightedRerankType = `weighted`
 )
 
+// Reranker defines a score-fusion strategy used by [Client.HybridSearch] to
+// combine candidate lists from multiple ANN sub-searches.
 type Reranker interface {
 	GetParams() []*commonpb.KeyValuePair
 }
@@ -59,6 +61,9 @@ func (r *rrfReranker) GetParams() []*commonpb.KeyValuePair {
 	}
 }
 
+// NewRRFReranker creates a Reciprocal Rank Fusion (RRF) [Reranker] with default
+// smoothing constant k = 60. Call WithK or WithWeights on the returned builder
+// to customize RRF parameters.
 func NewRRFReranker() *rrfReranker {
 	return &rrfReranker{K: 60}
 }
@@ -76,6 +81,8 @@ func (r *weightedReranker) GetParams() []*commonpb.KeyValuePair {
 	}
 }
 
+// NewWeightedReranker creates a weighted-sum [Reranker] with one weight per ANN
+// sub-search request in [NewHybridSearchOption].
 func NewWeightedReranker(weights []float64) *weightedReranker {
 	return &weightedReranker{
 		Weights: weights,
