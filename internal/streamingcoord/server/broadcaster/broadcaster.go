@@ -27,6 +27,8 @@ func IsBroadcastTaskNotCreated(err error) bool {
 type DataViewSource struct {
 	qviews.DataViewRefProvider
 	Refresh func(context.Context, int64) (qviews.DataViewRef, error)
+	// StopVersionGC drains version deletion before shutdown releases ACK references.
+	StopVersionGC func()
 }
 
 type Broadcaster interface {

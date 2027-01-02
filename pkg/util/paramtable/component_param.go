@@ -7126,6 +7126,7 @@ type dataCoordConfig struct {
 	// Garbage Collection
 	EnableGarbageCollection       ParamItem `refreshable:"false"`
 	GCInterval                    ParamItem `refreshable:"false"`
+	DataViewGCInterval            ParamItem `refreshable:"false"`
 	PKIndexGCInterval             ParamItem `refreshable:"false"`
 	PKIndexGCGrace                ParamItem `refreshable:"false"`
 	PKIndexManifestRetainVersions ParamItem `refreshable:"false"`
@@ -8244,6 +8245,22 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.GCInterval.Init(base.mgr)
+
+	p.DataViewGCInterval = ParamItem{
+		Key:          "dataCoord.gc.dataViewInterval",
+		Version:      "3.1.0",
+		DefaultValue: "60",
+		Doc:          "Interval in seconds between checks for unreferenced historical DataView versions. Invalid or non-positive values fall back to 60 seconds.",
+		Formatter: func(v string) string {
+			seconds, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {
+				return p.DataViewGCInterval.DefaultValue
+			}
+			return v
+		},
+		Export: true,
+	}
+	p.DataViewGCInterval.Init(base.mgr)
 
 	p.PKIndexGCInterval = ParamItem{
 		Key:          "dataCoord.pkindex.gc.interval",

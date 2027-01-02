@@ -143,3 +143,46 @@ func TestTransformFrontierRetriesRecoveryWithoutMutatingPublishedViews(t *testin
 	require.Equal(t, uint64(50), transformStart(older.DataView().Shards[0]))
 	require.True(t, proto.Equal(published, ref.DataView()))
 }
+
+func TestTransformFrontierLegacyRetryPreservesPinnedVersion(t *testing.T) {
+	ctx := t.Context()
+	catalog := &fakeDataViewCatalog{}
+	legacy, latest := transformTestView(1, 50), transformTestView(2, 80)
+	// Only V2 has persisted frontiers. It can be pinned while V1 waits for WAL.
+	bounds := map[string]uint64{"v1": 200}
+	require.NoError(t, advanceTransformFrontiers(latest, bounds))
+	require.NoError(t, catalog.SaveDataView(ctx, legacy))
+	require.NoError(t, catalog.SaveDataView(ctx, latest))
+
+	ready := false
+	project := func(context.Context, int64) (map[string]uint64, error) {
+		if !ready {
+			return nil, merr.WrapErrServiceNotReadyMsg("checkpoint is recovering")
+		}
+		return bounds, nil
+	}
+	manager, err := RecoverManager(ctx, catalog, recoverAllCollections, nil, nil, nil, WithFrontierProjector(project))
+	require.NoError(t, err)
+	pinned, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	defer pinned.Deref()
+	requireVersion(t, pinned.Version(), 2, 0)
+	entry := pinned.(*dataViewRef).entry
+	before := entry.view
+	_, err = manager.Get(ctx, 1, legacy.DataVersion)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// Readers access V2 without taking the collection lock during the retry.
+	ready = true
+	read := make(chan *viewpb.DataViewOfCollection, 1)
+	go func() { read <- pinned.DataView() }()
+	restored, err := manager.Get(ctx, 1, legacy.DataVersion)
+	observed := <-read
+	require.NoError(t, err)
+	require.NotNil(t, restored)
+	defer restored.Deref()
+	require.Equal(t, uint64(50), transformStart(restored.DataView().Shards[0]))
+	require.True(t, proto.Equal(latest, observed))
+	require.Same(t, before, entry.view, "retrying V1 must not replace the pinned V2 snapshot")
+}

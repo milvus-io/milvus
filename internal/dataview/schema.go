@@ -66,10 +66,7 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 		stats = buildSegmentStats(segments)
 	} else {
 		// Cost normalization mutates its input, never share an old entry's map.
-		stats = make(map[int64]SegmentStats, len(state.latest.stats))
-		for id, value := range state.latest.stats {
-			stats[id] = value
-		}
+		stats = state.latest.stats.materialize()
 	}
 	next.SchemaVersion = target
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)

@@ -37,7 +37,7 @@ import (
 	"github.com/milvus-io/milvus/tests/integration/pklookup/observation"
 )
 
-// Keep the short physical GC window private to this cluster.
+// Keep both GC intervals short enough for waitReclaimed to observe cleanup after unpinning.
 type gcSuite struct{ dispatchSuite }
 
 func TestPKLookupGC(t *testing.T) { suite.Run(t, new(gcSuite)) }
@@ -45,6 +45,7 @@ func TestPKLookupGC(t *testing.T) { suite.Run(t, new(gcSuite)) }
 func (s *gcSuite) SetupSuite() {
 	s.WithMilvusConfig("dataCoord.enableGarbageCollection", "true")
 	s.WithMilvusConfig("dataCoord.gc.interval", "2")
+	s.WithMilvusConfig("dataCoord.gc.dataViewInterval", "2")
 	s.WithMilvusConfig("dataCoord.gc.dropTolerance", "8")
 	s.WithMilvusConfig("streaming.walRecovery.flush.messageThreshold", "1")
 	s.dispatchSuite.SetupSuite()

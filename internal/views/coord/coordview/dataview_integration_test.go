@@ -26,6 +26,7 @@ func newInterfaceDataViews(t *testing.T) dataview.Manager {
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(metastore.ListDataViews).Return(nil, nil).Build(),
 		mockey.Mock((*datacatalog.Catalog).Update).Return(nil).Build(),
+		mockey.Mock((*datacatalog.Catalog).UpdateAtomic).Return(nil).Build(),
 	} {
 		t.Cleanup(func() { patch.UnPatch() })
 	}

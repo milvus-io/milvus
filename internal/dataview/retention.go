@@ -50,7 +50,8 @@ func (m *dataViewManager) collectionStates() []*collectionState {
 }
 
 // Snapshot only immutable map references. Never call into SegmentMeta with
-// state.mu held. Even temporary tombstones can become acquirable on a failed drop.
+// state.mu held. A tombstoned version may still be recovered from the catalog
+// after a restart, so keep its files protected until deletion is confirmed.
 func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
 	if !state.mu.TryLock() {
 		return nil, false

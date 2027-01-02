@@ -659,6 +659,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		Cli:                  cli,
 		Enabled:              Params.DataCoordCfg.EnableGarbageCollection.GetAsBool(),
 		CheckInterval:        Params.DataCoordCfg.GCInterval.GetAsDuration(time.Second),
+		DataViewInterval:     Params.DataCoordCfg.DataViewGCInterval.GetAsDuration(time.Second),
 		ScanInterval:         Params.DataCoordCfg.GCScanIntervalInHour.GetAsDuration(time.Hour),
 		MissingTolerance:     Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
 		DropTolerance:        Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),

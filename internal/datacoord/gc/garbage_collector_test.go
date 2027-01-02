@@ -4948,10 +4948,66 @@ func (f *fakeDataViewGC) snap() ([]int64, []int) {
 	return append([]int64(nil), f.collected...), append([]int(nil), f.retains...)
 }
 
-// TestGarbageCollector_recycleDataViews verifies the DataView GC sweep: every
-// non-paused collection is garbage collected with retainLatest=1, paused
-// collections are skipped, GC errors are tolerated (logged, not fatal), a
-// canceled context stops the sweep, and a nil collector is a no-op.
+type blockingDataViewGC struct {
+	started chan struct{}
+}
+
+func (b *blockingDataViewGC) GarbageCollect(ctx context.Context, _ int64, _ int) error {
+	close(b.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestPauseDoesNotWaitForDataViewGC(t *testing.T) {
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: 1})
+	blocked := &blockingDataViewGC{started: make(chan struct{})}
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{
+		Enabled: true, Cli: storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
+		CheckInterval: time.Hour, ScanInterval: time.Hour,
+		DataViewInterval: 10 * time.Millisecond, DataViewGC: blocked,
+	}))
+	defer gc.Close()
+	gc.Start()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-blocked.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, gc.Pause(ctx, 1, "test", time.Hour))
+	require.True(t, gc.IsPaused(1))
+}
+
+func TestStopDataViewGCBeforeStart(t *testing.T) {
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: 1})
+	fake := &fakeDataViewGC{}
+	gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{
+		Enabled: true, Cli: storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
+		CheckInterval: time.Hour, ScanInterval: time.Hour,
+		DataViewInterval: time.Millisecond, DataViewGC: fake,
+	}))
+	defer gc.Close()
+
+	// Shutdown can reach the broadcaster between attaching the source and
+	// starting DataCoord. A late Start must leave version GC stopped.
+	gc.StopDataViewGC()
+	gc.Start()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, gc.Pause(ctx, 1, "test", time.Hour))
+	require.NoError(t, gc.Resume(ctx, 1, "test"))
+	require.Never(t, func() bool {
+		collected, _ := fake.snap()
+		return len(collected) > 0
+	}, 50*time.Millisecond, time.Millisecond)
+}
+
 func TestGarbageCollector_recycleDataViews(t *testing.T) {
 	mt, dm, err := newMemoryMetaWithSnapshot(t)
 	require.NoError(t, err)
@@ -4962,14 +5018,15 @@ func TestGarbageCollector_recycleDataViews(t *testing.T) {
 	t.Run("nil dataViewGC is a no-op", func(t *testing.T) {
 		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{}))
 		require.NotPanics(t, func() {
-			gc.recycleDataViews(context.Background(), nil)
+			gc.recycleDataViews(t.Context())
 		})
 	})
 
-	t.Run("collects every non-paused collection with retainLatest=1", func(t *testing.T) {
+	t.Run("collects every collection with retainLatest=1", func(t *testing.T) {
 		fake := &fakeDataViewGC{}
 		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{DataViewGC: fake}))
-		gc.recycleDataViews(context.Background(), nil)
+		require.Equal(t, time.Minute, gc.Option.DataViewInterval)
+		gc.recycleDataViews(t.Context())
 		collected, retains := fake.snap()
 		assert.ElementsMatch(t, []int64{100, 101, 102}, collected)
 		for _, r := range retains {
@@ -4977,25 +5034,11 @@ func TestGarbageCollector_recycleDataViews(t *testing.T) {
 		}
 	})
 
-	t.Run("skips paused collections", func(t *testing.T) {
-		fake := &fakeDataViewGC{}
-		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{DataViewGC: fake}))
-		// Pause collection 101 far into the future so collectionGCPaused is true.
-		records := NewGCPauseRecords()
-		_, err := records.Insert("ticket", time.Now().Add(time.Hour))
-		require.NoError(t, err)
-		gc.PausedCollection.Insert(101, records)
-
-		gc.recycleDataViews(context.Background(), nil)
-		collected, _ := fake.snap()
-		assert.ElementsMatch(t, []int64{100, 102}, collected)
-	})
-
 	t.Run("tolerates GC errors", func(t *testing.T) {
 		fake := &fakeDataViewGC{err: errors.New("injected data view gc failure")}
 		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{DataViewGC: fake}))
 		require.NotPanics(t, func() {
-			gc.recycleDataViews(context.Background(), nil)
+			gc.recycleDataViews(t.Context())
 		})
 		collected, _ := fake.snap()
 		assert.ElementsMatch(t, []int64{100, 101, 102}, collected)
@@ -5006,7 +5049,7 @@ func TestGarbageCollector_recycleDataViews(t *testing.T) {
 		gc := NewGarbageCollector(mt, nil, GcTestDomainOption(dm, GcOption{DataViewGC: fake}))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		gc.recycleDataViews(ctx, nil)
+		gc.recycleDataViews(ctx)
 		collected, _ := fake.snap()
 		assert.Empty(t, collected)
 	})

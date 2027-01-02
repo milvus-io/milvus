@@ -536,6 +536,11 @@ func (bm *broadcastTaskManager) Close() {
 	bm.broadcastScheduler.Close()
 	bm.lifetime.Wait()
 	bm.ackScheduler.Close()
+	// Unfinished tasks must reacquire the exact ACK versions on restart.
+	// DataCoord is still running when StreamingCoord shuts down.
+	if bm.dataViews != nil && bm.dataViews.StopVersionGC != nil {
+		bm.dataViews.StopVersionGC()
+	}
 	for _, task := range bm.tasks {
 		task.releaseDataViewRefs()
 	}
