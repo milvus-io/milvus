@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -413,11 +414,10 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 			idalloc.NewMAllocator(resource.Resource().IDAllocator()),
 			packed.CreateStorageConfig(),
 		),
-		SummaryManager:     summaryManager,
-		L0Materializer:     l0Writer,
-		OnFatal:            r.fatalHandler("L0 materialization stopped"),
-		L0MaterializeRows:  uint64(paramtable.Get().StreamingCfg.FlushL0MaxRowNum.GetAsInt()),
-		L0MaterializeBytes: uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
+		SummaryManager: summaryManager,
+		L0Materializer: l0Writer,
+		OnFatal:        r.fatalHandler("L0 materialization stopped"),
+		L0Policy:       liveL0Policy,
 	}
 	if r.queryRetention == nil {
 		config.QueryRuntimeModuleBuilders = []queryresource.QueryRuntimeModuleBuilder{
@@ -516,6 +516,20 @@ func (r *recoveryStorageImpl) fatalHandler(what string) func(error) {
 	}
 }
 
+func liveL0MaxBytes() uint64 {
+	return uint64(max(0, paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()))
+}
+
+func liveL0Policy() l0materializer.Policy {
+	cfg := &paramtable.Get().StreamingCfg
+	return l0materializer.Policy{
+		MaxRows:           uint64(max(0, cfg.FlushL0MaxRowNum.GetAsInt64())),
+		MaxBytes:          liveL0MaxBytes(),
+		MaxIdleTime:       cfg.FlushL0MaxIdleTime.GetAsDurationByParse(),
+		MinRowNumFromIdle: uint64(max(0, cfg.FlushL0MinRowNumFromIdle.GetAsInt64())),
+	}
+}
+
 // newSummaryManager creates the pchannel-scoped WALSummary manager and wires
 // it to the recovery runtime.
 func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*walsummary.Manager, error) {
@@ -532,7 +546,7 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 			r.channel.Term,
 		),
 		Runtime:                runtime,
-		FlushMaxBytes:          uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
+		FlushMaxBytesFunc:      liveL0MaxBytes,
 		CacheMaxBytes:          uint64(max(0, paramtable.Get().StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())),
 		MaxRetentionBytes:      retentionBytes,
 		MaxRetentionDuration:   max(0, paramtable.Get().StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse()),
@@ -540,6 +554,11 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		OrphanGCInterval:       paramtable.Get().StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse(),
 		IdempotencyRetention:   idempotencyview.LoadRetentionConfig(),
 		FetchDataViewRetention: r.fetchDataViewRetention,
+		EvaluateMaterialization: func(vc string, now time.Time) {
+			if r.vchannelManager != nil {
+				r.vchannelManager.EvaluateL0Policy(vc, now)
+			}
+		},
 		RequestMaterialization: func(vc string, through uint64) {
 			if r.vchannelManager != nil {
 				r.vchannelManager.RequestL0BacklogThrough(vc, through)

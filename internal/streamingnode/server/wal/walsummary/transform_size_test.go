@@ -81,10 +81,13 @@ func TestUpdateSummaryAndLiveBytes(t *testing.T) {
 			require.EqualValues(t, 1, rows)
 			require.EqualValues(t, len(wire), size)
 			if stage {
-				require.EqualValues(t, len(wire), m.pendingTransforms["p_1v0"].TotalSize)
+				points := m.pendingTransformPrefix["p_1v0"]
+				require.Len(t, points, 1)
+				require.EqualValues(t, len(wire), points[0].cumBytes)
+				require.EqualValues(t, 1, points[0].cumRows)
 				require.Same(t, m.pending[0].entry, entry)
 			} else {
-				require.Empty(t, m.pendingTransforms)
+				require.Empty(t, m.pendingTransformPrefix)
 				require.Empty(t, m.pending)
 			}
 			m.ObserveQueryBarrier("p_1v0", 110)

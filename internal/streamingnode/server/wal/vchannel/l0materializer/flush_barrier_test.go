@@ -73,7 +73,7 @@ func TestFencedCapacityProbeRetriesAfterRelease(t *testing.T) {
 	observeDelete(t, m, 110)
 	require.Len(t, *tasks, 1)
 	require.ErrorIs(t, (*tasks)[0].Execute(t.Context()), nodescheduler.ErrDelay)
-	require.Zero(t, m.capacityProbeThrough)
+	require.Zero(t, m.probeThrough)
 	require.Empty(t, *batches)
 	b.Release("v1", 1)
 	require.NoError(t, (*tasks)[0].Execute(t.Context()))

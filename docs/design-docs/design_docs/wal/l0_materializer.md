@@ -31,8 +31,17 @@ DmlPosition. The consumer reads no physical WAL IDs from Summary.
 
 ## 3. Admission
 
-Capacity uses `StreamingCfg.FlushL0MaxSize`. Explicit completion and Summary
-backlog can drain smaller tails. Summary checks age against
+Explicit completion and Summary backlog take priority over capacity and idle.
+For `safe = min(W, L)`, capacity admits one bounded batch when the Deletes
+in `(M, safe]` reach `FlushL0MaxSize` (32 MiB serialized bytes) or
+`FlushL0MaxRowNum` (500,000 rows). Smaller tails accumulate.
+
+The Summary worker re-evaluates live thresholds every second. Idle requires
+no Delete in the last `FlushL0MaxIdleTime` (10 minutes) across `(M, W]`
+and `FlushL0MinRowNumFromIdle` (10,000) rows in the safe prefix. It captures
+only that prefix. All four settings can change without reopening the WAL.
+
+Summary checks the oldest outstanding Delete against
 `StreamingCfg.SummaryMaxRetentionDuration` and requests progress on its oldest
 blocking chunk under retention pressure. Recovery-tail pressure only promotes
 existing dependencies. See [batching and retry](summary_l0_materializer.md#5-read-and-materialize).

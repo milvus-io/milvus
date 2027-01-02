@@ -552,36 +552,48 @@ func (pi *ParamItem) GetAsDurationByParse() time.Duration {
 	return durationVal
 }
 
+type cachedSize int64
+
 func parseSize(raw string) int64 {
 	valueStr := strings.ToLower(strings.TrimSpace(raw))
-	if strings.HasSuffix(valueStr, "g") || strings.HasSuffix(valueStr, "gb") {
-		size, err := strconv.ParseInt(strings.Split(valueStr, "g")[0], 10, 64)
-		if err != nil {
-			return 0
-		}
-		return size * 1024 * 1024 * 1024
-	} else if strings.HasSuffix(valueStr, "m") || strings.HasSuffix(valueStr, "mb") {
-		size, err := strconv.ParseInt(strings.Split(valueStr, "m")[0], 10, 64)
-		if err != nil {
-			return 0
-		}
-		return size * 1024 * 1024
-	} else if strings.HasSuffix(valueStr, "k") || strings.HasSuffix(valueStr, "kb") {
-		size, err := strconv.ParseInt(strings.Split(valueStr, "k")[0], 10, 64)
-		if err != nil {
-			return 0
-		}
-		return size * 1024
+	multiplier := int64(1)
+	switch {
+	case strings.HasSuffix(valueStr, "gb"):
+		valueStr = strings.TrimSuffix(valueStr, "gb")
+		multiplier = 1024 * 1024 * 1024
+	case strings.HasSuffix(valueStr, "g"):
+		valueStr = strings.TrimSuffix(valueStr, "g")
+		multiplier = 1024 * 1024 * 1024
+	case strings.HasSuffix(valueStr, "mb"):
+		valueStr = strings.TrimSuffix(valueStr, "mb")
+		multiplier = 1024 * 1024
+	case strings.HasSuffix(valueStr, "m"):
+		valueStr = strings.TrimSuffix(valueStr, "m")
+		multiplier = 1024 * 1024
+	case strings.HasSuffix(valueStr, "kb"):
+		valueStr = strings.TrimSuffix(valueStr, "kb")
+		multiplier = 1024
+	case strings.HasSuffix(valueStr, "k"):
+		valueStr = strings.TrimSuffix(valueStr, "k")
+		multiplier = 1024
 	}
 	size, err := strconv.ParseInt(valueStr, 10, 64)
 	if err != nil {
 		return 0
 	}
-	return size
+	return size * multiplier
 }
 
 func (pi *ParamItem) GetAsSize() int64 {
-	return parseSize(pi.GetValue())
+	if val, exist := pi.manager.GetCachedValue(pi.Key); exist {
+		if sizeVal, ok := val.(cachedSize); ok {
+			return int64(sizeVal)
+		}
+	}
+	val, raw, epoch := pi.getWithEpoch()
+	sizeVal := parseSize(val)
+	pi.manager.CASCachedValueWithEpoch(pi.Key, epoch, raw, cachedSize(sizeVal))
+	return sizeVal
 }
 
 type CompositeParamItem struct {

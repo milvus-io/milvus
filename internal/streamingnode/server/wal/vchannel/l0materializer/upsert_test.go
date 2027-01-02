@@ -138,3 +138,37 @@ func TestWholeTxnAndEmptyTxn(t *testing.T) {
 	require.Len(t, (*batches)[0].Entries[0].GetDelete().GetBlocks(), 2)
 	require.Equal(t, raw.TimeTick(), m.MaterializedTimeTick())
 }
+
+// Regression for #57799. Small packed int64 keys hit the row threshold
+// several times inside a single pending Summary section.
+func TestRepeatedSmallINT64UpsertsAdmitByRows(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	m.materializeMaxBytes = defaultMaterializeMaxBytes
+	summary := m.reader.(*walsummary.Manager)
+	const rows = 2000
+	ids := make([]int64, rows)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	for round := 0; round < 2; round++ {
+		for i := 1; i <= defaultMaterializeMaxRows/rows; i++ {
+			tick := uint64(round*defaultMaterializeMaxRows/rows + i + 10)
+			insert := &msgpb.InsertRequest{Version: msgpb.InsertDataVersion_ColumnBased, CollectionID: 1, PartitionID: 10, NumRows: rows, RowIDs: ids}
+			del := &msgpb.DeleteRequest{CollectionID: 1, PartitionID: -1, NumRows: rows, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}}}
+			raw := message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, DeleteRows: rows}).WithBody(upsertfixture.Body(insert, del)).MustBuildMutable().WithTimeTick(tick).WithLastConfirmed(rmq.NewRmqID(int64(tick - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tick)))
+			require.NoError(t, summary.ObserveForRecovery(t.Context(), raw))
+			m.ObserveMessage(raw)
+			if i < defaultMaterializeMaxRows/rows {
+				require.Len(t, *tasks, round)
+			}
+		}
+		stats := summary.TransformStats("v1", m.MaterializedTimeTick(), m.requestedThrough)
+		require.EqualValues(t, defaultMaterializeMaxRows, stats.Rows)
+		require.Less(t, stats.UpperBytes, uint64(defaultMaterializeMaxBytes))
+		require.Len(t, *tasks, round+1)
+		require.NoError(t, (*tasks)[round].Execute(t.Context()))
+		require.Len(t, *batches, round+1)
+		require.Len(t, (*batches)[round].Entries, defaultMaterializeMaxRows/rows)
+		require.False(t, m.HasPendingMaterializeTask())
+	}
+}

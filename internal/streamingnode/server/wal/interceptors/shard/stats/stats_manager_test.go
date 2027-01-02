@@ -734,3 +734,19 @@ func TestAssignmentCapacityCheckDoesNotAccount(t *testing.T) {
 	default:
 	}
 }
+
+func TestLegacyL0TimeLimitCanBeDisabled(t *testing.T) {
+	now := time.Now()
+	m := &StatsManager{
+		cfg: statsConfig{l1MaxLifetime: time.Hour, l1MaxIdleTime: time.Minute, l1MinSizeFromIdleTime: 1},
+		segmentStats: map[int64]*SegmentStats{
+			1: {Level: datapb.SegmentLevel_L0, CreateTime: now.Add(-time.Hour)},
+			2: {Level: datapb.SegmentLevel_L1, CreateTime: now.Add(-5 * time.Minute), LastModifiedTime: now.Add(-2 * time.Minute), Modified: ModifiedMetrics{BinarySize: 2}},
+		},
+	}
+	selected := m.selectSegmentsWithTimePolicy()
+	require.NotContains(t, selected, int64(1))
+	require.Contains(t, selected, int64(2), "disabling L0 idle leaves L1 idle sealing enabled")
+	m.cfg.l0MaxLifetime = time.Minute
+	require.Contains(t, m.selectSegmentsWithTimePolicy(), int64(1))
+}

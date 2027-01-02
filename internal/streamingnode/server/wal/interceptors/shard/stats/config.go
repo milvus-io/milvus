@@ -20,7 +20,7 @@ func newStatsConfig() statsConfig {
 	l1MaxIdleTime := paramtable.Get().DataCoordCfg.SegmentMaxIdleTime.GetAsDuration(time.Second)
 	l1MinSizeFromIdleTime := paramtable.Get().DataCoordCfg.SegmentMinSizeFromIdleToSealed.GetAsInt64() * 1024 * 1024
 
-	l0MaxLifetime := params.StreamingCfg.FlushL0MaxLifetime.GetAsDurationByParse()
+	l0MaxLifetime := params.StreamingCfg.FlushL0MaxIdleTime.GetAsDurationByParse()
 	blockingL0EntryNum := params.DataCoordCfg.BlockingL0EntryNum.GetAsInt64()
 	blockingL0SizeBytes := params.DataCoordCfg.BlockingL0SizeInMB.GetAsInt64() * 1024 * 1024
 	return statsConfig{
@@ -57,8 +57,7 @@ func (c statsConfig) Validate() error {
 		c.growingBytesHWM <= c.growingBytesLWM ||
 		c.l1MaxLifetime <= 0 ||
 		c.l1MaxIdleTime <= 0 ||
-		c.l1MinSizeFromIdleTime <= 0 ||
-		c.l0MaxLifetime <= 0 {
+		c.l1MinSizeFromIdleTime <= 0 {
 		return status.NewInvalidArgument("invalid stats config, cfg: %+v", c)
 	}
 	return nil

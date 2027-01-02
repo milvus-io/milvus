@@ -132,7 +132,7 @@ func TestStatsConfig_Validate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "InvalidL0MaxLifetime",
+			name: "DisabledL0Idle",
 			config: statsConfig{
 				memoryThreshold:       1024,
 				growingBytesHWM:       2048,
@@ -142,7 +142,7 @@ func TestStatsConfig_Validate(t *testing.T) {
 				l1MinSizeFromIdleTime: 512,
 				l0MaxLifetime:         0,
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 	}
 

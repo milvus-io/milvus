@@ -2032,14 +2032,17 @@ streaming:
     # until the total bytes of growing segment is less than this threshold, 0.1 by default.
     growingSegmentBytesLwmThreshold: 0.1
     l0:
-      # The max lifetime of l0 segment, 10 minutes by default.
-      # If the l0 segment is older than this time, it will be flushed.
-      maxLifetime: 10m
-      # The max row num of l0 segment, 500000 by default.
-      # If the row num of l0 segment is greater than this num, it will be flushed.
+      # Time without new deletes on the VChannel before idle L0 materialization.
+      # Nonpositive durations disable idle materialization. Falls back to maxLifetime.
+      maxIdleTime: 10m
+      # Minimum unmaterialized delete rows in the L1-safe prefix for idle L0 materialization.
+      # Zero allows any nonempty safe prefix.
+      minRowNumFromIdle: 10000
+      # Materialize L0 when the L1-safe prefix reaches this many delete rows or maxSize.
+      # Also a soft batch limit. Nonpositive values disable the row limit.
       maxRowNum: 500000
-      # The max size of l0 segment, 32m by default.
-      # If the binary size of l0 segment is greater than this size, it will be flushed.
+      # Materialize L0 when the L1-safe prefix reaches this many serialized delete bytes or maxRowNum.
+      # Also a soft batch limit and Summary sealing threshold. Nonpositive values disable the byte threshold.
       maxSize: 32m
   summary:
     maxRetentionBytes: 4GB # Retained WALSummary object capacity per PChannel. Regular GC runs only above this size and never removes a whole chunk if the remaining size would fall below it. Nonnegative integer with optional binary K/KB, M/MB or G/GB suffix. Zero disables only the capacity floor; invalid values prevent WAL opening. Applied when the WAL opens.
