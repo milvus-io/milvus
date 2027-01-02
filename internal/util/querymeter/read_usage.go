@@ -22,9 +22,27 @@ import (
 	"math/bits"
 	"sync"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// ErrMissingReadUsage is the identity sentinel for missing worker read-usage
+// telemetry (for example, an older worker during rolling upgrade).
+var ErrMissingReadUsage = errors.New("query execution did not report read usage")
+
+// WrapErrMissingReadUsage returns a merr.ErrServiceInternal error wrapping
+// ErrMissingReadUsage while remaining distinct from unrelated internal errors
+// under IsMissingReadUsage.
+func WrapErrMissingReadUsage() error {
+	return merr.WrapErrServiceInternalErr(ErrMissingReadUsage, "missing read usage")
+}
+
+// IsMissingReadUsage reports whether err indicates missing worker read-usage telemetry.
+func IsMissingReadUsage(err error) bool {
+	return errors.Is(err, ErrMissingReadUsage)
+}
 
 // ReadUsageAccumulator combines completed query stages in an outer mutation.
 type ReadUsageAccumulator struct {
@@ -79,7 +97,7 @@ func AddColumn(usage *internalpb.QueryReadUsage, fieldID int64, dataBytes, valid
 // AddReadUsage combines the data-plane counters from one complete contribution.
 func AddReadUsage(total, part *internalpb.QueryReadUsage) error {
 	if part == nil {
-		return merr.WrapErrServiceInternalMsg("query execution did not report read usage")
+		return WrapErrMissingReadUsage()
 	}
 	if err := AddDataBytes(total, part.GetDataBytes()); err != nil {
 		return err
@@ -173,7 +191,7 @@ func SplitReadBytes(usage *internalpb.QueryReadUsage, returnedBytes uint64) (Rea
 // BillableBytes produces the combined byte count for the Proxy reporter.
 func BillableBytes(usage *internalpb.QueryReadUsage, returnedBytes uint64) (int64, error) {
 	if usage == nil {
-		return 0, merr.WrapErrServiceInternalMsg("query execution did not report read usage")
+		return 0, WrapErrMissingReadUsage()
 	}
 	total := usage.GetDataBytes()
 	if math.MaxInt64 < total || math.MaxInt64-total < returnedBytes {

@@ -16,6 +16,7 @@ import (
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
@@ -107,7 +108,7 @@ func (s *shardReduceStream[T]) Recv() (T, error) {
 			s.emitted = true
 			return chunk, nil
 		}
-		if errors.Is(err, io.EOF) || s.emitted || s.restart == nil || (!retryableQueryError(err) && !isOverloadErr(err)) {
+		if errors.Is(err, io.EOF) || s.emitted || s.restart == nil || querymeter.IsMissingReadUsage(err) || (!retryableQueryError(err) && !isOverloadErr(err)) {
 			s.terminal = err
 			break
 		}
@@ -405,7 +406,7 @@ func (s *shardViewQueryClient) SearchStreams(
 						// Include tuning flags even when no filter round ran.
 						child.onFirstChunk = func(chunk *internalpb.SearchResults) error {
 							subStage.mergeFeatures(node, &viewpb.SearchOnViewResponse{LegacyResults: chunk})
-							if plannedRequest.GetCollectSearchReadUsage() {
+							if plannedRequest.GetCollectSearchReadUsage() && merr.Ok(chunk.GetStatus()) {
 								return subStage.mergeReadUsage(node, chunk)
 							}
 							return nil

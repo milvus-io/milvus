@@ -1114,7 +1114,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
+	enableReduceStream := t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
 		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
@@ -1447,6 +1447,8 @@ func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) (
 	// groupBy.maxGroups. Hidden columns and groups outside the client page do
 	// not count against the output byte quota; PostExecute checks the final
 	// page instead.
+	collectUsage := t.GetCollectQueryReadUsage()
+	var readUsage *internalpb.QueryReadUsage
 	var chunks []*internalpb.RetrieveResults
 	for {
 		chunk, err := receiveQueryChunk(stream)
@@ -1455,35 +1457,93 @@ func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) (
 		}
 		if chunk == nil {
 			if len(chunks) == 0 {
-				chunks = append(chunks, &internalpb.RetrieveResults{Status: merr.Success()})
+				if collectUsage {
+					return nil, querymeter.WrapErrMissingReadUsage()
+				}
+				return []*internalpb.RetrieveResults{{Status: merr.Success()}}, nil
 			}
-			return chunks, joinGroupChunks(chunks)
+			merged, err := joinGroupChunks(chunks)
+			if err != nil {
+				return nil, err
+			}
+			if collectUsage {
+				cost := merged.GetCostAggregation()
+				merged.CostAggregation = &internalpb.CostAggregation{
+					ResponseTime:         cost.GetResponseTime(),
+					ServiceTime:          cost.GetServiceTime(),
+					TotalNQ:              cost.GetTotalNQ(),
+					TotalRelatedDataSize: cost.GetTotalRelatedDataSize(),
+					QueryReadUsage:       readUsage,
+				}
+			}
+			return []*internalpb.RetrieveResults{merged}, nil
+		}
+		if len(chunks) == 0 && collectUsage {
+			// The final reducer transfers ownership of the aggregated QueryReadUsage on Chunk 0.
+			readUsage = chunk.GetCostAggregation().GetQueryReadUsage()
+			if readUsage == nil {
+				return nil, querymeter.WrapErrMissingReadUsage()
+			}
 		}
 		chunks = append(chunks, chunk)
 	}
 }
 
-// joinGroupChunks moves all rows to the first chunk, so that PostExecute does
-// not group them again. Each group occurs in one chunk only. The other chunks
-// keep their metadata.
-func joinGroupChunks(chunks []*internalpb.RetrieveResults) error {
+// joinGroupChunks moves all rows and chunk metadata into the first chunk so
+// PostExecute neither re-groups rows nor expects per-chunk QueryReadUsage on
+// continuation chunks. Each group occurs in one chunk only.
+func joinGroupChunks(chunks []*internalpb.RetrieveResults) (*internalpb.RetrieveResults, error) {
 	if len(chunks) == 1 {
-		return nil
+		return chunks[0], nil
 	}
 	fields := typeutil.PrepareResultFieldData(chunks[0].GetFieldsData(), int64(lo.SumBy(chunks, queryutil.GetRowCount)))
-	for _, chunk := range chunks {
+	for i, chunk := range chunks {
 		if len(chunk.GetFieldsData()) != len(fields) {
-			return merr.WrapErrServiceInternalMsg(
+			return nil, merr.WrapErrServiceInternalMsg(
 				"final Query Chunk field count %d does not match %d", len(chunk.GetFieldsData()), len(fields))
 		}
 		rows := lo.RangeFrom(int64(0), queryutil.GetRowCount(chunk))
-		for i, column := range chunk.GetFieldsData() {
-			typeutil.AppendFieldDataByColumn(fields[i], column, rows)
+		for colIdx, column := range chunk.GetFieldsData() {
+			typeutil.AppendFieldDataByColumn(fields[colIdx], column, rows)
 		}
 		chunk.FieldsData = nil
+		if i > 0 {
+			mergeQueryChunkMetadata(chunks[0], chunk)
+		}
 	}
 	chunks[0].FieldsData = fields
-	return nil
+	return chunks[0], nil
+}
+
+func mergeQueryChunkMetadata(dst, src *internalpb.RetrieveResults) {
+	if dst.GetBase() == nil && src.GetBase() != nil {
+		dst.Base = proto.Clone(src.GetBase()).(*commonpb.MsgBase)
+	}
+	if dst.GetReqID() == 0 {
+		dst.ReqID = src.GetReqID()
+	}
+	dst.SealedSegmentIDsRetrieved = append(dst.SealedSegmentIDsRetrieved, src.GetSealedSegmentIDsRetrieved()...)
+	dst.ChannelIDsRetrieved = append(dst.ChannelIDsRetrieved, src.GetChannelIDsRetrieved()...)
+	dst.GlobalSealedSegmentIDs = append(dst.GlobalSealedSegmentIDs, src.GetGlobalSealedSegmentIDs()...)
+	dst.AllRetrieveCount += src.GetAllRetrieveCount()
+	dst.HasMoreResult = dst.GetHasMoreResult() || src.GetHasMoreResult()
+	dst.ScannedRemoteBytes += src.GetScannedRemoteBytes()
+	dst.ScannedTotalBytes += src.GetScannedTotalBytes()
+	dst.FeatureBits |= src.GetFeatureBits()
+	dst.MvccTimestamp = max(dst.GetMvccTimestamp(), src.GetMvccTimestamp())
+	if cost := src.GetCostAggregation(); cost != nil {
+		totalRelatedDataSize := dst.GetCostAggregation().GetTotalRelatedDataSize() + cost.GetTotalRelatedDataSize()
+		selected := dst.GetCostAggregation()
+		if selected == nil || selected.GetResponseTime() < cost.GetResponseTime() {
+			selected = cost
+		}
+		dst.CostAggregation = &internalpb.CostAggregation{
+			ResponseTime:         selected.GetResponseTime(),
+			ServiceTime:          selected.GetServiceTime(),
+			TotalNQ:              selected.GetTotalNQ(),
+			TotalRelatedDataSize: totalRelatedDataSize,
+		}
+	}
 }
 
 func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStream) (*internalpb.RetrieveResults, error) {
@@ -1503,6 +1563,9 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 	// ORDER BY can separate duplicate PKs. Drain finalized vchannel candidates
 	// so cross-vchannel integrity checks also cover rows beyond the client page.
 	drainOrderBy := len(t.GetOrderByFields()) > 0 && len(t.GetGroupByFieldIds()) == 0
+	collectUsage := t.GetCollectQueryReadUsage()
+	var readUsage *internalpb.QueryReadUsage
+	seenFirstChunk := false
 	var collected int64
 	var reusedChunk *internalpb.RetrieveResults
 	appendChunkRows := func(src *internalpb.RetrieveResults, srcRowCount, srcIDCount int, srcComputed map[string]*schemapb.FieldData, trackQuota bool) error {
@@ -1584,6 +1647,16 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		}
 		if chunk == nil {
 			break
+		}
+		if !seenFirstChunk {
+			seenFirstChunk = true
+			if collectUsage {
+				// The final reducer transfers ownership of the aggregated QueryReadUsage on Chunk 0.
+				readUsage = chunk.GetCostAggregation().GetQueryReadUsage()
+				if readUsage == nil {
+					return nil, querymeter.WrapErrMissingReadUsage()
+				}
+			}
 		}
 
 		computed, err := queryutil.PrepareComputedResults([]*internalpb.RetrieveResults{chunk})
@@ -1682,28 +1755,16 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 			}
 		}
 
-		if output.GetBase() == nil && chunk.GetBase() != nil {
-			output.Base = proto.Clone(chunk.GetBase()).(*commonpb.MsgBase)
+		mergeQueryChunkMetadata(output, chunk)
+	}
+	if collectUsage {
+		if !seenFirstChunk {
+			return nil, querymeter.WrapErrMissingReadUsage()
 		}
-		if output.GetReqID() == 0 {
-			output.ReqID = chunk.GetReqID()
+		if output.CostAggregation == nil {
+			output.CostAggregation = &internalpb.CostAggregation{}
 		}
-		output.SealedSegmentIDsRetrieved = append(output.SealedSegmentIDsRetrieved, chunk.GetSealedSegmentIDsRetrieved()...)
-		output.ChannelIDsRetrieved = append(output.ChannelIDsRetrieved, chunk.GetChannelIDsRetrieved()...)
-		output.GlobalSealedSegmentIDs = append(output.GlobalSealedSegmentIDs, chunk.GetGlobalSealedSegmentIDs()...)
-		output.AllRetrieveCount += chunk.GetAllRetrieveCount()
-		output.HasMoreResult = output.GetHasMoreResult() || chunk.GetHasMoreResult()
-		output.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
-		output.ScannedTotalBytes += chunk.GetScannedTotalBytes()
-		output.FeatureBits |= chunk.GetFeatureBits()
-		output.MvccTimestamp = max(output.GetMvccTimestamp(), chunk.GetMvccTimestamp())
-		if cost := chunk.GetCostAggregation(); cost != nil {
-			totalRelatedDataSize := output.GetCostAggregation().GetTotalRelatedDataSize() + cost.GetTotalRelatedDataSize()
-			if output.GetCostAggregation() == nil || output.GetCostAggregation().GetResponseTime() < cost.GetResponseTime() {
-				output.CostAggregation = proto.Clone(cost).(*internalpb.CostAggregation)
-			}
-			output.CostAggregation.TotalRelatedDataSize = totalRelatedDataSize
-		}
+		output.CostAggregation.QueryReadUsage = readUsage
 	}
 	if reusedChunk == nil {
 		// Match queryutil.buildMergedVectorField and single-Chunk reuse:

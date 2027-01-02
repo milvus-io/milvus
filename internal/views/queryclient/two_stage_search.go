@@ -7,6 +7,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // A new value is constructed for every shard attempt. Only successful ANN
@@ -25,6 +27,7 @@ import (
 type twoStageSearch struct {
 	options            *viewpb.SearchExecutionOptions
 	filters            map[int64]*internalpb.SearchResults
+	tuned              bool
 	completed          bool
 	isTopkReduce       bool
 	isRecallEvaluation bool
@@ -176,6 +179,7 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 	if err != nil {
 		return nil, err
 	}
+	stage.tuned = true
 	stage.completed = stage.options != nil
 	stage.isTopkReduce = optimized.Req.GetIsTopkReduce()
 	stage.isRecallEvaluation = optimized.Req.GetIsRecallEvaluation()
@@ -262,12 +266,43 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.Qu
 }
 
 func (s *searchOptimization) merge(node qviews.WorkNode, response *viewpb.SearchOnViewResponse, collect bool) error {
-	for i := range s.stages {
-		if collect && merr.Ok(response.GetLegacyResults().GetStatus()) {
-			if err := s.stages[i].mergeReadUsage(node, response.GetLegacyResults()); err != nil {
+	result := response.GetLegacyResults()
+	if collect && merr.Ok(result.GetStatus()) {
+		for i := range s.stages {
+			if err := s.stages[i].mergeReadUsage(node, result); err != nil {
 				return err
 			}
 		}
+	}
+	if result != nil && result.GetIsAdvanced() {
+		anyPlanned := false
+		anyTopkReduce := false
+		for i := range s.stages {
+			if s.stages[i].tuned || s.stages[i].isTopkReduce {
+				anyPlanned = true
+			}
+			if s.stages[i].isTopkReduce {
+				anyTopkReduce = true
+			}
+		}
+		if anyPlanned {
+			topkReduce := false
+			if anyTopkReduce {
+				for _, sub := range result.GetSubResults() {
+					reqIndex := sub.GetReqIndex()
+					if reqIndex < 0 || reqIndex >= int64(len(s.stages)) {
+						continue
+					}
+					if s.stages[reqIndex].isTopkReduce && searchSubResultExecuted(sub) {
+						topkReduce = true
+						break
+					}
+				}
+			}
+			result.IsTopkReduce = topkReduce
+		}
+	}
+	for i := range s.stages {
 		s.stages[i].mergeFeatures(node, response)
 	}
 	return nil
@@ -288,13 +323,50 @@ func (s *twoStageSearch) mergeReadUsage(node qviews.WorkNode, result *internalpb
 	return nil
 }
 
+func searchDataExecuted(slicedBlob []byte, slicedNumCount, slicedOffset int64, data *schemapb.SearchResultData) bool {
+	return len(slicedBlob) > 0 ||
+		slicedNumCount > 0 ||
+		slicedOffset > 0 ||
+		len(data.GetScores()) > 0 ||
+		typeutil.GetSizeOfIDs(data.GetIds()) > 0 ||
+		data.GetAllSearchCount() > 0
+}
+
+func searchSubResultExecuted(sub *internalpb.SubSearchResults) bool {
+	if sub == nil {
+		return false
+	}
+	return searchDataExecuted(sub.GetSlicedBlob(), sub.GetSlicedNumCount(), sub.GetSlicedOffset(), sub.GetResultData())
+}
+
+// searchResultExecuted reports whether a non-advanced worker result reflects at
+// least one executed segment rather than a zero-execution emptySearchResults
+// (e.g., when worker-side optimizeAndPin pruned all segments).
+func searchResultExecuted(result *internalpb.SearchResults) bool {
+	if result == nil {
+		return false
+	}
+	return result.GetBase() != nil ||
+		result.GetCostAggregation().GetTotalRelatedDataSize() > 0 ||
+		searchDataExecuted(result.GetSlicedBlob(), result.GetSlicedNumCount(), result.GetSlicedOffset(), result.GetResultData())
+}
+
 func (s *twoStageSearch) mergeFeatures(node qviews.WorkNode, response *viewpb.SearchOnViewResponse) {
 	result := response.GetLegacyResults()
 	if result == nil {
 		return
 	}
-	// Older workers omit tuning flags on non-empty results.
-	result.IsTopkReduce = result.IsTopkReduce || s.isTopkReduce
+	// For non-advanced results (plain Batch and all Streaming sub-searches),
+	// recompute IsTopkReduce from the optimizer's planned flag and actual
+	// execution evidence. This clears stale IsTopkReduce=true on zero-execution
+	// results from older workers while restoring IsTopkReduce=true when older
+	// workers omit tuning flags on executed results.
+	// Advanced (Hybrid Batch) results are recomputed across all stages once in
+	// searchOptimization.merge so an executed non-reduced sub-search cannot
+	// mask a pruned reduced sub-search via parent-level flag propagation.
+	if !result.GetIsAdvanced() && (s.tuned || s.isTopkReduce) {
+		result.IsTopkReduce = s.isTopkReduce && searchResultExecuted(result)
+	}
 	result.IsRecallEvaluation = result.IsRecallEvaluation || s.isRecallEvaluation
 	if qn, ok := node.(qviews.QueryNode); ok {
 		if filter := s.filters[qn.ID]; filter != nil {
