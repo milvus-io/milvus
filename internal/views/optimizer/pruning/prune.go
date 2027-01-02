@@ -34,7 +34,8 @@ func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[i
 	}
 	vector := typeutil.IsVectorType(field.GetDataType())
 	var predicate Expr
-	var vectors [][]byte
+	var vectorBytes [][]byte
+	var vectors [][]float32
 	var dim int64
 	if vector {
 		// A retrieve or a search on a different vector field has no matching
@@ -61,8 +62,8 @@ func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[i
 		if err != nil || dim <= 0 {
 			return excluded, NoPruningFlags
 		}
-		vectors = value.GetValues()
-		for _, vec := range vectors {
+		vectorBytes = value.GetValues()
+		for _, vec := range vectorBytes {
 			if int64(len(vec)) != dim*4 {
 				return excluded, NoPruningFlags
 			}
@@ -115,6 +116,15 @@ func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[i
 			}
 		}
 		if vector {
+			if len(selected.SegmentStats) == 0 {
+				continue
+			}
+			if vectors == nil {
+				vectors = make([][]float32, len(vectorBytes))
+				for i, query := range vectorBytes {
+					vectors[i] = clustering.DeserializeFloatVector(query)
+				}
+			}
 			FilterSegmentsByVector(ctx, selected, search, vectors, dim, field, excluded, ratio)
 		} else {
 			PruneByScalarField(predicate, scalarStats, scalarIDs, excluded)
