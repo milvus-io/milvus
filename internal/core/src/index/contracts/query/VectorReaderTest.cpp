@@ -650,5 +650,114 @@ TEST(VectorReaderContractTest, AllNullSparseIndexAcceptsEmptyRetrieval) {
     check_loaded(0);
 }
 
+TEST(VectorReaderContractTest,
+     IsDiskIndexReflectsActualIndexTypeAcrossBackends) {
+    const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
+    auto dlist = std::make_shared<cachinglayer::internal::DList>(
+        false, limit, limit, limit, cachinglayer::EvictionConfig{});
+    IndexCacheConfig config{
+        "vector-is-disk-index-test",
+        cachinglayer::Meta{cachinglayer::StorageType::MEMORY,
+                           cachinglayer::CellIdMappingMode::IDENTICAL,
+                           cachinglayer::CellDataType::OTHER,
+                           CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                           true},
+        {1024 * 1024, 0},
+        {},
+        4096};
+    int loads = 0;
+    auto load =
+        [&](OpContext*) -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
+        ++loads;
+        co_return nullptr;
+    };
+    auto make_reader = [&](const IndexType& index_type,
+                           std::optional<uint32_t> disk_ann_beamwidth,
+                           DataType physical_type = DataType::VECTOR_FLOAT,
+                           const MetricType& metric = knowhere::metric::L2) {
+        auto slot = std::make_shared<cachinglayer::CacheSlot<KnowhereEngine>>(
+            std::make_unique<SingleCellIndexStorageTranslator<KnowhereEngine>>(
+                config, false, load),
+            dlist.get(),
+            true,
+            true,
+            true,
+            std::chrono::seconds(5),
+            std::chrono::seconds(5));
+        auto index = std::make_shared<VectorIndex>(
+            slot, physical_type, index_type, metric, disk_ann_beamwidth);
+        return index->CreateReader(nullptr);
+    };
+
+    // Memory-resident indexes routed through VectorDiskLoader via
+    // knowhere::UseDiskLoad carry a disk_ann_beamwidth (Backend::Disk) for
+    // file-backed deserialization, but must not be classified as disk indexes.
+    for (const auto& mem_type :
+         {knowhere::IndexEnum::INDEX_HNSW,
+          knowhere::IndexEnum::INDEX_CARDINAL_TIERED,
+          knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX_TIERED}) {
+        for (const auto& beamwidth : {std::optional<uint32_t>{std::nullopt},
+                                      std::optional<uint32_t>{8}}) {
+            auto reader = make_reader(mem_type, beamwidth);
+            const auto* vector =
+                dynamic_cast<const IVectorReader*>(reader.get());
+            ASSERT_NE(vector, nullptr);
+            EXPECT_EQ(vector->KnowhereIndexType(), mem_type);
+            EXPECT_FALSE(vector->IsDiskIndex())
+                << "index_type=" << mem_type
+                << ", has_beamwidth=" << beamwidth.has_value();
+        }
+    }
+
+    for (const auto& disk_type : {knowhere::IndexEnum::INDEX_DISKANN,
+                                  knowhere::IndexEnum::INDEX_AISAQ}) {
+        for (const auto& beamwidth : {std::optional<uint32_t>{std::nullopt},
+                                      std::optional<uint32_t>{8}}) {
+            auto reader = make_reader(disk_type, beamwidth);
+            const auto* vector =
+                dynamic_cast<const IVectorReader*>(reader.get());
+            ASSERT_NE(vector, nullptr);
+            EXPECT_EQ(vector->KnowhereIndexType(), disk_type);
+            EXPECT_TRUE(vector->IsDiskIndex())
+                << "index_type=" << disk_type
+                << ", has_beamwidth=" << beamwidth.has_value();
+        }
+    }
+
+    for (const auto& beamwidth :
+         {std::optional<uint32_t>{std::nullopt}, std::optional<uint32_t>{8}}) {
+        auto minhash_reader =
+            make_reader(knowhere::IndexEnum::INDEX_MINHASH_LSH,
+                        beamwidth,
+                        DataType::VECTOR_BINARY,
+                        knowhere::metric::MHJACCARD);
+        const auto* minhash_vector =
+            dynamic_cast<const IVectorReader*>(minhash_reader.get());
+        ASSERT_NE(minhash_vector, nullptr);
+        EXPECT_EQ(minhash_vector->KnowhereIndexType(),
+                  knowhere::IndexEnum::INDEX_MINHASH_LSH);
+        EXPECT_TRUE(minhash_vector->IsDiskIndex())
+            << "has_beamwidth=" << beamwidth.has_value();
+    }
+
+    // Empty index_type falls back to backend_ == Backend::Disk.
+    {
+        auto empty_mem = make_reader("", std::nullopt);
+        const auto* empty_mem_vec =
+            dynamic_cast<const IVectorReader*>(empty_mem.get());
+        ASSERT_NE(empty_mem_vec, nullptr);
+        EXPECT_FALSE(empty_mem_vec->IsDiskIndex());
+
+        auto empty_disk = make_reader("", std::optional<uint32_t>{8});
+        const auto* empty_disk_vec =
+            dynamic_cast<const IVectorReader*>(empty_disk.get());
+        ASSERT_NE(empty_disk_vec, nullptr);
+        EXPECT_TRUE(empty_disk_vec->IsDiskIndex());
+    }
+
+    // IsDiskIndex() must read CachedEngine metadata without pinning cold slots.
+    EXPECT_EQ(loads, 0);
+}
+
 }  // namespace
 }  // namespace milvus::index::test

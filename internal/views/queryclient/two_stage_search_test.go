@@ -670,7 +670,7 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(autoOffResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &autoOffPlan))
 	require.Contains(t, autoOffPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
 
-	// Nil SearchOptimization or Hybrid IsAdvanced requests skip InFilterQueryHook and sanitize spoofed flags.
+	// Nil SearchOptimization or nil SubSearchOptimizations skip InFilterQueryHook and sanitize spoofed flags.
 	spoofedPlan, err := proto.Marshal(&planpb.PlanNode{
 		Node: &planpb.PlanNode_VectorAnns{
 			VectorAnns: &planpb.VectorANNS{
@@ -709,6 +709,257 @@ func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
 	require.Nil(t, nilHook.gotInput.Anns)
 	require.NoError(t, proto.Unmarshal(hybridResp.GetPlan().GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &outPlan))
 	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
+}
+
+type perSubFilterPolicyHook struct {
+	mu          sync.Mutex
+	admitByType map[string]bool
+	inputs      map[int64]extension.FilterStrategyInput
+}
+
+func (*perSubFilterPolicyHook) Run(params map[string]any) error {
+	return nil
+}
+func (*perSubFilterPolicyHook) Init(string) error                        { return nil }
+func (*perSubFilterPolicyHook) InitTuningConfig(map[string]string) error { return nil }
+func (*perSubFilterPolicyHook) DeleteTuningConfig(string) error          { return nil }
+func (*perSubFilterPolicyHook) CalculateEffectiveSegmentNum(rows []int64, _ int64) int {
+	return len(rows)
+}
+
+func (h *perSubFilterPolicyHook) ShouldUseInFilter(in extension.FilterStrategyInput) (bool, int32) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.inputs == nil {
+		h.inputs = make(map[int64]extension.FilterStrategyInput)
+	}
+	if in.Anns != nil {
+		h.inputs[in.Anns.GetFieldId()] = in
+	}
+	if !in.AutoFilterEnabled {
+		return in.ExplicitHint == "in_filter", 0
+	}
+	return h.admitByType[in.IndexType], 24
+}
+
+func (*perSubFilterPolicyHook) DecideSegmentInFilter(extension.SegmentInFilterInput) bool {
+	return false
+}
+
+func TestTwoStageSearchHybridPerSubRequestFilterStrategy(t *testing.T) {
+	enableTwoStageSearch(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	oldEnable := cfg.Enable.GetValue()
+	oldAutoFilter := cfg.AutoFilterStrategyEnable.GetValue()
+	t.Cleanup(func() {
+		require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, oldEnable))
+		require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, oldAutoFilter))
+	})
+	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "false"))
+
+	makeFilteredSubPlan := func(fieldID int64, topHint, searchParams string) []byte {
+		data, err := proto.Marshal(&planpb.PlanNode{
+			Node: &planpb.PlanNode_VectorAnns{
+				VectorAnns: &planpb.VectorANNS{
+					VectorType: planpb.VectorType_FloatVector,
+					FieldId:    fieldID,
+					QueryInfo: &planpb.QueryInfo{
+						Topk:           20,
+						GroupByFieldId: -1,
+						Hints:          topHint,
+						SearchParams:   searchParams,
+					},
+					Predicates: &planpb.Expr{
+						Expr: &planpb.Expr_UnaryRangeExpr{
+							UnaryRangeExpr: &planpb.UnaryRangeExpr{
+								ColumnInfo: &planpb.ColumnInfo{
+									FieldId:  103,
+									DataType: schemapb.DataType_VarChar,
+								},
+								Op:    planpb.OpType_Match,
+								Value: &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: "%hit%"}},
+							},
+						},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+		return data
+	}
+
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	makeHybridResp := func(sub0Plan, sub1Plan []byte, sub0Type, sub1Type string) *viewpb.PlannedQuery {
+		resp := twoStageResponse(t, id).Primary
+		resp.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{
+			SubSearchOptimizations: []*viewpb.SearchOptimizationInfo{
+				{
+					SealedSegmentCount:     2,
+					IndexType:              sub0Type,
+					VectorDim:              128,
+					SealedSegmentRowCounts: []int64{20000, 20000},
+					FieldIndexTypes:        map[int64]*viewpb.FieldIndexTypes{103: {IndexTypes: []string{"STL_SORT"}}},
+				},
+				{
+					SealedSegmentCount:     2,
+					IndexType:              sub1Type,
+					VectorDim:              128,
+					SealedSegmentRowCounts: []int64{20000, 20000},
+				},
+			},
+		}
+		resp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+			LegacySearchRequest: &internalpb.SearchRequest{
+				CollectionID: 77,
+				IsAdvanced:   true,
+				SubReqs: []*internalpb.SubSearchRequest{
+					{FieldId: 101, Topk: 20, SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER, SerializedExprPlan: sub0Plan},
+					{FieldId: 102, Topk: 20, SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER, SerializedExprPlan: sub1Plan},
+				},
+			},
+		}
+		return resp
+	}
+
+	var mu sync.Mutex
+	var filteredFields []int64
+	service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		require.True(t, r.GetExecutionOptions().GetFilterOnly())
+		mu.Lock()
+		filteredFields = append(filteredFields, r.GetLegacyReq().GetFieldId())
+		mu.Unlock()
+		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
+			Status:                   merr.Success(),
+			SealedSegmentIDsSearched: []int64{10, 20},
+			FilterValidCounts:        []int64{5000, 5000},
+		}}, nil
+	}}
+
+	// 1. Auto on, asymmetric eligibility: HNSW sub-request admits in_filter (bypasses Stage 1 and clears explicit hints),
+	//    while SPARSE_INVERTED_INDEX sub-request stays on Pre-filter / Two-Stage and also clears explicit hints.
+	require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, "true"))
+	hook := &perSubFilterPolicyHook{admitByType: map[string]bool{"HNSW": true, "SPARSE_INVERTED_INDEX": false}}
+	optimizers.SetActiveInFilterHookForTest(hook)
+	t.Cleanup(func() { optimizers.SetActiveInFilterHookForTest(nil) })
+
+	client := newShardViewQueryClient(1, nil, service)
+	asymResp := makeHybridResp(
+		makeFilteredSubPlan(101, "disable", `{"ef":128,"hints":"disable"}`),
+		makeFilteredSubPlan(102, "in_filter", `{"ef":128,"hints":"in_filter"}`),
+		"HNSW",
+		"SPARSE_INVERTED_INDEX",
+	)
+	var stage searchOptimization
+	filteredFields = nil
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), asymResp, id, 1, &stage, nil))
+	require.Equal(t, []int64{102}, filteredFields)
+	require.False(t, stage.stages[0].completed)
+	require.True(t, stage.stages[1].completed)
+	require.Len(t, stage.subOptions, 2)
+	require.Nil(t, stage.subOptions[0])
+	require.True(t, stage.subOptions[1].GetEnableExprCache())
+
+	var sub0Out, sub1Out planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(asymResp.GetPlan().GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &sub0Out))
+	require.NoError(t, proto.Unmarshal(asymResp.GetPlan().GetLegacySearchRequest().GetSubReqs()[1].GetSerializedExprPlan(), &sub1Out))
+	require.Empty(t, sub0Out.GetVectorAnns().GetQueryInfo().GetHints())
+	require.Contains(t, sub0Out.GetVectorAnns().GetQueryInfo().GetSearchParams(), `"__auto_in_filter":true`)
+	require.NotContains(t, sub0Out.GetVectorAnns().GetQueryInfo().GetSearchParams(), `"hints"`)
+	require.Empty(t, sub1Out.GetVectorAnns().GetQueryInfo().GetHints())
+	require.NotContains(t, sub1Out.GetVectorAnns().GetQueryInfo().GetSearchParams(), `"__auto_in_filter"`)
+	require.NotContains(t, sub1Out.GetVectorAnns().GetQueryInfo().GetSearchParams(), `"hints"`)
+
+	// 2. Auto on, both HNSW sub-requests eligible (#57886): no hints, hint A only, and hint B only all admit both branches.
+	for _, tc := range []struct {
+		name  string
+		hint0 string
+		hint1 string
+	}{
+		{name: "no_hints", hint0: "", hint1: ""},
+		{name: "hint_a_only", hint0: "in_filter", hint1: ""},
+		{name: "hint_b_only", hint0: "", hint1: "in_filter"},
+	} {
+		t.Run("auto_on_"+tc.name, func(t *testing.T) {
+			filteredFields = nil
+			resp := makeHybridResp(
+				makeFilteredSubPlan(101, tc.hint0, `{"ef":128}`),
+				makeFilteredSubPlan(102, tc.hint1, `{"ef":128}`),
+				"HNSW",
+				"HNSW",
+			)
+			var subStage searchOptimization
+			require.NoError(t, client.prepareSearchOptimization(t.Context(), resp, id, 1, &subStage, nil))
+			require.Empty(t, filteredFields)
+			for idx, subReq := range resp.GetPlan().GetLegacySearchRequest().GetSubReqs() {
+				var p planpb.PlanNode
+				require.NoError(t, proto.Unmarshal(subReq.GetSerializedExprPlan(), &p))
+				require.Empty(t, p.GetVectorAnns().GetQueryInfo().GetHints(), "sub %d", idx)
+				require.Contains(t, p.GetVectorAnns().GetQueryInfo().GetSearchParams(), `"__auto_in_filter":true`, "sub %d", idx)
+			}
+		})
+	}
+
+	// 3. Auto off: explicit per-subrequest hints="in_filter" bypass Two-Stage only on the hinted branch.
+	require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, "false"))
+	for _, tc := range []struct {
+		name             string
+		sub0Hint         string
+		sub0Params       string
+		sub1Hint         string
+		sub1Params       string
+		expectedFiltered []int64
+		expectSub0In     bool
+		expectSub1In     bool
+	}{
+		{
+			name:             "no_hints",
+			sub0Params:       `{"ef":128}`,
+			sub1Params:       `{"ef":128}`,
+			expectedFiltered: []int64{101, 102},
+		},
+		{
+			name:             "hint_a_only",
+			sub0Hint:         "in_filter",
+			sub0Params:       `{"ef":128}`,
+			sub1Params:       `{"ef":128}`,
+			expectedFiltered: []int64{102},
+			expectSub0In:     true,
+		},
+		{
+			name:             "hint_b_only_json",
+			sub0Params:       `{"ef":128}`,
+			sub1Params:       `{"ef":128,"hints":"in_filter"}`,
+			expectedFiltered: []int64{101},
+			expectSub1In:     true,
+		},
+	} {
+		t.Run("auto_off_"+tc.name, func(t *testing.T) {
+			filteredFields = nil
+			resp := makeHybridResp(
+				makeFilteredSubPlan(101, tc.sub0Hint, tc.sub0Params),
+				makeFilteredSubPlan(102, tc.sub1Hint, tc.sub1Params),
+				"HNSW",
+				"HNSW",
+			)
+			var subStage searchOptimization
+			require.NoError(t, client.prepareSearchOptimization(t.Context(), resp, id, 1, &subStage, nil))
+			require.ElementsMatch(t, tc.expectedFiltered, filteredFields)
+
+			var p0, p1 planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(resp.GetPlan().GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &p0))
+			require.NoError(t, proto.Unmarshal(resp.GetPlan().GetLegacySearchRequest().GetSubReqs()[1].GetSerializedExprPlan(), &p1))
+			if tc.expectSub0In {
+				require.Equal(t, "in_filter", p0.GetVectorAnns().GetQueryInfo().GetHints())
+			} else {
+				require.Empty(t, p0.GetVectorAnns().GetQueryInfo().GetHints())
+			}
+			if tc.expectSub1In {
+				require.Equal(t, "in_filter", p1.GetVectorAnns().GetQueryInfo().GetHints())
+			} else {
+				require.Empty(t, p1.GetVectorAnns().GetQueryInfo().GetHints())
+			}
+		})
+	}
 }
 
 type tuningHook struct {

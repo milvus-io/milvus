@@ -413,8 +413,13 @@ VectorIndexReader::SupportsFilterStrategy(
 
 bool
 VectorIndexReader::IsDiskIndex() const {
-    return index_->backend_ == VectorIndex::Backend::Disk ||
-           KnowhereIndexType() == knowhere::IndexEnum::INDEX_AISAQ;
+    const auto index_type = KnowhereIndexType();
+    if (!index_type.empty()) {
+        return index_type == knowhere::IndexEnum::INDEX_DISKANN ||
+               index_type == knowhere::IndexEnum::INDEX_AISAQ ||
+               index_type == knowhere::IndexEnum::INDEX_MINHASH_LSH;
+    }
+    return index_->backend_ == VectorIndex::Backend::Disk;
 }
 
 bool

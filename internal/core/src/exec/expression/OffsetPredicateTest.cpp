@@ -16,13 +16,18 @@
 
 #include <arrow/builder.h>
 #include <folly/CancellationToken.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -30,6 +35,7 @@
 #include "common/Consts.h"
 #include "common/OpContext.h"
 #include "common/Schema.h"
+#include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "exec/Driver.h"
@@ -40,6 +46,10 @@
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorIndexReader.h"
 #include "knowhere/comp/index_param.h"
+#include "monitor/Monitor.h"
+#include "monitor/monitor_c.h"
+#include "opentelemetry/sdk/trace/tracer_provider.h"
+#include "opentelemetry/trace/provider.h"
 #include "pb/plan.pb.h"
 #include "pb/segcore.pb.h"
 #include "mmap/ChunkedColumn.h"
@@ -47,6 +57,7 @@
 #include "query/PlanNode.h"
 #include "query/PlanProto.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "segcore/segcore_init_c.h"
@@ -534,30 +545,62 @@ TEST(OffsetPredicateTest,
             ProtoParser(schema).PlanNodeFromProto(no_filter_node)->search_info_;
         EXPECT_FALSE(no_filter_info.in_filter_execution);
 
-        EXPECT_THROW(
-            (void)make_plan(
-                "text like '%keep%'", R"({"ef":64})", "iterative_filter"),
-            SegcoreError);
-        EXPECT_THROW((void)make_plan("text like '%keep%'",
-                                     R"({"ef":64,"hints":"iterative_filter"})"),
-                     SegcoreError);
-        EXPECT_THROW((void)make_plan("text like '%keep%'",
-                                     R"({"ef":64,"radius":10.0})",
-                                     "iterative_filter"),
-                     SegcoreError);
-        EXPECT_THROW(
-            (void)make_plan(
-                "text like '%keep%'",
-                R"({"ef":64,"radius":10.0,"hints":"iterative_filter"})"),
-            SegcoreError);
-        EXPECT_THROW(
-            (void)make_plan("text like '%keep%'", R"({"ef":64,"hints":123})"),
-            SegcoreError);
-        EXPECT_NE(make_plan("text like '%keep%'", R"({"ef":64,"hints":""})"),
-                  nullptr);
-        EXPECT_NE(make_plan("text like '%keep%'",
-                            R"({"ef":64,"radius":10.0,"hints":"disable"})"),
-                  nullptr);
+        // Hints validation (#57605 & iterative_filter removal):
+        for (const auto& [top_hint, json_params, expect_in_filter] :
+             std::vector<std::tuple<std::string, std::string, bool>>{
+                 {"", R"({"ef":64})", false},
+                 {"", R"({"ef":64,"hints":""})", false},
+                 {"", R"({"ef":64,"hints":"","__auto_in_filter":true})", true},
+                 {"disable", R"({"ef":64,"__auto_in_filter":true})", false},
+                 {"",
+                  R"({"ef":64,"hints":"disable","__auto_in_filter":true})",
+                  false},
+                 {"", R"({"ef":64,"radius":10.0,"hints":"disable"})", false},
+                 {"in_filter", R"({"ef":64})", true},
+                 {"", R"({"ef":64,"hints":"in_filter"})", true},
+             }) {
+            auto plan = make_plan("text like '%keep%'", json_params, top_hint);
+            ASSERT_NE(plan, nullptr);
+            EXPECT_EQ(plan->plan_node_->search_info_.in_filter_execution,
+                      expect_in_filter)
+                << "top_hint=" << top_hint << " json=" << json_params;
+        }
+
+        auto expect_invalid_hint = [&](const std::string& top_hint,
+                                       const std::string& json_params,
+                                       const std::string& expected_msg) {
+            try {
+                (void)make_plan("text like '%keep%'", json_params, top_hint);
+                FAIL() << "expected SegcoreError for top_hint=" << top_hint
+                       << " json=" << json_params;
+            } catch (const SegcoreError& err) {
+                EXPECT_EQ(err.get_error_code(), ErrorCode::InvalidParameter)
+                    << err.what();
+                EXPECT_NE(std::string(err.what()).find(expected_msg),
+                          std::string::npos)
+                    << err.what();
+            }
+        };
+        expect_invalid_hint("iterative_filter",
+                            R"({"ef":64})",
+                            "hints: iterative_filter not supported");
+        expect_invalid_hint("",
+                            R"({"ef":64,"hints":"iterative_filter"})",
+                            "hints: iterative_filter not supported");
+        expect_invalid_hint("iterative_filter",
+                            R"({"ef":64,"radius":10.0})",
+                            "hints: iterative_filter not supported");
+        expect_invalid_hint("unknown_hint",
+                            R"({"ef":64})",
+                            "hints: unknown_hint not supported");
+        expect_invalid_hint(
+            "", R"({"ef":64,"hints":123})", "hints: 123 not supported");
+        expect_invalid_hint("",
+                            R"({"ef":64,"hints":123,"__auto_in_filter":true})",
+                            "hints: 123 not supported");
+        expect_invalid_hint("in_filter",
+                            R"({"ef":64,"radius":10.0})",
+                            "in_filter does not support range searches");
     }
 
     auto ph_raw = CreatePlaceholderGroup(1, kDim, 1024);
@@ -584,9 +627,6 @@ TEST(OffsetPredicateTest,
     auto segment = CreateSealedSegment(schema);
     auto vec_col = raw.get_col<float>(vec_fid);
     LoadTestVectorHnsw(segment.get(), vec_fid, vec_col.data(), kRows, kDim);
-    const bool refine_capable = segment->IsIndexRefineEnabled(nullptr, vec_fid);
-    const bool in_filter_supported = segment->SupportsFilterStrategy(
-        nullptr, vec_fid, knowhere::FilterStrategy::In);
 
     auto inv_idx = milvus::BuildTestScalarIndex<std::string>(
         index::families::kInverted, kRows, texts.data());
@@ -601,6 +641,9 @@ TEST(OffsetPredicateTest,
     LoadGeneratedDataIntoSegment(
         raw, segment.get(), /*with_mmap=*/false, {inv_fid.get()});
     ASSERT_FALSE(segment->HasFieldData(inv_fid));
+    const bool refine_capable = segment->IsIndexRefineEnabled(nullptr, vec_fid);
+    const bool in_filter_supported = segment->SupportsFilterStrategy(
+        nullptr, vec_fid, knowhere::FilterStrategy::In);
 
     // Delete 2 matching rows via MVCC to verify deleted-row parity
     auto pks = raw.get_col<int64_t>(pk_fid);
@@ -708,9 +751,78 @@ TEST(OffsetPredicateTest,
     auto rejected_plan = make_plan(
         "text like '%keep%'",
         R"({"ef":128,"__auto_in_filter":true,"__auto_in_filter_sample_rows":32})");
+    const double pre_before =
+        milvus::monitor::internal_core_search_filter_strategy_pre_filter_total
+            .Value();
+    const double fb_before =
+        milvus::monitor::internal_core_search_filter_strategy_pre_fallback_total
+            .Value();
+    const double in_before =
+        milvus::monitor::internal_core_search_filter_strategy_in_filter_total
+            .Value();
+
     EXPECT_EQ(segment->Search(rejected_plan.get(), ph.get(), MAX_TIMESTAMP)
                   ->seg_offsets_,
               pre_res->seg_offsets_);
+    EXPECT_DOUBLE_EQ(
+        milvus::monitor::internal_core_search_filter_strategy_pre_fallback_total
+                .Value() -
+            fb_before,
+        1.0);
+
+    // Unfiltered search with explicit hint must not increment any filter strategy counter.
+    segment->Search(unfiltered_explicit_plan.get(), ph.get(), MAX_TIMESTAMP);
+    EXPECT_DOUBLE_EQ(
+        milvus::monitor::internal_core_search_filter_strategy_pre_filter_total
+                .Value() -
+            pre_before,
+        0.0);
+    EXPECT_DOUBLE_EQ(
+        milvus::monitor::internal_core_search_filter_strategy_pre_fallback_total
+                .Value() -
+            fb_before,
+        1.0);
+    EXPECT_DOUBLE_EQ(
+        milvus::monitor::internal_core_search_filter_strategy_in_filter_total
+                .Value() -
+            in_before,
+        0.0);
+
+    segment->Search(pre_plan.get(), ph.get(), MAX_TIMESTAMP);
+    EXPECT_DOUBLE_EQ(
+        milvus::monitor::internal_core_search_filter_strategy_pre_filter_total
+                .Value() -
+            pre_before,
+        1.0);
+
+    segment->Search(explicit_plan.get(), ph.get(), MAX_TIMESTAMP);
+    if (in_filter_supported) {
+        EXPECT_DOUBLE_EQ(
+            milvus::monitor::
+                    internal_core_search_filter_strategy_in_filter_total
+                        .Value() -
+                in_before,
+            1.0);
+    } else {
+        EXPECT_DOUBLE_EQ(
+            milvus::monitor::
+                    internal_core_search_filter_strategy_pre_fallback_total
+                        .Value() -
+                fb_before,
+            2.0);
+    }
+
+    std::unique_ptr<char, decltype(&std::free)> raw_metrics(GetCoreMetrics(),
+                                                            &std::free);
+    ASSERT_NE(raw_metrics, nullptr);
+    const std::string metrics_text(raw_metrics.get());
+    EXPECT_NE(metrics_text.find(
+                  "# TYPE internal_core_search_filter_strategy_total counter"),
+              std::string::npos);
+    EXPECT_NE(
+        metrics_text.find(
+            R"(internal_core_search_filter_strategy_total{strategy="in_filter"})"),
+        std::string::npos);
 }
 
 namespace {
@@ -899,5 +1011,95 @@ TEST(OffsetPredicateTest,
             EXPECT_FALSE(col->CellsLoaded(&start, 1))
                 << "middle cold chunk " << c << " should not be loaded";
         }
+    }
+}
+
+TEST(OffsetPredicateTest, StandaloneElementFilterObservabilityAndFallback) {
+    constexpr int kDim = 8;
+    constexpr size_t kDocs = 16;
+    constexpr int kTopK = 4;
+
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugVectorArrayField("structA[array_vec]",
+                                     DataType::VECTOR_FLOAT,
+                                     kDim,
+                                     knowhere::metric::L2);
+    auto price_fid = schema->AddDebugArrayField(
+        "structA[price_array]", DataType::INT32, false);
+    auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    for (int array_len : {3, 0}) {
+        auto raw_data = DataGen(schema, kDocs, 42, 0, 1, array_len);
+        for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+            auto* fd = raw_data.raw_->mutable_fields_data(i);
+            if (fd->field_id() == price_fid.get()) {
+                auto* arrs =
+                    fd->mutable_scalars()->mutable_array_data()->mutable_data();
+                arrs->Clear();
+                for (size_t row = 0; row < kDocs; ++row) {
+                    auto* arr = arrs->Add();
+                    for (int elem = 0; elem < array_len; ++elem) {
+                        arr->mutable_int_data()->mutable_data()->Add(
+                            static_cast<int>(row * 10 + elem + 1));
+                    }
+                }
+                break;
+            }
+        }
+
+        auto segment = CreateGrowingSegment(schema, empty_index_meta);
+        segment->PreInsert(kDocs);
+        segment->Insert(0,
+                        kDocs,
+                        raw_data.row_ids_.data(),
+                        raw_data.timestamps_.data(),
+                        raw_data.SharedRaw());
+
+        ScopedSchemaHandle handle(*schema);
+        auto make_elem_plan = [&](const std::string& hints) {
+            auto bytes = handle.ParseSearch(
+                "element_filter(structA, $[price_array] > 20)",
+                "structA[array_vec]",
+                kTopK,
+                knowhere::metric::L2,
+                R"({"ef": 32})",
+                3,
+                hints);
+            return CreateSearchPlanByExpr(schema, bytes.data(), bytes.size());
+        };
+
+        auto pre_plan = make_elem_plan("");
+        auto in_hint_plan = make_elem_plan("in_filter");
+        ASSERT_NE(pre_plan, nullptr);
+        ASSERT_NE(in_hint_plan, nullptr);
+
+        auto ph_raw =
+            CreatePlaceholderGroup<milvus::FloatVector>(1, kDim, 1024, true);
+        auto ph =
+            ParsePlaceholderGroup(pre_plan.get(), ph_raw.SerializeAsString());
+
+        const double pre_before =
+            milvus::monitor::
+                internal_core_search_filter_strategy_pre_filter_total.Value();
+        const double fb_before =
+            milvus::monitor::
+                internal_core_search_filter_strategy_pre_fallback_total.Value();
+
+        segment->Search(pre_plan.get(), ph.get(), MAX_TIMESTAMP);
+        EXPECT_DOUBLE_EQ(
+            milvus::monitor::
+                    internal_core_search_filter_strategy_pre_filter_total
+                        .Value() -
+                pre_before,
+            1.0);
+
+        segment->Search(in_hint_plan.get(), ph.get(), MAX_TIMESTAMP);
+        EXPECT_DOUBLE_EQ(
+            milvus::monitor::
+                    internal_core_search_filter_strategy_pre_fallback_total
+                        .Value() -
+                fb_before,
+            1.0);
     }
 }

@@ -139,7 +139,7 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 	}
 	candidate := shallowcopy.Message(req)
 	var skipTwoStage bool
-	if subIndex >= 0 || info == nil || info.GetSealedSegmentCount() == 0 {
+	if info == nil || info.GetSealedSegmentCount() == 0 {
 		if err := optimizers.SanitizeSearchRequestInternalParams(candidate); err != nil {
 			return nil, err
 		}

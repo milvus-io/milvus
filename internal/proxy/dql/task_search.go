@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -706,7 +707,61 @@ func (t *SearchTask) validatePartitionKeyIsolation(plan *planpb.PlanNode) error 
 	return exprutil.ValidatePartitionKeyIsolation(expr)
 }
 
-func setQueryInfoIfMvEnable(queryInfo *planpb.QueryInfo, t *SearchTask) error {
+func planPredicatesReferencePartitionKey(plan *planpb.PlanNode, pkFieldID int64) bool {
+	anns := plan.GetVectorAnns()
+	if anns == nil || anns.GetPredicates() == nil {
+		return false
+	}
+	return protoMsgReferencesPartitionKey(anns.GetPredicates().ProtoReflect(), pkFieldID)
+}
+
+func protoMsgReferencesPartitionKey(msg protoreflect.Message, pkFieldID int64) bool {
+	if !msg.IsValid() {
+		return false
+	}
+	switch v := msg.Interface().(type) {
+	case *planpb.ColumnInfo:
+		return v.GetIsPartitionKey() || (pkFieldID > 0 && v.GetFieldId() == pkFieldID)
+	case *planpb.GenericValue, *planpb.Array, *planpb.Interval:
+		return false
+	}
+	found := false
+	msg.Range(func(fd protoreflect.FieldDescriptor, val protoreflect.Value) bool {
+		if fd.Kind() != protoreflect.MessageKind {
+			return true
+		}
+		if fd.IsList() {
+			list := val.List()
+			for i := 0; i < list.Len(); i++ {
+				if protoMsgReferencesPartitionKey(list.Get(i).Message(), pkFieldID) {
+					found = true
+					return false
+				}
+			}
+			return true
+		}
+		if fd.IsMap() {
+			if fd.MapValue().Kind() == protoreflect.MessageKind {
+				val.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+					if protoMsgReferencesPartitionKey(mv.Message(), pkFieldID) {
+						found = true
+						return false
+					}
+					return true
+				})
+			}
+			return !found
+		}
+		if protoMsgReferencesPartitionKey(val.Message(), pkFieldID) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func setQueryInfoIfMvEnable(plan *planpb.PlanNode, queryInfo *planpb.QueryInfo, t *SearchTask) error {
 	if t.enableMaterializedView {
 		partitionKeyFieldSchema, err := typeutil.GetPartitionKeyFieldSchema(t.schema.CollectionSchema)
 		if err != nil {
@@ -716,8 +771,10 @@ func setQueryInfoIfMvEnable(queryInfo *planpb.QueryInfo, t *SearchTask) error {
 		if typeutil.IsFieldDataTypeSupportMaterializedView(partitionKeyFieldSchema) {
 			if t.partitionKeyIsolation {
 				queryInfo.Hints = "disable"
+				queryInfo.MaterializedViewInvolved = true
+			} else if planPredicatesReferencePartitionKey(plan, partitionKeyFieldSchema.GetFieldID()) {
+				queryInfo.MaterializedViewInvolved = true
 			}
-			queryInfo.MaterializedViewInvolved = true
 		} else {
 			return merr.WrapErrParameterInvalidMsg("partition key field data type is not supported in materialized view")
 		}
@@ -962,7 +1019,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			if err := t.validatePartitionKeyIsolation(plan); err != nil {
 				return err
 			}
-			mvErr := setQueryInfoIfMvEnable(queryInfo, t)
+			mvErr := setQueryInfoIfMvEnable(plan, queryInfo, t)
 			if mvErr != nil {
 				return mvErr
 			}
@@ -1296,7 +1353,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		if err := t.validatePartitionKeyIsolation(plan); err != nil {
 			return err
 		}
-		mvErr := setQueryInfoIfMvEnable(queryInfo, t)
+		mvErr := setQueryInfoIfMvEnable(plan, queryInfo, t)
 		if mvErr != nil {
 			return mvErr
 		}

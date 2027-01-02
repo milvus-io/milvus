@@ -162,14 +162,15 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     std::string hint = query_info_proto.hints();
     if (hint.empty() && params.contains(HINTS)) {
         if (!params[HINTS].is_string()) {
-            ThrowInfo(
-                ConfigInvalid, "hints: {} not supported", params[HINTS].dump());
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "hints: {} not supported",
+                      params[HINTS].dump());
         }
         hint = params[HINTS].get<std::string>();
     }
     if (hint == IN_FILTER) {
         if (params.contains(RADIUS)) {
-            ThrowInfo(ConfigInvalid,
+            ThrowInfo(ErrorCode::InvalidParameter,
                       "in_filter does not support range searches");
         }
         search_info.in_filter_execution = true;
@@ -179,7 +180,7 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
             search_info.auto_in_filter_sample_rows = configured_sample_rows;
         }
     } else if (hint != "disable") {
-        ThrowInfo(ConfigInvalid, "hints: {} not supported", hint);
+        ThrowInfo(ErrorCode::InvalidParameter, "hints: {} not supported", hint);
     }
 
     if (query_info_proto.bm25_avgdl() > 0) {
