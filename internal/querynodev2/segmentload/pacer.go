@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -52,12 +53,14 @@ type segmentLoadPacer struct {
 	mu       sync.Mutex
 	ledger   loadLedger
 	inflight inflightLoads
+	window   inflightWindow
 }
 
 // Include pending cache reservations in the scheduling limit. Keep the
 // carry so disabling the limit never makes out-of-order release lossy.
 type inflightLoads struct {
 	count        int
+	weighted     int
 	gpuLoads     int
 	bytes, carry uint64
 	idle         chan struct{}
@@ -65,6 +68,9 @@ type inflightLoads struct {
 
 func (l *inflightLoads) add(record *loadResourceRecord) {
 	l.count++
+	if record.weight > 0 {
+		l.weighted++
+	}
 	if record.gpu {
 		l.gpuLoads++
 	}
@@ -73,8 +79,12 @@ func (l *inflightLoads) add(record *loadResourceRecord) {
 	l.carry += carry
 }
 
-func (l *inflightLoads) remove(record *loadResourceRecord) scheduler.InflightHint {
+func (p *segmentLoadPacer) removeInflight(record *loadResourceRecord) scheduler.InflightHint {
+	l := &p.inflight
 	l.count--
+	if record.weight > 0 {
+		l.weighted--
+	}
 	if record.gpu {
 		l.gpuLoads--
 	}
@@ -87,6 +97,7 @@ func (l *inflightLoads) remove(record *loadResourceRecord) scheduler.InflightHin
 	}
 	return scheduler.InflightHint{
 		UsedBytes:  l.usedBytes(),
+		LimitBytes: p.window.retryLimit(),
 		CheckBytes: record.weight != 0,
 		CheckGPU:   l.gpuLoads == 0 && (record.gpu || record.weight != 0),
 	}
@@ -103,8 +114,10 @@ func (l *inflightLoads) usedBytes() uint64 {
 type inflightLoadError struct {
 	error
 	maxOtherBytes uint64
+	weight        uint64 // Recheck against a resized window.
 	waitForGPU    bool
 	ratio         float64 // A new ratio can make a cached GPU waiter oversized.
+	enforced      bool
 }
 
 func (e *inflightLoadError) Unwrap() error { return e.error }
@@ -112,10 +125,17 @@ func (e *inflightLoadError) Unwrap() error { return e.error }
 func (e *inflightLoadError) ByteLimited() bool { return !e.waitForGPU }
 
 func (e *inflightLoadError) CanRetryAfter(r scheduler.InflightHint) bool {
-	if e.waitForGPU {
-		return r.CheckGPU && r.UsedBytes <= e.maxOtherBytes
+	if (e.waitForGPU && !r.CheckGPU) || (!e.waitForGPU && !r.CheckBytes) {
+		return false
 	}
-	return r.CheckBytes && r.UsedBytes <= e.maxOtherBytes
+	// A smaller window may have made this an idle-only load.
+	if r.UsedBytes == 0 {
+		return true
+	}
+	if r.LimitBytes != 0 {
+		return e.weight <= r.LimitBytes && r.UsedBytes <= r.LimitBytes-e.weight
+	}
+	return r.UsedBytes <= e.maxOtherBytes
 }
 
 // A concurrent release may have counted a charge that just rolled back.
@@ -138,6 +158,7 @@ func (e *admissionRollback) InflightAfterRollback() scheduler.InflightHint { ret
 // throttle alone. The idle notification covers pending cache reservations too.
 type oversizedLoadError struct {
 	error
+	pacer  *segmentLoadPacer
 	idle   <-chan struct{}
 	weight uint64
 }
@@ -148,7 +169,25 @@ func (e *oversizedLoadError) AdmissionIdle() <-chan struct{} { return e.idle }
 
 func (e *oversizedLoadError) StillOversized() bool {
 	ratio := inflightRatio()
-	return ratio != 0 && e.weight > inflightLimit(hardware.GetMemoryCount(), ratio)
+	if ratio == 0 {
+		return false
+	}
+	capacity := sampleCapacity()
+	if capacity.bytes == 0 {
+		return true
+	}
+	e.pacer.mu.Lock()
+	defer e.pacer.mu.Unlock()
+	if e.weight <= e.pacer.currentLimit(capacity, ratio) {
+		return false
+	}
+	// No new admissions run during a drain. Keep recovery demand visible
+	// only when a larger window could let this plan stop draining.
+	w := &e.pacer.window
+	if w.mode == "enforce" && e.weight <= w.ceiling && e.pacer.inflight.count != 0 {
+		w.interval.refused = true
+	}
+	return true
 }
 
 func inflightRatio() float64 {
@@ -169,19 +208,49 @@ func (p *segmentLoadPacer) gpuBusy() bool {
 	return p.inflight.gpuLoads != 0
 }
 
-// check runs under the pacer mutex. The candidate includes the new request,
+// A smaller limit can turn a GPU waiter into an oversized load. Reuse only
+// a slot refusal that still describes the current window.
+func (p *segmentLoadPacer) canReuseGPUWait(wait *inflightLoadError) bool {
+	if wait.ratio != inflightRatio() {
+		return false
+	}
+	enforce := wait.ratio != 0 && dynamicInflightMode() == "enforce"
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inflight.gpuLoads == 0 || enforce != wait.enforced {
+		return false
+	}
+	// Observation must leave the static GPU retry policy unchanged.
+	if !enforce {
+		return true
+	}
+	w := &p.window
+	return !w.sampledAt.IsZero() && !w.stale(time.Now()) &&
+		w.retryLimit() == wait.weight+wait.maxOtherBytes
+}
+
+// checkInflight runs under the pacer mutex. The candidate includes the new request,
 // but the notification belongs to the live counter, even on rollback.
-func (l *inflightLoads) check(candidate inflightLoads, weight, totalMemory uint64, ratio float64) error {
+func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight uint64, capacity capacitySample, ratio float64, shadowRefused *bool) error {
+	limit := p.currentLimit(capacity, ratio)
 	if candidate.count <= 1 {
 		return nil
 	}
+	// The target can change during cache eviction. Count at most one
+	// extra refusal across the two checks of a tiered attempt.
+	w := &p.window
+	if w.mode == "observe" && !*shadowRefused && candidate.gpuLoads <= 1 && candidate.carry == 0 &&
+		candidate.bytes > w.target && candidate.bytes <= limit {
+		*shadowRefused = true
+		w.interval.refused = true
+	}
 	// A busy GPU must not reset an oversized plan's consecutive drain requests.
-	limit := inflightLimit(totalMemory, ratio)
 	if ratio != 0 && weight > limit {
-		if l.idle == nil {
-			l.idle = make(chan struct{})
+		if p.inflight.idle == nil {
+			p.inflight.idle = make(chan struct{})
 		}
-		return &oversizedLoadError{error: errInflightLimit, idle: l.idle, weight: weight}
+		w.interval.refused = true
+		return &oversizedLoadError{error: errInflightLimit, pacer: p, idle: p.inflight.idle, weight: weight}
 	}
 	// Knowhere chooses the device at execution. Two pending GPU loads could
 	// otherwise both pass against the same free-memory sample.
@@ -190,12 +259,16 @@ func (l *inflightLoads) check(candidate inflightLoads, weight, totalMemory uint6
 		if ratio != 0 {
 			room = limit - weight
 		}
-		return &inflightLoadError{error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room, ratio: ratio}
+		return &inflightLoadError{
+			error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room,
+			weight: weight, ratio: ratio, enforced: w.mode == "enforce",
+		}
 	}
 	if ratio == 0 || (candidate.carry == 0 && candidate.bytes <= limit) {
 		return nil
 	}
-	return &inflightLoadError{error: errInflightLimit, maxOtherBytes: limit - weight}
+	w.interval.refused = true
+	return &inflightLoadError{error: errInflightLimit, maxOtherBytes: limit - weight, weight: weight}
 }
 
 type loadLedger struct {
@@ -291,7 +364,7 @@ func (p *segmentLoadPacer) release(record *loadResourceRecord) (released schedul
 		p.ledger.limits.DiskSize = 0
 	}
 	if !record.cacheReserved {
-		released = p.inflight.remove(record)
+		released = p.removeInflight(record)
 		p.mu.Unlock()
 		return released
 	}
@@ -301,7 +374,7 @@ func (p *segmentLoadPacer) release(record *loadResourceRecord) (released schedul
 	// admission cannot wake while the previous load still holds its quota.
 	defer func() {
 		p.mu.Lock()
-		released = p.inflight.remove(record)
+		released = p.removeInflight(record)
 		p.mu.Unlock()
 	}()
 	loadresource.Release(record.resource)
@@ -321,7 +394,7 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 		if retryGPU, gpuErr := loadingUsage.checkGPU(); gpuErr != nil {
 			if retryGPU && p.gpuBusy() {
 				// Wait for the active GPU load without spending a physical retry.
-				gpuErr = &inflightLoadError{error: gpuErr, waitForGPU: true, maxOtherBytes: math.MaxUint64}
+				gpuErr = &inflightLoadError{error: gpuErr, waitForGPU: true, maxOtherBytes: math.MaxUint64, weight: loadingUsage.InflightBytes}
 			} else if !retryGPU {
 				gpuErr = withCompetingReservation(gpuErr, LoadResource{})
 			}
@@ -360,35 +433,42 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 		gpu: len(loadingUsage.FieldGpuMemorySize) != 0,
 	}
 	committed := false
+	shadowRefused := false
+	// Only an admitted load would become an additional refusal in enforce mode.
+	defer func() {
+		if committed && shadowRefused {
+			metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "would_block").Inc()
+		}
+	}()
 	if tieredEvictionEnabled {
 		// Only the cache request needs a provisional charge. Non-tiered loads
 		// sample capacity and commit both counters in one critical section.
-		var capacity uint64
+		var capacity capacitySample
 		ratio := inflightRatio()
 		if ratio != 0 {
-			capacity = hardware.GetMemoryCount()
-			if capacity == 0 {
+			capacity = sampleCapacity()
+			if capacity.bytes == 0 {
 				return nil, false, merr.WrapErrServiceInternalMsg("invalid node memory capacity")
 			}
-			if err := checkTieredPeak(resource, capacity, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()); err != nil {
+			if err := checkTieredPeak(resource, capacity.bytes, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()); err != nil {
 				return nil, false, err
 			}
 		}
 		p.mu.Lock()
 		pending := p.inflight
 		pending.add(&record)
-		if err := p.inflight.check(pending, record.weight, capacity, ratio); err != nil {
+		if err := p.checkInflight(pending, record.weight, capacity, ratio, &shadowRefused); err != nil {
 			p.mu.Unlock()
 			return nil, true, err
 		}
-		p.inflight = pending
+		p.chargeInflight(pending)
 		p.mu.Unlock()
 		defer func() {
 			if !committed {
 				p.mu.Lock()
 				// Unwinding our own charge alone creates no new capacity.
 				overlap := p.inflight.count < pending.count
-				hint := p.inflight.remove(&record)
+				hint := p.removeInflight(&record)
 				p.mu.Unlock()
 				if overlap {
 					*released = hint
@@ -419,7 +499,8 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	totalMemory := hardware.GetMemoryCount()
+	capacity := sampleCapacity()
+	totalMemory := capacity.bytes
 	if totalMemory == 0 {
 		return nil, false, merr.WrapErrServiceInternalMsg("invalid node memory capacity")
 	}
@@ -455,7 +536,7 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	if !tieredEvictionEnabled {
 		pending.add(&record)
 	}
-	if err := p.inflight.check(pending, record.weight, totalMemory, inflightRatio()); err != nil {
+	if err := p.checkInflight(pending, record.weight, capacity, inflightRatio(), &shadowRefused); err != nil {
 		return nil, true, err
 	}
 
@@ -518,9 +599,10 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 
 	reservation := &loadAdmission{pacer: p, record: record, inflightAtAdmission: scheduler.InflightHint{
 		CheckBytes: true, UsedBytes: pending.usedBytes(), CheckGPU: pending.gpuLoads == 0,
+		LimitBytes: p.window.retryLimit(),
 	}}
 	p.ledger = next
-	p.inflight = pending
+	p.chargeInflight(pending)
 	committed = true
 	return reservation, false, nil
 }

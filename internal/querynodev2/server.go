@@ -165,6 +165,7 @@ func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnvi
 	pool := segmentload.GetLoadPool()
 	buffer := transformlogbuffer.NewConfigured(ctx, streams)
 	loadScheduler := scheduler.New(pool, paramtable.Get().QueryNodeCfg.LoadMaxPendingPlans.GetAsInt)
+	node.loader.StartInflightControl(loadScheduler)
 	manager := qnview.NewSegmentResourceManager(ctx, nodeScheduler, loadScheduler, loader,
 		metadata, buffer, collections, packed.OpenLoadManifest)
 	node.queryViewSegments.Store(manager)

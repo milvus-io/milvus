@@ -348,6 +348,34 @@ TEST_F(LoadAdmissionControllerAsyncTest,
                  folly::OperationCancelled);
 }
 
+TEST_F(LoadAdmissionControllerAsyncTest, PressureTracksWaitWithoutScraping) {
+    budget_.SetCapacityBytes(10);
+    budget_.SetCapacitySlots(4);
+    auto running = folly::coro::blockingWait(
+        budget_.AcquireAsync({8, 1}, LoadSchedulingPriority::High));
+    const auto initial = GetLoadAdmissionPressure();
+    ASSERT_TRUE(initial.valid);
+    EXPECT_DOUBLE_EQ(initial.utilization, 0.8);
+    EXPECT_EQ(initial.oldest_wait_seconds, 0);
+
+    budget_.SetCapacitySlots(1);
+    auto queued = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::Urgent);
+    const auto first = GetLoadAdmissionPressure();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const auto aged = GetLoadAdmissionPressure();
+    EXPECT_TRUE(first.valid && aged.valid);
+    EXPECT_EQ(aged.utilization, 1);
+    EXPECT_GT(aged.oldest_wait_seconds, first.oldest_wait_seconds);
+
+    budget_.SetCapacityBytes(0);
+    budget_.SetCapacitySlots(0);
+    auto admitted = folly::coro::blockingWait(std::move(queued));
+    const auto unlimited = GetLoadAdmissionPressure();
+    EXPECT_TRUE(unlimited.valid);
+    EXPECT_EQ(unlimited.utilization, 0);
+    EXPECT_EQ(unlimited.oldest_wait_seconds, 0);
+}
+
 TEST_F(LoadAdmissionControllerAsyncTest, MetricsExposeReservationsAndCapacity) {
     ::SetLoadTransientBudgetBytes(10);
     ::SetLoadAdmissionSlots(3);

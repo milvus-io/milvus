@@ -1373,3 +1373,80 @@ func TestSharedLoadPoolShrinkDuringAdmission(t *testing.T) {
 	require.Zero(t, pool.inUse)
 	require.False(t, pool.IsClosed())
 }
+
+func TestInflightGrowthRechecksDelayedAndDrainingTasks(t *testing.T) {
+	for _, drain := range []bool{false, true} {
+		s, _ := newTestScheduler(t, 1, 1)
+		var attempts atomic.Int32
+		idle := make(chan struct{})
+		h, done := submit(t, s, 0, &testPrepared{admit: func(context.Context) (Admission, bool, error) {
+			n := attempts.Add(1)
+			if drain && n <= 2 {
+				return nil, true, testOversizedRefusal{merr.ErrSegmentRequestResourceFailed, idle}
+			}
+			if n == 1 {
+				return nil, true, byteRefusal{merr.ErrSegmentRequestResourceFailed}
+			}
+			return nil, false, nil
+		}})
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if (drain && s.draining == nil) || (!drain && h.task.state != delayed) {
+				return false
+			}
+			h.task.retry.at = time.Now().Add(time.Hour)
+			return true
+		}, time.Second, time.Millisecond)
+		s.StartInflightSampler(time.Millisecond, func(queued bool) InflightHint {
+			return InflightHint{CheckBytes: queued, LimitBytes: 100}
+		})
+		require.NoError(t, receive(t, done))
+		s.Close()
+	}
+}
+
+func TestCloseJoinsInflightSamplerOutsideDispatch(t *testing.T) {
+	s, _ := newTestScheduler(t, 1, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	markStarted := sync.OnceFunc(func() { close(started) })
+	s.StartInflightSampler(time.Millisecond, func(bool) InflightHint {
+		markStarted()
+		<-release
+		return InflightHint{}
+	})
+	receive(t, started)
+	_, done := submit(t, s, 0, &testPrepared{})
+	require.NoError(t, receive(t, done))
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	receive(t, s.loopDone)
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the sampler")
+	default:
+	}
+	unblock()
+	receive(t, closed)
+}
+
+func TestInflightGrowthDuringOversizedRefusal(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		s := &Scheduler{}
+		tk := &task{retry: retryState{oversizedRefusals: 1}}
+		hint := InflightHint{CheckBytes: true, LimitBytes: 200}
+		if claimed {
+			s.claimedBytes = hint
+		} else {
+			s.unclaimed = hint
+		}
+		s.retryAdmissionLocked(tk, testOversizedRefusal{merr.ErrSegmentRequestResourceFailed, make(chan struct{})})
+		require.Same(t, tk, s.exclusive)
+		require.False(t, tk.retry.at.After(time.Now()))
+	}
+}

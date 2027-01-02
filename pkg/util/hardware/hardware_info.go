@@ -78,19 +78,26 @@ func GetCPUUsage() float64 {
 
 // GetMemoryCount returns the memory count in bytes.
 func GetMemoryCount() uint64 {
+	total, _ := GetMemoryCountWithStatus()
+	return total
+}
+
+// GetMemoryCountWithStatus returns memory capacity in bytes and whether it
+// was confirmed. A failed Linux container lookup returns host memory and false.
+func GetMemoryCountWithStatus() (uint64, bool) {
 	// get host memory by `gopsutil`
 	stats, err := mem.VirtualMemory()
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed to get memory count",
 			mlog.Err(err))
-		return 0
+		return 0, false
 	}
 
 	// get container memory by `cgroups`
 	limit, err := getContainerMemLimit()
 	// in container, return min(hostMem, containerMem)
 	if limit > 0 && limit < stats.Total {
-		return limit
+		return limit, err == nil
 	}
 
 	if err != nil {
@@ -98,7 +105,7 @@ func GetMemoryCount() uint64 {
 			mlog.Uint64("containerLimit", limit),
 			mlog.Err(err))
 	}
-	return stats.Total
+	return stats.Total, stats.Total != 0 && (runtime.GOOS != "linux" || err == nil)
 }
 
 // GetFreeMemoryCount returns the free memory in bytes.

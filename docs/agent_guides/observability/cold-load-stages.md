@@ -15,6 +15,12 @@ When **Physical loads queued** rises, compare **Physical loads running** and
 refusals count once per attempt. If refusals stay low, check `pool_blocked`
 for time spent waiting for a worker slot.
 
+In **In-flight load bytes**, compare the estimated added bytes (`used`) with
+the applied byte cap (`limit`) for the same QueryNode. With no cap, `used`
+is still sampled and `limit` stays zero. In `observe` mode, compare `target` with
+the fixed limit and check **Dynamic inflight events since startup** for
+`would_block`, the number of additional refusals predicted by the controller.
+
 Use the following stages to locate delays.
 
 1. `load_info/fetch` covers the metadata request.
