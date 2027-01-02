@@ -69,6 +69,9 @@ func ParseFields(value reflect.Value) (map[string]Field, error) {
 				}
 				continue
 			}
+			if !fieldType.IsExported() {
+				continue
+			}
 			name := fieldType.Name
 			if tag, ok := fieldType.Tag.Lookup(MilvusTag); ok {
 				if tag == MilvusSkipTagValue {
