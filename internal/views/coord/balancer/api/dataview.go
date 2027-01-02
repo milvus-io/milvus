@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // CollectionDataView is the native (non-proto) DataView of one collection.
@@ -26,6 +27,7 @@ type ShardDataView struct {
 	RequiredStreamingVersion             int64
 	GrowingTransformStartAfterTimetick   uint64
 	CompactedTransformStartAfterTimetick uint64
+	RewriteTransformStartAfterTimetick   uint64
 	Partitions                           []*PartitionDataView
 	TotalRows                            int64
 	LogicalSize                          int64
@@ -132,7 +134,7 @@ type DataViewPublisher interface {
 }
 
 // TransformStartAfterTimetick derives the QueryView subscription start from
-// this immutable DataVersion's two persisted inputs.
+// this immutable DataVersion's persisted inputs.
 func (s *ShardDataView) TransformStartAfterTimetick() uint64 {
-	return min(s.GrowingTransformStartAfterTimetick, s.CompactedTransformStartAfterTimetick)
+	return viewpb.ReplayStart(s.GrowingTransformStartAfterTimetick, s.CompactedTransformStartAfterTimetick, s.RewriteTransformStartAfterTimetick)
 }

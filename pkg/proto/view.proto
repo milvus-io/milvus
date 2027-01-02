@@ -103,6 +103,8 @@ message DataViewOfShard {
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
     SplitSource split_source = 6; // Present while this target depends on its parent shard.
+    // R: minimum frozen input cursor of pending rewrites. Zero means no reservation.
+    uint64 rewrite_transform_start_after_timetick = 7;
 }
 
 message DataViewOfPartition {

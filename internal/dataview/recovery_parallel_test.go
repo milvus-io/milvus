@@ -553,7 +553,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 	for message, want := range map[proto.Message][]protoreflect.Name{
 		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version", "minimum_handoff_data_version"},
 		&viewpb.DataViewOfShard{}: {
-			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version", "split_source",
+			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version", "split_source", "rewrite_transform_start_after_timetick",
 		},
 		&viewpb.DataViewOfPartition{}: {
 			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version",
@@ -584,6 +584,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"collection":      func(v *viewpb.DataViewOfCollection) { v.CollectionId++ },
 		"schema":          func(v *viewpb.DataViewOfCollection) { v.SchemaVersion++ },
 		"growing":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
+		"rewrite":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].RewriteTransformStartAfterTimetick++ },
 		"compacted":       func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
 		"split-source": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].SplitSource = &viewpb.SplitSource{ParentVchannel: "s0", GrowingStartAfterTimetick: 10}
