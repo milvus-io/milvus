@@ -139,6 +139,11 @@ func (loader *Loader) loadDeltalogs(ctx context.Context, segment *segments.Local
 			if err := validateMilvusTableRealPKDeltalogPaths(manifestPath, milvusTableDeltalogPaths(sourceDeltalogs)); err != nil {
 				return err
 			}
+			// The readers below resolve these paths as this check does; none of
+			// them may be read through this cluster's own storage.
+			if err := packed.CheckMilvusTableSourceDeltalogPaths(sourceDeltalogs, packed.CreateStorageConfig(), extfs); err != nil {
+				return err
+			}
 			if len(sourceDeltalogs) > 0 {
 				storageV3Paths := make([]string, 0)
 				legacyPaths := make([]string, 0)

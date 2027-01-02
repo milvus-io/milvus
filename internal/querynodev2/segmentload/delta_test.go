@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -145,6 +146,62 @@ func TestLoadDeltalogsExternalRealPKManifestRejectsTargetDeltas(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "real-PK manifest must not contain target-owned deltalog")
 	assert.EqualValues(t, 0, readerCalled.Load())
+}
+
+// Source deltalogs that a reader would open through this cluster's own storage
+// fail the load, including in a target manifest written before the import
+// checked them.
+func TestLoadDeltalogsExternalRealPKManifestRejectsSourceDeltasInClusterStorage(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	ctx := context.Background()
+
+	collectionID := int64(1000)
+	schema := milvusTableCollectionSchema(false)
+	schema.ExternalSource = "s3://source-bucket/snapshots/100/metadata/200.json"
+
+	loader := &Loader{}
+	manifestPath := packed.MarshalManifestPath("files/insert_log/100/200/300", 1)
+
+	for _, deltaPath := range []string{
+		// A URI of the extfs bucket whose key starts with '/', as the manifest
+		// reader returns it after stripping the bucket.
+		"/files/insert_log/1/_delta/100",
+		// A URI that milvus-storage cannot parse.
+		"s3://source-bucket//files/insert_log/1/_delta/100",
+		// The same two forms of a legacy L0 deltalog.
+		"/files/delta_log/1/2/3/100",
+		"s3://source-bucket//files/delta_log/1/2/3/100",
+	} {
+		t.Run(deltaPath, func(t *testing.T) {
+			segment := newLoadedTestSegment(t, schema, &querypb.SegmentLoadInfo{CollectionID: collectionID, SegmentID: 3000})
+			patchSourceDeltalogs := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).
+				Return([]*datapb.FieldBinlog{{
+					Binlogs: []*datapb.Binlog{{LogPath: deltaPath, EntriesNum: 1}},
+				}}, nil).
+				Build()
+			defer patchSourceDeltalogs.UnPatch()
+
+			readerCalled := atomic.NewInt32(0)
+			patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+				func(_ context.Context, pkType schemapb.DataType, paths []string, option ...storage.RwOption) (storage.RecordReader, error) {
+					readerCalled.Inc()
+					return eofRecordReader{}, nil
+				},
+			).Build()
+			defer patchReader.UnPatch()
+
+			err := loader.loadTestDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+				SegmentID:    segment.ID(),
+				CollectionID: collectionID,
+				ManifestPath: manifestPath,
+			})
+
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "external source storage: "+deltaPath)
+			assert.EqualValues(t, 0, readerCalled.Load())
+		})
+	}
 }
 
 func (loader *Loader) loadTestDeltalogs(ctx context.Context, segment *segments.LocalSegment, info *querypb.SegmentLoadInfo) error {

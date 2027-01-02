@@ -23,6 +23,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type physicalLoadPhase uint8
@@ -90,11 +92,29 @@ func (s *LocalSegment) PrepareInitialLoad(ctx context.Context, info *querypb.Seg
 	return p, nil
 }
 
+// checkMilvusTableColumnGroups rejects a milvus-table segment whose column
+// groups segcore would read through this cluster's own storage. A target
+// imported before the import checked source paths may name such files. Run it
+// before load info reaches segcore.
+func checkMilvusTableColumnGroups(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) error {
+	if !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		return nil
+	}
+	return packed.CheckMilvusTableColumnGroupPaths(ctx, info.GetManifestPath(), packed.CreateStorageConfig(), packed.ExternalSpecContext{
+		CollectionID: info.GetCollectionID(),
+		Source:       schema.GetExternalSource(),
+		Spec:         schema.GetExternalSpec(),
+	})
+}
+
 // PrepareReadLoad plans on a private fork. The caller keeps collection
 // and the manifest alive through Close.
 func (s *LocalSegment) PrepareReadLoad(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (*NativeLoad, error) {
 	if s == nil || info == nil || collection == nil || s.Type() != SegmentTypeSealed {
 		return nil, merr.WrapErrServiceInternalMsg("physical read preparation requires a sealed local segment, collection and load info")
+	}
+	if err := checkMilvusTableColumnGroups(ctx, collection.Schema(), info); err != nil {
+		return nil, err
 	}
 	read, err := s.pinReadState(reuse)
 	if err != nil {

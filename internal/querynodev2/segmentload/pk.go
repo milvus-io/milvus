@@ -231,7 +231,13 @@ func (loader *Loader) bloomFilterDownloaderWithSchema(collectionID int64, schema
 		Spec:         schema.GetExternalSpec(),
 	}
 	return func(ctx context.Context, paths []string) ([][]byte, error) {
-		return readExternalFiles(ctx, packed.CreateStorageConfig(), extfs, paths)
+		storageConfig := packed.CreateStorageConfig()
+		// A target imported before the import checked source paths may name
+		// stats that this reader would open through this cluster's own storage.
+		if err := packed.CheckMilvusTableSourceFilePaths(paths, storageConfig, extfs); err != nil {
+			return nil, err
+		}
+		return readExternalFiles(ctx, storageConfig, extfs, paths)
 	}
 }
 

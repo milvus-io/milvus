@@ -431,7 +431,7 @@ func ExploreFilesReturnManifestPath(
 			if err != nil {
 				return "", err
 			}
-			return resolveExternalSourcePath(rebased, cProperties, extfs)
+			return resolveMilvusTableSourcePath(rebased, cProperties, extfs)
 		}
 		fileInfos, err := buildMilvusTableFileInfosFromSnapshotMetadata(
 			metadataBytes,

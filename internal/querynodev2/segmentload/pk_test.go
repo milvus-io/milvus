@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -486,6 +487,32 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKIgnoresBloo
 	suite.Equal(externalStatsPaths, gotPaths)
 	suite.True(bf.PkCandidateExist())
 	suite.True(bf.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{storage.NewInt64PrimaryKey(1)}))[0])
+}
+
+// A target imported before the import checked source paths may name stats in
+// this cluster's own storage. No stats file is read once one of them does.
+func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKRejectsStatsInClusterStorage() {
+	ctx := context.Background()
+	pkFieldID := segments.GetPkField(suite.schema).GetFieldID()
+	for _, statsPath := range []string{
+		fmt.Sprintf("/files/stats_log/1/2/3/%d/1002", pkFieldID),
+		fmt.Sprintf("s3://bucket//source/_stats/bloom_filter.%d/1002", pkFieldID),
+		"",
+	} {
+		suite.Run(statsPath, func() {
+			loadInfo, _, _ := suite.makeExternalRealPKBFLoadInfo(ctx)
+			loadInfo.GetStatslogs()[0].GetBinlogs()[1].LogPath = statsPath
+			readBF := mockey.Mock(packed.ReadFileWithExternalSpec).
+				Return(nil, errors.New("stats must not be read")).Build()
+			defer readBF.UnPatch()
+
+			bf, err := suite.loader.loadBloomFilterSet(ctx, suite.schema, loadInfo, newBasePKMode(suite.schema))
+
+			suite.ErrorIs(err, merr.ErrParameterInvalid)
+			suite.Nil(bf)
+			suite.Zero(readBF.Times())
+		})
+	}
 }
 
 func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
