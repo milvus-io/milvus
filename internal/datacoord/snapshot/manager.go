@@ -1160,6 +1160,16 @@ func (sm *Manager) restoreData(
 		return jobID, nil
 	}
 
+	// On a coordinator with collection-creating Restore DDL, only replay of
+	// an old WAL message can reach here without the target's replay cursors.
+	// Persist the terminal result before releasing a legacy pin. Never create
+	// a new copy task after startup recovery has fenced the old jobs.
+	if len(publication) == 0 && sm.CollectionRestorer != nil {
+		return sm.handleRestoreSourceError(ctx, sourceCollectionID, snapshotName, snapshotS3Location,
+			externalSpec, collectionID, jobID, "cannot replay legacy restore",
+			merr.WrapErrDataIntegrityMsg(copysegment.LegacyRestoreFailure), external, pinID)
+	}
+
 	var snapshotData *snapshotstorage.SnapshotData
 	var err error
 	if external {

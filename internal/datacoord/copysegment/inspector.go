@@ -178,6 +178,12 @@ func (s *Inspector) Close() {
 // Task Recovery and Inspection
 // ===========================================================================================
 
+// Recovery already reconciled failed legacy targets, including L0s needed
+// by surviving bases. Do not dispatch or retire their targets again.
+func needsCopyInspection(job CopySegmentJob) bool {
+	return job.GetCreatesCollection() || job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed
+}
+
 // reloadFromMeta reloads InProgress tasks to scheduler on DataCoord restart.
 //
 // Process flow:
@@ -196,7 +202,6 @@ func (s *Inspector) Close() {
 // - Safe to call multiple times (scheduler handles duplicate enqueues)
 // - Only InProgress tasks are reloaded (Pending will be handled by inspect loop)
 func (s *Inspector) ReloadFromMeta() {
-	// Retrieve all jobs (no filters)
 	jobs := s.CopyMeta.GetJobBy(s.Ctx)
 	sort.Slice(jobs, func(i, j int) bool {
 		return jobs[i].GetJobId() < jobs[j].GetJobId()
@@ -205,10 +210,16 @@ func (s *Inspector) ReloadFromMeta() {
 	for _, job := range jobs {
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
 		for _, task := range tasks {
-			// Failed tasks can retain scheduler polling for cleanup admission.
-			if task.GetTaskState() == taskcommon.InProgress {
-				s.Scheduler.Enqueue(task)
+			if task.GetTaskState() != taskcommon.InProgress {
+				continue
 			}
+			// A durable Failed task can still need a late worker reply for
+			// cleanup admission. Never resume publication for an active task
+			// of a failed legacy job. The checker drains polling before Drop.
+			if !needsCopyInspection(job) && (task.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskFailed || task.GetCleanupRequired()) {
+				continue
+			}
+			s.Scheduler.Enqueue(task)
 		}
 	}
 	mlog.Info(s.Ctx, "copy segment inspector reloaded tasks from meta",
@@ -218,7 +229,7 @@ func (s *Inspector) ReloadFromMeta() {
 // inspect runs a single inspection cycle to process all pending and failed tasks.
 //
 // Process flow:
-//  1. Retrieve all copy segment jobs from metadata
+//  1. Retrieve copy segment jobs requiring inspection
 //  2. Sort jobs by ID for deterministic processing order
 //  3. For each job, retrieve all associated tasks
 //  4. Process tasks based on state:
@@ -230,8 +241,7 @@ func (s *Inspector) ReloadFromMeta() {
 // - Failed tasks need prompt cleanup to prevent orphaned segments
 // - Periodic inspection ensures no tasks are missed during state transitions
 func (s *Inspector) inspect() {
-	// Retrieve all jobs (no filters)
-	jobs := s.CopyMeta.GetJobBy(s.Ctx)
+	jobs := s.CopyMeta.GetJobBy(s.Ctx, needsCopyInspection)
 	sort.Slice(jobs, func(i, j int) bool {
 		return jobs[i].GetJobId() < jobs[j].GetJobId()
 	})

@@ -1053,19 +1053,25 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			mlog.Time("cleanupTime", cleanupTime), mlog.Duration("GCRetention", GCRetention))
 
 		tasks := c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())
-
+		// Keep only the records needed to identify copied deletes on restart.
+		// A completed task can expire if its job still owns the L0 mapping.
+		legacyDeletes := c.legacyDeleteTargets(job)
+		failed := job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed
 		for _, task := range tasks {
 			if task.GetCleanupRequired() {
 				shouldRemoveJob = false
 				continue
 			}
-			// If job failed and task has target segments in meta, don't remove yet
-			// (wait for segments to be cleaned up first)
-			if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+			// Failed tasks also need their mappings until physical cleanup.
+			if failed || legacyDeletes != nil {
 				hasSegments := false
 				for _, mapping := range task.GetIdMappings() {
-					segment := c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId())
-					if segment != nil {
+					id := mapping.GetTargetSegmentId()
+					if !failed && legacyDeletes.Contain(id) {
+						continue
+					}
+					segment := c.Meta.GetSegment(c.Ctx, id)
+					if segment != nil && (failed || ownsLegacyDeletes(segment, job.GetCollectionId())) {
 						hasSegments = true
 						break
 					}
@@ -1094,8 +1100,7 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 			log.Info(c.Ctx, "copy segment task removed", WrapCopySegmentTaskLog(task)...)
 		}
 
-		// Remove job only if all tasks removed
-		if !shouldRemoveJob {
+		if !shouldRemoveJob || len(legacyDeletes) != 0 {
 			return
 		}
 

@@ -13,7 +13,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -45,7 +47,7 @@ func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
 		},
 	}
 	original := proto.CloneOf(segment)
-	info, _, err := (&Server{}).getQueryViewSegmentLoadInfo(t.Context(), 1, 10, &meta.SegmentInfo{SegmentInfo: segment}, nil, nil, types.QueryViewIndexMetadataOnly)
+	info, _, err := (&Server{}).getQueryViewSegmentLoadInfo(t.Context(), 1, 10, &meta.SegmentInfo{SegmentInfo: segment}, nil, nil, types.QueryViewIndexMetadataOnly, nil)
 	require.NoError(t, err)
 	require.Nil(t, info.GetStats().GetFieldLogicalSizes())
 	require.EqualValues(t, 1600, info.GetStats().GetInsertBinlogSize())
@@ -87,6 +89,128 @@ func TestQueryViewSegmentLoadInfoRejectsUnknownReplayCursor(t *testing.T) {
 	require.ErrorIs(t, merr.Error(infos[0].GetStatus()), merr.ErrServiceNotReady)
 	require.Nil(t, infos[0].LoadInfo)
 	require.Empty(t, indexes)
+}
+
+func newQueryViewL0Server(t *testing.T) *Server {
+	t.Helper()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: readinessVectorSchema(), VChannelNames: []string{"ch-1", "ch-2"}})
+	logs := []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 11, EntriesNum: 84}}}}
+	im := index.CreateTestIndexMeta(t, 10, nil, m.Catalog)
+	m.IndexCatalog = im
+	copies, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, im, nil, nil)
+	require.NoError(t, err)
+	for _, base := range []*datapb.SegmentInfo{
+		{ID: 11, PartitionID: 100, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 100},
+		{ID: 12, PartitionID: 100, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L2, TransformStartAfterTimetick: 120},
+		{ID: 13, PartitionID: 200, InsertChannel: "ch-1", Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 100},
+		{ID: 14, PartitionID: 100, InsertChannel: "ch-2", Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 100},
+	} {
+		base.CollectionID, base.State, base.Binlogs = 10, commonpb.SegmentState_Flushed, logs
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(base)))
+	}
+	s := &Server{meta: m, copySegmentMeta: copies, domainMetas: domainMetas{indexMeta: im}}
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	return s
+}
+
+func TestGetQueryViewSegmentLoadInfos_WALBackedL0(t *testing.T) {
+	s := newQueryViewL0Server(t)
+	ctx := t.Context()
+	// Use the same L0 publication operators as SaveBinlogPaths. The delete is
+	// replayable for L1 and predates the newer L2's cursor.
+	for id, partition := range map[int64]int64{21: 100, 22: common.AllPartitionsID} {
+		require.NoError(t, s.meta.UpdateSegmentsInfo(ctx,
+			meta.CreateL0Operator(10, partition, id, "ch-1"),
+			meta.AddBinlogsOperator(id, nil, nil, []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: id, EntriesNum: 1, TimestampFrom: 110, TimestampTo: 110}},
+			}}, nil),
+			meta.UpdateStartPosition([]*datapb.SegmentStartPosition{{
+				SegmentID: id, StartPosition: &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 110},
+			}})))
+		l0 := s.meta.GetSegment(ctx, id)
+		require.Equal(t, commonpb.SegmentState_Flushed, l0.GetState())
+		require.NotEmpty(t, l0.GetDeltalogs())
+		require.EqualValues(t, 110, meta.SegmentEffectiveTs(l0.SegmentInfo))
+	}
+	for _, mode := range []types.QueryViewIndexMode{types.QueryViewIndexFull, types.QueryViewIndexResolveLocally, types.QueryViewIndexMetadataOnly} {
+		results, _, err := s.GetQueryViewSegmentLoadInfos(ctx, 10, []int64{11, 12}, mode)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		for i, cursor := range []uint64{100, 120} {
+			require.NoError(t, merr.Error(results[i].GetStatus()))
+			require.Equal(t, cursor, results[i].GetLoadInfo().GetTransformStartAfterTimetick())
+			require.Empty(t, results[i].GetLoadInfo().GetDeltalogs())
+		}
+	}
+
+	// A legacy job on this collection owns only the L1, not the WAL deletes.
+	require.NoError(t, s.copySegmentMeta.AddJob(ctx, &copysegment.Job{CopySegmentJob: &datapb.CopySegmentJob{
+		JobId: 31, CollectionId: 10, State: datapb.CopySegmentJobState_CopySegmentJobCompleted,
+		IdMappings: []*datapb.CopySegmentIDMapping{{TargetSegmentId: 11}},
+	}}))
+	recovered, err := copysegment.RecoverLegacyCopyJobs(ctx, s.meta, s.copySegmentMeta)
+	require.NoError(t, err)
+	s.legacyCopyL0IDs = recovered.L0IDs
+	require.Empty(t, s.legacyCopyL0IDs)
+	results, _, err := s.GetQueryViewSegmentLoadInfos(ctx, 10, []int64{11}, types.QueryViewIndexFull)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.NoError(t, merr.Error(results[0].GetStatus()))
+	require.EqualValues(t, 11, results[0].GetLoadInfo().GetSegmentID())
+}
+
+func TestGetQueryViewSegmentLoadInfos_LegacyL0Payload(t *testing.T) {
+	const path = "files/insert_log/10/100/21"
+	for _, tc := range []struct {
+		name              string
+		manifest          string
+		createsCollection bool
+		wantErr           error
+	}{
+		{name: "empty field binlog"},
+		{name: "uncommitted placeholder", manifest: packed.MarshalManifestPath(path, packed.ManifestEarliest)},
+		{name: "committed manifest", manifest: packed.MarshalManifestPath(path, 1), wantErr: merr.ErrServiceNotReady},
+		{name: "corrupt manifest", manifest: "bad-manifest", wantErr: merr.ErrDataIntegrity},
+		{name: "collection-creating restore", manifest: packed.MarshalManifestPath(path, 1), createsCollection: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := newQueryViewL0Server(t)
+			l0 := &datapb.SegmentInfo{
+				ID: 21, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   tc.manifest,
+				Deltalogs:      []*datapb.FieldBinlog{{FieldID: 0}},
+			}
+			require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(l0)))
+			require.NoError(t, s.copySegmentMeta.AddJob(ctx, &copysegment.Job{CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 31, CollectionId: 10, State: datapb.CopySegmentJobState_CopySegmentJobCompleted,
+				CreatesCollection: tc.createsCollection,
+				IdMappings:        []*datapb.CopySegmentIDMapping{{TargetSegmentId: 21, PartitionId: 100}},
+			}}))
+
+			recovered, err := copysegment.RecoverLegacyCopyJobs(ctx, s.meta, s.copySegmentMeta)
+			require.NoError(t, err)
+			s.legacyCopyL0IDs = recovered.L0IDs
+			results, _, err := s.GetQueryViewSegmentLoadInfos(ctx, 10, []int64{11, 13, 14}, types.QueryViewIndexFull)
+			require.NoError(t, err)
+			require.Len(t, results, 3)
+			require.ErrorIs(t, merr.Error(results[0].GetStatus()), tc.wantErr)
+			if tc.wantErr == nil {
+				require.EqualValues(t, 11, results[0].GetLoadInfo().GetSegmentID())
+			} else {
+				require.Nil(t, results[0].GetLoadInfo())
+			}
+			// Other partitions and channels have independent per-segment results.
+			for _, result := range results[1:] {
+				require.NoError(t, merr.Error(result.GetStatus()))
+				require.Equal(t, result.GetSegmentID(), result.GetLoadInfo().GetSegmentID())
+			}
+		})
+	}
 }
 
 func TestQueryViewSegmentLoadInfoBatchIsolation(t *testing.T) {

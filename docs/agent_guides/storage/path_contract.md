@@ -193,10 +193,11 @@ rows for retry.
 V0 orphan GC freezes its listed directories before reading Copy ownership once.
 It then checks installed rows and scans published summaries once. A live
 summary retains the published V0 version and leaves older attempts eligible
-for exact-key cleanup. A recovered
-v3.0.7 Copy task has only its destination partition and segment IDs. While
-that task can still publish, GC keeps directories containing matching or
-unrecognized objects. GC classifies each remaining directory and rechecks
+for exact-key cleanup. A failed Copy task still owns its planned directories
+until its worker assignment and any required cleanup have both cleared.
+For old tasks without a plan, GC protects matching or unrecognized objects
+using the destination partition and segment IDs. An all-partitions L0 has
+no V0 index to protect. GC classifies each remaining directory and rechecks
 installed ownership and snapshot protection before deleting its listed keys.
 When a persisted dispatch plan exists, Copy checks every returned V0 index
 artifact against its exact planned directory before publishing any target.

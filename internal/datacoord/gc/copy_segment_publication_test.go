@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -272,6 +273,9 @@ func TestV0RecyclerKeepsUnpublishedCopyDestination(t *testing.T) {
 	t.Run("install after first catalog miss", func(t *testing.T) {
 		testV0CopyDestination(t, false, v0CopyHandoff)
 	})
+	t.Run("failed worker with a persisted cleanup plan", func(t *testing.T) {
+		testV0CopyDestination(t, false, v0CopyFailed)
+	})
 }
 
 func TestV0RecyclerKeepsRecoveredLegacyCopyDestination(t *testing.T) {
@@ -308,9 +312,12 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 		// v3.0.7 persisted the assignment and segment mappings, but
 		// destination BuildIDs were only in the worker request.
 		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 2001, PartitionId: 10}}
+		if scenario == v0CopyFailed {
+			mappings = append(mappings, &datapb.CopySegmentIDMapping{SourceSegmentId: 4, TargetSegmentId: 2002, PartitionId: common.AllPartitionsID})
+		}
 		require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 			JobId: task.GetJobId(), CollectionId: 100, SourceCollectionId: 2,
-			State: datapb.CopySegmentJobState_CopySegmentJobExecuting, IdMappings: mappings, TotalSegments: 1,
+			State: datapb.CopySegmentJobState_CopySegmentJobExecuting, IdMappings: mappings, TotalSegments: int64(len(mappings)),
 		})))
 		require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 			TaskId: task.GetTaskId(), JobId: task.GetJobId(), CollectionId: 100,
@@ -345,6 +352,10 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 		require.NoError(t, task.PrepareCopyCleanup(ctx, &datapb.CopySegmentRequest{
 			StorageConfig: cfg, Sources: []*datapb.CopySegmentSource{source}, Targets: []*datapb.CopySegmentTarget{target},
 		}))
+		if scenario == v0CopyFailed {
+			require.NoError(t, task.CopyMeta.UpdateTask(ctx, task.GetTaskId(),
+				copysegment.UpdateCopyTaskNodeID(7), copysegment.UpdateCopyTaskState(state)))
+		}
 	}
 	result, paths, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, storage.NewObjectStore(cm), "", "", source, target, nil)
 	require.NoError(t, err)
@@ -395,7 +406,17 @@ func testV0CopyDestination(t *testing.T, legacy bool, scenario v0CopyScenario) {
 	collector := NewGarbageCollector(mt, nil, GcOption{Cli: gcStorage, IndexMeta: dm.IndexMeta, CopyMeta: recovered})
 	t.Cleanup(collector.Close)
 	if scenario == v0CopyFailed {
+		require.False(t, recoveredTask.GetCleanupRequired())
 		collector.RecycleUnusedIndexFilesV0(ctx)
+		require.FileExists(t, targetFile, "the worker may still be writing the destination")
+		require.NoFileExists(t, orphan, "copy ownership must not stall unrelated index GC")
+		require.NoError(t, recovered.UpdateTask(ctx, task.GetTaskId(), copysegment.UpdateCopyTaskNodeID(meta.NullNodeID)))
+		collector.RecycleUnusedIndexFilesV0(ctx)
+		if !legacy {
+			require.FileExists(t, targetFile, "the persisted plan now owns cleanup")
+			require.NoError(t, mt.DropSegment(ctx, 2001))
+			require.NoError(t, copysegment.CleanupRejectedCopy(ctx, recoveredTask, mt, recovered))
+		}
 		require.NoFileExists(t, targetFile)
 		require.ErrorContains(t, install(), "cannot publish a failed copy task")
 		require.False(t, dm.IndexMeta.HasBuildInfo(51))

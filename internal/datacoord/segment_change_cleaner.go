@@ -149,6 +149,12 @@ func (c *segmentChangeCleaner) producerFinished(ctx context.Context, g *model.Se
 			return false
 		}
 		job := c.copyMeta.GetJob(ctx, task.GetJobId())
+		// A failed legacy job can contain a committed subtask. Preserve
+		// its publication proof while the task still owns those targets.
+		if job != nil && !job.GetCreatesCollection() && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed &&
+			g.State == model.SegmentChangeStateCommitted {
+			return false
+		}
 		return job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed
 	case model.SegmentChangeSourceExternalRefresh:
 		if c.refreshMeta == nil {

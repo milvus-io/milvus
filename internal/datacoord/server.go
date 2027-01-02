@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tikv/client-go/v2/txnkv"
@@ -159,6 +160,7 @@ type Server struct {
 	domainMetas
 
 	copySegmentMeta          copysegment.CopySegmentMeta
+	legacyCopyL0IDs          map[int64][]int64
 	copySegmentInspector     copysegment.CopySegmentInspector
 	copySegmentChecker       copysegment.CopySegmentChecker
 	restoreCollectionManager snapshot.RestoreCollectionManager
@@ -404,14 +406,12 @@ func (s *Server) initDataCoord() (initErr error) {
 
 	s.globalScheduler = task.NewGlobalTaskScheduler(s.ctx, s.cluster2)
 
-	// Load durable copy jobs before compaction recovery derives restore targets.
-	var snapshotSource copysegment.SnapshotSource
-	if s.snapshotMeta != nil {
-		snapshotSource = s.snapshotMeta
-	}
-	s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
-	if err != nil {
-		return err
+	// Tests may supply an already initialized Meta, bypassing catalog recovery.
+	if s.copySegmentMeta == nil {
+		s.copySegmentMeta, err = s.loadCopySegmentMeta(s.meta, s.domainMetas)
+		if err != nil {
+			return err
+		}
 	}
 	if err = s.initCompaction(); err != nil {
 		return err
@@ -883,6 +883,14 @@ func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.Chun
 	}
 }
 
+func (s *Server) loadCopySegmentMeta(mt *meta.Meta, domains domainMetas) (copysegment.CopySegmentMeta, error) {
+	var source copysegment.SnapshotSource
+	if domains.snapshotMeta != nil {
+		source = domains.snapshotMeta
+	}
+	return copysegment.NewCopySegmentMeta(s.ctx, mt.Catalog, mt, domains.indexMeta, source, s.allocator)
+}
+
 func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
@@ -976,6 +984,22 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	// Fence pre-upgrade copies before any view can publish a partial restore.
+	// Re-read durable jobs on retry, including a terminal write with a lost reply.
+	var copies copysegment.CopySegmentMeta
+	var legacy *copysegment.LegacyCopyRecovery
+	if err := meta.RetrySegmentChangeRecovery(s.ctx, func() error {
+		var err error
+		copies, err = s.loadCopySegmentMeta(recoveredMeta, recoveredDomainMetas)
+		if err != nil {
+			return err
+		}
+		legacy, err = copysegment.RecoverLegacyCopyJobs(s.ctx, recoveredMeta, copies)
+		return err
+	}); err != nil {
+		return err
+	}
+
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
@@ -1027,6 +1051,16 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		if err := recoveredMeta.ReconcileSegmentChangeDataViews(s.ctx, manager); err != nil {
 			return err
 		}
+		for id, retired := range legacy.Retired {
+			channels, ok := collectionVChannels[id]
+			if !ok {
+				continue
+			}
+			err := s.checkLegacyCopyView(manager, recoveredMeta, id, channels, retired)
+			if err != nil && !errors.Is(err, merr.ErrServiceNotReady) {
+				return err
+			}
+		}
 		// The successfully recovered manager lives until s.ctx is canceled.
 		recovered = true
 		return nil
@@ -1041,9 +1075,44 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
+	s.copySegmentMeta = copies
+	s.legacyCopyL0IDs = legacy.L0IDs
 	s.dataViewManager = manager
 	s.watchCollectionMetrics()
 	s.watchCollectionAlters()
+	return nil
+}
+
+// RecoverManager's reconciliation is best effort. Retry a missed bootstrap
+// with the declared channels, but never require unrelated pending compactions
+// to finish when the current readable snapshot is already safe.
+func (s *Server) checkLegacyCopyView(manager dataview.Manager, mt *meta.Meta, id int64, channels []string, retired typeutil.UniqueSet) error {
+	ref, err := manager.Latest(s.ctx, id)
+	if err != nil {
+		return err
+	}
+	if ref == nil {
+		live, err := s.dataViewCollectionRecoveryValidator(s.ctx, id)
+		if err != nil || !live {
+			return err
+		}
+		segments, err := mt.LoadableProjection(s.ctx, id, nil)
+		if err != nil {
+			return err
+		}
+		_, err = manager.OnBootstrapCollection(s.ctx, dataview.BootstrapCollectionDataViewEvent{
+			CollectionID: id, VChannels: channels, Segments: segments,
+		})
+		return err
+	}
+	defer ref.Deref()
+	for _, shard := range ref.DataView().GetShards() {
+		for _, segmentID := range dataViewShardSegmentIDs(shard, nil) {
+			if retired.Contain(segmentID) {
+				return merr.WrapErrServiceUnavailableMsg("DataView for collection %d still contains retired copy segment %d", id, segmentID)
+			}
+		}
+	}
 	return nil
 }
 

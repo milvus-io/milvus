@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -54,6 +55,13 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	}
 
 	segmentIDs = lo.Uniq(segmentIDs)
+	// Read legacy inputs before the data segments. A concurrent compaction
+	// retires L0 and publishes target deltas together, so observing retirement
+	// must never allow a pre-compaction data snapshot through.
+	var legacyL0s copysegment.LegacyCopyL0s
+	if ids := s.legacyCopyL0IDs[collectionID]; len(ids) > 0 && indexMode != types.QueryViewIndexMetadataOnly {
+		legacyL0s = copysegment.SnapshotLegacyCopyL0s(ctx, s.meta, collectionID, ids)
+	}
 	indexes, segmentIndexes, segments := s.captureLoadIndexSnapshot(ctx, collectionID, segmentIDs)
 	indexInfos := packQueryViewCollectionIndexInfos(indexes)
 	results := make([]*querypb.QueryViewSegmentLoadInfoResult, len(segmentIDs))
@@ -61,7 +69,8 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 		return index.GetIndexID(), index
 	})
 	load := func(i int, segmentID int64) {
-		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID, segments[segmentID], liveIndexes, segmentIndexes[segmentID], indexMode)
+		info, indexes, err := s.getQueryViewSegmentLoadInfo(ctx, collectionID, segmentID,
+			segments[segmentID], liveIndexes, segmentIndexes[segmentID], indexMode, legacyL0s)
 		results[i] = &querypb.QueryViewSegmentLoadInfoResult{
 			SegmentID: segmentID, Status: merr.Status(err), LoadInfo: info, ManifestIndexes: indexes,
 		}
@@ -86,7 +95,15 @@ func (s *Server) GetQueryViewSegmentLoadInfos(ctx context.Context, collectionID 
 	return results, indexInfos, nil
 }
 
-func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, segmentID int64, segment *meta.SegmentInfo, indexInfos map[int64]*indexpb.IndexInfo, segmentIndexes map[int64]*model.SegmentIndex, indexMode types.QueryViewIndexMode) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
+func (s *Server) getQueryViewSegmentLoadInfo(
+	ctx context.Context,
+	collectionID, segmentID int64,
+	segment *meta.SegmentInfo,
+	indexInfos map[int64]*indexpb.IndexInfo,
+	segmentIndexes map[int64]*model.SegmentIndex,
+	indexMode types.QueryViewIndexMode,
+	legacyL0s copysegment.LegacyCopyL0s,
+) (*querypb.SegmentLoadInfo, *querypb.QueryViewManifestIndexes, error) {
 	if segment == nil {
 		return nil, nil, merr.WrapErrSegmentNotFound(segmentID, "missing segment info for query view")
 	}
@@ -95,6 +112,11 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	}
 	if segment.GetTransformStartAfterTimetick() == 0 {
 		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", segmentID)
+	}
+	if unmaterialized, err := legacyL0s.HasDeletesFor(segment); err != nil {
+		return nil, nil, err
+	} else if unmaterialized {
+		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has unmaterialized standalone L0 deletes", segmentID)
 	}
 	var manifestIndexes *querypb.QueryViewManifestIndexes
 	includeIndexFiles := indexMode != types.QueryViewIndexMetadataOnly
