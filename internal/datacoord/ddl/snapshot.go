@@ -19,9 +19,12 @@ package ddl
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // createSnapshotV2AckCallback handles the callback for CreateSnapshot DDL message.
@@ -33,6 +36,18 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 		mlog.String("snapshotName", header.Name),
 	)
 	log.Info(ctx, "createSnapshotV2AckCallback received")
+
+	// The RPC checked that the name was free before it broadcast this message, and the
+	// broadcast task holds the exclusive snapshot name lock until this callback succeeds.
+	// So treat a snapshot with this name as the result of an earlier run, for example
+	// before a crash. Creating it again would fail on the name forever.
+	if info, err := c.SnapshotManager.GetSnapshot(ctx, header.CollectionId, header.Name); err == nil {
+		log.Info(ctx, "snapshot was already created by an earlier run of this callback, skip", mlog.Int64("snapshotID", info.GetId()))
+		return nil
+	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
+		log.Warn(ctx, "failed to check whether the snapshot was already created", mlog.Err(err))
+		return err
+	}
 
 	// Create snapshot - ID is allocated inside CreateSnapshot
 	snapshotID, err := c.SnapshotManager.CreateSnapshot(ctx, header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds)
