@@ -548,18 +548,32 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.wait_for_compaction_completed()
         c_plans = collection_w.get_compaction_plans()[0]
         assert len(c_plans.plans) == 2
-        targets = []
+        source_ids = set()
+        target_ids = set()
         for plan in c_plans.plans:
             assert len(plan.sources) == 2
-            targets.append(plan.target)
+            source_ids.update(plan.sources)
+            target_ids.add(plan.target)
+        assert len(target_ids) == 2 and target_ids.isdisjoint(source_ids)
 
         collection_w.release()
         collection_w.load()
-        seg_info, _ = self.utility_wrap.get_query_segment_info(collection_w.name)
-        loaded_segment_ids = {seg.segmentID for seg in seg_info}
-        assert loaded_segment_ids == set(targets), (
-            f"loaded segments do not match compaction targets: loaded={loaded_segment_ids}, targets={set(targets)}"
-        )
+        # Wait for QueryCoord to hand off compacted targets once async PK/vector index tasks complete.
+        cost = 180
+        start = monotonic()
+        while True:
+            seg_info, _ = self.utility_wrap.get_query_segment_info(collection_w.name)
+            loaded_segment_ids = {seg.segmentID for seg in seg_info if seg.nodeIds}
+            all_segment_ids = {seg.segmentID for seg in seg_info}
+            if loaded_segment_ids == target_ids and all_segment_ids == target_ids:
+                log.debug(seg_info)
+                break
+            if monotonic() - start > cost:
+                raise AssertionError(
+                    f"loaded segments do not match compaction targets after {cost}s: "
+                    f"loaded={loaded_segment_ids}, all={all_segment_ids}, targets={target_ids}"
+                )
+            sleep(1)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_compact_after_index(self):
