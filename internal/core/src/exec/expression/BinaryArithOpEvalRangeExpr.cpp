@@ -1529,6 +1529,72 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
         }
     }
 
+    if constexpr (!ElementLevel && std::is_same_v<ArrayType, VectorArrayView>) {
+        if (CaptureDataScanResources().first == nullptr) {
+            auto struct_offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(struct_offsets != nullptr,
+                       "VECTOR_ARRAY field {} without raw column must have "
+                       "struct element offsets",
+                       field_id_.get());
+            if (is_nullable_) {
+                if (struct_offsets->HasRowValidity()) {
+                    for (int64_t i = 0; i < real_batch_size; ++i) {
+                        const int64_t row_id =
+                            has_offset_input_ ? (*input)[i]
+                                              : (current_data_global_pos_ + i);
+                        if (!struct_offsets->IsRowValid(row_id)) {
+                            valid_res[i] = false;
+                        }
+                    }
+                } else if (has_offset_input_) {
+                    std::vector<int64_t> row_ids(input->begin(), input->end());
+                    segment_->ApplyFieldValidDataByOffsets(op_ctx_,
+                                                           field_id_,
+                                                           row_ids.data(),
+                                                           real_batch_size,
+                                                           valid_res,
+                                                           snapshot_);
+                } else {
+                    segment_->ApplyFieldValidDataByRange(
+                        op_ctx_,
+                        field_id_,
+                        current_data_global_pos_,
+                        real_batch_size,
+                        valid_res,
+                        snapshot_);
+                }
+            }
+            if (has_offset_input_) {
+                std::vector<std::pair<int32_t, int32_t>> ranges(
+                    real_batch_size);
+                struct_offsets->CopyRowElementRanges(
+                    input->data(), real_batch_size, ranges.data());
+                for (int64_t i = 0; i < real_batch_size; ++i) {
+                    if (!valid_res[i]) {
+                        continue;
+                    }
+                    res[i] =
+                        compare_length(static_cast<int64_t>(ranges[i].second) -
+                                       static_cast<int64_t>(ranges[i].first));
+                }
+            } else {
+                std::vector<int32_t> starts(real_batch_size + 1);
+                struct_offsets->CopyRowElementStarts(
+                    current_data_global_pos_, real_batch_size, starts.data());
+                for (int64_t i = 0; i < real_batch_size; ++i) {
+                    if (!valid_res[i]) {
+                        continue;
+                    }
+                    res[i] =
+                        compare_length(static_cast<int64_t>(starts[i + 1]) -
+                                       static_cast<int64_t>(starts[i]));
+                }
+                MoveCursorForData();
+            }
+            return res_vec;
+        }
+    }
+
     auto execute_sub_batch =
         [ compare_length,
           nested_index ]<FilterType filter_type = FilterType::sequential>(

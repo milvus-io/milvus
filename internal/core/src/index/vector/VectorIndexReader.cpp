@@ -33,6 +33,7 @@
 #include "index/vector/RangeSearchParams.h"
 #include "index/vector/VectorDiskAnnUtils.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadResource.h"
 #include "index/vector/VectorReaderUtils.h"
 #include "index/vector/VectorReaderValidation.h"
 #include "index/vector/VectorTypeUtils.h"
@@ -156,11 +157,15 @@ VectorIndex::VectorIndex(
     DataType physical_type,
     IndexType index_type,
     MetricType metric,
-    std::optional<uint32_t> disk_ann_beamwidth)
+    std::optional<uint32_t> disk_ann_beamwidth,
+    IndexVersion index_version,
+    bool is_embedding_list)
     : engine_(CachedEngine{std::move(slot),
                            physical_type,
                            std::move(index_type),
-                           std::move(metric)}),
+                           std::move(metric),
+                           index_version,
+                           is_embedding_list}),
       backend_(disk_ann_beamwidth ? Backend::Disk : Backend::Memory),
       disk_ann_beamwidth_(disk_ann_beamwidth.value_or(8)) {
     const auto& cached = std::get<CachedEngine>(engine_);
@@ -419,10 +424,27 @@ VectorIndexReader::IsDiskIndex() const {
 
 bool
 VectorIndexReader::HasRawData() const {
+    if (const auto* cached =
+            std::get_if<VectorIndex::CachedEngine>(&index_->engine_)) {
+        if (cached->is_embedding_list &&
+            !EmbListIndexSupportsRawData(cached->index_type,
+                                         cached->physical_type,
+                                         cached->index_version)) {
+            return false;
+        }
+    }
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;
-    return IsEmptyEngine(engine) ||
-           engine.native_index.HasRawData(engine.Metric());
+    if (engine.IsEmbeddingList() &&
+        !EmbListIndexSupportsRawData(engine.KnowhereIndexType(),
+                                     engine.PhysicalType(),
+                                     engine.KnowhereIndexVersion())) {
+        return false;
+    }
+    if (IsEmptyEngine(engine)) {
+        return true;
+    }
+    return engine.native_index.HasRawData(engine.Metric());
 }
 
 std::vector<uint8_t>

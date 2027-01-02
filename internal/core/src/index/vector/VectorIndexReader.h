@@ -50,7 +50,10 @@ class VectorIndex final : public IIndex,
                 DataType physical_type,
                 IndexType index_type,
                 MetricType metric,
-                std::optional<uint32_t> disk_ann_beamwidth = std::nullopt);
+                std::optional<uint32_t> disk_ann_beamwidth = std::nullopt,
+                IndexVersion index_version =
+                    knowhere::Version::GetCurrentVersion().VersionNumber(),
+                bool is_embedding_list = false);
     VectorIndex(uint32_t disk_ann_beamwidth, KnowhereEngine engine);
     VectorIndex(KnowhereEngine engine,
                 int64_t logical_count,
@@ -76,6 +79,8 @@ class VectorIndex final : public IIndex,
         DataType physical_type;
         IndexType index_type;
         MetricType metric;
+        IndexVersion index_version;
+        bool is_embedding_list;
     };
     // Keeps the exact engine cell alive through a reader or iterator.
     std::shared_ptr<const KnowhereEngine>

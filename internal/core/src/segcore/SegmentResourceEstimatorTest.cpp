@@ -16,6 +16,7 @@
 
 #include "segcore/SegmentResourceEstimator.h"
 
+#include <array>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -24,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "common/ChunkWriter.h"
 #include "index/LoadResource.h"
+#include "knowhere/version.h"
 #include "mmap/VortexColumn.h"
 #include "mmap/VortexColumnGroup.h"
 #include "tantivy-wrapper.h"
@@ -2796,6 +2798,307 @@ TEST_F(SegmentResourceEstimatorTest,
         EstimateSegmentResources(make_request(400, 600, false, true))[0];
     EXPECT_GT(manifest_with_val.final_memory_bytes,
               manifest_zero_val.final_memory_bytes);
+}
+
+TEST_F(SegmentResourceEstimatorTest, VectorArraySkipPolicyMatchesLoader) {
+    struct Cfg {
+        std::string vec_name = "frames[emb]";
+        bool element_nullable = false;
+        bool sibling_in_schema = true;
+        bool sibling_binlog = true;
+        bool empty_sibling_binlog = false;
+        bool colocated = false;
+        bool external = false;
+        proto::schema::DataType sibling_type = proto::schema::Array;
+        proto::schema::DataType sibling_elem = proto::schema::Int64;
+    };
+    auto add_binlog = [](proto::segcore::FieldBinlog* group, int64_t mem) {
+        auto* log = group->add_binlogs();
+        log->set_memory_size(mem);
+        log->set_log_size(mem);
+        log->set_entries_num(10);
+    };
+    auto make_request = [&](const Cfg& cfg, int64_t vec_mem) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* seg = request.add_segments();
+        seg->set_storage_version(3);
+        seg->set_has_manifest(true);
+        seg->set_external_collection(cfg.external);
+
+        auto* schema = seg->mutable_schema();
+        auto add_field = [&](int64_t id,
+                             const std::string& name,
+                             proto::schema::DataType dt,
+                             proto::schema::DataType elem =
+                                 proto::schema::None) {
+            auto* f = schema->add_fields();
+            f->set_fieldid(id);
+            f->set_name(name);
+            f->set_data_type(dt);
+            if (elem != proto::schema::None) {
+                f->set_element_type(elem);
+            }
+            if (dt == proto::schema::ArrayOfVector) {
+                auto* d = f->add_type_params();
+                d->set_key("dim");
+                d->set_value("4");
+            }
+            return f;
+        };
+        add_field(100, "pk", proto::schema::Int64)->set_is_primary_key(true);
+        if (cfg.sibling_in_schema) {
+            add_field(101,
+                      "frames[label]",
+                      cfg.sibling_type,
+                      (cfg.sibling_type == proto::schema::Array ||
+                       cfg.sibling_type == proto::schema::ArrayOfVector)
+                          ? cfg.sibling_elem
+                          : proto::schema::None);
+        }
+        auto* vec = add_field(102,
+                              cfg.vec_name,
+                              proto::schema::ArrayOfVector,
+                              proto::schema::FloatVector);
+        vec->set_element_nullable(cfg.element_nullable);
+
+        auto* pk_grp = seg->add_fields();
+        pk_grp->set_fieldid(100);
+        add_binlog(pk_grp, 200);
+        if (cfg.colocated) {
+            auto* grp = seg->add_fields();
+            grp->set_fieldid(10);
+            grp->add_child_fields(101);
+            grp->add_child_fields(102);
+            add_binlog(grp, 200 + vec_mem);
+        } else {
+            if (cfg.sibling_binlog) {
+                auto* sib_grp = seg->add_fields();
+                sib_grp->set_fieldid(101);
+                if (!cfg.empty_sibling_binlog) {
+                    add_binlog(sib_grp, 200);
+                }
+            }
+            auto* vec_grp = seg->add_fields();
+            vec_grp->set_fieldid(102);
+            add_binlog(vec_grp, vec_mem);
+        }
+        auto* idx = seg->add_indexes();
+        *idx->mutable_field() = *vec;
+        idx->set_index_file_size(128);
+        idx->set_index_engine_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        idx->set_num_rows(10);
+        (*idx->mutable_index_params())["index_type"] = "HNSW";
+        (*idx->mutable_index_params())["metric_type"] = "MAX_SIM";
+        return request;
+    };
+    auto check_skip = [&](const Cfg& cfg, bool expected_skip) {
+        const auto zero = EstimateSegmentResources(make_request(cfg, 0))[0];
+        const auto large = EstimateSegmentResources(make_request(cfg, 4096))[0];
+        if (expected_skip) {
+            EXPECT_EQ(large.final_memory_bytes, zero.final_memory_bytes);
+        } else {
+            EXPECT_GT(large.final_memory_bytes, zero.final_memory_bytes);
+        }
+    };
+
+    check_skip({}, true);
+    check_skip({.sibling_in_schema = false}, false);
+    check_skip({.sibling_binlog = false}, false);
+    check_skip({.empty_sibling_binlog = true}, false);
+    check_skip({.sibling_type = proto::schema::ArrayOfVector,
+                .sibling_elem = proto::schema::FloatVector},
+               false);
+    check_skip({.sibling_type = proto::schema::Int64}, false);
+    check_skip({.vec_name = "standalone_emb"}, false);
+    check_skip({.element_nullable = true}, false);
+    check_skip({.external = true}, false);
+    check_skip({.colocated = true}, false);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       VectorArrayDiffDefaultFilledSiblingDoesNotSkipRaw) {
+    auto run = [&](bool sibling_is_default, int64_t vec_mem) {
+        proto::schema::CollectionSchema schema_proto;
+        auto* pk = schema_proto.add_fields();
+        pk->set_fieldid(100);
+        pk->set_name("pk");
+        pk->set_data_type(proto::schema::Int64);
+        pk->set_is_primary_key(true);
+        auto* st = schema_proto.add_struct_array_fields();
+        st->set_fieldid(200);
+        st->set_name("items");
+        auto* sib = st->add_fields();
+        sib->set_fieldid(101);
+        sib->set_name("items[tag]");
+        sib->set_data_type(proto::schema::Array);
+        sib->set_element_type(proto::schema::Int64);
+        sib->set_nullable(true);
+        auto* vec = st->add_fields();
+        vec->set_fieldid(102);
+        vec->set_name("items[emb]");
+        vec->set_data_type(proto::schema::ArrayOfVector);
+        vec->set_element_type(proto::schema::FloatVector);
+        auto* dim = vec->add_type_params();
+        dim->set_key("dim");
+        dim->set_value("4");
+
+        auto schema = Schema::ParseFrom(schema_proto);
+        auto layout = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(1);
+        info.set_num_of_rows(10);
+        info.set_storageversion(3);
+        info.set_manifest_path("/manifest/v3");
+        auto cgs = std::make_shared<milvus_storage::api::ColumnGroups>();
+        auto add_group = [&](int64_t fid, int64_t mem, const char* path) {
+            auto* f = info.add_estimate_column_groups();
+            f->set_fieldid(fid);
+            f->add_child_fields(fid);
+            auto* log = f->add_binlogs();
+            log->set_memory_size(mem);
+            log->set_log_size(mem);
+            log->set_entries_num(10);
+            auto cg = std::make_shared<milvus_storage::api::ColumnGroup>();
+            cg->columns = {std::to_string(fid)};
+            cg->format = "parquet";
+            cg->files.emplace_back().path = path;
+            cgs->push_back(std::move(cg));
+        };
+        add_group(100, 200, "/cg/pk");
+        if (!sibling_is_default) {
+            add_group(101, 200, "/cg/sib");
+        }
+        add_group(102, vec_mem, "/cg/vec");
+        auto* idx = info.add_index_infos();
+        idx->set_fieldid(102);
+        idx->set_indexid(9001);
+        idx->set_buildid(9001);
+        idx->set_index_size(128);
+        idx->set_current_index_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        idx->add_index_file_paths("/idx/102");
+        auto* it = idx->add_index_params();
+        it->set_key("index_type");
+        it->set_value("HNSW");
+        auto* mt = idx->add_index_params();
+        mt->set_key("metric_type");
+        mt->set_value("MAX_SIM");
+        auto* dp = idx->add_index_params();
+        dp->set_key("dim");
+        dp->set_value("4");
+
+        proto::segcore::SegmentLoadInfo empty_proto;
+        empty_proto.set_storageversion(3);
+        empty_proto.set_manifest_path("/manifest/empty");
+        SegmentLoadInfo empty(empty_proto, layout);
+        empty.SetColumnGroupsForTesting(
+            std::make_shared<milvus_storage::api::ColumnGroups>());
+        SegmentLoadInfo target(info, layout);
+        target.SetColumnGroupsForTesting(std::move(cgs));
+        auto diff = empty.ComputeDiff(target, layout);
+        if (sibling_is_default) {
+            EXPECT_EQ(diff.fields_to_fill_default,
+                      std::vector<FieldId>{FieldId(101)});
+        } else {
+            EXPECT_TRUE(diff.fields_to_fill_default.empty());
+        }
+        for (const auto id : diff.fields_to_fill_default) {
+            diff.default_field_policies.try_emplace(id);
+        }
+        diff.indexes_to_load[FieldId(102)].clear();
+        auto& load_idx = diff.indexes_to_load[FieldId(102)].emplace_back();
+        load_idx.field_id = 102;
+        load_idx.field_type = DataType::VECTOR_ARRAY;
+        load_idx.element_type = DataType::VECTOR_FLOAT;
+        load_idx.schema = *vec;
+        load_idx.index_size = 128;
+        load_idx.index_engine_version =
+            knowhere::Version::GetCurrentVersion().VersionNumber();
+        load_idx.index_params = {{"index_type", "HNSW"},
+                                 {"metric_type", "MAX_SIM"}};
+        return EstimateLoadDiffResources(target, diff, layout)
+            .profile.added_usage.memory_bytes;
+    };
+
+    // End-to-end ComputeDiff + EstimateLoadDiffResources coverage:
+    // Live ARRAY sibling allows skipping VECTOR_ARRAY raw column;
+    // default-filled ARRAY sibling must NOT allow skipping VECTOR_ARRAY raw.
+    // Use positive memory sizes so EstimateLoadDiffResources does not treat 0
+    // as missing binlog metadata and fall back to FallbackFieldWidth.
+    EXPECT_EQ(run(/*sibling_is_default=*/false, 4096),
+              run(/*sibling_is_default=*/false, 256));
+    EXPECT_GT(run(/*sibling_is_default=*/true, 4096),
+              run(/*sibling_is_default=*/true, 256));
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       VectorArrayMixedOrderDefaultSiblingDoesNotSkipRaw) {
+    auto make_request = [](int64_t vec_mem) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* seg = request.add_segments();
+        seg->set_storage_version(3);
+        seg->set_has_manifest(true);
+
+        auto* schema = seg->mutable_schema();
+        auto* sib = schema->add_fields();
+        sib->set_fieldid(101);
+        sib->set_name("items[tag]");
+        sib->set_data_type(proto::schema::Array);
+        sib->set_element_type(proto::schema::Int64);
+        auto* vec = schema->add_fields();
+        vec->set_fieldid(102);
+        vec->set_name("items[emb]");
+        vec->set_data_type(proto::schema::ArrayOfVector);
+        vec->set_element_type(proto::schema::FloatVector);
+        auto* dim = vec->add_type_params();
+        dim->set_key("dim");
+        dim->set_value("4");
+
+        // Place ARRAY sibling at field_index=0 BEFORE real VECTOR_ARRAY at
+        // field_index=1 to verify defaults_by_field_index is order-independent.
+        auto add_field_log = [&](int64_t fid, int64_t mem) {
+            auto* f = seg->add_fields();
+            f->set_fieldid(fid);
+            auto* log = f->add_binlogs();
+            log->set_memory_size(mem);
+            log->set_log_size(mem);
+            log->set_entries_num(10);
+        };
+        add_field_log(101, 200);
+        add_field_log(102, vec_mem);
+
+        auto* idx = seg->add_indexes();
+        *idx->mutable_field() = *vec;
+        idx->set_index_file_size(128);
+        idx->set_index_engine_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        idx->set_num_rows(10);
+        (*idx->mutable_index_params())["index_type"] = "HNSW";
+        (*idx->mutable_index_params())["metric_type"] = "MAX_SIM";
+        return request;
+    };
+
+    const std::array<int, 1> default_at_front{0};
+    const auto with_default_zero =
+        EstimateSegmentResourcesWithDefaultFieldIndicesForTesting(
+            make_request(0), default_at_front)[0];
+    const auto with_default_large =
+        EstimateSegmentResourcesWithDefaultFieldIndicesForTesting(
+            make_request(4096), default_at_front)[0];
+    EXPECT_GT(with_default_large.final_memory_bytes,
+              with_default_zero.final_memory_bytes);
+
+    const auto with_live_zero =
+        EstimateSegmentResourcesWithDefaultFieldIndicesForTesting(
+            make_request(0), {})[0];
+    const auto with_live_large =
+        EstimateSegmentResourcesWithDefaultFieldIndicesForTesting(
+            make_request(4096), {})[0];
+    EXPECT_EQ(with_live_large.final_memory_bytes,
+              with_live_zero.final_memory_bytes);
 }
 
 }  // namespace

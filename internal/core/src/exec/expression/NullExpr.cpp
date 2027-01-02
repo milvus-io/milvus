@@ -95,14 +95,7 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
             result = ExecVisitorImpl<ArrayView>(input);
             break;
         }
-        case DataType::VECTOR_ARRAY: {
-            result = ExecVisitorImpl<VectorArray>(input);
-            break;
-        }
-        case DataType::GEOMETRY: {
-            result = ExecVisitorImpl<std::string_view>(input);
-            break;
-        }
+        case DataType::VECTOR_ARRAY:
         case DataType::VECTOR_FLOAT:
         case DataType::VECTOR_BINARY:
         case DataType::VECTOR_FLOAT16:
@@ -110,6 +103,10 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
         case DataType::VECTOR_SPARSE_U32_F32:
         case DataType::VECTOR_INT8: {
             result = ExecVectorNull(input);
+            break;
+        }
+        case DataType::GEOMETRY: {
+            result = ExecVisitorImpl<std::string_view>(input);
             break;
         }
         default:
@@ -169,7 +166,7 @@ PhyNullExpr::DetermineExecPath() {
 void
 PhyNullExpr::MoveCursor() {
     if (!expr_->column_.element_level_ &&
-        IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
+        IsVectorDataType(expr_->column_.data_type_)) {
         if (!has_offset_input_ && !execute_all_at_once_) {
             current_data_global_pos_ +=
                 std::min(batch_size_, active_count_ - current_data_global_pos_);
@@ -188,7 +185,7 @@ PhyNullExpr::MoveCursor() {
 bool
 PhyNullExpr::CanExecuteAllAtOnce() const {
     if (expr_->column_.element_level_ ||
-        IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
+        IsVectorDataType(expr_->column_.data_type_)) {
         return false;
     }
     if (!expr_->column_.nullable_) {
@@ -206,7 +203,7 @@ PhyNullExpr::PrefetchRawData() {
         }
         return;
     }
-    if (IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
+    if (IsVectorDataType(expr_->column_.data_type_)) {
         return;
     }
     SegmentExpr::PrefetchRawData();

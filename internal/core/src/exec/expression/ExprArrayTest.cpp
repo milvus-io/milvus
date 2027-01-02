@@ -9093,3 +9093,422 @@ TEST(Expr, TestFloatingArrayBitwiseRejectedAndIntLiteralArithSafe) {
     EXPECT_FALSE(long_bit_res[1]);  // 4 & 1 == 0
     EXPECT_TRUE(long_bit_res[2]);   // 5 & 1 == 1
 }
+
+TEST(ExprArrayTest, VectorArrayNullAndArrayLengthWithoutRawColumn) {
+    constexpr int64_t kDim = 2;
+    constexpr int64_t kRows = 5;
+
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto label =
+        schema->AddDebugArrayField("frames[label]", DataType::INT64, true);
+    const auto struct_vec =
+        schema->AddDebugVectorArrayField("frames[emb]",
+                                         DataType::VECTOR_FLOAT,
+                                         kDim,
+                                         knowhere::metric::MAX_SIM,
+                                         true);
+    const auto legacy_struct_vec =
+        schema->AddDebugVectorArrayField("frames[emb_legacy]",
+                                         DataType::VECTOR_FLOAT,
+                                         kDim,
+                                         knowhere::metric::MAX_SIM,
+                                         true);
+
+    // Row layout:
+    //   row 0: valid, length 2
+    //   row 1: null
+    //   row 2: valid, length 0
+    //   row 3: valid, length 3
+    //   row 4: null
+    const std::array<bool, kRows> row_valid{true, false, true, true, false};
+    const std::array<int64_t, kRows> row_len{2, -1, 0, 3, -1};
+    const std::array<size_t, 4> emb_offsets{0, 2, 2, 5};
+    const std::array<size_t, 6> legacy_emb_offsets{0, 2, 2, 2, 5, 5};
+    const std::vector<float> flat_vecs{
+        1.0F, 0.0F, 0.0F, 1.0F, 2.0F, 0.0F, 0.0F, 2.0F, 3.0F, 0.0F};
+
+    uint8_t valid_bits = 0;
+    for (int64_t i = 0; i < kRows; ++i) {
+        if (row_valid[i]) {
+            valid_bits |= uint8_t{1} << i;
+        }
+    }
+
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto pk_fd = storage::CreateFieldData(DataType::INT64, DataType::NONE);
+    std::array<int64_t, kRows> pks{0, 1, 2, 3, 4};
+    pk_fd->FillFieldData(pks.data(), kRows);
+
+    auto label_fd =
+        storage::CreateFieldData(DataType::ARRAY, DataType::INT64, true);
+    std::vector<Array> label_rows;
+    {
+        ScalarFieldProto r0;
+        r0.mutable_long_data()->add_data(1);
+        r0.mutable_long_data()->add_data(2);
+        label_rows.emplace_back(r0);
+        ScalarFieldProto r1_null;
+        label_rows.emplace_back(r1_null);
+        ScalarFieldProto r2;
+        label_rows.emplace_back(r2);
+        ScalarFieldProto r3;
+        r3.mutable_long_data()->add_data(10);
+        r3.mutable_long_data()->add_data(20);
+        r3.mutable_long_data()->add_data(30);
+        label_rows.emplace_back(r3);
+        ScalarFieldProto r4_null;
+        label_rows.emplace_back(r4_null);
+    }
+    label_fd->FillFieldData(label_rows.data(), &valid_bits, kRows, 0);
+
+    auto segment = CreateSealedSegment(schema);
+    segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, pk.get(), {pk_fd}, cm));
+    segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, label.get(), {label_fd}, cm));
+
+    auto load_vec_array_index = [&](FieldId fid, bool with_validity) {
+        auto opened = milvus::test::consumer::BuildVectorArrayReader<float>(
+            DataType::VECTOR_FLOAT,
+            knowhere::IndexEnum::INDEX_HNSW,
+            knowhere::metric::MAX_SIM,
+            kDim,
+            kRows,
+            5,
+            flat_vecs.data(),
+            with_validity ? std::span<const size_t>(emb_offsets)
+                          : std::span<const size_t>(legacy_emb_offsets),
+            Config{{knowhere::indexparam::M, 8},
+                   {knowhere::indexparam::EFCONSTRUCTION, 32}},
+            with_validity ? ValidityView::FromPacked(&valid_bits)
+                          : ValidityView{});
+        const auto* vec_reader =
+            dynamic_cast<const index::IVectorReader*>(opened.reader.get());
+        ASSERT_NE(vec_reader, nullptr);
+        ASSERT_EQ(vec_reader->HasValidData(), with_validity);
+        auto info =
+            milvus::test::consumer::MakeLoadIndexInfo(std::move(opened),
+                                                      DataType::VECTOR_ARRAY,
+                                                      fid.get(),
+                                                      DataType::VECTOR_FLOAT);
+        info.load_resource_request.reset();
+        segment->LoadIndex(info);
+    };
+
+    load_vec_array_index(struct_vec, true);
+    load_vec_array_index(legacy_struct_vec, false);
+
+    ASSERT_FALSE(segment->HasFieldData(struct_vec));
+    ASSERT_NE(segment->GetStructElementOffsets(struct_vec), nullptr);
+    ASSERT_FALSE(segment->HasFieldData(legacy_struct_vec));
+    ASSERT_NE(segment->GetStructElementOffsets(legacy_struct_vec), nullptr);
+
+    milvus::exec::OffsetVector subset{3, 1, 2};
+
+    for (auto fid : {struct_vec, legacy_struct_vec}) {
+        // 1) IS NULL / IS NOT NULL (sequential scan + offset input).
+        for (auto null_op : {proto::plan::NullExpr_NullOp_IsNull,
+                             proto::plan::NullExpr_NullOp_IsNotNull}) {
+            auto null_expr = std::make_shared<milvus::expr::NullExpr>(
+                milvus::expr::ColumnInfo(fid,
+                                         DataType::VECTOR_ARRAY,
+                                         DataType::VECTOR_FLOAT,
+                                         {},
+                                         true),
+                null_op);
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, null_expr);
+            auto res =
+                ExecuteQueryExpr(plan, segment.get(), kRows, MAX_TIMESTAMP);
+            ASSERT_EQ(res.size(), kRows);
+            for (int64_t i = 0; i < kRows; ++i) {
+                const bool expected =
+                    (null_op == proto::plan::NullExpr_NullOp_IsNull)
+                        ? !row_valid[i]
+                        : row_valid[i];
+                EXPECT_EQ(res[i], expected)
+                    << "field " << fid.get() << " row " << i;
+            }
+
+            auto col_vec = milvus::test::gen_filter_res(
+                plan.get(), segment.get(), kRows, MAX_TIMESTAMP, &subset);
+            BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+            ASSERT_EQ(view.size(), subset.size());
+            for (size_t i = 0; i < subset.size(); ++i) {
+                const bool expected =
+                    (null_op == proto::plan::NullExpr_NullOp_IsNull)
+                        ? !row_valid[subset[i]]
+                        : row_valid[subset[i]];
+                EXPECT_EQ(view[i], expected)
+                    << "field " << fid.get() << " subset row " << subset[i];
+            }
+        }
+
+        // 2) ARRAY_LENGTH comparisons (sequential scan + offset input).
+        const std::vector<std::pair<proto::plan::OpType, int64_t>> cases{
+            {proto::plan::OpType::Equal, 2},
+            {proto::plan::OpType::Equal, 0},
+            {proto::plan::OpType::NotEqual, 2},
+            {proto::plan::OpType::GreaterThan, 0},
+            {proto::plan::OpType::GreaterEqual, 2},
+            {proto::plan::OpType::LessThan, 3},
+            {proto::plan::OpType::LessEqual, 2},
+        };
+        for (const auto& [op, target] : cases) {
+            proto::plan::GenericValue val;
+            val.set_int64_val(target);
+            proto::plan::GenericValue rhs;
+            rhs.set_int64_val(0);
+            auto expr =
+                std::make_shared<milvus::expr::BinaryArithOpEvalRangeExpr>(
+                    milvus::expr::ColumnInfo(fid,
+                                             DataType::VECTOR_ARRAY,
+                                             DataType::VECTOR_FLOAT,
+                                             {},
+                                             true),
+                    op,
+                    proto::plan::ArithOpType::ArrayLength,
+                    val,
+                    rhs);
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, expr);
+            auto res =
+                ExecuteQueryExpr(plan, segment.get(), kRows, MAX_TIMESTAMP);
+            ASSERT_EQ(res.size(), kRows);
+            for (int64_t i = 0; i < kRows; ++i) {
+                const bool expected =
+                    row_valid[i] && CompareArrayLength(op, row_len[i], target);
+                EXPECT_EQ(res[i], expected)
+                    << "field " << fid.get() << " op " << op << " target "
+                    << target << " row " << i;
+            }
+
+            auto col_vec = milvus::test::gen_filter_res(
+                plan.get(), segment.get(), kRows, MAX_TIMESTAMP, &subset);
+            BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+            BitsetTypeView valid_view(col_vec->GetValidRawData(),
+                                      col_vec->size());
+            ASSERT_EQ(view.size(), subset.size());
+            for (size_t i = 0; i < subset.size(); ++i) {
+                const int row = subset[i];
+                EXPECT_EQ(valid_view[i], row_valid[row]);
+                const bool expected =
+                    row_valid[row] &&
+                    CompareArrayLength(op, row_len[row], target);
+                EXPECT_EQ(view[i], expected)
+                    << "field " << fid.get() << " subset row " << row;
+            }
+        }
+    }
+}
+
+TEST(ExprArrayTest, ElementLevelVectorArrayIndexDoesNotOverrideRowNullability) {
+    constexpr int64_t kDim = 2;
+    constexpr int64_t kRows = 2;
+    // Row 0 = [{vec: NULL}, {vec: v1}], row 1 = NULL.
+    // Parent-row validity is [true, false]; element validity is [false, true].
+    const std::array<bool, kRows> row_valid{true, false};
+    const std::array<float, kDim> v1{1.0F, 0.0F};
+
+    auto user_schema = std::make_shared<Schema>();
+    const auto pk = user_schema->AddDebugField("pk", DataType::INT64);
+    user_schema->set_primary_field_id(pk);
+    const auto struct_vec =
+        user_schema->AddDebugVectorArrayField("items[vec]",
+                                              DataType::VECTOR_FLOAT,
+                                              kDim,
+                                              knowhere::metric::COSINE,
+                                              true,
+                                              true);
+    const auto standalone_vec =
+        user_schema->AddDebugVectorArrayField("standalone_vec",
+                                              DataType::VECTOR_FLOAT,
+                                              kDim,
+                                              knowhere::metric::COSINE,
+                                              true,
+                                              true);
+
+    proto::schema::CollectionSchema storage_proto;
+    for (auto [id, name] : {std::pair{RowFieldID, "RowID"},
+                            std::pair{TimestampFieldID, "Timestamp"}}) {
+        auto* f = storage_proto.add_fields();
+        f->set_fieldid(id.get());
+        f->set_name(name);
+        f->set_data_type(proto::schema::DataType::Int64);
+    }
+    const auto user_proto = user_schema->ToProto();
+    for (const auto& f : user_proto.fields()) {
+        *storage_proto.add_fields() = f;
+    }
+    auto schema = Schema::ParseFrom(storage_proto);
+
+    auto make_int64_arr = [&]() {
+        arrow::Int64Builder b;
+        for (int64_t i = 0; i < kRows; ++i) {
+            AssertInfo(b.Append(i).ok(), "append int64");
+        }
+        std::shared_ptr<arrow::Array> out;
+        AssertInfo(b.Finish(&out).ok(), "finish int64");
+        return out;
+    };
+    auto make_vec_field_data = [&](FieldId fid) {
+        proto::schema::FieldData fd;
+        fd.set_field_id(fid.get());
+        fd.set_type(proto::schema::DataType::ArrayOfVector);
+        fd.mutable_vectors()->set_dim(kDim);
+        auto* va = fd.mutable_vectors()->mutable_vector_array();
+        va->set_dim(kDim);
+        va->set_element_type(proto::schema::DataType::FloatVector);
+        // Row 0: [NULL, v1]
+        auto* r0 = va->add_data();
+        r0->set_dim(kDim);
+        r0->add_valid_data(false);
+        r0->add_valid_data(true);
+        r0->mutable_float_vector()->add_data(v1[0]);
+        r0->mutable_float_vector()->add_data(v1[1]);
+        // Row 1: NULL parent row
+        auto* r1 = va->add_data();
+        r1->set_dim(kDim);
+        r1->mutable_float_vector();
+        fd.mutable_vectors()->add_valid_data(true);
+        fd.mutable_vectors()->add_valid_data(false);
+        auto converted = FieldDataToArrow(std::to_string(fid.get()),
+                                          fd,
+                                          kRows,
+                                          false,
+                                          nullptr,
+                                          &(*schema)[fid]);
+        AssertInfo(converted.ok(), "convert vector array field");
+        return converted->second;
+    };
+
+    std::unordered_map<FieldId, std::shared_ptr<arrow::Array>> columns{
+        {RowFieldID, make_int64_arr()},
+        {TimestampFieldID, make_int64_arr()},
+        {pk, make_int64_arr()},
+        {struct_vec, make_vec_field_data(struct_vec)},
+        {standalone_vec, make_vec_field_data(standalone_vec)},
+    };
+    arrow::ArrayVector arrays;
+    for (const auto& id : schema->get_field_ids()) {
+        arrays.push_back(columns.at(id));
+    }
+    auto batch = arrow::RecordBatch::Make(
+        schema->ConvertToLoonArrowSchema(), kRows, arrays);
+
+    const auto seg_path = ElementLevelSegmentPath("cosine_vec_array_row_null");
+    auto cleanup =
+        folly::makeGuard([seg_path] { std::filesystem::remove_all(seg_path); });
+    const int64_t ver = test::WriteRecordBatchesToV3(
+        schema, seg_path, {batch}, test::GenerateColumnGroupPattern(schema));
+
+    proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_collectionid(1);
+    load_info.set_partitionid(2);
+    load_info.set_segmentid(3);
+    load_info.set_storageversion(STORAGE_V3);
+    load_info.set_num_of_rows(kRows);
+    load_info.set_manifest_path("{\"base_path\":\"" + seg_path +
+                                "\",\"ver\":" + std::to_string(ver) + "}");
+    load_info.set_insert_channel("elem-cosine-null-test");
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    segment->SetLoadInfo(load_info);
+    tracer::TraceContext trace_ctx;
+    segment->Load(trace_ctx, nullptr);
+
+    // Load element-level COSINE indexes whose validity bitmap is [false, true]
+    // (opposite of parent-row validity [true, false]).
+    const uint8_t elem_valid_bits = 0b10;
+    for (auto fid : {struct_vec, standalone_vec}) {
+        auto opened = milvus::test::consumer::BuildVectorReader<float>(
+            DataType::VECTOR_FLOAT,
+            knowhere::IndexEnum::INDEX_HNSW,
+            knowhere::metric::COSINE,
+            kDim,
+            /*rows=*/2,
+            v1.data(),
+            Config{{knowhere::indexparam::M, 8},
+                   {knowhere::indexparam::EFCONSTRUCTION, 32}},
+            /*use_build_pool=*/true,
+            ValidityView::FromPacked(&elem_valid_bits),
+            /*physical_rows=*/1);
+        const auto* vec_reader =
+            dynamic_cast<const index::IVectorReader*>(opened.reader.get());
+        ASSERT_NE(vec_reader, nullptr);
+        ASSERT_TRUE(vec_reader->HasValidData());
+        ASSERT_FALSE(vec_reader->IsRowValid(0));
+        ASSERT_TRUE(vec_reader->IsRowValid(1));
+        auto info =
+            milvus::test::consumer::MakeLoadIndexInfo(std::move(opened),
+                                                      DataType::VECTOR_ARRAY,
+                                                      fid.get(),
+                                                      DataType::VECTOR_FLOAT);
+        info.load_resource_request.reset();
+        segment->LoadIndex(info);
+    }
+
+    ASSERT_TRUE(segment->HasFieldData(struct_vec));
+    ASSERT_NE(segment->GetStructElementOffsets(struct_vec), nullptr);
+    ASSERT_TRUE(segment->HasFieldData(standalone_vec));
+    ASSERT_EQ(segment->GetStructElementOffsets(standalone_vec), nullptr);
+
+    milvus::exec::OffsetVector reordered{1, 0};
+    milvus::OpContext op_ctx;
+    for (auto fid : {struct_vec, standalone_vec}) {
+        TargetBitmap range_valid(kRows, true);
+        segment->ApplyFieldValidDataByRange(
+            &op_ctx, fid, 0, kRows, TargetBitmapView(range_valid));
+        EXPECT_TRUE(range_valid[0]) << "field " << fid.get();
+        EXPECT_FALSE(range_valid[1]) << "field " << fid.get();
+
+        const std::array<int64_t, 2> query_offsets{1, 0};
+        TargetBitmap offsets_valid(query_offsets.size(), true);
+        segment->ApplyFieldValidDataByOffsets(&op_ctx,
+                                              fid,
+                                              query_offsets.data(),
+                                              query_offsets.size(),
+                                              TargetBitmapView(offsets_valid));
+        EXPECT_FALSE(offsets_valid[0]) << "field " << fid.get();
+        EXPECT_TRUE(offsets_valid[1]) << "field " << fid.get();
+
+        for (auto null_op : {proto::plan::NullExpr_NullOp_IsNull,
+                             proto::plan::NullExpr_NullOp_IsNotNull}) {
+            auto null_expr = std::make_shared<milvus::expr::NullExpr>(
+                milvus::expr::ColumnInfo(fid,
+                                         DataType::VECTOR_ARRAY,
+                                         DataType::VECTOR_FLOAT,
+                                         {},
+                                         true),
+                null_op);
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, null_expr);
+            auto seq =
+                ExecuteQueryExpr(plan, segment.get(), kRows, MAX_TIMESTAMP);
+            ASSERT_EQ(seq.size(), kRows);
+            for (int64_t i = 0; i < kRows; ++i) {
+                const bool expected =
+                    (null_op == proto::plan::NullExpr_NullOp_IsNull)
+                        ? !row_valid[i]
+                        : row_valid[i];
+                EXPECT_EQ(seq[i], expected)
+                    << "field " << fid.get() << " seq row " << i;
+            }
+
+            auto col_vec = milvus::test::gen_filter_res(
+                plan.get(), segment.get(), kRows, MAX_TIMESTAMP, &reordered);
+            BitsetTypeView view(col_vec->GetRawData(), col_vec->size());
+            ASSERT_EQ(view.size(), reordered.size());
+            for (size_t i = 0; i < reordered.size(); ++i) {
+                const bool expected =
+                    (null_op == proto::plan::NullExpr_NullOp_IsNull)
+                        ? !row_valid[reordered[i]]
+                        : row_valid[reordered[i]];
+                EXPECT_EQ(view[i], expected)
+                    << "field " << fid.get() << " offset row " << reordered[i];
+            }
+        }
+    }
+}

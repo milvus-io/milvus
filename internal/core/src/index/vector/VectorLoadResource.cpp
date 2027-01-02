@@ -17,6 +17,8 @@
 #include "index/vector/VectorLoadResource.h"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -87,11 +89,63 @@ ThrowVectorEstimateError(
               resource.what());
 }
 
+std::string
+NormalizeVectorIndexKey(std::string_view index_type) {
+    std::string key;
+    key.reserve(index_type.size());
+    for (unsigned char c : index_type) {
+        if (c != '_') {
+            key.push_back(static_cast<char>(std::toupper(c)));
+        }
+    }
+    return key;
+}
+
 }  // namespace
 
 bool
 VectorUsesDiskLoad(const IndexType& index_type, IndexVersion index_version) {
     return knowhere::UseDiskLoad(index_type, index_version);
+}
+
+bool
+EmbListIndexSupportsRawData(const IndexType& index_type,
+                            DataType element_type,
+                            IndexVersion index_version) {
+    // Knowhere's IndexNode::GetEmbListByIds delegates to
+    // IndexNode::GetVectorByStorageIds(). IndexNodeDataMockWrapper (used by
+    // IVF_FLAT / IVF_FLAT_CC for fp16, bf16, and int8) and the legacy
+    // HnswIndexNode fallback (HNSW index_version < 6) do not override
+    // GetVectorByStorageIds(), so retrieval fails with not_implemented even
+    // though HasRawData() returns true.
+    static const std::string kIvfFlatKey =
+        NormalizeVectorIndexKey(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    static const std::string kIvfFlatCcKey =
+        NormalizeVectorIndexKey(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    static const std::string kHnswKey =
+        NormalizeVectorIndexKey(knowhere::IndexEnum::INDEX_HNSW);
+    static const std::string kHnswDeprecatedKey = kHnswKey + "DEPRECATED";
+    static const std::string kHnswLibDeprecatedKey =
+        NormalizeVectorIndexKey("HNSWLIB_DEPRECATED");
+
+    const std::string normalized = NormalizeVectorIndexKey(index_type);
+    const bool is_mock_wrapped_ivf =
+        (normalized == kIvfFlatKey || normalized == kIvfFlatCcKey) &&
+        (element_type == DataType::VECTOR_FLOAT16 ||
+         element_type == DataType::VECTOR_BFLOAT16 ||
+         element_type == DataType::VECTOR_INT8);
+    if (is_mock_wrapped_ivf) {
+        return false;
+    }
+    constexpr IndexVersion kFaissHnswSupportVersion = 6;
+    const bool is_legacy_hnsw_fallback =
+        normalized == kHnswLibDeprecatedKey ||
+        ((normalized == kHnswKey || normalized == kHnswDeprecatedKey) &&
+         index_version < kFaissHnswSupportVersion);
+    if (is_legacy_hnsw_fallback) {
+        return false;
+    }
+    return true;
 }
 
 LoadResourceRequest
@@ -140,7 +194,9 @@ VecIndexLoadResource(DataType field_type,
     if (field_type == DataType::VECTOR_ARRAY) {
         valid_type = estimate(element_type);
         auto metric = GetMetricTypeFromConfig(config);
-        if (!knowhere::get_el_metric_type(metric).has_value()) {
+        if (!knowhere::get_el_metric_type(metric).has_value() ||
+            !EmbListIndexSupportsRawData(
+                index_type, element_type, index_version)) {
             has_raw_data = false;
         }
     } else {

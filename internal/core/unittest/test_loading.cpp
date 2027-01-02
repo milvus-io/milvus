@@ -306,8 +306,7 @@ static const auto kIndexLoadTestValues = ::testing::Values(
          1UL * 1024 * 1024 * 1024 + kScalarIndexFixedResidentBytes,
          1UL * 1024 * 1024 * 1024,
          false}),
-    // VECTOR_ARRAY + HNSW (FLAT): keep field data resident for struct offsets
-    // and row validity even when the index carries raw payloads.
+    // VECTOR_ARRAY + HNSW (FLAT, MAX_SIM): has_raw_data = true
     std::pair<std::map<std::string, std::string>, LoadResourceRequest>(
         {{"index_type", "HNSW"},
          {"metric_type", "MAX_SIM"},
@@ -316,7 +315,7 @@ static const auto kIndexLoadTestValues = ::testing::Values(
          {"mmap", "false"},
          {"field_type", "vector_array"},
          {"element_type", "vector_float"}},
-        {2UL * 1024 * 1024 * 1024, 0UL, 1UL * 1024 * 1024 * 1024, 0UL, false}),
+        {2UL * 1024 * 1024 * 1024, 0UL, 1UL * 1024 * 1024 * 1024, 0UL, true}),
     // VECTOR_ARRAY + HNSW_SQ (SQ8, fp32): has_raw_data = false (lossy)
     std::pair<std::map<std::string, std::string>, LoadResourceRequest>(
         {{"index_type", "HNSW_SQ"},
@@ -375,6 +374,41 @@ TEST_P(IndexLoadTest, ResourceEstimate) {
     ASSERT_EQ(request.final_disk_cost, expected.final_disk_cost);
     ASSERT_EQ(request.max_memory_cost, expected.max_memory_cost);
     ASSERT_EQ(request.max_disk_cost, expected.max_disk_cost);
+}
+
+TEST(IndexLoadTest, VectorArrayRawDataEligibility) {
+    const auto current = knowhere::Version::GetCurrentVersion().VersionNumber();
+    auto has_raw = [](const std::string& index_type,
+                      const std::string& metric,
+                      milvus::DataType elem_type,
+                      int32_t version) {
+        milvus::segcore::LoadIndexInfo info{};
+        info.field_type = milvus::DataType::VECTOR_ARRAY;
+        info.element_type = elem_type;
+        info.index_engine_version = version;
+        info.index_size = 1024 * 1024;
+        info.num_rows = 128;
+        info.index_params = {{"index_type", index_type},
+                             {"metric_type", metric}};
+        if (index_type.find("IVF") != std::string::npos) {
+            info.index_params["nlist"] = "16";
+        } else {
+            info.index_params["M"] = "16";
+            info.index_params["efConstruction"] = "200";
+        }
+        return EstimateLoadIndexResourceChecked(&info).has_raw_data;
+    };
+
+    using DT = milvus::DataType;
+    EXPECT_TRUE(has_raw("HNSW", "MAX_SIM", DT::VECTOR_FLOAT, current));
+    EXPECT_FALSE(has_raw("HNSW", "L2", DT::VECTOR_FLOAT, current));
+    EXPECT_FALSE(has_raw("HNSW", "MAX_SIM", DT::VECTOR_FLOAT, 5));
+    EXPECT_FALSE(
+        has_raw("HNSWLIB_DEPRECATED", "MAX_SIM", DT::VECTOR_FLOAT, current));
+    EXPECT_TRUE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_FLOAT, current));
+    EXPECT_FALSE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_FLOAT16, current));
+    EXPECT_FALSE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_BFLOAT16, current));
+    EXPECT_FALSE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_INT8, current));
 }
 
 TEST(IndexLoadTest, SparseIndexResourceEstimateHasRawData) {

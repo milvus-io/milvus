@@ -108,6 +108,11 @@ class KnowhereEngine {
         return index_type_;
     }
 
+    IndexVersion
+    KnowhereIndexVersion() const {
+        return index_version_;
+    }
+
     MetricType
     Metric() const {
         return metric_type_;
@@ -168,6 +173,7 @@ class KnowhereEngine {
  private:
     IndexType index_type_;
     MetricType metric_type_;
+    IndexVersion index_version_{0};
     int64_t dim_{0};
     DataType physical_type_{DataType::NONE};
     bool embedding_list_{false};

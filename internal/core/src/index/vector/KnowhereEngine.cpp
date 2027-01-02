@@ -269,6 +269,7 @@ KnowhereEngine::KnowhereEngine(DataType physical_type,
                                true)),
       index_type_(std::move(index_type)),
       metric_type_(std::move(metric_type)),
+      index_version_(version),
       physical_type_(physical_type),
       embedding_list_(IsEmbListEngine(elem_type, metric_type_)),
       use_knowhere_build_pool_(use_knowhere_build_pool) {
@@ -289,6 +290,7 @@ KnowhereEngine::KnowhereEngine(DataType physical_type,
                                        std::move(view_data))),
       index_type_(std::move(index_type)),
       metric_type_(std::move(metric_type)),
+      index_version_(version),
       physical_type_(physical_type),
       embedding_list_(IsEmbListEngine(elem_type, metric_type_)),
       use_knowhere_build_pool_(use_knowhere_build_pool) {
@@ -314,6 +316,7 @@ KnowhereEngine::KnowhereEngine(
                                true)),
       index_type_(std::move(index_type)),
       metric_type_(std::move(metric_type)),
+      index_version_(version),
       physical_type_(physical_type),
       embedding_list_(IsEmbListEngine(elem_type, metric_type_)),
       use_knowhere_build_pool_(use_knowhere_build_pool) {
@@ -328,6 +331,7 @@ KnowhereEngine::operator=(KnowhereEngine&& other) {
         native_index = std::move(other.native_index);
         index_type_ = std::move(other.index_type_);
         metric_type_ = std::move(other.metric_type_);
+        index_version_ = other.index_version_;
         dim_ = other.dim_;
         physical_type_ = other.physical_type_;
         embedding_list_ = other.embedding_list_;

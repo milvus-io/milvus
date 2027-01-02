@@ -37,6 +37,7 @@
 #include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/version.h"
 #include "pb/common.pb.h"
 #include "pb/index_cgo_msg.pb.h"
 #include "pb/index_coord.pb.h"
@@ -4512,8 +4513,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffBinlogsDroppedField) {
 // The vector skip + retrieve-from-index correctness is exercised end-to-end by
 // the storage-v3 e2e / go-sdk suites; these unit tests pin the LoadDiff
 // classification, in particular that scalars are NOT skipped.
-// CanUseIndexRawDataForField additionally excludes JSON/ARRAY/VECTOR_ARRAY at
-// the source.
+// CanUseIndexRawDataForField additionally excludes JSON/ARRAY at the source.
 
 namespace {
 
@@ -5087,16 +5087,19 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffColumnGroupNeverSkipsPrimaryKey) {
 
 TEST(IndexFactoryRawDataTest,
      CanUseIndexRawDataForFieldExcludesNonSubstitutableTypes) {
-    // JSON and ARRAY indexes only index a projection (a JSON path / array
-    // elements). VECTOR_ARRAY currently keeps its field column for struct
-    // offsets and parent-row validity. None of them may substitute for the raw
-    // column, regardless of the index's own has_raw_data flag.
+    // JSON and scalar ARRAY indexes only index a projection (a JSON path /
+    // array elements) and may not substitute for the raw column.
     EXPECT_FALSE(
         milvus::index::CanUseIndexRawDataForField(DataType::JSON, true));
     EXPECT_FALSE(
         milvus::index::CanUseIndexRawDataForField(DataType::ARRAY, true));
-    EXPECT_FALSE(milvus::index::CanUseIndexRawDataForField(
+    // VECTOR_ARRAY is allowed when the index carries raw embedding lists
+    // (subject to element-nullability and struct-offset guards in
+    // SegmentLoadInfo).
+    EXPECT_TRUE(milvus::index::CanUseIndexRawDataForField(
         DataType::VECTOR_ARRAY, true));
+    EXPECT_FALSE(milvus::index::CanUseIndexRawDataForField(
+        DataType::VECTOR_ARRAY, false));
     // Other field types pass the index's has_raw_data through unchanged.
     EXPECT_TRUE(
         milvus::index::CanUseIndexRawDataForField(DataType::INT64, true));
@@ -6212,4 +6215,278 @@ TEST_F(SegmentLoadInfoTest, PreparedTextIndexRetainsConvertedMetadata) {
     EXPECT_EQ(prepared.info.get(), original);
     EXPECT_EQ(prepared.info->warmup_policy(), "disable");
     EXPECT_EQ(prepared.info->files(0), "text-index-file");
+}
+
+TEST_F(SegmentLoadInfoTest, VectorArrayRawColumnSkipAndGuards) {
+    auto& config = SegcoreConfig::default_config();
+    const auto saved_prefer =
+        config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_prefer_field_data_when_index_has_raw_data(saved_prefer);
+    });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    // 1) Struct with a scalar ARRAY sibling: VECTOR_ARRAY can skip raw column.
+    const auto s_label =
+        schema->AddDebugArrayField("frames[label]", DataType::INT64, false);
+    const auto s_vec = schema->AddDebugVectorArrayField(
+        "frames[emb]", DataType::VECTOR_FLOAT, 4, knowhere::metric::MAX_SIM);
+    // 2) Pure VECTOR_ARRAY-only struct (two VECTOR_ARRAY children, no ARRAY
+    //    sibling): must keep raw column for struct offsets.
+    const auto solo_vec = schema->AddDebugVectorArrayField(
+        "solo[emb]", DataType::VECTOR_FLOAT, 4, knowhere::metric::MAX_SIM);
+    const auto solo_vec2 = schema->AddDebugVectorArrayField(
+        "solo[emb2]", DataType::VECTOR_FLOAT, 4, knowhere::metric::MAX_SIM);
+    // 3) Standalone VECTOR_ARRAY (not in any struct): retains raw column.
+    const auto standalone_vec = schema->AddDebugVectorArrayField(
+        "standalone_emb", DataType::VECTOR_FLOAT, 4, knowhere::metric::MAX_SIM);
+    // 4) Element-nullable & 5) element-level metric (L2) VECTOR_ARRAYs.
+    auto collection = schema->ToProto();
+    auto add_vec_field = [&](FieldId id, const char* name, bool elem_nullable) {
+        auto* f = collection.add_fields();
+        f->set_fieldid(id.get());
+        f->set_name(name);
+        f->set_data_type(proto::schema::ArrayOfVector);
+        f->set_element_type(proto::schema::FloatVector);
+        f->set_nullable(elem_nullable);
+        f->set_element_nullable(elem_nullable);
+        auto* d = f->add_type_params();
+        d->set_key("dim");
+        d->set_value("4");
+    };
+    const FieldId elem_null_vec(250);
+    const FieldId elem_metric_vec(251);
+    add_vec_field(elem_null_vec, "frames[elem_null_emb]", true);
+    add_vec_field(elem_metric_vec, "frames[l2_emb]", false);
+
+    schema = Schema::ParseFrom(collection);
+    const auto fields = LoadFieldsFor(schema);
+
+    auto add_idx = [](proto::segcore::SegmentLoadInfo& proto,
+                      FieldId fid,
+                      int64_t index_id,
+                      const std::string& metric = knowhere::metric::MAX_SIM) {
+        auto* idx = proto.add_index_infos();
+        idx->set_fieldid(fid.get());
+        idx->set_indexid(index_id);
+        idx->set_index_size(1024);
+        idx->set_current_index_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        idx->add_index_file_paths("/idx/" + std::to_string(fid.get()));
+        auto set_p = [&](const char* k, const std::string& v) {
+            auto* p = idx->add_index_params();
+            p->set_key(k);
+            p->set_value(v);
+        };
+        set_p("index_type", knowhere::IndexEnum::INDEX_HNSW);
+        set_p("metric_type", metric);
+        set_p("dim", "4");
+    };
+    auto make_info = [](const proto::segcore::SegmentLoadInfo& proto,
+                        const SealedFieldLayoutPtr& layout,
+                        std::shared_ptr<milvus_storage::api::ColumnGroups> cg) {
+        SegmentLoadInfo info(proto, layout);
+        info.SetColumnGroupsForTesting(std::move(cg));
+        return info;
+    };
+
+    auto groups = MakeColumnGroups({
+        {{pk.get()}, {"/cg/pk"}},
+        {{s_label.get()}, {"/cg/s_label"}},
+        {{s_vec.get()}, {"/cg/s_vec"}},
+        {{solo_vec.get()}, {"/cg/solo_vec"}},
+        {{solo_vec2.get()}, {"/cg/solo_vec2"}},
+        {{standalone_vec.get()}, {"/cg/standalone_vec"}},
+        {{elem_null_vec.get()}, {"/cg/elem_null_vec"}},
+        {{elem_metric_vec.get()}, {"/cg/elem_metric_vec"}},
+    });
+
+    auto indexed_proto = MakeManifestProto("/manifest/v1");
+    add_idx(indexed_proto, s_vec, 7001);
+    add_idx(indexed_proto, solo_vec, 7002);
+    add_idx(indexed_proto, standalone_vec, 7003);
+    add_idx(indexed_proto, elem_null_vec, 7004);
+    add_idx(indexed_proto, elem_metric_vec, 7005, knowhere::metric::L2);
+
+    auto empty = make_info(
+        MakeManifestProto("/manifest/empty"), fields, MakeColumnGroups({}));
+    auto indexed = make_info(indexed_proto, fields, groups);
+
+    const auto live_siblings = indexed.BuildStructsWithLiveArraySibling(fields);
+    EXPECT_EQ(live_siblings, (std::unordered_set<std::string>{"frames"}));
+    EXPECT_TRUE(indexed.FieldIndexHasRawData(s_vec));
+    EXPECT_TRUE(indexed.CanIndexSkipRawFieldData(s_vec, fields));
+    EXPECT_TRUE(
+        indexed.CanIndexSkipRawFieldData(s_vec, fields, &live_siblings));
+    EXPECT_TRUE(indexed.FieldIndexHasRawData(solo_vec));
+    EXPECT_FALSE(
+        indexed.CanIndexSkipRawFieldData(solo_vec, fields, &live_siblings));
+    EXPECT_TRUE(indexed.FieldIndexHasRawData(standalone_vec));
+    EXPECT_FALSE(indexed.CanIndexSkipRawFieldData(standalone_vec, fields));
+    EXPECT_FALSE(indexed.FieldIndexHasRawData(elem_null_vec));
+    EXPECT_FALSE(indexed.CanIndexSkipRawFieldData(elem_null_vec, fields));
+    EXPECT_FALSE(indexed.FieldIndexHasRawData(elem_metric_vec));
+
+    auto is_cg_loaded = [](const LoadDiff& diff, FieldId fid) {
+        return ColumnGroupFieldPresent(diff.column_groups_to_load, fid.get()) ||
+               ColumnGroupFieldPresent(diff.column_groups_to_lazyload,
+                                       fid.get());
+    };
+    auto is_cg_replaced = [](const LoadDiff& diff, FieldId fid) {
+        return ColumnGroupFieldPresent(diff.column_groups_to_replace,
+                                       fid.get()) ||
+               ColumnGroupFieldPresent(diff.column_groups_to_lazyreplace,
+                                       fid.get());
+    };
+
+    // Initial load skips only s_vec; guarded fields & standalone retain raw.
+    const auto initial_diff = empty.ComputeDiff(indexed, fields);
+    EXPECT_TRUE(is_cg_loaded(initial_diff, s_label));
+    EXPECT_FALSE(is_cg_loaded(initial_diff, s_vec));
+    EXPECT_TRUE(is_cg_loaded(initial_diff, standalone_vec));
+    EXPECT_TRUE(is_cg_loaded(initial_diff, solo_vec));
+    EXPECT_TRUE(is_cg_loaded(initial_diff, elem_null_vec));
+    EXPECT_TRUE(is_cg_loaded(initial_diff, elem_metric_vec));
+
+    // Reopen add-index drops only s_vec; drop-index restores only s_vec.
+    auto raw_only =
+        make_info(MakeManifestProto("/manifest/v1"), fields, groups);
+    const auto add_idx_diff = raw_only.ComputeDiff(indexed, fields);
+    EXPECT_TRUE(add_idx_diff.field_data_to_drop.contains(s_vec));
+    EXPECT_FALSE(add_idx_diff.field_data_to_drop.contains(standalone_vec));
+    EXPECT_FALSE(add_idx_diff.field_data_to_drop.contains(solo_vec));
+    EXPECT_FALSE(add_idx_diff.field_data_to_drop.contains(elem_null_vec));
+    EXPECT_FALSE(add_idx_diff.field_data_to_drop.contains(elem_metric_vec));
+    const auto drop_idx_diff = indexed.ComputeDiff(raw_only, fields);
+    EXPECT_TRUE(is_cg_replaced(drop_idx_diff, s_vec));
+    EXPECT_FALSE(is_cg_replaced(drop_idx_diff, standalone_vec));
+    EXPECT_FALSE(is_cg_replaced(drop_idx_diff, solo_vec));
+
+    // Narrowing LoadScope out of s_label disables skip & restores s_vec.
+    const auto narrow_fields = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope({pk.get(), s_vec.get()}, {pk.get(), s_vec.get()}));
+    auto narrow_indexed = make_info(indexed_proto, narrow_fields, groups);
+    EXPECT_FALSE(narrow_indexed.CanIndexSkipRawFieldData(s_vec, narrow_fields));
+    LoadDiffInputState existing_state;
+    existing_state.fields = fields;
+    EXPECT_TRUE(
+        is_cg_replaced(indexed.ComputeDiffFromState(
+                           narrow_indexed, narrow_fields, existing_state),
+                       s_vec));
+
+    // prefer_field_data_when_index_has_raw_data=true keeps all raw columns.
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    const auto prefer_diff = empty.ComputeDiff(indexed, fields);
+    EXPECT_TRUE(is_cg_loaded(prefer_diff, s_vec));
+    EXPECT_TRUE(is_cg_loaded(prefer_diff, standalone_vec));
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    // Missing or default-filled ARRAY sibling blocks VECTOR_ARRAY skip.
+    EXPECT_FALSE(make_info(indexed_proto,
+                           fields,
+                           MakeColumnGroups({{{pk.get()}, {"/cg/pk"}},
+                                             {{s_vec.get()}, {"/cg/s_vec"}}}))
+                     .CanIndexSkipRawFieldData(s_vec, fields));
+    auto default_sib = make_info(indexed_proto, fields, groups);
+    default_sib.SetFieldFilledWithDefault(s_label);
+    EXPECT_FALSE(default_sib.CanIndexSkipRawFieldData(s_vec, fields));
+
+    // Co-located {{s_label, s_vec}}: skip, drop, and restore transitions.
+    auto colocated_cg = MakeColumnGroups({
+        {{pk.get()}, {"/cg/pk"}},
+        {{s_label.get(), s_vec.get()}, {"/cg/frames"}},
+    });
+    auto colocated_proto = MakeManifestProto("/manifest/colocated");
+    add_idx(colocated_proto, s_vec, 7101);
+    auto colocated_raw = make_info(
+        MakeManifestProto("/manifest/colocated"), fields, colocated_cg);
+    auto colocated_idx = make_info(colocated_proto, fields, colocated_cg);
+    const auto colocated_init = empty.ComputeDiff(colocated_idx, fields);
+    EXPECT_TRUE(is_cg_loaded(colocated_init, s_label));
+    EXPECT_FALSE(is_cg_loaded(colocated_init, s_vec));
+    EXPECT_TRUE(colocated_raw.ComputeDiff(colocated_idx, fields)
+                    .field_data_to_drop.contains(s_vec));
+    EXPECT_TRUE(is_cg_replaced(colocated_idx.ComputeDiff(colocated_raw, fields),
+                               s_vec));
+    auto colocated_narrow =
+        make_info(colocated_proto, narrow_fields, colocated_cg);
+    EXPECT_TRUE(
+        is_cg_replaced(colocated_idx.ComputeDiffFromState(
+                           colocated_narrow, narrow_fields, existing_state),
+                       s_vec));
+
+    // Schema-evolved standalone VECTOR_ARRAY with index still default-fills.
+    auto evolved_cg = MakeColumnGroups({{{pk.get()}, {"/cg/pk"}},
+                                        {{s_label.get()}, {"/cg/s_label"}},
+                                        {{s_vec.get()}, {"/cg/s_vec"}}});
+    auto evolved_proto = MakeManifestProto("/manifest/evolved");
+    add_idx(evolved_proto, standalone_vec, 7201);
+    auto evolved_idx = make_info(evolved_proto, fields, evolved_cg);
+    const auto evolved_defaults =
+        empty.ComputeDiff(evolved_idx, fields).fields_to_fill_default;
+    EXPECT_NE(
+        std::find(
+            evolved_defaults.begin(), evolved_defaults.end(), standalone_vec),
+        evolved_defaults.end());
+    auto evolved_def =
+        make_info(MakeManifestProto("/manifest/evolved"), fields, evolved_cg);
+    evolved_def.SetFieldFilledWithDefault(standalone_vec);
+    EXPECT_TRUE(evolved_def.GetDefaultFilledFieldsForNewInfo(evolved_idx)
+                    .contains(standalone_vec));
+
+    // External collection reopen must not throw std::stoll and must not skip.
+    proto::schema::CollectionSchema ext_proto;
+    ext_proto.set_external_source("s3://bucket/ext");
+    ext_proto.set_external_spec(R"({"format":"parquet"})");
+    auto add_ext = [](proto::schema::FieldSchema* f,
+                      int64_t id,
+                      const char* name,
+                      proto::schema::DataType dt) {
+        f->set_fieldid(id);
+        f->set_name(name);
+        f->set_external_field(name);
+        f->set_data_type(dt);
+        return f;
+    };
+    add_ext(ext_proto.add_fields(), 100, "pk", proto::schema::Int64)
+        ->set_is_primary_key(true);
+    auto* ext_st = ext_proto.add_struct_array_fields();
+    ext_st->set_fieldid(200);
+    ext_st->set_name("frames");
+    add_ext(ext_st->add_fields(), 201, "frames[label]", proto::schema::Array)
+        ->set_element_type(proto::schema::Int64);
+    auto* ext_vec = add_ext(
+        ext_st->add_fields(), 202, "frames[emb]", proto::schema::ArrayOfVector);
+    ext_vec->set_element_type(proto::schema::FloatVector);
+    auto* ext_dim = ext_vec->add_type_params();
+    ext_dim->set_key("dim");
+    ext_dim->set_value("4");
+    auto ext_fields = LoadFieldsFor(Schema::ParseFrom(ext_proto));
+    auto ext_cgs = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto ext_cg = std::make_shared<milvus_storage::api::ColumnGroup>();
+    ext_cg->columns = {"pk", "frames"};
+    ext_cg->format = "parquet";
+    ext_cg->files.emplace_back().path = "/ext/data.parquet";
+    ext_cgs->push_back(std::move(ext_cg));
+    auto ext_idx_proto = MakeManifestProto("/manifest/ext");
+    add_idx(ext_idx_proto, FieldId(202), 7301);
+    auto ext_idx = make_info(ext_idx_proto, ext_fields, ext_cgs);
+    auto ext_raw =
+        make_info(MakeManifestProto("/manifest/ext"), ext_fields, ext_cgs);
+    EXPECT_FALSE(ext_idx.CanIndexSkipRawFieldData(FieldId(202), ext_fields));
+    EXPECT_NO_THROW((void)ext_idx.ComputeDiff(ext_raw, ext_fields));
+
+    // Defensive policy guard: element-nullable ARRAY never skips raw data,
+    // while non-element-nullable ARRAY does not depend on struct siblings.
+    auto always_true = [](const std::string&) { return true; };
+    auto always_false = [](const std::string&) { return false; };
+    EXPECT_FALSE(CanIndexSkipRawFieldDataPolicy(
+        DataType::ARRAY, true, std::nullopt, always_true));
+    EXPECT_FALSE(CanIndexSkipRawFieldDataPolicy(
+        DataType::ARRAY, true, std::string("frames"), always_true));
+    EXPECT_TRUE(CanIndexSkipRawFieldDataPolicy(
+        DataType::ARRAY, false, std::string("frames"), always_false));
 }
