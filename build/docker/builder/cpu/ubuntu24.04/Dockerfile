@@ -38,16 +38,20 @@ RUN uv python install 3.12.13 && \
     uv tool install --python python3.12 conan==2.33.0
 
 
-# Ubuntu 24.04 ships GCC 13 by default, no upgrade needed
+# Ubuntu 24.04 ships GCC 13 by default; keep it installed as a fallback for
+# `WITH_COMPILER=gcc-13` opt-outs.
 
 
-# Install gcc-15 alongside the gcc-13 default; select it per build via
-# `make ... WITH_COMPILER=gcc-15` (scripts/select_compiler.sh resolves it).
+# Install gcc-15 and make it the default compiler.
 # Note: the toolchain PPA also upgrades the libstdc++6 runtime to its newest
 # PPA build, which applies to every build in this image, not only gcc-15.
 RUN add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
     apt-get update && apt-get install -y \
         gcc-15=15.2.0-14ubuntu1~24~ppa1 g++-15=15.2.0-14ubuntu1~24~ppa1 && \
+    cd /usr/bin && \
+    unlink gcc && ln -s gcc-15 gcc && \
+    unlink g++ && ln -s g++-15 g++ && \
+    unlink gcov && ln -s gcov-15 gcov && \
     apt-get clean && rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 

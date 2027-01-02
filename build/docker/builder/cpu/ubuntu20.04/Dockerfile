@@ -38,15 +38,17 @@ RUN uv python install 3.12.13 && \
     uv tool install --python python3.12 conan==2.33.0
 
 
-# Upgrade GCC to 11 (focal default is 9, which folly 2024.08.12.00 rejects); also
-# install gcc-15 for `WITH_COMPILER=gcc-15` builds (gcc-11 stays the default)
+# Upgrade GCC to 15 (focal default is 9, which folly 2024.08.12.00 rejects).
+# gcc-11 is kept installed alongside for `WITH_COMPILER=gcc-11` opt-outs.
+# Note: the toolchain PPA also upgrades the libstdc++6 runtime to its newest
+# PPA build (currently 16.x), which applies to every build in this image.
 RUN add-apt-repository ppa:ubuntu-toolchain-r/test -y && \
     apt-get update && apt-get install -y gcc-11 g++-11 \
         gcc-15=15.2.0-15ubuntu1~20~ppa2 g++-15=15.2.0-15ubuntu1~20~ppa2 && \
     cd /usr/bin && \
-    unlink gcc && ln -s gcc-11 gcc && \
-    unlink g++ && ln -s g++-11 g++ && \
-    unlink gcov && ln -s gcov-11 gcov && \
+    unlink gcc && ln -s gcc-15 gcc && \
+    unlink g++ && ln -s g++-15 g++ && \
+    unlink gcov && ln -s gcov-15 gcov && \
     apt-get clean && rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 

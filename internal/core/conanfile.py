@@ -237,6 +237,15 @@ class MilvusConan(ConanFile):
             self.requires("openblas/0.3.30")
         if self.settings.os != "Macos":
             self.requires("libunwind/1.8.1#748a981ace010b80163a08867b732e71")
+        # libiconv 1.17 from conan-center declares `extern size_t mbrtowc();`
+        # (no prototype) in loop_wchar.h, which collides with glibc's wchar.h
+        # under gcc-15 (`conflicting types for 'mbrtowc'`). 30f40c5 drops that
+        # declaration (milvus-io/conanfiles#184). force=True overrides the
+        # transitive version pulled in via boost locale / gdal / arrow.
+        self.requires(
+            "libiconv/1.17@milvus/dev#30f40c59641012651660178cbf7fbe23",
+            force=True,
+        )
 
     def validate(self):
         # Profiles and command-line options can override default_options.

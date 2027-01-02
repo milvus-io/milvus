@@ -275,6 +275,9 @@ If you want to know more, you can read Makefile.
 
 Milvus C++ is validated across the gcc-12..16 / clang-19..23 toolchain matrix (see the
 `try-build` workflow and the [conanfiles BUILD_MATRIX](https://github.com/milvus-io/conanfiles/blob/master/BUILD_MATRIX.md)).
+The builder env images (`milvusdb/milvus-env`) now default to **gcc-15** (cpu/gpu
+ubuntu22.04, cpu ubuntu20.04, cpu ubuntu24.04, cpu rockylinux9), so a plain
+`make milvus` builds with gcc-15 unless a different compiler is requested.
 The build system selects the compiler once via `WITH_COMPILER`, which exports
 `CC`/`CXX` and the matching `CONAN_EXTRA` at the start of the build
 (`scripts/select_compiler.sh`). The compiler binaries must be installed and

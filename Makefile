@@ -37,9 +37,10 @@ mode = Release
 # exports them, so both the 3rdparty dependency graph (conan install) and the
 # C++ core build with the requested compiler instead of the system default.
 # It is a no-op when WITH_COMPILER is unset.
-# WITH_COMPILER=gcc-15 is supported in the cpu/gpu ubuntu22.04, cpu ubuntu20.04,
-# cpu ubuntu24.04 and cpu rockylinux9 builder images; other env images (e.g.
-# amazonlinux2023) do not ship a gcc-15 package and error out cleanly.
+# gcc-15 is the default compiler in the cpu/gpu ubuntu22.04, cpu ubuntu20.04,
+# cpu ubuntu24.04 and cpu rockylinux9 builder images; WITH_COMPILER can opt
+# back to an older gcc-N or to clang-N where installed. Other env images
+# (e.g. amazonlinux2023) do not ship a gcc-15 package and error out cleanly.
 WITH_COMPILER ?=
 export WITH_COMPILER
 
