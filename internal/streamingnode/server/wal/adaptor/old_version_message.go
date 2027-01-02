@@ -3,8 +3,12 @@ package adaptor
 import (
 	"context"
 	"fmt"
+	"slices"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchantempstore"
 	"github.com/milvus-io/milvus/pkg/v3/mq/common"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -36,7 +40,7 @@ func newOldVersionImmutableMessage(
 	var mutableMessage message.MutableMessage
 	switch underlyingMsg := tsMsg.(type) {
 	case *msgstream.CreateCollectionMsg:
-		mutableMessage = newV1CreateCollectionMsgFromV0(pchannel, underlyingMsg)
+		mutableMessage, err = newV1CreateCollectionMsgFromV0(pchannel, underlyingMsg)
 	case *msgstream.DropCollectionMsg:
 		mutableMessage, err = newV1DropCollectionMsgFromV0(ctx, pchannel, underlyingMsg)
 	case *msgstream.InsertMsg:
@@ -64,14 +68,13 @@ func newOldVersionImmutableMessage(
 }
 
 // newV1CreateCollectionMsgFromV0 creates a new create collection message from the old version create collection message.
-func newV1CreateCollectionMsgFromV0(pchannel string, msg *msgstream.CreateCollectionMsg) message.MutableMessage {
-	var vchannel string
-	for idx, v := range msg.PhysicalChannelNames {
-		if v == pchannel {
-			vchannel = msg.VirtualChannelNames[idx]
-			break
-		}
+func newV1CreateCollectionMsgFromV0(pchannel string, msg *msgstream.CreateCollectionMsg) (message.MutableMessage, error) {
+	shardIndex := slices.Index(msg.PhysicalChannelNames, pchannel)
+	if shardIndex < 0 {
+		// A broadcast control copy can be stored on a pchannel outside the shard mapping.
+		return nil, errors.Wrapf(vchantempstore.ErrNotFound, "create collection %d at pchannel %s", msg.CollectionID, pchannel)
 	}
+	vchannel := msg.VirtualChannelNames[shardIndex]
 	if vchannel == "" {
 		panic(fmt.Sprintf("vchannel not found at create collection message, collection id: %d, pchannel: %s", msg.CollectionID, pchannel))
 	}
@@ -87,7 +90,7 @@ func newV1CreateCollectionMsgFromV0(pchannel string, msg *msgstream.CreateCollec
 	if err != nil {
 		panic(err)
 	}
-	return mutableMessage.WithTimeTick(msg.BeginTs())
+	return mutableMessage.WithTimeTick(msg.BeginTs()), nil
 }
 
 // newV1DropCollectionMsgFromV0 creates a new drop collection message from the old version drop collection message.
