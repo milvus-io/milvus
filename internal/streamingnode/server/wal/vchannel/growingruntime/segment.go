@@ -33,6 +33,7 @@ type growingSegment struct {
 	encodingSchema         *schemapb.CollectionSchema
 	encodingIndexMeta      *segcorepb.CollectionIndexMeta
 	ownsCollection         bool
+	textResources          *textResources
 	segmentID              int64
 	partitionID            int64
 	segment                segcore.CSegment
@@ -54,8 +55,9 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 	return segment
 }
 
-func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
+func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment, resources *textResources) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
+	segment.textResources = resources
 	if visible.Schema != nil {
 		segment.encodingSchema = visible.Schema
 	}
@@ -416,6 +418,8 @@ func (s *growingSegment) releaseIfIdleLocked() func() {
 	}
 	segment := s.segment
 	s.segment = nil
+	resources := s.textResources
+	s.textResources = nil
 	var collection *segcore.CCollection
 	if s.ownsCollection {
 		collection, s.collection = s.collection, nil
@@ -428,6 +432,9 @@ func (s *growingSegment) releaseIfIdleLocked() func() {
 		if collection != nil {
 			collection.Release()
 		}
+		if resources != nil {
+			resources.Close()
+		}
 	}
 }
 
@@ -437,9 +444,13 @@ func (s *growingSegment) prepareEncodingCollectionLocked() error {
 	if s.ownsCollection {
 		return nil
 	}
-	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+	req := &segcore.CreateCCollectionRequest{
 		CollectionID: s.collection.ID(), Schema: s.encodingSchema, IndexMeta: s.encodingIndexMeta,
-	})
+	}
+	if s.textResources != nil {
+		req.PreparedSchema = s.textResources.Deref().owner
+	}
+	collection, err := segcore.CreateCCollection(req)
 	if err != nil {
 		return err
 	}

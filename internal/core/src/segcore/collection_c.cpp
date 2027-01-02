@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "monitor/scope_metric.h"
 #include "segcore/Collection.h"
 #include "segcore/collection_c.h"
+#include "tantivy/tokenizer.h"
 
 CStatus
 NewCollection(const void* schema_proto_blob,
@@ -32,6 +34,27 @@ NewCollection(const void* schema_proto_blob,
         auto collection = std::make_unique<milvus::segcore::Collection>(
             schema_proto_blob, length);
         *newCollection = collection.release();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+PrepareTextAnalyzers(CCollection collection, const char* analyzer_extra_info) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        const std::string bindings =
+            analyzer_extra_info ? analyzer_extra_info : "";
+        auto schema =
+            static_cast<milvus::segcore::Collection*>(collection)->get_schema();
+        for (const auto& [id, field] : schema->get_fields()) {
+            if (field.enable_match()) {
+                schema->SetTextAnalyzer(
+                    id,
+                    std::make_shared<milvus::tantivy::Tokenizer>(
+                        field.get_analyzer_params(), bindings));
+            }
+        }
         return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS

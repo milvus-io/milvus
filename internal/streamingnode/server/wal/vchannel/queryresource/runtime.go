@@ -24,6 +24,7 @@ type QueryRuntime struct {
 
 	pending      []walview.VChannelResourceEvent
 	pendingLimit int
+	resume       *eventBatch // prepared ALTER and the rest of its original batch
 
 	dispatcher      *Dispatcher
 	drainScheduled  bool
@@ -87,6 +88,10 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 	if r == nil {
 		return nil
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
 	view.RuntimeContext = r.ctx
 	r.indexVersion = view.LoadInfoVersion
 	r.partitionScopes = map[uint64][]int64{view.LoadInfoVersion: append([]int64{}, view.PartitionIDs...)}
@@ -116,9 +121,19 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 			return err
 		}
 	}
-	initial := r.takeInitialBatch()
-	if err := r.applyBatch(ctx, initial); err != nil {
-		return err
+	batch := &eventBatch{events: r.takeInitialBatch()}
+	for {
+		tail, err := r.applyBatch(ctx, batch)
+		if err != nil {
+			return err
+		}
+		if len(tail) == 0 {
+			break
+		}
+		batch, err = r.prepareSchemaChange(ctx, tail)
+		if err != nil {
+			return err
+		}
 	}
 	// Serialize the initial watermark with Advance and module event application.
 	r.applyMu.Lock()
@@ -369,6 +384,10 @@ func (r *QueryRuntime) stop() []*viewResources {
 		close(r.closed)
 		r.cancel()
 		r.pending = nil
+		if r.resume != nil {
+			defer r.resume.release()
+			r.resume = nil
+		}
 		r.drainScheduled = false
 		r.cond.Broadcast()
 	}
@@ -440,53 +459,77 @@ func (r *QueryRuntime) submitDrain() {
 
 func (r *QueryRuntime) drainReady() {
 	for {
-		batch, ok := r.takeDrainBatch()
-		if !ok {
+		batch := r.takeDrainBatch()
+		if batch == nil {
 			return
 		}
-		// Ready resources may already be visible to queries. Keep live application
-		// independent of preparation cancellation, and fail critically on error:
-		// an event may have partially mutated multiple modules.
-		if err := r.applyBatch(context.Background(), batch); err != nil {
+		// Once application starts an error can mean partial mutation of
+		// query-visible resources. Never retry or skip the failed event.
+		tail, err := r.applyBatch(context.Background(), batch)
+		if err != nil {
 			panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
+		}
+		if len(tail) != 0 {
+			// Keep drainScheduled set while the dispatcher handles other channels.
+			go r.prepareReadySchema(tail)
+			return
 		}
 	}
 }
 
-func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, bool) {
+func (r *QueryRuntime) takeDrainBatch() *eventBatch {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.resume != nil {
+		batch := r.resume
+		r.resume = nil
+		return batch
+	}
 	if r.state == queryRuntimeClosed || len(r.pending) == 0 {
 		r.drainScheduled = false
 		r.cond.Broadcast()
-		return nil, false
+		return nil
 	}
-	batch := r.pending
+	batch := &eventBatch{events: r.pending}
 	r.pending = nil
 	r.cond.Broadcast()
-	return batch, true
+	return batch
 }
 
-func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
+// Apply the prefix, including its barriers, up to the next unprepared ALTER.
+// The caller prepares that event outside the application lock.
+func (r *QueryRuntime) applyBatch(ctx context.Context, batch *eventBatch) ([]walview.VChannelResourceEvent, error) {
+	defer batch.release()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
-	r.mu.Lock()
-	modules := append([]QueryRuntimeModule(nil), r.modules...)
-	r.mu.Unlock()
-	for _, event := range batch {
+	if r.ctx.Err() != nil {
+		return nil, nil
+	}
+	for i, event := range batch.events {
 		if event.Barrier != nil {
 			event.Barrier()
 			continue
 		}
-		for _, module := range modules {
-			if module != nil {
-				if err := module.ApplyLiveEvent(ctx, event); err != nil {
-					return err
-				}
+		prepared := i == 0 && batch.prepared != nil
+		if !prepared && r.needsSchemaPreparation(event) {
+			return batch.events[i:], nil
+		}
+		for j, module := range r.modules {
+			if module == nil {
+				continue
+			}
+			var err error
+			if prepared && batch.prepared[j] != nil {
+				err = batch.prepared[j](ctx)
+			} else {
+				err = module.ApplyLiveEvent(ctx, event)
+			}
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // CheckWriteSchemaVersion checks WAL application after the event barrier.
