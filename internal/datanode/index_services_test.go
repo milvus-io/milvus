@@ -170,6 +170,54 @@ func (i *waitingServiceIndex) Build() error {
 	return nil
 }
 
+type loadCountingServiceIndex struct {
+	waitingServiceIndex
+	loads, deletes atomic.Int32
+}
+
+func (i *loadCountingServiceIndex) LoadData() error { i.loads.Add(1); return nil }
+func (i *loadCountingServiceIndex) Delete() error   { i.deletes.Add(1); return nil }
+
+func TestDataNodeStopDoesNotLoadCanceledIndexTasks(t *testing.T) {
+	paramtable.Init()
+	node := NewDataNode(context.Background())
+	builder := &loadCountingServiceIndex{}
+	entered := make(chan struct{})
+	create := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(ctx context.Context, _ *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			close(entered)
+			<-ctx.Done() // The native call returns its builder only after shutdown canceled the task.
+			return builder, nil
+		}).Build()
+	defer create.UnPatch()
+	closeMock := mockey.Mock(index.CloseSegcore).Return().Build()
+	defer closeMock.UnPatch()
+
+	require.NoError(t, node.taskScheduler.Start())
+	status, err := node.createIndexTask(node.ctx, &workerpb.CreateJobRequest{
+		ClusterID: "cluster", BuildID: 1, CollectionID: 1, TaskSlot: 1,
+		Field:         &schemapb.FieldSchema{FieldID: 101, DataType: schemapb.DataType_FloatVector},
+		IndexParams:   []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}},
+		StorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()},
+	}, taskcommon.Resource{CPU: 1, Memory: 64})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("index task did not enter the native call")
+	}
+	queue := node.taskScheduler.TaskQueue
+	require.EqualValues(t, 1, queue.GetUsingSlot())
+	require.Equal(t, taskcommon.Resource{CPU: 1, Memory: 64}, queue.GetUsingResource())
+
+	require.NoError(t, node.Stop())
+	require.Zero(t, builder.loads.Load())
+	require.EqualValues(t, 1, builder.deletes.Load())
+	require.Nil(t, node.taskManager.GetIndexTaskInfo("cluster", 1))
+	require.Zero(t, queue.GetUsingSlot())
+	require.True(t, queue.GetUsingResource().IsZero())
+}
+
 func TestQuerySlotCountsTaskWaitingForBuildAdmission(t *testing.T) {
 	paramtable.Init()
 	slots := mockey.Mock(index.CalculateNodeSlots).Return(int64(128)).Build()

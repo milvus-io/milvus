@@ -279,6 +279,11 @@ func (it *indexBuildTask) LoadData(ctx context.Context) error {
 		if err := it.createBuilder(ctx); err != nil {
 			return err
 		}
+		// The native call outlives cancellation. Do not start reading the input
+		// of a task that was canceled while its builder was being created.
+		if ctx.Err() != nil {
+			return errCancel
+		}
 	}
 	if err := it.index.LoadData(); err != nil {
 		return err
