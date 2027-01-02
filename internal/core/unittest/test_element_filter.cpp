@@ -11,6 +11,7 @@
 
 #include <arrow/api.h>
 #include <boost/container/vector.hpp>
+#include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -21,6 +22,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2527,6 +2529,101 @@ INSTANTIATE_TEST_SUITE_P(ElementFilter,
                              return info.param ? "Sealed" : "Growing";
                          });
 
+static proto::plan::ElementFilterExpr*
+AddPriceElementFilter(proto::plan::QueryPlanNode* query, FieldId array_fid) {
+    auto* filter = query->mutable_predicates()->mutable_element_filter_expr();
+    filter->set_struct_name("structA");
+    auto* range = filter->mutable_element_expr()->mutable_unary_range_expr();
+    auto* column = range->mutable_column_info();
+    column->set_field_id(array_fid.get());
+    column->set_data_type(proto::schema::DataType::Int32);
+    column->set_element_type(proto::schema::DataType::Int32);
+    column->set_is_element_level(true);
+    range->set_op(proto::plan::OpType::GreaterEqual);
+    range->mutable_value()->set_int64_val(0);
+    return filter;
+}
+
+TEST(ElementFilter, GrowingSegmentNoVisibleRows) {
+    auto schema = std::make_shared<Schema>();
+    auto array_fid = schema->AddDebugArrayField(
+        "structA[price_array]", DataType::INT32, false);
+    auto pk_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    constexpr Timestamp kFirstInsert = 100;
+    constexpr int64_t kRows = 4;
+    auto data = DataGen(schema, kRows, 42, kFirstInsert, 1, 2);
+    auto segment = CreateGrowingSegment(schema, empty_index_meta);
+    auto offset = segment->PreInsert(kRows);
+    segment->Insert(offset,
+                    kRows,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    data.raw_);
+    ASSERT_EQ(segment->get_active_count(kFirstInsert - 1), 0);
+
+    auto check = [&](const proto::plan::PlanNode& node,
+                     Timestamp ts,
+                     int expected_rows) {
+        SCOPED_TRACE(node.ShortDebugString());
+        SCOPED_TRACE(ts);
+        auto plan = ProtoParser(schema).CreateRetrievePlan(node);
+        folly::CancellationSource cancel;
+        auto future = std::async(std::launch::async, [&] {
+            return segment->Retrieve(nullptr,
+                                     plan.get(),
+                                     ts,
+                                     INT64_MAX,
+                                     false,
+                                     cancel.getToken(),
+                                     0,
+                                     0);
+        });
+        if (future.wait_for(std::chrono::seconds(5)) !=
+            std::future_status::ready) {
+            cancel.requestCancellation();
+            FAIL() << "Retrieve did not finish before cancellation";
+        }
+        auto result = future.get();
+        ASSERT_NE(result, nullptr);
+        EXPECT_EQ(result->offset_size(), expected_rows);
+        EXPECT_EQ(result->ids().int_id().data_size(), expected_rows);
+        if (node.query().aggregates_size() > 0) {
+            ASSERT_EQ(result->fields_data_size(), 1);
+            const auto& count = result->fields_data(0).scalars().long_data();
+            ASSERT_EQ(count.data_size(), 1);
+            EXPECT_EQ(count.data(0), 0);
+        }
+    };
+
+    proto::plan::PlanNode rows;
+    auto* query = rows.mutable_query();
+    query->set_limit(100);
+    auto* filter = AddPriceElementFilter(query, array_fid);
+    rows.add_output_field_ids(pk_fid.get());
+    check(rows, kFirstInsert - 1, 0);
+    check(rows, kFirstInsert, 1);
+
+    // A later iterator page can see a segment created after its snapshot.
+    auto* pk = filter->mutable_predicate()->mutable_unary_range_expr();
+    pk->mutable_column_info()->set_field_id(pk_fid.get());
+    pk->mutable_column_info()->set_data_type(proto::schema::DataType::Int64);
+    pk->set_op(proto::plan::OpType::GreaterEqual);
+    pk->mutable_value()->set_int64_val(1);
+    auto* cursor = query->mutable_query_iterator_cursor();
+    cursor->set_last_int_pk(1);
+    cursor->set_last_element_offset(0);
+    check(rows, kFirstInsert - 1, 0);
+
+    proto::plan::PlanNode count;
+    AddPriceElementFilter(count.mutable_query(), array_fid);
+    auto* aggregate = count.mutable_query()->add_aggregates();
+    aggregate->set_op(proto::plan::count);
+    aggregate->set_field_id(0);
+    check(count, kFirstInsert - 1, 0);
+}
+
 class ElementFilterZeroElementBatch : public ::testing::TestWithParam<bool> {};
 
 // Element-level filters can legitimately produce a zero-length element bitmap
@@ -2568,20 +2665,7 @@ TEST_P(ElementFilterZeroElementBatch, ActiveDocsWithZeroElements) {
     auto* query = plan_node.mutable_query();
     query->set_is_count(false);
     query->set_limit(100);
-
-    auto* expr = query->mutable_predicates();
-    auto* element_filter = expr->mutable_element_filter_expr();
-    element_filter->set_struct_name("structA");
-
-    auto* element_expr = element_filter->mutable_element_expr();
-    auto* elem_range = element_expr->mutable_unary_range_expr();
-    auto* elem_col = elem_range->mutable_column_info();
-    elem_col->set_field_id(int_array_fid.get());
-    elem_col->set_data_type(proto::schema::DataType::Int32);
-    elem_col->set_element_type(proto::schema::DataType::Int32);
-    elem_col->set_is_element_level(true);
-    elem_range->set_op(proto::plan::OpType::GreaterEqual);
-    elem_range->mutable_value()->set_int64_val(0);
+    AddPriceElementFilter(query, int_array_fid);
 
     plan_node.add_output_field_ids(int64_fid.get());
     plan_node.add_output_field_ids(int_array_fid.get());
