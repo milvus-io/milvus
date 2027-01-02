@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -82,6 +83,12 @@ class GrowingIndexSet {
     };
 
     using AppenderMap = std::map<FieldId, Appender>;
+
+    // Test-only observer of successfully accepted owner Append calls. The
+    // pointer is null in production and thread-local so background builders
+    // and other callers cannot contribute to a test's feed trace.
+    using AppendObserver = std::function<void(FieldId, int64_t, size_t)>;
+    static thread_local const AppendObserver* append_observer_for_testing;
 
     void
     Initialize(const Schema& schema,
@@ -156,6 +163,10 @@ class GrowingIndexSet {
                    "growing field {} does not accept the requested batch",
                    field_id.get());
         typed->Append(row_begin, batch);
+        if (append_observer_for_testing != nullptr) {
+            (*append_observer_for_testing)(
+                field_id, row_begin, batch.row_count);
+        }
     }
 
     // Load/reopen boundary: an already-built owner returns only after all

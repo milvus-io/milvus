@@ -1126,6 +1126,24 @@ class SegmentGrowingImpl : public SegmentGrowing {
     mutable std::shared_mutex text_lob_mutex_;
 };
 
+// Maximum logical rows fed in one iteration of
+// SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady when a contiguous
+// staged vector input covers the feed cursor. Decouples growing vector Append
+// batching from storage chunkRows (default 128). Dense slices target 8 MiB
+// per included vector field, cap expansion at 4096 logical rows, and round any
+// expanded window (> min_batch_rows) down to a multiple of min_batch_rows so
+// inner non-vector feeds do not emit short remainder appends. The byte target
+// is not a total memory bound. If an included field is sparse, keep
+// min_batch_rows because NNZ varies per row. When include_field is provided, it
+// is invoked only for supported growing vector field types (VECTOR_FLOAT,
+// VECTOR_FLOAT16, VECTOR_BFLOAT16, VECTOR_SPARSE_U32_F32); when empty, all
+// supported vector fields in schema are considered.
+int64_t
+ResolveStagedVectorFeedBatchRows(
+    const Schema& schema,
+    int64_t min_batch_rows,
+    const std::function<bool(FieldId)>& include_field = {});
+
 inline SegmentGrowingPtr
 CreateGrowingSegment(
     SchemaPtr schema,
