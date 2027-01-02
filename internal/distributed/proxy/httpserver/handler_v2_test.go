@@ -9237,3 +9237,124 @@ func TestIgnoredCallFailureLeavesNoErrorTypeInAccessLog(t *testing.T) {
 		})
 	}
 }
+
+// A multi-query range search can leave the last query with no hits. The proxy
+// reduce then reports TopK == 0 (it is the last query's count), while Topks
+// still holds every query's hits; the REST response must keep those hits.
+func TestSearchV2KeepsHitsWhenLastQueryIsEmpty(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	ids := []int64{1, 2, 3}
+	scores := []float32{0.9, 0.8, 0.7}
+	fields := []*schemapb.FieldData{{
+		Type: schemapb.DataType_Int64, FieldName: FieldBookID,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: ids}},
+		}},
+	}}
+	vectors := [][]float32{{0.1, 0.2}, {0.3, 0.4}}
+	for _, action := range []string{SearchAction, HybridSearchAction} {
+		t.Run(action, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Status: commonSuccessStatus, Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+			}, nil).Once()
+			result := &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+				NumQueries: 2, TopK: 0, Topks: []int64{3, 0},
+				OutputFields: []string{FieldBookID}, FieldsData: fields, Scores: scores,
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+			}}
+			body := gin.H{"collectionName": "book", "outputFields": []string{FieldBookID}, "limit": 3}
+			if action == SearchAction {
+				body["data"] = vectors
+				mp.EXPECT().Search(mock.Anything, mock.Anything).Return(result, nil).Once()
+			} else {
+				body["search"] = []gin.H{{"data": vectors, "annsField": FieldBookIntro, "limit": 3}}
+				body["rerank"] = gin.H{"strategy": "rrf", "params": gin.H{"k": 60}}
+				mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).Return(result, nil).Once()
+			}
+			encoded, err := json.Marshal(body)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), bytes.NewReader(encoded))
+			req.Header.Set(HTTPHeaderAllowInt64, "true")
+			w := httptest.NewRecorder()
+			initHTTPServerV2(mp, false).ServeHTTP(w, req)
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp map[string]interface{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, float64(0), resp[HTTPReturnCode], w.Body.String())
+			rows := resp[HTTPReturnData].([]interface{})
+			require.Len(t, rows, 3, w.Body.String())
+			for i, row := range rows {
+				assert.Equal(t, float64(ids[i]), row.(map[string]interface{})[FieldBookID])
+			}
+			assert.Equal(t, []interface{}{float64(3), float64(0)}, resp[HTTPReturnTopks])
+		})
+	}
+}
+
+// A grouped search with no hits reports the requested TopK and all-zero Topks.
+// The REST response keeps its full shape, including topks, rather than the short
+// empty response.
+func TestSearchV2KeepsTopksForEmptyGroupedSearch(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	vectors := [][]float32{{0.1, 0.2}, {0.3, 0.4}}
+	for _, action := range []string{SearchAction, HybridSearchAction} {
+		t.Run(action, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Status: commonSuccessStatus, Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+			}, nil).Once()
+			result := &milvuspb.SearchResults{Status: commonSuccessStatus, Results: &schemapb.SearchResultData{
+				NumQueries: 2, TopK: 2, Topks: []int64{0, 0},
+				FieldsData: []*schemapb.FieldData{}, Scores: []float32{}, Ids: &schemapb.IDs{},
+			}}
+			body := gin.H{"collectionName": "book", "limit": 2}
+			if action == SearchAction {
+				body["data"] = vectors
+				mp.EXPECT().Search(mock.Anything, mock.Anything).Return(result, nil).Once()
+			} else {
+				body["search"] = []gin.H{{"data": vectors, "annsField": FieldBookIntro, "limit": 2}}
+				body["rerank"] = gin.H{"strategy": "rrf", "params": gin.H{"k": 60}}
+				mp.EXPECT().HybridSearch(mock.Anything, mock.Anything).Return(result, nil).Once()
+			}
+			encoded, err := json.Marshal(body)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, action), bytes.NewReader(encoded))
+			w := httptest.NewRecorder()
+			initHTTPServerV2(mp, false).ServeHTTP(w, req)
+			require.Equal(t, http.StatusOK, w.Code)
+			var resp map[string]interface{}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, float64(0), resp[HTTPReturnCode], w.Body.String())
+			assert.Empty(t, resp[HTTPReturnData], w.Body.String())
+			assert.Equal(t, []interface{}{float64(0), float64(0)}, resp[HTTPReturnTopks], w.Body.String())
+		})
+	}
+}
+
+func TestIsEmptySearchResult(t *testing.T) {
+	cases := []struct {
+		name   string
+		result *schemapb.SearchResultData
+		want   bool
+	}{
+		{name: "nil", result: nil, want: true},
+		{name: "no topks, zero topK", result: &schemapb.SearchResultData{TopK: 0}, want: true},
+		{name: "no topks, nonzero topK", result: &schemapb.SearchResultData{TopK: 3}, want: false},
+		{name: "all queries empty", result: &schemapb.SearchResultData{NumQueries: 2, TopK: 0, Topks: []int64{0, 0}}, want: true},
+		{name: "last query empty", result: &schemapb.SearchResultData{NumQueries: 4, TopK: 0, Topks: []int64{3, 3, 3, 0}}, want: false},
+		{name: "first query empty", result: &schemapb.SearchResultData{NumQueries: 2, TopK: 3, Topks: []int64{0, 3}}, want: false},
+		{name: "grouped search with no hits keeps requested topK", result: &schemapb.SearchResultData{NumQueries: 2, TopK: 2, Topks: []int64{0, 0}}, want: false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, isEmptySearchResult(c.result))
+		})
+	}
+}

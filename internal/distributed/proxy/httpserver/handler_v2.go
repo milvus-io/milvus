@@ -2584,7 +2584,7 @@ func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResul
 
 	cost := proxy.GetCostValue(response.GetStatus())
 	aggregated := hasSearchAggregationResult(result)
-	if !aggregated && result.GetTopK() == 0 {
+	if !aggregated && isEmptySearchResult(result) {
 		return gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []any{}, HTTPReturnCost: cost}, false
 	}
 
@@ -2856,7 +2856,7 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		searchResp := resp.(*milvuspb.SearchResults)
 		cost := proxy.GetCostValue(searchResp.GetStatus())
 		scannedRemoteBytes, scannedTotalBytes, cacheHitRatio, isValid := proxy.GetStorageCost(searchResp.GetStatus())
-		if searchResp.Results.TopK == int64(0) {
+		if isEmptySearchResult(searchResp.GetResults()) {
 			HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []interface{}{}, HTTPReturnCost: cost})
 		} else {
 			allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))

@@ -4820,6 +4820,25 @@ func hasSearchAggregationResult(results *schemapb.SearchResultData) bool {
 	return results != nil && (len(results.GetAggTopks()) > 0 || len(results.GetAggBuckets()) > 0)
 }
 
+// isEmptySearchResult reports whether REST can return the short empty response.
+// A nonzero TopK keeps the full response, so metadata such as topks, recalls and
+// storage statistics is preserved (a grouped search with no hits reports the
+// requested TopK with all-zero Topks). A zero TopK is not enough on its own: the
+// proxy reduce sets TopK to the hit count of the last query only, so a
+// multi-query range search whose last query matches nothing reports TopK == 0
+// while earlier queries have hits. Check the per-query counts as well.
+func isEmptySearchResult(results *schemapb.SearchResultData) bool {
+	if results.GetTopK() != 0 {
+		return false
+	}
+	for _, k := range results.GetTopks() {
+		if k > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // buildSearchAggregationResp renders the aggregation payload. Every failure below
 // it is a server-side reduce contract violation with no output field to blame, so
 // it would otherwise reach the caller as a bare "fail to parse search result".
