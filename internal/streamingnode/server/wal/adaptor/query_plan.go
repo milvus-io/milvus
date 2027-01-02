@@ -7,6 +7,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
@@ -63,7 +64,12 @@ func (w *walAdaptorImpl) latestQueryPlanMVCC(ctx context.Context, vchannel strin
 	minimum := manager.Minimum(vchannel, true)
 	currentMVCC, ready := manager.Snapshot(vchannel, minimum)
 	if !ready {
-		resource.Resource().TimeTickInspector().TriggerSync(w.Channel(), w.readSide != nil)
+		channel := w.Channel()
+		if channel.WALReplicaID == 0 {
+			resource.Resource().TimeTickInspector().TriggerSync(channel, false)
+		} else if err := w.ensureBarrier(ctx, channel, vchannel, minimum); err != nil {
+			return nil, err
+		}
 		var err error
 		currentMVCC, err = manager.WaitSnapshot(ctx, vchannel, minimum)
 		if err != nil {
@@ -483,43 +489,101 @@ func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.G
 		if w.Channel().AccessMode != types.AccessModeRW {
 			return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
 		}
+		if applied, ok := w.appliedQueryPlanMVCC(req, vchannel); ok {
+			return applied, nil
+		}
 		return w.latestQueryPlanMVCC(ctx, vchannel)
 	default:
 		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
 	}
 }
 
+// appliedQueryPlanMVCC serves Bounded and Eventually from the prefix the local
+// reader has already applied, so they never wait for a concurrent write to be
+// confirmed. The caller holds a serving View, which becomes ready only after
+// this reader passes every flush it contains. A reader that failed, has no
+// baseline or trails the Bounded guarantee falls back to the latest snapshot.
+func (w *walAdaptorImpl) appliedQueryPlanMVCC(req *viewpb.GetQueryPlanRequest, vchannel string) (*viewpb.QueryPlanMVCC, bool) {
+	level := req.GetConsistencyLevel()
+	if level != commonpb.ConsistencyLevel_Bounded && level != commonpb.ConsistencyLevel_Eventually {
+		return nil, false
+	}
+	if w.readSide == nil || !w.readSide.IsAvailable() {
+		return nil, false
+	}
+	target, _, err := roQuery{w.readSide}.parseQueryPlanMVCC(req)
+	if err != nil {
+		return nil, false
+	}
+	buffer := w.readSide.replicaBuffer
+	if through := buffer.Through(); through < target {
+		// An idle channel confirms later timestamps without a WAL record.
+		persisted, confirmed := w.ReplicaTimeTick()
+		if confirmed < target || through < persisted {
+			return nil, false
+		}
+	}
+	current, ok := buffer.QuerySnapshot(vchannel, 0)
+	if !ok {
+		return nil, false
+	}
+	return &viewpb.QueryPlanMVCC{
+		GrowingTimetick:      current.GrowingTimetick,
+		TransformingTimetick: current.TransformingTimetick,
+	}, true
+}
+
+// ensureBarrier waits until this writer confirms every append through timetick.
+func (w *walAdaptorImpl) ensureBarrier(ctx context.Context, channel types.PChannelInfo, vchannel string, timetick uint64) error {
+	err := resource.Resource().TimeTickInspector().EnsureBarrier(ctx, channel, vchannel, timetick)
+	if err == nil {
+		return nil
+	}
+	if se := status.AsStreamingError(err); se.IsOnShutdown() || se.IsFenced() {
+		return viewerror.NewOnShutdownError("query barrier WAL is unavailable")
+	}
+	return err
+}
+
 func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string, barrier uint64) (*viewpb.QueryPlanMVCC, error) {
-	if w.Channel().AccessMode != types.AccessModeRW {
+	channel := w.Channel()
+	if channel.AccessMode != types.AccessModeRW {
 		return nil, viewerror.NewNotPrimaryError("query barrier requires the primary WAL")
 	}
 	if barrier == 0 {
 		return nil, viewerror.NewUnknownError("query barrier timestamp is zero")
 	}
-	current, ready := w.param.MVCCManager.QueryMVCC().SnapshotAt(vchannel, barrier)
-	if ready {
-		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
-			return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
+	manager := w.param.MVCCManager.QueryMVCC()
+	current, ready := manager.SnapshotAt(vchannel, barrier)
+	if !ready {
+		// Wait under the caller and WAL-owner context before registering
+		// shared work so a future timestamp cannot block TimeTick sync.
+		if err := resource.Resource().TSOAllocator().BarrierUntil(ctx, barrier); err != nil {
+			return nil, err
 		}
-		return &viewpb.QueryPlanMVCC{
-			GrowingTimetick:      current.GrowingTimetick,
-			TransformingTimetick: current.TransformingTimetick,
-		}, nil
-	}
-	// Wait for the allocator before registering shared sync work. An
-	// unallocated future timestamp must only hold this request, not the
-	// PChannel's ordinary or persisted TimeTick sync. GetQueryPlan merges
-	// caller and WAL-owner cancellation into ctx; keep the requested B intact.
-	if err := resource.Resource().TSOAllocator().BarrierUntil(ctx, barrier); err != nil {
-		return nil, err
-	}
-	if err := resource.Resource().TimeTickInspector().EnsureBarrier(ctx, w.Channel(), vchannel, barrier); err != nil {
-		if se := status.AsStreamingError(err); se.IsOnShutdown() || se.IsFenced() {
-			return nil, viewerror.NewOnShutdownError("query barrier WAL is unavailable")
+		if err := w.ensureBarrier(ctx, channel, vchannel, barrier); err != nil {
+			return nil, err
 		}
-		return nil, err
+		if channel.WALReplicaID == 0 {
+			// The legacy WAB carries a scoped barrier for both frontiers.
+			return &viewpb.QueryPlanMVCC{GrowingTimetick: barrier, TransformingTimetick: barrier}, nil
+		}
+		// The ACK prefix now covers the requested timestamp. An idle
+		// replica may have no physical record at that timestamp.
+		current, ready = manager.SnapshotAt(vchannel, barrier)
 	}
-	return &viewpb.QueryPlanMVCC{GrowingTimetick: barrier, TransformingTimetick: barrier}, nil
+	// Publication precedes append. A retry can see the prefix even after
+	// the append fenced this writer and before its shutdown grace expires.
+	if channel.WALReplicaID != 0 && w.isFenced.Load() {
+		return nil, viewerror.NewOnShutdownError("query barrier WAL is unavailable")
+	}
+	if !ready || (current.GrowingTimetick == 0 && current.TransformingTimetick == 0) {
+		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
+	}
+	return &viewpb.QueryPlanMVCC{
+		GrowingTimetick:      current.GrowingTimetick,
+		TransformingTimetick: current.TransformingTimetick,
+	}, nil
 }
 
 type queryPlanGrowingRuntime interface {

@@ -213,19 +213,30 @@ Closing the dispatcher unregisters its configuration watcher and joins workers.
 
 ### VChannel Query Barriers
 
-Primary WAL first checks its confirmed Growing and Transform MVCC. If both
-cover B, query planning bypasses Inspector. Otherwise
-`TimeTickInspector.EnsureBarrier(pchannel, vchannel, B)` queues a scoped request
-and actively triggers Sync. Inspector coalesces pending targets, remembers sent
-frontiers per WAL owner and VChannel, and completes callers once the confirmation
-has been appended and published to WAB. It never waits for RecoveryStorage or
-query consumers. Its existing heartbeat retries transient failures or incomplete
-ACK prefixes; callers introduce no polling. Ownership termination cancels waiters.
-TODO: reclaim sent scopes of dropped VChannels under the unified GC policy;
-currently unregistering the WAL owner releases the complete Inspector state.
+For a fixed read at B, the primary WAL first checks whether the complete ACK
+prefix covers B. If it falls short, the planner waits for the allocator and
+calls `TimeTickInspector.EnsureBarrier(pchannel, vchannel, B)`. The inspector
+coalesces pending targets and wakes callers after a covering confirmation
+reaches WAB. A heartbeat retries transient failures. Ownership termination
+cancels waiters. Strong and Session reads on a replica writer use the same call
+with their minimum prefix as B.
 
-Sync drives the allocator past the requested target and obtains an ACK-confirmed
-prefix C. With scoped requests it emits a distinct `MVCCBarrier` confirmation
+An incomplete prefix does not wait for the heartbeat on a replica writer. If an
+append at or above B has been allocated, the call first waits in `AckManager`
+until the finished appends let the prefix reach B, then starts one sync. If
+nothing has been allocated that far, the sync itself allocates past B. A waiter
+that a finished sync leaves uncovered goes back to the same wait. All VChannels
+share the prefix, so a waiter also completes when an earlier sync covered B.
+Suppose appends 92 and 95 are outstanding and 95 finishes first. A read at 95
+starts its sync when 92 finishes or fails, not at the next 200 ms heartbeat.
+Legacy writers still depend on the heartbeat for an incomplete prefix.
+
+With a nonzero WAL replica ID, this confirmation is an ordinary TimeTick.
+An idle sync can establish coverage in memory without advancing the durable
+checkpoint or either execution frontier. The [query planner](../qviews/query/query_plan.md#three-distinct-timestamp-contracts)
+resamples the frontiers at B and waits for the selected runtime to apply them.
+
+On the legacy WAB path, the sync emits a scoped `MVCCBarrier` confirmation
 whose common `_vc` property remains empty (PChannel-level transport scope).
 Its dedicated Header lists the affected `vchannels`; the message TimeTick is C.
 Every listed VChannel receives the same complete-prefix frontier C; query plans
@@ -490,8 +501,10 @@ internal cancellation must not escape as a SubscriptionError. Failed create
 acknowledgements also release the event gate before joining the worker.
 
 `GetQueryPlanRequest.barrier_mvcc` requests a fixed read timestamp on the primary
-RW WAL. The TimeTick inspector coalesces per-VChannel requests and publishes an
-MVCCBarrier after the acknowledged prefix reaches the requested timestamp.
+RW WAL. See [VChannel query barriers](#vchannel-query-barriers) for how the
+writer certifies this timestamp. The following delivery rules apply to scoped
+`MVCCBarrier` records, including records replayed from an older writer.
+
 The barrier carries target VChannels and traverses the same ordered WAB/scanner
 path as confirmations. Durable barriers confirm the full WAL prefix; volatile
 barriers advance only scoped query visibility and Summary read coverage.

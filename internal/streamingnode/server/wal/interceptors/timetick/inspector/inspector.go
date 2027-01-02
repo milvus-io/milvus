@@ -22,9 +22,16 @@ type TimeTickSyncOperator interface {
 	// Sync operation is a blocking operation, and not thread-safe, will only call in one goroutine.
 	Sync(ctx context.Context, forcePersisted bool)
 
-	// SyncWithQueryBarriers publishes scoped query progress with a normal
-	// sync. Returns published VChannel frontiers, not consumption watermarks.
+	// SyncWithQueryBarriers returns the confirmed ACK prefix for each requested
+	// VChannel. A replica can confirm a prefix beyond both data frontiers.
+	// Use SnapshotAt to resolve the execution bounds for the original read.
 	SyncWithQueryBarriers(ctx context.Context, forcePersisted bool, barriers map[string]uint64) (map[string]uint64, error)
+}
+
+// confirmedPrefixOperator reports when the outstanding appends let the next sync
+// cover target, so barrier waiters need not poll the prefix.
+type confirmedPrefixOperator interface {
+	WaitConfirmed(ctx context.Context, target uint64) error
 }
 
 type recoveryBarrierSyncOperator interface {
@@ -33,8 +40,11 @@ type recoveryBarrierSyncOperator interface {
 
 // TimeTickSyncInspector is the inspector to sync time tick.
 type TimeTickSyncInspector interface {
-	// EnsureBarrier returns when a confirmation covering the VChannel target
-	// has been published into WAB. It never waits for downstream consumption.
+	// EnsureBarrier waits for a complete ACK prefix covering the target and
+	// delivery of its confirmation to WAB. The caller resolves the execution
+	// frontiers and waits for downstream visibility separately.
+	// On a replica writer it first waits for the appends that hold the prefix
+	// below the target, then syncs without relying on the periodic heartbeat.
 	// Callers must first pass the target through TSOAllocator.BarrierUntil with
 	// their request context, so unallocated targets cannot stall shared syncs.
 	EnsureBarrier(ctx context.Context, channel types.PChannelInfo, vchannel string, timetick uint64) error

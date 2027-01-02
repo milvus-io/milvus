@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -31,6 +32,7 @@ type AckManager struct {
 	acknowledgedDetails  sortedDetails         // All ack details which time tick less than lastConfirmedTimeTick will be temporarily kept here until sync operation happens.
 	lastConfirmedManager *lastConfirmedManager // The last confirmed message id manager.
 	metrics              *metricsutil.TimeTickMetrics
+	confirmed            syncutil.WatermarkNotifier // mirrors lastConfirmedTimeTick for WaitConfirmed.
 }
 
 // NewAckManager creates a new timestampAckHelper.
@@ -52,6 +54,7 @@ func NewAckManager(
 	// Rebuild the same confirmed-message heap used by live acknowledgements.
 	// These historical entries must not be republished through acknowledgedDetails.
 	manager.lastConfirmedManager.AddConfirmedDetails(recovered, lastConfirmedTimeTick)
+	manager.confirmed.Advance(lastConfirmedTimeTick)
 	return manager
 }
 
@@ -150,6 +153,20 @@ func (ta *AckManager) SyncAndGetAcknowledged(ctx context.Context) ([]*AckDetail,
 	return details, nil
 }
 
+// WaitConfirmed waits until the appends allocated so far let the confirmed prefix
+// reach target. A failed append also finishes. It returns at once if nothing has
+// been allocated up to target: only a sync can then move the prefix that far.
+func (ta *AckManager) WaitConfirmed(ctx context.Context, target uint64) error {
+	ta.mu.Lock()
+	allocated := ta.lastAllocatedTimeTick
+	ta.mu.Unlock()
+	if allocated < target {
+		return nil
+	}
+	_, err := ta.confirmed.Wait(ctx, target)
+	return err
+}
+
 // ack marks the timestamp as acknowledged.
 func (ta *AckManager) ack(acker *Acker) {
 	ta.mu.Lock()
@@ -179,6 +196,7 @@ func (ta *AckManager) popUntilLastAllAcknowledged() {
 
 	ta.lastConfirmedManager.AddConfirmedDetails(acknowledgedDetails, ta.lastConfirmedTimeTick)
 	ta.acknowledgedDetails = append(ta.acknowledgedDetails, acknowledgedDetails...)
+	ta.confirmed.Advance(ta.lastConfirmedTimeTick)
 }
 
 // TakeAcknowledgedForSwitch transfers the old batch while PChannel writes and
@@ -202,6 +220,7 @@ func (ta *AckManager) CompleteWALSwitch(boundary *Acker, start message.MessageID
 	ta.notAckHeap.Pop()
 	ta.acknowledgedDetails = nil
 	ta.lastConfirmedTimeTick = boundary.Timestamp()
+	ta.confirmed.Advance(ta.lastConfirmedTimeTick)
 	ta.lastConfirmedManager = newLastConfirmedManager(start)
 	ta.metrics.CountAcknowledgeTimeTick(false)
 	ta.metrics.UpdateLastConfirmedTimeTick(ta.lastConfirmedTimeTick)

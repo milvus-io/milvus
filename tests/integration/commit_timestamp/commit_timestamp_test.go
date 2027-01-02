@@ -18,6 +18,7 @@ package commit_timestamp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"strconv"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -43,15 +45,7 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
-const (
-	dim = 128
-
-	// commitTsOffset is how far into the future setCommitTimestamp stamps a
-	// segment when a test needs reads and DML to land before the commit
-	// timestamp. It has to cover bringing the coordinator back up, building
-	// the index and loading the collection.
-	commitTsOffset = 30 * time.Second
-)
+const dim = 128
 
 func TestCommitTimestampSuite(t *testing.T) {
 	suite.Run(t, new(CommitTimestampSuite))
@@ -64,6 +58,8 @@ type CommitTimestampSuite struct {
 func (s *CommitTimestampSuite) SetupSuite() {
 	// setCommitTimestamp stamps the final sort outputs to simulate imported segments.
 	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ImportCheckIntervalHigh.Key, "0.1")
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.ImportScheduleInterval.Key, "0.1")
 	s.MiniClusterSuite.SetupSuite()
 }
 
@@ -100,21 +96,16 @@ func (s *CommitTimestampSuite) listDataSegments(ctx context.Context, collectionI
 	return segments
 }
 
-// setCommitTimestamp stamps every flushed segment of the collection with a
-// commit timestamp `offset` in the future and returns it along with the
-// segments it modified. This simulates an import segment without going through
-// the actual import pipeline.
+// setCommitTimestamp stamps flushed segments for tests that only read after
+// commit. Tests that cross the commit boundary need a real CommitImport in the WAL.
 //
 // DataCoord serves segment meta from its in-memory SegmentsInfo, which is
 // loaded from etcd at startup, so a write straight into etcd is invisible to a
 // running coordinator: compaction plans, MVCC filtering and GC all read the
 // in-memory copy. The write is therefore made while the coordinator is down.
-// The commit timestamp is composed after the shutdown so that its offset only
-// has to cover what the caller does next, not the shutdown itself.
 func (s *CommitTimestampSuite) setCommitTimestamp(
 	collectionName string,
 	collectionID int64,
-	offset time.Duration,
 ) (uint64, []int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -139,7 +130,7 @@ func (s *CommitTimestampSuite) setCommitTimestamp(
 	}, time.Minute, time.Second, "flushed segments were never sorted")
 
 	s.Cluster.DefaultMixCoord().Stop()
-	commitTs := tsoutil.ComposeTSByTime(time.Now().Add(offset))
+	commitTs := tsoutil.ComposeTSByTime(time.Now())
 
 	var segmentIDs []int64
 	for key, seg := range s.listDataSegments(ctx, collectionID) {
@@ -165,7 +156,6 @@ func (s *CommitTimestampSuite) setCommitTimestamp(
 	// This fixture changes SegmentInfo out of band rather than appending a
 	// CommitImport. Publish a real WAL fence as well: Strong reads use the
 	// latest relevant write, not wall-clock time or arbitrary etcd edits.
-	// A future commit timestamp must remain invisible until a later barrier.
 	flush, err := s.Cluster.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{
 		CollectionNames: []string{collectionName},
 	})
@@ -174,12 +164,77 @@ func (s *CommitTimestampSuite) setCommitTimestamp(
 	return commitTs, segmentIDs
 }
 
-// createCollectionAndInsert creates a collection, inserts rows, and flushes.
-// Returns (collectionName, collectionID).
-func (s *CommitTimestampSuite) createCollectionAndInsert(
-	ctx context.Context,
-	rowNum int,
-) (string, int64) {
+// prepareImport stages PKs 1..rowNum without publishing the imported rows.
+func (s *CommitTimestampSuite) prepareImport(ctx context.Context, collName string, rowNum int) string {
+	rows := make([]map[string]any, rowNum)
+	for i := range rows {
+		rows[i] = map[string]any{
+			integration.Int64Field:    i + 1,
+			integration.FloatVecField: [dim]float32{float32(i + 1)},
+		}
+	}
+	data, err := json.Marshal(rows)
+	s.Require().NoError(err)
+	file := path.Join(s.Cluster.RootPath(), "json", collName+".json")
+	s.Require().NoError(s.Cluster.ChunkManager.Write(ctx, file, data))
+	resp, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
+		CollectionName: collName,
+		Files:          []*internalpb.ImportFile{{Paths: []string{file}}},
+		Options:        []*commonpb.KeyValuePair{{Key: "auto_commit", Value: "false"}},
+	})
+	s.Require().NoError(merr.CheckRPCCall(resp, err))
+	s.waitForImportState(ctx, resp.GetJobID(), internalpb.ImportJobState_Uncommitted)
+	return resp.GetJobID()
+}
+
+func (s *CommitTimestampSuite) waitForImportState(ctx context.Context, jobID string, want internalpb.ImportJobState) *internalpb.GetImportProgressResponse {
+	for {
+		progress, err := s.Cluster.ProxyClient.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{JobID: jobID})
+		s.Require().NoError(merr.CheckRPCCall(progress, err))
+		if progress.GetState() == want {
+			return progress
+		}
+		s.Require().NotEqual(internalpb.ImportJobState_Failed, progress.GetState(), progress.GetReason())
+		s.Require().NotEqual(internalpb.ImportJobState_Completed, progress.GetState(), "import committed before %s", want)
+		select {
+		case <-ctx.Done():
+			s.FailNowf("import timed out", "job %s in %s, waiting for %s", jobID, progress.GetState(), want)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// commitImport publishes the staged rows through the WAL and refreshes the
+// already loaded collection. All imported segments share one shard's commit ts.
+func (s *CommitTimestampSuite) commitImport(ctx context.Context, jobID string) uint64 {
+	id, err := strconv.ParseInt(jobID, 10, 64)
+	s.Require().NoError(err)
+	status, err := s.Cluster.DefaultMixCoord().MustGetClient(ctx).CommitImport(ctx, &datapb.CommitImportRequest{JobId: id})
+	s.Require().NoError(merr.CheckRPCCall(status, err))
+	progress := s.waitForImportState(ctx, jobID, internalpb.ImportJobState_Completed)
+
+	var commitTs uint64
+	for _, seg := range s.listDataSegments(ctx, progress.GetCollectionId()) {
+		if seg.GetCommitTimestamp() == 0 {
+			continue // Ordinary inserts have no import commit timestamp.
+		}
+		if commitTs != 0 {
+			s.Require().Equal(commitTs, seg.GetCommitTimestamp())
+		}
+		commitTs = seg.GetCommitTimestamp()
+	}
+	s.Require().Positive(commitTs, "missing import commit timestamp")
+
+	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
+		CollectionName: progress.GetCollectionName(),
+		Refresh:        true,
+	})
+	s.Require().NoError(merr.CheckRPCCall(load, err))
+	s.WaitForLoadRefresh(ctx, "", progress.GetCollectionName())
+	return commitTs
+}
+
+func (s *CommitTimestampSuite) createCollection(ctx context.Context) string {
 	collName := "CommitTs_" + funcutil.RandomString(6)
 
 	schema := integration.ConstructSchema(collName, dim, false)
@@ -193,7 +248,12 @@ func (s *CommitTimestampSuite) createCollectionAndInsert(
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(createResp))
+	return collName
+}
 
+// createCollectionAndInsert creates a collection, inserts rows, and flushes.
+func (s *CommitTimestampSuite) createCollectionAndInsert(ctx context.Context, rowNum int) (string, int64) {
+	collName := s.createCollection(ctx)
 	pkColumn := integration.NewInt64FieldDataWithStart(integration.Int64Field, rowNum, 1)
 	vecColumn := integration.NewFloatVectorFieldData(integration.FloatVecField, rowNum, dim)
 	insertResp, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
@@ -255,10 +315,7 @@ func (s *CommitTimestampSuite) queryCountWithTs(ctx context.Context, collName st
 		},
 	}
 	if guaranteeTs > 0 {
-		// Customized, not the proto default Strong: the delegator replaces a
-		// Strong read's guarantee timestamp with the WAL's current MVCC
-		// timestamp (speedupGuranteeTS), which drops a timestamp that lies in
-		// the future and serves the read at "now" instead of waiting for it.
+		// Customized keeps the requested timestamp when planning the read.
 		req.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
 		req.GuaranteeTimestamp = guaranteeTs
 	} else {
@@ -279,7 +336,7 @@ func (s *CommitTimestampSuite) queryCountWithTs(ctx context.Context, collName st
 }
 
 // deleteByPKs deletes the first N PKs (1-based) from the collection.
-func (s *CommitTimestampSuite) deleteByPKs(ctx context.Context, collName string, count int) {
+func (s *CommitTimestampSuite) deleteByPKs(ctx context.Context, collName string, count int) uint64 {
 	pks := make([]string, count)
 	for i := 0; i < count; i++ {
 		pks[i] = strconv.FormatInt(int64(i+1), 10)
@@ -291,6 +348,7 @@ func (s *CommitTimestampSuite) deleteByPKs(ctx context.Context, collName string,
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(deleteResp.GetStatus()))
+	return deleteResp.GetTimestamp()
 }
 
 // searchWithTs performs a search with explicit guarantee timestamp. Returns result count.
@@ -317,35 +375,16 @@ func (s *CommitTimestampSuite) TestMVCC_Visibility() {
 
 	const rowNum = 100
 
-	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
-
-	tBefore := tsoutil.ComposeTSByTime(time.Now())
-
-	// Set commit_ts to a future time to test MVCC
-	tCommit, _ := s.setCommitTimestamp(collName, collectionID, commitTsOffset)
-	tAfterCommit := tsoutil.AddPhysicalDurationOnTs(tCommit, 2*time.Second)
-
+	collName := s.createCollection(ctx)
 	s.buildIndexAndLoad(ctx, collName)
+	jobID := s.prepareImport(ctx, collName, rowNum)
+	s.Require().Zero(s.queryCountWithTs(ctx, collName, 0), "strong reads must not see pending imports")
 
-	// Query with guarantee_ts < commit_ts → 0 rows
-	count := s.queryCountWithTs(ctx, collName, tBefore)
-	s.Equal(int64(0), count,
-		"MVCC: query before commit_ts should return 0 rows")
-
-	// Strong consistency query (guarantee_ts = now < commit_ts) → 0 rows
-	count = s.queryCountWithTs(ctx, collName, 0)
-	s.Equal(int64(0), count,
-		"MVCC: strong consistency query should return 0 rows when commit_ts is in the future")
-
-	// Query with guarantee_ts = commit_ts → all rows
-	count = s.queryCountWithTs(ctx, collName, tCommit)
-	s.Equal(int64(rowNum), count,
-		"MVCC: query at commit_ts should return all rows")
-
-	// Query with guarantee_ts > commit_ts → all rows
-	count = s.queryCountWithTs(ctx, collName, tAfterCommit)
-	s.Equal(int64(rowNum), count,
-		"MVCC: query after commit_ts should return all rows")
+	// Read both sides of the boundary with the committed segments loaded.
+	commitTs := s.commitImport(ctx, jobID)
+	s.Zero(s.queryCountWithTs(ctx, collName, commitTs-1))
+	s.EqualValues(rowNum, s.queryCountWithTs(ctx, collName, commitTs))
+	s.EqualValues(rowNum, s.queryCountWithTs(ctx, collName, commitTs+1))
 }
 
 func (s *CommitTimestampSuite) TestMVCC_StrongConsistency_CommitTsInPast() {
@@ -357,7 +396,7 @@ func (s *CommitTimestampSuite) TestMVCC_StrongConsistency_CommitTsInPast() {
 	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
 
 	// Set commit_ts to now (in the past by the time query runs)
-	s.setCommitTimestamp(collName, collectionID, 0)
+	s.setCommitTimestamp(collName, collectionID)
 
 	s.buildIndexAndLoad(ctx, collName)
 
@@ -375,22 +414,13 @@ func (s *CommitTimestampSuite) TestSearch_WithGuaranteeTs() {
 
 	const rowNum = 100
 
-	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
-
-	tBefore := tsoutil.ComposeTSByTime(time.Now())
-	tCommit, _ := s.setCommitTimestamp(collName, collectionID, commitTsOffset)
-
+	collName := s.createCollection(ctx)
 	s.buildIndexAndLoad(ctx, collName)
+	jobID := s.prepareImport(ctx, collName, rowNum)
+	commitTs := s.commitImport(ctx, jobID)
 
-	// Search with guarantee_ts < commit_ts → 0 results
-	resultCount := s.searchWithTs(ctx, collName, tBefore, 10)
-	s.Equal(0, resultCount,
-		"search before commit_ts should return 0 results")
-
-	// Search with guarantee_ts = commit_ts → results
-	resultCount = s.searchWithTs(ctx, collName, tCommit, 10)
-	s.Greater(resultCount, 0,
-		"search at commit_ts should return results")
+	s.Zero(s.searchWithTs(ctx, collName, commitTs-1, 10))
+	s.Positive(s.searchWithTs(ctx, collName, commitTs, 10))
 }
 
 // ─── Delete ──────────────────────────────────────────────────────────────
@@ -405,7 +435,7 @@ func (s *CommitTimestampSuite) TestDelete_AfterCommitTs() {
 	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
 
 	// commit_ts in the past so delete_ts > commit_ts
-	s.setCommitTimestamp(collName, collectionID, 0)
+	s.setCommitTimestamp(collName, collectionID)
 
 	s.buildIndexAndLoad(ctx, collName)
 
@@ -429,20 +459,21 @@ func (s *CommitTimestampSuite) TestDelete_BeforeCommitTs() {
 	const rowNum = 100
 	const deleteCount = 10
 
-	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
-
-	// commit_ts in the future so delete_ts < commit_ts
-	commitTs, _ := s.setCommitTimestamp(collName, collectionID, commitTsOffset)
-
+	// Delete existing rows while an import containing the same PKs is pending.
+	collName, _ := s.createCollectionAndInsert(ctx, deleteCount)
 	s.buildIndexAndLoad(ctx, collName)
+	jobID := s.prepareImport(ctx, collName, rowNum)
+	s.Require().EqualValues(deleteCount, s.queryCountWithTs(ctx, collName, 0))
 
-	s.deleteByPKs(ctx, collName, deleteCount)
-	time.Sleep(2 * time.Second)
+	deleteTs := s.deleteByPKs(ctx, collName, deleteCount)
+	s.Require().Positive(deleteTs)
+	s.Require().Zero(s.queryCountWithTs(ctx, collName, deleteTs))
 
-	// Delete before commit_ts should NOT take effect — query at commit_ts
-	count := s.queryCountWithTs(ctx, collName, commitTs)
-	s.Equal(int64(rowNum), count,
-		"delete before commit_ts should not take effect")
+	commitTs := s.commitImport(ctx, jobID)
+	s.Require().Less(deleteTs, commitTs)
+	s.Zero(s.queryCountWithTs(ctx, collName, commitTs-1))
+	s.EqualValues(rowNum, s.queryCountWithTs(ctx, collName, commitTs),
+		"the earlier delete must not remove any of the imported rows")
 }
 
 // ─── Upsert ──────────────────────────────────────────────────────────────
@@ -457,7 +488,7 @@ func (s *CommitTimestampSuite) TestUpsert_AfterCommitTs() {
 	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
 
 	// commit_ts in the past so upsert_ts > commit_ts
-	s.setCommitTimestamp(collName, collectionID, 0)
+	s.setCommitTimestamp(collName, collectionID)
 
 	s.buildIndexAndLoad(ctx, collName)
 
@@ -499,12 +530,9 @@ func (s *CommitTimestampSuite) TestUpsert_BeforeCommitTs() {
 	const rowNum = 100
 	const upsertCount = 20
 
-	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
-
-	// commit_ts in the future so upsert_ts < commit_ts
-	commitTs, _ := s.setCommitTimestamp(collName, collectionID, commitTsOffset)
-
+	collName := s.createCollection(ctx)
 	s.buildIndexAndLoad(ctx, collName)
+	jobID := s.prepareImport(ctx, collName, rowNum)
 
 	pkColumn := integration.NewInt64FieldDataWithStart(integration.Int64Field, upsertCount, 1)
 	vecColumn := integration.NewFloatVectorFieldData(integration.FloatVecField, upsertCount, dim)
@@ -516,14 +544,12 @@ func (s *CommitTimestampSuite) TestUpsert_BeforeCommitTs() {
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(upsertResp.GetStatus()))
 
-	time.Sleep(2 * time.Second)
-
-	// Upsert before commit_ts: the delete part should not take effect on the
-	// import segment (row didn't exist yet at upsert time), so we should see
-	// rowNum + upsertCount rows at commit_ts.
-	count := s.queryCountWithTs(ctx, collName, commitTs)
-	s.Equal(int64(rowNum+upsertCount), count,
-		"upsert before commit_ts: delete part should not apply, expect %d rows", rowNum+upsertCount)
+	commitTs := s.commitImport(ctx, jobID)
+	s.Require().Positive(upsertResp.GetTimestamp())
+	s.Require().Less(upsertResp.GetTimestamp(), commitTs)
+	s.EqualValues(upsertCount, s.queryCountWithTs(ctx, collName, commitTs-1))
+	s.EqualValues(rowNum+upsertCount, s.queryCountWithTs(ctx, collName, commitTs),
+		"the delete part of the earlier upsert must not remove imported rows")
 }
 
 // ─── Compaction ──────────────────────────────────────────────────────────
@@ -577,7 +603,7 @@ func (s *CommitTimestampSuite) TestCompaction_NormalizesCommitTs() {
 	s.Require().NoError(err)
 	collectionID := showResp.GetCollectionIds()[0]
 
-	commitTs, modifiedSegIDs := s.setCommitTimestamp(collName, collectionID, 0)
+	commitTs, modifiedSegIDs := s.setCommitTimestamp(collName, collectionID)
 	s.Require().GreaterOrEqual(len(modifiedSegIDs), 2,
 		"should have at least 2 segments to compact")
 
@@ -660,7 +686,7 @@ func (s *CommitTimestampSuite) TestGC_ImportSegmentNotPrematurelyDropped() {
 	collName, collectionID := s.createCollectionAndInsert(ctx, rowNum)
 
 	// Set commit_ts to now
-	s.setCommitTimestamp(collName, collectionID, 0)
+	s.setCommitTimestamp(collName, collectionID)
 
 	s.buildIndexAndLoad(ctx, collName)
 

@@ -28,8 +28,20 @@ import (
 
 func TestMVCCBarrierSyncPersistenceAndDelivery(t *testing.T) {
 	resource.InitForTest(t)
-	for _, busy := range []bool{false, true} {
-		t.Run(map[bool]string{false: "idle", true: "pending-data"}[busy], func(t *testing.T) {
+	defer resource.Resource().TimeTickInspector().Close()
+	for _, tc := range []struct {
+		name      string
+		replicaID int64
+		busy      bool
+		force     bool
+	}{
+		{name: "idle"},
+		{name: "pending-data", busy: true},
+		{name: "replica-idle", replicaID: 7},
+		{name: "replica-pending-data", replicaID: 7, busy: true},
+		{name: "replica-forced", replicaID: 7, force: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			mockey.PatchConvey("barrier uses existing ACK batch persistence policy", t, func() {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
@@ -42,39 +54,65 @@ func TestMVCCBarrierSyncPersistenceAndDelivery(t *testing.T) {
 				future := syncutil.NewFuture[wal.WAL]()
 				mockWAL := &mock_wal.MockWAL{}
 				future.Set(mockWAL)
-				op := newTimeTickSyncOperator(&interceptors.InterceptorBuildParam{MVCCManager: mvcc.NewMVCCManager(ts), ChannelInfo: types.PChannelInfo{Name: "barrier", Term: 1}, WAL: future, LastTimeTickMessage: initial, LastConfirmedMessageID: id, WriteAheadBuffer: buffer})
+				manager := mvcc.NewMVCCManager(ts)
+				manager.ApplyRecoveryBarrier("v", ts)
+				op := newTimeTickSyncOperator(&interceptors.InterceptorBuildParam{
+					MVCCManager:            manager,
+					ChannelInfo:            types.PChannelInfo{Name: "barrier", Term: 1, WALReplicaID: tc.replicaID},
+					WAL:                    future,
+					LastTimeTickMessage:    initial,
+					LastConfirmedMessageID: id,
+					WriteAheadBuffer:       buffer,
+				})
 				defer op.Close()
-				if busy {
+				growing := ts
+				if tc.busy {
 					acker, err := op.AckManager().Allocate(ctx)
 					require.NoError(t, err)
-					msg := message.NewInsertMessageBuilderV1().WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).WithVChannel("v").MustBuildMutable().WithTimeTick(acker.Timestamp()).WithLastConfirmed(id).IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+					growing = acker.Timestamp()
+					msg := message.NewInsertMessageBuilderV1().
+						WithHeader(&message.InsertMessageHeader{}).
+						WithBody(&msgpb.InsertRequest{}).
+						WithVChannel("v").MustBuildMutable().
+						WithTimeTick(growing).WithLastConfirmed(id).
+						IntoImmutableMessage(walimplstest.NewTestMessageID(2))
 					acker.Ack(ack.OptImmutableMessage(msg))
 				}
 				target, err := resource.Resource().TSOAllocator().Allocate(ctx)
 				require.NoError(t, err)
 				channels := make([]string, 100)
 				barriers := make(map[string]uint64, len(channels))
-				for i := range channels {
+				channels[0] = "v"
+				for i := 1; i < len(channels); i++ {
 					channels[i] = fmt.Sprintf("v%03d%s", i, strings.Repeat("x", 100))
-					barriers[channels[i]] = target
+				}
+				for _, channel := range channels {
+					barriers[channel] = target
+				}
+				persist := tc.busy || tc.force
+				kind := message.MessageTypeMVCCBarrier
+				if tc.replicaID != 0 {
+					kind = message.MessageTypeTimeTick
 				}
 				failed := true
 				patch := mockey.Mock((*mock_wal.MockWAL).Append).To(func(_ *mock_wal.MockWAL, appendCtx context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
-					require.Equal(t, message.MessageTypeMVCCBarrier, msg.MessageType())
-					require.Equal(t, busy, msg.IsPersisted())
-					require.Equal(t, !busy, utility.GetNotPersisted(appendCtx) != nil)
+					require.Equal(t, kind, msg.MessageType())
+					require.Equal(t, persist, msg.IsPersisted())
+					require.Equal(t, !persist, utility.GetNotPersisted(appendCtx) != nil)
 					require.GreaterOrEqual(t, msg.TimeTick(), target)
-					require.Equal(t, channels, message.MustAsMutableMVCCBarrierMessageV2(msg).Header().GetVchannels())
+					if tc.replicaID == 0 {
+						require.Equal(t, channels, message.MustAsMutableMVCCBarrierMessageV2(msg).Header().GetVchannels())
+					}
 					if failed {
 						return nil, context.DeadlineExceeded
 					}
 					return &types.AppendResult{MessageID: walimplstest.NewTestMessageID(3), TimeTick: msg.TimeTick()}, nil
 				}).Build()
-				published, err := op.SyncWithQueryBarriers(ctx, false, barriers)
+				published, err := op.SyncWithQueryBarriers(ctx, tc.force, barriers)
 				require.Error(t, err)
 				require.Empty(t, published)
 				failed = false
-				published, err = op.SyncWithQueryBarriers(ctx, false, barriers)
+				published, err = op.SyncWithQueryBarriers(ctx, tc.force, barriers)
 				require.NoError(t, err)
 				require.Len(t, published, len(channels), "one successful confirmation completes every pending scope")
 				for _, channel := range channels {
@@ -82,19 +120,34 @@ func TestMVCCBarrierSyncPersistenceAndDelivery(t *testing.T) {
 					require.Equal(t, published[channels[0]], published[channel])
 				}
 				require.Equal(t, 2, patch.Times())
+				// Writer handoff samples the durable tick, even after an idle read.
+				durable, err := buffer.PersistedTimeTick()
+				require.NoError(t, err)
+				if persist {
+					require.Equal(t, published["v"], durable)
+				} else {
+					require.Equal(t, ts, durable)
+				}
 				reader, err := buffer.ReadFromExclusiveTimeTick(ctx, ts)
 				require.NoError(t, err)
 				msg, err := reader.Next(ctx)
 				require.NoError(t, err)
-				if busy {
+				if tc.busy {
 					require.Equal(t, message.MessageTypeInsert, msg.MessageType())
 					msg, err = reader.Next(ctx)
 					require.NoError(t, err)
 				}
-				require.Equal(t, message.MessageTypeMVCCBarrier, msg.MessageType())
+				require.Equal(t, kind, msg.MessageType())
 				require.Equal(t, published[channels[0]], msg.TimeTick())
 				require.Empty(t, msg.VChannel())
-				require.Equal(t, channels, message.MustAsImmutableMVCCBarrierMessageV2(msg).Header().GetVchannels())
+				snapshot, ready := manager.QueryMVCC().SnapshotAt("v", target)
+				require.True(t, ready)
+				if tc.replicaID == 0 {
+					require.Equal(t, channels, message.MustAsImmutableMVCCBarrierMessageV2(msg).Header().GetVchannels())
+					require.Equal(t, mvcc.QueryVChannelMVCC{GrowingTimetick: target, TransformingTimetick: target}, snapshot)
+				} else {
+					require.Equal(t, mvcc.QueryVChannelMVCC{GrowingTimetick: growing, TransformingTimetick: ts}, snapshot)
+				}
 			})
 		})
 	}

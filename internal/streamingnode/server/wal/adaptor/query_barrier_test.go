@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	uberatomic "go.uber.org/atomic"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/mocks"
@@ -20,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -263,4 +265,83 @@ func TestQueryPlanBarrierReusesCompletePrefix(t *testing.T) {
 		require.True(t, viewerror.AsViewError(err).IsViewNotFound())
 		require.Zero(t, ensured.Times(), "a dropped channel must not be revived by a barrier")
 	})
+}
+
+func TestQueryPlanBarrierResamplesReplicaFrontiers(t *testing.T) {
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	const barrier uint64 = 175
+	msg := func(ts uint64, kind message.MessageType) message.ImmutableMessage {
+		return message.NewMutableMessageBeforeAppend(nil, map[string]string{
+			"_t": strconv.FormatInt(int64(kind), 10), "_vc": "v",
+		}).WithTimeTick(ts).IntoImmutableMessage(nil)
+	}
+	for _, tc := range []struct {
+		name    string
+		prefix  []message.ImmutableMessage
+		through uint64
+		syncErr error
+		want    *viewpb.QueryPlanMVCC
+	}{
+		{
+			name: "idle", through: 250,
+			want: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 100},
+		},
+		{
+			name: "delete before and insert after the read", through: 250,
+			prefix: []message.ImmutableMessage{msg(150, message.MessageTypeDelete), msg(200, message.MessageTypeInsert)},
+			want:   &viewpb.QueryPlanMVCC{GrowingTimetick: barrier, TransformingTimetick: 150},
+		},
+		{name: "channel dropped", through: 250, prefix: []message.ImmutableMessage{msg(150, message.MessageTypeDropCollection)}},
+		{name: "incomplete prefix", through: 170},
+		{name: "writer fenced after publication", through: 250, syncErr: status.NewChannelFenced("p")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("resolve the fixed snapshot after synchronizing the writer", t, func() {
+				manager := mvcc.NewMVCCManager(100)
+				manager.ApplyRecoveryBarrier("v", 100)
+				channel := streamingtypes.PChannelInfo{Name: "p", WALReplicaID: 7, AccessMode: streamingtypes.AccessModeRW}
+				fenced := uberatomic.NewBool(false)
+				mockey.Mock((*roWALAdaptorImpl).Channel).Return(channel).Build()
+				ensure := func(_ context.Context, ch streamingtypes.PChannelInfo, vc string, ts uint64) error {
+					require.Equal(t, channel, ch)
+					require.Equal(t, "v", vc)
+					require.Equal(t, barrier, ts)
+					manager.QueryMVCC().Publish(queryMVCCMessages(tc.prefix), tc.through, nil)
+					fenced.Store(tc.syncErr != nil)
+					return tc.syncErr
+				}
+				ensured := mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "EnsureBarrier")).To(ensure).Build()
+				w := &walAdaptorImpl{
+					roWALAdaptorImpl: &roWALAdaptorImpl{},
+					isFenced:         fenced,
+					param:            &interceptors.InterceptorBuildParam{MVCCManager: manager},
+				}
+				got, err := w.resolveBarrierMVCC(t.Context(), "v", barrier)
+				require.Equal(t, 1, ensured.Times())
+				if tc.want == nil {
+					require.Nil(t, got)
+					require.Error(t, err)
+					if tc.syncErr != nil {
+						require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+						// A retry can see the published prefix before the old writer exits.
+						retry, retryErr := w.resolveBarrierMVCC(t.Context(), "v", barrier)
+						require.Nil(t, retry)
+						require.Error(t, retryErr)
+						require.True(t, viewerror.AsViewError(retryErr).IsOnShutdown())
+						require.Equal(t, 1, ensured.Times())
+					} else {
+						require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+					}
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+				next, err := w.resolveBarrierMVCC(t.Context(), "v", barrier)
+				require.NoError(t, err)
+				require.Equal(t, got, next)
+				require.Equal(t, 1, ensured.Times(), "reuse the completed prefix")
+			})
+		})
+	}
 }

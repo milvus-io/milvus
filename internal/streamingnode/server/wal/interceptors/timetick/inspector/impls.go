@@ -190,7 +190,7 @@ func (s *timeTickSyncInspectorImpl) asyncSync(pchannelName string, persisted boo
 		}()
 		if recovery, ok := operator.(recoveryBarrierSyncOperator); wantRecovery && ok {
 			ticks, published, err := recovery.SyncRecoveryBarrier(state.ctx, targets)
-			s.completeBarriers(state, ticks, err)
+			s.finishBarrierSync(state, operator, ticks, err)
 			if !published {
 				// Retry on the next periodic sync. Immediate rescheduling would
 				// spin while an earlier append still owns the oldest Acker.
@@ -207,7 +207,7 @@ func (s *timeTickSyncInspectorImpl) asyncSync(pchannelName string, persisted boo
 			return
 		}
 		tick, err := operator.SyncWithQueryBarriers(state.ctx, persisted, targets)
-		s.completeBarriers(state, tick, err)
+		s.finishBarrierSync(state, operator, tick, err)
 	}()
 	return true
 }
