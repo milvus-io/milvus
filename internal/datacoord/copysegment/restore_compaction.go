@@ -73,14 +73,16 @@ func (c *Checker) materializeRestoreDeletes(job CopySegmentJob) (bool, error) {
 		}
 		return true, nil
 	}
-	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO, c.Meta.ReadManifestSnapshotMetaWithIO)
+	// Every file is already copied, and an external source may be gone by now.
+	// Use the restored collection's schema instead of rereading the snapshot.
+	coll, err := c.Meta.GetCollectionOrNotFound(job.GetCollectionId())
 	if err != nil {
 		return false, err
 	}
 	keys := make([]string, 0, len(groups))
 	for key, plan := range groups {
 		keys = append(keys, key)
-		plan.Schema = snapshot.Collection.GetSchema()
+		plan.Schema = coll.Schema
 		sort.Slice(plan.InputSegments, func(i, j int) bool { return plan.InputSegments[i] < plan.InputSegments[j] })
 	}
 	sort.Strings(keys)
