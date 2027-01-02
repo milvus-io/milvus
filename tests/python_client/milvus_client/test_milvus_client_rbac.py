@@ -1,4 +1,5 @@
 import time
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
@@ -1017,26 +1018,26 @@ class TestMilvusClientRbacInvalid(_TestMilvusClientRbacTrackedBase):
     # ==================== P2 Edge Cases ====================
 
     @pytest.mark.xdist_group(name="rbac_serial")
-    @pytest.mark.tags(CaseLabel.L2, CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L3, CaseLabel.RBAC)
     def test_milvus_client_remove_root_from_default_role(self, host, port):
-        """
-        target: test milvus client api revoke root from admin and public role
-        method: try to revoke root user from admin and public role, then restore
-        expected: revoke succeeds (no error), root is restored afterwards
-        """
+        """Run on an isolated RBAC instance because root bindings are shared across workers."""
         client = self._client()
-        try:
-            # revoke root from admin role — succeeds without error
-            self.revoke_role(client, user_name=ct.default_user, role_name="admin")
-            # revoke root from public role — succeeds without error
-            self.revoke_role(client, user_name=ct.default_user, role_name="public")
-        finally:
-            # FIX: restore root's admin and public roles after revoke
-            self.grant_role(client, user_name=ct.default_user, role_name="admin")
-            self.grant_role(client, user_name=ct.default_user, role_name="public")
-        # verify root has admin role restored
-        user_info, _ = self.describe_user(client, user_name=ct.default_user)
-        assert "admin" in user_info.get("roles", [])
+
+        def root_roles():
+            info, _ = self.describe_user(client, user_name=ct.default_user)
+            return set(info["roles"])
+
+        original = root_roles()
+        bound = original & {"admin", "public"}
+        if not bound:
+            pytest.skip("Root has no default role bindings to revoke")
+        with ExitStack() as restore:
+            for role in sorted(bound):
+                # Register first so even a lost revoke response cannot bypass restoration.
+                restore.callback(self.grant_role, client, user_name=ct.default_user, role_name=role)
+                self.revoke_role(client, user_name=ct.default_user, role_name=role)
+            assert root_roles() == original - bound
+        assert root_roles() == original
 
     @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_remove_user_from_unbind_role(self, host, port):
