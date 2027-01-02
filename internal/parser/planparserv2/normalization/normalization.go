@@ -69,7 +69,7 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 			if valueKindOf(value) != kindArray {
 				return original
 			}
-			parts = append(parts, newArrayEquality(columnInfo, value))
+			parts = append(parts, inheritTemplateBinding(newArrayEquality(columnInfo, value), original, term))
 		}
 		return exprutil.BuildBalancedBinary(planpb.BinaryExpr_LogicalOr, parts)
 	}
@@ -123,12 +123,12 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 		// Native membership cannot execute array candidates, even in a homogeneous list.
 		if kind == kindArray {
 			for _, value := range values {
-				parts = append(parts, newArrayEquality(columnInfo, value))
+				parts = append(parts, inheritTemplateBinding(newArrayEquality(columnInfo, value), original, term))
 			}
 			continue
 		}
 		// Leave singleton lowering to the typed optimizer.
-		parts = append(parts, newTermExpr(columnInfo, values))
+		parts = append(parts, inheritTemplateBinding(newTermExpr(columnInfo, values), original, term))
 	}
 	return exprutil.BuildBalancedBinary(planpb.BinaryExpr_LogicalOr, parts)
 }
@@ -166,6 +166,19 @@ func valueKindOf(v *planpb.GenericValue) valueKind {
 	default:
 		return kindOther
 	}
+}
+
+// Carry the source membership's template provenance to a rewritten leaf so
+// typed translation and log redaction still recognize caller-supplied values.
+func inheritTemplateBinding(expr *planpb.Expr, original *planpb.Expr, term *planpb.TermExpr) *planpb.Expr {
+	expr.IsTemplate = original.GetIsTemplate()
+	switch payload := expr.GetExpr().(type) {
+	case *planpb.Expr_TermExpr:
+		payload.TermExpr.TemplateVariableName = term.GetTemplateVariableName()
+	case *planpb.Expr_UnaryRangeExpr:
+		payload.UnaryRangeExpr.TemplateVariableName = term.GetTemplateVariableName()
+	}
+	return expr
 }
 
 // Keep the original column metadata and candidate order within each JSON bucket.

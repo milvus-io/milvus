@@ -145,6 +145,40 @@ func TestNormalizePreservesInFieldValues(t *testing.T) {
 	require.True(t, proto.Equal(snapshot, Normalize(inField)), "IsInField must preserve order and duplicates")
 }
 
+func TestNormalizePreservesTemplateBinding(t *testing.T) {
+	or := planpb.BinaryExpr_LogicalOr
+	withBinding := func(e *planpb.Expr, name string) *planpb.Expr {
+		e.IsTemplate = true
+		switch payload := e.GetExpr().(type) {
+		case *planpb.Expr_TermExpr:
+			payload.TermExpr.TemplateVariableName = name
+		case *planpb.Expr_UnaryRangeExpr:
+			payload.UnaryRangeExpr.TemplateVariableName = name
+		}
+		return e
+	}
+	templateTerm := func(col *planpb.ColumnInfo, name string, values ...*planpb.GenericValue) *planpb.Expr {
+		return withBinding(term(col, values...), name)
+	}
+
+	jsonCol := &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_JSON, NestedPath: []string{"v"}}
+	arr := arrayLiteral(schemapb.DataType_Int64, integer(7))
+	wantJSON := withBinding(logical(or,
+		withBinding(logical(or,
+			withBinding(intTerm(jsonCol, 1), "mixed"),
+			withBinding(term(jsonCol, text("secret")), "mixed")), "mixed"),
+		withBinding(comparison(jsonCol, planpb.OpType_Equal, arr), "mixed")), "mixed")
+	requireNormalized(t, templateTerm(jsonCol, "mixed", text("secret"), integer(1), arr), wantJSON)
+
+	arrayCol := &planpb.ColumnInfo{FieldId: 104, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}
+	first := arrayLiteral(arrayCol.ElementType, integer(1))
+	second := arrayLiteral(arrayCol.ElementType, integer(2))
+	wantArrays := withBinding(logical(or,
+		withBinding(comparison(arrayCol, planpb.OpType_Equal, first), "pairs"),
+		withBinding(comparison(arrayCol, planpb.OpType_Equal, second), "pairs")), "pairs")
+	requireNormalized(t, templateTerm(arrayCol, "pairs", first, second), wantArrays)
+}
+
 func requireNormalized(t *testing.T, input, want *planpb.Expr) {
 	t.Helper()
 	got := Normalize(proto.CloneOf(input))
