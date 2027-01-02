@@ -41,6 +41,12 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		return nil, err
 	}
 	if group == nil {
+		// A restart can change the scheduling mode. Discard only unassigned
+		// plans before they reserve inputs or enter the worker queue.
+		if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && task.NeedReAssignNodeID() &&
+			Params.ProxyCfg.PKUpdateEnabled.GetAsBool() != (t.GetL0DispatchThrough() != 0) {
+			return nil, merr.WrapErrIllegalCompactionPlanMsg("L0 scheduling mode changed, replan task %d", t.GetPlanID())
+		}
 		// No output transaction exists yet. Retain the original input and
 		// snapshot validation, including admission of unfinished inner sorts.
 		// Do not apply the new-task L0 exclusion here: executing L0 tasks must
@@ -104,6 +110,11 @@ func (c *Inspector) LoadMeta() error {
 			}
 			if t.NeedReAssignNodeID() {
 				if err = c.submitTask(t); err != nil {
+					// Only this branch owns a reservation. A failed claim above
+					// may refer to an input still owned by another task.
+					if task.GetType() == datapb.CompactionType_Level0DeleteCompaction {
+						c.meta.SetSegmentsCompacting(context.TODO(), task.GetInputSegments(), false)
+					}
 					mlog.Info(context.TODO(), "compactionInspector loadMeta submit task failed, defer cleanup",
 						mlog.Int64("planID", task.GetPlanID()),
 						mlog.String("type", task.GetType().String()),

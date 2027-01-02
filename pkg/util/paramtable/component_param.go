@@ -3221,7 +3221,7 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Key:          "proxy.pkUpdate.enabled",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc:          "Admit new literal PK-update requests. Disabling admission does not disable replay, materialization, CDC or reads of accepted updates. Requires compatible consumers and a restart to take effect.",
+		Doc:          "Admit new literal PK-update requests. Disabling admission does not disable replay, materialization, CDC or reads of accepted updates. Drain pending UPDATE L0 segments before disabling this setting. Otherwise L0 compaction, including DELETEs, pauses on affected channels until PK updates are re-enabled. Requires compatible consumers and a restart to take effect.",
 		Forbidden:    true,
 		Export:       false,
 	}

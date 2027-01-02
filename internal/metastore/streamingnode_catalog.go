@@ -24,6 +24,10 @@ type StreamingNodeCataLog interface {
 	// schemas. Returns nil when the record does not exist.
 	GetVChannelBase(ctx context.Context, pchannelName, vchannelName string) (*streamingpb.VChannelMeta, error)
 
+	// GetVChannelBases returns the available bases. Missing or unreadable
+	// channels are omitted so callers can defer them independently.
+	GetVChannelBases(ctx context.Context, channels []string) (map[string]*streamingpb.VChannelMeta, error)
+
 	// ListSegmentAssignment list all segment assignments for the wal.
 	ListSegmentAssignment(ctx context.Context, pChannelName string) ([]*streamingpb.SegmentAssignmentMeta, error)
 

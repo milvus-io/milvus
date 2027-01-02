@@ -16,6 +16,47 @@
 
 package meta
 
+import (
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+)
+
+// IsPendingL0Update includes reserved L0s. A partial file list must not
+// hide updates recorded in the persisted statistics.
+func IsPendingL0Update(s *SegmentInfo) bool {
+	if s.GetLevel() != datapb.SegmentLevel_L0 || !IsSegmentHealthy(s) {
+		return false
+	}
+	if s.GetStats().GetUpdateNumRows() != 0 {
+		return true
+	}
+	for _, field := range s.GetDeltalogs() {
+		for _, file := range field.GetBinlogs() {
+			if file.GetUpdateKeys() != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasPendingL0Updates includes reserved inputs. Turning off admission cannot
+// make an already committed update safe for a DELETE-only worker.
+func (m *Meta) HasPendingL0Updates(collection int64, channel string) bool {
+	_, found := m.FirstMatchingSegment(WithChannel(channel), SegmentFilterFunc(func(s *SegmentInfo) bool {
+		return s.GetCollectionID() == collection && IsPendingL0Update(s)
+	}))
+	return found
+}
+
+// FirstMatchingSegment returns just the ID because RangeReused reuses the segment wrapper.
+func (m *Meta) FirstMatchingSegment(filters ...SegmentFilter) (id int64, found bool) {
+	m.Segments.RangeReused(func(s *SegmentInfo) bool {
+		id, found = s.GetID(), true
+		return false
+	}, filters...)
+	return id, found
+}
+
 // AdvanceL0TransformCursor runs on the same private mutation pack as deltalogs
 // and Manifest publication. Concurrent completions and callback replays cannot
 // regress coverage. Unknown old coverage requires migration, not inference here.

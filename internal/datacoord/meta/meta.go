@@ -3300,13 +3300,21 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 // policy's active/idle bookkeeping, without allocating wrappers for those segments.
 // Snapshot protection applies to referenced L1/L2 segments and must not block
 // L0 delete-log compaction, which would cause delta log accumulation and write stalls.
-func (m *Meta) GetCompactableSegmentGroupByCollection() map[int64][]*SegmentInfo {
+// When supplied, pendingUpdates also records channels with reserved or importing UPDATEs.
+func (m *Meta) GetCompactableSegmentGroupByCollection(pendingUpdates map[int64]typeutil.Set[string]) map[int64][]*SegmentInfo {
 	ret := make(map[int64][]*SegmentInfo)
 	segment := &SegmentInfo{}
 	for id, segProto := range m.Segments.store.GetAllSegments() {
 		dc := m.Segments.dcStateOf(id)
 		segment.SegmentInfo = segProto
 		segment.IsCompacting = dc != nil && dc.isCompacting
+		if pendingUpdates != nil && IsPendingL0Update(segment) {
+			id := segment.GetCollectionID()
+			if pendingUpdates[id] == nil {
+				pendingUpdates[id] = typeutil.NewSet[string]()
+			}
+			pendingUpdates[id].Insert(segment.GetInsertChannel())
+		}
 		if !IsSegmentHealthy(segment) || !IsFlushed(segment) ||
 			segment.IsCompacting || segment.GetIsImporting() {
 			continue

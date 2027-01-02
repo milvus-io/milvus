@@ -404,7 +404,7 @@ func ParsePrimaryKeys2IDs(pks []PrimaryKey) *schemapb.IDs {
 	}
 	switch pks[0].Type() {
 	case schemapb.DataType_Int64:
-		int64Pks := make([]int64, 0)
+		int64Pks := make([]int64, 0, len(pks))
 		for _, pk := range pks {
 			int64Pks = append(int64Pks, pk.(*Int64PrimaryKey).Value)
 		}
@@ -414,7 +414,7 @@ func ParsePrimaryKeys2IDs(pks []PrimaryKey) *schemapb.IDs {
 			},
 		}
 	case schemapb.DataType_VarChar:
-		stringPks := make([]string, 0)
+		stringPks := make([]string, 0, len(pks))
 		for _, pk := range pks {
 			stringPks = append(stringPks, pk.(*VarCharPrimaryKey).Value)
 		}

@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
@@ -40,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ CompactionTask = (*L0CompactionTask)(nil)
@@ -70,24 +73,31 @@ func (t *L0CompactionTask) GetTaskState() taskcommon.State {
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
 }
 
-// GetTaskResource prices an L0 compaction by what the worker holds in memory:
-// the delta logs of every input L0 segment, and the PK stats logs (bloom
-// filters) of every target segment the deletes are applied to. The worker holds all target filters
-// while it routes one batch of deletes at a time. On a large collection
-// the targets' stats logs usually outweigh the delta logs. The targets are
+// GetTaskResource uses the input delta sizes and the PK stats sizes of
+// targets that need dispatch. The worker retains their Bloom filters while
+// streaming delta batches. The targets are
 // the segments the plan will select (targetSegments), read at pricing time;
 // a segment that flushes between pricing and dispatch is not counted.
 func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		var deltaSize, statsSize int64
-		for _, segID := range t.GetTaskProto().GetInputSegments() {
+		task := t.GetTaskProto()
+		partitions := newL0InputPartitions(task)
+		for _, segID := range task.GetInputSegments() {
 			segment := t.meta.GetHealthySegment(t.context(), segID)
 			if segment == nil {
 				return taskresource.Default(), false
 			}
+			if partitions != nil {
+				part := segment.GetPartitionID()
+				if part <= 0 && part != common.AllPartitionsID {
+					return taskresource.Default(), false
+				}
+				partitions.Insert(part)
+			}
 			deltaSize = meta.SaturatingAdd(deltaSize, segment.EnsureStats().GetDeltaBinlogSize())
 		}
-		targets, err := t.targetSegments()
+		targets, partitions, err := t.targetSegments(nil, partitions, false)
 		if err != nil {
 			return taskresource.Default(), false
 		}
@@ -97,7 +107,9 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 		// priced again, on the stats logs its final flush added.
 		exact := true
 		for _, segment := range targets {
-			statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
+			if l0TargetInScope(segment, partitions) {
+				statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
+			}
 			if segment.GetState() == commonpb.SegmentState_Sealed {
 				exact = false
 			}
@@ -129,6 +141,8 @@ func (t *L0CompactionTask) GetTaskVersion() int64 {
 }
 
 func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	// This attempt already has its allocation. A retry may see new target cursors.
+	t.resource.Invalidate()
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.FieldNodeID(t.GetTaskProto().GetNodeID()))
 	if t.restoreMutationApplied() {
 		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); err != nil {
@@ -152,8 +166,12 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 		log.Info(context.TODO(), "l0CompactionTask fast finish: no target segments, directly marking L0 segments as dropped",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()))
 
-		// Save segment meta with empty output segments (marks L0 input segments as dropped)
-		if err = t.SaveSegmentMeta([]*datapb.CompactionSegment{}); err != nil {
+		// Recheck coverage in case a target appeared after planning.
+		outputs, err := t.validateL0Result(&datapb.CompactionPlanResult{PlanID: plan.GetPlanID()})
+		if err == nil {
+			err = t.SaveSegmentMeta(outputs)
+		}
+		if err != nil {
 			log.Warn(context.TODO(), "l0CompactionTask fast finish failed to save segment meta", mlog.Err(err))
 			err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			if err != nil {
@@ -215,13 +233,18 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
+		outputs, err := t.validateL0Result(result)
+		if err != nil {
+			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+			return
+		}
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			return
 		}
 
-		if err = t.SaveSegmentMeta(result.GetSegments()); err != nil {
+		if err = t.SaveSegmentMeta(outputs); err != nil {
 			log.Warn(context.TODO(), "l0CompactionTask failed to save segment meta", mlog.Err(err))
 			return
 		}
@@ -255,6 +278,73 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 	}
+}
+
+// Recheck coverage before retiring inputs. Each applicable target needs a
+// worker result, including a Bloom filter miss. Unrelated partitions keep their cursors.
+func (t *L0CompactionTask) validateL0Result(result *datapb.CompactionPlanResult) ([]*datapb.CompactionSegment, error) {
+	task := t.GetTaskProto()
+	through := task.GetL0DispatchThrough()
+	outputs := result.GetSegments()
+	if through == 0 {
+		return outputs, nil
+	}
+	if result == nil || result.GetPlanID() != task.GetPlanID() {
+		return nil, merr.WrapErrDataIntegrityMsg("L0 result does not match task %d", task.GetPlanID())
+	}
+	// An assigned plan can be recovered directly into result validation.
+	partitions := newL0InputPartitions(task)
+	for _, id := range task.GetInputSegments() {
+		source := t.meta.GetSegment(t.context(), id)
+		if source == nil {
+			return nil, merr.WrapErrSegmentNotFound(id)
+		}
+		if err := validateL0Input(task, source); err != nil {
+			return nil, err
+		}
+		if partitions != nil {
+			partitions.Insert(source.GetPartitionID())
+		}
+	}
+	reported := make(typeutil.UniqueSet, len(outputs))
+	for _, segment := range outputs {
+		reported.Insert(segment.GetSegmentID())
+	}
+	targets, partitions, err := t.targetSegments(reported, partitions, false)
+	if err != nil {
+		return nil, err
+	}
+	remaining := make(map[int64]*meta.SegmentInfo, len(targets))
+	for _, target := range targets {
+		remaining[target.GetID()] = target
+	}
+	// Filter into a new slice so publication retries see the original worker result.
+	outputs = make([]*datapb.CompactionSegment, 0, len(targets))
+	for _, segment := range result.GetSegments() {
+		target, ok := remaining[segment.GetSegmentID()]
+		if !ok || !l0TargetInScope(target, partitions) {
+			return nil, merr.WrapErrDataIntegrityMsg("unexpected or repeated L0 target %d", segment.GetSegmentID())
+		}
+		if stats := segment.GetStats(); stats != nil {
+			var actual datapb.Statistics
+			storage.AccumulateDeltaStatistics(&actual, segment.GetDeltalogs())
+			if stats.GetDeltaBinlogCount() != actual.GetDeltaBinlogCount() ||
+				stats.GetDeleteNumRows() != actual.GetDeleteNumRows() ||
+				stats.GetUpdateNumRows() != actual.GetUpdateNumRows() {
+				return nil, merr.WrapErrDataIntegrityMsg("inconsistent L0 output counts for target %d", segment.GetSegmentID())
+			}
+		}
+		delete(remaining, segment.GetSegmentID())
+		if target.GetState() != commonpb.SegmentState_Dropped {
+			outputs = append(outputs, segment)
+		}
+	}
+	for id, target := range remaining {
+		if !l0TargetCovered(target, through) {
+			return nil, merr.WrapErrDataIntegrityMsg("missing L0 target %d", id)
+		}
+	}
+	return outputs, nil
 }
 
 func (t *L0CompactionTask) DropTaskOnWorker(cluster session.Cluster) {
@@ -359,30 +449,153 @@ func (t *L0CompactionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.Compac
 	return taskClone
 }
 
+func validateL0Input(plan *datapb.CompactionTask, source *meta.SegmentInfo) error {
+	part := source.GetPartitionID()
+	if source.GetLevel() != datapb.SegmentLevel_L0 || source.GetCollectionID() != plan.GetCollectionID() ||
+		source.GetInsertChannel() != plan.GetChannel() || (part <= 0 && part != common.AllPartitionsID) ||
+		(plan.GetPartitionID() != common.AllPartitionsID && part != plan.GetPartitionID()) {
+		return merr.WrapErrIllegalCompactionPlanMsg("L0 input %d outside scope of plan %d", source.GetID(), plan.GetPlanID())
+	}
+	if through := plan.GetL0DispatchThrough(); through != 0 {
+		// Publication retries may encounter inputs retired by an earlier attempt.
+		if source.GetState() != commonpb.SegmentState_Dropped && (!meta.IsFlushed(source) || source.GetIsImporting()) {
+			return merr.WrapErrIllegalCompactionPlanMsg("L0 input %d is not ready for dispatch", source.GetID())
+		}
+		if err := view.ValidateL0Deltalogs(source); err != nil {
+			return err
+		}
+		start, end := meta.SegmentEffectiveTs(source.SegmentInfo), meta.SegmentEffectiveDmlTs(source.SegmentInfo)
+		if start == 0 || end < start || end > through {
+			return merr.WrapErrIllegalCompactionPlanMsg("L0 input %d range [%d,%d] outside prefix through %d", source.GetID(), start, end, through)
+		}
+	}
+	return nil
+}
+
+// L0TargetBoundary checks that target selection covers the certified prefix.
+// Repair deliberately widens the target set to include all published bases.
+func L0TargetBoundary(plan *datapb.CompactionTask) (uint64, error) {
+	pos, through := plan.GetPos().GetTimestamp(), plan.GetL0DispatchThrough()
+	if through != 0 && len(plan.GetInputSegments()) == 0 {
+		return 0, merr.WrapErrIllegalCompactionPlanMsg("L0 prefix %d has no inputs", plan.GetPlanID())
+	}
+	if through == 0 && pos == 0 {
+		return 0, merr.WrapErrIllegalCompactionPlanMsg("L0 plan %d has no target boundary", plan.GetPlanID())
+	}
+	if through == 0 || pos == math.MaxUint64 {
+		return pos, nil
+	}
+	if pos != 0 && pos != through {
+		return 0, merr.WrapErrIllegalCompactionPlanMsg("L0 plan %d target position %d differs from dispatch boundary %d", plan.GetPlanID(), pos, through)
+	}
+	return through, nil
+}
+
+// An ALL_PARTITIONS chain can have a prefix with only private inputs.
+// Derive its scope from the same segment metadata used by each caller.
+func newL0InputPartitions(plan *datapb.CompactionTask) typeutil.UniqueSet {
+	if plan.GetL0DispatchThrough() != 0 && plan.GetPartitionID() == common.AllPartitionsID {
+		return typeutil.NewUniqueSet()
+	}
+	return nil
+}
+
 // targetSegments is the segments the task's delete records are applied to:
 // the restore targets of a restore L0 compaction, or otherwise the flushed
 // L1/L2 segments of the task's channel (and partition) whose data predates the
 // trigger position. The plan (SelectFlushedSegment) and the price
-// (GetTaskResource) select them through this one function.
-func (t *L0CompactionTask) targetSegments() ([]*meta.SegmentInfo, error) {
+// (GetTaskResource) select them through this one function. A non-nil
+// partition set restricts which of these targets need a worker result.
+func (t *L0CompactionTask) targetSegments(reported, partitions typeutil.UniqueSet, checkPending bool) ([]*meta.SegmentInfo, typeutil.UniqueSet, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
 	if taskProto.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction {
-		return t.restoreTargets()
+		targets, err := t.restoreTargets()
+		return targets, nil, err
 	}
+	// Standalone SelectFlushedSegment callers have not loaded the inputs.
+	if partitions == nil {
+		partitions = newL0InputPartitions(taskProto)
+	}
+	if partitions != nil && len(partitions) == 0 {
+		for _, id := range taskProto.GetInputSegments() {
+			source := t.meta.GetSegment(t.context(), id)
+			if source == nil {
+				return nil, nil, merr.WrapErrSegmentNotFound(id)
+			}
+			part := source.GetPartitionID()
+			if part == common.AllPartitionsID {
+				partitions = nil
+				break
+			}
+			if part <= 0 {
+				return nil, nil, merr.WrapErrDataIntegrityMsg("invalid L0 partition %d on segment %d", part, id)
+			}
+			partitions.Insert(part)
+		}
+	}
+	if partitions.Contain(common.AllPartitionsID) {
+		partitions = nil
+	}
+	boundary, err := L0TargetBoundary(taskProto)
+	if err != nil {
+		return nil, nil, err
+	}
+	through := taskProto.GetL0DispatchThrough()
 	excluded := t.meta.UnpublishedSegmentMembers(t.context(), taskProto.GetCollectionID())
 	// Ordinary L0 compaction selects published bases older than the trigger position.
-	return t.meta.SelectSegments(t.context(), meta.WithCollection(taskProto.GetCollectionID()), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
+	pendingUpdate := false
+	targets := t.meta.SelectSegments(t.context(), meta.WithChannel(taskProto.GetChannel()), meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
+		// The legacy guard covers the entire channel, even when this plan has no targets.
+		if info.GetLevel() == datapb.SegmentLevel_L0 {
+			if checkPending && info.GetCollectionID() == taskProto.GetCollectionID() && meta.IsPendingL0Update(info) {
+				pendingUpdate = true
+			}
+			return false
+		}
+		// Check the same partitions at planning and publication. Keep the sealed
+		// base guard, and allow an already covered result on publication retry.
+		if through != 0 {
+			if reported == nil && l0TargetCovered(info, through) {
+				return false
+			}
+			if info.GetState() != commonpb.SegmentState_Sealed && !l0TargetInScope(info, partitions) {
+				return false
+			}
+		}
+		// A partition may be dropped while the worker runs. Only recognize
+		// returned, in-scope IDs and keep checking coverage of live replacements.
+		if info.GetState() == commonpb.SegmentState_Dropped {
+			if !reported.Contain(info.GetID()) || info.GetPartitionID() <= 0 {
+				return false
+			}
+		} else if info.GetState() != commonpb.SegmentState_Sealed && !meta.IsFlushState(info.GetState()) {
+			return false
+		}
 		return !excluded.Contain(info.GetID()) && (taskProto.GetPartitionID() == common.AllPartitionsID || info.GetPartitionID() == taskProto.GetPartitionID()) &&
-			info.GetInsertChannel() == taskProto.GetChannel() &&
-			(info.GetState() == commonpb.SegmentState_Sealed || meta.IsFlushState(info.GetState())) &&
+			info.GetCollectionID() == taskProto.GetCollectionID() && info.GetInsertChannel() == taskProto.GetChannel() &&
 			!info.GetIsImporting() &&
-			info.GetLevel() != datapb.SegmentLevel_L0 &&
-			meta.SegmentEffectiveTs(info.SegmentInfo) < taskProto.GetPos().GetTimestamp()
-	})), nil
+			meta.SegmentEffectiveTs(info.SegmentInfo) < boundary
+	}))
+	if pendingUpdate {
+		return nil, nil, merr.WrapErrIllegalCompactionPlanMsg("pending UPDATE L0 on %s while PK update is disabled", taskProto.GetChannel())
+	}
+	return targets, partitions, nil
+}
+
+func l0TargetInScope(info *meta.SegmentInfo, partitions typeutil.UniqueSet) bool {
+	return partitions == nil || partitions.Contain(info.GetPartitionID())
+}
+
+func l0TargetCovered(info *meta.SegmentInfo, through uint64) bool {
+	return through != 0 && info.GetTransformStartAfterTimetick() >= through
 }
 
 func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datapb.CompactionSegmentBinlogs, error) {
-	flushedSegments, err := t.targetSegments()
+	return t.selectFlushedSegment(nil, false)
+}
+
+func (t *L0CompactionTask) selectFlushedSegment(partitions typeutil.UniqueSet, checkPending bool) ([]*meta.SegmentInfo, []*datapb.CompactionSegmentBinlogs, error) {
+	flushedSegments, _, err := t.targetSegments(nil, partitions, checkPending)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -412,6 +625,39 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 
 func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
+	checkPending := false
+	// A queued or recovered task may predate a change to the admission flag.
+	// Release incompatible reservations through normal failed-task cleanup.
+	if taskProto.GetType() == datapb.CompactionType_Level0DeleteCompaction {
+		enabled := paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool()
+		if enabled != (taskProto.GetL0DispatchThrough() != 0) {
+			return nil, merr.WrapErrIllegalCompactionPlanMsg("L0 scheduling mode changed, replan task %d", taskProto.GetPlanID())
+		}
+		// A failed predecessor can leave the queue without retiring its
+		// inputs. Check live metadata before dispatch, including fast finish.
+		if enabled {
+			inputs := typeutil.NewUniqueSet(taskProto.GetInputSegments()...)
+			part := taskProto.GetPartitionID()
+			channel := meta.WithChannel(taskProto.GetChannel())
+			match := meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
+				return s.GetCollectionID() == taskProto.GetCollectionID() && s.GetLevel() == datapb.SegmentLevel_L0 &&
+					meta.IsSegmentHealthy(s) && !inputs.Contain(s.GetID()) &&
+					(part == common.AllPartitionsID || s.GetPartitionID() == common.AllPartitionsID || part == s.GetPartitionID()) &&
+					(s.GetIsImporting() || meta.SegmentEffectiveTs(s.SegmentInfo) <= taskProto.GetL0DispatchThrough())
+			})
+			var id int64
+			var found bool
+			if live, ok := t.meta.(*meta.Meta); ok {
+				id, found = live.FirstMatchingSegment(channel, match)
+			} else if holes := t.meta.SelectSegments(t.context(), channel, match); len(holes) != 0 {
+				id, found = holes[0].GetID(), true
+			}
+			if found {
+				return nil, merr.WrapErrIllegalCompactionPlanMsg("L0 plan %d has an undispatched input %d before its boundary", taskProto.GetPlanID(), id)
+			}
+		}
+		checkPending = !enabled
+	}
 	plan := &datapb.CompactionPlan{
 		PlanID:        taskProto.GetPlanID(),
 		StartTime:     taskProto.GetStartTime(),
@@ -424,11 +670,17 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 	}
 
 	log := mlog.With(mlog.FieldTaskID(taskProto.GetTriggerID()), mlog.Int64("planID", plan.GetPlanID()))
+	partitions := newL0InputPartitions(taskProto)
 	segments := make([]*meta.SegmentInfo, 0)
 	for _, segID := range taskProto.GetInputSegments() {
 		segInfo := t.meta.GetHealthySegment(context.TODO(), segID)
 		if segInfo == nil {
 			return nil, merr.WrapErrSegmentNotFound(segID)
+		}
+		if taskProto.GetType() == datapb.CompactionType_Level0DeleteCompaction {
+			if err := validateL0Input(taskProto, segInfo); err != nil {
+				return nil, err
+			}
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			SegmentID:       segID,
@@ -441,10 +693,13 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 			Manifest:        segInfo.GetManifestPath(),
 			CommitTimestamp: segInfo.GetCommitTimestamp(),
 		})
+		if partitions != nil {
+			partitions.Insert(segInfo.GetPartitionID())
+		}
 		segments = append(segments, segInfo)
 	}
 
-	flushedSegments, flushedSegBinlogs, err := t.SelectFlushedSegment()
+	flushedSegments, flushedSegBinlogs, err := t.selectFlushedSegment(partitions, checkPending)
 	if err != nil {
 		log.Warn(context.TODO(), "invalid L0 compaction plan, unable to select flushed segments", mlog.Err(err))
 		return nil, err
@@ -473,8 +728,7 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		return nil, err
 	}
 
-	segments = append(segments, flushedSegments...)
-	logIDRange, err := PreAllocateBinlogIDs(t.Allocator, segments, nil)
+	logIDRange, err := PreAllocateL0BinlogIDs(t.Allocator, len(flushedSegments))
 	if err != nil {
 		return nil, err
 	}

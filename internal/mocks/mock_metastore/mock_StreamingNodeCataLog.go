@@ -203,6 +203,65 @@ func (_c *MockStreamingNodeCataLog_GetVChannelBase_Call) RunAndReturn(run func(c
 	return _c
 }
 
+// GetVChannelBases provides a mock function with given fields: ctx, channels
+func (_m *MockStreamingNodeCataLog) GetVChannelBases(ctx context.Context, channels []string) (map[string]*streamingpb.VChannelMeta, error) {
+	ret := _m.Called(ctx, channels)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetVChannelBases")
+	}
+
+	var r0 map[string]*streamingpb.VChannelMeta
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, []string) (map[string]*streamingpb.VChannelMeta, error)); ok {
+		return rf(ctx, channels)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, []string) map[string]*streamingpb.VChannelMeta); ok {
+		r0 = rf(ctx, channels)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(map[string]*streamingpb.VChannelMeta)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, []string) error); ok {
+		r1 = rf(ctx, channels)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockStreamingNodeCataLog_GetVChannelBases_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetVChannelBases'
+type MockStreamingNodeCataLog_GetVChannelBases_Call struct {
+	*mock.Call
+}
+
+// GetVChannelBases is a helper method to define mock.On call
+//   - ctx context.Context
+//   - channels []string
+func (_e *MockStreamingNodeCataLog_Expecter) GetVChannelBases(ctx interface{}, channels interface{}) *MockStreamingNodeCataLog_GetVChannelBases_Call {
+	return &MockStreamingNodeCataLog_GetVChannelBases_Call{Call: _e.mock.On("GetVChannelBases", ctx, channels)}
+}
+
+func (_c *MockStreamingNodeCataLog_GetVChannelBases_Call) Run(run func(ctx context.Context, channels []string)) *MockStreamingNodeCataLog_GetVChannelBases_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].([]string))
+	})
+	return _c
+}
+
+func (_c *MockStreamingNodeCataLog_GetVChannelBases_Call) Return(_a0 map[string]*streamingpb.VChannelMeta, _a1 error) *MockStreamingNodeCataLog_GetVChannelBases_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockStreamingNodeCataLog_GetVChannelBases_Call) RunAndReturn(run func(context.Context, []string) (map[string]*streamingpb.VChannelMeta, error)) *MockStreamingNodeCataLog_GetVChannelBases_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListQueryViews provides a mock function with given fields: ctx, pChannelName
 func (_m *MockStreamingNodeCataLog) ListQueryViews(ctx context.Context, pChannelName string) ([]*viewpb.QueryViewOfShard, error) {
 	ret := _m.Called(ctx, pChannelName)

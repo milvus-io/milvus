@@ -17,10 +17,13 @@
 package task
 
 import (
+	"math"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -60,5 +63,15 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 	}
 	n := binlogNum * int64(paramtable.Get().DataCoordCfg.CompactionPreAllocateIDExpansionFactor.GetAsInt())
 	begin, end, err := allocator.AllocN(n)
+	return &datapb.IDRange{Begin: begin, End: end}, err
+}
+
+// PreAllocateL0BinlogIDs reserves at most one DELETE and one UPDATE file per
+// dispatched target. Local spill fragments do not consume binlog IDs.
+func PreAllocateL0BinlogIDs(alloc allocator.Allocator, targets int) (*datapb.IDRange, error) {
+	if targets <= 0 || targets > math.MaxUint32/2 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid L0 target count %d for ID allocation", targets)
+	}
+	begin, end, err := alloc.AllocN(2 * int64(targets))
 	return &datapb.IDRange{Begin: begin, End: end}, err
 }

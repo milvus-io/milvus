@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -295,7 +296,10 @@ func TestCompactionTaskResource_L0(t *testing.T) {
 		{SegmentInfo: &datapb.SegmentInfo{ID: 20, Level: datapb.SegmentLevel_L1, Stats: &datapb.Statistics{StatsBinlogSize: 40 * mib}}},
 		{SegmentInfo: &datapb.SegmentInfo{ID: 21, Level: datapb.SegmentLevel_L1, Stats: &datapb.Statistics{StatsBinlogSize: 60 * mib}}},
 	}).Once()
-	task := NewL0CompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{10, 11}}, nil, mt, nil)
+	task := NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID: 1, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{10, 11},
+		Pos: &msgpb.MsgPosition{Timestamp: 100},
+	}, nil, mt, nil)
 	assert.Equal(t, taskresource.L0Compaction(500*mib, 100*mib), task.GetTaskResource())
 	assert.Equal(t, taskresource.L0Compaction(500*mib, 100*mib), task.GetTaskResource()) // cached
 	assert.Greater(t, task.GetTaskResource().Memory, taskresource.L0Compaction(500*mib, 0).Memory)
@@ -317,7 +321,10 @@ func TestCompactionTaskResource_L0SealedTargetNotCached(t *testing.T) {
 	}
 	mt.EXPECT().SelectSegments(mock.Anything, mock.Anything, mock.Anything).Return(target(commonpb.SegmentState_Sealed, 10*mib)).Once()
 	mt.EXPECT().SelectSegments(mock.Anything, mock.Anything, mock.Anything).Return(target(commonpb.SegmentState_Flushed, 80*mib)).Once()
-	task := NewL0CompactionTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{10}}, nil, mt, nil)
+	task := NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID: 1, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{10},
+		Pos: &msgpb.MsgPosition{Timestamp: 100},
+	}, nil, mt, nil)
 
 	res := task.GetTaskResource()
 	assert.Equal(t, taskresource.L0Compaction(300*mib, 10*mib), res)
@@ -445,17 +452,15 @@ func TestCompactionTaskResource_RequestCarriesEstimate(t *testing.T) {
 	})
 
 	t.Run("l0", func(t *testing.T) {
-		mt := NewDefaultMockCompactionMeta(t)
-		mt.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(
-			func(_ context.Context, segID int64) *meta.SegmentInfo { return newSegment(segID) })
-		// A target L1 segment, so the plan is a real compaction rather than the
-		// fast-finish path that never reaches the worker.
-		mt.EXPECT().SelectSegments(mock.Anything, mock.Anything, mock.Anything).Return(
-			[]*meta.SegmentInfo{{SegmentInfo: &datapb.SegmentInfo{
-				ID: 11, Level: datapb.SegmentLevel_L1, InsertChannel: "ch-1",
-			}}}).Maybe()
+		input, target := newSegment(10), newSegment(11)
+		input.PartitionID, input.Level = 1, datapb.SegmentLevel_L0
+		target.PartitionID, target.Level = 1, datapb.SegmentLevel_L1
+		mt := &meta.Meta{Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+			10: input, 11: target,
+		})}
 		task := NewL0CompactionTask(&datapb.CompactionTask{
 			PlanID: 1, Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{10},
+			PartitionID: 1, Pos: &msgpb.MsgPosition{Timestamp: 100},
 			Channel: "ch-1", Schema: &schemapb.CollectionSchema{Version: 1, Fields: taskresource.FixtureSchema().GetFields()},
 		}, newAlloc(t), mt, newTaskMeta(t))
 		assert.Equal(t, task.GetTaskResource(), dispatched(t, task))

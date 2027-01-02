@@ -219,6 +219,8 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			CollectionID:  1,
+			PartitionID:   10,
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -230,10 +232,12 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_NormalL0() {
 		TriggerID:     19530,
 		CollectionID:  1,
 		PartitionID:   10,
+		Channel:       channel,
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
 		NodeID:        1,
 		State:         datapb.CompactionTaskState_executing,
 		InputSegments: []int64{100, 101},
+		Pos:           &msgpb.MsgPosition{Timestamp: 800},
 	}, nil, s.mockMeta, s.compactionTaskMeta)
 	alloc := allocator.NewMockAllocator(s.T())
 	alloc.EXPECT().AllocN(mock.Anything).Return(100, 200, nil)
@@ -277,6 +281,8 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_SelectZeroSegmentsL0() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			CollectionID:  1,
+			PartitionID:   10,
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -290,10 +296,12 @@ func (s *L0CompactionTaskSuite) TestProcessRefreshPlan_SelectZeroSegmentsL0() {
 		TriggerID:     19530,
 		CollectionID:  1,
 		PartitionID:   10,
+		Channel:       channel,
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
 		NodeID:        1,
 		State:         datapb.CompactionTaskState_executing,
 		InputSegments: []int64{100, 101},
+		Pos:           &msgpb.MsgPosition{Timestamp: 800},
 	}, nil, s.mockMeta, s.compactionTaskMeta)
 	plan, err := task.BuildCompactionRequest()
 	// Fast finish: should return a plan with only L0 segments (no error)
@@ -336,6 +344,8 @@ func (s *L0CompactionTaskSuite) TestBuildCompactionRequestFailed_AllocFailed() {
 	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 		return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID:            segID,
+			CollectionID:  1,
+			PartitionID:   10,
 			Level:         datapb.SegmentLevel_L0,
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
@@ -347,10 +357,12 @@ func (s *L0CompactionTaskSuite) TestBuildCompactionRequestFailed_AllocFailed() {
 		TriggerID:     19530,
 		CollectionID:  1,
 		PartitionID:   10,
+		Channel:       channel,
 		Type:          datapb.CompactionType_Level0DeleteCompaction,
 		NodeID:        1,
 		State:         datapb.CompactionTaskState_executing,
 		InputSegments: []int64{100, 101},
+		Pos:           &msgpb.MsgPosition{Timestamp: 800},
 	}, s.mockAlloc, s.mockMeta, s.compactionTaskMeta)
 
 	s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(0, 0, errors.New("mock alloc err"))
@@ -371,6 +383,7 @@ func (s *L0CompactionTaskSuite) generateTestL0Task(state datapb.CompactionTaskSt
 		State:         state,
 		Channel:       "ch-1",
 		InputSegments: []int64{100, 101},
+		Pos:           &msgpb.MsgPosition{Timestamp: 800},
 	}, s.mockAlloc, s.mockMeta, s.compactionTaskMeta)
 }
 
@@ -396,6 +409,8 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 			return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:            segID,
+				CollectionID:  1,
+				PartitionID:   10,
 				Level:         datapb.SegmentLevel_L0,
 				InsertChannel: channel,
 				State:         commonpb.SegmentState_Flushed,
@@ -437,6 +452,8 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, segID int64) *meta.SegmentInfo {
 			return &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 				ID:            segID,
+				CollectionID:  1,
+				PartitionID:   10,
 				Level:         datapb.SegmentLevel_L0,
 				InsertChannel: channel,
 				State:         commonpb.SegmentState_Flushed,

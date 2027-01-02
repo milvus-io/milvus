@@ -23,8 +23,8 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -326,22 +326,20 @@ func (e *executor) executeTask(task Compactor) {
 	e.completeTask(task.GetPlanID(), result)
 
 	// Emit metrics
-	getDataCount := func(binlogs []*datapb.FieldBinlog) int64 {
-		count := int64(0)
-		for _, binlog := range binlogs {
-			for _, fbinlog := range binlog.GetBinlogs() {
-				count += fbinlog.GetEntriesNum()
+	var entityCount, deleteCount, updateCount int64
+	isL0 := task.GetCompactionType() == datapb.CompactionType_Level0DeleteCompaction ||
+		task.GetCompactionType() == datapb.CompactionType_RestoreLevel0DeleteCompaction
+	for _, seg := range result.GetSegments() {
+		if !isL0 {
+			entityCount += seg.GetNumOfRows()
+		}
+		for _, field := range seg.GetDeltalogs() {
+			for _, file := range field.GetBinlogs() {
+				deleteCount += storage.DeleteKeyCount(file)
+				updateCount += file.GetUpdateKeys()
 			}
 		}
-		return count
 	}
-
-	var entityCount int64
-	var deleteCount int64
-	lo.ForEach(result.GetSegments(), func(seg *datapb.CompactionSegment, _ int) {
-		entityCount += seg.GetNumOfRows()
-		deleteCount += getDataCount(seg.GetDeltalogs())
-	})
 	metrics.DataNodeWriteDataCount.WithLabelValues(
 		paramtable.GetStringNodeID(),
 		metrics.CompactionDataSourceLabel,
@@ -352,6 +350,11 @@ func (e *executor) executeTask(task Compactor) {
 		metrics.CompactionDataSourceLabel,
 		metrics.DeleteLabel,
 		fmt.Sprint(task.GetCollection())).Add(float64(deleteCount))
+	metrics.DataNodeWriteDataCount.WithLabelValues(
+		paramtable.GetStringNodeID(),
+		metrics.CompactionDataSourceLabel,
+		metrics.UpdateLabel,
+		fmt.Sprint(task.GetCollection())).Add(float64(updateCount))
 	log.Info(context.TODO(), "end to execute compaction")
 }
 
