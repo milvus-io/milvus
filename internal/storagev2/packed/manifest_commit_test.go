@@ -183,6 +183,18 @@ func TestReadManifestColumnGroupEntries(t *testing.T) {
 	manifest, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{ColumnGroups: groups})
 	require.NoError(t, err)
 
+	t.Run("snapshot inventory reads both native column groups", func(t *testing.T) {
+		files, err := ReadManifestFiles(t.Context(), manifest, cfg)
+		require.NoError(t, err)
+		require.Len(t, files.ColumnGroups, 2)
+		require.Equal(t, []int64{100}, files.ColumnGroups[0].FieldIDs)
+		require.Equal(t, []int64{101, 102}, files.ColumnGroups[1].FieldIDs)
+		for i, group := range groups {
+			require.Equal(t, group.Format, files.ColumnGroups[i].Format)
+			require.Equal(t, []string{group.Files[0].Path}, files.ColumnGroups[i].Files)
+		}
+	})
+
 	t.Run("preserve properties after releasing native manifest", func(t *testing.T) {
 		entries, err := readManifestColumnGroupEntries(manifest, cfg, []string{"101", "102", "101"})
 		require.NoError(t, err)

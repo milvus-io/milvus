@@ -21,6 +21,7 @@ coverage_report/
 
 internal/core/output/*
 internal/core/build/*
+milvus_storage_abi.h
 **/.idea/*
 internal/msgstream/pulsarms/client-cpp/build/
 internal/msgstream/pulsarms/client-cpp/build/*
