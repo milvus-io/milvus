@@ -363,6 +363,7 @@ enum StreamingCode {
     STREAMING_CODE_ROUTING_STALE = 20; // Rebuild write batches from refreshed routing.
     STREAMING_CODE_SHARD_FENCED = 21; // Await published targets and replan at the proxy.
     STREAMING_CODE_PRIMARY_KEY_DUPLICATE = 22; // Primary key duplicate conflict.
+    STREAMING_CODE_UNAVAILABLE_REJECTION = 23; // Transient pre-persistence rejection (e.g. KMS unavailable); stop producer retry and let proxy project retriability.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -500,6 +501,7 @@ message CreateProducerResponse {
            // for this producer in streamingnode lifetime.
     // Is used to identify the producer in streamingnode for other unary grpc
     // call at producer level.
+    bool wal_boundary_cipher = 3;   // indicates the StreamingNode encrypts unencrypted CMEK DML at the WAL storage boundary; older nodes omit it so proto3 decodes false.
 }
 
 // ProduceMessageResponse is the response of the ProduceMessage RPC.
@@ -570,6 +572,7 @@ message CreateVChannelConsumerRequest {
     DeliverPolicy deliver_policy           = 2;  // deliver policy.
     repeated DeliverFilter deliver_filters = 3;  // deliver filter.
     bool ignore_pause_consumption          = 4;
+    bool allow_plaintext = 5; // Allow plaintext delivery via WAB tailing on CMEK clusters; cold catchup passes durable WAL ciphertext through unchanged (default false fails closed to skip plaintext WAB and read raw durable WAL ciphertext for DumpMessages and 3.0 consumers).
 }
 
 // ConsumeMessageRequest is the request of the Consume RPC.

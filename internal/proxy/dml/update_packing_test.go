@@ -54,22 +54,28 @@ func TestPKUpdateCipherPacking(t *testing.T) {
 	}
 	ids := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: keys}}}
 	assignments := []*messagespb.UpdateAssignment{{FieldId: 101, Literal: updateNull()}}
-	config := &message.CipherConfig{EzID: 1, CollectionID: 10}
-	msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, ids, assignments, config)
+	msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, ids, assignments, &message.CipherConfig{EzID: 1, CollectionID: 10})
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
-	require.Equal(t, len(msgs), cipher.calls, "encrypt each logical message exactly once")
-	var got []string
-	for _, msg := range msgs {
-		body := message.MustAsMutableUpdateMessageV2(msg).MustBody()
-		got = append(got, body.GetPrimaryKeys().GetStrId().GetData()...)
-		require.True(t, proto.Equal(assignments[0], body.Assignments[0]))
-	}
-	require.Equal(t, keys, got)
+	require.Zero(t, cipher.calls, "proxy must not invoke cipher when packing UPDATE messages")
+	require.False(t, message.HasCipherHeader(msgs[0]))
+	require.Equal(t, &message.CipherConfig{EzID: 1, CollectionID: 10}, message.FallbackCipherConfig(msgs[0]))
+
+	// WAL-boundary encryption encrypts each logical message once before chunking.
+	pre, err := message.EncryptBodyForWAL(msgs[0], 1, 10)
+	require.NoError(t, err)
+	encrypted, err := message.AssembleEncryptedWALMessage(msgs[0], pre)
+	require.NoError(t, err)
+	require.Equal(t, 1, cipher.calls, "encrypt each logical message exactly once at WAL boundary")
+	require.True(t, message.HasCipherHeader(encrypted))
+	require.Nil(t, message.FallbackCipherConfig(encrypted))
+	body := message.MustAsMutableUpdateMessageV2(encrypted).MustBody()
+	require.Equal(t, keys, body.GetPrimaryKeys().GetStrId().GetData())
+	require.True(t, proto.Equal(assignments[0], body.Assignments[0]))
 
 	// Ciphertext is split and reassembled by the existing WAL layer without
 	// re-encrypting the body or losing the cipher properties.
-	msg := msgs[0].WithTimeTick(200).WithLastConfirmed(walimplstest.NewTestMessageID(1))
+	msg := encrypted.WithTimeTick(200).WithLastConfirmed(walimplstest.NewTestMessageID(1))
 	chunks := message.SplitIntoChunks(msg, 512)
 	require.Greater(t, len(chunks), 1)
 	var assembler message.ChunkAssembler
@@ -83,9 +89,9 @@ func TestPKUpdateCipherPacking(t *testing.T) {
 		}
 	}
 	require.NotNil(t, restored)
-	body := message.MustAsImmutableUpdateMessageV2(restored).MustBody()
-	require.True(t, proto.Equal(ids, body.PrimaryKeys))
-	require.True(t, proto.Equal(assignments[0], body.Assignments[0]))
+	restoredBody := message.MustAsImmutableUpdateMessageV2(restored).MustBody()
+	require.True(t, proto.Equal(ids, restoredBody.PrimaryKeys))
+	require.True(t, proto.Equal(assignments[0], restoredBody.Assignments[0]))
 	require.Equal(t, 1, cipher.calls)
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
@@ -100,7 +101,7 @@ func TestCatchupScannerRoundTripsOversizedHeaders(t *testing.T) {
 					params.Reset(params.PulsarCfg.MaxMessageSize.Key)
 					params.Reset(params.PulsarCfg.MessageReserveSize.Key)
 				})
-				first, err := w.appendWithOptionalChunking(t.Context(), input)
+				first, err := w.appendWithOptionalChunking(utility.WithWALCipherPlaintext(t.Context()), input)
 				require.NoError(t, err)
 				require.Greater(t, len(physical), 1)
 				got := runTraceTestCatchupScanner(t, physical...)

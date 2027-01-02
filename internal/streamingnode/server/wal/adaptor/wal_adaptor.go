@@ -302,8 +302,18 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 				return notPersistHint.MessageID, nil
 			}
 
+			// Prepare the outbound message (fail-closed WALCipherDecision check +
+			// encrypted frame assembly) BEFORE attempting any physical write.
+			// Assembly or missing-decision errors occur before storage is touched,
+			// so physical durability is not ambiguous and they must never call
+			// markUnavailable on the shared PChannel WAL.
+			outbound, err := prepareOutboundForWAL(ctx, msg)
+			if err != nil {
+				return nil, err
+			}
+
 			metricsGuard.StartWALImplAppend()
-			msgID, err := w.appendWithOptionalChunking(ctx, msg)
+			msgID, err := w.appendOutboundWithOptionalChunking(ctx, outbound)
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
 				if errors.Is(err, walimpls.ErrFenced) {
@@ -318,6 +328,13 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 					w.markUnavailable(err)
 				}
 				return msgID, err
+			}
+
+			if outbound != msg {
+				// Copy the wal.appendimpl trace context written onto outbound (or
+				// chunk 0) back onto plaintext msg so WAB carries the updated _tc
+				// without replacing msg with the encrypted outbound frame.
+				message.OverwriteTraceContext(message.ExtractTraceContext(context.Background(), outbound), msg)
 			}
 
 			if message.IsWALSwitch(msg) {
@@ -380,8 +397,30 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 	}
 }
 
-// appendWithOptionalChunking appends a logical message, splitting it into WAL
-// records when the payload exceeds the selected backend's payload budget.
+// prepareOutboundForWAL enforces the fail-closed WALCipherDecision contract for
+// cipher-eligible messages and assembles the owned encrypted WAL frame from
+// shard_interceptor's pre-encrypted body before any physical WAL write.
+func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, error) {
+	if !msg.MessageType().CanEnableCipher() || message.HasCipherHeader(msg) {
+		return msg, nil
+	}
+	decision, ok := utility.GetWALCipherDecision(ctx)
+	if !ok {
+		return nil, status.NewUnrecoverableError("missing WAL cipher decision for %s message", msg.MessageType())
+	}
+	if decision.Encrypted == nil {
+		return msg, nil
+	}
+	outbound, err := message.AssembleEncryptedWALMessage(msg, decision.Encrypted)
+	if err != nil {
+		return nil, status.NewUnrecoverableError("failed to assemble encrypted WAL message: %s", err.Error())
+	}
+	return outbound, nil
+}
+
+// appendWithOptionalChunking prepares and appends a logical message, splitting
+// it into WAL records when the payload exceeds the selected backend's payload
+// budget.
 //
 // The timetick durability barrier does not depend on record adjacency: a
 // TimeTick(T) message is only published after every message with ts <= T has
@@ -390,10 +429,25 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
 func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+	outbound, err := prepareOutboundForWAL(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	msgID, err := w.appendOutboundWithOptionalChunking(ctx, outbound)
+	if err != nil {
+		return nil, err
+	}
+	if outbound != msg {
+		message.OverwriteTraceContext(message.ExtractTraceContext(context.Background(), outbound), msg)
+	}
+	return msgID, nil
+}
+
+func (w *walAdaptorImpl) appendOutboundWithOptionalChunking(ctx context.Context, outbound message.MutableMessage) (message.MessageID, error) {
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
-	if msg.MessageType() == message.MessageTypeAlterWAL {
-		return w.appendOne(ctx, msg)
+	if outbound.MessageType() == message.MessageTypeAlterWAL {
+		return w.appendOne(ctx, outbound)
 	}
 
 	chunkPayloadSize := w.chunkPayloadSize()
@@ -404,7 +458,7 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 	// supplies the logical message ID returned to the caller. On durable replay,
 	// the assembler keeps the later payload-identical retry observation, so its
 	// reassembled ID matches the acknowledged one.
-	chunks := message.SplitIntoChunks(msg, chunkPayloadSize)
+	chunks := message.SplitIntoChunks(outbound, chunkPayloadSize)
 
 	var firstID message.MessageID
 	for i, chunk := range chunks {
@@ -414,6 +468,12 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 		}
 		if i == 0 {
 			firstID = msgID
+			if chunk != outbound {
+				// Copy the wal.appendimpl trace context written onto chunk 0 back
+				// onto outbound when SplitIntoChunks returned a cloned chunk or
+				// legacy-normalized message.
+				message.OverwriteTraceContext(message.ExtractTraceContext(context.Background(), chunk), outbound)
+			}
 		}
 	}
 	return firstID, nil

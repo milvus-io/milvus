@@ -40,7 +40,8 @@ func CreateProduceServer(walManager walmanager.Manager, streamServer streamingpb
 		StreamingNodeHandlerService_ProduceServer: streamServer,
 	}
 	if err := produceServer.SendCreated(&streamingpb.CreateProducerResponse{
-		WalName: l.WALName().String(),
+		WalName:           l.WALName().String(),
+		WalBoundaryCipher: true,
 	}); err != nil {
 		return nil, errors.Wrap(err, "at send created")
 	}

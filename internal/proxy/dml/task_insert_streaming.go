@@ -6,7 +6,6 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -43,7 +42,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	routeRetry := newSplitRouteRetry(it.routeUpdateTS)
 	var committedResps types.AppendResponses
 	projectPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
-		if (len(committedResps.Responses) > 0 || sameRoundCommitted) && !it.idempotencyEnabled && triggersAutomaticClientReplay(err) {
+		if (len(committedResps.Responses) > 0 || sameRoundCommitted) && !it.idempotencyEnabled && shouldProjectPartialCommitOutcomeUnknown(err) {
 			mlog.Warn(ctx, msg, mlog.FieldCollectionID(collID), mlog.Err(err))
 			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
 		}
@@ -58,12 +57,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			mlog.FieldTaskID(it.ID()),
 			mlog.Bool("is_parition_key", it.partitionKeys != nil))
 
-		var ez *message.CipherConfig
-		if hookutil.IsClusterEncryptionEnabled() {
-			ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig()
-		}
-
-		msgs, err := packInsertOrUpsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, ez, nil, message.IdempotencyKey(it.idempotencyKey), nil, 0, message.MessageTypeInsert, it.writeRoute, rows)
+		msgs, err := packInsertOrUpsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, nil, message.IdempotencyKey(it.idempotencyKey), nil, 0, message.MessageTypeInsert, it.writeRoute, rows)
 		if err != nil {
 			mlog.Warn(ctx, "failed to pack Insert WAL messages", mlog.Err(err))
 			err = projectPartialCommitErr(err, false, "insert repack failed after partial shard commit")

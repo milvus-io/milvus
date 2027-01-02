@@ -38,8 +38,7 @@ func (it *InsertTask) prepareIdempotencyKey(collectionProperties []*commonpb.Key
 	}
 	// Keep the existing encrypted-idempotent API restriction. Encryption protects
 	// the body, while the idempotency key remains a plaintext message property.
-	if hookutil.IsClusterEncryptionEnabled() &&
-		hookutil.GetEzByCollProperties(collectionProperties, it.collectionID).AsMessageConfig() != nil {
+	if ez := hookutil.GetEzByCollProperties(collectionProperties, it.collectionID); ez != nil && ez.EzID > 0 {
 		return merr.WrapErrParameterInvalidMsg(
 			"idempotent write is not supported for an encrypted collection: the duplicate result and the key would be stored unencrypted")
 	}

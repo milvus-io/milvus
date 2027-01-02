@@ -26,6 +26,10 @@ type ConsumerOptions struct {
 
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the consumer.
 	IgnorePauseConsumption bool
+
+	// AllowPlaintext opts into plaintext WAB tailing on CMEK-enabled clusters;
+	// cold catchup passes durable WAL ciphertext through unchanged.
+	AllowPlaintext bool
 }
 
 // ResumableConsumer is the interface for consuming message to log service.

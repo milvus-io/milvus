@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/mock_wal"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/mock_walmanager"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -103,6 +104,20 @@ func TestCreateConsumeServer(t *testing.T) {
 	// Passed.
 	grpcConsumeServer.EXPECT().Send(mock.Anything).Unset()
 	grpcConsumeServer.EXPECT().Send(mock.Anything).Return(nil)
+	grpcConsumeServer.EXPECT().Recv().Unset()
+	grpcConsumeServer.EXPECT().Recv().Return(&streamingpb.ConsumeRequest{
+		Request: &streamingpb.ConsumeRequest_CreateVchannelConsumer{
+			CreateVchannelConsumer: &streamingpb.CreateVChannelConsumerRequest{
+				Vchannel:               "test",
+				IgnorePauseConsumption: true,
+				AllowPlaintext:         true,
+			},
+		},
+	}, nil)
+	l.EXPECT().Read(mock.Anything, mock.Anything).Unset()
+	l.EXPECT().Read(mock.Anything, mock.MatchedBy(func(opt wal.ReadOption) bool {
+		return opt.VChannel == "test" && opt.IgnorePauseConsumption && opt.AllowPlaintext
+	})).Return(s, nil)
 
 	l.EXPECT().Channel().Return(types.PChannelInfo{
 		Name: "test",

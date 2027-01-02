@@ -60,8 +60,9 @@ func CreateProducer(
 	cli := &producerImpl{
 		RateLimitObserverRegistryImpl: ratelimit.NewRateLimitObserverRegistry(),
 
-		assignment: *opts.Assignment,
-		walName:    createResp.GetWalName(),
+		assignment:        *opts.Assignment,
+		walName:           createResp.GetWalName(),
+		walBoundaryCipher: createResp.GetWalBoundaryCipher(),
 		logger: mlog.With(
 			mlog.String("walName", createResp.GetWalName()),
 			mlog.FieldPChannel(opts.Assignment.Channel.Name),
@@ -93,12 +94,13 @@ func CreateProducer(
 type producerImpl struct {
 	*ratelimit.RateLimitObserverRegistryImpl
 
-	assignment       types.PChannelInfoAssigned
-	walName          string
-	logger           *mlog.Logger
-	lifetime         *typeutil.Lifetime
-	idAllocator      *typeutil.IDAllocator
-	grpcStreamClient *produceGrpcClient
+	assignment        types.PChannelInfoAssigned
+	walName           string
+	walBoundaryCipher bool
+	logger            *mlog.Logger
+	lifetime          *typeutil.Lifetime
+	idAllocator       *typeutil.IDAllocator
+	grpcStreamClient  *produceGrpcClient
 
 	pendingRequests sync.Map
 	isFenced        *atomic.Bool
@@ -139,6 +141,18 @@ func (p *producerImpl) Append(ctx context.Context, msg message.MutableMessage) (
 	// and never shares or mutates the caller's properties map or framed header
 	// bytes if ctx is canceled after hand-off.
 	sendMsg := message.CloneMutableMessage(msg)
+	if !p.walBoundaryCipher && !message.HasCipherHeader(sendMsg) {
+		if cfg := message.FallbackCipherConfig(sendMsg); cfg != nil {
+			var err error
+			sendMsg, err = message.EncryptMutableMessageForWAL(sendMsg, cfg.EzID, cfg.CollectionID)
+			if err != nil {
+				return nil, status.MarkAppendNotSubmitted(classifyFallbackCipherError(err))
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, status.MarkAppendNotSubmitted(err)
+			}
+		}
+	}
 
 	respCh := make(chan produceResponse, 1)
 	req := &produceRequest{
@@ -352,6 +366,24 @@ func (p *producerImpl) recvLoop() (err error) {
 			p.logger.Error(context.TODO(), "unknown response type", mlog.Any("response", resp))
 		}
 	}
+}
+
+// classifyFallbackCipherError converts a fallback encryption failure into a
+// streaming rejection error: revoked/invalid KMS keys and permanent errors map
+// to Unrecoverable, while transient cipher/KMS errors map to
+// UnavailableRejection so ResumableProducer stops retrying and projects
+// retriability only when nothing was committed.
+func classifyFallbackCipherError(err error) error {
+	// Do not errors.Join the raw plugin error: a retriable merr (such as
+	// merr.ErrServiceUnavailable) must be carried via STREAMING_CODE_UNAVAILABLE_REJECTION
+	// and projected only by ResumableProducer when no prior uncertain attempt occurred.
+	if message.IsKmsKeyInvalidError(err) {
+		return status.NewUnrecoverableError("kms key invalid when encrypting message for legacy streamingnode: %s", err.Error())
+	}
+	if message.IsRetryableCipherError(err) {
+		return status.NewUnavailableRejection("transient cipher error when encrypting message for legacy streamingnode: %s", err.Error())
+	}
+	return status.NewUnrecoverableError("failed to encrypt message for legacy streamingnode: %s", err.Error())
 }
 
 // notifyRequest notify the request has been returned from server.

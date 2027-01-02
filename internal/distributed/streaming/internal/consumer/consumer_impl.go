@@ -116,6 +116,7 @@ func (rc *resumableConsumerImpl) resumeLoop() {
 			DeliverFilters:         deliverFilters,
 			MessageHandler:         nopCloseMH,
 			IgnorePauseConsumption: rc.opts.IgnorePauseConsumption,
+			AllowPlaintext:         rc.opts.AllowPlaintext,
 		}
 
 		// Create a new consumer.

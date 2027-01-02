@@ -131,6 +131,7 @@ func TestPKUpdatePreExecuteCollectionInfo(t *testing.T) {
 		require.Len(t, task.msgs, 1)
 		require.Equal(t, "p_10v0", task.msgs[0].VChannel())
 		require.Equal(t, int64(10), message.MustAsMutableUpdateMessageV2(task.msgs[0]).Header().GetCollectionId())
+		require.Nil(t, message.FallbackCipherConfig(task.msgs[0]))
 	})
 }
 

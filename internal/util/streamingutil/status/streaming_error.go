@@ -66,7 +66,8 @@ func (e *StreamingError) IsUnrecoverable() bool {
 		e.IsReplicateViolation() ||
 		e.IsTxnNotFound() ||
 		e.IsRoutingStale() || e.IsShardFenced() ||
-		e.IsTxnUnavilable() || e.IsSchemaVersionMismatch()
+		e.IsTxnUnavilable() || e.IsSchemaVersionMismatch() ||
+		e.IsUnavailableRejection()
 }
 
 // IsReplicateViolation returns true if the error is caused by replicate violation.
@@ -138,6 +139,13 @@ func (e *StreamingError) IsRateLimitRejected() bool {
 // IsPartialUpdateRetryableCAS returns true if the partial update CAS error is retryable.
 func (e *StreamingError) IsPartialUpdateRetryableCAS() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_PARTIAL_UPDATE_RETRYABLE
+}
+
+// IsUnavailableRejection returns true if the error is a transient pre-persistence
+// rejection (e.g. transient KMS unavailability) that should stop producer retry
+// and let the proxy decide retriability based on commit state.
+func (e *StreamingError) IsUnavailableRejection() bool {
+	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_UNAVAILABLE_REJECTION
 }
 
 // NewOnShutdownError creates a new StreamingError with code STREAMING_CODE_ON_SHUTDOWN.
@@ -250,6 +258,11 @@ func NewRateLimitRejected(format string, args ...interface{}) *StreamingError {
 // NewPartialUpdateRetryable creates a retryable partial update CAS error.
 func NewPartialUpdateRetryable(format string, args ...interface{}) *StreamingError {
 	return New(streamingpb.StreamingCode_STREAMING_CODE_PARTIAL_UPDATE_RETRYABLE, format, args...)
+}
+
+// NewUnavailableRejection creates a transient pre-persistence rejection error.
+func NewUnavailableRejection(format string, args ...interface{}) *StreamingError {
+	return New(streamingpb.StreamingCode_STREAMING_CODE_UNAVAILABLE_REJECTION, format, args...)
 }
 
 // New creates a new StreamingError with the given code and cause.

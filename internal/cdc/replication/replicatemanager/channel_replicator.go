@@ -157,6 +157,7 @@ func (r *channelReplicator) init() error {
 			DeliverFilters:         []options.DeliverFilter{options.DeliverFilterTimeTickGT(cp.TimeTick)},
 			MessageHandler:         ch,
 			IgnorePauseConsumption: true,
+			AllowPlaintext:         true,
 		})
 		r.msgScanner = scanner
 		r.msgChan = ch

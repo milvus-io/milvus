@@ -38,6 +38,10 @@ type ConsumerOptions struct {
 
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the consumer.
 	IgnorePauseConsumption bool
+
+	// AllowPlaintext opts into plaintext WAB tailing on CMEK-enabled clusters;
+	// cold catchup passes durable WAL ciphertext through unchanged.
+	AllowPlaintext bool
 }
 
 // CreateConsumer creates a new consumer client.
@@ -221,6 +225,7 @@ func (c *consumerImpl) createVChannelConsumer() error {
 				DeliverPolicy:          c.opts.DeliverPolicy,
 				DeliverFilters:         c.opts.DeliverFilters,
 				IgnorePauseConsumption: c.opts.IgnorePauseConsumption,
+				AllowPlaintext:         c.opts.AllowPlaintext,
 			},
 		},
 	}); err != nil {

@@ -68,7 +68,9 @@ func TestChannelReplicator_StartReplicateChannel(t *testing.T) {
 	scanner.EXPECT().Close().Return()
 	scanner.EXPECT().Done().Return(make(chan struct{})).Once()
 	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().Read(mock.Anything, mock.Anything).Return(scanner)
+	wal.EXPECT().Read(mock.Anything, mock.MatchedBy(func(opts streaming.ReadOption) bool {
+		return opts.PChannel == "test-source-channel" && opts.IgnorePauseConsumption && opts.AllowPlaintext
+	})).Return(scanner)
 	streaming.SetWALForTest(wal)
 
 	rs := replicatestream.NewMockReplicateStreamClient(t)

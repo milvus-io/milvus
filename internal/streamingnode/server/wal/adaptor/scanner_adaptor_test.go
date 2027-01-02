@@ -1,7 +1,9 @@
 package adaptor
 
 import (
+	"bytes"
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,12 +18,14 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/timetick/mock_inspector"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	tinspector "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/inspector"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/mock_walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -349,6 +353,471 @@ func TestMVCCBarrierConfirmsBufferedMessages(t *testing.T) {
 	assert.Equal(t, msg, scanner.pendingQueue.Next())
 	scanner.pendingQueue.UnsafeAdvance()
 	assert.Equal(t, barrier, scanner.pendingQueue.Next())
+}
+
+func buildScannerTestEncryptedInsert(
+	t *testing.T,
+	id int64,
+	timetick uint64,
+	ezID, collectionID int64,
+	collectionName string,
+) (plain message.ImmutableMessage, encrypted message.ImmutableMessage) {
+	t.Helper()
+	mutable := message.NewInsertMessageBuilderV1().
+		WithVChannel("test-cmek-v1").
+		WithHeader(&message.InsertMessageHeader{CollectionId: collectionID}).
+		WithBody(&msgpb.InsertRequest{CollectionName: collectionName, CollectionID: collectionID}).
+		MustBuildMutable().
+		WithTimeTick(timetick).
+		WithLastConfirmedUseMessageID()
+	pre, err := message.EncryptBodyForWAL(mutable, ezID, collectionID)
+	require.NoError(t, err)
+	outbound, err := message.AssembleEncryptedWALMessage(mutable, pre)
+	require.NoError(t, err)
+	msgID := walimplstest.NewTestMessageID(id)
+	return mutable.IntoImmutableMessage(msgID), outbound.IntoImmutableMessage(msgID)
+}
+
+func readScannerTestMsg(t *testing.T, s *scannerAdaptorImpl) message.ImmutableMessage {
+	t.Helper()
+	select {
+	case msg, ok := <-s.Chan():
+		if !ok {
+			t.Fatalf("scanner closed unexpectedly: %v", s.Error())
+		}
+		return msg
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for scanner message")
+		return nil
+	}
+}
+
+func assertEncryptedWireUnchanged(t *testing.T, expected, got message.ImmutableMessage, expectedEzID, expectedCollID int64) {
+	t.Helper()
+	require.True(t, message.HasCipherHeader(got))
+	expProto := expected.IntoImmutableMessageProto()
+	gotProto := got.IntoImmutableMessageProto()
+	assert.Equal(t, expProto.GetPayload(), gotProto.GetPayload())
+	assert.Equal(t, expProto.GetProperties()["_ch"], gotProto.GetProperties()["_ch"])
+	ch := &messagespb.CipherHeader{}
+	require.NoError(t, message.DecodeProto(gotProto.GetProperties()["_ch"], ch))
+	assert.Equal(t, expectedEzID, ch.GetEzId())
+	assert.Equal(t, expectedCollID, ch.GetCollectionId())
+}
+
+type recordingTimeTickInspector struct {
+	tinspector.TimeTickSyncInspector
+	mu           sync.Mutex
+	operators    map[string]tinspector.TimeTickSyncOperator
+	triggerCalls atomic.Int32
+	persistedCh  chan types.PChannelInfo
+}
+
+func newRecordingTimeTickInspector() *recordingTimeTickInspector {
+	return &recordingTimeTickInspector{
+		operators:   make(map[string]tinspector.TimeTickSyncOperator),
+		persistedCh: make(chan types.PChannelInfo, 8),
+	}
+}
+
+func (r *recordingTimeTickInspector) RegisterSyncOperator(op tinspector.TimeTickSyncOperator) {
+	r.mu.Lock()
+	r.operators[op.Channel().Name] = op
+	r.mu.Unlock()
+}
+
+func (r *recordingTimeTickInspector) UnregisterSyncOperator(op tinspector.TimeTickSyncOperator) {
+	r.mu.Lock()
+	delete(r.operators, op.Channel().Name)
+	r.mu.Unlock()
+}
+
+func (r *recordingTimeTickInspector) GetOperator(ch types.PChannelInfo) (tinspector.TimeTickSyncOperator, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	op, ok := r.operators[ch.Name]
+	return op, ok
+}
+
+func (r *recordingTimeTickInspector) TriggerSync(ch types.PChannelInfo, forcePersisted bool) {
+	r.triggerCalls.Inc()
+	if forcePersisted {
+		select {
+		case r.persistedCh <- ch:
+		default:
+		}
+	}
+}
+
+func TestScannerAdaptorCMEKDefaultFailsClosedToCiphertext(t *testing.T) {
+	subcases := []struct {
+		name                   string
+		accessMode             types.AccessMode
+		ignorePauseConsumption bool
+		registerInspector      bool
+		expectPersistedSync    bool
+	}{
+		{
+			name:                   "rw_dump_messages_skips_wab_and_triggers_persisted_timetick",
+			accessMode:             types.AccessModeRW,
+			ignorePauseConsumption: false,
+			registerInspector:      true,
+			expectPersistedSync:    true,
+		},
+		{
+			name:                   "rw_legacy_cdc_skips_wab_without_persisted_timetick_ticker",
+			accessMode:             types.AccessModeRW,
+			ignorePauseConsumption: true,
+			registerInspector:      true,
+			expectPersistedSync:    false,
+		},
+		{
+			name:                   "rw_no_timetick_operator_does_not_block",
+			accessMode:             types.AccessModeRW,
+			ignorePauseConsumption: false,
+			registerInspector:      false,
+			expectPersistedSync:    false,
+		},
+		{
+			name:                   "ro_replica_never_decrypts_and_never_touches_inspector",
+			accessMode:             types.AccessModeRO,
+			ignorePauseConsumption: true,
+			registerInspector:      true,
+			expectPersistedSync:    false,
+		},
+	}
+
+	for _, tc := range subcases {
+		t.Run(tc.name, func(t *testing.T) {
+			recInspector := newRecordingTimeTickInspector()
+			resource.InitForTest(t, resource.OptTimeTickInspector(recInspector))
+
+			cipherStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x42}, 32)}}
+			useAdaptorTestCipher(t, cipherStub)
+
+			pchannel := types.PChannelInfo{Name: "test-cmek-default-" + tc.name, AccessMode: tc.accessMode}
+
+			if tc.registerInspector {
+				operator := mock_inspector.NewMockTimeTickSyncOperator(t)
+				operator.EXPECT().Channel().Return(pchannel)
+				// WriteAheadBuffer has no expectation; calling it fails the test.
+				recInspector.RegisterSyncOperator(operator)
+				defer recInspector.UnregisterSyncOperator(operator)
+			}
+
+			_, enc1 := buildScannerTestEncryptedInsert(t, 1, 10, 77, 1001, "cmek_col_1")
+			tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+			_, enc2 := buildScannerTestEncryptedInsert(t, 3, 30, 77, 1001, "cmek_col_2")
+			tt2 := newScannerTestMessage(t, 40, "", message.MessageTypeTimeTick, true)
+
+			upstream := make(chan message.ImmutableMessage, 4)
+			upstream <- enc1
+			upstream <- tt1
+			upstream <- enc2
+			upstream <- tt2
+
+			innerScanner := mock_walimpls.NewMockScannerImpls(t)
+			innerScanner.EXPECT().Chan().Return(upstream)
+			innerScanner.EXPECT().Close().Return(nil).Once()
+
+			l := mock_walimpls.NewMockWALImpls(t)
+			l.EXPECT().Channel().Return(pchannel)
+			l.EXPECT().Read(mock.Anything, mock.Anything).Return(innerScanner, nil).Once()
+
+			// Default AllowPlaintext: false.
+			s := newScannerAdaptor("scanner-cmek-default", l,
+				wal.ReadOption{
+					DeliverPolicy:          options.DeliverPolicyAll(),
+					IgnorePauseConsumption: tc.ignorePauseConsumption,
+				},
+				metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+				func() {}, scannerConfig{})
+			defer s.Close()
+
+			// First encrypted message confirmed by tt1 (where a plaintext RW scanner
+			// would attempt to switch to WAB tailing).
+			assertEncryptedWireUnchanged(t, enc1, readScannerTestMsg(t, s), 77, 1001)
+			gotTT1 := readScannerTestMsg(t, s)
+			assert.Equal(t, message.MessageTypeTimeTick, gotTT1.MessageType())
+			assert.Equal(t, uint64(20), gotTT1.TimeTick())
+
+			// Second encrypted message delivered AFTER tt1 proves the scanner stayed
+			// in catchup mode on innerWAL and never switched to WAB.
+			assertEncryptedWireUnchanged(t, enc2, readScannerTestMsg(t, s), 77, 1001)
+			gotTT2 := readScannerTestMsg(t, s)
+			assert.Equal(t, message.MessageTypeTimeTick, gotTT2.MessageType())
+			assert.Equal(t, uint64(40), gotTT2.TimeTick())
+
+			assert.Zero(t, cipherStub.getDecryptorCnt.Load(), "fail-closed scanner must not decrypt durable wire bytes")
+			if tc.expectPersistedSync {
+				select {
+				case gotCh := <-recInspector.persistedCh:
+					assert.Equal(t, pchannel, gotCh)
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for scanner persisted timetick sync trigger")
+				}
+			}
+			require.NoError(t, s.Close())
+			if !tc.expectPersistedSync {
+				assert.Zero(t, recInspector.triggerCalls.Load(), "unexpected TriggerSync call")
+			}
+		})
+	}
+}
+
+func TestScannerAdaptorCMEKAllowPlaintextAndTailingFallback(t *testing.T) {
+	recInspector := newRecordingTimeTickInspector()
+	resource.InitForTest(t, resource.OptTimeTickInspector(recInspector))
+
+	// Encrypt a record with a different/removed-EZ key to verify scanner cold
+	// catchup never calls GetDecryptor (e.g., lagging CDC reading after DropDatabase).
+	otherKeyStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x99}, 32)}}
+	useAdaptorTestCipher(t, otherKeyStub)
+	_, droppedEZEnc := buildScannerTestEncryptedInsert(t, 2, 15, 99, 2002, "cmek_dropped_ez")
+
+	// Active key for live records.
+	cipherStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x53}, 32)}}
+	useAdaptorTestCipher(t, cipherStub)
+
+	pchannel := types.PChannelInfo{Name: "test-cmek-allow-plaintext", AccessMode: types.AccessModeRW}
+
+	_, enc1 := buildScannerTestEncryptedInsert(t, 1, 10, 88, 2001, "cmek_catchup_1")
+	tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+	wabPlain := newScannerTestMessage(t, 30, "test-cmek-v1", message.MessageTypeInsert, true)
+	// Encrypted message sitting in WAB (e.g. 3.0 Proxy passthrough or recovered uncommitted txn).
+	_, wabEnc := buildScannerTestEncryptedInsert(t, 35, 35, 88, 2001, "cmek_wab_passthrough")
+	tt2 := newScannerTestMessage(t, 40, "", message.MessageTypeTimeTick, true)
+	plain3, enc3 := buildScannerTestEncryptedInsert(t, 5, 50, 88, 2001, "cmek_fallback_3")
+	tt3 := newScannerTestMessage(t, 60, "", message.MessageTypeTimeTick, true)
+
+	// Capacity=1 byte and keepalive=0 so releasing through tt3 and appending tt3
+	// evicts the unread tail deterministically, forcing tailing -> catchup fallback.
+	wb := wab.NewWriteAheadBuffer(pchannel.Name, mlog.With(), 1, 0, tt1)
+	defer wb.Close()
+
+	operator := mock_inspector.NewMockTimeTickSyncOperator(t)
+	operator.EXPECT().Channel().Return(pchannel)
+	operator.EXPECT().WriteAheadBuffer().Return(wb)
+	recInspector.RegisterSyncOperator(operator)
+	defer recInspector.UnregisterSyncOperator(operator)
+
+	// First innerWAL.Read: durable encrypted enc1 + droppedEZEnc + tt1.
+	upstream1 := make(chan message.ImmutableMessage, 3)
+	upstream1 <- enc1
+	upstream1 <- droppedEZEnc
+	upstream1 <- tt1
+	innerScanner1 := mock_walimpls.NewMockScannerImpls(t)
+	innerScanner1.EXPECT().Chan().Return(upstream1)
+	innerScanner1.EXPECT().Close().Return(nil).Once()
+
+	// Second innerWAL.Read: after wab.ErrEvicted fallback, delivers durable enc3 + tt3.
+	upstream2 := make(chan message.ImmutableMessage, 2)
+	upstream2 <- enc3
+	upstream2 <- tt3
+	innerScanner2 := mock_walimpls.NewMockScannerImpls(t)
+	innerScanner2.EXPECT().Chan().Return(upstream2)
+	innerScanner2.EXPECT().Close().Return(nil).Once()
+
+	readCalls := atomic.NewInt32(0)
+	l := mock_walimpls.NewMockWALImpls(t)
+	l.EXPECT().Channel().Return(pchannel)
+	l.EXPECT().Read(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, _ walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+		if readCalls.Inc() == 1 {
+			return innerScanner1, nil
+		}
+		return innerScanner2, nil
+	}).Twice()
+
+	s := newScannerAdaptor("scanner-cmek-cdc", l,
+		wal.ReadOption{
+			DeliverPolicy:          options.DeliverPolicyAll(),
+			MessageFilter:          []options.DeliverFilter{options.DeliverFilterTimeTickGT(5)},
+			IgnorePauseConsumption: true,
+			AllowPlaintext:         true,
+		},
+		metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+		func() {}, scannerConfig{})
+	defer s.Close()
+
+	// 1. Initial catchup passes durable ciphertext (including removed-EZ records)
+	// through unchanged with 0 GetDecryptor calls.
+	got1 := readScannerTestMsg(t, s)
+	assertEncryptedWireUnchanged(t, enc1, got1, 88, 2001)
+	gotDroppedEZ := readScannerTestMsg(t, s)
+	assertEncryptedWireUnchanged(t, droppedEZEnc, gotDroppedEZ, 99, 2002)
+	assert.Zero(t, cipherStub.getDecryptorCnt.Load())
+
+	gotTT1 := readScannerTestMsg(t, s)
+	assert.Equal(t, message.MessageTypeTimeTick, gotTT1.MessageType())
+	assert.Equal(t, uint64(20), gotTT1.TimeTick())
+
+	// 2. Switched to WAB tailing: plaintext wabPlain and _ch wabEnc both pass through
+	// with 0 GetDecryptor calls (downstream decrypts _ch lazily when reading body).
+	wb.Append([]message.ImmutableMessage{wabPlain, wabEnc}, tt2)
+
+	gotWAB := readScannerTestMsg(t, s)
+	assert.False(t, message.HasCipherHeader(gotWAB))
+	assert.Equal(t, uint64(30), gotWAB.TimeTick())
+
+	gotWABEnc := readScannerTestMsg(t, s)
+	assertEncryptedWireUnchanged(t, wabEnc, gotWABEnc, 88, 2001)
+	assert.Zero(t, cipherStub.getDecryptorCnt.Load())
+
+	gotTT2 := readScannerTestMsg(t, s)
+	assert.Equal(t, message.MessageTypeTimeTick, gotTT2.MessageType())
+	assert.Equal(t, uint64(40), gotTT2.TimeTick())
+
+	// 3. Evict WAB past tt2 so tailingScanner hits wab.ErrEvicted and falls back to catchupScanner.
+	wb.ReleaseThrough(60)
+	wb.Append([]message.ImmutableMessage{plain3}, tt3)
+
+	// 4. Fallback catchup passes durable enc3 through unchanged with 0 GetDecryptor calls.
+	got3 := readScannerTestMsg(t, s)
+	assertEncryptedWireUnchanged(t, enc3, got3, 88, 2001)
+	assert.Zero(t, cipherStub.getDecryptorCnt.Load())
+
+	gotTT3 := readScannerTestMsg(t, s)
+	assert.Equal(t, message.MessageTypeTimeTick, gotTT3.MessageType())
+	assert.Equal(t, uint64(60), gotTT3.TimeTick())
+
+	require.NoError(t, s.Close())
+}
+
+func TestScannerAdaptorCMEKInjectedWABAndChunkedPassthrough(t *testing.T) {
+	t.Run("injected_wab_without_allow_plaintext_keeps_lazy_cold_read_and_tails_wab", func(t *testing.T) {
+		resource.InitForTest(t)
+
+		// Encrypt cold record with a key different from the active cipher so any
+		// eager decryption during recovery catchup would fail immediately.
+		otherKeyStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x61}, 32)}}
+		useAdaptorTestCipher(t, otherKeyStub)
+		_, coldUndecryptable := buildScannerTestEncryptedInsert(t, 1, 10, 99, 3001, "cmek_revoked_recovery_col")
+
+		activeStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x62}, 32)}}
+		useAdaptorTestCipher(t, activeStub)
+
+		pchannel := types.PChannelInfo{Name: "test-cmek-recovery-lazy", AccessMode: types.AccessModeRW}
+		tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+		wabPlain := newScannerTestMessage(t, 30, "test-cmek-v1", message.MessageTypeInsert, true)
+		tt2 := newScannerTestMessage(t, 40, "", message.MessageTypeTimeTick, true)
+
+		wb := wab.NewWriteAheadBuffer(pchannel.Name, mlog.With(), 1<<20, time.Minute, tt1)
+		defer wb.Close()
+		wb.Append([]message.ImmutableMessage{wabPlain}, tt2)
+
+		upstream := make(chan message.ImmutableMessage, 2)
+		upstream <- coldUndecryptable
+		upstream <- tt1
+
+		innerScanner := mock_walimpls.NewMockScannerImpls(t)
+		innerScanner.EXPECT().Chan().Return(upstream)
+		innerScanner.EXPECT().Close().Return(nil).Once()
+
+		l := mock_walimpls.NewMockWALImpls(t)
+		l.EXPECT().Channel().Return(pchannel)
+		l.EXPECT().Read(mock.Anything, mock.Anything).Return(innerScanner, nil).Once()
+
+		// Injected WAB with AllowPlaintext: false (RecoveryStorage semantics) must
+		// NOT eagerly decrypt cold records, while still switching to plaintext WAB.
+		s := newScannerAdaptor("scanner-cmek-injected-wab-lazy", l,
+			wal.ReadOption{
+				DeliverPolicy:          options.DeliverPolicyAll(),
+				IgnorePauseConsumption: true,
+			},
+			metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+			func() {}, scannerConfig{writeAheadBuffer: wb})
+		defer s.Close()
+
+		got1 := readScannerTestMsg(t, s)
+		assertEncryptedWireUnchanged(t, coldUndecryptable, got1, 99, 3001)
+		assert.Zero(t, activeStub.getDecryptorCnt.Load())
+
+		gotTT1 := readScannerTestMsg(t, s)
+		assert.Equal(t, uint64(20), gotTT1.TimeTick())
+
+		gotWAB := readScannerTestMsg(t, s)
+		assert.False(t, message.HasCipherHeader(gotWAB))
+		assert.Equal(t, uint64(30), gotWAB.TimeTick())
+		assert.Zero(t, activeStub.getDecryptorCnt.Load())
+
+		gotTT2 := readScannerTestMsg(t, s)
+		assert.Equal(t, uint64(40), gotTT2.TimeTick())
+
+		require.NoError(t, s.Close())
+	})
+
+	t.Run("allow_plaintext_reassembles_chunked_record_as_ciphertext_for_lazy_decrypt", func(t *testing.T) {
+		resource.InitForTest(t)
+
+		cipherStub := &adaptorTestCipher{box: adaptorTestAESBox{key: bytes.Repeat([]byte{0x64}, 32)}}
+		useAdaptorTestCipher(t, cipherStub)
+
+		pchannel := types.PChannelInfo{Name: "test-cmek-chunked-allow-plaintext", AccessMode: types.AccessModeRW}
+
+		plainMutable := message.NewInsertMessageBuilderV1().
+			WithVChannel("test-cmek-v1").
+			WithHeader(&message.InsertMessageHeader{CollectionId: 3001}).
+			WithBody(&msgpb.InsertRequest{CollectionName: "cmek_chunked_col", CollectionID: 3001}).
+			MustBuildMutable().
+			WithTimeTick(10).
+			WithLastConfirmedUseMessageID()
+		pre, err := message.EncryptBodyForWAL(plainMutable, 99, 3001)
+		require.NoError(t, err)
+		encOutbound, err := message.AssembleEncryptedWALMessage(plainMutable, pre)
+		require.NoError(t, err)
+		encPayload := encOutbound.IntoMessageProto().GetPayload()
+		chunks := message.SplitIntoChunks(encOutbound, (len(encPayload)+1)/2)
+		require.Len(t, chunks, 2)
+
+		chunk0 := chunks[0].IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+		chunk1 := chunks[1].IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+		expectedEnc := encOutbound.IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+		tt1 := newScannerTestMessage(t, 20, "", message.MessageTypeTimeTick, true)
+
+		wb := wab.NewWriteAheadBuffer(pchannel.Name, mlog.With(), 1<<20, time.Minute, tt1)
+		defer wb.Close()
+
+		upstream := make(chan message.ImmutableMessage, 3)
+		upstream <- chunk0
+		upstream <- chunk1
+		upstream <- tt1
+
+		innerScanner := mock_walimpls.NewMockScannerImpls(t)
+		innerScanner.EXPECT().Chan().Return(upstream)
+		innerScanner.EXPECT().Close().Return(nil).Once()
+
+		l := mock_walimpls.NewMockWALImpls(t)
+		l.EXPECT().Channel().Return(pchannel)
+		l.EXPECT().Read(mock.Anything, mock.Anything).Return(innerScanner, nil).Once()
+
+		s := newScannerAdaptor("scanner-cmek-chunked-passthrough", l,
+			wal.ReadOption{
+				DeliverPolicy:          options.DeliverPolicyAll(),
+				IgnorePauseConsumption: true,
+				AllowPlaintext:         true,
+			},
+			metricsutil.NewScanMetrics(pchannel).NewScannerMetrics(),
+			func() {}, scannerConfig{writeAheadBuffer: wb})
+		defer s.Close()
+
+		got1 := readScannerTestMsg(t, s)
+		assert.False(t, message.IsChunkedPayload(got1))
+		assertEncryptedWireUnchanged(t, expectedEnc, got1, 99, 3001)
+		assert.Zero(t, cipherStub.getDecryptorCnt.Load(), "scanner must not eagerly decrypt reassembled chunked ciphertext")
+
+		// Downstream consumer lazily decrypts when reading Body.
+		insertMsg, err := message.AsImmutableInsertMessageV1(got1)
+		require.NoError(t, err)
+		body, err := insertMsg.Body(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "cmek_chunked_col", body.GetCollectionName())
+		assert.Equal(t, int64(1), cipherStub.getDecryptorCnt.Load())
+
+		gotTT1 := readScannerTestMsg(t, s)
+		assert.Equal(t, uint64(20), gotTT1.TimeTick())
+
+		require.NoError(t, s.Close())
+	})
 }
 
 func TestCatchupSwitchesToTailingAtOnlineRecoveryBarrier(t *testing.T) {

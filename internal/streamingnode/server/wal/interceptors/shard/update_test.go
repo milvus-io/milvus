@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -67,6 +68,9 @@ func TestPKUpdateAppendValidation(t *testing.T) {
 				if name == "dropped_collection" {
 					header.PartitionId = 20
 					manager.EXPECT().CheckIfPartitionExists(shards.PartitionUniqueKey{CollectionID: 10, PartitionID: 20}).Return(shards.ErrCollectionNotFound)
+				}
+				if name == "valid" {
+					manager.EXPECT().GetCollectionSchemaSnapshot(int64(10)).Return(&schemapb.CollectionSchema{}).Once()
 				}
 			}
 			msg := message.NewUpdateMessageBuilderV2().WithVChannel("p_10v0").WithHeader(header).WithBody(body).MustBuildMutable()
@@ -114,6 +118,7 @@ func TestUpdateShardForwardsBodyWithoutDecoding(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			manager := mock_shards.NewMockShardManager(t)
 			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Once()
+			manager.EXPECT().GetCollectionSchemaSnapshot(int64(10)).Return(&schemapb.CollectionSchema{}).Once()
 			impl := &shardInterceptor{shardManager: manager}
 			impl.initOpTable()
 			header := &message.UpdateMessageHeader{CollectionId: 10, SchemaVersion: proto.Int32(7), PartitionId: common.AllPartitionsID}

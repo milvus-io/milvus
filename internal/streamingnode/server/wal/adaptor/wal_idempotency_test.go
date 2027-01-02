@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
@@ -76,13 +77,14 @@ func TestWALIdempotencyAppend(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	first, err := rwWAL.Append(ctx, newIdempotencyWALAppendMessage("key-1"))
+	appendCtx := utility.WithWALCipherPlaintext(ctx)
+	first, err := rwWAL.Append(appendCtx, newIdempotencyWALAppendMessage("key-1"))
 	require.NoError(t, err)
 	require.NotNil(t, first)
 	require.NotNil(t, first.MessageID)
 	require.NotZero(t, first.TimeTick)
 
-	duplicate, err := rwWAL.Append(ctx, newIdempotencyWALAppendMessage("key-1"))
+	duplicate, err := rwWAL.Append(appendCtx, newIdempotencyWALAppendMessage("key-1"))
 	require.NoError(t, err)
 	require.NotNil(t, duplicate)
 	require.True(t, first.MessageID.EQ(duplicate.MessageID))
@@ -92,7 +94,7 @@ func TestWALIdempotencyAppend(t *testing.T) {
 	// substituted and the producer client decodes it the same way either time.
 	require.True(t, first.LastConfirmedMessageID.EQ(duplicate.LastConfirmedMessageID))
 
-	second, err := rwWAL.Append(ctx, newIdempotencyWALAppendMessage("key-2"))
+	second, err := rwWAL.Append(appendCtx, newIdempotencyWALAppendMessage("key-2"))
 	require.NoError(t, err)
 	require.NotNil(t, second)
 	require.False(t, first.MessageID.EQ(second.MessageID))
@@ -139,9 +141,10 @@ func TestRecoveryStartsWALSummary(t *testing.T) {
 	rwWAL, err := opener.Open(ctx, &wal.OpenOption{Channel: channel, DisableFlusher: true})
 	require.NoError(t, err)
 
-	first, err := rwWAL.Append(ctx, newIdempotencyWALAppendMessage("chunk-key-1"))
+	appendCtx := utility.WithWALCipherPlaintext(ctx)
+	first, err := rwWAL.Append(appendCtx, newIdempotencyWALAppendMessage("chunk-key-1"))
 	require.NoError(t, err)
-	_, err = rwWAL.Append(ctx, newIdempotencyWALAppendMessage("chunk-key-2"))
+	_, err = rwWAL.Append(appendCtx, newIdempotencyWALAppendMessage("chunk-key-2"))
 	require.NoError(t, err)
 	rwWAL.Close()
 
@@ -149,7 +152,7 @@ func TestRecoveryStartsWALSummary(t *testing.T) {
 	recoveredWAL, err := opener.Open(ctx, &wal.OpenOption{Channel: channel, DisableFlusher: true})
 	require.NoError(t, err)
 	defer recoveredWAL.Close()
-	duplicate, err := recoveredWAL.Append(ctx, newIdempotencyWALAppendMessage("chunk-key-1"))
+	duplicate, err := recoveredWAL.Append(appendCtx, newIdempotencyWALAppendMessage("chunk-key-1"))
 	require.NoError(t, err)
 	require.True(t, first.MessageID.EQ(duplicate.MessageID), "recovery must restore the original result instead of appending again")
 	require.Equal(t, first.TimeTick, duplicate.TimeTick)

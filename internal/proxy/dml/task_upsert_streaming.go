@@ -26,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -55,18 +54,13 @@ func (ut *UpsertTask) Execute(ctx context.Context) (err error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Upsert-Execute")
 	defer sp.End()
 
-	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez = hookutil.GetEzByCollProperties(ut.schema.GetProperties(), ut.collectionID).AsMessageConfig()
-	}
-
 	if ut.req.GetPartialUpdate() {
-		return ut.executePartialUpdateWithCASRetry(ctx, ez)
+		return ut.executePartialUpdateWithCASRetry(ctx)
 	}
-	return ut.appendUpsertAttempt(ctx, ez, false)
+	return ut.appendUpsertAttempt(ctx, false)
 }
 
-func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) error {
+func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context) error {
 	if ut.partialUpdateOriginalFields == nil {
 		return merr.WrapErrServiceInternalMsg("partial update original fields are unavailable")
 	}
@@ -95,7 +89,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 				if ut.req.GetWriteCondition() != nil {
 					return conditionalExecutionError(err)
 				}
-				if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+				if len(ut.partialState.written) > 0 && shouldProjectPartialCommitOutcomeUnknown(err) {
 					mlog.Warn(ctx, "partial upsert retry preparation failed after earlier shards committed",
 						mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 					return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert retry preparation failed after partial shard commit")
@@ -107,7 +101,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 			return nil
 		}
 		allowCASRetry := ut.canRetryPartialUpdateCASConflict() && attempt < partialUpdateCASMaxRetryAttempts-1
-		err := ut.appendUpsertAttempt(ctx, ez, allowCASRetry)
+		err := ut.appendUpsertAttempt(ctx, allowCASRetry)
 		if err == nil {
 			return nil
 		}
@@ -115,7 +109,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 			if ut.req.GetWriteCondition() != nil && ut.partialState.appendAttempted {
 				return conditionalExecutionError(err)
 			}
-			if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+			if len(ut.partialState.written) > 0 && shouldProjectPartialCommitOutcomeUnknown(err) {
 				mlog.Warn(ctx, "partial upsert failed after earlier shards committed",
 					mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert failed after partial shard commit")
@@ -188,7 +182,7 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 	return cloned
 }
 
-func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig, allowCASRetry bool) error {
+func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, allowCASRetry bool) error {
 	logger := mlog.With(mlog.FieldCollectionName(ut.req.CollectionName))
 
 	if ut.partialState == nil {
@@ -197,7 +191,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	committedAny := false
 	var maxTimeTick uint64
 	projectFullUpsertPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
-		if ut.partialState == nil && (committedAny || sameRoundCommitted) && triggersAutomaticClientReplay(err) {
+		if ut.partialState == nil && (committedAny || sameRoundCommitted) && shouldProjectPartialCommitOutcomeUnknown(err) {
 			logger.Warn(ctx, msg, mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
 		}
@@ -209,7 +203,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 		routeRetry = &r
 	}
 	for {
-		messages, err := ut.packUpsertMessages(ctx, ez)
+		messages, err := ut.packUpsertMessages(ctx)
 		if err != nil {
 			logger.Warn(ctx, "failed to prepare Upsert WAL messages", mlog.Err(err))
 			return projectFullUpsertPartialCommitErr(err, false, "upsert repack failed after partial shard commit")
@@ -314,7 +308,7 @@ func (ut *UpsertTask) writeChannels() ([]string, error) {
 	return ut.writeRoute.ChannelNames(names), err
 }
 
-func (ut *UpsertTask) packUpsertMessages(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
+func (ut *UpsertTask) packUpsertMessages(ctx context.Context) ([]message.MutableMessage, error) {
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy insertExecute upsert %d", ut.ID()))
 	defer tr.Elapse("insert execute done when insertExecute")
 
@@ -339,7 +333,7 @@ func (ut *UpsertTask) packUpsertMessages(ctx context.Context, ez *message.Cipher
 		mlog.FieldTaskID(ut.ID()),
 		mlog.Duration("get msgStream duration", getMsgStreamDur))
 
-	msgs, err := packInsertOrUpsertMessages(ctx, ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result.GetIDs(), ut.partitionKeys, ut.schema.CollectionSchema, ut.schemaVersion, ez, ut.partialUpdateCASGroups, "", ut.upsertMsg.DeleteMsg.DeleteRequest, ut.BeginTs(), message.MessageTypeUpsert, ut.writeRoute, ut.splitRows)
+	msgs, err := packInsertOrUpsertMessages(ctx, ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result.GetIDs(), ut.partitionKeys, ut.schema.CollectionSchema, ut.schemaVersion, ut.partialUpdateCASGroups, "", ut.upsertMsg.DeleteMsg.DeleteRequest, ut.BeginTs(), message.MessageTypeUpsert, ut.writeRoute, ut.splitRows)
 	if err != nil {
 		log.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
 		return nil, err

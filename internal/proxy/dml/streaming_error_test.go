@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -28,42 +29,64 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 	cas := status.NewPartialUpdateRetryable("conflict")
 	schema := status.NewSchemaVersionMismatch("schema changed")
 	unknown := status.MarkAppendOutcomeUnknown(io.ErrUnexpectedEOF)
+	unavailable := merr.WrapErrServiceUnavailable("kms throttled")
+	joinedCipherErr := errors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), unavailable)
+	unrecoverableCipherErr := status.NewUnrecoverableError("failed to encrypt message at WAL boundary")
 	for _, tc := range []struct {
-		name string
-		errs []error
-		want error
+		name               string
+		errs               []error
+		idempotencyEnabled bool
+		want               error
 	}{
-		{"success", []error{nil, nil}, nil},
-		{"missing", []error{missing}, merr.ErrServiceWriteOutcomeUnknown},
-		{"autocommit unknown", []error{unknown}, merr.ErrServiceWriteOutcomeUnknown},
-		{"cas then autocommit unknown", []error{cas, unknown}, merr.ErrServiceWriteOutcomeUnknown},
-		{"schema then autocommit unknown", []error{schema, unknown}, merr.ErrServiceWriteOutcomeUnknown},
-		{"autocommit unknown then cas", []error{unknown, cas}, merr.ErrServiceWriteOutcomeUnknown},
-		{"cas then missing", []error{cas, missing}, merr.ErrServiceWriteOutcomeUnknown},
-		{"schema then missing", []error{schema, missing}, merr.ErrServiceWriteOutcomeUnknown},
-		{"missing then schema", []error{missing, schema}, merr.ErrServiceWriteOutcomeUnknown},
-		{"multiple cas", []error{cas, cas}, cas},
-		{"cas then transport", []error{cas, io.ErrUnexpectedEOF}, io.ErrUnexpectedEOF},
-		{"transport then cas", []error{io.ErrUnexpectedEOF, cas}, io.ErrUnexpectedEOF},
-		{"deadline", []error{context.DeadlineExceeded}, context.DeadlineExceeded},
-		{"explicit expiry", []error{status.NewTransactionExpired("expired")}, nil},
-		{"same text without code", []error{status.NewUnrecoverableError(missing.Error())}, nil},
+		{"success", []error{nil, nil}, false, nil},
+		{"missing", []error{missing}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"missing with idempotency", []error{missing}, true, merr.ErrServiceWriteOutcomeUnknown},
+		{"autocommit unknown", []error{unknown}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"autocommit unknown with idempotency", []error{unknown}, true, merr.ErrServiceWriteOutcomeUnknown},
+		{"cas then autocommit unknown", []error{cas, unknown}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"schema then autocommit unknown", []error{schema, unknown}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"autocommit unknown then cas", []error{unknown, cas}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"cas then missing", []error{cas, missing}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"schema then missing", []error{schema, missing}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"missing then schema", []error{missing, schema}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"multiple cas", []error{cas, cas}, false, cas},
+		{"cas then transport", []error{cas, io.ErrUnexpectedEOF}, false, io.ErrUnexpectedEOF},
+		{"transport then cas", []error{io.ErrUnexpectedEOF, cas}, false, io.ErrUnexpectedEOF},
+		{"deadline", []error{context.DeadlineExceeded}, false, context.DeadlineExceeded},
+		{"explicit expiry", []error{status.NewTransactionExpired("expired")}, false, nil},
+		{"same text without code", []error{status.NewUnrecoverableError(missing.Error())}, false, nil},
+		{"all shards retriable unavailable", []error{unavailable, unavailable}, false, unavailable},
+		{"partial commit then retriable unavailable", []error{nil, unavailable}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"retriable unavailable then partial commit", []error{unavailable, nil}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"partial commit then retriable unavailable with idempotency", []error{nil, unavailable}, true, unavailable},
+		{"retriable unavailable then partial commit with idempotency", []error{unavailable, nil}, true, unavailable},
+		{"partial commit then joined unrecoverable and retriable", []error{nil, joinedCipherErr}, false, merr.ErrServiceWriteOutcomeUnknown},
+		{"partial commit then non-retriable unrecoverable", []error{nil, unrecoverableCipherErr}, false, unrecoverableCipherErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := streaming.AppendResponses{}
 			var channels []string
 			for i, err := range tc.errs {
 				channels = append(channels, fmt.Sprintf("v%d", i))
-				resp.Responses = append(resp.Responses, streaming.AppendResponse{Error: err})
+				var appendRes *types.AppendResult
+				if err == nil {
+					appendRes = &types.AppendResult{TimeTick: uint64(100 + i)}
+				}
+				resp.Responses = append(resp.Responses, streaming.AppendResponse{AppendResult: appendRes, Error: err})
 			}
 			want := tc.want
 			if want == nil {
 				want = tc.errs[0]
 			}
-			err := unwrapStreamingMutationError(resp, newStreamingErrorTestMessages(channels...))
+			err := unwrapStreamingMutationError(resp, newStreamingErrorTestMessages(channels...), tc.idempotencyEnabled)
 			require.ErrorIs(t, err, want)
-			if want == merr.ErrServiceWriteOutcomeUnknown {
+			switch want {
+			case merr.ErrServiceWriteOutcomeUnknown:
 				assertWriteOutcomeUnknownStatus(t, merr.Status(err))
+			case unavailable:
+				require.True(t, merr.Status(err).GetRetriable())
+			case unrecoverableCipherErr:
+				require.False(t, merr.Status(err).GetRetriable())
 			}
 		})
 	}
@@ -178,9 +201,146 @@ func TestStreamingMutationErrorCarriesFailingVChannel(t *testing.T) {
 			}
 			resp.Responses = append(resp.Responses, streaming.AppendResponse{Error: err})
 		}
-		st := merr.Status(unwrapStreamingMutationError(resp, msgs))
+		st := merr.Status(unwrapStreamingMutationError(resp, msgs, false))
 		assertWriteOutcomeUnknownStatus(t, st)
 		require.Contains(t, st.GetReason(), "vchannel=failed-v")
 		require.NotContains(t, st.GetReason(), "healthy-v")
+	}
+}
+
+func TestPartialMultiShardCommitWithRetriableErrorNotRetriable(t *testing.T) {
+	retriableErrors := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "service_unavailable",
+			err:  merr.WrapErrServiceUnavailable("kms throttled"),
+		},
+		{
+			name: "joined_unrecoverable_and_service_unavailable",
+			err:  errors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), merr.WrapErrServiceUnavailable("kms throttled")),
+		},
+	}
+
+	for _, errCase := range retriableErrors {
+		for _, operation := range []string{"insert", "insert_idempotent", "upsert", "delete", "update"} {
+			t.Run(fmt.Sprintf("%s/%s", operation, errCase.name), func(t *testing.T) {
+				fakeWAL := newPartialUpdateCASTestWAL(t, 1)
+				fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+					require.Len(t, msgs, 2)
+					return streaming.AppendResponses{
+						Responses: []streaming.AppendResponse{
+							{AppendResult: &types.AppendResult{TimeTick: 100}},
+							{Error: errCase.err},
+						},
+					}
+				}
+				oldWAL := streaming.WAL()
+				streaming.SetWALForTest(fakeWAL)
+				t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
+
+				var st *commonpb.Status
+				switch operation {
+				case "insert", "insert_idempotent":
+					patch := mockey.Mock(packInsertOrUpsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
+					defer patch.UnPatch()
+					task := &InsertTask{
+						ctx: context.Background(), vChannels: []string{"insert-v1", "insert-v2"},
+						insertMsg:          &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
+						result:             &milvuspb.MutationResult{},
+						schema:             &schemapb.CollectionSchema{},
+						idempotencyEnabled: operation == "insert_idempotent",
+						idempotencyKey:     map[bool]string{true: "idem-key"}[operation == "insert_idempotent"],
+					}
+					require.NoError(t, task.Execute(context.Background()))
+					st = task.result.Status
+				case "upsert":
+					task, _, _ := partialUpdateCASTestTask(t, false, []int64{10}, []int64{10}, []int64{10})
+					msgs := newStreamingErrorTestMessages("upsert-v1", "upsert-v2")
+					packPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(msgs, nil).Build()
+					defer packPatch.UnPatch()
+					st = merr.Status(task.Execute(context.Background()))
+				case "delete":
+					patch := mockey.Mock(packDeleteMessages).Return([]*msgstream.DeleteMsg{
+						{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}},
+						{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v2"}},
+					}, int64(2), nil).Build()
+					defer patch.UnPatch()
+					task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1, 2]"}, vChannels: []string{"delete-v1", "delete-v2"}}
+					st = merr.Status(task.Execute(context.Background()))
+				case "update":
+					task := &UpdateTask{
+						info: &collectionInfo{CollID: 1},
+						msgs: newStreamingErrorTestMessages("update-v1", "update-v2"),
+					}
+					st = merr.Status(task.Execute(context.Background()))
+				}
+				if operation == "insert_idempotent" {
+					require.True(t, st.GetRetriable())
+					require.NotErrorIs(t, merr.Error(st), merr.ErrServiceWriteOutcomeUnknown)
+					if errCase.name == "service_unavailable" {
+						require.ErrorIs(t, merr.Error(st), merr.ErrServiceUnavailable)
+					}
+				} else {
+					assertWriteOutcomeUnknownStatus(t, st)
+				}
+				require.Equal(t, 1, fakeWAL.appendCalls)
+			})
+		}
+	}
+}
+
+func TestZeroCommitRetriableErrorPreservedAcrossDMLTasks(t *testing.T) {
+	retriableErr := merr.WrapErrServiceUnavailable("transient cipher error: kms throttled")
+	for _, operation := range []string{"insert", "upsert", "delete", "update"} {
+		t.Run(operation, func(t *testing.T) {
+			fakeWAL := newPartialUpdateCASTestWAL(t, 1)
+			fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				require.Len(t, msgs, 1)
+				return streaming.AppendResponses{
+					Responses: []streaming.AppendResponse{{Error: retriableErr}},
+				}
+			}
+			oldWAL := streaming.WAL()
+			streaming.SetWALForTest(fakeWAL)
+			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
+
+			var st *commonpb.Status
+			switch operation {
+			case "insert":
+				patch := mockey.Mock(packInsertOrUpsertMessages).Return(newStreamingErrorTestMessages("insert-v1"), nil).Build()
+				defer patch.UnPatch()
+				task := &InsertTask{
+					ctx: context.Background(), vChannels: []string{"insert-v1"},
+					insertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
+					result:    &milvuspb.MutationResult{},
+					schema:    &schemapb.CollectionSchema{},
+				}
+				require.NoError(t, task.Execute(context.Background()))
+				st = task.result.Status
+			case "upsert":
+				task, _, _ := partialUpdateCASTestTask(t, false, []int64{10}, []int64{10}, []int64{10})
+				packPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(newStreamingErrorTestMessages("upsert-v1"), nil).Build()
+				defer packPatch.UnPatch()
+				st = merr.Status(task.Execute(context.Background()))
+			case "delete":
+				patch := mockey.Mock(packDeleteMessages).Return([]*msgstream.DeleteMsg{
+					{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}},
+				}, int64(1), nil).Build()
+				defer patch.UnPatch()
+				task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1]"}, vChannels: []string{"delete-v1"}}
+				st = merr.Status(task.Execute(context.Background()))
+			case "update":
+				task := &UpdateTask{
+					info: &collectionInfo{CollID: 1},
+					msgs: newStreamingErrorTestMessages("update-v1"),
+				}
+				st = merr.Status(task.Execute(context.Background()))
+			}
+			require.True(t, st.GetRetriable(), "status=%v", st)
+			require.ErrorIs(t, merr.Error(st), merr.ErrServiceUnavailable)
+			require.Equal(t, 1, fakeWAL.appendCalls)
+		})
 	}
 }

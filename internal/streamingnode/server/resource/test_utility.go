@@ -14,6 +14,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
+// OptTimeTickInspector overrides the TimeTickSyncInspector for tests.
+func OptTimeTickInspector(inspector tinspector.TimeTickSyncInspector) optResourceInit {
+	return func(r *resourceImpl) {
+		r.timeTickInspector = inspector
+	}
+}
+
 // InitForTest initializes the singleton of resources for test.
 func InitForTest(t *testing.T, opts ...optResourceInit) {
 	r = &resourceImpl{
@@ -33,5 +40,7 @@ func InitForTest(t *testing.T, opts ...optResourceInit) {
 		r.idAllocator = idalloc.NewIDAllocator(r.mixCoordClient)
 	}
 	r.segmentStatsManager = stats.NewStatsManager()
-	r.timeTickInspector = tinspector.NewTimeTickSyncInspector()
+	if r.timeTickInspector == nil {
+		r.timeTickInspector = tinspector.NewTimeTickSyncInspector()
+	}
 }

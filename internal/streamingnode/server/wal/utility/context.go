@@ -18,6 +18,7 @@ var (
 	notPersistedValue      walCtxKey = 2
 	metricsValue           walCtxKey = 3
 	flushFromOldArchValue  walCtxKey = 4
+	walCipherDecisionValue walCtxKey = 5
 )
 
 // ExtraAppendResult is the extra append result.
@@ -144,4 +145,41 @@ func WithFlushFromOldArch(ctx context.Context) context.Context {
 func GetFlushFromOldArch(ctx context.Context) bool {
 	result := ctx.Value(flushFromOldArchValue)
 	return result != nil
+}
+
+// WALCipherDecision carries the shard interceptor's WAL-boundary encryption
+// decision through context to wal_adaptor. A nil Encrypted pointer with
+// ok == true means the message was verified plaintext; a non-nil Encrypted
+// pointer carries the opaque pre-encrypted body ready for WAL framing. Neither
+// keys nor encryptors are ever stored in context.
+type WALCipherDecision struct {
+	Encrypted *message.PreEncryptedWALBody
+}
+
+// WithWALCipherPlaintext marks ctx as carrying a verified plaintext WAL cipher
+// decision.
+func WithWALCipherPlaintext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, walCipherDecisionValue, WALCipherDecision{})
+}
+
+// WithWALCipherEncrypted attaches a pre-encrypted WAL body to ctx so
+// wal_adaptor can assemble the final encrypted WAL frame at the storage
+// boundary.
+func WithWALCipherEncrypted(ctx context.Context, pre *message.PreEncryptedWALBody) context.Context {
+	if pre == nil {
+		panic("WithWALCipherEncrypted requires non-nil pre-encrypted WAL body")
+	}
+	return context.WithValue(ctx, walCipherDecisionValue, WALCipherDecision{
+		Encrypted: pre,
+	})
+}
+
+// GetWALCipherDecision retrieves the WAL cipher decision from ctx.
+func GetWALCipherDecision(ctx context.Context) (WALCipherDecision, bool) {
+	val := ctx.Value(walCipherDecisionValue)
+	if val == nil {
+		return WALCipherDecision{}, false
+	}
+	decision, ok := val.(WALCipherDecision)
+	return decision, ok
 }

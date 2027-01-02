@@ -1401,6 +1401,7 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 	t.Run("partial-match with intra-batch dups filters body and commits subset", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(&schemapb.CollectionSchema{}).Once()
 		smOK.EXPECT().RecordDelete(vch, uint64(20), uint64(1), mock.Anything).Once()
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
@@ -1427,6 +1428,7 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 	t.Run("full-match without dups passes zero-copy and downstream failure does not bump metric", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(&schemapb.CollectionSchema{}).Once()
 		smOK.EXPECT().RecordDelete(vch, uint64(25), uint64(1), mock.Anything).Once()
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
@@ -1522,6 +1524,7 @@ func TestPKIndexAllPartitionsDeleteFiltering(t *testing.T) {
 	t.Run("partial-present AllPartitions delete across partitions prunes absent keys and dups", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(schema)
 		smOK.EXPECT().RecordDelete(vch, uint64(20), uint64(2), mock.Anything).Once()
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
@@ -1572,6 +1575,7 @@ func TestPKIndexAllPartitionsDeleteFiltering(t *testing.T) {
 	t.Run("all-present AllPartitions delete without dups passes zero-copy", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(schema)
 		smOK.EXPECT().RecordDelete(vch, uint64(25), uint64(1), mock.Anything).Once()
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))

@@ -1099,7 +1099,7 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 	collectionPatch := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
 	defer collectionPatch.UnPatch()
 	partitionPatch := mockey.Mock(packInsertOrUpsertMessages).To(
-		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64, _ streamingmessage.MessageType, _ *routing.WriteRoute, _ *splitWriteRows) ([]streamingmessage.MutableMessage, error) {
+		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64, _ streamingmessage.MessageType, _ *routing.WriteRoute, _ *splitWriteRows) ([]streamingmessage.MutableMessage, error) {
 			require.Same(t, task.result.IDs, ids)
 			require.Same(t, task.partitionKeys, partitionKeys)
 			require.Equal(t, []int64{20, 10}, ids.GetIntId().Data)
@@ -1109,7 +1109,7 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 		}).Build()
 	defer partitionPatch.UnPatch()
 
-	msgs, err := task.packUpsertMessages(context.Background(), nil)
+	msgs, err := task.packUpsertMessages(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 	require.Equal(t, []string{partialUpdateCASTestVChannels[0], partialUpdateCASTestVChannels[0]}, task.partialState.writeChannels)
@@ -1127,7 +1127,7 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 
 	var routingIDs *schemapb.IDs
 	repackPatch := mockey.Mock(packInsertOrUpsertMessages).To(
-		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64, _ streamingmessage.MessageType, _ *routing.WriteRoute, _ *splitWriteRows) ([]streamingmessage.MutableMessage, error) {
+		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64, _ streamingmessage.MessageType, _ *routing.WriteRoute, _ *splitWriteRows) ([]streamingmessage.MutableMessage, error) {
 			require.Equal(t, task.collectionID, insertMsg.GetCollectionID())
 			routingIDs = ids
 			primaryData, err := typeutil.GetPrimaryFieldData(insertMsg.GetFieldsData(), task.schema.GetFields()[0])
@@ -1139,7 +1139,7 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 		}).Build()
 	defer repackPatch.UnPatch()
 
-	msgs, err := task.packUpsertMessages(context.Background(), nil)
+	msgs, err := task.packUpsertMessages(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 	require.Equal(t, []int64{10, 1001}, routingIDs.GetIntId().GetData())
@@ -1186,13 +1186,20 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 		{name: "plain_int64", clusterEnabled: true},
 		{name: "plain_varchar", clusterEnabled: true, stringPK: true},
 		{name: "cluster_disabled", collectionEZ: true},
-		{name: "delete_key_unavailable", clusterEnabled: true, collectionEZ: true, failGet: true},
-		{name: "delete_encrypt_failure", clusterEnabled: true, collectionEZ: true, failEncrypt: true},
+		{name: "wal_boundary_key_unavailable", clusterEnabled: true, collectionEZ: true, failGet: true},
+		{name: "wal_boundary_encrypt_failure", clusterEnabled: true, collectionEZ: true, failEncrypt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*fixture = upsertMessageTestCipher{aead: aead, failGet: tc.failGet, failEncrypt: tc.failEncrypt}
-			patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(tc.clusterEnabled).Build()
-			t.Cleanup(func() { patch.UnPatch() })
+			initPatch := mockey.Mock(hookutil.InitOnceCipher).To(func() {
+				t.Fatal("Proxy DML must not trigger InitOnceCipher")
+			}).Build()
+			t.Cleanup(func() { initPatch.UnPatch() })
+			enabledPatch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).To(func() bool {
+				t.Fatal("Proxy DML must not call IsClusterEncryptionEnabled")
+				return false
+			}).Build()
+			t.Cleanup(func() { enabledPatch.UnPatch() })
 			allocPatch := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(1001), nil).Build()
 			t.Cleanup(func() { allocPatch.UnPatch() })
 
@@ -1237,41 +1244,31 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 			streaming.SetWALForTest(wal)
 			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 			var persisted []*messagespb.Message
-			if !tc.failGet && !tc.failEncrypt {
-				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-					func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
-						responses := streamingtypes.NewAppendResponseN(len(msgs))
-						for i, msg := range msgs {
-							// WAL backends serialize this representation. Payload() would
-							// decrypt first and cannot prove what is actually written.
-							persisted = append(persisted, proto.Clone(msg.IntoMessageProto()).(*messagespb.Message))
-							responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: 12346}}, i)
-						}
-						return responses
-					}).Once()
-			}
-			err = task.Execute(context.Background())
-			if tc.failGet || tc.failEncrypt {
-				require.ErrorIs(t, err, merr.ErrServiceInternal)
-				wal.AssertNotCalled(t, "AppendMessages", mock.Anything, mock.Anything, mock.Anything)
-				require.Len(t, fixture.encryptorContexts, 1, "compound encryption fails before any append")
-				return
-			}
-			require.NoError(t, err)
+			var fallbackConfigs []*streamingmessage.CipherConfig
+			wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+					responses := streamingtypes.NewAppendResponseN(len(msgs))
+					for i, msg := range msgs {
+						fallbackConfigs = append(fallbackConfigs, streamingmessage.FallbackCipherConfig(msg))
+						persisted = append(persisted, proto.Clone(msg.IntoMessageProto()).(*messagespb.Message))
+						responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: 12346}}, i)
+					}
+					return responses
+				}).Once()
+			require.NoError(t, task.Execute(context.Background()))
 			require.Len(t, persisted, 1)
+			require.Len(t, fallbackConfigs, 1)
+			if tc.collectionEZ {
+				require.Equal(t, &streamingmessage.CipherConfig{EzID: 7, CollectionID: 10}, fallbackConfigs[0])
+			} else {
+				require.Nil(t, fallbackConfigs[0])
+			}
 			encrypted := tc.clusterEnabled && tc.collectionEZ
+			// Proxy never invokes the cipher plugin directly; encryption runs at the WAL boundary.
+			require.Empty(t, fixture.encryptorContexts)
 			for _, wire := range persisted {
 				restored := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties)
-				if encrypted {
-					require.NotContains(t, string(wire.Payload), "upsert_cipher")
-					header := &messagespb.CipherHeader{}
-					require.NoError(t, streamingmessage.DecodeProto(wire.Properties["_ch"], header))
-					require.Equal(t, int64(7), header.EzId)
-					require.Equal(t, int64(10), header.CollectionId)
-					require.Equal(t, []byte("test-edek"), header.SafeKey)
-				} else {
-					require.NotContains(t, wire.Properties, "_ch")
-				}
+				require.NotContains(t, wire.Properties, "_ch")
 				require.Equal(t, streamingmessage.MessageTypeUpsert, restored.MessageType())
 				body, err := streamingmessage.MustAsMutableUpsertMessageV2(restored).Body(context.Background())
 				require.NoError(t, err)
@@ -1281,10 +1278,21 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				require.Equal(t, int64(20), body.DeleteEffects[0].GetPartitionId())
 				require.Empty(t, body.Rows.Columns, "PK is stored independently")
 				if encrypted {
-					// Read the stored body without invoking the message decryptor.
-					props := maps.Clone(wire.Properties)
+					outbound, encErr := streamingmessage.EncryptMutableMessageForWAL(restored, 7, 10)
+					if tc.failGet || tc.failEncrypt {
+						require.ErrorIs(t, encErr, merr.ErrServiceInternal)
+						return
+					}
+					require.NoError(t, encErr)
+					outWire := outbound.IntoMessageProto()
+					header := &messagespb.CipherHeader{}
+					require.NoError(t, streamingmessage.DecodeProto(outWire.Properties["_ch"], header))
+					require.Equal(t, int64(7), header.EzId)
+					require.Equal(t, int64(10), header.CollectionId)
+					require.Equal(t, []byte("test-edek"), header.SafeKey)
+					props := maps.Clone(outWire.Properties)
 					delete(props, "_ch")
-					cipherBody := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, props).Payload()
+					cipherBody := streamingmessage.NewMutableMessageBeforeAppend(outWire.Payload, props).Payload()
 					plain, err := fixture.Decrypt(cipherBody)
 					require.NoError(t, err)
 					require.Equal(t, restored.Payload(), plain)
@@ -1455,7 +1463,7 @@ func TestAppendUpsertAttemptMapsSchemaVersionMismatch(t *testing.T) {
 	insertPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(insertMsgs, nil).Build()
 	defer insertPatch.UnPatch()
 
-	err := task.appendUpsertAttempt(context.Background(), nil, false)
+	err := task.appendUpsertAttempt(context.Background(), false)
 	require.ErrorIs(t, err, merr.ErrCollectionSchemaMismatch)
 }
 
@@ -1607,7 +1615,7 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	firstAttemptReadTS := uint64(1000)
 
 	m := mockey.Mock((*UpsertTask).packUpsertMessages).To(
-		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig) ([]streamingmessage.MutableMessage, error) {
+		func(task *UpsertTask, ctx context.Context) ([]streamingmessage.MutableMessage, error) {
 			insertMsgs, _ := buildPartialUpdateCASTestMessages(
 				t,
 				task.collectionID,
@@ -1703,7 +1711,7 @@ func TestPartialUpdateCASConflictProjection(t *testing.T) {
 			preparePatch := mockey.Mock((*UpsertTask).preparePartialUpdateRetryAttempt).Return(nil).Build()
 			defer preparePatch.UnPatch()
 
-			err := task.executePartialUpdateWithCASRetry(context.Background(), nil)
+			err := task.executePartialUpdateWithCASRetry(context.Background())
 			require.Error(t, err)
 			require.ErrorIs(t, err, tc.expectedError)
 			require.ErrorIs(t, err, casErr)
@@ -1719,7 +1727,7 @@ func TestPartialUpdateCASRetryRequiresOriginalFields(t *testing.T) {
 	task.req.FieldOps[0].Op = schemapb.FieldPartialUpdateOp_REPLACE
 	task.partialUpdateOriginalFields = nil
 
-	err := task.executePartialUpdateWithCASRetry(context.Background(), nil)
+	err := task.executePartialUpdateWithCASRetry(context.Background())
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
@@ -1731,7 +1739,7 @@ func TestPartialUpdateCASRetryStopsWhenAttemptPreparationFails(t *testing.T) {
 
 	appendCalls := 0
 	appendPatch := mockey.Mock((*UpsertTask).appendUpsertAttempt).To(
-		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig, _ bool) error {
+		func(task *UpsertTask, ctx context.Context, _ bool) error {
 			appendCalls++
 			return casErr
 		},
@@ -1740,7 +1748,7 @@ func TestPartialUpdateCASRetryStopsWhenAttemptPreparationFails(t *testing.T) {
 	preparePatch := mockey.Mock((*UpsertTask).preparePartialUpdateRetryAttempt).Return(prepareErr).Build()
 	defer preparePatch.UnPatch()
 
-	err := task.executePartialUpdateWithCASRetry(context.Background(), nil)
+	err := task.executePartialUpdateWithCASRetry(context.Background())
 	require.ErrorIs(t, err, prepareErr)
 	require.Equal(t, 1, appendCalls)
 }
@@ -1754,7 +1762,7 @@ func TestUnwrapPartialUpdateAppendErrorRejectsMixedOutcome(t *testing.T) {
 			{Error: casErr},
 			{Error: unknownErr},
 		},
-	}, newStreamingErrorTestMessages("v1", "v2"))
+	}, newStreamingErrorTestMessages("v1", "v2"), false)
 	require.ErrorIs(t, err, unknownErr)
 
 	err = unwrapStreamingMutationError(streaming.AppendResponses{
@@ -1762,7 +1770,7 @@ func TestUnwrapPartialUpdateAppendErrorRejectsMixedOutcome(t *testing.T) {
 			{Error: casErr},
 			{AppendResult: &streamingtypes.AppendResult{TimeTick: 100}},
 		},
-	}, newStreamingErrorTestMessages("v1", "v2"))
+	}, newStreamingErrorTestMessages("v1", "v2"), false)
 	require.ErrorIs(t, err, casErr)
 }
 
@@ -7737,7 +7745,7 @@ func TestPartialUpsertPublicErrorsDoNotRecoverCASRetry(t *testing.T) {
 	require.False(t, isPartialUpdateCASRetry(streamingstatus.MarkAppendOutcomeUnknown(cas)))
 	for _, projected := range []error{merr.WrapErrCollectionPartialUpdateConflictErr(cas, "relative conflict"), conditionalExecutionError(cas)} {
 		require.False(t, isPartialUpdateCASRetry(projected))
-		require.Equal(t, projected, unwrapStreamingMutationError(streaming.AppendResponses{Responses: []streaming.AppendResponse{{Error: projected}}}, nil))
+		require.Equal(t, projected, unwrapStreamingMutationError(streaming.AppendResponses{Responses: []streaming.AppendResponse{{Error: projected}}}, nil, false))
 	}
 }
 
@@ -8873,7 +8881,7 @@ func TestUpsertPackingPreservesCASAndExplicitEffects(t *testing.T) {
 			}
 			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
 			defer partition.UnPatch()
-			msgs, err := task.packUpsertMessages(t.Context(), nil)
+			msgs, err := task.packUpsertMessages(t.Context())
 			require.NoError(t, err)
 			require.Len(t, msgs, 1)
 			upsert := streamingmessage.MustAsMutableUpsertMessageV2(msgs[0])
@@ -8982,7 +8990,7 @@ func TestDeletePreExecuteOwnsPreparedKeys(t *testing.T) {
 			defer partition.UnPatch()
 			alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(1001), nil).Build()
 			defer alloc.UnPatch()
-			msgs, err := task.packUpsertMessages(t.Context(), nil)
+			msgs, err := task.packUpsertMessages(t.Context())
 			require.NoError(t, err)
 			var deleted []int64
 			for _, msg := range msgs {

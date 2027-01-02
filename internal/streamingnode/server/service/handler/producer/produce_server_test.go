@@ -73,7 +73,11 @@ func TestCreateProduceServer(t *testing.T) {
 
 	// Passed.
 	grpcProduceServer.EXPECT().Send(mock.Anything).Unset()
-	grpcProduceServer.EXPECT().Send(mock.Anything).Return(nil)
+	var createdResp *streamingpb.CreateProducerResponse
+	grpcProduceServer.EXPECT().Send(mock.Anything).RunAndReturn(func(resp *streamingpb.ProduceResponse) error {
+		createdResp = resp.GetCreate()
+		return nil
+	})
 
 	l.EXPECT().Channel().Return(types.PChannelInfo{
 		Name: "test",
@@ -82,6 +86,9 @@ func TestCreateProduceServer(t *testing.T) {
 	server, err := CreateProduceServer(manager, grpcProduceServer)
 	assert.NoError(t, err)
 	assert.NotNil(t, server)
+	assert.NotNil(t, createdResp)
+	assert.Equal(t, message.WALNameTest.String(), createdResp.GetWalName())
+	assert.True(t, createdResp.GetWalBoundaryCipher())
 }
 
 func TestProduceSendArm(t *testing.T) {

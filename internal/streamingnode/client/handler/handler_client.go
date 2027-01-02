@@ -68,6 +68,10 @@ type ConsumerOptions struct {
 
 	// IgnorePauseConsumption is the flag to ignore the consumption pause of the consumer.
 	IgnorePauseConsumption bool
+
+	// AllowPlaintext opts into plaintext WAB tailing on CMEK-enabled clusters;
+	// cold catchup passes durable WAL ciphertext through unchanged.
+	AllowPlaintext bool
 }
 
 // HandlerClient is the interface that wraps streamingpb.StreamingNodeHandlerServiceClient.

@@ -134,12 +134,13 @@ type BodyEncoder[B proto.Message] interface {
 
 // mutableMesasgeBuilder is the builder for message.
 type mutableMesasgeBuilder[H proto.Message, B proto.Message] struct {
-	header       H
-	body         B
-	bodyEncoder  BodyEncoder[B]
-	properties   propertiesImpl
-	cipherConfig *CipherConfig
-	allVChannel  bool
+	header         H
+	body           B
+	bodyEncoder    BodyEncoder[B]
+	properties     propertiesImpl
+	cipherConfig   *CipherConfig
+	fallbackCipher *CipherConfig
+	allVChannel    bool
 }
 
 // WithMessageHeader creates a new builder with determined message type.
@@ -360,6 +361,21 @@ func (b *mutableMesasgeBuilder[H, B]) WithCipher(cipherConfig *CipherConfig) *mu
 	return b
 }
 
+// WithFallbackCipher attaches a non-wire transient cipher configuration to the
+// built message so a producer connected to an older StreamingNode without
+// WAL-boundary encryption can encrypt the cloned outbound message fail-closed.
+// Unlike WithCipher, it does not invoke getCipher, encrypt the body, or set any
+// wire property.
+func (b *mutableMesasgeBuilder[H, B]) WithFallbackCipher(cipherConfig *CipherConfig) *mutableMesasgeBuilder[H, B] {
+	if cipherConfig == nil {
+		b.fallbackCipher = nil
+		return b
+	}
+	cfg := *cipherConfig
+	b.fallbackCipher = &cfg
+	return b
+}
+
 // BuildMutable builds a mutable message.
 // Panic if not set payload and message type.
 // should only used at client side.
@@ -494,6 +510,17 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 	}
 	raw = appendHeaderLen(raw, len(raw)-bodyLen)
 	m := newMessageImpl(raw, b.properties)
+	if b.fallbackCipher != nil && !m.properties.Exist(messageCipherHeader) {
+		messageType := MustGetMessageTypeWithVersion[H, B]()
+		if !messageType.MessageType.CanEnableCipher() {
+			panic(fmt.Sprintf("the message type cannot enable cipher, %s", messageType))
+		}
+		if b.fallbackCipher.EzID <= 0 {
+			return nil, merr.WrapErrServiceInternalMsg("invalid fallback cipher ezID %d", b.fallbackCipher.EzID)
+		}
+		cfg := *b.fallbackCipher
+		m.fallbackCipher = &cfg
+	}
 	return &m, nil
 }
 

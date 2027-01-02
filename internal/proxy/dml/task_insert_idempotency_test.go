@@ -94,14 +94,28 @@ func TestInsertTaskKeylessAutoIDIsNewWrite(t *testing.T) {
 
 func TestPrepareIdempotencyKeyEncryptedCollection(t *testing.T) {
 	paramtable.Init()
-	patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
-	defer patch.UnPatch()
-	properties := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "1"}}
+	// Checking collection encryption metadata on Proxy must never trigger cipher plugin initialization.
+	initPatch := mockey.Mock(hookutil.InitOnceCipher).To(func() {
+		t.Fatal("prepareIdempotencyKey must not call InitOnceCipher")
+	}).Build()
+	defer initPatch.UnPatch()
+
+	encryptedProps := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "1"}}
 	keyless := &InsertTask{}
-	require.NoError(t, keyless.prepareIdempotencyKey(properties))
+	require.NoError(t, keyless.prepareIdempotencyKey(encryptedProps))
 	require.False(t, keyless.idempotencyEnabled)
+
 	keyed := &InsertTask{idempotencyKey: "key"}
-	require.ErrorIs(t, keyed.prepareIdempotencyKey(properties), merr.ErrParameterInvalid)
+	require.ErrorIs(t, keyed.prepareIdempotencyKey(encryptedProps), merr.ErrParameterInvalid)
+
+	nonPositiveProps := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "0"}}
+	keyedZero := &InsertTask{idempotencyKey: "key"}
+	require.NoError(t, keyedZero.prepareIdempotencyKey(nonPositiveProps))
+	require.True(t, keyedZero.idempotencyEnabled)
+
+	keyedPlain := &InsertTask{idempotencyKey: "key"}
+	require.NoError(t, keyedPlain.prepareIdempotencyKey(nil))
+	require.True(t, keyedPlain.idempotencyEnabled)
 }
 
 func TestInsertTaskIdempotencyAutoIDStableShardAssignment(t *testing.T) {

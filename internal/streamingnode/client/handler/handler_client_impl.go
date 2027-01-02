@@ -201,6 +201,7 @@ func (hc *handlerClientImpl) CreateConsumer(ctx context.Context, opts *ConsumerO
 				MessageFilter:          opts.DeliverFilters,
 				MesasgeHandler:         opts.MessageHandler,
 				IgnorePauseConsumption: opts.IgnorePauseConsumption,
+				AllowPlaintext:         opts.AllowPlaintext,
 			})
 			if err != nil {
 				return nil, err
@@ -223,6 +224,7 @@ func (hc *handlerClientImpl) CreateConsumer(ctx context.Context, opts *ConsumerO
 			DeliverFilters:         opts.DeliverFilters,
 			MessageHandler:         opts.MessageHandler,
 			IgnorePauseConsumption: opts.IgnorePauseConsumption,
+			AllowPlaintext:         opts.AllowPlaintext,
 		}, handlerService)
 		if err != nil {
 			return nil, err

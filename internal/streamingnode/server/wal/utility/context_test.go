@@ -123,3 +123,23 @@ func TestWithFlushFromOldArch(t *testing.T) {
 	ctx = WithFlushFromOldArch(ctx)
 	assert.True(t, GetFlushFromOldArch(ctx))
 }
+
+func TestWithWALCipherDecision(t *testing.T) {
+	ctx := context.Background()
+	decision, ok := GetWALCipherDecision(ctx)
+	assert.False(t, ok)
+	assert.Nil(t, decision.Encrypted)
+
+	decision, ok = GetWALCipherDecision(WithWALCipherPlaintext(ctx))
+	assert.True(t, ok)
+	assert.Nil(t, decision.Encrypted)
+
+	pre := &message.PreEncryptedWALBody{}
+	decision, ok = GetWALCipherDecision(WithWALCipherEncrypted(ctx, pre))
+	assert.True(t, ok)
+	assert.Same(t, pre, decision.Encrypted)
+
+	assert.Panics(t, func() {
+		WithWALCipherEncrypted(ctx, nil)
+	})
+}

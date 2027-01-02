@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -184,12 +185,13 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			// we should mark it and return.
 			if sErr.IsUnrecoverable() {
 				// If an earlier attempt may have persisted before its ack was lost,
-				// SHARD_FENCED, ROUTING_STALE, or PRIMARY_KEY_DUPLICATE on a retry no
-				// longer proves the earlier attempt aborted (e.g., a retry can collide
-				// with its own committed PK when idempotency-key dedup is absent or evicted).
-				if commitsOnAppend && hadUncertainAttempt &&
-					(sErr.IsShardFenced() || sErr.IsRoutingStale() || sErr.IsPrimaryKeyDuplicate()) {
+				// a subsequent unrecoverable error (e.g. SHARD_FENCED, ROUTING_STALE,
+				// PRIMARY_KEY_DUPLICATE, or a cipher/encryption failure on retry) no
+				// longer proves the earlier attempt aborted.
+				if commitsOnAppend && hadUncertainAttempt {
 					err = status.MarkAppendOutcomeUnknown(err)
+				} else if sErr.IsUnavailableRejection() {
+					err = merr.WrapErrServiceUnavailable(sErr.Cause)
 				}
 				return nil, errors.Mark(err, errs.ErrUnrecoverable)
 			}

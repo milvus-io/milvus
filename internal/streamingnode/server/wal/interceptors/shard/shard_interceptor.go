@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -297,6 +298,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
 	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, msg, collectionID, nil); err != nil {
+		return nil, err
+	}
 	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
@@ -359,6 +363,13 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	if skip {
 		return nil, status.NewIgnoreOperation("delete skipped: no matching primary keys on vchannel %s", msg.VChannel())
 	}
+	targetMsg := msg
+	if outMsg != nil {
+		targetMsg = outMsg
+	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, targetMsg, header.GetCollectionId(), nil); err != nil {
+		return nil, err
+	}
 	if outMsg != nil {
 		filteredHeader := message.MustAsMutableDeleteMessageV1(outMsg).Header()
 		impl.shardManager.RecordDelete(outMsg.VChannel(), outMsg.TimeTick(), filteredHeader.GetRows(), uint64(outMsg.EstimateSize()))
@@ -400,6 +411,9 @@ func (impl *shardInterceptor) handleUpdateMessage(ctx context.Context, msg messa
 		if err := impl.shardManager.CheckIfPartitionExists(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: partitionID}); err != nil {
 			return nil, insertOrUpsertMetadataError(err)
 		}
+	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, msg, h.GetCollectionId(), nil); err != nil {
+		return nil, err
 	}
 	return appendOp(ctx, msg)
 }
@@ -801,6 +815,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 		deleteBytes = uint64(proto.Size(&message.UpsertMessageBody{DeleteEffects: body.GetDeleteEffects()}))
 	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, outMsg, collectionID, schema); err != nil {
+		return nil, err
+	}
 	session := txn.GetTxnSessionFromContext(ctx)
 	requests := make([]*shards.AssignSegmentRequest, len(header.GetPartitions()))
 	for index, partition := range header.GetPartitions() {
@@ -849,4 +866,57 @@ func insertOrUpsertSizingError(err error) error {
 
 func insertOrUpsertBodyDecodeError(ctx context.Context, err error) error {
 	return status.RowWriteDecodeError(ctx, err)
+}
+
+// prepareWALCipherForAppend resolves the collection's WAL encryption policy
+// directly from the authoritative schema snapshot, encrypts the finalized
+// message body before segment/delete accounting runs, and attaches only a
+// WALCipherDecision (verified plaintext or opaque pre-encrypted body; never
+// keys or encryptors) to ctx for wal_adaptor frame assembly.
+func (impl *shardInterceptor) prepareWALCipherForAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+) (context.Context, error) {
+	if message.HasCipherHeader(msg) {
+		return ctx, nil
+	}
+
+	if schema == nil {
+		schema = impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
+		if schema == nil {
+			return nil, status.NewUnrecoverableError("missing collection schema for collection %d when resolving WAL cipher", collectionID)
+		}
+	}
+
+	schemaEZ := hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
+	if schemaEZ == nil {
+		return utility.WithWALCipherPlaintext(ctx), nil
+	}
+	if schemaEZ.EzID <= 0 {
+		return nil, status.NewUnrecoverableError("invalid cipher ezID %d on collection %d", schemaEZ.EzID, collectionID)
+	}
+
+	pre, err := message.EncryptBodyForWAL(msg, schemaEZ.EzID, collectionID)
+	if err != nil {
+		return nil, classifyWALCipherAppendError(ctx, err)
+	}
+	return utility.WithWALCipherEncrypted(ctx, pre), nil
+}
+
+func classifyWALCipherAppendError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return status.NewOnShutdownError("wal is on shutdown while encrypting message at WAL boundary: %s", err.Error())
+	}
+	// Do not errors.Join the raw plugin error: a retriable merr (such as
+	// merr.ErrServiceUnavailable) must be carried via STREAMING_CODE_UNAVAILABLE_REJECTION
+	// and projected only by ResumableProducer when no prior uncertain attempt occurred.
+	if message.IsKmsKeyInvalidError(err) {
+		return status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %s", err.Error())
+	}
+	if message.IsRetryableCipherError(err) {
+		return status.NewUnavailableRejection("transient cipher error when encrypting message at WAL boundary: %s", err.Error())
+	}
+	return status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %s", err.Error())
 }

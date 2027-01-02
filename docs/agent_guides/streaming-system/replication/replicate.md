@@ -10,6 +10,7 @@ Milvus supports multi-cluster WAL replication via a star topology: one PRIMARY c
 
 - **PRIMARY**: Accepts client writes (DML/DDL/DCL). The Replicate Interceptor **rejects** any message carrying a replicate header.
 - **SECONDARY**: Only accepts replicated messages forwarded from the primary. The Replicate Interceptor **rejects** any message without a replicate header, with two exceptions: WAL self-controlled messages like TimeTick/CreateSegment/Flush, which bypass the interceptor entirely since they are locally generated regardless of role, and messages carrying the `Unreplicable` (`_ur`) property, which are local to the cluster: the secondary WAL appends them and CDC never forwards them. The broadcaster issues them through `StartUnreplicableBroadcastWithResourceKeys`, which skips the primary check (used for resource group DDL and local Flush/FlushAll, see [Cluster Messages](../message/message-semantic-cluster.md)).
+- **Version ordering**: In primary-secondary CDC deployments, the control plane always guarantees and requires `Secondary version >= Primary version` (upgrades roll out on secondaries before the primary, and switchover is prohibited while versions are mixed). Features replicating from primary to secondary may rely on this invariant without supporting `newer Primary -> older Secondary` downgrade paths.
 
 ## Data Flow
 

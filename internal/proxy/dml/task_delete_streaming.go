@@ -34,6 +34,11 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
+	var fallbackCipher *message.CipherConfig
+	if dt.schema != nil {
+		fallbackCipher = hookutil.GetEzByCollProperties(dt.schema.GetProperties(), dt.collectionID).AsMessageConfig()
+	}
+
 	rows := &splitWriteRows{}
 	routeRetry := newSplitRouteRetry(dt.routeUpdateTS)
 	var maxTS uint64
@@ -59,11 +64,6 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			return err
 		}
 
-		var ez *message.CipherConfig
-		if hookutil.IsClusterEncryptionEnabled() {
-			ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
-		}
-
 		items := make([]deleteWaveItem, 0, len(result))
 		for idx, deleteMsg := range result {
 			target := dt.writeRoute.Target(deleteMsg.GetShardName())
@@ -84,7 +84,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				WithBody(deleteMsg.DeleteRequest).
 				WithVChannel(target.PhysicalWriteVChannel).
 				WithSplitTarget(splitTarget).
-				WithCipher(ez).
+				WithFallbackCipher(fallbackCipher).
 				BuildMutable()
 			if err != nil {
 				return err
@@ -123,12 +123,12 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 					appendErr = merr.ErrCollectionSchemaMismatch
 				}
 				sameWaveCompleted := outcome.hasCommitted || outcome.hasIgnored
-				if (waveIdx > 0 || committedAny || (splitRound > 0 && sameWaveCompleted)) && triggersAutomaticClientReplay(appendErr) {
-					// Earlier waves (including ignored waves that may come from a producer
-					// retry of an earlier persisted attempt) or post-split-retry siblings
-					// already completed; project replay-triggering errors to non-retriable
-					// ErrServiceWriteOutcomeUnknown so SDK interceptors do not silently
-					// replay the entire Delete request.
+				if (waveIdx > 0 || committedAny || sameWaveCompleted) && triggersAutomaticClientReplay(appendErr) {
+					// Earlier waves or sibling shards in the current wave (including
+					// ignored writes that may come from a producer retry of an earlier
+					// persisted attempt) already completed; project replay-triggering
+					// errors to non-retriable ErrServiceWriteOutcomeUnknown so SDK
+					// interceptors do not silently replay the entire Delete request.
 					return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "delete wave=%d failed after earlier waves committed", waveIdx)
 				}
 				return appendErr
@@ -262,5 +262,5 @@ func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.M
 		}
 		filtered.Responses[i] = r
 	}
-	return hasIgnored, unwrapStreamingMutationError(filtered, msgs)
+	return hasIgnored, unwrapStreamingMutationError(filtered, msgs, false)
 }
