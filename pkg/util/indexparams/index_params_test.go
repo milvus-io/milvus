@@ -367,6 +367,38 @@ func TestDiskIndexParams(t *testing.T) {
 		assert.Error(t, err)
 
 		params.Save(params.CommonCfg.SearchCacheBudgetGBRatio.Key, "0.1")
+
+		// Active MRL uses mrl_dim for DiskANN search cache budget while keeping DimKey at source_dim.
+		mrlIndexParams := map[string]string{
+			common.DimKey:    "2048",
+			common.MRLDimKey: "64",
+		}
+		err = SetDiskIndexLoadParams(&params, mrlIndexParams, 100000)
+		assert.NoError(t, err)
+		assert.Equal(t, "2048", mrlIndexParams[common.DimKey])
+		assert.Equal(t,
+			fmt.Sprintf("%f", float32(getRowDataSizeOfFloatVector(100000, 64))*float32(0.1)/(1<<30)),
+			mrlIndexParams[SearchCacheBudgetKey])
+
+		// Disabled mrl_dim=-1 retains source_dim.
+		disabledMRLParams := map[string]string{
+			common.DimKey:    "2048",
+			common.MRLDimKey: "-1",
+		}
+		err = SetDiskIndexLoadParams(&params, disabledMRLParams, 100000)
+		assert.NoError(t, err)
+		assert.Equal(t,
+			fmt.Sprintf("%f", float32(getRowDataSizeOfFloatVector(100000, 2048))*float32(0.1)/(1<<30)),
+			disabledMRLParams[SearchCacheBudgetKey])
+
+		// Invalid mrl_dim fails.
+		invalidMRLParams := map[string]string{
+			common.DimKey:    "2048",
+			common.MRLDimKey: "2048",
+		}
+		err = SetDiskIndexLoadParams(&params, invalidMRLParams, 100000)
+		assert.Error(t, err)
+
 		params.Save(params.CommonCfg.LoadNumThreadRatio.Key, "w1")
 		err = SetDiskIndexLoadParams(&params, indexParams, 100)
 		assert.Error(t, err)

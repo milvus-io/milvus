@@ -58,6 +58,7 @@
 #include "index/vector/VectorDiskArtifact.h"
 #include "index/vector/VectorDiskBuilder.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadResource.h"
 #include "index/vector/VectorMemLoader.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "knowhere/index/index_factory.h"
@@ -79,12 +80,13 @@ namespace {
 // Exercise the native Serialize boundary without building a real ANN index.
 class SerializationTestNode : public knowhere::IndexNode {
  public:
-    explicit SerializationTestNode(std::function<knowhere::Status()> serialize)
+    explicit SerializationTestNode(
+        std::function<knowhere::Status(knowhere::BinarySet&)> serialize)
         : serialize_(std::move(serialize)) {
     }
     knowhere::Status
-    Serialize(knowhere::BinarySet&) const override {
-        return serialize_();
+    Serialize(knowhere::BinarySet& entries) const override {
+        return serialize_(entries);
     }
     knowhere::Status
     Train(const knowhere::DataSetPtr,
@@ -152,7 +154,7 @@ class SerializationTestNode : public knowhere::IndexNode {
     }
 
  private:
-    std::function<knowhere::Status()> serialize_;
+    std::function<knowhere::Status(knowhere::BinarySet&)> serialize_;
 };
 
 class SerializationTestSink final : public storage::FileSink {
@@ -162,8 +164,13 @@ class SerializationTestSink final : public storage::FileSink {
         return storage::Generation::V1V2;
     }
     void
-    WriteEntry(std::string_view, const void*, size_t) override {
-        throw std::logic_error("unexpected sliced entry");
+    WriteEntry(std::string_view name, const void* data, size_t size) override {
+        if (fail_write) {
+            throw std::runtime_error("sink write failed");
+        }
+        ++entries;
+        EXPECT_EQ(name, "MRL_META");
+        EXPECT_EQ(std::string(static_cast<const char*>(data), size), "payload");
     }
     void
     WriteEntryFromLocalFile(std::string_view, const std::string&) override {
@@ -193,6 +200,7 @@ class SerializationTestSink final : public storage::FileSink {
     }
     int files{0};
     int buffers{0};
+    int entries{0};
     bool fail_write{false};
 };
 
@@ -340,6 +348,7 @@ struct DiskBuildCase {
     std::optional<IndexCacheConfig> cache_config;
     bool check_validity_io = false;
     bool use_async_load = false;
+    knowhere::ViewDataOp view_data;
 };
 
 template <typename T>
@@ -364,6 +373,10 @@ BuildDisk(const std::string& raw_path,
                    {DISK_ANN_BUILD_DRAM_BUDGET, "2"},
                    {DISK_ANN_BUILD_THREAD_NUM, "2"}},
     });
+    if (build.view_data) {
+        adapted.params[MRL_DIM_KEY] = build.dim / 2;
+        adapted.params[WITH_MRL_REFINE_KEY] = true;
+    }
     adapted.params["local_dir"] = staging_dir;
     auto builder =
         BuilderRegistry<PreparedVectorBuildFiles<T>>::Instance().Create(
@@ -459,6 +472,8 @@ BuildDisk(const std::string& raw_path,
     options.params[DISK_ANN_LOAD_THREAD_NUM] = 2;
     options.enable_mmap = build.mmap;
     options.mmap_dir_path = staging_dir;
+    options.vector_data_view_scope =
+        [view_data = build.view_data](milvus::OpContext*) { return view_data; };
     auto fs = std::make_shared<ValidityCountingFileSystem>();
     bool needs_external_validity = true;
     if (build.check_validity_io) {
@@ -863,7 +878,7 @@ TEST(VectorLoadTest, KnowhereReceivesOperationForMemoryAndMmap) {
 }
 
 TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
-    for (int outputs = 0; outputs < 4; ++outputs) {
+    for (int outputs = 0; outputs < 8; ++outputs) {
         SCOPED_TRACE(outputs);
         auto owner = storage::LocalDirectory::CreateOwned(
             "/tmp", "vector_serialize_XXXXXX", "serialization output test");
@@ -875,9 +890,14 @@ TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
             "L2",
             knowhere::Version::GetCurrentVersion().VersionNumber());
         int calls = 0;
-        engine->native_index =
-            knowhere::Index<SerializationTestNode>::Create([&] {
+        engine->native_index = knowhere::Index<SerializationTestNode>::Create(
+            [&](knowhere::BinarySet& entries) {
                 ++calls;
+                if (outputs & 4) {
+                    auto bytes = std::shared_ptr<uint8_t[]>(new uint8_t[7]);
+                    std::copy_n("payload", 7, bytes.get());
+                    entries.Append("MRL_META", std::move(bytes), 7);
+                }
                 for (bool memory : {false, true}) {
                     if ((outputs & (memory ? 1 : 2)) == 0) {
                         continue;
@@ -892,33 +912,68 @@ TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
             });
         VectorDiskArtifact artifact(std::move(engine), manager);
         SerializationTestSink sink;
-        if (outputs == 0) {
+        if ((outputs & 3) == 0) {
             try {
                 artifact.Serialize(sink);
-                FAIL() << "empty output was accepted";
+                FAIL() << "empty or metadata-only output was accepted";
             } catch (const SegcoreError& error) {
                 EXPECT_NE(std::string(error.what()).find("no completed output"),
                           std::string::npos);
             }
-            EXPECT_EQ(sink.buffers + sink.files, 0);
+            EXPECT_EQ(sink.buffers + sink.files + sink.entries, 0);
         } else {
             ASSERT_NO_THROW(artifact.Serialize(sink));
             EXPECT_EQ(sink.buffers, outputs & 1 ? 1 : 0);
             EXPECT_EQ(sink.files, outputs & 2 ? 1 : 0);
+            EXPECT_EQ(sink.entries, outputs & 4 ? 1 : 0);
         }
         EXPECT_EQ(calls, 1);
         EXPECT_TRUE(manager->TakeOutput().empty());
-        if (outputs == 1) {
+        if (outputs == 1 || outputs == 5) {
             SerializationTestSink failed;
             failed.fail_write = true;
             EXPECT_THROW(artifact.Serialize(failed), std::runtime_error);
             EXPECT_TRUE(manager->TakeOutput().empty());
             SerializationTestSink retry;
             ASSERT_NO_THROW(artifact.Serialize(retry));
-            EXPECT_EQ(retry.buffers, 1);
+            EXPECT_EQ(retry.buffers, outputs & 1 ? 1 : 0);
+            EXPECT_EQ(retry.entries, outputs & 4 ? 1 : 0);
             EXPECT_EQ(calls, 3);
         }
     }
+}
+
+TEST(VectorDiskFamilyTest, SerializationRejectsUnsupportedSidecar) {
+    auto owner = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_serialize_sidecar_XXXXXX", "sidecar validation test");
+    auto manager = std::make_shared<VectorDiskBuildFileManager>(owner);
+    auto engine = std::make_unique<KnowhereEngine>(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+        "L2",
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    engine->native_index = knowhere::Index<SerializationTestNode>::Create(
+        [&](knowhere::BinarySet& entries) {
+            auto bytes = std::shared_ptr<uint8_t[]>(new uint8_t[7]);
+            std::copy_n("payload", 7, bytes.get());
+            entries.Append("metadata", std::move(bytes), 7);
+            auto stream = manager->OpenOutputStream(owner->Path() + "/memory",
+                                                    {.use_memory = true});
+            stream->Write("payload", 7);
+            stream->Close();
+            return knowhere::Status::success;
+        });
+    VectorDiskArtifact artifact(std::move(engine), manager);
+    SerializationTestSink sink;
+    try {
+        artifact.Serialize(sink);
+        FAIL() << "unsupported sidecar was accepted";
+    } catch (const SegcoreError& error) {
+        EXPECT_NE(std::string(error.what()).find("unsupported sidecar"),
+                  std::string::npos);
+    }
+    EXPECT_EQ(sink.buffers + sink.files + sink.entries, 0);
 }
 
 TEST(VectorDiskCacheTest, ColdMetadataAndCancelledCountDoNotOpenEngine) {
@@ -1141,6 +1196,130 @@ TEST(VectorDiskFamilyTest, Float16BuildLoadSearch) {
 
 TEST(VectorDiskFamilyTest, BFloat16BuildLoadSearch) {
     RunOrdinaryDiskSearch<bfloat16>(false);
+}
+
+TEST(VectorDiskFamilyTest, MRLBuildLoadAndRefine) {
+    auto files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_disk_mrl_XXXXXX", "vector disk MRL test");
+    const auto raw_path = files->Path() + "/raw";
+    auto values = MakeRows<float>();
+    // Only rows 0 and 1 may tie for the nearest prefix.
+    for (int64_t row = 2; row < kRows; ++row) {
+        values[row * kDim] += 1.0f;
+    }
+    std::copy_n(values.data(), kDim / 2, values.data() + kDim);
+    WriteRaw(raw_path, values, kRows, kDim);
+    for (bool request_mmap : {false, true}) {
+        SCOPED_TRACE(request_mmap ? "mmap=true" : "mmap=false");
+        auto run_dir = storage::LocalDirectory::CreateOwned(
+            files->Path(), "run_XXXXXX", "vector disk MRL run");
+        OpenedDiskIndex<float> opened;
+        BuildDisk(
+            raw_path,
+            run_dir->Path(),
+            opened,
+            {.mmap = request_mmap, .view_data = [&values](size_t id) {
+                 return static_cast<const void*>(values.data() + id * kDim);
+             }});
+        ASSERT_NE(opened.base, nullptr);
+        const auto* reader =
+            dynamic_cast<const IVectorReader*>(opened.base.get());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Dim(), kDim);
+        EXPECT_FALSE(reader->HasRawData());
+
+        VectorSearchParams params{
+            // This correctness test must retrieve both identical vector prefixes.
+            .search_params_ = {{DISK_ANN_QUERY_LIST, kRows}},
+            .metric_type_ = "L2",
+            .topk_ = 2,
+        };
+        SearchResult result;
+        reader->Search(GenDataset(1, kDim, values.data() + kDim),
+                       params,
+                       BitsetView{},
+                       result);
+        ASSERT_EQ(result.seg_offsets_.size(), 2);
+        EXPECT_EQ(result.seg_offsets_[0], 1);
+        EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
+    }
+
+    const std::map<std::string, std::string> mrl_disk_params{
+        {INDEX_TYPE, knowhere::IndexEnum::INDEX_DISKANN},
+        {METRIC_TYPE, "L2"},
+        {MRL_DIM_KEY, std::to_string(kDim / 2)},
+        {WITH_MRL_REFINE_KEY, "true"},
+        {DISK_ANN_SEARCH_CACHE_BUDGET, "0.001"},
+    };
+    const auto no_mmap_res = VecIndexLoadResource(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        4096,
+        mrl_disk_params,
+        false,
+        kRows,
+        kDim);
+    const auto mmap_res = VecIndexLoadResource(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        4096,
+        mrl_disk_params,
+        true,
+        kRows,
+        kDim);
+    EXPECT_FALSE(no_mmap_res.has_raw_data);
+    EXPECT_FALSE(mmap_res.has_raw_data);
+    EXPECT_EQ(mmap_res.final_memory_cost, no_mmap_res.final_memory_cost);
+    EXPECT_EQ(mmap_res.max_memory_cost, no_mmap_res.max_memory_cost);
+    EXPECT_EQ(mmap_res.final_disk_cost, no_mmap_res.final_disk_cost);
+    EXPECT_EQ(mmap_res.max_disk_cost, no_mmap_res.max_disk_cost);
+}
+
+TEST(VectorDiskFamilyTest, MRLMaterializerStreamsCompleteRawFile) {
+    auto files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_disk_mrl_mat_XXXXXX", "vector disk MRL materializer");
+    const auto values = MakeRows<float>();
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        auto adapted = AdaptIndexType({
+            .index_type = knowhere::IndexEnum::INDEX_DISKANN,
+            .field_type = DataType::VECTOR_FLOAT,
+            .element_type = DataType::NONE,
+            .index_engine_version =
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+            .params = {{METRIC_TYPE, "L2"},
+                       {DIM_KEY, kDim},
+                       {MRL_DIM_KEY, kDim / 2},
+                       {WITH_MRL_REFINE_KEY, with_refine},
+                       {DISK_ANN_MAX_DEGREE, "24"},
+                       {DISK_ANN_SEARCH_LIST_SIZE, "56"},
+                       {DISK_ANN_PQ_CODE_BUDGET, "0.001"},
+                       {DISK_ANN_BUILD_DRAM_BUDGET, "2"},
+                       {DISK_ANN_BUILD_THREAD_NUM, "2"}},
+        });
+        adapted.params["local_dir"] = files->Path();
+        indexbuilder::VectorDiskBuildMaterializer materializer(
+            files->Path(),
+            DataType::VECTOR_FLOAT,
+            DataType::VECTOR_FLOAT,
+            kDim,
+            false,
+            false,
+            kRows,
+            adapted.family,
+            adapted.params);
+        EXPECT_FALSE(materializer.InputSpec().use_memory);
+        auto batch = storage::CreateFieldData(
+            DataType::VECTOR_FLOAT, DataType::NONE, false, kDim);
+        batch->FillFieldData(values.data(), kRows);
+        materializer.Add(batch);
+        materializer.FinishPrimary();
+        auto artifact = std::move(materializer).Build();
+        ASSERT_NE(artifact, nullptr);
+    }
 }
 
 TEST(VectorDiskFamilyTest, MmapCapabilityAndSearch) {

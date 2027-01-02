@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -138,6 +139,22 @@ class KnowhereEngine {
         return use_knowhere_build_pool_;
     }
 
+    bool
+    IsMRLEnabled() const {
+        return mrl_enabled_;
+    }
+
+    bool
+    IsMRLRefineEnabled() const {
+        return mrl_refine_enabled_;
+    }
+
+    void
+    SetMRLState(bool enabled, bool refine_enabled) {
+        mrl_enabled_ = enabled;
+        mrl_refine_enabled_ = enabled && refine_enabled;
+    }
+
     // Embedding-list offsets are shared with readers through an immutable
     // generation. They also mark an index of only empty lists that an older
     // build persisted for an element-level metric, so they do not require
@@ -172,6 +189,8 @@ class KnowhereEngine {
     DataType physical_type_{DataType::NONE};
     bool embedding_list_{false};
     bool use_knowhere_build_pool_{true};
+    bool mrl_enabled_{false};
+    bool mrl_refine_enabled_{false};
     // One immutable generation shared by artifacts/readers that copy this
     // engine handle. A setter publishes a fresh vector and cannot mutate a
     // generation already observed by a reader.
@@ -183,6 +202,37 @@ PrepareVectorSearchParams(const VectorSearchParams& params);
 
 bool
 KnowhereMmapSupported(const IndexType& index_type);
+
+struct MRLParams {
+    int64_t mrl_dim{-1};
+    bool with_refine{false};
+};
+
+struct MRLConfig {
+    bool enabled{false};
+    int64_t mrl_dim{-1};
+    bool with_refine{false};
+};
+
+MRLParams
+ParseMRLParams(const Config& params);
+
+// Resolve the MRL parameters once for index construction, load planning, and
+// non-indexed search paths.
+MRLConfig
+ResolveMRLConfig(const MRLParams& params, std::optional<int64_t> source_dim);
+
+MRLConfig
+ResolveMRLConfig(const Config& params, std::optional<int64_t> source_dim);
+
+// Wrap a dense vector engine with MRL when the runtime parameters contain a
+// valid mrl_dim. The engine keeps source_dim as its public query dimension;
+// the wrapper applies the prefix dimension internally.
+bool
+ConfigureMRL(KnowhereEngine& engine,
+             std::optional<int64_t> source_dim,
+             const Config& params,
+             knowhere::ViewDataScopeOp view_data_scope = {});
 
 // Decode owning raw-vector results from knowhere datasets. These helpers need
 // no reader state and are shared across vector query implementations.

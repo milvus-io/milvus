@@ -35,18 +35,21 @@
 #include "bitset/bitset.h"
 #include "common/Consts.h"
 #include "common/Utils.h"
+#include "config/ConfigKnowhere.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/VectorBuildInput.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/test_utils/TestArtifactIO.h"
+#include "index/test_utils/VectorSideInputFixture.h"
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorMemBuilder.h"
 #include "knowhere/build_scheduler.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/feder/IVFFlat.h"
 #include "knowhere/version.h"
+#include "segcore/segcore_init_c.h"
 #include "storage/artifact/LoadOptions.h"
 
 namespace milvus::index::test {
@@ -722,6 +725,374 @@ TEST(VectorFamilyEdgeTest, SparseExplicitAndImplicitEmptyRows) {
         EXPECT_EQ(got[2][0].id, 1);
         EXPECT_FLOAT_EQ(got[2][1].val, 2.0F);
     }
+}
+
+TEST(VectorFamilyEdgeTest, ResolveMRLConfig) {
+    const auto disabled = ResolveMRLConfig(Config{}, kDim);
+    EXPECT_FALSE(disabled.enabled);
+
+    Config explicitly_disabled{{MRL_DIM_KEY, -1}};
+    EXPECT_FALSE(ResolveMRLConfig(explicitly_disabled, kDim).enabled);
+
+    Config enabled{{MRL_DIM_KEY, 2}, {WITH_MRL_REFINE_KEY, true}};
+    const auto resolved = ResolveMRLConfig(enabled, kDim);
+    EXPECT_TRUE(resolved.enabled);
+    EXPECT_EQ(resolved.mrl_dim, 2);
+    EXPECT_TRUE(resolved.with_refine);
+
+    Config refine_without_mrl{{WITH_MRL_REFINE_KEY, true}};
+    EXPECT_ANY_THROW(ResolveMRLConfig(refine_without_mrl, kDim));
+    EXPECT_ANY_THROW(ResolveMRLConfig(enabled, std::nullopt));
+}
+
+TEST(VectorFamilyEdgeTest, MRLRefinesWithSourceRowsAfterReload) {
+    constexpr int64_t rows = 3;
+    constexpr int64_t mrl_dim = 2;
+    std::array<float, rows * kDim> values{};
+    values[kDim + 2] = 10.0F;
+    values[2 * kDim] = 1.0F;
+    values[2 * kDim + 1] = 1.0F;
+    values[2 * kDim + 2] = 10.0F;
+    Profile profile{"MRLIdMap",
+                    knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                    "L2",
+                    DataType::VECTOR_FLOAT,
+                    kDim,
+                    {},
+                    {}};
+    auto adapted = Adapt(profile, rows);
+    adapted.params[MRL_DIM_KEY] = mrl_dim;
+    adapted.params[WITH_MRL_REFINE_KEY] = true;
+
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        adapted.family, adapted.params);
+    ASSERT_NE(builder, nullptr);
+    auto artifact = std::move(*builder).Build(VectorBuildInput<float>{
+        .physical_values = values,
+        .logical_rows = rows,
+        .physical_rows = rows,
+        .dim = kDim,
+    });
+    TestArtifactData persisted;
+    TestArtifactSink sink(persisted, storage::Generation::V1V2);
+    artifact->Serialize(sink);
+    sink.Finish();
+
+    auto source = std::make_shared<TestArtifactSource>(
+        persisted, storage::Generation::V1V2);
+    storage::LoadOptions options;
+    options.params = adapted.params;
+    options.vector_data_view_scope = [&values](milvus::OpContext*) {
+        return [&values](size_t id) {
+            return static_cast<const void*>(values.data() + id * kDim);
+        };
+    };
+    auto base = LoaderRegistry::Instance()
+                    .Lookup(adapted.family)
+                    .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+                           options,
+                           milvus::index::test::TestIndexCacheConfig()})
+                    ->CreateReader(nullptr);
+    ASSERT_NE(base, nullptr);
+    const auto* reader = dynamic_cast<const IVectorReader*>(base.get());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(reader->Dim(), kDim);
+    EXPECT_FALSE(reader->HasRawData());
+
+    VectorSearchParams search{
+        .search_params_ = {{METRIC_TYPE, profile.metric}},
+        .metric_type_ = profile.metric,
+        .topk_ = 2,
+    };
+    SearchResult result;
+    reader->Search(GenDataset(1, kDim, values.data() + kDim),
+                   search,
+                   BitsetView{},
+                   result);
+    ASSERT_EQ(result.seg_offsets_.size(), 2);
+    EXPECT_EQ(result.seg_offsets_[0], 1);
+    EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
+
+    const auto previous = milvus::config::KnowhereGetMRLRefineRatio();
+    EXPECT_FALSE(
+        PrepareVectorSearchParams(
+            VectorSearchParams{.metric_type_ = profile.metric, .topk_ = 1})
+            .contains(knowhere::indexparam::MRL_REFINE_RATIO));
+    search.search_params_[knowhere::indexparam::MRL_REFINE_RATIO] = 99.0f;
+    search.search_params_[knowhere::indexparam::REFINE_RATIO] = 4.0f;
+    search.topk_ = 1;
+    for (float ratio : {1.0f, 2.9f}) {
+        EXPECT_EQ(SegcoreSetMRLRefineRatio(ratio).error_code, 0);
+        const auto prepared = reader->PrepareSearchParams(search);
+        EXPECT_FLOAT_EQ(
+            prepared.at(knowhere::indexparam::MRL_REFINE_RATIO).get<float>(),
+            ratio);
+        EXPECT_FLOAT_EQ(
+            prepared.at(knowhere::indexparam::REFINE_RATIO).get<float>(), 4.0f);
+        result = SearchResult{};
+        reader->Search(GenDataset(1, kDim, values.data() + kDim),
+                       search,
+                       BitsetView{},
+                       result);
+        EXPECT_EQ(result.seg_offsets_.size(), 1);
+        if (result.seg_offsets_.size() == 1) {
+            EXPECT_EQ(result.seg_offsets_[0], ratio == 1.0f ? 0 : 1);
+        }
+    }
+    milvus::config::KnowhereSetMRLRefineRatio(previous);
+}
+
+TEST(VectorFamilyEdgeTest, MRLDisablesGlobalRefineCapability) {
+    constexpr int64_t rows = 64;
+    constexpr int64_t dim = 32;
+    constexpr int64_t mrl_dim = 16;
+    std::vector<float> values(rows * dim);
+    for (int64_t i = 0; i < rows * dim; ++i) {
+        values[i] = static_cast<float>(i % 19) * 0.25F;
+    }
+
+    auto build_and_load = [&](std::optional<bool> mrl_with_refine) {
+        Profile profile{"HnswRabitqRefine",
+                        knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                        "L2",
+                        DataType::VECTOR_FLOAT,
+                        dim,
+                        {{knowhere::indexparam::M, 16},
+                         {knowhere::indexparam::EFCONSTRUCTION, 64},
+                         {knowhere::indexparam::REFINE, true},
+                         {knowhere::indexparam::REFINE_TYPE, "FP32"}},
+                        {{knowhere::indexparam::EF, 32}}};
+        auto adapted = Adapt(profile, rows);
+        if (mrl_with_refine.has_value()) {
+            adapted.params[MRL_DIM_KEY] = mrl_dim;
+            adapted.params[WITH_MRL_REFINE_KEY] = *mrl_with_refine;
+        }
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        EXPECT_NE(builder, nullptr);
+        auto artifact = std::move(*builder).Build(VectorBuildInput<float>{
+            .physical_values = values,
+            .logical_rows = rows,
+            .physical_rows = rows,
+            .dim = dim,
+        });
+        TestArtifactData persisted;
+        TestArtifactSink sink(persisted, storage::Generation::V1V2);
+        artifact->Serialize(sink);
+        sink.Finish();
+
+        auto source = std::make_shared<TestArtifactSource>(
+            persisted, storage::Generation::V1V2);
+        storage::LoadOptions options;
+        options.params = adapted.params;
+        if (mrl_with_refine.value_or(false)) {
+            options.vector_data_view_scope = [&values,
+                                              dim](milvus::OpContext*) {
+                return [&values, dim](size_t id) {
+                    return static_cast<const void*>(values.data() + id * dim);
+                };
+            };
+        }
+        return LoaderRegistry::Instance()
+            .Lookup(adapted.family)
+            .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+                   options,
+                   milvus::index::test::TestIndexCacheConfig()})
+            ->CreateReader(nullptr);
+    };
+
+    auto plain = build_and_load(std::nullopt);
+    const auto* plain_reader = dynamic_cast<const IVectorReader*>(plain.get());
+    ASSERT_NE(plain_reader, nullptr);
+    ASSERT_TRUE(plain_reader->RefineEnabled());
+    const VectorSearchParams base_search{
+        .search_params_ = {{knowhere::indexparam::EF, 32}},
+        .metric_type_ = "L2",
+        .topk_ = 4,
+    };
+    EXPECT_FALSE(plain_reader->PrepareSearchParams(base_search)
+                     .contains(knowhere::indexparam::MRL_REFINE_RATIO));
+
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        auto mrl = build_and_load(with_refine);
+        const auto* mrl_reader = dynamic_cast<const IVectorReader*>(mrl.get());
+        ASSERT_NE(mrl_reader, nullptr);
+        EXPECT_FALSE(mrl_reader->RefineEnabled());
+        const auto prepared = mrl_reader->PrepareSearchParams(base_search);
+        EXPECT_EQ(prepared.contains(knowhere::indexparam::MRL_REFINE_RATIO),
+                  with_refine);
+    }
+}
+
+TEST(VectorFamilyEdgeTest, MRLIvfPqUsesMrlDimForReserveBuildAndLoad) {
+    constexpr int64_t rows = 300;
+    constexpr int64_t source_dim = 100;
+    constexpr int64_t mrl_dim = 64;
+    std::vector<float> values(rows * source_dim);
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t d = 0; d < source_dim; ++d) {
+            values[row * source_dim + d] =
+                static_cast<float>((row * 31 + d * 17) % 97) * 0.01F;
+        }
+    }
+
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        Profile profile{"MrlIvfPqNonDivisibleSourceDim",
+                        knowhere::IndexEnum::INDEX_FAISS_IVFPQ,
+                        "L2",
+                        DataType::VECTOR_FLOAT,
+                        source_dim,
+                        {{knowhere::indexparam::NLIST, 8},
+                         {knowhere::indexparam::M, 16},
+                         {knowhere::indexparam::NBITS, 8}},
+                        {{knowhere::indexparam::NPROBE, 8}}};
+        auto adapted = Adapt(profile, rows);
+        adapted.params[MRL_DIM_KEY] = mrl_dim;
+        adapted.params[WITH_MRL_REFINE_KEY] = with_refine;
+
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        EXPECT_TRUE(
+            builder->TryReserveBuild({.rows = rows, .dim = source_dim}));
+        auto artifact = std::move(*builder).Build(VectorBuildInput<float>{
+            .physical_values = values,
+            .logical_rows = rows,
+            .physical_rows = rows,
+            .dim = source_dim,
+        });
+        ASSERT_NE(artifact, nullptr);
+
+        TestArtifactData persisted;
+        TestArtifactSink sink(persisted, storage::Generation::V1V2);
+        artifact->Serialize(sink);
+        sink.Finish();
+
+        auto source = std::make_shared<TestArtifactSource>(
+            persisted, storage::Generation::V1V2);
+        storage::LoadOptions options;
+        options.params = adapted.params;
+        if (with_refine) {
+            options.vector_data_view_scope = [&values](milvus::OpContext*) {
+                return [&values](size_t id) {
+                    return static_cast<const void*>(values.data() +
+                                                    id * source_dim);
+                };
+            };
+        }
+        auto loaded =
+            LoaderRegistry::Instance()
+                .Lookup(adapted.family)
+                .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+                       options,
+                       milvus::index::test::TestIndexCacheConfig()})
+                ->CreateReader(nullptr);
+        const auto* reader = dynamic_cast<const IVectorReader*>(loaded.get());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Dim(), source_dim);
+        EXPECT_FALSE(reader->HasRawData());
+
+        VectorSearchParams search{
+            .search_params_ = {{knowhere::indexparam::NPROBE, 8}},
+            .metric_type_ = "L2",
+            .topk_ = 3,
+        };
+        SearchResult result;
+        reader->Search(GenDataset(1, source_dim, values.data()),
+                       search,
+                       BitsetView{},
+                       result);
+        ASSERT_EQ(result.seg_offsets_.size(), 3);
+        if (with_refine) {
+            EXPECT_EQ(result.seg_offsets_[0], 0);
+            EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
+        }
+    }
+}
+
+TEST_F(VectorSideInputFixture, MRLRejectsPartitionKeyIsolationWithTwoGroups) {
+    // Requesting partition_key_isolation=true on an active MRL HNSW index
+    // must be rejected at builder creation rather than silently dropping
+    // SCALAR_INFO inside Knowhere.
+    auto isolated = AdaptedParams(knowhere::IndexEnum::INDEX_HNSW);
+    isolated.params[MRL_DIM_KEY] = 2;
+    try {
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                isolated.family, isolated.params);
+        FAIL() << "MRL builder accepted partition_key_isolation=true";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::Unsupported);
+    }
+
+    // Passing two qualifying partition groups via scalar_fields into an MRL
+    // memory builder must also be rejected instead of building an un-isolated
+    // HNSW graph.
+    auto non_isolated = AdaptedParams(knowhere::IndexEnum::INDEX_HNSW);
+    non_isolated.params[PARTITION_KEY_ISOLATION_KEY] = false;
+    non_isolated.params[MRL_DIM_KEY] = 2;
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        non_isolated.family, non_isolated.params);
+    ASSERT_NE(builder, nullptr);
+
+    const PhysicalInput physical;
+    const auto categories = physical.CategoryViews();
+    const std::array<VectorScalarFieldGroups, 1> scalar_fields{
+        VectorScalarFieldGroups{FieldId(kFieldId), categories}};
+    try {
+        static_cast<void>(std::move(*builder).Build(VectorBuildInput<float>{
+            .physical_values = physical.values,
+            .logical_rows = kRows,
+            .physical_rows = kRows,
+            .dim = kDim,
+            .scalar_fields = scalar_fields,
+        }));
+        FAIL() << "MRL build accepted scalar_fields for partition groups";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::Unsupported);
+    }
+}
+
+TEST(VectorFamilyEdgeTest, KnowhereEngineMoveAssignPreservesMRLState) {
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    KnowhereEngine target(DataType::VECTOR_FLOAT,
+                          DataType::NONE,
+                          knowhere::IndexEnum::INDEX_HNSW,
+                          "L2",
+                          version);
+    EXPECT_FALSE(target.IsMRLEnabled());
+    EXPECT_FALSE(target.IsMRLRefineEnabled());
+
+    KnowhereEngine mrl_source(DataType::VECTOR_FLOAT,
+                              DataType::NONE,
+                              knowhere::IndexEnum::INDEX_HNSW,
+                              "L2",
+                              version);
+    ASSERT_TRUE(ConfigureMRL(
+        mrl_source, 8, Config{{MRL_DIM_KEY, 4}, {WITH_MRL_REFINE_KEY, true}}));
+    ASSERT_TRUE(mrl_source.IsMRLEnabled());
+    ASSERT_TRUE(mrl_source.IsMRLRefineEnabled());
+
+    target = std::move(mrl_source);
+    EXPECT_TRUE(target.IsMRLEnabled());
+    EXPECT_TRUE(target.IsMRLRefineEnabled());
+    EXPECT_FALSE(mrl_source.IsMRLEnabled());
+    EXPECT_FALSE(mrl_source.IsMRLRefineEnabled());
+
+    KnowhereEngine plain_source(DataType::VECTOR_FLOAT,
+                                DataType::NONE,
+                                knowhere::IndexEnum::INDEX_HNSW,
+                                "L2",
+                                version);
+    target = std::move(plain_source);
+    EXPECT_FALSE(target.IsMRLEnabled());
+    EXPECT_FALSE(target.IsMRLRefineEnabled());
 }
 
 TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {

@@ -460,6 +460,54 @@ func Test_parseIndexParamsAllowsParsableParamsWithinSize(t *testing.T) {
 	assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{Key: "custom_param", Value: strings.Repeat("A", 1024)})
 }
 
+func Test_parseIndexParamsPreservesScalarCheckerMutations(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.Key)
+
+	varcharField := &schemapb.FieldSchema{
+		FieldID:  101,
+		Name:     "text",
+		DataType: schemapb.DataType_VarChar,
+	}
+
+	t.Run("ngram normalizes leading plus in outgoing index params", func(t *testing.T) {
+		cit := &CreateIndexTask{
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+					{Key: indexparamcheck.MinGramKey, Value: "+2"},
+					{Key: indexparamcheck.MaxGramKey, Value: "+4"},
+				},
+			},
+			fieldSchema: varcharField,
+		}
+		assert.NoError(t, cit.parseIndexParams(context.TODO()))
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{Key: indexparamcheck.MinGramKey, Value: "2"})
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{Key: indexparamcheck.MaxGramKey, Value: "4"})
+	})
+
+	t.Run("fm fills default params in outgoing index params", func(t *testing.T) {
+		cit := &CreateIndexTask{
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX},
+				},
+			},
+			fieldSchema: varcharField,
+		}
+		assert.NoError(t, cit.parseIndexParams(context.TODO()))
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{
+			Key:   indexparamcheck.FmSaSampleRateKey,
+			Value: strconv.Itoa(indexparamcheck.FmSaSampleRateDefault),
+		})
+		assert.Contains(t, cit.newIndexParams, &commonpb.KeyValuePair{
+			Key:   indexparamcheck.FmBlockBytesKey,
+			Value: strconv.Itoa(indexparamcheck.FmBlockBytesDefault),
+		})
+	})
+}
+
 func Test_parseIndexParamsRejectsConfiguredMaxIndexParamsSize(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().ProxyCfg.MaxIndexParamsSize.Key, "64")
@@ -2264,6 +2312,98 @@ func Test_parseIndexParams_AutoIndex(t *testing.T) {
 			{Key: common.IndexTypeKey, Value: AutoIndexName},
 			{Key: common.MetricTypeKey, Value: "L2"},
 		}, task.newExtraParams)
+	})
+
+	t.Run("case 3a, AutoIndex preserves MRL parameters", func(t *testing.T) {
+		task := &CreateIndexTask{
+			fieldSchema: fieldSchema,
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: AutoIndexName},
+					{Key: common.MRLDimKey, Value: "4"},
+					{Key: common.WithMRLRefineKey, Value: "true"},
+				},
+			},
+		}
+		err := task.parseIndexParams(context.TODO())
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: AutoIndexName},
+			{Key: common.MetricTypeKey, Value: autoIndexConfig[common.MetricTypeKey]},
+			{Key: common.MRLDimKey, Value: "4"},
+			{Key: common.WithMRLRefineKey, Value: "true"},
+		}, task.newExtraParams)
+		assert.Equal(t, "4", funcutil.KeyValuePair2Map(task.newIndexParams)[common.MRLDimKey])
+	})
+
+	t.Run("case 3b, AutoIndex strips explicitly disabled MRL parameters", func(t *testing.T) {
+		for _, extra := range [][]*commonpb.KeyValuePair{
+			{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "-1"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.WithMRLRefineKey, Value: "false"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "-1"},
+				{Key: common.WithMRLRefineKey, Value: "False"},
+			},
+		} {
+			task := &CreateIndexTask{
+				fieldSchema: fieldSchema,
+				req: &milvuspb.CreateIndexRequest{
+					ExtraParams: extra,
+				},
+			}
+			err := task.parseIndexParams(context.TODO())
+			assert.NoError(t, err)
+			assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+			}, task.newExtraParams)
+			newIndexParams := funcutil.KeyValuePair2Map(task.newIndexParams)
+			assert.NotContains(t, newIndexParams, common.MRLDimKey)
+			assert.NotContains(t, newIndexParams, common.WithMRLRefineKey)
+		}
+	})
+
+	t.Run("case 3c, MRL rejects partition key isolation while disabled MRL is allowed", func(t *testing.T) {
+		isolationProps := []*commonpb.KeyValuePair{
+			{Key: common.PartitionKeyIsolationKey, Value: "true"},
+		}
+		mrlTask := &CreateIndexTask{
+			fieldSchema:          fieldSchema,
+			collectionProperties: isolationProps,
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: AutoIndexName},
+					{Key: common.MetricTypeKey, Value: "L2"},
+					{Key: common.MRLDimKey, Value: "4"},
+				},
+			},
+		}
+		err := mrlTask.parseIndexParams(context.TODO())
+		assert.Error(t, err)
+		assert.ErrorContains(t, err, "partition key isolation")
+
+		disabledMRLTask := &CreateIndexTask{
+			fieldSchema:          fieldSchema,
+			collectionProperties: isolationProps,
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: AutoIndexName},
+					{Key: common.MetricTypeKey, Value: "L2"},
+					{Key: common.MRLDimKey, Value: "-1"},
+				},
+			},
+		}
+		assert.NoError(t, disabledMRLTask.parseIndexParams(context.TODO()))
 	})
 
 	t.Run("case 4, duplicate and useless parameters passed", func(t *testing.T) {

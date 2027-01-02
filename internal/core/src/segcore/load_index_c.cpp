@@ -50,6 +50,7 @@
 #include "pb/schema.pb.h"
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
+#include "segcore/indexing/ChunkedColumnDataView.h"
 #include "storage/FileManager.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -307,10 +308,21 @@ AppendIndexV2(CTraceContext c_trace, CLoadIndexInfo c_load_index_info) {
         milvus::tracer::StorageTrace trace(
             "SegCoreLoadIndex", milvus::tracer::CopyTraceContext(c_trace));
 
+        milvus::storage::VectorDataViewScope vector_data_view_scope;
+        if (milvus::IsVectorDataType(load_index_info->field_type)) {
+            vector_data_view_scope =
+                milvus::segcore::CreateScopedChunkedColumnDataViewScope(
+                    milvus::FieldId(load_index_info->field_id));
+        }
+
         if (milvus::segcore::CanLazyCreateSealedIndexSlot(*load_index_info)) {
-            milvus::segcore::PrepareLazySealedIndexSlot(*load_index_info);
+            milvus::segcore::PrepareLazySealedIndexSlot(
+                *load_index_info, std::move(vector_data_view_scope));
         } else {
-            LoadIndexData(trace.Context(), load_index_info);
+            LoadIndexData(trace.Context(),
+                          load_index_info,
+                          nullptr,
+                          std::move(vector_data_view_scope));
         }
 
         LOG_INFO(

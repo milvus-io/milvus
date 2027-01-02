@@ -12,6 +12,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
+func TestKnowhereConfig_MRLRefineRatio(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true))
+	cfg := &knowhereConfig{}
+	cfg.init(bt)
+	assert.Equal(t, 1.0, cfg.MRLRefineRatio.GetAsFloat())
+	assert.NoError(t, bt.Save("knowhere.MRL.search.refine_ratio", "2.9"))
+	assert.Equal(t, 2.9, cfg.MRLRefineRatio.GetAsFloat())
+	// The MRL setting is consumed at startup, not merged into base-index params.
+	assert.Empty(t, cfg.getIndexParam("HNSW", SearchStage))
+}
+
 func TestKnowhereConfig_GetIndexParam(t *testing.T) {
 	bt := NewBaseTable(SkipRemote(true))
 	cfg := &knowhereConfig{}
@@ -338,6 +349,39 @@ func TestKnowhereConfig_UpdateIndexParams_WithOverride(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKnowhereConfig_UpdateIndexParams_SkipsMRLKeys(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true))
+	cfg := &knowhereConfig{}
+	cfg.init(bt)
+
+	assert.NoError(t, bt.Save("knowhere.HNSW.build.efConstruction", "200"))
+	assert.NoError(t, bt.Save("knowhere.HNSW.build.mrl_dim", "64"))
+	assert.NoError(t, bt.Save("knowhere.HNSW.build.with_mrl_refine", "true"))
+	assert.NoError(t, bt.Save("knowhere.IVF_FLAT.build.override_index_type", "HNSW"))
+
+	// Unrefined MRL index (with_mrl_refine=false stripped by proxy) must not
+	// have YAML's with_mrl_refine=true injected at build dispatch.
+	result, err := cfg.UpdateIndexParams("HNSW", BuildStage, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MRLDimKey, Value: "32"},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "200", GetKeyFromSlice(result, "efConstruction"))
+	assert.Equal(t, "32", GetKeyFromSlice(result, common.MRLDimKey))
+	assert.Equal(t, "", GetKeyFromSlice(result, common.WithMRLRefineKey))
+
+	// Non-MRL index (including explicitly disabled mrl_dim=-1 stripped by proxy)
+	// must not have mrl_dim or with_mrl_refine injected via default or override params.
+	overrideResult, err := cfg.UpdateIndexParams("IVF_FLAT", BuildStage, []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "IVF_FLAT"},
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, "HNSW", GetKeyFromSlice(overrideResult, common.IndexTypeKey))
+	assert.Equal(t, "200", GetKeyFromSlice(overrideResult, "efConstruction"))
+	assert.Equal(t, "", GetKeyFromSlice(overrideResult, common.MRLDimKey))
+	assert.Equal(t, "", GetKeyFromSlice(overrideResult, common.WithMRLRefineKey))
 }
 
 func TestKnowhereConfig_CacheInvalidationAndIsolation(t *testing.T) {
