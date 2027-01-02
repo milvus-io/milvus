@@ -983,6 +983,21 @@ struct TantivyIndexWrapper {
                    "TantivyIndexWrapper.regex_query: invalid result type");
     }
 
+    // False means cancellation; the caller must discard the partial bitmap.
+    [[nodiscard]] bool
+    scan_postings(void* bitset,
+                  const void* ctx,
+                  bool (*cancelled)(const void*) noexcept) {
+        auto res = RustResultWrapper(
+            tantivy_scan_postings(reader_, bitset, ctx, cancelled));
+        AssertTantivyOk(res,
+                        "TantivyIndexWrapper.scan_postings: {}",
+                        res.result_->error);
+        AssertInfo(res.result_->value.tag == Value::Tag::U32,
+                   "TantivyIndexWrapper.scan_postings: invalid result type");
+        return res.result_->value.u32._0 != 0;
+    }
+
     void
     regex_match_query(void* matcher_ctx,
                       bool (*matcher)(void*, const uint8_t*, uintptr_t),

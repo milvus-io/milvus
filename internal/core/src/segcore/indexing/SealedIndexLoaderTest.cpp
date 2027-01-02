@@ -32,11 +32,13 @@
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/BitmapLoadTestHooks.h"
+#include "index/test_utils/ScalarTestData.h"
 #include "nlohmann/json.hpp"
 #include "segcore/Types.h"
 #include "segcore/indexing/SealedIndexLoader.h"
@@ -431,6 +433,88 @@ TEST(JsonProjectionValidityTest, UnaffectedProjectionsRemainEligible) {
     params["field_type"] = DataType::VARCHAR;
     EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
         kNgram, kNgram, params, nullptr, false));
+}
+
+// An intentionally incomplete null sidecar makes the two paths observable:
+// trusting the sidecar keeps row 1, while reconstruction removes it. Only
+// the test labels this legacy fixture as a newer build.
+TEST_F(SealedIndexLoaderTest, JsonScalarValidityUsesOriginalBuildVersion) {
+    const auto& backend = index::test::ScalarReaderBackends().Get<double>(
+        "JsonProjectedInvertedDouble");
+    index::test::ScalarTestData<double> data({1.0, 0.0, 2.0, 0.0});
+    data.validity.reset(1);
+    data.validity.reset(3);
+    const index::test::ScalarTestInput<double> input(data);
+    auto artifact = backend.Build(
+        input.View(),
+        {.row_count = 4,
+         .values = {{"non_exist_offsets", std::vector<size_t>{3}}}});
+    auto files = index::test::SerializeV3(*artifact);
+    auto& offsets = files.entries.at(index::INDEX_NULL_OFFSET);
+    ASSERT_EQ(offsets.size(), 2 * sizeof(size_t));
+    offsets.erase(offsets.begin(), offsets.begin() + sizeof(size_t));
+
+    storage::MemFileManagerImpl manager(context_);
+    const auto name =
+        index::PackedScalarIndexFileName(index::ScalarIndexType::INVERTED);
+    auto writer = manager.CreateIndexEntryWriterUnified(name);
+    for (const auto& [key, bytes] : files.entries) {
+        writer->WriteEntry(key, bytes.data(), bytes.size());
+    }
+    for (const auto& [key, value] : files.metadata) {
+        writer->PutMeta(key, value);
+    }
+    writer->Finish();
+
+    auto info = Info();
+    info.field_type = DataType::JSON;
+    info.element_type = DataType::NONE;
+    info.index_files = {manager.GetRemoteIndexObjectPrefix() + "/" + name};
+    info.index_size = writer->GetTotalBytesWritten();
+    info.index_params = {{index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
+                         {JSON_PATH, "/a"},
+                         {JSON_CAST_TYPE, "DOUBLE"}};
+    struct Case {
+        int build;
+        int param;
+        bool trust;
+    };
+    for (bool async : {false, true}) {
+        SCOPED_TRACE(async);
+        context_.use_async_load = async;
+        for (const auto tc : {Case{0, 6, false},
+                              Case{3, 3, false},
+                              Case{4, 4, false},
+                              Case{5, 5, true},
+                              Case{6, 6, true},
+                              Case{7, 7, true},
+                              Case{8, 8, false},
+                              Case{6, 5, false}}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "build=" << tc.build << " param=" << tc.param);
+            info.scalar_index_build_version = tc.build;
+            info.index_params[index::SCALAR_INDEX_ENGINE_VERSION] =
+                std::to_string(tc.param);
+            SealedIndexLoader loader(&info,
+                                     tracer::TraceContext{},
+                                     context_,
+                                     Config(info.index_params));
+            auto owner = loader.CreateIndex(nullptr);
+            auto reader = owner->CreateReader(nullptr);
+            auto* json =
+                dynamic_cast<const index::IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            EXPECT_EQ(json->Exists("/a").count(), 3);
+            auto scalar =
+                json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
+            auto* nulls = dynamic_cast<const index::INullReader*>(scalar.get());
+            ASSERT_NE(nulls, nullptr);
+            auto valid = nulls->IsNotNull();
+            EXPECT_EQ(valid.count(), tc.trust ? 3 : 2);
+            EXPECT_EQ(valid[1], tc.trust);
+            EXPECT_FALSE(valid[3]);
+        }
+    }
 }
 
 TEST_F(SealedIndexLoaderTest, BitmapWriterKeepsReservationAcrossEviction) {

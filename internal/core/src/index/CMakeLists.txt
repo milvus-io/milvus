@@ -41,6 +41,8 @@ set_source_files_properties(
 if (BUILD_UNIT_TEST)
     set_property(SOURCE scalar/bitmap/BitmapIndexLoader.cpp APPEND
         PROPERTY COMPILE_DEFINITIONS MILVUS_BITMAP_TEST_HOOKS)
+    set_property(SOURCE scalar/inverted/InvertedIndexLoader.cpp APPEND
+        PROPERTY COMPILE_DEFINITIONS MILVUS_INVERTED_TEST_HOOKS)
 endif()
 
 add_library(milvus_index OBJECT ${SOURCE_FILES})

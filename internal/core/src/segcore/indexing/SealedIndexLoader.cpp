@@ -113,6 +113,7 @@ SealedIndexLoader::SealedIndexLoader(
                         load_index_info->field_type,
                         load_index_info->element_type,
                         load_index_info->index_engine_version,
+                        load_index_info->scalar_index_build_version,
                         std::to_string(load_index_info->index_id),
                         std::to_string(load_index_info->segment_id),
                         std::to_string(load_index_info->field_id),
@@ -467,7 +468,8 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
             {index::IndexFiles{file_manager_context_,
                                {index_load_info_.index_files.front()},
                                index::PackedIndexStorageConfig{
-                                   storage::ArtifactStorageNamespace::Index}},
+                                   storage::ArtifactStorageNamespace::Index},
+                               index_load_info_.scalar_index_build_version},
              options,
              cache});
     } else if (prepared_source) {

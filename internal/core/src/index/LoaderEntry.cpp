@@ -118,9 +118,9 @@ OpenIndexSource(const IndexLoadRequest& request,
             files.context.fieldDataMeta.collection_id,
             priority,
             token);
-        co_return OpenedIndexSource{
-            PackedIndexSource{std::shared_ptr<storage::AsyncIndexEntryReader>(
-                std::move(source))}};
+        co_return OpenedIndexSource{PackedIndexSource{
+            std::shared_ptr<storage::AsyncIndexEntryReader>(std::move(source)),
+            files.scalar_index_build_version}};
     }
     const auto pool_priority = milvus::PriorityForLoad(priority);
     auto open =
@@ -142,7 +142,8 @@ OpenIndexSource(const IndexLoadRequest& request,
         token);
 
     co_return OpenedIndexSource{PackedIndexSource{
-        std::shared_ptr<storage::IndexEntryReader>(std::move(source))}};
+        std::shared_ptr<storage::IndexEntryReader>(std::move(source)),
+        files.scalar_index_build_version}};
 }
 
 // Open the requested source and create prepared family load state. Source

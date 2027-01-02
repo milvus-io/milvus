@@ -16,20 +16,31 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <functional>
+#include <future>
 #include <cstring>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "folly/ScopeGuard.h"
+#include "folly/system/ThreadName.h"
+#include "storage/AsyncLoadExecutor.h"
+#include "storage/LocalFileIOPool.h"
+#include "common/JsonCastType.h"
 #include "index/Meta.h"
+#include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INullReader.h"
-#include "storage/artifact/LocalDirectory.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "storage/artifact/LocalDirectory.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
 
 namespace milvus::index::test {
+extern std::function<void()> on_json_validity_scan;
+extern std::function<void()> on_json_validity_block;
 namespace {
 
 storage::ArtifactPtr
@@ -243,6 +254,297 @@ TEST(InvertedIndexArtifactTest, V3PublishesFileInventoryAndNullSidecar) {
     for (const auto& file : files) {
         EXPECT_TRUE(persisted.entries.contains(file));
     }
+}
+
+// Negated predicates must exclude rows without a comparable JSON value even
+// when a legacy index records only field-level NULLs.
+TEST(InvertedIndexArtifactTest,
+     LegacyJsonScalarCastValidityRequiresPostingReconstruction) {
+    // Model old files by omitting cast-failure rows from null offsets while
+    // retaining their empty Tantivy documents.
+    constexpr size_t kRows = 12;
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedInvertedDouble");
+    ScalarTestData<double> data(
+        {1.0, 2.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0});
+    for (const size_t row :
+         {size_t{3}, size_t{4}, size_t{5}, size_t{6}, size_t{7}, size_t{8},
+          size_t{10}, size_t{11}}) {
+        data.validity.reset(row);
+    }
+    const ScalarTestInput<double> input(data);
+    const BackendCaseMetadata metadata{
+        .row_count = kRows,
+        .values = {{"non_exist_offsets", std::vector<size_t>{3, 4, 6}}}};
+    auto artifact = backend.Build(input.View(), metadata);
+
+    struct LegacyShape {
+        bool packed;
+        bool has_non_exist_sidecar;
+        bool simulate_legacy_validity = true;
+    };
+    for (const auto shape :
+         {LegacyShape{false, true},
+          LegacyShape{false, false},
+          LegacyShape{true, true},
+          LegacyShape{true, true, false}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "packed=" << shape.packed
+                     << " has_non_exist_sidecar="
+                     << shape.has_non_exist_sidecar
+                     << " simulate_legacy_validity="
+                     << shape.simulate_legacy_validity);
+        auto persisted = shape.packed ? SerializeV3(*artifact)
+                                      : SerializeV1V2(*artifact);
+        ASSERT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
+
+        if (!shape.has_non_exist_sidecar) {
+            // Without field NULLs, early writers emitted neither sidecar.
+            persisted.entries.erase(INDEX_NULL_OFFSET);
+            persisted.entries.erase(INDEX_NON_EXIST_OFFSET_FILE_NAME);
+        } else if (shape.simulate_legacy_validity) {
+            auto& null_offsets = persisted.entries.at(INDEX_NULL_OFFSET);
+            const size_t field_null = 6;
+            null_offsets.resize(sizeof(field_null));
+            std::memcpy(null_offsets.data(), &field_null, sizeof(field_null));
+        }
+
+        auto reader = shape.packed
+                          ? OpenV3(backend, persisted, metadata)
+                          : OpenV1V2(backend, persisted, metadata);
+        ASSERT_NE(reader, nullptr);
+
+        const auto check_scalar_reader =
+            [&](const IIndexReaderBase* scalar_reader) {
+                ASSERT_NE(scalar_reader, nullptr);
+                const auto* nulls =
+                    dynamic_cast<const INullReader*>(scalar_reader);
+                const auto* predicates =
+                    dynamic_cast<const IScalarPredicateReader<double>*>(
+                        scalar_reader);
+                ASSERT_NE(nulls, nullptr);
+                ASSERT_NE(predicates, nullptr);
+
+                ExpectHits(nulls->IsNotNull(), kRows, {0, 1, 2, 9});
+
+                const double two = 2.0;
+                ExpectHits(predicates->In(1, &two), kRows, {1});
+                ExpectHits(predicates->NotIn(1, &two), kRows, {0, 2, 9});
+                ExpectHits(predicates->Range(two, CompareOp::NotEqual),
+                           kRows,
+                           {0, 2, 9});
+                const double excluded[] = {1.0, 3.0};
+                ExpectHits(predicates->NotIn(2, excluded), kRows, {1, 2});
+                auto negated = predicates->Range(1.0, CompareOp::GreaterThan);
+                negated.flip();
+                negated &= nulls->IsNotNull();
+                ExpectHits(negated, kRows, {0});
+            };
+
+        const auto* json =
+            dynamic_cast<const IJsonIndexReader*>(reader.get());
+        if (shape.has_non_exist_sidecar) {
+            ASSERT_NE(json, nullptr);
+            ExpectHits(json->Exists("/a"),
+                       kRows,
+                       {0, 1, 2, 5, 7, 8, 9, 10, 11});
+            auto resolved =
+                json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
+            ASSERT_TRUE(resolved);
+            check_scalar_reader(resolved.get());
+        } else {
+            EXPECT_EQ(json, nullptr);
+            check_scalar_reader(reader.get());
+        }
+    }
+}
+
+// A paused mmap scan must leave the sole async load worker available.
+TEST(InvertedIndexArtifactTest, JsonValidityScanUsesLocalIOForAsyncMmap) {
+    auto& pool = storage::LocalFileIOPool::GetInstance();
+    const auto workers = pool.GetWorkerCount();
+    const auto loaders = storage::GetAsyncLoadThreadPoolSize();
+    auto restore = folly::makeGuard([&] {
+        on_json_validity_scan = {};
+        pool.Configure(workers);
+        storage::SetAsyncLoadThreadPoolSize(loaders);
+    });
+    storage::SetAsyncLoadThreadPoolSize(1);
+    pool.Configure(1);
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedInvertedDoubleMmap");
+    ScalarTestData<double> data({1., 0., 2., 0.});
+    data.validity.reset(1);
+    data.validity.reset(3);
+    const ScalarTestInput<double> input(data);
+    const BackendCaseMetadata meta{
+        .row_count = 4,
+        .values = {{"non_exist_offsets", std::vector<size_t>{3}}}};
+    auto artifact = backend.Build(input.View(), meta);
+    for (bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        auto files = packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+        // Row 1 failed the cast but was not recorded as null.
+        auto& offsets = files.entries.at(INDEX_NULL_OFFSET);
+        ASSERT_EQ(offsets.size(), 2 * sizeof(size_t));
+        offsets.erase(offsets.begin(), offsets.begin() + sizeof(size_t));
+        int scans = 0;
+        on_json_validity_scan = [&] {
+            ++scans;
+            EXPECT_EQ(
+                folly::getCurrentThreadName().value_or("").find("SEGC_IO_"), 0);
+            auto progress = std::make_shared<std::promise<void>>();
+            auto ready = progress->get_future();
+            storage::GetDefaultAsyncLoadExecutor()->add(
+                [progress] { progress->set_value(); });
+            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        };
+        auto open = [&]() -> IIndexReaderBasePtr {
+            if (packed) {
+                return OpenV3(backend, files, meta, true);
+            }
+            auto source = std::make_shared<TestArtifactSource>(
+                files, storage::Generation::V1V2);
+            storage::LoadOptions opts;
+            opts.enable_mmap = true;
+            opts.params = AnnotateJsonProjectionCompleteness(
+                backend.LoadParams(meta), *source);
+            return LoaderRegistry::Instance()
+                .Lookup(backend.Family())
+                .Load({OpenedIndexSource{LegacyIndexSource{source, true}},
+                       opts,
+                       TestIndexCacheConfig()})
+                ->CreateReader(nullptr);
+        };
+        auto reader = open();
+        on_json_validity_scan = {};
+        EXPECT_EQ(scans, 1);
+        auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        ExpectHits(json->Exists("/a"), 4, {0, 1, 2});
+        auto scalar = json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
+        auto* nulls = dynamic_cast<const INullReader*>(scalar.get());
+        ASSERT_NE(nulls, nullptr);
+        ExpectHits(nulls->IsNotNull(), 4, {0, 2});
+    }
+}
+
+// After cancellation between posting blocks, a retry must rebuild validity
+// from scratch rather than reuse a partial bitmap.
+TEST(InvertedIndexArtifactTest, CancelJsonValidityBetweenPostingBlocks) {
+    constexpr size_t rows = 2048;
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedInvertedDoubleMmap");
+    auto reset = folly::makeGuard([] { on_json_validity_block = {}; });
+    for (bool distinct : {false, true}) {
+        // Exercise both a single multi-block posting list and singleton terms.
+        std::vector<double> values(rows, 1.);
+        if (distinct) {
+            for (size_t i = 0; i < rows; ++i) {
+                values[i] = i;
+            }
+        }
+        ScalarTestData<double> data(std::move(values));
+        data.validity.reset(1);
+        data.validity.reset(3);
+        const ScalarTestInput<double> input(data);
+        const BackendCaseMetadata meta{
+            .row_count = rows,
+            .values = {{"non_exist_offsets", std::vector<size_t>{3}}}};
+        auto artifact = backend.Build(input.View(), meta);
+        for (bool packed : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << distinct << packed);
+            auto files =
+                packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+            auto& offsets = files.entries.at(INDEX_NULL_OFFSET);
+            ASSERT_EQ(offsets.size(), 2 * sizeof(size_t));
+            offsets.erase(offsets.begin(), offsets.begin() + sizeof(size_t));
+            auto staging = storage::LocalDirectory::CreateOwned(
+                std::filesystem::temp_directory_path().string(),
+                "inverted-cancel-XXXXXX",
+                "Inverted cancellation test");
+            storage::LoadOptions opts;
+            opts.enable_mmap = true;
+            opts.mmap_dir_path = staging->Path();
+            opts.params = backend.LoadParams(meta);
+            auto source = [&]() -> OpenedIndexSource {
+                if (!packed) {
+                    auto src = std::make_shared<TestArtifactSource>(
+                        files, storage::Generation::V1V2);
+                    opts.params = AnnotateJsonProjectionCompleteness(
+                        std::move(opts.params), *src);
+                    return LegacyIndexSource{src, true};
+                }
+                auto stream = std::make_shared<storage::RemoteInputStream>(
+                    std::make_shared<arrow::io::BufferReader>(
+                        MakePackedArtifactBuffer(files)));
+                auto src =
+                    storage::IndexEntryReader::Open(stream, stream->Size());
+                opts.params = AnnotateJsonProjectionCompleteness(
+                    std::move(opts.params), src->Directory(), src->IndexMeta());
+                return PackedIndexSource{
+                    std::shared_ptr<storage::IndexEntryReader>(std::move(src))};
+            }();
+            IndexCacheConfig cache{
+                staging->Path(),
+                cachinglayer::Meta{cachinglayer::StorageType::DISK,
+                                   cachinglayer::CellIdMappingMode::IDENTICAL,
+                                   cachinglayer::CellDataType::OTHER,
+                                   CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                   true},
+                {1024 * 1024, 1024 * 1024},
+                {},
+                4096};
+            auto index = LoaderRegistry::Instance()
+                             .Lookup(backend.Family())
+                             .Load({std::move(source), opts, cache});
+            folly::CancellationSource cancel;
+            OpContext ctx(cancel.getToken());
+            size_t blocks = 0;
+            on_json_validity_block = [&]() noexcept {
+                if (++blocks == 2) {
+                    cancel.requestCancellation();
+                }
+            };
+            ExpectSegcoreError(ErrorCode::FollyCancel, [&] {
+                auto reader = index->CreateReader(&ctx);
+                auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
+                (void)json.Exists("/a");
+            });
+            EXPECT_EQ(blocks, 2);
+            EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+
+            // The same slot must reload rather than expose the partial bitmap.
+            on_json_validity_block = [&]() noexcept { ++blocks; };
+            OpContext retry;
+            auto reader = index->CreateReader(&retry);
+            auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
+            auto exists = json.Exists("/a");
+            auto scalar =
+                json.Resolve("/a", JsonCastType::FromString("DOUBLE"));
+            auto& nulls = dynamic_cast<const INullReader&>(*scalar.get());
+            auto valid = nulls.IsNotNull();
+            on_json_validity_block = {};
+            EXPECT_GT(blocks, 4);
+            for (size_t i = 0; i < rows; ++i) {
+                ASSERT_EQ(bool(exists[i]), i != 3) << i;
+                ASSERT_EQ(bool(valid[i]), i != 1 && i != 3) << i;
+            }
+        }
+    }
+}
+
+// Only JSON scalar projections infer invalidity from missing postings.
+TEST(InvertedIndexArtifactTest, PlainScalarUsesPersistedNullOffsets) {
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("InvertedInt64");
+    auto artifact = BuildInverted(backend, true);
+    auto files = SerializeV1V2(*artifact);
+    ASSERT_EQ(files.entries.erase(INDEX_NULL_OFFSET), 1);
+    auto reader = OpenV1V2(backend, files);
+    const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
+    ASSERT_NE(nulls, nullptr);
+    ExpectHits(nulls->IsNotNull(), 4, {0, 1, 2, 3});
 }
 
 TEST(InvertedIndexArtifactTest, MissingFileInventoryIsRejected) {

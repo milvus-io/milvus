@@ -97,6 +97,7 @@ class SealedIndexLoader {
         DataType field_type;
         DataType element_type;
         int64_t index_engine_version;
+        int32_t scalar_index_build_version;
         std::string index_id;
         std::string segment_id;
         std::string field_id;

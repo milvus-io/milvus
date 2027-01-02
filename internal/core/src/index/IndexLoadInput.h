@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include "index/IndexCacheConfig.h"
@@ -53,6 +54,8 @@ struct IndexFiles {
     std::vector<std::string> paths;
     std::variant<PackedIndexStorageConfig, LegacyIndexStorageConfig>
         storage_config;
+    // Original worker-reported build version, never inferred from load params.
+    int32_t scalar_index_build_version{0};
 };
 
 /**
@@ -79,6 +82,8 @@ struct PackedIndexSource {
     std::variant<std::shared_ptr<storage::IndexEntryReader>,
                  std::shared_ptr<storage::AsyncIndexEntryReader>>
         reader;
+    // Zero for direct opens without an authoritative build record.
+    int32_t scalar_index_build_version{0};
 
     /**
      * @return Entry locations owned by the retained reader. No I/O is issued.
