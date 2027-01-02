@@ -9,7 +9,7 @@
 # is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 # or implied. See the License for the specific language governing permissions and limitations under the License.
 
-FROM ghcr.io/astral-sh/uv:0.13.17 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 AS uv
 
 FROM ubuntu:jammy-20240530
 
@@ -37,13 +37,10 @@ RUN apt-get update && \
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
-# Removed after the last install below. The runtime does not need uv.
-COPY --from=uv /uv /usr/local/bin/uv
-RUN uv --no-cache python install 3.12.13 && \
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv --no-cache python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
-    rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip* && \
-    uv --no-cache pip install --python python3.12 --system --break-system-packages \
-        "setuptools>=78.1.1" "msgpack>=1.2.1" "urllib3>=2.8.0"
+    rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip*
 
 # Add Tini
 RUN curl -L -o /tini https://github.com/krallin/tini/releases/download/v0.19.0/tini-$TARGETARCH && \
@@ -57,9 +54,12 @@ COPY --chown=milvus:milvus --chmod=774 ./configs/ /milvus/configs/
 
 COPY --chown=milvus:milvus --chmod=774 ./lib/ /milvus/lib/
 
-RUN uv --no-cache pip install --python python3.12 --system --break-system-packages \
-        /milvus/lib/pyudf/milvus_pyudf_runtime-*.whl && \
-    rm -rf /milvus/lib/pyudf /usr/local/bin/uv
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv --no-cache pip install --python python3.12 --system --break-system-packages \
+        --require-hashes --only-binary :all: --no-deps -r /milvus/lib/pyudf/requirements.lock && \
+    uv --no-cache pip install --python python3.12 --system --break-system-packages \
+        --no-deps /milvus/lib/pyudf/milvus_pyudf_runtime-*.whl && \
+    rm -rf /milvus/lib/pyudf
 
 ENV PATH=/milvus/bin:$PATH
 ENV LD_LIBRARY_PATH=/milvus/lib:$LD_LIBRARY_PATH:/usr/lib

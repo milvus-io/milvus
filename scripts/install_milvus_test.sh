@@ -28,7 +28,8 @@ fake_bin="$test_root/bin"
 runtime_dir="$test_root/runtime"
 mkdir -p "$repo_root/bin" "$repo_root/internal/core/output/lib/ossl-modules" \
     "$repo_root/internal/core/output/lib64" "$repo_root/cmake_build/runtime/pyudf/wheels" \
-    "$fake_bin" "$runtime_dir"
+    "$repo_root/internal/util/function/pyudf/python" "$fake_bin" "$runtime_dir"
+printf 'lock fixture\n' > "$repo_root/internal/util/function/pyudf/python/requirements.lock"
 printf 'milvus fixture\n' > "$repo_root/bin/milvus"
 printf 'wheel fixture\n' > \
     "$repo_root/cmake_build/runtime/pyudf/wheels/milvus_pyudf_runtime-test.whl"
@@ -78,6 +79,7 @@ assert_install() {
     cmp "$repo_root/bin/milvus" "$test_root/gopath/bin/milvus"
     cmp "$repo_root/internal/core/output/lib/ossl-modules/fips.so" \
         "$runtime_dir/ossl-modules/fips.so"
+    cmp "$repo_root/internal/util/function/pyudf/python/requirements.lock" "$runtime_dir/pyudf/requirements.lock"
     cmp "$repo_root/cmake_build/runtime/pyudf/wheels/milvus_pyudf_runtime-test.whl" \
         "$runtime_dir/pyudf/milvus_pyudf_runtime-test.whl"
 }

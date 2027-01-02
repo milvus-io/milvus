@@ -11,6 +11,7 @@ on:
       - 'pkg/proto/pyudf.proto'
       - 'scripts/generate_pyudf_python_proto.py'
       - 'Makefile'
+      - 'build/docker/milvus/**/Dockerfile'
       - '.github/workflows/python-lint.yaml'
   pull_request:
     paths:
@@ -20,6 +21,7 @@ on:
       - 'pkg/proto/pyudf.proto'
       - 'scripts/generate_pyudf_python_proto.py'
       - 'Makefile'
+      - 'build/docker/milvus/**/Dockerfile'
       - '.github/workflows/python-lint.yaml'
 
 concurrency:
@@ -87,14 +89,24 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: internal/util/function/pyudf/python/pyproject.toml
+          cache-dependency-path: internal/util/function/pyudf/python/requirements*.lock
 
       - name: Build and install PyUDF runtime wheel
         run: |
-          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/pyudf-wheels" ./internal/util/function/pyudf/python
-          for wheel in "$RUNNER_TEMP"/pyudf-wheels/milvus_pyudf_runtime-*.whl; do
-            python -m pip install "${wheel}[codegen]"
-          done
+          python -m pip install --require-hashes --only-binary :all: --no-deps --force-reinstall \
+            -r internal/util/function/pyudf/python/requirements-codegen.lock
+          python -m pip wheel --no-index --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/pyudf-wheels" ./internal/util/function/pyudf/python
+          python -m pip install --no-deps "$RUNNER_TEMP"/pyudf-wheels/milvus_pyudf_runtime-*.whl
+
+      - name: Verify PyUDF runtime dependency lock
+        run: |
+          python -m venv "$RUNNER_TEMP/pyudf-runtime-venv"
+          "$RUNNER_TEMP/pyudf-runtime-venv/bin/python" -m pip install \
+            --require-hashes --only-binary :all: --no-deps --force-reinstall \
+            -r internal/util/function/pyudf/python/requirements.lock
+          "$RUNNER_TEMP/pyudf-runtime-venv/bin/python" -m pip install --no-deps \
+            "$RUNNER_TEMP"/pyudf-wheels/milvus_pyudf_runtime-*.whl
+          "$RUNNER_TEMP/pyudf-runtime-venv/bin/python" -m pip check
 
       - name: Check PyUDF Python protocol products
         run: make check-pyudf-proto-product PYTHON=python

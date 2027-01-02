@@ -12,6 +12,7 @@
 GO		  ?= go
 PYTHON	  ?= python3
 RUFF	  ?= ruff
+UV	  ?= uv
 PWD 	  := $(shell pwd)
 GOPATH	:= $(shell $(GO) env GOPATH)
 SHELL 	:= /bin/bash
@@ -565,7 +566,18 @@ format-pyudf-python:
 	@$(RUFF) check --fix --config $(PYUDF_RUNTIME_PYTHON_DIR)/pyproject.toml $(PYUDF_RUNTIME_PYTHON_DIR)
 	@$(RUFF) format --config $(PYUDF_RUNTIME_PYTHON_DIR)/pyproject.toml $(PYUDF_RUNTIME_PYTHON_DIR)
 
-.PHONY: build-pyudf-runtime-wheel install-pyudf-runtime-wheel check-pyudf-python
+lock-pyudf-python-deps:
+	@command -v $(UV) >/dev/null 2>&1 || { echo "ERROR: uv is required; install uv or set UV=/path/to/uv" >&2; exit 1; }
+	@echo "Locking PyUDF Python runtime and codegen dependencies ..."
+	@cd $(PYUDF_RUNTIME_PYTHON_DIR) && \
+		$(UV) pip compile --generate-hashes --universal --python-version 3.10 \
+			--custom-compile-command="make lock-pyudf-python-deps" \
+			pyproject.toml -o requirements.lock && \
+		printf 'wheel\n' | $(UV) pip compile --generate-hashes --universal --python-version 3.10 \
+			--custom-compile-command="make lock-pyudf-python-deps" \
+			--extra codegen pyproject.toml - -o requirements-codegen.lock
+
+.PHONY: build-pyudf-runtime-wheel install-pyudf-runtime-wheel check-pyudf-python format-pyudf-python lock-pyudf-python-deps
 
 build-pyudf-runtime-wheel:
 	@echo "Building trusted PyUDF runtime wheel ..."
@@ -597,7 +609,9 @@ install-pyudf-runtime-wheel: build-pyudf-runtime-wheel
 			exit 1; \
 		fi; \
 		PIP_USER=0 PYTHONNOUSERSITE=1 \
-			$(PYTHON) -m pip install --disable-pip-version-check "$$1"; \
+			$(PYTHON) -m pip install --disable-pip-version-check \
+				--require-hashes --only-binary :all: --no-deps --force-reinstall \
+				-r $(PYUDF_RUNTIME_PYTHON_DIR)/requirements.lock; \
 		PIP_USER=0 PYTHONNOUSERSITE=1 \
 			$(PYTHON) -m pip install --disable-pip-version-check \
 				--no-deps --force-reinstall "$$1"; \
