@@ -819,14 +819,11 @@ class ResponseChecker:
     def check_permission_deny(res, actual=True, func_name=None):
         assert actual is False
         if isinstance(res, Error):
-            # PyMilvus may be denied while fetching the schema before sending Insert.
-            schema_denied = (
-                func_name == "insert"
-                and res.exception_type is DescribeCollectionException
-                and res.code == 1401
-                and res.message == "not allowed to access collection: privilege not permitted"
-            )
-            assert schema_denied or "permission deny" in res.message.lower(), res
+            if func_name == "insert":
+                assert res.exception_type is not DescribeCollectionException, res
+                assert "PrivilegeInsert: permission deny" in res.message, res
+            else:
+                assert "permission deny" in res.message.lower(), res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False

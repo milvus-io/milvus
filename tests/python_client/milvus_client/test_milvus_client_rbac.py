@@ -135,6 +135,15 @@ class _TestMilvusClientRbacTrackedBase(TestMilvusClientV2Base):
         self._rbac_databases = []
         super().setup_method(method)
 
+    def _assert_collection_hidden(self, client, collection_name):
+        error, _ = self.describe_collection(
+            client,
+            collection_name,
+            check_task=CheckTasks.err_res,
+            check_items={ct.err_code: 1401, ct.err_msg: "not allowed to access collection: privilege not permitted"},
+        )
+        assert error.code == 1401, error
+
     def create_database(self, client, db_name, properties=None, check_task=None, check_items=None, **kwargs):
         res, check = super().create_database(
             client, db_name, properties=properties, check_task=check_task, check_items=check_items, **kwargs
@@ -1920,24 +1929,14 @@ class TestMilvusClientRbacAdvance(_TestMilvusClientRbacTrackedBase):
         self.load_collection(user_client, collection_name, check_task=CheckTasks.check_permission_deny)
         self.release_collection(user_client, collection_name, check_task=CheckTasks.check_permission_deny)
 
-        # test insert permission deny
-        rng = np.random.default_rng(seed=19530)
-        rows = [
-            {
-                default_primary_key_field_name: i,
-                default_vector_field_name: list(rng.random((1, default_dim))[0]),
-                default_float_field_name: i * 1.0,
-                default_string_field_name: str(i),
-            }
-            for i in range(default_nb)
-        ]
-        self.insert(user_client, collection_name, rows, check_task=CheckTasks.check_permission_deny)
+        self._assert_collection_hidden(user_client, collection_name)
 
         # test delete permission deny
         delete_expr = f"{default_primary_key_field_name} == 0"
         self.delete(user_client, collection_name, filter=delete_expr, check_task=CheckTasks.check_permission_deny)
 
         # test search permission deny
+        rng = np.random.default_rng(seed=19530)
         vectors_to_search = rng.random((1, default_dim))
         self.search(user_client, collection_name, vectors_to_search, check_task=CheckTasks.check_permission_deny)
 
@@ -2148,17 +2147,7 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         self.load_collection(user_client, collection_name, check_task=CheckTasks.check_permission_deny)
         self.release_collection(user_client, collection_name, check_task=CheckTasks.check_permission_deny)
 
-        rng = np.random.default_rng(seed=19530)
-        rows = [
-            {
-                default_primary_key_field_name: i,
-                default_vector_field_name: list(rng.random((1, default_dim))[0]),
-                default_float_field_name: i * 1.0,
-                default_string_field_name: str(i),
-            }
-            for i in range(default_nb)
-        ]
-        self.insert(user_client, collection_name, rows, check_task=CheckTasks.check_permission_deny)
+        self._assert_collection_hidden(user_client, collection_name)
 
         delete_expr = f"{default_primary_key_field_name} == 0"
         self.delete(user_client, collection_name, filter=delete_expr, check_task=CheckTasks.check_permission_deny)
@@ -2220,6 +2209,7 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         self.create_collection(client, col_b, default_dim, consistency_level="Strong")
 
         self.grant_privilege(client, role_name, "Collection", "Insert", col_a)
+        self.grant_privilege_v2(client, role_name, "DescribeCollection", collection_name=col_b)
         time.sleep(10)
 
         uri = f"http://{host}:{port}"
@@ -2238,7 +2228,8 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
 
         # insert into col_a succeeds
         self.insert(user_client, col_a, rows)
-        # insert into col_b denied
+        # Schema lookup must succeed before testing Insert authorization.
+        self.describe_collection(user_client, col_b)
         self.insert(user_client, col_b, rows, check_task=CheckTasks.check_permission_deny)
         # create_index on col_a denied (no CreateIndex privilege)
         index_params = self.prepare_index_params(user_client)[0]
@@ -3239,13 +3230,15 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         ]
         self.insert(user_client, collection_name, more_rows)
 
-        # revoke the privilege group grant first, then remove privilege from group
+        # Keep schema access after revoking the last write grant.
+        self.grant_privilege_v2(client, role_name, "DescribeCollection", collection_name=collection_name)
         self.revoke_privilege_v2(client, role_name, pg_name, collection_name=collection_name)
         self.remove_privileges_from_group(client, privilege_group=pg_name, privileges=["Insert"])
         time.sleep(30)
 
         # insert denied (use different PKs to avoid duplicate key issues)
         user_client, _ = self.init_milvus_client(uri=uri, user=user_name, password=password)
+        self.describe_collection(user_client, collection_name)
         denied_rows = [
             {
                 default_primary_key_field_name: i + default_nb + 20,
