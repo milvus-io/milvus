@@ -3296,7 +3296,9 @@ SegmentGrowingImpl::AddTexts(milvus::FieldId field_id,
                              const bool* texts_valid_data,
                              size_t n,
                              int64_t offset_begin) {
-    std::unique_lock lock(mutex_);
+    // Keep the index alive while it serializes its own writer. Readers can
+    // still search the published snapshot during a scalar text insert.
+    std::shared_lock lock(mutex_);
     auto iter = text_indexes_.find(field_id);
     if (iter == text_indexes_.end()) {
         ThrowInfo(ErrorCode::TextIndexNotFound,

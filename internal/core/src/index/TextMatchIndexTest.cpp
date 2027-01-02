@@ -17,11 +17,13 @@
 #include <algorithm>
 #include <boost/filesystem.hpp>
 #include <chrono>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ratio>
 #include <string>
@@ -1716,14 +1718,25 @@ TEST(TextMatch, GrowingFirstBatchVisibleImmediately) {
     EXPECT_TRUE(fresh[2]);
 }
 
-// Inserts refresh a growing reader once per commit interval. The rows added
-// after the last refresh are left to the next read, and a read that finds
-// another read publishing them must wait for it.
+namespace milvus::index {
+struct TextMatchIndexTestAccess {
+    static void
+    ExpireInterval(TextMatchIndex& index) {
+        index.last_commit_time_.store(stdclock::now() - std::chrono::hours(2));
+    }
+
+    static std::unique_lock<std::mutex>
+    HoldWriter(TextMatchIndex& index) {
+        return std::unique_lock(index.mtx_);
+    }
+};
+}  // namespace milvus::index
+
 TEST(TextMatch, GrowingReadsStartedTogetherSeeAllRows) {
+    using Access = milvus::index::TextMatchIndexTestAccess;
     class Index : public index::TextMatchIndex {
      public:
         using TextMatchIndex::TextMatchIndex;
-        // Searches the current view. MatchQuery() would refresh it first.
         size_t
         CountInView(const std::string& term) {
             TargetBitmap hits(Count());
@@ -1731,51 +1744,85 @@ TEST(TextMatch, GrowingReadsStartedTogetherSeeAllRows) {
             return hits.count();
         }
     };
-    Index index(/*commit_interval_in_ms=*/1,
-                "reads_started_together",
-                "milvus_tokenizer",
-                "{}",
-                /*enable_background_merge=*/true);
+    Index index(
+        3600000, "reads_started_together", "milvus_tokenizer", "{}", true);
     index.Commit();
     index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
     index.RegisterAnalyzer("milvus_tokenizer", "{}");
 
     const std::string text = "york";
-    int64_t rows = 0;
-    index.AddTextsGrowing(1, &text, nullptr, rows++);
-    ASSERT_EQ(index.MatchQuery(text, 1).count(), 1);
+    index.AddTextsGrowing(1, &text, nullptr, 0);
+    Access::ExpireInterval(index);
+    index.AddTextsGrowing(1, &text, nullptr, 1);
+    ASSERT_EQ(index.CountInView(text), 2);
+    index.AddTextsGrowing(1, &text, nullptr, 2);
+    ASSERT_EQ(index.CountInView(text), 2);
+    Access::ExpireInterval(index);
 
-    constexpr int kReaders = 8;
-    for (int round = 0; round < 10; ++round) {
-        for (int i = 0; i < 20; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            index.AddTextsGrowing(1, &text, nullptr, rows++);
-        }
-        // The interval passed before each insert, so no read was needed.
-        EXPECT_EQ(index.CountInView(text), rows) << "round " << round;
-        // This row arrives inside the interval, so a read has to commit it.
-        index.AddTextsGrowing(1, &text, nullptr, rows++);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-
-        std::atomic<int> ready{0};
-        std::array<size_t, kReaders> seen{};
-        std::vector<std::thread> readers;
-        for (int i = 0; i < kReaders; ++i) {
-            readers.emplace_back([&, i] {
-                ++ready;
-                while (ready.load() < kReaders) {
-                    std::this_thread::yield();
-                }
-                seen[i] = index.MatchQuery(text, 1).count();
-            });
-        }
-        for (auto& reader : readers) {
-            reader.join();
-        }
-        for (const auto count : seen) {
-            EXPECT_EQ(count, rows) << "round " << round;
-        }
+    // The floor requires the tail. Every reader must see it even if another
+    // reader is already committing it.
+    std::vector<std::future<size_t>> readers;
+    auto writer = Access::HoldWriter(index);
+    for (int i = 0; i < 8; ++i) {
+        readers.push_back(std::async(std::launch::async, [&] {
+            return index.MatchQuery(text, 1, /*required_end=*/3).count();
+        }));
     }
+    EXPECT_EQ(readers.front().wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    writer.unlock();
+    for (auto& reader : readers) {
+        EXPECT_EQ(reader.get(), 3);
+    }
+}
+
+TEST(TextMatch, GrowingCoveredReadsSkipBusyWriterAndRetryTail) {
+    using Access = milvus::index::TextMatchIndexTestAccess;
+    index::TextMatchIndex index(
+        3600000, "covered_reads", "milvus_tokenizer", "{}", true);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
+    index.RegisterAnalyzer("milvus_tokenizer", "{}");
+    const std::string text = "york";
+    index.AddTextsGrowing(1, &text, nullptr, 0);
+    index.AddTextsGrowing(1, &text, nullptr, 1);
+    Access::ExpireInterval(index);
+
+    auto writer = Access::HoldWriter(index);
+    auto covered = std::async(std::launch::async, [&] {
+        return std::array<size_t, 3>{index.MatchQuery(text, 1, 0).count(),
+                                     index.PhraseMatchQuery(text, 0, 1).count(),
+                                     index.FuzzyMatchQuery(text, 0, 1).count()};
+    });
+    auto status = covered.wait_for(std::chrono::seconds(5));
+    writer.unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    for (auto count : covered.get()) {
+        EXPECT_EQ(count, 1);
+    }
+    // No more inserts. Even a zero-floor read retries maintenance.
+    EXPECT_EQ(index.MatchQuery(text, 1, 0).count(), 2);
+}
+
+TEST(TextMatch, GrowingPendingOffsetsSurviveCommitReloadGap) {
+    index::TextMatchIndex index(
+        3600000, "pending_offsets", "milvus_tokenizer", "{}", true);
+    index.Commit();
+    index.CreateReader(milvus::index::SetBitsetGrowing, /*manual_reload=*/true);
+    index.RegisterAnalyzer("milvus_tokenizer", "{}");
+    const std::string text = "york";
+    index.AddTextsGrowing(1, &text, nullptr, 0);
+    index.AddTextsGrowing(1, &text, nullptr, 1);
+    index.Commit();
+    // Reload covers the first two documents. The third was added after
+    // commit and must still force publication when the floor reaches it.
+    index.AddTextsGrowing(1, &text, nullptr, 2);
+    index.Reload();
+    EXPECT_EQ(index.MatchQuery(text, 1, 2).count(), 2);
+    auto hits = index.MatchQuery(text, 1, 3);
+    ASSERT_EQ(hits.size(), 3);
+    EXPECT_TRUE(hits[2]);
+    EXPECT_EQ(hits.count(), 3);
 }
 
 TEST(TextMatch, GrowingHitsAreLimitedToTheCollectedPrefix) {
@@ -2115,6 +2162,56 @@ TEST(TextMatch, GrowingReadThatMustSeeItsRowsCommitsThem) {
                           no_match, seg.get(), 4, MAX_TIMESTAMP, level)),
                       Rows{1});
         }
+        EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 2);
+    }
+}
+
+TEST(TextMatch, GrowingTextUsesEffectiveGuaranteeTimestamp) {
+    using proto::common::ConsistencyLevel;
+    ScopedSegcoreConfigRestore restore;
+    SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+        60 * 60 * 1000);
+    const FieldId text(101);
+    auto schema = GenTestSchema();
+    auto match = GetMatchExpr(schema, "needle", OpType::TextMatch, 1);
+
+    for (auto level :
+         {ConsistencyLevel::Bounded, ConsistencyLevel::Eventually}) {
+        SCOPED_TRACE(proto::common::ConsistencyLevel_Name(level));
+        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+        // Timestamp 10 is published. Timestamp 20 is in the query snapshot
+        // but will not be committed by the interval during the test.
+        for (int64_t row : {0, 1}) {
+            auto data = DataGen(schema, 1, 0, row == 0 ? 10 : 20);
+            data.raw_->mutable_fields_data(1)
+                ->mutable_scalars()
+                ->mutable_string_data()
+                ->set_data(0, "needle");
+            data.row_ids_[0] = row;
+            seg->PreInsert(1);
+            seg->Insert(row,
+                        1,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.raw_);
+        }
+        auto read = [&](Timestamp guarantee_ts) {
+            PlanOptions options;
+            options.guarantee_ts = guarantee_ts;
+            return ExecuteQueryExprImpl(
+                match, seg.get(), 2, 20, 0, true, level, options);
+        };
+        auto old = read(level == ConsistencyLevel::Eventually ? 1 : 10);
+        ASSERT_EQ(old.size(), 2);
+        EXPECT_TRUE(old[0]);
+        EXPECT_FALSE(old[1]);
+        EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 1);
+
+        // An iterator can pin the same timestamp for both levels.
+        auto fresh = read(20);
+        ASSERT_EQ(fresh.size(), 2);
+        EXPECT_TRUE(fresh[0]);
+        EXPECT_TRUE(fresh[1]);
         EXPECT_EQ(seg->GetTextIndex(nullptr, text).get()->Count(), 2);
     }
 }

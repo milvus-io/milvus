@@ -18,6 +18,7 @@ package tasks
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"math/rand"
@@ -233,6 +234,32 @@ func TestMergeRequiresSameConsistencyLevel(t *testing.T) {
 	other := newGroupMember(t.Context(), 1)
 	other.req.Req.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
 	assert.True(t, bounded.Merge(other))
+}
+
+func TestMergedSearchGuaranteeTimestamp(t *testing.T) {
+	bounded := func(ctx context.Context, ts uint64) *SearchTask {
+		task := newGroupMember(ctx, 1)
+		task.req.Req.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
+		task.req.Req.GuaranteeTimestamp = ts
+		return task
+	}
+	owner := bounded(t.Context(), 40)
+	legacy := bounded(t.Context(), 0)
+	assert.False(t, owner.Merge(legacy))
+	assert.False(t, legacy.Merge(owner))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	assert.True(t, owner.Merge(bounded(ctx, 90)))
+	assert.True(t, owner.Merge(bounded(t.Context(), 60)))
+	assert.Equal(t, uint64(90), owner.groupGuaranteeTimestamp())
+	assert.Equal(t, uint64(40), owner.req.Req.GuaranteeTimestamp)
+
+	cancel()
+	survivor, dropped, _ := owner.PruneCanceled()
+	assert.Same(t, owner, survivor)
+	assert.Equal(t, 1, dropped)
+	assert.Equal(t, uint64(60), owner.groupGuaranteeTimestamp())
 }
 
 func (s *SearchTaskSuite) TestMergeFilterOnly() {

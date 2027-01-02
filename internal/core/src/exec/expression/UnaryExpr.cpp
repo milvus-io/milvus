@@ -2354,22 +2354,34 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
                               ? snapshot_->GetTextIndex(op_ctx_, field_id_)
                               : segment_->GetTextIndex(op_ctx_, field_id_);
                 auto index = pw.get();
-                // A document missing from the growing reader is treated as
-                // NULL, even under NOT. Only relaxed reads may use that view.
-                if (segment_->type() == SegmentType::Growing &&
-                    consistency_level_ !=
-                        proto::common::ConsistencyLevel::Bounded &&
-                    consistency_level_ !=
-                        proto::common::ConsistencyLevel::Eventually) {
-                    index->EnsureAddedDocumentsVisible();
+                std::optional<int64_t> required_end;
+                if (segment_->type() == SegmentType::Growing) {
+                    using Level = proto::common::ConsistencyLevel;
+                    const auto guarantee = plan_options_.guarantee_ts;
+                    if (consistency_level_ != Level::Bounded &&
+                        consistency_level_ != Level::Eventually) {
+                        index->EnsureAddedDocumentsVisible();
+                    } else if (consistency_level_ == Level::Eventually &&
+                               guarantee <= 1) {
+                        required_end = 0;
+                    } else if (guarantee != 0) {
+                        // The read snapshot may be newer than GuaranteeTs.
+                        // Array text uses element offsets rather than row IDs.
+                        const auto rows =
+                            std::min(active_count_,
+                                     segment_->get_active_count(guarantee));
+                        required_end = position(rows);
+                    }
                 }
                 TargetBitmap res;
                 if (op_type == proto::plan::OpType::TextMatch) {
-                    res = index->MatchQuery(query, min_should_match);
+                    res = index->MatchQuery(
+                        query, min_should_match, required_end);
                 } else if (op_type == proto::plan::OpType::PhraseMatch) {
-                    res = index->PhraseMatchQuery(query, slop);
+                    res = index->PhraseMatchQuery(query, slop, required_end);
                 } else if (op_type == proto::plan::OpType::TextMatchFuzzy) {
-                    res = index->FuzzyMatchQuery(query, max_edit_distance);
+                    res = index->FuzzyMatchQuery(
+                        query, max_edit_distance, required_end);
                 } else {
                     ThrowInfo(UnexpectedError,
                               "unsupported operator type for match query: {}",

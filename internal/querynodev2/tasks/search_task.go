@@ -176,6 +176,9 @@ func (t *SearchTask) Execute() error {
 		return err
 	}
 	defer searchReq.Delete()
+	if len(t.others) > 0 {
+		searchReq.Plan().SetGuaranteeTimestamp(t.groupGuaranteeTimestamp())
+	}
 	// Use the merged NQ and maximum requested topK as the group's output
 	// upper bound; the optimizer may lower the C++ plan topK. Keep this
 	// decision unchanged when materializing each original request's output.
@@ -460,6 +463,16 @@ func (t *SearchTask) Merge(other *SearchTask) bool {
 	return true
 }
 
+// A shared scan must cover the newest guarantee of the surviving members.
+// Compute it after queue pruning without modifying the owner's request.
+func (t *SearchTask) groupGuaranteeTimestamp() typeutil.Timestamp {
+	ts := t.req.GetReq().GetGuaranteeTimestamp()
+	for _, member := range t.others {
+		ts = max(ts, member.req.GetReq().GetGuaranteeTimestamp())
+	}
+	return ts
+}
+
 func (t *SearchTask) canMerge(other *SearchTask) bool {
 	var (
 		nq        = t.nq
@@ -482,6 +495,9 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 		t.req.GetReq().GetMvccTimestamp() != other.req.GetReq().GetMvccTimestamp() ||
 		// A shared scan uses the owner's consistency level for growing text visibility.
 		t.req.GetReq().GetConsistencyLevel() != other.req.GetReq().GetConsistencyLevel() ||
+		// Bounded reads with an unknown guarantee use a separate fallback.
+		(t.req.GetReq().GetConsistencyLevel() == commonpb.ConsistencyLevel_Bounded &&
+			(t.req.GetReq().GetGuaranteeTimestamp() == 0) != (other.req.GetReq().GetGuaranteeTimestamp() == 0)) ||
 		t.req.GetReq().GetDslType() != other.req.GetReq().GetDslType() ||
 		t.req.GetDmlChannels()[0] != other.req.GetDmlChannels()[0] ||
 		(diffTopk && ratio > paramtable.Get().QueryNodeCfg.TopKMergeRatio.GetAsFloat()) ||

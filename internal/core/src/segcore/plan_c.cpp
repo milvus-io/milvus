@@ -142,6 +142,12 @@ SetSearchPlanTakeForOutputAllowed(CSearchPlan plan, bool allowed) {
     search_plan->take_for_output_allowed_ = allowed;
 }
 
+void
+SetSearchPlanGuaranteeTimestamp(CSearchPlan plan, uint64_t guarantee_ts) {
+    auto search_plan = static_cast<milvus::query::Plan*>(plan);
+    search_plan->plan_node_->plan_options_.guarantee_ts = guarantee_ts;
+}
+
 CStatus
 GetFieldID(CSearchPlan plan, int64_t* field_id) {
     try {
@@ -231,6 +237,12 @@ void
 SetRetrievePlanTakeForOutputAllowed(CRetrievePlan c_plan, bool allowed) {
     auto plan = static_cast<milvus::query::RetrievePlan*>(c_plan);
     plan->take_for_output_allowed_ = allowed;
+}
+
+void
+SetRetrievePlanGuaranteeTimestamp(CRetrievePlan c_plan, uint64_t guarantee_ts) {
+    auto plan = static_cast<milvus::query::RetrievePlan*>(c_plan);
+    plan->plan_node_->plan_options_.guarantee_ts = guarantee_ts;
 }
 
 bool
