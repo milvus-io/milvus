@@ -2899,7 +2899,7 @@ func TestCreateCollection(t *testing.T) {
 			return merr.Status(merr.WrapErrParameterInvalidMsg("collection TTL is out of range, expect [-1, 3155760000], got -100")), nil
 		}
 		return commonSuccessStatus, nil
-	}).Times(17)
+	}).Times(15)
 	mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Times(8)
 	mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Times(7)
 	mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(commonErrorStatus, nil).Twice()
@@ -3148,7 +3148,7 @@ func TestCreateCollection(t *testing.T) {
                 {"fieldName": "word_count", "dataType": "Int64", "elementTypeParams": {}},
                 {"fieldName": "book_intro", "dataType": "SparseFloatVector", "elementTypeParams": {"dim": 2}}
             ]
-        }, "indexParams": [{"fieldName": "book_intro", "indexName": "book_intro_vector", "metricType": "L2"}]}`),
+        }, "indexParams": [{"fieldName": "book_intro", "indexName": "book_intro_vector", "metricType": "IP"}]}`),
 		errMsg:  "",
 		errCode: 65535,
 	})
@@ -3293,6 +3293,83 @@ func TestCreateCollection(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, int32(0), returnBody.Code)
+	})
+}
+
+func TestCreateCollectionRejectsInvalidIndexBeforeCreate(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	create := func(t *testing.T, mp *mocks.MockProxy, indexParams string) *ReturnErrMsg {
+		body := `{"collectionName": "` + DefaultCollectionName + `", "schema": {
+			"fields": [
+				{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
+				{"fieldName": "text", "dataType": "VarChar", "elementTypeParams": {"max_length": 100, "enable_analyzer": true}},
+				{"fieldName": "vec", "dataType": "FloatVector", "elementTypeParams": {"dim": 4}},
+				{"fieldName": "bin", "dataType": "BinaryVector", "elementTypeParams": {"dim": 8}},
+				{"fieldName": "sparse", "dataType": "SparseFloatVector"},
+				{"fieldName": "bm25", "dataType": "SparseFloatVector"}
+			],
+			"functions": [{"name": "fn", "type": "BM25", "inputFieldNames": ["text"], "outputFieldNames": ["bm25"]}],
+			"structFields": [{
+				"fieldName": "clips",
+				"fields": [{"fieldName": "emb", "dataType": "ArrayOfVector", "elementDataType": "FloatVector", "elementTypeParams": {"dim": 4, "max_capacity": 4}}]
+			}]
+		}, "indexParams": ` + indexParams + `}`
+		req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, CreateAction), strings.NewReader(body))
+		w := httptest.NewRecorder()
+		initHTTPServerV2(mp, false).ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		ret := &ReturnErrMsg{}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), ret))
+		return ret
+	}
+
+	validVec := `{"fieldName": "vec", "indexName": "vec_idx", "metricType": "COSINE"}`
+	for _, tc := range []struct {
+		name        string
+		indexParams string
+		errCode     int32
+		errMsg      string
+	}{
+		{"unknown metric", `[{"fieldName": "vec", "metricType": "INVALID"}]`, 1100, "float vector index does not support metric type: INVALID"},
+		{"metric of another vector type", `[{"fieldName": "bin", "metricType": "L2"}]`, 1100, "binary vector index does not support metric type: L2"},
+		{"BM25 without a function", `[{"fieldName": "sparse", "metricType": "BM25"}]`, 1100, "only BM25 Function output field support BM25 metric type"},
+		{"metric of a struct sub-field", `[{"fieldName": "clips[emb]", "metricType": "INVALID"}]`, 1100, "INVALID"},
+		{"unknown index type", `[{"fieldName": "vec", "metricType": "L2", "indexType": "INVALID"}]`, 1100, "invalid index type: INVALID"},
+		{"invalid index name", `[{"fieldName": "vec", "metricType": "L2", "indexName": "1-bad"}]`, 1100, "Invalid index name: 1-bad"},
+		{"field not in schema", `[{"fieldName": "nope", "metricType": "L2"}]`, 1802, "`nope` hasn't defined in schema"},
+		{"struct field itself", `[{"fieldName": "clips", "metricType": "L2"}]`, 1100, "cannot create index on non-exist field: clips"},
+		{"valid index before the invalid one", `[` + validVec + `, {"fieldName": "bin", "metricType": "INVALID"}]`, 1100, "binary vector index does not support metric type: INVALID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The mock has no expectations, so any call to the proxy fails the test.
+			ret := create(t, mocks.NewMockProxy(t), tc.indexParams)
+			assert.Equal(t, tc.errCode, ret.Code)
+			assert.Contains(t, ret.Message, tc.errMsg)
+		})
+	}
+
+	t.Run("valid indexes are still created", func(t *testing.T) {
+		mp := mocks.NewMockProxy(t)
+		mp.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		indexed := map[string]string{}
+		mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+			indexed[req.GetFieldName()] = funcutil.KeyValuePair2Map(req.GetExtraParams())[common.MetricTypeKey]
+			return commonSuccessStatus, nil
+		}).Times(5)
+		mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+
+		ret := create(t, mp, `[`+validVec+`,
+			{"fieldName": "bin", "metricType": "HAMMING"},
+			{"fieldName": "sparse", "metricType": "IP"},
+			{"fieldName": "bm25", "metricType": "BM25"},
+			{"fieldName": "clips[emb]", "metricType": "MAX_SIM_COSINE"}]`)
+		assert.Equal(t, int32(0), ret.Code, ret.Message)
+		assert.Equal(t, map[string]string{
+			"vec": "COSINE", "bin": "HAMMING", "sparse": "IP", "bm25": "BM25", "clips[emb]": "MAX_SIM_COSINE",
+		}, indexed)
 	})
 }
 
