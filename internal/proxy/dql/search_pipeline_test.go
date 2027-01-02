@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -4435,6 +4436,7 @@ func (s *SearchPipelineSuite) TestIsSortableFieldType() {
 	s.False(isSortableFieldType(schemapb.DataType_FloatVector))
 	s.False(isSortableFieldType(schemapb.DataType_BinaryVector))
 	s.False(isSortableFieldType(schemapb.DataType_Array))
+	s.False(isSortableFieldType(schemapb.DataType_ArrayOfVector))
 }
 
 // Test compareFieldDataAt function
@@ -8136,6 +8138,203 @@ func (s *SearchPipelineSuite) TestReorderFieldDataUnhandledType() {
 	err := reorderFieldData(field, indices)
 	s.Error(err)
 	s.Contains(err.Error(), "unhandled data type")
+}
+
+// Every column type Milvus can build and Search accepts may be an output field,
+// so order_by must be able to reorder it. An empty column is enough to reach the
+// type dispatch; the permutation itself is covered by the per-type tests.
+func (s *SearchPipelineSuite) TestReorderFieldDataCoversSearchOutputTypes() {
+	for value, name := range schemapb.DataType_name {
+		field := &schemapb.FieldSchema{
+			Name:        name,
+			DataType:    schemapb.DataType(value),
+			ElementType: schemapb.DataType_FloatVector,
+			TypeParams:  []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+		}
+		column, err := typeutil.GenEmptyFieldData(field)
+		if err != nil || ValidateNoBlobField(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}) != nil {
+			continue
+		}
+		s.NoError(reorderFieldData(column, nil), name)
+	}
+}
+
+// structVectorColumn builds the nullable, element-nullable struct sub-field
+// column chunks[emb] holding the rows of the given pks, in that order.
+func structVectorColumn(pks ...int64) *schemapb.FieldData {
+	rows := make([]*schemapb.VectorField, 0, len(pks))
+	validData := make([]bool, 0, len(pks))
+	for _, pk := range pks {
+		var vectors []float32
+		var elementValid []bool
+		switch pk {
+		case 1:
+			vectors, elementValid = []float32{1, 1, 1.5, 1.5}, []bool{true, true}
+		case 2, 4:
+			// A null row and an empty array, told apart only by row validity.
+		case 3:
+			// The second element is null and has no payload.
+			vectors, elementValid = []float32{3, 3}, []bool{true, false}
+		default:
+			vectors, elementValid = []float32{float32(pk), float32(pk)}, []bool{true}
+		}
+		rows = append(rows, &schemapb.VectorField{
+			Dim:       2,
+			ValidData: elementValid,
+			Data:      &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: vectors}},
+		})
+		validData = append(validData, pk != 2)
+	}
+	column := &schemapb.FieldData{
+		Type:      schemapb.DataType_ArrayOfVector,
+		FieldName: "chunks[emb]",
+		FieldId:   103,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: 2,
+			Data: &schemapb.VectorField_VectorArray{VectorArray: &schemapb.VectorArray{
+				Dim:         2,
+				ElementType: schemapb.DataType_FloatVector,
+				Data:        rows,
+			}},
+		}},
+	}
+	typeutil.SetFieldDataValidData(column, validData)
+	return column
+}
+
+func (s *SearchPipelineSuite) TestReorderFieldDataArrayOfVector() {
+	tests := []struct {
+		name     string
+		nullable bool
+		source   []int64
+		indices  []int
+		want     []int64
+	}{
+		{"permutation", true, []int64{1, 2, 3, 4}, []int{3, 1, 0, 2}, []int64{4, 2, 1, 3}},
+		{"subset", true, []int64{1, 2, 3, 4}, []int{2, 1}, []int64{3, 2}},
+		{"repeated", true, []int64{1, 2, 3, 4}, []int{2, 1, 2, 1, 3}, []int64{3, 2, 3, 2, 4}},
+		{"empty_page", true, []int64{1, 2, 3, 4}, []int{}, nil},
+		{"all_null", true, []int64{2, 2}, []int{1, 0}, []int64{2, 2}},
+		{"non_nullable", false, []int64{1, 3, 4}, []int{2, 0, 0}, []int64{4, 1, 1}},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			got, want := structVectorColumn(tt.source...), structVectorColumn(tt.want...)
+			if !tt.nullable {
+				typeutil.SetFieldDataValidData(got, nil)
+				typeutil.SetFieldDataValidData(want, nil)
+			}
+			s.Require().NoError(reorderFieldData(got, tt.indices))
+			s.True(proto.Equal(want, got), "want %v\ngot  %v", want, got)
+		})
+	}
+}
+
+// A payload that is not one entry per row must fail rather than pair rows with
+// the wrong vectors, and must leave the column as it was.
+func (s *SearchPipelineSuite) TestReorderFieldDataArrayOfVectorRejectsMisalignedPayload() {
+	compact := structVectorColumn(1, 2, 3)
+	rows := compact.GetVectors().GetVectorArray()
+	rows.Data = []*schemapb.VectorField{rows.Data[0], rows.Data[2]}
+
+	missing := structVectorColumn(1, 3)
+	missing.GetVectors().Data = nil
+
+	short := structVectorColumn(1, 3)
+	typeutil.SetFieldDataValidData(short, nil)
+
+	tests := []struct {
+		name    string
+		field   *schemapb.FieldData
+		indices []int
+	}{
+		{"compact_nullable", compact, []int{0, 1}},
+		{"missing_payload", missing, []int{0, 1}},
+		{"index_out_of_bounds", short, []int{0, 2}},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			before := proto.Clone(tt.field)
+			s.ErrorIs(reorderFieldData(tt.field, tt.indices), merr.ErrServiceInternal)
+			s.True(proto.Equal(before, tt.field))
+		})
+	}
+}
+
+// Search ordered by an int field while returning a struct vector sub-field used
+// to fail in order_by. Runs the whole pipeline with two queries, an offset, and
+// a pk hit by both queries.
+func (s *SearchPipelineSuite) TestSearchOrderByReturnsStructVectorField() {
+	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			pkField,
+			{FieldID: 101, Name: "price", DataType: schemapb.DataType_Int64},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID:  102,
+			Name:     "chunks",
+			Nullable: true,
+			Fields: []*schemapb.FieldSchema{{
+				FieldID: 103, Name: "chunks[emb]", Nullable: true, ElementNullable: true,
+				DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2"}},
+			}},
+		}},
+	}
+
+	// The requery returns each pk once, in its own order.
+	mockTest(s.T(), (*requeryOperator).requery, &milvuspb.QueryResults{
+		FieldsData: []*schemapb.FieldData{
+			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "pk", 100, []int64{5, 3, 1, 4, 2}),
+			testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "price", 101, []int64{5, 30, 40, 20, 10}),
+			structVectorColumn(5, 3, 1, 4, 2),
+		},
+	}, segcore.StorageCost{}, nil)
+
+	task := &SearchTask{
+		ctx: context.Background(),
+		SearchRequest: &internalpb.SearchRequest{
+			Base:   &commonpb.MsgBase{MsgType: commonpb.MsgType_Search},
+			Nq:     2,
+			Topk:   4, // limit 3 + offset 1
+			Offset: 1,
+		},
+		schema:                 &schemaInfo{CollectionSchema: schema, PkField: pkField},
+		queryInfos:             []*planpb.QueryInfo{{RoundDecimal: -1}},
+		translatedOutputFields: []string{"price", "chunks[emb]"},
+		request:                &milvuspb.SearchRequest{},
+		orderByFields:          []OrderByField{{FieldName: "price", FieldID: 101, OutputFieldName: "price", Ascending: true}},
+	}
+	pipeline, err := newSearchPipeline(task)
+	s.Require().NoError(err)
+
+	results, _, err := pipeline.Run(context.Background(), s.span, []*internalpb.SearchResults{{
+		MetricType: "COSINE",
+		NumQueries: 2,
+		TopK:       4,
+		ResultData: &schemapb.SearchResultData{
+			NumQueries: 2,
+			TopK:       4,
+			Topks:      []int64{4, 3},
+			Ids:        testSearchResultIDs(1, 2, 3, 4, 3, 5, 2),
+			Scores:     []float32{0.9, 0.8, 0.7, 0.6, 0.9, 0.8, 0.7},
+		},
+	}}, segcore.StorageCost{})
+	s.Require().NoError(err)
+
+	data := results.GetResults()
+	s.Equal([]int64{3, 2}, data.GetTopks())
+	s.Equal([]int64{4, 3, 1, 2, 3}, data.GetIds().GetIntId().GetData())
+	s.Equal([]float32{0.6, 0.7, 0.9, 0.7, 0.9}, data.GetScores())
+	s.Require().Len(data.GetFieldsData(), 2)
+	s.Equal([]int64{20, 30, 40, 10, 30}, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	want, got := structVectorColumn(4, 3, 1, 2, 3), data.GetFieldsData()[1]
+	s.True(proto.Equal(want, got), "want %v\ngot  %v", want, got)
+
+	// The same column stays rejected as a sort key.
+	_, err = parseOrderByFields([]*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: "chunks[emb]"}}, schema)
+	s.ErrorIs(err, merr.ErrParameterInvalid)
 }
 
 // TestNewSearchPipelineWithOrderBy tests that newSearchPipeline correctly routes
