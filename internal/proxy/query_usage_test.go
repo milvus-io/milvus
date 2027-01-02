@@ -70,7 +70,7 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 		usageBytes := querymeter.ReadBytes{Queried: 61, Returned: 12}
 		var execErr error
 		var cancel context.CancelFunc
-		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, reporting requestUsage) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
+		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, reporting requestUsage, _ bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
 			require.True(t, reporting.collectRead)
 			if cancel != nil {
 				cancel()

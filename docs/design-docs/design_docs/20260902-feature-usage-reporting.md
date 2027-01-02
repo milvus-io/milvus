@@ -465,7 +465,8 @@ times for one client call: the un-optimized re-search when `resultSizeInsufficie
 (`autoIndex.resultLimitCheck`, default true), the ground-truth search for recall evaluation, and a
 `retry.Handle` re-entry on `ErrInconsistentRequery`. Each builds a fresh `searchTask`. A
 `countFeatures` flag, set from a closure variable that the first call clears, marks the first task
-only; `HybridSearch` does the same. Without it, N user searches were reported as 2N–3N.
+only; `HybridSearch` does the same, and so does `Query`, whose tasks are rebuilt when `retryDQL` runs
+the request again. Without it, N user searches were reported as 2N–3N.
 
 The flush is deferred at the top of `PreExecute`, not placed at its end: a request the Proxy rejects
 still asked for the feature, and the parse that marks a feature can be the step that fails. The query
@@ -479,7 +480,7 @@ into (`handleIfSearchByPK`). Each ran the full `queryTask.PreExecute`, so one us
 query counters twice and moved counters the user never set: the synthesized request pins its own
 consistency level and output fields. Neither `QueryLabel` nor the existing `reQuery` flag separates
 all three — `handleIfSearchByPK` uses `metrics.QueryLabel`, the same value a user query carries — so
-they are marked with an explicit `internalTask` field that the counting hooks skip.
+they are marked with an explicit `internalTask` field and never set `countFeatures`.
 
 #### Where the counting hooks live
 
