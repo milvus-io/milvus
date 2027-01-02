@@ -4,6 +4,7 @@ import pytest
 from api.milvus import CollectionClient
 from base.testbase import TestBase
 from utils.constant import CaseLabel
+from utils.rbac import register_cleanup
 from utils.utils import gen_collection_name, gen_unique_str
 
 
@@ -94,7 +95,7 @@ class TestRolePrivilegeV2AndNegative(TestBase):
             time.sleep(interval)
         return last_rsp
 
-    def test_role_grant_revoke_v2_collection_privilege_enforced(self):
+    def test_role_grant_revoke_v2_collection_privilege_enforced(self, request):
         """
         target: verify REST v2 grant_privilege_v2 and revoke_privilege_v2 enforce collection access
         method: create user/role without privileges, assert describe denied, grant CollectionReadOnly via v2,
@@ -102,93 +103,75 @@ class TestRolePrivilegeV2AndNegative(TestBase):
         expected: denied before grant and after revoke; allowed while granted
         """
         collection_name = gen_collection_name("rest_rbac_v2")
-        self.name = collection_name
-        rsp = self.collection_client.collection_create({"collectionName": collection_name, "dimension": 128})
+        # Keep collection cleanup out of the base class's best-effort sweep.
+        collections = CollectionClient(self.endpoint, self.api_key)
+        rsp = collections.collection_create({"collectionName": collection_name, "dimension": 128})
         assert rsp["code"] == 0, rsp
+        register_cleanup(request, collections.collection_drop, {"collectionName": collection_name})
 
         user_name = gen_unique_str("rest_rbac_u")
         role_name = gen_unique_str("rest_rbac_r")
         password = "RbacV2User123!"
-        user_created = False
-        role_created = False
-        role_bound = False
-        granted = False
         grant_payload = {
             "roleName": role_name,
             "dbName": "default",
             "collectionName": collection_name,
             "privilege": "CollectionReadOnly",
         }
-        try:
-            rsp = self.user_client.user_create({"userName": user_name, "password": password})
-            assert rsp["code"] == 0, rsp
-            user_created = True
-            rsp = self.role_client.role_create({"roleName": role_name})
-            assert rsp["code"] == 0, rsp
-            role_created = True
-            rsp = self.user_client.user_grant({"userName": user_name, "roleName": role_name})
-            assert rsp["code"] == 0, rsp
-            role_bound = True
+        rsp = self.user_client.user_create({"userName": user_name, "password": password})
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.user_client.user_drop, {"userName": user_name})
+        rsp = self.role_client.role_create({"roleName": role_name})
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.role_client.role_drop, {"roleName": role_name})
+        rsp = self.user_client.user_grant({"userName": user_name, "roleName": role_name})
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.user_client.user_revoke, {"userName": user_name, "roleName": role_name})
 
-            user_coll_client = CollectionClient(self.endpoint, f"{user_name}:{password}")
+        user_coll_client = CollectionClient(self.endpoint, f"{user_name}:{password}")
 
-            def _is_denied(r):
-                msg = r.get("message", "").lower()
-                return r.get("code") == 1401 and ("privilege not permitted" in msg or "permission deny" in msg)
+        def _is_denied(r):
+            msg = r.get("message", "").lower()
+            return r.get("code") == 1401 and ("privilege not permitted" in msg or "permission deny" in msg)
 
-            rsp = self._wait_for_condition(
-                lambda: user_coll_client.collection_describe(collection_name),
-                _is_denied,
-            )
-            assert _is_denied(rsp), rsp
+        rsp = self._wait_for_condition(
+            lambda: user_coll_client.collection_describe(collection_name),
+            _is_denied,
+        )
+        assert _is_denied(rsp), rsp
 
-            rsp = self.role_client.role_grant_v2(grant_payload)
-            assert rsp["code"] == 0, rsp
-            granted = True
+        rsp = self.role_client.role_grant_v2(grant_payload)
+        assert rsp["code"] == 0, rsp
+        revoke = register_cleanup(request, self.role_client.role_revoke_v2, grant_payload)
 
-            rsp = self._wait_for_condition(
-                lambda: user_coll_client.collection_describe(collection_name),
-                lambda r: r.get("code") == 0,
-            )
-            assert rsp["code"] == 0, rsp
-            assert rsp["data"]["collectionName"] == collection_name, rsp
+        rsp = self._wait_for_condition(
+            lambda: user_coll_client.collection_describe(collection_name),
+            lambda r: r.get("code") == 0,
+        )
+        assert rsp["code"] == 0, rsp
+        assert rsp["data"]["collectionName"] == collection_name, rsp
 
-            rsp = self.role_client.role_revoke_v2(grant_payload)
-            assert rsp["code"] == 0, rsp
-            granted = False
+        revoke()
 
-            rsp = self._wait_for_condition(
-                lambda: user_coll_client.collection_describe(collection_name),
-                _is_denied,
-            )
-            assert _is_denied(rsp), rsp
-        finally:
-            if granted:
-                self.role_client.role_revoke_v2(grant_payload)
-            if role_bound:
-                self.user_client.user_revoke({"userName": user_name, "roleName": role_name})
-            if user_created:
-                self.user_client.user_drop({"userName": user_name})
-            if role_created:
-                self.role_client.role_drop({"roleName": role_name})
+        rsp = self._wait_for_condition(
+            lambda: user_coll_client.collection_describe(collection_name),
+            _is_denied,
+        )
+        assert _is_denied(rsp), rsp
 
-    def test_role_create_duplicate_rejected(self):
+    def test_role_create_duplicate_rejected(self, request):
         """
         target: verify creating an already-existing role fails
         method: create role twice with the same name
         expected: first succeeds, second reports the duplicate role
         """
         role_name = gen_unique_str("rest_dup_role")
-        created = False
-        try:
-            rsp = self.role_client.role_create({"roleName": role_name})
-            assert rsp["code"] == 0, rsp
-            created = True
-            rsp = self.role_client.role_create({"roleName": role_name})
-            assert rsp["code"] == 1100 and "already exists" in rsp["message"], rsp
-        finally:
-            if created:
-                self.role_client.role_drop({"roleName": role_name})
+        payload = {"roleName": role_name}
+        rsp = self.role_client.role_create(payload)
+        assert rsp["code"] == 0, rsp
+        register_cleanup(request, self.role_client.role_drop, payload)
+        rsp = self.role_client.role_create(payload)
+        assert rsp["code"] == 1100 and "already exists" in rsp["message"], rsp
 
     @pytest.mark.parametrize("role_name", ["admin", "public"])
     def test_role_drop_builtin_role_rejected(self, role_name):
