@@ -535,8 +535,8 @@ FamilyPriority(const ExprIndexRequirement& req, const std::string& family) {
                 return 1;
             return 0;
         case RequiredReader::Null:
-            // Prefer lightweight materialized validity bitmaps; marisa scans
-            // 8N-byte str_ids per call.
+            // Prefer lightweight validity bitmaps; marisa caches one too but
+            // must load its trie and 8N-byte str_ids with it.
             if (is_bitmap)
                 return 8;
             if (is_sort)

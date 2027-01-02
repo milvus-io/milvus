@@ -308,6 +308,10 @@ ScalarIndexLoadResourceWithOverhead(DataType field_type,
         request.has_raw_data = true;
     } else if (index_type == milvus::index::MARISA_TRIE ||
                index_type == milvus::index::MARISA_TRIE_UPPER) {
+        // Loading caches a validity bitmap on the heap when the segment mixes
+        // null and non-null rows. The estimator cannot tell, so reserve the
+        // conservative full bitmap.
+        const auto validity_bitmap_bytes = ValidityBitmapBytes(num_rows);
         if (mmap_enable) {
             // V3 streaming: trie, str_ids, and persisted CSR are mmap'd.
             // Old V3 files do not have CSR entries, so LoadEntries rebuilds
@@ -315,17 +319,20 @@ ScalarIndexLoadResourceWithOverhead(DataType field_type,
             // bound because resource estimation cannot inspect entries here.
             auto legacy_csr_resident_bytes = MarisaLegacyCsrBytes(num_rows, 2);
             auto legacy_csr_peak_bytes = MarisaLegacyCsrBytes(num_rows, 3);
-            request.final_memory_cost = legacy_csr_resident_bytes;
+            request.final_memory_cost =
+                SaturatingAdd(legacy_csr_resident_bytes, validity_bitmap_bytes);
             request.final_disk_cost = index_size_in_bytes;
-            request.max_memory_cost =
-                SaturatingAdd(legacy_csr_peak_bytes, stream_memory_overhead);
+            request.max_memory_cost = SaturatingAdd(
+                SaturatingAdd(legacy_csr_peak_bytes, stream_memory_overhead),
+                validity_bitmap_bytes);
             request.max_disk_cost = index_size_in_bytes;
         } else {
             // V3 streaming: trie via temp file + read, str_ids pre-allocated
-            request.final_memory_cost = index_size_in_bytes;
+            request.final_memory_cost =
+                SaturatingAdd(index_size_in_bytes, validity_bitmap_bytes);
             request.final_disk_cost = 0;
-            request.max_memory_cost =
-                SaturatingAdd(index_size_in_bytes, stream_memory_overhead);
+            request.max_memory_cost = SaturatingAdd(request.final_memory_cost,
+                                                    stream_memory_overhead);
             request.max_disk_cost = index_size_in_bytes;  // trie temp file
         }
         request.has_raw_data = true;

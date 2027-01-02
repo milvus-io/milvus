@@ -94,6 +94,20 @@ struct MarisaIndexStorage final {
     cachinglayer::ResourceUsage
     CellByteSize() const;
 
+    /** @brief Classify row validity in O(1) without reading row ids.
+     * The CSR lists exactly the non-null rows, so its terminal entry is the
+     * valid row count.
+     */
+    ValidityKind
+    GetValidityKind() const;
+
+    /** @brief Cache row validity once the row ids and CSR are in place.
+     * Reads the row ids only for ValidityKind::Mixed; call it before
+     * Validate().
+     */
+    void
+    CacheValidity();
+
     std::shared_ptr<MarisaMmapOwner> mmap_owner;
     std::shared_ptr<const std::vector<int64_t>> str_ids_owner;
     std::shared_ptr<const std::vector<uint32_t>> csr_index_owner;
@@ -110,6 +124,8 @@ struct MarisaIndexStorage final {
     DataType value_type{DataType::VARCHAR};
     // Exact bytes owned through mmap-backed staging files.
     size_t file_backed_bytes{0};
+    // 1 = non-null. Set only for ValidityKind::Mixed.
+    std::shared_ptr<const TargetBitmap> valid_bitmap;
 };
 
 /** @brief Owns one Marisa storage version shared by request readers. */
@@ -220,6 +236,9 @@ class MarisaIndexReader final : public IIndexReaderBase,
 
     TargetBitmap
     IsNotNull() const override;
+
+    std::optional<BitmapValidity>
+    SharedValidity() const override;
 
  private:
     friend class MarisaIndex;

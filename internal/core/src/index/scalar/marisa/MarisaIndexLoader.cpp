@@ -419,6 +419,7 @@ LoadState(bool use_async,
         storage->str_ids_size = storage->str_ids_owner->size();
         storage->csr_index = storage->csr_index_owner->data();
         storage->csr_offsets = storage->csr_offsets_owner->data();
+        storage->CacheValidity();
         storage->Validate();
         co_return storage;
     }
@@ -471,6 +472,7 @@ LoadState(bool use_async,
     storage->csr_index = csr_index;
     storage->csr_offsets = csr_offsets;
     storage->file_backed_bytes = observed_bytes;
+    storage->CacheValidity();
     storage->Validate();
     co_return storage;
 }
@@ -823,8 +825,8 @@ MarisaIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
             result->csr_index = result->csr_index_owner->data();
             result->csr_offsets = result->csr_offsets_owner->data();
         }
-        // Inspect only the endpoints; persisted row IDs, middle CSR entries,
-        // and postings remain untouched during finalization.
+        // Inspect only the endpoints; middle CSR entries and postings remain
+        // untouched during finalization.
         if (state->csr.offsets_bytes % sizeof(uint32_t) != 0 ||
             result->csr_index[0] != 0 ||
             result->csr_index[keys] !=
@@ -853,6 +855,8 @@ MarisaIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
         AddObservedBytes(result->file_backed_bytes, state->str_ids_bytes);
         AddObservedBytes(result->file_backed_bytes, csr_bytes);
     }
+    // Only a segment mixing null and non-null rows reads its row ids here.
+    result->CacheValidity();
     result->Validate();
     result->json_exists = FinishPackedJsonExists(std::move(state->projection),
                                                  result->str_ids_size);

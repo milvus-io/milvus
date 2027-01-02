@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -189,6 +190,105 @@ TEST(MarisaIndexArtifactTest, V3MmapReaderOwnsPersistedState) {
     ExpectBetaRows(*reader);
     EXPECT_GE(usage.memory_bytes, 0);
     EXPECT_GT(usage.file_bytes, 0);
+}
+
+TEST(MarisaIndexArtifactTest, ValidityIsClassifiedAndSharedByReaders) {
+    // 65 rows cross a bitmap word boundary.
+    constexpr size_t kRows = 65;
+    struct Case {
+        const char* name;
+        ValidityKind kind;
+        std::function<bool(size_t)> valid;
+    };
+    const std::vector<Case> cases{
+        {"AllValid", ValidityKind::AllValid, [](size_t) { return true; }},
+        {"AllNull", ValidityKind::AllNull, [](size_t) { return false; }},
+        {"Mixed", ValidityKind::Mixed, [](size_t row) { return row % 3 != 0; }},
+        {"LastRowNull", ValidityKind::Mixed, [](size_t row) {
+             return row + 1 != kRows;
+         }}};
+    for (const auto* name : {"MarisaVarchar", "MarisaVarcharMmap"}) {
+        const auto& backend =
+            ScalarReaderBackends().Get<std::string_view>(name);
+        for (const auto& test : cases) {
+            ScalarTestData<std::string_view> data(
+                std::vector<ScalarTestValue<std::string_view>>(kRows, "beta"));
+            for (size_t row = 0; row < kRows; ++row) {
+                if (row % 2 == 0) {
+                    data.values[row] = "alpha";
+                }
+                if (!test.valid(row)) {
+                    data.validity.reset(row);
+                }
+            }
+            const ScalarTestInput<std::string_view> input(data);
+            auto artifact = backend.Build(input.View(), {.row_count = kRows});
+            for (const bool packed : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << name << " " << test.name
+                                                  << " packed=" << packed);
+                auto first = packed ? OpenV3(backend,
+                                             SerializeV3(*artifact),
+                                             {.row_count = kRows})
+                                    : OpenV1V2(backend,
+                                               SerializeV1V2(*artifact),
+                                               {.row_count = kRows,
+                                                .values = Config::object()});
+                const auto* nulls =
+                    dynamic_cast<const INullReader*>(first.get());
+                const auto* predicate = dynamic_cast<
+                    const IScalarPredicateReader<std::string_view>*>(
+                    first.get());
+                ASSERT_NE(nulls, nullptr);
+                ASSERT_NE(predicate, nullptr);
+
+                const std::string_view key = "beta";
+                const auto not_in = predicate->NotIn(1, &key);
+                const auto is_null = nulls->IsNull();
+                const auto is_not_null = nulls->IsNotNull();
+                const auto shared = nulls->SharedValidity();
+                ASSERT_EQ(not_in.size(), kRows);
+                ASSERT_EQ(is_null.size(), kRows);
+                ASSERT_EQ(is_not_null.size(), kRows);
+                ASSERT_TRUE(shared.has_value());
+                EXPECT_EQ(shared->kind, test.kind);
+                EXPECT_EQ(shared->bits != nullptr,
+                          test.kind == ValidityKind::Mixed);
+                for (size_t row = 0; row < kRows; ++row) {
+                    SCOPED_TRACE(row);
+                    const bool valid = test.valid(row);
+                    EXPECT_EQ(not_in[row], valid && row % 2 == 0);
+                    EXPECT_EQ(is_null[row], !valid);
+                    EXPECT_EQ(is_not_null[row], valid);
+                    if (shared->bits) {
+                        EXPECT_EQ((*shared->bits)[row], valid);
+                    }
+                }
+            }
+
+            // Request readers of one index share the bitmap built by the load.
+            auto storage = OpenV3Storage<MarisaIndexLoader>(
+                backend, SerializeV3(*artifact), {.row_count = kRows});
+            const auto usage = storage->CellByteSize();
+            auto index = std::make_shared<MarisaIndex>(std::move(storage));
+            auto first = index->CreateReader(nullptr);
+            auto second = index->CreateReader(nullptr);
+            auto bits =
+                dynamic_cast<const INullReader&>(*first).SharedValidity()->bits;
+            EXPECT_EQ(bits,
+                      dynamic_cast<const INullReader&>(*second)
+                          .SharedValidity()
+                          ->bits);
+            if (bits) {
+                EXPECT_GE(usage.memory_bytes,
+                          static_cast<int64_t>(bits->size_in_bytes()));
+                // The mask alone keeps the storage alive.
+                index.reset();
+                first.reset();
+                second.reset();
+                EXPECT_EQ((*bits)[1], test.valid(1));
+            }
+        }
+    }
 }
 
 TEST(MarisaIndexArtifactTest, AsyncHeapAndMmapRoundTrip) {
@@ -780,19 +880,20 @@ TEST(MarisaIndexArtifactTest, QueryRejectsInvalidIntermediateCsrRange) {
                        [&] { static_cast<void>(predicate->In(1, &key)); });
 }
 
+// Load an mmap index whose CSR postings, and optionally row ids, were cut off
+// after staging. mmap succeeds on Linux, but touching a cut region is SIGBUS.
 void
-ExpectUnvisitedMarisaMappings() {
+LoadWithUnreadableTables(const TestArtifactData& artifact, bool cut_row_ids) {
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("MarisaVarcharMmap");
-    const auto artifact = SerializedMarisa(backend.Name());
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
     auto source = storage::IndexEntryReader::Open(input, input->Size());
     auto staging = storage::LocalDirectory::CreateOwned(
         std::filesystem::temp_directory_path().string(),
-        "marisa-csr-unread-XXXXXX",
-        "marisa lazy row-ID test");
+        "marisa-unread-XXXXXX",
+        "marisa unread table test");
     storage::LoadOptions options;
     options.enable_mmap = true;
     options.mmap_dir_path = staging->Path();
@@ -806,24 +907,24 @@ ExpectUnvisitedMarisaMappings() {
     for (const auto& entry : plan.entries) {
         const auto& bytes = artifact.entries.at(entry.name);
         const auto& file = std::get<storage::FileEntryTarget>(entry.target);
-        file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+        if (!bytes.empty()) {
+            file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+        }
     }
     for (const auto& file : files) {
         file->Finish();
     }
-    const auto& ids =
-        std::get<storage::FileEntryTarget>(plan.At(MARISA_STR_IDS).target);
-    ASSERT_EQ(::truncate(ids.staging->path.c_str(), 0), 0);
+    // Keep the CSR index: the loader checks its endpoints.
+    const auto csr_index_bytes = artifact.entries.at(MARISA_CSR_INDEX).size();
     const auto& csr =
         std::get<storage::FileEntryTarget>(plan.At(MARISA_CSR_OFFSETS).target);
-    ASSERT_GT(csr.offset, artifact.entries.at(MARISA_CSR_INDEX).size());
-    ASSERT_EQ(::truncate(csr.staging->path.c_str(),
-                         artifact.entries.at(MARISA_CSR_INDEX).size()),
-              0);
-    // mmap succeeds on Linux. Touching the truncated row-ID file or the CSR
-    // posting region would SIGBUS. Keep the CSR index, including its terminal
-    // entry, available for the loader's two endpoint checks and the reader's
-    // constant-time pointer check. Middle entries and postings need no scan.
+    ASSERT_GT(csr.offset, csr_index_bytes);
+    ASSERT_EQ(::truncate(csr.staging->path.c_str(), csr_index_bytes), 0);
+    if (cut_row_ids) {
+        const auto& ids =
+            std::get<storage::FileEntryTarget>(plan.At(MARISA_STR_IDS).target);
+        ASSERT_EQ(::truncate(ids.staging->path.c_str(), 0), 0);
+    }
     auto index = std::make_shared<MarisaIndex>(folly::coro::blockingWait(
         LoaderTestAccess::StorageFinisher<MarisaIndexLoader>()(
             plan, options, false)));
@@ -832,20 +933,41 @@ ExpectUnvisitedMarisaMappings() {
     EXPECT_EQ(reader->Count(), 5);
 }
 
-TEST(MarisaIndexArtifactDeathTest,
-     MmapFinalizationDoesNotTouchPersistedTables) {
+TEST(MarisaIndexArtifactDeathTest, MmapLoadReadsOnlyTheTablesItNeeds) {
     if (static_cast<size_t>(::sysconf(_SC_PAGESIZE)) >
         storage::FileWriter::ALIGNMENT_BYTES) {
         GTEST_SKIP() << "CSR postings must start beyond the first mapped page";
     }
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(
-        {
-            ExpectUnvisitedMarisaMappings();
-            ::_exit(::testing::Test::HasFailure() ? 1 : 0);
-        },
-        ::testing::ExitedWithCode(0),
-        "");
+    struct Case {
+        const char* name;
+        std::vector<size_t> null_rows;
+        // Only a mix of null and non-null rows needs the row ids.
+        bool cut_row_ids;
+    };
+    const std::vector<Case> cases{{"AllValid", {}, true},
+                                  {"AllNull", {0, 1, 2, 3, 4}, true},
+                                  {"Mixed", {3}, false}};
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("MarisaVarcharMmap");
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.name);
+        ScalarTestData<std::string_view> data(
+            {"alpha", "beta", "beta", "gamma", "delta"});
+        for (const auto row : test.null_rows) {
+            data.validity.reset(row);
+        }
+        const ScalarTestInput<std::string_view> input(data);
+        const auto artifact =
+            SerializeV3(*backend.Build(input.View(), {.row_count = 5}));
+        EXPECT_EXIT(
+            {
+                LoadWithUnreadableTables(artifact, test.cut_row_ids);
+                ::_exit(::testing::Test::HasFailure() ? 1 : 0);
+            },
+            ::testing::ExitedWithCode(0),
+            "");
+    }
 }
 
 }  // namespace
