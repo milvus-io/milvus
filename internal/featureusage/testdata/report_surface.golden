@@ -187,6 +187,7 @@ counter	mixcoord	compaction=sort
 counter	mixcoord	compaction=partition_key_sort
 counter	mixcoord	compaction=clustering_partition_key_sort
 counter	mixcoord	compaction=bump_schema_version
+counter	mixcoord	compaction=hash_split
 counter	mixcoord	compaction=_other
 counter	proxy	two_stage_search
 counter	proxy	segment_prune

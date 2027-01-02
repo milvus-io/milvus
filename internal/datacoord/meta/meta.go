@@ -400,6 +400,7 @@ func GetSegmentsChanPart(m *Meta, collectionID int64, filters ...SegmentFilter) 
 	type dim struct {
 		partitionID int64
 		channelName string
+		splitTarget string
 	}
 
 	mDimEntry := make(map[dim]*ChanPartSegments)
@@ -407,7 +408,7 @@ func GetSegmentsChanPart(m *Meta, collectionID int64, filters ...SegmentFilter) 
 	filters = append(filters, WithCollection(collectionID))
 	candidates := m.SelectSegments(context.Background(), filters...)
 	for _, si := range candidates {
-		d := dim{si.PartitionID, si.InsertChannel}
+		d := dim{si.PartitionID, si.InsertChannel, si.GetSplitTargetVchannel()}
 		entry, ok := mDimEntry[d]
 		if !ok {
 			entry = &ChanPartSegments{
@@ -2772,6 +2773,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			CollectionID:                compactFromSegInfos[0].CollectionID,
 			PartitionID:                 compactFromSegInfos[0].PartitionID,
 			InsertChannel:               t.GetChannel(),
+			SplitTargetVchannel:         compactFromSegInfos[0].GetSplitTargetVchannel(),
 			NumOfRows:                   seg.NumOfRows,
 			State:                       commonpb.SegmentState_Flushed,
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
@@ -2875,12 +2877,23 @@ func (m *Meta) completeMixCompactionMutation(
 
 	compactToSegments := make([]*SegmentInfo, 0)
 	for _, compactToSegment := range result.GetSegments() {
+		label := compactFromSegInfos[0].GetSplitTargetVchannel()
+		if t.GetType() == datapb.CompactionType_HashSplitCompaction {
+			label = compactToSegment.GetSplitTargetVchannel()
+			validTarget := slices.ContainsFunc(t.GetSplitRouting().GetTargets(), func(entry *datapb.ShardResidues) bool {
+				return entry.GetVchannel() == label
+			})
+			if compactToSegment.GetChannel() != t.GetChannel() || label == "" || !validTarget || compactToSegment.GetNumOfRows() <= 0 {
+				return nil, merr.WrapErrIllegalCompactionPlanMsg("hash split output %d has invalid channel, target or size", compactToSegment.GetSegmentID())
+			}
+		}
 		startPos, dmlPos := RecalculateSegmentPosition(compactToSegment.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
 		compactToProto := &datapb.SegmentInfo{
 			ID:                          compactToSegment.GetSegmentID(),
 			CollectionID:                compactFromSegInfos[0].CollectionID,
 			PartitionID:                 compactFromSegInfos[0].PartitionID,
 			InsertChannel:               t.GetChannel(),
+			SplitTargetVchannel:         label,
 			NumOfRows:                   compactToSegment.NumOfRows,
 			State:                       commonpb.SegmentState_Flushed,
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
@@ -3056,7 +3069,8 @@ func (m *Meta) appliedCompactionResultLocked(
 	result *datapb.CompactionPlanResult,
 ) ([]*SegmentInfo, bool, error) {
 	switch task.GetType() {
-	case datapb.CompactionType_MixCompaction,
+	case datapb.CompactionType_HashSplitCompaction,
+		datapb.CompactionType_MixCompaction,
 		datapb.CompactionType_SortCompaction,
 		datapb.CompactionType_BumpSchemaVersionCompaction:
 	default:
@@ -3121,8 +3135,32 @@ func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.Compact
 		newSegments = appliedSegments
 		retErr = appliedErr
 	} else {
+		if t.GetType() == datapb.CompactionType_HashSplitCompaction && len(t.GetInputSegments()) == 0 {
+			return nil, merr.WrapErrIllegalCompactionPlan("hash split compaction has no inputs")
+		}
+		var inputTarget string
+		for i, id := range t.GetInputSegments() {
+			seg := m.Segments.GetSegment(id)
+			if seg == nil {
+				return nil, merr.WrapErrSegmentNotFound(id)
+			}
+			target := seg.GetSplitTargetVchannel()
+			if i > 0 && target != inputTarget {
+				return nil, merr.WrapErrIllegalCompactionPlanMsg("input %d changed shard split ownership", id)
+			}
+			if t.GetType() == datapb.CompactionType_HashSplitCompaction &&
+				(target != "" ||
+					seg.GetInsertChannel() != t.GetChannel() ||
+					seg.GetLevel() == datapb.SegmentLevel_L0 ||
+					!IsFlushed(seg) ||
+					seg.GetIsInvisible() ||
+					seg.GetIsImporting()) {
+				return nil, merr.WrapErrIllegalCompactionPlanMsg("hash split input %d is ineligible for mutation", id)
+			}
+			inputTarget = target
+		}
 		switch t.GetType() {
-		case datapb.CompactionType_MixCompaction:
+		case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction:
 			newSegments, retErr = m.completeMixCompactionMutation(t, result)
 		case datapb.CompactionType_ClusteringCompaction:
 			newSegments, retErr = m.completeClusterCompactionMutation(t, result)
@@ -3413,6 +3451,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 		CollectionID:                oldSegment.GetCollectionID(),
 		PartitionID:                 oldSegment.GetPartitionID(),
 		InsertChannel:               oldSegment.GetInsertChannel(),
+		SplitTargetVchannel:         oldSegment.GetSplitTargetVchannel(),
 		MaxRowNum:                   oldSegment.GetMaxRowNum(),
 		LastExpireTime:              oldSegment.GetLastExpireTime(),
 		StartPosition:               startPos,
@@ -3699,6 +3738,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		CollectionID:                oldSegment.GetCollectionID(),
 		PartitionID:                 oldSegment.GetPartitionID(),
 		InsertChannel:               oldSegment.GetInsertChannel(),
+		SplitTargetVchannel:         oldSegment.GetSplitTargetVchannel(),
 		MaxRowNum:                   oldSegment.GetMaxRowNum(),
 		LastExpireTime:              oldSegment.GetLastExpireTime(),
 		StartPosition:               startPos,

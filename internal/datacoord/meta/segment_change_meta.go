@@ -923,6 +923,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			continue
 		}
 		if !recovery && (entry.Source == model.SegmentChangeSourceMixCompaction ||
+			entry.Source == model.SegmentChangeSourceHashSplit ||
 			entry.Source == model.SegmentChangeSourceSortCompaction ||
 			entry.Source == model.SegmentChangeSourceClustering ||
 			entry.Source == model.SegmentChangeSourceBumpSchema) &&

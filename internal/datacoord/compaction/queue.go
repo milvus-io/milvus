@@ -395,7 +395,7 @@ var (
 		switch task.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			return 1
-		case datapb.CompactionType_MixCompaction:
+		case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction:
 			return 10
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 10
@@ -410,7 +410,7 @@ var (
 		switch task.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			return 10
-		case datapb.CompactionType_MixCompaction:
+		case datapb.CompactionType_HashSplitCompaction, datapb.CompactionType_MixCompaction:
 			return 1
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 1

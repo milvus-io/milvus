@@ -249,6 +249,7 @@ const (
 	FeatureCompactionPartitionKeySort
 	FeatureCompactionClusteringPartitionKeySort
 	FeatureCompactionBumpSchemaVersion
+	FeatureCompactionHashSplit
 	FeatureCompactionOther
 
 	// QueryNode execution-path features: decisions the query node takes that
@@ -488,6 +489,7 @@ var featureNames = [numFeatures]string{
 	FeatureCompactionPartitionKeySort:           "compaction=partition_key_sort",
 	FeatureCompactionClusteringPartitionKeySort: "compaction=clustering_partition_key_sort",
 	FeatureCompactionBumpSchemaVersion:          "compaction=bump_schema_version",
+	FeatureCompactionHashSplit:                  "compaction=hash_split",
 	FeatureCompactionOther:                      "compaction=" + OtherValue,
 
 	FeatureTwoStageSearch: "two_stage_search",
@@ -565,6 +567,7 @@ var featureRoles = [numFeatures]Role{
 	FeatureCompactionPartitionKeySort:           RoleMixCoord,
 	FeatureCompactionClusteringPartitionKeySort: RoleMixCoord,
 	FeatureCompactionBumpSchemaVersion:          RoleMixCoord,
+	FeatureCompactionHashSplit:                  RoleMixCoord,
 	FeatureCompactionOther:                      RoleMixCoord,
 
 	// run_analyzer is a client request the Proxy serves by calling one
@@ -604,6 +607,8 @@ func CompactionTypeFeature(t datapb.CompactionType) Feature {
 		return FeatureCompactionClusteringPartitionKeySort
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		return FeatureCompactionBumpSchemaVersion
+	case datapb.CompactionType_HashSplitCompaction:
+		return FeatureCompactionHashSplit
 	default:
 		return FeatureCompactionOther
 	}

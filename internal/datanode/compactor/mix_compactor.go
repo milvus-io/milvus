@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -324,9 +325,12 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 		return nil, err
 	}
 
-	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
-	if err != nil {
-		return nil, err
+	var textDecodeConfigs []packed.TextColumnConfig
+	if seg.GetManifest() != "" {
+		textDecodeConfigs, err = t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
+		if err != nil {
+			return nil, err
+		}
 	}
 	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
@@ -345,6 +349,14 @@ func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
+	writerSchema *schemapb.CollectionSchema,
+) (deletedRowCount, expiredRowCount int64, err error) {
+	return t.writeSegmentTo(ctx, seg, input, mWriter.Write, pkField, writerSchema)
+}
+
+func (t *mixCompactionTask) writeSegmentTo(ctx context.Context,
+	seg *datapb.CompactionSegmentBinlogs, input *mixSegmentInput,
+	write func(storage.Record) error, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema,
 ) (deletedRowCount, expiredRowCount int64, err error) {
 	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
@@ -449,7 +461,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 					if out != rec {
 						defer out.Release()
 					}
-					return mWriter.Write(out)
+					return write(out)
 				}()
 				if err != nil {
 					rb.Release()
@@ -460,7 +472,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			rb.Release()
 		} else {
 			out := overwriteRecordTimestamps(r, seg.GetCommitTimestamp())
-			err := mWriter.Write(out)
+			err := write(out)
 			if out != r {
 				out.Release()
 			}
@@ -510,35 +522,39 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		mlog.Warn(context.TODO(), "compact wrong, fail to decompress compaction binlogs", mlog.Err(err))
 		return nil, err
 	}
-	if err := t.ensureLOBCompactionContext(ctx); err != nil {
-		return nil, err
-	}
-
-	useMergeSort := compaction.CanMergeSort(t.plan, t.compactionParams)
-
 	var res []*datapb.CompactionSegment
 	var err error
 	logIDAlloc := allocator.NewLocalAllocator(t.plan.GetPreAllocatedLogIDs().GetBegin(), t.plan.GetPreAllocatedLogIDs().GetEnd())
 	indexes := newCompactionTextIndexes(t.cm, t.plan, t.compactionParams, t.collectionID, t.partitionID, logIDAlloc)
-	if useMergeSort {
-		mlog.Info(context.TODO(), "compact by merge sort")
-		res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes, logIDAlloc)
+	if t.plan.GetType() == datapb.CompactionType_HashSplitCompaction {
+		res, err = t.hashSplit(ctxTimeout, logIDAlloc)
 		if err != nil {
-			// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
-			// before it ever reaches the merge sort step (reader/writer
-			// construction, deltalog composition, ...), and those paths don't
-			// log on their own, so this line is their only record.
-			mlog.Warn(ctx, "compact wrong, merge sort compaction failed (compactor boundary)",
-				mlog.Int64("planID", t.GetPlanID()),
-				mlog.Int64("collectionID", t.collectionID),
-				mlog.Err(err))
 			return nil, err
 		}
 	} else {
-		res, err = t.mergeSplit(ctxTimeout, logIDAlloc)
-		if err != nil {
-			mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
+		if err := t.ensureLOBCompactionContext(ctx); err != nil {
 			return nil, err
+		}
+		if compaction.CanMergeSort(t.plan, t.compactionParams) {
+			mlog.Info(context.TODO(), "compact by merge sort")
+			res, err = t.mergeSortMultipleSegments(ctxTimeout, indexes, logIDAlloc)
+			if err != nil {
+				// Compactor-boundary catch-all: mergeSortMultipleSegments can fail
+				// before it ever reaches the merge sort step (reader/writer
+				// construction, deltalog composition, ...), and those paths don't
+				// log on their own, so this line is their only record.
+				mlog.Warn(ctx, "compact wrong, merge sort compaction failed (compactor boundary)",
+					mlog.Int64("planID", t.GetPlanID()),
+					mlog.Int64("collectionID", t.collectionID),
+					mlog.Err(err))
+				return nil, err
+			}
+		} else {
+			res, err = t.mergeSplit(ctxTimeout, logIDAlloc)
+			if err != nil {
+				mlog.Warn(context.TODO(), "compact wrong, failed to mergeSplit", mlog.Err(err))
+				return nil, err
+			}
 		}
 	}
 

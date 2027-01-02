@@ -194,9 +194,15 @@ func TestUnmarshalSegmentChangeGroup_Corrupt(t *testing.T) {
 
 func TestSegmentChangeSourcePreservesLogicalData(t *testing.T) {
 	for source, want := range map[SegmentChangeSource]bool{
-		SegmentChangeSourceSortCompaction: true, SegmentChangeSourceMixCompaction: true, SegmentChangeSourceClustering: true, SegmentChangeSourceForceMerge: true, SegmentChangeSourceStorageVersion: true,
+		SegmentChangeSourceSortCompaction: true, SegmentChangeSourceMixCompaction: true, SegmentChangeSourceClustering: true, SegmentChangeSourceForceMerge: true, SegmentChangeSourceStorageVersion: true, SegmentChangeSourceHashSplit: true,
 		SegmentChangeSourceImportJob: false, SegmentChangeSourceCopySegment: false, SegmentChangeSourceExternalRefresh: false, SegmentChangeSourceCDCReplicated: false, SegmentChangeSourceBumpSchema: false, 99: false,
 	} {
 		require.Equal(t, want, source.PreservesLogicalData(), source.String())
 	}
+	require.Equal(t, "HashSplit", SegmentChangeSourceHashSplit.String())
+	g := testGroup()
+	g.Source = SegmentChangeSourceHashSplit
+	require.NoError(t, g.Validate())
+	g.AwaitCommitFence = true
+	require.Error(t, g.Validate())
 }

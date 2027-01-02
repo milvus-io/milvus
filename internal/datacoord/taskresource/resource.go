@@ -221,6 +221,10 @@ func compactionMemory(basis, residentBytes int64, factor float64) int64 {
 }
 
 func MixCompaction(inputSize, residentBytes, maxSegmentSize int64, schema *schemapb.CollectionSchema, mergeSort bool) taskcommon.Resource {
+	return MixCompactionWithInlineText(inputSize, residentBytes, maxSegmentSize, schema, mergeSort, mergeSort)
+}
+
+func MixCompactionWithInlineText(inputSize, residentBytes, maxSegmentSize int64, schema *schemapb.CollectionSchema, mergeSort, inlineText bool) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
 	factor := cfg.TaskResourceMergeSplitMemoryFactor.GetAsFloat()
 	if mergeSort {
@@ -228,7 +232,7 @@ func MixCompaction(inputSize, residentBytes, maxSegmentSize int64, schema *schem
 	}
 	basis := BoundedSegmentBasis(inputSize, maxSegmentSize)
 	r := taskcommon.Resource{CPU: MixCompactionCPU(), Memory: compactionMemory(basis, residentBytes, factor)}
-	if mergeSort {
+	if mergeSort || inlineText {
 		return withInlineDictionary(r, schema, false, factor)
 	}
 	return r

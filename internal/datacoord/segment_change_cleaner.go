@@ -56,8 +56,9 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 		}
 		switch g.Source {
 		case model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction,
-			model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge,
-			model.SegmentChangeSourceStorageVersion, model.SegmentChangeSourceBumpSchema:
+			model.SegmentChangeSourceHashSplit, model.SegmentChangeSourceClustering,
+			model.SegmentChangeSourceForceMerge, model.SegmentChangeSourceStorageVersion,
+			model.SegmentChangeSourceBumpSchema:
 			needsCompactionTasks = true
 		}
 	}
@@ -114,8 +115,9 @@ func (c *segmentChangeCleaner) clean(ctx context.Context, groups []*model.Segmen
 func (c *segmentChangeCleaner) producerFinished(ctx context.Context, g *model.SegmentChangeGroup, tasks map[int64]*datapb.CompactionTask) bool {
 	switch g.Source {
 	case model.SegmentChangeSourceSortCompaction, model.SegmentChangeSourceMixCompaction,
-		model.SegmentChangeSourceClustering, model.SegmentChangeSourceForceMerge,
-		model.SegmentChangeSourceStorageVersion, model.SegmentChangeSourceBumpSchema:
+		model.SegmentChangeSourceHashSplit, model.SegmentChangeSourceClustering,
+		model.SegmentChangeSourceForceMerge, model.SegmentChangeSourceStorageVersion,
+		model.SegmentChangeSourceBumpSchema:
 		if c.compactionMeta == nil || !compactionTaskFinished(tasks[g.SourceJobID]) {
 			return false
 		}

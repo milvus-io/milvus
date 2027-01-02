@@ -217,7 +217,7 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 		// will retry once workers start. A retired parent proves the write began
 		// and must instead be completed before projecting recovered metadata.
 		if allEmpty && !visible && m.IsCollectionCompactionBlocked(g.CollectionID) &&
-			(g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceSortCompaction ||
+			(g.Source == model.SegmentChangeSourceMixCompaction || g.Source == model.SegmentChangeSourceHashSplit || g.Source == model.SegmentChangeSourceSortCompaction ||
 				g.Source == model.SegmentChangeSourceClustering || g.Source == model.SegmentChangeSourceBumpSchema) {
 			started := false
 			for _, id := range g.SupersededSegmentIDs {

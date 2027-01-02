@@ -1588,6 +1588,13 @@ func WrapErrIllegalCompactionPlanMsg(format string, args ...any) error {
 	return wrapMsg(ErrIllegalCompactionPlan, format, args...)
 }
 
+func WrapErrIllegalCompactionPlanErr(err error, format string, args ...any) error {
+	if err == nil {
+		return WrapErrIllegalCompactionPlanMsg(format, args...)
+	}
+	return wrapInner(ErrIllegalCompactionPlan, formatMsg(format, args...), err)
+}
+
 func WrapErrCompactionPlanConflict(msg ...string) error {
 	err := error(ErrCompactionPlanConflict)
 	if len(msg) > 0 {

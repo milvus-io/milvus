@@ -173,6 +173,11 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 	for _, group := range partSegments {
 		log := mlog.With(mlog.FieldPartitionID(group.PartitionID), mlog.String("channel", group.ChannelName))
 
+		if ChannelPartitionHasSplitTargetSegments(ctx, policy.Meta, group.CollectionID, group.PartitionID, group.ChannelName) {
+			log.Info(ctx, "skip clustering compaction on channel partition with split-target segments")
+			continue
+		}
+
 		if !policy.checkAllL2SegmentsContains(ctx, group.CollectionID, group.PartitionID, group.ChannelName) {
 			log.Warn(ctx, "clustering compaction cannot be done, otherwise the performance will fall back")
 			continue
@@ -419,4 +424,26 @@ func (v *ClusteringSegmentsView) ForceTrigger() (view.CompactionView, string) {
 
 func (v *ClusteringSegmentsView) ForceTriggerAll() ([]view.CompactionView, string) {
 	panic("implement me")
+}
+
+// ChannelPartitionHasSplitTargetSegments reports whether (collectionID, partitionID, channel)
+// holds any healthy non-L0 segment stamped with a non-empty SplitTargetVchannel.
+// Clustering compaction and PartitionStats are currently keyed solely by
+// (collectionID, partitionID, InsertChannel), so clustering compaction is skipped on
+// physical channels whose historical segments are partitioned across split targets.
+func ChannelPartitionHasSplitTargetSegments(ctx context.Context, mt meta.CompactionMeta, collectionID, partitionID int64, channel string) bool {
+	if mt == nil {
+		return false
+	}
+	segs := mt.SelectSegments(ctx,
+		meta.WithCollection(collectionID),
+		meta.WithChannel(channel),
+		meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
+			return meta.IsSegmentHealthy(seg) &&
+				seg.GetPartitionID() == partitionID &&
+				seg.GetLevel() != datapb.SegmentLevel_L0 &&
+				seg.GetSplitTargetVchannel() != ""
+		}),
+	)
+	return len(segs) > 0
 }

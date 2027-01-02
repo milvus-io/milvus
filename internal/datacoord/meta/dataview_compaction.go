@@ -20,6 +20,8 @@ import (
 	"context"
 	"slices"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -172,4 +174,42 @@ func (m *Meta) unstagedProjectionSegments(collectionID int64) []*SegmentInfo {
 	return slices.DeleteFunc(segments, func(segment *SegmentInfo) bool {
 		return m.hasStagedSegmentLocked(collectionID, segment.GetID())
 	})
+}
+
+// RequiresDataViewAdmission reports whether seg participates in DataView
+// projection and therefore must be an admitted member of the collection's
+// current DataView before a staged SegmentChangeGroup can supersede it without
+// leaving an active ancestor fallback behind in the published snapshot.
+func RequiresDataViewAdmission(seg *SegmentInfo) bool {
+	if seg == nil || seg.GetIsFake() || seg.GetLevel() == datapb.SegmentLevel_L0 {
+		return false
+	}
+	return len(seg.GetBinlogs()) > 0 || seg.GetManifestPath() != ""
+}
+
+// DataViewAdmittedSegments returns the segment IDs currently admitted in
+// collectionID's latest DataView snapshot when DataView management is active
+// (managed == true). When DataViewManager is nil, managed is false.
+func (m *Meta) DataViewAdmittedSegments(ctx context.Context, collectionID int64) (typeutil.UniqueSet, bool, error) {
+	if m.DataViewManager == nil {
+		return nil, false, nil
+	}
+	ref, err := m.DataViewManager.Latest(ctx, collectionID)
+	if err != nil {
+		if errors.Is(err, merr.ErrServiceNotReady) {
+			return typeutil.NewUniqueSet(), true, nil
+		}
+		return nil, true, err
+	}
+	admitted := typeutil.NewUniqueSet()
+	if ref == nil {
+		return admitted, true, nil
+	}
+	defer ref.Deref()
+	for _, shard := range ref.DataView().GetShards() {
+		for _, partition := range shard.GetPartitions() {
+			admitted.Insert(partition.GetSegmentIds()...)
+		}
+	}
+	return admitted, true, nil
 }
