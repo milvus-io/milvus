@@ -109,11 +109,14 @@ func (k *KeyLock[K]) Unlock(lockedKey K) {
 		return
 	}
 	keyLock.unref()
-	if keyLock.refCounter == 0 {
-		_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+	shouldReturn := keyLock.refCounter == 0
+	if shouldReturn {
 		delete(k.refLocks, lockedKey)
 	}
 	keyLock.mutex.Unlock()
+	if shouldReturn {
+		_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+	}
 }
 
 // TryLockMany atomically acquires write locks for every key in keys, or acquires
@@ -148,11 +151,14 @@ func (k *KeyLock[K]) TryLockMany(keys []K) bool {
 	unlockLocked := func(key K) {
 		keyLock := k.refLocks[key]
 		keyLock.unref()
-		if keyLock.refCounter == 0 {
-			_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+		shouldReturn := keyLock.refCounter == 0
+		if shouldReturn {
 			delete(k.refLocks, key)
 		}
 		keyLock.mutex.Unlock()
+		if shouldReturn {
+			_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+		}
 	}
 	rollback := func(upto int) {
 		for j := upto - 1; j >= 0; j-- {
@@ -252,11 +258,14 @@ func (k *KeyLock[K]) UnlockMany(keys []K) {
 			continue
 		}
 		keyLock.unref()
-		if keyLock.refCounter == 0 {
-			_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+		shouldReturn := keyLock.refCounter == 0
+		if shouldReturn {
 			delete(k.refLocks, key)
 		}
 		keyLock.mutex.Unlock()
+		if shouldReturn {
+			_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+		}
 	}
 }
 
@@ -325,11 +334,14 @@ func (k *KeyLock[K]) RUnlock(lockedKey K) {
 		return
 	}
 	keyLock.unref()
-	if keyLock.refCounter == 0 {
-		_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+	shouldReturn := keyLock.refCounter == 0
+	if shouldReturn {
 		delete(k.refLocks, lockedKey)
 	}
 	keyLock.mutex.RUnlock()
+	if shouldReturn {
+		_ = refLockPoolPool.ReturnObject(ctx, keyLock)
+	}
 }
 
 func (k *KeyLock[K]) size() int {
