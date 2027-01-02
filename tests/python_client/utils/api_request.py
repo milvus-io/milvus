@@ -12,8 +12,17 @@ from utils.util_log import test_log as log
 log_row_length = 100  # Reduced from 300 to minimize log size
 
 
+def _log_args(func, args):
+    # Both the utility and MilvusClient wrappers can pass passwords positionally.
+    if func.__name__ in {"create_user", "update_password", "reset_password"}:
+        return "***"
+    text = str(args)
+    return text[:log_row_length] + "......" if len(text) > log_row_length else text
+
+
 def _log_kwargs(kwargs):
-    masked = {key: "***" if key in {"password", "token"} else value for key, value in kwargs.items()}
+    sensitive = {"password", "old_password", "new_password", "token"}
+    masked = {key: "***" if key.lower() in sensitive else value for key, value in kwargs.items()}
     text = str(masked)
     return text[:log_row_length] + "......" if len(text) > log_row_length else text
 
@@ -54,8 +63,7 @@ def api_request(_list, **kwargs):
         if callable(func):
             arg = _list[1:]
             if kwargs.get("enable_traceback", True):
-                arg_str = str(arg)
-                log_arg = arg_str[0:log_row_length] + "......" if len(arg_str) > log_row_length else arg_str
+                log_arg = _log_args(func, arg)
                 log_kwargs = _log_kwargs(kwargs)
                 log.debug("(api_request)  : [%s] args: %s, kwargs: %s" % (func.__qualname__, log_arg, log_kwargs))
             return func(*arg, **kwargs)
@@ -67,8 +75,7 @@ def logger_interceptor():
         def log_request(*arg, **kwargs):
             if kwargs.get("enable_traceback", True):
                 arg = arg[1:]
-                arg_str = str(arg)
-                log_arg = arg_str[0:log_row_length] + "......" if len(arg_str) > log_row_length else arg_str
+                log_arg = _log_args(func, arg)
                 log_kwargs = _log_kwargs(kwargs)
                 log.debug("(api_request)  : [%s] args: %s, kwargs: %s" % (func.__name__, log_arg, log_kwargs))
 
