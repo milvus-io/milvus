@@ -512,9 +512,9 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 			Status: merr.Success(), NumQueries: id, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: uint64(id) * 10},
 		}}, nil
 	}}
-	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
 		req.Req.Topk = 3
-		return req, nil
+		return nil
 	}).Build()
 	defer tune.UnPatch()
 	client := adaptiveTestClient(planner, service)
@@ -1611,8 +1611,8 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 		qviews.OmitUnchangedQueryPayloads(resp, req)
 		return resp, nil
 	}}
-	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
-		return req, nil
+	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
+		return nil
 	}).Build()
 	defer tune.UnPatch()
 	sourceANN := make(chan struct{})

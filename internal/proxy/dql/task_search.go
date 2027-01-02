@@ -742,7 +742,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	// Every hybrid sub-request is part of one client request. Share the parser's
 	// pre-materialization occurrence/decoded-memory budget across all of them;
 	// the serialized-plan gate below also shares one filterPlanSize budget.
-	membershipPreflightBudget := planparserv2.NewMembershipPreflightBudget()
+	planning := &hybridPlanning{budget: planparserv2.NewMembershipPreflightBudget()}
 	t.rerankMeta, err = selectHybridRerankMeta(t.request, t.schema)
 	if err != nil {
 		return err
@@ -844,7 +844,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			subReq.GetSearchParams(),
 			subReq.GetDsl(),
 			subReq.GetExprTemplateValues(),
-			membershipPreflightBudget,
+			planning,
 			planFunctionScore,
 			planFunctionScore != nil || len(querynodeFunctionChains) > 0,
 		)
@@ -1535,11 +1535,20 @@ func (t *SearchTask) getSearchFieldSchema(fieldID int64) (*schemapb.FieldSchema,
 	return field, nil
 }
 
+// hybridPlanning lives only for the sequential sub-search loop. The schema,
+// timezone and feature sink are common to every route. Keep at most one
+// parsed literal filter, never a prior route's vector field, scorers or tuning.
+type hybridPlanning struct {
+	budget    *planparserv2.MembershipPreflightBudget
+	dsl       string
+	predicate *planpb.Expr
+}
+
 func (t *SearchTask) tryGeneratePlan(
 	params []*commonpb.KeyValuePair,
 	dsl string,
 	exprTemplateValues map[string]*schemapb.TemplateValue,
-	membershipBudget *planparserv2.MembershipPreflightBudget,
+	planning *hybridPlanning,
 	functionScore *schemapb.FunctionScore,
 	functionRerank bool,
 ) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
@@ -1585,9 +1594,8 @@ func (t *SearchTask) tryGeneratePlan(
 	searchInfo.planInfo.QueryFieldId = annField.GetFieldID()
 
 	visitorArgs := &planparserv2.ParserVisitorArgs{
-		Timezone:         t.resolvedTimezoneStr,
-		MembershipBudget: membershipBudget,
-		OnParsedExpr:     exprFeatureObserver(t.featureSink()),
+		Timezone:     t.resolvedTimezoneStr,
+		OnParsedExpr: exprFeatureObserver(t.featureSink()),
 	}
 
 	hasFilter := dsl != "" || len(exprTemplateValues) > 0
@@ -1598,13 +1606,29 @@ func (t *SearchTask) tryGeneratePlan(
 	}
 
 	start := time.Now()
-	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, dsl, annsFieldName, searchInfo.planInfo, exprTemplateValues, functionScore, visitorArgs)
+	// Bound templates must go through their own validation and membership
+	// accounting even when the DSL text is identical.
+	if planning != nil {
+		visitorArgs.MembershipBudget = planning.budget
+	}
+	literal := planning != nil && dsl != "" && len(exprTemplateValues) == 0
+	reuse := literal && dsl == planning.dsl && planning.predicate != nil
+	filter := dsl
+	if reuse {
+		filter = "" // Build only this route's vector plan and scorers.
+	}
+	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, filter, annsFieldName, searchInfo.planInfo, exprTemplateValues, functionScore, visitorArgs)
 	if planErr != nil {
 		mlog.Warn(t.ctx, "failed to create query plan", mlog.Err(planErr),
 			mlog.Int("dsl_bytes", len(dsl)),
 			mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
 		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.FailLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
 		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, WrapPlanCreationError(planErr, "failed to create query plan")
+	}
+	if reuse {
+		plan.GetVectorAnns().Predicates = planning.predicate
+	} else if literal {
+		planning.dsl, planning.predicate = dsl, plan.GetVectorAnns().GetPredicates()
 	}
 	// FilterOnly counts rows, while element_filter selects individual struct elements.
 	if plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() != nil {

@@ -230,10 +230,10 @@ func TestViewSearchMixedTopKWithL1Rerank(t *testing.T) {
 		paramtable.Get().Save(paramtable.Get().AutoIndexConfig.Enable.Key, "true")
 		t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().AutoIndexConfig.Enable.Key) })
 		hook := executiontest.FixedTopKQueryHook{TopK: maxTopK, SearchParam: `{}`}
-		for i, req := range requests {
-			optimized, err := optimizers.OptimizeSearchParams(ctx, req, hook, numSegments, false, func(int64) int64 { return 128 }, "")
+		for _, req := range requests {
+			prepared, err := optimizers.PrepareSearchPlan(req.Req, false, hook, "", nil)
 			require.NoError(t, err)
-			requests[i] = optimized
+			require.NoError(t, optimizers.OptimizeSearchParams(ctx, req, prepared, hook, numSegments, false, 128, ""))
 		}
 
 		require.Equal(t, requests[0].GetReq().GetSerializedExprPlan(), requests[1].GetReq().GetSerializedExprPlan())

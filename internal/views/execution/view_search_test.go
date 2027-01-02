@@ -13,6 +13,7 @@ import (
 	mock_segcore "github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/execution/executiontest"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -21,6 +22,51 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestSearchPlanForPreparation(t *testing.T) {
+	_, err := searchPlanForPreparation([]byte{255}, false)
+	require.Error(t, err)
+
+	predicate := &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: 100},
+	}}}
+	plan := &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+			FieldId: 101, Predicates: predicate,
+			QueryInfo: &planpb.QueryInfo{SearchTopkRatio: 3, RefineTopkRatio: 2},
+		}},
+		Scorers: []*planpb.ScoreFunction{{Filter: predicate}},
+	}
+	data, err := proto.Marshal(plan)
+	require.NoError(t, err)
+	meta, err := searchPlanForPreparation(data, false)
+	require.NoError(t, err)
+	require.NotNil(t, meta.GetVectorAnns().GetPredicates())
+	require.Nil(t, meta.GetVectorAnns().GetPredicates().GetExpr())
+	require.True(t, proto.Equal(predicate, meta.GetScorers()[0].GetFilter()))
+	require.Equal(t, SearchScheduling{GlobalRefine: true, AllowNQMerge: true}, searchSchedulingFor(meta, 1))
+
+	full, err := searchPlanForPreparation(data, true)
+	require.NoError(t, err)
+	require.Equal(t, []int64{100, 101, 100}, querymeter.SearchFieldIDs(full, false))
+	require.Equal(t, []int64{100}, querymeter.SearchFieldIDs(full, true))
+	require.Equal(t, searchSchedulingFor(meta, 1), searchSchedulingFor(full, 1))
+}
+
+func TestSearchSchedulingAllowNQMerge(t *testing.T) {
+	info := &planpb.QueryInfo{GroupByFieldId: 100, GroupSize: 2, StrictGroupSize: true}
+	plan := &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{QueryInfo: info}}}
+	require.False(t, searchSchedulingFor(plan, 1).AllowNQMerge)
+	require.True(t, searchSchedulingFor(plan, 2).AllowNQMerge) // Already using multi-query grouping.
+	info.GroupSize = 1
+	require.True(t, searchSchedulingFor(plan, 1).AllowNQMerge)
+
+	info.SearchIteratorV2Info = &planpb.SearchIteratorV2Info{}
+	require.False(t, searchSchedulingFor(plan, 1).AllowNQMerge)
+	info.SearchIteratorV2Info = nil
+	plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{{}}
+	require.False(t, searchSchedulingFor(plan, 1).AllowNQMerge)
+}
 
 func TestMissingViewSearchResult(t *testing.T) {
 	for _, empty := range []*segments.SearchResult{nil, {}} {

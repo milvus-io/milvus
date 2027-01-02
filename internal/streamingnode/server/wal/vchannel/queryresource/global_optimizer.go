@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/function"
+	"github.com/milvus-io/milvus/internal/util/searchutil/planview"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	sharedviewquery "github.com/milvus-io/milvus/internal/views/viewquery"
@@ -213,14 +214,18 @@ func setBM25Params(req *internalpb.SearchRequest, avgdl float64) error {
 	if serializedPlan == nil {
 		return merr.WrapErrParameterInvalid("serialized search plan", "nil")
 	}
-	plan := planpb.PlanNode{}
-	if err := proto.Unmarshal(serializedPlan, &plan); err != nil {
+	view, err := planview.Decode(serializedPlan)
+	if err != nil {
 		return merr.WrapErrParameterInvalid("valid serialized search plan", "no unmarshalable one", err.Error())
 	}
-	switch plan.GetNode().(type) {
+	switch view.Plan.GetNode().(type) {
 	case *planpb.PlanNode_VectorAnns:
-		plan.GetVectorAnns().GetQueryInfo().Bm25Avgdl = avgdl
-		serializedExprPlan, err := proto.Marshal(&plan)
+		info := view.Plan.GetVectorAnns().GetQueryInfo()
+		if info == nil {
+			return merr.WrapErrServiceInternalMsg("missing BM25 search query info")
+		}
+		info.Bm25Avgdl = avgdl
+		serializedExprPlan, err := view.Marshal()
 		if err != nil {
 			return merr.WrapErrParameterInvalid("marshalable search plan", "plan with marshal error", err.Error())
 		}

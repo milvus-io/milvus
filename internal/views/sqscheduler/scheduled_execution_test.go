@@ -8,11 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -43,43 +40,36 @@ func TestSQSchedulerCompatibility(t *testing.T) {
 
 func TestSQSearchMergeEligibility(t *testing.T) {
 	r := indexedSearch(t, 1)
-	check := func(want bool, req *querypb.SearchRequest, reads *PinnedSegments) {
+	req := r.search.req
+	scheduling := execution.SearchScheduling{AllowNQMerge: true}
+	check := func(want bool, reads *PinnedSegments) {
 		t.Helper()
 		s := &scheduledSearch{req: req, reads: reads}
-		s.prepare()
+		s.prepare(scheduling)
 		require.Equal(t, want, s.compat != nil)
 	}
-	check(false, r.search.req, &PinnedSegments{Segments: []PinnedSegment{{}}})
-	req := proto.CloneOf(r.search.req)
+	check(false, &PinnedSegments{Segments: []PinnedSegment{{}}})
 	req.DmlChannels = nil
-	check(true, req, r.search.reads)
+	check(true, r.search.reads)
 	req.Req.Nq = paramtable.Get().QueryNodeCfg.MaxGroupNQ.GetAsInt64()
-	check(false, req, r.search.reads)
+	check(false, r.search.reads)
 	req.Req.Nq = 1
-	req.Req.SerializedExprPlan = []byte{255}
-	check(false, req, r.search.reads)
-	plan := &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{{}}}
-	var err error
-	req.Req.SerializedExprPlan, err = proto.Marshal(plan)
-	require.NoError(t, err)
-	check(false, req, r.search.reads)
+	scheduling.AllowNQMerge = false
+	check(false, r.search.reads)
 	req.FilterOnly = true
-	check(true, req, r.search.reads)
+	check(true, r.search.reads) // FilterOnly counts rows without grouping or reranking.
+}
 
-	info := &planpb.QueryInfo{GroupByFieldId: 100, GroupSize: 2, StrictGroupSize: true}
-	plan = &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{QueryInfo: info}}}
-	checkPlan := func(want bool) {
-		t.Helper()
-		req.Req.SerializedExprPlan, err = proto.Marshal(plan)
-		require.NoError(t, err)
-		check(want, req, r.search.reads)
+func TestSQSearchReusesPreparedScheduling(t *testing.T) {
+	for _, ids := range [][]int64{{1}, {1, 2}} {
+		r := indexedSearch(t, ids...)
+		// The scheduler should not consult the plan again for refine or
+		// batching. The original bytes are still part of the merge signature.
+		r.search.req.Req.SerializedExprPlan = []byte{0xff}
+		s := &scheduledSearch{req: r.search.req, reads: r.search.reads}
+		s.prepare(execution.SearchScheduling{GlobalRefine: true, AllowNQMerge: true})
+		require.Equal(t, len(ids) > 1, s.deferRefine)
+		require.NotNil(t, s.compat)
+		require.Equal(t, s.req.Req.SerializedExprPlan, s.compat.plan)
 	}
-	checkPlan(true) // FilterOnly counts rows without running the grouping operator.
-	req.FilterOnly = false
-	checkPlan(false)
-	req.Req.Nq = 2
-	checkPlan(true) // Already using the multi-query grouping strategy.
-	req.Req.Nq = 1
-	info.GroupSize = 1
-	checkPlan(true)
 }

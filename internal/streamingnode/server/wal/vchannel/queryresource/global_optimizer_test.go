@@ -53,6 +53,28 @@ func TestGlobalOptimizerBuildsBM25IDF(t *testing.T) {
 	require.Equal(t, float64(9), plan.GetVectorAnns().GetQueryInfo().GetBm25Avgdl())
 }
 
+func TestSetBM25ParamsPreservesSearchPredicate(t *testing.T) {
+	anns := &planpb.VectorANNS{FieldId: 102, Predicates: &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		Values: []*planpb.GenericValue{{Val: &planpb.GenericValue_StringVal{StringVal: "example.com"}}},
+	}}}}
+	plan := &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: anns}}
+	data, err := proto.Marshal(plan)
+	require.NoError(t, err)
+	req := &internalpb.SearchRequest{SerializedExprPlan: data}
+	err = setBM25Params(req, 9)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.NotContains(t, merr.Status(err).GetExtraInfo(), merr.InputErrorFlagKey)
+
+	anns.QueryInfo = &planpb.QueryInfo{Topk: 20}
+	req.SerializedExprPlan, err = proto.Marshal(plan)
+	require.NoError(t, err)
+	require.NoError(t, setBM25Params(req, 9))
+	var updated planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(req.GetSerializedExprPlan(), &updated))
+	anns.QueryInfo.Bm25Avgdl = 9
+	require.True(t, proto.Equal(plan, &updated))
+}
+
 func TestGlobalOptimizerDoesNotSkipEmptyLatestBM25Corpus(t *testing.T) {
 	const (
 		collectionID  = int64(200)

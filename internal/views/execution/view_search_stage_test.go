@@ -18,6 +18,7 @@ func runViewSearchStages(t *testing.T, ctx context.Context, collection *segments
 	prepared, err := PrepareViewSearch(ctx, collection, req, selected, nodeID)
 	require.NoError(t, err)
 	defer prepared.Release()
+	require.Equal(t, refine, prepared.Scheduling.GlobalRefine && len(selected) > 1)
 	parts := make([]*ViewSearchPart, len(selected))
 	for i, segment := range selected {
 		parts[i] = &ViewSearchPart{}

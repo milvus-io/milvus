@@ -41,7 +41,7 @@ type FilterStrategyInput struct {
 	ExplicitHint      string
 	IsRangeSearch     bool
 	ScalarIndexTypes  func(fieldID int64) []string
-	Anns              *planpb.VectorANNS
+	Anns              *planpb.VectorANNS // Read-only for the duration of ShouldUseInFilter.
 }
 
 // SegmentInFilterInput carries segment-level runtime context for evaluating

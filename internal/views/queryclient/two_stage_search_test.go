@@ -95,16 +95,16 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			}).Build()
 			defer patch.UnPatch()
 			optimized := false
-			tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, segments int, second bool, dim func(int64) int64, index string) (*querypb.SearchRequest, error) {
+			tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, segments int, second bool, dim int64, index string) error {
 				optimized = true
 				assert.Same(t, &vectors[0], &req.Req.PlaceholderGroup[0])
 				require.Equal(t, 2, segments)
 				require.Equal(t, tc.completed, second)
 				require.EqualValues(t, 3, req.TotalChannelNum)
-				require.EqualValues(t, 128, dim(0))
+				require.EqualValues(t, 128, dim)
 				require.Equal(t, "HNSW", index)
 				req.Req.Topk = 3
-				return req, nil
+				return nil
 			}).Build()
 			defer tune.UnPatch()
 			client := newShardViewQueryClient(1, nil, service)
@@ -125,6 +125,51 @@ func TestTwoStageSearchStatistics(t *testing.T) {
 			require.NotZero(t, response.LegacyResults.FeatureBits&1)
 		})
 	}
+}
+
+func TestTwoStageSearchPreservesFilterAcrossTuning(t *testing.T) {
+	enableTwoStageSearch(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	oldEnable := cfg.Enable.SwapTempValue("true")
+	defer cfg.Enable.SwapTempValue(oldEnable)
+	oldPolicy := cfg.AutoFilterStrategyEnable.SwapTempValue("false")
+	defer cfg.AutoFilterStrategyEnable.SwapTempValue(oldPolicy)
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	response := twoStageResponse(t, id).Primary
+	original := response.Plan.GetLegacySearchRequest()
+	pred := &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		ColumnInfo: &planpb.ColumnInfo{FieldId: 102},
+		Values:     []*planpb.GenericValue{{Val: &planpb.GenericValue_Int64Val{Int64Val: 7}}},
+	}}}
+	raw, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+		FieldId: 101, Predicates: pred,
+		QueryInfo: &planpb.QueryInfo{Topk: 5, SearchParams: `{"ef":16,"__auto_in_filter":true}`},
+	}}})
+	require.NoError(t, err)
+	original.SerializedExprPlan = raw
+
+	var firstRound []byte
+	service := &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		firstRound = r.GetLegacyReq().GetSerializedExprPlan()
+		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
+			Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{6, 7},
+		}}, nil
+	}}
+	client := newShardViewQueryClient(1, nil, service)
+	client.queryHook = &tuningHook{}
+	var stage searchOptimization
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), response, id, 1, &stage, nil))
+	require.True(t, stage.stages[0].completed)
+	check := func(data []byte, params string) {
+		t.Helper()
+		var plan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(data, &plan))
+		require.True(t, proto.Equal(pred, plan.GetVectorAnns().GetPredicates()))
+		require.JSONEq(t, params, plan.GetVectorAnns().GetQueryInfo().GetSearchParams())
+	}
+	check(original.GetSerializedExprPlan(), `{"ef":16,"__auto_in_filter":true}`)
+	check(firstRound, `{"ef":16}`)
+	check(response.Plan.GetLegacySearchRequest().GetSerializedExprPlan(), `{"ef":42}`)
 }
 
 func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
@@ -160,8 +205,8 @@ func TestTwoStageSearchRetriesEntireAttempt(t *testing.T) {
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	}).Build()
 	defer patchRPC.UnPatch()
-	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
-		return req, nil
+	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
+		return nil
 	}).Build()
 	defer tune.UnPatch()
 	client := newShardViewQueryClient(3, source, service)
@@ -210,13 +255,19 @@ func TestTwoStageSearchSkipsIneligibleRequests(t *testing.T) {
 func TestTwoStageSearchRejectsMalformedPlanBeforeFilter(t *testing.T) {
 	enableTwoStageSearch(t)
 	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
-	response := twoStageResponse(t, id)
-	response.Primary.GetPlan().GetLegacySearchRequest().SerializedExprPlan = []byte{0xff}
-	client := newShardViewQueryClient(1, nil, nil)
-	var stage searchOptimization
-	err := client.prepareSearchOptimization(t.Context(), response.Primary, id, 1, &stage, nil)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	require.Nil(t, stage.stages[0].filters)
+	for _, data := range [][]byte{
+		{0xff},
+		// Valid ANN envelope and QueryInfo, invalid nested TermExpr.
+		{0x0a, 7, 0x1a, 3, 0x0a, 1, 0xff, 0x22, 0},
+	} {
+		response := twoStageResponse(t, id)
+		response.Primary.GetPlan().GetLegacySearchRequest().SerializedExprPlan = data
+		client := newShardViewQueryClient(1, nil, nil)
+		var stage searchOptimization
+		err := client.prepareSearchOptimization(t.Context(), response.Primary, id, 1, &stage, nil)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Nil(t, stage.stages[0].filters)
+	}
 }
 
 func TestTwoStageSearchCancellationJoinsFilterWorkers(t *testing.T) {
@@ -326,9 +377,9 @@ func TestTwoStageSearchStreams(t *testing.T) {
 				}}, nil
 			}).Build()
 			defer filter.UnPatch()
-			tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+			tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
 				req.Req.SerializedExprPlan = []byte("optimized")
-				return req, nil
+				return nil
 			}).Build()
 			defer tune.UnPatch()
 			client := newShardViewQueryClient(1, planClient, service)
@@ -388,8 +439,8 @@ func TestTwoStageSearchStreamsRetryDiscardsFilterMetadata(t *testing.T) {
 		}}, nil
 	}).Build()
 	defer filter.UnPatch()
-	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
-		return req, nil
+	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
+		return nil
 	}).Build()
 	defer tune.UnPatch()
 	service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -431,8 +482,8 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 		}}, nil
 	}).Build()
 	defer filter.UnPatch()
-	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
-		return req, nil
+	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
+		return nil
 	}).Build()
 	defer tune.UnPatch()
 	service := &fakeViewQueryServiceClient{searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
@@ -462,11 +513,11 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 	channels := []string{"p_1v0", "p_1v1"}
 	var mu sync.Mutex
 	var counts []int32
-	optimize := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+	optimize := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, _ bool, _ int64, _ string) error {
 		mu.Lock()
 		counts = append(counts, req.GetTotalChannelNum())
 		mu.Unlock()
-		return req, nil
+		return nil
 	}).Build()
 	defer optimize.UnPatch()
 
@@ -953,15 +1004,15 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 				{SealedSegmentCount: 2, VectorDim: 101, SealedSegmentRowCounts: []int64{10, 20}},
 				{SealedSegmentCount: 1, VectorDim: 102, SealedSegmentRowCounts: []int64{20}},
 			}}
-			defer mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, r *querypb.SearchRequest, _ optimizers.QueryHook, n int, second bool, dim func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+			defer mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, r *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, n int, second bool, dim int64, _ string) error {
 				field := r.Req.FieldId
-				if dim(field) != field || (field == 102) != second || n != int(103-field) {
-					return nil, merr.WrapErrServiceInternalMsg("unexpected tuning for field %d, segments %d, second %t", field, n, second)
+				if dim != field || (field == 102) != second || n != int(103-field) {
+					return merr.WrapErrServiceInternalMsg("unexpected tuning for field %d, segments %d, second %t", field, n, second)
 				}
 				r.Req.IsTopkReduce = false
 				r.Req.IsRecallEvaluation = !second
 				r.Req.SerializedExprPlan = []byte{byte(field)}
-				return r, nil
+				return nil
 			}).Build().UnPatch()
 			filterCalls := 0
 			ranked := func(field, topk int64) *internalpb.SearchResults {
@@ -1106,11 +1157,11 @@ func TestHybridElementFilterSkipsOnlyItsFilterRound(t *testing.T) {
 		}}, nil
 	}}
 	secondStages := make(map[int64][]bool)
-	defer mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, r *querypb.SearchRequest, _ optimizers.QueryHook, _ int, second bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
+	defer mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, r *querypb.SearchRequest, _ *optimizers.SearchPlan, _ optimizers.QueryHook, _ int, second bool, _ int64, _ string) error {
 		mu.Lock()
 		secondStages[r.Req.FieldId] = append(secondStages[r.Req.FieldId], second)
 		mu.Unlock()
-		return r, nil
+		return nil
 	}).Build().UnPatch()
 
 	client := newShardViewQueryClient(1, nil, service)
