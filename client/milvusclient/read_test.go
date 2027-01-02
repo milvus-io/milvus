@@ -742,9 +742,52 @@ func (s *ReadSuite) TestSearchHighlightMultiQuery() {
 	s.Equal([]string{"q0h0"}, rss[0].HighlightResults[0].Datas[0].Fragments)
 	s.Equal([]string{"q0h1"}, rss[0].HighlightResults[0].Datas[1].Fragments)
 
+	// Appending to query 0 must not overwrite the first hit of query 1.
+	s.Require().NoError(rss[0].IDs.AppendValue(int64(99)))
+	rss[0].Scores = append(rss[0].Scores, 0.5)
+	hl := rss[0].HighlightResults[0]
+	hl.Datas = append(hl.Datas, &entity.HighlightData{Fragments: []string{"extra"}})
+
+	id, err := rss[1].IDs.Get(0)
+	s.Require().NoError(err)
+	s.Equal(int64(3), id)
+	s.Equal([]float32{0}, rss[1].Scores)
 	s.Len(rss[1].HighlightResults, 1)
 	s.Len(rss[1].HighlightResults[0].Datas, 1)
 	s.Equal([]string{"q1h0"}, rss[1].HighlightResults[0].Datas[0].Fragments)
+}
+
+func (s *ReadSuite) TestHandleSearchResultAppendAfterEmptyQuery() {
+	schema := entity.NewSchema().WithField(entity.NewField().
+		WithName("ID").WithDataType(entity.FieldTypeVarChar).WithIsPrimaryKey(true).WithMaxLength(64))
+	resp := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			NumQueries: 2,
+			Topks:      []int64{0, 1},
+			Scores:     []float32{0.75},
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"second"}}},
+			},
+			ElementIndices: &schemapb.LongArray{Data: []int64{7}},
+		},
+	}
+
+	results, err := s.client.handleSearchResult(schema, nil, 2, resp)
+	s.Require().NoError(err)
+	s.Require().Len(results, 2)
+	s.Require().NoError(results[0].Err)
+	s.Require().NoError(results[1].Err)
+	s.Require().Zero(results[0].ResultCount)
+
+	s.Require().NoError(results[0].IDs.AppendValue("first"))
+	results[0].Scores = append(results[0].Scores, 0.5)
+	results[0].ElementOffsets = append(results[0].ElementOffsets, 3)
+
+	id, err := results[1].IDs.Get(0)
+	s.Require().NoError(err)
+	s.Equal("second", id)
+	s.Equal([]float32{0.75}, results[1].Scores)
+	s.Equal([]int64{7}, results[1].ElementOffsets)
 }
 
 func (s *ReadSuite) TestQuerySessionTs() {
