@@ -137,7 +137,7 @@ func TestExplainPlan_PredicateNodes(t *testing.T) {
 	}{
 		{"term", `Int64Field in [1, 2]`, NodeTerm, "", "Int64Field"},
 		{"unary_range", `Int64Field > 1`, NodeUnaryRange, "GreaterThan", "Int64Field"},
-		{"binary_range", `1 < Int64Field < 10`, NodeBinaryRange, "", "Int64Field"},
+		{"binary_range", `1 < Int64Field < 10`, NodeBinary, "LogicalAnd", ""},
 		{"binary_or", `Int64Field > 1 || VarCharField == "a"`, NodeBinary, "LogicalOr", ""},
 		{"compare", `Int8Field < Int16Field`, NodeCompare, "LessThan", "Int8Field"},
 		{"arith_compare", `Int64Field + 1 == 5`, NodeArithCompare, "Equal", "Int64Field"},
@@ -166,6 +166,17 @@ func TestExplainPlan_PredicateNodes(t *testing.T) {
 			if tc.wantField != "" {
 				require.NotNil(t, got.Predicates.Field)
 				assert.Equal(t, tc.wantField, got.Predicates.Field.Name)
+			}
+			if tc.name == "binary_range" {
+				// The predicate optimizer expands a numeric range into two comparisons.
+				require.NotNil(t, got.Predicates.Left)
+				require.NotNil(t, got.Predicates.Right)
+				assert.Equal(t, NodeUnaryRange, got.Predicates.Left.Node)
+				assert.Equal(t, "GreaterThan", got.Predicates.Left.Op)
+				assert.Equal(t, "Int64Field", got.Predicates.Left.Field.Name)
+				assert.Equal(t, NodeUnaryRange, got.Predicates.Right.Node)
+				assert.Equal(t, "LessThan", got.Predicates.Right.Op)
+				assert.Equal(t, "Int64Field", got.Predicates.Right.Field.Name)
 			}
 			assert.Equal(t, 0, got.UnknownNodeCount, tc.expr)
 		})
@@ -557,7 +568,7 @@ func TestExplainPlan_RedactsTemplateWKT(t *testing.T) {
 // neither this explainer nor RedactPlanForLog can tell the value from a
 // literal. This pins parity between the two rather than the leak itself, so
 // it keeps passing if the rewriter learns to carry provenance. With
-// common.enabledOptimizeExpr off the optimizer's rewrites stop and those
+// both optimizer switches off, optional rewrites stop and those
 // shapes must keep their names; term normalization (a mixed-kind JSON list
 // split by kind, a list of arrays lowered to one equality per array) runs
 // regardless, so those shapes are held to parity only.
@@ -599,10 +610,14 @@ func TestExplainPlan_RedactionParityAfterRewrite(t *testing.T) {
 			})),
 		}, number, false, "a list of arrays becomes one equality per array"},
 	}
-	for _, optimize := range []string{"false", "true"} {
-		t.Run("optimize="+optimize, func(t *testing.T) {
-			old := paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(optimize)
+	for _, mode := range []struct{ legacy, builtin string }{
+		{"false", "false"}, {"false", "true"}, {"true", "false"}, {"true", "true"},
+	} {
+		t.Run("legacy="+mode.legacy+"/builtin="+mode.builtin, func(t *testing.T) {
+			old := paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(mode.legacy)
 			t.Cleanup(func() { paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(old) })
+			oldBuiltin := paramtable.Get().ProxyCfg.EnablePredicateOptimization.SwapTempValue(mode.builtin)
+			t.Cleanup(func() { paramtable.Get().ProxyCfg.EnablePredicateOptimization.SwapTempValue(oldBuiltin) })
 			for _, tc := range cases {
 				plan, err := CreateRetrievePlan(helper, tc.expr, tc.values)
 				require.NoError(t, err, tc.expr)
@@ -613,7 +628,7 @@ func TestExplainPlan_RedactionParityAfterRewrite(t *testing.T) {
 				leaked := strings.Contains(RedactPlanForLog(plan).String(), tc.secret)
 				assert.Equal(t, leaked, strings.Contains(string(js), tc.secret), tc.expr)
 				assert.Equal(t, leaked, strings.Contains(got.Text(), tc.secret), tc.expr)
-				if optimize == "false" && tc.namesSurvive {
+				if mode.legacy == "false" && mode.builtin == "false" && tc.namesSurvive {
 					assert.False(t, leaked, "%s (%s) must keep its template names with the optimizer off", tc.expr, tc.rewrittenByOp)
 				}
 			}
@@ -1025,9 +1040,8 @@ func TestExplainPlan_ArrayValuesKeepSameType(t *testing.T) {
 		}{
 			{`ArrayField == [1, 2]`, `"value":{"elements":[1,2],"same_type":true,"element_type":"Int64"}`, "  unary_range Equal ArrayField [1, 2]\n"},
 			{`JSONField["a"] == [1, "x"]`, `"value":{"elements":[1,"x"],"same_type":false}`, `  unary_range Equal JSONField["a"] [1, "x"](same_type=false)` + "\n"},
-			// An empty list has no element to take a type from, so element_type
-			// is absent. On a JSON path the list survives; `ArrayField == []`
-			// is rewritten to array_length(ArrayField) == 0 before explain.
+			// A whole ARRAY supplies the element type; a JSON path does not.
+			{`ArrayField == []`, `"value":{"elements":[],"same_type":true,"element_type":"Int64"}`, "  unary_range Equal ArrayField []\n"},
 			{`JSONField["a"] == []`, `"value":{"elements":[],"same_type":true}`, `  unary_range Equal JSONField["a"] []` + "\n"},
 			// json_contains carries its own flag over the element list.
 			{`json_contains_any(JSONField["a"], [1, 2])`, `"values":[1,2],"elements_same_type":true}`, `  json_contains ContainsAny JSONField["a"] [1, 2]` + "\n"},
@@ -1328,42 +1342,49 @@ func TestExplainPlan_NumericKindsSurvive(t *testing.T) {
 	})
 }
 
-// A binary range carries one template name per bound (lower.template and
-// upper.template in JSON); the text view shows both, and a bound whose value
-// has not been filled yet prints as null rather than Go's <nil>.
+// Optimized ranges become two comparisons. Each bound must retain its
+// template name for text rendering and redaction; unfilled ranges stay native.
 func TestExplainPlan_BinaryRangeTemplateText(t *testing.T) {
+	item := &paramtable.Get().ProxyCfg.EnablePredicateOptimization
+	previous := item.SwapTempValue("true")
+	t.Cleanup(func() { item.SwapTempValue(previous) })
 	helper := newTestSchemaHelper(t)
 	templates := map[string]*schemapb.TemplateValue{
 		"lo": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 1}},
 		"hi": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 10}},
 	}
-	plan, err := CreateRetrievePlan(helper, "{lo} < Int64Field < {hi}", templates)
-	require.NoError(t, err)
-
-	got, err := ExplainPlan(plan, helper, nil)
-	require.NoError(t, err)
-	require.Equal(t, NodeBinaryRange, got.Predicates.Node)
-	assert.Equal(t, "lo", got.Predicates.Lower.Template)
-	assert.Equal(t, "hi", got.Predicates.Upper.Template)
-	assert.Contains(t, got.Text(),
-		"  binary_range Int64Field lower=1 inclusive=false upper=10 inclusive=false lower_template=lo upper_template=hi\n")
-
-	redacted, err := ExplainPlan(plan, helper, &ExplainOptions{RedactTemplateValues: true})
-	require.NoError(t, err)
-	assert.Contains(t, redacted.Text(),
-		`  binary_range Int64Field lower="<template lo elided>" inclusive=false upper="<template hi elided>" inclusive=false lower_template=lo upper_template=hi`+"\n")
-
-	t.Run("one templated bound", func(t *testing.T) {
-		plan, err := CreateRetrievePlan(helper, "{lo} < Int64Field < 10", templates)
-		require.NoError(t, err)
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		assert.Equal(t, "lo", got.Predicates.Lower.Template)
-		assert.Empty(t, got.Predicates.Upper.Template)
-		line := describeNode(got.Predicates)
-		assert.True(t, strings.HasSuffix(line, " upper=10 inclusive=false lower_template=lo"), line)
-		assert.NotContains(t, line, "upper_template")
-	})
+	for _, tc := range []struct{ name, expr, upperTemplate string }{
+		{"both templated bounds", "{lo} < Int64Field < {hi}", "hi"},
+		{"one templated bound", "{lo} < Int64Field < 10", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := CreateRetrievePlan(helper, tc.expr, templates)
+			require.NoError(t, err)
+			got, err := ExplainPlan(plan, helper, nil)
+			require.NoError(t, err)
+			require.Equal(t, NodeBinary, got.Predicates.Node)
+			require.Equal(t, "LogicalAnd", got.Predicates.Op)
+			lower, upper := got.Predicates.Left, got.Predicates.Right
+			require.Equal(t, NodeUnaryRange, lower.Node)
+			require.Equal(t, NodeUnaryRange, upper.Node)
+			assert.Equal(t, "GreaterThan", lower.Op)
+			assert.Equal(t, "LessThan", upper.Op)
+			assert.Equal(t, int64(1), lower.Value)
+			assert.Equal(t, int64(10), upper.Value)
+			assert.Equal(t, "lo", lower.Template)
+			assert.Equal(t, tc.upperTemplate, upper.Template)
+			assert.Contains(t, got.Text(), "unary_range GreaterThan Int64Field 1 template=lo\n")
+			redacted, err := ExplainPlan(plan, helper, &ExplainOptions{RedactTemplateValues: true})
+			require.NoError(t, err)
+			assert.Equal(t, "<template lo elided>", redacted.Predicates.Left.Value)
+			if tc.upperTemplate != "" {
+				assert.Equal(t, "<template hi elided>", redacted.Predicates.Right.Value)
+				assert.Contains(t, redacted.Text(), `unary_range LessThan Int64Field "<template hi elided>" template=hi`+"\n")
+			} else {
+				assert.Equal(t, int64(10), redacted.Predicates.Right.Value)
+			}
+		})
+	}
 	t.Run("unfilled template bounds print as null", func(t *testing.T) {
 		expr, err := ParseExprTemplate(helper, "{lo} < Int64Field < {hi}", nil)
 		require.NoError(t, err)
@@ -1419,7 +1440,6 @@ func TestExplainPlan_TextNodeDetails(t *testing.T) {
 	helper := newTestSchemaHelper(t)
 	cases := []struct{ expr, want string }{
 		{`Int64Field in [1, 2]`, "term Int64Field [1, 2]"},
-		{`1 < Int64Field < 10`, "binary_range Int64Field lower=1 inclusive=false upper=10 inclusive=false"},
 		{`Int64Field + 1 == 5`, "arith_compare Equal Int64Field arith=Add operand=1 5"},
 		{`Int8Field < Int16Field`, "compare LessThan Int8Field Int16Field"},
 		{`exists JSONField["key"]`, `exists JSONField["key"]`},
@@ -1436,6 +1456,14 @@ func TestExplainPlan_TextNodeDetails(t *testing.T) {
 		})
 	}
 
+	// The predicate optimizer expands a numeric range into two comparisons.
+	t.Run("1 < Int64Field < 10", func(t *testing.T) {
+		got := explainRetrieve(t, helper, `1 < Int64Field < 10`)
+		assert.Contains(t, got.Text(), "  binary LogicalAnd\n")
+		assert.Contains(t, got.Text(), "    unary_range GreaterThan Int64Field 1\n")
+		assert.Contains(t, got.Text(), "    unary_range LessThan Int64Field 10\n")
+	})
+
 	// Strings are quoted so element boundaries survive: ["a b", "c"] and
 	// ["a", "b c"] are different sets and must not read the same.
 	t.Run("strings are quoted", func(t *testing.T) {
@@ -1445,8 +1473,12 @@ func TestExplainPlan_TextNodeDetails(t *testing.T) {
 		assert.Contains(t, b.Text(), `  term VarCharField ["a", "b c"]`+"\n")
 		assert.NotEqual(t, a.Text(), b.Text())
 
+		// The predicate optimizer expands a VARCHAR range into two comparisons,
+		// quoting both bounds so element boundaries survive.
 		got := explainRetrieve(t, helper, `"a" < VarCharField <= "b c"`)
-		assert.Contains(t, got.Text(), `  binary_range VarCharField lower="a" inclusive=false upper="b c" inclusive=true`+"\n")
+		assert.Contains(t, got.Text(), "  binary LogicalAnd\n")
+		assert.Contains(t, got.Text(), `    unary_range GreaterThan VarCharField "a"`+"\n")
+		assert.Contains(t, got.Text(), `    unary_range LessEqual VarCharField "b c"`+"\n")
 	})
 
 	t.Run("dwithin distance", func(t *testing.T) {

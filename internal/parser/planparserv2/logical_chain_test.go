@@ -11,7 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/normalization"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/orchestration"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -154,13 +155,22 @@ func TestParseLogicalOREqualityChain(t *testing.T) {
 	const n = 4096
 	expr, err := ParseExpr(helper, buildLogicalChain(n, "OR", "Int64Field == %d"), nil)
 	require.NoError(t, err)
-	term := expr.GetTermExpr()
-	require.NotNil(t, term, "OR equalities on one column should still combine into IN")
-	require.Len(t, term.GetValues(), n)
-	for i, value := range term.GetValues() {
-		require.Equal(t, int64(i+1), value.GetInt64Val())
-	}
-	requireLogicalChainRoundTrip(t, expr, 1)
+	conjunction := expr.GetBinaryExpr()
+	require.NotNil(t, conjunction, "consecutive equalities should form two compact bounds")
+	require.Equal(t, planpb.BinaryExpr_LogicalAnd, conjunction.Op)
+	lower, upper := conjunction.Left.GetUnaryRangeExpr(), conjunction.Right.GetUnaryRangeExpr()
+	require.NotNil(t, lower)
+	require.NotNil(t, upper)
+	field, err := helper.GetFieldFromName("Int64Field")
+	require.NoError(t, err)
+	expectedColumn := &planpb.ColumnInfo{FieldId: field.FieldID, DataType: schemapb.DataType_Int64}
+	require.True(t, proto.Equal(expectedColumn, lower.ColumnInfo))
+	require.True(t, proto.Equal(expectedColumn, upper.ColumnInfo))
+	require.Equal(t, planpb.OpType_GreaterEqual, lower.Op)
+	require.Equal(t, planpb.OpType_LessEqual, upper.Op)
+	require.Equal(t, int64(1), lower.Value.GetInt64Val())
+	require.Equal(t, int64(n), upper.Value.GetInt64Val())
+	requireLogicalChainRoundTrip(t, expr, 2)
 }
 
 func TestParseLogicalChainTemplates(t *testing.T) {
@@ -183,15 +193,61 @@ func TestParseLogicalChainTemplates(t *testing.T) {
 	}
 }
 
+func TestBooleanPredicateConstruction(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+	serving := &paramtable.Get().ProxyCfg.EnablePredicateOptimization
+	old := serving.SwapTempValue("false")
+	t.Cleanup(func() { serving.SwapTempValue(old) })
+	parseBound := func(t *testing.T, query string) *planpb.Expr {
+		t.Helper()
+		var bound *planpb.Expr
+		got, err := parseExprInner(helper, query, nil, &ParserVisitorArgs{
+			OnParsedExpr: func(expr *planpb.Expr) { bound = proto.CloneOf(expr) },
+		})
+		require.NoError(t, err)
+		require.NotNil(t, bound)
+		require.True(t, proto.Equal(bound, got))
+		return bound
+	}
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"true", true},
+		{"false", false},
+		{"not true", false},
+		{"not (false and Int64Field > 0)", true},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			value, constant := executableLogicalConstant(t, parseBound(t, tc.query))
+			require.True(t, constant)
+			require.Equal(t, tc.want, value)
+		})
+	}
+	t.Run("scalar call arguments", func(t *testing.T) {
+		args := parseBound(t, "my_func(true, false)").GetCallExpr().GetFunctionParameters()
+		require.Len(t, args, 2)
+		for i, arg := range args {
+			require.Equal(t, &planpb.GenericValue_BoolVal{BoolVal: i == 0}, arg.GetValueExpr().GetValue().GetVal())
+		}
+	})
+}
+
 func TestParseLogicalChainDeferredBoolean(t *testing.T) {
 	helper := newTestSchemaHelper(t)
 	for _, op := range []string{"OR", "AND"} {
 		want := op == "OR"
 		// Balancing groups the literal with the last non-template predicate.
 		chain := fmt.Sprintf("Int64Field == {value} %s Int64Field == 2 %s %t %s Int64Field == 3", op, op, want, op)
-		for _, wrapper := range []string{"plain", "random_sample", "element_predicate", "element_body"} {
+		for _, wrapper := range []string{"plain", "not", "random_sample", "element_predicate", "element_body", "match"} {
 			filter := chain
+			expected := want
 			switch wrapper {
+			case "not":
+				filter = "not (" + chain + ")"
+				expected = !want
+			case "match":
+				filter = "match_any(struct_array, " + strings.ReplaceAll(chain, "Int64Field", "$[sub_int]") + ")"
 			case "random_sample":
 				filter = "(" + chain + ") AND random_sample(0.5)"
 			case "element_predicate":
@@ -203,30 +259,40 @@ func TestParseLogicalChainDeferredBoolean(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/%s/optimize=%t", op, wrapper, optimize), func(t *testing.T) {
 					old := paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(strconv.FormatBool(optimize))
 					t.Cleanup(func() { paramtable.Get().CommonCfg.EnabledOptimizeExpr.SwapTempValue(old) })
-					_, err := ParseExpr(helper, filter, nil)
+					serving := &paramtable.Get().ProxyCfg.EnablePredicateOptimization
+					previous := serving.SwapTempValue(strconv.FormatBool(optimize))
+					t.Cleanup(func() { serving.SwapTempValue(previous) })
+					var bound *planpb.Expr
+					args := &ParserVisitorArgs{OnParsedExpr: func(e *planpb.Expr) { bound = proto.CloneOf(e) }}
+					_, err := parseExprInner(helper, filter, nil, args)
 					require.Error(t, err, "the literal must not hide a missing template value")
-					_, err = ParseExpr(helper, filter, map[string]*schemapb.TemplateValue{
+					_, err = parseExprInner(helper, filter, map[string]*schemapb.TemplateValue{
 						"value": {Val: &schemapb.TemplateValue_StringVal{StringVal: "invalid integer"}},
-					})
+					}, args)
 					require.Error(t, err, "the literal must not hide an invalid template value")
-					expr, err := ParseExpr(helper, filter, map[string]*schemapb.TemplateValue{
+					require.Nil(t, bound)
+					served, err := parseExprInner(helper, filter, map[string]*schemapb.TemplateValue{
 						"value": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 1}},
-					})
+					}, args)
 					require.NoError(t, err)
-					switch wrapper {
-					case "random_sample":
-						require.NotNil(t, expr.GetRandomSampleExpr())
-						expr = expr.GetRandomSampleExpr().GetPredicate()
-					case "element_predicate":
-						require.NotNil(t, expr.GetElementFilterExpr())
-						expr = expr.GetElementFilterExpr().GetPredicate()
-					case "element_body":
-						require.NotNil(t, expr.GetElementFilterExpr())
-						expr = expr.GetElementFilterExpr().GetElementExpr()
+					for _, expr := range []*planpb.Expr{bound, served} {
+						switch wrapper {
+						case "match":
+							expr = expr.GetMatchExpr().GetPredicate()
+						case "random_sample":
+							require.NotNil(t, expr.GetRandomSampleExpr())
+							expr = expr.GetRandomSampleExpr().GetPredicate()
+						case "element_predicate":
+							require.NotNil(t, expr.GetElementFilterExpr())
+							expr = expr.GetElementFilterExpr().GetPredicate()
+						case "element_body":
+							require.NotNil(t, expr.GetElementFilterExpr())
+							expr = expr.GetElementFilterExpr().GetElementExpr()
+						}
+						value, constant := executableLogicalConstant(t, expr)
+						require.True(t, constant, "literal must determine the result for every row")
+						require.Equal(t, expected, value)
 					}
-					value, constant := executableLogicalConstant(t, expr)
-					require.True(t, constant, "literal must determine the result for every row")
-					require.Equal(t, want, value)
 				})
 			}
 		}
@@ -262,8 +328,8 @@ func executableLogicalConstant(t *testing.T, expr *planpb.Expr) (bool, bool) {
 
 var logicalChainBenchmarkResult *planpb.Expr
 
-// BenchmarkLogicalORChain measures uncached lexing/parsing, visiting and
-// rewriting. Building the input and schema is excluded from the timed region.
+// BenchmarkLogicalORChain measures uncached parsing, visiting, normalization
+// and typed optimization. Input and schema construction are outside the timer.
 func BenchmarkLogicalORChain(b *testing.B) {
 	helper := getOptBenchSchemaHelper(b)
 	for _, tc := range []struct {
@@ -288,7 +354,14 @@ func BenchmarkLogicalORChain(b *testing.B) {
 					if err := getError(result); err != nil {
 						b.Fatal(err)
 					}
-					logicalChainBenchmarkResult = rewriter.RewriteExprWithConfig(getExpr(result).expr, true)
+					source := normalization.Normalize(getExpr(result).expr)
+					if err := validateElementFilterPlacement(source); err != nil {
+						b.Fatal(err)
+					}
+					logicalChainBenchmarkResult, err = orchestration.Optimize(source, helper, validateElementFilterPlacement)
+					if err != nil {
+						b.Fatal(err)
+					}
 				}
 			})
 		}

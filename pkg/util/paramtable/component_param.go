@@ -1917,7 +1917,7 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		Key:          "common.enabledOptimizeExpr",
 		Version:      "2.5.6",
 		DefaultValue: "true",
-		Doc:          "Indicates whether to enable optimize expr",
+		Doc:          "Reorder native filter expressions during compilation. Does not control the Go predicate optimizer or recompile existing expressions.",
 		Export:       true,
 	}
 	p.EnabledOptimizeExpr.Init(base.mgr)
@@ -2811,6 +2811,7 @@ type proxyConfig struct {
 	ExprParseCacheMaxEntries    ParamItem `refreshable:"false"`
 	ExprParseCacheMaxBytes      ParamItem `refreshable:"false"`
 	ExprParseCacheMaxEntryBytes ParamItem `refreshable:"false"`
+	EnablePredicateOptimization ParamItem `refreshable:"true"`
 
 	TimeTickInterval               ParamItem `refreshable:"false"`
 	HealthCheckTimeout             ParamItem `refreshable:"true"`
@@ -2944,6 +2945,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export: false,
 	}
 	p.DefaultLoadPriority.Init(base.mgr)
+
+	p.EnablePredicateOptimization = ParamItem{
+		Key:          "proxy.enablePredicateOptimization",
+		Version:      "3.0.6",
+		DefaultValue: "true",
+		Doc:          "Attempt typed optimization for nonblank predicates. Disabled or failed attempts keep mandatory normalization, not legacy rewriting. Refreshable; read once per predicate. Independent of common.enabledOptimizeExpr.",
+		Export:       true,
+	}
+	p.EnablePredicateOptimization.Init(base.mgr)
 
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",

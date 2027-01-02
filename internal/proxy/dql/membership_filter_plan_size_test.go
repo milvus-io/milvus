@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -29,6 +30,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/membership/sbbf"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/orchestration"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/tests/touchstone"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -37,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestWrapPlanCreationError(t *testing.T) {
@@ -61,10 +66,11 @@ func TestWrapPlanCreationError(t *testing.T) {
 
 	t.Run("delete keeps its InputError classification", func(t *testing.T) {
 		cause := merr.WrapErrQueryPlanMsg("invalid expression")
-		err := merr.WrapErrAsInputError(WrapPlanCreationError(cause, "failed to create delete plan"))
+		err := WrapPlanCreationError(cause, "failed to create delete plan")
 		require.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrQueryPlan)
 		assert.Equal(t, int32(1100), merr.Code(err))
+		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
 	})
 
 	t.Run("preserves parameter too large", func(t *testing.T) {
@@ -75,6 +81,53 @@ func TestWrapPlanCreationError(t *testing.T) {
 		assert.Equal(t, int32(1102), merr.Code(err))
 		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
 	})
+}
+
+func TestPredicateOptimizationPlanFailureRetainsSource(t *testing.T) {
+	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(item.Key, previous)) })
+	helper, err := typeutil.CreateSchemaHelper(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "v", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "4"}}},
+	}})
+	require.NoError(t, err)
+	for _, caller := range []string{"query", "search", "scorer"} {
+		t.Run(caller, func(t *testing.T) {
+			call := func() (*planpb.PlanNode, error) {
+				if caller == "query" {
+					return planparserv2.CreateRetrievePlan(helper, "pk > 7", nil)
+				}
+				expression := "pk > 7"
+				var score *schemapb.FunctionScore
+				if caller == "scorer" {
+					expression = ""
+					score = &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{Name: "boost", Type: schemapb.FunctionType_Rerank, Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "boost"}, {Key: "filter", Value: "pk > 7"}, {Key: "weight", Value: "2"}}}}}
+				}
+				return planparserv2.CreateSearchPlanArgs(helper, expression, "v", &planpb.QueryInfo{Topk: 10, MetricType: "L2", SearchParams: "{}", GroupByFieldId: -1}, nil, score, nil)
+			}
+			require.NoError(t, params.Save(item.Key, "false"))
+			baseline, err := call()
+			require.NoError(t, err)
+			require.NoError(t, params.Save(item.Key, "true"))
+			for _, fault := range []string{"error", "nil candidate"} {
+				t.Run(fault, func(t *testing.T) {
+					var cause error
+					if fault == "error" {
+						cause = merr.ErrServiceInternal
+					}
+					patch := mockey.Mock(orchestration.Optimize).Return((*planpb.Expr)(nil), cause).Build()
+					defer patch.UnPatch()
+					plan, err := call()
+					require.NoError(t, err)
+					require.True(t, proto.Equal(baseline, plan))
+					require.Greater(t, patch.Times(), 0)
+				})
+			}
+		})
+	}
+	require.Equal(t, int32(1100), merr.Code(WrapPlanCreationError(merr.ErrServiceInternal, "ordinary parser")))
 }
 
 func bloomPlanSizeTestLeaf(blob []byte) *planpb.Expr {
@@ -247,6 +300,19 @@ func bloomPlanSizeSearchParams() []*commonpb.KeyValuePair {
 
 func TestSearchTaskMembershipFilterPlanSizeLimit(t *testing.T) {
 	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(item.Key, previous)) })
+	for _, enabled := range []string{"false", "true"} {
+		t.Run(enabled, func(t *testing.T) {
+			require.NoError(t, params.Save(item.Key, enabled))
+			testSearchTaskMembershipFilterPlanSizeLimit(t)
+		})
+	}
+}
+
+func testSearchTaskMembershipFilterPlanSizeLimit(t *testing.T) {
+	params := paramtable.Get()
 	key := params.ProxyCfg.MaxMembershipFilterPlanSize.Key
 	params.Save(key, "1")
 	t.Cleanup(func() { params.Reset(key) })
@@ -359,6 +425,19 @@ func TestSearchTaskMembershipFilterPlanSizeLimit(t *testing.T) {
 
 func TestQueryTaskMembershipFilterPlanSizeLimit(t *testing.T) {
 	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(item.Key, previous)) })
+	for _, enabled := range []string{"false", "true"} {
+		t.Run(enabled, func(t *testing.T) {
+			require.NoError(t, params.Save(item.Key, enabled))
+			testQueryTaskMembershipFilterPlanSizeLimit(t)
+		})
+	}
+}
+
+func testQueryTaskMembershipFilterPlanSizeLimit(t *testing.T) {
+	params := paramtable.Get()
 	key := params.ProxyCfg.MaxMembershipFilterPlanSize.Key
 	params.Save(key, "1")
 	t.Cleanup(func() { params.Reset(key) })
@@ -389,4 +468,65 @@ func TestQueryTaskMembershipFilterPlanSizeLimit(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrParameterTooLarge)
 	assert.Equal(t, int32(1102), merr.Code(err))
+	assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+}
+
+func TestPredicateOptimizationExportedPlanSizeLimit(t *testing.T) {
+	params := paramtable.Get()
+	for _, item := range []*paramtable.ParamItem{&params.ProxyCfg.EnablePredicateOptimization, &params.ProxyCfg.MaxMembershipFilterPlanSize} {
+		previous := item.GetValue()
+		t.Cleanup(func() { require.NoError(t, params.Save(item.Key, previous)) })
+	}
+	_, values := bloomPlanSizeIntegrationFixture(t)
+	helper, err := typeutil.CreateSchemaHelper(touchstone.Schema("guard", false))
+	require.NoError(t, err)
+	score := &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{
+		Type:   schemapb.FunctionType_Rerank,
+		Params: []*commonpb.KeyValuePair{{Key: "reranker", Value: "boost"}, {Key: "filter", Value: "membership_match(pk, {bf}, type=bloom)"}, {Key: "weight", Value: "2"}},
+	}}}
+	score.Functions = append(score.Functions, proto.Clone(score.Functions[0]).(*schemapb.FunctionSchema))
+	var legacySize int
+	for _, enabled := range []string{"false", "true"} {
+		t.Run(enabled, func(t *testing.T) {
+			require.NoError(t, params.Save(params.ProxyCfg.EnablePredicateOptimization.Key, enabled))
+			require.NoError(t, params.Reset(params.ProxyCfg.MaxMembershipFilterPlanSize.Key))
+			plan, err := planparserv2.CreateSearchPlan(helper, touchstone.Query, "vector", &planpb.QueryInfo{GroupByFieldId: -1, Topk: 10}, values, score)
+			require.NoError(t, err)
+			plan.OutputFieldIds = []int64{100, 101, 102}
+			size := proto.Size(plan)
+			if enabled == "false" {
+				legacySize = size
+			} else {
+				require.Less(t, size, legacySize, "exercise real five-pass simplification, not silent retention")
+			}
+			require.True(t, planparserv2.PlanContainsMembershipFilter(plan))
+			// Include the main expression, scorer blobs, query info and output fields;
+			// a second copy represents the shared budget across hybrid sub-plans.
+			for _, copies := range []int{1, 2} {
+				for _, headroom := range []int{1, 0, -1} {
+					require.NoError(t, params.Save(params.ProxyCfg.MaxMembershipFilterPlanSize.Key, strconv.Itoa(copies*size+headroom)))
+					var accumulated int64
+					for i := 0; i < copies; i++ {
+						serialized, next, err := MarshalPlanWithMembershipFilterSizeLimit(plan, accumulated)
+						if headroom < 0 && i == copies-1 {
+							require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+							require.Equal(t, merr.InputError, merr.GetErrorType(err))
+							require.Equal(t, int32(1102), merr.Status(err).GetCode())
+							require.False(t, merr.Status(err).GetRetriable())
+							require.Nil(t, serialized)
+							require.Equal(t, accumulated, next)
+						} else {
+							require.NoError(t, err)
+							require.Len(t, serialized, size)
+							decoded := &planpb.PlanNode{}
+							require.NoError(t, proto.Unmarshal(serialized, decoded))
+							require.True(t, proto.Equal(plan, decoded))
+							require.Equal(t, accumulated+int64(size), next)
+						}
+						accumulated = next
+					}
+				}
+			}
+		})
+	}
 }

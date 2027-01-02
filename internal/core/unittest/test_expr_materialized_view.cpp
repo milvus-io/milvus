@@ -661,17 +661,37 @@ TEST_F(ExprMaterializedViewTest, TestBinaryRangeExpr) {
         }
         std::string field_name = GetFieldName(data_type);
         std::string val0 = GetTestValue(data_type, 0);
-        std::string val1 = GetTestValue(data_type, 1);
-        // A < F < B (binary range using chained comparison syntax)
-        std::string expr = fmt::format("{} < {} < {}", val0, field_name, val1);
+        // Leave room for at least one integer between the exclusive bounds.
+        std::string upper = GetTestValue(data_type, 10);
+        std::string expr = fmt::format("{} < {} < {}", val0, field_name, upper);
+        SCOPED_TRACE(expr);
         auto mv = TranslateThenExecuteWhenMvInvolved(expr);
 
         ASSERT_EQ(mv.field_id_to_touched_categories_cnt.size(), 1);
         auto field_id = GetFieldID(data_type);
         ASSERT_TRUE(mv.field_id_to_touched_categories_cnt.find(field_id) !=
                     mv.field_id_to_touched_categories_cnt.end());
-        EXPECT_EQ(mv.field_id_to_touched_categories_cnt[field_id], 2);
+        // The optimizer emits two unary comparisons. They contribute the
+        // two bounds and share one dummy value for non-equality predicates.
+        EXPECT_EQ(mv.field_id_to_touched_categories_cnt[field_id], 3);
         EXPECT_EQ(mv.has_not, false);
         EXPECT_EQ(mv.is_pure_and, true);
+    }
+}
+
+TEST_F(ExprMaterializedViewTest, TestEmptyIntegerRangeExpr) {
+    for (const auto& data_type : GetNumericAndVarcharScalarDataTypes()) {
+        if (data_type == DataType::BOOL ||
+            !milvus::IsIntegerDataType(data_type)) {
+            continue;
+        }
+        auto expr = fmt::format("0 < {} < 1", GetFieldName(data_type));
+        SCOPED_TRACE(expr);
+        auto mv = TranslateThenExecuteWhenMvInvolved(expr);
+
+        // The empty interval folds to NOT AlwaysTrue, with no field left.
+        EXPECT_TRUE(mv.field_id_to_touched_categories_cnt.empty());
+        EXPECT_TRUE(mv.has_not);
+        EXPECT_TRUE(mv.is_pure_and);
     }
 }
