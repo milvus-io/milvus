@@ -28,7 +28,9 @@ func TestRewriteIntegerEqualityAndRange(t *testing.T) {
 		{"conflicting_equalities", "Int64Field == 7 AND Int64Field == 8", "false"},
 		{"three_equalities", "Int64Field == 7 AND Int64Field == 8 AND Int64Field == 9", "false"},
 		{"nullable_compatible", "NullableInt64Field == 7 AND NullableInt64Field >= 7", "NullableInt64Field == 7"},
-		{"other_field", "Int64Field == 7 AND NullableInt64Field < 7 AND Int64Field > 3", "NullableInt64Field < 7 AND Int64Field == 7"},
+		// The merged equality takes the position of its first member.
+		{"other_field", "Int64Field == 7 AND NullableInt64Field < 7 AND Int64Field > 3", "Int64Field == 7 AND NullableInt64Field < 7"},
+		{"other_field_merged_later", "NullableInt64Field < 7 AND Int64Field > 3 AND Int64Field == 7", "NullableInt64Field < 7 AND Int64Field == 7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := parser.ParseExpr(helper, tc.filter, nil)

@@ -119,7 +119,7 @@ The rewriter can be configured via the following parameter (refreshable at runti
 - Factor candidates: `==`, `!=`, `<`, `<=`, `>`, `>=` (`UnaryRangeExpr`), `BinaryRangeExpr` and `IN` (`TermExpr`) on ordinary top-level scalar fields (bool, integer, float/double, string/varchar) with concrete scalar literals.
   - Never factors: JSON paths, dynamic fields, array elements, element-level struct fields, `IN` against a field, LIKE/regex/text match, `IS NULL`, `NOT`, `MATCH`, `element_filter`, arithmetic, column comparisons and all other expressions. These stay in their branches and do not block factoring of other conjuncts.
 - Structural equality: the whole `ColumnInfo` (field ID, data type, element type, nullable and key flags), the operator, inclusivity flags and every literal with its kind. `int64 7` and `float 7.0` are different; float literals compare by bit pattern. IN value lists are compared after sorting and deduplication. Template variable names are ignored: after binding, the bound literal decides.
-- Runs after the OR same-column merges of the chain, on operands whose AND branches were already merged. A predicate repeated in one branch counts once and is emitted once. Factors keep their first-branch order.
+- Runs after the OR same-column merges of the chain, on operands whose AND branches were already merged. A predicate repeated in one branch counts once and is emitted once. Factors keep their first-branch order, and the residual OR takes the position of the first non-factor conjunct of the first branch: `(R1 AND F) OR (R2 AND F)` → `(R1 OR R2) AND F`.
 - The residual OR and the new AND are passed through the OR and AND rules again (as a second rewrite would), and a visited AND/OR operand that became a same-operator chain is spliced into its parent, so the rewrite stays idempotent and the factors meet the parent's AND rules.
 - Constant `false` operands are dropped and a constant `true` operand decides the OR before factoring.
 - Budgets (constants): at most 64 OR operands, 1024 visited AND nodes and conjuncts across the branches, and 16384 key-encoding units (one per candidate plus one per IN value). Over a budget, the OR is kept as produced by the same-column merges.
@@ -127,9 +127,14 @@ The rewriter can be configured via the following parameter (refreshable at runti
 - AND of OR clauses (the dual, for CNF filters):
   - `(t == 7 OR p > 100) AND (t == 7 OR r > 4)` → `t == 7 OR (p > 100 AND r > 4)`
   - Absorption: a conjunct made only of the shared predicates absorbs the clauses that contain them: `t == 7 AND (t == 7 OR p > 100)` → `t == 7`
-  - Partial sharing: only the clauses that contain the factor are grouped; the other conjuncts stay as they are. `x AND (t == 7 OR p > 100) AND (t == 7 OR r > 4)` → `x AND (t == 7 OR (p > 100 AND r > 4))`. A group forms around the factor contained in the most clauses (first in source order on a tie), and the next group is formed on the result until no factor is shared by two clauses.
+  - Partial sharing: only the clauses that contain the factor are grouped; the other conjuncts stay as they are. `x AND (t == 7 OR p > 100) AND (t == 7 OR r > 4)` → `x AND (t == 7 OR (p > 100 AND r > 4))`. The group takes the position of its first clause, and inside it the residual AND takes the position of the first non-factor disjunct of that clause. A group forms around the factor contained in the most clauses (first in source order on a tie), and the next group is formed on the result until no factor is shared by two clauses.
   - Same factor candidates, structural key, constant handling (constant `true` dropped, constant `false` decides the AND) and budgets (per AND chain: operands, visited OR nodes and disjuncts, key work) as the OR direction.
   - NULL semantics: `(A OR B) AND (A OR C) = A OR (B AND C)` and `A AND (A OR B) = A` also hold in Kleene logic.
+
+### Operand Order
+- Every rule keeps the written order of an AND/OR chain. Operands that a rule does not merge keep their relative positions, a merged result takes the position of the first operand it replaces, and a chain where nothing merges comes out in its input order. Same-column groups are collected in maps, but the output position depends only on operand indices (`applyOperandMerges` in `util.go`), so the plan is deterministic.
+- Segcore cost-reorders the conjunct at the root of a filter and the AND/OR conjuncts nested directly in it (`ReorderConjunctExpr` does not recurse through NOT). Any other conjunct, for example one under NOT, runs its operands in plan order, and each operand receives the candidate rows left by the operands before it. Moving an expensive operand such as `MATCH_*` ahead of a cheap one would make it run without that candidate mask.
+- The order affects only cost: AND/OR are commutative in Kleene logic, so the result is the same in any order.
 
 ### General Notes
 - All merges require operands to target the same column (same `ColumnInfo`, including nested path/element type).
@@ -143,10 +148,10 @@ The rewriter can be configured via the following parameter (refreshable at runti
 - OR branch:
   1. Flatten, visit operands, splice operands that became OR chains
   2. ARRAY `Contains` / `ContainsAny` → `ContainsAny`
-  3. OR `==` → IN
-  4. TEXT_MATCH merge (no options)
-  5. Range weaken (same-direction bounds)
-  6. BinaryRangeExpr merge (overlapping/adjacent intervals)
+  3. TEXT_MATCH merge (no options; currently disabled)
+  4. Range weaken (same-direction bounds)
+  5. BinaryRangeExpr merge (overlapping/adjacent intervals, equality points)
+  6. OR `==` → IN
   7. IN ∪ IN union
   8. IN vs NotEqual simplification
   9. IN vs Equal redundancy elimination

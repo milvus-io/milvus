@@ -233,14 +233,16 @@ func (v *visitor) combineOrInWithNotEqual(parts []*planpb.Expr) []*planpb.Expr {
 // membership work for M IN values and K excluded values, using O(K) extra space.
 func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*planpb.Expr {
 	groups := collectInNotEqualGroups(parts, op)
-	removed := make([]bool, len(parts))
-	replacements := make(map[int]*planpb.Expr)
-	changed := false
+	var merges []operandMerge
 	for _, group := range groups {
 		// Nullable/missing-path intersections can leave multiple IN constraints.
 		// Do not consume them while inspecting only the last one's values.
 		if len(group.exclusions) == 0 || len(group.termIdxs) > 1 {
 			continue
+		}
+		members := make([]int, 0, len(group.exclusions)+2)
+		for _, operand := range group.exclusions {
+			members = append(members, operand.index)
 		}
 		if group.hasNotIn && op == planpb.BinaryExpr_LogicalOr {
 			if len(group.termIdxs) == 0 && group.equal == nil && len(group.exclusions) == 1 {
@@ -250,17 +252,13 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 			if replacement == nil {
 				continue
 			}
-			replacements[group.exclusions[0].index] = replacement
-			for _, operand := range group.exclusions {
-				removed[operand.index] = true
-			}
 			if len(group.termIdxs) == 1 {
-				removed[group.termIdxs[0]] = true
+				members = append(members, group.termIdxs[0])
 			}
 			if group.equal != nil {
-				removed[group.equalIdx] = true
+				members = append(members, group.equalIdx)
 			}
-			changed = true
+			merges = append(merges, operandMerge{members: members, expr: replacement})
 			continue
 		}
 		if len(group.termIdxs) == 0 && group.equal == nil {
@@ -268,11 +266,7 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 				canBuildTermExpr(group.exclusionValues...) && valueMatchesType(group.col, group.col.GetDataType(), group.exclusionValues[0]) {
 				// Multiple exclusions already required a copy of the first list.
 				values := sortGenericValues(group.exclusionValues)
-				replacements[group.exclusions[0].index] = newNotInExpr(group.col, values)
-				for _, operand := range group.exclusions {
-					removed[operand.index] = true
-				}
-				changed = true
+				merges = append(merges, operandMerge{members: members, expr: newNotInExpr(group.col, values)})
 			}
 			continue
 		}
@@ -286,6 +280,7 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 		if !canCombineInNotEqual(group, values) {
 			continue
 		}
+		members = append(members, termIdx)
 		// A single != already needs only one comparison per IN value.
 		// Avoid hashing overhead for that common case.
 		single := len(group.exclusionValues) == 1
@@ -314,53 +309,41 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 			if len(filtered) == 0 && !canFoldPredicateToBoolConstant(group.col) {
 				continue
 			}
+			// The inclusion absorbs the exclusions: it keeps its node when no
+			// value was excluded.
+			replacement := parts[termIdx]
 			if len(filtered) == 0 {
-				replacements[termIdx] = newAlwaysFalseExpr()
+				replacement = newAlwaysFalseExpr()
 			} else if len(filtered) != len(values) {
-				replacements[termIdx] = newTermExpr(group.col, filtered)
+				replacement = newTermExpr(group.col, filtered)
 			}
-		} else {
-			containsAny := false
-			for _, value := range values {
-				found := false
-				if single {
-					found = equalsGeneric(value, group.exclusionValues[0])
-				} else {
-					key, _ := genericScalarKey(value)
-					_, found = exclusions[key]
-				}
-				if found {
-					containsAny = true
-					break
-				}
-			}
-			if !containsAny {
-				// IN implies every surviving !=, so it is redundant under OR.
-				removed[termIdx] = true
-				changed = true
-				continue
-			}
-			if !canFoldPredicateToBoolConstant(group.col) {
-				continue
-			}
-			replacements[termIdx] = newAlwaysTrueExpr()
+			merges = append(merges, operandMerge{members: members, expr: replacement})
+			continue
 		}
-		for _, operand := range group.exclusions {
-			removed[operand.index] = true
+		containsAny := false
+		for _, value := range values {
+			found := false
+			if single {
+				found = equalsGeneric(value, group.exclusionValues[0])
+			} else {
+				key, _ := genericScalarKey(value)
+				_, found = exclusions[key]
+			}
+			if found {
+				containsAny = true
+				break
+			}
 		}
-		changed = true
-	}
-	if !changed {
-		return parts
-	}
-	// Keep unaffected predicates in source order rather than map iteration order.
-	result := make([]*planpb.Expr, 0, len(parts))
-	for i, part := range parts {
-		if replacement := replacements[i]; replacement != nil {
-			result = append(result, replacement)
-		} else if !removed[i] {
-			result = append(result, part)
+		if !containsAny {
+			// IN implies every surviving !=, so it is redundant under OR. Only
+			// the IN is removed; the exclusions keep their positions.
+			merges = append(merges, operandMerge{members: []int{termIdx}})
+			continue
 		}
+		if !canFoldPredicateToBoolConstant(group.col) {
+			continue
+		}
+		merges = append(merges, operandMerge{members: members, expr: newAlwaysTrueExpr()})
 	}
-	return result
+	return applyOperandMerges(parts, merges)
 }
