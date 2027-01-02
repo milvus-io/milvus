@@ -19,6 +19,7 @@ package csv
 import (
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
@@ -569,4 +570,56 @@ func (suite *ReaderSuite) TestReadAutoPKWithDynamicField() {
 	suite.Equal([]int64{42, 43}, res.Data[100].(*storage.Int64FieldData).Data)
 	suite.Equal([]int64{7, 8}, res.Data[101].(*storage.Int64FieldData).Data)
 	suite.Equal([][]byte{[]byte(`{"extra":"a"}`), []byte(`{"extra":"b"}`)}, res.Data[9999].(*storage.JSONFieldData).Data)
+}
+
+func (suite *ReaderSuite) TestReadDynamicIntegerPrecision() {
+	schema := &schemapb.CollectionSchema{
+		EnableDynamicField: true,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "2"}}},
+			{FieldID: 102, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
+		},
+	}
+
+	// CSV bulk writers encode dynamic field values together in a JSON string.
+	documents := []string{
+		`{"event_id":9007199254740992,"details":{"ids":[-9007199254740993,9223372036854775807,-9223372036854775808,18446744073709551615]},"count":42,"price":12.5,"whole_decimal":1.0,"scientific":1e2,"active":true,"missing":null,"label":"9007199254740993"}`,
+		`{"event_id":9007199254740993}`,
+	}
+	var input strings.Builder
+	writer := csv.NewWriter(&input)
+	records := [][]string{{"pk", "vec", "$meta", "extra"}}
+	for i, document := range documents {
+		records = append(records, []string{fmt.Sprint(i + 1), "[1,2]", document, "42"})
+	}
+	suite.Require().NoError(writer.WriteAll(records))
+
+	cm := mocks.NewChunkManager(suite.T())
+	cm.EXPECT().Reader(mock.Anything, "events.csv").Return(importcommon.NewMockReader(input.String()), nil)
+	reader, err := NewReader(context.Background(), cm, schema, "events.csv", 64*1024*1024, ',', "")
+	suite.Require().NoError(err)
+	defer reader.Close()
+
+	data, err := reader.Read()
+	suite.Require().NoError(err)
+	suite.Require().Equal(len(documents), data.GetRowNum())
+	rows := data.Data[102].(*storage.JSONFieldData).Data
+	for i, document := range documents {
+		var expected, actual map[string]any
+		dec := json.NewDecoder(strings.NewReader(document))
+		dec.UseNumber()
+		suite.Require().NoError(dec.Decode(&expected))
+		expected["extra"] = "42" // Plain CSV columns continue to be strings.
+		// Keep the established normalization for floating-point literals.
+		if i == 0 {
+			expected["whole_decimal"] = json.Number("1")
+			expected["scientific"] = json.Number("100")
+		}
+
+		dec = json.NewDecoder(strings.NewReader(string(rows[i])))
+		dec.UseNumber()
+		suite.Require().NoError(dec.Decode(&actual))
+		suite.Equal(expected, actual)
+	}
 }
