@@ -327,7 +327,7 @@ AddWarmupProperty(milvus::proto::schema::CollectionSchema& schema_proto,
 
 // Hold the first storage open until the test releases it. The storage API
 // drains issued opens on cancellation, so delaying its future lets the test
-// cancel deterministically while expression construction is awaiting metadata.
+// cancel deterministically while expression evaluation is awaiting metadata.
 class BlockingMetadataReader : public milvus_storage::api::Reader {
  public:
     using OpenResult =
@@ -1323,20 +1323,41 @@ TEST_P(TestLazyManifest, LazyManifestMatchCancellationDuringMetadataOpen) {
         context.set_op_context(&ctx);
         context.set_read_snapshot(read);
         auto match = MakeStructMatchExpr(label);
+        // Compiling leaves the column cold; only evaluation opens it.
+        auto compile = [&](OpContext* op_ctx) {
+            context.set_op_context(op_ctx);
+            const int calls = reader->sync_calls + reader->async_calls;
+            auto physical = exec::CompileExpression(match, &context, {}, false);
+            EXPECT_EQ(reader->sync_calls + reader->async_calls, calls);
+            EXPECT_FALSE(proxy->IsMaterialized());
+            return physical;
+        };
+        exec::ExecContext exec_context(&context);
+        auto evaluate = [&](const exec::ExprPtr& physical) {
+            exec::EvalCtx eval_context(&exec_context);
+            VectorPtr result;
+            physical->Eval(eval_context, result);
+            return result;
+        };
         folly::CancellationSource pre_cancelled;
         pre_cancelled.requestCancellation();
         OpContext pre_cancelled_ctx(pre_cancelled.getToken());
-        context.set_op_context(&pre_cancelled_ctx);
-        EXPECT_THROW(exec::CompileExpression(match, &context, {}, false),
-                     SegcoreError);
+        auto rejected = compile(&pre_cancelled_ctx);
+        ASSERT_NE(rejected, nullptr);
+        try {
+            (void)evaluate(rejected);
+            FAIL() << "expected cancellation before the metadata open";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+        }
         EXPECT_FALSE(proxy->IsMaterialized());
         EXPECT_EQ(reader->sync_calls + reader->async_calls, 0);
-        context.set_op_context(&ctx);
+        auto cancelled = compile(&ctx);
+        ASSERT_NE(cancelled, nullptr);
         reader->Arm();
         auto started = reader->Started();
-        auto compilation = std::async(std::launch::async, [&] {
-            return exec::CompileExpression(match, &context, {}, false);
-        });
+        auto evaluation =
+            std::async(std::launch::async, [&] { return evaluate(cancelled); });
         // Release before the future's destructor even if an assertion fails.
         auto release = folly::makeGuard([&] { reader->Release(); });
         ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
@@ -1344,7 +1365,7 @@ TEST_P(TestLazyManifest, LazyManifestMatchCancellationDuringMetadataOpen) {
         cancellation.requestCancellation();
         reader->Release();
         try {
-            (void)compilation.get();
+            (void)evaluation.get();
             FAIL() << "expected cancellation after draining the metadata open";
         } catch (const SegcoreError& error) {
             EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
@@ -1355,17 +1376,13 @@ TEST_P(TestLazyManifest, LazyManifestMatchCancellationDuringMetadataOpen) {
         ASSERT_NE(entry, nullptr);
 
         OpContext fresh_ctx;
-        context.set_op_context(&fresh_ctx);
-        auto physical = exec::CompileExpression(match, &context, {}, false);
-        ASSERT_NE(physical, nullptr);
+        auto retried = compile(&fresh_ctx);
+        ASSERT_NE(retried, nullptr);
+        auto output =
+            std::dynamic_pointer_cast<ColumnVector>(evaluate(retried));
         EXPECT_EQ(reader->async_calls, async_enabled ? 2 : 0);
         EXPECT_EQ(reader->sync_calls, async_enabled ? 0 : 2);
         EXPECT_TRUE(proxy->IsMaterialized());
-        exec::ExecContext exec_context(&context);
-        exec::EvalCtx eval_context(&exec_context);
-        VectorPtr result;
-        physical->Eval(eval_context, result);
-        auto output = std::dynamic_pointer_cast<ColumnVector>(result);
         ASSERT_NE(output, nullptr);
         ASSERT_EQ(output->size(), rows);
         TargetBitmapView values(output->GetRawData(), rows);
@@ -1376,6 +1393,116 @@ TEST_P(TestLazyManifest, LazyManifestMatchCancellationDuringMetadataOpen) {
         }
         EXPECT_EQ(segment->GetStructElementOffsets(label), entry);
     }
+}
+
+TEST_P(TestLazyManifest, LazyManifestFilterOpensOnlyColumnsItReads) {
+    LazyColumnGroupGuard lazy_group_guard(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+
+    auto schema = GenChunkedSegmentTestSchema(GetParam());
+    const auto indexed = schema->get_field_id(FieldName("int64"));
+    const auto unindexed =
+        schema->AddDebugField("unindexed", DataType::INT64, true);
+    const auto path =
+        UniqueManifestTestPath(std::string("lazy_indexed_filter_") +
+                               (GetParam() ? "varchar" : "int64"));
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    constexpr int64_t kNumRows = 64;
+    milvus::test::V3SegmentTestData data(
+        schema,
+        1,
+        kNumRows,
+        128,
+        TestLocalPath,
+        path,
+        PerFieldManifestTestGroupPattern(schema));
+    auto segment =
+        CreateV3ManifestSegment(data, 3198 + (GetParam() ? 100 : 0), 0, schema);
+
+    const auto dataset = DataGen(schema, kNumRows, 42);
+    const auto index_values = dataset.get_col<int64_t>(indexed);
+    const auto index_valid = dataset.get_col_valid(indexed);
+    auto load_index_info =
+        MakeLoadIndexInfo(BuildScalarReader<int64_t>(indexed,
+                                                     DataType::INT64,
+                                                     index::INVERTED_INDEX_TYPE,
+                                                     kNumRows,
+                                                     index_values.data(),
+                                                     index_valid.data()),
+                          DataType::INT64,
+                          indexed.get());
+    segment->LoadIndex(load_index_info);
+
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    const auto state = sealed->TestGetPublishedStateSnapshot();
+    const auto indexed_column = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        state->runtime->fields.at(indexed));
+    const auto unindexed_column = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        state->runtime->fields.at(unindexed));
+    for (const auto& column : {indexed_column, unindexed_column}) {
+        ASSERT_NE(column, nullptr);
+        ASSERT_TRUE(column->IsLazy());
+        ASSERT_FALSE(column->IsMaterialized());
+    }
+
+    auto equals = [&](FieldId field) {
+        proto::plan::GenericValue value;
+        value.set_int64_val(dataset.get_col<int64_t>(field)[10]);
+        return std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(field, DataType::INT64, {}, true),
+            proto::plan::OpType::Equal,
+            value);
+    };
+    auto expect_filter = [&](FieldId field) {
+        const auto values = dataset.get_col<int64_t>(field);
+        const auto valid = dataset.get_col_valid(field);
+        ASSERT_TRUE(valid[10]);
+        const BitsetType matched =
+            query::ExecuteQueryExpr(std::make_shared<plan::FilterBitsNode>(
+                                        DEFAULT_PLANNODE_ID, equals(field)),
+                                    segment.get(),
+                                    kNumRows,
+                                    MAX_TIMESTAMP);
+        ASSERT_EQ(matched.size(), kNumRows);
+        for (int64_t i = 0; i < kNumRows; ++i) {
+            EXPECT_EQ(matched[i], valid[i] && values[i] == values[10])
+                << "row " << i;
+        }
+    };
+
+    // The index answers this filter, including its NULL rows.
+    expect_filter(indexed);
+    EXPECT_FALSE(indexed_column->IsMaterialized());
+    EXPECT_FALSE(unindexed_column->IsMaterialized());
+
+    // Sampling a cold column has to open it, but not for a cancelled query.
+    folly::CancellationSource cancellation;
+    OpContext op_ctx(cancellation.getToken());
+    exec::QueryContext context(
+        "lazy_cold_sampling", segment.get(), kNumRows, MAX_TIMESTAMP);
+    context.set_op_context(&op_ctx);
+    const auto physical = std::dynamic_pointer_cast<exec::SegmentExpr>(
+        exec::CompileExpression(equals(unindexed), &context, {}, false));
+    ASSERT_NE(physical, nullptr);
+    EXPECT_FALSE(unindexed_column->IsMaterialized());
+    cancellation.requestCancellation();
+    const int64_t probe = 0;
+    try {
+        (void)physical->GetColdSamplingChunkWindows(&probe, 1);
+        FAIL() << "expected the cancelled query to stop the open";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_FALSE(unindexed_column->IsMaterialized());
+
+    expect_filter(unindexed);
+    EXPECT_TRUE(unindexed_column->IsMaterialized());
+    EXPECT_FALSE(indexed_column->IsMaterialized());
 }
 
 TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {

@@ -209,14 +209,6 @@ class PhyMembershipFilterExpr : public SegmentExpr {
     static constexpr bool kHoldsValues =
         std::is_same_v<ProbePolicy, ValueSetProbe>;
 
-    static bool
-    IsEmptyValueSet(const LogicalExpr& expr) {
-        if constexpr (kHoldsValues) {
-            return expr.values_->size() == 0;
-        }
-        return false;
-    }
-
  public:
     PhyMembershipFilterExpr(
         std::vector<std::shared_ptr<Expr>> input,
@@ -241,8 +233,7 @@ class PhyMembershipFilterExpr : public SegmentExpr {
                       false,
                       false,
                       {},
-                      snapshot,
-                      /*defer_scan_init=*/IsEmptyValueSet(*expr)),
+                      snapshot),
           expr_(expr),
           probe_(*expr) {
         switch (expr_->column_.data_type_) {
@@ -302,7 +293,6 @@ class PhyMembershipFilterExpr : public SegmentExpr {
                     exec_path_ = ExprExecPath::Constant;
                     return;
                 }
-                InitDataScanResources();
             }
             const bool in_memory = RawColumnInMemory();
             // With a resident column, use the measured cutoff for STL_SORT
