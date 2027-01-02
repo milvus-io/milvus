@@ -452,18 +452,42 @@ class TestQueryAggregation(TestBase):
         assert rows == [{"category": f"category_{i}"} for i in expected_categories]
 
     @pytest.mark.tags(CaseLabel.L1)
-    def test_query_order_by_unsupported_count_distinct(self):
-        rsp = self.vector_client.vector_query(
+    @pytest.mark.parametrize("project_count", [True, False])
+    def test_query_order_by_count_distinct(self, project_count):
+        # All categories have 30 non-NULL rows, but only 0, 1 and 4 have 26 distinct values.
+        expr = "count(distinct nullable_value)"
+        rows = self._query(
             {
                 "collectionName": self.collection_name,
-                "filter": "id < 12",
+                "filter": "id >= 0",
                 "groupByFields": ["category"],
-                "outputFields": ["category"],
-                "orderByFields": ["count(distinct nullable_value):desc"],
-                "limit": 2,
+                "outputFields": ["category", expr] if project_count else ["category"],
+                "orderByFields": [f"{expr}:desc", "category:asc"],
+                "offset": 1,
+                "limit": 3,
             }
         )
+        expected = [{"category": f"category_{i}"} for i in (1, 4, 2)]
+        if project_count:
+            for row, count in zip(expected, [26, 26, 25]):
+                row[expr] = count
+        assert rows == expected
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "expr, expected_message",
+        [
+            ("count(distinct *)", "DISTINCT requires a field"),
+            ("count(distinct missing)", "target field missing for aggregation:count does not exist"),
+            ("count(distinct vector)", "unsupported DISTINCT field type FloatVector"),
+        ],
+    )
+    def test_query_count_distinct_invalid_field(self, expr, expected_message):
+        rsp = self.vector_client.vector_query(
+            {"collectionName": self.collection_name, "filter": "id >= 0", "outputFields": [expr]}
+        )
         assert rsp["code"] == 1100, rsp
+        assert expected_message in rsp["message"], rsp
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_query_global_count_star_keeps_legacy_limit_behavior(self):

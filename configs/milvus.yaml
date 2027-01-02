@@ -1635,6 +1635,7 @@ common:
     maxCells: 1000000 # Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.
   groupBy:
     maxGroups: 100000 # Maximum number of groups allowed in GROUP BY aggregation, enforced both per segment and during cross-segment merge. Exceeding this limit fails the query.
+    maxDistinctValues: 1000000 # Maximum number of unique non-null (group, value) pairs per DISTINCT input field in each segment or reducer. Repeated pairs do not consume additional slots. Invalid or non-positive values use the default.
 
 # QuotaConfig, configurations of Milvus quota and limits.
 # By default, we enable:

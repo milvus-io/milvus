@@ -526,9 +526,10 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	PercentileBuckets  ParamItem `refreshable:"true"`
-	PercentileMaxCells ParamItem `refreshable:"true"`
-	GroupByMaxGroups   ParamItem `refreshable:"false"`
+	PercentileBuckets        ParamItem `refreshable:"true"`
+	PercentileMaxCells       ParamItem `refreshable:"true"`
+	GroupByMaxGroups         ParamItem `refreshable:"false"`
+	GroupByMaxDistinctValues ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2138,6 +2139,21 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		},
 	}
 	p.GroupByMaxGroups.Init(base.mgr)
+	p.GroupByMaxDistinctValues = ParamItem{
+		Key:          "common.groupBy.maxDistinctValues",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Forbidden:    true,
+		Doc:          "Maximum number of unique non-null (group, value) pairs per DISTINCT input field in each segment or reducer. Repeated pairs do not consume additional slots. Invalid or non-positive values use the default.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.GroupByMaxDistinctValues.DefaultValue
+			}
+			return v
+		},
+	}
+	p.GroupByMaxDistinctValues.Init(base.mgr)
 	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
 	p.PercentileBuckets.Init(base.mgr)
 	p.PercentileMaxCells = ParamItem{

@@ -338,6 +338,18 @@ class SegcoreConfig {
         max_group_by_groups_ = v;
     }
 
+    static constexpr int64_t kDefaultMaxDistinctValues = 1000000;
+
+    int64_t
+    get_max_distinct_values() const {
+        return max_distinct_values_;
+    }
+
+    void
+    set_max_distinct_values(int64_t v) {
+        max_distinct_values_ = v > 0 ? v : kDefaultMaxDistinctValues;
+    }
+
     void
     set_interim_index_mem_expansion_rate(float rate) {
         interim_index_mem_expansion_rate_ = rate;
@@ -431,6 +443,7 @@ class SegcoreConfig {
     inline static bool reject_remote_vector_output_ = false;
     inline static float interim_index_mem_expansion_rate_ = 1.15f;
     inline static int64_t max_group_by_groups_ = kDefaultMaxGroupByGroups;
+    inline static int64_t max_distinct_values_ = kDefaultMaxDistinctValues;
 };
 
 }  // namespace milvus::segcore

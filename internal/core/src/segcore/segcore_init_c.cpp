@@ -226,6 +226,13 @@ SegcoreSetMaxGroupByGroups(const int64_t value) {
 }
 
 extern "C" void
+SegcoreSetMaxDistinctValues(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_max_distinct_values(value);
+}
+
+extern "C" void
 SegcoreSetSubDim(const int64_t value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();

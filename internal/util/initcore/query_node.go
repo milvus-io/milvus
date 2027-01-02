@@ -105,6 +105,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	cMaxGroupByGroups := C.int64_t(paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64())
 	C.SegcoreSetMaxGroupByGroups(cMaxGroupByGroups)
+	C.SegcoreSetMaxDistinctValues(C.int64_t(paramtable.Get().CommonCfg.GroupByMaxDistinctValues.GetAsInt64()))
 
 	SyncPreferFieldDataWhenIndexHasRawData(ctx, paramtable.Get())
 	SyncAsyncGrowingIndexBuild(ctx, paramtable.Get())

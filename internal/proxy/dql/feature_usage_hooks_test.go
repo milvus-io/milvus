@@ -563,9 +563,10 @@ func aggregatesOf(t *testing.T, exprs ...string) []agg.LogicalAggregate {
 	t.Helper()
 	var out []agg.LogicalAggregate
 	for _, e := range exprs {
-		_, op, _ := agg.MatchAggregationExpression(e)
+		expr, ok := agg.ParseAggregationExpression(e)
+		require.True(t, ok, e)
 		fieldType := schemapb.DataType_Int64
-		operator, err := agg.NewAggregate(op, 100, e, fieldType)
+		operator, err := agg.NewAggregate(expr.Operator, 100, e, fieldType)
 		require.NoError(t, err, e)
 		out = append(out, operator)
 	}
@@ -675,6 +676,18 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 		before := counterSnapshot()
 		collectHybridShape(2, featureusage.HybridFamilyDense, nil)
 		assert.Empty(t, delta(before, counterSnapshot()))
+	})
+
+	t.Run("shared DISTINCT state preserves logical aggregation counters", func(t *testing.T) {
+		fields := []string{"sum(distinct val)", "avg(distinct val)", "sum(val)"}
+		_, _, _, aggregates, _, err := translateOutputFields(fields, mustNewSchemaInfo(testSchema()), false)
+		require.NoError(t, err)
+		before := counterSnapshot()
+		recordQueryAggregationFeatures(aggregates)
+		assert.Equal(t, map[string]int64{
+			"query_aggregation=sum": 1,
+			"query_aggregation=avg": 1,
+		}, delta(before, counterSnapshot()))
 	})
 
 	t.Run("query aggregation uses logical names for aliased metrics", func(t *testing.T) {

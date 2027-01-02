@@ -28,25 +28,38 @@ var (
 	// Define the regular expression pattern once to avoid repeated concatenation.
 	aggregationTypes = kSum + `|` + kCount + `|` + kAvg + `|` + kMin + `|` + kMax + `|` +
 		kVarPop + `|` + kVarSamp + `|` + kStddevPop + `|` + kStddevSamp
-	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*([\w\*]*)\s*\)$`)
+	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*(?:(?:(distinct)\s+)?([\w\*]+))?\s*\)$`)
 )
 
-// MatchAggregationExpression return isAgg, operator name, operator parameter
-func MatchAggregationExpression(expression string) (bool, string, string) {
-	// FindStringSubmatch returns the full match and submatches.
-	matches := aggregationPattern.FindStringSubmatch(expression)
-	if len(matches) > 0 {
-		// Return true, the operator, and the captured parameter.
-		return true, strings.ToLower(matches[1]), strings.TrimSpace(matches[2])
+// AggregateExpression preserves field spelling and separates input modifiers
+// from the normalized aggregate name.
+type AggregateExpression struct {
+	Operator string
+	Field    string
+	Distinct bool
+}
+
+func ParseAggregationExpression(expression string) (AggregateExpression, bool) {
+	m := aggregationPattern.FindStringSubmatch(expression)
+	if m == nil {
+		return AggregateExpression{}, false
 	}
-	return false, "", ""
+	return AggregateExpression{Operator: strings.ToLower(m[1]), Field: m[3], Distinct: m[2] != ""}, true
+}
+
+func (e AggregateExpression) Canonical() string {
+	arg := e.Field
+	if e.Distinct {
+		arg = "distinct " + arg
+	}
+	return e.Operator + "(" + arg + ")"
 }
 
 // CanonicalExpression normalizes the function name and spacing while
 // preserving the case of the input field. Group keys pass through unchanged.
 func CanonicalExpression(name string) string {
-	if ok, op, arg := MatchAggregationExpression(name); ok {
-		return op + "(" + arg + ")"
+	if expr, ok := ParseAggregationExpression(name); ok {
+		return expr.Canonical()
 	}
 	return name
 }

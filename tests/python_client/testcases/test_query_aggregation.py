@@ -338,6 +338,55 @@ class TestQueryAggregationSharedV2(TestMilvusClientV2Base):
 
         log.info("test_single_group_by_multiple_aggregations passed")
 
+    @pytest.mark.tags(CaseLabel.L0)
+    @pytest.mark.parametrize("keys", [[], ["c1"], ["c1", "c6"], ["c10_nullable_varchar"]])
+    def test_count_distinct_types(self, keys):
+        """Check all supported types, independent sets and shared DISTINCT inputs against pandas."""
+        fields = ["c7_int8", "c2", "c3", "c8_int64", "c9_float", "c4", "c10_nullable_varchar"]
+        counts = [f"count(distinct {field})" for field in fields]
+        outputs = keys + counts + ["count(*)", "count(c2)", "sum(distinct c2)", "avg(distinct c2)"]
+        results, _ = self.query(
+            self._client(), self.collection_name, filter="c3 >= 500", group_by_fields=keys, output_fields=outputs
+        )
+
+        frame = self.datas[self.datas.c3 >= 500]
+        expected = {(): frame}
+        if keys:
+            expected = {}
+            for key, rows in frame.groupby(keys, dropna=False):
+                key = key if isinstance(key, tuple) else (key,)
+                expected[tuple(None if pd.isna(value) else value for value in key)] = rows
+        for row in results:
+            group = expected.pop(tuple(row[key] for key in keys))
+            assert row["count(*)"] == len(group)
+            assert row["count(c2)"] == group.c2.count()
+            for field, expr in zip(fields, counts):
+                assert row[expr] == group[field].nunique()
+            unique = group.c2.dropna().drop_duplicates()
+            assert row["sum(distinct c2)"] == unique.sum()
+            assert row["avg(distinct c2)"] == pytest.approx(unique.mean())
+        assert not expected
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("expr", ["c3 < 0", "c2 is null"])
+    def test_count_distinct_empty_and_null(self, expr):
+        """An empty global input has one result, while an empty grouped input has no groups."""
+        client = self._client()
+        outputs = ["count(*)", "count(distinct c2)", "sum(distinct c2)", "avg(distinct c2)"]
+        results, _ = self.query(client, self.collection_name, filter=expr, output_fields=outputs)
+        expected_count = 0 if expr == "c3 < 0" else self.datas.c2.isna().sum()
+        assert len(results) == 1
+        assert [results[0][field] for field in outputs] == [expected_count, 0, None, None]
+        grouped, _ = self.query(
+            client,
+            self.collection_name,
+            filter=expr,
+            group_by_fields=["c1"],
+            output_fields=["c1", "count(distinct c2)"],
+        )
+        expected_keys = set() if expected_count == 0 else set(self.datas.loc[self.datas.c2.isna(), "c1"])
+        assert sorted((r["c1"], r["count(distinct c2)"]) for r in grouped) == [(k, 0) for k in sorted(expected_keys)]
+
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("func", ["var_pop", "var_samp", "stddev_pop", "stddev_samp"])
     def test_variance_aggregation(self, func):
@@ -1528,6 +1577,58 @@ class TestQueryAggregationIndependentV2(TestMilvusClientV2Base):
 
     Note: Nullable field aggregation is now covered by the shared collection tests.
     """
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_count_distinct_across_segments(self):
+        """Overlapping sealed and growing sets must be unioned before counting, including across shards."""
+        client = self._client()
+        name = cf.gen_unique_str(prefix)
+        schema = self.create_schema(client, enable_dynamic_field=False)[0]
+        schema.add_field("pk", DataType.INT64, is_primary=True)
+        schema.add_field("i8", DataType.INT8)
+        schema.add_field("i64", DataType.INT64)
+        schema.add_field("f", DataType.FLOAT)
+        schema.add_field("label", DataType.VARCHAR, max_length=32, nullable=True)
+        schema.add_field("vec", DataType.FLOAT_VECTOR, dim=8)
+        self.create_collection(client, name, schema=schema, num_shards=2)
+        index_params = self.prepare_index_params(client)[0]
+        index_params.add_index(field_name="vec", metric_type="L2", index_type="FLAT", params={})
+        self.create_index(client, name, index_params=index_params)
+
+        # Each insert contributes 4097 consecutive integers with 2049 in common.
+        for part in range(2):
+            rows = [
+                {
+                    "pk": part * 4097 + i,
+                    "i8": i % 256 - 128,
+                    "i64": 2**53 + part * 2048 + i,
+                    "f": (-0.0, 0.0, 0.1, -0.1)[i % 4],
+                    "label": (None, "", "书", f"part{part}")[i % 4],
+                    "vec": [0.1] * 8,
+                }
+                for i in range(4097)
+            ]
+            self.insert(client, name, data=rows)
+            if part == 0:
+                self.flush(client, name)
+                self.load_collection(client, name)
+
+        outputs = [
+            "count(*)",
+            "count(distinct i8)",
+            "COUNT(DISTINCT i64)",
+            "count(distinct f)",
+            "count(distinct label)",
+        ]
+        results, _ = self.query(client, name, output_fields=outputs, consistency_level="Strong")
+        assert len(results) == 1
+        assert [results[0][field] for field in outputs] == [8194, 256, 6145, 3, 4]
+
+        self.flush(client, name)
+        results, _ = self.query(client, name, output_fields=["count(distinct i64)"], consistency_level="Strong")
+        assert len(results) == 1
+        assert results[0]["count(distinct i64)"] == 6145
+        self.drop_collection(client, name)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_variance_null_and_small_groups(self):
