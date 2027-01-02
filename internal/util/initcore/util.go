@@ -199,11 +199,13 @@ func S3CRTQueueSizes() uint32 {
 	return s3CRTQueueSizes.Load()
 }
 
-// InitStorageRuntime configures Arrow and Tokio before any component uses storage.
+// InitStorageRuntime configures Arrow, Tokio, and startup-only storage settings
+// before any component uses storage.
 // Standalone components share the runtime, including the first initialization error:
 // a failed initialization must never look successful to a later component.
 func InitStorageRuntime() error {
 	initStorageRuntimeOnce.Do(func() {
+		pt := paramtable.Get()
 		cpuThreads, err := ResolveArrowCPUThreadPoolCapacity()
 		if err != nil {
 			initStorageRuntimeErr = err
@@ -214,33 +216,39 @@ func InitStorageRuntime() error {
 			initStorageRuntimeErr = err
 			return
 		}
-		status := C.InitStorageRuntime(C.int(cpuThreads), C.int(ioThreads))
-		initStorageRuntimeErr = HandleCStatus(&status, "configure storage runtime failed")
-		if initStorageRuntimeErr != nil {
+		internalBackend, externalBackend, err := pt.CommonCfg.ParquetReaderBackends()
+		if err != nil {
+			initStorageRuntimeErr = err
 			return
 		}
 		// Publish node-local settings once, including on coordinators that open
 		// manifests without initializing the QueryNode filesystem.
-		cfg := &paramtable.Get().MinioCfg
-		if size := cfg.CRTQueueSizes.GetAsUint32(); size > 0 {
-			status = C.InitS3CrtQueueSizes(C.uint32_t(size))
-			initStorageRuntimeErr = HandleCStatus(&status, "InitS3CrtQueueSizes failed")
-			if initStorageRuntimeErr != nil {
-				return
-			}
-			s3CRTQueueSizes.Store(size)
-		}
+		cfg := &pt.MinioCfg
+		crtQueueSizes := cfg.CRTQueueSizes.GetAsUint32()
 		forceFlat := cfg.AzureForceFlatNamespace.GetAsBool()
-		status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
-		initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
+
+		cReader := C.CString(internalBackend)
+		defer C.free(unsafe.Pointer(cReader))
+		cExternalReader := C.CString(externalBackend)
+		defer C.free(unsafe.Pointer(cExternalReader))
+
+		status := C.InitStorageRuntime(C.CStorageRuntimeConfig{
+			cpu_threads:                     C.int(cpuThreads),
+			io_threads:                      C.int(ioThreads),
+			s3_crt_queue_sizes:              C.uint32_t(crtQueueSizes),
+			azure_force_flat_namespace:      C.bool(forceFlat),
+			parquet_reader_backend:          cReader,
+			external_parquet_reader_backend: cExternalReader,
+		})
+		initStorageRuntimeErr = HandleCStatus(&status, "configure storage runtime failed")
 		if initStorageRuntimeErr != nil {
 			return
 		}
-		initStorageRuntimeErr = initParquetReaderBackend(paramtable.Get())
-		if initStorageRuntimeErr == nil {
-			mlog.Info(context.TODO(), "storage runtime configured",
-				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))
+		if crtQueueSizes > 0 {
+			s3CRTQueueSizes.Store(crtQueueSizes)
 		}
+		mlog.Info(context.TODO(), "storage runtime configured",
+			mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))
 	})
 	return initStorageRuntimeErr
 }

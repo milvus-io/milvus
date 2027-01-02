@@ -31,12 +31,25 @@ package initcore
 */
 import "C"
 
-func nativeS3CRTQueueSizes() uint32 {
-	return uint32(C.GetS3CrtQueueSizes())
+type storageRuntimeConfig struct {
+	cpuThreads                   int
+	ioThreads                    int
+	s3CRTQueueSizes              uint32
+	azureForceFlatNamespace      bool
+	parquetReaderBackend         string
+	externalParquetReaderBackend string
 }
 
-func parquetReaderBackends() (internal, external string) {
-	return C.GoString(C.GetParquetReaderBackend(false)), C.GoString(C.GetParquetReaderBackend(true))
+func nativeStorageRuntimeConfig() storageRuntimeConfig {
+	cfg := C.GetStorageRuntimeConfig()
+	return storageRuntimeConfig{
+		cpuThreads:                   int(cfg.cpu_threads),
+		ioThreads:                    int(cfg.io_threads),
+		s3CRTQueueSizes:              uint32(cfg.s3_crt_queue_sizes),
+		azureForceFlatNamespace:      bool(cfg.azure_force_flat_namespace),
+		parquetReaderBackend:         C.GoString(cfg.parquet_reader_backend),
+		externalParquetReaderBackend: C.GoString(cfg.external_parquet_reader_backend),
+	}
 }
 
 // CleanArrowFileSystem cleans the filesystem cache

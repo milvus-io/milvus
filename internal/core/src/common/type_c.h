@@ -132,6 +132,15 @@ typedef struct CArrowReaderConfig {
     int64_t range_size_limit_bytes;
 } CArrowReaderConfig;
 
+typedef struct CStorageRuntimeConfig {
+    int cpu_threads;
+    int io_threads;
+    uint32_t s3_crt_queue_sizes;
+    bool azure_force_flat_namespace;
+    const char* parquet_reader_backend;
+    const char* external_parquet_reader_backend;
+} CStorageRuntimeConfig;
+
 typedef struct CMmapConfig {
     const char* cache_read_ahead_policy;
     const char* mmap_path;

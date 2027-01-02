@@ -216,20 +216,19 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
     // including node-local settings absent from the job messages.
     auto& singleton =
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-    const auto previous_queue_sizes = singleton.GetS3CrtQueueSizes();
+    const auto previous_runtime_config = singleton.GetStorageRuntimeConfig();
     const auto previous_reader_limits = singleton.GetArrowReaderLimits();
-    const auto previous_parquet_reader_backends =
-        singleton.GetParquetReaderBackends();
     const auto restore = folly::makeGuard([&] {
-        singleton.SetS3CrtQueueSizes(previous_queue_sizes);
+        singleton.SetStorageRuntimeConfig(previous_runtime_config);
         singleton.SetArrowReaderConfig(
             previous_reader_limits.hole_size_limit_bytes,
             previous_reader_limits.range_size_limit_bytes);
-        singleton.SetParquetReaderBackends(previous_parquet_reader_backends);
     });
-    singleton.SetS3CrtQueueSizes(180);
+    auto runtime_config = previous_runtime_config;
+    runtime_config.s3_crt_queue_sizes = 180;
+    runtime_config.parquet_reader_backends = {"rust", "cpp"};
+    singleton.SetStorageRuntimeConfig(runtime_config);
     singleton.SetArrowReaderConfig(1024, 4096);
-    singleton.SetParquetReaderBackends({"rust", "cpp"});
     config.address = "objects.example:9000";
     config.log_level = "warn";
     config.crt_queue_sizes = 0;
@@ -334,8 +333,11 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
 }
 
 TEST(StorageProperties, AzureForceFlatNamespaceIsNodeLocal) {
+    auto& singleton =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
+    const auto previous = singleton.GetStorageRuntimeConfig();
     const auto restore =
-        folly::makeGuard([] { InitAzureForceFlatNamespace(false); });
+        folly::makeGuard([&] { singleton.SetStorageRuntimeConfig(previous); });
     CStorageConfig config{};
     config.storage_type = "remote";
     config.cloud_provider = "azure";
@@ -350,7 +352,8 @@ TEST(StorageProperties, AzureForceFlatNamespaceIsNodeLocal) {
     EXPECT_FALSE(force_flat());
 
     // Published once per process; configs from job messages follow it.
-    const auto status = InitAzureForceFlatNamespace(true);
-    ASSERT_EQ(status.error_code, milvus::Success);
+    auto updated = previous;
+    updated.azure_force_flat_namespace = true;
+    singleton.SetStorageRuntimeConfig(updated);
     EXPECT_TRUE(force_flat());
 }
