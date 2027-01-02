@@ -58,7 +58,8 @@ type ManifestIOContext struct {
 	mu        sync.Mutex
 	closeOnce sync.Once
 	callers   sync.WaitGroup
-	stopping  chan struct{}
+	stopping  context.Context
+	stop      context.CancelFunc
 	closed    bool
 	once      sync.Once
 	initErr   error
@@ -68,6 +69,9 @@ type ManifestIOContext struct {
 	tasks     chan manifestTask
 	workers   sync.WaitGroup
 	slots     chan struct{}
+	// Timed reads own the process permit from admission through the open
+	// callback. The executor mode is fixed before any workers start.
+	readTimeout time.Duration
 	// taskMu protects demand accounting, including tasks executing native code.
 	// Workers grow to meet demand and remain available until Close joins them.
 	taskMu       sync.Mutex
@@ -76,7 +80,17 @@ type ManifestIOContext struct {
 }
 
 func NewManifestIOContext(concurrency int) *ManifestIOContext {
-	return &ManifestIOContext{slots: make(chan struct{}, max(1, concurrency)), stopping: make(chan struct{})}
+	stopping, stop := context.WithCancel(context.Background())
+	return &ManifestIOContext{slots: make(chan struct{}, max(1, concurrency)), stopping: stopping, stop: stop}
+}
+
+// NewManifestReadIOContext gives each GetManifest*Async open its own timeout
+// after local and process admission. A positive timeout restricts this executor
+// to reads that wait for completion. A zero timeout keeps the default mode.
+func NewManifestReadIOContext(concurrency int, timeout time.Duration) *ManifestIOContext {
+	io := NewManifestIOContext(concurrency)
+	io.readTimeout = timeout
+	return io
 }
 
 func (io *ManifestIOContext) init() {
@@ -102,22 +116,32 @@ func (io *ManifestIOContext) init() {
 func (io *ManifestIOContext) runWorker() {
 	defer io.workers.Done()
 	for task := range io.tasks {
-		// The native task performs blocking manifest I/O on this goroutine's
-		// OS thread. Bound worker execution by the process-wide manifest FFI
-		// budget, not just this context's capacity: many short-lived contexts
-		// (GC, copy-segment, backfill, index reads) share one process.
-		acquireManifestFFI(context.Background())
+		// Timed reads already hold a permit. Acquiring it twice would
+		// deadlock even a single read with a one-slot process budget.
+		if io.readTimeout <= 0 {
+			acquireManifestFFI(context.Background())
+		}
 		C.milvusRunManifestTask(task.run, task.data)
-		releaseManifestFFI()
+		if io.readTimeout <= 0 {
+			releaseManifestFFI()
+		}
 		io.taskMu.Lock()
 		io.pendingTasks--
 		io.taskMu.Unlock()
 	}
 }
 
+// Callback submissions and commits require worker-owned admission.
+func (io *ManifestIOContext) acquire(ctx context.Context) error {
+	if io.readTimeout > 0 {
+		return merr.WrapErrServiceInternalMsg("timed manifest reader only supports GetManifest reads")
+	}
+	return io.acquireLocal(ctx)
+}
+
 // Admission registers callers before waiting. Closing wakes queued callers and
 // waits for active transactions without holding a lock across native callbacks.
-func (io *ManifestIOContext) acquire(ctx context.Context) error {
+func (io *ManifestIOContext) acquireLocal(ctx context.Context) error {
 	io.mu.Lock()
 	if io.closed {
 		io.mu.Unlock()
@@ -130,7 +154,7 @@ func (io *ManifestIOContext) acquire(ctx context.Context) error {
 	case <-ctx.Done():
 		io.callers.Done()
 		return ctx.Err()
-	case <-io.stopping:
+	case <-io.stopping.Done():
 		io.callers.Done()
 		return merr.WrapErrServiceUnavailable("manifest IO context is closed")
 	}
@@ -139,7 +163,7 @@ func (io *ManifestIOContext) acquire(ctx context.Context) error {
 		return err
 	}
 	select {
-	case <-io.stopping:
+	case <-io.stopping.Done():
 		io.release()
 		return merr.WrapErrServiceUnavailable("manifest IO context is closed")
 	default:
@@ -152,6 +176,23 @@ func (io *ManifestIOContext) acquire(ctx context.Context) error {
 	return nil
 }
 
+// Close can cancel a queued reader, but must drain a submitted native open.
+// Keep the admission context separate so closing never cancels accepted I/O.
+func (io *ManifestIOContext) acquireReadFFI(ctx context.Context) error {
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(io.stopping, cancel)
+	defer stop()
+	err := acquireManifestFFI(waitCtx)
+	if io.stopping.Err() != nil {
+		if err == nil {
+			releaseManifestFFI()
+		}
+		return merr.WrapErrServiceUnavailable("manifest IO context is closed")
+	}
+	return err
+}
+
 func (io *ManifestIOContext) release() {
 	<-io.slots
 	io.callers.Done()
@@ -161,7 +202,7 @@ func (io *ManifestIOContext) Close() {
 	io.closeOnce.Do(func() {
 		io.mu.Lock()
 		io.closed = true
-		close(io.stopping)
+		io.stop()
 		io.mu.Unlock()
 		io.callers.Wait()
 		if io.native == nil {
@@ -502,10 +543,19 @@ func getManifestAsync(ctx context.Context, io *ManifestIOContext, manifestPath s
 	if err != nil {
 		return nil, err
 	}
-	if err := io.acquire(ctx); err != nil {
+	if err := io.acquireLocal(ctx); err != nil {
 		return nil, err
 	}
 	defer io.release()
+	if io.readTimeout > 0 {
+		if err := io.acquireReadFFI(ctx); err != nil {
+			return nil, err
+		}
+		defer releaseManifestFFI()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, io.readTimeout)
+		defer cancel()
+	}
 	txn, err := io.open(ctx, revision, config, C.LOON_TRANSACTION_RESOLVE_FAIL)
 	if err != nil {
 		return nil, err

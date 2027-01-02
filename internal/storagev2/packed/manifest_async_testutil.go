@@ -78,7 +78,8 @@ func milvusTestManifestBlock(token C.uintptr_t) {
 }
 
 func testQueueManifestBlock(io *ManifestIOContext, release <-chan struct{}) (<-chan struct{}, error) {
-	if err := io.acquire(context.Background()); err != nil {
+	// Occupy a worker without submitting a storage operation.
+	if err := io.acquireLocal(context.Background()); err != nil {
 		return nil, err
 	}
 	defer io.release()

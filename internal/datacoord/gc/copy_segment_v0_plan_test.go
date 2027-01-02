@@ -261,8 +261,10 @@ func (f *v0CopyPlanFixture) dispatch(task *copysegment.Task) {
 			f.acceptOnWorker(req)
 			return nil
 		}).Once()
-	task.CreateTaskOnWorker(7, cluster, taskcommon.Resource{})
-	require.Equal(f.t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
+	require.Eventually(f.t, func() bool {
+		task.CreateTaskOnWorker(7, cluster, taskcommon.Resource{})
+		return task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+	}, 5*time.Second, 5*time.Millisecond)
 }
 
 func (f *v0CopyPlanFixture) query(task *copysegment.Task, alter func([]*datapb.CopySegmentResult)) {

@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -204,6 +205,9 @@ func (c *Checker) Start() {
 // This can be called multiple times safely (only closes once).
 func (c *Checker) Close() {
 	c.closeOnce.Do(func() {
+		if m, ok := c.CopyMeta.(*Meta); ok {
+			m.CloseSnapshotCaches()
+		}
 		close(c.closeChan)
 	})
 }
@@ -366,6 +370,9 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 
 	if job.(*Job).GetCreatesCollection() && len(job.GetIdMappings()) > 0 {
 		if err := c.registerRestoreSegments(job); err != nil {
+			if errors.Is(err, errCopySnapshotLoading) {
+				return
+			}
 			if IsPermanentSnapshotError(err) {
 				if saveErr := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
 					UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed), UpdateCopyJobReason(err.Error())); saveErr != nil {
@@ -648,7 +655,9 @@ func (c *Checker) finishJob(job CopySegmentJob, totalRows int64) {
 	if createsCollection {
 		ready, err := c.materializeRestoreDeletes(job)
 		if err != nil || !ready {
-			log.Warn(c.Ctx, "waiting for restored delete materialization", mlog.Err(err))
+			if !errors.Is(err, errCopySnapshotLoading) {
+				log.Warn(c.Ctx, "waiting for restored delete materialization", mlog.Err(err))
+			}
 			return
 		}
 	}

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
@@ -911,8 +912,33 @@ func (r *SnapshotReader) readManifests(ctx context.Context, paths []string, form
 	return segments, nil
 }
 
+type snapshotReadTimeoutKey struct{}
+
+// WithSnapshotReadTimeout returns a context that bounds each individual remote
+// metadata, segment manifest, or deferred index manifest read under
+// SnapshotReader and ResolveSnapshotIndexFiles*. Callers that do not set this
+// key retain their existing context behavior unchanged.
+func WithSnapshotReadTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, snapshotReadTimeoutKey{}, timeout)
+}
+
+func applySnapshotReadTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if timeout, ok := ctx.Value(snapshotReadTimeoutKey{}).(time.Duration); ok && timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return ctx, func() {}
+}
+
 func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) (*datapb.SnapshotMetadata, error) {
-	data, err := r.chunkManager.Read(ctx, NormalizeSnapshotObjectPath(filePath))
+	readCtx, cancel := applySnapshotReadTimeout(ctx)
+	defer cancel()
+	data, err := r.chunkManager.Read(readCtx, NormalizeSnapshotObjectPath(filePath))
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to read metadata file")
 	}
@@ -926,7 +952,9 @@ func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) 
 
 // ReadSegmentManifest reads one snapshot Avro using its captured format version.
 func (r *SnapshotReader) ReadSegmentManifest(ctx context.Context, filePath string, formatVersion int) (*datapb.SegmentDescription, error) {
-	data, err := r.chunkManager.Read(ctx, NormalizeSnapshotObjectPath(filePath))
+	readCtx, cancel := applySnapshotReadTimeout(ctx)
+	defer cancel()
+	data, err := r.chunkManager.Read(readCtx, NormalizeSnapshotObjectPath(filePath))
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to read manifest file")
 	}

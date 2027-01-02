@@ -537,6 +537,11 @@ func (s *globalTaskScheduler) schedule() {
 			s.mu.RUnlock(task.GetTaskID())
 			continue
 		}
+		if deferrable, ok := unwrapScheduledTask(task).(DeferrableTask); ok && task.GetTaskState() == taskcommon.Init && deferrable.ShouldDeferDispatch() {
+			delayed = append(delayed, task)
+			s.mu.RUnlock(task.GetTaskID())
+			continue
+		}
 		if local, ok := unwrapScheduledTask(task).(CoordinatorTask); ok && task.GetTaskState() == taskcommon.Init && local.CanCompleteOnCoordinator() {
 			// Keep ownership while completion runs, but do not await its metadata
 			// writes in this scheduling round or charge worker resources for it.

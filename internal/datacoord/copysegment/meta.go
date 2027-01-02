@@ -265,6 +265,9 @@ func (t *copySegmentTasks) getByCollectionID(collectionID int64) []CopySegmentTa
 type Meta struct {
 	mu           lock.RWMutex // Protects jobs and tasks maps
 	ctx          context.Context
+	loaderCtx    context.Context
+	cancelLoads  context.CancelFunc
+	preloads     *snapshotLoadQueue
 	Jobs         map[int64]CopySegmentJob // Job ID -> Job mapping (in-memory cache)
 	Tasks        *copySegmentTasks        // Task collection (in-memory cache)
 	Catalog      metastore.GenericCatalog // Persistent storage backend (etcd)
@@ -313,9 +316,15 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, m
 		return nil, err
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	loaderCtx, cancelLoads := context.WithCancel(ctx)
 	tasks := NewCopySegmentTasks()
 	copySegmentMeta := &Meta{
 		ctx:          ctx,
+		loaderCtx:    loaderCtx,
+		cancelLoads:  cancelLoads,
 		Catalog:      catalog,
 		meta:         mt,
 		indexMeta:    indexMeta,
@@ -351,10 +360,12 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, m
 	// Reconstruct job objects with time recorders
 	jobs := make(map[int64]CopySegmentJob)
 	for _, job := range restoredJobs {
+		cache := &CopySegmentSnapshotCache{}
+		cache.bind(loaderCtx, nil)
 		jobs[job.GetJobId()] = &Job{
 			CopySegmentJob: job,
 			Tr:             timerecord.NewTimeRecorder("copy segment job"),
-			SnapshotCache:  &CopySegmentSnapshotCache{},
+			SnapshotCache:  cache,
 		}
 	}
 
@@ -403,6 +414,11 @@ func (m *Meta) AddJob(ctx context.Context, job CopySegmentJob) error {
 	if err != nil {
 		return err
 	}
+	loaderCtx := m.loaderCtx
+	if loaderCtx == nil {
+		loaderCtx = m.ctx
+	}
+	job.(*Job).SnapshotCache.bind(loaderCtx, m.preloads)
 	m.Jobs[job.GetJobId()] = job
 	return nil
 }
@@ -590,7 +606,9 @@ func (m *Meta) updateJobStateAndReleaseRef(ctx context.Context, jobID int64, tar
 	wasTerminal := previousState == datapb.CopySegmentJobState_CopySegmentJobCompleted ||
 		previousState == datapb.CopySegmentJobState_CopySegmentJobFailed
 
+	var prevCache *CopySegmentSnapshotCache
 	if isTerminal && !wasTerminal {
+		prevCache = prevJob.(*Job).SnapshotCache
 		updatedJob.(*Job).SnapshotCache = nil
 	}
 	shouldUnpin := isTerminal && !wasTerminal && updatedJob.GetPinId() > 0
@@ -598,6 +616,10 @@ func (m *Meta) updateJobStateAndReleaseRef(ctx context.Context, jobID int64, tar
 	sourceCollectionID := updatedJob.GetSourceCollectionId()
 	snapshotName := updatedJob.GetSnapshotName()
 	m.mu.Unlock()
+
+	if prevCache != nil {
+		prevCache.Close()
+	}
 
 	if !shouldUnpin {
 		return nil
@@ -680,6 +702,29 @@ func (m *Meta) RemoveJob(ctx context.Context, jobID int64) error {
 		delete(m.Jobs, jobID)
 	}
 	return nil
+}
+
+// CloseSnapshotCaches cancels any in-flight snapshot loads for jobs tracked by
+// this Meta so DataCoord shutdown stops detached loads immediately rather than
+// waiting for a parent coordinator context cancellation.
+func (m *Meta) CloseSnapshotCaches() {
+	if m == nil {
+		return
+	}
+	if m.cancelLoads != nil {
+		m.cancelLoads()
+	}
+	m.mu.RLock()
+	caches := make([]*CopySegmentSnapshotCache, 0, len(m.Jobs))
+	for _, job := range m.Jobs {
+		if concrete, ok := job.(*Job); ok && concrete.SnapshotCache != nil {
+			caches = append(caches, concrete.SnapshotCache)
+		}
+	}
+	m.mu.RUnlock()
+	for _, cache := range caches {
+		cache.Close()
+	}
 }
 
 // ===========================================================================================
