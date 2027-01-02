@@ -2972,27 +2972,27 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         self.drop_role(client, role_name=tmp_role)
         self.drop_user(client, user_name=tmp_user)
 
-    def test_milvus_client_verify_grant_user_update_privilege(self, host, port):
-        """
-        target: test grant Global UpdateUser privilege
-        method: grant UpdateUser, user can update own password
-        expected: user update_password succeeds
-        """
+    def test_milvus_client_change_own_password_without_update_user(self, host, port):
+        """A user without an UpdateUser grant can change their own password and authenticate again."""
         client = self._client()
         user_name = cf.gen_unique_str(user_pre)
         password = cf.gen_str_by_length(contain_numbers=True)
-        role_name = cf.gen_unique_str(role_pre)
-
         self.create_user(client, user_name=user_name, password=password)
-        self.create_role(client, role_name=role_name)
-        self.grant_role(client, user_name=user_name, role_name=role_name)
-        self.grant_privilege_v2(client, role_name, "UpdateUser", collection_name="*", db_name="*")
-        time.sleep(10)
 
         uri = f"http://{host}:{port}"
         user_client, _ = self.init_milvus_client(uri=uri, user=user_name, password=password)
         new_password = cf.gen_str_by_length(contain_numbers=True)
-        self.update_password(user_client, user_name=user_name, old_password=password, new_password=new_password)
+        try:
+            self.update_password(user_client, user_name=user_name, old_password=password, new_password=new_password)
+        finally:
+            self.close(user_client)
+
+        fresh_client, _ = self.init_milvus_client(uri=uri, user=user_name, password=new_password)
+        try:
+            info, _ = self.describe_user(fresh_client, user_name=user_name)
+            assert info["user_name"] == user_name
+        finally:
+            self.close(fresh_client)
 
     def test_milvus_client_verify_grant_user_select_privilege(self, host, port):
         """
