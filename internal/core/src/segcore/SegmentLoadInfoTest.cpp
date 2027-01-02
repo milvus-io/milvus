@@ -289,6 +289,27 @@ TEST_F(SegmentLoadInfoTest,
                   INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED);
 }
 
+// Conversion and copying must preserve the recorded build version (including
+// zero for unknown) even when index parameters claim a newer version.
+TEST_F(SegmentLoadInfoTest, ScalarBuildVersionComesFromArtifactMetadata) {
+    SegmentLoadInfo info(proto_, schema_);
+    auto metadata = proto_.index_infos(0);
+    auto* param = metadata.add_index_params();
+    param->set_key(milvus::index::SCALAR_INDEX_ENGINE_VERSION);
+    param->set_value("6");
+    LoadIndexInfo assigned{};
+    for (const int version : {6, 3, 0}) {
+        metadata.set_current_scalar_index_version(version);
+        const auto converted = info.ConvertFieldIndexInfoToLoadIndexInfo(
+            &metadata, proto_.segmentid());
+        EXPECT_EQ(converted.scalar_index_build_version, version);
+        LoadIndexInfo copied(converted);
+        EXPECT_EQ(copied.scalar_index_build_version, version);
+        assigned = converted;
+        EXPECT_EQ(assigned.scalar_index_build_version, version);
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareScalarResourceEstimate) {
     proto::segcore::SegmentLoadInfo proto;
     proto.set_segmentid(100);

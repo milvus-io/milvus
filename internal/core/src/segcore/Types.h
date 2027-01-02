@@ -58,6 +58,8 @@ struct LoadIndexInfo {
     // Missing historical metadata preserves the compatibility estimate.
     std::optional<bool> encrypted;
     IndexVersion index_engine_version;
+    // Original worker-reported version, never inferred from index_params.
+    int32_t scalar_index_build_version{0};
     proto::schema::FieldSchema schema;
     int64_t index_size;  // It's the size of index file before compressing
     // (aka. the filesize before loading operation at knowhere),
@@ -100,6 +102,7 @@ struct LoadIndexInfo {
           skipped(other.skipped),
           uri(other.uri),
           index_engine_version(other.index_engine_version),
+          scalar_index_build_version(other.scalar_index_build_version),
           schema(other.schema),
           index_size(other.index_size),
           num_rows(other.num_rows),
@@ -133,6 +136,7 @@ struct LoadIndexInfo {
             skipped = other.skipped;
             uri = other.uri;
             index_engine_version = other.index_engine_version;
+            scalar_index_build_version = other.scalar_index_build_version;
             schema = other.schema;
             index_size = other.index_size;
             num_rows = other.num_rows;

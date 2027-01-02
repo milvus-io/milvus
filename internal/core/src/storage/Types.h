@@ -106,6 +106,8 @@ struct IndexMeta {
     milvus::proto::index::IndexStorePathVersion index_store_path_version{
         milvus::proto::index::IndexStorePathVersion::
             INDEX_STORE_PATH_VERSION_BUILD_ROOTED};
+    // Build provenance for this artifact, not the runtime engine setting.
+    int32_t scalar_index_build_version{0};
 };
 
 inline constexpr uint32_t kTalonStageLoadOpen = 1U << 0;

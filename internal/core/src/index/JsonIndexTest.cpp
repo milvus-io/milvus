@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -88,7 +89,8 @@ struct LoadedJsonOffsetStats {
 LoadedJsonOffsetStats
 BuildAndLoadJsonInvertedIndexForOffsetRegression(
     const std::vector<std::string>& json_raw_data,
-    const std::vector<uint8_t>* valid_data = nullptr) {
+    const std::vector<uint8_t>* valid_data = nullptr,
+    bool omit_null_offsets = false) {
     constexpr int64_t collection_id = 1;
     constexpr int64_t partition_id = 2;
     constexpr int64_t segment_id = 3;
@@ -156,6 +158,19 @@ BuildAndLoadJsonInvertedIndexForOffsetRegression(
 
     auto stats = json_index->Upload();
     auto index_files = stats->GetIndexFiles();
+
+    if (omit_null_offsets) {
+        // Model a legacy writer with failed casts but no field NULLs.
+        index_files.erase(
+            std::remove_if(
+                index_files.begin(),
+                index_files.end(),
+                [](const auto& file) {
+                    return boost::filesystem::path(file).filename() ==
+                           INDEX_NULL_OFFSET_FILE_NAME;
+                }),
+            index_files.end());
+    }
 
     build_ctx.set_for_loading_index(true);
     auto load_index = index::IndexFactory::GetInstance().CreateJsonIndex(
@@ -614,4 +629,29 @@ TEST(JsonIndexTest, TestLoadWithOnlySlicedNullOffsets) {
     EXPECT_EQ(stats.count, json_raw_data.size());
     EXPECT_EQ(stats.exists_count, 10);
     EXPECT_EQ(stats.null_count, 20);
+}
+
+TEST(JsonIndexTest, LegacyScalarCastValidityRequiresPostings) {
+    auto stats = BuildAndLoadJsonInvertedIndexForOffsetRegression(
+        {R"({"a":1})", R"({"a":"bad"})", R"({})", R"({"a":2})"}, nullptr, true);
+    EXPECT_EQ(stats.count, 4);
+    EXPECT_EQ(stats.exists_count, 3);
+    EXPECT_EQ(stats.null_count, 2);
+}
+
+TEST(JsonIndexTest, PackedScalarValidityRequiresOriginalBuildVersion) {
+    storage::IndexMeta meta;
+    Config config;
+    config[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    EXPECT_FALSE(HasCompletePackedJsonScalarValidity(meta, config));
+    for (int version : {3, 4, 5, 6, 7}) {
+        meta.scalar_index_build_version = version;
+        config[SCALAR_INDEX_ENGINE_VERSION] = version;
+        EXPECT_EQ(HasCompletePackedJsonScalarValidity(meta, config),
+                  version == 5 || version == 6);
+    }
+    meta.scalar_index_build_version = 6;
+    config[SCALAR_INDEX_ENGINE_VERSION] = 5;
+    EXPECT_FALSE(HasCompletePackedJsonScalarValidity(meta, config));
+    EXPECT_FALSE(HasCompletePackedJsonScalarValidity(meta, Config{}));
 }

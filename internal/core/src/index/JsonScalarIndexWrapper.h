@@ -44,6 +44,17 @@
 
 namespace milvus::index {
 
+// Engine 4 spans the scalar JSON writer fix. Only audited packed writers
+// qualify; a runtime parameter can veto but never establish provenance.
+inline bool
+HasCompletePackedJsonScalarValidity(const storage::IndexMeta& meta,
+                                    const Config& config) {
+    const auto version = meta.scalar_index_build_version;
+    return (version == 5 || version == 6) &&
+           GetValueFromConfig<int32_t>(config, SCALAR_INDEX_ENGINE_VERSION)
+                   .value_or(0) == version;
+}
+
 inline storage::FileManagerContext
 MakeJsonCastContext(const storage::FileManagerContext& ctx,
                     const JsonCastType& cast_type) {
@@ -190,7 +201,7 @@ class JsonScalarIndexWrapper : public BaseIndex {
                  has_non_exist);
         // BaseIndex::LoadEntries has fully initialized the base index, so
         // Count() is safe to call and we can eagerly build the exists bitmap.
-        BuildExistsBitset(this->Count());
+        FinalizeJsonLoad(&config);
     }
 
     // v2 format: override Load() to defer the eager exists bitmap build
@@ -200,7 +211,7 @@ class JsonScalarIndexWrapper : public BaseIndex {
     void
     Load(milvus::tracer::TraceContext ctx, const Config& config = {}) override {
         BaseIndex::Load(ctx, config);
-        BuildExistsBitset(this->Count());
+        FinalizeJsonLoad();
     }
 
     JsonCastType
@@ -398,6 +409,36 @@ class JsonScalarIndexWrapper : public BaseIndex {
     TargetBitmap exists_bitset_;
 
  private:
+    void
+    FinalizeJsonLoad(const Config* packed_config = nullptr) {
+        const auto count = this->Count();
+        BuildExistsBitset(count);
+        if constexpr (std::is_same_v<BaseIndex, InvertedIndexTantivy<T>>) {
+            if (cast_type_.data_type() == JsonCastType::DataType::ARRAY) {
+                return;
+            }
+            if (packed_config &&
+                HasCompletePackedJsonScalarValidity(
+                    json_file_manager_->GetIndexMeta(), *packed_config)) {
+                return;
+            }
+            // Older writers recorded only field NULLs. A comparable scalar
+            // must also have a posting; path existence is independent of it.
+            auto comparable = std::make_shared<TargetBitmap>(count);
+            this->wrapper_->regex_match_query(
+                nullptr,
+                [](void*, const uint8_t*, uintptr_t) { return true; },
+                comparable.get());
+            if (this->valid_bitmap_->size() != 0) {
+                *comparable &= *this->valid_bitmap_;
+            } else if (comparable->all()) {
+                return;  // Keep the shared all-valid sentinel.
+            }
+            this->validity_kind_ = BitmapValidity::Classify(*comparable);
+            this->valid_bitmap_ = std::move(comparable);
+        }
+    }
+
     JsonCastType cast_type_;
     std::string nested_path_;
     JsonCastFunction cast_function_;
