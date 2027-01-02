@@ -161,10 +161,20 @@ func TestExplainSearch(t *testing.T) {
 		assert.Equal(t, "v", out.Predicates.Template)
 		assert.Equal(t, int64(3), out.Predicates.Value)
 		assert.Equal(t, 0, out.UnknownNodeCount)
-		// output_fields is what the task put on the plan, here the primary
-		// key the task always adds.
-		require.Len(t, out.OutputFields, 1)
-		assert.Equal(t, testInt64Field, out.OutputFields[0].Name)
+		// output_fields is what the task put on the plan; requesting only the
+		// primary key omits it from plan.OutputFieldIds because IDs already carry PKs.
+		assert.Empty(t, out.OutputFields)
+
+		reqWithScalar := newRequest()
+		reqWithScalar.CollectionName = textCollName
+		reqWithScalar.OutputFields = []string{"text"}
+		outWithScalar, err := ExplainSearch(ctx, node, reqWithScalar)
+		require.NoError(t, err)
+		require.Len(t, outWithScalar.OutputFields, 2)
+		assert.ElementsMatch(t, []string{testInt64Field, "text"}, []string{
+			outWithScalar.OutputFields[0].Name,
+			outWithScalar.OutputFields[1].Name,
+		})
 	})
 
 	t.Run("invalid expression returns the search error", func(t *testing.T) {

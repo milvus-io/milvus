@@ -8540,6 +8540,330 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 		assert.Contains(t, plan.GetOutputFieldIds(), titleFieldID)
 		assert.Contains(t, plan.GetOutputFieldIds(), int64(100))
 	})
+
+	t.Run("no_non_pk_output_fields_omits_pk_from_plan_output_field_ids", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			outFields       []string
+			wantRequestedPK bool
+		}{
+			{name: "nil_output_fields", outFields: nil, wantRequestedPK: false},
+			{name: "explicit_pk_only", outFields: []string{"pk"}, wantRequestedPK: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				translated, userOut, userDyn, _, requestedPK, err := translateOutputFields(tc.outFields, schemaInfo, true)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantRequestedPK, requestedPK)
+				outIDs, err := getOutputFieldIDs(schemaInfo, translated)
+				require.NoError(t, err)
+				require.Empty(t, outIDs)
+
+				task := buildTask(translated)
+				task.Base = &commonpb.MsgBase{Timestamp: 1}
+				task.Nq, task.request.Nq = 1, 1
+				task.request.OutputFields = tc.outFields
+				task.OutputFieldsId = outIDs
+				task.userOutputFields = userOut
+				task.userDynamicFields = userDyn
+				task.userRequestedPkFieldExplicitly = requestedPK
+
+				require.NoError(t, task.initSearchRequest(ctx))
+				require.False(t, task.needRequery)
+
+				plan := &planpb.PlanNode{}
+				require.NoError(t, proto.Unmarshal(task.GetSerializedExprPlan(), plan))
+				assert.Empty(t, plan.GetOutputFieldIds())
+
+				chunk := &internalpb.SearchResults{
+					Status:     merr.Success(),
+					MetricType: metric.L2,
+					NumQueries: 1,
+					TopK:       10,
+					ResultData: &schemapb.SearchResultData{
+						NumQueries: 1,
+						TopK:       10,
+						Topks:      []int64{2},
+						Ids: &schemapb.IDs{
+							IdField: &schemapb.IDs_IntId{
+								IntId: &schemapb.LongArray{Data: []int64{10, 20}},
+							},
+						},
+						Scores: []float32{0.1, 0.2},
+					},
+				}
+				legacy := &fakeLegacyQueryClient{
+					searchResult: &queryclient.LegacySearchResult{
+						Results: []*internalpb.SearchResults{chunk},
+					},
+				}
+				task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
+				require.NoError(t, task.Execute(ctx))
+				require.NoError(t, task.PostExecute(ctx))
+				got := task.result.GetResults()
+				if tc.wantRequestedPK {
+					assert.Equal(t, []string{"pk"}, got.GetOutputFields())
+					require.Len(t, got.GetFieldsData(), 1)
+					assert.Equal(t, []int64{10, 20}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+				} else {
+					assert.Empty(t, got.GetOutputFields())
+					assert.Empty(t, got.GetFieldsData())
+				}
+			})
+		}
+	})
+
+	t.Run("omitted_varchar_pk_enforces_incremental_and_groupby_max_output_size", func(t *testing.T) {
+		varcharPKSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name: "varchar_pk_collection",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
+				{FieldID: 102, Name: "grp", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "1024"}}},
+			},
+		})
+		widePK1 := strings.Repeat("a", 600)
+		widePK2 := strings.Repeat("b", 600)
+		widePK3 := strings.Repeat("c", 600)
+
+		for _, stream := range []bool{false, true} {
+			t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+				params := paramtable.Get()
+				oldStream := params.ProxyCfg.EnableReduceStream.GetValue()
+				t.Cleanup(func() {
+					require.NoError(t, params.Save(params.ProxyCfg.EnableReduceStream.Key, oldStream))
+				})
+				require.NoError(t, params.Save(params.ProxyCfg.EnableReduceStream.Key, strconv.FormatBool(stream)))
+
+				makeChunk := func(pks []string, scores []float32, grpVals []string) *internalpb.SearchResults {
+					rd := &schemapb.SearchResultData{
+						NumQueries: 1,
+						TopK:       10,
+						Topks:      []int64{int64(len(pks))},
+						Ids: &schemapb.IDs{
+							IdField: &schemapb.IDs_StrId{
+								StrId: &schemapb.StringArray{Data: pks},
+							},
+						},
+						Scores: scores,
+					}
+					if len(grpVals) > 0 {
+						gbCol := &schemapb.FieldData{
+							FieldId:   102,
+							FieldName: "grp",
+							Type:      schemapb.DataType_VarChar,
+							Field: &schemapb.FieldData_Scalars{
+								Scalars: &schemapb.ScalarField{
+									Data: &schemapb.ScalarField_StringData{
+										StringData: &schemapb.StringArray{Data: grpVals},
+									},
+								},
+							},
+						}
+						rd.GroupByFieldValue = gbCol
+						rd.GroupByFieldValues = []*schemapb.FieldData{gbCol}
+					}
+					return &internalpb.SearchResults{
+						Status:     merr.Success(),
+						MetricType: metric.L2,
+						NumQueries: 1,
+						TopK:       10,
+						ResultData: rd,
+					}
+				}
+
+				runChunks := func(outFields []string, groupByField string, maxBytes int64, chunks []*internalpb.SearchResults) (int, error) {
+					withTempMaxOutputSize(t, maxBytes)
+					translated, userOut, userDyn, _, requestedPK, err := translateOutputFields(outFields, varcharPKSchema, true)
+					require.NoError(t, err)
+					outIDs, err := getOutputFieldIDs(varcharPKSchema, translated)
+					require.NoError(t, err)
+
+					task := buildTask(translated)
+					task.schema = varcharPKSchema
+					task.Base = &commonpb.MsgBase{Timestamp: 1}
+					task.Nq, task.request.Nq = 1, 1
+					task.request.OutputFields = outFields
+					if groupByField != "" {
+						task.request.SearchParams = append(append([]*commonpb.KeyValuePair(nil), task.request.SearchParams...),
+							&commonpb.KeyValuePair{Key: GroupByFieldKey, Value: groupByField},
+						)
+					}
+					task.OutputFieldsId = outIDs
+					task.userOutputFields = userOut
+					task.userDynamicFields = userDyn
+					task.userRequestedPkFieldExplicitly = requestedPK
+					require.NoError(t, task.initSearchRequest(ctx))
+					require.False(t, task.needRequery)
+					require.True(t, task.omittedPkFromPlan)
+
+					res := &queryclient.LegacySearchResult{}
+					var streamReader *searchTaskReduceStream
+					if stream {
+						streamReader = &searchTaskReduceStream{chunks: append([]*internalpb.SearchResults(nil), chunks...)}
+						res.Stream = streamReader
+					} else {
+						res.Results = chunks
+					}
+					task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: &fakeLegacyQueryClient{searchResult: res}}
+					if err := task.Execute(ctx); err != nil {
+						remaining := 0
+						if streamReader != nil {
+							remaining = len(streamReader.chunks)
+						}
+						return remaining, err
+					}
+					err = task.PostExecute(ctx)
+					remaining := 0
+					if streamReader != nil {
+						remaining = len(streamReader.chunks)
+					}
+					return remaining, err
+				}
+
+				// Both explicit PK-only and empty output_fields enforce maxOutputSize incrementally,
+				// stopping mid-stream on chunk 2 before draining chunk 3.
+				for _, outFields := range [][]string{{"pk"}, nil} {
+					threeChunks := []*internalpb.SearchResults{
+						makeChunk([]string{widePK1}, []float32{0.1}, nil),
+						makeChunk([]string{widePK2}, []float32{0.2}, nil),
+						makeChunk([]string{widePK3}, []float32{0.3}, nil),
+					}
+					remaining, err := runChunks(outFields, "", 1024, threeChunks)
+					require.Error(t, err)
+					assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+					assert.ErrorContains(t, err, "maxOutputSize")
+					if stream {
+						assert.Equal(t, 1, remaining, "streaming reducer must stop on chunk 2 without draining chunk 3")
+					}
+
+					_, err = runChunks(outFields, "", 2048, []*internalpb.SearchResults{
+						makeChunk([]string{widePK1, widePK2}, []float32{0.1, 0.2}, nil),
+					})
+					require.NoError(t, err)
+				}
+
+				// Explicit PK + group-by field combines PK bytes (700) and group-by bytes (700) against maxOutputSize (1024).
+				pk700 := strings.Repeat("p", 700)
+				grp700 := strings.Repeat("g", 700)
+				_, err := runChunks([]string{"pk"}, "grp", 1024, []*internalpb.SearchResults{
+					makeChunk([]string{pk700}, []float32{0.1}, []string{grp700}),
+				})
+				require.Error(t, err)
+				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+				assert.ErrorContains(t, err, "maxOutputSize")
+
+				_, err = runChunks([]string{"pk"}, "grp", 2048, []*internalpb.SearchResults{
+					makeChunk([]string{pk700}, []float32{0.1}, []string{grp700}),
+				})
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("non_pk_scalar_output_includes_pk_in_plan_output_field_ids", func(t *testing.T) {
+		translated, userOut, _, _, requestedPK, err := translateOutputFields([]string{"title"}, schemaInfo, true)
+		require.NoError(t, err)
+		outIDs, err := getOutputFieldIDs(schemaInfo, translated)
+		require.NoError(t, err)
+
+		task := buildTask(translated)
+		task.Nq = 1
+		task.OutputFieldsId = outIDs
+		task.userOutputFields = userOut
+		task.userRequestedPkFieldExplicitly = requestedPK
+
+		require.NoError(t, task.initSearchRequest(ctx))
+		require.False(t, task.needRequery)
+
+		plan := &planpb.PlanNode{}
+		require.NoError(t, proto.Unmarshal(task.GetSerializedExprPlan(), plan))
+		assert.ElementsMatch(t, []int64{100, 102}, plan.GetOutputFieldIds())
+	})
+
+	t.Run("hybrid_search_no_non_pk_output_fields_omits_pk_from_sub_plans", func(t *testing.T) {
+		key := paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.Key
+		old := paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.GetValue()
+		paramtable.Get().Save(key, "OutputVector")
+		t.Cleanup(func() { paramtable.Get().Save(key, old) })
+
+		placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+			Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 128*4)},
+		}}})
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			outFields []string
+			wantPlan  []int64
+		}{
+			{outFields: nil, wantPlan: nil},
+			{outFields: []string{"pk"}, wantPlan: nil},
+			{outFields: []string{"title"}, wantPlan: []int64{100, 102}},
+		} {
+			translated, userOut, userDyn, _, requestedPK, err := translateOutputFields(tc.outFields, schemaInfo, true)
+			require.NoError(t, err)
+			outIDs, err := getOutputFieldIDs(schemaInfo, translated)
+			require.NoError(t, err)
+
+			hybridReq := &milvuspb.HybridSearchRequest{
+				CollectionName: "test_collection",
+				OutputFields:   tc.outFields,
+				RankParams:     []*commonpb.KeyValuePair{{Key: LimitKey, Value: "5"}},
+				Requests: []*milvuspb.SearchRequest{
+					{
+						Nq:          1,
+						SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+						SearchParams: []*commonpb.KeyValuePair{
+							{Key: AnnsFieldKey, Value: "vec"},
+							{Key: TopKKey, Value: "5"},
+							{Key: common.MetricTypeKey, Value: metric.L2},
+							{Key: ParamsKey, Value: `{"nprobe": 10}`},
+						},
+					},
+					{
+						Nq:          1,
+						SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+						SearchParams: []*commonpb.KeyValuePair{
+							{Key: AnnsFieldKey, Value: "vec"},
+							{Key: TopKKey, Value: "5"},
+							{Key: common.MetricTypeKey, Value: metric.L2},
+							{Key: ParamsKey, Value: `{"nprobe": 10}`},
+						},
+					},
+				},
+			}
+			task := &SearchTask{
+				ctx:            ctx,
+				collectionName: "test_collection",
+				SearchRequest: &internalpb.SearchRequest{
+					Base:           &commonpb.MsgBase{Timestamp: 1},
+					CollectionID:   1,
+					PartitionIDs:   []int64{1},
+					IsAdvanced:     true,
+					Nq:             1,
+					OutputFieldsId: outIDs,
+				},
+				request:                        ConvertHybridSearchToSearch(hybridReq),
+				schema:                         schemaInfo,
+				translatedOutputFields:         translated,
+				userOutputFields:               userOut,
+				userDynamicFields:              userDyn,
+				userRequestedPkFieldExplicitly: requestedPK,
+				tr:                             timerecord.NewTimeRecorder("hybrid-output-plan"),
+			}
+			require.NoError(t, task.initAdvancedSearchRequest(ctx))
+			require.False(t, task.needRequery)
+			require.Len(t, task.GetSubReqs(), 2)
+			for _, sub := range task.GetSubReqs() {
+				plan := &planpb.PlanNode{}
+				require.NoError(t, proto.Unmarshal(sub.GetSerializedExprPlan(), plan))
+				if len(tc.wantPlan) == 0 {
+					assert.Empty(t, plan.GetOutputFieldIds())
+				} else {
+					assert.ElementsMatch(t, tc.wantPlan, plan.GetOutputFieldIds())
+				}
+			}
+		}
+	})
 }
 
 func TestSearchTaskPreExecuteEntityTtlPhysicalTime(t *testing.T) {
