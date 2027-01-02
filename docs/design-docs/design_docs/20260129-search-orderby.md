@@ -253,6 +253,7 @@ Location: `internal/proxy/search_pipeline.go:orderByOperator.run()`
 #### Dynamic Field Subpaths
 - Extract value using JSON path from dynamic field storage
 - Compare based on JSON value type (Number, String, Bool)
+- Numbers: Compare by exact numeric value. Integers beyond 2^53 are not rounded to float64, and different spellings of one value (`1`, `1.0`, `10e-1`) are equal
 - Mixed types: Fallback to raw JSON string comparison
 - NULLS FIRST: Missing or null values sort before non-null
 
