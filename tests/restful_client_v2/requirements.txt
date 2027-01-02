@@ -23,6 +23,7 @@ bm25s==0.2.13
 rjieba==0.1.11
 pyarrow==21.0.0
 # for external collection formats
+fastavro==1.13.1
 pylance==6.0.0
 vortex-data==0.56.0; python_version >= "3.11"
 substrait==0.26.0; python_version >= "3.11"
