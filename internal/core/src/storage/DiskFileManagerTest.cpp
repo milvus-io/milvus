@@ -71,6 +71,7 @@
 #include "storage/Util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/TmpPath.h"
 #include "test_utils/storage_test_utils.h"
 #include "index/BitmapIndex.h"
 #include "index/StringIndexMarisa.h"
@@ -552,6 +553,64 @@ TEST_F(DiskAnnFileManagerTest, V3PackedIndexPathMismatch) {
     std::string v3_path = files[0];
 
     EXPECT_EQ(v3_path, expected_path);
+}
+
+TEST_F(DiskAnnFileManagerTest, LocalStorageV2PrefixUsesStorageRoot) {
+    FieldDataMeta field_data_meta = {1, 2, 3, 100};
+    IndexMeta index_meta = {3, 100, 2000, 1, "index"};
+    storage::FileManagerContext context(field_data_meta, index_meta, cm_, fs_);
+    auto file_manager = std::make_shared<DiskFileManagerImpl>(context);
+
+    milvus::test::TmpPath tmp_cwd;
+    auto old_cwd = boost::filesystem::current_path();
+    boost::filesystem::current_path(tmp_cwd.get());
+    auto restore_cwd = folly::makeGuard(
+        [old_cwd]() { boost::filesystem::current_path(old_cwd); });
+
+    const auto storage_root = boost::filesystem::path(cm_->GetRootPath());
+    ASSERT_NE(tmp_cwd.get(), storage_root);
+
+    const std::string index_name = "milvus_packed_inverted_index.v3";
+    const std::string index_payload = "local-v3-index-payload";
+    auto index_stream = file_manager->OpenOutputStream(index_name, true);
+    ASSERT_EQ(index_stream->Write(index_payload.data(), index_payload.size()),
+              index_payload.size());
+    index_stream->Close();
+
+    const auto index_path = storage_root / "index_files" / "2000" / "1" /
+                            "2" / "3" / index_name;
+    EXPECT_TRUE(boost::filesystem::exists(index_path));
+    EXPECT_FALSE(boost::filesystem::exists(tmp_cwd.get() / "index_files"));
+
+    auto index_input = file_manager->OpenInputStream(index_name, true);
+    std::string read_index(index_payload.size(), '\0');
+    ASSERT_EQ(index_input->Read(read_index.data(), read_index.size()),
+              index_payload.size());
+    EXPECT_EQ(read_index, index_payload);
+
+    const std::string text_log_name = "milvus_packed_text_log.v3";
+    const std::string text_log_payload = "local-v3-text-log-payload";
+    auto text_log_stream =
+        file_manager->OpenOutputStream(text_log_name, false);
+    ASSERT_EQ(text_log_stream->Write(text_log_payload.data(),
+                                     text_log_payload.size()),
+              text_log_payload.size());
+    text_log_stream->Close();
+
+    const auto text_log_path = storage_root / "text_log" / "2000" / "1" /
+                               "1" / "2" / "3" / "100" / text_log_name;
+    EXPECT_TRUE(boost::filesystem::exists(text_log_path));
+    EXPECT_FALSE(boost::filesystem::exists(tmp_cwd.get() / "text_log"));
+
+    auto text_log_input = file_manager->OpenInputStream(text_log_name, false);
+    std::string read_text_log(text_log_payload.size(), '\0');
+    ASSERT_EQ(
+        text_log_input->Read(read_text_log.data(), read_text_log.size()),
+        text_log_payload.size());
+    EXPECT_EQ(read_text_log, text_log_payload);
+
+    boost::filesystem::remove(index_path);
+    boost::filesystem::remove(text_log_path);
 }
 
 int
