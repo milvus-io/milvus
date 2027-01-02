@@ -1676,7 +1676,16 @@ func (v *ParserVisitor) VisitCall(ctx *parser.CallContext) interface{} {
 		if err := getError(paramExpr); err != nil {
 			return err
 		}
-		funcParameters = append(funcParameters, getExpr(param.Accept(v)).expr)
+		argExpr := getExpr(param.Accept(v)).expr
+		// Only membership_match fills template placeholders. A generic call
+		// does not carry the template flag, so a placeholder anywhere in the
+		// argument (not only at its root) would stay unbound and reach
+		// execution with an empty value. Walk the whole argument tree.
+		if walkExpr(argExpr, func(node *planpb.Expr) bool { return node.GetIsTemplate() }) {
+			return merr.WrapErrParameterInvalidMsg(
+				"function %s does not accept a {template} placeholder argument", functionName)
+		}
+		funcParameters = append(funcParameters, argExpr)
 	}
 	return &ExprWithType{
 		expr: &planpb.Expr{
