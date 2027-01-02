@@ -1656,7 +1656,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsEmptyMetricForEle
 //
 // In current proxy flow this state is unreachable: task_search.go sets
 // identical plan.OutputFieldIds for every sub-request and the hybridSearchPipe
-// is only chosen when needRequery=false, where plan.OutputFieldIds always
+// is only chosen when the requery policy says no, where plan.OutputFieldIds always
 // contains at least the PK. Any deviation means an upstream invariant has
 // been broken — silently corrupting the result (the previous code did
 // `continue`, leaving fewer FieldsData rows than reranked IDs and causing PK
@@ -3697,6 +3697,42 @@ func (s *SearchPipelineSuite) TestFilterFieldOperatorWithStructArrayFields() {
 			s.False(field.IsDynamic)
 		}
 	}
+}
+
+func (s *SearchPipelineSuite) TestEndOperatorDropsFieldsNotInOutput() {
+	// A pipeline may carry a field the user did not ask for, such as an
+	// order_by field fetched by the requery. The end operator drops it.
+	task := &SearchTask{
+		schema: &schemaInfo{
+			CollectionSchema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "ts", DataType: schemapb.DataType_Int64},
+					{FieldID: 102, Name: "price", DataType: schemapb.DataType_Int64},
+				},
+			},
+		},
+		translatedOutputFields: []string{"ts"},
+	}
+
+	op, err := newEndOperator(task, nil)
+	s.NoError(err)
+
+	searchResults := &milvuspb.SearchResults{
+		Results: &schemapb.SearchResultData{
+			FieldsData: []*schemapb.FieldData{
+				{FieldId: 101}, // ts
+				{FieldId: 102}, // price
+			},
+		},
+	}
+
+	results, err := op.run(context.Background(), s.span, searchResults, []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{AllSearchCount: 0}}})
+	s.NoError(err)
+
+	fields := results[0].(*milvuspb.SearchResults).GetResults().GetFieldsData()
+	s.Require().Len(fields, 1)
+	s.Equal("ts", fields[0].GetFieldName())
 }
 
 func (s *SearchPipelineSuite) TestEndOperatorRoundsScores() {
@@ -8188,6 +8224,7 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithOrderBy() {
 	}
 
 	// Use newSearchPipeline (the actual entry point)
+	task.pipelineDef = selectPipelineDef(task, false)
 	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
@@ -8327,7 +8364,7 @@ func (s *SearchPipelineSuite) TestNewRequeryOperator_WithoutHighlighter() {
 	s.Equal([]string{"title"}, reqOp.outputFieldNames)
 }
 
-func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
+func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtx() {
 	// searchWithAggPipe now chains searchReduceOp → aggregateOp, so the task
 	// needs a schema with a PK so searchReduceOp's factory can initialize.
 	pkField := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
@@ -8343,7 +8380,8 @@ func (s *SearchPipelineSuite) TestNewBuiltInPipelineWithAggCtx() {
 		queryInfos: []*planpb.QueryInfo{{}},
 	}
 
-	pipeline, err := newBuiltInPipeline(task)
+	task.pipelineDef = selectPipelineDef(task, false)
+	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
 	s.Equal(searchWithAggPipe.name, pipeline.name)
@@ -8364,6 +8402,7 @@ func (s *SearchPipelineSuite) TestNewSearchPipelineWithAggCtxSkipsEndNode() {
 		highlighter: nil,
 	}
 
+	task.pipelineDef = selectPipelineDef(task, false)
 	pipeline, err := newSearchPipeline(task)
 	s.NoError(err)
 	s.NotNil(pipeline)
@@ -8844,7 +8883,7 @@ func TestSearchHitPipelineUsesSelectedRows(t *testing.T) {
 		request: &milvuspb.SearchRequest{}, schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			{FieldID: 101, Name: "v", DataType: schemapb.DataType_Int64},
-		}}), queryInfos: []*planpb.QueryInfo{{}}, needRequery: true,
+		}}), queryInfos: []*planpb.QueryInfo{{}}, pipelineDef: searchWithRequeryPipe,
 		translatedOutputFields: []string{"v"}, physicalHits: queryclient.NewSearchHitMaterialization(reader),
 	}
 	pipeline, err := newSearchPipeline(task)
@@ -8928,7 +8967,6 @@ func testSearchHitHybridFusesPhysicalRows(t *testing.T, loseView bool) {
 	task := newQueryViewSearchTask(t, legacy, 1)
 	task.ctx = t.Context()
 	task.IsAdvanced = true
-	task.needRequery = true
 	task.request.SubReqs = []*milvuspb.SubSearchRequest{{}, {}, {}}
 	task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 1}, {Nq: 1, Topk: 1}, {Nq: 1, Topk: 1}}
 	task.rankParams = &rankParams{limit: 2, roundDecimal: -1}
@@ -8939,6 +8977,7 @@ func testSearchHitHybridFusesPhysicalRows(t *testing.T, loseView bool) {
 	}})
 	task.queryInfos = []*planpb.QueryInfo{{}, {}, {}}
 	task.translatedOutputFields = []string{"v"}
+	task.pipelineDef = selectPipelineDef(task, true)
 	require.NoError(t, task.executeByQueryView(t.Context()))
 	err := task.PostExecute(t.Context())
 	require.Equal(t, 1, legacy.searchCalled)

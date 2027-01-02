@@ -75,6 +75,7 @@ func TestSearchAggregationPipelineMetricDirection(t *testing.T) {
 				Topk: task.Topk, GroupSize: task.aggCtx.DerivedGroupSize,
 				GroupByFieldIds: task.GroupByFieldIds, RoundDecimal: -1,
 			}}
+			task.pipelineDef = selectPipelineDef(task, false)
 			pipe, err := newSearchPipeline(task)
 			require.NoError(t, err)
 

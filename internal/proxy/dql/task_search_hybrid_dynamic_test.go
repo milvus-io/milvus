@@ -220,7 +220,7 @@ func TestHybridDynamicInputPlan(t *testing.T) {
 		for _, path := range []string{`$meta["rank"]`, `$meta["profile"]["rank"]`, `metadata["rank"]`} {
 			t.Run(output+"/"+path+"/requery", func(t *testing.T) {
 				task := newHybridDynamicSearchTask(t, []string{output}, hybridDynamicSortChain(path))
-				assert.True(t, task.needRequery)
+				assert.True(t, task.pipelineDef.hasRequery())
 				input := task.rerankMeta.GetInputPlan().Inputs[0]
 				assert.Equal(t, []int64{input.SourceFieldID}, task.rerankMeta.GetInputFieldIDs())
 				for i, sub := range task.GetSubReqs() {
@@ -315,7 +315,7 @@ func (r *hybridWinnerReader) Read(_ context.Context, rows *internalpb.SearchHitL
 func TestSearchHitHybridProjectsOnlyWinners(t *testing.T) {
 	paramtable.Init()
 	task := newHybridDynamicSearchTask(t, []string{"vec"}, hybridDynamicSortChain(`$meta["profile"]["rank"]`))
-	require.True(t, task.needRequery)
+	require.True(t, task.pipelineDef.hasRequery())
 	task.rankParams.limit = 1
 	reader := &hybridWinnerReader{t: t}
 	task.physicalHits = queryclient.NewSearchHitMaterialization(reader)
