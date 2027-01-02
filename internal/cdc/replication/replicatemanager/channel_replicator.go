@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -64,6 +65,16 @@ type channelReplicator struct {
 	msgChan       adaptor.ChanMessageHandler
 
 	asyncNotifier *syncutil.AsyncTaskNotifier[struct{}]
+	initBackOff   backoff.BackOff
+}
+
+var newInitBackOff = func() backoff.BackOff {
+	b := backoff.NewExponentialBackOff()
+	b.InitialInterval = 100 * time.Millisecond
+	b.MaxInterval = 10 * time.Second
+	b.MaxElapsedTime = 0
+	b.Reset()
+	return b
 }
 
 // NewChannelReplicator creates a new ChannelReplicator.
@@ -74,6 +85,7 @@ func NewChannelReplicator(channel *meta.ReplicateChannel) Replicator {
 		createRscFunc: createRscFunc,
 		createMcFunc:  cluster.NewMilvusClient,
 		asyncNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
+		initBackOff:   newInitBackOff(),
 	}
 }
 
@@ -82,6 +94,10 @@ func (r *channelReplicator) StartReplication() {
 	logger := mlog.With(mlog.String("key", r.channel.Key), mlog.Int64("modRevision", r.channel.ModRevision))
 	logger.Info(context.TODO(), "start replicate channel")
 	go func() {
+		initBackOff := r.initBackOff
+		if initBackOff == nil {
+			initBackOff = newInitBackOff()
+		}
 		defer func() {
 			if r.streamClient != nil {
 				r.streamClient.Close()
@@ -102,9 +118,13 @@ func (r *channelReplicator) StartReplication() {
 			default:
 				err := r.init()
 				if err != nil {
-					logger.Warn(context.TODO(), "initialize replicator failed", mlog.Err(err))
+					logger.RatedWarn(r.asyncNotifier.Context(), 1, "initialize replicator failed", mlog.Err(err))
+					if err := waitForInitRetry(r.asyncNotifier.Context(), initBackOff); err != nil {
+						return
+					}
 					continue
 				}
+				initBackOff.Reset()
 				break INIT_LOOP
 			}
 		}
@@ -114,6 +134,18 @@ func (r *channelReplicator) StartReplication() {
 			logger.Warn(context.TODO(), "replication source scanner stopped", mlog.Err(err))
 		}
 	}()
+}
+
+func waitForInitRetry(ctx context.Context, backOff backoff.BackOff) error {
+	timer := time.NewTimer(backOff.NextBackOff())
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // initLastReplicatedTimeTickMetric seeds the lag series synchronously, before

@@ -19,13 +19,16 @@ package replicatemanager
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	mock "github.com/stretchr/testify/mock"
+	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -101,6 +104,132 @@ func TestChannelReplicator_StartReplicateChannel(t *testing.T) {
 	replicator.StartReplication()
 	time.Sleep(200 * time.Millisecond)
 	replicator.StopReplication()
+}
+
+func TestChannelReplicatorInitializationUsesExponentialBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := make(chan time.Time, 32)
+		replicateInfo := &streamingpb.ReplicatePChannelMeta{
+			TargetCluster: &commonpb.MilvusCluster{ClusterId: "test-target-cluster"},
+		}
+		initBackOff, ok := newInitBackOff().(*backoff.ExponentialBackOff)
+		if !ok {
+			t.Fatal("newInitBackOff must return an exponential backoff")
+		}
+		initBackOff.RandomizationFactor = 0
+		expectedBackOff, ok := newInitBackOff().(*backoff.ExponentialBackOff)
+		if !ok {
+			t.Fatal("newInitBackOff must return an exponential backoff")
+		}
+		expectedBackOff.RandomizationFactor = 0
+		replicator := &channelReplicator{
+			channel: &meta.ReplicateChannel{Value: replicateInfo},
+			createMcFunc: func(ctx context.Context, _ *commonpb.MilvusCluster) (cluster.MilvusClient, error) {
+				select {
+				case attempts <- time.Now():
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return nil, errors.New("target unavailable")
+			},
+			asyncNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
+			initBackOff:   initBackOff,
+		}
+
+		replicator.StartReplication()
+		synctest.Wait()
+		previous := receiveInitAttempt(t, attempts)
+		for retry := 0; retry < 14; retry++ {
+			delay := expectedBackOff.NextBackOff()
+			time.Sleep(delay)
+			synctest.Wait()
+			current := receiveInitAttempt(t, attempts)
+			assert.Equal(t, delay, current.Sub(previous), "retry %d", retry+1)
+			previous = current
+		}
+
+		stopped := make(chan struct{})
+		go func() {
+			replicator.StopReplication()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("StopReplication did not return while initialization was waiting")
+		}
+		select {
+		case <-attempts:
+			t.Fatal("initialization retried after StopReplication returned")
+		default:
+		}
+	})
+}
+
+func TestNewInitBackOffUsesConfiguredInitialInterval(t *testing.T) {
+	backOff, ok := newInitBackOff().(*backoff.ExponentialBackOff)
+	if !ok {
+		t.Fatal("newInitBackOff must return an exponential backoff")
+	}
+	backOff.RandomizationFactor = 0
+	assert.Equal(t, 100*time.Millisecond, backOff.NextBackOff())
+}
+
+func waitForInitAttempt(t *testing.T, attempts <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-attempts:
+	case <-time.After(time.Second):
+		t.Fatal("replicator did not retry initialization")
+	}
+}
+
+func receiveInitAttempt(t *testing.T, attempts <-chan time.Time) time.Time {
+	t.Helper()
+	select {
+	case attempt := <-attempts:
+		return attempt
+	default:
+		t.Fatal("replicator did not initialize or retry")
+		return time.Time{}
+	}
+}
+
+func TestChannelReplicatorGetReplicateInfoRetriesWithBackoff(t *testing.T) {
+	const retryDelay = 100 * time.Millisecond
+	attempts := make(chan struct{}, 3)
+	mockMilvusClient := cluster.NewMockMilvusClient(t)
+	mockMilvusClient.EXPECT().GetReplicateInfo(mock.Anything, mock.Anything).
+		Run(func(ctx context.Context, _ *milvuspb.GetReplicateInfoRequest, _ ...grpc.CallOption) {
+			select {
+			case attempts <- struct{}{}:
+			case <-ctx.Done():
+			}
+		}).
+		Return(nil, errors.New("replicate info unavailable"))
+	mockMilvusClient.EXPECT().Close(mock.Anything).Return(nil)
+
+	replicateInfo := &streamingpb.ReplicatePChannelMeta{
+		TargetCluster: &commonpb.MilvusCluster{ClusterId: "test-target-cluster"},
+	}
+	replicator := &channelReplicator{
+		channel: &meta.ReplicateChannel{Value: replicateInfo},
+		createMcFunc: func(context.Context, *commonpb.MilvusCluster) (cluster.MilvusClient, error) {
+			return mockMilvusClient, nil
+		},
+		asyncNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
+		initBackOff:   backoff.NewConstantBackOff(retryDelay),
+	}
+
+	start := time.Now()
+	replicator.StartReplication()
+	defer replicator.StopReplication()
+
+	waitForInitAttempt(t, attempts)
+	waitForInitAttempt(t, attempts)
+	assert.GreaterOrEqual(t, time.Since(start), retryDelay/2,
+		"GetReplicateInfo retries must wait for the configured backoff")
 }
 
 // TestChannelReplicatorConsumeLoopDeletesLagSeriesOnRemoval verifies the
