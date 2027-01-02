@@ -51,42 +51,58 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 		}
 	}()
 
+	// Resolve version selectors at registration. Replay and consumers use
+	// the stored path just like any other FileResource.
+	resourcePath := req.GetPath()
+	var builtin *fileresource.BuiltinSource
+	if fileresource.IsBuiltinSource(resourcePath) {
+		builtin, err = fileresource.NewBuiltinSource(c.storage, resourcePath)
+		if err != nil {
+			return err
+		}
+		resourcePath = builtin.Path()
+	}
+
 	// Keep the read bound and its final check consistent across the unlocked I/O.
 	// One extra byte distinguishes a complete read from truncation.
 	maxFileSize := min(Params.CommonCfg.FileResourceMaxFileSize.GetAsSize(), int64(math.MaxInt64-1))
 	var size int64
-	sizeChecked := false
+	prepared := false
 	for {
 		resource := c.meta.FindFileResource(ctx, req.GetName())
-		// An unchanged registration was already admitted under its original policy.
-		if resource == nil || resource.GetPath() != req.GetPath() {
-			resolvedPath, resolveErr := fileresource.RestrictSource(c.storage).ResolvePath(req.GetPath())
-			if resolveErr != nil {
-				return resolveErr
+		// Unchanged ordinary registrations retain their original admission policy.
+		if builtin == nil && (resource == nil || resource.GetPath() != resourcePath) {
+			resourcePath, err = fileresource.RestrictSource(c.storage).ResolvePath(resourcePath)
+			if err != nil {
+				return err
 			}
-			req.Path = resolvedPath
 		}
-		if resource != nil && resource.GetPath() != req.GetPath() {
+		if resource != nil && resource.GetPath() != resourcePath {
 			return merr.WrapErrParameterInvalidMsg("file resource %s already exists", req.GetName())
 		}
-		if resource == nil {
-			if !sizeChecked {
-				// Storage admission must not block unrelated DDL.
-				broadcaster.Close()
-				broadcaster = nil
-				size, err = c.fileResourceAdmissionSize(ctx, req.GetPath(), maxFileSize)
-				if err != nil {
-					return err
-				}
-				broadcaster, err = broadcast.StartBroadcastWithResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
-				if err != nil {
-					return err
-				}
-				sizeChecked = true
-				continue
+		// Repeating a builtin request can restore a missing archive. Always
+		// apply the current limit, as the name may be dropped while unlocked.
+		if !prepared && (builtin != nil || resource == nil) {
+			broadcaster.Close()
+			broadcaster = nil
+			if builtin != nil {
+				err = builtin.Prepare(ctx, maxFileSize)
+			} else {
+				size, err = c.fileResourceAdmissionSize(ctx, resourcePath, maxFileSize)
 			}
+			if err != nil {
+				return err
+			}
+			broadcaster, err = broadcast.StartBroadcastWithResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
+			if err != nil {
+				return err
+			}
+			prepared = true
+			continue
+		}
+		if resource == nil {
 			if size < 0 {
-				return merr.WrapErrIoFailedMsg("file resource %s reports negative size %d", req.GetPath(), size)
+				return merr.WrapErrIoFailedMsg("file resource %s reports negative size %d", resourcePath, size)
 			}
 			if maxFileSize > 0 && size > maxFileSize {
 				return merr.WrapErrParameterTooLarge("file resource", fmt.Sprintf(
@@ -96,7 +112,7 @@ func (c *Core) broadcastAddFileResource(ctx context.Context, req *milvuspb.AddFi
 			if err != nil {
 				return err
 			}
-			resource = &internalpb.FileResourceInfo{Id: int64(id), Name: req.GetName(), Path: req.GetPath()}
+			resource = &internalpb.FileResourceInfo{Id: int64(id), Name: req.GetName(), Path: resourcePath}
 		}
 
 		msg := message.NewAddFileResourceMessageBuilderV2().

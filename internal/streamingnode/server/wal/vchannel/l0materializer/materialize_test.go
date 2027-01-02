@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 func testMaterializer(t *testing.T, initial uint64, writeErrors ...*error) (*L0Materializer, *[]nodescheduler.Task, *[]MaterializeRequest) {
@@ -66,7 +67,7 @@ func testMaterializer(t *testing.T, initial uint64, writeErrors ...*error) (*L0M
 	m := New(Config{
 		VChannel: "v1", MaterializedTimeTick: initial,
 		Reader: walsummary.NewManager(walsummary.ManagerConfig{}), Materializer: writer,
-		Runtime: moduleapi.Runtime{Scheduler: scheduler}, MaterializeMaxRows: 1, MaterializeMaxBytes: 1,
+		Runtime: moduleapi.Runtime{Scheduler: scheduler}, MaterializeMaxBytes: 1,
 	})
 	return m, &tasks, &batches
 }
@@ -299,21 +300,19 @@ func TestCapacityLeavesSmallTailAndIgnoresBarriers(t *testing.T) {
 	require.NoError(t, (*tasks)[0].Execute(context.Background()))
 	require.Equal(t, uint64(300), m.MaterializedTimeTick())
 	require.Len(t, *batches, 1)
-	require.Len(t, *tasks, 2, "a boundary probe resolves the remaining section")
-	require.NoError(t, (*tasks)[1].Execute(context.Background()))
-	require.Len(t, *batches, 1, "the small tail does not produce L0 output")
+	require.Len(t, *tasks, 1, "the pending tail is exact")
 	require.False(t, m.HasPendingMaterializeTask())
 	require.Equal(t, uint64(400), m.capacityCheckedSafe)
 	stats := mockey.Mock((*walsummary.Manager).TransformStats).Build()
 	defer stats.UnPatch()
 	observeBarrier(t, m, 450)
 	m.SetMaterializeUpperBound(500)
-	require.Zero(t, stats.Times(), "a negative probe closes the checked prefix")
-	require.Len(t, *tasks, 2, "barriers do not repeat an unsuccessful probe")
+	require.Zero(t, stats.Times(), "barriers do not rescan a closed prefix")
+	require.Len(t, *tasks, 1, "barriers do not cause a probe")
 	observeDelete(t, m, 500)
 	require.Equal(t, 1, stats.Times())
-	require.Len(t, *tasks, 3)
-	require.NoError(t, (*tasks)[2].Execute(context.Background()))
+	require.Len(t, *tasks, 2)
+	require.NoError(t, (*tasks)[1].Execute(context.Background()))
 	require.Equal(t, uint64(500), m.MaterializedTimeTick())
 }
 
@@ -358,8 +357,7 @@ func TestForcedGoalDoesNotChaseNewSmallTail(t *testing.T) {
 			require.Equal(t, uint64(400), m.MaterializedTimeTick())
 			require.Len(t, *batches, 2)
 			require.Len(t, (*batches)[1].Entries, 1, "forced goal includes a small tail")
-			require.Len(t, *tasks, 3, "the remaining boundary section needs a capacity probe")
-			require.NoError(t, (*tasks)[2].Execute(context.Background()))
+			require.Len(t, *tasks, 2, "no pending tail probe")
 			require.Len(t, *batches, 2, "new small arrivals do not extend the captured goal")
 			require.False(t, m.HasPendingMaterializeTask())
 		})
@@ -882,4 +880,272 @@ func BenchmarkL0MaterializerObserveMessage(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestIdleRequiresQuietChannelAndSafeRows(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	p := Policy{MaxRows: 100, MaxIdleTime: 10 * time.Minute, MinRowNumFromIdle: 3}
+	m.policy = func() Policy { return p }
+	now := time.Now().Truncate(time.Millisecond)
+	old := tsoutil.ComposeTSByTime(now.Add(-time.Hour))
+	recent := tsoutil.ComposeTSByTime(now)
+	m.SetMaterializeUpperBound(old + 3)
+	for i := uint64(1); i <= 5; i++ {
+		observeDelete(t, m, old+i)
+	}
+	observeDelete(t, m, recent)
+	m.EvaluatePolicy(now.Add(p.MaxIdleTime - time.Millisecond))
+	require.Empty(t, *tasks, "a recent delete beyond L still prevents idle")
+	now = now.Add(p.MaxIdleTime)
+	m.EvaluatePolicy(now)
+	require.Len(t, *tasks, 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Len(t, *batches, 1)
+	require.Len(t, (*batches)[0].Entries, 3)
+	require.Zero(t, m.backlogThrough)
+	require.Zero(t, m.activeGoal)
+	for _, bound := range []uint64{old + 4, old + 5} {
+		m.SetMaterializeUpperBound(bound)
+		m.EvaluatePolicy(now)
+		require.Len(t, *tasks, 1, "small L1 advances must accumulate")
+	}
+	m.SetMaterializeUpperBound(recent)
+	m.EvaluatePolicy(now)
+	require.Len(t, *tasks, 2)
+	require.NoError(t, (*tasks)[1].Execute(t.Context()))
+	require.Len(t, *batches, 2)
+	require.Len(t, (*batches)[1].Entries, 3)
+}
+
+func TestIdleRefreshAndNewArrival(t *testing.T) {
+	require.True(t, Policy{}.admits(0, 1, true))
+	require.False(t, Policy{}.admits(100, 0, true))
+	require.False(t, Policy{}.admits(0, 0, true))
+	m, tasks, batches := testMaterializer(t, 0)
+	p := Policy{}
+	m.policy = func() Policy { return p }
+	observeDelete(t, m, 100)
+	now := time.Now()
+	m.EvaluatePolicy(now)
+	require.Empty(t, *tasks)
+	p.MaxIdleTime = time.Minute
+	m.EvaluatePolicy(now)
+	require.Len(t, *tasks, 1)
+	observeDelete(t, m, tsoutil.ComposeTSByTime(now))
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Empty(t, *batches, "recheck idle after queuing")
+	m.EvaluatePolicy(now.Add(time.Minute))
+	require.Len(t, *tasks, 2)
+	require.NoError(t, (*tasks)[1].Execute(t.Context()))
+	require.Len(t, *batches, 1)
+	require.Zero(t, (*batches)[0].MaxRows)
+	require.EqualValues(t, defaultMaterializeMaxBytes, (*batches)[0].MaxBytes)
+}
+
+func TestDurablePrefixProbeReusedByCapacityAndIdle(t *testing.T) {
+	for _, idle := range []bool{false, true} {
+		t.Run(map[bool]string{true: "idle", false: "capacity"}[idle], func(t *testing.T) {
+			m, tasks, batches := testMaterializer(t, 99)
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			summary := walsummary.NewManager(walsummary.ManagerConfig{PChannel: "p1", Term: 1, Store: walsummary.NewStore(cm, "p1", 1), Runtime: m.runtime})
+			source := New(Config{VChannel: "v1", Reader: summary})
+			for tt := uint64(1); tt <= 100; tt++ {
+				observeDelete(t, source, tt)
+			}
+			summary.RequestFlushThrough(100)
+			for i := 0; i < len(*tasks); i++ {
+				require.NoError(t, (*tasks)[i].Execute(t.Context()))
+			}
+			require.Len(t, summary.Manifest().Chunks, 1)
+			*tasks = nil
+			m.reader = summary
+			p := Policy{MaxRows: 100, MaxBytes: 1 << 20, MaxIdleTime: time.Minute, MinRowNumFromIdle: 100}
+			if idle {
+				p.MaxRows = 101
+			}
+			m.policy = func() Policy { return p }
+			var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
+			patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(manager *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+				if through == 101 {
+					require.EqualValues(t, 100, limits.MaxRows)
+					require.Equal(t, p.MaxBytes, limits.MaxBytes)
+				}
+				return read(manager, ctx, vc, after, through, limits)
+			}).Build()
+			defer patch.UnPatch()
+			observeBarrier(t, m, 101)
+			m.EvaluatePolicy(time.Now())
+			require.Len(t, *tasks, 1)
+			require.NoError(t, (*tasks)[0].Execute(t.Context()))
+			require.EqualValues(t, 101, m.probeThrough)
+			require.EqualValues(t, 1, m.probeRows)
+			require.Positive(t, m.probeBytes)
+			m.EvaluatePolicy(time.Now())
+			for tt := uint64(102); tt <= 150; tt++ {
+				observeDelete(t, m, tt)
+				m.EvaluatePolicy(time.Now())
+			}
+			require.Len(t, *tasks, 1)
+			require.Equal(t, 1, patch.Times())
+			require.Empty(t, *batches)
+			// Lower the other threshold. Both admission paths share the same proof.
+			if idle {
+				p.MaxRows = 50
+			} else {
+				p.MinRowNumFromIdle = 50
+			}
+			m.EvaluatePolicy(time.Now())
+			require.Len(t, *tasks, 2)
+			require.NoError(t, (*tasks)[1].Execute(t.Context()))
+			require.Len(t, *batches, 1)
+			require.Len(t, (*batches)[0].Entries, 50)
+			require.Equal(t, 2, patch.Times(), "only the actual output rereads the proven prefix")
+			require.Zero(t, m.probeThrough)
+			require.Zero(t, m.probeBytes)
+			require.Zero(t, m.probeRows)
+		})
+	}
+}
+
+func TestCapacityTighteningInvalidatesCheckedPrefix(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	p := Policy{MaxRows: 10, MaxBytes: 1 << 20}
+	m.policy = func() Policy { return p }
+	observeDelete(t, m, 100)
+	observeDelete(t, m, 200)
+	require.Empty(t, *tasks)
+	require.EqualValues(t, 200, m.capacityCheckedSafe)
+	// Tightening MaxRows while safe stays unchanged still triggers via EvaluatePolicy.
+	p.MaxRows = 3
+	m.EvaluatePolicy(time.Now())
+	require.Empty(t, *tasks)
+	p.MaxRows = 2
+	m.EvaluatePolicy(time.Now())
+	require.Len(t, *tasks, 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Len(t, *batches, 1)
+	require.EqualValues(t, 200, m.MaterializedTimeTick())
+}
+
+func TestCapacityRefreshWhileQueued(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	policy := Policy{MaxRows: 1}
+	m.policy = func() Policy { return policy }
+	observeDelete(t, m, 100)
+	require.Len(t, *tasks, 1)
+	policy.MaxRows = 0
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Empty(t, *batches)
+	require.Zero(t, m.probeThrough)
+	policy.MaxBytes = 1
+	m.EvaluatePolicy(time.Now())
+	require.Len(t, *tasks, 2)
+	require.NoError(t, (*tasks)[1].Execute(t.Context()))
+	require.Len(t, *batches, 1)
+}
+
+func TestIdleProbeFencedAndRechecked(t *testing.T) {
+	m, tasks, batches := testMaterializer(t, 0)
+	m.policy = func() Policy { return Policy{MaxRows: 10, MaxIdleTime: time.Minute, MinRowNumFromIdle: 2} }
+	barrier := &moduleapi.FlushBarrier{}
+	m.runtime.FlushBarrier = barrier
+	observeDelete(t, m, 100)
+	observeDelete(t, m, 200)
+	m.EvaluatePolicy(time.Now())
+	require.Len(t, *tasks, 1)
+	barrier.BlockAfter("v1", 1, 150)
+	require.ErrorIs(t, (*tasks)[0].Execute(t.Context()), nodescheduler.ErrDelay)
+	require.Zero(t, m.probeThrough)
+	require.Empty(t, *batches)
+	barrier.Release("v1", 1)
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.EqualValues(t, 200, m.MaterializedTimeTick())
+	require.Len(t, *batches, 1)
+}
+
+func TestPartialProbeRequiresCoverageAndCountsWholeEntries(t *testing.T) {
+	m, _, _ := testMaterializer(t, 0)
+	observeDelete(t, m, 100)
+	observeDelete(t, m, 200)
+	limits := Policy{MaxBytes: 25}
+	ready, _, _, err := m.checkAdmission(t.Context(), 0, 200, walsummary.TransformStats{UpperBytes: 50}, limits, false)
+	require.NoError(t, err)
+	require.True(t, ready, "next entry cannot fit in the byte budget")
+	ready, _, _, err = m.checkAdmission(t.Context(), 0, 300, walsummary.TransformStats{UpperRows: 3}, Policy{MaxRows: 3}, false)
+	require.ErrorIs(t, err, nodescheduler.ErrDelay)
+	require.False(t, ready)
+}
+
+func TestIdleProbeByteBoundedPaging(t *testing.T) {
+	t.Run("default_byte_bound_when_capacity_disabled", func(t *testing.T) {
+		m, _, _ := testMaterializer(t, 0)
+		observeDelete(t, m, 100)
+		var seen []walsummary.ReadLimits
+		var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
+		patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(manager *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+			seen = append(seen, limits)
+			return read(manager, ctx, vc, after, through, limits)
+		}).Build()
+		defer patch.UnPatch()
+
+		ready, size, rows, err := m.checkAdmission(t.Context(), 0, 100, walsummary.TransformStats{UpperRows: 2}, Policy{MinRowNumFromIdle: 2}, true)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.EqualValues(t, 1, rows)
+		require.Positive(t, size)
+		require.Equal(t, []walsummary.ReadLimits{{MaxRows: 2, MaxBytes: defaultMaterializeMaxBytes}}, seen)
+	})
+
+	t.Run("pages_under_byte_limit_until_admitted_or_covered", func(t *testing.T) {
+		m, _, _ := testMaterializer(t, 0)
+		observeDelete(t, m, 100)
+		observeDelete(t, m, 200)
+		observeDelete(t, m, 300)
+		var seen []walsummary.ReadLimits
+		var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
+		patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(manager *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+			seen = append(seen, limits)
+			return read(manager, ctx, vc, after, through, limits)
+		}).Build()
+		defer patch.UnPatch()
+
+		// Each entry fits individually under 25 bytes, so 3 entries require 3 pages.
+		ready, size, rows, err := m.checkAdmission(t.Context(), 0, 300, walsummary.TransformStats{UpperRows: 3}, Policy{MaxBytes: 25, MinRowNumFromIdle: 3}, true)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.EqualValues(t, 3, rows)
+		require.Positive(t, size)
+		require.Equal(t, []walsummary.ReadLimits{
+			{MaxRows: 3, MaxBytes: 25},
+			{MaxRows: 2, MaxBytes: 25},
+			{MaxRows: 1, MaxBytes: 25},
+		}, seen)
+
+		// Below-threshold prefix still accumulates exact counts across all pages.
+		seen = nil
+		ready, exactSize, exactRows, err := m.checkAdmission(t.Context(), 0, 300, walsummary.TransformStats{UpperRows: 4}, Policy{MaxBytes: 25, MinRowNumFromIdle: 4}, true)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.EqualValues(t, 3, exactRows)
+		require.Equal(t, size, exactSize)
+		require.Len(t, seen, 3)
+
+		// Unreadable suffix delays rather than caching an incomplete prefix.
+		ready, _, _, err = m.checkAdmission(t.Context(), 0, 400, walsummary.TransformStats{UpperRows: 4}, Policy{MaxBytes: 25, MinRowNumFromIdle: 4}, true)
+		require.ErrorIs(t, err, nodescheduler.ErrDelay)
+		require.False(t, ready)
+	})
+
+	t.Run("propagates_read_and_fast_forward_errors", func(t *testing.T) {
+		m, _, _ := testMaterializer(t, 0)
+		patchErr := mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{}, io.ErrUnexpectedEOF).Build()
+		_, _, _, err := m.checkAdmission(t.Context(), 0, 100, walsummary.TransformStats{UpperRows: 2}, Policy{MinRowNumFromIdle: 2}, true)
+		patchErr.UnPatch()
+		require.True(t, isTerminalMaterializeError(err))
+
+		patchFF := mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{FastForwardTimeTick: 50}, nil).Build()
+		_, _, _, err = m.checkAdmission(t.Context(), 0, 100, walsummary.TransformStats{UpperRows: 2}, Policy{MinRowNumFromIdle: 2}, true)
+		patchFF.UnPatch()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	})
 }

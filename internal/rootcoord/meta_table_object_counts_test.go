@@ -34,6 +34,7 @@ import (
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -50,6 +51,14 @@ func (kv *objectCountTestKV) Save(ctx context.Context, key, value string) error 
 		return errors.New("injected KV save failure")
 	}
 	return kv.MetaKv.Save(ctx, key, value)
+}
+
+// MultiSaveAndRemove carries the catalog engine's writes.
+func (kv *objectCountTestKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	if _, ok := saves[kv.failKey]; ok {
+		return errors.New("injected KV save failure")
+	}
+	return kv.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
 }
 
 func TestMetaTable_ObjectCounts(t *testing.T) {

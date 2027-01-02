@@ -36,32 +36,6 @@ func IsSubscriptFieldExpr(expr string) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
 }
 
-// EscapeJSONPointerToken escapes a single JSON Pointer reference token per RFC 6901.
-func EscapeJSONPointerToken(token string) string {
-	s := strings.ReplaceAll(token, "~", "~0")
-	return strings.ReplaceAll(s, "/", "~1")
-}
-
-// UnescapeJSONPointerToken unescapes a single JSON Pointer reference token per RFC 6901.
-func UnescapeJSONPointerToken(token string) string {
-	s := strings.ReplaceAll(token, "~1", "/")
-	return strings.ReplaceAll(s, "~0", "~")
-}
-
-// EncodeJSONPointer encodes nested path segments into an RFC 6901 JSON Pointer.
-// An empty segment slice returns "" because "/" is not a valid root JSON path for simdjson.
-func EncodeJSONPointer(segments []string) string {
-	if len(segments) == 0 {
-		return ""
-	}
-	var ptr strings.Builder
-	for _, seg := range segments {
-		ptr.WriteByte('/')
-		ptr.WriteString(EscapeJSONPointerToken(seg))
-	}
-	return ptr.String()
-}
-
 func ParseAndVerifyNestedPath(identifier string, schema *schemapb.CollectionSchema, fieldID int64) (string, error) {
 	helper, err := typeutil.CreateSchemaHelper(schema)
 	if err != nil {
@@ -80,5 +54,5 @@ func ParseAndVerifyNestedPath(identifier string, schema *schemapb.CollectionSche
 		return "", merr.WrapErrParameterInvalidMsg("fieldID not match with field name")
 	}
 
-	return EncodeJSONPointer(identifierExpr.GetColumnExpr().GetInfo().GetNestedPath()), nil
+	return typeutil.EncodeJSONPointer(identifierExpr.GetColumnExpr().GetInfo().GetNestedPath()), nil
 }

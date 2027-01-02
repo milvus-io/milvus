@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -88,7 +89,7 @@ func BuildPrivilegeGroupkey(groupName string) string {
 // Legacy snapshot utilities — kept for migration tool compatibility only.
 
 // SuffixSnapshotTombstone is the tombstone marker used in legacy snapshot keys.
-var SuffixSnapshotTombstone = []byte{0xE2, 0x9B, 0xBC}
+var SuffixSnapshotTombstone = metastore.SuffixSnapshotTombstone
 
 // IsTombstone checks whether the value is a legacy tombstone marker.
 func IsTombstone(value string) bool {

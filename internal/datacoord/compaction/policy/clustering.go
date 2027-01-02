@@ -215,24 +215,31 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 	return views, newTriggerID, nil
 }
 
+// CollectionIsClusteringCompacting returns whether a clustering compaction of
+// the collection is executing, with the latest executing clustering trigger, or
+// the latest clustering trigger when none is executing. Tasks of other types do
+// not count: a caller takes the trigger as a clustering compaction to wait for.
 func (policy *ClusteringCompactionPolicy) CollectionIsClusteringCompacting(collectionID UniqueID) (bool, int64) {
 	triggers := policy.CompactionTaskMeta.GetCompactionTasksByCollection(collectionID)
-	if len(triggers) == 0 {
-		return false, 0
-	}
-	var latestTriggerID int64 = 0
-	for triggerID := range triggers {
-		if triggerID > latestTriggerID {
-			latestTriggerID = triggerID
+	var latestTriggerID, activeTriggerID int64
+	for triggerID, tasks := range triggers {
+		clusteringTasks := lo.Filter(tasks, func(task *datapb.CompactionTask, _ int) bool {
+			return task.GetType() == datapb.CompactionType_ClusteringCompaction
+		})
+		if len(clusteringTasks) == 0 {
+			continue
+		}
+		latestTriggerID = max(latestTriggerID, triggerID)
+		// A newer completed trigger must not hide an older clustering task
+		// that is still running.
+		if triggerID > activeTriggerID && SummaryCompactionState(triggerID, clusteringTasks).State == commonpb.CompactionState_Executing {
+			activeTriggerID = triggerID
 		}
 	}
-	tasks := triggers[latestTriggerID]
-	if len(tasks) > 0 {
-		cTasks := tasks
-		summary := SummaryCompactionState(latestTriggerID, cTasks)
-		return summary.State == commonpb.CompactionState_Executing, cTasks[0].TriggerID
+	if activeTriggerID != 0 {
+		return true, activeTriggerID
 	}
-	return false, 0
+	return false, latestTriggerID
 }
 
 // CalculateClusteringCompactionConfig derives the row limits of the output

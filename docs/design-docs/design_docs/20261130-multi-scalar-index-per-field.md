@@ -211,7 +211,7 @@ Automatic RBO selection is deterministic but does not model per-collection data 
 
 ### Request Rules and `HybridSearch` Inheritance
 
-`index_hints` lists scalar index names in priority order (deduplicated keeping first-seen order), and `index_hint_strict` defaults to `false`. Two invalid combinations fail up front: `index_hint_strict=true` with empty `index_hints`, and combining `index_hints` with `iterative_filter` (since iterative filtering evaluates rows during vector traversal rather than running full-segment scalar index plans).
+`index_hints` lists scalar index names in priority order (deduplicated keeping first-seen order), and `index_hint_strict` defaults to `false`. Two invalid combinations fail up front: `index_hint_strict=true` with empty `index_hints`, and combining `index_hints` with `iterative_filter` or `in_filter` (since both evaluate rows during vector traversal rather than running full-segment scalar index plans; automatic `in_filter` strategies also defer to pre-filtering whenever `index_hints` are present).
 
 On `HybridSearch`, outer `index_hints` and `index_hint_strict` act as defaults for all sub-requests. A sub-request may override either independently; passing `index_hints: []` opts out of outer hints and clears inherited strictness unless that sub-request sets `index_hint_strict` explicitly. Under strict mode, a sub-request's own hints must appear in its own filter, while inherited outer hints are checked against the union of filters across strict-inheriting sub-requests. Outer hint names are always validated even if every sub-request overrides them.
 
@@ -221,7 +221,7 @@ Requests without `index_hints` incur zero index metadata lookup. When hints are 
 
 | Condition | Best-Effort (`index_hint_strict=false`) | Strict (`index_hint_strict=true`) |
 | --- | --- | --- |
-| Unknown name, vector index, `visible=false`, or logical flat-JSON index | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
+| Unknown name, vector index, or `visible=false` | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
 | Hinted `(field_id, json_path)` target absent from compiled filter AST | Ignored; normal execution proceeds | Fails at Proxy before shard dispatch |
 | Target touched only by `TextMatch` or row-scan `ValueLookup` | Normal operator execution | Fails on sealed segments carrying the hinted index |
 | Hinted index loaded on sealed segment but declined by gates or runtime guard | Falls back to normal ranking and sibling indexes | Fails on that segment with the most specific decline reason |
@@ -248,7 +248,7 @@ System-injected predicates (Entity TTL, `$namespace_id`) and rescore boost filte
 
 ### Upgrade, Snapshot Restore, and Replication
 
-Multi-scalar creation and snapshot restore are gated by `dataCoord.index.multiScalarIndex.enable` (`false` by default). All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
+Multi-scalar creation and snapshot restore are gated by `dataCoord.index.multiScalarIndex.enable` (`false` by default). All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes. Existing single-index workflows keep their query results unchanged, with two intentional read-path changes: reverse value lookups read raw columns instead of a `BITMAP` index without an offset cache, and conjunction reordering checks each field's static index capabilities per segment rather than a coarse "has any index" flag.
 
 Snapshot restore validates restored indexes with the same creation rules and switch locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
 

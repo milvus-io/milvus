@@ -340,6 +340,13 @@ pub fn fetch(params: &FetchParams, builder: impl DictionaryBuilder) -> Result<()
         return Ok(());
     }
 
+    // The policy may change while waiting for another builder.
+    if crate::analyzer::options::get_options("enable_dictionary_download") == Some(false.into()) {
+        return Err(
+            "dictionary download disabled by function.analyzer.enable_dictionary_download".into(),
+        );
+    }
+
     // Decompress a tar.gz file
     let tmp_dir = Path::new(&build_dir).join(format!("tmp-archive-{}", params.input_dir));
 

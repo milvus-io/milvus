@@ -18,6 +18,7 @@ package targets
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 
@@ -194,21 +195,30 @@ func (m *CompactionTargetMeta) UpdateCompactionTargetState(ctx context.Context, 
 
 // saveCompactionTargetState reads the stored target, sets its state and
 // saves it back. A target missing from the catalog fails with
-// merr.ErrIoKeyNotFound, whether or not it is loaded.
+// merr.ErrIoKeyNotFound, whether or not it is loaded. On a backend that
+// reports revisions the write is guarded by the read's revision, so a
+// target changed or deleted after the read (a former leader still
+// writing) is not overwritten: the write fails with an error matching
+// predicates.ErrNotMet. Without revisions (TiKV) it is unguarded, as before.
 func (m *CompactionTargetMeta) saveCompactionTargetState(ctx context.Context, targetID int64,
 	state datapb.TargetState, inactivatedAtTS uint64,
 ) error {
-	record, err := metastore.GetCompactionTarget(ctx, m.catalog, targetID)
+	v, revision, err := m.catalog.Get(ctx, metastore.CompactionTargetType, []string{strconv.FormatInt(targetID, 10)})
 	if err != nil {
 		return err
 	}
+	record := v.(*datapb.CompactionTarget)
 	record.State = state
 	if state == datapb.TargetState_TARGET_STATE_INACTIVE {
 		record.InactivatedAtTS = inactivatedAtTS
 	} else {
 		record.InactivatedAtTS = 0
 	}
-	return m.catalog.Update(ctx, metastore.SaveCompactionTarget(record))
+	action := metastore.SaveCompactionTarget(record)
+	if revision > 0 {
+		action = action.If(metastore.UnchangedSince(revision))
+	}
+	return m.catalog.Update(ctx, action)
 }
 
 // DropCompactionTarget removes a target from KV and memory.

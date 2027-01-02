@@ -3,6 +3,7 @@ compile_error!("analyzer-offline and analyzer-remote-tls cannot be enabled toget
 
 mod char_filter_tokenizer;
 mod char_group_tokenizer;
+mod chunks;
 #[cfg(all(test, not(feature = "analyzer-offline")))]
 mod grpc_mock_tests;
 #[cfg(not(feature = "analyzer-offline"))]
@@ -13,6 +14,7 @@ mod kiwi_tokenizer;
 mod lang_ident_tokenizer;
 mod lindera_tokenizer;
 pub(crate) mod morphology;
+mod morphology_assets;
 #[cfg(test)]
 mod morphology_tests;
 mod ngram_tokenizer_with_chars;

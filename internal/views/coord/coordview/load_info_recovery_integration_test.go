@@ -32,7 +32,7 @@ func TestLoadInfoRegistryRecoveryAndRelease(t *testing.T) {
 
 	view := testBuilder(1, 1, 1).SetLoadInfoVersion(first).Build()
 	view.Meta.State = viewpb.QueryViewState_QueryViewStateUnrecoverable
-	catalog := queryview.NewQueryViewCatalog(nil, "coord")
+	catalog := queryview.NewQueryViewCatalog(nil)
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Return([]*viewpb.QueryViewOfShard{view}, nil).Build(),
 		mockey.Mock(mockey.GetMethod(catalog, "SaveQueryViews")).To(func(_ context.Context, views []*viewpb.QueryViewOfShard) error {
@@ -99,7 +99,7 @@ func TestLoadInfoFailedRecoveryRollsBackReferences(t *testing.T) {
 	require.NoError(t, err)
 	valid := testBuilder(1, 1, 1).SetLoadInfoVersion(first).Build()
 	missing := testBuilder(1, 1, 2).SetLoadInfoVersion(first + 100).Build()
-	catalog := queryview.NewQueryViewCatalog(nil, "coord")
+	catalog := queryview.NewQueryViewCatalog(nil)
 	list := mockey.Mock(mockey.GetMethod(catalog, "ListQueryViews")).Return([]*viewpb.QueryViewOfShard{valid, missing}, nil).Build()
 	defer list.UnPatch()
 	transport := mockey.Mock((*mockSyncer).SyncViews).Return(nil).Build()

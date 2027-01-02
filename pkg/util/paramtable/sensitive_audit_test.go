@@ -38,6 +38,7 @@ import (
 // them. Entries are compared after ToLower.
 var knownSensitive = []string{
 	"etcd.auth.username",
+	"function.analyzer.dictionary_versions",
 	"kafka.brokerlist",
 	"indexcoord.bindindexnodemode.address",
 	"minio.address",

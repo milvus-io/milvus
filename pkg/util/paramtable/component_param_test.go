@@ -2520,7 +2520,8 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, float64(0.6), params.StreamingCfg.FlushMemoryThreshold.GetAsFloat())
 		assert.Equal(t, float64(0.2), params.StreamingCfg.FlushGrowingSegmentBytesHwmThreshold.GetAsFloat())
 		assert.Equal(t, float64(0.1), params.StreamingCfg.FlushGrowingSegmentBytesLwmThreshold.GetAsFloat())
-		assert.Equal(t, 10*time.Minute, params.StreamingCfg.FlushL0MaxLifetime.GetAsDurationByParse())
+		assert.Equal(t, 10*time.Minute, params.StreamingCfg.FlushL0MaxIdleTime.GetAsDurationByParse())
+		assert.Equal(t, 10000, params.StreamingCfg.FlushL0MinRowNumFromIdle.GetAsInt())
 		assert.Equal(t, 500000, params.StreamingCfg.FlushL0MaxRowNum.GetAsInt())
 		assert.Equal(t, int64(32*1024*1024), params.StreamingCfg.FlushL0MaxSize.GetAsSize())
 		assert.Equal(t, 30, params.StreamingCfg.OldVersionLastConfirmedWindowSize.GetAsInt())
@@ -3375,4 +3376,19 @@ func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
 	assert.Zero(t, maxBytes.GetAsInt64(), "zero payload limit disables inline eligibility")
 	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
 	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
+}
+
+func TestFlushL0IdleFallback(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	require.NoError(t, base.Save("streaming.flush.l0.maxLifetime", "3m"))
+	params := &ComponentParam{}
+	params.Init(base)
+	idle := &params.StreamingCfg.FlushL0MaxIdleTime
+	require.Equal(t, 3*time.Minute, idle.GetAsDurationByParse())
+	require.NoError(t, base.Save(idle.Key, idle.DefaultValue))
+	require.NoError(t, base.Save("streaming.flush.l0.maxLifetime", "2m"))
+	require.Equal(t, 2*time.Minute, idle.GetAsDurationByParse())
+	require.NoError(t, base.Save(idle.Key, "1m"))
+	require.Equal(t, time.Minute, idle.GetAsDurationByParse())
 }

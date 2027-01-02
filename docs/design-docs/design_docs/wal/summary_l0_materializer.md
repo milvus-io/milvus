@@ -125,10 +125,10 @@ can wake eligible work without further WAL traffic.
 ### FlushBarrier isolation
 
 The scheduler admits work against W and L. Each attempt additionally clamps
-both its capacity probe and its read to the minimum active PChannel and
+both its admission probe and its read to the minimum active PChannel and
 VChannel fence. A cut is inclusive. Completing the prefix releases covered
 Flush handles so consuming ACK can release its fence. If the cut blocks all
-progress or makes a capacity probe inconclusive for the full target, the task
+progress or makes a admission probe inconclusive for the full target, the task
 returns `nodescheduler.ErrDelay` and retries without a release callback.
 The task drops its execution lock before submitting another bounded batch.
 Recovery-tail pressure promotes admitted tasks and queued explicit requests
@@ -138,24 +138,40 @@ without creating new materialization requests.
 
 ### 5.1 Reasons To Materialize
 
-The objective is to accumulate useful output batches and minimize physical L0
-materializations. There are exactly three sources of requests:
+Let `safe = min(W, L)`. Finish any captured goal first, respecting each
+explicit cut. Then consider the following sources in priority order.
 
 | Source | Admission rule | Completion boundary |
 |---|---|---|
-| Capacity | Delete logical bytes in `(M,min(W,L)]` reach the configured byte target. | Process a bounded batch, then re-evaluate capacity; a small remaining tail waits. |
-| Explicit completion | An API/lifecycle operation requires L0 progress through F, and its related L1 flushes are complete. | Complete the captured F subject to W and L, including a below-target tail. |
-| Summary backlog | Summary requests progress through B for outstanding Delete consumption or retention pressure. | Complete the requested bounded prefix subject to W and L; coalesce repeated requests. |
+| Explicit completion | A pending API or lifecycle boundary F is safe after related L1 final commits. | Drain through the captured F, including a small tail. |
+| Summary backlog | Summary requests progress through B for age or retention pressure. | Coalesce requests and process the safe prefix through B. |
+| Capacity | Serialized Delete bytes **or** Delete rows in `(M, safe]` reach their respective targets. | Process one bounded batch and re-evaluate. A small tail waits. |
+| Idle | The last Delete in `(M, W]` is at least `maxIdleTime` old and `(M, safe]` has at least `minRowNumFromIdle` rows. | Drain the captured safe prefix. Do not extend that goal when L advances. |
 
-Capacity uses `FlushL0MaxSize` (default 32 MiB). `FlushL0MaxRowNum`
-(default 500,000 rows) limits output batches but is not an admission trigger.
-Barrier counts, Insert sizes and Deletes beyond L do not count toward capacity.
-Summary supplies section-level lower/upper byte bounds without I/O. Below-target
-upper bounds do not schedule work. Uncertain partial sections are checked by a
-bounded asynchronous byte probe before any physical output. A below-target
-probe is remembered through its captured safe boundary to prevent a task loop;
-new Delete coverage or a raised safety boundary may enable another check.
-There is no per-entry permanent statistics index or copied payload backlog.
+All four `streaming.flush.l0` settings refresh at runtime. `maxSize` (32 MiB)
+and `maxRowNum` (500,000) also set the soft output limits. A nonpositive
+value disables that dimension. With both disabled, forced and idle reads
+retain a 32 MiB safety bound. The static constructor retains its defaults.
+Capacity counts protobuf TransformLogEntry bytes and PKs across all Delete
+blocks, excluding Insert payloads, barriers and records beyond L.
+
+Idle uses the WAL physical time of the latest Delete across the whole
+observed VChannel. New activity beyond a slow L1 blocker must prevent idle
+admission. The default idle time is 10 minutes. A nonpositive duration
+disables idle. The new key falls back to `maxLifetime` when absent
+or set to its default.
+The default idle minimum is 10,000 rows. Zero accepts any nonempty safe
+prefix. Small advances of L must accumulate again after each idle output.
+
+Summary returns exact staged counts and durable section bounds without I/O.
+Only an upper bound reaching the applicable target can schedule a probe.
+A complete below-target probe caches the exact bytes and rows through its
+captured boundary. Reuse both counts for capacity and idle and add only
+the suffix bounds when safe advances. Clear the proof when M advances.
+A fence-clamped inconclusive probe retries without caching. For capacity,
+an entry that would overflow a bounded read also proves the threshold was
+reached; idle probes page under the byte bound until the row minimum is
+met or `target` is covered.
 
 ManualFlush, FlushAll and lifecycle operations whose completion/cleanup needs
 L0 output create explicit requests through the VChannel owner. Ordinary
@@ -163,11 +179,10 @@ TimeTicks, RecoveryBarrier, generic DDL and individual automatic Segment flushes
 do not automatically create such requests. Barrier classification and the
 semantic requirement to complete an API are separate decisions.
 
-**There is no L0 maximum-age timer, idle timer, or periodic forced flush.**
-`FlushL0MaxLifetime` does not supply a trigger to this component. Long-unmaterialized
-Delete data is governed by Summary's backlog mechanism (§5.2). A raised L,
-Summary upload completion or recovery checkpoint publication is not itself a
-physical materialization trigger.
+Summary's existing one-second worker calls `EvaluatePolicy(now)` outside
+Summary locks for channels with unmaterialized Deletes. It rechecks capacity
+as well as idle, including after recovery with no traffic. No per-channel
+timer or unconditional periodic output is needed.
 
 DropPartition flushes every Segment in the affected VChannel created before
 its request boundary, including Segments in other partitions. Only the target
@@ -189,9 +204,11 @@ and carries out the output. An ordinary Summary flush need not request L0.
 Retention pressure targets the oldest chunks whose release can actually be
 unblocked; another consumer's retention need cannot be solved by extra L0 output.
 The existing Summary backlog worker checks the earliest outstanding Delete's
-WAL physical time against its existing backlog age budget. Upload and restart
-do not reset that age. Retention pressure requests only the oldest blocking
-chunk, then reassesses after metadata publication and GC. Successful output is
+WAL physical time against `SummaryMaxRetentionDuration` (24 hours). A partial
+durable section needs one bounded read of its first outstanding Delete per
+channel and cursor. Cache this time while L1 blocks progress. Upload and restart
+do not reset that age. Pressure above `SummaryMaxRetentionBytes` (4 GiB) requests
+only the oldest blocking chunk, then reassesses after metadata publication and GC. Successful output is
 reported to Summary immediately to suppress redundant consumption requests;
 this runtime report does not authorize GC. No independent per-materializer
 deadline or age setting is added.
@@ -220,7 +237,7 @@ Each VChannel executes materialization batches serially:
    retained explicit-request handles whose boundaries are covered. Keep later
    requests and failed/canceled work retained. Invoke finalizers outside locks.
 6. For capacity work, continue only while capacity is still satisfied. For an
-   explicit or backlog request, continue to its captured goal, then re-evaluate.
+   explicit, backlog or idle request, continue to its captured goal, then re-evaluate.
    New small arrivals do not indefinitely extend the running request's goal.
 
 A capacity batch must not automatically drain a below-target remainder just
@@ -290,7 +307,7 @@ If M was persisted before the crash but the checkpoint was not, replay can
 recognize an already covered request without producing another L0. If neither
 was persisted, physical output may repeat safely.
 
-Ordinary Delete/capacity/backlog work retains no source WAL handles; Summary's
+Ordinary Delete/capacity/idle/backlog work retains no source WAL handles; Summary's
 recoverable confirmation protects those records while materialization lags.
 Explicit Flush/lifecycle requests do gate the checkpoint and, for broadcasts,
 Coordinator Ack until L0 completion. This is intentional.
@@ -312,13 +329,13 @@ After restoring Summary and VChannel/Segment metadata:
    materialization. This ensures old Summary backlog is discovered even when
    no new Delete arrives.
 5. Rebuild explicit completion requests from WAL replay and re-evaluate
-   capacity and Summary backlog requests; read outstanding data lazily only
+   capacity, idle and Summary backlog requests; read outstanding data lazily only
    when admitted.
 
 For example, M=50 and global checkpoint=200 may coexist with an unmaterialized
 Delete@100 already stored in Summary. WAL replay need not deliver that Delete
 again: RecoveryBarrier@250 exposes a window through 250, and an admitted
-capacity/API/Summary-backlog request reads Delete@100 from `(50,250]`, subject
+capacity/idle/API/Summary-backlog request reads Delete@100 from `(50,250]`, subject
 to L. RecoveryBarrier itself does not force an undersized tail into L0.
 No startup payload preload is needed.
 Do not initialize W from Summary's largest position, which may be ahead of
@@ -342,7 +359,9 @@ physical exactly-once output; output idempotency/reconciliation is separate.
 - Payload memory is bounded by active batches, not unmaterialized history.
 - Successful L0 registration precedes M advancement; durable M precedes GC release.
 - Materialization runs without subscribers and does not depend on TransformLog.
-- Safety/Barrier progress alone cannot force output; L0 has no age timer.
+- Safety or barrier progress alone cannot force output.
+- Idle checks activity through W and counts eligible rows only through safe.
+- Capacity and idle share one prefix proof. Only complete probes populate it.
 - Capacity tails accumulate; explicit API output waits for related L1 completion.
 - Summary backlog includes already-persisted, still-unmaterialized Delete records.
 
@@ -352,7 +371,8 @@ completion races, recovery with Summary ahead of replay, pre-checkpoint Delete
 backlog, Barrier-only startup, and crashes between output registration and
 metadata publication.
 
-Batching validation must additionally cover low-rate Deletes with frequent
+Batching validation must cover repeated small INT64 Upserts, dynamic changes
+on quiet channels, partial-section probe reuse, low-rate Deletes with frequent
 TimeTicks, below-target tails after full batches, no periodic L0 flush,
 Summary backlog requests while pending storage is empty, blocked explicit
 requests surviving restart, L1 completion without new input, and request

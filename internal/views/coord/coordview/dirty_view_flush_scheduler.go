@@ -458,11 +458,12 @@ func (s *DirtyViewFlushScheduler) flushBatch(
 // more transactions of at most maxTxnOps.
 //
 // A batch is capped at maxTxnOps by claim()'s budget as long as it spans more
-// than one shard, so this only ever chunks when the batch is a single shard's
+// than one shard, so this only chunks when the batch is a single shard's
 // event that grew past the limit while earlier flushes were in flight (the
-// first shard is not subject to the claim budget). In that case the persist
-// list is sorted version-ascending within each shard and split into
-// transactions of at most maxTxnOps.
+// first shard is not subject to the claim budget). The catalog also chunks a
+// batch over the live metastore.maxEtcdTxnNum, which may be lowered below
+// maxTxnOps at runtime, so the persist list is always sorted version-ascending
+// within each shard before any split.
 //
 // The ascending order is what keeps a partially committed prefix recoverable:
 // a prefix that committed leaves "older view state changed, newer view state
@@ -471,9 +472,6 @@ func (s *DirtyViewFlushScheduler) flushBatch(
 // unrecoverable by design (see dirtyViewFlushTask.Execute), so the partial
 // prefix is repaired by the coordinator restart that follows.
 func (s *DirtyViewFlushScheduler) persistViews(ctx context.Context, persists []*viewpb.QueryViewOfShard) error {
-	if len(persists) <= s.maxTxnOps {
-		return s.catalog.SaveQueryViews(ctx, persists)
-	}
 	// The persist list is a local slice collected by flushBatch and consumed
 	// only here, so it is sorted in place.
 	sort.Slice(persists, func(i, j int) bool {

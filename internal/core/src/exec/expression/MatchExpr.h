@@ -96,15 +96,12 @@ class PhyMatchFilterExpr : public Expr {
         return std::nullopt;
     }
 
+    // Always batched, also when the predicate answers from an index alone.
+    // One pass over the segment cannot skip the batches in which an earlier
+    // clause left no row.
     bool
-    CanExecuteAllAtOnce() const override;
-
-    void
-    SetExecuteAllAtOnce() override {
-        batch_size_ = active_count_;
-        for (auto& input : inputs_) {
-            input->SetExecuteAllAtOnce();
-        }
+    CanExecuteAllAtOnce() const override {
+        return false;
     }
 
  private:

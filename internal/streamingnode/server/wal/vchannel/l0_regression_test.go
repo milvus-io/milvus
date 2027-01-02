@@ -197,6 +197,8 @@ func TestLegacyCoverageFloorAndSynchronousContinuation(t *testing.T) {
 	m := manager.Module("v1")
 	require.EqualValues(t, 50, m.l0Materializer.MaterializedTimeTick())
 	require.Zero(t, m.vchannelView.PersistedMaterializedTimeTick())
+	// Hold all three rows until the flush to exercise synchronous continuation.
+	m.l0Materializer.SetMaterializeUpperBound(50)
 	for _, tt := range []uint64{70, 80, 90} {
 		observeVChannelDelete(t, m, "v1", tt, summary)
 	}
@@ -204,6 +206,7 @@ func TestLegacyCoverageFloorAndSynchronousContinuation(t *testing.T) {
 	flush := pkStateImmutable(message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable(), 100)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	trackVChannelMessage(t, m, tracker, flush)
+	m.l0Materializer.SetMaterializeUpperBound(math.MaxUint64)
 	require.Equal(t, 3, writer.Times())
 	require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
 	require.EqualValues(t, 100, m.vchannelView.MaterializedTimeTick())

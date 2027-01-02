@@ -489,19 +489,22 @@ func filterPKStatsBinlogs(fieldBinlogs []*datapb.FieldBinlog, pkFieldID int64) [
 }
 
 // filterBM25Stats filters legacy FieldBinlog arrays into BM25 paths grouped by field ID.
+// A growing segment has one FieldBinlog per flush, so a field can appear more than once.
+// If a compound stats file is found, only that single path is returned for the field.
 func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
-	result := make(map[int64][]string, 0)
+	result := make(map[int64][]string)
 	for _, fieldBinlog := range fieldBinlogs {
-		logpaths := []string{}
 		for _, binlog := range fieldBinlog.GetBinlogs() {
-			_, logidx := path.Split(binlog.GetLogPath())
-			if logidx == compoundStatsLogIdx {
-				logpaths = []string{binlog.GetLogPath()}
+			result[fieldBinlog.GetFieldID()] = append(result[fieldBinlog.GetFieldID()], binlog.GetLogPath())
+		}
+	}
+	for fieldID, logpaths := range result {
+		for _, logpath := range logpaths {
+			if path.Base(logpath) == compoundStatsLogIdx {
+				result[fieldID] = []string{logpath}
 				break
 			}
-			logpaths = append(logpaths, binlog.GetLogPath())
 		}
-		result[fieldBinlog.FieldID] = logpaths
 	}
 	return result
 }

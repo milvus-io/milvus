@@ -413,7 +413,7 @@ func (m *StatsManager) selectSegmentsWithTimePolicy() map[int64]policy.SealPolic
 				continue
 			}
 		case datapb.SegmentLevel_L0:
-			if now.Sub(stat.CreateTime) > m.cfg.l0MaxLifetime {
+			if m.cfg.l0MaxLifetime > 0 && now.Sub(stat.CreateTime) > m.cfg.l0MaxLifetime {
 				sealSegmentIDs[segmentID] = policy.PolicyLifetime(m.cfg.l0MaxLifetime)
 				continue
 			}

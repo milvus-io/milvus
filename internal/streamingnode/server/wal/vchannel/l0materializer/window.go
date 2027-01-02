@@ -24,6 +24,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -31,11 +32,28 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
+
+// Policy is read at admission and again for each execution attempt.
+// Nonpositive limits from live configuration are represented by zero.
+type Policy struct {
+	MaxRows, MaxBytes uint64
+	MaxIdleTime       time.Duration
+	MinRowNumFromIdle uint64
+}
+
+func (p Policy) admits(bytes, rows uint64, idle bool) bool {
+	if idle {
+		return rows > 0 && rows >= p.MinRowNumFromIdle
+	}
+	return p.MaxBytes > 0 && bytes >= p.MaxBytes || p.MaxRows > 0 && rows >= p.MaxRows
+}
 
 // Config wires one VChannel's materialization consumer.
 type Config struct {
@@ -43,6 +61,7 @@ type Config struct {
 	VChannel             string
 	MaterializedTimeTick uint64
 	Reader               walsummary.TransformReader
+	Policy               func() Policy
 	MaterializeMaxRows   uint64
 	MaterializeMaxBytes  uint64
 	Materializer         Materializer
@@ -58,16 +77,19 @@ type Config struct {
 // Only one bounded batch executes at a time. Only explicit Flush requests
 // retain source handles; mutation payloads remain owned by Summary.
 type L0Materializer struct {
-	schemaAt              func(uint64) *schemapb.CollectionSchema
-	mu                    sync.Mutex
-	materializeMu         sync.Mutex
-	vchannel              string
-	materializedTimeTick  uint64
-	requestedThrough      uint64
-	pendingFlushes        []message.RetainedImmutableMessage
-	backlogThrough        uint64
-	activeGoal            uint64
-	capacityProbeThrough  uint64
+	schemaAt             func(uint64) *schemapb.CollectionSchema
+	mu                   sync.Mutex
+	materializeMu        sync.Mutex
+	vchannel             string
+	materializedTimeTick uint64
+	requestedThrough     uint64
+	pendingFlushes       []message.RetainedImmutableMessage
+	backlogThrough       uint64
+	activeGoal           uint64
+	// Exact counts for (materializedTimeTick, probeThrough].
+	probeThrough          uint64
+	probeBytes            uint64
+	probeRows             uint64
 	capacityCheckedSafe   uint64 // safe prefix already checked below capacity
 	lastMutationTimeTick  uint64 // includes recovered mutations ahead of replay
 	summaryTailChecked    bool
@@ -75,6 +97,7 @@ type L0Materializer struct {
 	upperBoundSeq         uint64
 	pressureThrough       uint64
 	reader                walsummary.TransformReader
+	policy                func() Policy
 	materializeMaxRows    uint64
 	materializeMaxBytes   uint64
 	materializer          Materializer
@@ -96,7 +119,7 @@ func New(config Config) *L0Materializer {
 		schemaAt: config.SchemaAt,
 		vchannel: config.VChannel, materializedTimeTick: config.MaterializedTimeTick,
 		requestedThrough: config.MaterializedTimeTick, materializeUpperBound: math.MaxUint64,
-		reader: config.Reader, materializer: config.Materializer,
+		policy: config.Policy, reader: config.Reader, materializer: config.Materializer,
 		materializeMaxRows: config.MaterializeMaxRows, materializeMaxBytes: config.MaterializeMaxBytes,
 		runtime: config.Runtime, onMaterialized: config.OnMaterialized, onFatal: config.OnFatal,
 	}
@@ -233,13 +256,71 @@ func (m *L0Materializer) limitToFlushLocked(target uint64) uint64 {
 	return target
 }
 
+func (m *L0Materializer) currentPolicy() Policy {
+	if m.policy != nil {
+		return m.policy()
+	}
+	return Policy{MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes}
+}
+
+// EvaluatePolicy also wakes quiet channels after a capacity threshold change.
+func (m *L0Materializer) EvaluatePolicy(now time.Time) {
+	m.mu.Lock()
+	task := m.scheduleAtLocked(now)
+	m.mu.Unlock()
+	m.submit(task)
+}
+
+// An L1 blocker must not make a busy VChannel appear idle.
+func (m *L0Materializer) idleLocked(now time.Time, p Policy) bool {
+	if now.IsZero() || p.MaxIdleTime <= 0 {
+		return false
+	}
+	last := m.reader.TransformStats(m.vchannel, m.materializedTimeTick, m.requestedThrough).LastTimeTick
+	return last != 0 && now.Sub(tsoutil.PhysicalTime(last)) >= p.MaxIdleTime
+}
+
+// Merge a proven prefix with only the new suffix. The prefix remains valid
+// across config changes and transitions from staged to durable storage.
+func (m *L0Materializer) statsLocked(target uint64) walsummary.TransformStats {
+	after := m.materializedTimeTick
+	if m.probeThrough <= after || target < m.probeThrough {
+		return m.reader.TransformStats(m.vchannel, after, target)
+	}
+	var s walsummary.TransformStats
+	if target > m.probeThrough {
+		s = m.reader.TransformStats(m.vchannel, m.probeThrough, target)
+	}
+	s.Bytes += m.probeBytes
+	s.UpperBytes += m.probeBytes
+	s.Rows += m.probeRows
+	s.UpperRows += m.probeRows
+	return s
+}
+
+func (m *L0Materializer) recordCapacityCheckedLocked(safe uint64) {
+	m.capacityCheckedSafe = max(m.capacityCheckedSafe, safe)
+	// Replay can skip pre-checkpoint mutations still blocked by L.
+	// Discover them once before relying on live mutation observation.
+	if !m.summaryTailChecked {
+		tail := m.reader.TransformStats(m.vchannel, safe, math.MaxUint64)
+		m.lastMutationTimeTick = max(m.lastMutationTimeTick, tail.LastTimeTick)
+		m.summaryTailChecked = true
+	}
+}
+
 func (m *L0Materializer) scheduleLocked() *materializeTask {
+	return m.scheduleAtLocked(time.Time{})
+}
+
+func (m *L0Materializer) scheduleAtLocked(now time.Time) *materializeTask {
 	safe := min(m.requestedThrough, m.materializeUpperBound)
 	if m.terminalErr != nil || m.runtime.Scheduler == nil || m.task != nil || safe <= m.materializedTimeTick {
 		return nil
 	}
 	target := safe
 	capacity := false
+	var idleAt time.Time
 	// Coalesce only ready requests; a later blocked Flush must not hold back
 	// the already-safe prefix. Handles arrive in WAL order.
 	flushThrough := uint64(0)
@@ -261,30 +342,39 @@ func (m *L0Materializer) scheduleLocked() *materializeTask {
 		target = min(m.backlogThrough, safe)
 		m.activeGoal = target
 	default:
-		if m.reader == nil || safe <= m.capacityCheckedSafe {
+		if m.reader == nil {
 			return nil
 		}
-		// Ordered observation closes the checked prefix. Advancing W or L
-		// without any further mutation cannot increase its logical bytes.
-		if m.summaryTailChecked && m.lastMutationTimeTick <= m.capacityCheckedSafe {
-			m.capacityCheckedSafe = safe
-			return nil
-		}
-		stats := m.reader.TransformStats(m.vchannel, m.materializedTimeTick, safe)
-		if stats.UpperBytes < m.materializeMaxBytes || stats.LastTimeTick <= m.capacityProbeThrough {
-			m.capacityCheckedSafe = safe
-			// Replay can skip pre-checkpoint mutations still blocked by L.
-			// Discover them once before relying on live mutation observation.
-			if !m.summaryTailChecked {
-				tail := m.reader.TransformStats(m.vchannel, safe, math.MaxUint64)
-				m.lastMutationTimeTick = max(m.lastMutationTimeTick, tail.LastTimeTick)
-				m.summaryTailChecked = true
+		if now.IsZero() {
+			if safe <= m.capacityCheckedSafe {
+				return nil
 			}
+			// Ordered observation closes the checked prefix. Advancing W or L
+			// without any further mutation cannot increase its counts; live
+			// threshold tightening is rechecked on the 1s EvaluatePolicy tick.
+			if m.summaryTailChecked && m.lastMutationTimeTick <= m.capacityCheckedSafe {
+				m.capacityCheckedSafe = safe
+				return nil
+			}
+		}
+		p := m.currentPolicy()
+		capacityEligible := p.MaxRows > 0 || p.MaxBytes > 0
+		if now.IsZero() && !capacityEligible {
 			return nil
 		}
-		capacity = true
+		stats := m.statsLocked(safe)
+		capacity = p.admits(stats.UpperBytes, stats.UpperRows, false)
+		if !capacity {
+			if capacityEligible {
+				m.recordCapacityCheckedLocked(safe)
+			}
+			if !p.admits(stats.UpperBytes, stats.UpperRows, true) || !m.idleLocked(now, p) {
+				return nil
+			}
+			idleAt = now
+		}
 	}
-	m.task = &materializeTask{materializer: m, target: target, capacity: capacity}
+	m.task = &materializeTask{materializer: m, target: target, capacity: capacity, idleAt: idleAt}
 	if m.underPressureLocked(target) {
 		m.task.priority.Promote()
 	}
@@ -341,7 +431,9 @@ func poisonFlushHandles(ctx context.Context, vchannel string, handles []message.
 		mlog.FieldVChannel(vchannel), mlog.Err(err))
 }
 
-func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacity bool) error {
+func (m *L0Materializer) materialize(ctx context.Context, task *materializeTask) error {
+	target := task.target
+	p := m.currentPolicy()
 	m.mu.Lock()
 	after := m.materializedTimeTick
 	safe := min(target, m.requestedThrough, m.materializeUpperBound)
@@ -359,8 +451,24 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	if m.reader == nil {
 		return merr.WrapErrServiceInternalMsg("L0 materializer summary reader is nil")
 	}
-	if capacity {
-		ready, err := m.checkCapacity(ctx, after, target)
+	if task.capacity || !task.idleAt.IsZero() {
+		idle := !task.idleAt.IsZero()
+		m.mu.Lock()
+		if idle && !m.idleLocked(task.idleAt, p) {
+			m.mu.Unlock()
+			return nil
+		}
+		stats := m.statsLocked(target)
+		m.mu.Unlock()
+		// A refresh can raise or disable a limit while this task is queued.
+		// Do not issue an unbounded probe or cache uncertain counts.
+		if !p.admits(stats.UpperBytes, stats.UpperRows, idle) {
+			if bound < safe {
+				return nodescheduler.ErrDelay
+			}
+			return nil
+		}
+		ready, size, rows, err := m.checkAdmission(ctx, after, target, stats, p, idle)
 		if err != nil {
 			return err
 		}
@@ -369,13 +477,19 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 				return nodescheduler.ErrDelay
 			}
 			m.mu.Lock()
-			m.capacityProbeThrough = max(m.capacityProbeThrough, target)
-			m.capacityCheckedSafe = max(m.capacityCheckedSafe, target)
+			m.probeThrough, m.probeBytes, m.probeRows = target, size, rows
+			if !idle {
+				m.recordCapacityCheckedLocked(target)
+			}
 			m.mu.Unlock()
 			return nil
 		}
 	}
-	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes})
+	// Keep forced drains bounded even if both capacity triggers are off.
+	if p.MaxRows == 0 && p.MaxBytes == 0 {
+		p.MaxBytes = defaultMaterializeMaxBytes
+	}
+	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxRows: p.MaxRows, MaxBytes: p.MaxBytes})
 	if err != nil {
 		return classifySummaryReadError(err)
 	}
@@ -391,7 +505,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 		}
 		if err := m.materializer.Materialize(ctx, MaterializeRequest{
 			VChannel: m.vchannel, TargetTimeTick: batch.CoveredThrough, Entries: batch.Entries,
-			MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes, SchemaAt: m.schemaAt,
+			MaxRows: p.MaxRows, MaxBytes: p.MaxBytes, SchemaAt: m.schemaAt,
 		}); err != nil {
 			return err
 		}
@@ -403,8 +517,12 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	}
 	m.mu.Lock()
 	m.materializedTimeTick = batch.CoveredThrough
-	m.capacityProbeThrough = 0
+	m.probeThrough, m.probeBytes, m.probeRows = 0, 0, 0
 	m.capacityCheckedSafe = m.materializedTimeTick
+	// A successful idle batch may continue only through its captured prefix.
+	if !task.idleAt.IsZero() && batch.CoveredThrough < target {
+		m.activeGoal = target
+	}
 	if m.materializedTimeTick >= m.activeGoal {
 		m.activeGoal = 0
 	}
@@ -426,22 +544,76 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	return nil
 }
 
-// checkCapacity resolves only uncertain boundary sections. Row limits govern
-// output batches, not admission; the probe is bounded by the byte target.
-func (m *L0Materializer) checkCapacity(ctx context.Context, after, target uint64) (bool, error) {
-	stats := m.reader.TransformStats(m.vchannel, after, target)
-	if stats.Bytes >= m.materializeMaxBytes {
-		return true, nil
+func countTransformRows(entries []*streamingpb.TransformLogEntry) (rows uint64) {
+	for _, entry := range entries {
+		for _, block := range entry.GetDelete().GetBlocks() {
+			rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
+		}
+		for _, block := range entry.GetUpdate().GetBlocks() {
+			rows += uint64(messageutil.PrimaryKeyCount(block.GetPrimaryKeys()))
+		}
 	}
-	if stats.UpperBytes < m.materializeMaxBytes {
-		return false, nil
+	return rows
+}
+
+// checkAdmission shares one bounded probe between capacity and idle. Only
+// complete below-target reads may populate the exact prefix cache.
+func (m *L0Materializer) checkAdmission(ctx context.Context, after, target uint64, stats walsummary.TransformStats, p Policy, idle bool) (bool, uint64, uint64, error) {
+	if p.admits(stats.Bytes, stats.Rows, idle) {
+		return true, 0, 0, nil
 	}
-	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxBytes: m.materializeMaxBytes})
+	if idle {
+		return m.probeIdle(ctx, after, target, p)
+	}
+	limits := walsummary.ReadLimits{MaxRows: p.MaxRows, MaxBytes: p.MaxBytes}
+	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, limits)
 	if err != nil {
-		return false, classifySummaryReadError(err)
+		return false, 0, 0, classifySummaryReadError(err)
 	}
 	if batch.FastForwardTimeTick > after {
-		return false, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
+		return false, 0, 0, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
 	}
-	return batch.Bytes >= m.materializeMaxBytes || batch.CoveredThrough < min(target, batch.ReadableThrough), nil
+	size, rows := batch.Bytes, countTransformRows(batch.Entries)
+	// A complete next entry that did not fit also proves capacity.
+	if p.admits(size, rows, false) || batch.CoveredThrough < min(target, batch.ReadableThrough) {
+		return true, size, rows, nil
+	}
+	if batch.CoveredThrough < target {
+		return false, 0, 0, nodescheduler.ErrDelay
+	}
+	return false, size, rows, nil
+}
+
+// probeIdle counts Delete rows across (after, target] under a per-page byte
+// safety bound so disabling capacity limits cannot trigger an unbounded read.
+func (m *L0Materializer) probeIdle(ctx context.Context, after, target uint64, p Policy) (bool, uint64, uint64, error) {
+	minRows := max(p.MinRowNumFromIdle, 1)
+	maxBytes := p.MaxBytes
+	if maxBytes == 0 {
+		maxBytes = defaultMaterializeMaxBytes
+	}
+	var size, rows uint64
+	for cursor := after; ; {
+		limits := walsummary.ReadLimits{MaxRows: minRows - rows, MaxBytes: maxBytes}
+		batch, err := m.reader.ReadTransform(ctx, m.vchannel, cursor, target, limits)
+		if err != nil {
+			return false, 0, 0, classifySummaryReadError(err)
+		}
+		if batch.FastForwardTimeTick > cursor {
+			return false, 0, 0, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
+		}
+		size += batch.Bytes
+		rows += countTransformRows(batch.Entries)
+		if p.admits(size, rows, true) {
+			return true, size, rows, nil
+		}
+		if batch.CoveredThrough < min(target, batch.ReadableThrough) && batch.CoveredThrough > cursor {
+			cursor = batch.CoveredThrough
+			continue
+		}
+		if batch.CoveredThrough < target {
+			return false, 0, 0, nodescheduler.ErrDelay
+		}
+		return false, size, rows, nil
+	}
 }

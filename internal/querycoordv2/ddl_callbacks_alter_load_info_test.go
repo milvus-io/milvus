@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -98,7 +99,12 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 				mockey.Mock((*Server).generateAlterLoadConfigMessageForLoadCollection).Return(msg, nil).Build()
 				bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 				bapi.EXPECT().Close().Return().Once()
-				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(bapi, nil).Build()
+				mockey.Mock((*Server).startBroadcastWithCollectionIDLockAndGetCollection).To(
+					func(s *Server, _ context.Context, collectionID int64) (broadcaster.BroadcastAPI, *metacache.CollectionInfo, error) {
+						coll, err := s.meta.GetCollectionInfo(collectionID)
+						return bapi, coll, err
+					},
+				).Build()
 
 				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)

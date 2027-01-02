@@ -6,6 +6,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
@@ -53,6 +54,7 @@ type PChannelManagerConfig struct {
 	SummaryManager *walsummary.Manager
 	// L0Materializer writes and registers L0 output.
 	L0Materializer     l0materializer.Materializer
+	L0Policy           func() l0materializer.Policy
 	L0MaterializeRows  uint64
 	L0MaterializeBytes uint64
 	OnFatal            func(error)
@@ -300,6 +302,13 @@ func (m *PChannelRecoveryManager) requestPersistThrough(vchannel string, targetT
 	module.requestPersistThrough(targetTimeTick, underPressure)
 }
 
+// EvaluateL0Policy routes Summary's periodic wakeup without holding its lock.
+func (m *PChannelRecoveryManager) EvaluateL0Policy(vc string, now time.Time) {
+	if module := m.Module(vc); module != nil {
+		module.EvaluateL0Policy(now)
+	}
+}
+
 // RequestL0BacklogThrough routes Summary's age and retention requests.
 func (m *PChannelRecoveryManager) RequestL0BacklogThrough(vchannel string, through uint64) {
 	if module := m.Module(vchannel); module != nil {
@@ -393,6 +402,7 @@ func (m *PChannelRecoveryManager) newModule(vchannel string, createdAt uint64) (
 		SegmentLifecycle:           m.config.SegmentLifecycle,
 		SegmentPackWriter:          m.config.SegmentPackWriter,
 		L0Materializer:             m.config.L0Materializer,
+		L0Policy:                   m.config.L0Policy,
 		L0MaterializeRows:          m.config.L0MaterializeRows,
 		L0MaterializeBytes:         m.config.L0MaterializeBytes,
 		OnFatal:                    m.config.OnFatal,

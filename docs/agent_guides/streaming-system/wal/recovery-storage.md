@@ -10,6 +10,17 @@ Persists WAL consumer state to the catalog (etcd) and object storage. The author
 - **Segment data** (object storage): SegmentView writes L1 binlogs and statistics; [L0Materializer](../../../design-docs/design_docs/wal/l0_materializer.md) owns Delete-to-L0 materialization. Index building is outside RecoveryStorage.
 - **WALSummary** (object storage): PChannel-scoped immutable chunks and term manifests, storing keyed-write summaries and Delete records independently of source-message handles.
 
+### Storage V2 binlog paths
+
+New WAL segment assignments store only LogIDs. Recovery accepts legacy full
+paths, IDs and mixtures of both, preserving flush order. It normalizes the
+in-memory copy on read. The stored record changes only when the assignment
+is next saved. Readers reconstruct complete paths before opening files.
+
+Once a writer has saved ID-only assignments, use only StreamingNodes that
+can recover them for handoff, read-only replicas and rollback. Earlier readers
+that open LogPath directly cannot load these records.
+
 ## Recovery Flow
 
 Magic 2 identifies a confirmed global recovery checkpoint. Each migrated VChannel and segment assignment also carries its own recovery version.

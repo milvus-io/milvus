@@ -147,7 +147,7 @@ func TestDataCoordModelTypes(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		t.Run(tt.typ.Root, func(t *testing.T) {
+		t.Run(tt.typ.Root(), func(t *testing.T) {
 			ctx := context.Background()
 			metakv := newCatalogCompactionTargetMemoryKV()
 			catalog := NewCatalog(metakv, "")

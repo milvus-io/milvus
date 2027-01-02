@@ -43,7 +43,11 @@ type functionConfig struct {
 	LocalResourcePath             ParamItem  `refreshable:"false"`
 	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	AnalyzerOnError               ParamItem  `refreshable:"true"`
+	EnableDictionaryDownload      ParamItem  `refreshable:"true"`
+	DictionaryVersions            ParamItem  `refreshable:"true"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
+	SudachiDownloadURLs           ParamItem  `refreshable:"true"`
+	KiwiDownloadURLs              ParamItem  `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
 	AnalyzerRunnerConcurrency     ParamItem  `refreshable:"true"`
@@ -367,12 +371,52 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	}
 	p.AnalyzerOnError.Init(base.mgr)
 
+	p.EnableDictionaryDownload = ParamItem{
+		Key:          "function.analyzer.enable_dictionary_download",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "Allow HTTP(S) dictionary downloads during FileResource registration and Lindera initialization. Disable to use only pre-staged archives and local dictionaries.",
+		Export:       true,
+	}
+	p.EnableDictionaryDownload.Init(base.mgr)
+
+	p.DictionaryVersions = ParamItem{
+		Key:          "function.analyzer.dictionary_versions",
+		Version:      "3.1.0",
+		DefaultValue: "[]",
+		Doc:          "List of additional dictionary archives. Each entry requires kind (sudachi, kiwi or lindera:<dict_kind>), a quoted version, filename, size in bytes and sha256. Omit the optional HTTP or HTTPS urls list to require a preinstalled archive.",
+		Export:       true,
+		Sensitivity:  Sensitive,
+	}
+	p.DictionaryVersions.Init(base.mgr)
+
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",
 		Version:   "2.5.16",
+		Export:    true,
 		Sensitive: true,
 	}
 	p.LinderaDownloadUrls.Init(base.mgr)
+
+	p.SudachiDownloadURLs = ParamItem{
+		Key:          "function.analyzer.sudachi.download_urls",
+		Version:      "3.1.0",
+		DefaultValue: "https://files.pythonhosted.org/packages/3d/6a/9dddc36e33ff7f86e394315a77b90d0f41bfd161e011d77a8397662d53e0/sudachidict_core-20261015-py3-none-any.whl",
+		Doc:          "HTTPS mirrors for SudachiDict Core, tried in order. Separate URLs with commas.",
+		Export:       true,
+		Sensitivity:  Sensitive,
+	}
+	p.SudachiDownloadURLs.Init(base.mgr)
+
+	p.KiwiDownloadURLs = ParamItem{
+		Key:          "function.analyzer.kiwi.download_urls",
+		Version:      "3.1.0",
+		DefaultValue: "https://github.com/bab2min/Kiwi/releases/download/v0.26.0/kiwi_model_v0.26.0_base.tgz",
+		Doc:          "HTTPS mirrors for the Kiwi CoNGram model, tried in order. Separate URLs with commas.",
+		Export:       true,
+		Sensitivity:  Sensitive,
+	}
+	p.KiwiDownloadURLs.Init(base.mgr)
 
 	p.ZillizProviders = ParamGroup{
 		KeyPrefix: "function.models.zilliz.",

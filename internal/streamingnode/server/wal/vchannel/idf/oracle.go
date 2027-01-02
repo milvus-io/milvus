@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
@@ -388,11 +389,17 @@ func (r *oracleRuntime) collectPersistedGrowingStats(ctx context.Context, segmen
 	}
 	if resource.ManifestPath != "" {
 		resource.StorageVersion = storage.StorageV3
+	} else {
+		// Decompression fills paths in place. Keep the shared WAL snapshot unchanged.
+		for _, batch := range segment.Data.PersistedStorage.GetBinlogs() {
+			for _, field := range batch.GetBm25Binlog() {
+				resource.Bm25Binlogs = append(resource.Bm25Binlogs, proto.CloneOf(field))
+			}
+		}
+		if err := binlog.DecompressBinLog(storage.BM25Binlog, r.collectionID, segment.PartitionID, segment.SegmentID, resource.Bm25Binlogs); err != nil {
+			return merr.Wrap(err, "decode growing BM25 log paths")
+		}
 	}
-	for _, binlogs := range segment.Data.PersistedStorage.GetBinlogs() {
-		resource.Bm25Binlogs = append(resource.Bm25Binlogs, binlogs.GetBm25Binlog()...)
-	}
-	// StorageV3 keeps BM25 paths in the manifest rather than explicit binlogs.
 	loaded, err := loadSealedSegmentStats(ctx, r.provider.chunkManager, resource, stats)
 	if err != nil {
 		return err

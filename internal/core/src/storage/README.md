@@ -6,12 +6,9 @@ readers are drained and joined before the next starts. The default budget is
 byte estimate for all columns. Oversized or unknown-size row groups run alone;
 reader/decoder buffers and data retained by the visitor add to this estimate.
 
-Before resolving a field's column group, the shared reader sorts each group's
-binlogs by numeric log ID. The complete basename must parse as an `int64_t`,
-including for a single-file group; malformed names raise `DataFormatBroken`.
-This boundary covers BuildSession's primary and optional fields, cache reads,
-and the text/JSON stats build paths. Dense disk-cache pagination sorts each
-complete group with the same helper before splitting it into single-file
-reads; each subsequent page validates its single basename without sorting
-again. Manifest reads use separate visitors and retain the file order
-described by their manifest.
+The shared reader consumes each column group's files in the supplied order,
+which is the order recorded in the segment metadata. File names carry no
+order: log IDs can go down between files. This boundary covers BuildSession's
+primary and optional fields, cache reads, and the text/JSON stats build paths.
+Manifest reads use separate visitors and retain the file order described by
+their manifest.

@@ -2,6 +2,7 @@ mod analyzer;
 mod build_in_analyzer;
 pub(crate) mod char_filter;
 mod dict;
+mod dictionary_cache;
 mod filter;
 
 pub mod options;

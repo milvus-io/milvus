@@ -2605,6 +2605,17 @@ func compareFieldDataAt(field *schemapb.FieldData, i, j int, nullsFirst bool) (i
 			return 1, nil
 		}
 		return 0, nil
+	case schemapb.DataType_Timestamptz:
+		data := field.GetScalars().GetTimestamptzData().GetData()
+		if i >= len(data) || j >= len(data) {
+			return 0, merr.WrapErrServiceInternalMsg("compareFieldDataAt: index out of bounds for Timestamptz field %s (i=%d, j=%d, len=%d)", field.GetFieldName(), i, j, len(data))
+		}
+		if data[i] < data[j] {
+			return -1, nil
+		} else if data[i] > data[j] {
+			return 1, nil
+		}
+		return 0, nil
 	case schemapb.DataType_Float:
 		data := field.GetScalars().GetFloatData().GetData()
 		if i >= len(data) || j >= len(data) {

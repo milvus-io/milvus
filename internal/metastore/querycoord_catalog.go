@@ -17,7 +17,4 @@ type QueryCoordCatalog interface {
 	ReleasePartition(ctx context.Context, collection int64, partitions ...int64) error
 	ReleaseReplicas(ctx context.Context, collectionID int64) error
 	ReleaseReplica(ctx context.Context, collection int64, replicas ...int64) error
-	SaveResourceGroup(ctx context.Context, rgs ...*querypb.ResourceGroup) error
-	RemoveResourceGroup(ctx context.Context, rgName string) error
-	GetResourceGroups(ctx context.Context) ([]*querypb.ResourceGroup, error)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
@@ -49,7 +50,9 @@ func TestWALSessionDiscoveryWithoutCoordinator(t *testing.T) {
 	store := etcdkv.NewEtcdKV(cli, root)
 	stopLoader := cchannel.Register(ctx, store)
 	defer stopLoader()
-	require.NoError(t, streamingcatalog.NewCataLog(store).SaveCChannel(ctx, &streamingpb.CChannelMeta{Pchannel: "p"}))
+	binding, err := proto.Marshal(&streamingpb.CChannelMeta{Pchannel: "p"})
+	require.NoError(t, err)
+	require.NoError(t, store.Save(ctx, streamingcatalog.CChannelMetaKey, string(binding)))
 	publish := func(s *sessionutil.Session, term int64) error {
 		return s.SetWALAdvertisement(ctx, "p", &streamingpb.WALAdvertisement{Pchannel: "p", WalReplicaId: s.ServerID, WriterTerm: &term})
 	}

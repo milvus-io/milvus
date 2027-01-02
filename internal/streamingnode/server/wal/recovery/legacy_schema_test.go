@@ -67,7 +67,7 @@ func legacySchemaMigrationSegment(start uint64, version int32) *datapb.SegmentIn
 		ID: 1, CollectionID: 10, PartitionID: 20, InsertChannel: "v1",
 		State: commonpb.SegmentState_Growing, NumOfRows: 5, StorageVersion: 2, SchemaVersion: version,
 		StartPosition: &msgpb.MsgPosition{Timestamp: start}, DmlPosition: &msgpb.MsgPosition{Timestamp: 100},
-		Binlogs: []*datapb.FieldBinlog{{FieldID: 121, ChildFields: []int64{121}, Binlogs: []*datapb.Binlog{{EntriesNum: 5}}}},
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 121, ChildFields: []int64{121}, Binlogs: []*datapb.Binlog{{LogID: 123, EntriesNum: 5}}}},
 	}
 }
 

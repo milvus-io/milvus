@@ -349,8 +349,10 @@ func (mm *metaMemoryKV) WalkWithPrefix(ctx context.Context, prefix string, pagin
 	return nil
 }
 
+// GetPath returns key: a metaMemoryKV has no root path, which the catalogs
+// built over it read.
 func (mm *metaMemoryKV) GetPath(key string) string {
-	panic("implement me")
+	return key
 }
 
 func (mm *metaMemoryKV) Watch(ctx context.Context, key string) clientv3.WatchChan {

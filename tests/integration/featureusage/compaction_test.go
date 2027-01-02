@@ -159,13 +159,22 @@ func (s *Suite) TestClusteringCompactionAndSegmentPrune() {
 	s.Require().Equal(commonpb.ErrorCode_Success, index.GetErrorCode(), index.GetReason())
 	s.WaitForIndexBuilt(ctx, name, "vec")
 
+	// The flushes above also start mix compactions. A major compaction leaves out
+	// the segments that other compactions hold, and clustering only a few rows
+	// gives a single segment, with nothing to prune. So let the running ones
+	// finish first, within the budget of the counter wait below.
+	compactCtx, cancel := context.WithTimeout(ctx, counterTimeout)
+	defer cancel()
+	s.WaitForNoExecutingCompaction(compactCtx, name)
 	compact, err := s.Cluster.MilvusClient.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{
 		CollectionName:  name,
 		MajorCompaction: true,
 	})
 	s.Require().NoError(err)
 	s.Require().Equal(commonpb.ErrorCode_Success, compact.GetStatus().GetErrorCode(), compact.GetStatus().GetReason())
-	s.requireCounterEventually(ctx, typeutil.MixCoordRole, "compaction=clustering",
+	s.Require().Positive(compact.GetCompactionPlanCount())
+	s.RequireCompactionPlans(ctx, compact.GetCompactionID(), commonpb.CompactionType_CompactionTypeClustering)
+	s.requireCounterEventually(compactCtx, typeutil.MixCoordRole, "compaction=clustering",
 		"a major compaction on a clustering key is a clustering compaction")
 
 	s.Require().Eventually(func() bool {
@@ -174,6 +183,11 @@ func (s *Suite) TestClusteringCompactionAndSegmentPrune() {
 		})
 		return err == nil && state.GetState() == commonpb.CompactionState_Completed
 	}, 300*time.Second, 2*time.Second, "clustering compaction should finish")
+	segments := 0
+	for _, plan := range s.RequireCompactionSucceeded(ctx, compact.GetCompactionID(), commonpb.CompactionType_CompactionTypeClustering) {
+		segments += len(plan.GetTargets())
+	}
+	s.Require().Greater(segments, 1, "pruning needs a segment to drop and another one to keep")
 
 	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: name})
 	s.Require().NoError(err)
@@ -238,12 +252,20 @@ func (s *Suite) TestClusteringCompactionAndSegmentPrune() {
 	s.Equal([]int64{0}, count.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 }
 
+// counterTimeout bounds how long a test waits for a background trigger.
+const counterTimeout = 300 * time.Second
+
 // requireCounterEventually waits for a counter to become non-zero, so a test
-// does not depend on how fast a background trigger runs.
+// does not depend on how fast a background trigger runs. A deadline of ctx
+// shortens the wait.
 func (s *Suite) requireCounterEventually(ctx context.Context, role, counter, why string) {
+	timeout := counterTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline))
+	}
 	s.Require().Eventuallyf(func() bool {
 		return counters(s.report(ctx), role)[counter] > 0
-	}, 300*time.Second, 3*time.Second, "%s should have been counted: %s", counter, why)
+	}, timeout, 3*time.Second, "%s should have been counted: %s", counter, why)
 }
 
 func newInt64Column(name string, values []int64) *schemapb.FieldData {

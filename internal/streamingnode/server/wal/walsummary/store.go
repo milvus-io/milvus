@@ -550,8 +550,9 @@ func sanitizePathPart(value string) string {
 // its slot in the idempotency section.
 type ChunkSections struct {
 	Transform []*streamingpb.TransformLogEntry
-	// Only sealed chunks have a precomputed sum of logical entry sizes.
+	// Only sealed chunks have precomputed sums of logical entry sizes and rows.
 	transformBytes uint64
+	transformRows  uint64
 	// Idempotency and Inserts are the two halves of the idempotency consumer's
 	// view, stored in separate sections and paired by position: Idempotency[i]
 	// is the client key of the write Inserts[i] describes.
@@ -649,15 +650,17 @@ func marshalChunk(
 			if err != nil {
 				return nil, nil, err
 			}
-			totalSize := sections.transformBytes
+			totalSize, totalRows := sections.transformBytes, sections.transformRows
 			if totalSize == 0 {
 				for _, record := range records {
-					totalSize += uint64(proto.Size(record))
+					rows, size := transformEntrySize(record)
+					totalSize += size
+					totalRows += rows
 				}
 			}
 			transformStart, transformEnd := transformRecordTimetickRange(records)
 			index.Transform = &streamingpb.VChannelSummaryTransformIndex{
-				Ref: ref, StartTimeTick: transformStart, EndTimeTick: transformEnd, TotalSize: totalSize,
+				Ref: ref, StartTimeTick: transformStart, EndTimeTick: transformEnd, TotalSize: totalSize, TotalRows: totalRows,
 			}
 			start, end = min(start, transformStart), max(end, transformEnd)
 		}

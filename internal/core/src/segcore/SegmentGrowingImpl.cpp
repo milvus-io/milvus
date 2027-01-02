@@ -2610,8 +2610,7 @@ SegmentGrowingImpl::load_column_group_data_internal(
             id_,
             column_group_id.get(),
             "SegmentGrowingImpl::load_column_group_data_internal()");
-        auto insert_files = info.insert_files;
-        storage::SortByPath(insert_files);
+        const auto& insert_files = info.insert_files;
         auto fs = milvus::segcore::GetDefaultArrowFileSystem();
         LOG_INFO(
             "[StorageV2] segment {} loads column group {} with num_rows {}",
@@ -4604,6 +4603,18 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
 
     // Update resource tracking
     UpdateResourceTracking();
+
+    // Growing V2 loads its files eagerly. Release the expanded paths only
+    // after a successful load. clear_log_path() would retain string capacity.
+    if (field_data_info.storage_version == STORAGE_V2) {
+        for (auto& group : *load_info_->mutable_binlog_paths()) {
+            for (auto& log : *group.mutable_binlogs()) {
+                if (log.logid() > 0) {
+                    log.set_allocated_log_path(nullptr);
+                }
+            }
+        }
+    }
 }
 
 void

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -49,6 +50,7 @@ type ModuleConfig struct {
 	SegmentLifecycle   segment.Lifecycle
 	SegmentPackWriter  segment.PackWriter
 	L0Materializer     l0materializer.Materializer
+	L0Policy           func() l0materializer.Policy
 	L0MaterializeRows  uint64
 	L0MaterializeBytes uint64
 	OnCleanup          func(*VChannelRecoveryModule)
@@ -206,6 +208,7 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 		Reader:               reader,
 		VChannel:             config.VChannel,
 		MaterializedTimeTick: initialM,
+		Policy:               config.L0Policy,
 		MaterializeMaxRows:   config.L0MaterializeRows,
 		MaterializeMaxBytes:  config.L0MaterializeBytes,
 		Materializer:         config.L0Materializer,
@@ -440,6 +443,15 @@ func (m *VChannelRecoveryModule) requestPersistThrough(targetTimeTick uint64, un
 	m.mu.Unlock()
 	if underPressure {
 		m.l0Materializer.PromoteThrough(targetTimeTick)
+	}
+}
+
+func (m *VChannelRecoveryModule) EvaluateL0Policy(now time.Time) {
+	m.mu.Lock()
+	removed := m.removed
+	m.mu.Unlock()
+	if !removed {
+		m.l0Materializer.EvaluatePolicy(now)
 	}
 }
 

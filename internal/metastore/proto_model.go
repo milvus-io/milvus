@@ -28,19 +28,18 @@ import (
 )
 
 // registerProtoType registers a model type whose values are T, a proto
-// message pointer, stored with proto.Marshal at root/{coordinate}. Its
-// records load without the coordinate check, as the typed list methods it
-// replaces loaded them.
-func registerProtoType[T proto.Message](root string, depth int, coordinate func(T) []string) *ModelType {
-	return RegisterModelType(protoModelType(root, depth, coordinate))
+// message pointer, stored with proto.Marshal at layout. Its records load
+// without the coordinate check, as the typed list methods it replaces
+// loaded them.
+func registerProtoType[T proto.Message](layout string, coordinate func(T) []string) *ModelType {
+	return RegisterModelType(protoModelType(layout, coordinate))
 }
 
 // protoModelType returns the model type registerProtoType registers.
-func protoModelType[T proto.Message](root string, depth int, coordinate func(T) []string) ModelType {
+func protoModelType[T proto.Message](layout string, coordinate func(T) []string) ModelType {
 	goType := reflect.TypeOf((*T)(nil)).Elem()
 	return ModelType{
-		Root:   root,
-		Depth:  depth,
+		Layout: layout,
 		GoType: goType,
 		Coordinate: func(v any) []string {
 			return coordinate(v.(T))

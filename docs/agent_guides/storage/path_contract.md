@@ -36,6 +36,21 @@ Explore is a separate layout: local temporary manifests live under
   `internal/datacoord/pkindex/manifest`. A flush also reads the streaming
   coordinator key `streamingcoord-meta/wal-topology/<pchannel>`, built by
   `TopologyKey` in `internal/metastore/kv/streamingcoord`.
+- StreamingNode keeps segment assignment binlogs by LogID in memory and in
+  the WAL catalog. Convert new flush results and legacy paths to IDs before
+  sharing them. For V1/V2, restore complete keys on private copies only when
+  reading the actual files. V3 resolves its files through the manifest.
+- Storage V2 row order. Rows follow the order in which each column group's
+  files are recorded in the segment metadata. LogIDs can go down between
+  files, in every group or only in some. A writer may still hold IDs it
+  cached before a WAL handoff, and an import records files as they finish.
+  Never sort V2 files by LogID, and never reject such a list. V1 keeps
+  sorting by numeric LogID, because existing V1 indexes were built in that
+  order. V3 follows the manifest.
+- A writer that takes over a channel with V2 growing data drops its cached
+  IDs, so nodes on an older release, which still sort, read the same rows. A
+  restore that only receives a directory has no recorded order and sorts
+  files by path.
 - Readers consume the complete key recorded in metadata or the manifest.
   They must not prepend another root.
 - Some API fields describe relative file names rather than complete keys.

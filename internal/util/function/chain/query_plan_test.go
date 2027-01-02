@@ -24,7 +24,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
-	"github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -267,7 +266,7 @@ func TestPrepareQueryChainGrepInputs(t *testing.T) {
 			require.Equal(t, field.Nullable, resolved.Nullable)
 			require.Equal(t, schemapb.DataType_None, resolved.DataTypeHint)
 			require.Equal(t, tc.path, resolved.NestedPath)
-			require.Equal(t, tc.pointer, typeutil.EncodeJSONPointer(resolved.NestedPath))
+			require.Equal(t, tc.pointer, pkgtypeutil.EncodeJSONPointer(resolved.NestedPath))
 		})
 	}
 }

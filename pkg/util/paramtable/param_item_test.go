@@ -505,3 +505,41 @@ func TestIsSetByUser(t *testing.T) {
 		assert.True(t, item.IsSetByUser())
 	})
 }
+
+func TestGetAsSize(t *testing.T) {
+	cases := []struct {
+		raw      string
+		expected int64
+	}{
+		{raw: "2GB", expected: 2 * 1024 * 1024 * 1024},
+		{raw: "3g", expected: 3 * 1024 * 1024 * 1024},
+		{raw: "32m", expected: 32 * 1024 * 1024},
+		{raw: "64MB", expected: 64 * 1024 * 1024},
+		{raw: "16kb", expected: 16 * 1024},
+		{raw: "8K", expected: 8 * 1024},
+		{raw: "4096", expected: 4096},
+		{raw: "invalid", expected: 0},
+		{raw: "10xgb", expected: 0},
+	}
+
+	manager := config.NewManager()
+	param := &ParamItem{Key: "test.size.value", DefaultValue: "32m"}
+	param.Init(manager)
+
+	assert.Equal(t, int64(32*1024*1024), param.GetAsSize())
+	cached, ok := manager.GetCachedValue(param.Key)
+	require.True(t, ok)
+	assert.Equal(t, cachedSize(32*1024*1024), cached)
+	assert.Equal(t, int64(32*1024*1024), param.GetAsSize())
+
+	for _, tc := range cases {
+		manager.SetConfig(param.Key, tc.raw)
+		assert.Equal(t, tc.expected, param.GetAsSize(), "raw=%s", tc.raw)
+		assert.Equal(t, tc.expected, param.GetAsSize(), "cached raw=%s", tc.raw)
+	}
+
+	// Ensure GetAsSize and GetAsInt64 do not reuse each other's cached type.
+	manager.SetConfig(param.Key, "4096")
+	assert.Equal(t, int64(4096), param.GetAsInt64())
+	assert.Equal(t, int64(4096), param.GetAsSize())
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -424,8 +425,8 @@ func parseOrderByFieldSpec(fieldSpec string, fieldSchemaMap map[string]*schemapb
 			outputFieldName = fieldSpec
 			isDynamicField = false
 			// Validate sortable type
-			if !isSortableFieldType(field.GetDataType()) {
-				return "", 0, "", "", false, merr.WrapErrParameterInvalidMsg("order_by field '%s' has unsortable type %s; supported types: bool, int8/16/32/64, float, double, string, varchar; for JSON fields use path syntax like field[\"key\"]",
+			if !orderby.IsSortableType(field.GetDataType()) {
+				return "", 0, "", "", false, merr.WrapErrParameterInvalidMsg("order_by field '%s' has unsortable type %s; for JSON fields use path syntax like field[\"key\"]",
 					fieldSpec, field.GetDataType().String())
 			}
 		} else if dynamicField != nil {
@@ -445,27 +446,6 @@ func parseOrderByFieldSpec(fieldSpec string, fieldSchemaMap map[string]*schemapb
 	}
 
 	return fieldName, fieldID, jsonPath, outputFieldName, isDynamicField, nil
-}
-
-// isSortableFieldType returns true if the data type can be used for order_by
-// Note: JSON type is not directly sortable. Use JSON path syntax (e.g., metadata["price"])
-// to sort by specific JSON subfields, or use dynamic fields for schema-less data.
-func isSortableFieldType(dataType schemapb.DataType) bool {
-	switch dataType {
-	case schemapb.DataType_Bool,
-		schemapb.DataType_Int8,
-		schemapb.DataType_Int16,
-		schemapb.DataType_Int32,
-		schemapb.DataType_Int64,
-		schemapb.DataType_Float,
-		schemapb.DataType_Double,
-		schemapb.DataType_String,
-		schemapb.DataType_VarChar:
-		return true
-	default:
-		// Vectors, Arrays, JSON (without path), etc. are not sortable
-		return false
-	}
 }
 
 // searchIteratorCursorVersion prefixes the opaque cursor token returned to the
@@ -715,6 +695,19 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 func isSearchIterator(params []*commonpb.KeyValuePair) bool {
 	value, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
 	return value == "True" || value == "true"
+}
+
+// effectiveFilterHint matches C++ ProtoParser::ParseSearchInfo: top-level
+// hints takes precedence when non-empty; otherwise params.hints (if string) is used.
+func effectiveFilterHint(hints, searchParamStr string) string {
+	if hints != "" {
+		return hints
+	}
+	res := gjson.Get(searchParamStr, common.HintsKey)
+	if res.Exists() && res.Type == gjson.String {
+		return res.String()
+	}
+	return ""
 }
 
 // parseSearchInfo returns QueryInfo and offset

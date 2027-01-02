@@ -2,9 +2,9 @@
 
 Current state: Draft (POC on branch `feat/unified-catalog-poc`)
 
-ISSUE: TBD
+ISSUE: #55866
 
-Keywords: metastore, catalog, GenericCatalog, DataCoordCatalog, UpdateAction, ModelType, coordinate, prefix, namespace, watch, catalog service
+Keywords: metastore, catalog, GenericCatalog, DataCoordCatalog, UpdateAction, ModelType, coordinate, layout, prefix, namespace, watch, catalog service, QueryCoord, StreamingCoord, RootCoord
 
 Related: [MixCoord Metadata Roadmap](20261020-mixcoord-meta-roadmap.md) (M2, load peripheral metadata on demand)
 
@@ -23,13 +23,17 @@ catalog into two layers:
   values (the existing struct, such as `*model.SegmentChangeGroup` or
   `*indexpb.AnalyzeTask`), how to read a value's **coordinate** (its
   identity components, such as `{collectionID, groupID}`), and its codec.
-- **catalog** (generic, `internal/metastore/kv/datacoord` today): the four
-  primitives of `GenericCatalog`, `Update`, `Get`, `List` and `Watch`,
-  written once against `ModelType`. The per-type Save/List/Drop methods go
-  away.
+- **catalog** (generic, `internal/metastore/kv/generic`): the
+  primitives of `GenericCatalog`, `Update`, `UpdateAtomic`, `Get`, `List`
+  and `Watch`, written once against `ModelType`. The per-type
+  Save/List/Drop methods go away.
 
-Records form a tree: a record sits at `Root/c1/.../cn`, and the catalog
-builds every key from the type and a coordinate. Writes pass the value
+The engine started with DataCoord and now also serves QueryCoord resource
+groups, the QueryView catalogs, the WAL topology, StreamingCoord and part
+of RootCoord ([Other catalogs](#other-catalogs)).
+
+Records form a tree: a record sits at a key of its type's layout, and the
+catalog builds every key from the type and a coordinate. Writes pass the value
 itself (`UpdateAction{Type, Entry: g}`); the catalog finds its type by its
 Go type. Reads name the type and a coordinate (`Get`) or a leading prefix of
 one (`List`, `Watch`). A delete names one record by a value, or a subtree
@@ -136,8 +140,10 @@ watches.
 - The catalog server: its storage, ACL enforcement, transactions,
   deployment and RPC protocol. This design states only what the client
   expects from it.
-- Catalogs other than `DataCoordCatalog` (RootCoord, QueryCoord, the
-  QueryView catalogs, StreamingCoord, StreamingNode).
+- StreamingNode, RootCoord collections and RBAC, which keep their typed
+  catalogs for now ([Other catalogs](#other-catalogs)).
+- Deleting the legacy QueryCoord load info, partition load info and
+  replica methods and keys (owned elsewhere).
 - The hard cases listed in [Future Work](#future-work).
 - Changing what DataCoord keeps in memory. That is M2.
 
@@ -160,13 +166,18 @@ watches.
    update_action.go   UpdateAction; typed entries of other catalogs
         │
         ▼
- internal/metastore/kv/datacoord   (catalog: generic)
+ internal/metastore/kv/generic     (catalog: the engine)
+   catalog.go         Catalog, NewCatalog and its options (WithRetry)
    model.go           keys from coordinates and their checks; apply of
                       registered values; Get, List, decode with the
                       coordinate check
-   update.go          registered values to the generic path, then
-                      the not-yet-migrated typed cases
-   generic_catalog.go Watch over MetaKv; backend capabilities
+   update.go          Update, UpdateAtomic, the retry policy
+   watch.go           Watch over MetaKv; backend capabilities
+        │
+ internal/metastore/kv/{datacoord,querycoord,queryview,streamingcoord,rootcoord}
+                      a catalog per coordinator: NewCatalog over the raw
+                      MetaKv, or a thin adapter that keeps a typed
+                      interface over a GenericCatalog
         │
         ▼
  MetaKv (etcd / TiKV) today; catalog server later
@@ -177,14 +188,15 @@ watches.
 ```go
 // internal/metastore/model_type.go
 type ModelType struct {
-    Root       string                      // "datacoord-meta/segment-change-group"
-    Depth      int                         // components of a coordinate
+    Layout     string                      // "datacoord-meta/segment-change-group/{}/{}"
     GoType     reflect.Type                // reflect.TypeOf((*model.SegmentChangeGroup)(nil))
     Coordinate func(v any) []string        // identity fields only, no encoding
     Marshal    func(v any) ([]byte, error)
     Unmarshal  func(coordinate []string, value []byte) (any, error)
 
-    CheckCoordinate bool                   // fail closed on a value that disagrees with its key
+    CheckCoordinate   bool                 // fail closed on a value that disagrees with its key
+    SkipUndecodable   bool                 // List skips a record that does not decode
+    SkipMalformedKeys bool                 // List skips a malformed key under the type
 }
 
 func RegisterModelType(t ModelType) *ModelType
@@ -197,13 +209,51 @@ carries its identity ignores the coordinate; a type whose identity lives
 only in the key (a channel flag stores a bare string) takes it from the
 coordinate.
 
-Records form a tree. A record of a type sits at `Root/c1/.../cn`, where
-`c1...cn` is its coordinate, outermost first, and `n` is `Depth`. Every
-record of a type has exactly `Depth` components; the levels above are
-directories and hold no value. A **prefix** is the first `k < Depth`
-components. Selecting a later component without an earlier one
-(`Root/a/*/c`) is not a prefix: list the common prefix (`Root/a`) and
-narrow it with a filter.
+Records form a tree. A type's `Layout` is a "/"-separated path whose
+segments are literals or `{}`, one coordinate component each, filled
+outermost first. `Depth()` is the number of `{}` and `Root()` the literal
+directory before the first one. Every record of a type has exactly
+`Depth()` components; the levels above are directories and hold no value.
+A **prefix** is the first `k < Depth()` components. Selecting a later
+component without an earlier one (`Root/a/*/c`) is not a prefix: list the
+common prefix (`Root/a`) and narrow it with a filter.
+
+```go
+Layout: "datacoord-meta/segment-change-group/{}/{}"   // {collectionID, groupID}
+Layout: "streamingcoord-meta/wal-topology/{}"         // {pchannel}
+Layout: "coord/dv/{}/versions/{}/{}"                  // {collectionID, streaming, compact}
+Layout: "streamingcoord-meta/version"                 // a singleton, Depth 0
+```
+
+- A record key fills every `{}`. A prefix of `k` components fills the
+  first `k` and stops at the next `{}`, keeping the literals in between.
+- Depth 0 (no `{}`) is a singleton: `Get(t, nil)` reads it and an action
+  writes it; `List`, `Watch` and `Subtree` reject it (there is no
+  prefix).
+- Matching. `List` and `Watch` walk a key prefix that can hold other
+  kinds of keys. A key whose literals differ from the layout's is not the
+  type's and is skipped without decoding, whether or not this version
+  registers its layout, so a newer version can add a record kind under a
+  shared directory without an older one failing on it during a rolling
+  upgrade or downgrade. A key that matches the literals but has the wrong
+  number of segments fails the read with `merr.ErrDataIntegrity` naming
+  the key, or is skipped for a type that sets `SkipUndecodable` or
+  `SkipMalformedKeys`.
+- A key that a walk or watch returns outside the listed prefix fails the
+  read with `merr.ErrServiceInternal`: the backend's keys do not carry
+  the catalog's root path, and matching would otherwise skip every record
+  of a misconfigured catalog.
+- Two layouts overlap when some key matches both, or when one's record
+  key is a directory of the other's keys (a `{}` matches any literal).
+  An overlap panics at registration, so no record sits under another
+  record's key. Layouts that nest records (a StreamingNode vchannel and
+  its schemas) need an explicit parent relation, to be added with their
+  first user.
+
+The registry finds a written value's type by its Go type, so two layouts
+cannot share one: a layout that stores the same Go type as another gets a
+named wrapper (`type InsertBinlog datapb.FieldBinlog`, RootCoord's
+`NonDBAlias` and `Alias210` aliases of `model.Alias`).
 
 | Coordinate | Names | Valid for |
 |---|---|---|
@@ -223,8 +273,7 @@ type's existing Go structs, unchanged:
 ```go
 // metastore/segment_change_group_model.go
 var SegmentGroupType = RegisterModelType(ModelType{
-    Root:   "datacoord-meta/segment-change-group", // unchanged layout
-    Depth:  2,                                     // {collectionID, groupID}
+    Layout: "datacoord-meta/segment-change-group/{}/{}", // unchanged keys
     GoType: reflect.TypeOf((*model.SegmentChangeGroup)(nil)),
     Coordinate: func(v any) []string {
         g := v.(*model.SegmentChangeGroup)
@@ -237,13 +286,14 @@ var SegmentGroupType = RegisterModelType(ModelType{
 
 `RegisterModelType` runs from package variable initializers and panics on:
 
-- an incomplete type, or a depth below 1;
-- a malformed root: empty, absolute, ending with "/", or with an empty
-  component;
+- an incomplete type;
+- a malformed layout: empty, absolute, ending with "/", or with an empty
+  segment;
 - a Go type registered twice, or one that is not a pointer;
-- a root that overlaps a registered one. Roots are compared as directories,
-  so `datacoord-meta/s` does not overlap `datacoord-meta/stats-task`, nor
-  `import-task` `import-task-v3`;
+- a layout that overlaps a registered one.
+  Literals are compared as whole segments, so `datacoord-meta/s/{}` does
+  not overlap `datacoord-meta/stats-task/{}`, nor `import-task/{}`
+  `import-task-v3/{}`;
 - functions that do not handle the Go type: it runs `Coordinate` and
   `Marshal` on an empty value of `GoType` and checks the coordinate's
   depth. The functions take `any`, so the compiler cannot check them; this
@@ -318,7 +368,7 @@ metastore.UpdateAction{Type: metastore.ActionDelete,
     Entry: metastore.Subtree{Type: metastore.SegmentGroupType, Coordinate: []string{"10"}}}
 ```
 
-- The coordinate has at least one and fewer than `Depth` components, so a
+- The coordinate has at least one and fewer than `Depth()` components, so a
   subtree delete can neither name one record nor wipe a whole type. The
   prefix ends with "/", so collection 1 does not reach collection 10.
 - It is for cascading cleanup after the parent is dead (collection drop),
@@ -496,6 +546,27 @@ assertion:
 MixCoord passes the raw etcd `MetaKv` to the DataCoord catalog, so the
 assertions succeed in production on etcd.
 
+A wrapper that embeds the `kv.MetaKv` interface (`ReliableWriteMetaKv`,
+QueryCoord's former `metaPrefetchKV`) hides these methods: Go promotes
+only the interface's methods. Every catalog therefore takes the raw
+`MetaKv` and owns the retry policy that the wrapper provided:
+
+```go
+generic.NewCatalog(rawKV, metaRootPath, generic.WithRetry())
+```
+
+- With `WithRetry`, a write without a condition is retried with backoff
+  (10 ms to 1 s, no limit) until it succeeds or ctx is done, and ctx is
+  checked before every attempt. On the chunked fallback each chunk is
+  retried on its own, as each `MultiSaveAndRemove` through
+  `ReliableWriteMetaKv` was.
+- A write with a condition is never retried: an attempt that landed but
+  reported an error has consumed its own condition, so only the caller,
+  which re-reads, can decide.
+- Making the wrappers forward the optional interfaces was rejected: a
+  wrapper cannot implement an interface only when its base does, so it
+  would claim every capability and fail at call time.
+
 ### Namespace
 
 The catalog server serves several clusters, one namespace each. The client is
@@ -597,9 +668,12 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
      the entry types. A batch save of segment indexes, one `MultiSave`
      that failed over the limit, is atomic when it fits and takes the
      chunked fallback over the limit.
-   - `UpdateCompactionTargetState` still reads the record in the catalog
-     (`GetCompactionTarget`), sets its state and saves it, so a target
-     missing from the catalog fails as before.
+   - `UpdateCompactionTargetState` reads the record with `Get`, sets its
+     state and writes it with `UnchangedSince` of the `Get` revision, so a
+     target missing from the catalog fails as before, and one changed or
+     deleted after the read is not overwritten (an error matching
+     `predicates.ErrNotMet`; memory keeps the stored state). On TiKV,
+     which reports no revision, the write stays unguarded.
    - Channel checkpoint: `SaveChannelCheckpoint(vchannel, pos)` saves a
      copy of `pos` named `vchannel` when `pos` names another channel, so
      the record sits under the vchannel the caller names, as the typed
@@ -628,7 +702,7 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
    |---|---|---|
    | segment | `datacoord-meta/s` | `{coll}/{part}/{seg}` (`*datapb.SegmentInfo` without binlogs) |
    | insert, delta, stats, BM25 binlog | `datacoord-meta/{binlog,deltalog,statslog,bm25log}` | `{coll}/{part}/{seg}/{fieldID}` (`*metastore.InsertBinlog`, ..., the `FieldBinlog`, ids from the key) |
-   | DataView | `coord/dv` | `{coll}/versions/{streaming}/{compact}` |
+   | DataView | `coord/dv/{}/versions/{}/{}` | `{coll}/{streaming}/{compact}` (`versions` is a literal; the typed Root/Depth form had to pass it as a component) |
    | current partition-stats version | `datacoord-meta/current-partition-stats-version` | `{coll}/{part}/{vchannel}` (`*metastore.PartitionStatsVersion`, the bare decimal, ids from the key) |
 
    - A segment is a record and, for a V2 segment, one record per field and
@@ -661,6 +735,130 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
    - The index metadata mode, a single key with no coordinate written once
      at startup, stays outside the generic catalog.
 
+### Other catalogs
+
+The other coordinators' catalogs move onto the same engine, one PR per
+phase. Keys and value bytes stay identical. Where a typed interface is
+mocked across many tests, it stays as a thin adapter over a
+`GenericCatalog` that holds no key, codec or KV call; otherwise callers
+hold the `GenericCatalog` directly.
+
+| Phase | Scope | State |
+|---|---|---|
+| 0 | Move the engine to `kv/generic`; `Layout` replaces `Root`/`Depth`; `WithRetry` | done |
+| 1 | QueryCoord resource groups | done |
+| 2 | QueryView load info and query views, WAL topology and its revision; `Equals` | done |
+| 3 | StreamingCoord | done |
+| 4 | StreamingNode | skipped |
+| 5 | RootCoord databases, credentials, privilege groups, file resources and aliases | done; collections and RBAC deferred |
+| 6 | Guard `saveCompactionTargetState` with `UnchangedSince` | done; leader fencing and the pk-index guard deferred |
+
+- Phase 1: `ResourceGroupType` `queryCoord-ResourceGroup/{name}`.
+  `ResourceManager` and `meta.NewMeta` take a `GenericCatalog` over the
+  raw meta KV, without `WithRetry` (the typed methods had no retry). Every
+  resource group write is an `UpdateAtomic`: the typed `MultiSave` was
+  one txn, and a node move split across txns could store a node in two
+  groups, which `Recover` rejects with a panic. The engine returns the
+  etcd error unchanged, so `unassignNode`'s `etcd.IsRetriableEtcdErr`
+  retry still classifies it. `QueryCoordCatalog` keeps its legacy
+  load-info methods.
+- Phase 2:
+  - `LoadConfigType` `coord/load_info/{coll}/{version}`,
+    `CoordQueryViewType` `coord/qv/{coll}/{replica}/{vchannelIndex}/{sv}/{cv}/{qv}`
+    (the value without ready segment IDs), `WALTopologyType`
+    `streamingcoord-meta/wal-topology/{p}` and `WALTopologyRevisionType`
+    `streamingcoord-meta/wal-topology-revision/{p}` (a bare decimal). The
+    three proto types set `CheckCoordinate`, as their typed lists checked
+    identity against the key. The QueryView role prefix is the literal
+    `coord`, the only role production uses.
+  - `QueryViewCatalog`, `CollectionLoadInfoCatalog` and
+    `ReplicaTopologyCatalog` stay as adapters, except
+    `MigrateLegacyPChannels`, which stays on the raw KV until the legacy
+    pchannel records are deleted.
+  - QueryCoord builds a second catalog for the QueryView records with
+    `WithRetry`, replacing `ReliableWriteMetaKv`. `SaveQueryViews` is one
+    `UpdateAtomic` (it was one `MultiSaveAndRemove`); `RemoveVersions`
+    takes the chunked fallback over the limit, as `txn.Commit` did;
+    `RemoveCollection` is a subtree delete.
+  - The QueryCoord startup prefetch moves from a `MetaKv` wrapper to the
+    catalogs: `StartMetaPrefetch` starts the two `List`s early, the
+    catalogs serve their first `List` from them, any write discards
+    both, and the prefetch is released after Init. Its invariant (no
+    other writer before QueryCoord initializes) is unchanged.
+  - The topology `Save(previous, next)` is one `UpdateAtomic`: the
+    topology guarded by `NotExist()` or `Equals(previous)`, and the
+    revision record unconditionally, as before.
+  - Writing a query view whose vchannel does not parse or names another
+    collection now fails with `ErrServiceInternal`; a record whose value
+    disagrees with its key fails with `ErrDataIntegrity`, as before but
+    with the engine's message.
+- Phase 3:
+  - Singletons `StreamingVersionType` (`streamingcoord-meta/version`),
+    `CChannelType` and `ReplicateConfigurationType`; `BroadcastTaskType`
+    `.../broadcast-task/{id}` (wrapper `BroadcastTaskRecord{ID, Task}`:
+    the stored task does not carry its ID); `ReplicatePChannelType`
+    `.../replicating-pchannel/{target}-{source}`.
+  - `StreamingCoordCataLog` stays as an adapter over a catalog with
+    `WithRetry`. The dead `SaveCChannel`, `ListPChannel` and
+    `SavePChannels` are removed.
+  - The legacy singleton keys ending with "/" cannot be named by a layout,
+    so their repair stays on the raw KV: a read gets the canonical record
+    through the catalog and loads the legacy key; the repair saves the
+    canonical record, then removes the legacy key. The typed catalog did
+    both in one txn; a crash in between now leaves both keys, which the
+    next read repairs again (readers prefer the canonical key).
+  - `SaveReplicateConfiguration` is one `Update` with the configuration
+    last: one txn when it fits, ordered chunks otherwise (the typed
+    method chunked in map order), so no write that succeeded before
+    fails now.
+  - `RemoveBroadcastTasks` is one `Update` of record deletes, chunked by
+    the txn limit, each chunk retried on its own. A non-positive
+    `MaxEtcdTxnNum` now fails the write, as every DataCoord write already
+    did; the typed method clamped it to 1.
+  - The cchannel writer (`util/streamingutil/cchannel`) and the CDC
+    replicating-pchannel writer and watcher stay raw bypasses.
+- Phase 4 (StreamingNode) is skipped: its snapshot writes depend on
+  commit markers, a writer-term guard on every physical txn and a
+  one-snapshot read of vchannel bases with their schemas, which need
+  engine extensions (a check-only action, a write-level guard, a
+  multi-type `List`, a parent relation for records nested under another
+  record's key) whose design is open. DataCoord's reads of the
+  StreamingNode catalog stay with it.
+- Phase 5 (RootCoord, partial):
+  - `RootCoordCatalog` stays as an adapter (48 methods, mocked across the
+    RootCoord tests); the vestigial `ts` parameters stay.
+    `NewCatalog` takes the raw `MetaKv` and roots the engine at its root
+    path.
+  - Migrated: databases `root-coord/database/db-info/{dbID}`, credentials
+    `root-coord/credential/users/{name}` (JSON, the username from the key,
+    the SHA-256 password not stored; `SkipMalformedKeys`, as the typed
+    list skipped such keys), privilege groups
+    `root-coord/privilege-group/{name}`, file resources
+    `root-coord/file_resource_info/{id}` with the version singleton
+    `root-coord/file_resource_version`, and aliases in three layouts:
+    `database/aliases/{db}/{name}` (`*model.Alias`), `aliases/{name}`
+    (`*NonDBAlias`, util.NonDBID) and the pre-2.1
+    `collection-alias/{name}` (`*Alias210`, a CollectionInfo, read and
+    deleted only).
+  - Databases and aliases can hold the 3-byte tombstone
+    (`0xE2 0x9B 0xBC`) the removed SuffixSnapshot wrote instead of
+    deleting a key, until the legacy tombstone GC removes it. Their
+    `Unmarshal` decodes a tombstone to a nil value, which the RootCoord
+    lists drop; the engine knows nothing of tombstones, and any other
+    value that does not decode still fails.
+  - Not migrated: collections (a record spread over collection,
+    partition, field, struct-array-field and function keys, the parallel
+    recovery loader, the write on read in `fixDefaultDBIDConsistency`)
+    and RBAC (an optional tenant segment that an empty component
+    rejects, legacy grantee-ID migration, backup and restore).
+    `DropCredential` stays with RBAC, since it also removes the user's
+    role mappings.
+- Phase 6 (DataCoord, partial): see `UpdateCompactionTargetState` above.
+  A single-action `Update` is already one txn; the multi-action ones can
+  exceed the txn limit (a compaction with many binlogs), where
+  `UpdateAtomic` would fail instead of chunking, so each needs its own
+  decision before `Update` becomes atomic.
+
 ### Behaviour changes to decide per type
 
 - None from decoding: the migrated types leave `CheckCoordinate` unset,
@@ -670,6 +868,14 @@ and their mock expectations (`List` instead of `ListX`, `Update` instead of
 - An empty coordinate component is rejected. The typed methods wrote and
   removed keys such as `partition-stats/1/10//1` for an empty vchannel; no
   production caller passes one.
+- `List` of a key under a type's directory with the wrong number of
+  segments (`datacoord-meta/s/1/2/3/x`) fails with `merr.ErrDataIntegrity`
+  naming the key, or skips it for a `SkipUndecodable` type. Before, `List`
+  passed it to `Unmarshal` with a coordinate of the wrong length, which
+  decoded it under a wrong identity or panicked for a type that reads its
+  identity from the key (binlogs). Every write under these roots goes
+  through the engine, which builds keys of the layout's depth; keys from
+  older versions were not audited.
 - Over the txn limit, `Update` takes the ordered chunked fallback. Batches
   that were not atomic before (`AlterIndexes` in chunks of 64) are atomic
   when they fit; nothing that was atomic before becomes chunked.
@@ -739,6 +945,12 @@ catalog.Update(ctx,
 | none (zero value) | always | every action |
 | `NotExist()` | the record does not exist | `ActionAdd` of a record |
 | `UnchangedSince(R)` | the record exists and has not changed after `R` | `ActionUpdate` and `ActionDelete` of a record |
+| `Equals(v)` | the record exists and its stored bytes equal `Marshal(v)` | `ActionUpdate` and `ActionDelete` of a record |
+
+`Equals` is the value compare-and-swap the WAL topology save uses
+(`Equals(previous)`). It runs on etcd and TiKV (`predicates.ValueEqual`),
+and depends on `Marshal` being deterministic for the value it is given:
+a type whose value has a proto map field must not use it.
 
 - `UnchangedSince` includes the existence check: a record deleted after the
   read has changed, so a write of a deleted record fails instead of
@@ -779,6 +991,7 @@ new segment IDs never collide, so the adds need no condition.
 |---|---|---|
 | `NotExist()` | `CreateRevision(k) = 0` | read in the txn (`KeyNotExist`) |
 | `UnchangedSince(R)` | `CreateRevision(k) > 0` and `ModRevision(k) < R+1` | not yet: needs the TiKV KV to report a TSO as the revision of `Get` and `List`; then lock each key and read its commit ts in the txn, so that each action can carry its own `R` |
+| `Equals(v)` | `Value(k) = Marshal(v)` | read in the txn (`ValueEqual`) |
 
 The conditions compile to `pkg/kv/predicates`, which the fenced writes
 outside the catalog also use (`ValueEqual` for the StreamingNode checkpoint
@@ -797,8 +1010,10 @@ separate predicate type.
 
 - No key or value format changes, so rolling upgrade and downgrade are
   unaffected.
-- No new metadata and no WAL change, so CDC replication is unaffected. The
-  catalog stays local to each cluster.
+- No new metadata and no WAL change, so CDC replication is unaffected.
+  Every catalog stays local to its cluster, including the StreamingCoord
+  replicate-configuration and replicating-pchannel keys, whose writes and
+  bytes are unchanged.
 - The `GenericCatalog` mock is regenerated whenever the interface changes.
   In the POC its `Get`, `List` and `Watch` were edited by hand in mockery's
   layout: the checked-in `bin/mockery` (v2.53.3) fails to load packages with
@@ -879,6 +1094,14 @@ In the POC (type-checked, not yet run):
     and a record deleted after the read not written back.
   - GC of a dropped collection: a malformed group key does not block the
     cleanup, and the channel checkpoints are dropped after it.
+- `kv/generic`: layout parsing, prefix rendering with literals after a
+  component, Depth 0, key matching (another type's key skipped, a
+  malformed key failing closed or skipped), the overlap check, `Equals` (met, unmet, missing record), the root
+  mismatch check, and `WithRetry` (unconditional writes retried until
+  ctx is done, conditioned writes not retried).
+- Per migrated type of the other catalogs: its keys and bytes pinned
+  against the typed catalog, its lifecycle through `Update`/`Get`/`List`,
+  and the existing etcd and TiKV tests of its catalog, kept green.
 - Not covered: a real etcd compaction during a watch (covered with a fake
   watch channel instead).
 
@@ -886,7 +1109,6 @@ In the POC (type-checked, not yet run):
 
 Hard cases that keep their typed paths for now:
 
-- `UpdateCompactionTargetState`: read-modify-write inside the catalog.
 - Leader fencing: a condition on the leader's term key that guards a whole
   `Update`, so a former DataCoord leader cannot write after a failover.
   This is the one condition that belongs to the write rather than to an
@@ -896,13 +1118,16 @@ Hard cases that keep their typed paths for now:
   revision, and a per-key check in the txn (lock the key, read its commit
   ts) so that each action can carry its own revision.
 - A check-only action, for a write that depends on a record it does not
-  write (write skew), once a caller needs one.
+  write (write skew), and a write-level guard that every physical txn of
+  an `Update` carries, including each fallback chunk. StreamingNode needs
+  both (`CommitReplicaQueryView` checks the StreamingCoord topology; every
+  recovery writer txn checks the writer term).
 - A wire identity for a type once the catalog server exists (the root can
   serve), since calls now pass a `*ModelType`.
 - IO that bypasses the catalog: the global ID allocator, the pk-index
-  `metaKVStore`, DataCoord's reads of the StreamingNode catalog (L0 transform,
-  GC), `CleanMeta`, and raw etcd watches on catalog keys such as the CDC
-  controller's.
+  `metaKVStore` and its writer-term guard, DataCoord's reads of the
+  StreamingNode catalog (L0 transform, GC), `CleanMeta`, the cchannel
+  writer, and the CDC replicating-pchannel writer and its raw etcd watch.
 - A list-then-watch helper once a component consumes `Watch`.
-- Other catalogs: RootCoord (timestamped reads), QueryCoord, the QueryView
-  catalogs, StreamingCoord and StreamingNode.
+- The catalogs still typed: StreamingNode, RootCoord collections and
+  RBAC ([Other catalogs](#other-catalogs)).

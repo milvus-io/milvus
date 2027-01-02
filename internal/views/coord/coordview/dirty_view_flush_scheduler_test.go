@@ -685,6 +685,29 @@ func TestPersistViewsSortsVersionAscendingBeforeChunk(t *testing.T) {
 	}
 }
 
+// A batch within maxTxnOps is sorted too: the catalog chunks it when the live
+// metastore.maxEtcdTxnNum was lowered at runtime.
+func TestPersistViewsSortsBatchWithinLimit(t *testing.T) {
+	catalog := newMockCatalog()
+	scheduler := newTestDirtyViewFlushScheduler(t, catalog, newMockSyncer(), 64)
+
+	views := []*viewpb.QueryViewOfShard{
+		buildTestViewWithVersion(1, 1, 1, 2),
+		buildTestViewWithVersion(1, 1, 1, 1),
+	}
+	require.NoError(t, scheduler.persistViews(context.Background(), views))
+
+	catalog.mu.Lock()
+	batches := catalog.saveCalls
+	catalog.mu.Unlock()
+	require.Len(t, batches, 1)
+	versions := make([]int64, 0, len(batches[0]))
+	for _, v := range batches[0] {
+		versions = append(versions, v.GetMeta().GetVersion().GetQueryVersion())
+	}
+	assert.Equal(t, []int64{1, 2}, versions)
+}
+
 func scoredFlushEvent(replicaID, version int64, priority int32, state qviews.QueryViewState) dirtyViewEvent {
 	id := qviews.ShardID{ReplicaID: replicaID, VChannel: testVChannel}
 	event := dirtyPersistEvent(id, version)

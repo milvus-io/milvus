@@ -17,6 +17,8 @@
 package paramtable
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -183,6 +185,43 @@ func TestAnalyzerOnErrorRefresh(t *testing.T) {
 		require.NoError(t, base.Save(cfg.AnalyzerOnError.Key, value))
 	}
 	require.Equal(t, []string{"empty", "invalid", "panic"}, seen)
+}
+
+func TestAnalyzerDownloadURLs(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mirrors.yaml"), []byte(`function:
+  analyzer:
+    sudachi:
+      download_urls:
+        - https://a.test/core.zip
+        - https://b.test/core.zip
+`), 0o600))
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"mirrors.yaml"}))
+	t.Cleanup(base.Manager().Close)
+	var cfg functionConfig
+	cfg.init(base, defaultLocalStoragePath)
+	require.True(t, cfg.EnableDictionaryDownload.GetAsBool())
+	require.NoError(t, base.Save(cfg.EnableDictionaryDownload.Key, "false"))
+	require.False(t, cfg.EnableDictionaryDownload.GetAsBool())
+	require.NoError(t, base.Reset(cfg.EnableDictionaryDownload.Key))
+	require.True(t, cfg.EnableDictionaryDownload.GetAsBool())
+	require.Equal(t, []string{"https://a.test/core.zip", "https://b.test/core.zip"}, cfg.SudachiDownloadURLs.GetAsStrings())
+	kiwiDefault := []string{cfg.KiwiDownloadURLs.DefaultValue}
+	require.NotEmpty(t, cfg.KiwiDownloadURLs.DefaultValue)
+	require.Equal(t, kiwiDefault, cfg.KiwiDownloadURLs.GetAsStrings())
+	for _, key := range []string{"function.analyzer.sudachi.download_urls", "function.analyzer.kiwi.download_urls"} {
+		require.True(t, base.Manager().IsSensitive(key), key)
+	}
+
+	var seen [][]string
+	base.Manager().Dispatcher.RegisterForKeyPrefix("function.analyzer.", config.NewHandler(t.Name(), func(*config.Event) {
+		seen = append(seen, cfg.KiwiDownloadURLs.GetAsStrings())
+	}))
+	const key = "function.analyzer.kiwi.download_urls"
+	require.NoError(t, base.Save(key, "https://a.test/model, https://b.test/model"))
+	require.NoError(t, base.Reset(key))
+	require.Equal(t, [][]string{{"https://a.test/model", "https://b.test/model"}, kiwiDefault}, seen)
 }
 
 func TestAnalyzerLocalResourcePath(t *testing.T) {
