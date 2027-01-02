@@ -99,7 +99,7 @@ func loadSnapshotL0Deletes(ctx context.Context, cm storage.ChunkManager, schema 
 	}
 	merger.consume = consume
 	paths := make(map[string]bool)
-	load := func(inventory []string, legacy bool) error {
+	load := func(inventory []string, explicit bool) error {
 		var unique []string
 		for _, path := range inventory {
 			if validate != nil {
@@ -111,7 +111,7 @@ func loadSnapshotL0Deletes(ctx context.Context, cm storage.ChunkManager, schema 
 				path = snapshotstorage.NormalizeSnapshotObjectPath(path)
 			}
 			if previous, ok := paths[path]; ok {
-				if previous != legacy {
+				if previous != explicit {
 					return merr.WrapErrDataIntegrityMsg("snapshot delete path has conflicting decoder contracts")
 				}
 				continue
@@ -129,12 +129,14 @@ func loadSnapshotL0Deletes(ctx context.Context, cm storage.ChunkManager, schema 
 			}
 			merger.used += charge
 			merger.fixed += charge
-			paths[path] = legacy
+			paths[path] = explicit
 			unique = append(unique, path)
 		}
-		_, err := merger.Merge(ctx, unique, start, end, legacy)
+		_, err := merger.Merge(ctx, unique, start, end, explicit)
 		return err
 	}
+	// The historical field name describes the persisted explicit list. Its
+	// entries can use either encoding, even in a plan recovered after restart.
 	if err := load(source.GetLegacyL0Deltalogs(), true); err != nil {
 		return nil, err
 	}
@@ -195,76 +197,79 @@ func (m *DeleteMerger) flush() error {
 // returned map is borrowed and must not be mutated by callers. Further merges
 // update that same map; discard the merger on error, never publish a partial
 // result. Paths already folded into all bitmaps are skipped during local merges.
-func (m *DeleteMerger) Merge(ctx context.Context, paths []string, start, end uint64, legacy bool) (map[any]typeutil.Timestamp, error) {
+func (m *DeleteMerger) Merge(ctx context.Context, paths []string, start, end uint64, explicit bool) (map[any]typeutil.Timestamp, error) {
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if contract, loaded := m.loadedPaths[path]; loaded {
-			if contract != legacy {
+			if contract != explicit {
 				return nil, merr.WrapErrDataIntegrityMsg("snapshot delete path has conflicting decoder contracts")
 			}
 			// A manifest may also reference an already loaded L0 object.
 			continue
 		}
-		version := storage.StorageV3
-		if legacy {
-			version = storage.StorageV1
-		}
-		consumed, err := m.mergeFile(ctx, path, start, end, version)
-		if err != nil && legacy && !consumed && ctx.Err() == nil {
-			// Preserve legacy V1/V2 probing only before a record was accepted.
-			// Once decoding began, a terminal read/merge error must fail the job;
-			// retrying another decoder could retain deletes from a corrupt prefix.
-			_, err = m.mergeFile(ctx, path, start, end, storage.StorageV2)
-		}
-		if err != nil {
+		if err := m.mergeFile(ctx, path, start, end, explicit); err != nil {
 			return nil, err
 		}
 	}
 	return m.data, nil
 }
 
-func (m *DeleteMerger) mergeFile(ctx context.Context, path string, start, end uint64, version int64) (bool, error) {
-	options := []storage.RwOption{
-		storage.WithVersion(version), storage.WithStorageConfig(m.cfg),
+func (m *DeleteMerger) openDelta(ctx context.Context, path string, explicit bool) (storage.RecordReader, error) {
+	options := []storage.RwOption{storage.WithStorageConfig(m.cfg)}
+	options = append(options, m.options...)
+	if !explicit {
+		return storage.NewDeltalogReader(ctx, m.pkType, []string{path}, append(options, storage.WithVersion(storage.StorageV3))...)
+	}
+	options = append(options,
+		storage.WithDeltalogReadAt(func(ctx context.Context, key string, off, length int64) ([]byte, error) {
+			return readBinlogWithRetry(ctx, key, m.retryAttempts, func() ([]byte, error) {
+				return m.cm.ReadAt(ctx, key, off, length)
+			})
+		}),
 		storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 			return multiReadWithRetry(ctx, m.cm, m.retryAttempts, paths)
-		}),
-	}
-	delta, err := storage.NewDeltalogReader(ctx, m.pkType, []string{path}, append(options, m.options...)...)
+		}))
+	return storage.NewL0DeltalogReader(ctx, m.pkType, path, options...)
+}
+
+func (m *DeleteMerger) mergeFile(ctx context.Context, path string, start, end uint64, explicit bool) (err error) {
+	delta, err := m.openDelta(ctx, path, explicit)
 	if err != nil {
-		return false, err
+		return err
 	}
-	defer delta.Close()
-	consumed := false
+	defer func() {
+		if closeErr := delta.Close(); err == nil {
+			err = closeErr
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
-			return consumed, err
+			return err
 		}
 		record, err := delta.Next()
 		if err == io.EOF {
-			return consumed, nil
+			return ctx.Err()
 		}
 		if err != nil {
-			return consumed, err
+			return err
 		}
-		consumed = true
 		// Arrow buffers belong to delta until Next/Close. Every retained
 		// string key must be owned; timestamps and integer keys are values.
 		timestamps, ok := record.Column(common.TimeStampField).(*array.Int64)
 		if !ok || timestamps.Len() != record.Len() || timestamps.NullN() != 0 {
-			return true, merr.WrapErrDataIntegrityMsg("invalid snapshot deltalog timestamp column")
+			return merr.WrapErrDataIntegrityMsg("invalid snapshot deltalog timestamp column")
 		}
 		ints, intPK := record.Column(0).(*array.Int64)
 		strs, strPK := record.Column(0).(*array.String)
 		if (m.pkType != schemapb.DataType_Int64 || !intPK || ints.Len() != record.Len() || ints.NullN() != 0) &&
 			(m.pkType != schemapb.DataType_VarChar || !strPK || strs.Len() != record.Len() || strs.NullN() != 0) {
-			return true, merr.WrapErrDataIntegrityMsg("invalid snapshot deltalog primary key column")
+			return merr.WrapErrDataIntegrityMsg("invalid snapshot deltalog primary key column")
 		}
 		for i := 0; i < record.Len(); i++ {
 			if err := ctx.Err(); err != nil {
-				return true, err
+				return err
 			}
 			ts := uint64(timestamps.Value(i))
 			if ts < start || ts > end {
@@ -277,7 +282,7 @@ func (m *DeleteMerger) mergeFile(ctx context.Context, path string, start, end ui
 				pk = strs.Value(i)
 			}
 			if err := m.merge(pk, ts); err != nil {
-				return true, err
+				return err
 			}
 		}
 	}

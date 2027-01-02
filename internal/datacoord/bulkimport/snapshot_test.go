@@ -666,7 +666,16 @@ func TestSnapshotImportL0URIRead(t *testing.T) {
 	cm := milvusstorage.NewRemoteChunkManagerForTesting(nil, "source", "")
 	// Only replace object transport. Exercise real expansion, serialization,
 	// Import reader construction, V1 decoding and row filtering below.
-	reads := 0
+	probes, reads := 0, 0
+	probe := mockey.Mock((*milvusstorage.RemoteChunkManager).ReadAt).To(
+		func(_ *milvusstorage.RemoteChunkManager, ctx context.Context, object string, offset, length int64) ([]byte, error) {
+			require.Equal(t, key, object, "the probe must use the same normalized object key as the downloader")
+			require.Zero(t, offset)
+			require.EqualValues(t, 4, length)
+			probes++
+			return localCM.ReadAt(ctx, deltaPath, offset, length)
+		}).Build()
+	defer probe.UnPatch()
 	transport := mockey.Mock((*milvusstorage.RemoteChunkManager).MultiRead).To(func(_ *milvusstorage.RemoteChunkManager, ctx context.Context, keys []string) ([][]byte, error) {
 		require.Equal(t, []string{key}, keys, "the downloader must receive an object key, not a URI")
 		reads++
@@ -704,6 +713,7 @@ func TestSnapshotImportL0URIRead(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 		reader.Close()
 	}
+	require.Equal(t, 2, probes)
 	require.Equal(t, 2, reads)
 }
 
