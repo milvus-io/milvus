@@ -9,3 +9,13 @@
 # Tracking issue: #<number>
 #
 # See DEVELOPMENT.md#run-with-shared-test-configuration for an example and checks.
+
+dataCoord:
+  # Purpose: Exercise vector index format 11 for newly built indexes.
+  # Remove when: This branch targets version 11 or later by default.
+  targetVecIndexVersion: 11
+  compaction:
+    bumpSchemaVersion:
+      # Purpose: Exercise background segment rewrites after schema changes.
+      # Remove when: Schema bump compaction is enabled by default.
+      enabled: true
