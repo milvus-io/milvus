@@ -19,6 +19,7 @@ package accesslog
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -114,6 +115,244 @@ func TestMinioHandler_NewMinioClientIAMForbiddenRetry(t *testing.T) {
 	assert.Contains(t, gotRequests[0].authorization, "Credential=iam-key-1/")
 	assert.Contains(t, gotRequests[1].authorization, "Credential=iam-key-2/")
 	assert.NotEqual(t, gotRequests[0].addr, gotRequests[1].addr)
+}
+
+func TestMinioHandler_CloseUploadsQueuedFiles(t *testing.T) {
+	const files = 8
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var uploaded []string
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+			mu.Lock()
+			uploaded = append(uploaded, path.Base(r.URL.Path))
+			mu.Unlock()
+		}
+		w.Header().Set("ETag", `"etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3.Close()
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+	handler.start(files)
+
+	dir := t.TempDir()
+	var want []string
+	for i := 0; i < files; i++ {
+		name := fmt.Sprintf("accesslog-%d.log", i)
+		require.NoError(t, os.WriteFile(path.Join(dir, name), []byte("log"), 0o600))
+		handler.Update(path.Join(dir, name), name)
+		want = append(want, name)
+	}
+
+	// close while the first upload is in flight and the others are still queued
+	<-started
+	// the rotation of a new writer may remove the files before their upload
+	for _, name := range want {
+		require.NoError(t, os.Remove(path.Join(dir, name)))
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		handler.Close()
+	}()
+	<-handler.closeCh
+	close(release)
+	<-closed
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, want, uploaded)
+}
+
+// stuckHandler returns a handler whose first upload never gets an answer, and a
+// channel which is closed when that upload has started.
+func stuckHandler(t *testing.T) (*minioHandler, <-chan struct{}) {
+	started := make(chan struct{})
+	start := sync.OnceFunc(func() { close(started) })
+	stop := make(chan struct{})
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start()
+		<-stop
+	}))
+	t.Cleanup(func() {
+		close(stop)
+		s3.Close()
+	})
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+	handler.start(1)
+
+	file := path.Join(t.TempDir(), "accesslog.log")
+	require.NoError(t, os.WriteFile(file, []byte("log"), 0o600))
+	handler.Update(file, "accesslog.log")
+	return handler, started
+}
+
+func requireReturns(t *testing.T, f func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not return after its timeout")
+	}
+}
+
+func TestMinioHandler_CloseCancelsUploadInFlight(t *testing.T) {
+	origTimeout := closeUploadTimeout
+	closeUploadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { closeUploadTimeout = origTimeout })
+
+	handler, started := stuckHandler(t)
+	<-started
+	requireReturns(t, func() { handler.Close() })
+}
+
+func TestMinioHandler_CloseStopsRetentionToUploadQueuedFiles(t *testing.T) {
+	listing := make(chan struct{})
+	list := sync.OnceFunc(func() { close(listing) })
+	stop := make(chan struct{})
+	var uploads atomic.Int32
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			list()
+			<-stop
+			return
+		}
+		uploads.Add(1)
+		w.Header().Set("ETag", `"etag"`)
+	}))
+	defer s3.Close()
+	defer close(stop)
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+	handler.retentionPolicy = func(minio.ObjectInfo) bool { return false }
+	handler.start(1)
+
+	file := path.Join(t.TempDir(), "accesslog.log")
+	require.NoError(t, os.WriteFile(file, []byte("log"), 0o600))
+	handler.Update(file, "first.log")
+	<-listing
+	handler.Update(file, "second.log")
+
+	requireReturns(t, func() { handler.Close() })
+	assert.EqualValues(t, 2, uploads.Load())
+}
+
+func TestAccessLogger_CloseIsBoundedByTimeout(t *testing.T) {
+	// the handler of the current writer, and one of a writer which a config
+	// change has replaced
+	current, currentStarted := stuckHandler(t)
+	replaced, replacedStarted := stuckHandler(t)
+	logger := NewAccessLogger()
+	rw := &RotateWriter{handler: current, closeCh: make(chan struct{})}
+	logger.writer = NewCacheWriterWithCloser(rw, rw, 1024, 0)
+	logger.handlers.Store(current, nil)
+	logger.handlers.Store(replaced, nil)
+	logger.enable.Store(true)
+
+	<-currentStarted
+	<-replacedStarted
+	requireReturns(t, func() { logger.Close(200 * time.Millisecond) })
+	assert.False(t, logger.enable.Load())
+	assert.True(t, rw.closed)
+	assert.Error(t, replaced.ctx.Err())
+
+	require.NoError(t, logger.Update(true))
+	assert.False(t, logger.enable.Load())
+}
+
+// minio-go cannot cancel a multipart upload cleanly, so a file larger than its
+// part size must still be sent with a single PUT on close.
+func TestMinioHandler_CloseUploadsLargeFileWithSinglePut(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.RawQuery)
+		mu.Unlock()
+		w.Header().Set("ETag", `"etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3.Close()
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+
+	file := path.Join(t.TempDir(), "accesslog.log")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	require.NoError(t, os.Truncate(file, 33*megabyte))
+	handler.start(1)
+	handler.Update(file, "accesslog.log")
+	handler.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"PUT "}, requests)
+}
+
+func TestAccessLogger_DisableDoesNotBlockWritesOnUpload(t *testing.T) {
+	stop := make(chan struct{})
+	release := sync.OnceFunc(func() { close(stop) })
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-stop
+		w.Header().Set("ETag", `"etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3.Close()
+	defer release()
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+	handler.start(1)
+
+	logger := NewAccessLogger()
+	logger.writer = &RotateWriter{handler: handler, closeCh: make(chan struct{})}
+	logger.enable.Store(true)
+
+	file := path.Join(t.TempDir(), "accesslog.log")
+	require.NoError(t, os.WriteFile(file, []byte("log"), 0o600))
+	handler.Update(file, "accesslog.log")
+
+	disabled := make(chan error, 1)
+	go func() { disabled <- logger.Update(false) }()
+	<-handler.closeCh
+
+	// Write takes the read lock, so it must be free while the upload is stuck.
+	locked := make(chan struct{})
+	go func() {
+		defer close(locked)
+		logger.mu.RLock()
+		defer logger.mu.RUnlock()
+	}()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the logger stayed locked during the upload")
+	}
+
+	release()
+	require.NoError(t, <-disabled)
 }
 
 func TestMinHandler_Basic(t *testing.T) {
@@ -218,11 +457,10 @@ func createAndUpdateFile(handler *minioHandler, t time.Time, rootPath, prefix, e
 	oldFileName := prefix + t.Format(timeNameFormat) + ext
 	oldFilePath := path.Join(rootPath, oldFileName)
 	oldFileMode := os.FileMode(0o644)
-	_, err := os.OpenFile(oldFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, oldFileMode)
+	file, err := os.OpenFile(oldFilePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, oldFileMode)
 	if err != nil {
 		return err
 	}
 
-	handler.update(oldFilePath, oldFileName)
-	return nil
+	return handler.update(context.Background(), file, oldFileName)
 }

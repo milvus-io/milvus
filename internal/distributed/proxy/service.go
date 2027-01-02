@@ -738,6 +738,7 @@ func (s *Server) start() error {
 
 // Stop stop the Proxy Server
 func (s *Server) Stop() (err error) {
+	start := time.Now()
 	logger := mlog.With()
 	if s.listenerManager != nil {
 		logger = mlog.With(
@@ -800,6 +801,10 @@ func (s *Server) Stop() (err error) {
 
 	logger.Info(s.ctx, "internal server[proxy] start to stop")
 	err = s.proxy.Stop()
+
+	// Proxy is killed when gracefulStopTimeout is over, so the access log uploads
+	// get half of what is left of it.
+	accesslog.Close((paramtable.Get().ProxyCfg.GracefulStopTimeout.GetAsDuration(time.Second) - time.Since(start)) / 2)
 	if err != nil {
 		logger.Error(s.ctx, "failed to close proxy", mlog.Err(err))
 		return err

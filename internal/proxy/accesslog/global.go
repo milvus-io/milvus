@@ -41,6 +41,10 @@ type AccessLogger struct {
 	writer     io.Writer
 	formatters *FormatterManger
 	mu         sync.RWMutex
+	// handlers which may still have uploads, including those of replaced writers
+	handlers sync.Map
+	// set by Close, so a config change cannot enable the logger again
+	closed bool
 }
 
 func NewAccessLogger() *AccessLogger {
@@ -59,6 +63,14 @@ func (l *AccessLogger) init(params *paramtable.ComponentParam) error {
 		return err
 	}
 	l.writer = writer
+
+	rw, _ := writer.(*RotateWriter)
+	if cw, ok := writer.(*CacheWriter); ok {
+		rw, _ = cw.closer.(*RotateWriter)
+	}
+	if rw != nil && rw.handler != nil {
+		l.handlers.Store(rw.handler, nil)
+	}
 	return nil
 }
 
@@ -77,15 +89,29 @@ func (l *AccessLogger) Init(params *paramtable.ComponentParam) error {
 }
 
 func (l *AccessLogger) Update(enable bool) error {
+	// The old writer may still have files to upload. Deferred before the unlock,
+	// so it runs after it and Write is not blocked by the uploads.
+	var old *RotateWriter
+	defer func() {
+		if old != nil {
+			old.closeHandler()
+			l.handlers.Delete(old.handler)
+		}
+	}()
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
 
 	// close logger
 	if !enable {
 		if l.enable.Load() != enable {
 			mlog.Info(context.TODO(), "start close access log")
 			if write, ok := l.writer.(*RotateWriter); ok {
-				write.Close()
+				write.stop()
+				old = write
 				l.writer = nil
 			}
 			l.enable.Store(enable)
@@ -96,7 +122,8 @@ func (l *AccessLogger) Update(enable bool) error {
 	// close old writer before re-init
 	if l.writer != nil {
 		if rw, ok := l.writer.(*RotateWriter); ok {
-			rw.Close()
+			rw.stop()
+			old = rw
 		}
 	}
 
@@ -111,6 +138,39 @@ func (l *AccessLogger) Update(enable bool) error {
 
 	l.enable.Store(enable)
 	return nil
+}
+
+// Close flushes the writer and uploads the queued log files, giving up on the
+// uploads after timeout. Nothing is written after it.
+func (l *AccessLogger) Close(timeout time.Duration) {
+	// Started without the lock, because a Write can hold it while it waits for
+	// room in the upload queue, and canceling the uploads makes room.
+	defer time.AfterFunc(timeout, func() {
+		l.handlers.Range(func(h, _ any) bool {
+			h.(*minioHandler).cancel()
+			return true
+		})
+	}).Stop()
+
+	l.mu.Lock()
+	writer := l.writer
+	l.writer = nil
+	l.closed = true
+	l.enable.Store(false)
+	l.mu.Unlock()
+
+	switch w := writer.(type) {
+	case *CacheWriter:
+		w.Close()
+	case *RotateWriter:
+		w.Close()
+	}
+
+	// a writer replaced by a config change may still be uploading
+	l.handlers.Range(func(h, _ any) bool {
+		h.(*minioHandler).Close()
+		return true
+	})
 }
 
 func (l *AccessLogger) Write(info info.AccessInfo) bool {
@@ -141,6 +201,13 @@ func (l *AccessLogger) Write(info info.AccessInfo) bool {
 func Write(accessInfo info.AccessInfo) {
 	if _globalL != nil {
 		_globalL.Write(accessInfo)
+	}
+}
+
+// Close closes the global access logger, when initialized.
+func Close(timeout time.Duration) {
+	if _globalL != nil {
+		_globalL.Close(timeout)
 	}
 }
 

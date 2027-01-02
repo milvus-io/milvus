@@ -277,7 +277,7 @@ func TestRotateWriter_CloseDuringRotate(t *testing.T) {
 	t.Run("handler shutdown", func(t *testing.T) {
 		logger := newWriter(t)
 		// nobody reads the queue any more once the handler is stopping
-		handler := &minioHandler{closeCh: make(chan struct{}), taskCh: make(chan task)}
+		handler := &minioHandler{closeCh: make(chan struct{}), taskCh: make(chan task), cancel: func() {}}
 		logger.handler = handler
 		rotated := make(chan error, 1)
 		handler.closeWg.Add(1)
