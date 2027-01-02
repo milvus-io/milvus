@@ -45,6 +45,9 @@ func (c *Client) Search(ctx context.Context, option SearchOption, callOptions ..
 		c.recordOperation("Search", collectionName, startTime, err)
 	}()
 	db := c.getCurrentDB()
+	if dbOverride, ok := option.(interface{ DatabaseName() string }); ok && dbOverride.DatabaseName() != "" {
+		db = dbOverride.DatabaseName()
+	}
 	req.DbName = db
 	req.GuaranteeTimestamp = c.guaranteeTimestamp(newCollectionCacheKey(db, collectionName), req.GetConsistencyLevel(), req.GetUseDefaultConsistency())
 
