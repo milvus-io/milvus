@@ -712,7 +712,7 @@ message CopySegmentTask {
 - GC is executed only after reaching `CleanupTs` (based on `CopySegmentTaskRetention`, configured by `dataCoord.copySegmentTaskRetention`, default 3 hours)
 - **Protection Mechanisms**:
   - If target segments of failed job still exist in meta → Delay cleanup (requires manual intervention)
-  - If task is still running on DataNode → Delay cleanup (wait for node release)
+  - If task is still assigned to a DataNode → Drop it there first, delay cleanup if the drop fails
 - **Cleanup Order**: Delete tasks first → then delete job
 
 #### Error Recovery Summary

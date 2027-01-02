@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -53,6 +54,7 @@ type CopySegmentChecker interface {
 // periodically and progressing them through their state machine.
 type Checker struct {
 	SnapshotSource SnapshotSource
+	Cluster        session.Cluster // Used by GC to drop tasks that are still assigned to a worker
 
 	ctx      context.Context     // Context for lifecycle management
 	meta     *meta.Meta          // Segment metadata for state updates
@@ -700,13 +702,13 @@ func (c *Checker) TryTimeoutJob(job CopySegmentJob) {
 //  2. Check if cleanup time has passed
 //  3. For each task:
 //     a. Skip if job failed and task has segments in metadata (wait for cleanup)
-//     b. Skip if task is still assigned to a node (wait for unassignment)
+//     b. Drop the task on its worker if it is still assigned, and retry later if that fails
 //     c. Remove task from metadata
 //  4. If all tasks removed, remove job from metadata
 //
 // Why wait conditions:
 //   - Failed jobs with segments: Wait for segment cleanup before removing task metadata
-//   - Tasks on nodes: Wait for inspector to unassign before removing
+//   - Tasks on nodes: Must be dropped on the worker before the record is removed
 //   - This ensures all resources are properly cleaned before removing metadata
 //
 // Retention period: Configured by CopySegmentTaskRetention parameter (default: 10800s = 3 hours)
@@ -783,11 +785,15 @@ func (c *Checker) CheckGC(job CopySegmentJob) {
 				}
 			}
 
-			// If task is still assigned to a node, don't remove yet
-			// (wait for inspector to unassign)
-			if task.GetNodeId() != meta.NullNodeID {
-				shouldRemoveJob = false
-				continue
+			// The scheduler drops a finished task on its worker only once. If that did
+			// not succeed, the task is still assigned to the node, so drop it here.
+			if nodeID := task.GetNodeId(); nodeID != meta.NullNodeID {
+				if err := c.Cluster.DropCopySegment(nodeID, task.GetTaskId()); err != nil && !errors.Is(err, merr.ErrNodeNotFound) {
+					log.Warn(c.ctx, "failed to drop copy segment task on datanode during GC, will retry",
+						WrapCopySegmentTaskLog(task, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
+					// The job has to stay, so do not wait for its other tasks in this tick.
+					return
+				}
 			}
 
 			// Remove task from metadata

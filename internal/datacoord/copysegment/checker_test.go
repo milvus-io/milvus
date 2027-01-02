@@ -768,3 +768,76 @@ func TestCopySegmentDelayedLegacyCompactionAbortedAfterRestoreCompletes(t *testi
 	require.Equal(t, datapb.CompactionTaskState_completed, freshComp.GetTaskProto().GetState())
 	require.Equal(t, commonpb.SegmentState_Dropped, c.meta.GetSegment(ctx, 1).GetState())
 }
+
+// The scheduler drops a finished task on its worker once. GC must still remove the job
+// when that drop or the following catalog write failed, or when DataCoord restarted.
+func TestCheckGC_DropsTaskStillAssignedToWorker(t *testing.T) {
+	ctx := context.Background()
+	const jobID, taskID, nodeID = int64(1003), int64(2003), int64(10)
+	nospace := errors.New("etcdserver: mvcc: database space exceeded")
+	expired := tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour))
+
+	for _, state := range []struct {
+		job  datapb.CopySegmentJobState
+		task datapb.CopySegmentTaskState
+	}{
+		{datapb.CopySegmentJobState_CopySegmentJobCompleted, datapb.CopySegmentTaskState_CopySegmentTaskCompleted},
+		{datapb.CopySegmentJobState_CopySegmentJobFailed, datapb.CopySegmentTaskState_CopySegmentTaskFailed},
+	} {
+		setup := func(t *testing.T, cleanupTs uint64) (metastore.DataCoordCatalog, *Checker, *session.MockCluster) {
+			catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			require.NoError(t, catalog.SaveCopySegmentJob(ctx, &datapb.CopySegmentJob{JobId: jobID, State: state.job, CleanupTs: cleanupTs}))
+			require.NoError(t, catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{TaskId: taskID, JobId: jobID, NodeId: nodeID, State: state.task}))
+			// Load from the catalog, as after a restart: the scheduler does not know this task.
+			jobs, err := NewCopySegmentMeta(ctx, catalog, nil, nil, nil, nil)
+			require.NoError(t, err)
+			cluster := session.NewMockCluster(t)
+			checker := NewCopySegmentChecker(ctx, nil, nil, nil, jobs).(*Checker)
+			checker.Cluster = cluster
+			return catalog, checker, cluster
+		}
+		gc := func(t *testing.T, catalog metastore.DataCoordCatalog, checker *Checker, left int) {
+			checker.CheckGC(checker.copyMeta.GetJob(ctx, jobID))
+			jobs, err := catalog.ListCopySegmentJobs(ctx)
+			require.NoError(t, err)
+			require.Len(t, jobs, left)
+			tasks, err := catalog.ListCopySegmentTasks(ctx)
+			require.NoError(t, err)
+			require.Len(t, tasks, left)
+		}
+
+		t.Run(state.job.String(), func(t *testing.T) {
+			t.Run("already dropped by the scheduler", func(t *testing.T) {
+				catalog, checker, cluster := setup(t, expired)
+				cluster.EXPECT().DropCopySegment(nodeID, taskID).Return(nil).Once()
+				checker.copyMeta.GetTask(ctx, taskID).DropTaskOnWorker(cluster)
+				tasks, err := catalog.ListCopySegmentTasks(ctx)
+				require.NoError(t, err)
+				require.EqualValues(t, meta.NullNodeID, tasks[0].GetNodeId())
+				gc(t, catalog, checker, 0)
+			})
+			t.Run("drop fails once", func(t *testing.T) {
+				catalog, checker, cluster := setup(t, expired)
+				cluster.EXPECT().DropCopySegment(nodeID, taskID).Return(merr.ErrServiceUnavailable).Times(2)
+				checker.copyMeta.GetTask(ctx, taskID).DropTaskOnWorker(cluster)
+				gc(t, catalog, checker, 1)
+				cluster.EXPECT().DropCopySegment(nodeID, taskID).Return(nil).Once()
+				gc(t, catalog, checker, 0)
+			})
+			t.Run("node is gone and etcd accepts only deletes", func(t *testing.T) {
+				catalog, checker, cluster := setup(t, expired)
+				cluster.EXPECT().DropCopySegment(nodeID, taskID).Return(merr.WrapErrNodeNotFound(nodeID)).Times(2)
+				save := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Return(nospace).Build()
+				defer save.UnPatch()
+				checker.copyMeta.GetTask(ctx, taskID).DropTaskOnWorker(cluster)
+				require.Equal(t, 1, save.Times())
+				gc(t, catalog, checker, 0)
+				require.Equal(t, 1, save.Times())
+			})
+			t.Run("retention not reached", func(t *testing.T) {
+				catalog, checker, _ := setup(t, tsoutil.ComposeTSByTime(time.Now().Add(time.Hour)))
+				gc(t, catalog, checker, 1)
+			})
+		})
+	}
+}
