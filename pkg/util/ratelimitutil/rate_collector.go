@@ -83,6 +83,7 @@ func (r *RateCollector) cleanDeprecateSubLabels() {
 		for _, labelInfo := range r.deprecatedSubLabels {
 			r.removeSubLabel(labelInfo)
 		}
+		r.deprecatedSubLabels = nil
 		r.Unlock()
 	}
 }
@@ -268,19 +269,18 @@ func (r *RateCollector) Rate(label string, duration time.Duration) (float64, err
 func (r *RateCollector) RateSubLabel(label string, duration time.Duration) (map[string]float64, error) {
 	subLabelPrefix := FormatSubLabel(label, "")
 	subLabels := make(map[string]float64)
+	now := time.Now()
 	r.Lock()
+	defer r.Unlock()
+	r.update(now)
 	for s := range r.values {
 		if strings.HasPrefix(s, subLabelPrefix) {
-			subLabels[s] = 0
+			v, err := r.rateLocked(s, duration)
+			if err != nil {
+				return nil, err
+			}
+			subLabels[s] = v
 		}
-	}
-	r.Unlock()
-	for s := range subLabels {
-		v, err := r.rate(s, duration, time.Now())
-		if err != nil {
-			return nil, err
-		}
-		subLabels[s] = v
 	}
 	return subLabels, nil
 }
@@ -290,27 +290,40 @@ func (r *RateCollector) rate(label string, duration time.Duration, now time.Time
 	if duration > r.window {
 		duration = r.window
 	}
-	size := int(duration / r.granularity)
-	if size <= 0 {
+	if int(duration/r.granularity) <= 0 {
 		return 0, nil
 	}
 
 	r.Lock()
 	defer r.Unlock()
 	r.update(now)
-	if _, ok := r.values[label]; ok {
-		total := float64(0)
-		tmp := r.position
-		for i := 0; i < size; i++ {
-			total += r.values[label][tmp]
-			tmp--
-			if tmp < 0 {
-				tmp = int(r.window/r.granularity) - 1
-			}
-		}
-		return total / float64(size), nil
+	return r.rateLocked(label, duration)
+}
+
+func (r *RateCollector) rateLocked(label string, duration time.Duration) (float64, error) {
+	if duration > r.window {
+		duration = r.window
 	}
-	return 0, merr.WrapErrParameterInvalidMsg("RateColletor didn't register for label %s", label)
+	size := int(duration / r.granularity)
+	if size <= 0 {
+		return 0, nil
+	}
+
+	buckets, ok := r.values[label]
+	if !ok {
+		return 0, merr.WrapErrParameterInvalidMsg("RateColletor didn't register for label %s", label)
+	}
+	total := float64(0)
+	tmp := r.position
+	bucketCount := int(r.window / r.granularity)
+	for i := 0; i < size; i++ {
+		total += buckets[tmp]
+		tmp--
+		if tmp < 0 {
+			tmp = bucketCount - 1
+		}
+	}
+	return total / float64(size), nil
 }
 
 // update would update position and clear old values.
