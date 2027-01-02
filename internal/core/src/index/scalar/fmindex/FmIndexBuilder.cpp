@@ -44,12 +44,12 @@ constexpr uint32_t kMinBlockBytes = 8;
 constexpr uint32_t kMaxBlockBytes = 128;
 
 bool
-ParseNested(const Config& params) {
+ParseFmNested(const Config& params) {
     return ReadNestedConfigParam(params, "FM-index").value_or(false);
 }
 
 DataType
-ParseValueType(const Config& params) {
+ParseFmValueType(const Config& params) {
     const auto field_type = ReadDataType(params, "field_type");
     const auto value_type = ReadDataType(params, "value_type");
     for (const auto type : {field_type, value_type}) {
@@ -69,7 +69,7 @@ ParseValueType(const Config& params) {
                       static_cast<int>(*type));
         }
     }
-    if (ParseNested(params)) {
+    if (ParseFmNested(params)) {
         ThrowInfo(DataTypeInvalid, "FM-index does not support nested input");
     }
     return value_type.value_or(field_type.value_or(DataType::VARCHAR));
@@ -132,7 +132,7 @@ ParseStringParam(const Config& params, std::string_view key) {
 }
 
 FmIndexBuildParams
-ParseBuildParams(const BuildParams& params) {
+ParseFmBuildParams(const BuildParams& params) {
     FmIndexBuildParams result;
     result.sa_sample_rate =
         ParseUnsignedParam(params, FM_SA_SAMPLE_RATE, kDefaultSampleRate);
@@ -156,7 +156,7 @@ ParseBuildParams(const BuildParams& params) {
                   kMaxBlockBytes,
                   result.block_bytes);
     }
-    result.value_type = ParseValueType(params);
+    result.value_type = ParseFmValueType(params);
     if (params.contains("nullable") && !params.at("nullable").is_null()) {
         result.nullable =
             GetValueFromConfigOrFallback<bool>(params, "nullable", false);
@@ -344,7 +344,7 @@ namespace {
 const bool kFmBuilderRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kFmIndex, [](const BuildParams& params) {
-            return std::make_unique<FmIndexBuilder>(ParseBuildParams(params));
+            return std::make_unique<FmIndexBuilder>(ParseFmBuildParams(params));
         });
     return true;
 }();

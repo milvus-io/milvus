@@ -32,10 +32,10 @@ namespace milvus::index {
 namespace {
 
 constexpr std::string_view kLegacyNestedKey = "is_nested_index";
-constexpr std::string_view kV3NestedKey = "is_nested";
+constexpr std::string_view kBitmapV3NestedKey = "is_nested";
 
 void
-CheckedAdd(size_t& total, size_t value, std::string_view label) {
+CheckedBitmapAdd(size_t& total, size_t value, std::string_view label) {
     if (value > std::numeric_limits<size_t>::max() - total) {
         ThrowInfo(
             DataTypeInvalid, "bitmap serialized {} byte size overflows", label);
@@ -54,12 +54,12 @@ SerializedDataSize(const BitmapArtifactPostingMap<T>& postings) {
     size_t size = 0;
     for (const auto& [key, posting] : postings) {
         if constexpr (std::is_same_v<T, std::string>) {
-            CheckedAdd(size, sizeof(size_t), "string key");
-            CheckedAdd(size, key.size(), "string key");
+            CheckedBitmapAdd(size, sizeof(size_t), "string key");
+            CheckedBitmapAdd(size, key.size(), "string key");
         } else {
-            CheckedAdd(size, sizeof(T), "numeric key");
+            CheckedBitmapAdd(size, sizeof(T), "numeric key");
         }
-        CheckedAdd(size, posting.getSizeInBytes(true), "posting");
+        CheckedBitmapAdd(size, posting.getSizeInBytes(true), "posting");
     }
     return size;
 }
@@ -154,7 +154,8 @@ BitmapIndexArtifact<T>::SerializeImpl(Output& sink) const {
                      nlohmann::json(postings.size()));
         sink.PutMeta(std::string(BITMAP_INDEX_NUM_ROWS),
                      nlohmann::json(state_.total_num_rows));
-        sink.PutMeta(std::string(kV3NestedKey), nlohmann::json(state_.nested));
+        sink.PutMeta(std::string(kBitmapV3NestedKey),
+                     nlohmann::json(state_.nested));
     }
 
     sink.WriteEntry(std::string(BITMAP_INDEX_DATA), data.data(), data.size());

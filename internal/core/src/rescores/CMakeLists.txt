@@ -10,5 +10,8 @@
 # or implied. See the License for the specific language governing permissions and limitations under the License
 
 add_source_at_current_directory_recursively()
-add_library(milvus_rescores OBJECT ${SOURCE_FILES})
-target_link_libraries(milvus_rescores PUBLIC milvus_conan_deps)
+# Keep the C file out of targets reusing the C++ precompiled header.
+list(REMOVE_ITEM SOURCE_FILES Murmur3.c)
+add_library(milvus_murmur3 OBJECT Murmur3.c)
+target_link_libraries(milvus_murmur3 PRIVATE milvus_conan_deps)
+milvus_add_small_module(milvus_rescores ${SOURCE_FILES})

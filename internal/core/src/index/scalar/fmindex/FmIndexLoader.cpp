@@ -51,25 +51,25 @@ namespace {
 
 using fmindex_params::ReadDataType;
 
-constexpr std::string_view kBlobEntry = "fm_index.bin";
-constexpr std::string_view kNullBitmapEntry = "fm_index_null_bitmap";
-constexpr std::string_view kTotalRowsMeta = "total_rows";
-constexpr std::string_view kNullableMeta = "nullable";
+constexpr std::string_view kFmLoaderBlobEntry = "fm_index.bin";
+constexpr std::string_view kFmLoaderNullBitmapEntry = "fm_index_null_bitmap";
+constexpr std::string_view kFmLoaderTotalRowsMeta = "total_rows";
+constexpr std::string_view kFmLoaderNullableMeta = "nullable";
 constexpr size_t kMmapPadding = 64;
 
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
-struct RuntimeParams {
+struct FmRuntimeParams {
     DataType value_type{DataType::VARCHAR};
     std::optional<bool> nullable;
 };
 
 // Require row-domain strings and preserve an optional runtime nullability
 // constraint.
-RuntimeParams
-ParseRuntimeParams(const Config& params) {
-    RuntimeParams result;
+FmRuntimeParams
+ParseFmRuntimeParams(const Config& params) {
+    FmRuntimeParams result;
     const auto field_type = ReadDataType(params, "field_type");
     const auto value_type = ReadDataType(params, "value_type");
     for (const auto type : {field_type, value_type}) {
@@ -104,9 +104,9 @@ ParseRuntimeParams(const Config& params) {
 }
 
 /** @brief Remove the staging directory unless handed to the mapped reader. */
-class StagingDirectory final {
+class FmStagingDirectory final {
  public:
-    explicit StagingDirectory(const std::string& configured_parent) {
+    explicit FmStagingDirectory(const std::string& configured_parent) {
         std::error_code error;
         const auto parent = configured_parent.empty()
                                 ? std::filesystem::temp_directory_path(error)
@@ -142,11 +142,11 @@ class StagingDirectory final {
         }
     }
 
-    StagingDirectory(const StagingDirectory&) = delete;
-    StagingDirectory&
-    operator=(const StagingDirectory&) = delete;
+    FmStagingDirectory(const FmStagingDirectory&) = delete;
+    FmStagingDirectory&
+    operator=(const FmStagingDirectory&) = delete;
 
-    ~StagingDirectory() {
+    ~FmStagingDirectory() {
         if (!path_.empty()) {
             std::error_code ignored;
             std::filesystem::remove_all(path_, ignored);
@@ -223,13 +223,13 @@ ValidateLoadedEngine(const fmindex::FMIndex& engine, int64_t total_rows) {
  * @note Null bitmap storage becomes the final query allocation.
  */
 struct PackedFmState {
-    RuntimeParams runtime;
+    FmRuntimeParams runtime;
     int64_t total_rows{0};
     bool nullable{false};
     size_t blob_bytes{0};
     std::shared_ptr<TargetBitmap> nulls;
     std::shared_ptr<std::vector<uint8_t>> blob;
-    std::shared_ptr<StagingDirectory> directory;
+    std::shared_ptr<FmStagingDirectory> directory;
     std::shared_ptr<storage::IndexFileTarget> file;
 };
 
@@ -240,25 +240,25 @@ ValidatePackedMetadata(PackedFmState& state,
                        const storage::IndexEntryDirectory& directory,
                        const nlohmann::json& metadata,
                        const storage::LoadOptions& opts) {
-    state.runtime = ParseRuntimeParams(opts.params);
-    if (!metadata.contains(kTotalRowsMeta) ||
-        !metadata.contains(kNullableMeta)) {
+    state.runtime = ParseFmRuntimeParams(opts.params);
+    if (!metadata.contains(kFmLoaderTotalRowsMeta) ||
+        !metadata.contains(kFmLoaderNullableMeta)) {
         ThrowInfo(DataFormatBroken,
                   "FM-index is missing total_rows or nullable metadata");
     }
-    const auto& rows = metadata.at(kTotalRowsMeta);
+    const auto& rows = metadata.at(kFmLoaderTotalRowsMeta);
     if ((!rows.is_number_unsigned() && !rows.is_number_integer()) ||
         (rows.is_number_unsigned() &&
          rows.get<uint64_t>() >
              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) ||
         (rows.is_number_integer() && !rows.is_number_unsigned() &&
          rows.get<int64_t>() < 0) ||
-        !metadata.at(kNullableMeta).is_boolean()) {
+        !metadata.at(kFmLoaderNullableMeta).is_boolean()) {
         ThrowInfo(DataFormatBroken,
                   "invalid FM-index total_rows or nullable metadata");
     }
     state.total_rows = rows.get<int64_t>();
-    state.nullable = metadata.at(kNullableMeta).get<bool>();
+    state.nullable = metadata.at(kFmLoaderNullableMeta).get<bool>();
     if (static_cast<uint64_t>(state.total_rows) >
         std::numeric_limits<size_t>::max()) {
         ThrowInfo(DataFormatBroken, "FM-index row count exceeds size_t");
@@ -267,17 +267,17 @@ ValidatePackedMetadata(PackedFmState& state,
         ThrowInfo(DataFormatBroken,
                   "FM-index runtime nullable disagrees with artifact");
     }
-    if (!directory.HasEntry(kBlobEntry)) {
+    if (!directory.HasEntry(kFmLoaderBlobEntry)) {
         ThrowInfo(DataFormatBroken, "FM-index blob is missing");
     }
-    state.blob_bytes = directory.At(kBlobEntry).plaintext_size;
+    state.blob_bytes = directory.At(kFmLoaderBlobEntry).plaintext_size;
     if (state.blob_bytes == 0 ||
         state.blob_bytes > std::numeric_limits<size_t>::max() - kMmapPadding) {
         ThrowInfo(DataFormatBroken, "invalid FM-index blob size");
     }
-    const bool has_nulls = directory.HasEntry(kNullBitmapEntry);
+    const bool has_nulls = directory.HasEntry(kFmLoaderNullBitmapEntry);
     if (has_nulls != state.nullable ||
-        (has_nulls && directory.At(kNullBitmapEntry).plaintext_size !=
+        (has_nulls && directory.At(kFmLoaderNullBitmapEntry).plaintext_size !=
                           ExpectedNullBitmapBytes(state.total_rows))) {
         ThrowInfo(DataFormatBroken,
                   "FM-index null bitmap disagrees with metadata");
@@ -336,7 +336,7 @@ FmIndexLoader::Load(milvus::OpContext* context, const IndexCacheConfig& cache) {
 
 ReaderCaps
 FmIndexLoader::DeriveCaps(const Config& index_meta) {
-    static_cast<void>(ParseRuntimeParams(index_meta));
+    static_cast<void>(ParseFmRuntimeParams(index_meta));
     return ReaderCaps{.pattern_match = true};
 }
 
@@ -351,19 +351,19 @@ FmIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     plan.entries.reserve(state->nullable ? 2 : 1);
     if (opts.enable_mmap) {
         state->directory =
-            std::make_shared<StagingDirectory>(opts.mmap_dir_path);
-        const auto path =
-            (std::filesystem::path(state->directory->Path()) / kBlobEntry)
-                .string();
+            std::make_shared<FmStagingDirectory>(opts.mmap_dir_path);
+        const auto path = (std::filesystem::path(state->directory->Path()) /
+                           kFmLoaderBlobEntry)
+                              .string();
         state->file = std::make_shared<storage::IndexFileTarget>(
             path, state->blob_bytes + kMmapPadding, true);
         plan.entries.push_back(
-            {std::string(kBlobEntry),
+            {std::string(kFmLoaderBlobEntry),
              storage::FileEntryTarget{state->file, 0, state->file->file_size}});
     } else {
         state->blob = std::make_shared<std::vector<uint8_t>>(state->blob_bytes);
         plan.entries.push_back(
-            {std::string(kBlobEntry),
+            {std::string(kFmLoaderBlobEntry),
              storage::MemoryEntryTarget{
                  state->blob, state->blob->data(), state->blob->size()}});
     }
@@ -371,7 +371,7 @@ FmIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
         state->nulls = std::make_shared<TargetBitmap>(state->total_rows, false);
         static_assert(std::endian::native == std::endian::little);
         plan.entries.push_back(
-            {std::string(kNullBitmapEntry),
+            {std::string(kFmLoaderNullBitmapEntry),
              storage::MemoryEntryTarget{
                  state->nulls,
                  reinterpret_cast<uint8_t*>(state->nulls->data()),

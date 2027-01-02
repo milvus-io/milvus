@@ -11,24 +11,20 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
-#include "nlohmann/json.hpp"
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <stdexcept>
-#include "log/Log.h"
+
+#include "nlohmann/json_fwd.hpp"
 #include "xxhash.h"  // from xxhash/xxhash
-#include "common/EasyAssert.h"
 
 namespace milvus {
 
-const std::string UNSUPPORTED_BF_NAME = "Unsupported BloomFilter";
-const std::string BLOCKED_BF_NAME = "BlockedBloomFilter";
-const std::string ALWAYS_TRUE_BF_NAME = "AlwaysTrueBloomFilter";
+extern const std::string UNSUPPORTED_BF_NAME;
+extern const std::string BLOCKED_BF_NAME;
+extern const std::string ALWAYS_TRUE_BF_NAME;
 
 enum class BFType {
     Unsupported = 0,
@@ -36,28 +32,11 @@ enum class BFType {
     Blocked,
 };
 
-inline std::string
-BFTypeToString(BFType type) {
-    switch (type) {
-        case BFType::Blocked:
-            return BLOCKED_BF_NAME;
-        case BFType::AlwaysTrue:
-            return ALWAYS_TRUE_BF_NAME;
-        default:
-            return UNSUPPORTED_BF_NAME;
-    }
-}
+std::string
+BFTypeToString(BFType type);
 
-inline BFType
-StringToBFType(std::string_view name) {
-    if (name == BLOCKED_BF_NAME) {
-        return BFType::Blocked;
-    }
-    if (name == ALWAYS_TRUE_BF_NAME) {
-        return BFType::AlwaysTrue;
-    }
-    return BFType::Unsupported;
-}
+BFType
+StringToBFType(std::string_view name);
 
 class BloomFilter {
  public:
@@ -91,38 +70,9 @@ using BloomFilterPtr = std::shared_ptr<BloomFilter>;
 
 class BlockedBloomFilter : public BloomFilter {
  public:
-    BlockedBloomFilter(uint64_t capacity, double fp) {
-        double m = -static_cast<double>(capacity) * std::log(fp) /
-                   (std::log(2.0) * std::log(2.0));
-        num_bits_ = static_cast<uint64_t>(std::ceil(m));
+    BlockedBloomFilter(uint64_t capacity, double fp);
 
-        double k = (m / capacity) * std::log(2.0);
-        k_ = std::max(1u, static_cast<uint32_t>(std::round(k)));
-
-        size_t num_blocks = (num_bits_ + 63) / 64;
-        bits_.resize(num_blocks, 0);
-
-        LOG_DEBUG(
-            "Created BlockedBloomFilter: capacity={}, fp={}, bits={}, k={}",
-            capacity,
-            fp,
-            num_bits_,
-            k_);
-    }
-
-    explicit BlockedBloomFilter(const nlohmann::json& data) {
-        if (!data.contains("bits") || !data.contains("num_bits") ||
-            !data.contains("k")) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "{}",
-                      std::string("Invalid JSON for BlockedBloomFilter: "
-                                  "missing required fields"));
-        }
-
-        bits_ = data["bits"].get<std::vector<uint64_t>>();
-        num_bits_ = data["num_bits"].get<uint64_t>();
-        k_ = data["k"].get<uint32_t>();
-    }
+    explicit BlockedBloomFilter(const nlohmann::json& data);
 
     BFType
     Type() const override {
@@ -164,14 +114,7 @@ class BlockedBloomFilter : public BloomFilter {
     }
 
     nlohmann::json
-    ToJson() const override {
-        nlohmann::json data;
-        data["type"] = BFTypeToString(Type());
-        data["bits"] = bits_;
-        data["num_bits"] = num_bits_;
-        data["k"] = k_;
-        return data;
-    }
+    ToJson() const override;
 
  private:
     void
@@ -247,62 +190,20 @@ class AlwaysTrueBloomFilter : public BloomFilter {
     }
 
     nlohmann::json
-    ToJson() const override {
-        nlohmann::json data;
-        data["type"] = BFTypeToString(Type());
-        return data;
-    }
+    ToJson() const override;
 };
 
-static const BloomFilterPtr g_always_true_bf =
-    std::make_shared<AlwaysTrueBloomFilter>();
+extern const BloomFilterPtr g_always_true_bf;
 
-inline BloomFilterPtr
-NewBloomFilterWithType(uint64_t capacity, double fp, BFType type) {
-    switch (type) {
-        case BFType::Blocked:
-            return std::make_shared<BlockedBloomFilter>(capacity, fp);
-        case BFType::AlwaysTrue:
-            return g_always_true_bf;
-        default:
-            LOG_WARN(
-                "Unsupported bloom filter type {}, falling back to BlockedBF",
-                static_cast<int>(type));
-            return std::make_shared<BlockedBloomFilter>(capacity, fp);
-    }
-}
+BloomFilterPtr
+NewBloomFilterWithType(uint64_t capacity, double fp, BFType type);
 
-inline BloomFilterPtr
+BloomFilterPtr
 NewBloomFilterWithType(uint64_t capacity,
                        double fp,
-                       std::string_view type_name) {
-    BFType type = StringToBFType(type_name);
-    return NewBloomFilterWithType(capacity, fp, type);
-}
+                       std::string_view type_name);
 
-inline BloomFilterPtr
-BloomFilterFromJson(const nlohmann::json& data) {
-    if (!data.contains("type")) {
-        ThrowInfo(
-            ErrorCode::DataFormatBroken,
-            "{}",
-            std::string("JSON data for bloom filter missing 'type' field"));
-    }
-
-    std::string type_str = data["type"].get<std::string>();
-    BFType type = StringToBFType(type_str);
-
-    switch (type) {
-        case BFType::Blocked:
-            return std::make_shared<BlockedBloomFilter>(data);
-        case BFType::AlwaysTrue:
-            return g_always_true_bf;
-        default:
-            ThrowInfo(
-                ErrorCode::Unsupported,
-                "{}",
-                std::string("Unsupported bloom filter type: " + type_str));
-    }
-}
+BloomFilterPtr
+BloomFilterFromJson(const nlohmann::json& data);
 
 }  // namespace milvus

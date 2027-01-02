@@ -99,6 +99,22 @@ if(_AZURE_INCLUDE_DIR)
     target_include_directories(milvus_conan_deps INTERFACE "${_AZURE_INCLUDE_DIR}")
 endif()
 
+# Only modules with the same compile requirements can share a unity target.
+# Keep modules with their own definitions or dependencies (e.g. grep) separate.
+if (MILVUS_UNITY_BUILD)
+    add_library(milvus_core_small_unity OBJECT)
+    target_link_libraries(milvus_core_small_unity PUBLIC milvus_conan_deps)
+endif()
+
+function(milvus_add_small_module target)
+    if (MILVUS_UNITY_BUILD)
+        target_sources(milvus_core_small_unity PRIVATE ${ARGN})
+    else()
+        add_library(${target} OBJECT ${ARGN})
+        target_link_libraries(${target} PUBLIC milvus_conan_deps)
+    endif()
+endfunction()
+
 add_subdirectory( pb )
 add_subdirectory( config )
 add_subdirectory( common )
@@ -123,79 +139,74 @@ milvus_add_pkg_config("milvus_core")
 # Keep unity builds scoped to first-party code. Enabling CMAKE_UNITY_BUILD
 # globally also changes vendored targets (notably Knowhere/FAISS), which contain
 # translation-unit-local symbols that collide when their sources are merged.
-# Protobuf-generated sources are not unity-compatible, while milvus_query was
-# slower in isolation because merging its ten sources reduced parallelism.
-#
-# milvus_index is deliberately NOT in this list. Its sources are laid out as
-# one parallel unit per index family (index/scalar/<family>/{Artifact,Builder,
-# Loader,Reader}.cpp), and that symmetry is expressed by giving every family the
-# same translation-unit-local helper names: 47 function/constant names and 4
-# file-scope type names (RuntimeParams, EffectiveLoadOptions, PersistedEntries,
-# StagingDirectory) are each defined in 2-8 of its 61 translation units.
-# Merging any two of them is a redefinition, and the collisions span nearly
-# every file, so neither SKIP_UNITY_BUILD_INCLUSION nor UNITY_GROUP leaves a
-# useful batch behind. Re-enabling it means prefixing or per-family-namespacing
-# those helpers first.
+# Protobuf-generated sources are not unity-compatible.
 if (MILVUS_UNITY_BUILD)
-    foreach(_target
-        milvus_common milvus_storage milvus_storage_artifact milvus_segcore
-        milvus_exec)
-        set_target_properties(${_target} PROPERTIES
+    # Hash paths so adding a source leaves the other unity groups unchanged.
+    function(_milvus_set_balanced_unity target num_groups)
+        get_target_property(_srcs ${target} SOURCES)
+        get_target_property(_t_dir ${target} SOURCE_DIR)
+        foreach(_s IN LISTS _srcs)
+            if (IS_ABSOLUTE "${_s}")
+                set(_abs "${_s}")
+            else()
+                set(_abs "${_t_dir}/${_s}")
+            endif()
+            get_source_file_property(_skip "${_abs}" TARGET_DIRECTORY ${target} SKIP_UNITY_BUILD_INCLUSION)
+            if (NOT _skip)
+                file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_abs}")
+                string(MD5 _hash "${_rel}")
+                string(SUBSTRING "${_hash}" 0 4 _hex)
+                math(EXPR _g "0x${_hex} % ${num_groups}")
+                set_source_files_properties("${_abs}" TARGET_DIRECTORY ${target} PROPERTIES
+                    UNITY_GROUP "${target}_g${_g}")
+            endif()
+        endforeach()
+        set_target_properties(${target} PROPERTIES
             UNITY_BUILD ON
-            UNITY_BUILD_BATCH_SIZE 8)
-    endforeach()
+            UNITY_BUILD_MODE GROUP
+            # CMake 4+ can emit relative includes for shared CI caches.
+            UNITY_BUILD_RELOCATABLE ON)
+    endfunction()
+
+    _milvus_set_balanced_unity(milvus_core_small_unity 4)
+    _milvus_set_balanced_unity(milvus_common 2)
+    _milvus_set_balanced_unity(milvus_storage 3)
+    _milvus_set_balanced_unity(milvus_segcore 4)
+    _milvus_set_balanced_unity(milvus_exec 4)
+    _milvus_set_balanced_unity(milvus_index 5)
+    _milvus_set_balanced_unity(milvus_grep 1)
+    set(_milvus_small_targets milvus_core_small_unity)
+else()
+    set(_milvus_small_targets
+        milvus_config milvus_mmap milvus_monitor milvus_storage_artifact milvus_query
+        milvus_indexbuilder milvus_clustering milvus_futures milvus_rescores milvus_plan)
 endif()
 
-# ---- Precompiled Headers (PCH) ----
-# Apply the same STL PCH to all OBJECT libraries. Each target generates its
-# own PCH binary (small per-target overhead) but avoids cross-directory
-# REUSE_FROM issues with CMake < 3.22.
-if (MILVUS_USE_PCH)
-    # Use generator expression to apply PCH only for C++ compilation.
-    # The project enables both C and CXX languages; without this guard
-    # CMake would also generate a C PCH containing C++ headers, which fails.
-    set(MILVUS_PCH_HEADERS
-        # STL headers included in 50+ .cpp files
-        $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch.hxx>
-    )
+# Avoid building a separate copy of the large PCH for each target on older CMake.
+if (MILVUS_USE_PCH AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
     # NOTE: milvus_bitset and milvus_minhash are excluded because they contain
     # source files compiled with special target flags (-mavx512f, -march=armv8-a+sve)
     # which are incompatible with PCH compiled under default target features.
-    foreach(_target
-        milvus_common milvus_config milvus_monitor milvus_storage
-        milvus_storage_artifact milvus_index
-        milvus_mmap milvus_query milvus_segcore milvus_indexbuilder milvus_clustering
-        milvus_exec milvus_futures milvus_rescores
-        milvus_plan)
-        target_precompile_headers(${_target} PRIVATE ${MILVUS_PCH_HEADERS})
-        if (MILVUS_PCH_CXX_COMPILER_LAUNCHER)
-            set_property(TARGET ${_target} PROPERTY
-                CXX_COMPILER_LAUNCHER "${MILVUS_PCH_CXX_COMPILER_LAUNCHER}")
-        endif()
-    endforeach()
+    set(MILVUS_PCH_TARGETS
+        milvus_common milvus_storage milvus_index milvus_segcore milvus_exec
+        ${_milvus_small_targets})
+    if (NOT BUILD_UNIT_TEST)
+        list(APPEND MILVUS_PCH_TARGETS milvus_grep)
+    endif()
+
+    add_library(milvus_pch OBJECT
+        ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch_anchor.cpp)
+    target_link_libraries(milvus_pch PUBLIC milvus_conan_deps)
+    target_precompile_headers(milvus_pch PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/../cmake/milvus_pch.hxx>)
+    milvus_share_pch(milvus_pch ${MILVUS_PCH_TARGETS})
 endif()
 
-add_library(milvus_core SHARED
-    $<TARGET_OBJECTS:milvus_pb>
-    $<TARGET_OBJECTS:milvus_config>
-    $<TARGET_OBJECTS:milvus_common>
-    $<TARGET_OBJECTS:milvus_grep>
-    $<TARGET_OBJECTS:milvus_mmap>
-    $<TARGET_OBJECTS:milvus_monitor>
-    $<TARGET_OBJECTS:milvus_storage>
-    $<TARGET_OBJECTS:milvus_storage_artifact>
-    $<TARGET_OBJECTS:milvus_index>
-    $<TARGET_OBJECTS:milvus_query>
-    $<TARGET_OBJECTS:milvus_segcore>
-    $<TARGET_OBJECTS:milvus_indexbuilder>
-    $<TARGET_OBJECTS:milvus_clustering>
-    $<TARGET_OBJECTS:milvus_exec>
-    $<TARGET_OBJECTS:milvus_bitset>
-    $<TARGET_OBJECTS:milvus_futures>
-    $<TARGET_OBJECTS:milvus_rescores>
-    $<TARGET_OBJECTS:milvus_plan>
-    $<TARGET_OBJECTS:milvus_minhash>
-)
+add_library(milvus_core SHARED)
+foreach(_target milvus_pb milvus_exec milvus_index milvus_segcore ${_milvus_small_targets}
+        milvus_murmur3 milvus_grep milvus_storage milvus_common milvus_bitset milvus_minhash)
+    target_sources(milvus_core PRIVATE $<TARGET_OBJECTS:${_target}>)
+endforeach()
 
 set(LINK_TARGETS
     boost_bitset_ext

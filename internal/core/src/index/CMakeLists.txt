@@ -25,22 +25,20 @@ if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
         PROPERTY COMPILE_OPTIONS -msse4.2)
 endif()
 
-# These files intentionally define matching translation-unit-local helpers
-# (e.g. kEmptyEmbListOffsets). Keep them separate when the target uses unity
-# builds. NOTE: milvus_index is not in src/CMakeLists.txt's unity target list
-# today (the per-family layout collides far beyond these four files -- see the
-# comment there), so these properties are currently inert; they stay as the
-# already-known subset for whenever the target is re-enabled.
+# Keep the two heaviest C++20 coroutine index loaders out of unity batches so
+# they compile in parallel on dedicated cores rather than creating critical-path
+# stragglers inside a large unity batch.
 set_source_files_properties(
-    vector/VectorDiskBuilder.cpp
-    vector/VectorDiskLoader.cpp
-    vector/VectorMemArtifact.cpp
-    vector/VectorMemLoader.cpp
+    scalar/bitmap/BitmapIndexLoader.cpp
+    scalar/sort/SortedIndexLoader.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 if (BUILD_UNIT_TEST)
     set_property(SOURCE scalar/bitmap/BitmapIndexLoader.cpp APPEND
         PROPERTY COMPILE_DEFINITIONS MILVUS_BITMAP_TEST_HOOKS)
+    # Extra per-file compile definition differs from the shared PCH.
+    set_source_files_properties(scalar/bitmap/BitmapIndexLoader.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif()
 
 add_library(milvus_index OBJECT ${SOURCE_FILES})

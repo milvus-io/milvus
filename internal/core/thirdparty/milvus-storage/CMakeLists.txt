@@ -82,6 +82,8 @@ if ( NOT milvus-storage_POPULATED )
         # Use 64 MiB groups to keep veneers in range while retaining ASAN and
         # the erratum workaround. Probe support for other linkers.
         include(CheckLinkerFlag)
+        # Reconfiguration can select a different linker in an existing build tree.
+        unset(MILVUS_STORAGE_HAS_STUB_GROUP_SIZE CACHE)
         check_linker_flag(CXX "LINKER:--stub-group-size=67108864"
                          MILVUS_STORAGE_HAS_STUB_GROUP_SIZE)
         if(MILVUS_STORAGE_HAS_STUB_GROUP_SIZE)

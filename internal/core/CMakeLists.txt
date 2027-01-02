@@ -81,7 +81,11 @@ if (CMAKE_COMPILER_IS_GNUCC)
     endif ()
     if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 12.99)
         # gcc>=13 removed implicit includes for <cstdint>, <cstdlib>, <algorithm> etc.
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include cstdint -include cstdlib -include algorithm")
+        # GCC silently skips a PCH if a forced include declares anything first.
+        set(MILVUS_GCC_INCLUDES -include cstdint -include cstdlib -include algorithm)
+        string(JOIN " " _includes ${MILVUS_GCC_INCLUDES})
+        add_compile_options(
+            "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:$<TARGET_PROPERTY:MILVUS_SHARED_PCH>>>>:SHELL:${_includes}>")
     endif ()
 endif ()
 
@@ -203,6 +207,8 @@ find_package(Azure REQUIRED)
 include( CTest )
 include( BuildUtils )
 include( AwsRuntime )
+
+milvus_select_linker()
 
 # ---- Split DWARF (Linux only) ----
 # Keep this opt-in: .dwo files stay in the build tree and are not included in

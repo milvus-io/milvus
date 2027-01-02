@@ -57,12 +57,12 @@ using vector_load_params::ParseVectorShapeMetadata;
 using vector_load_params::ValidateLoadedDimension;
 using vector_load_params::ValidateLoadedShape;
 
-using RuntimeParams = NormalizedLoadMetadata;
+using VectorMemRuntimeParams = NormalizedLoadMetadata;
 
 // Require memory-load routing and normalize vector shape and validity-map
 // options.
-RuntimeParams
-ParseRuntimeParams(const Config& params) {
+VectorMemRuntimeParams
+ParseVectorMemRuntimeParams(const Config& params) {
     auto result = ParseNormalizedLoadMetadata(params, LoadBackend::Memory);
     if (VectorUsesDiskLoad(result.index_type, result.version)) {
         ThrowInfo(UnexpectedError,
@@ -77,7 +77,7 @@ ParseRuntimeParams(const Config& params) {
 /**
  * @brief Validated inventory and empty-index state; owns names, not payloads.
  */
-struct EntryPlan {
+struct VectorMemEntryPlan {
     ArtifactState state{ArtifactState::Normal};
     std::vector<std::string> all_names;
     std::vector<std::string> engine_names;
@@ -88,9 +88,10 @@ struct EntryPlan {
 
 // Validate sidecar combinations and distinguish normal, all-null and
 // empty-list payloads.
-EntryPlan
-PlanEntries(storage::FileSource& source, const RuntimeParams& params) {
-    EntryPlan plan;
+VectorMemEntryPlan
+PlanVectorMemEntries(storage::FileSource& source,
+                     const VectorMemRuntimeParams& params) {
+    VectorMemEntryPlan plan;
     plan.all_names = source.EntryNames();
     std::unordered_set<std::string> unique;
     unique.reserve(plan.all_names.size());
@@ -197,7 +198,7 @@ using detail::EmptyEmbeddingListState;
 // Validate an empty-list sidecar before exposing its dimension and offsets to
 // Knowhere.
 EmptyEmbeddingListState
-DecodeEmptyEmbeddingList(const knowhere::BinarySet& entries) {
+DecodeVectorMemEmptyEmbeddingList(const knowhere::BinarySet& entries) {
     const auto entry =
         entries.GetByName(std::string(EMPTY_EMB_LIST_OFFSETS_KEY));
     constexpr auto header_size = detail::kEmptyEmbeddingListHeaderSize;
@@ -224,7 +225,7 @@ DecodeEmptyEmbeddingList(const knowhere::BinarySet& entries) {
 
 // Preserve the Knowhere status category while adding deserialization context.
 [[noreturn]] void
-ThrowDeserializeError(knowhere::Status status) {
+ThrowVectorMemDeserializeError(knowhere::Status status) {
     ThrowInfo(KnowhereStatusToErrorCode(status),
               "failed to deserialize vector index: status {} ({})",
               static_cast<int>(status),
@@ -234,12 +235,12 @@ ThrowDeserializeError(knowhere::Status status) {
 // Keep sidecar bytes in the caller's BinarySet until Deserialize or
 // ImportValidity consumes the borrowed validity view.
 folly::coro::Task<knowhere::LoadOptions>
-ReadValidity(bool use_async,
-             storage::FileSource& source,
-             const EntryPlan& plan,
-             const RuntimeParams& params,
-             const std::string& mmap_path_prefix,
-             knowhere::BinarySet& entries) {
+ReadVectorMemValidity(bool use_async,
+                      storage::FileSource& source,
+                      const VectorMemEntryPlan& plan,
+                      const VectorMemRuntimeParams& params,
+                      const std::string& mmap_path_prefix,
+                      knowhere::BinarySet& entries) {
     if (!plan.has_validity) {
         co_return {};
     }
@@ -258,7 +259,7 @@ ReadValidity(bool use_async,
  * @brief Per-load Knowhere engine owner until transfer into VectorIndexReader.
  */
 struct OpenedMemState {
-    explicit OpenedMemState(const RuntimeParams& params)
+    explicit OpenedMemState(const VectorMemRuntimeParams& params)
         : engine(params.physical_type,
                  params.elem_type,
                  params.index_type,
@@ -277,8 +278,8 @@ PopulateState(bool use_async,
               OpenedMemState& state,
               storage::FileSource& source,
               const storage::LoadOptions& opts,
-              const RuntimeParams& params,
-              const EntryPlan& plan) {
+              const VectorMemRuntimeParams& params,
+              const VectorMemEntryPlan& plan) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto config = params.knowhere_config;
     config.erase(MMAP_FILE_PATH);
@@ -320,7 +321,7 @@ PopulateState(bool use_async,
                 const auto status = state.engine.native_index.ImportValidity(
                     *options.validity, options.mmap);
                 if (status != knowhere::Status::success) {
-                    ThrowDeserializeError(status);
+                    ThrowVectorMemDeserializeError(status);
                 }
             };
             co_await RunVectorEngineTask(executor, engine_task);
@@ -328,11 +329,11 @@ PopulateState(bool use_async,
     };
     if (plan.state == ArtifactState::EmptyEmbeddingList) {
         auto entries = co_await ReadEntries(use_async, source, plan.all_names);
-        auto empty = DecodeEmptyEmbeddingList(entries);
+        auto empty = DecodeVectorMemEmptyEmbeddingList(entries);
         state.engine.SetDim(empty.dim);
         state.engine.SetEmptyEmbListOffsets(std::move(empty.offsets));
         const auto id_map_path = co_await stage_id_map_mmap_dir();
-        const auto input = co_await ReadValidity(
+        const auto input = co_await ReadVectorMemValidity(
             use_async, source, plan, params, id_map_path, entries);
         co_await import_validity(input);
         ValidateLoadedDimension(params,
@@ -347,7 +348,7 @@ PopulateState(bool use_async,
         state.engine.SetDim(*params.runtime_dim);
         const auto id_map_path = co_await stage_id_map_mmap_dir();
         knowhere::BinarySet entries;
-        const auto input = co_await ReadValidity(
+        const auto input = co_await ReadVectorMemValidity(
             use_async, source, plan, params, id_map_path, entries);
         co_await import_validity(input);
         ValidateLoadedDimension(params,
@@ -397,7 +398,7 @@ PopulateState(bool use_async,
                 }
             }
             knowhere::BinarySet validity_entries;
-            const auto input = co_await ReadValidity(
+            const auto input = co_await ReadVectorMemValidity(
                 use_async, source, plan, params, directory, validity_entries);
             {
                 auto engine_task = [&] {
@@ -405,7 +406,7 @@ PopulateState(bool use_async,
                         state.engine.native_index.DeserializeFromFile(
                             main_path, config, input, opts.op_ctx);
                     if (status != knowhere::Status::success) {
-                        ThrowDeserializeError(status);
+                        ThrowVectorMemDeserializeError(status);
                     }
                 };
                 co_await RunVectorEngineTask(executor, engine_task);
@@ -414,7 +415,7 @@ PopulateState(bool use_async,
             config[ENABLE_MMAP] = false;
             auto entries =
                 co_await ReadEntries(use_async, source, plan.all_names);
-            const auto input = co_await ReadValidity(
+            const auto input = co_await ReadVectorMemValidity(
                 use_async, source, plan, params, std::string{}, entries);
             // Drop the full index payload on cancellation while queued. Once
             // the worker claims it, Deserialize borrows both entries and the
@@ -437,7 +438,7 @@ PopulateState(bool use_async,
                     entries, config, input, opts.op_ctx);
                 entries.clear();
                 if (status != knowhere::Status::success) {
-                    ThrowDeserializeError(status);
+                    ThrowVectorMemDeserializeError(status);
                 }
             };
             co_await RunVectorEngineTask(executor, deserialize);
@@ -449,7 +450,7 @@ PopulateState(bool use_async,
             auto shape = state.engine.native_index.GetEmbListByIds(
                 knowhere::GenIdsDataSet(0, nullptr), params.metric_type);
             if (!shape.has_value()) {
-                ThrowDeserializeError(shape.error());
+                ThrowVectorMemDeserializeError(shape.error());
             }
             if (shape.value() == nullptr) {
                 ThrowInfo(KnowhereError,
@@ -479,8 +480,9 @@ VectorMemLoader::Create(OpenedIndexSource source,
     }
     auto loader = std::unique_ptr<VectorMemLoader>(new VectorMemLoader(
         std::get<LegacyIndexSource>(std::move(source)), std::move(options)));
-    (void)PlanEntries(*loader->source_->source,
-                      ParseRuntimeParams(loader->options_.params));
+    (void)PlanVectorMemEntries(
+        *loader->source_->source,
+        ParseVectorMemRuntimeParams(loader->options_.params));
     co_return loader;
 }
 
@@ -490,7 +492,7 @@ VectorMemLoader::Load(milvus::OpContext* context,
     AssertInfo(source_.has_value(),
                "cached vector construction consumed this loader");
 
-    const auto params = ParseRuntimeParams(options_.params);
+    const auto params = ParseVectorMemRuntimeParams(options_.params);
     auto source = std::move(*source_);
     source_.reset();
     auto slot = CreateVectorSlot(
@@ -503,7 +505,7 @@ VectorMemLoader::Load(milvus::OpContext* context,
 
 ReaderCaps
 VectorMemLoader::DeriveCaps(const Config& index_meta) {
-    (void)ParseRuntimeParams(index_meta);
+    (void)ParseVectorMemRuntimeParams(index_meta);
     // ReaderCaps is scalar-shaped. Family/type metadata identifies this as a
     // vector reader; no vector capability expansion is implied here.
     return {};
@@ -514,12 +516,12 @@ VectorMemLoader::LoadEngine(storage::FileSource& source,
                             const storage::LoadOptions& opts,
                             bool use_async,
                             folly::Executor* executor) {
-    const auto params = ParseRuntimeParams(opts.params);
+    const auto params = ParseVectorMemRuntimeParams(opts.params);
     if (source.Gen() != storage::Generation::V1V2) {
         ThrowInfo(Unsupported,
                   "in-memory vector indexes have no V3 persisted format");
     }
-    const auto plan = PlanEntries(source, params);
+    const auto plan = PlanVectorMemEntries(source, params);
     if (plan.has_validity && opts.enable_mmap && params.id_map_mmap.Any() &&
         opts.mmap_dir_path.empty()) {
         ThrowInfo(UnexpectedError,

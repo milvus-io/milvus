@@ -80,7 +80,7 @@ ParseUint32(const nlohmann::json& value, std::string_view key) {
     return static_cast<uint32_t>(parsed);
 }
 
-using RuntimeParams = NormalizedLoadMetadata;
+using VectorDiskRuntimeParams = NormalizedLoadMetadata;
 
 /**
  * @brief Validated disk-backend initialization knobs, separate from transport.
@@ -93,7 +93,7 @@ struct DiskOpenOptions {
 // Validate DiskANN-specific initialization settings; other backends use
 // defaults.
 DiskOpenOptions
-ParseOpenOptions(const Config& params, const RuntimeParams& runtime) {
+ParseOpenOptions(const Config& params, const VectorDiskRuntimeParams& runtime) {
     DiskOpenOptions result;
     if (runtime.index_type == knowhere::IndexEnum::INDEX_DISKANN) {
         if (params.contains(DISK_ANN_QUERY_BEAMWIDTH)) {
@@ -113,7 +113,7 @@ ParseOpenOptions(const Config& params, const RuntimeParams& runtime) {
 }
 
 // Require disk-load routing and normalize vector shape metadata.
-RuntimeParams
+VectorDiskRuntimeParams
 ParseDiskLoadMetadata(const Config& params) {
     auto result = ParseNormalizedLoadMetadata(params, LoadBackend::Disk);
     if (!VectorUsesDiskLoad(result.index_type, result.version)) {
@@ -126,8 +126,8 @@ ParseDiskLoadMetadata(const Config& params) {
 }
 
 // Combine disk-load metadata with validity-map mmap preferences.
-RuntimeParams
-ParseRuntimeParams(const Config& params) {
+VectorDiskRuntimeParams
+ParseVectorDiskRuntimeParams(const Config& params) {
     auto result = ParseDiskLoadMetadata(params);
     ParseIdMapMmapMetadata(params, result);
     return result;
@@ -136,7 +136,7 @@ ParseRuntimeParams(const Config& params) {
 /**
  * @brief Validated inventory and empty-index state; owns names, not payloads.
  */
-struct EntryPlan {
+struct VectorDiskEntryPlan {
     ArtifactState state{ArtifactState::Normal};
     std::vector<std::string> engine_names;
     bool has_validity{false};
@@ -145,9 +145,10 @@ struct EntryPlan {
 
 // Classify engine and sidecar inventory, including all-null and empty
 // embedding-list artifacts.
-EntryPlan
-PlanEntries(storage::FileSource& source, const RuntimeParams& params) {
-    EntryPlan plan;
+VectorDiskEntryPlan
+PlanVectorDiskEntries(storage::FileSource& source,
+                      const VectorDiskRuntimeParams& params) {
+    VectorDiskEntryPlan plan;
     std::unordered_set<std::string> unique;
     for (const auto& name : source.EntryNames()) {
         if (name.empty() || !unique.insert(name).second) {
@@ -206,12 +207,12 @@ DecodeValidityBytes(const std::vector<uint8_t>& bytes) {
 
 // Read the sidecar without publishing it before the engine load.
 folly::coro::Task<knowhere::LoadOptions>
-ReadValidity(bool use_async,
-             storage::FileSource& source,
-             const EntryPlan& plan,
-             const RuntimeParams& params,
-             const std::string& local_prefix,
-             std::vector<uint8_t>& owned_bytes) {
+ReadVectorDiskValidity(bool use_async,
+                       storage::FileSource& source,
+                       const VectorDiskEntryPlan& plan,
+                       const VectorDiskRuntimeParams& params,
+                       const std::string& local_prefix,
+                       std::vector<uint8_t>& owned_bytes) {
     if (!plan.has_validity) {
         co_return {};
     }
@@ -257,7 +258,8 @@ DecodeEmptyEmbeddingListBytes(const std::vector<uint8_t>& bytes) {
 }
 
 folly::coro::Task<EmptyEmbeddingListState>
-DecodeEmptyEmbeddingList(bool use_async, storage::FileSource& source) {
+DecodeVectorDiskEmptyEmbeddingList(bool use_async,
+                                   storage::FileSource& source) {
     co_return DecodeEmptyEmbeddingListBytes(
         co_await source.ReadEntryAsync(EMPTY_EMB_LIST_OFFSETS_KEY, use_async));
 }
@@ -266,7 +268,7 @@ DecodeEmptyEmbeddingList(bool use_async, storage::FileSource& source) {
 // settings.
 void
 PrepareCommonLoadConfig(Config& config,
-                        const RuntimeParams& params,
+                        const VectorDiskRuntimeParams& params,
                         const DiskOpenOptions& open_options,
                         const std::string& prefix,
                         bool stream_backend,
@@ -304,7 +306,7 @@ EnsureLocalIndexDirectory(const std::string& path) {
 
 // Preserve the Knowhere status category while adding deserialization context.
 [[noreturn]] void
-ThrowDeserializeError(knowhere::Status status) {
+ThrowVectorDiskDeserializeError(knowhere::Status status) {
     ThrowInfo(KnowhereStatusToErrorCode(status),
               "failed to deserialize disk vector index: status {} ({})",
               static_cast<int>(status),
@@ -314,7 +316,7 @@ ThrowDeserializeError(knowhere::Status status) {
 // Construct Knowhere with the file handle retained as the backing-resource
 // owner.
 KnowhereEngine
-MakeEngine(const RuntimeParams& params,
+MakeEngine(const VectorDiskRuntimeParams& params,
            const std::shared_ptr<storage::DiskEngineFileHandle>& handle) {
     auto manager = handle->Manager();
     auto pack = knowhere::Pack(std::move(manager));
@@ -334,9 +336,9 @@ folly::coro::Task<std::unique_ptr<KnowhereEngine>>
 OpenEngine(bool use_async,
            folly::Executor* executor,
            storage::FileSource& source,
-           const RuntimeParams& params,
+           const VectorDiskRuntimeParams& params,
            const DiskOpenOptions& open_options,
-           const EntryPlan& plan,
+           const VectorDiskEntryPlan& plan,
            const storage::LoadOptions& opts) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     // Handles precede the engine so failed construction/deserialization always
@@ -374,7 +376,7 @@ OpenEngine(bool use_async,
     std::vector<uint8_t> validity_bytes;
     knowhere::LoadOptions input;
     if (plan.state != ArtifactState::Normal) {
-        input = co_await ReadValidity(
+        input = co_await ReadVectorDiskValidity(
             use_async, source, plan, params, prefix, validity_bytes);
     }
 
@@ -385,14 +387,15 @@ OpenEngine(bool use_async,
                 const auto status = engine.native_index.ImportValidity(
                     *options.validity, options.mmap);
                 if (status != knowhere::Status::success) {
-                    ThrowDeserializeError(status);
+                    ThrowVectorDiskDeserializeError(status);
                 }
             };
             co_await RunVectorEngineTask(executor, engine_task);
         }
     };
     if (plan.state == ArtifactState::EmptyEmbeddingList) {
-        auto empty = co_await DecodeEmptyEmbeddingList(use_async, source);
+        auto empty =
+            co_await DecodeVectorDiskEmptyEmbeddingList(use_async, source);
         engine.SetDim(empty.dim);
         engine.SetEmptyEmbListOffsets(std::move(empty.offsets));
         co_await import_validity(input);
@@ -459,14 +462,14 @@ OpenEngine(bool use_async,
                         knowhere::BinarySet{}, config);
                 selected_handle->RethrowFirstFailure();
                 if (!requirements.has_value()) {
-                    ThrowDeserializeError(requirements.error());
+                    ThrowVectorDiskDeserializeError(requirements.error());
                 }
                 needs_external_validity =
                     requirements.value().needs_external_validity;
             };
             co_await RunVectorEngineTask(executor, inspect);
             if (needs_external_validity) {
-                input = co_await ReadValidity(
+                input = co_await ReadVectorDiskValidity(
                     use_async, source, plan, params, prefix, validity_bytes);
             }
         }
@@ -476,7 +479,7 @@ OpenEngine(bool use_async,
                     knowhere::BinarySet{}, config, input, opts.op_ctx);
                 selected_handle->RethrowFirstFailure();
                 if (status != knowhere::Status::success) {
-                    ThrowDeserializeError(status);
+                    ThrowVectorDiskDeserializeError(status);
                 }
             };
             co_await RunVectorEngineTask(executor, engine_task);
@@ -503,9 +506,9 @@ VectorDiskLoader::Create(OpenedIndexSource source,
     }
     auto loader = std::unique_ptr<VectorDiskLoader>(new VectorDiskLoader(
         std::get<LegacyIndexSource>(std::move(source)), std::move(options)));
-    const auto runtime = ParseRuntimeParams(loader->options_.params);
+    const auto runtime = ParseVectorDiskRuntimeParams(loader->options_.params);
     (void)ParseOpenOptions(loader->options_.params, runtime);
-    (void)PlanEntries(*loader->source_->source, runtime);
+    (void)PlanVectorDiskEntries(*loader->source_->source, runtime);
     co_return loader;
 }
 
@@ -514,7 +517,7 @@ VectorDiskLoader::Load(milvus::OpContext* context,
                        const IndexCacheConfig& cache) {
     AssertInfo(source_.has_value(),
                "cached vector construction consumed this loader");
-    const auto params = ParseRuntimeParams(options_.params);
+    const auto params = ParseVectorDiskRuntimeParams(options_.params);
 
     auto cache_config = cache;
     // Native lazy engines still need admission and resident metadata accounting.
@@ -539,7 +542,7 @@ VectorDiskLoader::Load(milvus::OpContext* context,
 
 ReaderCaps
 VectorDiskLoader::DeriveCaps(const Config& index_meta) {
-    (void)ParseRuntimeParams(index_meta);
+    (void)ParseVectorDiskRuntimeParams(index_meta);
     // ReaderCaps is scalar-shaped. Vector family/type metadata is sufficient
     // for current pre-pin selection; no speculative vector cap fields live here.
     return {};
@@ -557,7 +560,7 @@ VectorDiskLoader::LoadEngine(storage::FileSource& source,
         ThrowInfo(Unsupported,
                   "disk vector indexes have no V3 persisted format");
     }
-    const auto plan = PlanEntries(source, params);
+    const auto plan = PlanVectorDiskEntries(source, params);
     co_return co_await OpenEngine(
         use_async, executor, source, params, open_options, plan, opts);
 }
@@ -565,8 +568,8 @@ VectorDiskLoader::LoadEngine(storage::FileSource& source,
 std::vector<std::string>
 VectorDiskLoader::AsyncEntryNames(storage::FileSource& source,
                                   const storage::LoadOptions& opts) {
-    const auto params = ParseRuntimeParams(opts.params);
-    const auto plan = PlanEntries(source, params);
+    const auto params = ParseVectorDiskRuntimeParams(opts.params);
+    const auto plan = PlanVectorDiskEntries(source, params);
     if (plan.state == ArtifactState::Normal) {
         auto handle = source.OpenDiskEngineFiles(
             storage::DiskEngineFileMode::LocalFiles, plan.engine_names);

@@ -32,16 +32,16 @@
 namespace milvus::index {
 namespace {
 
-using bitmap_params::IsStringType;
-
 bool
 CompatibleArrayType(DataType actual, DataType expected) {
-    return actual == expected ||
-           (IsStringType(actual) && IsStringType(expected));
+    return actual == expected || (bitmap_params::IsStringType(actual) &&
+                                  bitmap_params::IsStringType(expected));
 }
 
 BitmapBuildParams
-ParseBuildParams(const Config& params, DataType default_type, bool array) {
+ParseBitmapBuildParams(const Config& params,
+                       DataType default_type,
+                       bool array) {
     BitmapBuildParams parsed;
     parsed.nested = ReadNestedConfigParam(params, "bitmap").value_or(false);
     parsed.nullable = parsed.nested ? GetValueFromConfigOrFallback<bool>(
@@ -68,7 +68,7 @@ ParseBuildParams(const Config& params, DataType default_type, bool array) {
 }
 
 void
-CheckAppend(size_t current, size_t count) {
+CheckBitmapAppend(size_t current, size_t count) {
     constexpr uint64_t kMaxCoordinateCount =
         static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1;
     if (count > std::numeric_limits<size_t>::max() - current ||
@@ -111,7 +111,7 @@ storage::ArtifactPtr
 BitmapIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
     for (const auto& batch : input.batches) {
         const auto n = batch.values.size();
-        CheckAppend(total_num_rows_, n);
+        CheckBitmapAppend(total_num_rows_, n);
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
@@ -178,7 +178,7 @@ class BitmapArrayBuilderImpl final : public BitmapArrayIndexBuilder::Impl {
 };
 
 std::unique_ptr<BitmapArrayIndexBuilder::Impl>
-MakeArrayImpl(DataType element_type) {
+MakeBitmapArrayImpl(DataType element_type) {
     switch (element_type) {
         case DataType::BOOL:
             return std::make_unique<BitmapArrayBuilderImpl<bool>>();
@@ -207,7 +207,8 @@ MakeArrayImpl(DataType element_type) {
 }  // namespace
 
 BitmapArrayIndexBuilder::BitmapArrayIndexBuilder(BitmapBuildParams params)
-    : params_(std::move(params)), impl_(MakeArrayImpl(params_.value_type)) {
+    : params_(std::move(params)),
+      impl_(MakeBitmapArrayImpl(params_.value_type)) {
     AssertInfo(!params_.nested,
                "nested ARRAY bitmap input must be flattened into typed "
                "elements");
@@ -219,7 +220,7 @@ storage::ArtifactPtr
 BitmapArrayIndexBuilder::Build(const ScalarBuildInput<ArrayView>& input) && {
     for (const auto& batch : input.batches) {
         const auto n = batch.values.size();
-        CheckAppend(total_num_rows_, n);
+        CheckBitmapAppend(total_num_rows_, n);
         validity_.resize(total_num_rows_ + n, true);
         for (size_t i = 0; i < n; ++i) {
             const auto coordinate = total_num_rows_ + i;
@@ -253,7 +254,7 @@ RegisterBitmapBuilder() {
     BuilderRegistry<ScalarBuildInput<T>>::Instance().Register(
         families::kBitmap, [](const BuildParams& params) {
             return std::make_unique<BitmapIndexBuilder<T>>(
-                ParseBuildParams(params, CppDataType<T>(), false));
+                ParseBitmapBuildParams(params, CppDataType<T>(), false));
         });
     return true;
 }
@@ -262,7 +263,7 @@ bool
 RegisterBitmapArrayBuilder() {
     BuilderRegistry<ScalarBuildInput<ArrayView>>::Instance().Register(
         families::kBitmap, [](const BuildParams& params) {
-            auto parsed = ParseBuildParams(params, DataType::NONE, true);
+            auto parsed = ParseBitmapBuildParams(params, DataType::NONE, true);
             if (parsed.value_type == DataType::NONE ||
                 parsed.value_type == DataType::ARRAY) {
                 ThrowInfo(DataTypeInvalid,
@@ -273,7 +274,7 @@ RegisterBitmapArrayBuilder() {
     return true;
 }
 
-const bool kRegistered =
+const bool kBitmapRegistered =
     RegisterBitmapBuilder<bool>() && RegisterBitmapBuilder<int8_t>() &&
     RegisterBitmapBuilder<int16_t>() && RegisterBitmapBuilder<int32_t>() &&
     RegisterBitmapBuilder<int64_t>() && RegisterBitmapBuilder<float>() &&

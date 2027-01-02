@@ -38,7 +38,7 @@ namespace {
 using spatial_params::ValidateGeometryParams;
 
 RTreeBuildParams
-ParseBuildParams(const BuildParams& params) {
+ParseRTreeBuildParams(const BuildParams& params) {
     ValidateGeometryParams(params);
     RTreeBuildParams result;
     if (params.contains("local_dir") && !params.at("local_dir").is_null()) {
@@ -110,7 +110,7 @@ const bool kRTreeBuilderRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kRTree, [](const BuildParams& params) {
             return std::make_unique<RTreeIndexBuilder>(
-                ParseBuildParams(params));
+                ParseRTreeBuildParams(params));
         });
     return true;
 }();

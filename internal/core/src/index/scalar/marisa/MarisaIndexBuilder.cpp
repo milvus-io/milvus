@@ -37,11 +37,8 @@
 namespace milvus::index {
 namespace {
 
-using marisa_params::ParseNested;
-using marisa_params::ParseValueType;
-
 size_t
-LookupKeyId(const marisa::Trie& trie, std::string_view value) {
+LookupMarisaKeyId(const marisa::Trie& trie, std::string_view value) {
     marisa::Agent agent;
     agent.set_query(value.data(), value.size());
     if (!trie.lookup(agent)) {
@@ -51,10 +48,10 @@ LookupKeyId(const marisa::Trie& trie, std::string_view value) {
 }
 
 void
-BuildCsr(const marisa::Trie& trie,
-         const std::vector<int64_t>& str_ids,
-         std::vector<uint32_t>& csr_index,
-         std::vector<uint32_t>& csr_offsets) {
+BuildMarisaCsr(const marisa::Trie& trie,
+               const std::vector<int64_t>& str_ids,
+               std::vector<uint32_t>& csr_index,
+               std::vector<uint32_t>& csr_offsets) {
     const auto num_keys = trie.num_keys();
     AssertInfo(str_ids.size() <= std::numeric_limits<uint32_t>::max(),
                "segment row count {} exceeds uint32_t capacity for marisa CSR",
@@ -144,7 +141,7 @@ MarisaIndexBuilder::Build(const ScalarBuildInput<std::string_view>& input) && {
         for (size_t i = 0; i < batch.values.size(); ++i, ++row) {
             if (!batch.validity || batch.validity[i]) {
                 const auto value = batch.values[i];
-                const auto key_id = LookupKeyId(*trie, value);
+                const auto key_id = LookupMarisaKeyId(*trie, value);
                 AssertInfo(key_id != MARISA_INVALID_KEY_ID &&
                                key_id < trie->num_keys(),
                            "failed to resolve a key inserted into marisa trie");
@@ -155,7 +152,7 @@ MarisaIndexBuilder::Build(const ScalarBuildInput<std::string_view>& input) && {
 
     std::vector<uint32_t> csr_index;
     std::vector<uint32_t> csr_offsets;
-    BuildCsr(*trie, str_ids, csr_index, csr_offsets);
+    BuildMarisaCsr(*trie, str_ids, csr_index, csr_offsets);
     return std::make_unique<MarisaIndexArtifact>(std::move(trie),
                                                  std::move(str_ids),
                                                  std::move(csr_index),
@@ -169,12 +166,12 @@ namespace {
 const bool kMarisaBuilderRegistered = [] {
     BuilderRegistry<ScalarBuildInput<std::string_view>>::Instance().Register(
         families::kMarisa, [](const BuildParams& params) {
-            if (ParseNested(params)) {
+            if (marisa_params::ParseNested(params)) {
                 ThrowInfo(DataTypeInvalid,
                           "marisa indexes support row-domain strings only");
             }
             return std::make_unique<MarisaIndexBuilder>(
-                ParseValueType(params),
+                marisa_params::ParseValueType(params),
                 GetValueFromConfigOrFallback<std::string>(
                     params, "local_dir", {}));
         });

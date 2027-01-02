@@ -65,16 +65,17 @@ namespace {
 
 using inverted_params::IsSupportedType;
 
-constexpr std::string_view kV3NestedKey = "is_nested";
+constexpr std::string_view kInvertedLoaderV3NestedKey = "is_nested";
 
 bool
 IsNestedMetadataCompatible(const nlohmann::json* packed_metadata,
                            const Config& params,
                            bool runtime_nested) {
     if (packed_metadata != nullptr) {
-        if (packed_metadata->contains(kV3NestedKey)) {
+        if (packed_metadata->contains(kInvertedLoaderV3NestedKey)) {
             return ReadRequiredIndexMeta<bool>(
-                       *packed_metadata, kV3NestedKey.data()) == runtime_nested;
+                       *packed_metadata, kInvertedLoaderV3NestedKey.data()) ==
+                   runtime_nested;
         }
         // V3 packed INVERTED without `is_nested` comes from 3.0.0~3.0.6
         // (already element-domain); 2.6 stepping-stone V3 writes
@@ -98,7 +99,7 @@ ValidatePackedNested(const nlohmann::json& metadata,
     if (IsNestedMetadataCompatible(&metadata, params, runtime_nested)) {
         return;
     }
-    if (metadata.contains(kV3NestedKey)) {
+    if (metadata.contains(kInvertedLoaderV3NestedKey)) {
         ThrowInfo(DataFormatBroken,
                   "inverted persisted nested flag disagrees with runtime");
     }
@@ -114,7 +115,7 @@ ValidatePackedNested(const nlohmann::json& metadata,
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
-struct RuntimeParams {
+struct InvertedRuntimeParams {
     DataType field_type{DataType::NONE};
     DataType value_type{DataType::NONE};
     bool nested{false};
@@ -123,9 +124,9 @@ struct RuntimeParams {
 
 // Resolve scalar, array-element or JSON-cast types and reject incompatible
 // domains.
-RuntimeParams
-ParseRuntimeParams(const Config& params) {
-    RuntimeParams result;
+InvertedRuntimeParams
+ParseInvertedRuntimeParams(const Config& params) {
+    InvertedRuntimeParams result;
     result.field_type =
         ReadDataTypeParam(params, "field_type").value_or(DataType::NONE);
     const auto element_type =
@@ -185,16 +186,16 @@ ParseRuntimeParams(const Config& params) {
 }
 
 /** @brief Resolved local storage preferences for this load. */
-struct EffectiveLoadOptions {
+struct InvertedLoadOptions {
     bool mmap{false};
     std::string directory_parent;
 };
 
 // Resolve explicit load options and legacy config fallbacks for local
 // staging.
-EffectiveLoadOptions
-ResolveLoadOptions(const storage::LoadOptions& opts) {
-    EffectiveLoadOptions result;
+InvertedLoadOptions
+ResolveInvertedLoadOptions(const storage::LoadOptions& opts) {
+    InvertedLoadOptions result;
     result.mmap = opts.enable_mmap || GetValueFromConfigOrFallback<bool>(
                                           opts.params, ENABLE_MMAP, false);
     result.directory_parent = opts.mmap_dir_path;
@@ -217,16 +218,16 @@ ResolveLoadOptions(const storage::LoadOptions& opts) {
 /**
  * @brief Validated legacy inventory separating engine files from null sidecars.
  */
-struct PersistedEntries {
+struct InvertedPersistedEntries {
     std::vector<std::string> engine_files;
     bool has_null{false};
 };
 
 // Validate logical entry names and separate engine files from sidecars; no
 // payload I/O.
-PersistedEntries
-ReadPersistedEntries(storage::FileSource& source) {
-    PersistedEntries result;
+InvertedPersistedEntries
+ReadInvertedPersistedEntries(storage::FileSource& source) {
+    InvertedPersistedEntries result;
 
     result.has_null = source.HasEntry(INDEX_NULL_OFFSET);
     for (const auto& name : source.EntryNames()) {
@@ -393,8 +394,8 @@ ReadNullValidity(bool use_async,
 // Account for retained payload bytes with overflow checks, using local file
 // sizes.
 size_t
-MaterializedBytes(const std::vector<std::string>& paths,
-                  bool ram_payload_only) {
+InvertedMaterializedBytes(const std::vector<std::string>& paths,
+                          bool ram_payload_only) {
     size_t total = 0;
     for (const auto& path : paths) {
         // Tantivy's MmapDirectory::convert_to_ram_directory copies every
@@ -430,7 +431,7 @@ struct InvertedLoadState {
     std::shared_ptr<storage::LocalDirectory> directory;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
     InvertedNullValidity validity;
-    RuntimeParams params;
+    InvertedRuntimeParams params;
     bool mmap{false};
     size_t engine_bytes{0};
 };
@@ -438,13 +439,13 @@ struct InvertedLoadState {
 // Materialize legacy Tantivy files, open the engine, then read sidecars using
 // its row count.
 folly::coro::Task<InvertedLoadState>
-LoadState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts,
-          RuntimeParams params) {
+LoadInvertedState(bool use_async,
+                  storage::FileSource& source,
+                  const storage::LoadOptions& opts,
+                  InvertedRuntimeParams params) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    const auto effective = ResolveLoadOptions(opts);
-    const auto entries = ReadPersistedEntries(source);
+    const auto effective = ResolveInvertedLoadOptions(opts);
+    const auto entries = ReadInvertedPersistedEntries(source);
 
     // Keep local owners intact until the state has acquired its own shared
     // references. On every exception the engine is released before directory.
@@ -481,7 +482,7 @@ LoadState(bool use_async,
     size_t engine_bytes = 0;
     {
         auto local_io = [&] {
-            engine_bytes = MaterializedBytes(paths, !effective.mmap);
+            engine_bytes = InvertedMaterializedBytes(paths, !effective.mmap);
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -562,7 +563,7 @@ DispatchInvertedType(DataType type, F&& make) {
 
 template <typename T>
 std::unique_ptr<InvertedIndexStorage<T>>
-MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
+MakeInvertedStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
     AssertInfo(state.directory != nullptr,
                "inverted load state requires a directory owner");
     AssertInfo(state.engine != nullptr,
@@ -596,8 +597,8 @@ MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
  */
 struct PackedInvertedState {
     PackedDirectoryTargets targets;
-    RuntimeParams runtime;
-    EffectiveLoadOptions effective;
+    InvertedRuntimeParams runtime;
+    InvertedLoadOptions effective;
     JsonProjectedOpenPlan projection;
 };
 
@@ -622,8 +623,8 @@ FinishPackedState(IndexLoadPlan& plan,
         engine = std::make_shared<milvus::tantivy::TantivyIndexWrapper>(
             directory->Path().c_str(), state->effective.mmap, SetBitsetSealed);
 
-        materialized_bytes =
-            MaterializedBytes(state->targets.paths, !state->effective.mmap);
+        materialized_bytes = InvertedMaterializedBytes(state->targets.paths,
+                                                       !state->effective.mmap);
         const bool ignore_null_offsets =
             state->runtime.nested && !state->runtime.element_nullable;
         validity =
@@ -650,8 +651,8 @@ folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>>
 FinishPackedStorage(IndexLoadPlan& plan,
                     const storage::LoadOptions& opts,
                     bool use_async) {
-    auto storage =
-        MakeStorage<T>(co_await FinishPackedState(plan, opts, use_async), opts);
+    auto storage = MakeInvertedStorage<T>(
+        co_await FinishPackedState(plan, opts, use_async), opts);
     const auto& state =
         std::any_cast<const std::shared_ptr<PackedInvertedState>&>(
             plan.load_context);
@@ -670,10 +671,11 @@ InvertedIndexLoader::Create(OpenedIndexSource source,
     (void)DeriveCaps(loader->options_.params);
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
-        (void)ReadPersistedEntries(*legacy->source);
+        (void)ReadInvertedPersistedEntries(*legacy->source);
     } else if (const auto* packed =
                    std::get_if<PackedIndexSource>(&*loader->source_)) {
-        const auto runtime = ParseRuntimeParams(loader->options_.params);
+        const auto runtime =
+            ParseInvertedRuntimeParams(loader->options_.params);
         ValidatePackedNested(
             packed->Metadata(), loader->options_.params, runtime.nested);
     }
@@ -696,7 +698,7 @@ template <typename T>
 IndexPtr
 InvertedIndexLoader::LoadTyped(milvus::OpContext* context,
                                const IndexCacheConfig& cache) {
-    const auto runtime = ParseRuntimeParams(options_.params);
+    const auto runtime = ParseInvertedRuntimeParams(options_.params);
     std::optional<int64_t> count;
     // Segment row counts do not describe the element domain of nested indexes.
     if (!runtime.nested) {
@@ -755,9 +757,12 @@ InvertedIndexLoader::LoadStorage(OpenedIndexSource& source,
             -> folly::coro::Task<std::unique_ptr<InvertedIndexStorage<T>>> {
             auto projection =
                 PrepareJsonProjectedOpen(families::kInverted, files, opts);
-            auto storage = MakeStorage<T>(
-                co_await LoadState(
-                    use_async, files, opts, ParseRuntimeParams(opts.params)),
+            auto storage = MakeInvertedStorage<T>(
+                co_await LoadInvertedState(
+                    use_async,
+                    files,
+                    opts,
+                    ParseInvertedRuntimeParams(opts.params)),
                 opts);
             storage->json_exists = co_await LoadJsonExists(
                 use_async, std::move(projection), files, storage->count_);
@@ -772,13 +777,13 @@ InvertedIndexLoader::Load(milvus::OpContext* context,
     AssertInfo(source_.has_value(),
                "cached inverted construction consumed this loader");
     return DispatchInvertedType<IndexPtr>(
-        ParseRuntimeParams(options_.params).value_type,
+        ParseInvertedRuntimeParams(options_.params).value_type,
         [&]<typename T>() { return LoadTyped<T>(context, cache); });
 }
 
 ReaderCaps
 InvertedIndexLoader::DeriveCaps(const Config& index_meta) {
-    const auto params = ParseRuntimeParams(index_meta);
+    const auto params = ParseInvertedRuntimeParams(index_meta);
     return DeriveJsonProjectedCaps(
         families::kInverted,
         index_meta,
@@ -797,9 +802,9 @@ InvertedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     auto state = std::make_shared<PackedInvertedState>();
     IndexLoadPlan plan;
     plan.load_context = state;
-    state->runtime = ParseRuntimeParams(opts.params);
+    state->runtime = ParseInvertedRuntimeParams(opts.params);
     ValidatePackedNested(metadata, opts.params, state->runtime.nested);
-    state->effective = ResolveLoadOptions(opts);
+    state->effective = ResolveInvertedLoadOptions(opts);
     state->projection = PreparePackedJsonProjectedOpen(
         kFamily, directory, metadata, opts, plan);
     state->targets.directory =

@@ -11,16 +11,13 @@
 
 
 add_source_at_current_directory_recursively()
-# These C API files define overlapping translation-unit-local helpers.
-set_source_files_properties(retrieve_result_export_c.cpp search_result_export_c.cpp
+# retrieve_result_export_c.cpp and search_result_export_c.cpp define overlapping
+# translation-unit-local helpers; keep retrieve_result_export_c.cpp separate so
+# search_result_export_c.cpp can stay in the unity batch. Also keep
+# ChunkedSegmentSealedImpl.cpp (13.5k lines) on a dedicated core.
+set_source_files_properties(
+    retrieve_result_export_c.cpp
+    ChunkedSegmentSealedImpl.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 add_library(milvus_segcore OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_segcore PUBLIC milvus_conan_deps)
-
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(CHECK_SORTED ON)
-else()
-    set(CHECK_SORTED OFF)
-endif()
-
-add_definitions(-DCHECK_SORTED=${CHECK_SORTED})

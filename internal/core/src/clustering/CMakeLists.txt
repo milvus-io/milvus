@@ -10,5 +10,4 @@
 # or implied. See the License for the specific language governing permissions and limitations under the License
 
 add_source_at_current_directory_recursively()
-add_library(milvus_clustering OBJECT ${SOURCE_FILES})
-target_link_libraries(milvus_clustering PUBLIC milvus_conan_deps)
+milvus_add_small_module(milvus_clustering ${SOURCE_FILES})

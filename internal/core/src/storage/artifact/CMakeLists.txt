@@ -16,5 +16,4 @@
 
 add_source_at_current_directory()
 
-add_library(milvus_storage_artifact OBJECT ${SOURCE_FILES})
-target_link_libraries(milvus_storage_artifact PUBLIC milvus_conan_deps)
+milvus_add_small_module(milvus_storage_artifact ${SOURCE_FILES})

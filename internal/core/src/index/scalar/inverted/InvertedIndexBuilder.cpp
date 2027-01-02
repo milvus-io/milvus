@@ -59,15 +59,15 @@ CountNullOffsets(const ScalarBuildInput<T>& input, size_t max_count) {
 }
 
 bool
-ParseNested(const Config& params, bool fallback = false) {
+ParseInvertedNested(const Config& params, bool fallback = false) {
     return ReadNestedConfigParam(params, "inverted").value_or(fallback);
 }
 
 int64_t
-ParseIntegral(const Config& params,
-              std::string_view key,
-              int64_t fallback,
-              bool required) {
+ParseInvertedIntegral(const Config& params,
+                      std::string_view key,
+                      int64_t fallback,
+                      bool required) {
     if (!params.is_object() || !params.contains(key)) {
         if (required) {
             ThrowInfo(
@@ -124,26 +124,26 @@ ParseIntegral(const Config& params,
 }
 
 std::string
-ParseString(const Config& params,
-            std::string_view key,
-            std::string fallback = {}) {
+ParseInvertedString(const Config& params,
+                    std::string_view key,
+                    std::string fallback = {}) {
     return ReadStringParam(params, key, std::move(fallback), "inverted");
 }
 
 InvertedBuildParams
-ParseBuildParams(const Config& params,
-                 DataType default_type,
-                 bool array_builder) {
+ParseInvertedBuildParams(const Config& params,
+                         DataType default_type,
+                         bool array_builder) {
     InvertedBuildParams result;
     result.field_name =
-        std::to_string(ParseIntegral(params, FIELD_ID, 0, true));
+        std::to_string(ParseInvertedIntegral(params, FIELD_ID, 0, true));
     result.field_type =
         ReadDataTypeParam(params, "field_type")
             .value_or(array_builder ? DataType::ARRAY : default_type);
-    result.nested = ParseNested(params);
+    result.nested = ParseInvertedNested(params);
     result.element_nullable =
         GetValueFromConfigOrFallback<bool>(params, ELEMENT_NULLABLE, false);
-    result.local_dir = ParseString(params, "local_dir");
+    result.local_dir = ParseInvertedString(params, "local_dir");
 
     const auto array_element_type =
         ReadDataTypeParam(params, "array_element_type")
@@ -240,9 +240,9 @@ ParseBuildParams(const Config& params,
     }
 
     const auto engine_version =
-        ParseIntegral(params, SCALAR_INDEX_ENGINE_VERSION, 1, false);
+        ParseInvertedIntegral(params, SCALAR_INDEX_ENGINE_VERSION, 1, false);
     const auto configured_tantivy =
-        ParseIntegral(params, TANTIVY_INDEX_VERSION, 0, false);
+        ParseInvertedIntegral(params, TANTIVY_INDEX_VERSION, 0, false);
     if (engine_version < 0 || configured_tantivy < 0 ||
         configured_tantivy > std::numeric_limits<uint32_t>::max()) {
         ThrowInfo(DataTypeInvalid,
@@ -292,7 +292,7 @@ TantivyType(DataType type) {
 }
 
 void
-CheckAppend(size_t current, size_t count) {
+CheckInvertedAppend(size_t current, size_t count) {
     constexpr size_t kMaxDocs = std::numeric_limits<uint32_t>::max();
     if (count > std::numeric_limits<size_t>::max() - current ||
         current > kMaxDocs || count > kMaxDocs - current) {
@@ -474,7 +474,7 @@ InvertedIndexBuilder<T>::AddBatch(const ScalarBuildBatch<T>& batch) {
                        "validity");
         }
     }
-    CheckAppend(count_, n);
+    CheckInvertedAppend(count_, n);
     if (ignore_validity || !batch.validity) {
         AddContiguous(
             *engine_, batch.values.data(), n, count_, params_.single_segment);
@@ -541,7 +541,7 @@ InvertedArrayIndexBuilder::~InvertedArrayIndexBuilder() = default;
 void
 InvertedArrayIndexBuilder::AddBatch(const ScalarBuildBatch<ArrayView>& batch) {
     const auto n = batch.values.size();
-    CheckAppend(count_, n);
+    CheckInvertedAppend(count_, n);
     for (size_t i = 0; i < n; ++i) {
         const bool is_valid = !batch.validity || batch.validity[i];
         if (!is_valid) {
@@ -603,7 +603,7 @@ RegisterInvertedBuilder() {
     BuilderRegistry<ScalarBuildInput<T>>::Instance().Register(
         families::kInverted, [](const BuildParams& params) {
             return std::make_unique<InvertedIndexBuilder<T>>(
-                ParseBuildParams(params, CppDataType<T>(), false));
+                ParseInvertedBuildParams(params, CppDataType<T>(), false));
         });
     return true;
 }
@@ -613,12 +613,12 @@ RegisterInvertedArrayBuilder() {
     BuilderRegistry<ScalarBuildInput<ArrayView>>::Instance().Register(
         families::kInverted, [](const BuildParams& params) {
             return std::make_unique<InvertedArrayIndexBuilder>(
-                ParseBuildParams(params, DataType::NONE, true));
+                ParseInvertedBuildParams(params, DataType::NONE, true));
         });
     return true;
 }
 
-const bool kRegistered =
+const bool kInvertedRegistered =
     RegisterInvertedBuilder<bool>() && RegisterInvertedBuilder<int8_t>() &&
     RegisterInvertedBuilder<int16_t>() && RegisterInvertedBuilder<int32_t>() &&
     RegisterInvertedBuilder<int64_t>() && RegisterInvertedBuilder<float>() &&

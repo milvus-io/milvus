@@ -60,24 +60,22 @@
 namespace milvus::index {
 namespace {
 
-using marisa_params::ParseNested;
-using marisa_params::ParseValueType;
-
-constexpr uint32_t kCsrFormatVersion = 1;
-constexpr std::string_view kCsrFormatVersionMeta = "marisa_csr_format_version";
-constexpr std::string_view kCsrNumKeysMeta = "csr_num_keys";
+constexpr uint32_t kMarisaLoaderCsrFormatVersion = 1;
+constexpr std::string_view kMarisaLoaderCsrFormatVersionMeta =
+    "marisa_csr_format_version";
+constexpr std::string_view kMarisaLoaderCsrNumKeysMeta = "csr_num_keys";
 
 /** @brief Resolved local storage preferences for this load. */
-struct EffectiveLoadOptions {
+struct MarisaLoadOptions {
     bool enable_mmap{false};
     std::string mmap_dir;
 };
 
 // Resolve explicit load options and legacy config fallbacks for local
 // staging.
-EffectiveLoadOptions
-ResolveLoadOptions(const storage::LoadOptions& opts) {
-    EffectiveLoadOptions result;
+MarisaLoadOptions
+ResolveMarisaLoadOptions(const storage::LoadOptions& opts) {
+    MarisaLoadOptions result;
     result.enable_mmap =
         opts.enable_mmap ||
         GetValueFromConfigOrFallback<bool>(opts.params, ENABLE_MMAP, false) ||
@@ -242,11 +240,11 @@ OpenTrie(const std::string& path, bool mmap_enabled) {
 
 // Reconstruct key-to-row CSR from legacy row-to-key IDs, excluding null rows.
 void
-BuildCsr(const int64_t* str_ids,
-         size_t count,
-         size_t num_keys,
-         std::shared_ptr<std::vector<uint32_t>>& csr_index,
-         std::shared_ptr<std::vector<uint32_t>>& csr_offsets) {
+BuildMarisaLoaderCsr(const int64_t* str_ids,
+                     size_t count,
+                     size_t num_keys,
+                     std::shared_ptr<std::vector<uint32_t>>& csr_index,
+                     std::shared_ptr<std::vector<uint32_t>>& csr_offsets) {
     AssertInfo(num_keys < std::numeric_limits<uint32_t>::max(),
                "marisa key count {} exceeds uint32_t CSR capacity",
                num_keys);
@@ -305,11 +303,11 @@ AddObservedBytes(size_t& total, size_t value) {
 // Load a legacy trie and row IDs; rebuild CSR and retain staging only for
 // mmap readers.
 folly::coro::Task<std::unique_ptr<MarisaIndexStorage>>
-LoadState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts) {
+LoadMarisaState(bool use_async,
+                storage::FileSource& source,
+                const storage::LoadOptions& opts) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    if (ParseNested(opts.params)) {
+    if (marisa_params::ParseNested(opts.params)) {
         ThrowInfo(DataTypeInvalid,
                   "marisa indexes support row-domain strings only");
     }
@@ -317,7 +315,7 @@ LoadState(bool use_async,
     // represented by the historical -1 str-id sentinel. Parse the legacy knob
     // here so malformed runtime metadata is rejected rather than ignored.
     (void)GetValueFromConfigOrFallback<bool>(opts.params, "nullable", false);
-    const auto value_type = ParseValueType(opts.params);
+    const auto value_type = marisa_params::ParseValueType(opts.params);
 
     if (!source.HasEntry(MARISA_TRIE_INDEX) ||
         !source.HasEntry(MARISA_STR_IDS)) {
@@ -327,7 +325,7 @@ LoadState(bool use_async,
                   MARISA_STR_IDS);
     }
 
-    const auto effective = ResolveLoadOptions(opts);
+    const auto effective = ResolveMarisaLoadOptions(opts);
     // On every failure, storage (and therefore the trie) is destroyed before
     // this owner removes the directory backing a mapped trie.
     std::shared_ptr<storage::LocalDirectory> staging;
@@ -409,7 +407,7 @@ LoadState(bool use_async,
         std::shared_ptr<std::vector<uint32_t>> csr_index;
         std::shared_ptr<std::vector<uint32_t>> csr_offsets;
 
-        BuildCsr(
+        BuildMarisaLoaderCsr(
             str_ids->data(), str_ids->size(), num_keys, csr_index, csr_offsets);
 
         storage->str_ids_owner = std::move(str_ids);
@@ -454,7 +452,7 @@ LoadState(bool use_async,
     const uint32_t* csr_index = nullptr;
     const uint32_t* csr_offsets = nullptr;
 
-    BuildCsr(
+    BuildMarisaLoaderCsr(
         str_ids, str_ids_count, num_keys, csr_index_owner, csr_offsets_owner);
     csr_index = csr_index_owner->data();
     csr_offsets = csr_offsets_owner->data();
@@ -480,7 +478,7 @@ LoadState(bool use_async,
  */
 struct PackedMarisaState {
     std::shared_ptr<storage::LocalDirectory> directory;
-    EffectiveLoadOptions effective;
+    MarisaLoadOptions effective;
     DataType value_type{DataType::VARCHAR};
     JsonProjectedOpenPlan projection;
     CsrPresence csr;
@@ -557,7 +555,7 @@ MarisaIndexLoader::Load(milvus::OpContext* context,
             count = *rows;
         }
     }
-    const auto value_type = ParseValueType(options_.params);
+    const auto value_type = marisa_params::ParseValueType(options_.params);
     const auto* legacy = std::get_if<LegacyIndexSource>(&*source_);
     const bool use_async =
         legacy ? legacy->use_async
@@ -602,7 +600,7 @@ MarisaIndexLoader::LoadStorage(OpenedIndexSource& source,
             -> folly::coro::Task<std::unique_ptr<MarisaIndexStorage>> {
             auto projection =
                 PrepareJsonProjectedOpen(families::kMarisa, source, opts);
-            auto storage = co_await LoadState(use_async, source, opts);
+            auto storage = co_await LoadMarisaState(use_async, source, opts);
             const auto rows =
                 GetValueFromConfig<int64_t>(opts.params, INDEX_NUM_ROWS_KEY);
             if (rows && *rows > 0 && *rows != storage->str_ids_size) {
@@ -624,7 +622,7 @@ MarisaIndexLoader::LoadStorage(OpenedIndexSource& source,
 
 ReaderCaps
 MarisaIndexLoader::DeriveCaps(const Config& index_meta) {
-    if (ParseNested(index_meta)) {
+    if (marisa_params::ParseNested(index_meta)) {
         ThrowInfo(DataTypeInvalid,
                   "marisa indexes support row-domain strings only");
     }
@@ -640,7 +638,7 @@ IndexLoadPlan
 MarisaIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
                               const nlohmann::json& metadata,
                               const storage::LoadOptions& opts) {
-    if (ParseNested(opts.params)) {
+    if (marisa_params::ParseNested(opts.params)) {
         ThrowInfo(DataTypeInvalid,
                   "marisa indexes support row-domain strings only");
     }
@@ -648,8 +646,8 @@ MarisaIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     auto state = std::make_shared<PackedMarisaState>();
     IndexLoadPlan plan;
     plan.load_context = state;
-    state->value_type = ParseValueType(opts.params);
-    state->effective = ResolveLoadOptions(opts);
+    state->value_type = marisa_params::ParseValueType(opts.params);
+    state->effective = ResolveMarisaLoadOptions(opts);
     if (!directory.HasEntry(MARISA_TRIE_INDEX) ||
         !directory.HasEntry(MARISA_STR_IDS)) {
         ThrowInfo(DataFormatBroken,
@@ -664,16 +662,18 @@ MarisaIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     }
     const bool has_index = directory.HasEntry(MARISA_CSR_INDEX);
     const bool has_offsets = directory.HasEntry(MARISA_CSR_OFFSETS);
-    const bool has_version = metadata.contains(kCsrFormatVersionMeta);
-    const bool has_keys = metadata.contains(kCsrNumKeysMeta);
+    const bool has_version =
+        metadata.contains(kMarisaLoaderCsrFormatVersionMeta);
+    const bool has_keys = metadata.contains(kMarisaLoaderCsrNumKeysMeta);
     if (has_index || has_offsets || has_version || has_keys) {
         if (!(has_index && has_offsets && has_version && has_keys)) {
             ThrowInfo(DataFormatBroken, "incomplete marisa V3 CSR side data");
         }
-        const auto version =
-            ReadPackedMarisaInteger(metadata, kCsrFormatVersionMeta);
-        const auto keys = ReadPackedMarisaInteger(metadata, kCsrNumKeysMeta);
-        if (version != kCsrFormatVersion) {
+        const auto version = ReadPackedMarisaInteger(
+            metadata, kMarisaLoaderCsrFormatVersionMeta);
+        const auto keys =
+            ReadPackedMarisaInteger(metadata, kMarisaLoaderCsrNumKeysMeta);
+        if (version != kMarisaLoaderCsrFormatVersion) {
             ThrowInfo(
                 Unsupported, "unsupported marisa CSR version {}", version);
         }
@@ -834,7 +834,8 @@ MarisaIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     } else {
         std::shared_ptr<std::vector<uint32_t>> csr_index;
         std::shared_ptr<std::vector<uint32_t>> csr_offsets;
-        BuildCsr(result->str_ids, rows, keys, csr_index, csr_offsets);
+        BuildMarisaLoaderCsr(
+            result->str_ids, rows, keys, csr_index, csr_offsets);
         result->csr_index_owner = std::move(csr_index);
         result->csr_offsets_owner = std::move(csr_offsets);
         result->csr_index = result->csr_index_owner->data();

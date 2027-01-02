@@ -111,7 +111,6 @@ if [[ "$(uname)" == "Darwin" ]]; then
 fi
 # Build acceleration options (override via env vars)
 : "${USE_PCH:="ON"}"
-: "${USE_UNITY_BUILD:="OFF"}"
 : "${USE_SPLIT_DWARF:="OFF"}"
 
 while getopts "p:t:s:n:a:T:y:x:G:f:S:R:ulcbZh" arg; do
@@ -345,7 +344,9 @@ if [[ "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
   fi
   export NVCC_APPEND_FLAGS
 fi
+# Recompute the unity default when switching ASan on or off in a reused build tree.
 CMAKE_CMD="cmake \
+-UMILVUS_UNITY_BUILD \
 ${CMAKE_EXTRA_ARGS} \
 -DCMAKE_TOOLCHAIN_FILE=${BUILD_OUTPUT_DIR}/conan/conan_toolchain.cmake \
 -DBUILD_UNIT_TEST=${BUILD_UNITTEST} \
@@ -374,7 +375,7 @@ ${CUDA_HOST_COMPILER_ARGS} \
 -DWITH_CRT=${WITH_CRT} \
 -DWITH_SSL:STRING=${WITH_SSL:-} \
 -DMILVUS_USE_PCH=${USE_PCH} \
--DMILVUS_UNITY_BUILD=${USE_UNITY_BUILD} \
+${USE_UNITY_BUILD:+-DMILVUS_UNITY_BUILD=${USE_UNITY_BUILD}} \
 -DMILVUS_USE_SPLIT_DWARF=${USE_SPLIT_DWARF} \
 -DMILVUS_CARGO_TARGET_ROOT=${MILVUS_CARGO_TARGET_ROOT:-} "
 # Azure build variables removed as we now use Arrow with Azure support directly

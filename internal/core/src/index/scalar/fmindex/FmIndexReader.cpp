@@ -38,7 +38,7 @@ SaturatingSize(size_t value) {
 }
 
 void
-SaturatingAdd(size_t& total, size_t value) {
+AddFmUsageBytes(size_t& total, size_t value) {
     if (value > std::numeric_limits<size_t>::max() - total) {
         total = std::numeric_limits<size_t>::max();
     } else {
@@ -121,7 +121,7 @@ FmIndexMappedFile::HeapBytes() const {
             staging_directory_.capacity() == std::numeric_limits<size_t>::max()
                 ? std::numeric_limits<size_t>::max()
                 : staging_directory_.capacity() + 1;
-        SaturatingAdd(total, path_bytes);
+        AddFmUsageBytes(total, path_bytes);
     }
     return total;
 }
@@ -214,13 +214,13 @@ FmIndexStorage::Create(std::shared_ptr<const FmIndexMappedFile> mapped_file,
     const auto tokens =
         engine->bwt_size() - 1 - static_cast<size_t>(total_rows);
     size_t heap_bytes = sizeof(FmIndexStorage);
-    SaturatingAdd(heap_bytes, sizeof(fmindex::FMIndex));
-    SaturatingAdd(heap_bytes, sizeof(std::once_flag));
-    SaturatingAdd(heap_bytes, engine->resident_heap_bytes());
-    SaturatingAdd(heap_bytes, null_bitmap.size_in_bytes());
+    AddFmUsageBytes(heap_bytes, sizeof(fmindex::FMIndex));
+    AddFmUsageBytes(heap_bytes, sizeof(std::once_flag));
+    AddFmUsageBytes(heap_bytes, engine->resident_heap_bytes());
+    AddFmUsageBytes(heap_bytes, null_bitmap.size_in_bytes());
     int64_t file_bytes = 0;
     if (mapped_file != nullptr) {
-        SaturatingAdd(heap_bytes, mapped_file->HeapBytes());
+        AddFmUsageBytes(heap_bytes, mapped_file->HeapBytes());
         file_bytes = SaturatingSize(mapped_file->MappedBytes());
     }
     return std::unique_ptr<FmIndexStorage>(

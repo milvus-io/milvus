@@ -30,10 +30,10 @@
 namespace milvus::index {
 namespace {
 
-constexpr std::string_view kV3NestedKey = "is_nested";
+constexpr std::string_view kInvertedV3NestedKey = "is_nested";
 
 std::vector<std::filesystem::path>
-IndexFiles(const std::string& directory) {
+ListInvertedIndexFiles(const std::string& directory) {
     auto files = storage::ListLocalFiles(
         directory, storage::LocalEntrySelection::NonDirectories, "inverted");
     return files;
@@ -82,7 +82,7 @@ InvertedIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
 template <typename Output>
 void
 InvertedIndexArtifact::SerializeImpl(Output& sink) const {
-    const auto files = IndexFiles(directory_->Path());
+    const auto files = ListInvertedIndexFiles(directory_->Path());
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
         std::vector<std::string> file_names;
         file_names.reserve(files.size());
@@ -92,7 +92,8 @@ InvertedIndexArtifact::SerializeImpl(Output& sink) const {
         sink.PutMeta(std::string(FILE_NAMES), nlohmann::json(file_names));
         sink.PutMeta(std::string(HAS_NULL),
                      nlohmann::json(!null_offsets_.empty()));
-        sink.PutMeta(std::string(kV3NestedKey), nlohmann::json(nested_));
+        sink.PutMeta(std::string(kInvertedV3NestedKey),
+                     nlohmann::json(nested_));
     }
 
     storage::WriteEntriesFromLocalFiles(sink, files);

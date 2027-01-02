@@ -95,7 +95,7 @@ CreateTrieFile(const std::string& configured_parent) {
 }
 
 size_t
-CheckedBytes(size_t count, size_t width, std::string_view entry) {
+CheckedMarisaBytes(size_t count, size_t width, std::string_view entry) {
     AssertInfo(
         width == 0 || count <= std::numeric_limits<size_t>::max() / width,
         "marisa entry {} byte size overflows size_t",
@@ -264,7 +264,8 @@ MarisaIndexArtifact::SerializeImpl(Output& sink) const {
     sink.WriteEntry(
         std::string(MARISA_STR_IDS),
         storage_->str_ids,
-        CheckedBytes(storage_->str_ids_size, sizeof(int64_t), MARISA_STR_IDS));
+        CheckedMarisaBytes(
+            storage_->str_ids_size, sizeof(int64_t), MARISA_STR_IDS));
 
     // V1/V2 is exactly the historical two-entry BinarySet. CSR was introduced
     // only in the existing V3 entry format and must be rebuilt by legacy loads.
@@ -281,11 +282,12 @@ MarisaIndexArtifact::SerializeImpl(Output& sink) const {
         sink.WriteEntry(
             std::string(MARISA_CSR_INDEX),
             storage_->csr_index,
-            CheckedBytes(csr_index_count, sizeof(uint32_t), MARISA_CSR_INDEX));
+            CheckedMarisaBytes(
+                csr_index_count, sizeof(uint32_t), MARISA_CSR_INDEX));
         sink.WriteEntry(
             std::string(MARISA_CSR_OFFSETS),
             storage_->csr_offsets,
-            CheckedBytes(
+            CheckedMarisaBytes(
                 csr_offsets_count, sizeof(uint32_t), MARISA_CSR_OFFSETS));
         sink.PutMeta(std::string(kCsrFormatVersionMeta),
                      nlohmann::json(kCsrFormatVersion));

@@ -91,7 +91,7 @@ OptionalInteger(const BuildParams& params,
 }
 
 bool
-ParseNested(const BuildParams& params) {
+ParseHybridNested(const BuildParams& params) {
     return ReadNestedConfigParam(params, "HYBRID").value_or(false);
 }
 
@@ -389,7 +389,7 @@ ParseHybridBuildParams(const BuildParams& params) {
     const auto field_type = RequireDataType(params, "field_type");
     result.value_type = RequireDataType(params, "value_type");
     result.element_type = ParseElementType(params);
-    const auto nested = ParseNested(params);
+    const auto nested = ParseHybridNested(params);
 
     if constexpr (!std::is_same_v<T, ArrayView>) {
         if (!CompatibleValueType<T>(result.value_type)) {
@@ -547,7 +547,7 @@ RegisterHybridBuilder() {
     return true;
 }
 
-const bool kRegistered =
+const bool kHybridRegistered =
     RegisterHybridBuilder<bool>() && RegisterHybridBuilder<int8_t>() &&
     RegisterHybridBuilder<int16_t>() && RegisterHybridBuilder<int32_t>() &&
     RegisterHybridBuilder<int64_t>() && RegisterHybridBuilder<float>() &&

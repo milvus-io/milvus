@@ -267,10 +267,16 @@ add_executable(index_tests
         $<TARGET_OBJECTS:milvus_test_shared_utils>
         )
 
+# This test defines NOT_COMPILE_FOR_SWIG before including any Knowhere headers.
+set_source_files_properties(
+        ${CMAKE_HOME_DIRECTORY}/src/index/growing/KnowhereGrowingVectorIndexTest.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
 # The serialization test constructs an IndexNode subclass in Milvus.
 set_source_files_properties(
         ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp
-        PROPERTIES COMPILE_DEFINITIONS NOT_COMPILE_FOR_SWIG)
+        PROPERTIES COMPILE_DEFINITIONS NOT_COMPILE_FOR_SWIG
+                   SKIP_PRECOMPILE_HEADERS ON)
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     set_property(SOURCE
             ${CMAKE_HOME_DIRECTORY}/src/index/vector/VectorDiskFamilyTest.cpp
@@ -382,3 +388,27 @@ target_link_options(test_json_uint64 PRIVATE "-L${PLANPARSER_LIB_DIR}")
 target_link_libraries(test_json_uint64 milvus-planparser-cpp)
 set_target_properties(test_json_uint64 PROPERTIES BUILD_RPATH "${PLANPARSER_LIB_DIR}" INSTALL_RPATH "${PLANPARSER_LIB_DIR}")
 install(TARGETS test_json_uint64 DESTINATION unittest)
+
+# Keep the PIC test utility libraries separate from the PIE test executables.
+if (TARGET milvus_pch)
+    add_library(milvus_unittest_pch OBJECT
+        ${CMAKE_HOME_DIRECTORY}/cmake/milvus_pch_anchor.cpp)
+    target_link_libraries(milvus_unittest_pch PRIVATE
+        GTest::gtest
+        GTest::gmock
+        simdjson
+        milvus_conan_deps)
+    target_precompile_headers(milvus_unittest_pch PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_HOME_DIRECTORY}/cmake/milvus_pch.hxx>
+        $<$<COMPILE_LANGUAGE:CXX>:<gtest/gtest.h>>)
+    # The PCH defines Assert before GoogleMock can declare its own Assert overloads.
+    set_source_files_properties(
+        ${CMAKE_HOME_DIRECTORY}/src/segcore/PackedReaderWriterTest.cpp
+        CipherPluginContextTest.cpp
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/test_json_stats/test_parquet_writer.cpp
+        TARGET_DIRECTORY json_stats_test PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
+    milvus_share_pch(milvus_unittest_pch
+        all_tests index_tests index_runtime_acceptance_test test_json_uint64 json_stats_test)
+endif()

@@ -42,7 +42,7 @@ RequireCString(const char* value, const char* label) {
 }
 
 int64_t
-CheckedBatchEnd(int64_t row_begin, size_t row_count) {
+CheckedTextBatchEnd(int64_t row_begin, size_t row_count) {
     if (row_begin < 0 || row_begin > kMaxTantivyDocuments ||
         row_count > static_cast<size_t>(kMaxTantivyDocuments - row_begin)) {
         ThrowInfo(UnexpectedError,
@@ -228,7 +228,7 @@ TantivyGrowingTextIndex::Flush() {
 
 void
 TantivyGrowingTextIndex::Append(int64_t row_begin, const TextBatch& batch) {
-    const auto batch_end = CheckedBatchEnd(row_begin, batch.row_count);
+    const auto batch_end = CheckedTextBatchEnd(row_begin, batch.row_count);
     std::lock_guard lock(writer_mutex_);
 
     if (needs_recovery_) {
@@ -254,7 +254,7 @@ TantivyGrowingTextIndex::Append(int64_t row_begin, const TextBatch& batch) {
                   batch_end);
     }
     const auto document_end =
-        CheckedBatchEnd(document_count_, batch.value_count);
+        CheckedTextBatchEnd(document_count_, batch.value_count);
     auto owned = OwnBatch(document_count_, batch);
     const auto new_null_count = static_cast<size_t>(std::count(
         owned.valid.begin(), owned.valid.end(), static_cast<uint8_t>(0)));

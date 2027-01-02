@@ -62,13 +62,7 @@ namespace {
 
 using spatial_params::ValidateGeometryParams;
 
-constexpr std::string_view kArchiveSuffix = ".bgi";
-
-bool
-EndsWith(std::string_view value, std::string_view suffix) {
-    return value.size() >= suffix.size() &&
-           value.substr(value.size() - suffix.size()) == suffix;
-}
+constexpr std::string_view kRTreeLoaderArchiveSuffix = ".bgi";
 
 // Accept integer or decimal-string row counts only within the nonnegative
 // int64 domain.
@@ -147,7 +141,7 @@ ValidateEntryNames(const std::vector<std::string>& names) {
             ThrowInfo(
                 DataFormatBroken, "duplicate R-Tree artifact entry {}", name);
         }
-        if (EndsWith(name, kArchiveSuffix)) {
+        if (name.ends_with(kRTreeLoaderArchiveSuffix)) {
             ++archives;
         }
     }
@@ -162,16 +156,16 @@ ValidateEntryNames(const std::vector<std::string>& names) {
 /**
  * @brief Validated legacy inventory separating engine files from null sidecars.
  */
-struct PersistedEntries {
+struct RTreePersistedEntries {
     std::vector<std::string> engine_files;
     bool has_null{false};
 };
 
 // Validate logical entry names and separate engine files from sidecars; no
 // payload I/O.
-PersistedEntries
-ReadPersistedEntries(storage::FileSource& source) {
-    PersistedEntries result;
+RTreePersistedEntries
+ReadRTreePersistedEntries(storage::FileSource& source) {
+    RTreePersistedEntries result;
 
     std::set<std::string> unique;
     for (const auto& name : source.EntryNames()) {
@@ -197,8 +191,9 @@ ReadPersistedEntries(storage::FileSource& source) {
 std::string
 FindBasePath(const std::vector<std::string>& local_paths) {
     for (const auto& path : local_paths) {
-        if (EndsWith(path, kArchiveSuffix)) {
-            return path.substr(0, path.size() - kArchiveSuffix.size());
+        if (path.ends_with(kRTreeLoaderArchiveSuffix)) {
+            return path.substr(0,
+                               path.size() - kRTreeLoaderArchiveSuffix.size());
         }
     }
     ThrowInfo(DataFormatBroken,
@@ -212,12 +207,12 @@ using storage::FileDescriptorGuard;
 // Stage the null sidecar and validate its byte count before allocating the
 // offset vector.
 folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
-ReadNullOffsets(bool use_async,
-                const storage::LoadOptions& opts,
-                storage::FileSource& source,
-                bool has_null,
-                int64_t total_num_rows,
-                const std::string& staging_parent) {
+ReadRTreeNullOffsets(bool use_async,
+                     const storage::LoadOptions& opts,
+                     storage::FileSource& source,
+                     bool has_null,
+                     int64_t total_num_rows,
+                     const std::string& staging_parent) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto run_io =
         [&]() -> folly::coro::Task<std::shared_ptr<const std::vector<size_t>>> {
@@ -289,15 +284,15 @@ ReadNullOffsets(bool use_async,
 // Deserialize the staged archive to heap state and read null offsets using
 // runtime row count.
 folly::coro::Task<std::unique_ptr<RTreeIndexState>>
-LoadState(bool use_async,
-          storage::FileSource& source,
-          const storage::LoadOptions& opts) {
+LoadRTreeState(bool use_async,
+               storage::FileSource& source,
+               const storage::LoadOptions& opts) {
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     ValidateGeometryParams(opts.params);
     const auto total_num_rows = ReadRequiredRowCount(opts.params);
     AssertInfo(opts.mmap_dir_path.find('\0') == std::string::npos,
                "R-Tree load options contain an invalid staging path");
-    auto entries = ReadPersistedEntries(source);
+    auto entries = ReadRTreePersistedEntries(source);
 
     std::shared_ptr<storage::LocalDirectory> directory;
     {
@@ -342,12 +337,12 @@ LoadState(bool use_async,
             local_io();
         }
     }
-    auto null_offsets = (co_await ReadNullOffsets(use_async,
-                                                  opts,
-                                                  source,
-                                                  entries.has_null,
-                                                  total_num_rows,
-                                                  opts.mmap_dir_path));
+    auto null_offsets = (co_await ReadRTreeNullOffsets(use_async,
+                                                       opts,
+                                                       source,
+                                                       entries.has_null,
+                                                       total_num_rows,
+                                                       opts.mmap_dir_path));
     co_return RTreeIndexState::Create(
         std::move(engine), std::move(null_offsets), total_num_rows);
 }
@@ -371,7 +366,7 @@ RTreeIndexLoader::Create(OpenedIndexSource source,
     (void)ReadRequiredRowCount(loader->options_.params);
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
-        (void)ReadPersistedEntries(*legacy->source);
+        (void)ReadRTreePersistedEntries(*legacy->source);
     }
     co_return loader;
 }
@@ -415,7 +410,7 @@ RTreeIndexLoader::LoadStorage(OpenedIndexSource& source,
         options,
         [](storage::FileSource& files,
            const storage::LoadOptions& opts,
-           bool use_async) { return LoadState(use_async, files, opts); },
+           bool use_async) { return LoadRTreeState(use_async, files, opts); },
         context);
 }
 
