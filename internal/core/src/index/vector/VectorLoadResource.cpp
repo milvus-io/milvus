@@ -17,6 +17,8 @@
 #include "index/vector/VectorLoadResource.h"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -87,6 +89,18 @@ ThrowVectorEstimateError(
               resource.what());
 }
 
+std::string
+NormalizeVectorIndexKey(std::string_view index_type) {
+    std::string key;
+    key.reserve(index_type.size());
+    for (unsigned char c : index_type) {
+        if (c != '_') {
+            key.push_back(static_cast<char>(std::toupper(c)));
+        }
+    }
+    return key;
+}
+
 }  // namespace
 
 bool
@@ -104,11 +118,19 @@ EmbListIndexSupportsRawData(const IndexType& index_type,
     // HnswIndexNode fallback (HNSW index_version < 6) do not override
     // GetVectorByStorageIds(), so retrieval fails with not_implemented even
     // though HasRawData() returns true.
+    static const std::string kIvfFlatKey =
+        NormalizeVectorIndexKey(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    static const std::string kIvfFlatCcKey =
+        NormalizeVectorIndexKey(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    static const std::string kHnswKey =
+        NormalizeVectorIndexKey(knowhere::IndexEnum::INDEX_HNSW);
+    static const std::string kHnswDeprecatedKey = kHnswKey + "DEPRECATED";
+    static const std::string kHnswLibDeprecatedKey =
+        NormalizeVectorIndexKey("HNSWLIB_DEPRECATED");
+
+    const std::string normalized = NormalizeVectorIndexKey(index_type);
     const bool is_mock_wrapped_ivf =
-        (index_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT ||
-         index_type == "IVFFLAT" ||
-         index_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC ||
-         index_type == "IVFFLATCC") &&
+        (normalized == kIvfFlatKey || normalized == kIvfFlatCcKey) &&
         (element_type == DataType::VECTOR_FLOAT16 ||
          element_type == DataType::VECTOR_BFLOAT16 ||
          element_type == DataType::VECTOR_INT8);
@@ -117,9 +139,8 @@ EmbListIndexSupportsRawData(const IndexType& index_type,
     }
     constexpr IndexVersion kFaissHnswSupportVersion = 6;
     const bool is_legacy_hnsw_fallback =
-        index_type == "HNSWLIB_DEPRECATED" ||
-        ((index_type == knowhere::IndexEnum::INDEX_HNSW ||
-          index_type == "HNSW_DEPRECATED") &&
+        normalized == kHnswLibDeprecatedKey ||
+        ((normalized == kHnswKey || normalized == kHnswDeprecatedKey) &&
          index_version < kFaissHnswSupportVersion);
     if (is_legacy_hnsw_fallback) {
         return false;

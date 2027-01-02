@@ -9917,6 +9917,13 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, true));
         }
     };
+    std::optional<std::unordered_set<std::string>> live_array_sibling_structs;
+    if (segment_load_info.HasRawVectorArrayIndex(schema_snapshot)) {
+        live_array_sibling_structs =
+            segment_load_info.BuildStructsWithLiveArraySibling(schema_snapshot);
+    }
+    const auto* live_array_siblings =
+        live_array_sibling_structs ? &*live_array_sibling_structs : nullptr;
     auto prepare_binlogs = [&](auto& binlogs, bool replace) {
         std::erase_if(binlogs, [&](const auto& entry) {
             const auto& ids = entry.first;
@@ -9942,7 +9949,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                     }
                     return index.has_raw &&
                            segment_load_info.CanIndexSkipRawFieldData(
-                               field, schema_snapshot);
+                               field, schema_snapshot, live_array_siblings);
                 }
                 return !replace && existing.interim_raw_fields.contains(field);
             };
@@ -10129,7 +10136,8 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         const auto index = target_index(field);
         const bool index_skips_raw =
             index.ready && index.has_raw &&
-            segment_load_info.CanIndexSkipRawFieldData(field, schema_snapshot);
+            segment_load_info.CanIndexSkipRawFieldData(
+                field, schema_snapshot, live_array_siblings);
         if (existing.raw_ready_fields.contains(field) ||
             projected.contains(field) || index_skips_raw ||
             schema_snapshot->is_function_output(field)) {
@@ -11368,6 +11376,13 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                               fields_to_fill);
 
     // TODO(plan): Filter default fills using target readiness and index capabilities before execution.
+    std::optional<std::unordered_set<std::string>> live_array_sibling_structs;
+    if (segment_load_info.HasRawVectorArrayIndex(schema_snapshot)) {
+        live_array_sibling_structs =
+            segment_load_info.BuildStructsWithLiveArraySibling(schema_snapshot);
+    }
+    const auto* live_array_siblings =
+        live_array_sibling_structs ? &*live_array_sibling_structs : nullptr;
     std::vector<FieldId> filled_fields;
     for (const auto& field_id : field_ids) {
         if (get_bit_if_present(visible_state.field_data_ready_bitset,
@@ -11376,8 +11391,8 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
         }
         if (get_bit_if_present(visible_state.index_ready_bitset, field_id) &&
             HasIndexRawDataFromState(visible_state, field_id) &&
-            segment_load_info.CanIndexSkipRawFieldData(field_id,
-                                                       schema_snapshot)) {
+            segment_load_info.CanIndexSkipRawFieldData(
+                field_id, schema_snapshot, live_array_siblings)) {
             continue;
         }
         if (schema_snapshot->is_function_output(field_id)) {

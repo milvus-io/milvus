@@ -789,6 +789,7 @@ struct EstimateOptions {
 struct DefaultBuffers {
     uint64_t cell;
     uint64_t retained;
+    int field_index{-1};
 };
 
 // Each default string element is null. ColumnarArrayChunk stores parent and
@@ -836,6 +837,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
+    std::unordered_map<int, const DefaultBuffers*> defaults_by_field_index;
+    defaults_by_field_index.reserve(defaults.size());
+    const int fallback_reader_count =
+        input.fields_size() - static_cast<int>(defaults.size());
+    for (size_t k = 0; k < defaults.size(); ++k) {
+        const int idx = defaults[k].field_index >= 0
+                            ? defaults[k].field_index
+                            : fallback_reader_count + static_cast<int>(k);
+        defaults_by_field_index.emplace(idx, &defaults[k]);
+    }
     std::unordered_set<int64_t> skip_fields;
     std::unordered_set<int64_t> bm25_outputs;
     std::unordered_map<int64_t, size_t> field_index_counts;
@@ -878,9 +889,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 structs_with_non_vector_column.insert(std::move(parsed->first));
             }
         };
-        const int non_default_count =
-            input.fields_size() - static_cast<int>(defaults.size());
-        for (int i = 0; i < non_default_count; ++i) {
+        for (int i = 0; i < input.fields_size(); ++i) {
+            if (defaults_by_field_index.contains(i)) {
+                continue;
+            }
             const auto& group = input.fields(i);
             if (group.binlogs().empty()) {
                 continue;
@@ -971,14 +983,13 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     if (projection_sources) {
         residency.reserve(projection_sources->size());
     }
-    // Prepared estimates append locally generated defaults after real readers.
-    const int reader_count =
-        input.fields_size() - static_cast<int>(defaults.size());
     uint64_t default_scratch = 0;
     uint64_t eager_scratch = 0;
     uint64_t external_bytes = 0;
     CLoadResourceUsage external_resident{};
     for (int i = 0; i < input.fields_size(); ++i) {
+        const auto default_it = defaults_by_field_index.find(i);
+        const bool is_default = default_it != defaults_by_field_index.end();
         const auto& group = input.fields(i);
         uint64_t bytes = 0;
         uint64_t rows = 0;
@@ -997,7 +1008,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             }
         }
         // V3 descriptors can describe different columns of the same rows.
-        if (options.projection_rows && i < reader_count) {
+        if (options.projection_rows && !is_default) {
             rows = options.projection_rows;
         }
         const bool unknown_group_fields = input.storage_version() == 2 &&
@@ -1101,10 +1112,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 : (has_mmap_setting ? mmap_enabled
                                     : (has_vector ? options.mmap_vector
                                                   : options.mmap_scalar));
-        const bool external = input.external_collection() && i < reader_count;
+        const bool external = input.external_collection() && !is_default;
         const auto factor = external ? 2.0 : options.string_json_memory_factor;
-        const bool expand = i < reader_count && has_string_or_json &&
-                            factor > 1 && std::isfinite(factor);
+        const bool expand = !is_default && has_string_or_json && factor > 1 &&
+                            std::isfinite(factor);
         uint64_t persistent_bytes = bytes;
         uint64_t resident = expand ? ExpandBytes(bytes, factor) : bytes;
         bool vortex = false;
@@ -1149,7 +1160,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // Stateless estimates include eventual residency. A prepared diff
         // must not count deferred external payload as a new allocation.
         const bool deferred = external && options.defer_external_payload;
-        if (planned_raw_heap && !external && bytes && i < reader_count) {
+        if (planned_raw_heap && !external && bytes && !is_default) {
             if (group.child_fields().empty()) {
                 planned_raw_heap->emplace(FieldId(group.fieldid()), heap);
             } else {
@@ -1184,10 +1195,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             // LoadVortexColumnGroup bypasses Arrow decoding and chunk writers.
             continue;
         }
-        if (i >= reader_count) {
+        if (is_default) {
             // DefaultValueChunkTranslator builds one local Arrow cell at a
             // time. There is no binlog reader or parallel writer fan-out.
-            const auto [cell, retained] = defaults[i - reader_count];
+            const auto& [cell, retained, _] = *default_it->second;
             const auto scratch = SaturatingAdd(
                 cell, mmap && cell != 0 ? limits.writer_buffer : 0);
             default_scratch = std::max(default_scratch, scratch);
@@ -1414,6 +1425,30 @@ EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
     result.reserve(request.segments_size());
     for (const auto& input : request.segments()) {
         result.push_back(EstimateSegment(input, options));
+    }
+    return result;
+}
+
+std::vector<SegmentResourceUsage>
+EstimateSegmentResourcesWithDefaultFieldIndicesForTesting(
+    const proto::cgo::BatchLoadResourceRequest& request,
+    std::span<const int> default_field_indices,
+    double string_json_memory_factor) {
+    std::vector<DefaultBuffers> defaults;
+    defaults.reserve(default_field_indices.size());
+    for (const int idx : default_field_indices) {
+        defaults.push_back({0, 0, idx});
+    }
+    std::vector<SegmentResourceUsage> result;
+    const EstimateOptions options{
+        request.mmap_scalar_field(),
+        request.mmap_vector_field(),
+        request.prefer_field_data_when_index_has_raw_data(),
+        string_json_memory_factor};
+    result.reserve(request.segments_size());
+    for (const auto& input : request.segments()) {
+        result.push_back(
+            EstimateSegment(input, options, {}, nullptr, nullptr, defaults));
     }
     return result;
 }
@@ -1951,6 +1986,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     defaults.reserve(diff.fields_to_fill_default.size());
     for (const auto id : diff.fields_to_fill_default) {
         const auto& field = (*fields)[id];
+        const int field_index = input.fields_size();
         auto* group = input.add_fields();
         group->set_fieldid(id.get());
         auto* log = group->add_binlogs();
@@ -2059,7 +2095,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         }
         // Text builds account for logical values separately. Repeated cells
         // here reference the same primary buffer in both admission modes.
-        defaults.push_back({cell_bytes, retained});
+        defaults.push_back({cell_bytes, retained, field_index});
         log->set_memory_size(
             std::min<uint64_t>(retained, std::numeric_limits<int64_t>::max()));
     }

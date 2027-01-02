@@ -22,26 +22,32 @@
 #include "storage/artifact/LocalDirectory.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "bitset/bitset.h"
+#include "cachinglayer/Manager.h"
 #include "common/Consts.h"
 #include "common/Utils.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
+#include "index/SingleCellIndexStorageTranslator.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/VectorBuildInput.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/test_utils/TestArtifactIO.h"
 #include "index/vector/KnowhereEngine.h"
+#include "index/vector/VectorIndexReader.h"
 #include "index/vector/VectorMemBuilder.h"
 #include "knowhere/build_scheduler.h"
 #include "knowhere/comp/index_param.h"
@@ -893,6 +899,125 @@ TEST(VectorFamilyEdgeTest, IVFFlatCCIteratorYieldsOffsetsAndDistances) {
         ASSERT_LE(visited, static_cast<size_t>(kRows));
     }
     EXPECT_GT(visited, 0);
+}
+
+TEST(VectorFamilyEdgeTest, ColdEmbListHasRawDataSkipsPinForExcludedConfigs) {
+    struct Case {
+        const char* index_type;
+        DataType physical_type;
+        const char* metric;
+        IndexVersion version;
+        bool is_embedding_list;
+        bool expect_short_circuit;
+    };
+    const auto current = knowhere::Version::GetCurrentVersion().VersionNumber();
+    const Case cases[] = {
+        {knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+         DataType::VECTOR_FLOAT16,
+         "MAX_SIM_L2",
+         current,
+         true,
+         true},
+        {"IVFFLAT",
+         DataType::VECTOR_BFLOAT16,
+         "MAX_SIM_L2",
+         current,
+         true,
+         true},
+        {"ivf_flat", DataType::VECTOR_INT8, "MAX_SIM_L2", current, true, true},
+        {knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
+         DataType::VECTOR_FLOAT16,
+         "MAX_SIM_L2",
+         current,
+         true,
+         true},
+        {"IVFFLATCC",
+         DataType::VECTOR_BFLOAT16,
+         "MAX_SIM_L2",
+         current,
+         true,
+         true},
+        {"IVF_FLAT_CC",
+         DataType::VECTOR_INT8,
+         "MAX_SIM_L2",
+         current,
+         true,
+         true},
+        {"HNSWLIB_DEPRECATED",
+         DataType::VECTOR_FLOAT,
+         "MAX_SIM_L2",
+         current,
+         true,
+         true},
+        {knowhere::IndexEnum::INDEX_HNSW,
+         DataType::VECTOR_FLOAT,
+         "MAX_SIM_L2",
+         5,
+         true,
+         true},
+        {"HNSW_DEPRECATED",
+         DataType::VECTOR_FLOAT,
+         "MAX_SIM_L2",
+         5,
+         true,
+         true},
+        // Negative controls: eligible emb-list and non-emb-list indexes must
+        // fall through to GetEngine().
+        {knowhere::IndexEnum::INDEX_HNSW,
+         DataType::VECTOR_FLOAT,
+         "MAX_SIM_L2",
+         current,
+         true,
+         false},
+        {knowhere::IndexEnum::INDEX_FAISS_IVFFLAT,
+         DataType::VECTOR_FLOAT16,
+         "L2",
+         current,
+         false,
+         false},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string(c.index_type) + " v" +
+                     std::to_string(c.version) +
+                     (c.is_embedding_list ? " emb_list" : " plain"));
+        auto cache = TestIndexCacheConfig();
+        cache.meta.cache_warmup_policy =
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        std::atomic<int> pin_loads{0};
+        auto slot =
+            cachinglayer::Manager::GetInstance()
+                .CreateCacheSlot<KnowhereEngine>(
+                    std::make_unique<
+                        SingleCellIndexStorageTranslator<KnowhereEngine>>(
+                        std::move(cache),
+                        /*use_async=*/false,
+                        [&pin_loads](OpContext*)
+                            -> folly::coro::Task<
+                                std::unique_ptr<KnowhereEngine>> {
+                            pin_loads.fetch_add(1);
+                            throw std::runtime_error(
+                                "unexpected cold pin in HasRawData");
+                        }),
+                    nullptr);
+        auto index = std::make_shared<VectorIndex>(std::move(slot),
+                                                   c.physical_type,
+                                                   c.index_type,
+                                                   c.metric,
+                                                   std::nullopt,
+                                                   c.version,
+                                                   c.is_embedding_list);
+        auto base = index->CreateReader(nullptr);
+        const auto* reader = dynamic_cast<const IVectorReader*>(base.get());
+        ASSERT_NE(reader, nullptr);
+        if (c.expect_short_circuit) {
+            EXPECT_FALSE(reader->HasRawData());
+            EXPECT_EQ(pin_loads.load(), 0);
+        } else {
+            EXPECT_THROW(static_cast<void>(reader->HasRawData()),
+                         std::runtime_error);
+            EXPECT_EQ(pin_loads.load(), 1);
+        }
+    }
 }
 
 }  // namespace

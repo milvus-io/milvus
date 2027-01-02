@@ -45,9 +45,11 @@
 namespace milvus::segcore {
 
 // Shared policy deciding whether a field backed by a single raw-capable index
-// may skip loading its raw column. For VECTOR_ARRAY:
-// - element-nullable fields retain the raw column (element validity bitmaps
-//   live there);
+// may skip loading its raw column:
+// - element-nullable ARRAY fields retain the raw column (element validity
+//   bitmaps live there); non-element-nullable ARRAY does not require a sibling;
+// - element-nullable VECTOR_ARRAY fields retain the raw column (element
+//   validity bitmaps live there);
 // - standalone VECTOR_ARRAY fields retain the raw column until IVectorReader
 //   exposes an offsets-only length lookup (avoiding full-payload
 //   GetEmbListByIds materialization during ARRAY_LENGTH scans);
@@ -61,6 +63,9 @@ CanIndexSkipRawFieldDataPolicy(DataType data_type,
                                bool is_element_nullable,
                                const std::optional<std::string>& struct_name,
                                HasLiveStructSiblingFn&& has_live_sibling) {
+    if (data_type == DataType::ARRAY) {
+        return !is_element_nullable;
+    }
     if (data_type != DataType::VECTOR_ARRAY) {
         return true;
     }
@@ -801,6 +806,20 @@ class SegmentLoadInfo {
         return field_index_has_raw_data_.count(field_id) > 0;
     }
 
+    [[nodiscard]] bool
+    HasRawVectorArrayIndex(const SealedFieldLayoutPtr& fields) const {
+        if (external_ || !fields || field_index_has_raw_data_.empty()) {
+            return false;
+        }
+        return std::any_of(field_index_has_raw_data_.begin(),
+                           field_index_has_raw_data_.end(),
+                           [&](FieldId fid) {
+                               return fields->has_field(fid) &&
+                                      (*fields)[fid].get_data_type() ==
+                                          DataType::VECTOR_ARRAY;
+                           });
+    }
+
     // Collects struct names that have at least one live, in-scope, stored,
     // non-default-filled scalar ARRAY sibling column for `fields`. Built once
     // per (SegmentLoadInfo, layout) during diff/default planning so
@@ -1499,20 +1518,6 @@ class SegmentLoadInfo {
 
     void
     BuildCache(const SealedFieldLayoutPtr& fields);
-
-    [[nodiscard]] bool
-    HasRawVectorArrayIndex(const SealedFieldLayoutPtr& fields) const {
-        if (external_ || !fields || field_index_has_raw_data_.empty()) {
-            return false;
-        }
-        return std::any_of(field_index_has_raw_data_.begin(),
-                           field_index_has_raw_data_.end(),
-                           [&](FieldId fid) {
-                               return fields->has_field(fid) &&
-                                      (*fields)[fid].get_data_type() ==
-                                          DataType::VECTOR_ARRAY;
-                           });
-    }
 
     bool
     IndexSkipsRawFieldData(FieldId field_id,

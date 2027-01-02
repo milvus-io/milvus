@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "pb/cgo_msg.pb.h"
@@ -41,6 +42,14 @@ struct SegmentResourceUsage {
 std::vector<SegmentResourceUsage>
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
                          double string_json_memory_factor = 1);
+
+// Test-only entry point exercising EstimateSegment with explicit DefaultBuffers
+// field_index entries (including defaults ordered before real readers).
+std::vector<SegmentResourceUsage>
+EstimateSegmentResourcesWithDefaultFieldIndicesForTesting(
+    const proto::cgo::BatchLoadResourceRequest& request,
+    std::span<const int> default_field_indices,
+    double string_json_memory_factor = 1);
 
 // Node-wide allowance for concurrent streamed reads.
 CLoadResourceUsage

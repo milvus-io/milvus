@@ -6478,4 +6478,15 @@ TEST_F(SegmentLoadInfoTest, VectorArrayRawColumnSkipAndGuards) {
         make_info(MakeManifestProto("/manifest/ext"), ext_fields, ext_cgs);
     EXPECT_FALSE(ext_idx.CanIndexSkipRawFieldData(FieldId(202), ext_fields));
     EXPECT_NO_THROW((void)ext_idx.ComputeDiff(ext_raw, ext_fields));
+
+    // Defensive policy guard: element-nullable ARRAY never skips raw data,
+    // while non-element-nullable ARRAY does not depend on struct siblings.
+    auto always_true = [](const std::string&) { return true; };
+    auto always_false = [](const std::string&) { return false; };
+    EXPECT_FALSE(CanIndexSkipRawFieldDataPolicy(
+        DataType::ARRAY, true, std::nullopt, always_true));
+    EXPECT_FALSE(CanIndexSkipRawFieldDataPolicy(
+        DataType::ARRAY, true, std::string("frames"), always_true));
+    EXPECT_TRUE(CanIndexSkipRawFieldDataPolicy(
+        DataType::ARRAY, false, std::string("frames"), always_false));
 }

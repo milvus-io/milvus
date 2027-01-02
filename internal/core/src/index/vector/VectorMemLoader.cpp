@@ -40,6 +40,7 @@
 #include "folly/CancellationToken.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/emb_list_utils.h"
 #include "nlohmann/json.hpp"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/LocalDirectory.h"
@@ -495,10 +496,16 @@ VectorMemLoader::Load(milvus::OpContext* context,
     source_.reset();
     auto slot = CreateVectorSlot(
         std::move(source), std::move(options_), cache, context, &LoadEngine);
+    const bool is_embedding_list =
+        params.elem_type != DataType::NONE &&
+        knowhere::get_el_metric_type(params.metric_type).has_value();
     return std::make_shared<VectorIndex>(std::move(slot),
                                          params.physical_type,
                                          params.index_type,
-                                         params.metric_type);
+                                         params.metric_type,
+                                         std::nullopt,
+                                         params.version,
+                                         is_embedding_list);
 }
 
 ReaderCaps

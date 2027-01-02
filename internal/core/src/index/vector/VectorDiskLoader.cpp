@@ -45,6 +45,7 @@
 #include "index/vector/VectorParamUtils.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
+#include "knowhere/emb_list_utils.h"
 #include "nlohmann/json.hpp"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/DiskEngineFileHandle.h"
@@ -530,11 +531,16 @@ VectorDiskLoader::Load(milvus::OpContext* context,
                                  std::move(cache_config),
                                  context,
                                  &LoadEngine);
+    const bool is_embedding_list =
+        params.elem_type != DataType::NONE &&
+        knowhere::get_el_metric_type(params.metric_type).has_value();
     return std::make_shared<VectorIndex>(std::move(slot),
                                          params.physical_type,
                                          params.index_type,
                                          params.metric_type,
-                                         open_options.beamwidth);
+                                         open_options.beamwidth,
+                                         params.version,
+                                         is_embedding_list);
 }
 
 ReaderCaps
