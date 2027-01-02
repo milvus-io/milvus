@@ -19,6 +19,8 @@ package task
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +35,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
+	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -352,6 +356,254 @@ func TestL0CompactionSaveSegmentMetaCommitsV3TargetsInParallel(t *testing.T) {
 
 	require.EqualValues(t, targets, entered.Load())
 	requireL0InputsRetired(t, mt, inputs)
+}
+
+const l0PublicationNodeID = int64(7)
+
+// newExecutingL0Task adds one L0 input and one V3 target to meta. It returns an
+// executing task for them and the worker result that completes the task.
+func newExecutingL0Task(t *testing.T, mt *meta.Meta, taskMeta *CompactionTaskMeta, planID int64) (*L0CompactionTask, *datapb.CompactionPlanResult) {
+	t.Helper()
+	input, target := planID*10+1, planID*10+2
+	basePath := fmt.Sprintf("/tmp/milvus/insert_log/%d/10/%d", planID, target)
+	for _, segment := range []*datapb.SegmentInfo{
+		{
+			ID:           input,
+			CollectionID: planID,
+			State:        commonpb.SegmentState_Flushed,
+			Level:        datapb.SegmentLevel_L0,
+		},
+		{
+			ID:             target,
+			CollectionID:   planID,
+			State:          commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(basePath, 7),
+		},
+	} {
+		require.NoError(t, mt.AddSegment(context.Background(), meta.NewSegmentInfo(segment)))
+	}
+	task := NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID:        planID,
+		TriggerID:     planID,
+		CollectionID:  planID,
+		NodeID:        l0PublicationNodeID,
+		Type:          datapb.CompactionType_Level0DeleteCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		InputSegments: []int64{input},
+	}, nil, mt, taskMeta)
+	return task, &datapb.CompactionPlanResult{
+		PlanID:   planID,
+		State:    datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{l0DeltaOutput(target, basePath)},
+	}
+}
+
+func requireL0Published(t *testing.T, mt *meta.Meta, task *L0CompactionTask, published bool) {
+	t.Helper()
+	plan := task.GetTaskProto()
+	input := mt.GetSegment(context.Background(), plan.GetInputSegments()[0])
+	target := mt.GetSegment(context.Background(), plan.GetPlanID()*10+2)
+	_, version, err := packed.UnmarshalManifestPath(target.GetManifestPath())
+	require.NoError(t, err)
+	if published {
+		require.Equal(t, datapb.CompactionTaskState_completed, plan.GetState())
+		require.Equal(t, commonpb.SegmentState_Dropped, input.GetState())
+		require.EqualValues(t, 8, version)
+		require.Len(t, target.GetDeltalogs(), 1)
+		return
+	}
+	require.Equal(t, commonpb.SegmentState_Flushed, input.GetState())
+	require.EqualValues(t, 7, version)
+	require.Empty(t, target.GetDeltalogs())
+}
+
+// mockL0ManifestCommit replaces the object-storage half of a manifest commit.
+func mockL0ManifestCommit(t *testing.T, before func(baseManifest string) error) {
+	t.Helper()
+	meta.MockManifestUpdateSubmissions(t)
+	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
+		func(_ context.Context, _ *packed.ManifestIOContext, baseManifest string, _ *indexpb.StorageConfig, _ *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
+			if err := before(baseManifest); err != nil {
+				return packed.ManifestUpdateResult{}, err
+			}
+			published, err := meta.AdvanceManifest(baseManifest, 1)
+			return meta.MockManifestUpdateResult(published, nil), err
+		}).Build()
+	t.Cleanup(func() { commit.UnPatch() })
+}
+
+func l0PlanMatcher(planID int64) any {
+	return mock.MatchedBy(func(req *datapb.CompactionStateRequest) bool { return req.GetPlanID() == planID })
+}
+
+// A manifest commit that hangs in object storage must not stop the scheduler
+// from polling and completing an L0 task of another collection.
+func TestL0CompactionSlowManifestCommitDoesNotBlockOtherTasks(t *testing.T) {
+	const slowPlan, otherPlan = int64(31), int64(32)
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	taskMeta := NewTestCompactionTaskMeta(t)
+	slow, slowResult := newExecutingL0Task(t, mt, taskMeta, slowPlan)
+	other, otherResult := newExecutingL0Task(t, mt, taskMeta, otherPlan)
+
+	entered, blocked := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	mockL0ManifestCommit(t, func(baseManifest string) error {
+		if strings.Contains(baseManifest, fmt.Sprintf("/insert_log/%d/", slowPlan)) {
+			close(entered)
+			<-blocked
+		}
+		return nil
+	})
+
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QueryCompaction(l0PublicationNodeID, l0PlanMatcher(slowPlan)).Return(slowResult, nil).Once()
+	cluster.EXPECT().QueryCompaction(l0PublicationNodeID, l0PlanMatcher(otherPlan)).Return(otherResult, nil).Once()
+	cluster.EXPECT().DropCompaction(l0PublicationNodeID, slowPlan).Return(nil).Once()
+	cluster.EXPECT().DropCompaction(l0PublicationNodeID, otherPlan).Return(nil).Once()
+
+	scheduler := globalTask.NewGlobalTaskScheduler(t.Context(), cluster)
+	scheduler.Start()
+	defer scheduler.Stop()
+	defer release()
+
+	scheduler.Enqueue(slow)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the slow task never reached its manifest commit")
+	}
+
+	scheduler.Enqueue(other)
+	require.Eventually(t, func() bool {
+		return other.GetTaskProto().GetState() == datapb.CompactionTaskState_completed
+	}, 10*time.Second, 10*time.Millisecond, "a blocked manifest commit stopped polling of another collection")
+	requireL0Published(t, mt, other, true)
+	require.Equal(t, datapb.CompactionTaskState_executing, slow.GetTaskProto().GetState())
+	requireL0Published(t, mt, slow, false)
+
+	release()
+	require.Eventually(t, func() bool {
+		return slow.GetTaskProto().GetState() == datapb.CompactionTaskState_completed
+	}, 10*time.Second, 10*time.Millisecond)
+	requireL0Published(t, mt, slow, true)
+}
+
+// After a failed commit the task keeps executing and the worker keeps the
+// result, so a later poll publishes the same result.
+func TestL0CompactionFailedPublicationKeepsWorkerResult(t *testing.T) {
+	const planID = int64(33)
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	task, result := newExecutingL0Task(t, mt, NewTestCompactionTaskMeta(t), planID)
+
+	var commits, drops atomic.Int32
+	retryState := make(chan datapb.CompactionTaskState, 1)
+	dropsBeforeRetry := make(chan int32, 1)
+	mockL0ManifestCommit(t, func(string) error {
+		if commits.Add(1) == 1 {
+			return merr.WrapErrServiceInternalMsg("manifest commit failed")
+		}
+		retryState <- task.GetTaskProto().GetState()
+		dropsBeforeRetry <- drops.Load()
+		return nil
+	})
+
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QueryCompaction(l0PublicationNodeID, l0PlanMatcher(planID)).Return(result, nil).Twice()
+	cluster.EXPECT().DropCompaction(l0PublicationNodeID, planID).RunAndReturn(func(int64, int64) error {
+		drops.Add(1)
+		return nil
+	}).Once()
+
+	scheduler := globalTask.NewGlobalTaskScheduler(t.Context(), cluster)
+	scheduler.Start()
+	defer scheduler.Stop()
+	scheduler.Enqueue(task)
+
+	require.Eventually(t, func() bool { return drops.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
+	require.EqualValues(t, 2, commits.Load())
+	require.Equal(t, datapb.CompactionTaskState_executing, <-retryState)
+	require.Zero(t, <-dropsBeforeRetry, "the worker result must survive a failed publication")
+	requireL0Published(t, mt, task, true)
+}
+
+func TestL0CompactionQueryTaskForPublication(t *testing.T) {
+	newTask := func(t *testing.T) (*L0CompactionTask, *datapb.CompactionPlanResult, *meta.Meta, *CompactionTaskMeta) {
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		taskMeta := NewTestCompactionTaskMeta(t)
+		task, result := newExecutingL0Task(t, mt, taskMeta, 34)
+		return task, result, mt, taskMeta
+	}
+
+	t.Run("completed is published only by the callback", func(t *testing.T) {
+		task, result, mt, taskMeta := newTask(t)
+		var commits atomic.Int32
+		mockL0ManifestCommit(t, func(string) error {
+			commits.Add(1)
+			return nil
+		})
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QueryCompaction(l0PublicationNodeID, l0PlanMatcher(34)).Return(result, nil).Once()
+
+		publish := task.QueryTaskForPublication(cluster)
+		require.NotNil(t, publish)
+		require.Zero(t, commits.Load())
+		require.Equal(t, datapb.CompactionTaskState_executing, task.GetTaskProto().GetState())
+		require.Empty(t, taskMeta.GetCompactionTasks(), "polling must not save task meta")
+		requireL0Published(t, mt, task, false)
+
+		publish()
+		require.EqualValues(t, 1, commits.Load())
+		requireL0Published(t, mt, task, true)
+	})
+
+	t.Run("callback rejects inputs that changed after the poll", func(t *testing.T) {
+		task, result, mt, _ := newTask(t)
+		mockL0ManifestCommit(t, func(string) error {
+			return merr.WrapErrServiceInternalMsg("must not commit a manifest")
+		})
+		cluster := session.NewMockCluster(t)
+		cluster.EXPECT().QueryCompaction(l0PublicationNodeID, l0PlanMatcher(34)).Return(result, nil).Once()
+
+		publish := task.QueryTaskForPublication(cluster)
+		require.NotNil(t, publish)
+		require.NoError(t, mt.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateStatusOperator(task.GetTaskProto().GetInputSegments()[0], commonpb.SegmentState_Dropped)))
+		publish()
+		require.Equal(t, datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+		require.NotEmpty(t, task.GetTaskProto().GetFailReason())
+	})
+
+	for _, tc := range []struct {
+		name   string
+		result *datapb.CompactionPlanResult
+		err    error
+		state  datapb.CompactionTaskState
+	}{
+		{"pipelining", &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_pipelining}, nil, datapb.CompactionTaskState_executing},
+		{"executing", &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_executing}, nil, datapb.CompactionTaskState_executing},
+		{"failed", &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_failed}, nil, datapb.CompactionTaskState_failed},
+		{"timeout", &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_timeout}, nil, datapb.CompactionTaskState_timeout},
+		{"unsupported state", &datapb.CompactionPlanResult{State: datapb.CompactionTaskState_analyzing}, nil, datapb.CompactionTaskState_failed},
+		{"query error", nil, merr.WrapErrNodeNotFound(l0PublicationNodeID), datapb.CompactionTaskState_pipelining},
+		{"nil result", nil, nil, datapb.CompactionTaskState_pipelining},
+	} {
+		t.Run(tc.name+" is handled by the poll", func(t *testing.T) {
+			task, _, mt, _ := newTask(t)
+			cluster := session.NewMockCluster(t)
+			cluster.EXPECT().QueryCompaction(l0PublicationNodeID, l0PlanMatcher(34)).Return(tc.result, tc.err).Once()
+
+			require.Nil(t, task.QueryTaskForPublication(cluster))
+			require.Equal(t, tc.state, task.GetTaskProto().GetState())
+			if tc.state == datapb.CompactionTaskState_pipelining {
+				require.EqualValues(t, meta.NullNodeID, task.GetTaskProto().GetNodeID())
+			}
+			requireL0Published(t, mt, task, false)
+		})
+	}
 }
 
 // TestSelectFlushedSegment_RespectsCommitTimestamp verifies that import segments

@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -42,7 +43,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-var _ CompactionTask = (*L0CompactionTask)(nil)
+var (
+	_ CompactionTask            = (*L0CompactionTask)(nil)
+	_ globalTask.PublishingTask = (*L0CompactionTask)(nil)
+)
 
 type L0CompactionTask struct {
 	taskProto atomic.Value // *datapb.CompactionTask
@@ -195,6 +199,14 @@ func (t *L0CompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clus
 }
 
 func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
+	if publish := t.QueryTaskForPublication(cluster); publish != nil {
+		publish()
+	}
+}
+
+// QueryTaskForPublication leaves a completed result to the returned callback,
+// because committing V3 manifests waits for object storage.
+func (t *L0CompactionTask) QueryTaskForPublication(cluster session.Cluster) func() {
 	log := mlog.With(mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(t.GetTaskProto().GetNodeID()))
 	result, err := cluster.QueryCompaction(t.GetTaskProto().GetNodeID(), &datapb.CompactionStateRequest{
 		PlanID: t.GetTaskProto().GetPlanID(),
@@ -203,7 +215,7 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		if errors.Is(err, merr.ErrCompactionResultNotFound) {
 			if dropErr := cluster.DropCompaction(t.GetTaskProto().GetNodeID(), t.GetTaskProto().GetPlanID()); dropErr != nil {
 				log.Warn(context.TODO(), "l0CompactionTask failed to drop task with unavailable result", mlog.Err(dropErr))
-				return
+				return nil
 			}
 		}
 		log.Warn(context.TODO(), "l0CompactionTask failed to get compaction result", mlog.Err(err))
@@ -211,40 +223,40 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		if err != nil {
 			log.Warn(context.TODO(), "update l0 compaction task meta failed", mlog.Err(err))
 		}
-		return
+		return nil
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
-		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
-		if err != nil {
-			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
-			return
-		}
+		return func() {
+			err := t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
+			if err != nil {
+				t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+				return
+			}
 
-		if err = t.SaveSegmentMeta(result.GetSegments()); err != nil {
-			log.Warn(context.TODO(), "l0CompactionTask failed to save segment meta", mlog.Err(err))
-			return
-		}
+			if err = t.SaveSegmentMeta(result.GetSegments()); err != nil {
+				log.Warn(context.TODO(), "l0CompactionTask failed to save segment meta", mlog.Err(err))
+				return
+			}
 
-		if err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); err != nil {
-			log.Warn(context.TODO(), "l0CompactionTask failed to save task meta_saved state", mlog.Err(err))
-			return
+			if err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved)); err != nil {
+				log.Warn(context.TODO(), "l0CompactionTask failed to save task meta_saved state", mlog.Err(err))
+				return
+			}
+			UpdateCompactionSegmentSizeMetrics(result.GetSegments())
+			t.processMetaSaved()
 		}
-		UpdateCompactionSegmentSizeMetrics(result.GetSegments())
-		t.processMetaSaved()
 	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
-		return
+		return nil
 	case datapb.CompactionTaskState_timeout:
 		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_timeout), setFailReason("DataNode reported compaction timeout"))
 		if err != nil {
 			log.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
-			return
 		}
 	case datapb.CompactionTaskState_failed:
 		if err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed),
 			setFailReason(compactionFailReason(result))); err != nil {
 			log.Warn(context.TODO(), "l0CompactionTask failed to set task failed state", mlog.Err(err))
-			return
 		}
 	default:
 		log.Error(context.TODO(), "not support compaction task state", mlog.String("state", result.GetState().String()))
@@ -252,9 +264,9 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			setFailReason(fmt.Sprintf("DataNode returned unsupported compaction state: %s", result.GetState().String())))
 		if err != nil {
 			log.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
-			return
 		}
 	}
+	return nil
 }
 
 func (t *L0CompactionTask) DropTaskOnWorker(cluster session.Cluster) {
