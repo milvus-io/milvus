@@ -543,21 +543,28 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 // Process flow:
 //  1. Send DropCopySegment RPC to assigned DataNode
 //  2. DataNode cleans up task state and temporary files
-//  3. Log success or failure
+//  3. Clear the node ID of the task, so that GC does not have to drop it again
 //
 // When called:
 // - After task completes successfully (cleanup)
 // - After task fails and is marked for deletion (cleanup)
-// - During garbage collection of old tasks
 //
 // Error handling:
-// - Logs warning but does not retry (task will be GC'd eventually)
-// - Non-critical operation (task already finished)
+// - A node that no longer exists has nothing left to drop, so this counts as success
+// - Other errors are logged and keep the node ID; GC drops the task again
 func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
 	nodeID := t.GetNodeId()
+	if nodeID == meta.NullNodeID {
+		return
+	}
 	err := cluster.DropCopySegment(nodeID, t.GetTaskId())
-	if err != nil {
+	if err != nil && !errors.Is(err, merr.ErrNodeNotFound) {
 		mlog.Warn(context.TODO(), "failed to drop copy segment task on datanode",
+			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
+		return
+	}
+	if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), UpdateCopyTaskNodeID(meta.NullNodeID)); err != nil {
+		mlog.Warn(t.Ctx, "failed to clear the node of a dropped copy segment task",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
 		return
 	}

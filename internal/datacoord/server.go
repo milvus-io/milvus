@@ -437,6 +437,7 @@ func (s *Server) initDataCoord() error {
 		s.copySegmentMeta,
 	)
 	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = snapshotSource
+	s.copySegmentChecker.(*copysegment.Checker).Cluster = s.cluster2
 	mlog.Info(s.ctx, "init copy segment inspector and checker done")
 
 	// Initialize snapshot manager
