@@ -43,6 +43,14 @@ func ParseFields(value reflect.Value) (map[string]Field, error) {
 	for value.Kind() == reflect.Ptr {
 		value = value.Elem()
 	}
+	// A struct row passed by value (e.g. reflect.ValueOf(structValue)) is not
+	// addressable, so its array fields cannot be sliced below. Work on an
+	// addressable copy; a pointer row is already addressable after the unwrap.
+	if value.Kind() == reflect.Struct && !value.CanAddr() {
+		row := reflect.New(value.Type()).Elem()
+		row.Set(value)
+		value = row
+	}
 	fields := make(map[string]Field)
 	switch value.Kind() {
 	case reflect.Map:
