@@ -480,6 +480,13 @@ func (t *compactionTrigger) handleSignal(signal *CompactionSignal) error {
 		if err := ctx.Err(); err != nil {
 			return finishOnCtxErr(err)
 		}
+		if t.meta != nil && t.meta.IsCollectionCompactionBlocked(group.CollectionID) {
+			mlog.RatedInfo(ctx, rate.Limit(20), "skip compaction group because collection compaction is blocked",
+				mlog.FieldCollectionID(group.CollectionID),
+				mlog.Int64("group.partitionID", group.PartitionID),
+				mlog.String("group.channel", group.ChannelName))
+			continue
+		}
 		log := mlog.WithLazy(
 			mlog.Int64("group.partitionID", group.PartitionID),
 			mlog.String("group.channel", group.ChannelName),
@@ -868,10 +875,10 @@ func (t *compactionTrigger) squeezeSmallSegmentsToBuckets(small []*meta.SegmentI
 // since non-major compaction happens under channel+partition level
 // the selected segments are grouped into these categories.
 func (t *compactionTrigger) getCandidates(signal *CompactionSignal) ([]meta.ChanPartSegments, error) {
-	// Fail-closed: if any protected snapshot's RefIndex hasn't loaded yet,
-	// block compaction for the entire collection.
+	// Fail-closed: if the collection is blocked by snapshot protection or an
+	// active PKUniqueJob fence, skip compaction candidates for the collection.
 	if signal.CollectionID > 0 && t.meta.IsCollectionCompactionBlocked(signal.CollectionID) {
-		mlog.Info(context.TODO(), "skip compaction candidates for collection due to unloaded protected snapshot RefIndex",
+		mlog.Info(context.TODO(), "skip compaction candidates because collection compaction is blocked",
 			mlog.FieldCollectionID(signal.CollectionID))
 		return nil, nil
 	}

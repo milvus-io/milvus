@@ -467,4 +467,142 @@ func TestTTLCompactionFence_BlocksExpiryAndL0(t *testing.T) {
 		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
 		assert.Contains(t, err.Error(), "pending snapshot or unloaded snapshot RefIndex")
 	})
+
+	t.Run("Inspector EnqueueCompaction rejects L0 admission under PKUniqueJobFence while preserving snapshot exemption", func(t *testing.T) {
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		mt.CompactionProtection = testSnapshotProtection{blocked: map[int64]bool{snapCollID: true}}
+		mt.SetPKUniqueJobFence(testPKUniqueJobFence{
+			blocked: map[int64]bool{blockedCollID: true},
+		})
+		plans, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+		require.NoError(t, err)
+
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            601,
+			CollectionID:  blockedCollID,
+			PartitionID:   10,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L0,
+			State:         commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            602,
+			CollectionID:  snapCollID,
+			PartitionID:   10,
+			InsertChannel: "ch-1",
+			Level:         datapb.SegmentLevel_L0,
+			State:         commonpb.SegmentState_Flushed,
+		})))
+
+		alloc := allocator.NewMockAllocator(t)
+		alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Once()
+		inspector := NewCompactionInspector(mt, plans, nil, nil, nil, nil, nil, alloc, nil, nil, nil, index.NewTestVersionManager())
+
+		err = inspector.EnqueueCompaction(&datapb.CompactionTask{
+			PlanID:        8001,
+			TriggerID:     1,
+			Type:          datapb.CompactionType_Level0DeleteCompaction,
+			CollectionID:  blockedCollID,
+			PartitionID:   10,
+			Channel:       "ch-1",
+			InputSegments: []int64{601},
+		})
+		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+		assert.Contains(t, err.Error(), "active primary key unique job")
+		assert.False(t, mt.GetSegment(ctx, 601).IsCompacting)
+		assert.Zero(t, inspector.queueTasks.Len())
+
+		err = inspector.EnqueueCompaction(&datapb.CompactionTask{
+			PlanID:        8002,
+			TriggerID:     2,
+			Type:          datapb.CompactionType_Level0DeleteCompaction,
+			CollectionID:  snapCollID,
+			PartitionID:   10,
+			Channel:       "ch-1",
+			InputSegments: []int64{602},
+		})
+		require.NoError(t, err)
+		assert.True(t, mt.GetSegment(ctx, 602).IsCompacting)
+		assert.Equal(t, 1, inspector.queueTasks.Len())
+	})
+
+	t.Run("global mix-compaction tick skips blocked collections before collection lookup or ID allocation", func(t *testing.T) {
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.IndexBasedCompaction.Key, "false")
+		pt.Save(pt.DataCoordCfg.MinSegmentToMerge.Key, "2")
+		t.Cleanup(func() {
+			pt.Reset(pt.DataCoordCfg.IndexBasedCompaction.Key)
+			pt.Reset(pt.DataCoordCfg.MinSegmentToMerge.Key)
+		})
+
+		mt, err := meta.NewMemoryMeta(t)
+		require.NoError(t, err)
+		mt.CompactionProtection = testSnapshotProtection{blocked: map[int64]bool{snapCollID: true}}
+		mt.SetPKUniqueJobFence(testPKUniqueJobFence{
+			blocked: map[int64]bool{blockedCollID: true},
+		})
+
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			},
+		}
+		addMergeablePair := func(collID, firstSegID int64, ch string) {
+			mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: schema})
+			for i := int64(0); i < 2; i++ {
+				seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID:             firstSegID + i,
+					CollectionID:   collID,
+					PartitionID:    10,
+					InsertChannel:  ch,
+					Level:          datapb.SegmentLevel_L1,
+					State:          commonpb.SegmentState_Flushed,
+					NumOfRows:      10,
+					MaxRowNum:      1000,
+					LastExpireTime: 100,
+					IsSorted:       true,
+					Binlogs: []*datapb.FieldBinlog{{
+						FieldID: 100,
+						Binlogs: []*datapb.Binlog{{LogID: firstSegID + i, EntriesNum: 10, LogSize: 100, MemorySize: 100}},
+					}},
+				})
+				seg.LastFlushTime = time.Now()
+				require.NoError(t, mt.AddSegment(ctx, seg))
+			}
+		}
+		addMergeablePair(blockedCollID, 701, "ch-blocked")
+		addMergeablePair(snapCollID, 711, "ch-snap")
+		addMergeablePair(freeCollID, 721, "ch-free")
+
+		// Only freeCollID may be looked up, allocated IDs, or enqueued.
+		handler := meta.NewNMockHandler(t)
+		handler.EXPECT().GetCollection(mock.Anything, freeCollID).Return(&meta.CollectionInfo{
+			ID:     freeCollID,
+			Schema: schema,
+		}, nil).Once()
+
+		alloc := allocator.NewMockAllocator(t)
+		alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+			return 9000, 9000 + n, nil
+		}).Once()
+
+		var enqueuedColls []int64
+		inspector := NewMockCompactionInspector(t)
+		inspector.EXPECT().isFull().Return(false).Maybe()
+		inspector.EXPECT().EnqueueCompaction(mock.Anything).RunAndReturn(func(task *datapb.CompactionTask) error {
+			enqueuedColls = append(enqueuedColls, task.GetCollectionID())
+			return nil
+		}).Once()
+
+		tr := &compactionTrigger{
+			meta:      mt,
+			handler:   handler,
+			allocator: alloc,
+			inspector: inspector,
+			indexMeta: &index.IndexMeta{},
+		}
+		require.NoError(t, tr.handleSignal(NewCompactionSignal()))
+		assert.Equal(t, []int64{freeCollID}, enqueuedColls)
+	})
 }

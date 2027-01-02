@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -535,4 +536,74 @@ func TestL0CompactionV3RestartDeltaLogIdempotency(t *testing.T) {
 	paths, err = packed.GetDeltaLogPathsFromManifest(afterRetry2.GetManifestPath(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{delta1Path, delta2Path}, paths)
+}
+
+type stubL0PKUniqueJobFence struct {
+	blocked map[int64]bool
+}
+
+func (s stubL0PKUniqueJobFence) IsCollectionCompactionBlocked(collectionID int64) bool {
+	return s.blocked[collectionID]
+}
+
+func (s stubL0PKUniqueJobFence) IsCollectionTTLCompactionPaused(collectionID int64) bool {
+	return s.blocked[collectionID]
+}
+
+func TestL0Compaction_CompletionBlockedByPKUniqueJobFence(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	taskMeta, err := NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+
+	const (
+		collID  int64 = 101
+		l0SegID int64 = 501
+		planID  int64 = 7001
+		nodeID  int64 = 99
+	)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            l0SegID,
+		CollectionID:  collID,
+		PartitionID:   10,
+		InsertChannel: "ch-1",
+		Level:         datapb.SegmentLevel_L0,
+		State:         commonpb.SegmentState_Flushed,
+	})))
+
+	// Simulate an L0 compaction task that was already executing before the
+	// PKUniqueJob fence was installed.
+	taskProto := &datapb.CompactionTask{
+		PlanID:        planID,
+		Type:          datapb.CompactionType_Level0DeleteCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		NodeID:        nodeID,
+		CollectionID:  collID,
+		PartitionID:   10,
+		Channel:       "ch-1",
+		InputSegments: []int64{l0SegID},
+	}
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, taskProto))
+	task := NewL0CompactionTask(taskProto, nil, mt, taskMeta)
+
+	// Install the PKUniqueJob fence before completion arrives.
+	mt.SetPKUniqueJobFence(stubL0PKUniqueJobFence{
+		blocked: map[int64]bool{collID: true},
+	})
+
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QueryCompaction(nodeID, mock.Anything).Return(&datapb.CompactionPlanResult{
+		PlanID: planID,
+		State:  datapb.CompactionTaskState_completed,
+	}, nil).Once()
+
+	task.QueryTaskOnWorker(cluster)
+
+	assert.Equal(t, datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+	assert.Contains(t, task.GetTaskProto().GetFailReason(), "active primary key unique job")
+	// L0 segment must remain Flushed (not retired/dropped by SaveSegmentMeta).
+	seg := mt.GetSegment(ctx, l0SegID)
+	require.NotNil(t, seg)
+	assert.Equal(t, commonpb.SegmentState_Flushed, seg.GetState())
 }

@@ -17,9 +17,15 @@
 package meta
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type stubCompactionProtection struct {
@@ -100,4 +106,94 @@ func TestMeta_PKUniqueJobFenceSplit(t *testing.T) {
 	assert.True(t, m.IsCollectionCompactionBlocked(bothColl))
 	assert.False(t, m.IsCollectionTTLCompactionPaused(bothColl))
 	assert.False(t, m.IsCollectionCompactionBlocked(uniqueJobColl))
+}
+
+func TestMeta_ValidateSegmentStateBeforeCompleteCompactionMutation_PKUniqueJobFence(t *testing.T) {
+	const (
+		snapshotColl  int64 = 100
+		uniqueJobColl int64 = 200
+		freeColl      int64 = 300
+	)
+
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	m.CompactionProtection = stubCompactionProtection{
+		blocked: map[int64]bool{snapshotColl: true},
+	}
+	m.SetPKUniqueJobFence(stubPKUniqueJobFence{
+		blocked: map[int64]bool{uniqueJobColl: true},
+	})
+
+	ctx := context.Background()
+	addSeg := func(segID, collID int64, level datapb.SegmentLevel) {
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID:           segID,
+			CollectionID: collID,
+			PartitionID:  10,
+			Level:        level,
+			State:        commonpb.SegmentState_Flushed,
+		})))
+	}
+	addSeg(1, snapshotColl, datapb.SegmentLevel_L0)
+	addSeg(2, snapshotColl, datapb.SegmentLevel_L1)
+	addSeg(3, uniqueJobColl, datapb.SegmentLevel_L0)
+	addSeg(4, uniqueJobColl, datapb.SegmentLevel_L1)
+	addSeg(5, freeColl, datapb.SegmentLevel_L0)
+	addSeg(6, freeColl, datapb.SegmentLevel_L1)
+
+	for _, l0Type := range []datapb.CompactionType{
+		datapb.CompactionType_Level0DeleteCompaction,
+		datapb.CompactionType_RestoreLevel0DeleteCompaction,
+	} {
+		t.Run(l0Type.String()+" blocked by PKUniqueJobFence", func(t *testing.T) {
+			err := m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+				PlanID:        1001,
+				Type:          l0Type,
+				CollectionID:  uniqueJobColl,
+				InputSegments: []int64{3},
+			})
+			require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+			assert.Contains(t, err.Error(), "active primary key unique job")
+			assert.NotContains(t, err.Error(), "pending snapshot")
+		})
+
+		t.Run(l0Type.String()+" still allowed under snapshot protection", func(t *testing.T) {
+			err := m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+				PlanID:        1002,
+				Type:          l0Type,
+				CollectionID:  snapshotColl,
+				InputSegments: []int64{1},
+			})
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("MixCompaction distinguishes PKUniqueJobFence vs snapshot rejection text", func(t *testing.T) {
+		err := m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+			PlanID:        2001,
+			Type:          datapb.CompactionType_MixCompaction,
+			CollectionID:  uniqueJobColl,
+			InputSegments: []int64{4},
+		})
+		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+		assert.Contains(t, err.Error(), "active primary key unique job")
+		assert.NotContains(t, err.Error(), "pending snapshot")
+
+		err = m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+			PlanID:        2002,
+			Type:          datapb.CompactionType_MixCompaction,
+			CollectionID:  snapshotColl,
+			InputSegments: []int64{2},
+		})
+		require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+		assert.Contains(t, err.Error(), "pending snapshot or unloaded snapshot RefIndex")
+
+		err = m.ValidateSegmentStateBeforeCompleteCompactionMutation(&datapb.CompactionTask{
+			PlanID:        2003,
+			Type:          datapb.CompactionType_MixCompaction,
+			CollectionID:  freeColl,
+			InputSegments: []int64{6},
+		})
+		require.NoError(t, err)
+	})
 }
