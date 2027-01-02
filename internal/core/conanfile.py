@@ -41,7 +41,7 @@ class MilvusConan(ConanFile):
         # @milvus/dev, so the direct requirement shares the channel/revision.
         "libsodium/1.0.19@milvus/dev#162fb54a6fe40b309e6f0028a40ad197",
         "xsimd/9.0.1#51df19a2d512f70597105ee2a2d21916",
-        "xz_utils/5.4.5#fc4e36861e0a47ecd4a40a00e6d29ac8",
+        "xz_utils/5.4.5#fcaecdd8d5ac91dcef86d88d8198167e",
         "prometheus-cpp/1.2.4#0918d66c13f97acb7809759f9de49b3f",
         "google-cloud-cpp/2.28.0@milvus/dev#468918b43cec43624531a0340398cf43",
         # 130f7c74 reverts the conanfiles#232 STL_VERSION propagation
