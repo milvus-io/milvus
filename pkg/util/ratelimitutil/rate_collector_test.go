@@ -19,6 +19,7 @@ package ratelimitutil
 import (
 	"math"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,4 +305,79 @@ func TestLabelUtil(t *testing.T) {
 		assert.Equal(t, "db1", db)
 		assert.Equal(t, "col1", col)
 	}
+}
+
+func TestRateCollectorClearsDeprecatedSubLabelsAfterCleanup(t *testing.T) {
+	rc, err := NewRateCollector(40*time.Millisecond, 20*time.Millisecond, true)
+	require.NoError(t, err)
+
+	label := "search"
+	subLabel := GetCollectionSubLabel("default", "recreated_col")
+	fullSubLabel := FormatSubLabel(label, subLabel)
+
+	rc.Register(label)
+	rc.Add(label, 10, subLabel)
+	rc.DeregisterSubLabel(label, subLabel)
+
+	require.Eventually(t, func() bool {
+		rc.Lock()
+		defer rc.Unlock()
+		_, exists := rc.values[fullSubLabel]
+		return !exists
+	}, 2*time.Second, 20*time.Millisecond)
+
+	rc.Lock()
+	remaining := len(rc.deprecatedSubLabels)
+	rc.Unlock()
+	assert.Zero(t, remaining, "deprecatedSubLabels must be cleared after cleanup")
+
+	// Recreate the same collection sublabel and verify subsequent cleanup ticks
+	// do not repeatedly wipe its active metrics.
+	rc.Add(label, 50, subLabel)
+	time.Sleep(250 * time.Millisecond)
+
+	rc.Lock()
+	_, exists := rc.values[fullSubLabel]
+	rc.Unlock()
+	assert.True(t, exists, "recreated sublabel must not be deleted by stale deprecatedSubLabels")
+}
+
+func TestRateSubLabelConcurrentDeregisterNoError(t *testing.T) {
+	rc, err := newRateCollector(DefaultWindow, DefaultGranularity, time.Now(), false)
+	require.NoError(t, err)
+
+	label := "search"
+	subLabel := GetCollectionSubLabel("default", "col_race")
+	rc.Register(label)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				rc.Add(label, 10, subLabel)
+				rc.Lock()
+				rc.removeSubLabel(lo.Tuple2[string, string]{A: label, B: subLabel})
+				rc.Unlock()
+			}
+		}
+	}()
+
+	var rateErr error
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := rc.RateSubLabel(label, DefaultAvgDuration); err != nil {
+			rateErr = err
+			break
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	assert.NoError(t, rateErr)
 }
