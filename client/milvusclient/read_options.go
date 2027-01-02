@@ -1054,7 +1054,8 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 	return opt
 }
 
-// WithOrderByFields sorts query results by the given scalar fields.
+// WithOrderByFields sorts query results by the given scalar fields, paths in a
+// JSON field such as `meta["price"]`, or keys of the dynamic field.
 // Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
 // A grouped query can also sort by aggregate expressions such as
 // "count(*):desc", even when they are not output fields.

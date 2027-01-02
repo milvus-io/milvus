@@ -34,6 +34,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/Json.h"
 #include "common/RoaringMembership.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
@@ -44,6 +45,7 @@
 #include "common/protobuf_utils.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "expr/ITypeExpr.h"
+#include "fmt/core.h"
 #include "glog/logging.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/comp/materialized_view.h"
@@ -405,7 +407,11 @@ CollectAccessFieldIDs(const proto::plan::PlanNode& plan_node_proto) {
             add_field_id(aggregate.field_id());
         }
         for (const auto& order_by : query.order_by_fields()) {
-            add_field_id(order_by.field_id());
+            // The field_id of a JSON path key names a computed column. The
+            // JSON field itself is collected from json_path below.
+            if (!order_by.has_json_path()) {
+                add_field_id(order_by.field_id());
+            }
         }
     }
 
@@ -582,6 +588,51 @@ BuildProjectAndAggregationNodes(
         std::move(aggregates),
         std::move(agg_sources));
 }
+
+// The pipeline column an ORDER BY item sorts by. OrderByNode finds its input
+// column by name, so the name must be unique within the projection.
+struct OrderByColumn {
+    FieldId id;
+    std::string name;
+    milvus::DataType type;
+};
+
+OrderByColumn
+ResolveOrderByColumn(const planpb::OrderByField& order_by,
+                     const SchemaPtr& schema) {
+    const auto column_id = order_by.field_id();
+    if (!order_by.has_json_path()) {
+        AssertInfo(column_id > 0,
+                   "input field_id to order by must be positive, "
+                   "but is:{}",
+                   column_id);
+        const auto field_id = FieldId(column_id);
+        return {field_id,
+                schema->GetFieldName(field_id),
+                schema->GetFieldType(field_id)};
+    }
+
+    const auto& source = order_by.json_path();
+    AssertInfo(column_id < 0 && column_id != INVALID_FIELD_ID &&
+                   column_id != SegmentOffsetFieldID.get() &&
+                   column_id != ElementIndexFieldID.get(),
+               "ORDER BY path key needs a reserved negative column ID, but is "
+               "{}",
+               column_id);
+    AssertInfo(source.nested_path_size() > 0,
+               "ORDER BY path key on field {} has an empty path",
+               source.field_id());
+    const auto source_type = schema->GetFieldType(FieldId(source.field_id()));
+    AssertInfo(source_type == DataType::JSON,
+               "ORDER BY path key needs a JSON field, but field {} is {}",
+               source.field_id(),
+               source_type);
+    // User fields cannot start with '$', so the name cannot match one.
+    return {FieldId(column_id),
+            fmt::format("$order_by_path:{}", column_id),
+            DataType::VARCHAR};
+}
+
 // Helper function to build ProjectNode for ORDER BY queries.
 // Returns {ProjectNode, deferred_field_ids, pipeline_field_ids}.
 // deferred_field_ids is empty for single-project mode (all columns materialized
@@ -602,8 +653,10 @@ BuildOrderByProjectNode(const proto::plan::QueryPlanNode& query,
     // Positional layout contract:
     //   [pk, orderby_fields, non-sort-output-fields]
     // PK at position 0 for proxy reduce/dedup.
-    // ORDER BY fields at positions 1..N for sorting.
+    // ORDER BY fields at positions 1..N for sorting. A JSON path key is a
+    // VARCHAR column computed by ProjectNode under its reserved ID.
     // Remaining output fields at positions N+1..M.
+    std::vector<plan::JsonSortKeyColumn> json_sort_keys;
     std::set<int64_t> seen_field_ids;
     auto pk_field_id = schema->get_primary_field_id();
     if (pk_field_id.has_value()) {
@@ -615,12 +668,26 @@ BuildOrderByProjectNode(const proto::plan::QueryPlanNode& query,
     }
     auto order_by_field_count = query.order_by_fields_size();
     for (int i = 0; i < order_by_field_count; i++) {
-        auto fid_raw = query.order_by_fields(i).field_id();
-        if (seen_field_ids.insert(fid_raw).second) {
-            auto fid = FieldId(fid_raw);
-            project_ids.push_back(fid);
-            project_names.push_back(schema->GetFieldName(fid));
-            project_types.push_back(schema->GetFieldType(fid));
+        const auto& order_by = query.order_by_fields(i);
+        auto column = ResolveOrderByColumn(order_by, schema);
+        const bool is_new = seen_field_ids.insert(column.id.get()).second;
+        if (order_by.has_json_path()) {
+            // Sharing an ID would silently sort one path by another.
+            AssertInfo(is_new,
+                       "ORDER BY path column ID {} is used twice",
+                       column.id.get());
+            const auto& source = order_by.json_path();
+            json_sort_keys.push_back(
+                {column.id,
+                 FieldId(source.field_id()),
+                 milvus::Json::pointer(
+                     std::vector<std::string>(source.nested_path().begin(),
+                                              source.nested_path().end()))});
+        }
+        if (is_new) {
+            project_ids.push_back(column.id);
+            project_names.push_back(std::move(column.name));
+            project_types.push_back(column.type);
         }
     }
 
@@ -685,7 +752,8 @@ BuildOrderByProjectNode(const proto::plan::QueryPlanNode& query,
                                             std::move(project_ids),
                                             std::move(project_names),
                                             std::move(project_types),
-                                            sources);
+                                            sources,
+                                            std::move(json_sort_keys));
     return {
         plannode, std::move(deferred_field_ids), std::move(pipeline_field_ids)};
 }
@@ -703,18 +771,11 @@ BuildOrderByNode(const proto::plan::QueryPlanNode& query,
 
     for (int i = 0; i < order_by_field_count; i++) {
         auto& order_by_field = query.order_by_fields(i);
-        auto input_field_id = order_by_field.field_id();
-        AssertInfo(input_field_id > 0,
-                   "input field_id to order by must be positive, "
-                   "but is:{}",
-                   input_field_id);
-        auto field_id = FieldId(input_field_id);
-        auto field_type = schema->GetFieldType(field_id);
-        auto field_name = schema->GetFieldName(field_id);
+        auto column = ResolveOrderByColumn(order_by_field, schema);
 
         sorting_keys.emplace_back(
             std::make_shared<const expr::FieldAccessTypeExpr>(
-                field_type, field_name, field_id));
+                column.type, column.name, column.id));
         sorting_orders.emplace_back(plan::SortOrder(
             order_by_field.ascending(), order_by_field.nulls_first()));
     }
@@ -1025,7 +1086,15 @@ ProtoParser::RetrievePlanNodeFromProto(
             // materialize column data so OrderByNode can sort it.
             bool has_aggregation =
                 (group_by_field_count > 0 || agg_functions_count > 0);
-            if (!has_aggregation) {
+            if (has_aggregation) {
+                // Path keys are computed by the ORDER BY projection, which a
+                // grouped query does not have. Proxy rejects this earlier.
+                for (const auto& order_by : query.order_by_fields()) {
+                    AssertInfo(!order_by.has_json_path(),
+                               "ORDER BY JSON path is not supported with GROUP "
+                               "BY or aggregates");
+                }
+            } else {
                 auto [project, deferred, pipeline_ids] =
                     BuildOrderByProjectNode(query,
                                             plan_node_proto,

@@ -22,7 +22,7 @@ def _rows(nb=NB):
                 "rating": float((i * 13) % 100) / 10,
                 "category": f"category_{i % 5}",
                 "nullable_score": None if i % 5 == 0 else i % 50,
-                "json_field": {"value": i},
+                "json_field": {"value": i, "a,b:(c": {"rank": (i * 7) % nb}},
                 "array_field": [i % 10, (i + 1) % 10],
                 "vec": _vec(i),
             }
@@ -463,6 +463,26 @@ class TestQueryOrderBy(TestBase):
             assert prices_in_output_order[i] <= prices_in_output_order[i + 1]
 
     @pytest.mark.tags(CaseLabel.L1)
+    def test_query_order_by_json_path(self):
+        """
+        target: verify REST query orders by paths in a JSON field that is not returned
+        method: sort by a nested path whose key contains ORDER BY separators, then by a path that no row has
+        expected: the page follows the global path order and the rows hold only outputFields
+        """
+        payload = {
+            "collectionName": self.collection_name,
+            "filter": "id >= 0",
+            "limit": 10,
+            "offset": 5,
+            "outputFields": ["id"],
+        }
+        rows = self._query({**payload, "orderByFields": ['json_field["a,b:(c"]["rank"]:desc', "id"]})
+        assert rows == [{"id": i} for i in sorted(range(NB), key=lambda i: -(i * 7 % NB))[5:15]]
+
+        rows = self._query({**payload, "orderByFields": ['json_field["missing"]', "id:desc"]})
+        assert [row["id"] for row in rows] == list(range(NB - 6, NB - 16, -1))
+
+    @pytest.mark.tags(CaseLabel.L1)
     def test_query_order_by_empty_result(self):
         """
         target: verify REST query returns empty result when filter matches no rows
@@ -489,6 +509,8 @@ class TestQueryOrderBy(TestBase):
             ("json_field:asc", "not sortable"),
             ("array_field:asc", "not sortable"),
             ("unknown_field:asc", "does not exist"),
+            ('json_field["value":asc', "invalid order_by item"),
+            ("array_field[0]:asc", "not a path in a JSON field"),
             ("score:invalid", "invalid order direction"),
             (":asc", "does not exist"),
         ],

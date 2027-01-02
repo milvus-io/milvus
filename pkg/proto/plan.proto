@@ -416,6 +416,13 @@ message OrderByField {
   int64 field_id = 1;      // Field ID to sort by
   bool ascending = 2;      // true for ASC (default), false for DESC
   bool nulls_first = 3;    // true for NULLS FIRST, false for NULLS LAST (default)
+  // Set only when the key is a path inside a JSON field, including a key of the
+  // dynamic field. It names the JSON field and carries a non-empty nested_path.
+  // field_id is then not a schema field: it is a reserved negative ID, unique
+  // within the query, that names the hidden VARCHAR column in which segcore
+  // returns the encoded sort key. A worker that predates this field cannot
+  // resolve that ID and fails the query instead of sorting by something else.
+  ColumnInfo json_path = 4;
 }
 
 message QueryPlanNode {

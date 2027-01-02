@@ -299,12 +299,17 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 }
 
 // translateOrderByFields converts ORDER BY field specifications to planpb.OrderByField messages.
-// Delegates parsing to orderby.ParseOrderByFields to ensure consistent behavior
+// Delegates parsing to the orderby package to ensure consistent behavior
 // (direction validation, nullsFirst defaults) between C++ segcore and Go proxy pipeline.
 func translateOrderByFields(orderByFieldSpecs []string, groupByFieldIDs []int64, schema *schemapb.CollectionSchema) ([]*planpb.OrderByField, error) {
-	parsed, err := orderby.ParseOrderByFields(orderByFieldSpecs, schema)
+	resolve := newOrderByPathResolver(schema)
+	if len(groupByFieldIDs) > 0 {
+		// Grouped results have no row to read a path from.
+		resolve = nil
+	}
+	parsed, err := orderby.ParseOrderByFieldsWithPaths(orderByFieldSpecs, schema, resolve)
 	if err != nil {
-		return nil, merr.WrapErrParameterInvalidMsg(err.Error())
+		return nil, err
 	}
 	parsed, err = orderby.AppendGroupByTieBreakers(parsed, groupByFieldIDs, schema)
 	if err != nil {
@@ -320,9 +325,57 @@ func translateOrderByFields(orderByFieldSpecs []string, groupByFieldIDs []int64,
 			FieldId:    f.FieldID,
 			Ascending:  f.Ascending,
 			NullsFirst: f.NullsFirst,
+			JsonPath:   f.SourceColumn,
 		}
 	}
 	return result, nil
+}
+
+// newOrderByPathResolver resolves ORDER BY items such as meta["price"],
+// $meta["price"] or the bare dynamic key price. It uses the identifier parser of
+// filter expressions, so a path means the same in ORDER BY and in a filter.
+func newOrderByPathResolver(schema *schemapb.CollectionSchema) orderby.PathResolver {
+	var helper *typeutil.SchemaHelper
+	return func(name string) (*planpb.ColumnInfo, error) {
+		if helper == nil {
+			var err error
+			if helper, err = typeutil.CreateSchemaHelper(schema); err != nil {
+				return nil, err
+			}
+		}
+		// The parser takes a name that is not in schema.Fields for a dynamic key.
+		// A struct array is declared elsewhere in the schema, so items[0] must not
+		// become $meta["items"][0]. The parser drops parentheses and a unary plus,
+		// so either of them would hide the name from the check.
+		root, _, isPath := strings.Cut(name, "[")
+		if strings.HasPrefix(name, "(") || strings.HasPrefix(name, "+") || helper.HasStructArrayField(root) {
+			return nil, merr.WrapErrParameterInvalidMsg("order_by item '%s' is not a path in a JSON field", name)
+		}
+		if !isPath {
+			// A bare name can only be a dynamic key.
+			if _, err := helper.GetDynamicField(); err != nil {
+				return nil, nil
+			}
+		}
+
+		var column *planpb.ColumnInfo
+		err := planparserv2.ParseIdentifier(helper, name, func(expr *planpb.Expr) error {
+			column = expr.GetColumnExpr().GetInfo()
+			return nil
+		})
+		if err != nil {
+			return nil, WrapPlanCreationError(err, "invalid order_by item '"+name+"'")
+		}
+		if column.GetDataType() != schemapb.DataType_JSON || len(column.GetNestedPath()) == 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("order_by item '%s' is not a path in a JSON field", name)
+		}
+		return &planpb.ColumnInfo{
+			FieldId:    column.GetFieldId(),
+			DataType:   column.GetDataType(),
+			NestedPath: column.GetNestedPath(),
+			Nullable:   column.GetNullable(),
+		}, nil
+	}
 }
 
 // translateToOutputFieldIDs translates output fields name to output fields id.
@@ -397,19 +450,31 @@ func filterSystemFields(outputFieldIDs []UniqueID) []UniqueID {
 }
 
 // splitQueryOrderByFields separates sort keys without splitting the arguments
-// of expressions like approx_percentile(price, 0.95, 512):desc.
+// of expressions like approx_percentile(price, 0.95, 512):desc or the quoted
+// keys of JSON paths like meta["a,b"]:asc.
 func splitQueryOrderByFields(value string) ([]string, error) {
 	var fields []string
-	start, depth := 0, 0
-	for i := 0; i <= len(value); i++ {
-		if i == len(value) || (depth == 0 && value[i] == ',') {
-			if field := strings.TrimSpace(value[start:i]); field != "" {
-				fields = append(fields, field)
-			}
-			start = i + 1
-			continue
+	appendField := func(field string) {
+		if field = strings.TrimSpace(field); field != "" {
+			fields = append(fields, field)
 		}
-		switch value[i] {
+	}
+	start, depth := 0, 0
+	for pos := 0; ; pos++ {
+		next, err := orderby.IndexUnquoted(value[pos:], ",()")
+		if err != nil {
+			return nil, err
+		}
+		if next < 0 {
+			break
+		}
+		pos += next
+		switch value[pos] {
+		case ',':
+			if depth == 0 {
+				appendField(value[start:pos])
+				start = pos + 1
+			}
 		case '(':
 			depth++
 		case ')':
@@ -422,6 +487,7 @@ func splitQueryOrderByFields(value string) ([]string, error) {
 	if depth != 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("unclosed '(' in ORDER BY")
 	}
+	appendField(value[start:])
 	return fields, nil
 }
 

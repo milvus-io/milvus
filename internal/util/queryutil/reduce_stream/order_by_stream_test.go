@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -199,6 +200,64 @@ func TestShardOrderByStreamLateVersionChangesTopK(t *testing.T) {
 		_, err = stream.Recv()
 		require.ErrorIs(t, err, io.EOF)
 		require.Equal(t, 1, child.closeCount())
+	}
+}
+
+func TestShardOrderByStreamJSONPathKeys(t *testing.T) {
+	// The keys are the ones that segcore encodes for 2^53, 2^53+1, 1.5 and "a".
+	// An empty key stands for a row without a value at the path.
+	const (
+		pow53      = "n2800000109007199254740992"
+		pow53Plus1 = "n2800000109007199254740993"
+		oneAndHalf = "n28000000115"
+		stringA    = "sa"
+	)
+	child := func(ids []int64, keys []string) ReduceStream {
+		result := newQueryTestChunk(ids, ids)
+		valid := make([]bool, len(keys))
+		for i, key := range keys {
+			valid[i] = key != ""
+		}
+		result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
+			Type: schemapb.DataType_VarChar, FieldId: common.OrderByPathFieldIDBase, ValidData: valid,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: keys}},
+			}},
+		})
+		return &queryTestStream{recv: []queryTestRecv{{chunk: result}}}
+	}
+	for _, tc := range []struct {
+		ascending, nullsFirst bool
+		want                  []int64
+	}{
+		{true, false, []int64{3, 5, 1}},
+		{true, true, []int64{2, 6, 3}},
+		{false, false, []int64{4, 1, 5}},
+		{false, true, []int64{2, 6, 4}},
+	} {
+		stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{
+			Limit: 3,
+			OrderByFields: []*planpb.OrderByField{{
+				FieldId: common.OrderByPathFieldIDBase, Ascending: tc.ascending, NullsFirst: tc.nullsFirst,
+				JsonPath: &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_JSON, NestedPath: []string{"price"}},
+			}},
+		}, nil, []ReduceStream{
+			child([]int64{1, 2}, []string{pow53Plus1, ""}),
+			child([]int64{3, 4}, []string{oneAndHalf, stringA}),
+			child([]int64{5, 6}, []string{pow53, ""}),
+		}, 1)
+		require.NoError(t, err)
+		var got []int64
+		for {
+			chunk, err := stream.Recv()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			got = append(got, queryTestIDs(chunk)...)
+		}
+		require.Equal(t, tc.want, got, "asc=%t nullsFirst=%t", tc.ascending, tc.nullsFirst)
+		require.NoError(t, stream.Close())
 	}
 }
 

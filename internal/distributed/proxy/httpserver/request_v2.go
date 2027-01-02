@@ -460,7 +460,8 @@ type QueryReqV2 struct {
 	Filter         string    `json:"filter"`
 	Limit          *int32    `json:"limit"`
 	Offset         int32     `json:"offset"`
-	// OrderByFields sorts query results by scalar fields; each item is
+	// OrderByFields sorts query results by scalar fields, by paths in a JSON
+	// field such as meta["price"], or by keys of the dynamic field; each item is
 	// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
 	// A grouped query can also sort by aggregates such as "count(*):desc".
 	OrderByFields []string `json:"orderByFields"`

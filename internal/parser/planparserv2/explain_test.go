@@ -1185,6 +1185,20 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 	assert.Contains(t, text, `dynamic_fields: "a", "b"`+"\n")
 	assert.Contains(t, text, "score_option: boost_mode=BoostModeSum function_mode=FunctionModeSum\n")
 
+	t.Run("order by JSON path", func(t *testing.T) {
+		jsonID := fieldIDByName(t, helper, "JSONField")
+		orderByFields := q.OrderByFields
+		defer func() { q.OrderByFields = orderByFields }()
+		q.OrderByFields = []*planpb.OrderByField{{
+			FieldId:  -20000,
+			JsonPath: &planpb.ColumnInfo{FieldId: jsonID, DataType: schemapb.DataType_JSON, NestedPath: []string{"a", "b"}},
+		}}
+		got, err := ExplainPlan(plan, helper, nil)
+		require.NoError(t, err)
+		require.Len(t, got.Query.OrderBy, 1)
+		assert.Equal(t, FieldRef{ID: jsonID, Name: "JSONField", Type: "JSON", NestedPath: []string{"a", "b"}}, got.Query.OrderBy[0].Field)
+	})
+
 	t.Run("string primary key cursor", func(t *testing.T) {
 		q.QueryIteratorCursor = &planpb.QueryIteratorCursor{LastStrPk: proto.String("k9"), LastElementOffset: 1}
 		got, err := ExplainPlan(plan, helper, nil)

@@ -27,10 +27,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func makeInternalIntIDs(ids []int64) *schemapb.IDs {
@@ -292,6 +294,78 @@ func TestRunQNQueryPipeline(t *testing.T) {
 		countVal := out.GetFieldsData()[0].GetScalars().GetLongData().GetData()
 		require.Equal(t, []int64{0}, countVal, "count identity is zero")
 	})
+}
+
+// Every segment returns its best rows together with the hidden column of sort
+// keys. Both reductions must pick the best rows of all segments by that column,
+// whose ID is not in the schema, and keep it for the next reduction.
+func TestQueryPipelineOrderByJSONPath(t *testing.T) {
+	const (
+		oneAndHalf = "n28000000115"
+		pow53      = "n2800000109007199254740992"
+		pow53Plus1 = "n2800000109007199254740993"
+		stringA    = "sa"
+	)
+	schema := testQueryPipelineSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "meta", DataType: schemapb.DataType_JSON, Nullable: true,
+	})
+	segment := func(ids []int64, keys []string) *segcorepb.RetrieveResults {
+		valid := make([]bool, len(keys))
+		for i, key := range keys {
+			valid[i] = key != ""
+		}
+		return &segcorepb.RetrieveResults{
+			Ids: makeInternalIntIDs(ids),
+			FieldsData: []*schemapb.FieldData{
+				makeInt64Field(100, "pk", ids),
+				{
+					FieldId: common.OrderByPathFieldIDBase, Type: schemapb.DataType_VarChar, ValidData: valid,
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: keys}},
+					}},
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name                  string
+		ascending, nullsFirst bool
+		wantIDs               []int64
+		wantKeys              []string
+		wantValid             []bool
+	}{
+		{"asc nulls last", true, false, []int64{3, 5, 1}, []string{oneAndHalf, pow53, pow53Plus1}, []bool{true, true, true}},
+		{"asc nulls first", true, true, []int64{2, 6, 3}, []string{"", "", oneAndHalf}, []bool{false, false, true}},
+		{"desc nulls last", false, false, []int64{4, 1, 5}, []string{stringA, pow53Plus1, pow53}, []bool{true, true, true}},
+		{"desc nulls first", false, true, []int64{2, 6, 4}, []string{"", "", stringA}, []bool{false, false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := buildQueryReqForDelegator(3, []int64{100}, []*planpb.OrderByField{{
+				FieldId: common.OrderByPathFieldIDBase, Ascending: tc.ascending, NullsFirst: tc.nullsFirst,
+				JsonPath: &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_JSON, NestedPath: []string{"price"}},
+			}}, nil, nil)
+			var workers []*internalpb.RetrieveResults
+			for _, segments := range [][]*segcorepb.RetrieveResults{
+				{segment([]int64{1, 2}, []string{pow53Plus1, ""}), segment([]int64{3, 4}, []string{oneAndHalf, stringA})},
+				{segment([]int64{5, 6}, []string{pow53, ""}), nil},
+			} {
+				out, _, err := RunQNQueryPipeline(t.Context(), req, schema, &planpb.PlanNode{}, segments, nil, nil, nil, &segcore.RetrievePlan{})
+				require.NoError(t, err)
+				workers = append(workers, &internalpb.RetrieveResults{Ids: out.GetIds(), FieldsData: out.GetFieldsData()})
+			}
+
+			out, err := RunDelegatorQueryPipeline(t.Context(), req, schema, workers)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIDs, out.GetIds().GetIntId().GetData())
+			require.Len(t, out.GetFieldsData(), 2)
+			keys := out.GetFieldsData()[1]
+			require.Equal(t, common.OrderByPathFieldIDBase, keys.GetFieldId())
+			require.Equal(t, tc.wantKeys, keys.GetScalars().GetStringData().GetData())
+			require.Equal(t, tc.wantValid, typeutil.GetFieldDataValidData(keys))
+		})
+	}
 }
 
 func TestEmptySegcoreResultAggregation(t *testing.T) {

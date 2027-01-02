@@ -17,15 +17,21 @@
 #include "ProjectNode.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
 #include "common/FieldData.h"
+#include "common/Schema.h"
+#include "common/Utils.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
+#include "exec/operator/JsonSortKey.h"
 #include "exec/operator/Operator.h"
 #include "plan/PlanNode.h"
 #include "segcore/InsertRecord.h"
@@ -106,6 +112,97 @@ MakeElementIndexColumn(const std::vector<int32_t>& element_indices) {
         std::move(field_data), std::move(valid_map), 0);
 }
 
+// Rows whose documents are held in memory at once while their keys are read.
+constexpr size_t kJsonSortKeyBatchRows = 1024;
+
+// Computes the JSON sort-key columns, keyed by column ID. Every selected row
+// contributes a key, so the TopK behind this node sees all of them. Only the
+// keys are kept: documents are read in batches and dropped, and each one is
+// parsed once for all paths into its field.
+std::unordered_map<int64_t, ColumnVectorPtr>
+ProjectJsonSortKeys(const std::vector<plan::JsonSortKeyColumn>& columns,
+                    const std::vector<int64_t>& offsets,
+                    const segcore::SegmentInternalInterface* segment,
+                    QueryContext* query_context) {
+    std::unordered_map<int64_t, ColumnVectorPtr> result;
+    if (columns.empty()) {
+        return result;
+    }
+
+    std::map<int64_t, std::vector<const plan::JsonSortKeyColumn*>> by_field;
+    for (const auto& column : columns) {
+        by_field[column.json_field.get()].push_back(&column);
+    }
+
+    // The field may be newer than the segment. The read schema always has it,
+    // and the read below returns its default value or NULL for old rows.
+    const auto schema = query_context->get_read_schema();
+    const auto rows = offsets.size();
+    for (const auto& [json_field, field_columns] : by_field) {
+        const auto field_id = FieldId(json_field);
+        const auto& field_meta = schema->operator[](field_id);
+        AssertInfo(field_meta.get_data_type() == DataType::JSON,
+                   "ORDER BY path source field {} must be JSON, but is {}",
+                   json_field,
+                   field_meta.get_data_type());
+
+        std::vector<std::string> pointers;
+        std::vector<FixedVector<std::string>> keys;
+        std::vector<TargetBitmap> valid;
+        for (const auto* column : field_columns) {
+            pointers.push_back(column->pointer);
+            keys.emplace_back(rows);
+            valid.emplace_back(rows, false);
+        }
+        JsonSortKeyReader reader(std::move(pointers));
+
+        for (size_t begin = 0; begin < rows; begin += kJsonSortKeyBatchRows) {
+            checkCancellation(query_context);
+            const auto count = std::min(kJsonSortKeyBatchRows, rows - begin);
+            const auto documents = segcore::BulkSubscriptWithSnapshot(
+                segment,
+                query_context->get_read_snapshot(),
+                query_context->get_op_context(),
+                field_id,
+                field_meta,
+                offsets.data() + begin,
+                static_cast<int64_t>(count));
+            const auto& data = documents->scalars().json_data().data();
+            const auto& row_valid = GetFieldDataRowValidData(*documents);
+            // A short read would silently turn rows into NULL keys.
+            AssertInfo(static_cast<size_t>(data.size()) == count &&
+                           (row_valid.empty() ||
+                            static_cast<size_t>(row_valid.size()) == count),
+                       "JSON field {} returned {} rows and {} validity values, "
+                       "expected {}",
+                       json_field,
+                       data.size(),
+                       row_valid.size(),
+                       count);
+            for (size_t i = 0; i < count; ++i) {
+                if (!row_valid.empty() && !row_valid.Get(i)) {
+                    continue;
+                }
+                reader.Read(data.Get(i), [&](size_t path, std::string&& key) {
+                    keys[path][begin + i] = std::move(key);
+                    valid[path][begin + i] = true;
+                });
+            }
+        }
+
+        for (size_t i = 0; i < field_columns.size(); ++i) {
+            const auto null_count = rows - valid[i].count();
+            FieldDataPtr field_data = std::make_shared<FieldData<std::string>>(
+                DataType::VARCHAR, false, std::move(keys[i]));
+            result.emplace(
+                field_columns[i]->column_id.get(),
+                std::make_shared<ColumnVector>(
+                    std::move(field_data), std::move(valid[i]), null_count));
+        }
+    }
+    return result;
+}
+
 }  // namespace
 
 PhyProjectNode::PhyProjectNode(
@@ -118,6 +215,7 @@ PhyProjectNode::PhyProjectNode(
                projectNode->id(),
                "Project"),
       fields_to_project_(projectNode->FieldsToProject()),
+      json_sort_keys_(projectNode->JsonSortKeys()),
       query_context_(nullptr),
       op_context_(nullptr) {
     auto exec_context = operator_context_->get_exec_context();
@@ -170,11 +268,19 @@ PhyProjectNode::GetOutput() {
         return nullptr;
     }
     auto row_type = OutputType();
+    auto json_sort_key_columns = ProjectJsonSortKeys(
+        json_sort_keys_, selected_offsets, segment_, query_context_);
     std::vector<VectorPtr> column_vectors;
     column_vectors.reserve(fields_to_project_.size());
     for (int i = 0; i < fields_to_project_.size(); i++) {
         auto column_type = row_type->column_type(i);
         auto field_id = fields_to_project_.at(i);
+
+        if (auto it = json_sort_key_columns.find(field_id.get());
+            it != json_sort_key_columns.end()) {
+            column_vectors.emplace_back(it->second);
+            continue;
+        }
 
         if (field_id == SegmentOffsetFieldID) {
             column_vectors.emplace_back(MakeInt64Column(selected_offsets));

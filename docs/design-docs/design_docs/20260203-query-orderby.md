@@ -62,6 +62,7 @@ Client SDK
 | Bool, Int8, Int16, Int32, Int64 | FloatVector, BFloat16Vector, ... |
 | Float, Double | Array, JSON (without path) |
 | String, VarChar | Timestamptz (not yet supported) |
+| [JSON paths and dynamic field keys](20261231-query-orderby-json-path.md) | |
 
 ## 2. API & Proto
 
