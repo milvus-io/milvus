@@ -145,7 +145,7 @@ func (pw *packedBinlogRecordWriterBase) getColumnStatsFromRecord(r Record, allFi
 	for _, field := range allFields {
 		if arr := r.Column(field.FieldID); arr != nil {
 			result[field.FieldID] = storagecommon.ColumnStats{
-				AvgSize: int64(arr.Data().SizeInBytes()) / int64(arr.Len()),
+				AvgSize: int64(calculateActualDataSize(arr)) / int64(arr.Len()),
 			}
 		}
 	}

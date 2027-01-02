@@ -16,6 +16,7 @@ package packed
 
 import (
 	"io"
+	"path/filepath"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -28,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -163,6 +165,32 @@ func (suite *PackedTestSuite) TestPackedMultiFiles() {
 	}
 
 	suite.Equal(int64(arrLen*batches), rows)
+}
+
+// The second file of a write is readable on its own.
+func (suite *PackedTestSuite) TestPackedColumnReader() {
+	dir := suite.T().TempDir()
+	paths := []string{filepath.Join(dir, "0"), filepath.Join(dir, "1")}
+	columnGroups := []storagecommon.ColumnGroup{{Columns: []int{0, 1}, GroupID: 0}, {Columns: []int{2}, GroupID: 102}}
+	pw, err := NewPackedWriter(paths, suite.schema, 1<<20, 0, columnGroups, nil, nil)
+	suite.Require().NoError(err)
+	suite.Require().NoError(pw.WriteRecordBatch(suite.rec))
+	suite.Require().NoError(pw.Close())
+
+	for _, config := range []*indexpb.StorageConfig{nil, {StorageType: "local", RootPath: dir}} {
+		reader, err := NewPackedColumnReader(paths[1], 1<<20, config, nil, WithEagerPrebuffer())
+		suite.Require().NoError(err)
+		rec, err := reader.ReadNext()
+		suite.Require().NoError(err)
+		suite.EqualValues(1, rec.NumCols())
+		suite.True(array.Equal(suite.rec.Column(2), rec.Column(0)))
+		_, err = reader.ReadNext()
+		suite.ErrorIs(err, io.EOF)
+		suite.NoError(reader.Close())
+
+		_, err = NewPackedColumnReader(filepath.Join(dir, "missing"), 1<<20, config, nil)
+		suite.ErrorIs(err, merr.ErrSegcore)
+	}
 }
 
 func randomString(length int) string {

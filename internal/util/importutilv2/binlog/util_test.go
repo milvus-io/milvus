@@ -43,15 +43,16 @@ func TestListInsertLogs_Success(t *testing.T) {
 	// Files under two different field IDs; field 100 gets two files (out of order) to verify sorting.
 	cm.EXPECT().WalkWithPrefix(mock.Anything, "prefix/", true, mock.Anything).
 		RunAndReturn(func(ctx context.Context, prefix string, recursive bool, walkFunc storage.ChunkObjectWalkFunc) error {
-			walkFunc(&storage.ChunkObjectInfo{FilePath: "prefix/100/file2"})
-			walkFunc(&storage.ChunkObjectInfo{FilePath: "prefix/101/file1"})
-			walkFunc(&storage.ChunkObjectInfo{FilePath: "prefix/100/file1"})
+			walkFunc(&storage.ChunkObjectInfo{FilePath: "prefix/100/file2", Size: 2})
+			walkFunc(&storage.ChunkObjectInfo{FilePath: "prefix/101/file1", Size: 3})
+			walkFunc(&storage.ChunkObjectInfo{FilePath: "prefix/100/file1", Size: 1})
 			return nil
 		}).Once()
 
-	result, err := listInsertLogs(ctx, cm, "prefix/", 3)
+	result, sizes, err := listInsertLogs(ctx, cm, "prefix/", 3)
 
 	assert.NoError(t, err)
+	assert.Equal(t, map[string]int64{"prefix/100/file1": 1, "prefix/100/file2": 2, "prefix/101/file1": 3}, sizes)
 	assert.Equal(t, []string{"prefix/100/file1", "prefix/100/file2"}, result[100])
 	assert.Equal(t, []string{"prefix/101/file1"}, result[101])
 }
@@ -78,7 +79,7 @@ func TestListInsertLogs_RetryWithReset(t *testing.T) {
 			return nil
 		}).Times(2)
 
-	result, err := listInsertLogs(ctx, cm, "prefix/", 3)
+	result, _, err := listInsertLogs(ctx, cm, "prefix/", 3)
 
 	assert.NoError(t, err)
 	assert.Equal(t, 2, callCount, "should have retried exactly once")
@@ -104,7 +105,7 @@ func TestListInsertLogs_NonRetryableError(t *testing.T) {
 			return merr.WrapErrIoPermissionDenied("prefix/", errors.New("access denied"))
 		}).Once()
 
-	_, err := listInsertLogs(ctx, cm, "prefix/", 5)
+	_, _, err := listInsertLogs(ctx, cm, "prefix/", 5)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, merr.ErrIoPermissionDenied))
@@ -123,7 +124,7 @@ func TestListInsertLogs_ParseFieldIDError(t *testing.T) {
 			return nil
 		}).Once()
 
-	_, err := listInsertLogs(ctx, cm, "prefix/", 3)
+	_, _, err := listInsertLogs(ctx, cm, "prefix/", 3)
 
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, merr.ErrImportSysFailed), "parse-field-id IO error must be wrapped as a server-side import failure")
@@ -169,8 +170,7 @@ func TestVerify_StorageV2V3_NullableVectorOptional(t *testing.T) {
 // column group and is accepted because it is element-nullable, even when the
 // struct, and so the sub-field, is not nullable. A missing vector sub-field
 // that is not element-nullable is still rejected. The column group of a
-// dropped vector sub-field is passed on: the packed reader needs the complete
-// path list and projects the read schema.
+// dropped vector sub-field is passed on, and the reader leaves out its column.
 func TestVerify_StorageV2V3_ElementNullableVectorSubFieldOptional(t *testing.T) {
 	vector := func(id int64, name string, elementNullable bool) *schemapb.FieldSchema {
 		return &schemapb.FieldSchema{
@@ -249,9 +249,32 @@ func TestVerifyPackedUsesShortColumnGroupAsCountReference(t *testing.T) {
 	assert.Same(t, schema, cloned)
 }
 
+func TestVerifyFileCounts(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+	}}
+	insertLogs := map[int64][]string{
+		storagecommon.DefaultShortColumnGroupID: {"0/1", "0/2"},
+		101:                                     {"101/3"},
+		102:                                     {"102/4", "102/5", "102/6"},
+	}
+	valid, _, err := verify(schema, storage.StorageV2, insertLogs)
+	assert.NoError(t, err)
+	assert.Equal(t, insertLogs, valid)
+
+	insertLogs[101] = nil
+	_, _, err = verify(schema, storage.StorageV2, insertLogs)
+	assert.ErrorContains(t, err, "misaligned binlog count")
+
+	_, _, err = verify(schema, storage.StorageV1, map[int64][]string{0: {"0/1", "0/2"}, 1: {"1/3"}})
+	assert.ErrorContains(t, err, "misaligned binlog count")
+}
+
 func TestCreateFieldBinlogListIsSorted(t *testing.T) {
-	binlogs := createFieldBinlogList(map[int64][]string{101: {"101"}, 0: {"0"}, 100: {"100"}})
+	binlogs := createFieldBinlogList(map[int64][]string{101: {"101"}, 0: {"0"}, 100: {"100"}}, map[string]int64{"101": 7})
 	assert.Equal(t, []int64{0, 100, 101}, []int64{binlogs[0].GetFieldID(), binlogs[1].GetFieldID(), binlogs[2].GetFieldID()})
+	assert.EqualValues(t, 7, binlogs[2].GetBinlogs()[0].GetMemorySize())
 }
 
 func TestExpandObjectsSortsDeltaPaths(t *testing.T) {

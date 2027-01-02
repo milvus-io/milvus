@@ -408,7 +408,7 @@ func (ir *IterativeRecordReader) Next() (rec Record, err error) {
 		ir.cur = r
 	}
 	rec, err = ir.cur.Next()
-	if err == io.EOF {
+	for err == io.EOF {
 		closeErr := ir.cur.Close()
 		if closeErr != nil {
 			return nil, closeErr

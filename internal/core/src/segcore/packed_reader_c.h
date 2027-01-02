@@ -116,6 +116,23 @@ GetPackedFileFieldIDs(char** paths,
                       int64_t** field_ids,
                       int64_t** field_counts);
 
+/**
+ * @brief Read one packed file with the columns stored in it. Unlike
+ *        NewPackedReader, this does not need the other files of the same write.
+ *        Use ReadNext and CloseReader on the returned reader.
+ *
+ * @param config The storage config to resolve the filesystem with, or NULL for
+ *        the default filesystem (as NewPackedReader).
+ * @param eager_prebuffer Same meaning as in NewPackedReader.
+ */
+CStatus
+NewPackedColumnReader(const char* path,
+                      const CStorageConfig* config,
+                      CPluginContext* plugin,
+                      int64_t buffer_size,
+                      bool eager_prebuffer,
+                      CPackedReader* out);
+
 #ifdef __cplusplus
 }
 #endif

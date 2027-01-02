@@ -1908,12 +1908,13 @@ Retain only ordered insert groups and own-delete paths, not index/stats metadata
 Never list prefixes or infer files from segment IDs.
 
 Before footer/native IO, reject empty/nil groups, duplicate column-group IDs,
-unequal chunk counts, nil binlogs and empty/invalid paths. Determine physical
-columns with `PackedBinlogPresentFields`, project with `selectImportFields`, then
-read with `NewBinlogRecordReader`. Missing `ChildFields` uses existing footer
-inspection. Column-group IDs are not physical field IDs. Both bitmap and complete
-reads pass the same `WithPresentFields` set and ordered inputs; clone only the
-outer group slice required by the storage reader's in-place sort. Required,
+nil binlogs and empty/invalid paths. Groups may have different file counts,
+since a backfill writes its own files; the reader checks that all groups have
+the same number of rows. Determine physical columns with
+`PackedBinlogPresentFields`, project with `selectImportFields`, then read with
+`NewBinlogRecordReader`. Missing `ChildFields` uses existing footer inspection.
+Column-group IDs are not physical field IDs. Both bitmap and complete reads pass
+the same `WithPresentFields` set and ordered inputs. Required,
 nullable/default/dynamic fields retain ordinary backup semantics.
 
 Own V2 deltas use `DeleteMerger`'s legacy V1/V2 probing. Shared L0 and own deletes

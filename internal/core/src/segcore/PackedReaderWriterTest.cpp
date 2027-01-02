@@ -27,6 +27,7 @@
 #include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <numeric>
@@ -39,11 +40,16 @@
 #include "common/EasyAssert.h"
 #include "common/common_type_c.h"
 #include "gtest/gtest.h"
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/ffi_c.h"
+#include "milvus-storage/format/parquet/file_reader.h"
+#include "milvus-storage/packed/writer.h"
 #include "milvus-storage/reader.h"
 #include "parquet/exception.h"
 #include "segcore/column_groups_c.h"
+#include "segcore/default_fs.h"
 #include "segcore/packed_reader_c.h"
 #include "segcore/packed_writer_c.h"
 #include "storage/KeyRetriever.h"
@@ -242,6 +248,35 @@ CheckStatus(CStatus status) {
     return failure;
 }
 
+// Expects the int64 values first, first + 1, ... in batches of at most
+// DEFAULT_READ_BATCH_SIZE rows, and closes the reader.
+void
+CheckInt64Rows(CPackedReader reader, int64_t first, int64_t num_rows) {
+    auto close_reader = folly::makeGuard(
+        [&] { EXPECT_TRUE(CheckStatus(CloseReader(reader))); });
+    int64_t rows = 0;
+    while (true) {
+        ArrowArray array{};
+        ArrowSchema schema{};
+        ASSERT_TRUE(CheckStatus(ReadNext(reader, &array, &schema)));
+        if (array.release == nullptr) {
+            break;
+        }
+        auto batch = arrow::ImportRecordBatch(&array, &schema);
+        ASSERT_TRUE(batch.ok()) << batch.status();
+        ASSERT_EQ((*batch)->num_columns(), 1);
+        EXPECT_LE((*batch)->num_rows(),
+                  milvus_storage::DEFAULT_READ_BATCH_SIZE);
+        auto column =
+            std::static_pointer_cast<arrow::Int64Array>((*batch)->column(0));
+        for (int64_t i = 0; i < column->length(); ++i) {
+            ASSERT_EQ(column->Value(i), first + rows);
+            ++rows;
+        }
+    }
+    EXPECT_EQ(rows, num_rows);
+}
+
 arrow::Result<int64_t>
 ReadImportFFIFile(const std::string& path,
                   const std::shared_ptr<arrow::Schema>& schema,
@@ -323,6 +358,11 @@ VerifyPackedFileReadable(std::string& path,
     auto rows = arrow::ImportRecordBatch(&batch, &read_schema);
     ASSERT_TRUE(rows.ok()) << rows.status();
     EXPECT_EQ((*rows)->num_rows(), expected_rows);
+
+    CPackedReader column_reader = nullptr;
+    ASSERT_TRUE(CheckStatus(NewPackedColumnReader(
+        path.c_str(), nullptr, source, 1 << 20, false, &column_reader)));
+    ASSERT_NO_FATAL_FAILURE(CheckInt64Rows(column_reader, 0, expected_rows));
 
     auto ffi_rows = ReadImportFFIFile(path, schema, source);
     ASSERT_TRUE(ffi_rows.ok()) << ffi_rows.status();
@@ -483,6 +523,96 @@ TEST(CPackedTest, PackedReaderEagerPrebuffer) {
 
         status = CloseReader(reader);
         EXPECT_EQ(status.error_code, 0);
+    }
+}
+
+TEST(CPackedTest, PackedColumnReaderReadsAllRowGroups) {
+    const int64_t num_rows = 400 * 1000;
+    const std::string path = TestLocalPath + "packed_column_rows";
+    std::shared_ptr<arrow::Schema> schema;
+    ASSERT_NO_FATAL_FAILURE(WriteInt64File(path, num_rows, &schema));
+    {
+        auto file = milvus_storage::FileRowGroupReader::Make(
+            milvus::segcore::GetDefaultArrowFileSystem(), path);
+        ASSERT_TRUE(file.ok()) << file.status();
+        ASSERT_GT((*file)->file_metadata()->num_row_groups(), 1);
+    }
+
+    CStorageConfig local{};
+    local.storage_type = "local";
+    local.root_path = "/";
+    for (const CStorageConfig* config :
+         {(const CStorageConfig*)nullptr, (const CStorageConfig*)&local}) {
+        for (bool eager_prebuffer : {false, true}) {
+            // A buffer of one byte takes one row group at a time.
+            for (int64_t buffer_size : {1, 10 * 1024 * 1024}) {
+                CPackedReader reader = nullptr;
+                ASSERT_TRUE(CheckStatus(NewPackedColumnReader(path.c_str(),
+                                                              config,
+                                                              nullptr,
+                                                              buffer_size,
+                                                              eager_prebuffer,
+                                                              &reader)));
+                ASSERT_NO_FATAL_FAILURE(CheckInt64Rows(reader, 0, num_rows));
+            }
+        }
+    }
+}
+
+// The footers of both files list both columns, but each file stores only one.
+TEST(CPackedTest, PackedColumnReaderReadsSecondFileOfWrite) {
+    arrow::FieldVector fields;
+    arrow::ArrayVector columns;
+    for (int64_t id : {100, 101}) {
+        fields.push_back(arrow::field(
+            std::to_string(id),
+            arrow::int64(),
+            false,
+            arrow::key_value_metadata({milvus_storage::ARROW_FIELD_ID_KEY},
+                                      {std::to_string(id)})));
+        arrow::Int64Builder builder;
+        ASSERT_TRUE(builder.AppendValues({id * 10, id * 10 + 1}).ok());
+        columns.push_back(builder.Finish().ValueOrDie());
+    }
+    auto schema = arrow::schema(fields);
+    std::vector<std::string> paths = {TestLocalPath + "packed_column_first",
+                                      TestLocalPath + "packed_column_second"};
+    std::vector<std::vector<int>> groups = {{0}, {1}};
+    milvus_storage::StorageConfig storage_config;
+    auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+        milvus::segcore::GetDefaultArrowFileSystem(),
+        paths,
+        schema,
+        storage_config,
+        groups,
+        1 << 20,
+        ::parquet::default_writer_properties());
+    ASSERT_TRUE(writer.ok()) << writer.status();
+    ASSERT_TRUE(
+        (*writer)->Write(arrow::RecordBatch::Make(schema, 2, columns)).ok());
+    ASSERT_TRUE((*writer)->Close().ok());
+
+    for (int64_t i : {0, 1}) {
+        CPackedReader reader = nullptr;
+        ASSERT_TRUE(CheckStatus(NewPackedColumnReader(
+            paths[i].c_str(), nullptr, nullptr, 1 << 20, false, &reader)));
+        ASSERT_NO_FATAL_FAILURE(CheckInt64Rows(reader, 1000 + i * 10, 2));
+    }
+}
+
+TEST(CPackedTest, PackedColumnReaderReportsBadFiles) {
+    const auto missing = TestLocalPath + "packed_column_missing";
+    const auto corrupt = TestLocalPath + "packed_column_corrupt";
+    std::ofstream(corrupt) << "not a parquet file";
+    for (const auto& [path, code] :
+         {std::pair{missing, milvus::ErrorCode::ObjectNotExist},
+          std::pair{corrupt, milvus::ErrorCode::DataFormatBroken}}) {
+        CPackedReader reader = nullptr;
+        auto status = NewPackedColumnReader(
+            path.c_str(), nullptr, nullptr, 1 << 20, false, &reader);
+        EXPECT_EQ(status.error_code, code);
+        EXPECT_FALSE(CheckStatus(status));
+        EXPECT_EQ(reader, nullptr);
     }
 }
 

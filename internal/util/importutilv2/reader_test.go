@@ -440,10 +440,10 @@ func TestTaskReaderOpensPackedBackupWithDispatchedSource(t *testing.T) {
 		return [][]int64{{0, 1, 100}}, nil
 	}).Build()
 	defer footer.UnPatch()
-	open := mockey.Mock(packed.NewPackedReaderWithExtfs).To(func(paths []string, _ *arrow.Schema, _ int64, _ *indexpb.StorageConfig,
-		got *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext, opts ...packed.ReaderOption,
+	open := mockey.Mock(packed.NewPackedColumnReader).To(func(file string, _ int64, _ *indexpb.StorageConfig,
+		got *indexcgopb.StoragePluginContext, _ ...packed.ReaderOption,
 	) (*packed.PackedReader, error) {
-		require.Equal(t, []string{path}, paths)
+		require.Equal(t, path, file)
 		require.Equal(t, source, got)
 
 		return nil, merr.ErrIoPermissionDenied

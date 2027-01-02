@@ -879,12 +879,10 @@ func TestPackedBinlogReadersUseSourceContext(t *testing.T) {
 					return [][]int64{{100}}, nil
 				}).Build()
 			defer footers.UnPatch()
-			open := mockey.Mock(newPackedRecordReader).To(
-				func(_ []string, _ *schemapb.CollectionSchema, _ int64, _ *indexpb.StorageConfig,
-					got *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext, _ ...packed.ReaderOption,
-				) (*packedRecordReader, error) {
+			open := mockey.Mock(packed.NewPackedColumnReader).To(
+				func(_ string, _ int64, _ *indexpb.StorageConfig, got *indexcgopb.StoragePluginContext, _ ...packed.ReaderOption) (*packed.PackedReader, error) {
 					require.Equal(t, tc.want, got)
-					return &packedRecordReader{reader: &packed.PackedReader{}}, nil
+					return &packed.PackedReader{}, nil
 				}).Build()
 			defer open.UnPatch()
 			options := append([]RwOption{

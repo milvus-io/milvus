@@ -46,6 +46,7 @@ type FileReader interface {
 type ChunkObjectInfo struct {
 	FilePath   string
 	ModifyTime time.Time
+	Size       int64
 }
 
 // ChunkManager is to manager chunks.
