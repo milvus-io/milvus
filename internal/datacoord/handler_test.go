@@ -2617,7 +2617,7 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 	}).Build()
 	defer mockGetSegment.UnPatch()
 
-	mockCompactDelta := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).To(func(_ *ServerHandler, _ context.Context, segID UniqueID) ([]*datapb.FieldBinlog, error) {
+	mockCompactDelta := mockey.Mock((*ServerHandler).getCompactedDeltalogs).To(func(_ *ServerHandler, _ context.Context, segID UniqueID) ([]*datapb.FieldBinlog, []int64, error) {
 		if segID == 3001 {
 			return []*datapb.FieldBinlog{{
 				Binlogs: []*datapb.Binlog{{
@@ -2630,9 +2630,9 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 					LogPath:    "files/delta_log/200/10/3000/100",
 					EntriesNum: 2, UpdateKeys: 100, MemorySize: 256, TimestampFrom: 60, TimestampTo: 90,
 				}},
-			}}, nil
+			}}, []int64{3000}, nil
 		}
-		return nil, nil
+		return nil, nil, nil
 	}).Build()
 	defer mockCompactDelta.UnPatch()
 
@@ -2729,7 +2729,7 @@ func TestGenSnapshotDependencyErrors(t *testing.T) {
 			defer current.UnPatch()
 			decompress := mockey.Mock(binlog.DecompressMultiBinLogs).Return(errFor("decompress")).Build()
 			defer decompress.UnPatch()
-			deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), errFor("compact_delta")).Build()
+			deltas := mockey.Mock((*ServerHandler).getCompactedDeltalogs).Return([]*datapb.FieldBinlog(nil), []int64(nil), errFor("compact_delta")).Build()
 			defer deltas.UnPatch()
 			indexFiles := mockey.Mock(collectSnapshotIndexSummaries).Return([]*indexpb.IndexFilePathInfo(nil), []int64(nil), errFor("index_files")).Build()
 			defer indexFiles.UnPatch()
@@ -3369,4 +3369,112 @@ func TestIndexLoadCaptureAcrossColumnReplacement(t *testing.T) {
 			require.Empty(t, results[0].GetLoadInfo().GetIndexInfos())
 		})
 	}
+}
+
+func TestGenSnapshot_ProtectsCompactedDeltalogOwners(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := index.NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mt.ChunkManager = cm
+	handler := &ServerHandler{s: &Server{ctx: ctx, meta: mt, domainMetas: domainMetas{indexMeta: dm.IndexMeta}}}
+	seedCollections(handler.s, &meta.CollectionInfo{
+		ID: 100, Schema: meta.NewTestSchema(), Partitions: []int64{10},
+		PartitionIDsByName: map[string]int64{"_default": 10}, VChannelNames: []string{"ch-1"},
+	})
+	for _, segment := range []*datapb.SegmentInfo{
+		{
+			ID: 1000, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, StartPosition: &msgpb.MsgPosition{Timestamp: 10},
+			Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
+		},
+		{
+			ID: 1001, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1000},
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 2}}}},
+		},
+		{
+			ID: 1002, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1001},
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 3}}}},
+		},
+		{
+			ID: 1003, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1000},
+		},
+		{
+			ID: 1004, CollectionID: 100, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{1000},
+			Deltalogs: []*datapb.FieldBinlog{{}},
+		},
+	} {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(segment)))
+	}
+
+	snapshotData, err := handler.GenSnapshot(ctx, 100, []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 20}})
+	require.NoError(t, err)
+	require.Len(t, snapshotData.Segments, 1)
+	var deltaPaths []string
+	for _, field := range snapshotData.Segments[0].GetDeltalogs() {
+		for _, log := range field.GetBinlogs() {
+			deltaPaths = append(deltaPaths, log.GetLogPath())
+		}
+	}
+	require.Len(t, deltaPaths, 2)
+	assert.Contains(t, deltaPaths[0], "/1001/")
+	assert.Contains(t, deltaPaths[1], "/1002/")
+	assert.ElementsMatch(t, []int64{1000, 1001, 1002}, snapshotData.GCSegmentIDs)
+	snapshotData.SnapshotInfo.Id = 5000
+	snapshotData.SnapshotInfo.Name = "compacted-deltas"
+
+	sm, err := snapshot.NewSnapshotMeta(ctx, mt.Catalog, cm)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+	require.NoError(t, sm.SaveSnapshot(ctx, snapshotData))
+	stored, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, snapshotData.SnapshotInfo.GetS3Location(), true)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1000}, stored.SegmentIDs)
+	for _, id := range []int64{1000, 1001, 1002} {
+		assert.True(t, sm.IsSegmentGCBlocked(100, id), "segment %d must be protected", id)
+	}
+	assert.False(t, sm.IsSegmentGCBlocked(100, 1003))
+	assert.False(t, sm.IsSegmentGCBlocked(100, 1004))
+	sm.Close()
+
+	reloaded, err := snapshot.NewSnapshotMeta(ctx, mt.Catalog, cm)
+	require.NoError(t, err)
+	t.Cleanup(reloaded.Close)
+	require.Eventually(t, func() bool {
+		ref, ok := reloaded.SnapshotID2RefIndex.Get(5000)
+		return ok && ref.IsLoaded() && !reloaded.IsSegmentGCBlocked(100, 1003)
+	}, 5*time.Second, 10*time.Millisecond)
+	for _, id := range []int64{1000, 1001, 1002} {
+		assert.True(t, reloaded.IsSegmentGCBlocked(100, id), "segment %d must remain protected after reload", id)
+	}
+	assert.False(t, reloaded.IsSegmentGCBlocked(100, 1004))
+
+	require.NoError(t, reloaded.DropSnapshot(ctx, 100, "compacted-deltas"))
+	for _, id := range []int64{1000, 1001, 1002} {
+		assert.False(t, reloaded.IsSegmentGCBlocked(100, id), "segment %d must be released after snapshot drop", id)
+	}
+
+	t.Run("decompress error propagates", func(t *testing.T) {
+		m := mockey.Mock(binlog.DecompressBinLog).Return(merr.ErrServiceNotReady).Build()
+		defer m.UnPatch()
+		_, _, err := handler.getCompactedDeltalogs(ctx, 1000)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("recursive missing child propagates", func(t *testing.T) {
+		var orig func(*meta.Meta, int64) ([]*meta.SegmentInfo, bool)
+		m := mockey.Mock((*meta.Meta).GetCompactionTo).Origin(&orig).To(func(m *meta.Meta, id int64) ([]*meta.SegmentInfo, bool) {
+			if id == 1001 {
+				return nil, false
+			}
+			return orig(m, id)
+		}).Build()
+		defer m.UnPatch()
+		_, _, err := handler.getCompactedDeltalogs(ctx, 1000)
+		require.ErrorIs(t, err, merr.ErrSegmentNotFound)
+	})
 }

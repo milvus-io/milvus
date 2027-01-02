@@ -5,6 +5,7 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -89,7 +90,9 @@ type SnapshotRefIndex struct {
 	mu         sync.RWMutex
 	loadState  RefIndexLoadState
 	segmentIDs typeutil.UniqueSet
-	buildIDs   typeutil.UniqueSet
+	// Non-nil once the top-level inventory has been verified. Legacy
+	// deltalog owners can still be pending at that point.
+	buildIDs typeutil.UniqueSet
 	// A segment can point at a newer manifest by the time LOB GC runs.
 	manifests map[int64]string
 }
@@ -146,6 +149,7 @@ func (r *SnapshotRefIndex) SetFailed() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.loadState = RefIndexStateFailed
+	r.segmentIDs, r.buildIDs, r.manifests = nil, nil, nil
 }
 
 // IsLoaded returns true if data was successfully loaded from S3.
@@ -173,7 +177,7 @@ func (r *SnapshotRefIndex) GetSegmentIDs() []int64 {
 }
 
 // GetBuildIDs returns a copy of the index buildIDs referenced by this snapshot.
-// Used by rebuildAllSegmentProtection to populate buildIDReferencedByGC.
+// Nil means the inventory is unknown. A non-nil empty slice means no builds.
 func (r *SnapshotRefIndex) GetBuildIDs() []int64 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -240,14 +244,14 @@ type SnapshotMeta struct {
 	// segmentProtectionUntil: segmentID -> latest active protection expiry (Unix seconds).
 	// When multiple active-TTL snapshots reference the same segment, the latest expiry wins.
 	SegmentProtectionUntil map[int64]uint64
-	// compactionBlockedCollections: collections with active compaction-protected snapshots
-	// whose RefIndex hasn't been loaded yet. Fail-closed coarse block.
-	CompactionBlockedCollections typeutil.UniqueSet
+	// Latest compaction expiry (Unix seconds) per collection across unloaded
+	// snapshots. The inventory can stay unchanged beyond this deadline.
+	CompactionBlockedCollections map[int64]uint64
 	// ===== GC protection (unconditional on TTL) =====
-	// gcBlockedCollections: collections with any snapshot whose RefIndex hasn't been loaded.
-	// Fail-closed coarse block for GC queries: we cannot know which segments/buildIDs an
-	// unloaded RefIndex references, so every candidate in the collection must be kept.
-	gcBlockedCollections typeutil.UniqueSet
+	// Legacy snapshots may have a complete build/LOB inventory before
+	// the segment owner scan finishes.
+	gcBlockedCollections       typeutil.UniqueSet
+	metadataBlockedCollections typeutil.UniqueSet
 	// segmentReferencedByGC: set of segment IDs referenced by at least one loaded snapshot.
 	// Precise-grained GC protection: once we know a snapshot's referenced segments, we can
 	// point-query this set instead of scanning all snapshots per candidate.
@@ -340,6 +344,9 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	}
 	sm.pinMu.Unlock()
 	sm.SnapshotID2RefIndex.Remove(current.GetId())
+	if sm.store != nil {
+		sm.store.clearRefScan(current.GetId())
+	}
 	sm.removeFromSecondaryIndexes(current)
 	sm.SegmentProtectionMu.Lock()
 	delete(sm.pendingProtections, current.GetId())
@@ -448,7 +455,7 @@ func NewSnapshotMeta(ctx context.Context, catalog metastore.GenericCatalog, chun
 		SnapshotName2ID:              typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[string, UniqueID]](),
 		CollectionID2Snapshots:       typeutil.NewConcurrentMap[UniqueID, typeutil.UniqueSet](),
 		SegmentProtectionUntil:       make(map[int64]uint64),
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
+		CompactionBlockedCollections: make(map[int64]uint64),
 		gcBlockedCollections:         typeutil.NewUniqueSet(),
 		segmentReferencedByGC:        typeutil.NewUniqueSet(),
 		buildIDReferencedByGC:        typeutil.NewUniqueSet(),
@@ -588,15 +595,9 @@ func (sm *SnapshotMeta) refIndexLoaderLoop() {
 		return interval
 	}
 
-	runOnce := func() {
-		if sm.loadUnloadedRefIndexes() {
-			sm.RebuildAllSegmentProtection()
-		}
-	}
-
 	// Run immediately on startup so convergence from coarse collection-level blocks
 	// to precise segment-level protection does not wait a full interval.
-	runOnce()
+	sm.loadUnloadedRefIndexes()
 
 	timer := time.NewTimer(getInterval())
 	defer timer.Stop()
@@ -607,7 +608,7 @@ func (sm *SnapshotMeta) refIndexLoaderLoop() {
 			mlog.Info(sm.loaderCtx, "RefIndex loader goroutine stopped")
 			return
 		case <-timer.C:
-			runOnce()
+			sm.loadUnloadedRefIndexes()
 			// Reset using the latest refreshable interval.
 			timer.Reset(getInterval())
 		}
@@ -615,19 +616,13 @@ func (sm *SnapshotMeta) refIndexLoaderLoop() {
 }
 
 // loadUnloadedRefIndexes loads all RefIndexes that are Pending or Failed.
-// Returns true if any RefIndex state changed (loaded or failed), indicating
-// that callers should rebuild dependent state like segment protection.
-//
-// Each ReadSnapshot call is bounded by a per-call timeout (dataCoord.snapshot.refIndexLoadTimeout)
-// derived from sm.loaderCtx. WITHOUT this timeout, a single hung S3 read would block
-// the entire Range, no other RefIndex would ever be loaded, rebuildAllSegmentProtection
-// would never be triggered, and every collection with a snapshot would stay in the
-// startup fail-closed coarse block — leaking storage on every collection with snapshots
-// until DataCoord restarts. On timeout the RefIndex is marked Failed and will be
-// retried on the next loader tick.
+// Returns whether there was work to attempt. Publish metadata before scanning
+// legacy Avro files, then coalesce further publications during long passes.
+// No protection lock is held across I/O. Each read has an independent timeout.
 func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 	var infos []*datapb.SnapshotInfo
 	refIndexes := make(map[UniqueID]*SnapshotRefIndex)
+	refLocations := make(map[UniqueID]string)
 	sm.SnapshotID2RefIndex.Range(func(id UniqueID, refIndex *SnapshotRefIndex) bool {
 		if refIndex.IsLoaded() {
 			return true // Already loaded, skip
@@ -638,6 +633,7 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 		}
 		infos = append(infos, info)
 		refIndexes[id] = refIndex
+		refLocations[id] = info.GetS3Location()
 		return true
 	})
 	store := sm.getStore()
@@ -647,25 +643,88 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 		info, ok := sm.SnapshotID2Info.Get(key.snapshotID)
 		return ok && info.GetCollectionId() == key.collectionID && info.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV
 	}
-	changed := false
-	store.LoadMetadataBatch(sm.loaderCtx, infos, isLive, func(id int64, snapshotData *snapshotstorage.SnapshotData, err error) {
-		refIndex, ok := refIndexes[id]
-		if !ok {
-			return
+	updates := make(map[int64]*SnapshotRefIndex)
+	lastPublish := time.Now()
+	publish := func() {
+		sm.SegmentProtectionMu.Lock()
+		defer sm.SegmentProtectionMu.Unlock()
+		dirty := false
+		for id, next := range updates {
+			current, ok := sm.SnapshotID2RefIndex.Get(id)
+			if !ok || current != refIndexes[id] {
+				store.clearRefScanIfLocation(id, refLocations[id])
+				continue
+			}
+			current.mu.Lock()
+			inventoryChanged := (current.buildIDs == nil) != (next.buildIDs == nil) ||
+				!maps.Equal(current.manifests, next.manifests)
+			if inventoryChanged {
+				sm.manifestGeneration++
+			}
+			if inventoryChanged || next.IsLoaded() || !maps.Equal(current.buildIDs, next.buildIDs) {
+				dirty = true
+			}
+			current.loadState, current.segmentIDs = next.loadState, next.segmentIDs
+			current.buildIDs, current.manifests = next.buildIDs, next.manifests
+			current.mu.Unlock()
 		}
+		if dirty {
+			sm.rebuildAllSegmentProtectionLocked()
+		}
+		clear(updates)
+		lastPublish = time.Now()
+	}
+	stage := func(id int64, data *snapshotstorage.SnapshotData, err error) {
+		next := NewSnapshotRefIndex()
 		if err != nil {
-			mlog.Warn(sm.loaderCtx, "failed to load RefIndex",
-				mlog.Int64("id", id),
-				mlog.Err(err))
-			refIndex.SetFailed()
+			mlog.Warn(sm.loaderCtx, "failed to load RefIndex", mlog.Int64("id", id), mlog.Err(err))
+			next.SetFailed()
 		} else {
-			refIndex.SetLoaded(snapshotData.SegmentIDs, snapshotData.BuildIDs, snapshotData.StorageManifests...)
-			mlog.Info(sm.loaderCtx, "loaded RefIndex",
-				mlog.Int64("id", id))
+			next.SetLoaded(data.GCSegmentIDs, data.BuildIDs, data.StorageManifests...)
 		}
-		changed = true
-	})
-	return changed
+		updates[id] = next
+		if time.Since(lastPublish) >= time.Second {
+			publish()
+		}
+	}
+	scans := store.LoadMetadataBatch(sm.loaderCtx, infos, isLive, stage)
+	for _, scan := range scans {
+		data := scan.data
+		next := NewSnapshotRefIndex()
+		if scan.hasInventory {
+			next.SetLoaded(nil, data.BuildIDs, data.StorageManifests...)
+			next.loadState = RefIndexStatePending
+		}
+		updates[data.SnapshotInfo.GetId()] = next
+	}
+	publish()
+
+	timeout := paramtable.Get().DataCoordCfg.SnapshotRefIndexLoadTimeout.GetAsDurationByParse()
+	for _, scan := range scans {
+		id := scan.data.SnapshotInfo.GetId()
+		if current, ok := sm.SnapshotID2RefIndex.Get(id); !ok || current != refIndexes[id] {
+			store.clearRefScanIfMatch(id, scan)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(sm.loaderCtx, timeout)
+		data, err := store.scanObjectReferences(ctx, scan)
+		cancel()
+		if err != nil {
+			// Retain any verified build IDs and native manifests on retry.
+			mlog.Warn(sm.loaderCtx, "failed to load snapshot deltalog owners", mlog.Int64("id", id), mlog.Err(err))
+			ref := refIndexes[id]
+			ref.mu.Lock()
+			ref.loadState = RefIndexStateFailed
+			ref.mu.Unlock()
+		} else {
+			stage(id, data, nil)
+		}
+		if len(updates) > 0 && time.Since(lastPublish) >= time.Second {
+			publish()
+		}
+	}
+	publish()
+	return len(infos) > 0
 }
 
 // Close stops the background RefIndex loader goroutine.
@@ -715,12 +774,31 @@ func (sm *SnapshotMeta) saveSnapshot(ctx context.Context, snapshot *snapshotstor
 	segmentIDs, buildIDs := snapshotstorage.CollectSnapshotReferenceIDs(snapshot)
 	snapshot.SegmentIDs = segmentIDs
 	snapshot.BuildIDs = buildIDs
+	// Both the DataView and legacy generators pass through here. Certify the
+	// actual deltalogs before writing even an explicitly empty owner list.
+	owners := typeutil.NewUniqueSet(snapshot.GCSegmentIDs...)
+	for id := range owners {
+		if id <= 0 {
+			return merr.WrapErrDataIntegrityMsg("invalid snapshot GC owner %d", id)
+		}
+	}
 	snapshot.StorageManifests = nil
 	for _, segment := range snapshot.Segments {
+		if segment.GetSegmentId() <= 0 {
+			return merr.WrapErrDataIntegrityMsg("invalid snapshot segment ID %d", segment.GetSegmentId())
+		}
+		if err := collectSegmentDeltalogOwners(segment, owners); err != nil {
+			return err
+		}
 		if segment.GetManifestPath() != "" {
 			snapshot.StorageManifests = append(snapshot.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()})
 		}
 	}
+	snapshot.GCSegmentIDs = owners.Collect()
+	owners.Remove(segmentIDs...)
+	extra := owners.Collect()
+	slices.Sort(extra)
+	snapshot.GCReferences = &datapb.SnapshotGCReferences{ExtraSegmentIds: extra}
 
 	// Step 2: Persist via hybridSnapshotStore (MetaKV atomic MultiSave for eligible small
 	// snapshots, or existing 2PC object-storage flow).
@@ -745,18 +823,23 @@ func (sm *SnapshotMeta) saveSnapshot(ctx context.Context, snapshot *snapshotstor
 		}
 		replacement = &snapshotReplacement{legacy: legacy, retiring: deletingSnapshot(legacy)}
 	}
-	committed, ambiguous, err := store.Save(ctx, snapshot, replacement)
+	committed, refsLoaded, ambiguous, err := store.Save(ctx, snapshot, replacement)
 	if err != nil {
 		if ambiguous {
-			sm.recordPendingProtection(snapshotID, snapshot.SnapshotInfo.GetCompactionExpireTime(), snapshot.SegmentIDs, snapshot.BuildIDs)
+			sm.recordPendingProtection(snapshotID, snapshot.SnapshotInfo.GetCompactionExpireTime(), snapshot.GCSegmentIDs, snapshot.BuildIDs)
 		}
 		return err
 	}
 	snapshot.SnapshotInfo = committed
-
 	// Catalog committed — safe to insert into in-memory cache and register protection.
+	// GCSegmentIDs was finalized before acquiring pinMu (either in Step 1 or
+	// during reconciled adoption), so avoid rebuilding/sorting under pinMu.
 	sm.pinMu.Lock()
-	sm.adoptCommittedSnapshot(snapshot)
+	if refsLoaded {
+		sm.adoptCommittedSnapshot(snapshot)
+	} else {
+		sm.adoptUnloadedCommittedSnapshot(committed)
+	}
 	if replacement != nil {
 		deleteSnapshotActivePinsGauge(committed.GetCollectionId(), committed.GetName())
 		sm.swapSnapshotInfoLocked(replacement.legacy, replacement.retiring)
@@ -955,6 +1038,9 @@ func (sm *SnapshotMeta) forgetSnapshot(id int64) {
 	sm.SnapshotID2Info.Remove(id)
 	sm.SnapshotID2RefIndex.Remove(id)
 	sm.pinMu.Unlock()
+	if sm.store != nil {
+		sm.store.clearRefScan(id)
+	}
 	sm.pinLocks.Remove(id)
 	sm.RebuildAllSegmentProtection()
 }
@@ -1581,8 +1667,9 @@ func (sm *SnapshotMeta) updateSnapshotCountMetricLocked(collectionID int64, coll
 func (sm *SnapshotMeta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
-	return sm.CompactionBlockedCollections.Contain(collectionID) ||
-		sm.SnapshotPendingCollections.Contain(collectionID)
+	until, blocked := sm.CompactionBlockedCollections[collectionID]
+	return sm.SnapshotPendingCollections.Contain(collectionID) ||
+		(blocked && isProtectionActive(until, uint64(time.Now().Unix())))
 }
 
 // GetActiveCollectionIDs returns the set of collection IDs that have non-Deleting snapshots.
@@ -1788,10 +1875,10 @@ func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
 	if collectionID < 0 {
-		if sm.gcBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0 {
+		if sm.metadataBlockedCollections.Len() > 0 || sm.SnapshotPendingCollections.Len() > 0 {
 			return true
 		}
-	} else if sm.gcBlockedCollections.Contain(collectionID) || sm.SnapshotPendingCollections.Contain(collectionID) {
+	} else if sm.metadataBlockedCollections.Contain(collectionID) || sm.SnapshotPendingCollections.Contain(collectionID) {
 		return true
 	}
 	return sm.buildIDReferencedByGC.Contain(buildID)
@@ -1803,7 +1890,7 @@ func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 func (sm *SnapshotMeta) RetainedManifests() (map[int64][]string, uint64, bool) {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
-	if sm.gcBlockedCollections.Len() != 0 || len(sm.pendingProtections) > 0 {
+	if sm.metadataBlockedCollections.Len() != 0 || len(sm.pendingProtections) > 0 {
 		return nil, 0, false
 	}
 	paths := make(map[int64][]string)
@@ -1811,7 +1898,7 @@ func (sm *SnapshotMeta) RetainedManifests() (map[int64][]string, uint64, bool) {
 	sm.SnapshotID2RefIndex.Range(func(_ int64, refs *SnapshotRefIndex) bool {
 		refs.mu.RLock()
 		defer refs.mu.RUnlock()
-		if refs.loadState != RefIndexStateLoaded {
+		if refs.buildIDs == nil {
 			complete = false
 			return false
 		}
@@ -1828,13 +1915,17 @@ func (sm *SnapshotMeta) RetainedManifests() (map[int64][]string, uint64, bool) {
 func (sm *SnapshotMeta) ManifestGenerationMatches(generation uint64) bool {
 	sm.SegmentProtectionMu.RLock()
 	defer sm.SegmentProtectionMu.RUnlock()
-	return sm.manifestGeneration == generation && sm.gcBlockedCollections.Len() == 0 && len(sm.pendingProtections) == 0
+	return sm.manifestGeneration == generation && sm.metadataBlockedCollections.Len() == 0 && len(sm.pendingProtections) == 0
 }
 
 func (sm *SnapshotMeta) adoptCommittedSnapshot(data *snapshotstorage.SnapshotData) {
-	committed, segmentIDs, buildIDs := data.SnapshotInfo, data.SegmentIDs, data.BuildIDs
+	committed, buildIDs := data.SnapshotInfo, data.BuildIDs
+	gcSegmentIDs := data.GCSegmentIDs
+	if len(gcSegmentIDs) == 0 {
+		gcSegmentIDs = data.SegmentIDs
+	}
 	refs := NewSnapshotRefIndex()
-	refs.SetLoaded(segmentIDs, buildIDs, data.StorageManifests...)
+	refs.SetLoaded(gcSegmentIDs, buildIDs, data.StorageManifests...)
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
@@ -1843,7 +1934,14 @@ func (sm *SnapshotMeta) adoptCommittedSnapshot(data *snapshotstorage.SnapshotDat
 	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
 	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
 	// with CompactionExpireTime==0, because GC protection has no TTL.
-	sm.registerSnapshotProtectionLocked(committed, segmentIDs, buildIDs)
+	sm.registerSnapshotProtectionLocked(committed, gcSegmentIDs, buildIDs)
+}
+
+func (sm *SnapshotMeta) adoptUnloadedCommittedSnapshot(committed *datapb.SnapshotInfo) {
+	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
+	sm.SnapshotID2RefIndex.Insert(committed.GetId(), NewSnapshotRefIndex())
+	sm.addToSecondaryIndexes(committed)
+	sm.RebuildAllSegmentProtection()
 }
 
 // pendingSnapshotProtection keeps GC and compaction protection alive across
@@ -1963,19 +2061,8 @@ func (sm *SnapshotMeta) registerSnapshotProtectionLocked(info *datapb.SnapshotIn
 // startup, after RefIndex loader makes progress, after SaveSnapshot rollback, after
 // DropSnapshot).
 //
-// A single Range over snapshotID2Info produces 5 pieces of state under one lock,
-// keeping the two protection dimensions consistent:
-//
-//  1. segmentProtectionUntil — TTL-bound segment compaction protection
-//  2. compactionBlockedCollections — fail-closed coarse block for compaction
-//  3. segmentReferencedByGC — precise segment GC protection (no TTL)
-//  4. buildIDReferencedByGC — precise buildID GC protection (no TTL)
-//  5. gcBlockedCollections — fail-closed coarse block for GC
-//
-// Fail-closed design (both dimensions): if a snapshot's RefIndex hasn't been loaded,
-// we don't know which segments/buildIDs it references. In that case the entire
-// collection is coarsely blocked until the loader goroutine finishes, at which point
-// the next rebuild will narrow the coarse block to precise per-segment/buildID sets.
+// Build IDs and native manifest paths come from top-level metadata. Only
+// segment GC and compaction need the extra owners from legacy Avro manifests.
 //
 // TTL asymmetry between the two dimensions:
 //   - Compaction only protects snapshots whose CompactionExpireTime is still active.
@@ -1988,7 +2075,10 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	sm.manifestGeneration++
+	sm.rebuildAllSegmentProtectionLocked()
+}
 
+func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 	// Reset all protection state — the rebuild produces a complete, consistent snapshot.
 	// NOTE: snapshotPendingCollections is intentionally NOT reset here. It is a short-lived
 	// intent flag owned by SetSnapshotPending/ClearSnapshotPending (scoped to a single
@@ -1996,8 +2086,9 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	// rebuild derives from snapshotID2Info. Clearing it here would let a concurrent
 	// compaction slip through the GenSnapshot→SaveSnapshot window.
 	sm.SegmentProtectionUntil = make(map[int64]uint64)
-	compactionBlocked := typeutil.NewUniqueSet()
+	compactionBlocked := make(map[int64]uint64)
 	gcBlocked := typeutil.NewUniqueSet()
+	metadataBlocked := typeutil.NewUniqueSet()
 	segRefGC := typeutil.NewUniqueSet()
 	buildRefGC := typeutil.NewUniqueSet()
 
@@ -2006,19 +2097,19 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 		refIndex, exists := sm.SnapshotID2RefIndex.Get(id)
 		loaded := exists && refIndex.IsLoaded()
 
-		// ===== GC protection (unconditional on TTL) =====
 		if !loaded {
-			// Fail-closed: we don't know which segments/buildIDs this snapshot references.
-			// Coarse-block the entire collection for GC until the RefIndex loads.
 			gcBlocked.Insert(info.GetCollectionId())
 		} else {
-			// Precise: record every referenced segment/buildID for O(1) lookups.
-			for _, segID := range refIndex.GetSegmentIDs() {
-				segRefGC.Insert(segID)
-			}
-			for _, buildID := range refIndex.GetBuildIDs() {
-				buildRefGC.Insert(buildID)
-			}
+			segRefGC.Insert(refIndex.GetSegmentIDs()...)
+		}
+		var buildIDs []int64
+		if exists {
+			buildIDs = refIndex.GetBuildIDs()
+		}
+		if buildIDs == nil {
+			metadataBlocked.Insert(info.GetCollectionId())
+		} else {
+			buildRefGC.Insert(buildIDs...)
 		}
 
 		// ===== Compaction protection (TTL-bound) =====
@@ -2030,7 +2121,8 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 
 		if !loaded {
 			// Fail-closed: active TTL but RefIndex not loaded.
-			compactionBlocked.Insert(info.GetCollectionId())
+			collectionID := info.GetCollectionId()
+			compactionBlocked[collectionID] = max(compactionBlocked[collectionID], protectionUntil)
 			mlog.Info(context.TODO(), "blocking compaction for collection due to unloaded protected snapshot RefIndex",
 				mlog.Int64("snapshotID", id),
 				mlog.Int64("collectionID", info.GetCollectionId()),
@@ -2046,6 +2138,7 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 
 	sm.CompactionBlockedCollections = compactionBlocked
 	sm.gcBlockedCollections = gcBlocked
+	sm.metadataBlockedCollections = metadataBlocked
 	sm.segmentReferencedByGC = segRefGC
 	sm.buildIDReferencedByGC = buildRefGC
 	for _, entry := range sm.pendingProtections {
@@ -2053,7 +2146,7 @@ func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	}
 	mlog.Info(context.TODO(), "rebuilt all snapshot protection state",
 		mlog.Int("compactionProtectedSegments", len(sm.SegmentProtectionUntil)),
-		mlog.Int("compactionBlockedCollections", sm.CompactionBlockedCollections.Len()),
+		mlog.Int("compactionBlockedCollections", len(sm.CompactionBlockedCollections)),
 		mlog.Int("gcReferencedSegments", sm.segmentReferencedByGC.Len()),
 		mlog.Int("gcReferencedBuildIDs", sm.buildIDReferencedByGC.Len()),
 		mlog.Int("gcBlockedCollections", sm.gcBlockedCollections.Len()))

@@ -376,7 +376,7 @@ func (s *BumpSchemaVersionPolicySuite) TestTriggerSkipsBlockedCollection() {
 	s.bumpSchemaVersionPolicy.meta.MetaStore.PutCollection(NewBumpSchemaVersionTestCollection(collID, 2))
 	s.bumpSchemaVersionPolicy.meta.Segments.SetSegment(101, NewBumpSchemaVersionTestSegment(collID, 101, 1, storage.StorageV3, "manifest"))
 	snapMeta := &snapshot.SnapshotMeta{
-		CompactionBlockedCollections: typeutil.NewUniqueSet(collID),
+		CompactionBlockedCollections: map[int64]uint64{collID: uint64(time.Now().Add(time.Hour).Unix())},
 		SnapshotPendingCollections:   typeutil.NewUniqueSet(),
 	}
 	s.bumpSchemaVersionPolicy.meta.CompactionProtection = snapMeta
@@ -392,7 +392,7 @@ func (s *BumpSchemaVersionPolicySuite) TestTriggerSkipsSnapshotPendingCollection
 	s.bumpSchemaVersionPolicy.meta.MetaStore.PutCollection(NewBumpSchemaVersionTestCollection(collID, 2))
 	s.bumpSchemaVersionPolicy.meta.Segments.SetSegment(101, NewBumpSchemaVersionTestSegment(collID, 101, 1, storage.StorageV3, "manifest"))
 	snapMeta := &snapshot.SnapshotMeta{
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
+		CompactionBlockedCollections: make(map[int64]uint64),
 		SnapshotPendingCollections:   typeutil.NewUniqueSet(collID),
 	}
 	s.bumpSchemaVersionPolicy.meta.CompactionProtection = snapMeta
@@ -409,7 +409,7 @@ func (s *BumpSchemaVersionPolicySuite) TestTriggerSkipsSnapshotProtectedSegment(
 	s.bumpSchemaVersionPolicy.meta.MetaStore.PutCollection(NewBumpSchemaVersionTestCollection(collID, 2))
 	s.bumpSchemaVersionPolicy.meta.Segments.SetSegment(segmentID, NewBumpSchemaVersionTestSegment(collID, segmentID, 1, storage.StorageV3, "manifest"))
 	snapMeta := &snapshot.SnapshotMeta{
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
+		CompactionBlockedCollections: make(map[int64]uint64),
 		SnapshotPendingCollections:   typeutil.NewUniqueSet(),
 		SegmentProtectionUntil:       map[int64]uint64{segmentID: uint64(time.Now().Add(time.Hour).Unix())},
 	}

@@ -6200,3 +6200,113 @@ func TestGarbageCollector_V0OrphansEarlyYield(t *testing.T) {
 		assert.FileExists(t, liveByBuild[9002])
 	})
 }
+
+func TestRecycleDroppedSegment_RechecksSnapshotProtectionWithoutSummaryMode(t *testing.T) {
+	ctx := t.Context()
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	defer dm.SnapshotMeta.Close()
+	im, err := index.NewIndexMeta(ctx, m.Catalog, []int64{100})
+	require.NoError(t, err)
+	require.False(t, im.UsesSegmentSummaries())
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	m.ChunkManager = cm
+	mockRoot := mockey.Mock(binlog.GetRootPath).Return(cm.RootPath()).Build()
+	defer mockRoot.UnPatch()
+
+	deltaPath := metautil.BuildDeltaLogPath(cm.RootPath(), 100, 10, 1001, 2)
+	require.NoError(t, cm.Write(ctx, deltaPath, []byte("delta-data")))
+
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1001,
+		CollectionID:   100,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		State:          commonpb.SegmentState_Dropped,
+		StorageVersion: storage.StorageV2,
+		Deltalogs:      []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 2}}}},
+	})))
+
+	snapInfo := &datapb.SnapshotInfo{
+		Id:           5000,
+		CollectionId: 100,
+		Name:         "protect-child-delta",
+		State:        datapb.SnapshotState_SnapshotStateCommitted,
+	}
+	sm := dm.SnapshotMeta
+	sm.SnapshotID2Info.Insert(snapInfo.Id, snapInfo)
+	sm.SnapshotID2RefIndex.Insert(snapInfo.Id, snapshot.NewLoadedSnapshotRefIndex([]int64{1000, 1001}, nil))
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsSegmentGCBlocked(100, 1001))
+
+	gc := NewGarbageCollector(m, &struct{ meta.Handler }{}, GcOption{Cli: cm, IndexMeta: im, SnapshotMeta: sm})
+	defer gc.Close()
+
+	// Protected dropped child segment must survive RecycleDroppedSegment even when summary mode is disabled.
+	gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 1001)
+	require.NotNil(t, m.GetSegment(ctx, 1001))
+	require.FileExists(t, deltaPath)
+
+	// Once snapshot protection is removed, RecycleDroppedSegment reclaims both file and metadata.
+	sm.SnapshotID2Info.Remove(snapInfo.Id)
+	sm.SnapshotID2RefIndex.Remove(snapInfo.Id)
+	sm.RebuildAllSegmentProtection()
+	require.False(t, sm.IsSegmentGCBlocked(100, 1001))
+
+	gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 1001)
+	require.Nil(t, m.GetSegment(ctx, 1001))
+	require.NoFileExists(t, deltaPath)
+}
+
+func TestSnapshotOrphanCollection(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want int64
+	}{
+		{"root/delta_log/100/-1/7/1", 100},
+		{"root/insert_log/100/1/7/_delta/1.parquet", 100},
+		{"root/stats_log/100/1/7/3/1", 100},
+		{"root/bm25_stats/100/1/7/3/1", 100},
+		{"root/text_log/2/1/100/1/7/3/file", 100},
+		{"root/json_key_index_log/2/1/100/1/7/3/file", 100},
+		{"root/json_stats/3/2/1/100/1/7/3/file", 100},
+		{"root2/delta_log/100/1/7/1", -1},
+		{"root/delta_log/0/1/7/1", -1},
+		{"root/delta_log/101/1/7/1", -1},
+		{"root/delta_log/100/0/7/1", -1},
+		{"root/delta_log/100/1/8/1", -1},
+		{"root/delta_log/100/1/7/../1", -1},
+		{"root/delta_log/100/1/7", -1},
+		{"root/unknown/100/1/7/3/1", -1},
+	} {
+		require.Equal(t, tc.want, orphanCollectionID("root", tc.path, 100, 7), tc.path)
+	}
+
+	ctx := t.Context()
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	sm := dm.SnapshotMeta
+	sm.Close()
+	sm.SnapshotID2Info.Insert(1, &datapb.SnapshotInfo{Id: 1, CollectionId: 100})
+	sm.SnapshotID2RefIndex.Insert(1, snapshot.NewSnapshotRefIndex())
+	sm.SnapshotID2Info.Insert(2, &datapb.SnapshotInfo{Id: 2, CollectionId: 200})
+	sm.SnapshotID2RefIndex.Insert(2, snapshot.NewLoadedSnapshotRefIndex([]int64{2001}, nil))
+	sm.RebuildAllSegmentProtection()
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	gc := NewGarbageCollector(m, nil, GcTestDomainOption(dm, GcOption{Cli: cm}))
+	defer gc.Close()
+	blocked := metautil.BuildDeltaLogPath(cm.RootPath(), 100, 1, 1001, 1)
+	protected := metautil.BuildDeltaLogPath(cm.RootPath(), 200, 1, 2001, 1)
+	reclaim := metautil.BuildDeltaLogPath(cm.RootPath(), 200, 1, 2002, 1)
+	unknown := metautil.BuildDeltaLogPath(cm.RootPath(), 0, 1, 3001, 1)
+	for _, file := range []string{blocked, protected, reclaim, unknown} {
+		require.NoError(t, cm.Write(ctx, file, []byte("orphan")))
+	}
+	gc.RecycleUnusedBinlogFiles(ctx)
+	require.FileExists(t, blocked)
+	require.FileExists(t, protected)
+	require.NoFileExists(t, reclaim)
+	require.FileExists(t, unknown)
+}

@@ -189,6 +189,16 @@ blocks index reclamation from revision selection through pin publication.
 Queued deletes check pins again before removing files. Dropped-segment GC
 clears index readiness before removing files and keeps the manifest and task
 rows for retry.
+Snapshot metadata keeps `segment_ids` equal to its manifest inventory. In-memory
+GC references also protect compacted children whose deltalogs occur in another
+segment's snapshot manifest, across both object-storage and MetaKV snapshots,
+ambiguous-save pending protection, and retry adoption. New referenced snapshots
+store the additional owners in `gc_references.extra_segment_ids`. An empty
+message certifies that there are no extra owners. Without the message, recovery
+scans the saved manifests in batches and keeps segment GC blocked for the
+collection until all owners are known. A verified top-level inventory supplies
+build IDs and native manifests independently for index and LOB GC. Orphans with
+no reliable collection ID still use the global guard.
 
 V0 orphan GC freezes its listed directories before reading Copy ownership once.
 It then checks installed rows and scans published summaries once. A live

@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -943,7 +944,7 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 	ctx := context.Background()
 	sm := CreateTestSnapshotMeta(t)
 	snapshotData := createTestSnapshotDataForMeta()
-	// Add pre-computed IDs to test fast path
+	// Manifest inventory alone does not include compacted deltalog owners.
 	snapshotData.SegmentIDs = []int64{1001}
 	// Use the SnapshotInfo from snapshotData for catalog.ListSnapshots
 	snapshotInfo := snapshotData.SnapshotInfo
@@ -955,12 +956,23 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 	defer mock1.UnPatch()
 
 	// Mock SnapshotReader.ReadSnapshot - now called with metadataFilePath instead of collection/snapshot IDs
+	manifestPath := "s3://bucket/snapshots/100/manifests/1/1001.avro"
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 		assert.Equal(t, snapshotInfo.S3Location, metadataFilePath)
-		assert.False(t, includeSegments) // Fast path: includeSegments=false
-		return snapshotData, nil
+		assert.False(t, includeSegments)
+		return &snapshotstorage.SnapshotData{
+			SnapshotInfo:  snapshotData.SnapshotInfo,
+			ManifestPaths: []string{manifestPath},
+			SegmentIDs:    snapshotData.SegmentIDs,
+			BuildIDs:      snapshotData.BuildIDs,
+		}, nil
 	}).Build()
 	defer mock2.UnPatch()
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+		assert.Equal(t, []string{manifestPath}, paths)
+		return []*datapb.SegmentDescription{{SegmentId: 1001}}, nil
+	}).Build()
+	defer mockManifests.UnPatch()
 
 	// Act
 	err := sm.reload(ctx)
@@ -1047,8 +1059,10 @@ func TestSnapshotMeta_Reload_Concurrent_MultipleSnapshots(t *testing.T) {
 	}})
 	defer mock1.UnPatch()
 
-	// Mock SnapshotReader.ReadSnapshot - will be called with metadataFilePath (fast path)
+	// Mock SnapshotReader.ReadSnapshot - returns metadata with ManifestPaths (includeSegments=false)
+	var manifestMap sync.Map
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+		assert.False(t, includeSegments)
 		// Find snapshot by S3Location - iterate over a copy to avoid data race
 		for _, info := range snapshotInfos {
 			if info.S3Location == metadataFilePath {
@@ -1058,6 +1072,12 @@ func TestSnapshotMeta_Reload_Concurrent_MultipleSnapshots(t *testing.T) {
 				}
 				// Return a deep copy to avoid data race when reload modifies SnapshotInfo.S3Location
 				original := data.(*snapshotstorage.SnapshotData)
+				paths := make([]string, 0, len(original.Segments))
+				for _, seg := range original.Segments {
+					p := fmt.Sprintf("s3://bucket/snapshots/%d/manifests/%d.avro", info.Id, seg.GetSegmentId())
+					manifestMap.Store(p, seg)
+					paths = append(paths, p)
+				}
 				return &snapshotstorage.SnapshotData{
 					SnapshotInfo: &datapb.SnapshotInfo{
 						Id:           original.SnapshotInfo.Id,
@@ -1065,15 +1085,27 @@ func TestSnapshotMeta_Reload_Concurrent_MultipleSnapshots(t *testing.T) {
 						CollectionId: original.SnapshotInfo.CollectionId,
 						S3Location:   original.SnapshotInfo.S3Location,
 					},
-					Segments:   original.Segments,
-					Indexes:    original.Indexes,
-					SegmentIDs: original.SegmentIDs,
+					ManifestPaths: paths,
+					Indexes:       original.Indexes,
+					SegmentIDs:    original.SegmentIDs,
 				}, nil
 			}
 		}
 		return nil, errors.New("snapshot not found")
 	}).Build()
 	defer mock2.UnPatch()
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+		segs := make([]*datapb.SegmentDescription, 0, len(paths))
+		for _, p := range paths {
+			v, ok := manifestMap.Load(p)
+			if !ok {
+				return nil, fmt.Errorf("unexpected manifest path %s", p)
+			}
+			segs = append(segs, v.(*datapb.SegmentDescription))
+		}
+		return segs, nil
+	}).Build()
+	defer mockManifests.UnPatch()
 
 	// Act
 	err := sm.reload(ctx)
@@ -1132,16 +1164,29 @@ func TestSnapshotMeta_Reload_Concurrent_PartialFailure(t *testing.T) {
 		for _, info := range snapshotInfos {
 			if info.S3Location == metadataFilePath {
 				return &snapshotstorage.SnapshotData{
-					SnapshotInfo: &datapb.SnapshotInfo{Id: info.Id, CollectionId: info.CollectionId, S3Location: info.S3Location},
-					Segments:     []*datapb.SegmentDescription{{SegmentId: info.Id * 10}},
-					Indexes:      []*indexpb.IndexInfo{{IndexID: info.Id * 100}},
-					SegmentIDs:   []int64{info.Id * 10},
+					SnapshotInfo:  &datapb.SnapshotInfo{Id: info.Id, CollectionId: info.CollectionId, S3Location: info.S3Location},
+					ManifestPaths: []string{fmt.Sprintf("s3://bucket/manifests/%d.avro", info.Id*10)},
+					Indexes:       []*indexpb.IndexInfo{{IndexID: info.Id * 100}},
+					SegmentIDs:    []int64{info.Id * 10},
 				}, nil
 			}
 		}
 		return nil, errors.New("snapshot not found")
 	}).Build()
 	defer mock2.UnPatch()
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+		segs := make([]*datapb.SegmentDescription, 0, len(paths))
+		for _, p := range paths {
+			var segID int64
+			_, err := fmt.Sscanf(p, "s3://bucket/manifests/%d.avro", &segID)
+			if err != nil {
+				return nil, err
+			}
+			segs = append(segs, &datapb.SegmentDescription{SegmentId: segID})
+		}
+		return segs, nil
+	}).Build()
+	defer mockManifests.UnPatch()
 
 	// Act
 	err := sm.reload(ctx)
@@ -1692,7 +1737,6 @@ func TestSnapshotMeta_ListSnapshots_FilterByCollection(t *testing.T) {
 
 func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	// Test reload with legacy snapshots that don't have pre-computed IDs
-	// In current implementation, SegmentIDs will be empty for legacy snapshots
 	// Arrange
 	ctx := context.Background()
 	sm := CreateTestSnapshotMeta(t)
@@ -1705,12 +1749,13 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 		S3Location:   "s3://bucket/snapshots/1001/metadata.json",
 	}
 
-	// Legacy snapshot data without pre-computed IDs
+	// Legacy snapshot metadata without pre-computed SegmentIDs still lists Avro manifests.
+	legacyManifestPath := "s3://bucket/snapshots/1001/manifests/1001.avro"
 	legacySnapshotData := &snapshotstorage.SnapshotData{
-		SnapshotInfo: snapshotInfo,
-		Segments:     nil, // Not populated when includeSegments=false
-		Indexes:      nil,
-		SegmentIDs:   nil, // Empty - legacy format
+		SnapshotInfo:  snapshotInfo,
+		ManifestPaths: []string{legacyManifestPath},
+		Indexes:       nil,
+		SegmentIDs:    nil, // Empty - legacy format
 	}
 
 	// Mock catalog.ListSnapshots
@@ -1719,13 +1764,25 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 	}})
 	defer mock1.UnPatch()
 
-	// Mock SnapshotReader.ReadSnapshot - only called once with metadataFilePath
+	// Mock SnapshotReader.ReadSnapshot - metadata read does not populate Segments.
 	mock2 := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(func(ctx context.Context, metadataFilePath string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
 		assert.Equal(t, snapshotInfo.S3Location, metadataFilePath)
-		assert.False(t, includeSegments) // Should only read metadata, not full segments
+		assert.False(t, includeSegments)
 		return legacySnapshotData, nil
 	}).Build()
 	defer mock2.UnPatch()
+	var manifestReads int
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+		manifestReads++
+		assert.Equal(t, []string{legacyManifestPath}, paths)
+		return []*datapb.SegmentDescription{{
+			SegmentId: 1001,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogPath: "root/delta_log/100/10/1011/2"}},
+			}},
+		}}, nil
+	}).Build()
+	defer mockManifests.UnPatch()
 
 	// Act
 	err := sm.reload(ctx)
@@ -1744,9 +1801,16 @@ func TestSnapshotMeta_Reload_LegacyFormat_NoPrecomputedIDs(t *testing.T) {
 
 	// Manually trigger loading (simulates background goroutine)
 	sm.loadUnloadedRefIndexes()
+	sm.RebuildAllSegmentProtection()
 
-	// Legacy snapshots will have empty ID sets
-	assert.False(t, refIndex.ContainsSegment(1001))
+	// Recover both parent and compacted child owners from Avro manifests, leaving unrelated segments unblocked.
+	assert.Equal(t, 1, manifestReads)
+	assert.True(t, refIndex.IsLoaded())
+	assert.True(t, refIndex.ContainsSegment(1001))
+	assert.True(t, refIndex.ContainsSegment(1011))
+	assert.True(t, sm.IsSegmentGCBlocked(100, 1001))
+	assert.True(t, sm.IsSegmentGCBlocked(100, 1011))
+	assert.False(t, sm.IsSegmentGCBlocked(100, 1099))
 }
 
 func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
@@ -1788,7 +1852,7 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 		*count++
 
 		if metadataFilePath == newFormatInfo.S3Location {
-			// New format: return pre-computed IDs with deep copy
+			// New format: metadata carries pre-computed IDs and manifest paths (Segments nil).
 			return &snapshotstorage.SnapshotData{
 				SnapshotInfo: &datapb.SnapshotInfo{
 					Id:           newFormatInfo.Id,
@@ -1796,11 +1860,15 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 					CollectionId: newFormatInfo.CollectionId,
 					S3Location:   newFormatInfo.S3Location,
 				},
+				ManifestPaths: []string{
+					"s3://bucket/snapshots/1001/manifests/10010.avro",
+					"s3://bucket/snapshots/1001/manifests/10011.avro",
+				},
 				SegmentIDs: []int64{10010, 10011},
 			}, nil
 		}
 
-		// Legacy format: no pre-computed IDs with deep copy
+		// Legacy format: no pre-computed IDs, manifests read via ReadSegmentManifests.
 		return &snapshotstorage.SnapshotData{
 			SnapshotInfo: &datapb.SnapshotInfo{
 				Id:           legacyFormatInfo.Id,
@@ -1808,10 +1876,33 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 				CollectionId: legacyFormatInfo.CollectionId,
 				S3Location:   legacyFormatInfo.S3Location,
 			},
-			SegmentIDs: nil, // Empty - legacy format
+			ManifestPaths: []string{"s3://bucket/snapshots/1002/manifests/10020.avro"},
+			SegmentIDs:    nil, // Empty - legacy format
 		}, nil
 	}).Build()
 	defer mock2.UnPatch()
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+		segs := make([]*datapb.SegmentDescription, 0, len(paths))
+		for _, p := range paths {
+			switch p {
+			case "s3://bucket/snapshots/1001/manifests/10010.avro":
+				segs = append(segs, &datapb.SegmentDescription{SegmentId: 10010})
+			case "s3://bucket/snapshots/1001/manifests/10011.avro":
+				segs = append(segs, &datapb.SegmentDescription{SegmentId: 10011})
+			case "s3://bucket/snapshots/1002/manifests/10020.avro":
+				segs = append(segs, &datapb.SegmentDescription{
+					SegmentId: 10020,
+					Deltalogs: []*datapb.FieldBinlog{{
+						Binlogs: []*datapb.Binlog{{LogPath: "root/delta_log/100/10/10021/3"}},
+					}},
+				})
+			default:
+				return nil, fmt.Errorf("unexpected manifest path %s", p)
+			}
+		}
+		return segs, nil
+	}).Build()
+	defer mockManifests.UnPatch()
 
 	// Act
 	err := sm.reload(ctx)
@@ -1827,6 +1918,7 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 
 	// Manually trigger loading (simulates background goroutine)
 	sm.loadUnloadedRefIndexes()
+	sm.RebuildAllSegmentProtection()
 
 	// Verify each snapshot was read exactly once (no slow path fallback)
 	newRefIndex, _ := sm.SnapshotID2RefIndex.Get(1001)
@@ -1836,8 +1928,10 @@ func TestSnapshotMeta_Reload_MixedFormats(t *testing.T) {
 	assert.True(t, newRefIndex.ContainsSegment(10010))
 	assert.True(t, newRefIndex.ContainsSegment(10011))
 
-	// Verify legacy format snapshot has empty ID sets
-	assert.False(t, legacyRefIndex.ContainsSegment(10020))
+	// Verify legacy format snapshot recovers both parent and compacted child owners from manifests.
+	assert.True(t, legacyRefIndex.ContainsSegment(10020))
+	assert.True(t, legacyRefIndex.ContainsSegment(10021))
+	assert.False(t, sm.IsSegmentGCBlocked(100, 10099))
 
 	// Verify call counts
 	newCount, _ := callCounts.Load(newFormatInfo.S3Location)
@@ -1888,11 +1982,16 @@ func TestSnapshotMeta_Reload_SkipPendingAndDeletingState_WithMockey(t *testing.T
 		assert.Equal(t, committedSnapshot.S3Location, metadataFilePath)
 		readCalled = true
 		return &snapshotstorage.SnapshotData{
-			SnapshotInfo: committedSnapshot,
-			SegmentIDs:   []int64{1001},
+			SnapshotInfo:  committedSnapshot,
+			ManifestPaths: []string{"s3://bucket/committed/1001.avro"},
+			SegmentIDs:    []int64{1001},
 		}, nil
 	}).Build()
 	defer mock2.UnPatch()
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+		return []*datapb.SegmentDescription{{SegmentId: 1001}}, nil
+	}).Build()
+	defer mockManifests.UnPatch()
 
 	// Act
 	err := sm.reload(ctx)
@@ -2171,12 +2270,18 @@ func TestSnapshotMeta_LoadUnloadedRefIndexes_HungReadIsBoundedByTimeout(t *testi
 				return nil, ctx.Err()
 			}
 			return &snapshotstorage.SnapshotData{
-				SnapshotInfo: &datapb.SnapshotInfo{Id: 2},
-				SegmentIDs:   []int64{2001},
-				BuildIDs:     []int64{3001},
+				SnapshotInfo:  &datapb.SnapshotInfo{Id: 2, CollectionId: 200},
+				ManifestPaths: []string{"s3://bucket/fast/2001.avro"},
+				SegmentIDs:    []int64{2001},
+				BuildIDs:      []int64{3001},
 			}, nil
 		}).Build()
 	defer mockRead.UnPatch()
+	mockManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(
+		func(_ *snapshotstorage.SnapshotReader, _ context.Context, _ []string, _ int) ([]*datapb.SegmentDescription, error) {
+			return []*datapb.SegmentDescription{{SegmentId: 2001}}, nil
+		}).Build()
+	defer mockManifests.UnPatch()
 
 	require.NoError(t, sm.reload(ctx))
 
@@ -2553,11 +2658,32 @@ func TestSnapshotMeta_RebuildAllSegmentProtection(t *testing.T) {
 		_, exists = sm.SegmentProtectionUntil[1003]
 		assert.False(t, exists)
 		// But snapshot 3's collection should be blocked (fail-closed)
-		assert.True(t, sm.CompactionBlockedCollections.Contain(info3.GetCollectionId()))
+		assert.True(t, sm.IsCollectionCompactionBlocked(info3.GetCollectionId()))
 	})
 }
 
 func TestSnapshotMeta_IsCollectionCompactionBlocked(t *testing.T) {
+	t.Run("latest unloaded expiry and pending intent are independent", func(t *testing.T) {
+		sm := CreateTestSnapshotMetaLoaded(t)
+		defer sm.Close()
+		synctest.Test(t, func(t *testing.T) {
+			now := uint64(time.Now().Unix())
+			for id, expiry := range map[int64]uint64{1: now + 10, 2: now + 20} {
+				sm.SnapshotID2Info.Insert(id, &datapb.SnapshotInfo{Id: id, CollectionId: 100, CompactionExpireTime: expiry})
+				sm.SnapshotID2RefIndex.Insert(id, NewSnapshotRefIndex())
+			}
+			sm.RebuildAllSegmentProtection()
+			time.Sleep(10 * time.Second)
+			assert.True(t, sm.IsCollectionCompactionBlocked(100))
+			sm.SetSnapshotPending(100)
+			time.Sleep(10 * time.Second)
+			assert.True(t, sm.IsCollectionCompactionBlocked(100))
+			sm.ClearSnapshotPending(100)
+			assert.False(t, sm.IsCollectionCompactionBlocked(100))
+			assert.True(t, sm.IsSegmentGCBlocked(100, 999))
+		})
+	})
+
 	t.Run("not blocked when no protected snapshots", func(t *testing.T) {
 		sm := CreateTestSnapshotMetaLoaded(t)
 		assert.False(t, sm.IsCollectionCompactionBlocked(100))
@@ -3300,11 +3426,11 @@ func TestSnapshotMeta_RebuildAllSegmentProtection_UnifiedTwoDimensions(t *testin
 		"only segment 1001 should have precise compaction protection")
 	_, ok := sm.SegmentProtectionUntil[1001]
 	assert.True(t, ok)
-	assert.True(t, sm.CompactionBlockedCollections.Contain(200),
+	assert.Equal(t, now+3600, sm.CompactionBlockedCollections[200],
 		"coll 200 must be compaction-blocked (active TTL + unloaded)")
-	assert.False(t, sm.CompactionBlockedCollections.Contain(100),
+	assert.NotContains(t, sm.CompactionBlockedCollections, int64(100),
 		"coll 100 must NOT be compaction-blocked (both snapshots are loaded)")
-	assert.False(t, sm.CompactionBlockedCollections.Contain(300),
+	assert.NotContains(t, sm.CompactionBlockedCollections, int64(300),
 		"coll 300 must NOT be compaction-blocked (no active TTL)")
 
 	// GC state: every loaded snapshot contributes precise refs regardless of TTL,
@@ -5751,4 +5877,77 @@ func TestSnapshotMeta_PendingGCProtection(t *testing.T) {
 	sm.gcBlockedCollections.Insert(300)
 	sm.SegmentProtectionMu.Unlock()
 	assert.True(t, sm.IsOrphanGCBlocked())
+}
+
+func TestSnapshotMeta_LoadDeltalogOwnerReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		storageVersion int64
+		manifestPath   string
+		logPath        string
+		readErr        error
+		expect1001     bool
+		blocked        bool
+	}{
+		{name: "legacy delta", logPath: "root/delta_log/100/10/1001/2", expect1001: true},
+		{name: "l0 all-partitions legacy delta", logPath: "root/delta_log/100/-1/1001/2", expect1001: true},
+		{name: "v3 delta", logPath: "root/insert_log/100/10/1001/_delta/2", expect1001: true},
+		{name: "l0 all-partitions v3 delta", logPath: "root/insert_log/100/-1/1001/_delta/2", expect1001: true},
+		{name: "v3 parquet delta", logPath: "root/insert_log/100/10/1001/_delta/2.parquet", expect1001: true},
+		{name: "v3 pathless placeholder", storageVersion: storage.StorageV3, manifestPath: "root/insert_log/100/10/1000@1", logPath: "", expect1001: false, blocked: false},
+		{name: "v2 empty delta path", storageVersion: storage.StorageV2, logPath: "", expect1001: true, blocked: true},
+		{name: "malformed legacy numeric parts", logPath: "root/delta_log/abc/bad/1001/not-a-log", expect1001: true, blocked: true},
+		{name: "malformed legacy partition", logPath: "root/delta_log/100/bad/1001/2", expect1001: true, blocked: true},
+		{name: "invalid negative partition", logPath: "root/delta_log/100/-2/1001/2", expect1001: true, blocked: true},
+		{name: "malformed legacy log id", logPath: "root/delta_log/100/10/1001/not-a-log", expect1001: true, blocked: true},
+		{name: "malformed v3 collection", logPath: "root/insert_log/abc/10/1001/_delta/2", expect1001: true, blocked: true},
+		{name: "malformed v3 partition", logPath: "root/insert_log/100/bad/1001/_delta/2", expect1001: true, blocked: true},
+		{name: "unknown owner", logPath: "root/insert_log/custom/_delta/2", expect1001: true, blocked: true},
+		{name: "custom numeric base", logPath: "root/custom/100/10/1001/_delta/2", expect1001: true, blocked: true},
+		{name: "unreadable manifest", readErr: errors.New("manifest read failed"), expect1001: true, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := CreateTestSnapshotMeta(t)
+			defer sm.Close()
+			sm.SnapshotID2Info.Insert(1, &datapb.SnapshotInfo{Id: 1, CollectionId: 100})
+			sm.SnapshotID2RefIndex.Insert(1, NewSnapshotRefIndex())
+			sm.RebuildAllSegmentProtection()
+			read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).To(
+				func(_ *snapshotstorage.SnapshotReader, _ context.Context, _ string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+					require.False(t, includeSegments)
+					var storageManifests []*datapb.StorageV2SegmentManifest
+					if tc.manifestPath != "" {
+						storageManifests = []*datapb.StorageV2SegmentManifest{{
+							SegmentId: 1000,
+							Manifest:  tc.manifestPath,
+						}}
+					}
+					return &snapshotstorage.SnapshotData{
+						SnapshotInfo:     &datapb.SnapshotInfo{Id: 1, CollectionId: 100},
+						SegmentIDs:       []int64{1000},
+						BuildIDs:         []int64{5000},
+						ManifestPaths:    []string{"s3://bucket/manifests/1000.avro"},
+						StorageManifests: storageManifests,
+					}, tc.readErr
+				}).Build()
+			defer read.UnPatch()
+			readManifests := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSegmentManifests).To(
+				func(_ *snapshotstorage.SnapshotReader, _ context.Context, paths []string, _ int) ([]*datapb.SegmentDescription, error) {
+					require.Equal(t, []string{"s3://bucket/manifests/1000.avro"}, paths)
+					return []*datapb.SegmentDescription{{
+						SegmentId:      1000,
+						StorageVersion: tc.storageVersion,
+						Deltalogs:      []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: tc.logPath}}}},
+					}}, nil
+				}).Build()
+			defer readManifests.UnPatch()
+			require.True(t, sm.loadUnloadedRefIndexes())
+			sm.RebuildAllSegmentProtection()
+			assert.True(t, sm.IsSegmentGCBlocked(100, 1000))
+			assert.Equal(t, tc.expect1001, sm.IsSegmentGCBlocked(100, 1001))
+			assert.True(t, sm.IsBuildIDGCBlocked(100, 5000))
+			assert.Equal(t, tc.blocked, sm.IsSegmentGCBlocked(100, 1002))
+			assert.False(t, sm.IsSegmentGCBlocked(200, 2001))
+		})
+	}
 }

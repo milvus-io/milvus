@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestGarbageCollectorBM25OrphanFiles(t *testing.T) {
@@ -94,7 +95,11 @@ func TestGarbageCollectorBM25OrphanFiles(t *testing.T) {
 			defer blocked.UnPatch()
 			pool := conc.NewPool[struct{}](1)
 			t.Cleanup(pool.Release)
-			gc := &GarbageCollector{Meta: mt, Option: GcOption{MissingTolerance: time.Hour, RemoveObjectPool: pool, SnapshotMeta: sm}}
+			gc := &GarbageCollector{
+				Meta:             mt,
+				Option:           GcOption{MissingTolerance: time.Hour, RemoveObjectPool: pool, SnapshotMeta: sm},
+				PausedCollection: typeutil.NewConcurrentMap[int64, *gcPauseRecords](),
+			}
 			old := time.Now().Add(-2 * time.Hour)
 			if local {
 				cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))

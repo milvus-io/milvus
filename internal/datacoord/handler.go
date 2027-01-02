@@ -638,8 +638,10 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	// get delta logs from compactTo segments
+	gcSegmentIDs := typeutil.NewUniqueSet()
 	for _, segInfo := range segmentInfos {
-		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
+		gcSegmentIDs.Insert(segInfo.GetID())
+		deltalogs, owners, err := h.getCompactedDeltalogs(ctx, segInfo.GetID())
 		if err != nil {
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
 				mlog.FieldCollectionID(collectionID),
@@ -654,6 +656,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				mergeSnapshotDeltaStats(segInfo.Stats, deltalogs)
 			}
 		}
+		gcSegmentIDs.Insert(owners...)
 	}
 
 	var rootPath string
@@ -677,6 +680,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		SnapshotInfo:           &datapb.SnapshotInfo{CollectionId: collectionID, CreateTs: int64(snapshotTs), ChannelSeekPositions: channelSeekPositions},
 		Segments:               segDescList,
 		SegmentIDs:             segmentIDs,
+		GCSegmentIDs:           gcSegmentIDs.Collect(),
 		BuildIDs:               manifestBuildIDs,
 		IndexFilesFromManifest: h.s.indexMeta.UsesSegmentSummaries(),
 	}
@@ -788,35 +792,55 @@ func uncompressJSONStats(h *ServerHandler, segInfo *datapb.SegmentInfo, jsonStat
 }
 
 func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID UniqueID) ([]*datapb.FieldBinlog, error) {
-	var getChildrenDelta func(id UniqueID) ([]*datapb.FieldBinlog, error)
-	getChildrenDelta = func(id UniqueID) ([]*datapb.FieldBinlog, error) {
+	logs, _, err := h.getCompactedDeltalogs(ctx, segmentID)
+	return logs, err
+}
+
+// Collect owners from the same metadata traversal as the files they protect.
+func (h *ServerHandler) getCompactedDeltalogs(ctx context.Context, segmentID UniqueID) ([]*datapb.FieldBinlog, []int64, error) {
+	var getChildrenDelta func(id UniqueID) ([]*datapb.FieldBinlog, []int64, error)
+	getChildrenDelta = func(id UniqueID) ([]*datapb.FieldBinlog, []int64, error) {
 		children, ok := h.s.meta.GetCompactionTo(id)
 		// double-check the segment, maybe the segment is being dropped concurrently.
 		if !ok {
 			mlog.Warn(ctx, "failed to get segment, this may have been cleaned", mlog.FieldSegmentID(id))
 			err := merr.WrapErrSegmentNotFound(id)
-			return nil, err
+			return nil, nil, err
 		}
 		allDeltaLogs := make([]*datapb.FieldBinlog, 0)
+		var owners []int64
 		for _, child := range children {
 			clonedChild := child.Clone()
 			// child segment should decompress binlog path
 			if err := binlog.DecompressBinLog(storage.DeleteBinlog, clonedChild.GetCollectionID(), clonedChild.GetPartitionID(), clonedChild.GetID(), clonedChild.GetDeltalogs()); err != nil {
 				mlog.Warn(ctx, "failed to decompress delta binlog", mlog.FieldSegmentID(clonedChild.GetID()), mlog.Err(err))
-				return nil, err
+				return nil, nil, err
 			}
 			allDeltaLogs = append(allDeltaLogs, clonedChild.GetDeltalogs()...)
-			allChildrenDeltas, err := getChildrenDelta(child.GetID())
+			if hasFieldBinlogs(clonedChild.GetDeltalogs()) {
+				owners = append(owners, clonedChild.GetID())
+			}
+			allChildrenDeltas, childOwners, err := getChildrenDelta(child.GetID())
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			allDeltaLogs = append(allDeltaLogs, allChildrenDeltas...)
+			owners = append(owners, childOwners...)
 		}
 
-		return allDeltaLogs, nil
+		return allDeltaLogs, owners, nil
 	}
 
 	return getChildrenDelta(segmentID)
+}
+
+func hasFieldBinlogs(fieldBinlogs []*datapb.FieldBinlog) bool {
+	for _, field := range fieldBinlogs {
+		if len(field.GetBinlogs()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeSnapshotDeltaStats incrementally folds compactTo deltalogs into stats

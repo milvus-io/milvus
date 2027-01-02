@@ -126,7 +126,7 @@ func CreateTestSnapshotMeta(t *testing.T) *SnapshotMeta {
 		SnapshotName2ID:              typeutil.NewConcurrentMap[typeutil.UniqueID, *typeutil.ConcurrentMap[string, typeutil.UniqueID]](),
 		CollectionID2Snapshots:       typeutil.NewConcurrentMap[typeutil.UniqueID, typeutil.UniqueSet](),
 		SegmentProtectionUntil:       make(map[int64]uint64),
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
+		CompactionBlockedCollections: make(map[int64]uint64),
 		gcBlockedCollections:         typeutil.NewUniqueSet(),
 		segmentReferencedByGC:        typeutil.NewUniqueSet(),
 		buildIDReferencedByGC:        typeutil.NewUniqueSet(),

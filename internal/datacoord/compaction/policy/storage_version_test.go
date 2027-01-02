@@ -494,7 +494,7 @@ func (s *StorageVersionUpgradePolicySuite) TestFormatRefreshRespectsSegmentFilte
 
 	s.setPolicyMeta(collID, coll, segments)
 	snapMeta := &snapshot.SnapshotMeta{
-		CompactionBlockedCollections: typeutil.NewUniqueSet(),
+		CompactionBlockedCollections: make(map[int64]uint64),
 		SnapshotPendingCollections:   typeutil.NewUniqueSet(),
 		SegmentProtectionUntil:       map[int64]uint64{105: uint64(time.Now().Add(time.Hour).Unix())},
 	}

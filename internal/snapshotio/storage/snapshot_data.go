@@ -125,6 +125,10 @@ type SnapshotData struct {
 	SegmentIDs       []int64
 	BuildIDs         []int64
 	Layout           datapb.SnapshotLayout
+	// A nil GCReferences means the writer did not certify the deltalog owner list.
+	GCReferences *datapb.SnapshotGCReferences
+	// GCSegmentIDs is the complete in-memory union, including the restore inventory.
+	GCSegmentIDs []int64
 	// IndexFilesFromManifest marks an inventory whose file paths are resolved on demand.
 	IndexFilesFromManifest bool
 	// Retain the recorded Avro version for metadata-only preflight fingerprints.
@@ -592,6 +596,7 @@ func marshalSnapshotMetadata(snapshot *SnapshotData, manifestPaths []string, sto
 		ManifestList:           manifestPaths,
 		Storagev2ManifestList:  storagev2Manifests,
 		SegmentIds:             snapshot.SegmentIDs,
+		GcReferences:           snapshot.GCReferences,
 		BuildIds:               snapshot.BuildIDs,
 		Layout:                 snapshot.Layout,
 		IndexFilesFromManifest: snapshot.IndexFilesFromManifest,
@@ -783,6 +788,7 @@ func (r *SnapshotReader) readSnapshotFromMetadata(
 		ManifestPaths:          append([]string(nil), manifestPaths...),
 		StorageManifests:       metadata.GetStoragev2ManifestList(),
 		SegmentIDs:             metadata.GetSegmentIds(),
+		GCReferences:           metadata.GetGcReferences(),
 		BuildIDs:               metadata.GetBuildIds(),
 		Layout:                 layout,
 		IndexFilesFromManifest: metadata.GetIndexFilesFromManifest(),
@@ -835,6 +841,12 @@ func (r *SnapshotReader) readSnapshotFromMetadata(
 	}
 
 	return snapshotData, nil
+}
+
+// ReadSegmentManifests reads a batch of segment manifest Avro files using the
+// reader's configured concurrency permits.
+func (r *SnapshotReader) ReadSegmentManifests(ctx context.Context, paths []string, formatVersion int) ([]*datapb.SegmentDescription, error) {
+	return r.readManifests(ctx, paths, formatVersion, r.ReadSegmentManifest)
 }
 
 func (r *SnapshotReader) readManifests(ctx context.Context, paths []string, formatVersion int, readManifest func(context.Context, string, int) (*datapb.SegmentDescription, error)) ([]*datapb.SegmentDescription, error) {

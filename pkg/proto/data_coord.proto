@@ -2411,6 +2411,8 @@ message SnapshotMetadata {
   // Build IDs not represented in the snapshot's file records resolve from the
   // exact StorageV3 manifests selected at capture time.
   bool index_files_from_manifest = 10;
+  // Present even when no extra owners exist. Older snapshots require a manifest scan.
+  SnapshotGCReferences gc_references = 11;
 }
 
 message RestoreSnapshotInfo {
@@ -2751,4 +2753,9 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+message SnapshotGCReferences {
+  // Deltalog owners outside SnapshotMetadata.segment_ids, which stays the restore inventory.
+  repeated int64 extra_segment_ids = 1;
 }
