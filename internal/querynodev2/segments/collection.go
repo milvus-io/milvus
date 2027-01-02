@@ -409,7 +409,7 @@ func (c *Collection) NewRetrievePlan(req *querypb.QueryRequest) (*segcore.Retrie
 	if c.ccollection == nil {
 		return nil, merr.WrapErrServiceInternal("create retrieve plan on released collection")
 	}
-	return segcore.NewRetrievePlan(
+	plan, err := segcore.NewRetrievePlan(
 		c.ccollection,
 		req.Req.GetSerializedExprPlan(),
 		req.Req.GetMvccTimestamp(),
@@ -418,6 +418,11 @@ func (c *Collection) NewRetrievePlan(req *querypb.QueryRequest) (*segcore.Retrie
 		req.Req.GetCollectionTtlTimestamps(),
 		req.Req.GetEntityTtlPhysicalTime(),
 	)
+	if err != nil {
+		return nil, err
+	}
+	plan.SetGuaranteeTimestamp(req.Req.GetGuaranteeTimestamp())
+	return plan, nil
 }
 
 func (c *Collection) CreateCSegment(req *segcore.CreateCSegmentRequest) (segcore.CSegment, error) {

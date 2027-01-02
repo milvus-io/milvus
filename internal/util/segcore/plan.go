@@ -71,6 +71,10 @@ func (plan *SearchPlan) SetTakeForOutputAllowed(allowed bool) {
 	C.SetSearchPlanTakeForOutputAllowed(plan.cSearchPlan, C.bool(allowed))
 }
 
+func (plan *SearchPlan) SetGuaranteeTimestamp(ts typeutil.Timestamp) {
+	C.SetSearchPlanGuaranteeTimestamp(plan.cSearchPlan, C.uint64_t(ts))
+}
+
 func (plan *SearchPlan) setMetricType(metricType string) {
 	cmt := C.CString(metricType)
 	defer C.free(unsafe.Pointer(cmt))
@@ -140,6 +144,7 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		return nil, merr.Wrap(err, "parser searchRequest failed")
 	}
 
+	plan.SetGuaranteeTimestamp(req.GetReq().GetGuaranteeTimestamp())
 	cl := req.GetReq().GetConsistencyLevel()
 
 	return &SearchRequest{
@@ -242,6 +247,10 @@ func (plan *RetrievePlan) SetIgnoreNonPk(ignore bool) {
 
 func (plan *RetrievePlan) SetTakeForOutputAllowed(allowed bool) {
 	C.SetRetrievePlanTakeForOutputAllowed(plan.cRetrievePlan, C.bool(allowed))
+}
+
+func (plan *RetrievePlan) SetGuaranteeTimestamp(ts typeutil.Timestamp) {
+	C.SetRetrievePlanGuaranteeTimestamp(plan.cRetrievePlan, C.uint64_t(ts))
 }
 
 func (plan *RetrievePlan) IsIgnoreNonPk() bool {

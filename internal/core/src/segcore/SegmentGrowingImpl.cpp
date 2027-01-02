@@ -3168,7 +3168,10 @@ SegmentGrowingImpl::BuildTextIndexForMeta(const FieldMeta& field_meta) {
         field_meta.get_analyzer_params().c_str(),
         /*enable_background_merge=*/true);
     index->Commit();
-    index->CreateReader(milvus::index::SetBitsetGrowing);
+    // A delayed automatic reload could replace the searcher after the growing
+    // index has already recorded a newer reloaded_count_.
+    index->CreateReader(milvus::index::SetBitsetGrowing,
+                        /*manual_reload=*/true);
     index->RegisterAnalyzer("milvus_tokenizer",
                             field_meta.get_analyzer_params().c_str());
     return index;
@@ -3293,7 +3296,9 @@ SegmentGrowingImpl::AddTexts(milvus::FieldId field_id,
                              const bool* texts_valid_data,
                              size_t n,
                              int64_t offset_begin) {
-    std::unique_lock lock(mutex_);
+    // Keep the index alive while it serializes its own writer. Readers can
+    // still search the published snapshot during a scalar text insert.
+    std::shared_lock lock(mutex_);
     auto iter = text_indexes_.find(field_id);
     if (iter == text_indexes_.end()) {
         ThrowInfo(ErrorCode::TextIndexNotFound,

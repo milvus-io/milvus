@@ -285,32 +285,45 @@ TextMatchIndex::AddTextsGrowing(size_t n,
                                 const std::string* texts,
                                 const bool* valids,
                                 int64_t offset_begin) {
-    // Record NULLs before indexing so validity is final for every visible document.
+    std::vector<size_t> null_offsets;
     if (valids != nullptr) {
-        std::vector<size_t> null_offsets;
-        for (int i = 0; i < n; i++) {
-            auto offset = i + offset_begin;
+        for (size_t i = 0; i < n; i++) {
             if (!valids[i]) {
-                null_offsets.push_back(offset);
+                null_offsets.push_back(offset_begin + i);
             }
         }
+    }
+    {
+        // Scalar inserts share the segment lock with readers. Keep validity
+        // updates in the same order as writer additions, before any commit.
+        std::lock_guard writer_lock(mtx_);
+        wrapper_->add_data(texts, n, offset_begin);
         if (!null_offsets.empty()) {
             std::unique_lock<folly::SharedMutex> lock(mutex_);
             null_offset_.insert(
                 null_offset_.end(), null_offsets.begin(), null_offsets.end());
         }
-    }
-    {
-        // Adding documents and committing both mutate the same Tantivy writer.
-        std::lock_guard lock(mtx_);
-        wrapper_->add_data(texts, n, offset_begin);
         if (n > 0) {
+            first_uncommitted_ = std::min(first_uncommitted_, offset_begin);
+            if (offset_begin <
+                first_unpublished_.load(std::memory_order_relaxed)) {
+                first_unpublished_.store(offset_begin,
+                                         std::memory_order_release);
+            }
             added_count_.fetch_add(static_cast<int64_t>(n),
                                    std::memory_order_release);
         }
     }
     if (shouldTriggerCommit()) {
         Commit();
+        // Nothing else refreshes the reader while no text query runs. These rows
+        // are already committed, so a failure must not fail the insert: the next
+        // read reloads again.
+        try {
+            Reload();
+        } catch (const std::exception& e) {
+            LOG_WARN("failed to refresh the growing text index: {}", e.what());
+        }
     }
 }
 
@@ -494,29 +507,42 @@ TextMatchIndex::shouldTriggerCommit() {
 }
 
 void
+TextMatchIndex::CommitLocked() {
+    wrapper_->commit();
+    first_uncommitted_ = kNoPending;
+    committed_count_.store(added_count_.load(std::memory_order_relaxed),
+                           std::memory_order_release);
+    last_commit_time_.store(stdclock::now());
+}
+
+void
+TextMatchIndex::ReloadLocked() {
+    wrapper_->reload();
+    // Inserts between Commit() and Reload() are still pending.
+    first_unpublished_.store(first_uncommitted_, std::memory_order_release);
+    reloaded_count_.store(committed_count_.load(std::memory_order_relaxed),
+                          std::memory_order_release);
+}
+
+void
 TextMatchIndex::Commit() {
-    std::unique_lock<std::mutex> lck(mtx_, std::defer_lock);
-    if (lck.try_lock()) {
-        const auto target = added_count_.load(std::memory_order_acquire);
-        wrapper_->commit();
-        committed_count_.store(target, std::memory_order_release);
-        last_commit_time_.store(stdclock::now());
+    std::unique_lock lock(mtx_, std::try_to_lock);
+    if (lock) {
+        CommitLocked();
     }
 }
 
 void
 TextMatchIndex::Reload() {
-    std::unique_lock<std::mutex> lck(mtx_, std::defer_lock);
-    if (lck.try_lock()) {
-        const auto target = committed_count_.load(std::memory_order_acquire);
-        wrapper_->reload();
-        reloaded_count_.store(target, std::memory_order_release);
+    std::unique_lock lock(mtx_, std::try_to_lock);
+    if (lock) {
+        ReloadLocked();
     }
 }
 
 void
-TextMatchIndex::CreateReader(SetBitsetFn set_bitset) {
-    wrapper_->create_reader(set_bitset);
+TextMatchIndex::CreateReader(SetBitsetFn set_bitset, bool manual_reload) {
+    wrapper_->create_reader(set_bitset, manual_reload);
 }
 
 void
@@ -527,65 +553,66 @@ TextMatchIndex::RegisterAnalyzer(const char* analyzer_name,
 
 void
 TextMatchIndex::EnsureAddedDocumentsVisible() {
-    // Counts track documents, not a contiguous row prefix. Inserts can finish
-    // out of order and a struct array row can contribute multiple documents.
-    const auto required = added_count_.load(std::memory_order_acquire);
+    RefreshReader(added_count_.load(std::memory_order_acquire), /*wait=*/true);
+}
+
+void
+TextMatchIndex::RefreshReader(int64_t required, bool wait) {
     if (reloaded_count_.load(std::memory_order_acquire) >= required) {
         return;
     }
 
-    // Commit() and Reload() use try_lock for periodic maintenance. A read
-    // requiring visibility must wait for the writer and recheck both stages.
-    std::lock_guard lock(mtx_);
+    std::unique_lock lock(mtx_, std::defer_lock);
+    if (wait) {
+        lock.lock();
+    } else if (!lock.try_lock()) {
+        return;
+    }
     if (committed_count_.load(std::memory_order_acquire) < required) {
-        const auto target = added_count_.load(std::memory_order_acquire);
-        wrapper_->commit();
-        committed_count_.store(target, std::memory_order_release);
-        last_commit_time_.store(stdclock::now());
+        CommitLocked();
     }
     if (reloaded_count_.load(std::memory_order_acquire) < required) {
-        const auto committed = committed_count_.load(std::memory_order_acquire);
-        wrapper_->reload();
-        reloaded_count_.store(committed, std::memory_order_release);
+        ReloadLocked();
     }
 }
 
-// Refresh a growing index if due, then allocate the result bitset. Shared by
-// the text-index query methods so the commit/reload logic lives in one place.
 TargetBitmap
-TextMatchIndex::PrepareBitset() {
+TextMatchIndex::PrepareBitset(std::optional<int64_t> required_end) {
     if (commit_interval_in_ms_ != std::numeric_limits<int64_t>::max()) {
-        const bool initial_publish =
-            reloaded_count_.load(std::memory_order_acquire) == 0 &&
-            added_count_.load(std::memory_order_acquire) > 0;
-        if (initial_publish) {
-            EnsureAddedDocumentsVisible();
-        } else if (shouldTriggerCommit()) {
-            Commit();
-            Reload();
-        } else if (committed_count_.load(std::memory_order_acquire) >
-                   reloaded_count_.load(std::memory_order_acquire)) {
-            Reload();
-        }
+        // The interval schedules maintenance. Only a pending document below
+        // the request's floor requires waiting, even inside the interval.
+        const bool missing =
+            required_end &&
+            first_unpublished_.load(std::memory_order_acquire) < *required_end;
+        const bool commit_due =
+            missing || reloaded_count_.load(std::memory_order_acquire) == 0 ||
+            shouldTriggerCommit();
+        const auto& required = commit_due ? added_count_ : committed_count_;
+        // Keep trying after writes stop, even for a zero-floor eventual read.
+        RefreshReader(required.load(std::memory_order_acquire),
+                      /*wait=*/!required_end || missing);
     }
     return TargetBitmap{static_cast<size_t>(Count())};
 }
 
 TargetBitmap
 TextMatchIndex::MatchQuery(const std::string& query,
-                           uint32_t min_should_match) {
+                           uint32_t min_should_match,
+                           std::optional<int64_t> required_end) {
     tracer::AutoSpan span("TextMatchIndex::MatchQuery", tracer::GetRootSpan());
-    TargetBitmap bitset = PrepareBitset();
+    TargetBitmap bitset = PrepareBitset(required_end);
     TruncateToSearcherCoverage(
         bitset, wrapper_->match_query(query, min_should_match, &bitset));
     return bitset;
 }
 
 TargetBitmap
-TextMatchIndex::PhraseMatchQuery(const std::string& query, uint32_t slop) {
+TextMatchIndex::PhraseMatchQuery(const std::string& query,
+                                 uint32_t slop,
+                                 std::optional<int64_t> required_end) {
     tracer::AutoSpan span("TextMatchIndex::PhraseMatchQuery",
                           tracer::GetRootSpan());
-    TargetBitmap bitset = PrepareBitset();
+    TargetBitmap bitset = PrepareBitset(required_end);
     TruncateToSearcherCoverage(
         bitset, wrapper_->phrase_match_query(query, slop, &bitset));
     return bitset;
@@ -593,10 +620,11 @@ TextMatchIndex::PhraseMatchQuery(const std::string& query, uint32_t slop) {
 
 TargetBitmap
 TextMatchIndex::FuzzyMatchQuery(const std::string& query,
-                                uint32_t max_edit_distance) {
+                                uint32_t max_edit_distance,
+                                std::optional<int64_t> required_end) {
     tracer::AutoSpan span("TextMatchIndex::FuzzyMatchQuery",
                           tracer::GetRootSpan());
-    TargetBitmap bitset = PrepareBitset();
+    TargetBitmap bitset = PrepareBitset(required_end);
     TruncateToSearcherCoverage(
         bitset, wrapper_->fuzzy_match_query(query, max_edit_distance, &bitset));
     return bitset;

@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <limits>
+#include <optional>
 #include <string>
 #include <boost/filesystem.hpp>
 
@@ -101,23 +103,42 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
 
  public:
     void
-    CreateReader(SetBitsetFn set_bitset);
+    CreateReader(SetBitsetFn set_bitset, bool manual_reload = false);
 
     void
     RegisterAnalyzer(const char* analyzer_name, const char* analyzer_params);
 
+    // A relaxed read can reuse the current reader if it covers [0, required_end).
+    // Without a floor, retain the interval-based publication policy.
     TargetBitmap
-    MatchQuery(const std::string& query, uint32_t min_should_match);
+    MatchQuery(const std::string& query,
+               uint32_t min_should_match,
+               std::optional<int64_t> required_end = std::nullopt);
 
     TargetBitmap
-    PhraseMatchQuery(const std::string& query, uint32_t slop);
+    PhraseMatchQuery(const std::string& query,
+                     uint32_t slop,
+                     std::optional<int64_t> required_end = std::nullopt);
 
     TargetBitmap
-    FuzzyMatchQuery(const std::string& query, uint32_t max_edit_distance);
+    FuzzyMatchQuery(const std::string& query,
+                    uint32_t max_edit_distance,
+                    std::optional<int64_t> required_end = std::nullopt);
 
  private:
+    friend struct TextMatchIndexTestAccess;
+
+    void
+    CommitLocked();
+
+    void
+    ReloadLocked();
+
+    void
+    RefreshReader(int64_t required, bool wait);
+
     TargetBitmap
-    PrepareBitset();
+    PrepareBitset(std::optional<int64_t> required_end);
 
     bool
     shouldTriggerCommit();
@@ -129,6 +150,12 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     std::atomic<int64_t> added_count_{0};
     std::atomic<int64_t> committed_count_{0};
     std::atomic<int64_t> reloaded_count_{0};
+
+    // Counts above track additions through AddTextsGrowing. Document offsets
+    // can start after a binlog-loaded prefix, so track them separately.
+    static constexpr int64_t kNoPending = std::numeric_limits<int64_t>::max();
+    int64_t first_uncommitted_{kNoPending};  // guarded by mtx_
+    std::atomic<int64_t> first_unpublished_{kNoPending};
 };
 
 class TextMatchIndexHolder {

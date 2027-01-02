@@ -30,6 +30,9 @@ class PlanNodeVisitor;
 
 struct PlanOptions {
     bool expr_use_json_stats = true;
+    // Effective request visibility floor. Zero means the caller did not
+    // supply one. The MVCC timestamp can be newer than this floor.
+    Timestamp guarantee_ts{0};
 };
 
 // Base of all Nodes

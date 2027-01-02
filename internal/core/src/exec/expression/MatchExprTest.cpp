@@ -5999,8 +5999,7 @@ namespace {
 
 // Growing text indexes commit inserted rows on a wall-clock interval, which a
 // slow build can exceed at any point. Tests of uncommitted rows use an interval
-// longer than any test run. Bounded reads keep the tail uncommitted until
-// the first Strong read makes it visible.
+// longer than any test run. The tail stays uncommitted until a read requires it.
 constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
 using proto::common::ConsistencyLevel;
 
@@ -6238,8 +6237,7 @@ TEST_P(MatchExprStructText,
         return insert;
     };
 
-    // Each uncommitted sub-phase uses a fresh segment. Rows 2-4 stay
-    // uncommitted until the first Strong read.
+    // Each sub-phase starts with rows 2-4 uncommitted.
     auto make_uncommitted_growing = [&]() {
         auto seg = CreateGrowingSegmentWithTextCommitInterval(
             schema, kTextCommitAfterTestMs);
@@ -6366,6 +6364,37 @@ TEST_P(MatchExprStructText,
         EXPECT_TRUE(bool(batch_valid[0]));
     }
     ASSERT_EQ(empty_growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+
+    // A floor through row 2 covers three rows but only two documents.
+    // Including row 3 requires the first document in the pending batch.
+    {
+        auto bytes = handle.Parse(
+            R"(match_any(reviews, text_match($[body], "needle")))");
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto read = [&](Timestamp guarantee_ts) {
+            PlanOptions options;
+            options.guarantee_ts = guarantee_ts;
+            return ExecuteQueryExprImpl(node,
+                                        empty_growing.get(),
+                                        5,
+                                        MAX_TIMESTAMP,
+                                        0,
+                                        true,
+                                        ConsistencyLevel::Bounded,
+                                        options);
+        };
+        auto old = read(2);
+        ASSERT_EQ(old.size(), 5);
+        EXPECT_TRUE(old[1]);
+        EXPECT_FALSE(old[3]);
+        EXPECT_EQ(empty_growing->GetTextIndex(nullptr, body).get()->Count(), 2);
+        auto fresh = read(3);
+        ASSERT_EQ(fresh.size(), 5);
+        EXPECT_TRUE(fresh[3]);
+        EXPECT_EQ(empty_growing->GetTextIndex(nullptr, body).get()->Count(), 5);
+    }
 
     // 2. Compound OR/AND and pure-text three-valued semantics across all 5
     // quantifiers (for both sequential and offset execution, across small and
