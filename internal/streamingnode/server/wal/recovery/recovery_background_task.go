@@ -298,6 +298,13 @@ func (rs *recoveryStorageImpl) simpleTruncateCheckpoint(ctx context.Context, che
 	if rs.truncator == nil || checkpoint == nil || checkpoint.MessageID == nil {
 		return
 	}
+	// Backfill pins and post-activation handover floors decouple physical WAL
+	// truncation from WALCheckpoint so long-running backfill never stalls the
+	// PChannel recovery tail while still preserving WAL records from T_cut onward
+	// for independent backfill scanners and post-activation crash durability.
+	if rs.pkindex != nil && rs.pkindex.BlocksTruncate(checkpoint.TimeTick, checkpoint.MessageID) {
+		return
+	}
 	_ = rs.truncator.Truncate(ctx, checkpoint.MessageID)
 }
 

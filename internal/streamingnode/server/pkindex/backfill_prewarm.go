@@ -134,6 +134,9 @@ func (r *Recovery) StartBackfillPrewarm(
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		r.mu.Lock()
 		if r.closed || r.stopped {
 			r.mu.Unlock()
@@ -149,10 +152,10 @@ func (r *Recovery) StartBackfillPrewarm(
 			if sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_FAILED &&
 				sess.failKind == streamingpb.BackfillPrewarmFailKind_BACKFILL_PREWARM_FAIL_KIND_TRANSIENT {
 				// Allow idempotent restart after a transient prewarm failure.
-				oldIdx := sess.idx
-				sess.idx = nil
-				r.m.DetachBackfillIndexInstance(vchannel, oldIdx)
-				delete(r.prewarms, vchannel)
+				// Cancel first and wait for sess.done before detaching or
+				// removing r.prewarms[vchannel] so a caller timeout never
+				// races with a still-running old prewarm goroutine or deletes
+				// its shared indexDir.
 				sess.cancel()
 				r.mu.Unlock()
 				select {
@@ -160,7 +163,18 @@ func (r *Recovery) StartBackfillPrewarm(
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
-				_ = r.m.CloseDetachedBackfillIndex(ctx, oldIdx)
+				var oldIdx *Index
+				r.mu.Lock()
+				if r.prewarms[vchannel] == sess {
+					oldIdx = sess.idx
+					sess.idx = nil
+					r.m.DetachBackfillIndexInstance(vchannel, oldIdx)
+					delete(r.prewarms, vchannel)
+				}
+				r.mu.Unlock()
+				if oldIdx != nil {
+					_ = r.m.CloseDetachedBackfillIndex(context.WithoutCancel(ctx), oldIdx)
+				}
 				continue
 			}
 			resp := &streamingpb.StartBackfillPrewarmResponse{
@@ -228,25 +242,28 @@ func (r *Recovery) StartBackfillPrewarm(
 			return nil, status.NewUnrecoverableError("unsupported primary key data type %s on vchannel %s", dt, vchannel)
 		}
 
-		// Cancel any stale prewarm left from a different index ID.
-		var oldSess *backfillPrewarmSession
-		var oldIdx *Index
+		// Cancel any stale prewarm left from a different index ID and wait for
+		// its goroutine to exit before detaching or removing r.prewarms[vchannel].
 		if prev := r.prewarms[vchannel]; prev != nil {
-			oldSess = prev
-			oldIdx = prev.idx
-			prev.idx = nil
-			r.m.DetachBackfillIndexInstance(vchannel, oldIdx)
-			delete(r.prewarms, vchannel)
-			oldSess.cancel()
-		}
-		if oldSess != nil {
+			prev.cancel()
 			r.mu.Unlock()
 			select {
-			case <-oldSess.done:
+			case <-prev.done:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			_ = r.m.CloseDetachedBackfillIndex(ctx, oldIdx)
+			var oldIdx *Index
+			r.mu.Lock()
+			if r.prewarms[vchannel] == prev {
+				oldIdx = prev.idx
+				prev.idx = nil
+				r.m.DetachBackfillIndexInstance(vchannel, oldIdx)
+				delete(r.prewarms, vchannel)
+			}
+			r.mu.Unlock()
+			if oldIdx != nil {
+				_ = r.m.CloseDetachedBackfillIndex(context.WithoutCancel(ctx), oldIdx)
+			}
 			continue
 		}
 
@@ -868,24 +885,37 @@ func (r *Recovery) maybePromoteDeferredSecondaryLocked(ctx context.Context, sess
 	if max(sess.replayedTT, r.lastLiveMsgTT) < pin.ActivateTimeTick {
 		return
 	}
-	if err := r.promotePrewarmLocked(ctx, sess, pin.ActivateTimeTick); err != nil {
+	// Use strictly persisted ticks (never volatile sess.replayedTT) so quiet
+	// CDC secondary channels do not stall waiting for a future persisted tick.
+	flushTargetTT := max(pin.ActivateTimeTick, r.lastLiveMsgTT, r.m.LastObserved())
+	alreadyDurable, err := r.promotePrewarmLocked(ctx, sess, pin.ActivateTimeTick, flushTargetTT, nil)
+	if err != nil {
 		r.logger.Warn(ctx, "failed to promote deferred CDC secondary backfill index",
 			mlog.FieldVChannel(sess.vchannel),
 			mlog.FieldIndexID(sess.indexID),
 			mlog.Err(err))
 		return
 	}
-	if r.markBackfillActivated != nil {
-		r.markBackfillActivated(sess.vchannel, sess.indexID)
+	if alreadyDurable && r.markBackfillActivated != nil {
+		r.markBackfillActivated(sess.vchannel, sess.indexID, pin.ActivateTimeTick)
 	}
 }
 
 // promotePrewarmLocked atomically promotes a caught-up prewarm session into
-// the live active index set and registers it in r.targets. Caller holds r.mu.
-func (r *Recovery) promotePrewarmLocked(ctx context.Context, sess *backfillPrewarmSession, activateTT uint64) error {
-	idx, err := r.m.PromoteBackfillIndex(ctx, sess.vchannel, sess.indexID, activateTT)
+// the live active index set and registers it in r.targets. onInstalled (if
+// non-nil) runs strictly BEFORE MarkReady / handover arming so recovery storage
+// can register ActivatePKIndex's durability hold before a fast handover can
+// commit and fire onActivationDurable. Caller holds r.mu.
+func (r *Recovery) promotePrewarmLocked(
+	ctx context.Context,
+	sess *backfillPrewarmSession,
+	activateTT uint64,
+	flushTargetTT uint64,
+	onInstalled func(),
+) (bool, error) {
+	idx, alreadyDurable, err := r.m.installPromotedBackfillIndex(sess.vchannel, sess.indexID, activateTT, flushTargetTT)
 	if err != nil {
-		return err
+		return false, err
 	}
 	delete(r.prewarms, sess.vchannel)
 	r.targets[sess.vchannel] = &target{
@@ -893,13 +923,19 @@ func (r *Recovery) promotePrewarmLocked(ctx context.Context, sess *backfillPrewa
 		pkFieldID:  sess.pkFieldID,
 		pkDataType: sess.pkDataType,
 	}
+	if onInstalled != nil {
+		onInstalled()
+	}
+	r.m.finishPromotedBackfillIndex(ctx, idx, flushTargetTT, alreadyDurable)
 	r.logger.Info(ctx, "promoted backfilled primary key index to active",
 		mlog.FieldVChannel(sess.vchannel),
 		mlog.FieldCollectionID(sess.collectionID),
 		mlog.FieldIndexID(sess.indexID),
 		mlog.Uint64("cutTimeTick", sess.cutTT),
-		mlog.Uint64("activateTimeTick", activateTT))
-	return nil
+		mlog.Uint64("activateTimeTick", activateTT),
+		mlog.Uint64("flushTargetTimeTick", flushTargetTT),
+		mlog.Bool("alreadyDurable", alreadyDurable))
+	return alreadyDurable, nil
 }
 
 // dropBackfillLocked detaches any matching backfill prewarm session and clears
@@ -953,15 +989,39 @@ func (r *Recovery) observeActivatePKIndex(
 	if !hasVchState || vchState.VChannelCheckpointTimeTick >= activateTT {
 		if hasVchState && vchState.PKIndex != nil &&
 			vchState.PKIndex.GetIndexId() == indexID &&
-			vchState.PKIndex.GetState() == streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING &&
-			vchState.PKIndex.GetActivateTimeTick() == activateTT {
-			// Replaying an already-persisted deferred CDC secondary activation.
-			if sess := r.prewarms[vchannel]; sess != nil && sess.indexID == indexID &&
-				sess.attachedLive && sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP {
-				r.maybePromoteDeferredSecondaryLocked(ctx, sess)
+			vchState.PKIndex.GetState() == streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING {
+			if vchState.PKIndex.GetActivateTimeTick() == activateTT {
+				// Replaying an already-persisted deferred CDC secondary activation.
+				if sess := r.prewarms[vchannel]; sess != nil && sess.indexID == indexID &&
+					sess.attachedLive && sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP {
+					r.maybePromoteDeferredSecondaryLocked(ctx, sess)
+				}
+				r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, "")
+				return nil, nil
 			}
-			r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, "")
-			return nil, nil
+			if vchState.PKIndex.GetActivateTimeTick() == 0 {
+				// Interleaved metadata update (e.g. CreatePartition) advanced
+				// VChannelCheckpointTimeTick past activateTT before a crash
+				// that occurred prior to post-activation handover/persistence.
+				if replicated {
+					r.m.SetBackfillPinActivateTimeTick(vchannel, indexID, activateTT)
+					if r.applyActivateOutcome != nil {
+						r.applyActivateOutcome(vchannel, indexID, activateTT, false, true, "")
+					}
+					if sess := r.prewarms[vchannel]; sess != nil && sess.indexID == indexID &&
+						sess.attachedLive && sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP {
+						r.maybePromoteDeferredSecondaryLocked(ctx, sess)
+					}
+					r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, "")
+					return nil, nil
+				}
+				failReason := "not prewarmed after crash recovery"
+				r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_NOT_PREWARMED, failReason)
+				if r.applyActivateOutcome != nil {
+					r.applyActivateOutcome(vchannel, indexID, activateTT, false, false, failReason)
+				}
+				return r.dropBackfillLocked(vchannel, indexID), nil
+			}
 		}
 		outcome := pkindexpb.ActivatePKIndexAckResult_NOT_PREWARMED
 		if replicated {
@@ -978,7 +1038,15 @@ func (r *Recovery) observeActivatePKIndex(
 
 	// Ready to activate immediately on either primary or CDC secondary.
 	if sess != nil && sess.state == streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP && sess.attachedLive {
-		if err := r.promotePrewarmLocked(ctx, sess, activateTT); err != nil {
+		// Use strictly persisted ticks (never volatile sess.replayedTT) so
+		// quiet channels do not stall explicit handover waiting for a future tick.
+		flushTargetTT := max(activateTT, r.lastLiveMsgTT, r.m.LastObserved())
+		alreadyDurable, err := r.promotePrewarmLocked(ctx, sess, activateTT, flushTargetTT, func() {
+			if r.applyActivateOutcome != nil {
+				r.applyActivateOutcome(vchannel, indexID, activateTT, true, false, "")
+			}
+		})
+		if err != nil {
 			failReason := err.Error()
 			r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_NOT_PREWARMED, failReason)
 			if r.applyActivateOutcome != nil {
@@ -986,10 +1054,12 @@ func (r *Recovery) observeActivatePKIndex(
 			}
 			return r.dropBackfillLocked(vchannel, indexID), nil
 		}
-		if r.applyActivateOutcome != nil {
-			r.applyActivateOutcome(vchannel, indexID, activateTT, true, false, "")
-		}
 		r.recordActivateOutcomeLocked(vchannel, indexID, activateTT, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, "")
+		if alreadyDurable && r.markBackfillActivated != nil {
+			return func(context.Context) {
+				r.markBackfillActivated(vchannel, indexID, activateTT)
+			}, nil
+		}
 		return nil, nil
 	}
 

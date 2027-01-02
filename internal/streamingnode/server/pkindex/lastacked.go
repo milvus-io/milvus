@@ -45,7 +45,7 @@ import (
 func (c *PChannelIndexManager) LastAcked() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.hadIndex && len(c.backfillPins) == 0 {
+	if !c.hadIndex {
 		return math.MaxUint64
 	}
 	if c.closed {
@@ -91,7 +91,7 @@ func (c *PChannelIndexManager) dirtyMinUnclamped() (uint64, bool) {
 func (c *PChannelIndexManager) lastAckedReadOnly() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.hadIndex && len(c.backfillPins) == 0 {
+	if !c.hadIndex {
 		return math.MaxUint64
 	}
 	if c.closed {
@@ -117,17 +117,6 @@ func (c *PChannelIndexManager) lastAckedLocked() uint64 {
 	v := c.lastObserved.Load()
 	if k, ok := c.dirty.min(); ok && k < v {
 		v = k
-	}
-	for _, pin := range c.backfillPins {
-		pinFloor := pin.CutTimeTick
-		if pinFloor > 0 {
-			// AckTracker.CheckpointThroughWithCount is inclusive (<= through),
-			// so pin strictly below T_cut to prevent truncating T_cut itself.
-			pinFloor--
-		}
-		if pinFloor < v {
-			v = pinFloor
-		}
 	}
 	return v
 }
@@ -160,12 +149,20 @@ func (c *PChannelIndexManager) trackDirty(idx *Index) {
 }
 
 // refreshDirty removes idx from the heap when it is no longer dirty, and
-// otherwise updates its key.
+// otherwise updates its key. While a promoted backfilled Index still has an
+// unsatisfied post-activation truncation floor (for example after an earlier
+// size/L0 handover committed below flushTargetTT), it stays marked dirty so
+// the explicit flush at flushTargetTT still fires on a quiet vchannel.
 func (c *PChannelIndexManager) refreshDirty(idx *Index) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.attachedLocked(idx) {
 		return
+	}
+	if floor, ok := c.postActivateTruncateFloors[idx.vchannel]; ok &&
+		floor.indexID == idx.indexID &&
+		idx.LastCommittedTimeTick() < floor.flushTargetTT {
+		idx.markDirty()
 	}
 	if !idx.dirty() {
 		c.dirty.remove(idx)

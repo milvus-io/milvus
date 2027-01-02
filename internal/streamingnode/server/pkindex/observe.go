@@ -335,17 +335,22 @@ func (r *Recovery) dropIndex(vchannel string, indexID int64) func(context.Contex
 		handle = r.handles[vchannel]
 		delete(r.handles, vchannel)
 	}
-	detached := r.m.DetachIndex(vchannel, indexID)
+	detached, abortedIndexID, aborted := r.m.detachIndexWithAbort(vchannel, indexID)
 	var activeAfter func(context.Context)
-	if detached || handle != nil {
+	if detached || handle != nil || aborted {
 		activeAfter = func(ctx context.Context) {
 			if handle != nil {
 				handle.Cancel()
 				_ = handle.Wait(ctx)
 			}
-			if err := r.m.DropIndex(ctx, vchannel, indexID); err != nil {
-				r.logger.Warn(ctx, "failed to drop the primary key index",
-					mlog.FieldVChannel(vchannel), mlog.FieldIndexID(indexID), mlog.Err(err))
+			if aborted && r.onBackfillActivationAborted != nil {
+				r.onBackfillActivationAborted(vchannel, abortedIndexID)
+			}
+			if detached || handle != nil {
+				if err := r.m.DropIndex(ctx, vchannel, indexID); err != nil {
+					r.logger.Warn(ctx, "failed to drop the primary key index",
+						mlog.FieldVChannel(vchannel), mlog.FieldIndexID(indexID), mlog.Err(err))
+				}
 			}
 		}
 	}

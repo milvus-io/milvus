@@ -769,3 +769,81 @@ func TestPKIndexWALAdapterBackfillingAndDeferredSecondaryActivation(t *testing.T
 	require.NoError(t, err)
 	assert.False(t, ok)
 }
+
+func TestPKIndexWALAdapterConcurrentLookupVsPromoteDeferredActivationNeverBypassesDecider(t *testing.T) {
+	const (
+		pchannel = "adapter-race-deferred-p0"
+		vchannel = "adapter-race-deferred-p0_1v0"
+		colID    = int64(1)
+	)
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+		if vch != vchannel {
+			return snpkindex.VChannelState{}, false
+		}
+		return snpkindex.VChannelState{Schema: adapterTestSchema()}, true
+	})
+	ctx := context.Background()
+
+	const (
+		writers = 8
+		rounds  = 30
+	)
+	for round := range rounds {
+		cutTT := uint64(100 + round*20)
+		actTT := cutTT + 5
+		indexID := int64(500 + round)
+
+		rec.Manager().SetBackfillPin(vchannel, snpkindex.BackfillPin{
+			CollectionID:     colID,
+			IndexID:          indexID,
+			CutTimeTick:      cutTT,
+			ActivateTimeTick: actTT,
+		})
+		_, err := rec.Manager().OpenBackfillIndex(ctx, snpkindex.IndexSpec{
+			VChannel:       vchannel,
+			CollectionID:   colID,
+			IndexID:        indexID,
+			PKDataType:     schemapb.DataType_Int64,
+			EnableTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		errs := make(chan error, writers)
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 64 {
+					target, ok, err := adapter.Lookup(vchannel)
+					if err != nil {
+						var waitErr *deferredActivationWaitError
+						if !assert.ErrorAs(t, err, &waitErr) {
+							errs <- err
+							return
+						}
+						continue
+					}
+					if !ok || target.Backfilling || target.Decider == nil {
+						errs <- assert.AnError
+						return
+					}
+				}
+			}()
+		}
+
+		close(start)
+		_, err = rec.Manager().PromoteBackfillIndex(ctx, vchannel, indexID, actTT)
+		require.NoError(t, err)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err, "concurrent Lookup bypassed Decider during deferred CDC secondary promotion in round %d", round)
+		}
+
+		// Clean up promoted index before next round.
+		require.NoError(t, rec.Manager().DropIndex(ctx, vchannel, indexID))
+	}
+}

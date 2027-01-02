@@ -138,13 +138,16 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 	// stale observedTT would otherwise see pending/promoteTT/dropped already
 	// retired by another writer and bypass deduplication or use a dropped index.
 	// Lock order is strictly a.mu -> ch.mu (PChannelIndexManager never calls back).
-	// Memory-order invariant: read ObservedTimeTick BEFORE IndexOf so an observe
-	// position strictly past T always accompanies every Index opened/detached at <= T.
+	// Memory-order invariant: read ObservedTimeTick BEFORE LookupState so an observe
+	// position strictly past T always accompanies every Index/Pin change at <= T.
+	// LookupState reads Index and BackfillPin under a single ch.mu lock so
+	// PromoteBackfillIndex cannot interleave between separate IndexOf / BackfillPinOf calls.
 	observedTT := ch.ObservedTimeTick()
-	idx, err := ch.IndexOf(vchannel)
+	state, err := ch.LookupState(vchannel)
 	if err != nil {
 		return interceptors.PKIndexTarget{}, false, err
 	}
+	idx := state.Index
 
 	// 0. Post-SwitchOver promotion barrier: wait until observe has processed
 	//    every replicated message up to promoteTT.
@@ -212,19 +215,19 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 
 	// 5. Deferred CDC secondary activation on a newly promoted primary: block
 	//    writes outside the WAL lock until local prewarm promotes and marks ready.
-	if activateTT, deferred := ch.HasDeferredBackfillActivation(vchannel); deferred {
+	if state.HasPin && state.Pin.ActivateTimeTick > 0 {
 		return interceptors.PKIndexTarget{}, false, &deferredActivationWaitError{
 			ch:       ch,
 			vchannel: vchannel,
-			tt:       activateTT,
+			tt:       state.Pin.ActivateTimeTick,
 		}
 	}
 
 	// 6. BACKFILLING restriction: reject SerializedExprPlan Delete, txn DML, and legacy Insert V1.
-	if pin, hasPin := ch.BackfillPinOf(vchannel); hasPin {
+	if state.HasPin {
 		suppressedByDrop := false
 		if drop, hasDrop := a.dropped[vchannel]; hasDrop && observedTT <= drop.dropTT &&
-			pin.CutTimeTick < drop.dropTT && (drop.all || slices.Contains(drop.indexIDs, pin.IndexID)) {
+			state.Pin.CutTimeTick < drop.dropTT && (drop.all || slices.Contains(drop.indexIDs, state.Pin.IndexID)) {
 			suppressedByDrop = true
 		}
 		if !suppressedByDrop {
@@ -295,8 +298,8 @@ func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int6
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	observedTT := ch.ObservedTimeTick()
-	idx, _ := ch.IndexOf(vchannel)
-	hasPin := ch.HasBackfillPin(vchannel)
+	state, _ := ch.LookupState(vchannel)
+	idx, hasPin := state.Index, state.HasPin
 	// Lazily prune expired drop and observe barriers from any vchannel (e.g.
 	// previously dropped collections whose vchannel will never receive another Lookup).
 	for vch, d := range a.dropped {

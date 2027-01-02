@@ -381,15 +381,23 @@ func (s *statefulVChannelTracker) applyActivate(vch string, indexID int64, activ
 	s.persistNotifies++
 }
 
-func (s *statefulVChannelTracker) markActivated(vch string, indexID int64) {
+func (s *statefulVChannelTracker) markActivated(vch string, indexID int64, activateTT uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.markActivatedCall++
 	st := s.states[vch]
 	if st.PKIndex == nil || st.PKIndex.GetIndexId() != indexID ||
-		st.PKIndex.GetState() != streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING ||
-		st.PKIndex.GetActivateTimeTick() == 0 {
+		st.PKIndex.GetState() != streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING {
 		return
+	}
+	if st.PKIndex.GetActivateTimeTick() == 0 {
+		if activateTT == 0 {
+			return
+		}
+		st.PKIndex.ActivateTimeTick = activateTT
+	}
+	if activateTT > st.VChannelCheckpointTimeTick {
+		st.VChannelCheckpointTimeTick = activateTT
 	}
 	st.PKIndex.State = streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE
 	st.PKIndex.CutMessageId = nil
@@ -417,25 +425,34 @@ func TestBackfillPin_HoldsLastAckedOnFreshPChannel(t *testing.T) {
 	ch := env.channel(50)
 	// No active index and no backfill pin -> math.MaxUint64.
 	require.EqualValues(t, uint64(math.MaxUint64), ch.LastAcked())
+	require.False(t, ch.BlocksTruncate(100, walimplstest.NewTestMessageID(100)))
 
-	// Register pin at T_cut=100 on a fresh PChannel (!hadIndex).
+	// Register pin at T_cut=100 with CutMessageID=80 (< T_cut) on a fresh PChannel (!hadIndex).
 	ch.SetBackfillPin("v_a", BackfillPin{
 		CollectionID: 1,
 		IndexID:      10,
 		CutTimeTick:  100,
+		CutMessageID: walimplstest.NewTestMessageID(80),
 	})
 	ch.ObserveTimeTick(200, WALTailSnapshot{CompletedTimeTick: 180})
-	// LastAcked must be strictly T_cut - 1 = 99 (never MaxUint64, never 100).
-	require.EqualValues(t, 99, ch.LastAcked())
-	require.EqualValues(t, 99, ch.lastAckedReadOnly())
+	// BackfillPin must NOT clamp LastAcked so WALCheckpoint and recovery tail advance freely.
+	require.EqualValues(t, uint64(math.MaxUint64), ch.LastAcked())
+	require.EqualValues(t, uint64(math.MaxUint64), ch.lastAckedReadOnly())
 	require.False(t, ch.holdsCheckpointBack(WALTailSnapshot{CompletedTimeTick: 180}),
 		"backfill pin alone must not trigger holdsCheckpointBack stall")
+
+	// Physical WAL truncation MUST be blocked at both >= T_cut and >= CutMessageID (including CutMessageID < T_cut).
+	require.False(t, ch.BlocksTruncate(90, walimplstest.NewTestMessageID(79)))
+	require.True(t, ch.BlocksTruncate(90, walimplstest.NewTestMessageID(80)), "cpMsgID >= CutMessageID must block truncate even when cpTT < T_cut")
+	require.True(t, ch.BlocksTruncate(100, walimplstest.NewTestMessageID(79)), "cpTT >= T_cut must block truncate")
+	require.True(t, ch.BlocksTruncate(150, walimplstest.NewTestMessageID(150)))
 
 	// Add an unrelated active dirty index on v_b whose committed TT (190) >= CompletedTimeTick (180).
 	b := env.add(ch, "v_b")
 	b.lastCommitted.Store(190)
 	b.markDirty()
 	ch.trackDirty(b)
+	require.EqualValues(t, 190, ch.LastAcked(), "unrelated dirty index determines LastAcked without backfill pin clamp")
 	require.False(t, ch.holdsCheckpointBack(WALTailSnapshot{CompletedTimeTick: 180}),
 		"backfill pin on v_a must not cause spurious stall handover on unrelated dirty v_b")
 	require.True(t, ch.holdsCheckpointBack(WALTailSnapshot{CompletedTimeTick: 195}),
@@ -488,14 +505,18 @@ func TestRecover_BackfillingStateOpensZeroEngines(t *testing.T) {
 	require.Nil(t, idx)
 	require.Empty(t, env.client.lookups)
 
-	// Backfill pin restored with cut_message_id and holds LastAcked at T_cut - 1 = 99.
+	// Backfill pin restored with cut_message_id: leaves LastAcked unblocked
+	// while blocking physical WAL truncation at >= T_cut or >= cut_message_id.
 	pin, ok := rec.Manager().BackfillPinOf(vch)
 	require.True(t, ok)
 	require.Equal(t, int64(200), pin.IndexID)
 	require.Equal(t, uint64(100), pin.CutTimeTick)
 	require.True(t, pin.CutMessageID.EQ(cutMsgID))
 	rec.ObserveMessage(ctx, bfTimeTickMsg(150))
-	require.EqualValues(t, 99, rec.LastAcked())
+	require.EqualValues(t, uint64(math.MaxUint64), rec.LastAcked())
+	require.False(t, rec.BlocksTruncate(90, walimplstest.NewTestMessageID(76)))
+	require.True(t, rec.BlocksTruncate(90, cutMsgID))
+	require.True(t, rec.BlocksTruncate(100, walimplstest.NewTestMessageID(50)))
 
 	// QueryBackfillPrewarmState reports NOT_STARTED before StartBackfillPrewarm.
 	qResp, err := rec.QueryBackfillPrewarmState(ctx, &streamingpb.QueryBackfillPrewarmStateRequest{
@@ -1370,7 +1391,8 @@ func TestDropIndexAndDropCollectionDuringBackfill(t *testing.T) {
 				tracker.setPrepared(vch, indexID, cutTT, 99)
 				rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
 				rec.ObserveMessage(ctx, bfTimeTickMsg(150))
-				require.EqualValues(t, 99, rec.LastAcked())
+				require.EqualValues(t, uint64(math.MaxUint64), rec.LastAcked())
+				require.True(t, rec.BlocksTruncate(150, walimplstest.NewTestMessageID(150)))
 
 				_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
 					Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
@@ -1395,8 +1417,9 @@ func TestDropIndexAndDropCollectionDuringBackfill(t *testing.T) {
 				}
 				after := rec.ObserveMessage(ctx, dropMsg)
 				require.False(t, rec.Manager().HasBackfillPin(vch), "pin must be cleared immediately under observe")
-				// LastAcked unblocks immediately once pin is deleted!
+				// Physical WAL truncation unblocks immediately once pin is deleted!
 				require.EqualValues(t, uint64(math.MaxUint64), rec.LastAcked())
+				require.False(t, rec.BlocksTruncate(150, walimplstest.NewTestMessageID(150)))
 
 				if after != nil {
 					after(ctx)
@@ -1411,6 +1434,7 @@ func TestDropIndexAndDropCollectionDuringBackfill(t *testing.T) {
 func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, syncScheduler{})
+	env.client.assign(testTerm)
 	const (
 		vch     = "p0_1v0"
 		colID   = int64(1)
@@ -1449,9 +1473,11 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, pkindexpb.ActivatePKIndexAckResult_ACTIVATED, outcome, "secondary WAL must never stall")
 
-	// Pin stays intact with ActivateTimeTick=150; WAL truncation stays pinned at 99.
+	// Pin stays intact with ActivateTimeTick=150; LastAcked stays unblocked while
+	// physical WAL truncation remains protected from T_cut / CutMessageID onward.
 	rec.ObserveMessage(ctx, bfTimeTickMsg(200))
-	require.EqualValues(t, 99, rec.LastAcked())
+	require.EqualValues(t, uint64(math.MaxUint64), rec.LastAcked())
+	require.True(t, rec.BlocksTruncate(200, walimplstest.NewTestMessageID(200)))
 	gotActTT, deferred := rec.Manager().HasDeferredBackfillActivation(vch)
 	require.True(t, deferred)
 	require.EqualValues(t, actTT, gotActTT)
@@ -1490,6 +1516,14 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 	require.Equal(t, int64(10), partitionOf(t, activeIdx, 2))
 	require.False(t, rec.Manager().HasBackfillPin(vch))
 
+	// Post-activation handover commits immediately at lastObserved=200 (syncScheduler),
+	// clearing postActivateTruncateFloor and firing MarkBackfillActivated.
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return tracker.markActivatedCall == 1
+	}, waitTimeout, time.Millisecond)
+	require.False(t, rec.BlocksTruncate(200, walimplstest.NewTestMessageID(200)))
 	tracker.mu.Lock()
 	assert.Equal(t, 1, tracker.markActivatedCall)
 	assert.GreaterOrEqual(t, tracker.persistNotifies, 2, "deferred promotion must trigger persist notification on quiet channel")
@@ -1499,6 +1533,7 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 	t.Run("Step-0b replay of persisted deferred CDC secondary activation promotes caught-up prewarm", func(t *testing.T) {
 		ctx := context.Background()
 		env := newTestEnv(t, syncScheduler{})
+		env.client.assign(testTerm)
 		const (
 			rVch     = "p0_2v0"
 			rColID   = int64(2)
@@ -1585,6 +1620,16 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 		require.True(t, idx.Ready())
 		require.Equal(t, int64(10), partitionOf(t, idx, 1))
 		require.Equal(t, int64(10), partitionOf(t, idx, 2))
+		// Physical truncation stays protected until persisted TimeTick reaches flushTargetTT=150
+		// and post-activation handover commits Manifest V2.
+		require.True(t, rRec.BlocksTruncate(150, walimplstest.NewTestMessageID(150)))
+		rRec.ObserveMessage(ctx, bfTimeTickMsg(rActTT))
+		require.Eventually(t, func() bool {
+			rTracker.mu.Lock()
+			defer rTracker.mu.Unlock()
+			return rTracker.markActivatedCall == 1
+		}, waitTimeout, time.Millisecond)
+		require.False(t, rRec.BlocksTruncate(150, walimplstest.NewTestMessageID(150)))
 		rTracker.mu.Lock()
 		assert.Equal(t, 1, rTracker.markActivatedCall)
 		assert.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, rTracker.states[rVch].PKIndex.GetState())
@@ -1594,6 +1639,7 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 	t.Run("quiet channel volatile-only ObserveVolatileTimeTick promotes deferred CDC secondary", func(t *testing.T) {
 		ctx := context.Background()
 		env := newTestEnv(t, syncScheduler{})
+		env.client.assign(testTerm)
 		const (
 			qVch     = "p0_3v0"
 			qColID   = int64(3)
@@ -1676,6 +1722,8 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 		}
 
 		// Quiet channel receives ONLY a volatile TimeTick >= qActTT (zero persisted messages).
+		// WaitBackfillActivation unblocks immediately while postActivateTruncateFloor protects
+		// WAL until persisted TimeTick covers flushTargetTT=qActTT and handover commits.
 		qRec.ObserveVolatileTimeTick(160)
 
 		select {
@@ -1691,9 +1739,106 @@ func TestCDCSecondaryDeferredActivationAndPromote(t *testing.T) {
 		require.True(t, idx.Ready())
 		require.Equal(t, int64(10), partitionOf(t, idx, 1))
 		require.Equal(t, int64(10), partitionOf(t, idx, 2))
+		require.True(t, qRec.BlocksTruncate(160, walimplstest.NewTestMessageID(160)))
+
+		qRec.ObserveMessage(ctx, bfTimeTickMsg(160))
+		require.Eventually(t, func() bool {
+			qTracker.mu.Lock()
+			defer qTracker.mu.Unlock()
+			return qTracker.markActivatedCall == 1
+		}, waitTimeout, time.Millisecond)
+		require.False(t, qRec.BlocksTruncate(160, walimplstest.NewTestMessageID(160)))
 		qTracker.mu.Lock()
 		assert.Equal(t, 1, qTracker.markActivatedCall)
 		assert.Equal(t, 1, qTracker.persistNotifies)
+		assert.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, qTracker.states[qVch].PKIndex.GetState())
+		qTracker.mu.Unlock()
+	})
+
+	t.Run("quiet channel already persisted at ActivateTimeTick completes handover on volatile tick without stalling", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		env.client.assign(testTerm)
+		const (
+			qVch     = "p0_4v0"
+			qColID   = int64(4)
+			qIndexID = int64(315)
+			qCutTT   = uint64(100)
+			qActTT   = uint64(150)
+		)
+		buildBaseManifest(t, env, qVch, qColID, qIndexID, qCutTT, map[int64]int64{1: 10})
+		qTracker := newStatefulVChannelTracker(qVch)
+		qTracker.mu.Lock()
+		qTracker.states[qVch] = VChannelState{
+			EverWritten:                streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_WRITTEN,
+			Schema:                     bfSchema(),
+			VChannelCheckpointTimeTick: qActTT,
+			PKIndex: &streamingpb.PKIndexOfVChannel{
+				IndexId:            qIndexID,
+				FieldId:            100,
+				CheckpointTimeTick: qCutTT,
+				State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING,
+				ActivateTimeTick:   qActTT,
+				CutMessageId:       message.MustMarshalMessageID(walimplstest.NewTestMessageID(99)),
+			},
+		}
+		qTracker.mu.Unlock()
+		metas := map[string]*streamingpb.VChannelMeta{
+			qVch: {
+				Vchannel:           qVch,
+				State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+				CheckpointTimeTick: qActTT,
+				CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+					CollectionId: qColID,
+					Schemas:      []*streamingpb.CollectionSchemaOfVChannel{{Schema: bfSchema()}},
+					PkIndex: &streamingpb.PKIndexOfVChannel{
+						IndexId:            qIndexID,
+						FieldId:            100,
+						CheckpointTimeTick: qCutTT,
+						State:              streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING,
+						ActivateTimeTick:   qActTT,
+						CutMessageId:       message.MustMarshalMessageID(walimplstest.NewTestMessageID(99)),
+					},
+				},
+			},
+		}
+		qScanner := newFakeBackfillScanner(16)
+		qRec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          qActTT, // persisted lastObserved is already at ActivateTimeTick=150
+				VChannelState: qTracker.get,
+			},
+			Metas: metas,
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				return qScanner, nil
+			},
+			ApplyActivateOutcome:  qTracker.applyActivate,
+			MarkBackfillActivated: qTracker.markActivated,
+		})
+		require.NoError(t, err)
+		require.NoError(t, qRec.Run(ctx))
+		defer qRec.Close(ctx)
+
+		_, err = qRec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: qVch, CollectionId: qColID, IndexId: qIndexID, CutTimeTick: qCutTT,
+		})
+		require.NoError(t, err)
+		qScanner.ch <- bfInsertV2Msg(qVch, qColID, 10, 140, 2)
+		qScanner.ch <- bfTimeTickMsg(145)
+		// Channel is completely quiet after Seed=150; volatile tick 250 arrives.
+		// flushTargetTT MUST use persisted max(150, 0, 150)=150 (NEVER volatile 250!),
+		// so post-activation handover commits immediately with zero extra persisted ticks!
+		qRec.ObserveVolatileTimeTick(250)
+		qScanner.ch <- bfTimeTickMsg(250)
+
+		require.Eventually(t, func() bool {
+			qTracker.mu.Lock()
+			defer qTracker.mu.Unlock()
+			return qTracker.markActivatedCall == 1
+		}, waitTimeout, time.Millisecond)
+		require.False(t, qRec.BlocksTruncate(250, walimplstest.NewTestMessageID(250)))
+		qTracker.mu.Lock()
 		assert.Equal(t, streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_ACTIVE, qTracker.states[qVch].PKIndex.GetState())
 		qTracker.mu.Unlock()
 	})
@@ -2060,4 +2205,336 @@ func TestBackfillPrewarm_OutOfLockBatchedStagingDrainAndRoundCap(t *testing.T) {
 		scanner2.ch <- bfTimeTickMsg(106)
 		waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
 	})
+}
+
+type blockingCloseScanner struct {
+	*fakeBackfillScanner
+	closeEntered chan struct{}
+	closeRelease chan struct{}
+	enterOnce    sync.Once
+}
+
+func (s *blockingCloseScanner) Close() error {
+	s.enterOnce.Do(func() {
+		if s.closeEntered != nil {
+			close(s.closeEntered)
+		}
+	})
+	if s.closeRelease != nil {
+		<-s.closeRelease
+	}
+	return s.fakeBackfillScanner.Close()
+}
+
+func TestStartBackfillPrewarm_ConcurrentRetryTimeoutDoesNotRaceRunningSession(t *testing.T) {
+	t.Run("transient retry caller timeout preserves r.prewarms and indexDir until old goroutine exits", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		const (
+			vch     = "p0_1v0"
+			colID   = int64(1)
+			indexID = int64(220)
+			cutTT   = uint64(100)
+		)
+		buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+		tracker := newStatefulVChannelTracker(vch)
+
+		closeEntered := make(chan struct{})
+		closeRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseOld := func() { releaseOnce.Do(func() { close(closeRelease) }) }
+		t.Cleanup(releaseOld)
+
+		scanner1 := &blockingCloseScanner{
+			fakeBackfillScanner: newFakeBackfillScanner(16),
+			closeEntered:        closeEntered,
+			closeRelease:        closeRelease,
+		}
+		scanner2 := newFakeBackfillScanner(16)
+		var openMu sync.Mutex
+		openCount := 0
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				openMu.Lock()
+				defer openMu.Unlock()
+				openCount++
+				if openCount == 1 {
+					return scanner1, nil
+				}
+				return scanner2, nil
+			},
+			ApplyActivateOutcome: tracker.applyActivate,
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, indexID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			s := rec.prewarms[vch]
+			return s != nil && s.handoffTT == 120
+		}, waitTimeout, time.Millisecond)
+
+		// Force transient failure via staging buffer cap while old runBackfillPrewarm
+		// goroutine blocks inside scanner1.Close() (before sess1.done closes).
+		rec.mu.Lock()
+		oldSess := rec.prewarms[vch]
+		oldSess.stagingBuffer = make([]message.ImmutableMessage, maxBackfillStagingBufferMessages)
+		rec.mu.Unlock()
+
+		rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 125, 2))
+		select {
+		case <-closeEntered:
+		case <-time.After(waitTimeout):
+			t.Fatal("old prewarm goroutine did not enter scanner1.Close()")
+		}
+
+		// Caller 1 retries with a short timeout while oldSess is STILL active.
+		shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancel()
+		_, err = rec.StartBackfillPrewarm(shortCtx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// r.prewarms[vch] MUST still point to oldSess and indexDir MUST still exist!
+		rec.mu.Lock()
+		require.Same(t, oldSess, rec.prewarms[vch], "timed-out retry must not strip r.prewarms while old goroutine is active")
+		require.NotNil(t, oldSess.idx, "timed-out retry must not detach oldSess.idx while old goroutine is active")
+		rec.mu.Unlock()
+		_, statErr := os.Stat(indexDir(env.root, vch, indexID))
+		require.NoError(t, statErr, "timed-out retry must not RemoveAll shared indexDir while old goroutine is active")
+
+		// Concurrent callers 2 & 3 wait cleanly on <-oldSess.done without starting duplicate engines.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, callErr := rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+					Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+				})
+				errCh <- callErr
+			}()
+		}
+		time.Sleep(20 * time.Millisecond)
+		openMu.Lock()
+		require.Equal(t, 1, openCount, "must not open replacement scanner before old prewarm exits")
+		openMu.Unlock()
+
+		// Unblock old goroutine -> both callers complete cleanly, single replacement session starts and catches up.
+		releaseOld()
+		wg.Wait()
+		close(errCh)
+		for callErr := range errCh {
+			require.NoError(t, callErr)
+		}
+
+		scanner2.ch <- bfInsertV2Msg(vch, colID, 10, 125, 2)
+		scanner2.ch <- bfTimeTickMsg(125)
+		waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+		if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, 130, false)); after != nil {
+			after(ctx)
+		}
+		activeIdx, err := rec.Manager().IndexOf(vch)
+		require.NoError(t, err)
+		require.NotNil(t, activeIdx)
+		require.Equal(t, int64(10), partitionOf(t, activeIdx, 1))
+		require.Equal(t, int64(10), partitionOf(t, activeIdx, 2))
+	})
+
+	t.Run("stale different-indexID replacement timeout preserves old session until exit", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		const (
+			vch      = "p0_2v0"
+			colID    = int64(2)
+			oldIdxID = int64(221)
+			newIdxID = int64(222)
+			cutTT    = uint64(100)
+		)
+		buildBaseManifest(t, env, vch, colID, oldIdxID, cutTT, map[int64]int64{1: 10})
+		tracker := newStatefulVChannelTracker(vch)
+
+		closeEntered := make(chan struct{})
+		closeRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseOld := func() { releaseOnce.Do(func() { close(closeRelease) }) }
+		t.Cleanup(releaseOld)
+
+		scanner1 := &blockingCloseScanner{
+			fakeBackfillScanner: newFakeBackfillScanner(16),
+			closeEntered:        closeEntered,
+			closeRelease:        closeRelease,
+		}
+		scanner2 := newFakeBackfillScanner(16)
+		var openMu sync.Mutex
+		openCount := 0
+
+		rec, err := Recover(ctx, env.mgr, RecoveryParam{
+			PChannelConfig: PChannelConfig{
+				PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+				Seed:          90,
+				VChannelState: tracker.get,
+			},
+			OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+				openMu.Lock()
+				defer openMu.Unlock()
+				openCount++
+				if openCount == 1 {
+					return scanner1, nil
+				}
+				return scanner2, nil
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, rec.Run(ctx))
+		defer rec.Close(ctx)
+
+		tracker.setPrepared(vch, oldIdxID, cutTT, 99)
+		rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, oldIdxID, cutTT, 99))
+		rec.ObserveMessage(ctx, bfTimeTickMsg(120))
+
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: oldIdxID, CutTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+		waitPrewarmState(t, rec, vch, oldIdxID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_REPLAYING)
+
+		// Replace pin with newIdxID while oldIdxID session is still running.
+		buildBaseManifest(t, env, vch, colID, newIdxID, 130, map[int64]int64{1: 10})
+		tracker.setPrepared(vch, newIdxID, 130, 129)
+		rec.Manager().SetBackfillPin(vch, BackfillPin{
+			CollectionID: colID,
+			IndexID:      newIdxID,
+			CutTimeTick:  130,
+			CutMessageID: walimplstest.NewTestMessageID(129),
+		})
+		rec.mu.Lock()
+		oldSess := rec.prewarms[vch]
+		rec.mu.Unlock()
+
+		// Short-timeout StartBackfillPrewarm for newIdxID cancels oldSess, hits timeout while
+		// oldSess blocks in scanner1.Close(), and MUST NOT delete r.prewarms[vch] prematurely.
+		shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancel()
+		_, err = rec.StartBackfillPrewarm(shortCtx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: newIdxID, CutTimeTick: 130,
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		select {
+		case <-closeEntered:
+		case <-time.After(waitTimeout):
+			t.Fatal("stale session was not canceled")
+		}
+		rec.mu.Lock()
+		require.Same(t, oldSess, rec.prewarms[vch])
+		rec.mu.Unlock()
+
+		// Once oldSess finishes exiting, subsequent StartBackfillPrewarm for newIdxID succeeds.
+		releaseOld()
+		_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+			Vchannel: vch, CollectionId: colID, IndexId: newIdxID, CutTimeTick: 130,
+		})
+		require.NoError(t, err)
+		scanner2.ch <- bfTimeTickMsg(130)
+		waitPrewarmState(t, rec, vch, newIdxID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+	})
+}
+
+func TestPostActivateFloor_PartialHandoverBelowFlushTargetStillCompletes(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, asyncScheduler{})
+	env.client.assign(testTerm)
+	// Set ActiveBytes = 1 so the promoted index immediately triggers a size-based handover
+	// at lastObserved=150 (< flushTargetTT=200), clearing dirtyFlag before TimeTick(205) arrives.
+	env.setParams(func(p *Params) { p.ActiveBytes = 1 })
+	const (
+		vch     = "p0_1v0"
+		colID   = int64(1)
+		indexID = int64(225)
+		cutTT   = uint64(100)
+		actTT   = uint64(200)
+	)
+	buildBaseManifest(t, env, vch, colID, indexID, cutTT, map[int64]int64{1: 10})
+	tracker := newStatefulVChannelTracker(vch)
+	scanner := newFakeBackfillScanner(16)
+
+	rec, err := Recover(ctx, env.mgr, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel:      types.PChannelInfo{Name: "p0", Term: testTerm},
+			Seed:          90,
+			VChannelState: tracker.get,
+		},
+		OpenBackfillScanner: func(context.Context, string, message.MessageID) (BackfillScanner, error) {
+			return scanner, nil
+		},
+		ApplyActivateOutcome: func(vchannel string, idxID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string) {
+			if !activateNow {
+				tracker.applyActivate(vchannel, idxID, activateTT, false, deferredSecondary, failReason)
+			}
+		},
+		MarkBackfillActivated: tracker.markActivated,
+	})
+	require.NoError(t, err)
+	require.NoError(t, rec.Run(ctx))
+	defer rec.Close(ctx)
+
+	tracker.setPrepared(vch, indexID, cutTT, 99)
+	rec.ObserveMessage(ctx, bfPrepareMsg(vch, colID, indexID, cutTT, 99))
+	rec.ObserveMessage(ctx, bfInsertV2Msg(vch, colID, 10, 140, 2))
+	rec.ObserveMessage(ctx, bfTimeTickMsg(150))
+
+	_, err = rec.StartBackfillPrewarm(ctx, &streamingpb.StartBackfillPrewarmRequest{
+		Vchannel: vch, CollectionId: colID, IndexId: indexID, CutTimeTick: cutTT,
+	})
+	require.NoError(t, err)
+	scanner.ch <- bfInsertV2Msg(vch, colID, 10, 140, 2)
+	scanner.ch <- bfTimeTickMsg(150)
+	waitPrewarmState(t, rec, vch, indexID, streamingpb.BackfillPrewarmState_BACKFILL_PREWARM_STATE_CAUGHT_UP)
+
+	// Activate at 200 while lastObserved is still 150: size-triggered handover runs immediately
+	// and commits at 150 (< flushTargetTT=200)!
+	if after := rec.ObserveMessage(ctx, bfActivateMsg(vch, colID, indexID, actTT, false)); after != nil {
+		after(ctx)
+	}
+	activeIdx, err := rec.Manager().IndexOf(vch)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return activeIdx.LastCommittedTimeTick() == 150
+	}, waitTimeout, time.Millisecond)
+
+	// Floor and dirty status MUST remain intact; MarkBackfillActivated MUST NOT have fired yet.
+	require.True(t, rec.BlocksTruncate(200, walimplstest.NewTestMessageID(200)))
+	require.True(t, activeIdx.dirty(), "refreshDirty must keep idx dirty while postActivateTruncateFloor is unsatisfied")
+	tracker.mu.Lock()
+	require.Zero(t, tracker.markActivatedCall)
+	tracker.mu.Unlock()
+
+	// Now advance persisted TimeTick to 205 with NO further DML writes on vch:
+	// the explicit flush at flushTargetTT=200 MUST still trigger, clear the floor, and fire MarkBackfillActivated!
+	rec.ObserveMessage(ctx, bfTimeTickMsg(205))
+	require.Eventually(t, func() bool {
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+		return tracker.markActivatedCall == 1
+	}, waitTimeout, time.Millisecond)
+	require.False(t, rec.BlocksTruncate(205, walimplstest.NewTestMessageID(205)))
+	require.EqualValues(t, 205, activeIdx.LastCommittedTimeTick())
 }

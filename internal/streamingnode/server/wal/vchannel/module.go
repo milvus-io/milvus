@@ -90,9 +90,10 @@ type VChannelRecoveryModule struct {
 	dirtySegments                  map[int64]*segment.SegmentView
 	cleanupSegments                map[int64]*segment.SegmentView
 
-	l0Materializer  *l0materializer.L0Materializer
-	l0UpperBoundSeq uint64
-	pendingDrops    []message.RetainedImmutableMessage
+	l0Materializer      *l0materializer.L0Materializer
+	l0UpperBoundSeq     uint64
+	pendingDrops        []message.RetainedImmutableMessage
+	pendingMetaPersists []pendingMetaPersist
 
 	segmentLifecycle  segment.Lifecycle
 	segmentPackWriter segment.PackWriter
@@ -100,6 +101,13 @@ type VChannelRecoveryModule struct {
 	removed          bool
 	onCleanup        func(*VChannelRecoveryModule)
 	onL0Materialized func(uint64)
+}
+
+// pendingMetaPersist holds a RetainedImmutableMessage until VChannelView
+// persists a snapshot whose version is at least targetVersion.
+type pendingMetaPersist struct {
+	targetVersion uint64
+	handle        message.RetainedImmutableMessage
 }
 
 // NewModule creates a single-vchannel recovery module.
@@ -383,7 +391,7 @@ func (m *VChannelRecoveryModule) ConsumeDirtySnapshots() []moduleapi.DirtySnapsh
 				moduleapi.SnapshotKey{PChannel: m.pchannel, VChannel: m.vchannel},
 				op,
 				snapshot,
-				func() { owner.MarkSnapshotPersisted(snapshot) },
+				func() { m.markVChannelSnapshotPersisted(owner, snapshot) },
 			))
 		}
 	}
@@ -763,6 +771,37 @@ func releaseDropHandles(handles []message.RetainedImmutableMessage) {
 			metrics.CleanupDataNodeWriteMetrics(paramtable.GetNodeID(), drop.Header().GetCollectionId())
 		}
 		handle.Release()
+	}
+}
+
+func (m *VChannelRecoveryModule) markVChannelSnapshotPersisted(
+	owner *VChannelView,
+	snapshot *streamingpb.VChannelMeta,
+) {
+	var released []message.RetainedImmutableMessage
+	m.mu.Lock()
+	persistedVer, stillDirty := owner.markSnapshotPersisted(snapshot)
+	if len(m.pendingMetaPersists) > 0 {
+		remaining := m.pendingMetaPersists[:0]
+		for _, item := range m.pendingMetaPersists {
+			if persistedVer >= item.targetVersion {
+				released = append(released, item.handle)
+			} else {
+				remaining = append(remaining, item)
+			}
+		}
+		for i := len(remaining); i < len(m.pendingMetaPersists); i++ {
+			m.pendingMetaPersists[i] = pendingMetaPersist{}
+		}
+		m.pendingMetaPersists = remaining
+	}
+	reNotify := stillDirty && len(m.pendingMetaPersists) > 0
+	m.mu.Unlock()
+	for _, h := range released {
+		h.Release()
+	}
+	if reNotify && m.runtime.Notifier != nil {
+		m.runtime.Notifier.NotifyModuleUpdated(moduleapi.ModuleNameVChannel)
 	}
 }
 

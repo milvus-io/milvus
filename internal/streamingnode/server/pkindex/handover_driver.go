@@ -271,6 +271,9 @@ func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *Index, trig
 				s.retryAt.Store(0)
 			}
 			metrics.StreamingNodePKIndexHandoverTotal.WithLabelValues(nodeID, string(trigger)).Inc()
+			if c.completePostActivateFloor(idx) {
+				retry = true
+			}
 		}
 	case errors.Is(err, context.Canceled):
 		// the Index or the scheduler is closing, this is not a failure

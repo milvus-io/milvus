@@ -78,10 +78,15 @@ type RecoveryParam struct {
 	// ApplyActivateOutcome updates VChannelView metadata on ActivatePKIndex
 	// and triggers recoveryStorageImpl.notifyPersist() when dirty changed.
 	ApplyActivateOutcome func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string)
-	// MarkBackfillActivated completes deferred CDC secondary activation on
-	// VChannelView (verifying isNormalLocked && pk.IndexId == indexID) and
-	// calls recoveryStorageImpl.notifyPersist() when dirty changed.
-	MarkBackfillActivated func(vchannel string, indexID int64)
+	// MarkBackfillActivated transitions VChannelView metadata from BACKFILLING
+	// to ACTIVE once the promoted backfilled Index commits its first
+	// post-activation handover covering activateTT (and WALCheckpoint), and
+	// persists the updated VChannelMeta before releasing ActivatePKIndex ACK.
+	MarkBackfillActivated func(vchannel string, indexID int64, activateTT uint64)
+	// OnBackfillActivationAborted releases any pending ActivatePKIndex ACK hold
+	// when DropIndex or DropCollection drops a promoted backfilled Index before
+	// its first post-activation handover completes.
+	OnBackfillActivationAborted func(vchannel string, indexID int64)
 }
 
 // target is one indexed vchannel during the recovery.
@@ -98,15 +103,16 @@ type target struct {
 // barrier, and Close in every case. One goroutine calls Run and Close, Close
 // last. Close is idempotent; Run after Close fails.
 type Recovery struct {
-	mgr                   *Manager
-	m                     *PChannelIndexManager
-	sched                 nodescheduler.Scheduler
-	tail                  func() WALTailSnapshot
-	onFatal               func(error)
-	openBackfillScanner   func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)
-	applyActivateOutcome  func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string)
-	markBackfillActivated func(vchannel string, indexID int64)
-	logger                *mlog.Logger
+	mgr                         *Manager
+	m                           *PChannelIndexManager
+	sched                       nodescheduler.Scheduler
+	tail                        func() WALTailSnapshot
+	onFatal                     func(error)
+	openBackfillScanner         func(ctx context.Context, vchannel string, startFrom message.MessageID) (BackfillScanner, error)
+	applyActivateOutcome        func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string)
+	markBackfillActivated       func(vchannel string, indexID int64, activateTT uint64)
+	onBackfillActivationAborted func(vchannel string, indexID int64)
+	logger                      *mlog.Logger
 
 	prewarmWG sync.WaitGroup
 
@@ -147,20 +153,21 @@ func Recover(ctx context.Context, mgr *Manager, p RecoveryParam) (*Recovery, err
 		return nil, errClosed("pchannel " + p.PChannel.Name)
 	}
 	r := &Recovery{
-		mgr:                   mgr,
-		m:                     m,
-		sched:                 p.Sched,
-		tail:                  p.Tail,
-		onFatal:               p.OnFatal,
-		openBackfillScanner:   p.OpenBackfillScanner,
-		applyActivateOutcome:  p.ApplyActivateOutcome,
-		markBackfillActivated: p.MarkBackfillActivated,
-		logger:                mlog.With(mlog.FieldModule("pkindex-recovery"), mlog.FieldPChannel(p.PChannel.Name), mlog.Int64("term", p.PChannel.Term)),
-		targets:               make(map[string]*target),
-		prewarms:              make(map[string]*backfillPrewarmSession),
-		lastActivateOutcome:   make(map[string]activateOutcome),
-		wipe:                  make(map[string]struct{}),
-		handles:               make(map[string]nodescheduler.TaskHandle),
+		mgr:                         mgr,
+		m:                           m,
+		sched:                       p.Sched,
+		tail:                        p.Tail,
+		onFatal:                     p.OnFatal,
+		openBackfillScanner:         p.OpenBackfillScanner,
+		applyActivateOutcome:        p.ApplyActivateOutcome,
+		markBackfillActivated:       p.MarkBackfillActivated,
+		onBackfillActivationAborted: p.OnBackfillActivationAborted,
+		logger:                      mlog.With(mlog.FieldModule("pkindex-recovery"), mlog.FieldPChannel(p.PChannel.Name), mlog.Int64("term", p.PChannel.Term)),
+		targets:                     make(map[string]*target),
+		prewarms:                    make(map[string]*backfillPrewarmSession),
+		lastActivateOutcome:         make(map[string]activateOutcome),
+		wipe:                        make(map[string]struct{}),
+		handles:                     make(map[string]nodescheduler.TaskHandle),
 	}
 	if r.sched == nil {
 		r.sched = mgr.cfg.Sched
@@ -173,6 +180,7 @@ func Recover(ctx context.Context, mgr *Manager, p RecoveryParam) (*Recovery, err
 			r.logger.Error(context.TODO(), "primary key index recovery failed, no handler marks the WAL unavailable", mlog.Err(err))
 		}
 	}
+	m.onActivationDurable = r.markBackfillActivated
 	for vchannel, meta := range p.Metas {
 		if meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || meta.GetCollectionInfo() == nil {
 			continue
@@ -537,6 +545,13 @@ func errorClass(err error) string {
 // LastAcked returns the LastAcked of the index of the pchannel, see
 // PChannelIndexManager.LastAcked.
 func (r *Recovery) LastAcked() uint64 { return r.m.LastAcked() }
+
+// BlocksTruncate reports whether truncating the physical WAL at
+// (cpTimeTick, cpMsgID) would discard records still required by an active
+// backfill pin or a promoted backfilled Index awaiting its first handover.
+func (r *Recovery) BlocksTruncate(cpTimeTick uint64, cpMsgID message.MessageID) bool {
+	return r.m.BlocksTruncate(cpTimeTick, cpMsgID)
+}
 
 // Manager returns the index of the pchannel. The WAL recovery puts it in the
 // recovery snapshot for the write path, which uses it and does not own it.
