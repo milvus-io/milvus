@@ -324,3 +324,85 @@ func TestLockManyOrderedConcurrentReversedInputs(t *testing.T) {
 	wg.Wait()
 	assert.Zero(t, keyLock.size())
 }
+
+func TestKeyLockUnlockBeforeReturningToPool(t *testing.T) {
+	const iterations = 20000
+
+	runCase := func(t *testing.T, name string, releaser func(*KeyLock[int]), acquirer func(*KeyLock[int]) bool) {
+		t.Run(name, func(t *testing.T) {
+			kl1 := NewKeyLock[int]()
+			kl2 := NewKeyLock[int]()
+
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						releaser(kl1)
+					}
+				}
+			}()
+
+			var spuriousFailures atomic.Int32
+			for i := 0; i < iterations; i++ {
+				if !acquirer(kl2) {
+					spuriousFailures.Add(1)
+				}
+			}
+
+			close(stop)
+			wg.Wait()
+
+			assert.Zero(t, spuriousFailures.Load(), "uncontended KeyLock observed a still-locked RefLock from shared pool")
+			assert.Zero(t, kl1.size())
+			assert.Zero(t, kl2.size())
+		})
+	}
+
+	runCase(t, "Unlock",
+		func(kl *KeyLock[int]) {
+			kl.Lock(1)
+			kl.Unlock(1)
+		},
+		func(kl *KeyLock[int]) bool {
+			if !kl.TryLock(2) {
+				return false
+			}
+			kl.Unlock(2)
+			return true
+		},
+	)
+
+	runCase(t, "RUnlock",
+		func(kl *KeyLock[int]) {
+			kl.RLock(1)
+			kl.RUnlock(1)
+		},
+		func(kl *KeyLock[int]) bool {
+			if !kl.TryLock(2) {
+				return false
+			}
+			kl.Unlock(2)
+			return true
+		},
+	)
+
+	runCase(t, "UnlockMany",
+		func(kl *KeyLock[int]) {
+			LockManyOrdered(kl, []int{1, 2})
+			kl.UnlockMany([]int{1, 2})
+		},
+		func(kl *KeyLock[int]) bool {
+			if !kl.TryLockMany([]int{10, 11}) {
+				return false
+			}
+			kl.UnlockMany([]int{10, 11})
+			return true
+		},
+	)
+}
