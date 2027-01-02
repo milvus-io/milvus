@@ -298,9 +298,6 @@ class FileManagerImpl : public milvus::FileManager {
 
     std::string
     GetStorageV2IndexFilePrefix() const {
-        if (fs_->type_name() == "local") {
-            return GetRemoteIndexObjectPrefixV2();
-        }
         return GetRemoteIndexFilePrefixV2();
     }
 
@@ -350,9 +347,6 @@ class FileManagerImpl : public milvus::FileManager {
 
     std::string
     GetStorageV2TextLogPrefix() const {
-        if (fs_->type_name() == "local") {
-            return GetRemoteTextLogPrefixV2();
-        }
         return GetRemoteTextLogFilePrefixV2();
     }
 
