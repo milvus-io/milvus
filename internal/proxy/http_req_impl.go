@@ -129,7 +129,11 @@ func getConnectedClients(c *gin.Context) {
 
 func getDependencies(c *gin.Context) {
 	dependencies := make(map[string]interface{})
-	dependencies["mq"] = dependency.HealthCheck(paramtable.Get().MQCfg.Type.GetValue())
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	dependencies["mq"] = dependency.HealthCheck(ctx, paramtable.Get().MQCfg.Type.GetValue())
 	etcdConfig := &paramtable.Get().EtcdCfg
 	dependencies["metastore"] = etcd.HealthCheck(
 		etcdConfig.UseEmbedEtcd.GetAsBool(),
