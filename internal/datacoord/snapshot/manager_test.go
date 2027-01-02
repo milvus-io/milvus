@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -9695,4 +9696,52 @@ func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *te
 		assert.NotContains(t, surface, secretVal)
 	}
 	assert.Contains(t, err.Error(), "<redacted>")
+}
+
+// The pin must be released when the restore fails because the caller canceled.
+// Otherwise the snapshot cannot be dropped until the pin expires.
+func TestRestoreSnapshot_CanceledCallerStillUnpins(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	require.NoError(t, catalog.SaveSnapshot(ctx, &datapb.SnapshotInfo{
+		Id: 1, CollectionId: 100, Name: "snap", State: datapb.SnapshotState_SnapshotStateCommitted,
+	}))
+	// Fail like etcd does when the context is already done.
+	var save func(*kvdatacoord.Catalog, context.Context, *datapb.SnapshotInfo) error
+	defer mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).Origin(&save).To(
+		func(c *kvdatacoord.Catalog, ctx context.Context, info *datapb.SnapshotInfo) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return save(c, ctx, info)
+		}).Build().UnPatch()
+	defer mockey.Mock((*SnapshotMeta).ReadSnapshotData).To(
+		func(*SnapshotMeta, context.Context, int64, string, bool) (*snapshotstorage.SnapshotData, error) {
+			cancel()
+			return nil, ctx.Err()
+		}).Build().UnPatch()
+
+	snapshots, err := NewSnapshotMeta(ctx, catalog, storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())))
+	require.NoError(t, err)
+	defer snapshots.Close()
+	sm := &Manager{
+		broker:          NewRestoreAbsentTargetBroker(t),
+		allocator:       &restoreAllocatorTarget{},
+		snapshotMeta:    snapshots,
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	_, err = sm.RestoreSnapshot(ctx, 100, "snap", "target", "default",
+		func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
+			return &mockBroadcastAPI{closeFn: func() {}}, nil
+		}, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	pinned, err := snapshots.HasActivePins(context.Background(), 100, "snap")
+	require.NoError(t, err)
+	require.False(t, pinned, "no pin may be left behind")
+	records, err := catalog.ListSnapshots(context.Background())
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	require.Empty(t, records[0].GetPinIds())
 }

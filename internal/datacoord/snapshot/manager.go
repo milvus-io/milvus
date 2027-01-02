@@ -693,7 +693,9 @@ func (sm *Manager) RestoreSnapshot(
 	pinOwned := true
 	defer func() {
 		if pinOwned {
-			collID, snapName, remaining, unpinErr := sm.snapshotMeta.UnpinSnapshot(ctx, pinID)
+			// The caller may have canceled ctx, which can be why the restore failed.
+			// The catalog write sets its own timeout.
+			collID, snapName, remaining, unpinErr := sm.snapshotMeta.UnpinSnapshot(context.WithoutCancel(ctx), pinID)
 			if unpinErr != nil {
 				mlog.Warn(context.TODO(), "failed to release pin on failure path",
 					mlog.Int64("pinID", pinID), mlog.Err(unpinErr))

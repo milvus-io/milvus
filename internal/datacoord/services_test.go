@@ -3098,6 +3098,18 @@ func TestServer_RollbackRestoreSnapshot(t *testing.T) {
 		assert.True(t, dropCalled)
 	})
 
+	t.Run("caller_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		mockBroker := broker.NewMockBroker(t)
+		mockBroker.EXPECT().DropCollection(mock.Anything, "test_db", "test_collection").RunAndReturn(
+			func(ctx context.Context, _, _ string) error { return ctx.Err() })
+		server := &Server{broker: mockBroker}
+
+		assert.NoError(t, server.rollbackRestoreSnapshot(ctx, "test_db", "test_collection"))
+	})
+
 	t.Run("drop_failed", func(t *testing.T) {
 		ctx := context.Background()
 

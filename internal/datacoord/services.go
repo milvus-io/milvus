@@ -2926,7 +2926,9 @@ func (s *Server) GetExportSnapshotState(
 func (s *Server) rollbackRestoreSnapshot(ctx context.Context, dbName, collectionName string) error {
 	mlog.Info(context.TODO(), "rolling back restore snapshot, dropping collection")
 
-	if err := s.broker.DropCollection(ctx, dbName, collectionName); err != nil {
+	// The caller may have canceled ctx, which can be why the restore failed.
+	// DropCollection sets its own timeout.
+	if err := s.broker.DropCollection(context.WithoutCancel(ctx), dbName, collectionName); err != nil {
 		if errors.Is(err, merr.ErrCollectionNotFound) {
 			mlog.Debug(context.TODO(), "collection not found, skipping rollback")
 			return nil
