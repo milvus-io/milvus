@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/ce"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -133,6 +134,13 @@ func (c *Core) getAlterLoadConfigOfAlterDatabase(ctx context.Context, dbName str
 	}, nil
 }
 
+// keepsLocalReplicas reports whether a property change must leave the replicas of
+// loaded collections alone. A CDC secondary that places replicas by its own config
+// takes only the properties from the primary, as it does for AlterLoadConfig.
+func keepsLocalReplicas(header *message.ReplicateHeader) bool {
+	return header != nil && paramtable.Get().StreamingCfg.ReplicationUseLocalReplicaConfig.GetAsBool()
+}
+
 func (c *DDLCallback) alterDatabaseV1AckCallback(ctx context.Context, result message.BroadcastResultAlterDatabaseMessageV2) error {
 	header := result.Message.Header()
 	body := result.Message.MustBody()
@@ -141,7 +149,7 @@ func (c *DDLCallback) alterDatabaseV1AckCallback(ctx context.Context, result mes
 	if err := c.meta.AlterDatabase(ctx, db, result.GetControlChannelResult().TimeTick); err != nil {
 		return merr.Wrap(err, "failed to alter database")
 	}
-	if body.AlterLoadConfig != nil {
+	if body.AlterLoadConfig != nil && !keepsLocalReplicas(result.Message.ReplicateHeader()) {
 		for _, collectionID := range body.AlterLoadConfig.CollectionIds {
 			err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, collectionID,
 				body.AlterLoadConfig.ReplicaNumber, body.AlterLoadConfig.ResourceGroups)

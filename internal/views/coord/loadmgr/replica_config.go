@@ -9,8 +9,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // ReplicaConfigResources supplies ID allocation and resource-group existence;
@@ -74,6 +76,35 @@ func (m *CollectionLoadManager) prepareReplicaConfig(ctx context.Context, curren
 	next := *current
 	next.Replicas = updated
 	return &next, nil
+}
+
+// localReplicas resolves the replicas of a replicated load from this cluster's
+// own cluster-level config, because the message carries the primary's placement.
+// Replicas that already fit keep their IDs, so a replay with the same config
+// changes nothing.
+func (m *CollectionLoadManager) localReplicas(ctx context.Context, collectionID int64) ([]*ReplicaAssignment, error) {
+	cfg := &paramtable.Get().QueryCoordCfg
+	// Unset config means one replica in the default resource group.
+	expected, err := ReplicaNumberByResourceGroup(
+		cfg.ClusterLevelLoadResourceGroups.GetAsStrings(),
+		max(cfg.ClusterLevelLoadReplicaNumber.GetAsInt32(), 1),
+	)
+	if err != nil {
+		return nil, err
+	}
+	for group := range expected {
+		// Do not fail: the load callback would retry while holding the shared
+		// cluster lock, and creating the group needs the exclusive one. The
+		// balancer places the replicas once the group has nodes.
+		if !m.replicas.ContainResourceGroup(ctx, group) {
+			mlog.Warn(ctx, "resource group for the local replica config does not exist yet",
+				mlog.FieldCollectionID(collectionID), mlog.String("resourceGroup", group))
+		}
+	}
+	current := m.store.GetConfig(collectionID).SortedReplicas()
+	return ReconcileReplicas(current, expected, commonpb.LoadPriority_HIGH, func() (int64, error) {
+		return m.replicas.AllocateReplicaID(ctx)
+	})
 }
 
 // SortedReplicas returns the immutable assignments in stable ID order.

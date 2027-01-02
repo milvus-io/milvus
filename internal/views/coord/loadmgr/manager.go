@@ -47,7 +47,15 @@ func (m *CollectionLoadManager) ApplyLoadConfig(ctx context.Context, msg *messag
 	if msg == nil {
 		return nil
 	}
-	return m.apply(ctx, FromAlterLoadConfigMessage(msg))
+	cfg := FromAlterLoadConfigMessage(msg)
+	if msg.GetUseLocalReplicaConfig() {
+		replicas, err := m.localReplicas(ctx, cfg.CollectionID)
+		if err != nil {
+			return err
+		}
+		cfg.Replicas = replicas
+	}
+	return m.apply(ctx, cfg)
 }
 
 // AddPartition extends an existing config under the CreatePartition DDL lock.

@@ -11262,7 +11262,7 @@ so we set 1 second here as a threshold.`,
 		Key:          "streaming.replication.useLocalReplicaConfig",
 		Version:      "2.6.0",
 		DefaultValue: "true",
-		Doc:          "when true, the secondary CDC cluster uses its own cluster-level replica/resource-group config instead of the primary's config for replicated AlterLoadConfig messages",
+		Doc:          "when true, the secondary CDC cluster uses its own cluster-level replica/resource-group config instead of the primary's config for replicated loads and for replicated collection or database property changes",
 		Export:       false,
 	}
 	p.ReplicationUseLocalReplicaConfig.Init(base.mgr)
