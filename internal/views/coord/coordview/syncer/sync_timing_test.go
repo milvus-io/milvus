@@ -87,3 +87,31 @@ func TestSyncTimingTerminalOutcomes(t *testing.T) {
 		})
 	}
 }
+
+// A node that gave up the view ends an activating sync as a failure. The same
+// report acknowledges a retirement.
+func TestSyncTimingNodeLostView(t *testing.T) {
+	for _, tc := range []struct {
+		target, reported  qviews.QueryViewState
+		operation, result string
+	}{
+		{qviews.QueryViewStatePreparing, qviews.QueryViewStateDown, "sync_preparing", "error"},
+		{qviews.QueryViewStatePreparing, qviews.QueryViewStateDropped, "sync_preparing", "error"},
+		{qviews.QueryViewStateUp, qviews.QueryViewStateDown, "sync_up", "error"},
+		{qviews.QueryViewStateUp, qviews.QueryViewStateDropped, "sync_up", "error"},
+		{qviews.QueryViewStateDown, qviews.QueryViewStateDropped, "sync_cleanup", "success"},
+	} {
+		t.Run(tc.target.String()+"/"+tc.reported.String(), func(t *testing.T) {
+			p := newPendingSyncQueryViews()
+			t.Cleanup(p.closeTiming)
+			inflight := metrics.QueryStageInflight.WithLabelValues("coord", tc.operation, "roundtrip")
+			baseline := testutil.ToFloat64(inflight)
+			before := syncStageCount(t, tc.operation, "roundtrip", tc.result)
+			p.Upsert(newTestSyncViewWithState(1, 1, tc.target, func(qviews.QueryViewAtWorkNode) bool { return true }, nil))
+			response := newTestSyncViewWithState(1, 1, tc.reported, nil, nil)
+			p.MatchResponse(response.View.IntoProto())
+			require.Equal(t, before+1, syncStageCount(t, tc.operation, "roundtrip", tc.result))
+			require.Equal(t, baseline, testutil.ToFloat64(inflight))
+		})
+	}
+}

@@ -556,6 +556,69 @@ func TestUp_QNUnrecoverable(t *testing.T) {
 	assertNoPendingSync(t, sm)
 }
 
+// TestActivatingViewLostByNode: a node that reports Down or Dropped has given up
+// the view, so Preparing and Ready → Unrecoverable.
+// pendingPersist=Unrecoverable, no sync.
+func TestActivatingViewLostByNode(t *testing.T) {
+	reports := map[string]func(*viewpb.QueryViewOfShard) qviews.QueryViewAtWorkNode{
+		"SNDown": func(view *viewpb.QueryViewOfShard) qviews.QueryViewAtWorkNode {
+			return snReport(view, qviews.QueryViewStateDown)
+		},
+		"SNDropped": func(view *viewpb.QueryViewOfShard) qviews.QueryViewAtWorkNode {
+			return snReport(view, qviews.QueryViewStateDropped)
+		},
+		"QNDropped": func(view *viewpb.QueryViewOfShard) qviews.QueryViewAtWorkNode {
+			return qnReport(view, 1, qviews.QueryViewStateDropped)
+		},
+	}
+	for _, state := range []qviews.QueryViewState{qviews.QueryViewStatePreparing, qviews.QueryViewStateReady} {
+		for name, report := range reports {
+			t.Run(state.String()+"/"+name, func(t *testing.T) {
+				view := buildTestView(1)
+				sm := NewCoordQueryViewStateMachine(view)
+				if state != qviews.QueryViewStatePreparing {
+					sm.OnNodeStateReported(qnReport(view, 1, qviews.QueryViewStateReady))
+					sm.OnNodeStateReported(snReport(view, qviews.QueryViewStateReady))
+				}
+				require.Equal(t, state, sm.State())
+				drainPending(sm)
+
+				sm.OnNodeStateReported(report(view))
+				assert.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
+				assertPendingPersistState(t, sm, qviews.QueryViewStateUnrecoverable)
+				assertNoPendingSync(t, sm)
+			})
+		}
+	}
+}
+
+// TestDropping_EarlierDroppedIsNoAck: a Dropped report that failed the activation
+// does not acknowledge the later Dropped command. Every node has to answer it.
+func TestDropping_EarlierDroppedIsNoAck(t *testing.T) {
+	view := buildTestView(1)
+	sn, qn := snReport(view, qviews.QueryViewStateDropped), qnReport(view, 1, qviews.QueryViewStateDropped)
+	for name, nodes := range map[string]struct{ lost, other qviews.QueryViewAtWorkNode }{
+		"SN": {lost: sn, other: qn},
+		"QN": {lost: qn, other: sn},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm := NewCoordQueryViewStateMachine(view)
+			sm.OnNodeStateReported(nodes.lost)
+			require.Equal(t, qviews.QueryViewStateUnrecoverable, sm.State())
+			sm.EnterDropping()
+			drainPending(sm)
+
+			sm.OnNodeStateReported(nodes.other)
+			assert.Equal(t, qviews.QueryViewStateDropping, sm.State())
+			assertNoPending(t, sm)
+
+			sm.OnNodeStateReported(nodes.lost)
+			assert.Equal(t, qviews.QueryViewStateDropped, sm.State())
+			assertPendingPersistState(t, sm, qviews.QueryViewStateDropped)
+		})
+	}
+}
+
 // TestUnrecoverable_EnterDropping_ToDropping validates Manager-triggered
 // Unrecoverable → Dropping. pendingSync=Dropped, no persist.
 func TestUnrecoverable_EnterDropping_ToDropping(t *testing.T) {
@@ -1013,7 +1076,7 @@ func TestPendingOverwrite_LastWins(t *testing.T) {
 // 7. RE-PUSH BEHAVIOR (Retries on stale node state)
 // ===========================================================================
 
-// TestReady_SNNotUpYet_RePushUp: SN reports non-Up in Ready → re-push Up.
+// TestReady_SNNotUpYet_RePushUp: SN still reports Ready in Ready → re-push Up.
 func TestReady_SNNotUpYet_RePushUp(t *testing.T) {
 	view := buildTestView(1)
 	sm := NewCoordQueryViewStateMachine(view)
@@ -1200,11 +1263,9 @@ func TestDown_QNReportIgnored(t *testing.T) {
 }
 
 // ===========================================================================
-// 10. READY STATE IGNORES QN REPORTS
+// 10. READY STATE IGNORES REPEATED QN READY REPORTS
 // ===========================================================================
 
-// TestReady_QNReportIgnored: QN reports (non-Unrecoverable) in Ready state
-// don't trigger transitions or pending operations.
 func TestReady_QNReportIgnored(t *testing.T) {
 	view := buildTestView(1)
 	sm := NewCoordQueryViewStateMachine(view)
@@ -1216,7 +1277,7 @@ func TestReady_QNReportIgnored(t *testing.T) {
 	assert.Equal(t, qviews.QueryViewStateReady, sm.State())
 	drainPending(sm)
 
-	// QN report in Ready state — ignored
+	// The QN repeats its Ready report while Coord waits for the SN.
 	sm.OnNodeStateReported(qnReport(view, 1, qviews.QueryViewStateReady))
 	assert.Equal(t, qviews.QueryViewStateReady, sm.State())
 	assertNoPending(t, sm)

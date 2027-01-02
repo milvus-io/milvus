@@ -62,18 +62,19 @@ exclusive replay start, including when only a reservation release advances it.
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
 | Ready | All SN and QNs report Ready | None |
-| Unrecoverable | Any node reports Unrecoverable | Persist Unrecoverable to ETCD |
+| Unrecoverable | Any node reports Unrecoverable, Down or Dropped | Persist Unrecoverable to ETCD |
 
 **Possible Peer States (and Coord's reaction):**
-- **SN**: Preparing / Ready / Unrecoverable / Up
+- **SN**: Preparing / Ready / Unrecoverable / Up / Down / Dropped
   - Preparing (async preparation in progress) → Coord waits.
   - Ready → Coord marks SN as ready; checks if all nodes are ready.
   - Unrecoverable → Coord transitions to Unrecoverable.
   - Up (recovery scenario: SN restored an old Up view from persistence) → Coord fast-forwards to Up.
-- **QN**: Preparing / Ready / Unrecoverable
+  - Down / Dropped (the SN gave up its local instance) → Coord transitions to Unrecoverable. That instance never becomes Ready. A WAL writer that still releases an instance from before a role change reports Unrecoverable instead.
+- **QN**: Preparing / Ready / Unrecoverable / Dropped
   - Preparing → Coord waits.
   - Ready → Coord marks this QN as ready; checks if all nodes are ready.
-  - Unrecoverable → Coord transitions to Unrecoverable.
+  - Unrecoverable / Dropped → Coord transitions to Unrecoverable.
 
 ### 1.2 Ready
 
@@ -90,15 +91,16 @@ exclusive replay start, including when only a reservation release advances it.
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
 | Up | SN confirms Up | Persist Up to ETCD |
-| Unrecoverable | Any node reports Unrecoverable | Persist Unrecoverable to ETCD |
+| Unrecoverable | Any node reports Unrecoverable, Down or Dropped | Persist Unrecoverable to ETCD |
 
 **Possible Peer States (and Coord's reaction):**
-- **SN**: Ready / Up
-  - Ready → Coord re-pushes Up or coalesces it within the original deadline.
+- **SN**: Preparing / Ready / Up / Unrecoverable / Down / Dropped
+  - Preparing (a new WAL writer builds the view again) / Ready → Coord re-pushes Up or coalesces it within the original deadline.
   - Up → Coord transitions to Up.
-- **QN**: Ready / Unrecoverable
+  - Unrecoverable / Down / Dropped → Coord transitions to Unrecoverable. It replaces the view instead of waiting for SN to rebuild it.
+- **QN**: Ready / Unrecoverable / Dropped
   - Ready → Coord does nothing; normal.
-  - Unrecoverable → Coord transitions to Unrecoverable.
+  - Unrecoverable / Dropped → Coord transitions to Unrecoverable.
 
 > Note: Ready is NOT persisted. On Coord crash recovery, ETCD still shows Preparing; Coord re-pushes and catches up from node responses.
 
@@ -175,6 +177,8 @@ exclusive replay start, including when only a reservation release advances it.
 **Entry Conditions:**
 - Any node reports Unrecoverable while Coord is in Preparing, Ready, Up, or
   Down (automatic transition).
+- Any node reports Down or Dropped while Coord is in Preparing or Ready
+  (automatic transition).
 - Manager calls `EnterUnrecoverable` from Preparing, Ready, or Up, for example
   when preempting an in-flight view or handling RequestRelease.
 
@@ -195,9 +199,9 @@ exclusive replay start, including when only a reservation release advances it.
 | Dropping | Manager calls EnterDropping (may be pushed atomically with a new view's Preparing) | Push Dropped to all nodes |
 
 **Possible Peer States (and Coord's reaction):**
-- **SN**: Preparing / Ready / Up / Unrecoverable
+- **SN**: Preparing / Ready / Up / Down / Unrecoverable / Dropped
   - Coord ignores node reports while in Unrecoverable; waits for Manager to call EnterDropping.
-- **QN**: Preparing / Ready / Unrecoverable
+- **QN**: Preparing / Ready / Unrecoverable / Dropped
   - Same as SN above.
 
 > Note: Unrecoverable is a stable state. The Manager decides when to advance to Dropping, typically after generating a replacement view so both the old view's Dropping and the new view's Preparing can be pushed atomically.
@@ -210,7 +214,9 @@ exclusive replay start, including when only a reservation release advances it.
   from Preparing, Ready, Up, or Down).
 
 **Automatic Behavior:**
-1. Push Dropped to all nodes (SN + all QNs).
+1. Push Dropped to all nodes (SN + all QNs). When Coord enters from
+   Unrecoverable, it forgets earlier node reports. A Dropped report that failed
+   the activation does not count as the answer to this push.
 
 **Transitions:**
 

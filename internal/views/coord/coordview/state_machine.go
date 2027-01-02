@@ -309,6 +309,12 @@ func (sm *CoordQueryViewStateMachine) EnterDropping() {
 		return
 	}
 	sm.state = qviews.QueryViewStateDropping
+	// A Dropped report from before this command, such as one that failed the
+	// activation, does not acknowledge it. The node may have rebuilt the view.
+	sm.snState = qviews.QueryViewStateNil
+	for id := range sm.qnStates {
+		sm.qnStates[id] = qviews.QueryViewStateNil
+	}
 	sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateDropped)
 }
 
@@ -321,12 +327,21 @@ func (sm *CoordQueryViewStateMachine) ConsumeFlush() queryViewFlush {
 
 // --- State handlers ---
 
+// nodeLostView is true when a node has given up its instance of a view. While
+// the view is Preparing or Ready, Coord replaces it instead of waiting for the
+// node to rebuild it. After that, Down and Dropped only acknowledge a retirement.
+func nodeLostView(reported qviews.QueryViewState) bool {
+	return reported == qviews.QueryViewStateUnrecoverable ||
+		reported == qviews.QueryViewStateDown ||
+		reported == qviews.QueryViewStateDropped
+}
+
 // Preparing: wait for all nodes to report Ready.
-//   - Any Unrecoverable → Unrecoverable (persist, wait for Manager).
+//   - Any Unrecoverable, Down or Dropped → Unrecoverable (persist, wait for Manager).
 //   - All ready, SN=Ready → Ready (push Up to SN).
 //   - All ready, SN=Up (recovery fast-forward) → Up (persist Up).
 func (sm *CoordQueryViewStateMachine) handlePreparing(report qviews.QueryViewAtWorkNode) {
-	if report.State() == qviews.QueryViewStateUnrecoverable {
+	if nodeLostView(report.State()) {
 		sm.transitionToUnrecoverable()
 		return
 	}
@@ -345,11 +360,11 @@ func (sm *CoordQueryViewStateMachine) handlePreparing(report qviews.QueryViewAtW
 }
 
 // Ready: wait for SN to confirm Up.
-//   - Any Unrecoverable → Unrecoverable.
+//   - Any Unrecoverable, Down or Dropped → Unrecoverable.
 //   - SN reports Up → Up (persist Up).
-//   - SN not Up → re-push Up.
+//   - SN not Up yet → re-push Up.
 func (sm *CoordQueryViewStateMachine) handleReady(report qviews.QueryViewAtWorkNode) {
-	if report.State() == qviews.QueryViewStateUnrecoverable {
+	if nodeLostView(report.State()) {
 		sm.transitionToUnrecoverable()
 		return
 	}

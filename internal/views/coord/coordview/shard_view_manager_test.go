@@ -874,6 +874,55 @@ func TestQueryNodeLost_TriggersUnrecoverable(t *testing.T) {
 	mgr.mu.Unlock()
 }
 
+// A StreamingNode can give up its instance of a view that Coord still activates.
+// The view must not block its replacement.
+func TestStreamingNodeLostView_ReplacementReachesUp(t *testing.T) {
+	for _, target := range []qviews.QueryViewState{qviews.QueryViewStatePreparing, qviews.QueryViewStateUp} {
+		for _, reported := range []qviews.QueryViewState{qviews.QueryViewStateDown, qviews.QueryViewStateDropped} {
+			t.Run(target.String()+"/"+reported.String(), func(t *testing.T) {
+				catalog := newMockCatalog()
+				s := newMockSyncer()
+				mgr := newTestManager(t, catalog, s)
+				ver1 := testVersion(1, 1, 1)
+				require.NoError(t, mgr.AddPreparing(context.Background(), testBuilder(1, 1, 1)))
+				simulateNodeResponse(t, s, testQN1, ver1, qviews.QueryViewStateReady)
+				if target == qviews.QueryViewStateUp {
+					simulateNodeResponse(t, s, testSN, ver1, qviews.QueryViewStateReady)
+				}
+
+				catalog.reset()
+				done := simulateNodeResponse(t, s, testSN, ver1, reported)
+				assert.True(t, done, "the command must not be replayed on reconnect")
+				assert.Equal(t, []viewpb.QueryViewState{viewpb.QueryViewState_QueryViewStateUnrecoverable}, catalog.savedStates())
+				assert.True(t, mgr.Stats().HasUnrecoverable)
+				assert.Nil(t, mgr.Stats().PreparingVersion)
+				mgr.mu.Lock()
+				assert.Equal(t, initialPreparationBackoff, mgr.prepareBackoff.delay)
+				mgr.mu.Unlock()
+
+				s.reset()
+				ver2 := testVersion(2, 1, 1)
+				require.NoError(t, mgr.AddPreparing(context.Background(), testBuilder(2, 1, 1)))
+				mgr.mu.Lock()
+				assert.Equal(t, qviews.QueryViewStateDropping, mgr.views[ver1].State())
+				mgr.mu.Unlock()
+				simulateNodeResponse(t, s, testQN1, ver1, qviews.QueryViewStateDropped)
+				mgr.mu.Lock()
+				assert.Contains(t, mgr.views, ver1, "the SN has not acknowledged the cleanup yet")
+				mgr.mu.Unlock()
+				simulateNodeResponse(t, s, testSN, ver1, qviews.QueryViewStateDropped)
+				simulateNodeResponse(t, s, testQN1, ver2, qviews.QueryViewStateReady)
+				simulateNodeResponse(t, s, testSN, ver2, qviews.QueryViewStateReady)
+				simulateNodeResponse(t, s, testSN, ver2, qviews.QueryViewStateUp)
+				mgr.mu.Lock()
+				defer mgr.mu.Unlock()
+				require.Len(t, mgr.views, 1)
+				assert.Equal(t, qviews.QueryViewStateUp, mgr.views[ver2].State())
+			})
+		}
+	}
+}
+
 func TestQueryNodeLost_DroppingCleanupCompletes(t *testing.T) {
 	catalog := newMockCatalog()
 	s := newMockSyncer()

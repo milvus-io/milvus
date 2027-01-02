@@ -753,10 +753,12 @@ func TestSNHandler_CoordDropped_DroppingThenDropped(t *testing.T) {
 	rc := &reportCollector{}
 	view := newPreparingSNView(1)
 	key := view.QueryViewKey()
+	assert.False(t, h.IsReleasing(key), "unknown shard")
 	h.ApplyViews([]handler.ApplyView{
 		{View: view, OnReport: rc.onReport},
 	})
 	assert.Equal(t, 1, rc.count()) // Preparing
+	assert.False(t, h.IsReleasing(key))
 
 	// Push Dropped → SM enters Dropping, Release called.
 	h.ApplyViews([]handler.ApplyView{
@@ -766,12 +768,15 @@ func TestSNHandler_CoordDropped_DroppingThenDropped(t *testing.T) {
 	// No report yet — SM is in Dropping, waiting for Release callback.
 	assert.Equal(t, 1, rc.count()) // still just Preparing
 	assert.Equal(t, 1, mgr.releasedCount())
+	assert.True(t, h.IsReleasing(key))
+	assert.False(t, h.IsReleasing(newPreparingSNView(2).QueryViewKey()), "another version of the shard")
 
 	// ResourceManager completes release → SM transitions Dropping → Dropped.
 	mgr.invokeReleaseCallback(key)
 
 	require.Equal(t, 2, rc.count())
 	assert.Equal(t, qviews.QueryViewStateDropped, rc.last().State())
+	assert.False(t, h.IsReleasing(key))
 
 	// Entry removed: stale OnReady callback is a no-op.
 	req, _ := mgr.getAcquired(key)

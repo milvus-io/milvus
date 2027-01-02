@@ -3,6 +3,7 @@ package adaptor
 import (
 	"context"
 	"path"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1522,13 +1523,52 @@ func TestSeedOrphanRejectsConflictingReplay(t *testing.T) {
 				load.OnReady()
 				synctest.Wait()
 				f.expectReport(qviews.QueryViewStateReady)
-				require.Empty(t, h.seedCleanups)
+				require.False(t, h.readSide.readViews.IsReleasing(f.key))
 				require.Empty(t, h.authoritativeRetired)
 				require.Empty(t, h.up)
 				v.Meta.Version.QueryVersion++
 			}
 			require.Zero(t, deletes.Load())
 			require.Zero(t, downs.Load())
+		})
+	}
+}
+
+// An orphan release can outlive the writer that started it. The next writer must
+// reject a replay until the release is done.
+func TestOrphanReleaseRejectsReplayToNextWriter(t *testing.T) {
+	for _, command := range []qviews.QueryViewState{qviews.QueryViewStatePreparing, qviews.QueryViewStateUp} {
+		t.Run(command.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				first, res, releases, deletes, downs := newSeedControl(t, nil, nil)
+				v := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStatePreparing)
+				require.NoError(t, first.readSide.follower.apply(ctx, &streamingpb.WALReplicaState{QueryViews: []*viewpb.QueryViewOfShard{v}}, true))
+				first.seed("p", nil)
+				require.Len(t, releases, 1)
+				finishRelease := sync.OnceFunc((<-releases).OnDropped)
+				t.Cleanup(finishRelease)
+				first.Stop()
+
+				second := newWriterViewControl(ctx, first.readSide, first.publisher, nil, first.catalog)
+				t.Cleanup(second.Stop)
+				second.seed("p", nil)
+				f := &replicaPreparationTest{t: t, ctx: ctx, control: second, template: v, key: viewKey(v)}
+				f.reports = f.push(command)
+				require.Len(t, f.reports, 1)
+				f.expectReport(qviews.QueryViewStateUnrecoverable)
+				require.Empty(t, releases)
+
+				finishRelease()
+				f.reports = f.push(qviews.QueryViewStatePreparing)
+				load, ok := res.getAcquired(f.key)
+				require.True(t, ok)
+				load.OnReady()
+				synctest.Wait()
+				f.expectReport(qviews.QueryViewStateReady)
+				require.Zero(t, deletes.Load())
+				require.Zero(t, downs.Load())
+			})
 		})
 	}
 }
@@ -1598,7 +1638,7 @@ func TestSeedClearsStaleReaderFence(t *testing.T) {
 		h.seed("p", nil)
 		(<-releases).OnDropped()
 		synctest.Wait()
-		require.Empty(t, h.seedCleanups)
+		require.False(t, h.readSide.readViews.IsReleasing(viewKey(view)))
 		require.Zero(t, deletes.Load())
 		_, err := h.readSide.readViews.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Now(), viewKey(view).ShardID, nil, snview.PlanningOptions{})
 		require.Error(t, err)

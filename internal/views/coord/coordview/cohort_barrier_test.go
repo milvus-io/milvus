@@ -209,7 +209,7 @@ func TestCohortBoundedTimeout(t *testing.T) {
 }
 
 func TestCohortRevokeBeforeExpiredCallback(t *testing.T) {
-	for _, action := range []string{"preempt", "release", "unrecoverable", "schema", "close", "recreate", "syncer-lost", "target-lost", "old-lost", "same-size", "withdraw", "publish-valid", "peer"} {
+	for _, action := range []string{"preempt", "release", "unrecoverable", "down", "dropped", "peer-preparing-dropped", "schema", "close", "recreate", "syncer-lost", "target-lost", "old-lost", "same-size", "withdraw", "publish-valid", "peer"} {
 		t.Run(action, func(t *testing.T) {
 			f := cohortSetup(t, 3, "")
 			f.ready(0)
@@ -224,6 +224,13 @@ func TestCohortRevokeBeforeExpiredCallback(t *testing.T) {
 				require.NoError(t, m.RequestRelease(t.Context()))
 			case "unrecoverable":
 				f.report(0, qviews.QueryViewStateUnrecoverable)
+			case "down":
+				f.report(0, qviews.QueryViewStateDown)
+			case "dropped":
+				f.report(0, qviews.QueryViewStateDropped)
+			case "peer-preparing-dropped":
+				f.report(2, qviews.QueryViewStateDropped)
+				want = append(want, 1)
 			case "schema":
 				m.PublishSchema(2)
 			case "close":
@@ -267,6 +274,38 @@ func TestCohortRevokeBeforeExpiredCallback(t *testing.T) {
 			f.flush()
 			require.ElementsMatch(t, want, f.ups())
 		})
+	}
+}
+
+func TestCohortRetirementAckKeepsPromotion(t *testing.T) {
+	f := cohortSetup(t, 2, "")
+	m := f.ms[0]
+	retired := *m.Stats().UpVersion
+	m.mu.Lock()
+	sm := m.views[retired]
+	m.mu.Unlock()
+	f.ready(0)
+	f.ready(1)
+	f.report(0, qviews.QueryViewStateUp)
+	f.report(1, qviews.QueryViewStateUp)
+	for i, next := range f.ms {
+		require.NoError(t, next.AddPreparing(t.Context(), cohortBuilder(int64(i+1), "")))
+	}
+	f.flush()
+	f.s.reset()
+	f.ready(0)
+	_, g := f.group()
+	for _, ack := range []qviews.QueryViewState{qviews.QueryViewStateDown, qviews.QueryViewStateDropped} {
+		report := snReport(sm.View(), ack)
+		require.True(t, m.makeOnSyncResponse(retired, report)(report))
+		f.flush()
+		m.mu.Lock()
+		state := sm.State()
+		m.mu.Unlock()
+		require.Equal(t, qviews.QueryViewStateDropping, state)
+		_, same := f.group()
+		require.Same(t, g, same)
+		require.Empty(t, f.ups())
 	}
 }
 
