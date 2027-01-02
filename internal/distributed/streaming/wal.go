@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/producer"
 	resumablereplicas "github.com/milvus-io/milvus/internal/distributed/streaming/internal/replicadiscovery"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -25,22 +27,29 @@ import (
 
 var ErrWALAccesserClosed = status.NewOnShutdownError("wal accesser closed")
 
-// newWALAccesser creates a new wal accesser.
-func newWALAccesser(c *clientv3.Client) *walAccesserImpl {
-	// Create a new streaming coord client.
-	streamingCoordClient := client.NewClient(c)
-	// Create a new streamingnode handler client.
-	handlerClient := handler.NewHandlerClient(streamingCoordClient.Assignment())
+type assignmentSource interface {
+	types.AssignmentDiscoverWatcher
+	GetLatestAssignments(context.Context) (*types.VersionedStreamingNodeAssignments, error)
+}
+
+// InitOption configures the process-wide WAL accessor.
+type InitOption func(*walAccesserImpl)
+
+// WithLocalAssignmentWatcher routes MixCoord WAL access through its own balancer.
+func WithLocalAssignmentWatcher() InitOption {
+	return func(w *walAccesserImpl) {
+		w.assignments = balance.LocalAssignmentWatcher{}
+	}
+}
+
+func newWALAccesser(c *clientv3.Client, opts ...InitOption) *walAccesserImpl {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &walAccesserImpl{
 		ctx:                  ctx,
 		cancel:               cancel,
 		lifetime:             typeutil.NewLifetime(),
 		clusterID:            paramtable.Get().CommonCfg.ClusterPrefix.GetValue(),
-		streamingCoordClient: streamingCoordClient,
-		handlerClient:        handlerClient,
-		schemaClient:         newSchemaClient(handlerClient, paramtable.Get().StreamingCfg.SchemaCacheTTL.GetAsDuration(time.Second)),
-		replicaClient:        resumablereplicas.NewResumingClient(handlerClient.AcquireReplicaWatchStream),
+		streamingCoordClient: client.NewClient(c),
 		producerMutex:        sync.Mutex{},
 		producers:            make(map[string]*producer.ResumableProducer),
 
@@ -48,6 +57,15 @@ func newWALAccesser(c *clientv3.Client) *walAccesserImpl {
 		appendExecutionPool:   conc.NewPool[struct{}](0),
 		dispatchExecutionPool: conc.NewPool[struct{}](0),
 	}
+	for _, opt := range opts {
+		opt(w)
+	}
+	if w.assignments == nil {
+		w.assignments = w.streamingCoordClient.Assignment()
+	}
+	w.handlerClient = handler.NewHandlerClient(w.assignments)
+	w.schemaClient = newSchemaClient(w.handlerClient, paramtable.Get().StreamingCfg.SchemaCacheTTL.GetAsDuration(time.Second))
+	w.replicaClient = resumablereplicas.NewResumingClient(w.handlerClient.AcquireReplicaWatchStream)
 	w.SetLogger(mlog.With(mlog.FieldComponent("wal-accesser")))
 	return w
 }
@@ -62,6 +80,7 @@ type walAccesserImpl struct {
 
 	// All services
 	streamingCoordClient client.Client
+	assignments          assignmentSource
 	handlerClient        handler.HandlerClient
 	schemaClient         *schemaClient
 	replicaClient        *resumablereplicas.Client
@@ -145,7 +164,9 @@ func (w *walAccesserImpl) ResolvePChannelInfo(ctx context.Context, vchannel stri
 	defer w.lifetime.Done()
 
 	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	assignments, err := w.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
+	ctx, cancel := contextutil.MergeContext(ctx, w.ctx)
+	defer cancel()
+	assignments, err := w.assignments.GetLatestAssignments(ctx)
 	if err != nil {
 		return types.PChannelInfo{}, err
 	}

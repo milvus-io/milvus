@@ -29,7 +29,7 @@ var (
 
 // Init initializes the wal accesser with the given etcd client.
 // should be called before any other operations.
-func Init() {
+func Init(opts ...InitOption) {
 	c, _ := kvfactory.GetEtcdAndPath()
 	// init and select wal name
 	util.InitAndSelectWALName()
@@ -38,7 +38,7 @@ func Init() {
 	// polling loops on coordinator roles), so a standby server such as MixCoord
 	// must not load it before becoming active.
 	message.RegisterCipherProvider(hookutil.GetCipher)
-	singleton = newWALAccesser(c)
+	singleton = newWALAccesser(c, opts...)
 }
 
 // Release releases the resources of the wal accesser.

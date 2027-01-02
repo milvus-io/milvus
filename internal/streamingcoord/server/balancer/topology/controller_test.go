@@ -46,12 +46,12 @@ func TestRecoverMigratedPChannel(t *testing.T) {
 	require.NoError(t, err)
 	nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{10: {ResourceGroup: "primary"}}
 	writers := map[string]int64{"p": 10}
-	require.NoError(t, c.Plan(ctx, writers, nil, nodes, nodes, nil))
+	require.NoError(t, c.Plan(ctx, writers, nil, nodes, nodes, nil, nil))
 	request := c.Request(nodes, nil)
 	require.Len(t, request.Topologies, 1)
 	require.True(t, proto.Equal(&streamingpb.WALReplicaTopology{Pchannel: "p", Revision: 1, WriterTerm: 8}, request.Topologies[0]))
 
-	require.NoError(t, c.Plan(ctx, writers, nil, nodes, nodes, map[int64]*streamingpb.SyncWALReplicasResponse{10: {ObservedRevision: 1}}))
+	require.NoError(t, c.Plan(ctx, writers, nil, nodes, nodes, nil, map[int64]*streamingpb.SyncWALReplicasResponse{10: {ObservedRevision: 1}}))
 	next, err := catalog.Get(ctx, "p")
 	require.NoError(t, err)
 	require.EqualValues(t, 2, next.Revision)
@@ -70,7 +70,7 @@ func TestRecoverTopologyFromEtcd(t *testing.T) {
 	require.NoError(t, err)
 	nodes := map[int64]*types.StreamingNodeInfoWithResourceGroup{1: {ResourceGroup: "a"}, 2: {ResourceGroup: "b"}}
 	writers := map[string]int64{"p": 1, "q": 1}
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, nil))
 	initial := c.Request(nodes, nil)
 	require.Len(t, initial.Topologies, 2)
 	require.Empty(t, initial.ConfirmedQueryMemberships)
@@ -84,29 +84,29 @@ func TestRecoverTopologyFromEtcd(t *testing.T) {
 	writerMember := initial.Topologies[0].Members[1]
 	require.EqualValues(t, 2, writerMember.NodeId)
 	writers["p"] = 2
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, nil))
 	require.True(t, proto.Equal(initial, c.Request(nodes, nil)), "live writer must report RW before reassignment")
 	p := initial.Topologies[0]
 	local := &streamingpb.LocalWALReplica{Pchannel: "p", WalReplicaId: p.WriterReplicaId, State: streamingpb.LocalWALReplica_PREPARING}
 	ready := map[int64]*streamingpb.SyncWALReplicasResponse{1: {
 		ObservedRevision: initial.Topologies[1].Revision, Replicas: []*streamingpb.LocalWALReplica{local},
 	}}
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, ready))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, ready))
 	require.True(t, proto.Equal(initial, c.Request(nodes, nil)))
 	local.State, local.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(p.WriterTerm-1)
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, ready))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, ready))
 	require.True(t, proto.Equal(initial, c.Request(nodes, nil)), "RW at an old term cannot release the grant")
 	local.WriterTerm = proto.Int64(p.WriterTerm)
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, ready))
-	require.Error(t, delayed.Plan(t.Context(), writers, nil, nodes, nodes, ready))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, ready))
+	require.Error(t, delayed.Plan(t.Context(), writers, nil, nodes, nodes, nil, ready))
 	require.Nil(t, delayed.Request(nodes, nil), "failed CAS invalidates the old broadcast")
 	targets, confirmed := delayed.Writers(nodes, ready)
 	require.EqualValues(t, 1, targets["p"])
 	require.Contains(t, confirmed, "p")
 	require.True(t, delayed.stale)
-	require.Error(t, delayed.Plan(offline, writers, nil, nodes, nodes, ready))
+	require.Error(t, delayed.Plan(offline, writers, nil, nodes, nodes, nil, ready))
 	require.Nil(t, delayed.Request(nodes, nil), "cannot broadcast until catalog reload succeeds")
-	require.NoError(t, delayed.Plan(t.Context(), writers, nil, nodes, nodes, ready))
+	require.NoError(t, delayed.Plan(t.Context(), writers, nil, nodes, nodes, nil, ready))
 	require.False(t, delayed.stale)
 	latest := c.Request(nodes, nil)
 	require.True(t, proto.Equal(latest, delayed.Request(nodes, nil)))
@@ -118,7 +118,7 @@ func TestRecoverTopologyFromEtcd(t *testing.T) {
 	require.Equal(t, []string{"p"}, c.Request(nodes, reports).ConfirmedQueryMemberships)
 	reports[2].Replicas = nil
 	require.Equal(t, []string{"p", "q"}, c.Request(nodes, reports).ConfirmedQueryMemberships)
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 	require.True(t, proto.Equal(latest, c.Request(nodes, nil)))
 	// An old response from the designated writer cannot authorize reassignment.
 	node := latest.Topologies[0].Members[0]
@@ -126,15 +126,15 @@ func TestRecoverTopologyFromEtcd(t *testing.T) {
 	reports[2].Replicas = []*streamingpb.LocalWALReplica{{Pchannel: "p", WalReplicaId: writerMember.WalReplicaId, State: streamingpb.LocalWALReplica_RO}}
 	reports[2].ObservedRevision--
 	writers["p"] = 1
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 	require.True(t, proto.Equal(latest, c.Request(nodes, nil)))
 	reports[2].ObservedRevision = revision
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 	renewed := c.Request(nodes, nil)
 	require.Greater(t, renewed.Topologies[0].Revision, revision)
 	require.Equal(t, node.WalReplicaId, renewed.Topologies[0].WriterReplicaId, "new policy selects node 1 after the terminal reader report")
 	require.Equal(t, latest.Topologies[0].WriterTerm+1, renewed.Topologies[0].WriterTerm)
-	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+	require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 	require.True(t, proto.Equal(renewed, c.Request(nodes, nil)))
 }
 
@@ -149,7 +149,7 @@ func TestPlanReplicaOutcomes(t *testing.T) {
 	reports := map[int64]*streamingpb.SyncWALReplicasResponse{}
 	step := func() *streamingpb.WALReplicaTopology {
 		t.Helper()
-		require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+		require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 		return c.desired["p"]
 	}
 	initial := step()
@@ -165,7 +165,7 @@ func TestPlanReplicaOutcomes(t *testing.T) {
 		{Pchannel: "p", WalReplicaId: readerID, State: streamingpb.LocalWALReplica_CLOSED},
 	}}
 	c.allocate = func(context.Context) (uint64, error) { return 0, context.DeadlineExceeded }
-	require.ErrorIs(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports), context.DeadlineExceeded)
+	require.ErrorIs(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports), context.DeadlineExceeded)
 	require.Same(t, initial, c.Request(nodes, nil).Topologies[0], "an allocation timeout cannot alter the published authority")
 	c.allocate = allocate
 	before := time.Now()
@@ -260,7 +260,7 @@ func TestPlanReopenWaitsForCompleteDrainedInventory(t *testing.T) {
 	reports := map[int64]*streamingpb.SyncWALReplicasResponse{}
 	plan := func() {
 		t.Helper()
-		require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+		require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 	}
 	plan()
 	old := c.desired["p"]
@@ -395,7 +395,7 @@ func TestPlanWarmReaderFailover(t *testing.T) {
 	reports := map[int64]*streamingpb.SyncWALReplicasResponse{}
 	step := func() *streamingpb.WALReplicaTopology {
 		t.Helper()
-		require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, reports))
+		require.NoError(t, c.Plan(t.Context(), writers, nil, nodes, nodes, nil, reports))
 		return c.desired["p"]
 	}
 	first := step()
@@ -479,8 +479,153 @@ func TestPlanFailoverWriterSelection(t *testing.T) {
 					reports[m.NodeId].ObservedRevision--
 				}
 			}
-			require.NoError(t, c.Plan(t.Context(), map[string]int64{"p": 4}, map[string]bool{"p": tc.pinned}, eligible, live, reports))
+			require.NoError(t, c.Plan(t.Context(), map[string]int64{"p": 4}, map[string]bool{"p": tc.pinned}, eligible, live, nil, reports))
 			require.Equal(t, tc.want, c.DesiredWriters()["p"])
 		})
 	}
+}
+
+func TestPlanMigratedWriter(t *testing.T) {
+	for _, online := range []bool{true, false} {
+		t.Run(map[bool]string{true: "live", false: "offline"}[online], func(t *testing.T) {
+			ctx := t.Context()
+			catalog := streamingcoord.NewReplicaTopologyCatalog(setupTopologyKV(t))
+			old := legacyGrant("p", 1, 1)
+			require.NoError(t, catalog.Save(ctx, nil, old))
+			seq := uint64(100)
+			c, err := Recover(ctx, catalog, func(context.Context) (uint64, error) { seq++; return seq, nil })
+			require.NoError(t, err)
+			eligible := map[int64]*types.StreamingNodeInfoWithResourceGroup{2: {ResourceGroup: "green"}, 3: {ResourceGroup: "other"}}
+			live := maps.Clone(eligible)
+			legacy := map[int64]bool{}
+			reports := map[int64]*streamingpb.SyncWALReplicasResponse{}
+			plan := func(target int64) {
+				t.Helper()
+				require.NoError(t, c.Plan(ctx, map[string]int64{"p": target}, nil, eligible, live, legacy, reports))
+			}
+			if online {
+				live[1] = &types.StreamingNodeInfoWithResourceGroup{ResourceGroup: "blue"}
+				legacy[1] = true
+				plan(0)
+				plan(1)
+				plan(2)
+				require.True(t, proto.Equal(old, c.desired["p"]))
+				reports[1] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 1, Replicas: []*streamingpb.LocalWALReplica{
+					{Pchannel: "p", WalReplicaId: 11, State: streamingpb.LocalWALReplica_RW, WriterTerm: proto.Int64(7)},
+				}}
+				plan(2)
+				require.True(t, proto.Equal(old, c.desired["p"]), "peers have not reported")
+				reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 1}
+				reports[3] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 0}
+				plan(2)
+				require.True(t, proto.Equal(old, c.desired["p"]), "another resource group is behind")
+				reports[3] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: 1}
+				plan(2)
+				closed := c.desired["p"]
+				require.Empty(t, closed.Members)
+				require.Zero(t, closed.WriterReplicaId)
+				require.EqualValues(t, 7, closed.WriterTerm)
+				for _, id := range []int64{2, 3} {
+					reports[id] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: closed.Revision}
+				}
+				plan(2)
+				require.Same(t, closed, c.desired["p"])
+				reports[1] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: closed.Revision}
+			} else {
+				require.False(t, c.observe(live, reports).complete, "failover must work before peers report")
+			}
+			plan(2)
+			got, err := catalog.Get(ctx, "p")
+			require.NoError(t, err)
+			require.EqualValues(t, 8, got.WriterTerm)
+			require.EqualValues(t, 2, writerNodeID(got))
+			require.NotEqual(t, old.WriterReplicaId, got.WriterReplicaId)
+			require.Len(t, got.Members, 2)
+			require.EqualValues(t, 3, got.Members[1].NodeId)
+		})
+	}
+}
+
+func TestPlanDrainsOneLegacyWriterAtATime(t *testing.T) {
+	ctx := t.Context()
+	catalog := streamingcoord.NewReplicaTopologyCatalog(setupTopologyKV(t))
+	targets := map[string]int64{"p0": 2, "p1": 2, "p2": 2}
+	for i, name := range []string{"p0", "p1", "p2"} {
+		top := legacyGrant(name, 1, 1)
+		top.WriterReplicaId = int64(i + 1)
+		top.Members[0].WalReplicaId = top.WriterReplicaId
+		require.NoError(t, catalog.Save(ctx, nil, top))
+	}
+	seq := uint64(100)
+	c, err := Recover(ctx, catalog, func(context.Context) (uint64, error) { seq++; return seq, nil })
+	require.NoError(t, err)
+	eligible := map[int64]*types.StreamingNodeInfoWithResourceGroup{2: {ResourceGroup: "green"}}
+	live := maps.Clone(eligible)
+	live[1] = &types.StreamingNodeInfoWithResourceGroup{ResourceGroup: "blue"}
+	legacy := map[int64]bool{1: true}
+	reports := map[int64]*streamingpb.SyncWALReplicasResponse{}
+	plan := func() {
+		t.Helper()
+		require.NoError(t, c.Plan(ctx, targets, nil, eligible, live, legacy, reports))
+	}
+	ackLegacy := func() {
+		report := &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
+		for name, top := range c.desired {
+			if writerNodeID(top) == 1 {
+				report.Replicas = append(report.Replicas, &streamingpb.LocalWALReplica{
+					Pchannel: name, WalReplicaId: top.WriterReplicaId, State: streamingpb.LocalWALReplica_RW, WriterTerm: proto.Int64(top.WriterTerm),
+				})
+			}
+		}
+		reports[1] = report
+	}
+
+	ackLegacy()
+	plan()
+	require.EqualValues(t, 1, writerNodeID(c.desired["p0"]), "green has not reported")
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision() - 1}
+	plan()
+	require.EqualValues(t, 1, writerNodeID(c.desired["p0"]), "green is behind")
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
+	plan()
+	require.Empty(t, c.desired["p0"].Members)
+	require.Equal(t, map[string]int64{"p1": 1, "p2": 1}, c.DesiredWriters())
+	// A current legacy report makes p1 and p2 eligible to move, but the
+	// green registration has not yet acknowledged the empty topology.
+	ackLegacy()
+	plan()
+	require.Equal(t, map[string]int64{"p1": 1, "p2": 1}, c.DesiredWriters())
+	_, serving := c.Writers(live, reports)
+	require.Len(t, serving, 2)
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision()}
+	plan()
+	require.Equal(t, map[string]int64{"p0": 2, "p1": 1, "p2": 1}, c.DesiredWriters())
+	require.EqualValues(t, 8, c.desired["p0"].WriterTerm)
+
+	ackLegacy()
+	writer := &streamingpb.LocalWALReplica{Pchannel: "p0", WalReplicaId: c.desired["p0"].WriterReplicaId, State: streamingpb.LocalWALReplica_PREPARING}
+	reports[2] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision(), Replicas: []*streamingpb.LocalWALReplica{writer}}
+	plan()
+	require.EqualValues(t, 1, c.desired["p1"].Revision)
+	writer.State, writer.WriterTerm = streamingpb.LocalWALReplica_RW, proto.Int64(7)
+	plan()
+	require.EqualValues(t, 1, c.desired["p1"].Revision)
+
+	// Losing the opening writer must not block its own failover.
+	delete(live, 2)
+	delete(eligible, 2)
+	eligible[3] = &types.StreamingNodeInfoWithResourceGroup{ResourceGroup: "green"}
+	live[3] = eligible[3]
+	targets["p0"], targets["p1"], targets["p2"] = 3, 3, 3
+	plan()
+	require.Equal(t, map[string]int64{"p0": 3, "p1": 1, "p2": 1}, c.DesiredWriters())
+	require.EqualValues(t, 9, c.desired["p0"].WriterTerm)
+	ackLegacy()
+	reports[3] = &streamingpb.SyncWALReplicasResponse{ObservedRevision: c.revision(), Replicas: []*streamingpb.LocalWALReplica{{
+		Pchannel: "p0", WalReplicaId: c.desired["p0"].WriterReplicaId, State: streamingpb.LocalWALReplica_RW, WriterTerm: proto.Int64(9),
+	}}}
+	plan()
+	require.Equal(t, map[string]int64{"p0": 3, "p2": 1}, c.DesiredWriters())
+	require.Empty(t, c.desired["p1"].Members)
+	require.EqualValues(t, 1, c.desired["p2"].Revision)
 }

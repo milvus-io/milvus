@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -88,6 +89,7 @@ func (c *managerClientImpl) GetAllStreamingNodes(ctx context.Context) (map[int64
 				ServerID: serverID,
 				Address:  session.Address,
 			},
+			Version:       session.Version,
 			ResourceGroup: rg,
 		}
 	}
@@ -157,14 +159,19 @@ func (c *managerClientImpl) CollectAllStatus(ctx context.Context, resourceGroupH
 				} else {
 					result = applyLatestSessionState(primaryLatestState, result)
 				}
-				if hasHealthyStreamingNode(result) {
-					return result, nil
-				}
-				fallbackResult = result
 				state = primaryLatestState
-				continue
+				latestState = primaryLatestState
 			}
-			return result, nil
+			// A healthy legacy primary keeps its writers until the operator
+			// switches groups. A fallback must be able to take a new grant.
+			if targetRG == effectiveHint || hasHealthyWALReplicaNode(result, latestState) {
+				return result, nil
+			}
+			if !hasHealthyStreamingNode(fallbackResult) {
+				// Keep the first healthy group for legacy-only deployments.
+				fallbackResult = result
+			}
+			continue
 		}
 		mlog.Warn(ctx, "no healthy streaming node in resource group, trying fallback",
 			mlog.String("resourceGroup", targetRG),
@@ -259,6 +266,15 @@ func normalizedResourceGroupName(session *sessionutil.SessionRaw) string {
 func hasHealthyStreamingNode(nodes map[int64]*types.StreamingNodeStatus) bool {
 	for _, node := range nodes {
 		if node != nil && node.IsHealthy() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHealthyWALReplicaNode(nodes map[int64]*types.StreamingNodeStatus, state discoverer.VersionedState) bool {
+	for id, session := range state.Sessions() {
+		if node := nodes[id]; node != nil && node.IsHealthy() && util.IsWALReplicaCapableVersion(session.Version) {
 			return true
 		}
 	}

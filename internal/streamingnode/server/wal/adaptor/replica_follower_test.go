@@ -459,6 +459,27 @@ func TestColdReplicaWriterInitializesCleanupMembership(t *testing.T) {
 	require.Zero(t, actual)
 }
 
+func TestColdReplicaRejectsUnfinishedLegacyAlterWALBeforeBackendOpen(t *testing.T) {
+	opener, backend, _ := coldReplicaTestOpener(t)
+	channel := types.PChannelInfo{Name: t.Name(), AccessMode: types.AccessModeRW, WALReplicaID: 1, Term: 2}
+	catalog := claimTestWriter(t, resource.Resource().StreamingNodeCatalog(), channel.Name, 1)
+	legacy := &streamingpb.WALCheckpoint{
+		MessageId:     walimplstest.NewTestMessageID(10).IntoProto(),
+		RecoveryMagic: utility.RecoveryMagicStreamingInitialized,
+		AlterWalState: &streamingpb.AlterWALState{Stage: streamingpb.AlterWALStage_FLUSHING},
+		Term:          1,
+	}
+	require.NoError(t, catalog.SaveRecoverySnapshot(t.Context(), channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: legacy}))
+	open := mockey.Mock(mockey.GetMethod(backend, "Open")).Return(nil, context.DeadlineExceeded).Build()
+	defer open.UnPatch()
+	_, err := opener.Open(t.Context(), &wal.OpenOption{Channel: channel})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	channel.AccessMode, channel.Term = types.AccessModeRO, 0
+	_, err = opener.Open(t.Context(), &wal.OpenOption{Channel: channel})
+	require.True(t, errors.Is(err, wal.ErrReplicaCheckpointNotReady))
+	require.Zero(t, open.Times())
+}
+
 // The old global position can lie after the retained seek of an interrupted
 // migration. Verify the writer actually consumes the boundary through its
 // local replica cursor, using the ordinary writer Open path and WAL scanner.
@@ -500,6 +521,7 @@ func TestColdReplicaWriterReplaysLegacyBoundary(t *testing.T) {
 	require.NoError(t, err)
 	raw.Close()
 	legacy := (&utility.WALCheckpoint{MessageID: last.MessageID(), TimeTick: last.TimeTick(), Magic: utility.RecoveryMagicStreamingInitialized, Term: channel.Term}).IntoProto()
+	legacy.AlterWalState = &streamingpb.AlterWALState{Stage: streamingpb.AlterWALStage_NONE}
 	catalog = claimTestWriter(t, catalog, channel.Name, channel.Term)
 	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, channel.Name, &metastore.WALRecoverySnapshot{ConsumeCheckpoint: legacy}))
 	// The catalog crash test covers how a split write retains this input.

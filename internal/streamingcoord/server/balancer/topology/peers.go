@@ -15,20 +15,34 @@ import (
 // Peers owns one Sync stream per live registration. Network I/O on one node
 // never holds the balance loop or delays the other nodes.
 type Peers struct {
-	mu      sync.Mutex
-	wg      sync.WaitGroup
-	streams map[int64]*syncPeer
-	reports map[int64]*streamingpb.SyncWALReplicasResponse
-	open    func(context.Context, int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error)
-	changed chan struct{}
+	mu       sync.Mutex
+	wg       sync.WaitGroup
+	streams  map[int64]*syncPeer
+	reports  map[int64]*streamingpb.SyncWALReplicasResponse
+	remove   func(context.Context, types.PChannelInfoAssigned) error
+	allocate func(context.Context) (uint64, error)
+	open     func(context.Context, int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error)
+	changed  chan struct{}
 }
 type syncPeer struct {
+	legacy bool
 	cancel context.CancelFunc
 	send   chan *streamingpb.SyncWALReplicasRequest
 }
 
-func NewPeers(open func(context.Context, int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error)) *Peers {
-	return &Peers{streams: make(map[int64]*syncPeer), reports: make(map[int64]*streamingpb.SyncWALReplicasResponse), open: open, changed: make(chan struct{}, 1)}
+func NewPeers(
+	open func(context.Context, int64) (streamingpb.StreamingNodeWALReplicaService_SyncWALReplicasClient, error),
+	remove func(context.Context, types.PChannelInfoAssigned) error,
+	allocate func(context.Context) (uint64, error),
+) *Peers {
+	return &Peers{
+		streams:  make(map[int64]*syncPeer),
+		reports:  make(map[int64]*streamingpb.SyncWALReplicasResponse),
+		open:     open,
+		remove:   remove,
+		allocate: allocate,
+		changed:  make(chan struct{}, 1),
+	}
 }
 func (p *Peers) Changed() <-chan struct{} { return p.changed }
 func (p *Peers) Reports() map[int64]*streamingpb.SyncWALReplicasResponse {
@@ -44,11 +58,11 @@ func (p *Peers) notifyLocked() {
 	}
 }
 
-func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNodeInfoWithResourceGroup, controller *Controller) {
+func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNodeInfoWithResourceGroup, legacy map[int64]bool, controller *Controller) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for id, peer := range p.streams {
-		if live[id] == nil {
+		if live[id] == nil || peer.legacy != legacy[id] {
 			peer.cancel()
 			delete(p.streams, id)
 			delete(p.reports, id)
@@ -59,16 +73,16 @@ func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNo
 	if req == nil {
 		return
 	}
-	for id := range live {
+	for id, node := range live {
 		peer := p.streams[id]
 		if peer == nil {
 			peerCtx, cancel := context.WithCancel(ctx)
-			peer = &syncPeer{cancel: cancel, send: make(chan *streamingpb.SyncWALReplicasRequest, 1)}
+			peer = &syncPeer{legacy: legacy[id], cancel: cancel, send: make(chan *streamingpb.SyncWALReplicasRequest, 1)}
 			p.streams[id] = peer
 			p.wg.Add(1)
 			go func() {
 				defer cancel()
-				p.serve(peerCtx, id, peer)
+				p.serve(peerCtx, node.StreamingNodeInfo, peer)
 			}()
 		}
 		select {
@@ -79,7 +93,8 @@ func (p *Peers) Broadcast(ctx context.Context, live map[int64]*types.StreamingNo
 	}
 }
 
-func (p *Peers) serve(ctx context.Context, id int64, peer *syncPeer) {
+func (p *Peers) serve(ctx context.Context, node types.StreamingNodeInfo, peer *syncPeer) {
+	id := node.ServerID
 	defer p.wg.Done()
 	defer func() {
 		p.mu.Lock()
@@ -92,6 +107,11 @@ func (p *Peers) serve(ctx context.Context, id int64, peer *syncPeer) {
 			}
 		}
 	}()
+	if peer.legacy {
+		l := legacySyncPeer{node: node, owned: make(map[string]int64), removedTerm: make(map[string]int64)}
+		l.run(ctx, p, peer)
+		return
+	}
 	stream, err := p.open(ctx, id)
 	if err != nil {
 		return
@@ -120,12 +140,7 @@ func (p *Peers) serve(ctx context.Context, id int64, peer *syncPeer) {
 			}
 			return
 		}
-		p.mu.Lock()
-		if p.streams[id] == peer && !proto.Equal(p.reports[id], report) {
-			p.reports[id] = report
-			p.notifyLocked()
-		}
-		p.mu.Unlock()
+		p.publish(id, peer, report)
 	}
 }
 
@@ -136,4 +151,13 @@ func (p *Peers) Close() {
 	}
 	p.mu.Unlock()
 	p.wg.Wait()
+}
+
+func (p *Peers) publish(id int64, peer *syncPeer, report *streamingpb.SyncWALReplicasResponse) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.streams[id] == peer && !proto.Equal(p.reports[id], report) {
+		p.reports[id] = report
+		p.notifyLocked()
+	}
 }

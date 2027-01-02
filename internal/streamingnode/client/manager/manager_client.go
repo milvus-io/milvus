@@ -94,6 +94,14 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 		},
 		"methodConfig": []map[string]interface{}{
 			{
+				// The legacy drain loop allocates a new term on every attempt.
+				// Replaying the same Remove can be acknowledged before Close finishes.
+				"name": []map[string]string{
+					{"service": "milvus.proto.streaming.StreamingNodeManagerService", "method": "Remove"},
+				},
+				"waitForReady": true,
+			},
+			{
 				"name": []map[string]string{
 					{"service": "milvus.proto.streaming.StreamingNodeManagerService"},
 				},

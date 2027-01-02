@@ -475,6 +475,10 @@ func (mr *MilvusRoles) handleSignals(cancelStartup context.CancelFunc) func() {
 	}
 }
 
+func (mr *MilvusRoles) mixCoordEnabled() bool {
+	return mr.EnableMixCoord || (mr.EnableRootCoord && mr.EnableDataCoord && mr.EnableQueryCoord)
+}
+
 // componentNum counts the components that Run will actually start.
 func (mr *MilvusRoles) componentNum() int {
 	return lo.CountBy([]bool{
@@ -482,7 +486,7 @@ func (mr *MilvusRoles) componentNum() int {
 		mr.EnableQueryNode,
 		mr.EnableDataNode,
 		mr.EnableStreamingNode,
-		mr.EnableMixCoord || (mr.EnableRootCoord && mr.EnableQueryCoord && mr.EnableDataCoord),
+		mr.mixCoordEnabled(),
 		mr.EnableCDC,
 	}, func(enabled bool) bool { return enabled })
 }
@@ -579,7 +583,7 @@ func (mr *MilvusRoles) Run() error {
 	}
 	defer kvfactory.CloseEtcdClient()
 	// Persist immutable configurations at startup, such as mqType paramItem
-	if (mr.EnableRootCoord && mr.EnableDataCoord && mr.EnableQueryCoord) || mr.EnableMixCoord {
+	if mr.mixCoordEnabled() {
 		// Resolve the actual walName instead of default
 		walName := util.InitAndSelectWALName()
 		// persist immutable configs if necessary; mq.type's literal "default" is
@@ -650,7 +654,11 @@ func (mr *MilvusRoles) Run() error {
 		defer closeMetaKV()
 		stopCChannel := cchannel.Register(ctx, metaKV)
 		defer stopCChannel()
-		streaming.Init()
+		var opts []streaming.InitOption
+		if mr.mixCoordEnabled() {
+			opts = append(opts, streaming.WithLocalAssignmentWatcher())
+		}
+		streaming.Init(opts...)
 		defer func() {
 			if err := streaming.Release(); err != nil {
 				mlog.Warn(context.TODO(), "release streaming service failed", mlog.Err(err))
@@ -676,7 +684,7 @@ func (mr *MilvusRoles) Run() error {
 	local := mr.Local
 	componentFutureMap := make(map[string]*conc.Future[component])
 
-	if (mr.EnableRootCoord && mr.EnableDataCoord && mr.EnableQueryCoord) || mr.EnableMixCoord {
+	if mr.mixCoordEnabled() {
 		paramtable.SetLocalComponentEnabled(typeutil.MixCoordRole)
 		// The version-gate switcher is a cluster-wide, one-shot capability:
 		// only the MixCoord role starts it, so a single coordinator drives the

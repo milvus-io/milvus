@@ -111,36 +111,50 @@ func (c *Controller) ReloadIfStale(ctx context.Context) error {
 // Plan persists changes one PChannel at a time. An uncertain write invalidates the cached catalog.
 // Pinned channels keep their explicit transfer destination for this round.
 func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned map[string]bool,
-	eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse,
+	eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, legacy map[int64]bool, reports map[int64]*streamingpb.SyncWALReplicasResponse,
 ) error {
 	if err := c.ReloadIfStale(ctx); err != nil {
 		return err
 	}
 	load := map[int64]int{}
+	observed := c.observe(live, reports)
+	emptyCount, unreadyV2Count := 0, 0
+	countPending := func(t *streamingpb.WALReplicaTopology, delta int) {
+		if t.Revision != 0 && len(t.Members) == 0 {
+			emptyCount += delta
+		}
+		if writer := writerNodeID(t); writer != 0 && !legacy[writer] && !observed.writerReady(t) {
+			unreadyV2Count += delta
+		}
+	}
 	for _, t := range c.desired {
+		countPending(t, 1)
 		for _, m := range t.Members {
 			load[m.NodeId]++
 		}
 	}
-	observed := c.observe(live, reports)
 	for _, name := range slices.Sorted(maps.Keys(writers)) {
 		current := c.desired[name]
 		if current == nil {
 			current = &streamingpb.WALReplicaTopology{Pchannel: name}
 		}
 		writerNode := writers[name]
+		currentNode := writerNodeID(current)
+		if writerNode != 0 && eligible[writerNode] == nil {
+			continue
+		}
+		if legacy[currentNode] && live[currentNode] != nil && writerNode == 0 {
+			continue
+		}
 		// A persisted empty topology is an explicit close. Reopening waits for
 		// the complete inventories, including nodes outside the new placement.
 		if writerNode != 0 && current.Revision != 0 && len(current.Members) == 0 &&
 			(!observed.complete || observed.retiring[name]) {
 			continue
 		}
-		result := observed.members[current.WriterReplicaId]
-		writerResult := result.GetState()
+		writerResult := observed.members[current.WriterReplicaId].GetState()
 		writerEnded := writerResult == streamingpb.LocalWALReplica_CLOSED || writerResult == streamingpb.LocalWALReplica_RO
-		writerReady := writerResult == streamingpb.LocalWALReplica_RW && result.GetWriterTerm() == current.WriterTerm
-		currentNode := writerNodeID(current)
-		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !writerReady {
+		if writerNode != 0 && writerNode != currentNode && live[currentNode] != nil && !writerEnded && !observed.writerReady(current) {
 			continue
 		}
 		retrying := writerNode != 0 && (writerEnded || observed.closed[name])
@@ -151,6 +165,16 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		// A live successor must finish its grant before normal placement resumes.
 		if !pinned[name] && writerNode != 0 && currentNode != 0 && live[currentNode] == nil {
 			writerNode = observed.failoverWriter(current, writerNode, eligible, load)
+		}
+		// A legacy writer cannot participate in Seal. Persist a close first
+		// so every live peer must acknowledge the drain before reopening.
+		if legacy[currentNode] && live[currentNode] != nil && writerNode != currentNode {
+			// A missing or stale inventory would block reopening. Keep serving
+			// until all peers report and prior replacements reach RW at their terms.
+			if !observed.complete || emptyCount > 0 || unreadyV2Count > 0 {
+				continue
+			}
+			writerNode = 0
 		}
 		next, err := Next(ctx, current, writerNode, eligible, live, load, observed.members, c.allocate)
 		if err != nil {
@@ -170,6 +194,8 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned 
 		} else {
 			delete(c.retryAfter, name)
 		}
+		countPending(current, -1)
+		countPending(next, 1)
 		c.desired[name] = next
 		for _, m := range current.Members {
 			load[m.NodeId]--
@@ -224,6 +250,11 @@ type inventory struct {
 	members  map[int64]*streamingpb.LocalWALReplica
 	retiring map[string]bool
 	closed   map[string]bool
+}
+
+func (i inventory) writerReady(t *streamingpb.WALReplicaTopology) bool {
+	r := i.members[t.WriterReplicaId]
+	return r.GetState() == streamingpb.LocalWALReplica_RW && r.GetWriterTerm() == t.WriterTerm
 }
 
 func (i inventory) converged(topologies []*streamingpb.WALReplicaTopology) bool {

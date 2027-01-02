@@ -957,60 +957,39 @@ func (s *SessionSuite) TestGetSessions() {
 }
 
 func (s *SessionSuite) TestVersionKey() {
+	original := common.Version
+	s.T().Cleanup(func() { common.Version = original })
+
 	ctx := context.Background()
-	session := NewSessionWithEtcd(ctx, s.metaRoot, s.client)
-	session.Init(typeutil.MixCoordRole, "normal", false)
+	newSession := func(version string) *Session {
+		common.Version = semver.MustParse(version)
+		session := NewSessionWithEtcd(ctx, s.metaRoot, s.client)
+		s.Require().NoError(session.Init(typeutil.MixCoordRole, "normal", false))
+		return session
+	}
+	checkVersion := func(session *Session, version string) {
+		resp, err := s.client.Get(ctx, session.versionKey)
+		s.Require().NoError(err)
+		s.Require().Len(resp.Kvs, 1)
+		s.Equal(version, string(resp.Kvs[0].Value))
+	}
 
-	session.Register()
+	for _, version := range []string{"3.0.8", "3.1.0-beta", "3.1.0", "4.0.0"} {
+		session := newSession(version)
+		s.Require().NoError(session.Register())
+		checkVersion(session, version)
+		session.Stop()
 
-	resp, err := s.client.Get(ctx, session.versionKey)
-	s.Require().NoError(err)
-	s.Equal(1, len(resp.Kvs))
-	s.Equal(common.Version.String(), string(resp.Kvs[0].Value))
-
-	common.Version = semver.MustParse("2.5.6")
-
-	session2 := NewSessionWithEtcd(ctx, s.metaRoot, s.client)
-	session2.Init(typeutil.MixCoordRole, "normal", false)
-	err = session2.Register()
-	s.ErrorIs(err, errSessionVersionCheckFailure)
-	s.False(session2.Registered())
-	s.Nil(session2.LeaseID)
-
-	session.Stop()
-
-	common.Version = semver.MustParse("3.0.0-beta")
-	session = NewSessionWithEtcd(ctx, s.metaRoot, s.client)
-	session.Init(typeutil.MixCoordRole, "normal", false)
-	session.Register()
-
-	resp, err = s.client.Get(ctx, session.versionKey)
-	s.Require().NoError(err)
-	s.Equal(1, len(resp.Kvs))
-	s.Equal(common.Version.String(), string(resp.Kvs[0].Value))
-
-	session.Stop()
-
-	common.Version = semver.MustParse("3.1.0")
-	session = NewSessionWithEtcd(ctx, s.metaRoot, s.client)
-	session.Init(typeutil.MixCoordRole, "normal", false)
-	session.Register()
-
-	resp, err = s.client.Get(ctx, session.versionKey)
-	s.Require().NoError(err)
-	s.Equal(1, len(resp.Kvs))
-	s.Equal(common.Version.String(), string(resp.Kvs[0].Value))
-	session.Stop()
-
-	common.Version = semver.MustParse("4.0.0")
-	session = NewSessionWithEtcd(ctx, s.metaRoot, s.client)
-	session.Init(typeutil.MixCoordRole, "normal", false)
-	session.Register()
-
-	resp, err = s.client.Get(ctx, session.versionKey)
-	s.Require().NoError(err)
-	s.Equal(1, len(resp.Kvs))
-	s.Equal(common.Version.String(), string(resp.Kvs[0].Value))
+		if version == "3.1.0-beta" {
+			for _, older := range []string{"3.0.8", "2.5.6"} {
+				downgrade := newSession(older)
+				s.ErrorIs(downgrade.Register(), errSessionVersionCheckFailure)
+				s.False(downgrade.Registered())
+				s.Nil(downgrade.LeaseID)
+				checkVersion(downgrade, version)
+			}
+		}
+	}
 }
 
 func (s *SessionSuite) TestSessionLifetime() {

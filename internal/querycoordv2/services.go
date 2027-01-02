@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadstatus"
@@ -523,7 +524,7 @@ func (s *Server) GetReplicas(ctx context.Context, req *milvuspb.GetReplicasReque
 		return &milvuspb.GetReplicasResponse{Status: merr.Status(err)}, nil
 	}
 	// QueryViews use the WAL owner for planning, not a QueryNode delegator.
-	assignments, err := s.qviewsRuntime.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
+	assignments, err := balance.LocalAssignmentWatcher{}.GetLatestAssignments(ctx)
 	if err != nil {
 		return &milvuspb.GetReplicasResponse{Status: merr.Status(err)}, nil
 	}

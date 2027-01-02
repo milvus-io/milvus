@@ -34,8 +34,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord"
+	mixcoordclient "github.com/milvus-io/milvus/internal/distributed/mixcoord/client"
 	internalhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/metacache"
+	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	streamingcoord "github.com/milvus-io/milvus/internal/streamingcoord/server"
@@ -49,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
@@ -141,6 +144,18 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	assert.NoError(t, err)
 	core.SetTiKVClient(tikv.SetupLocalTxn())
 
+	// Activation starts StreamingCoord before RootCoord.Init. The allocator
+	// gRPC endpoint cannot serve requests during legacy migration.
+	alloc := mockey.Mock((*mixcoordclient.Client).AllocID).Return(nil, context.DeadlineExceeded).Build()
+	defer alloc.UnPatch()
+	core.SetMixCoordClient(&mixcoordclient.Client{})
+	name := Params.CommonCfg.RootCoordDml.GetValue() + "_0"
+	require.NoError(t, catalogkv.NewCataLog(metaKV).SavePChannels(ctx, []*streamingpb.PChannelMeta{{
+		Channel: &streamingpb.PChannelInfo{Name: name, Term: 7},
+		State:   streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+		Node:    &streamingpb.StreamingNodeInfo{ServerId: 42},
+	}}))
+
 	err = core.Init()
 	assert.NoError(t, err)
 	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
@@ -152,6 +167,16 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	assert.Eventually(t, func() bool {
 		return core.GetStateCode() == commonpb.StateCode_Healthy
 	}, time.Second*5, time.Millisecond*200)
+	t.Run("legacy writer survives activation without AllocID", func(t *testing.T) {
+		require.Zero(t, alloc.Times())
+		top, err := catalogkv.NewReplicaTopologyCatalog(metaKV).Get(ctx, name)
+		require.NoError(t, err)
+		require.EqualValues(t, 7, top.WriterTerm)
+		require.Positive(t, top.WriterReplicaId)
+		require.Len(t, top.Members, 1)
+		require.EqualValues(t, 42, top.Members[0].NodeId)
+		require.Equal(t, top.WriterReplicaId, top.Members[0].WalReplicaId)
+	})
 	resp, err := core.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
 		Base: &commonpb.MsgBase{
 			MsgType:   commonpb.MsgType_DescribeCollection,

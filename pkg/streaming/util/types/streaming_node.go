@@ -80,6 +80,7 @@ func (n StreamingNodeInfo) String() string {
 // StreamingNodeInfoWithResourceGroup extends StreamingNodeInfo with resource group information.
 type StreamingNodeInfoWithResourceGroup struct {
 	StreamingNodeInfo
+	Version       string // Version advertised by the StreamingNode session.
 	ResourceGroup string // Resource group label from session's ServerLabels, if empty, it means the streaming node doesn't have a resource group.
 }
 

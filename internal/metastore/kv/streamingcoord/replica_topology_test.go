@@ -2,6 +2,7 @@ package streamingcoord
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -122,11 +123,13 @@ func TestMigrationResumesAfterCASConflict(t *testing.T) {
 	metas[3].Channel.Term = 8
 	require.NoError(t, SaveLegacyPChannels(ctx, store, metas[3:]))
 	func() {
-		scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).Return(keys, values, nil).Build()
+		scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).When(func(_ context.Context, prefix string) bool {
+			return prefix == PChannelMetaPrefix
+		}).Return(keys, values, nil).Build()
 		defer scan.UnPatch()
 		err := catalog.MigrateLegacyPChannels(ctx)
 		require.True(t, errors.Is(err, predicates.ErrNotMet), "%v", err)
-		require.Equal(t, 1, scan.Times())
+		require.Equal(t, 2, scan.Times())
 	}()
 	for _, meta := range metas[2:] {
 		value, err := store.Load(ctx, BuildPChannelInfoPath(meta.Channel.Name))
@@ -248,6 +251,7 @@ func TestReplicaTopologyCatalogKeys(t *testing.T) {
 		_, err = catalog.Get(ctx, "p")
 		require.Error(t, err)
 	}
+	require.Error(t, catalog.MigrateLegacyPChannels(ctx))
 	scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).Return(nil, nil, context.DeadlineExceeded).Build()
 	defer scan.UnPatch()
 	// the catalog lists etcd one snapshot page at a time
@@ -256,4 +260,105 @@ func TestReplicaTopologyCatalogKeys(t *testing.T) {
 	_, err = catalog.List(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, catalog.MigrateLegacyPChannels(ctx), context.DeadlineExceeded)
+}
+
+func TestMigrationPreservesLatestAssignedOwner(t *testing.T) {
+	ctx := t.Context()
+	store, _ := migrationStore(t)
+	catalog := NewReplicaTopologyCatalog(store)
+	owner := &streamingpb.PChannelMeta{
+		Channel:   &streamingpb.PChannelInfo{Name: "p", Term: 7},
+		State:     streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+		Node:      &streamingpb.StreamingNodeInfo{ServerId: 12},
+		Histories: []*streamingpb.PChannelAssignmentLog{{Term: 7}},
+	}
+	unavailable := proto.Clone(owner).(*streamingpb.PChannelMeta)
+	unavailable.Channel.Name = "q"
+	unavailable.State = streamingpb.PChannelMetaState_PCHANNEL_META_STATE_UNAVAILABLE
+	missing := proto.Clone(owner).(*streamingpb.PChannelMeta)
+	missing.Channel.Name = "r"
+	missing.Node = nil
+	zero := proto.Clone(owner).(*streamingpb.PChannelMeta)
+	zero.Channel = &streamingpb.PChannelInfo{Name: "s"}
+	zero.Histories = nil
+	require.NoError(t, NewCataLog(store).SavePChannels(ctx, []*streamingpb.PChannelMeta{owner, unavailable, missing, zero}))
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+	require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+	listed, err := catalog.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, listed, 4)
+	for name, topology := range listed {
+		got, err := catalog.Get(ctx, name)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(topology, got))
+		term, guard, err := LoadAssignedWriterTerm(ctx, name, func(ctx context.Context, key string) (string, bool, error) {
+			value, err := store.Load(ctx, key)
+			return value, true, err
+		})
+		require.NoError(t, err)
+		if name == "p" {
+			require.EqualValues(t, 7, term)
+			require.NotNil(t, guard)
+			require.True(t, proto.Equal(&streamingpb.WALReplicaTopology{Pchannel: "p", Revision: 1, WriterTerm: 7, WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{NodeId: 12, WalReplicaId: 1}}}, got))
+		} else {
+			require.Zero(t, term)
+			require.Nil(t, guard)
+			require.Empty(t, got.Members)
+			require.Zero(t, got.WriterReplicaId)
+		}
+	}
+}
+
+func TestMigrationAssignsSmallIDsInChannelOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want []int64
+	}{
+		{"fresh", []int64{1, 2, 3}},
+		{"resume", []int64{2, 4, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store, _ := migrationStore(t)
+			catalog := NewReplicaTopologyCatalog(store)
+			if tc.name == "resume" {
+				const realID = 456000000000000001
+				require.NoError(t, catalog.Save(ctx, nil, &streamingpb.WALReplicaTopology{
+					Pchannel: "old", Revision: 1, WriterTerm: 5, WriterReplicaId: 1,
+					Members: []*streamingpb.WALReplicaPlacement{{NodeId: 1, WalReplicaId: 1}},
+				}))
+				require.NoError(t, catalog.Save(ctx, nil, &streamingpb.WALReplicaTopology{
+					Pchannel: "other", Revision: 9, WriterTerm: 6, WriterReplicaId: realID,
+					Members: []*streamingpb.WALReplicaPlacement{{NodeId: 2, WalReplicaId: realID}, {NodeId: 3, WalReplicaId: 3}},
+				}))
+			}
+			var metas []*streamingpb.PChannelMeta
+			for i, name := range []string{"a", "b", "c"} {
+				metas = append(metas, &streamingpb.PChannelMeta{
+					Channel: &streamingpb.PChannelInfo{Name: name, Term: 7},
+					State:   streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED,
+					Node:    &streamingpb.StreamingNodeInfo{ServerId: int64(10 + i)},
+				})
+			}
+			require.NoError(t, NewCataLog(store).SavePChannels(ctx, metas))
+			// A backend need not provide etcd's ascending scan order.
+			keys, values, err := store.LoadWithPrefix(ctx, PChannelMetaPrefix)
+			require.NoError(t, err)
+			slices.Reverse(keys)
+			slices.Reverse(values)
+			scan := mockey.Mock(mockey.GetMethod(store, "LoadWithPrefix")).When(func(_ context.Context, prefix string) bool {
+				return prefix == PChannelMetaPrefix
+			}).Return(keys, values, nil).Build()
+			defer scan.UnPatch()
+			require.NoError(t, catalog.MigrateLegacyPChannels(ctx))
+			for i, meta := range metas {
+				got, err := catalog.Get(ctx, meta.Channel.Name)
+				require.NoError(t, err)
+				require.Equal(t, tc.want[i], got.WriterReplicaId)
+				require.Len(t, got.Members, 1)
+				require.Equal(t, tc.want[i], got.Members[0].WalReplicaId)
+				require.Equal(t, meta.Node.ServerId, got.Members[0].NodeId)
+			}
+		})
+	}
 }

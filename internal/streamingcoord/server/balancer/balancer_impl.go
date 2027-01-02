@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -58,6 +59,8 @@ func RecoverBalancer(
 	}
 	manager.SetLogger(resource.Resource().Logger().With(mlog.FieldComponent("channel-manager")))
 	ctx, cancel := context.WithCancelCause(context.Background())
+	peers := topology.NewPeers(resource.Resource().ReplicaClient().Sync,
+		resource.Resource().StreamingNodeManagerClient().Remove, resource.Resource().IDAllocator().Allocate)
 	b := &balancerImpl{
 		ctx:                    ctx,
 		cancel:                 cancel,
@@ -65,7 +68,8 @@ func RecoverBalancer(
 		provider:               provider,
 		channelMetaManager:     manager,
 		controller:             controller,
-		peers:                  topology.NewPeers(resource.Resource().ReplicaClient().Sync),
+		peers:                  peers,
+		pendingTransfers:       make(map[string]int64),
 		policy:                 policy,
 		reqCh:                  make(chan *request, 5),
 		backgroundTaskNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
@@ -84,9 +88,10 @@ func RecoverBalancer(
 
 // balancerImpl is a implementation of Balancer.
 type balancerImpl struct {
-	controller     *topology.Controller
-	desiredWriters atomic.Pointer[map[string]int64]
-	peers          *topology.Peers
+	controller       *topology.Controller
+	pendingTransfers map[string]int64 // serialized balance loop only, while a manual legacy transfer waits or drains
+	desiredWriters   atomic.Pointer[map[string]int64]
+	peers            *topology.Peers
 	mlog.Binder
 
 	ctx                    context.Context
@@ -174,7 +179,7 @@ func (b *balancerImpl) ConfirmPrimaryResourceGroupReady(ctx context.Context) err
 	if primaryRG == "" {
 		return nil
 	}
-	nodes, err := resource.Resource().StreamingNodeManagerClient().GetAllStreamingNodes(ctx)
+	nodes, err := b.GetAllStreamingNodes(ctx)
 	if err != nil {
 		return err
 	}
@@ -182,20 +187,22 @@ func (b *balancerImpl) ConfirmPrimaryResourceGroupReady(ctx context.Context) err
 	if err != nil {
 		return err
 	}
-	for _, rel := range assignment.Relations {
-		// Only RW pchannels carry WAL writes; RO pchannels (e.g., CDC source) are
-		// not constrained by the local primary RG.
-		if rel.Channel.AccessMode != types.AccessModeRW {
+	for _, ch := range assignment.PChannelView.Channels {
+		// Relations omits unassigned channels during an empty-topology drain.
+		if ch.ChannelInfo().AccessMode != types.AccessModeRW {
 			continue
 		}
-		node, ok := nodes[rel.Node.ServerID]
+		if !ch.IsAssigned() {
+			return merr.WrapErrServiceUnavailableMsg("pchannel %s has no confirmed writer", ch.Name())
+		}
+		node, ok := nodes[ch.CurrentServerID()]
 		if !ok {
 			return status.NewInner("pchannel %s: assigned node %d not found in streaming nodes",
-				rel.Channel.Name, rel.Node.ServerID)
+				ch.Name(), ch.CurrentServerID())
 		}
 		if node.ResourceGroup != primaryRG {
 			return status.NewInner("pchannel %s still on rg=%s, expected primary rg=%s (WAL migration in progress)",
-				rel.Channel.Name, node.ResourceGroup, primaryRG)
+				ch.Name(), node.ResourceGroup, primaryRG)
 		}
 	}
 	return nil
@@ -515,13 +522,93 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		return false, err
 	}
 	b.publishDesiredWriters()
-	// Registrations determine liveness and placement eligibility. Sync reports confirm writer grants.
-	sessions, _, err := resource.Resource().Session().GetSessions(ctx, typeutil.StreamingNodeRole)
+	nodes, err := b.placementNodes(ctx)
 	if err != nil {
 		return false, err
 	}
+	// Always drive peer reconciliation, even without a placement candidate.
+	// Request suppresses publication after an uncertain catalog write.
+	defer b.peers.Broadcast(b.ctx, nodes.live, nodes.legacy, b.controller)
+	reports := b.peers.Reports()
+	desired, confirmed := b.controller.Writers(nodes.live, reports)
+	b.channelMetaManager.ObserveWriters(confirmed)
+	nodeStatus, err := b.writerCandidates(ctx, nodes)
+	if err != nil {
+		return false, err
+	}
+	for name, target := range b.pendingTransfers {
+		if id := desired[name]; nodeStatus[target] == nil || (nodes.live[id] != nil && !nodes.legacy[id]) {
+			delete(b.pendingTransfers, name)
+		}
+	}
+	for _, route := range requested {
+		if nodeStatus[route.Node.ServerID] == nil {
+			return false, merr.WrapErrServiceUnavailable("requested WAL transfer destination left")
+		}
+	}
+	// A healthy legacy primary group can have no eligible destinations.
+	// Keep serving the existing writers and still drive the inventory barrier.
+	if len(nodeStatus) == 0 {
+		return false, nil
+	}
+	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, desired, types.AccessModeRW)
+	next, err := b.policy.Balance(layout)
+	if err != nil {
+		return false, err
+	}
+	targets := make(map[string]int64, len(next.ChannelAssignment))
+	for id, assigned := range next.ChannelAssignment {
+		targets[id.Name] = assigned.Node.ServerID
+	}
+	pinned := make(map[string]bool, len(requested)+len(b.pendingTransfers))
+	for name, target := range b.pendingTransfers {
+		targets[name] = target
+		pinned[name] = true
+	}
+	for id, route := range requested {
+		targets[id.Name] = route.Node.ServerID
+		pinned[id.Name] = true
+	}
+	err = b.controller.Plan(ctx, targets, pinned, nodes.eligible, nodes.live, nodes.legacy, reports)
+	b.publishDesiredWriters()
+	// A plan can persist some channels before another channel's CAS fails.
+	after := *b.desiredWriters.Load()
+	// Withdraw closed legacy routes before Broadcast starts Remove. Otherwise
+	// a second manual transfer can still select the draining source.
+	before := len(confirmed)
+	for name, route := range confirmed {
+		if nodes.legacy[route.Node.ServerID] && after[name] == 0 {
+			delete(confirmed, name)
+		}
+	}
+	if len(confirmed) != before {
+		b.channelMetaManager.ObserveWriters(confirmed)
+	}
+	// Keep queued destinations across source session loss and empty grants.
+	for name := range pinned {
+		if id := after[name]; nodes.live[id] != nil && !nodes.legacy[id] {
+			delete(b.pendingTransfers, name)
+		} else {
+			b.pendingTransfers[name] = targets[name]
+		}
+	}
+	return false, err
+}
+
+type placementNodes struct {
+	live, eligible map[int64]*types.StreamingNodeInfoWithResourceGroup
+	legacy         map[int64]bool
+}
+
+func (b *balancerImpl) placementNodes(ctx context.Context) (*placementNodes, error) {
+	// Registrations determine liveness and placement eligibility. Sync reports confirm writer grants.
+	sessions, _, err := resource.Resource().Session().GetSessions(ctx, typeutil.StreamingNodeRole)
+	if err != nil {
+		return nil, err
+	}
 	live := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
 	eligible := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
+	legacy := make(map[int64]bool)
 	for _, s := range sessions {
 		rg := s.GetResourceGroupName()
 		if rg == "" {
@@ -529,47 +616,26 @@ func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[typ
 		}
 		node := &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: s.ServerID, Address: s.Address}, ResourceGroup: rg}
 		live[s.ServerID] = node
-		if !s.Stopping && !b.freezeNodes.Contain(s.ServerID) {
+		if !util.IsWALReplicaCapableVersion(s.SessionRaw.Version) {
+			legacy[s.ServerID] = true
+		} else if !s.Stopping && !b.freezeNodes.Contain(s.ServerID) {
 			eligible[s.ServerID] = node
 		}
 	}
-	reports := b.peers.Reports()
-	desired, confirmed := b.controller.Writers(live, reports)
-	b.channelMetaManager.ObserveWriters(confirmed)
+	return &placementNodes{live: live, eligible: eligible, legacy: legacy}, nil
+}
+
+func (b *balancerImpl) writerCandidates(ctx context.Context, nodes *placementNodes) (map[int64]*types.StreamingNodeStatus, error) {
 	nodeStatus, err := b.fetchStreamingNodeStatus(ctx, paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue())
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	for id := range nodeStatus {
-		if eligible[id] == nil {
+	for id, s := range nodeStatus {
+		if nodes.eligible[id] == nil || !s.IsHealthy() {
 			delete(nodeStatus, id)
 		}
 	}
-	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, desired, types.AccessModeRW)
-	next, err := b.policy.Balance(layout)
-	if err == nil {
-		targets := make(map[string]int64, len(next.ChannelAssignment))
-		for id, assigned := range next.ChannelAssignment {
-			targets[id.Name] = assigned.Node.ServerID
-		}
-		pinned := make(map[string]bool, len(requested))
-		for id, route := range requested {
-			if eligible[route.Node.ServerID] == nil || nodeStatus[route.Node.ServerID] == nil {
-				return false, merr.WrapErrServiceUnavailable("requested WAL transfer destination left")
-			}
-			targets[id.Name] = route.Node.ServerID
-			pinned[id.Name] = true
-		}
-		err = b.controller.Plan(ctx, targets, pinned, eligible, live, reports)
-		b.publishDesiredWriters()
-		if err != nil {
-			return false, err
-		}
-	}
-	// Reissue the last durable topology even while no node is eligible for a
-	// new placement. A failed catalog CAS is reloaded before the next send.
-	b.peers.Broadcast(b.ctx, live, b.controller)
-	return false, err
+	return nodeStatus, nil
 }
 
 // fetchStreamingNodeStatus fetch the streaming node status.

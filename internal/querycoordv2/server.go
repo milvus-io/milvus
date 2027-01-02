@@ -325,6 +325,9 @@ func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) 
 	deps.getCollectionInfo = s.meta.GetCollectionInfo
 	runtime, err := newQViewsRuntime(s.ctx, deps)
 	if err != nil {
+		// Ownership transfers to the runtime only after successful recovery.
+		deps.streamingNodeHandler.Close()
+		deps.queryNodeManager.Close()
 		return err
 	}
 	s.qviewsRuntime = runtime

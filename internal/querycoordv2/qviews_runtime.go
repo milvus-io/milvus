@@ -27,7 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
-	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	snhandler "github.com/milvus-io/milvus/internal/streamingnode/client/handler"
@@ -73,7 +73,6 @@ type qviewsRuntime struct {
 	nodePublisher     *nodeview.QueryNodePublisher
 
 	queryNodeManager     qnmanager.ManagerClient
-	streamingCoordClient streamingcoordclient.Client
 	streamingNodeHandler snhandler.HandlerClient
 }
 
@@ -91,7 +90,6 @@ type qviewsRuntimeDependencies struct {
 	dataViewProvider     balancer.DataViewProvider
 
 	queryNodeManager            qnmanager.ManagerClient
-	streamingCoordClient        streamingcoordclient.Client
 	streamingNodeHandler        snhandler.HandlerClient
 	streamingNodeViewSyncClient snhandler.QueryViewSyncClient
 
@@ -216,7 +214,6 @@ func newQViewsRuntime(ctx context.Context, deps qviewsRuntimeDependencies) (*qvi
 		balanceCache:         balanceCache,
 		nodePublisher:        nodePublisher,
 		queryNodeManager:     deps.queryNodeManager,
-		streamingCoordClient: deps.streamingCoordClient,
 		streamingNodeHandler: deps.streamingNodeHandler,
 	}
 	runtime.resources = &qvresource.Resources{ViewFeedback: feedback, DataViews: deps.dataViewProvider, Balancer: balancerController, BalanceCache: balanceCache, LoadConfigs: loadConfigStore, LoadManager: loadManager, ShardViews: shardViewRegistry, Readiness: runtime.readyChanges, Reconciler: deps.dataViewReconciler, VChannels: deps.vchannels, RefreshVersions: &runtime.refreshVersions}
@@ -277,9 +274,6 @@ func (r *qviewsRuntime) stop() {
 		if r.streamingNodeHandler != nil {
 			r.streamingNodeHandler.Close()
 		}
-		if r.streamingCoordClient != nil {
-			r.streamingCoordClient.Close()
-		}
 	})
 }
 
@@ -327,8 +321,7 @@ func newDefaultQViewsRuntimeDependencies(
 	mixCoord types.MixCoord,
 ) qviewsRuntimeDependencies {
 	queryNodeManager := qnmanager.NewManagerClient(etcdCli)
-	streamingCoordClient := streamingcoordclient.NewClient(etcdCli)
-	streamingNodeHandler := snhandler.NewHandlerClient(streamingCoordClient.Assignment())
+	streamingNodeHandler := snhandler.NewHandlerClient(balance.LocalAssignmentWatcher{})
 	var dataViewProvider balancer.DataViewProvider
 	if source, ok := mixCoord.(dataViewProviderSource); ok {
 		dataViewProvider = source.DataViewProvider()
@@ -373,7 +366,6 @@ func newDefaultQViewsRuntimeDependencies(
 		resourceGroupManager:        resourceGroupManager,
 		dataViewProvider:            dataViewProvider,
 		queryNodeManager:            queryNodeManager,
-		streamingCoordClient:        streamingCoordClient,
 		streamingNodeHandler:        streamingNodeHandler,
 		streamingNodeViewSyncClient: streamingNodeHandler.QueryViewSyncClient(),
 	}

@@ -1,6 +1,7 @@
 package streamingcoord
 
 import (
+	"cmp"
 	"context"
 	"path"
 	"slices"
@@ -37,9 +38,8 @@ func NewReplicaTopologyCatalog(meta kv.MetaKv) *ReplicaTopologyCatalog {
 	}
 }
 
-// MigrateLegacyPChannels converts old assignments during an offline upgrade.
-// Stop or upgrade all legacy StreamingNodes before opening v2 topologies.
-// Empty membership requires a fresh inventory before granting a writer above the last allocated term.
+// MigrateLegacyPChannels preserves only a confirmed owner of the latest term.
+// All other channels must drain before a fresh writer can be granted.
 func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) error {
 	keys, values, err := c.kv.LoadWithPrefix(ctx, PChannelMetaPrefix)
 	if err != nil {
@@ -48,11 +48,33 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 	if len(values) == 0 {
 		return nil
 	}
+	// MixCoord cannot serve AllocID until after StreamingCoord starts. Use
+	// small local IDs below the timestamp-based allocator range, reserving
+	// every ID already persisted by earlier batches or existing topologies.
+	existing, err := c.List(ctx)
+	if err != nil {
+		return err
+	}
+	used := make(map[int64]struct{})
+	for _, t := range existing {
+		used[t.WriterReplicaId] = struct{}{}
+		for _, m := range t.Members {
+			used[m.WalReplicaId] = struct{}{}
+		}
+	}
+	nextID := int64(1)
+	order := make([]int, len(keys))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(i, j int) int { return cmp.Compare(path.Base(keys[i]), path.Base(keys[j])) })
+
 	type migration struct {
 		name, previous, next string
 	}
 	pending := make([]migration, 0, len(values))
-	for i, raw := range values {
+	for _, i := range order {
+		raw := values[i]
 		name := path.Base(keys[i])
 		var legacy streamingpb.PChannelMeta
 		if proto.Unmarshal([]byte(raw), &legacy) != nil || legacy.GetChannel().GetName() != name {
@@ -65,7 +87,21 @@ func (c *ReplicaTopologyCatalog) MigrateLegacyPChannels(ctx context.Context) err
 		if term < 0 {
 			return merr.WrapErrDataIntegrityMsg("negative writer term %d at %s", term, keys[i])
 		}
-		value, err := proto.Marshal(&streamingpb.WALReplicaTopology{Pchannel: name, Revision: 1, WriterTerm: term})
+		topology := &streamingpb.WALReplicaTopology{Pchannel: name, Revision: 1, WriterTerm: term}
+		if node := legacy.GetNode().GetServerId(); node > 0 && legacy.GetState() == streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED &&
+			term > 0 && legacy.Channel.Term == term {
+			for {
+				if _, taken := used[nextID]; !taken {
+					break
+				}
+				nextID++
+			}
+			topology.WriterReplicaId = nextID
+			topology.Members = []*streamingpb.WALReplicaPlacement{{NodeId: node, WalReplicaId: nextID}}
+			used[nextID] = struct{}{}
+			nextID++
+		}
+		value, err := proto.Marshal(topology)
 		if err != nil {
 			return err
 		}
