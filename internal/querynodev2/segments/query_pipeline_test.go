@@ -18,9 +18,11 @@ package segments
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -31,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func makeInternalIntIDs(ids []int64) *schemapb.IDs {
@@ -225,10 +228,17 @@ func TestExtractSegcoreResult(t *testing.T) {
 	})
 
 	t.Run("internal output", func(t *testing.T) {
-		msg := queryutil.OpMsg{queryutil.PipelineOutput: &internalpb.RetrieveResults{Ids: makeInternalIntIDs([]int64{3, 4})}}
+		// Standard reduction may carry the original scan stats. Do not add them twice.
+		msg := queryutil.OpMsg{queryutil.PipelineOutput: &internalpb.RetrieveResults{
+			Ids:                makeInternalIntIDs([]int64{3, 4}),
+			ScannedRemoteBytes: 30,
+			ScannedTotalBytes:  50,
+		}}
 		out, err := extractSegcoreResult(msg, segStats, req, schema)
 		require.NoError(t, err)
 		assert.Equal(t, []int64{3, 4}, out.GetIds().GetIntId().GetData())
+		assert.Equal(t, int64(30), out.GetScannedRemoteBytes())
+		assert.Equal(t, int64(50), out.GetScannedTotalBytes())
 	})
 
 	t.Run("unexpected type", func(t *testing.T) {
@@ -237,6 +247,90 @@ func TestExtractSegcoreResult(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unexpected pipeline output type")
 	})
+}
+
+func TestTwoPhaseQueryScanBytes(t *testing.T) {
+	paramtable.Init()
+	zeroCopy := &paramtable.Get().CommonCfg.InterfaceZeroCopyEnabled
+	previous := zeroCopy.SwapTempValue("false")
+	defer zeroCopy.SwapTempValue(previous)
+
+	ctx := context.Background()
+	req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Limit: 3, OutputFieldsId: []int64{101}}}
+	schema := testQueryPipelineSchema()
+	plan := &segcore.RetrievePlan{}
+	plan.SetIgnoreNonPk(true)
+	raw := []*segcorepb.RetrieveResults{
+		{
+			Ids:                makeSegcoreIntIDs([]int64{1, 3}),
+			Offset:             []int64{10, 30},
+			FieldsData:         []*schemapb.FieldData{makeSegcoreTsField([]int64{1, 1})},
+			AllRetrieveCount:   2,
+			ScannedRemoteBytes: 10,
+			ScannedTotalBytes:  20,
+		},
+		{
+			Ids:                makeSegcoreIntIDs([]int64{2}),
+			Offset:             []int64{20},
+			FieldsData:         []*schemapb.FieldData{makeSegcoreTsField([]int64{1})},
+			AllRetrieveCount:   1,
+			ScannedRemoteBytes: 5,
+			ScannedTotalBytes:  10,
+		},
+		// No winning row, but the first-phase scan still counts.
+		{
+			Ids:                makeSegcoreIntIDs([]int64{4}),
+			Offset:             []int64{40},
+			FieldsData:         []*schemapb.FieldData{makeSegcoreTsField([]int64{1})},
+			AllRetrieveCount:   1,
+			ScannedRemoteBytes: 1,
+			ScannedTotalBytes:  2,
+		},
+	}
+	for _, path := range []string{"pipeline", "view"} {
+		t.Run(path, func(t *testing.T) {
+			segment := func(offsets, ages []int64, remote, total int64) Segment {
+				seg := NewMockSegment(t)
+				seg.EXPECT().DatabaseName().Return("default")
+				seg.EXPECT().ResourceGroup().Return("rg")
+				seg.EXPECT().RetrieveByOffsets(mock.Anything, mock.MatchedBy(func(p *segcore.RetrievePlanWithOffsets) bool {
+					return slices.Equal(p.Offsets, offsets)
+				})).Return(&segcorepb.RetrieveResults{
+					FieldsData:         []*schemapb.FieldData{makeInt64Field(101, "age", ages)},
+					ScannedRemoteBytes: remote,
+					ScannedTotalBytes:  total,
+				}, nil).Once()
+				return seg
+			}
+			segs := []Segment{
+				segment([]int64{10, 30}, []int64{100, 300}, 7, 11),
+				segment([]int64{20}, []int64{200}, 0, 13),
+				NewMockSegment(t),
+			}
+			var out *segcorepb.RetrieveResults
+			var err error
+			if path == "pipeline" {
+				out, _, err = RunQNQueryPipeline(ctx, req, schema, nil, raw, nil, segs, nil, plan)
+			} else {
+				input := make([]RetrieveSegmentResult, len(raw))
+				for i := range raw {
+					input[i] = RetrieveSegmentResult{Result: raw[i], Segment: segs[i]}
+				}
+				output, prepareErr := PrepareQueryFields(ctx, req, schema, input, plan)
+				require.NoError(t, prepareErr)
+				defer output.Release()
+				for i := 0; i < output.Fields.Count(); i++ {
+					require.NoError(t, output.Fields.Fetch(ctx, i))
+				}
+				out, err = output.Finish(ctx)
+			}
+			require.NoError(t, err)
+			require.Equal(t, []int64{100, 200, 300}, out.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+			require.Equal(t, int64(4), out.GetAllRetrieveCount())
+			require.Equal(t, int64(23), out.GetScannedRemoteBytes())
+			require.Equal(t, int64(56), out.GetScannedTotalBytes())
+		})
+	}
 }
 
 func TestRunQNQueryPipeline(t *testing.T) {

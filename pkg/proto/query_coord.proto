@@ -494,7 +494,7 @@ message SegmentLoadInfo {
     common.LoadPriority priority = 23;
     string manifest_path = 24;
     int32 data_version = 25;
-    bool use_take_for_output = 26;
+    bool use_take_for_output = 26; // Internal scalar output or all eligible external output.
     int64 estimated_bytes_per_row = 27;
     // commit_timestamp mirrors data_coord.SegmentInfo.commit_timestamp.
     // QueryNode uses it for: delete-buffer pinning, ListAfter calls, and
@@ -511,6 +511,8 @@ message SegmentLoadInfo {
     uint64 transform_start_after_timetick = 31;
     reserved 32;
     reserved "field_logical_sizes_manifest";
+    // QueryNode-local opt-in for internal vector output, independent of scalar output.
+    bool use_take_for_output_vector = 33;
 }
 
 message FieldIndexInfo {

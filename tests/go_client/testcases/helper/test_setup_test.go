@@ -198,7 +198,7 @@ func TestManagementBaseURL(t *testing.T) {
 }
 
 func TestGetServerConfig(t *testing.T) {
-	configKey := "queryNode.internalCollection.useTakeForOutput"
+	configKey := "queryNode.internalCollection.useTakeForOutputScalar"
 
 	t.Run("success", func(t *testing.T) {
 		withTestAddr(t, "http://milvus.example:19530")
@@ -264,8 +264,73 @@ func TestGetServerConfig(t *testing.T) {
 	})
 }
 
+func TestOverrideServerConfig(t *testing.T) {
+	const key = "queryNode.internalCollection.useTakeForOutputVector"
+	const reset = `{"key":"` + key + `"}`
+	for _, tc := range []struct {
+		name, config, restore string
+	}{
+		{"unset", `"error":"` + key + `: key not found"`, reset},
+		{"file", `"source":"FileSource","value":"true"`, reset},
+		{"environment", `"source":"EnvironmentSource","value":"false"`, reset},
+		{"etcd", `"source":"EtcdSource","value":"false"`, `{"key":"` + key + `","value":"false"}`},
+		{"empty etcd value", `"source":"EtcdSource"`, `{"key":"` + key + `","value":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes []string
+			withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					return managementResponse(http.StatusOK, `{"configs":[{"key":"`+key+`",`+tc.config+`}]}`), nil
+				}
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				writes = append(writes, string(body))
+				return managementResponse(http.StatusOK, "{}"), nil
+			})
+			t.Run("override", func(t *testing.T) {
+				require.NoError(t, OverrideServerConfig(t, key, "true"))
+				require.Len(t, writes, 1)
+			})
+			require.Len(t, writes, 2)
+			require.JSONEq(t, `{"key":"`+key+`","value":"true"}`, writes[0])
+			require.JSONEq(t, tc.restore, writes[1])
+		})
+	}
+
+	t.Run("failed read leaves the server untouched", func(t *testing.T) {
+		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			require.Equal(t, http.MethodGet, req.Method)
+			return managementResponse(http.StatusOK, `{"configs":[{"key":"`+key+`","error":"read failed"}]}`), nil
+		})
+		require.ErrorContains(t, OverrideServerConfig(t, key, "true"), "read failed")
+	})
+
+	t.Run("failed write may already have committed", func(t *testing.T) {
+		var writes int
+		withManagementRoundTripper(t, func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				return managementResponse(http.StatusOK, `{"configs":[{"key":"`+key+`","error":"key not found"}]}`), nil
+			}
+			writes++
+			if writes == 1 {
+				return managementResponse(http.StatusInternalServerError, "refresh failed"), nil
+			}
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.JSONEq(t, reset, string(body))
+			return managementResponse(http.StatusOK, "{}"), nil
+		})
+		t.Run("override", func(t *testing.T) {
+			require.ErrorContains(t, OverrideServerConfig(t, key, "true"), "refresh failed")
+		})
+		require.Equal(t, 2, writes)
+	})
+}
+
 func TestAlterServerConfig(t *testing.T) {
-	configKey := "queryNode.internalCollection.useTakeForOutput"
+	configKey := "queryNode.internalCollection.useTakeForOutputScalar"
 
 	t.Run("success returns previous value", func(t *testing.T) {
 		var postSeen bool

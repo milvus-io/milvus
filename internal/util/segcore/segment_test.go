@@ -213,6 +213,7 @@ func TestConvertToSegcoreSegmentLoadInfo(t *testing.T) {
 		assert.Equal(t, int64(0), result.PartitionID)
 		assert.Equal(t, int64(0), result.CollectionID)
 		assert.False(t, result.UseTakeForOutput)
+		assert.False(t, result.UseTakeForOutputVector)
 	})
 
 	t.Run("full conversion", func(t *testing.T) {
@@ -331,8 +332,9 @@ func TestConvertToSegcoreSegmentLoadInfo(t *testing.T) {
 					JsonKeyStatsDataFormat: 1,
 				},
 			},
-			Priority:         commonpb.LoadPriority_HIGH,
-			UseTakeForOutput: true,
+			Priority:               commonpb.LoadPriority_HIGH,
+			UseTakeForOutput:       true,
+			UseTakeForOutputVector: true,
 		}
 
 		// Convert to segcorepb.SegmentLoadInfo
@@ -355,6 +357,7 @@ func TestConvertToSegcoreSegmentLoadInfo(t *testing.T) {
 		assert.Equal(t, src.Priority, result.Priority)
 		assert.Equal(t, src.CompactionFrom, result.CompactionFrom)
 		assert.Equal(t, src.UseTakeForOutput, result.UseTakeForOutput)
+		assert.Equal(t, src.UseTakeForOutputVector, result.UseTakeForOutputVector)
 
 		// Validate BinlogPaths conversion
 		assert.Equal(t, len(src.BinlogPaths), len(result.BinlogPaths))

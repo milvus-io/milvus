@@ -200,11 +200,21 @@ func TestSearchPartitions(t *testing.T) {
 }
 
 func TestInternalCollectionTakeOutputFields(t *testing.T) {
+	t.Run("all fields", func(t *testing.T) {
+		testInternalCollectionTakeOutputFields(t, true)
+	})
+	t.Run("vectors only", func(t *testing.T) {
+		testInternalCollectionTakeOutputFields(t, false)
+	})
+}
+
+func testInternalCollectionTakeOutputFields(t *testing.T, takeScalars bool) {
+	t.Helper()
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
 	requireInternalTakeStorageV2(t)
-	enableInternalTakeForOutput(t)
+	enableInternalVectorTake(t, takeScalars)
 
 	collName := common.GenRandomString("internal_take_all", 6)
 	schema, outputFields := buildInternalTakeAllTypesSchema(collName)
@@ -279,7 +289,7 @@ func TestInternalCollectionTakeStructArrayOutputFields(t *testing.T) {
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
 	requireInternalTakeStorageV2(t)
-	enableInternalTakeForOutput(t)
+	enableInternalVectorTake(t, true)
 
 	collName, _, data := canonicalStructArrayCollection(t, ctx, mc, 32)
 	t.Cleanup(func() {
@@ -345,18 +355,11 @@ func requireInternalTakeStorageV2(t *testing.T) {
 	}
 }
 
-func enableInternalTakeForOutput(t *testing.T) {
+func enableInternalVectorTake(t *testing.T, takeScalars bool) {
 	t.Helper()
 
-	configKey := "queryNode.internalCollection.useTakeForOutput"
-	prevConfig, err := hp.AlterServerConfig(configKey, "true")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if prevConfig == "" {
-			prevConfig = "false"
-		}
-		_, _ = hp.AlterServerConfig(configKey, prevConfig)
-	})
+	require.NoError(t, hp.OverrideServerConfig(t, "queryNode.internalCollection.useTakeForOutputScalar", strconv.FormatBool(takeScalars)))
+	require.NoError(t, hp.OverrideServerConfig(t, "queryNode.internalCollection.useTakeForOutputVector", "true"))
 }
 
 func buildInternalTakeAllTypesSchema(collName string) (*entity.Schema, []string) {

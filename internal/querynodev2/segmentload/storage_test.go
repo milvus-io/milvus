@@ -41,6 +41,8 @@ func TestCreateStorageConfigTalonStages(t *testing.T) {
 		{name: "small_reads", mode: "2", stages: "all", want: 2, mask: ^uint32(0)},
 		{name: "load_open_only", mode: "1", stages: "load_open", want: 1, mask: 1},
 		{name: "load_open_small_reads", mode: "2", stages: "load_open", want: 2, mask: 1},
+		{name: "take_only", mode: "1", stages: "take", want: 1, mask: 4},
+		{name: "take_and_metadata", mode: "2", stages: "load_open,manifest,take", want: 2, mask: 7},
 		{name: "disabled", mode: "0", stages: "all", want: 0, mask: ^uint32(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

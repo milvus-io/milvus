@@ -34,7 +34,7 @@ func diskANNLoadInfo() *querypb.SegmentLoadInfo {
 
 func TestQueryViewLoadPreparesPrivateInfoBeforeConstruction(t *testing.T) {
 	paramtable.Init()
-	key := paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.Key
+	key := paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutputScalar.Key
 	require.NoError(t, paramtable.Get().Save(key, "true"))
 	t.Cleanup(func() { paramtable.Get().Reset(key) })
 
