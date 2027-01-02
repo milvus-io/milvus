@@ -23,14 +23,21 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -43,6 +50,8 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_Success(t *testing.T) {
 
 	// Track if CreateSnapshot was called
 	createSnapshotCalled := false
+
+	defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.WrapErrSnapshotNotFound("test_snapshot")).Build().UnPatch()
 
 	// Mock snapshotManager.CreateSnapshot using mockey
 	mockCreateSnapshot := mockey.Mock((*snapshot.Manager).CreateSnapshot).To(func(
@@ -99,6 +108,8 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
 
 	expectedErr := errors.New("create snapshot error")
 
+	defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.WrapErrSnapshotNotFound("test_snapshot")).Build().UnPatch()
+
 	// Mock snapshotManager.CreateSnapshot to return error
 	mockCreateSnapshot := mockey.Mock((*snapshot.Manager).CreateSnapshot).To(func(
 		sm *snapshot.Manager,
@@ -140,6 +151,81 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
 	// Verify
 	assert.Error(t, err)
 	assert.Equal(t, expectedErr, err)
+}
+
+func newCreateSnapshotBroadcastResult(name string) message.BroadcastResultCreateSnapshotMessageV2 {
+	return message.BroadcastResultCreateSnapshotMessageV2{
+		Message: message.MustAsBroadcastCreateSnapshotMessageV2(message.NewCreateSnapshotMessageBuilderV2().
+			WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 100, Name: name}).
+			WithBody(&message.CreateSnapshotMessageBody{}).
+			WithBroadcast([]string{"control_channel"}).
+			MustBuildBroadcast()),
+	}
+}
+
+// The broadcaster runs the callback again when the coordinator stops after the
+// snapshot was committed but before the broadcast task was marked as done.
+func TestDDLCallbacks_CreateSnapshotV2AckCallback_ReplayAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	result := newCreateSnapshotBroadcastResult("snap")
+
+	nextID := int64(1000)
+	alloc := allocator.NewMockAllocator(t)
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		nextID++
+		return nextID, nil
+	})
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GenSnapshot(mock.Anything, int64(100)).RunAndReturn(func(context.Context, int64) (*snapshotstorage.SnapshotData, error) {
+		return &snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 100},
+			Collection:   &datapb.CollectionDescription{},
+		}, nil
+	})
+
+	// Every start rebuilds the snapshot meta from the same catalog.
+	start := func() (*ddl.Callbacks, *snapshot.SnapshotMeta) {
+		snapshots, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
+		require.NoError(t, err)
+		t.Cleanup(snapshots.Close)
+		return newDDLCallbacks(&Server{
+			snapshotManager: snapshot.NewSnapshotManager(nil, snapshots, nil, alloc, handler, nil, nil, nil),
+		}), snapshots
+	}
+
+	callbacks, snapshots := start()
+	require.NoError(t, callbacks.CreateSnapshotV2AckCallback(ctx, result))
+	created, err := snapshots.GetSnapshot(ctx, 100, "snap")
+	require.NoError(t, err)
+
+	callbacks, snapshots = start()
+	require.NoError(t, callbacks.CreateSnapshotV2AckCallback(ctx, result))
+	replayed, err := snapshots.GetSnapshot(ctx, 100, "snap")
+	require.NoError(t, err)
+	require.Equal(t, created.GetId(), replayed.GetId())
+
+	records, err := catalog.ListSnapshots(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+
+	// Other names are still created.
+	require.NoError(t, callbacks.CreateSnapshotV2AckCallback(ctx, newCreateSnapshotBroadcastResult("other")))
+	records, err = catalog.ListSnapshots(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+}
+
+func TestDDLCallbacks_CreateSnapshotV2AckCallback_LookupError(t *testing.T) {
+	defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
+	create := mockey.Mock((*snapshot.Manager).CreateSnapshot).Return(int64(1), nil).Build()
+	defer create.UnPatch()
+
+	callbacks := newDDLCallbacks(&Server{snapshotManager: &snapshot.Manager{}})
+	err := callbacks.CreateSnapshotV2AckCallback(context.Background(), newCreateSnapshotBroadcastResult("snap"))
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Zero(t, create.Times())
 }
 
 func TestDDLCallbacks_DropSnapshotV2AckCallback_Success(t *testing.T) {
