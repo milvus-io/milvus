@@ -197,3 +197,59 @@ func (p *expectedLayoutForVChannelFairPolicy) FindTheLeastUnbalanceScoreIncremen
 	}
 	return targetChannelID
 }
+
+// findBestChannelSwap searches equal-count exchanges in the complete snapshot.
+func (p *expectedLayoutForVChannelFairPolicy) findBestChannelSwap(snapshot assignmentSnapshot, sortedChannels []types.ChannelID) (assignmentSnapshot, bool) {
+	candidates := make([]types.ChannelID, 0, len(sortedChannels))
+	costs := make(map[types.ChannelID]map[int64]float64)
+	for _, id := range sortedChannels {
+		if len(p.CurrentLayout.Stats[id].VChannels) == 0 || !p.CurrentLayout.AllowRebalance(id) {
+			continue
+		}
+		candidates = append(candidates, id)
+		nodeCosts := make(map[int64]float64, len(p.CurrentLayout.AllNodesInfo))
+		for _, other := range sortedChannels {
+			if id != other {
+				nodeCosts[snapshot.Assignments[other].Node.ServerID] += 1 - p.PChannelAffinity.MustGetAffinity(id, other)
+			}
+		}
+		costs[id] = nodeCosts
+	}
+
+	bestDelta := p.Config.RebalanceTolerance
+	bestEpsilon := 0.0
+	var bestA, bestB types.ChannelID
+	for i, a := range candidates {
+		nodeA := snapshot.Assignments[a].Node.ServerID
+		count := len(p.CurrentLayout.Stats[a].VChannels)
+		for _, b := range candidates[i+1:] {
+			if len(p.CurrentLayout.Stats[b].VChannels) != count {
+				break
+			}
+			nodeB := snapshot.Assignments[b].Node.ServerID
+			if nodeA == nodeB {
+				continue
+			}
+			// The two exchanged channels remain on different nodes.
+			sameNodeCost := costs[a][nodeA] + costs[b][nodeB]
+			crossNodeCost := costs[a][nodeB] + costs[b][nodeA]
+			pairCost := 2 * (1 - p.PChannelAffinity.MustGetAffinity(a, b))
+			delta := p.Config.AntiAffinityWeight * (sameNodeCost - crossNodeCost + pairCost)
+			// Account for cancellation in both the tolerance and tie comparisons.
+			epsilon := 1e-12 * p.Config.AntiAffinityWeight * (sameNodeCost + crossNodeCost + pairCost)
+			if delta-bestDelta > max(epsilon, bestEpsilon) {
+				bestA, bestB, bestDelta, bestEpsilon = a, b, delta, epsilon
+			}
+		}
+	}
+	if bestA.IsZero() {
+		return assignmentSnapshot{}, false
+	}
+
+	swapped := snapshot.Clone()
+	a, b := swapped.Assignments[bestA], swapped.Assignments[bestB]
+	a.Node, b.Node = b.Node, a.Node
+	swapped.Assignments[bestA], swapped.Assignments[bestB] = a, b
+	swapped.GlobalUnbalancedScore -= bestDelta
+	return swapped, true
+}
