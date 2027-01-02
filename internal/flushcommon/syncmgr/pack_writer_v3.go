@@ -57,6 +57,7 @@ type packedBatchWriter interface {
 	GetWrittenRowNum() int64
 	EnableFieldLogicalSizes() error
 	GetFieldLogicalSizes() *datapb.FieldLogicalSizes
+	GetFieldMemorySizes(storagecommon.ColumnGroup) map[int64]int64
 }
 
 type BulkPackWriterV3 struct {
@@ -390,7 +391,7 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		tsTo,
 		func(columnGroupID int64) int64 { return int64(w.GetColumnGroupWrittenCompressed(columnGroupID)) },
 		func(columnGroupID int64) int64 { return int64(w.GetColumnGroupWrittenUncompressed(columnGroupID)) },
-		nil,
+		w.GetFieldMemorySizes,
 		w.GetWrittenPaths,
 		records.nullCounts,
 	)
@@ -433,7 +434,7 @@ func buildV3ColumnGroupFieldBinlogs(
 	tsTo uint64,
 	compressedSize func(columnGroupID int64) int64,
 	memorySize func(columnGroupID int64) int64,
-	logID func(columnGroupID int64) int64,
+	fieldMemorySizes func(storagecommon.ColumnGroup) map[int64]int64,
 	logPath func(columnGroupID int64) string,
 	fieldNullCounts func(columnGroup storagecommon.ColumnGroup) map[int64]int64,
 ) map[int64]*datapb.FieldBinlog {
@@ -457,9 +458,7 @@ func buildV3ColumnGroupFieldBinlogs(
 			if memorySize != nil {
 				binlog.MemorySize = memorySize(columnGroupID)
 			}
-			if logID != nil {
-				binlog.LogID = logID(columnGroupID)
-			}
+			binlog.FieldMemorySizes = fieldMemorySizes(columnGroup)
 			if logPath != nil {
 				binlog.LogPath = logPath(columnGroupID)
 			}

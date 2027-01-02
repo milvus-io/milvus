@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -257,6 +258,8 @@ func TestExecuteImportPlanFinalLogicalSizes(t *testing.T) {
 				require.NotNil(t, segment.LogicalWriteBytes)
 				require.EqualValues(t, 24+len("猫hello"), segment.GetLogicalWriteBytes())
 			}
+			group := segment.GetStatistics().GetLoadResource().GetColumnGroups()[0]
+			require.True(t, storagecommon.FieldMemorySizesComplete(group.FieldIds, group.MemorySize, group.FieldMemorySizes))
 
 			reader, err := storage.NewRecordReaderFromManifest(segment.ManifestPath, typeutil.AppendSystemFields(schema), 64<<10, cfg, nil)
 			require.NoError(t, err)
