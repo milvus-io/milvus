@@ -149,13 +149,15 @@ func TestTextNgramIndexRequestAndDescription(t *testing.T) {
 						}},
 					}, nil).Once()
 					cache := NewMockCache(t)
-					cache.On("GetCollectionSchema", mock.Anything, "", "docs").Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
+					schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
 						Name: "docs", Fields: []*schemapb.FieldSchema{
 							{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, task.fieldSchema,
 						},
-					}), nil).Once()
+					})
+					cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", task.collectionID).
+						Return(&collectionInfo{CollID: task.collectionID, Schema: schema}, nil).Once()
 					describe := &DescribeIndexTask{
-						baseTask: baseTask{MetaCache: cache}, mixCoord: coord, collectionID: 1,
+						baseTask: baseTask{MetaCache: cache}, mixCoord: coord, collectionID: task.collectionID,
 						DescribeIndexRequest: &milvuspb.DescribeIndexRequest{CollectionName: "docs", IndexName: "body_ngram"},
 					}
 					require.NoError(t, describe.Execute(ctx))

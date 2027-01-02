@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -60,6 +61,217 @@ func sortKeyValuePairs(pairs []*commonpb.KeyValuePair) {
 	sort.Slice(pairs, func(i, j int) bool {
 		return pairs[i].Key > pairs[j].Key
 	})
+}
+
+func TestIndexSchemaVisibility(t *testing.T) {
+	const (
+		dbName         = "db"
+		collectionName = "docs"
+		collectionID   = int64(200)
+	)
+	ctx := context.Background()
+	pk := &schemapb.FieldSchema{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
+	vec := &schemapb.FieldSchema{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector}
+	tag := &schemapb.FieldSchema{FieldID: 102, Name: "tag", DataType: schemapb.DataType_Int64}
+	bm25 := &schemapb.FieldSchema{FieldID: 155, Name: "bm25", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true}
+	before := &schemapb.CollectionSchema{
+		Name: collectionName, Version: 97, Fields: []*schemapb.FieldSchema{pk, vec, tag},
+	}
+	after := &schemapb.CollectionSchema{
+		Name: collectionName, Version: 98, Fields: []*schemapb.FieldSchema{pk, vec, tag, bm25},
+	}
+	tagIndex := &indexpb.IndexInfo{CollectionID: collectionID, FieldID: tag.FieldID, IndexID: 1, IndexName: "idx_tag"}
+	bm25Index := &indexpb.IndexInfo{CollectionID: collectionID, FieldID: bm25.FieldID, IndexID: 2, IndexName: "idx_bm25"}
+	vecIndex := &indexpb.IndexInfo{CollectionID: collectionID, FieldID: vec.FieldID, IndexID: 3, IndexName: "idx_vec", IndexedRows: 12}
+	all := []*indexpb.IndexInfo{tagIndex, bm25Index, vecIndex}
+	onlyBM25 := []*indexpb.IndexInfo{bm25Index}
+	byField := map[string]*indexpb.IndexInfo{"tag": tagIndex, "bm25": bm25Index, "vec": vecIndex}
+
+	metacache.MockPublishedSchemaForTest(t)
+	schemaCoord := mocks.NewMockMixCoordClient(t)
+	cache, err := metacache.NewMetaCache(schemaCoord)
+	require.NoError(t, err)
+	defer cache.Close()
+	cacheSchema := func(schema *schemapb.CollectionSchema) {
+		t.Helper()
+		schemaCoord.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+			Status: merr.Success(), DbName: dbName, CollectionID: collectionID, Schema: schema,
+		}, nil).Once()
+		id, err := cache.GetCollectionID(ctx, dbName, collectionName)
+		require.NoError(t, err)
+		require.Equal(t, collectionID, id)
+	}
+
+	type testCase struct {
+		name       string
+		fieldName  string
+		indexName  string
+		infos      []*indexpb.IndexInfo
+		wantFields []string
+		wantErr    error
+	}
+	run := func(tc testCase) {
+		check := func(t *testing.T, err error, status *commonpb.Status, descriptions []*milvuspb.IndexDescription) {
+			t.Helper()
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.ErrorIs(t, merr.Error(status), tc.wantErr)
+			require.Len(t, descriptions, len(tc.wantFields))
+			for i, name := range tc.wantFields {
+				want := byField[name]
+				assert.Equal(t, name, descriptions[i].GetFieldName())
+				assert.Equal(t, want.GetIndexName(), descriptions[i].GetIndexName())
+				assert.Equal(t, want.GetIndexID(), descriptions[i].GetIndexID())
+				assert.Equal(t, want.GetIndexedRows(), descriptions[i].GetIndexedRows())
+			}
+		}
+
+		t.Run("DescribeIndex/"+tc.name, func(t *testing.T) {
+			mixCoord := mocks.NewMockMixCoordClient(t)
+			node := &mockTaskNode{metaCache: cache, mixCoord: mixCoord}
+			// Unknown fields are rejected before contacting DataCoord.
+			if !errors.Is(tc.wantErr, merr.ErrParameterInvalid) {
+				mixCoord.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{
+					CollectionID: collectionID, IndexName: tc.indexName,
+				}).Return(&indexpb.DescribeIndexResponse{Status: merr.Success(), IndexInfos: tc.infos}, nil).Once()
+			}
+			describe := NewDescribeIndexTask(ctx, node, &milvuspb.DescribeIndexRequest{
+				DbName: dbName, CollectionName: collectionName, IndexName: tc.indexName, FieldName: tc.fieldName,
+			})
+			require.NoError(t, describe.PreExecute(ctx))
+			err := describe.Execute(ctx)
+			check(t, err, describe.Result().GetStatus(), describe.Result().GetIndexDescriptions())
+		})
+
+		if tc.fieldName != "" {
+			return // GetIndexStatistics does not accept a field filter.
+		}
+		t.Run("GetIndexStatistics/"+tc.name, func(t *testing.T) {
+			mixCoord := mocks.NewMockMixCoordClient(t)
+			node := &mockTaskNode{metaCache: cache, mixCoord: mixCoord}
+			mixCoord.EXPECT().GetIndexStatistics(mock.Anything, &indexpb.GetIndexStatisticsRequest{
+				CollectionID: collectionID, IndexName: tc.indexName,
+			}).Return(&indexpb.GetIndexStatisticsResponse{Status: merr.Success(), IndexInfos: tc.infos}, nil).Once()
+			stats := NewGetIndexStatisticsTask(ctx, node, &milvuspb.GetIndexStatisticsRequest{
+				DbName: dbName, CollectionName: collectionName, IndexName: tc.indexName,
+			})
+			require.NoError(t, stats.PreExecute(ctx))
+			err := stats.Execute(ctx)
+			check(t, err, stats.Result().GetStatus(), stats.Result().GetIndexDescriptions())
+		})
+	}
+
+	cacheSchema(before)
+	run(testCase{name: "list before publication", infos: all, wantFields: []string{"tag", "vec"}})
+	run(testCase{name: "named before publication", indexName: bm25Index.IndexName, infos: onlyBM25, wantErr: merr.ErrIndexNotFound})
+	run(testCase{name: "no visible indexes", infos: onlyBM25, wantErr: merr.ErrIndexNotFound})
+	run(testCase{name: "visible field", fieldName: "vec", infos: all, wantFields: []string{"vec"}})
+	run(testCase{name: "other visible fields", fieldName: "pk", infos: all})
+	run(testCase{name: "empty successful response", fieldName: "vec", infos: []*indexpb.IndexInfo{}})
+	run(testCase{name: "field filter with no visible indexes", fieldName: "vec", infos: onlyBM25, wantErr: merr.ErrIndexNotFound})
+	run(testCase{name: "hidden index on another field", fieldName: "vec", indexName: bm25Index.IndexName, infos: onlyBM25, wantErr: merr.ErrIndexNotFound})
+	run(testCase{name: "unpublished field", fieldName: "bm25", wantErr: merr.ErrParameterInvalid})
+	run(testCase{name: "named unpublished field", fieldName: "bm25", indexName: bm25Index.IndexName, wantErr: merr.ErrParameterInvalid})
+
+	cache.InvalidateCollectionMeta(ctx, dbName, collectionName, collectionID, false)
+	cacheSchema(after)
+	run(testCase{name: "list after publication", infos: all, wantFields: []string{"tag", "bm25", "vec"}})
+	run(testCase{name: "named after publication", indexName: bm25Index.IndexName, infos: onlyBM25, wantFields: []string{"bm25"}})
+	run(testCase{name: "published field", fieldName: "bm25", infos: all, wantFields: []string{"bm25"}})
+}
+
+func TestIndexReadsAcrossAliasReassignment(t *testing.T) {
+	const (
+		db         = "db"
+		alias      = "live"
+		docsID     = int64(200)
+		articlesID = int64(201)
+	)
+	ctx := context.Background()
+	metacache.MockPublishedSchemaForTest(t)
+	coord := mocks.NewMockMixCoordClient(t)
+	cache, err := metacache.NewMetaCache(coord)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	// Both targets use field ID 101 with different names. Only docs has field 155.
+	docs := &schemapb.CollectionSchema{Name: "docs", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		{FieldID: 155, Name: "bm25", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+	}}
+	articles := &schemapb.CollectionSchema{Name: "articles", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "other_vec", DataType: schemapb.DataType_FloatVector},
+	}}
+	byAlias := mock.MatchedBy(func(req *milvuspb.DescribeCollectionRequest) bool {
+		return req.GetDbName() == db && req.GetCollectionName() == alias && req.GetCollectionID() == 0
+	})
+	coord.EXPECT().DescribeCollection(mock.Anything, byAlias).Return(&milvuspb.DescribeCollectionResponse{
+		Status: merr.Success(), DbName: db, CollectionID: docsID, Schema: docs, Aliases: []string{alias},
+	}, nil).Once()
+	node := &mockTaskNode{metaCache: cache, mixCoord: coord}
+	describe := NewDescribeIndexTask(ctx, node, &milvuspb.DescribeIndexRequest{DbName: db, CollectionName: alias})
+	stats := NewGetIndexStatisticsTask(ctx, node, &milvuspb.GetIndexStatisticsRequest{DbName: db, CollectionName: alias})
+	require.NoError(t, describe.PreExecute(ctx))
+	require.NoError(t, stats.PreExecute(ctx))
+	require.Equal(t, docsID, describe.collectionID)
+	require.Equal(t, docsID, stats.collectionID)
+
+	// AlterAlias invalidates both targets before the in-flight tasks execute.
+	cache.InvalidateCollectionMeta(ctx, db, alias, articlesID, true)
+	cache.InvalidateCollectionMeta(ctx, db, "", docsID, true)
+	coord.EXPECT().DescribeCollection(mock.Anything, byAlias).Return(&milvuspb.DescribeCollectionResponse{
+		Status: merr.Success(), DbName: db, CollectionID: articlesID, Schema: articles, Aliases: []string{alias},
+	}, nil).Once()
+	current, err := cache.GetCollectionID(ctx, db, alias)
+	require.NoError(t, err)
+	require.Equal(t, articlesID, current)
+
+	coord.EXPECT().DescribeCollection(mock.Anything, mock.MatchedBy(func(req *milvuspb.DescribeCollectionRequest) bool {
+		return req.GetDbName() == db && req.GetCollectionName() == "" && req.GetCollectionID() == docsID
+	})).Return(&milvuspb.DescribeCollectionResponse{
+		Status: merr.Success(), DbName: db, CollectionID: docsID, Schema: docs,
+	}, nil).Once()
+	infos := []*indexpb.IndexInfo{
+		{CollectionID: docsID, IndexID: 1, IndexName: "docs_vec", FieldID: 101},
+		{CollectionID: docsID, IndexID: 2, IndexName: "docs_bm25", FieldID: 155},
+	}
+	coord.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: docsID}).Return(
+		&indexpb.DescribeIndexResponse{Status: merr.Success(), IndexInfos: infos}, nil).Once()
+	coord.EXPECT().GetIndexStatistics(mock.Anything, &indexpb.GetIndexStatisticsRequest{CollectionID: docsID}).Return(
+		&indexpb.GetIndexStatisticsResponse{Status: merr.Success(), IndexInfos: infos}, nil).Once()
+
+	check := func(descriptions []*milvuspb.IndexDescription) {
+		t.Helper()
+		assert.Len(t, descriptions, 2)
+		fields := map[string]string{}
+		for _, desc := range descriptions {
+			fields[desc.GetIndexName()] = desc.GetFieldName()
+		}
+		assert.Equal(t, map[string]string{"docs_vec": "vec", "docs_bm25": "bm25"}, fields)
+	}
+	require.NoError(t, describe.Execute(ctx))
+	check(describe.Result().GetIndexDescriptions())
+	require.NoError(t, stats.Execute(ctx))
+	check(stats.Result().GetIndexDescriptions())
+}
+
+func TestIndexReadsWhenOriginalCollectionIsDropped(t *testing.T) {
+	const collectionID = int64(200)
+	ctx := context.Background()
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, "db", "live").Return(collectionID, nil).Twice()
+	cache.EXPECT().GetCollectionInfo(mock.Anything, "db", "", collectionID).
+		Return(nil, merr.WrapErrCollectionNotFound(collectionID)).Twice()
+	node := &mockTaskNode{metaCache: cache, mixCoord: mocks.NewMockMixCoordClient(t)}
+	describe := NewDescribeIndexTask(ctx, node, &milvuspb.DescribeIndexRequest{DbName: "db", CollectionName: "live"})
+	stats := NewGetIndexStatisticsTask(ctx, node, &milvuspb.GetIndexStatisticsRequest{DbName: "db", CollectionName: "live"})
+	require.NoError(t, describe.PreExecute(ctx))
+	require.NoError(t, stats.PreExecute(ctx))
+
+	// Do not resolve the alias again or send an index RPC for a dropped target.
+	require.ErrorIs(t, describe.Execute(ctx), merr.ErrCollectionNotFound)
+	require.ErrorIs(t, stats.Execute(ctx), merr.ErrCollectionNotFound)
 }
 
 func TestGetIndexStateTask_Execute(t *testing.T) {
