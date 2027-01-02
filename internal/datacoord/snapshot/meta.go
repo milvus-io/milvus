@@ -593,16 +593,7 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	}
 
 	// Catalog committed — safe to insert into in-memory cache and register protection.
-	sm.SnapshotID2Info.Insert(snapshot.SnapshotInfo.GetId(), snapshot.SnapshotInfo)
-	sm.SnapshotID2RefIndex.Insert(snapshot.SnapshotInfo.GetId(),
-		NewLoadedSnapshotRefIndex(segmentIDs, buildIDs))
-	sm.addToSecondaryIndexes(snapshot.SnapshotInfo)
-
-	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
-	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
-	// with CompactionExpireTime==0, because GC protection has no TTL — otherwise the
-	// freshly-created snapshot's referenced files could be deleted by GC.
-	sm.registerSnapshotProtection(snapshot.SnapshotInfo, segmentIDs, buildIDs)
+	sm.adoptCommittedSnapshot(snapshot.SnapshotInfo, segmentIDs, buildIDs)
 
 	mlog.Info(context.TODO(), "snapshot saved successfully with 2PC",
 		mlog.String("s3Location", metadataFilePath),
@@ -1403,6 +1394,21 @@ func (sm *SnapshotMeta) IsBuildIDGCBlocked(collectionID, buildID int64) bool {
 	return sm.buildIDReferencedByGC.Contain(buildID)
 }
 
+func (sm *SnapshotMeta) adoptCommittedSnapshot(committed *datapb.SnapshotInfo, segmentIDs, buildIDs []int64) {
+	if committed == nil {
+		return
+	}
+	sm.SegmentProtectionMu.Lock()
+	defer sm.SegmentProtectionMu.Unlock()
+	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
+	sm.SnapshotID2RefIndex.Insert(committed.GetId(), NewLoadedSnapshotRefIndex(segmentIDs, buildIDs))
+	sm.addToSecondaryIndexes(committed)
+	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
+	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
+	// with CompactionExpireTime==0, because GC protection has no TTL.
+	sm.registerSnapshotProtectionLocked(committed, segmentIDs, buildIDs)
+}
+
 // registerSnapshotProtection incrementally registers a newly saved snapshot into both
 // protection dimensions under a single lock:
 //
@@ -1423,6 +1429,10 @@ func (sm *SnapshotMeta) registerSnapshotProtection(
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 
+	sm.registerSnapshotProtectionLocked(info, segmentIDs, buildIDs)
+}
+
+func (sm *SnapshotMeta) registerReferencesLocked(protectionUntil uint64, segmentIDs, buildIDs []int64) {
 	// GC protection (unconditional) — runs for every snapshot, TTL=0 included.
 	for _, segID := range segmentIDs {
 		sm.segmentReferencedByGC.Insert(segID)
@@ -1432,13 +1442,16 @@ func (sm *SnapshotMeta) registerSnapshotProtection(
 	}
 
 	// Compaction protection (TTL-bound) — only snapshots with active CompactionExpireTime.
-	protectionUntil := info.GetCompactionExpireTime()
 	if isProtectionActive(protectionUntil, uint64(time.Now().Unix())) {
 		for _, segID := range segmentIDs {
 			sm.upsertMaxProtection(segID, protectionUntil)
 		}
 	}
+}
 
+func (sm *SnapshotMeta) registerSnapshotProtectionLocked(info *datapb.SnapshotInfo, segmentIDs, buildIDs []int64) {
+	protectionUntil := info.GetCompactionExpireTime()
+	sm.registerReferencesLocked(protectionUntil, segmentIDs, buildIDs)
 	mlog.Info(context.TODO(), "registered snapshot protection",
 		mlog.Int64("snapshotID", info.GetId()),
 		mlog.Int64("collectionID", info.GetCollectionId()),

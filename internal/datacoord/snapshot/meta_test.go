@@ -1089,6 +1089,65 @@ func TestSnapshotMeta_SaveSnapshot_Success_WithMockey(t *testing.T) {
 	assert.Equal(t, metadataFilePath, snapshotData.SnapshotInfo.S3Location)
 }
 
+// A snapshot drop on another collection rebuilds the protection state while this
+// snapshot is being published. The rebuild must never see the snapshot without its
+// RefIndex: it would treat it as not loaded and block the whole collection.
+func TestSnapshotMeta_SaveSnapshot_ConcurrentRebuild(t *testing.T) {
+	const (
+		unrelatedSegmentID = int64(99999)
+		unrelatedBuildID   = int64(88888)
+	)
+	for name, expireTime := range map[string]uint64{
+		"without compaction protection": 0,
+		"with compaction protection":    uint64(time.Now().Add(time.Hour).Unix()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm := CreateTestSnapshotMetaLoaded(t)
+			data := createTestSnapshotDataForMeta()
+			data.SnapshotInfo.CompactionExpireTime = expireTime
+			collectionID := data.SnapshotInfo.GetCollectionId()
+			segmentID := data.Segments[0].GetSegmentId()
+
+			mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Return("s3://bucket/metadata.json", nil).Build()
+			defer mockWriter.UnPatch()
+			mockCatalog := mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).Return(nil).Build()
+			defer mockCatalog.UnPatch()
+
+			rebuilt := make(chan struct{})
+			var origin func(segmentIDs, buildIDs []int64) *SnapshotRefIndex
+			mockRefIndex := mockey.Mock(NewLoadedSnapshotRefIndex).Origin(&origin).To(
+				func(segmentIDs, buildIDs []int64) *SnapshotRefIndex {
+					// SnapshotID2Info already holds the snapshot, SnapshotID2RefIndex does not.
+					unlocked := sm.SegmentProtectionMu.TryLock()
+					if unlocked {
+						sm.SegmentProtectionMu.Unlock()
+					}
+					go func() {
+						defer close(rebuilt)
+						sm.rebuildAllSegmentProtection()
+					}()
+					if unlocked {
+						// Nothing holds the rebuild back, so let it finish inside the window.
+						<-rebuilt
+					}
+					return origin(segmentIDs, buildIDs)
+				}).Build()
+			defer mockRefIndex.UnPatch()
+
+			require.NoError(t, sm.SaveSnapshot(context.Background(), data))
+			<-rebuilt
+
+			for _, id := range []int64{collectionID, -1} {
+				assert.False(t, sm.IsSegmentGCBlocked(id, unrelatedSegmentID))
+				assert.False(t, sm.IsBuildIDGCBlocked(id, unrelatedBuildID))
+				assert.True(t, sm.IsSegmentGCBlocked(id, segmentID))
+			}
+			assert.False(t, sm.IsCollectionCompactionBlocked(collectionID))
+			assert.Equal(t, expireTime != 0, sm.IsSegmentCompactionProtected(segmentID))
+		})
+	}
+}
+
 func TestSnapshotMeta_SaveSnapshot_WriterError_WithMockey(t *testing.T) {
 	// Arrange
 	ctx := context.Background()
