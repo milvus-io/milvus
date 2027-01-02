@@ -154,15 +154,19 @@ ScalarFamily(const std::string& index_type,
     if (index_type == ASCENDING_SORT) {
         return families::kSort;
     }
-
-    // Unknown non-string scalar index types fall back to sort, as the legacy
-    // factory did. String index types must use a recognized spelling;
-    // indexparamcheck still accepts the legacy names "Asceneding" and
-    // "marisa-trie", which the legacy factory rejected as Unsupported.
-    if (IsStringType(value_type)) {
-        ThrowInfo(Unsupported, "unsupported string index type: {}", index_type);
+    // Historical releases registered "Asceneding" with STLSORTChecker on
+    // non-string fields and persisted that spelling; keep loading them while
+    // failing closed for unknown or future scalar index types.
+    if (index_type == "Asceneding" && !IsStringType(value_type)) {
+        return families::kSort;
     }
-    return families::kSort;
+
+    // Fail closed so a mixed-version rolling upgrade rejects unknown scalar
+    // index types once via Unsupported instead of silently building STL_SORT.
+    ThrowInfo(Unsupported,
+              "unsupported scalar index type {} for value type {}",
+              index_type,
+              value_type);
 }
 
 DataType
@@ -277,8 +281,7 @@ AdaptIndexType(const IndexTypeAdapterRequest& request) {
     AssertInfo(!request.index_type.empty(), "index type is empty");
 
     // Checked on the field type, before the branches below choose a family
-    // from the value type: TIMESTAMPTZ has the value type INT64, and a nested
-    // ARRAY falls back to the sort family for an index type it does not name.
+    // from the value type (TIMESTAMPTZ shares the value type INT64).
     // Unsupported, so that the Go index scheduler fails the build once.
     if (request.index_type == BSI_INDEX_TYPE &&
         !IsBsiFieldType(request.field_type)) {
@@ -389,13 +392,11 @@ AdaptIndexType(const IndexTypeAdapterRequest& request) {
                 "array text index requires a VarChar struct sub-field");
             result.family =
                 ScalarFamily(request.index_type, result.value_type, true);
-        } else if (request.is_nested) {
-            result.family =
-                request.index_type == HYBRID_INDEX_TYPE   ? families::kHybrid
-                : request.index_type == BITMAP_INDEX_TYPE ? families::kBitmap
-                : request.index_type == INVERTED_INDEX_TYPE
-                    ? families::kInverted
-                    : families::kSort;
+        } else if (request.is_nested && request.index_type == "Asceneding") {
+            // Historical releases registered "Asceneding" with STLSORTChecker,
+            // which permitted string elements on ARRAY, and the previous
+            // nested branch routed it directly to kSort.
+            result.family = families::kSort;
         } else {
             if (request.index_type != HYBRID_INDEX_TYPE &&
                 request.index_type != BITMAP_INDEX_TYPE &&
