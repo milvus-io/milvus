@@ -306,17 +306,39 @@ func (neverHandle) Wait(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// SetCommitGate installs optional channels notified/awaited by CommitFlush
+// for cross-package durability tests.
+func (c *FakeCommitter) SetCommitGate(entered, block chan struct{}) {
+	c.mu.Lock()
+	c.commitEntered = entered
+	c.commitBlock = block
+	c.mu.Unlock()
+}
+
+// ManifestForTest returns the current manifest of vchannel for cross-package tests.
+func (c *FakeCommitter) ManifestForTest(vchannel string) ManifestView {
+	return c.manifest(vchannel)
+}
+
 // FakeEnv is an index Manager over a real engine and the FakeCommitter it uses.
 type FakeEnv struct {
 	Manager   *Manager
 	Committer *FakeCommitter
+	Store     *FakeStore
 }
 
 // NewFakeEnv creates an index Manager over a real engine with root as the local
 // root directory. No size or tail ever starts a handover. The test cleanup
 // closes the Manager and releases the engine caches.
 func NewFakeEnv(t *testing.T, root string) *FakeEnv {
-	env := &FakeEnv{Committer: NewFakeCommitter()}
+	return NewFakeEnvWithScheduler(t, root, neverScheduler{})
+}
+
+// NewFakeEnvWithScheduler creates a FakeEnv using sched so cross-package tests
+// can run real post-activation handovers.
+func NewFakeEnvWithScheduler(t *testing.T, root string, sched nodescheduler.Scheduler) *FakeEnv {
+	store := NewFakeStore()
+	env := &FakeEnv{Committer: NewFakeCommitter(), Store: store}
 	shared := engine.NewSharedResources(engine.SharedConfig{CacheBytes: 8 << 20})
 	t.Cleanup(shared.Release)
 	var nextID atomic.Int64
@@ -333,10 +355,10 @@ func NewFakeEnv(t *testing.T, root string) *FakeEnv {
 		Root:            root,
 		Shared:          shared,
 		AllocID:         func(context.Context) (int64, error) { return nextID.Add(1), nil },
-		Store:           NewFakeStore(),
+		Store:           store,
 		StorageRootPath: fakeStorageRoot,
 		Committer:       env.Committer,
-		Sched:           neverScheduler{},
+		Sched:           sched,
 		Params:          func() Params { return params },
 	})
 	t.Cleanup(env.Manager.Close)

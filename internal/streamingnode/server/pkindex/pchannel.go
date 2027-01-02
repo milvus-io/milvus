@@ -31,12 +31,43 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// BackfillPin holds the lightweight, 0-RAM physical WAL truncation pin and
+// scanner-restart anchor for a vchannel in PK_INDEX_VCHANNEL_STATE_BACKFILLING.
+type BackfillPin struct {
+	CollectionID     int64
+	IndexID          int64
+	CutTimeTick      uint64
+	CutMessageID     message.MessageID
+	ActivateTimeTick uint64 // Non-zero only for deferred CDC secondary activation.
+}
+
+// postActivateTruncateFloor keeps physical WAL records from T_cut onward
+// intact after PromoteBackfillIndex promotes a backfilled Index into
+// c.indexes, until its first post-activation handover commits a manifest
+// covering flushTargetTT (>= WALCheckpoint).
+type postActivateTruncateFloor struct {
+	indexID       int64
+	cutTimeTick   uint64
+	cutMsgID      message.MessageID
+	activateTT    uint64
+	flushTargetTT uint64
+}
+
+// VChannelLookupState is an atomic snapshot of a vchannel's active Index and
+// backfill pin read under a single PChannelIndexManager.mu critical section.
+type VChannelLookupState struct {
+	Index  *Index
+	Pin    BackfillPin
+	HasPin bool
+}
 
 // PChannelIndexManager is the primary key index of one pchannel. It owns the
 // Index of every vchannel of the pchannel, the lastObserved that all of them
@@ -100,10 +131,15 @@ type PChannelIndexManager struct {
 	// of an open happens outside mu.
 	opMu sync.Mutex
 
-	// mu guards indexes, detached, the dirty heap, lastAckedMax, hadIndex,
-	// closing, closed, started and driverDone.
-	mu      sync.Mutex
-	indexes map[string]*Index
+	// mu guards indexes, backfilling, backfillPins, postActivateTruncateFloors,
+	// detached, the dirty heap, lastAckedMax, hadIndex, closing, closed,
+	// started and driverDone.
+	mu                         sync.Mutex
+	indexes                    map[string]*Index
+	backfilling                map[string]*Index                    // vchannel -> prewarming Index (invisible to Lookup/Handover/Refresh)
+	backfillPins               map[string]BackfillPin               // vchannel -> lightweight 0-RAM physical WAL truncation pin
+	postActivateTruncateFloors map[string]postActivateTruncateFloor // vchannel -> physical WAL truncation floor until first post-activation handover
+	onActivationDurable        func(vchannel string, indexID int64, activateTT uint64)
 	// detached are the indexes that DetachIndex removed from indexes and no
 	// DropIndex closed yet. Close closes them.
 	detached     map[*Index]struct{}
@@ -129,18 +165,21 @@ func newPChannelIndexManager(m *Manager, cfg PChannelConfig) *PChannelIndexManag
 	ctx, cancel := context.WithCancel(context.Background())
 	info := cfg.PChannel
 	c := &PChannelIndexManager{
-		m:             m,
-		info:          info,
-		onFatal:       cfg.OnFatal,
-		vchannelState: cfg.VChannelState,
-		logger:        mlog.With(mlog.FieldModule("pkindex"), mlog.FieldPChannel(info.Name), mlog.Int64("term", info.Term)),
-		ctx:           ctx,
-		cancel:        cancel,
-		lifetime:      typeutil.NewLifetime(),
-		obsNotify:     make(chan struct{}),
-		indexes:       make(map[string]*Index),
-		detached:      make(map[*Index]struct{}),
-		wake:          make(chan struct{}, 1),
+		m:                          m,
+		info:                       info,
+		onFatal:                    cfg.OnFatal,
+		vchannelState:              cfg.VChannelState,
+		logger:                     mlog.With(mlog.FieldModule("pkindex"), mlog.FieldPChannel(info.Name), mlog.Int64("term", info.Term)),
+		ctx:                        ctx,
+		cancel:                     cancel,
+		lifetime:                   typeutil.NewLifetime(),
+		obsNotify:                  make(chan struct{}),
+		indexes:                    make(map[string]*Index),
+		backfilling:                make(map[string]*Index),
+		backfillPins:               make(map[string]BackfillPin),
+		postActivateTruncateFloors: make(map[string]postActivateTruncateFloor),
+		detached:                   make(map[*Index]struct{}),
+		wake:                       make(chan struct{}, 1),
 	}
 	c.lastObserved.Store(cfg.Seed)
 	c.observedTT.Store(cfg.Seed)
@@ -251,15 +290,29 @@ func (c *PChannelIndexManager) remove(ctx context.Context, vchannel string) {
 // matches any open Index on vchannel (the drop of a collection). It reports
 // whether a matching Index was detached.
 func (c *PChannelIndexManager) DetachIndex(vchannel string, indexID int64) bool {
+	detached, _, _ := c.detachIndexWithAbort(vchannel, indexID)
+	return detached
+}
+
+// detachIndexWithAbort detaches a matching open Index and clears any pending
+// post-activation truncation floor for (vchannel, indexID), returning the
+// aborted floor's indexID so the caller can invoke onActivationAborted strictly
+// outside recovery and manager locks.
+func (c *PChannelIndexManager) detachIndexWithAbort(vchannel string, indexID int64) (detached bool, abortedIndexID int64, aborted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if floor, ok := c.postActivateTruncateFloors[vchannel]; ok && (indexID == 0 || floor.indexID == indexID) {
+		delete(c.postActivateTruncateFloors, vchannel)
+		abortedIndexID = floor.indexID
+		aborted = true
+	}
 	idx := c.indexes[vchannel]
 	if idx == nil || (indexID != 0 && idx.indexID != indexID) {
-		return false
+		return false, abortedIndexID, aborted
 	}
 	c.detachLocked(idx)
 	c.detached[idx] = struct{}{}
-	return true
+	return true, abortedIndexID, aborted
 }
 
 // DropIndex closes any attached or detached Index of vchannel matching indexID
@@ -275,6 +328,9 @@ func (c *PChannelIndexManager) DropIndex(ctx context.Context, vchannel string, i
 
 	var toClose []*Index
 	c.mu.Lock()
+	if floor, ok := c.postActivateTruncateFloors[vchannel]; ok && (indexID == 0 || floor.indexID == indexID) {
+		delete(c.postActivateTruncateFloors, vchannel)
+	}
 	if idx := c.indexes[vchannel]; idx != nil && (indexID == 0 || idx.indexID == indexID) {
 		c.detachLocked(idx)
 		toClose = append(toClose, idx)
@@ -290,6 +346,424 @@ func (c *PChannelIndexManager) DropIndex(ctx context.Context, vchannel string, i
 		idx.Close(ctx)
 	}
 
+	dir := vchannelDir(c.m.cfg.Root, vchannel)
+	if indexID != 0 {
+		dir = indexDir(c.m.cfg.Root, vchannel, indexID)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return pkroot.MarkIO(err, "remove dir %s", dir)
+	}
+	return nil
+}
+
+// SetBackfillPin installs or updates the lightweight WAL truncation pin for a
+// vchannel in BACKFILLING state. If a pin for the same index already carries a
+// higher ActivateTimeTick (e.g., replay of PreparePKIndexBackfill after a
+// persisted deferred CDC secondary activation), ActivateTimeTick is preserved.
+func (c *PChannelIndexManager) SetBackfillPin(vchannel string, pin BackfillPin) {
+	c.mu.Lock()
+	if cur, ok := c.backfillPins[vchannel]; ok && cur.IndexID == pin.IndexID {
+		if cur.ActivateTimeTick > pin.ActivateTimeTick {
+			pin.ActivateTimeTick = cur.ActivateTimeTick
+		}
+		if pin.CutMessageID == nil && cur.CutMessageID != nil {
+			pin.CutMessageID = cur.CutMessageID
+		}
+	}
+	c.backfillPins[vchannel] = pin
+	c.mu.Unlock()
+}
+
+// SetBackfillPinActivateTimeTick records a deferred CDC secondary activation
+// timetick on an existing pin matching indexID.
+func (c *PChannelIndexManager) SetBackfillPinActivateTimeTick(vchannel string, indexID int64, activateTT uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pin, ok := c.backfillPins[vchannel]
+	if !ok || pin.IndexID != indexID {
+		return false
+	}
+	if activateTT > pin.ActivateTimeTick {
+		pin.ActivateTimeTick = activateTT
+		c.backfillPins[vchannel] = pin
+	}
+	return true
+}
+
+// ClearBackfillPin removes the backfill pin of vchannel matching indexID
+// (indexID == 0 matches any pin) and wakes WaitBackfillActivation waiters.
+func (c *PChannelIndexManager) ClearBackfillPin(vchannel string, indexID int64) bool {
+	c.mu.Lock()
+	pin, ok := c.backfillPins[vchannel]
+	if !ok || (indexID != 0 && pin.IndexID != indexID) {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.backfillPins, vchannel)
+	c.mu.Unlock()
+	c.broadcastObserved()
+	return true
+}
+
+// BackfillPinOf returns the active backfill pin of vchannel, if any.
+func (c *PChannelIndexManager) BackfillPinOf(vchannel string) (BackfillPin, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pin, ok := c.backfillPins[vchannel]
+	return pin, ok
+}
+
+// HasBackfillPin reports whether vchannel currently has a backfill pin.
+func (c *PChannelIndexManager) HasBackfillPin(vchannel string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.backfillPins[vchannel]
+	return ok
+}
+
+// HasDeferredBackfillActivation reports whether vchannel has a deferred CDC
+// secondary activation awaiting local prewarm promotion, and its activateTT.
+func (c *PChannelIndexManager) HasDeferredBackfillActivation(vchannel string) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pin, ok := c.backfillPins[vchannel]
+	if !ok || pin.ActivateTimeTick == 0 {
+		return 0, false
+	}
+	return pin.ActivateTimeTick, true
+}
+
+// LookupState atomically snapshots c.indexes[vchannel] and c.backfillPins[vchannel]
+// under a single c.mu acquisition so PromoteBackfillIndex cannot interleave
+// between separate IndexOf / BackfillPinOf reads on the write path.
+func (c *PChannelIndexManager) LookupState(vchannel string) (VChannelLookupState, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return VChannelLookupState{}, errClosed("pchannel " + c.info.Name)
+	}
+	pin, hasPin := c.backfillPins[vchannel]
+	return VChannelLookupState{
+		Index:  c.indexes[vchannel],
+		Pin:    pin,
+		HasPin: hasPin,
+	}, nil
+}
+
+// BlocksTruncate reports whether physically truncating the underlying WAL at
+// (cpTimeTick, cpMsgID) would discard records still required by an active
+// backfill scanner or a promoted backfilled Index awaiting its first
+// post-activation handover. Both cpTimeTick >= cutTT and (within the same WAL
+// backend) cpMsgID >= cutMsgID block truncation because CutMessageID can carry
+// a physical timestamp earlier than T_cut.
+func (c *PChannelIndexManager) BlocksTruncate(cpTimeTick uint64, cpMsgID message.MessageID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	blocks := func(cutTT uint64, cutMsgID message.MessageID) bool {
+		if cutTT == 0 || cpTimeTick >= cutTT {
+			return true
+		}
+		return cutMsgID != nil && cpMsgID != nil &&
+			cutMsgID.WALName() == cpMsgID.WALName() &&
+			!cpMsgID.LT(cutMsgID)
+	}
+	for _, pin := range c.backfillPins {
+		if blocks(pin.CutTimeTick, pin.CutMessageID) {
+			return true
+		}
+	}
+	for _, floor := range c.postActivateTruncateFloors {
+		if blocks(floor.cutTimeTick, floor.cutMsgID) {
+			return true
+		}
+	}
+	return false
+}
+
+// OpenBackfillIndex opens a prewarming Index for spec and stores it in
+// c.backfilling (invisible to Lookup, handover_driver, and manifest_refresh).
+// It never touches c.indexes, c.dirty, c.hadIndex, or MarkReady.
+func (c *PChannelIndexManager) OpenBackfillIndex(ctx context.Context, spec IndexSpec) (*Index, error) {
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, errClosed("pchannel " + c.info.Name)
+	}
+	defer c.lifetime.Done()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	var stale []*Index
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errClosed("pchannel " + c.info.Name)
+	}
+	if active := c.indexes[spec.VChannel]; active != nil {
+		c.mu.Unlock()
+		return nil, merr.WrapErrServiceInternalMsg("vchannel %s already has active primary key index %d, cannot open backfill index %d",
+			spec.VChannel, active.indexID, spec.IndexID)
+	}
+	if prev := c.backfilling[spec.VChannel]; prev != nil {
+		delete(c.backfilling, spec.VChannel)
+		stale = append(stale, prev)
+	}
+	for det := range c.detached {
+		if det.vchannel == spec.VChannel && det.indexID == spec.IndexID {
+			delete(c.detached, det)
+			stale = append(stale, det)
+		}
+	}
+	c.mu.Unlock()
+	for _, s := range stale {
+		s.Close(ctx)
+		dir := indexDir(c.m.cfg.Root, s.vchannel, s.indexID)
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, pkroot.MarkIO(err, "remove stale backfill dir %s", dir)
+		}
+	}
+
+	idx, err := openIndex(ctx, c, spec)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		idx.Close(ctx)
+		return nil, errClosed("pchannel " + c.info.Name)
+	}
+	c.backfilling[spec.VChannel] = idx
+	c.mu.Unlock()
+	return idx, nil
+}
+
+// PromoteBackfillIndex atomically moves a prewarmed backfilling Index into
+// c.indexes, clears its backfill pin, tracks it dirty at LastCommittedTimeTick
+// (= T_cut) until its first post-activation handover, marks it ready, and
+// wakes WaitObserved / WaitBackfillActivation waiters.
+func (c *PChannelIndexManager) PromoteBackfillIndex(ctx context.Context, vchannel string, indexID int64, activateTT uint64) (*Index, error) {
+	idx, alreadyDurable, err := c.installPromotedBackfillIndex(vchannel, indexID, activateTT, activateTT)
+	if err != nil {
+		return nil, err
+	}
+	c.finishPromotedBackfillIndex(ctx, idx, activateTT, alreadyDurable)
+	return idx, nil
+}
+
+// installPromotedBackfillIndex atomically moves the backfilling Index into
+// c.indexes, replaces its BackfillPin with a postActivateTruncateFloor (unless
+// already committed through flushTargetTT), and tracks it dirty — WITHOUT
+// marking it ready yet so callers can register any activation-hold state before
+// the handover driver becomes eligible to run.
+func (c *PChannelIndexManager) installPromotedBackfillIndex(
+	vchannel string,
+	indexID int64,
+	activateTT uint64,
+	flushTargetTT uint64,
+) (*Index, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, false, errClosed("pchannel " + c.info.Name)
+	}
+	idx := c.backfilling[vchannel]
+	if idx == nil || idx.indexID != indexID {
+		return nil, false, merr.WrapErrServiceInternalMsg("vchannel %s has no backfilling primary key index %d to promote", vchannel, indexID)
+	}
+	pin, hasPin := c.backfillPins[vchannel]
+	delete(c.backfilling, vchannel)
+	idx.setActivateTimeTick(activateTT)
+	c.indexes[vchannel] = idx
+	c.hadIndex = true
+	delete(c.backfillPins, vchannel)
+	idx.markDirty()
+	c.dirty.update(idx, idx.LastCommittedTimeTick())
+	if flushTargetTT < activateTT {
+		flushTargetTT = activateTT
+	}
+	alreadyDurable := idx.LastCommittedTimeTick() >= flushTargetTT
+	if !alreadyDurable {
+		cutTT := idx.EnableTimeTick()
+		var cutMsgID message.MessageID
+		if hasPin {
+			if pin.CutTimeTick > 0 {
+				cutTT = pin.CutTimeTick
+			}
+			cutMsgID = pin.CutMessageID
+		}
+		c.postActivateTruncateFloors[vchannel] = postActivateTruncateFloor{
+			indexID:       indexID,
+			cutTimeTick:   cutTT,
+			cutMsgID:      cutMsgID,
+			activateTT:    activateTT,
+			flushTargetTT: flushTargetTT,
+		}
+	}
+	return idx, alreadyDurable, nil
+}
+
+// finishPromotedBackfillIndex arms the explicit flush request (before MarkReady
+// so MarkReady immediately signals the handover driver when lastObserved is
+// already >= flushTargetTT), marks idx ready, and wakes write-path waiters.
+func (c *PChannelIndexManager) finishPromotedBackfillIndex(ctx context.Context, idx *Index, flushTargetTT uint64, alreadyDurable bool) {
+	if !alreadyDurable {
+		c.requestFlush(idx, flushTargetTT)
+	}
+	idx.MarkReady(ctx)
+	c.broadcastObserved()
+}
+
+// completePostActivateFloor clears the physical WAL truncation floor and fires
+// onActivationDurable outside c.mu once idx's committed manifest covers
+// flushTargetTT. It returns true when a matching floor is still pending (for
+// example, when an intermediate size/L0 handover committed below flushTargetTT),
+// so runHandover can re-signal the driver once running clears.
+func (c *PChannelIndexManager) completePostActivateFloor(idx *Index) bool {
+	c.mu.Lock()
+	floor, ok := c.postActivateTruncateFloors[idx.vchannel]
+	if !ok || floor.indexID != idx.indexID {
+		c.mu.Unlock()
+		return false
+	}
+	if idx.LastCommittedTimeTick() < floor.flushTargetTT {
+		c.mu.Unlock()
+		return true
+	}
+	delete(c.postActivateTruncateFloors, idx.vchannel)
+	cb := c.onActivationDurable
+	c.mu.Unlock()
+	if cb != nil {
+		cb(idx.vchannel, floor.indexID, floor.activateTT)
+	}
+	return false
+}
+
+// DetachBackfillIndex removes a matching prewarming Index from c.backfilling
+// immediately (without closing its engine) and moves it into c.detached so
+// CloseBackfillIndex / DropBackfillIndex / Close closes it outside observe locks.
+func (c *PChannelIndexManager) DetachBackfillIndex(vchannel string, indexID int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	idx := c.backfilling[vchannel]
+	if idx == nil || (indexID != 0 && idx.indexID != indexID) {
+		return false
+	}
+	delete(c.backfilling, vchannel)
+	c.detached[idx] = struct{}{}
+	return true
+}
+
+// DetachBackfillIndexInstance removes target from c.backfilling if and only if
+// c.backfilling[vchannel] == target, moving it into c.detached so a delayed
+// CloseDetachedBackfillIndex can close only that exact instance without
+// affecting a concurrently opened replacement prewarm index.
+func (c *PChannelIndexManager) DetachBackfillIndexInstance(vchannel string, target *Index) bool {
+	if target == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.backfilling[vchannel] != target {
+		return false
+	}
+	delete(c.backfilling, vchannel)
+	c.detached[target] = struct{}{}
+	return true
+}
+
+// CloseDetachedBackfillIndex closes target (if still present in c.detached or
+// c.backfilling) and removes its local directory only when no active,
+// backfilling, or other detached Index currently holds (vchannel, indexID).
+func (c *PChannelIndexManager) CloseDetachedBackfillIndex(ctx context.Context, target *Index) error {
+	if target == nil {
+		return nil
+	}
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return errClosed("pchannel " + c.info.Name)
+	}
+	defer c.lifetime.Done()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	vchannel, indexID := target.vchannel, target.indexID
+	var needClose bool
+	var stillInUse bool
+	c.mu.Lock()
+	if c.backfilling[vchannel] == target {
+		delete(c.backfilling, vchannel)
+		needClose = true
+	}
+	if _, ok := c.detached[target]; ok {
+		delete(c.detached, target)
+		needClose = true
+	}
+	if active := c.indexes[vchannel]; active != nil && active.indexID == indexID {
+		stillInUse = true
+	}
+	if cur := c.backfilling[vchannel]; cur != nil && cur.indexID == indexID {
+		stillInUse = true
+	}
+	for other := range c.detached {
+		if other.vchannel == vchannel && other.indexID == indexID {
+			stillInUse = true
+			break
+		}
+	}
+	c.mu.Unlock()
+
+	if needClose {
+		target.Close(ctx)
+	}
+	if stillInUse {
+		return nil
+	}
+	dir := indexDir(c.m.cfg.Root, vchannel, indexID)
+	if err := os.RemoveAll(dir); err != nil {
+		return pkroot.MarkIO(err, "remove dir %s", dir)
+	}
+	return nil
+}
+
+// DropBackfillIndex clears the backfill pin, closes any matching prewarming or
+// detached backfill Index, and removes its local directory.
+func (c *PChannelIndexManager) DropBackfillIndex(ctx context.Context, vchannel string, indexID int64) error {
+	return c.cleanupBackfillIndex(ctx, vchannel, indexID, true)
+}
+
+func (c *PChannelIndexManager) cleanupBackfillIndex(ctx context.Context, vchannel string, indexID int64, clearPin bool) error {
+	if clearPin {
+		c.ClearBackfillPin(vchannel, indexID)
+	}
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return errClosed("pchannel " + c.info.Name)
+	}
+	defer c.lifetime.Done()
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	var toClose []*Index
+	var activeMatches bool
+	c.mu.Lock()
+	if active := c.indexes[vchannel]; active != nil && (indexID == 0 || active.indexID == indexID) {
+		activeMatches = true
+	}
+	if idx := c.backfilling[vchannel]; idx != nil && (indexID == 0 || idx.indexID == indexID) {
+		delete(c.backfilling, vchannel)
+		toClose = append(toClose, idx)
+	}
+	for idx := range c.detached {
+		if idx.vchannel == vchannel && (indexID == 0 || idx.indexID == indexID) {
+			delete(c.detached, idx)
+			toClose = append(toClose, idx)
+		}
+	}
+	c.mu.Unlock()
+	for _, idx := range toClose {
+		idx.Close(ctx)
+	}
+	if activeMatches {
+		// Never delete the directory of an active live Index.
+		return nil
+	}
 	dir := vchannelDir(c.m.cfg.Root, vchannel)
 	if indexID != 0 {
 		dir = indexDir(c.m.cfg.Root, vchannel, indexID)
@@ -452,7 +926,40 @@ func (c *PChannelIndexManager) WaitObserved(ctx context.Context, vchannel string
 			c.obsMu.Unlock()
 			return err
 		}
-		if obs > tt || (vchannel != "" && idx != nil && idx.EnableTimeTick() >= tt) {
+		if obs > tt || (vchannel != "" && idx != nil &&
+			(idx.EnableTimeTick() >= tt || (idx.Ready() && idx.ActivateTimeTick() >= tt))) {
+			c.obsMu.Unlock()
+			return nil
+		}
+		c.obsMu.Unlock()
+		select {
+		case <-ch:
+		case <-c.ctx.Done():
+			return errClosed("pchannel " + c.info.Name)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// WaitBackfillActivation waits until a deferred CDC secondary backfill
+// activation on vchannel promotes to a ready Index with ActivateTimeTick >= activateTT,
+// or its deferred pin is cleared (e.g. DropIndex/DropCollection), or the manager
+// closes, or ctx is canceled.
+func (c *PChannelIndexManager) WaitBackfillActivation(ctx context.Context, vchannel string, activateTT uint64) error {
+	for {
+		c.obsMu.Lock()
+		ch := c.obsNotify
+		state, err := c.LookupState(vchannel)
+		if err != nil {
+			c.obsMu.Unlock()
+			return err
+		}
+		if state.Index != nil && state.Index.Ready() && state.Index.ActivateTimeTick() >= activateTT {
+			c.obsMu.Unlock()
+			return nil
+		}
+		if !state.HasPin || state.Pin.ActivateTimeTick == 0 {
 			c.obsMu.Unlock()
 			return nil
 		}
@@ -629,11 +1136,13 @@ func (c *PChannelIndexManager) trackStall(tt uint64, tail WALTailSnapshot) {
 	c.stallSince.CompareAndSwap(0, tt)
 }
 
-// holdsCheckpointBack reports whether a dirty Index keeps the WAL checkpoint
-// below the completed point of the ack tracker. It uses LastAcked without
-// the clamp: the clamp can hide the Index that holds it back.
+// holdsCheckpointBack reports whether a dirty active Index keeps the WAL
+// checkpoint below the completed point of the ack tracker. Backfill pins are
+// excluded so a long-running backfill does not trigger spurious stall handovers
+// on unrelated dirty indexes.
 func (c *PChannelIndexManager) holdsCheckpointBack(tail WALTailSnapshot) bool {
-	return len(c.dirtyIndexes()) > 0 && c.lastAckedUnclamped() < tail.CompletedTimeTick
+	dirtyMin, ok := c.dirtyMinUnclamped()
+	return ok && dirtyMin < tail.CompletedTimeTick
 }
 
 // signal wakes the driver, unless a signal waits already.
@@ -692,17 +1201,22 @@ func (c *PChannelIndexManager) Close() {
 	// LastAcked keeps the value of this moment, also when nothing asked for
 	// it before: the heap is about to go
 	c.lastAckedMax = max(c.lastAckedMax, c.lastAckedLocked())
-	indexes := make([]*Index, 0, len(c.indexes)+len(c.detached))
+	indexes := make([]*Index, 0, len(c.indexes)+len(c.backfilling)+len(c.detached))
 	for _, idx := range c.indexes {
 		indexes = append(indexes, idx)
 	}
 	for _, idx := range indexes {
 		c.detachLocked(idx)
 	}
+	for vch, idx := range c.backfilling {
+		indexes = append(indexes, idx)
+		delete(c.backfilling, vch)
+	}
 	for idx := range c.detached {
 		indexes = append(indexes, idx)
 		delete(c.detached, idx)
 	}
+	clear(c.postActivateTruncateFloors)
 	c.closed = true
 	c.deleteMetrics()
 	c.mu.Unlock()

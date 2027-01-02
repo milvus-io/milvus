@@ -75,25 +75,44 @@ func (e *observeBarrierWaitError) Wait(ctx context.Context) error {
 	return e.ch.WaitObserved(ctx, "", e.tt)
 }
 
+// deferredActivationWaitError signals that a CDC secondary promoted to primary
+// while a replicated ActivatePKIndex on vchannel is still waiting for local
+// backfill prewarm to catch up and promote.
+type deferredActivationWaitError struct {
+	ch       *snpkindex.PChannelIndexManager
+	vchannel string
+	tt       uint64
+}
+
+func (e *deferredActivationWaitError) Error() string {
+	return "primary key index deferred backfill activation is pending on vchannel " + e.vchannel
+}
+
+func (e *deferredActivationWaitError) Wait(ctx context.Context) error {
+	return e.ch.WaitBackfillActivation(ctx, e.vchannel, e.tt)
+}
+
 // pkIndexWALAdapter bridges RecoverySnapshot.PKIndex (owned by RecoveryStorage)
 // to the write-path interceptors without exposing the full Recovery or
 // PChannelIndexManager to the interceptors package.
 type pkIndexWALAdapter struct {
 	rec *snpkindex.Recovery
 
-	mu        sync.Mutex
-	promoteTT uint64                          // pchannel-wide observe barrier set on SwitchOver promotion
-	pending   map[string]pendingPKIndexCreate // vchannel -> CreateIndex awaiting observe
-	dropped   map[string]droppedPKIndex       // vchannel -> drop barrier awaiting observedTT > dropTT
-	barriers  map[string]uint64               // vchannel -> observe barrier awaiting observedTT > barrierTT (e.g. TruncateCollection)
+	mu          sync.Mutex
+	promoteTT   uint64                          // pchannel-wide observe barrier set on SwitchOver promotion
+	pending     map[string]pendingPKIndexCreate // vchannel -> CreateIndex / ActivatePKIndex awaiting observe
+	backfilling map[string]pendingPKIndexCreate // vchannel -> PreparePKIndexBackfill appended before observe
+	dropped     map[string]droppedPKIndex       // vchannel -> drop barrier awaiting observedTT > dropTT
+	barriers    map[string]uint64               // vchannel -> observe barrier awaiting observedTT > barrierTT (e.g. TruncateCollection)
 }
 
 func newPKIndexWALAdapter(rec *snpkindex.Recovery) *pkIndexWALAdapter {
 	return &pkIndexWALAdapter{
-		rec:      rec,
-		pending:  make(map[string]pendingPKIndexCreate),
-		dropped:  make(map[string]droppedPKIndex),
-		barriers: make(map[string]uint64),
+		rec:         rec,
+		pending:     make(map[string]pendingPKIndexCreate),
+		backfilling: make(map[string]pendingPKIndexCreate),
+		dropped:     make(map[string]droppedPKIndex),
+		barriers:    make(map[string]uint64),
 	}
 }
 
@@ -119,13 +138,16 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 	// stale observedTT would otherwise see pending/promoteTT/dropped already
 	// retired by another writer and bypass deduplication or use a dropped index.
 	// Lock order is strictly a.mu -> ch.mu (PChannelIndexManager never calls back).
-	// Memory-order invariant: read ObservedTimeTick BEFORE IndexOf so an observe
-	// position strictly past T always accompanies every Index opened/detached at <= T.
+	// Memory-order invariant: read ObservedTimeTick BEFORE LookupState so an observe
+	// position strictly past T always accompanies every Index/Pin change at <= T.
+	// LookupState reads Index and BackfillPin under a single ch.mu lock so
+	// PromoteBackfillIndex cannot interleave between separate IndexOf / BackfillPinOf calls.
 	observedTT := ch.ObservedTimeTick()
-	idx, err := ch.IndexOf(vchannel)
+	state, err := ch.LookupState(vchannel)
 	if err != nil {
 		return interceptors.PKIndexTarget{}, false, err
 	}
+	idx := state.Index
 
 	// 0. Post-SwitchOver promotion barrier: wait until observe has processed
 	//    every replicated message up to promoteTT.
@@ -151,12 +173,13 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 		}
 	}
 
-	// 2. Apply pending CreateIndex barrier. Do NOT early-return here so Step 3
-	//    per-vchannel observe barriers (e.g. TruncateCollection appended after
-	//    CreateIndex) still gate writes until observedTT > barrierTT.
+	// 2. Apply pending CreateIndex / ActivatePKIndex barrier. Do NOT early-return
+	//    here so Step 3 per-vchannel observe barriers (e.g. TruncateCollection
+	//    appended after CreateIndex) still gate writes until observedTT > barrierTT.
 	if pending, hasPending := a.pending[vchannel]; hasPending {
-		if idx != nil && (idx.IndexID() == pending.indexID || idx.EnableTimeTick() >= pending.tt) {
+		if idx != nil && (idx.IndexID() == pending.indexID || idx.EnableTimeTick() >= pending.tt || idx.ActivateTimeTick() >= pending.tt) {
 			delete(a.pending, vchannel)
+			delete(a.backfilling, vchannel)
 		} else if observedTT > pending.tt {
 			delete(a.pending, vchannel)
 		} else {
@@ -186,7 +209,36 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 
 	// 4. Return active index target if present.
 	if idx != nil {
+		delete(a.backfilling, vchannel)
 		return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
+	}
+
+	// 5. Deferred CDC secondary activation on a newly promoted primary: block
+	//    writes outside the WAL lock until local prewarm promotes and marks ready.
+	if state.HasPin && state.Pin.ActivateTimeTick > 0 {
+		return interceptors.PKIndexTarget{}, false, &deferredActivationWaitError{
+			ch:       ch,
+			vchannel: vchannel,
+			tt:       state.Pin.ActivateTimeTick,
+		}
+	}
+
+	// 6. BACKFILLING restriction: reject SerializedExprPlan Delete, txn DML, and legacy Insert V1.
+	if state.HasPin {
+		suppressedByDrop := false
+		if drop, hasDrop := a.dropped[vchannel]; hasDrop && observedTT <= drop.dropTT &&
+			state.Pin.CutTimeTick < drop.dropTT && (drop.all || slices.Contains(drop.indexIDs, state.Pin.IndexID)) {
+			suppressedByDrop = true
+		}
+		if !suppressedByDrop {
+			return interceptors.PKIndexTarget{Backfilling: true}, true, nil
+		}
+	}
+	if b, hasBF := a.backfilling[vchannel]; hasBF {
+		if observedTT <= b.tt {
+			return interceptors.PKIndexTarget{Backfilling: true}, true, nil
+		}
+		delete(a.backfilling, vchannel)
 	}
 	return interceptors.PKIndexTarget{}, false, nil
 }
@@ -227,6 +279,16 @@ func (a *pkIndexWALAdapter) OnCreateIndexPending(vchannel string, indexID int64,
 	a.mu.Unlock()
 }
 
+// OnBackfillPrepared marks vchannel as BACKFILLING on the write path as soon as
+// PreparePKIndexBackfill is appended under the exclusive vchannel WAL lock.
+func (a *pkIndexWALAdapter) OnBackfillPrepared(vchannel string, indexID int64, tt uint64) {
+	a.mu.Lock()
+	if tt > a.backfilling[vchannel].tt {
+		a.backfilling[vchannel] = pendingPKIndexCreate{indexID: indexID, tt: tt}
+	}
+	a.mu.Unlock()
+}
+
 // OnDropIndexAppended stops writes on vchannel from using the dropped index
 // until observe passes dropTT. An empty indexIDs slice matches any index
 // (drop-all or DropCollection).
@@ -236,7 +298,8 @@ func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int6
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	observedTT := ch.ObservedTimeTick()
-	idx, _ := ch.IndexOf(vchannel)
+	state, _ := ch.LookupState(vchannel)
+	idx, hasPin := state.Index, state.HasPin
 	// Lazily prune expired drop and observe barriers from any vchannel (e.g.
 	// previously dropped collections whose vchannel will never receive another Lookup).
 	for vch, d := range a.dropped {
@@ -258,9 +321,13 @@ func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int6
 	if hasPending && (len(indexIDs) == 0 || slices.Contains(indexIDs, p.indexID)) {
 		delete(a.pending, vchannel)
 	}
+	b, hasBF := a.backfilling[vchannel]
+	if hasBF && (len(indexIDs) == 0 || slices.Contains(indexIDs, b.indexID)) {
+		delete(a.backfilling, vchannel)
+	}
 	cur, hasDrop := a.dropped[vchannel]
-	if idx == nil && !hasPending && !hasDrop {
-		// No open, pending, or previously dropped PK index exists on this
+	if idx == nil && !hasPending && !hasBF && !hasPin && !hasDrop {
+		// No open, pending, backfilling, or previously dropped PK index exists on this
 		// vchannel. Skip inserting a barrier so DropCollection on non-pkindex
 		// collections (or CDC secondaries) never leaks a.dropped entries.
 		return

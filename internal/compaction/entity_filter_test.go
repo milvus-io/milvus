@@ -188,6 +188,47 @@ func (s *EntityFilterSuite) TestEntityFilterByDeleteWithCommitTs() {
 	}
 }
 
+func (s *EntityFilterSuite) TestEntityFilter_DisableTTLFilter() {
+	nowTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ttlOneHour := int64(time.Hour)
+	expiredRowTs := tsoutil.ComposeTSByTime(nowTime.Add(-3 * time.Hour))
+	freshRowTs := tsoutil.ComposeTSByTime(nowTime.Add(-10 * time.Minute))
+	expiredFieldMicros := nowTime.Add(-2 * time.Hour).UnixMicro()
+	deleteTs := tsoutil.ComposeTSByTime(nowTime.Add(-5 * time.Minute))
+
+	deletedPkTs := map[interface{}]typeutil.Timestamp{
+		"deleted_pk": deleteTs,
+	}
+
+	s.Run("disabled retains both relative TTL and TTL-field expired rows while filtering deletes", func() {
+		filter := NewEntityFilter(deletedPkTs, ttlOneHour, nowTime, 0, WithDisableTTLFilter(true))
+
+		// Expired by relative CollectionTtl only -> retained.
+		s.False(filter.Filtered("expired_rel", expiredRowTs, -1))
+		// Expired by CollectionTTLFieldKey only -> retained.
+		s.False(filter.Filtered("expired_field", freshRowTs, expiredFieldMicros))
+		// Expired by both relative TTL and TTL field -> retained.
+		s.False(filter.Filtered("expired_both", expiredRowTs, expiredFieldMicros))
+		// Deleted by deltalog (and also expired) -> still filtered as deleted.
+		s.True(filter.Filtered("deleted_pk", expiredRowTs, expiredFieldMicros))
+
+		s.Equal(0, filter.GetExpiredCount())
+		s.Equal(1, filter.GetDeletedCount())
+	})
+
+	s.Run("explicit false keeps normal relative TTL and TTL-field filtering", func() {
+		filter := NewEntityFilter(deletedPkTs, ttlOneHour, nowTime, 0, WithDisableTTLFilter(false))
+
+		s.True(filter.Filtered("expired_rel", expiredRowTs, -1))
+		s.True(filter.Filtered("expired_field", freshRowTs, expiredFieldMicros))
+		s.True(filter.Filtered("deleted_pk", freshRowTs, -1))
+		s.False(filter.Filtered("alive_pk", freshRowTs, -1))
+
+		s.Equal(2, filter.GetExpiredCount())
+		s.Equal(1, filter.GetDeletedCount())
+	})
+}
+
 func getMilvusBirthday() time.Time {
 	return time.Date(2019, time.Month(5), 30, 0, 0, 0, 0, time.UTC)
 }

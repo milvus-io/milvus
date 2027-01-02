@@ -726,7 +726,7 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 			}
 			return nil
 		})
-	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
+	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot, message.MessageTypePreparePKIndexBackfill:
 		r.mu.Lock()
 		for id, segment := range r.growingStore.segments {
 			if segment.createTimeTick < msg.TimeTick() {

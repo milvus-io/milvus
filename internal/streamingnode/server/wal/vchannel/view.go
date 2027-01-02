@@ -99,6 +99,9 @@ type VChannelView struct {
 	persistedMaterializedTimeTick    uint64 // the transform materialization frontier already stored in the catalog.
 	dirty                            bool   // whether the current vchannel recovery info still needs catalog persistence.
 	schemaDirty                      bool
+	metaVersion                      uint64 // monotonic version bumped on durability-tracked meta mutations
+	pendingDirtyVersion              uint64
+	persistedMetaVersion             uint64
 	pendingDirtySnapshot             *streamingpb.VChannelMeta
 	pendingDirtySnapshotSavesSchemas bool
 }
@@ -198,6 +201,10 @@ func (info *VChannelView) MaterializedTimeTick() uint64 {
 }
 
 func (info *VChannelView) MarkSnapshotPersisted(snapshot *streamingpb.VChannelMeta) {
+	_, _ = info.markSnapshotPersisted(snapshot)
+}
+
+func (info *VChannelView) markSnapshotPersisted(snapshot *streamingpb.VChannelMeta) (persistedVer uint64, stillDirty bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	info.markMetaPersistedLocked(snapshot.GetCheckpointTimeTick())
@@ -211,10 +218,15 @@ func (info *VChannelView) MarkSnapshotPersisted(snapshot *streamingpb.VChannelMe
 		if info.pendingDirtySnapshotSavesSchemas && vchannelSchemasEqual(info.meta, snapshot) {
 			info.schemaDirty = false
 		}
+		if info.pendingDirtyVersion > info.persistedMetaVersion {
+			info.persistedMetaVersion = info.pendingDirtyVersion
+		}
 		info.pendingDirtySnapshot = nil
+		info.pendingDirtyVersion = 0
 		info.pendingDirtySnapshotSavesSchemas = false
 	}
 	info.dirty = !proto.Equal(info.stableMetaLocked(), snapshot)
+	return info.persistedMetaVersion, info.dirty
 }
 
 func (info *VChannelView) TryFinalizeTombstone(checkpointTimeTick uint64) bool {
@@ -694,6 +706,7 @@ func (info *VChannelView) ConsumeDirtyAndGetSnapshot() (*streamingpb.VChannelMet
 		return nil, false
 	}
 	info.pendingDirtySnapshot = proto.Clone(info.stableMetaLocked()).(*streamingpb.VChannelMeta)
+	info.pendingDirtyVersion = info.stableVersionLocked()
 	info.pendingDirtySnapshotSavesSchemas = info.schemaDirty
 	return proto.Clone(info.pendingDirtySnapshot).(*streamingpb.VChannelMeta), info.pendingDirtySnapshotSavesSchemas
 }

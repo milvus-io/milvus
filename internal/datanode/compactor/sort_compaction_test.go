@@ -717,3 +717,66 @@ func TestLogIfParallelReadIgnored(t *testing.T) {
 		assert.NotContains(t, sink.String(), message)
 	})
 }
+
+func TestSortCompaction_DisableTTLFilter(t *testing.T) {
+	paramtable.Get().Init(paramtable.NewBaseTable())
+	for _, disableTTL := range []bool{false, true} {
+		t.Run("disableTTL="+map[bool]string{false: "false", true: "true"}[disableTTL], func(t *testing.T) {
+			rootDir := t.TempDir()
+			paramtable.Get().Save(paramtable.Get().CommonCfg.StorageType.Key, "local")
+			paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+			paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootDir)
+			initcore.CleanArrowFileSystem()
+			initcore.InitLocalArrowFileSystem(rootDir)
+			t.Cleanup(func() {
+				initcore.CleanArrowFileSystem()
+				paramtable.Get().Reset(paramtable.Get().CommonCfg.StorageType.Key)
+				paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+				paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
+			})
+
+			now := time.Now()
+			schema := makeTTLFilterTestSchema(false)
+			paramsJSON, err := compaction.GenerateJSONParams(schema)
+			assert.NoError(t, err)
+			compParams, err := compaction.ParseParamsFromJSON(paramsJSON)
+			assert.NoError(t, err)
+			compParams.StorageVersion = storage.StorageV3
+			compParams.UseLoonFFI = true
+
+			seg := writeTTLFilterTestV3Segment(t, compParams, 2001, 200, now, false, false)
+
+			mockCM := mocks.NewChunkManager(t)
+			mockIO := mock_util.NewMockBinlogIO(t)
+			mockIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+			plan := &datapb.CompactionPlan{
+				PlanID:                 902,
+				Type:                   datapb.CompactionType_SortCompaction,
+				Channel:                "ch-ttl-test",
+				CollectionTtl:          int64(time.Hour),
+				DisableTtlFilter:       disableTTL,
+				Schema:                 schema,
+				SegmentBinlogs:         []*datapb.CompactionSegmentBinlogs{seg},
+				MaxSize:                64 * 1024 * 1024,
+				TotalRows:              4,
+				PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 51000, End: 51100},
+				PreAllocatedLogIDs:     &datapb.IDRange{Begin: 61000, End: 62000},
+				JsonParams:             paramsJSON,
+			}
+			task := NewSortCompactionTask(context.Background(), mockCM, plan, compParams, []int64{100})
+			task.binlogIO = mockIO
+			task.currentTime = now
+
+			res, err := task.Compact()
+			assert.NoError(t, err)
+			if assert.Len(t, res.GetSegments(), 1) {
+				if disableTTL {
+					assert.EqualValues(t, 3, res.GetSegments()[0].GetNumOfRows())
+				} else {
+					assert.EqualValues(t, 1, res.GetSegments()[0].GetNumOfRows())
+				}
+			}
+		})
+	}
+}

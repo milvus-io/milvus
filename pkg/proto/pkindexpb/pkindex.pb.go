@@ -79,6 +79,116 @@ func (CreateIndexAckResult_Outcome) EnumDescriptor() ([]byte, []int) {
 	return file_pkindex_proto_rawDescGZIP(), []int{11, 0}
 }
 
+type PreparePKIndexBackfillAckResult_Outcome int32
+
+const (
+	PreparePKIndexBackfillAckResult_OUTCOME_UNSPECIFIED PreparePKIndexBackfillAckResult_Outcome = 0
+	PreparePKIndexBackfillAckResult_PREPARED            PreparePKIndexBackfillAckResult_Outcome = 1
+	PreparePKIndexBackfillAckResult_ALREADY_EXISTS      PreparePKIndexBackfillAckResult_Outcome = 2
+	PreparePKIndexBackfillAckResult_DISABLED            PreparePKIndexBackfillAckResult_Outcome = 3
+)
+
+// Enum value maps for PreparePKIndexBackfillAckResult_Outcome.
+var (
+	PreparePKIndexBackfillAckResult_Outcome_name = map[int32]string{
+		0: "OUTCOME_UNSPECIFIED",
+		1: "PREPARED",
+		2: "ALREADY_EXISTS",
+		3: "DISABLED",
+	}
+	PreparePKIndexBackfillAckResult_Outcome_value = map[string]int32{
+		"OUTCOME_UNSPECIFIED": 0,
+		"PREPARED":            1,
+		"ALREADY_EXISTS":      2,
+		"DISABLED":            3,
+	}
+)
+
+func (x PreparePKIndexBackfillAckResult_Outcome) Enum() *PreparePKIndexBackfillAckResult_Outcome {
+	p := new(PreparePKIndexBackfillAckResult_Outcome)
+	*p = x
+	return p
+}
+
+func (x PreparePKIndexBackfillAckResult_Outcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PreparePKIndexBackfillAckResult_Outcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_pkindex_proto_enumTypes[1].Descriptor()
+}
+
+func (PreparePKIndexBackfillAckResult_Outcome) Type() protoreflect.EnumType {
+	return &file_pkindex_proto_enumTypes[1]
+}
+
+func (x PreparePKIndexBackfillAckResult_Outcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PreparePKIndexBackfillAckResult_Outcome.Descriptor instead.
+func (PreparePKIndexBackfillAckResult_Outcome) EnumDescriptor() ([]byte, []int) {
+	return file_pkindex_proto_rawDescGZIP(), []int{12, 0}
+}
+
+type ActivatePKIndexAckResult_Outcome int32
+
+const (
+	ActivatePKIndexAckResult_OUTCOME_UNSPECIFIED ActivatePKIndexAckResult_Outcome = 0
+	ActivatePKIndexAckResult_ACTIVATED           ActivatePKIndexAckResult_Outcome = 1
+	ActivatePKIndexAckResult_DUPLICATE_PK        ActivatePKIndexAckResult_Outcome = 2
+	ActivatePKIndexAckResult_UNSUPPORTED_OP      ActivatePKIndexAckResult_Outcome = 3
+	ActivatePKIndexAckResult_NOT_PREWARMED       ActivatePKIndexAckResult_Outcome = 4
+	ActivatePKIndexAckResult_DISABLED            ActivatePKIndexAckResult_Outcome = 5
+)
+
+// Enum value maps for ActivatePKIndexAckResult_Outcome.
+var (
+	ActivatePKIndexAckResult_Outcome_name = map[int32]string{
+		0: "OUTCOME_UNSPECIFIED",
+		1: "ACTIVATED",
+		2: "DUPLICATE_PK",
+		3: "UNSUPPORTED_OP",
+		4: "NOT_PREWARMED",
+		5: "DISABLED",
+	}
+	ActivatePKIndexAckResult_Outcome_value = map[string]int32{
+		"OUTCOME_UNSPECIFIED": 0,
+		"ACTIVATED":           1,
+		"DUPLICATE_PK":        2,
+		"UNSUPPORTED_OP":      3,
+		"NOT_PREWARMED":       4,
+		"DISABLED":            5,
+	}
+)
+
+func (x ActivatePKIndexAckResult_Outcome) Enum() *ActivatePKIndexAckResult_Outcome {
+	p := new(ActivatePKIndexAckResult_Outcome)
+	*p = x
+	return p
+}
+
+func (x ActivatePKIndexAckResult_Outcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ActivatePKIndexAckResult_Outcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_pkindex_proto_enumTypes[2].Descriptor()
+}
+
+func (ActivatePKIndexAckResult_Outcome) Type() protoreflect.EnumType {
+	return &file_pkindex_proto_enumTypes[2]
+}
+
+func (x ActivatePKIndexAckResult_Outcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ActivatePKIndexAckResult_Outcome.Descriptor instead.
+func (ActivatePKIndexAckResult_Outcome) EnumDescriptor() ([]byte, []int) {
+	return file_pkindex_proto_rawDescGZIP(), []int{13, 0}
+}
+
 // Manifest is the durable state of one primary key index on one vchannel.
 // The body is stored in object storage. etcd stores only a ManifestPointer.
 type Manifest struct {
@@ -1047,6 +1157,112 @@ func (x *CreateIndexAckResult) GetOutcome() CreateIndexAckResult_Outcome {
 	return CreateIndexAckResult_OUTCOME_UNSPECIFIED
 }
 
+// PreparePKIndexBackfillAckResult is attached to the BroadcastAckRequest.extra
+// of a PreparePKIndexBackfill message on each data vchannel.
+type PreparePKIndexBackfillAckResult struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Outcome PreparePKIndexBackfillAckResult_Outcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=milvus.proto.pkindex.PreparePKIndexBackfillAckResult_Outcome" json:"outcome,omitempty"`
+}
+
+func (x *PreparePKIndexBackfillAckResult) Reset() {
+	*x = PreparePKIndexBackfillAckResult{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_pkindex_proto_msgTypes[12]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *PreparePKIndexBackfillAckResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreparePKIndexBackfillAckResult) ProtoMessage() {}
+
+func (x *PreparePKIndexBackfillAckResult) ProtoReflect() protoreflect.Message {
+	mi := &file_pkindex_proto_msgTypes[12]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreparePKIndexBackfillAckResult.ProtoReflect.Descriptor instead.
+func (*PreparePKIndexBackfillAckResult) Descriptor() ([]byte, []int) {
+	return file_pkindex_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *PreparePKIndexBackfillAckResult) GetOutcome() PreparePKIndexBackfillAckResult_Outcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return PreparePKIndexBackfillAckResult_OUTCOME_UNSPECIFIED
+}
+
+// ActivatePKIndexAckResult is attached to the BroadcastAckRequest.extra of an
+// ActivatePKIndex message on each data vchannel.
+type ActivatePKIndexAckResult struct {
+	state         protoimpl.MessageState
+	sizeCache     protoimpl.SizeCache
+	unknownFields protoimpl.UnknownFields
+
+	Outcome    ActivatePKIndexAckResult_Outcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=milvus.proto.pkindex.ActivatePKIndexAckResult_Outcome" json:"outcome,omitempty"`
+	FailReason string                           `protobuf:"bytes,2,opt,name=fail_reason,json=failReason,proto3" json:"fail_reason,omitempty"`
+}
+
+func (x *ActivatePKIndexAckResult) Reset() {
+	*x = ActivatePKIndexAckResult{}
+	if protoimpl.UnsafeEnabled {
+		mi := &file_pkindex_proto_msgTypes[13]
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		ms.StoreMessageInfo(mi)
+	}
+}
+
+func (x *ActivatePKIndexAckResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActivatePKIndexAckResult) ProtoMessage() {}
+
+func (x *ActivatePKIndexAckResult) ProtoReflect() protoreflect.Message {
+	mi := &file_pkindex_proto_msgTypes[13]
+	if protoimpl.UnsafeEnabled && x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActivatePKIndexAckResult.ProtoReflect.Descriptor instead.
+func (*ActivatePKIndexAckResult) Descriptor() ([]byte, []int) {
+	return file_pkindex_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ActivatePKIndexAckResult) GetOutcome() ActivatePKIndexAckResult_Outcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return ActivatePKIndexAckResult_OUTCOME_UNSPECIFIED
+}
+
+func (x *ActivatePKIndexAckResult) GetFailReason() string {
+	if x != nil {
+		return x.FailReason
+	}
+	return ""
+}
+
 var File_pkindex_proto protoreflect.FileDescriptor
 
 var file_pkindex_proto_rawDesc = []byte{
@@ -1211,26 +1427,56 @@ var file_pkindex_proto_rawDesc = []byte{
 	0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x0b, 0x0a, 0x07, 0x45, 0x4e, 0x41, 0x42,
 	0x4c, 0x45, 0x44, 0x10, 0x01, 0x12, 0x0d, 0x0a, 0x09, 0x4e, 0x4f, 0x54, 0x5f, 0x45, 0x4d, 0x50,
 	0x54, 0x59, 0x10, 0x02, 0x12, 0x0c, 0x0a, 0x08, 0x44, 0x49, 0x53, 0x41, 0x42, 0x4c, 0x45, 0x44,
-	0x10, 0x03, 0x32, 0xfc, 0x01, 0x0a, 0x13, 0x50, 0x4b, 0x49, 0x6e, 0x64, 0x65, 0x78, 0x43, 0x6f,
-	0x6f, 0x72, 0x64, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x64, 0x0a, 0x0b, 0x43, 0x6f,
-	0x6d, 0x6d, 0x69, 0x74, 0x46, 0x6c, 0x75, 0x73, 0x68, 0x12, 0x28, 0x2e, 0x6d, 0x69, 0x6c, 0x76,
-	0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78,
-	0x2e, 0x43, 0x6f, 0x6d, 0x6d, 0x69, 0x74, 0x46, 0x6c, 0x75, 0x73, 0x68, 0x52, 0x65, 0x71, 0x75,
-	0x65, 0x73, 0x74, 0x1a, 0x29, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f,
-	0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x43, 0x6f, 0x6d, 0x6d, 0x69,
-	0x74, 0x46, 0x6c, 0x75, 0x73, 0x68, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x00,
-	0x12, 0x7f, 0x0a, 0x14, 0x47, 0x65, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 0x4d,
-	0x61, 0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x73, 0x12, 0x31, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75,
-	0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e,
-	0x47, 0x65, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 0x4d, 0x61, 0x6e, 0x69, 0x66,
-	0x65, 0x73, 0x74, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x32, 0x2e, 0x6d, 0x69,
-	0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64,
-	0x65, 0x78, 0x2e, 0x47, 0x65, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 0x4d, 0x61,
-	0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22,
-	0x00, 0x42, 0x34, 0x5a, 0x32, 0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f,
-	0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2d, 0x69, 0x6f, 0x2f, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73,
-	0x2f, 0x70, 0x6b, 0x67, 0x2f, 0x76, 0x33, 0x2f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2f, 0x70, 0x6b,
-	0x69, 0x6e, 0x64, 0x65, 0x78, 0x70, 0x62, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x10, 0x03, 0x22, 0xce, 0x01, 0x0a, 0x1f, 0x50, 0x72, 0x65, 0x70, 0x61, 0x72, 0x65, 0x50, 0x4b,
+	0x49, 0x6e, 0x64, 0x65, 0x78, 0x42, 0x61, 0x63, 0x6b, 0x66, 0x69, 0x6c, 0x6c, 0x41, 0x63, 0x6b,
+	0x52, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x12, 0x57, 0x0a, 0x07, 0x6f, 0x75, 0x74, 0x63, 0x6f, 0x6d,
+	0x65, 0x18, 0x01, 0x20, 0x01, 0x28, 0x0e, 0x32, 0x3d, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73,
+	0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x50,
+	0x72, 0x65, 0x70, 0x61, 0x72, 0x65, 0x50, 0x4b, 0x49, 0x6e, 0x64, 0x65, 0x78, 0x42, 0x61, 0x63,
+	0x6b, 0x66, 0x69, 0x6c, 0x6c, 0x41, 0x63, 0x6b, 0x52, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x2e, 0x4f,
+	0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x52, 0x07, 0x6f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x22,
+	0x52, 0x0a, 0x07, 0x4f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x12, 0x17, 0x0a, 0x13, 0x4f, 0x55,
+	0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45,
+	0x44, 0x10, 0x00, 0x12, 0x0c, 0x0a, 0x08, 0x50, 0x52, 0x45, 0x50, 0x41, 0x52, 0x45, 0x44, 0x10,
+	0x01, 0x12, 0x12, 0x0a, 0x0e, 0x41, 0x4c, 0x52, 0x45, 0x41, 0x44, 0x59, 0x5f, 0x45, 0x58, 0x49,
+	0x53, 0x54, 0x53, 0x10, 0x02, 0x12, 0x0c, 0x0a, 0x08, 0x44, 0x49, 0x53, 0x41, 0x42, 0x4c, 0x45,
+	0x44, 0x10, 0x03, 0x22, 0x87, 0x02, 0x0a, 0x18, 0x41, 0x63, 0x74, 0x69, 0x76, 0x61, 0x74, 0x65,
+	0x50, 0x4b, 0x49, 0x6e, 0x64, 0x65, 0x78, 0x41, 0x63, 0x6b, 0x52, 0x65, 0x73, 0x75, 0x6c, 0x74,
+	0x12, 0x50, 0x0a, 0x07, 0x6f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x18, 0x01, 0x20, 0x01, 0x28,
+	0x0e, 0x32, 0x36, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f,
+	0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x41, 0x63, 0x74, 0x69, 0x76, 0x61, 0x74,
+	0x65, 0x50, 0x4b, 0x49, 0x6e, 0x64, 0x65, 0x78, 0x41, 0x63, 0x6b, 0x52, 0x65, 0x73, 0x75, 0x6c,
+	0x74, 0x2e, 0x4f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x52, 0x07, 0x6f, 0x75, 0x74, 0x63, 0x6f,
+	0x6d, 0x65, 0x12, 0x1f, 0x0a, 0x0b, 0x66, 0x61, 0x69, 0x6c, 0x5f, 0x72, 0x65, 0x61, 0x73, 0x6f,
+	0x6e, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0a, 0x66, 0x61, 0x69, 0x6c, 0x52, 0x65, 0x61,
+	0x73, 0x6f, 0x6e, 0x22, 0x78, 0x0a, 0x07, 0x4f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x12, 0x17,
+	0x0a, 0x13, 0x4f, 0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43,
+	0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x0d, 0x0a, 0x09, 0x41, 0x43, 0x54, 0x49, 0x56,
+	0x41, 0x54, 0x45, 0x44, 0x10, 0x01, 0x12, 0x10, 0x0a, 0x0c, 0x44, 0x55, 0x50, 0x4c, 0x49, 0x43,
+	0x41, 0x54, 0x45, 0x5f, 0x50, 0x4b, 0x10, 0x02, 0x12, 0x12, 0x0a, 0x0e, 0x55, 0x4e, 0x53, 0x55,
+	0x50, 0x50, 0x4f, 0x52, 0x54, 0x45, 0x44, 0x5f, 0x4f, 0x50, 0x10, 0x03, 0x12, 0x11, 0x0a, 0x0d,
+	0x4e, 0x4f, 0x54, 0x5f, 0x50, 0x52, 0x45, 0x57, 0x41, 0x52, 0x4d, 0x45, 0x44, 0x10, 0x04, 0x12,
+	0x0c, 0x0a, 0x08, 0x44, 0x49, 0x53, 0x41, 0x42, 0x4c, 0x45, 0x44, 0x10, 0x05, 0x32, 0xfc, 0x01,
+	0x0a, 0x13, 0x50, 0x4b, 0x49, 0x6e, 0x64, 0x65, 0x78, 0x43, 0x6f, 0x6f, 0x72, 0x64, 0x53, 0x65,
+	0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x64, 0x0a, 0x0b, 0x43, 0x6f, 0x6d, 0x6d, 0x69, 0x74, 0x46,
+	0x6c, 0x75, 0x73, 0x68, 0x12, 0x28, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72,
+	0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x43, 0x6f, 0x6d, 0x6d,
+	0x69, 0x74, 0x46, 0x6c, 0x75, 0x73, 0x68, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x29,
+	0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b,
+	0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x43, 0x6f, 0x6d, 0x6d, 0x69, 0x74, 0x46, 0x6c, 0x75, 0x73,
+	0x68, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x00, 0x12, 0x7f, 0x0a, 0x14, 0x47,
+	0x65, 0x74, 0x52, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 0x4d, 0x61, 0x6e, 0x69, 0x66, 0x65,
+	0x73, 0x74, 0x73, 0x12, 0x31, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72, 0x6f,
+	0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x47, 0x65, 0x74, 0x52, 0x65,
+	0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 0x4d, 0x61, 0x6e, 0x69, 0x66, 0x65, 0x73, 0x74, 0x73, 0x52,
+	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x32, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e,
+	0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x2e, 0x47, 0x65,
+	0x74, 0x52, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 0x4d, 0x61, 0x6e, 0x69, 0x66, 0x65, 0x73,
+	0x74, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x00, 0x42, 0x34, 0x5a, 0x32,
+	0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x6d, 0x69, 0x6c, 0x76, 0x75,
+	0x73, 0x2d, 0x69, 0x6f, 0x2f, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2f, 0x70, 0x6b, 0x67, 0x2f,
+	0x76, 0x33, 0x2f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2f, 0x70, 0x6b, 0x69, 0x6e, 0x64, 0x65, 0x78,
+	0x70, 0x62, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
 }
 
 var (
@@ -1245,49 +1491,55 @@ func file_pkindex_proto_rawDescGZIP() []byte {
 	return file_pkindex_proto_rawDescData
 }
 
-var file_pkindex_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkindex_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_pkindex_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_pkindex_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_pkindex_proto_goTypes = []interface{}{
-	(CreateIndexAckResult_Outcome)(0),    // 0: milvus.proto.pkindex.CreateIndexAckResult.Outcome
-	(*Manifest)(nil),                     // 1: milvus.proto.pkindex.Manifest
-	(*SSTRef)(nil),                       // 2: milvus.proto.pkindex.SSTRef
-	(*ManifestPointer)(nil),              // 3: milvus.proto.pkindex.ManifestPointer
-	(*CommitFlushRequest)(nil),           // 4: milvus.proto.pkindex.CommitFlushRequest
-	(*CommitFlushResponse)(nil),          // 5: milvus.proto.pkindex.CommitFlushResponse
-	(*ManifestTarget)(nil),               // 6: milvus.proto.pkindex.ManifestTarget
-	(*GetRecoveryManifestsRequest)(nil),  // 7: milvus.proto.pkindex.GetRecoveryManifestsRequest
-	(*ManifestPointerEntry)(nil),         // 8: milvus.proto.pkindex.ManifestPointerEntry
-	(*GetRecoveryManifestsResponse)(nil), // 9: milvus.proto.pkindex.GetRecoveryManifestsResponse
-	(*CompactionRequest)(nil),            // 10: milvus.proto.pkindex.CompactionRequest
-	(*CompactionResult)(nil),             // 11: milvus.proto.pkindex.CompactionResult
-	(*CreateIndexAckResult)(nil),         // 12: milvus.proto.pkindex.CreateIndexAckResult
-	(*commonpb.Status)(nil),              // 13: milvus.proto.common.Status
-	(*indexpb.StorageConfig)(nil),        // 14: milvus.proto.index.StorageConfig
+	(CreateIndexAckResult_Outcome)(0),            // 0: milvus.proto.pkindex.CreateIndexAckResult.Outcome
+	(PreparePKIndexBackfillAckResult_Outcome)(0), // 1: milvus.proto.pkindex.PreparePKIndexBackfillAckResult.Outcome
+	(ActivatePKIndexAckResult_Outcome)(0),        // 2: milvus.proto.pkindex.ActivatePKIndexAckResult.Outcome
+	(*Manifest)(nil),                             // 3: milvus.proto.pkindex.Manifest
+	(*SSTRef)(nil),                               // 4: milvus.proto.pkindex.SSTRef
+	(*ManifestPointer)(nil),                      // 5: milvus.proto.pkindex.ManifestPointer
+	(*CommitFlushRequest)(nil),                   // 6: milvus.proto.pkindex.CommitFlushRequest
+	(*CommitFlushResponse)(nil),                  // 7: milvus.proto.pkindex.CommitFlushResponse
+	(*ManifestTarget)(nil),                       // 8: milvus.proto.pkindex.ManifestTarget
+	(*GetRecoveryManifestsRequest)(nil),          // 9: milvus.proto.pkindex.GetRecoveryManifestsRequest
+	(*ManifestPointerEntry)(nil),                 // 10: milvus.proto.pkindex.ManifestPointerEntry
+	(*GetRecoveryManifestsResponse)(nil),         // 11: milvus.proto.pkindex.GetRecoveryManifestsResponse
+	(*CompactionRequest)(nil),                    // 12: milvus.proto.pkindex.CompactionRequest
+	(*CompactionResult)(nil),                     // 13: milvus.proto.pkindex.CompactionResult
+	(*CreateIndexAckResult)(nil),                 // 14: milvus.proto.pkindex.CreateIndexAckResult
+	(*PreparePKIndexBackfillAckResult)(nil),      // 15: milvus.proto.pkindex.PreparePKIndexBackfillAckResult
+	(*ActivatePKIndexAckResult)(nil),             // 16: milvus.proto.pkindex.ActivatePKIndexAckResult
+	(*commonpb.Status)(nil),                      // 17: milvus.proto.common.Status
+	(*indexpb.StorageConfig)(nil),                // 18: milvus.proto.index.StorageConfig
 }
 var file_pkindex_proto_depIdxs = []int32{
-	2,  // 0: milvus.proto.pkindex.Manifest.ssts:type_name -> milvus.proto.pkindex.SSTRef
-	2,  // 1: milvus.proto.pkindex.CommitFlushRequest.add_ssts:type_name -> milvus.proto.pkindex.SSTRef
-	13, // 2: milvus.proto.pkindex.CommitFlushResponse.status:type_name -> milvus.proto.common.Status
-	1,  // 3: milvus.proto.pkindex.CommitFlushResponse.manifest:type_name -> milvus.proto.pkindex.Manifest
-	6,  // 4: milvus.proto.pkindex.GetRecoveryManifestsRequest.targets:type_name -> milvus.proto.pkindex.ManifestTarget
-	13, // 5: milvus.proto.pkindex.ManifestPointerEntry.status:type_name -> milvus.proto.common.Status
-	3,  // 6: milvus.proto.pkindex.ManifestPointerEntry.pointer:type_name -> milvus.proto.pkindex.ManifestPointer
-	13, // 7: milvus.proto.pkindex.GetRecoveryManifestsResponse.status:type_name -> milvus.proto.common.Status
-	8,  // 8: milvus.proto.pkindex.GetRecoveryManifestsResponse.entries:type_name -> milvus.proto.pkindex.ManifestPointerEntry
-	2,  // 9: milvus.proto.pkindex.CompactionRequest.inputs:type_name -> milvus.proto.pkindex.SSTRef
-	14, // 10: milvus.proto.pkindex.CompactionRequest.storage_config:type_name -> milvus.proto.index.StorageConfig
-	13, // 11: milvus.proto.pkindex.CompactionResult.status:type_name -> milvus.proto.common.Status
-	2,  // 12: milvus.proto.pkindex.CompactionResult.outputs:type_name -> milvus.proto.pkindex.SSTRef
+	4,  // 0: milvus.proto.pkindex.Manifest.ssts:type_name -> milvus.proto.pkindex.SSTRef
+	4,  // 1: milvus.proto.pkindex.CommitFlushRequest.add_ssts:type_name -> milvus.proto.pkindex.SSTRef
+	17, // 2: milvus.proto.pkindex.CommitFlushResponse.status:type_name -> milvus.proto.common.Status
+	3,  // 3: milvus.proto.pkindex.CommitFlushResponse.manifest:type_name -> milvus.proto.pkindex.Manifest
+	8,  // 4: milvus.proto.pkindex.GetRecoveryManifestsRequest.targets:type_name -> milvus.proto.pkindex.ManifestTarget
+	17, // 5: milvus.proto.pkindex.ManifestPointerEntry.status:type_name -> milvus.proto.common.Status
+	5,  // 6: milvus.proto.pkindex.ManifestPointerEntry.pointer:type_name -> milvus.proto.pkindex.ManifestPointer
+	17, // 7: milvus.proto.pkindex.GetRecoveryManifestsResponse.status:type_name -> milvus.proto.common.Status
+	10, // 8: milvus.proto.pkindex.GetRecoveryManifestsResponse.entries:type_name -> milvus.proto.pkindex.ManifestPointerEntry
+	4,  // 9: milvus.proto.pkindex.CompactionRequest.inputs:type_name -> milvus.proto.pkindex.SSTRef
+	18, // 10: milvus.proto.pkindex.CompactionRequest.storage_config:type_name -> milvus.proto.index.StorageConfig
+	17, // 11: milvus.proto.pkindex.CompactionResult.status:type_name -> milvus.proto.common.Status
+	4,  // 12: milvus.proto.pkindex.CompactionResult.outputs:type_name -> milvus.proto.pkindex.SSTRef
 	0,  // 13: milvus.proto.pkindex.CreateIndexAckResult.outcome:type_name -> milvus.proto.pkindex.CreateIndexAckResult.Outcome
-	4,  // 14: milvus.proto.pkindex.PKIndexCoordService.CommitFlush:input_type -> milvus.proto.pkindex.CommitFlushRequest
-	7,  // 15: milvus.proto.pkindex.PKIndexCoordService.GetRecoveryManifests:input_type -> milvus.proto.pkindex.GetRecoveryManifestsRequest
-	5,  // 16: milvus.proto.pkindex.PKIndexCoordService.CommitFlush:output_type -> milvus.proto.pkindex.CommitFlushResponse
-	9,  // 17: milvus.proto.pkindex.PKIndexCoordService.GetRecoveryManifests:output_type -> milvus.proto.pkindex.GetRecoveryManifestsResponse
-	16, // [16:18] is the sub-list for method output_type
-	14, // [14:16] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	1,  // 14: milvus.proto.pkindex.PreparePKIndexBackfillAckResult.outcome:type_name -> milvus.proto.pkindex.PreparePKIndexBackfillAckResult.Outcome
+	2,  // 15: milvus.proto.pkindex.ActivatePKIndexAckResult.outcome:type_name -> milvus.proto.pkindex.ActivatePKIndexAckResult.Outcome
+	6,  // 16: milvus.proto.pkindex.PKIndexCoordService.CommitFlush:input_type -> milvus.proto.pkindex.CommitFlushRequest
+	9,  // 17: milvus.proto.pkindex.PKIndexCoordService.GetRecoveryManifests:input_type -> milvus.proto.pkindex.GetRecoveryManifestsRequest
+	7,  // 18: milvus.proto.pkindex.PKIndexCoordService.CommitFlush:output_type -> milvus.proto.pkindex.CommitFlushResponse
+	11, // 19: milvus.proto.pkindex.PKIndexCoordService.GetRecoveryManifests:output_type -> milvus.proto.pkindex.GetRecoveryManifestsResponse
+	18, // [18:20] is the sub-list for method output_type
+	16, // [16:18] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_pkindex_proto_init() }
@@ -1440,14 +1692,38 @@ func file_pkindex_proto_init() {
 				return nil
 			}
 		}
+		file_pkindex_proto_msgTypes[12].Exporter = func(v interface{}, i int) interface{} {
+			switch v := v.(*PreparePKIndexBackfillAckResult); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
+		file_pkindex_proto_msgTypes[13].Exporter = func(v interface{}, i int) interface{} {
+			switch v := v.(*ActivatePKIndexAckResult); i {
+			case 0:
+				return &v.state
+			case 1:
+				return &v.sizeCache
+			case 2:
+				return &v.unknownFields
+			default:
+				return nil
+			}
+		}
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_pkindex_proto_rawDesc,
-			NumEnums:      1,
-			NumMessages:   12,
+			NumEnums:      3,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

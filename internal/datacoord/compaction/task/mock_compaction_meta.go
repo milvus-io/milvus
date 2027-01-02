@@ -875,6 +875,144 @@ func (_c *MockCompactionMeta_GetSegmentInfos_Call) RunAndReturn(run func([]int64
 	return _c
 }
 
+// IsCollectionTTLCompactionPaused provides a mock function with given fields: collectionID
+func (_m *MockCompactionMeta) IsCollectionTTLCompactionPaused(collectionID int64) bool {
+	ret := _m.Called(collectionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsCollectionTTLCompactionPaused")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(int64) bool); ok {
+		r0 = rf(collectionID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockCompactionMeta_IsCollectionTTLCompactionPaused_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsCollectionTTLCompactionPaused'
+type MockCompactionMeta_IsCollectionTTLCompactionPaused_Call struct {
+	*mock.Call
+}
+
+// IsCollectionTTLCompactionPaused is a helper method to define mock.On call
+//   - collectionID int64
+func (_e *MockCompactionMeta_Expecter) IsCollectionTTLCompactionPaused(collectionID interface{}) *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call {
+	return &MockCompactionMeta_IsCollectionTTLCompactionPaused_Call{Call: _e.mock.On("IsCollectionTTLCompactionPaused", collectionID)}
+}
+
+func (_c *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call) Run(run func(collectionID int64)) *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call) Return(_a0 bool) *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call) RunAndReturn(run func(int64) bool) *MockCompactionMeta_IsCollectionTTLCompactionPaused_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsPKUniqueJobCompactionBlocked provides a mock function with given fields: collectionID
+func (_m *MockCompactionMeta) IsPKUniqueJobCompactionBlocked(collectionID int64) bool {
+	ret := _m.Called(collectionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsPKUniqueJobCompactionBlocked")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(int64) bool); ok {
+		r0 = rf(collectionID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsPKUniqueJobCompactionBlocked'
+type MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call struct {
+	*mock.Call
+}
+
+// IsPKUniqueJobCompactionBlocked is a helper method to define mock.On call
+//   - collectionID int64
+func (_e *MockCompactionMeta_Expecter) IsPKUniqueJobCompactionBlocked(collectionID interface{}) *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call {
+	return &MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call{Call: _e.mock.On("IsPKUniqueJobCompactionBlocked", collectionID)}
+}
+
+func (_c *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call) Run(run func(collectionID int64)) *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call) Return(_a0 bool) *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call) RunAndReturn(run func(int64) bool) *MockCompactionMeta_IsPKUniqueJobCompactionBlocked_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsSnapshotCompactionBlocked provides a mock function with given fields: collectionID
+func (_m *MockCompactionMeta) IsSnapshotCompactionBlocked(collectionID int64) bool {
+	ret := _m.Called(collectionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsSnapshotCompactionBlocked")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(int64) bool); ok {
+		r0 = rf(collectionID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockCompactionMeta_IsSnapshotCompactionBlocked_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsSnapshotCompactionBlocked'
+type MockCompactionMeta_IsSnapshotCompactionBlocked_Call struct {
+	*mock.Call
+}
+
+// IsSnapshotCompactionBlocked is a helper method to define mock.On call
+//   - collectionID int64
+func (_e *MockCompactionMeta_Expecter) IsSnapshotCompactionBlocked(collectionID interface{}) *MockCompactionMeta_IsSnapshotCompactionBlocked_Call {
+	return &MockCompactionMeta_IsSnapshotCompactionBlocked_Call{Call: _e.mock.On("IsSnapshotCompactionBlocked", collectionID)}
+}
+
+func (_c *MockCompactionMeta_IsSnapshotCompactionBlocked_Call) Run(run func(collectionID int64)) *MockCompactionMeta_IsSnapshotCompactionBlocked_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64))
+	})
+	return _c
+}
+
+func (_c *MockCompactionMeta_IsSnapshotCompactionBlocked_Call) Return(_a0 bool) *MockCompactionMeta_IsSnapshotCompactionBlocked_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionMeta_IsSnapshotCompactionBlocked_Call) RunAndReturn(run func(int64) bool) *MockCompactionMeta_IsSnapshotCompactionBlocked_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RecomputeCompactionDataView provides a mock function with given fields: ctx, collectionID
 func (_m *MockCompactionMeta) RecomputeCompactionDataView(ctx context.Context, collectionID int64) {
 	_m.Called(ctx, collectionID)

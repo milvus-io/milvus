@@ -64,6 +64,68 @@ func TestBumpSchemaVersionCompactionTaskSuite(t *testing.T) {
 	suite.Run(t, new(BumpSchemaVersionCompactionTaskSuite))
 }
 
+func TestBumpSchemaVersion_DisableTTLFilter(t *testing.T) {
+	paramtable.Get().Init(paramtable.NewBaseTable())
+	for _, disableTTL := range []bool{false, true} {
+		t.Run("disableTTL="+map[bool]string{false: "false", true: "true"}[disableTTL], func(t *testing.T) {
+			rootDir := t.TempDir()
+			paramtable.Get().Save(paramtable.Get().CommonCfg.StorageType.Key, "local")
+			paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+			paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootDir)
+			initcore.CleanArrowFileSystem()
+			initcore.InitLocalArrowFileSystem(rootDir)
+			t.Cleanup(func() {
+				initcore.CleanArrowFileSystem()
+				paramtable.Get().Reset(paramtable.Get().CommonCfg.StorageType.Key)
+				paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+				paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
+			})
+
+			now := time.Now()
+			targetSchema := makeTTLFilterTestSchema(false)
+			paramsJSON, err := compaction.GenerateJSONParams(targetSchema)
+			assert.NoError(t, err)
+			compParams, err := compaction.ParseParamsFromJSON(paramsJSON)
+			assert.NoError(t, err)
+			compParams.StorageVersion = storage.StorageV3
+			compParams.UseLoonFFI = true
+
+			// Source segment includes dropped field 103 so Compact executes runFullSchemaRewrite.
+			seg := writeTTLFilterTestV3Segment(t, compParams, 4001, 400, now, false, true)
+			cm, err := storage.NewChunkManagerFactoryWithParam(paramtable.Get()).NewPersistentStorageChunkManager(context.Background())
+			assert.NoError(t, err)
+
+			plan := &datapb.CompactionPlan{
+				PlanID:                 904,
+				Type:                   datapb.CompactionType_BumpSchemaVersionCompaction,
+				Channel:                "ch-ttl-test",
+				CollectionTtl:          int64(time.Hour),
+				DisableTtlFilter:       disableTTL,
+				Schema:                 targetSchema,
+				SegmentBinlogs:         []*datapb.CompactionSegmentBinlogs{seg},
+				MaxSize:                64 * 1024 * 1024,
+				TotalRows:              4,
+				PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 53000, End: 53100},
+				PreAllocatedLogIDs:     &datapb.IDRange{Begin: 63000, End: 64000},
+				JsonParams:             paramsJSON,
+				EnableManifestDelta:    true,
+			}
+			task := NewBumpSchemaVersionCompactionTask(context.Background(), cm, plan, compParams)
+			task.currentTime = now
+
+			res, err := task.Compact()
+			assert.NoError(t, err)
+			if assert.Len(t, res.GetSegments(), 1) {
+				if disableTTL {
+					assert.EqualValues(t, 3, res.GetSegments()[0].GetNumOfRows())
+				} else {
+					assert.EqualValues(t, 1, res.GetSegments()[0].GetNumOfRows())
+				}
+			}
+		})
+	}
+}
+
 type fakeTextIndex struct{}
 
 func (fakeTextIndex) Delete() error { return nil }

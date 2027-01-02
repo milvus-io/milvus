@@ -391,6 +391,80 @@ func (_c *MockStreamingNodeHandlerServiceClient_Produce_Call) RunAndReturn(run f
 	return _c
 }
 
+// QueryBackfillPrewarmState provides a mock function with given fields: ctx, in, opts
+func (_m *MockStreamingNodeHandlerServiceClient) QueryBackfillPrewarmState(ctx context.Context, in *streamingpb.QueryBackfillPrewarmStateRequest, opts ...grpc.CallOption) (*streamingpb.QueryBackfillPrewarmStateResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for QueryBackfillPrewarmState")
+	}
+
+	var r0 *streamingpb.QueryBackfillPrewarmStateResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *streamingpb.QueryBackfillPrewarmStateRequest, ...grpc.CallOption) (*streamingpb.QueryBackfillPrewarmStateResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *streamingpb.QueryBackfillPrewarmStateRequest, ...grpc.CallOption) *streamingpb.QueryBackfillPrewarmStateResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*streamingpb.QueryBackfillPrewarmStateResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *streamingpb.QueryBackfillPrewarmStateRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryBackfillPrewarmState'
+type MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call struct {
+	*mock.Call
+}
+
+// QueryBackfillPrewarmState is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *streamingpb.QueryBackfillPrewarmStateRequest
+//   - opts ...grpc.CallOption
+func (_e *MockStreamingNodeHandlerServiceClient_Expecter) QueryBackfillPrewarmState(ctx interface{}, in interface{}, opts ...interface{}) *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call {
+	return &MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call{Call: _e.mock.On("QueryBackfillPrewarmState",
+		append([]interface{}{ctx, in}, opts...)...)}
+}
+
+func (_c *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call) Run(run func(ctx context.Context, in *streamingpb.QueryBackfillPrewarmStateRequest, opts ...grpc.CallOption)) *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*streamingpb.QueryBackfillPrewarmStateRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call) Return(_a0 *streamingpb.QueryBackfillPrewarmStateResponse, _a1 error) *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call) RunAndReturn(run func(context.Context, *streamingpb.QueryBackfillPrewarmStateRequest, ...grpc.CallOption) (*streamingpb.QueryBackfillPrewarmStateResponse, error)) *MockStreamingNodeHandlerServiceClient_QueryBackfillPrewarmState_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RunAnalyzer provides a mock function with given fields: ctx, in, opts
 func (_m *MockStreamingNodeHandlerServiceClient) RunAnalyzer(ctx context.Context, in *streamingpb.StreamingNodeRunAnalyzerRequest, opts ...grpc.CallOption) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
 	_va := make([]interface{}, len(opts))
@@ -461,6 +535,80 @@ func (_c *MockStreamingNodeHandlerServiceClient_RunAnalyzer_Call) Return(_a0 *st
 }
 
 func (_c *MockStreamingNodeHandlerServiceClient_RunAnalyzer_Call) RunAndReturn(run func(context.Context, *streamingpb.StreamingNodeRunAnalyzerRequest, ...grpc.CallOption) (*streamingpb.StreamingNodeRunAnalyzerResponse, error)) *MockStreamingNodeHandlerServiceClient_RunAnalyzer_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// StartBackfillPrewarm provides a mock function with given fields: ctx, in, opts
+func (_m *MockStreamingNodeHandlerServiceClient) StartBackfillPrewarm(ctx context.Context, in *streamingpb.StartBackfillPrewarmRequest, opts ...grpc.CallOption) (*streamingpb.StartBackfillPrewarmResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for StartBackfillPrewarm")
+	}
+
+	var r0 *streamingpb.StartBackfillPrewarmResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *streamingpb.StartBackfillPrewarmRequest, ...grpc.CallOption) (*streamingpb.StartBackfillPrewarmResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *streamingpb.StartBackfillPrewarmRequest, ...grpc.CallOption) *streamingpb.StartBackfillPrewarmResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*streamingpb.StartBackfillPrewarmResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *streamingpb.StartBackfillPrewarmRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'StartBackfillPrewarm'
+type MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call struct {
+	*mock.Call
+}
+
+// StartBackfillPrewarm is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *streamingpb.StartBackfillPrewarmRequest
+//   - opts ...grpc.CallOption
+func (_e *MockStreamingNodeHandlerServiceClient_Expecter) StartBackfillPrewarm(ctx interface{}, in interface{}, opts ...interface{}) *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call {
+	return &MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call{Call: _e.mock.On("StartBackfillPrewarm",
+		append([]interface{}{ctx, in}, opts...)...)}
+}
+
+func (_c *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call) Run(run func(ctx context.Context, in *streamingpb.StartBackfillPrewarmRequest, opts ...grpc.CallOption)) *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*streamingpb.StartBackfillPrewarmRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call) Return(_a0 *streamingpb.StartBackfillPrewarmResponse, _a1 error) *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call) RunAndReturn(run func(context.Context, *streamingpb.StartBackfillPrewarmRequest, ...grpc.CallOption) (*streamingpb.StartBackfillPrewarmResponse, error)) *MockStreamingNodeHandlerServiceClient_StartBackfillPrewarm_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -80,6 +80,14 @@ type HandlerClient interface {
 	// GetCollectionSchema resolves a schema on the current primary WAL owner.
 	GetCollectionSchema(context.Context, *streamingpb.StreamingNodeGetCollectionSchemaRequest) (*streamingpb.StreamingNodeGetCollectionSchemaResponse, error)
 
+	// StartBackfillPrewarm idempotently starts primary-key-index backfill prewarm
+	// on the current RW WAL owner of the vchannel.
+	StartBackfillPrewarm(context.Context, *streamingpb.StartBackfillPrewarmRequest) (*streamingpb.StartBackfillPrewarmResponse, error)
+
+	// QueryBackfillPrewarmState polls primary-key-index backfill prewarm progress
+	// on the current RW WAL owner of the vchannel.
+	QueryBackfillPrewarmState(context.Context, *streamingpb.QueryBackfillPrewarmStateRequest) (*streamingpb.QueryBackfillPrewarmStateResponse, error)
+
 	// ValidateAnalyzer prepares file resources and validates configs without a collection.
 	ValidateAnalyzer(context.Context, *streamingpb.StreamingNodeValidateAnalyzerRequest) (*streamingpb.StreamingNodeValidateAnalyzerResponse, error)
 

@@ -113,6 +113,9 @@ type GC struct {
 	indexDeps *IndexDeps
 	dropper   IndexDropper
 
+	// stagingDeps is set by EnableStagingGC; nil disables abandoned staging GC.
+	stagingDeps *StagingDeps
+
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
@@ -193,10 +196,19 @@ func (g *GC) RunOnce(ctx context.Context) error {
 				mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel), mlog.Err(err))
 		}
 	}
-	if g.indexDeps == nil || ctx.Err() != nil {
-		return nil
+	var indexErr error
+	if g.indexDeps != nil && ctx.Err() == nil {
+		indexErr = g.runIndexes(ctx, keys)
 	}
-	return g.runIndexes(ctx, keys)
+	if g.stagingDeps != nil && ctx.Err() == nil {
+		if err := g.runStagingGC(ctx); err != nil {
+			if indexErr == nil {
+				return err
+			}
+			mlog.Warn(ctx, "pkindex staging gc failed", mlog.Err(err))
+		}
+	}
+	return indexErr
 }
 
 // runVChannel collects one vchannel. It reads the in-flight compaction

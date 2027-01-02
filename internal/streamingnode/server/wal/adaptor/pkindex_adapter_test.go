@@ -684,3 +684,166 @@ func TestPKIndexWALAdapterObserveBarrierAndStep2To3Fallthrough(t *testing.T) {
 	assert.Empty(t, adapter.barriers)
 	adapter.mu.Unlock()
 }
+
+func TestPKIndexWALAdapterBackfillingAndDeferredSecondaryActivation(t *testing.T) {
+	const (
+		pchannel = "adapter-backfill-p0"
+		vchannel = "adapter-backfill-p0_1v0"
+		colID    = int64(1)
+		indexID  = int64(400)
+	)
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+		if vch != vchannel {
+			return snpkindex.VChannelState{}, false
+		}
+		return snpkindex.VChannelState{Schema: adapterTestSchema()}, true
+	})
+	ctx := context.Background()
+
+	// 1. OnBackfillPrepared arms Backfilling target immediately before observe catches up.
+	adapter.OnBackfillPrepared(vchannel, indexID, 50)
+	target, ok, err := adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, target.Backfilling)
+	assert.Nil(t, target.Decider)
+
+	// 2. Pin set by observe keeps Backfilling active even after observedTT > 50.
+	rec.Manager().SetBackfillPin(vchannel, snpkindex.BackfillPin{
+		CollectionID: colID,
+		IndexID:      indexID,
+		CutTimeTick:  50,
+	})
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 60))
+	target, ok, err = adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, target.Backfilling)
+	assert.Nil(t, target.Decider)
+
+	// 3. Deferred CDC secondary activation: ActivateTimeTick=70 recorded on pin
+	//    while observedTT advances to 100 (> 70). Lookup MUST return
+	//    deferredActivationWaitError whose Wait blocks (no busy spin!) until
+	//    promotion or pin removal.
+	require.True(t, rec.Manager().SetBackfillPinActivateTimeTick(vchannel, indexID, 70))
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 100))
+
+	_, ok, err = adapter.Lookup(vchannel)
+	require.False(t, ok)
+	var waitErr *deferredActivationWaitError
+	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, uint64(70), waitErr.tt)
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- waitErr.Wait(ctx) }()
+	select {
+	case werr := <-waitDone:
+		t.Fatalf("WaitBackfillActivation woke prematurely while pin was still deferred: %v", werr)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Open and promote backfilling index -> wakes WaitBackfillActivation immediately!
+	_, err = rec.Manager().OpenBackfillIndex(ctx, snpkindex.IndexSpec{
+		VChannel:       vchannel,
+		CollectionID:   colID,
+		IndexID:        indexID,
+		PKDataType:     schemapb.DataType_Int64,
+		EnableTimeTick: 50,
+	})
+	require.NoError(t, err)
+	_, err = rec.Manager().PromoteBackfillIndex(ctx, vchannel, indexID, 70)
+	require.NoError(t, err)
+
+	require.NoError(t, <-waitDone)
+	target, ok, err = adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.False(t, target.Backfilling)
+	assert.NotNil(t, target.Decider)
+
+	// 4. OnDropIndexAppended clears backfilling state cleanly.
+	const vch2 = "adapter-backfill-p0_2v0"
+	adapter.OnBackfillPrepared(vch2, 401, 110)
+	adapter.OnDropIndexAppended(vch2, []int64{401}, 115)
+	_, ok, err = adapter.Lookup(vch2)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+func TestPKIndexWALAdapterConcurrentLookupVsPromoteDeferredActivationNeverBypassesDecider(t *testing.T) {
+	const (
+		pchannel = "adapter-race-deferred-p0"
+		vchannel = "adapter-race-deferred-p0_1v0"
+		colID    = int64(1)
+	)
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(vch string) (snpkindex.VChannelState, bool) {
+		if vch != vchannel {
+			return snpkindex.VChannelState{}, false
+		}
+		return snpkindex.VChannelState{Schema: adapterTestSchema()}, true
+	})
+	ctx := context.Background()
+
+	const (
+		writers = 8
+		rounds  = 30
+	)
+	for round := range rounds {
+		cutTT := uint64(100 + round*20)
+		actTT := cutTT + 5
+		indexID := int64(500 + round)
+
+		rec.Manager().SetBackfillPin(vchannel, snpkindex.BackfillPin{
+			CollectionID:     colID,
+			IndexID:          indexID,
+			CutTimeTick:      cutTT,
+			ActivateTimeTick: actTT,
+		})
+		_, err := rec.Manager().OpenBackfillIndex(ctx, snpkindex.IndexSpec{
+			VChannel:       vchannel,
+			CollectionID:   colID,
+			IndexID:        indexID,
+			PKDataType:     schemapb.DataType_Int64,
+			EnableTimeTick: cutTT,
+		})
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		errs := make(chan error, writers)
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 64 {
+					target, ok, err := adapter.Lookup(vchannel)
+					if err != nil {
+						var waitErr *deferredActivationWaitError
+						if !assert.ErrorAs(t, err, &waitErr) {
+							errs <- err
+							return
+						}
+						continue
+					}
+					if !ok || target.Backfilling || target.Decider == nil {
+						errs <- assert.AnError
+						return
+					}
+				}
+			}()
+		}
+
+		close(start)
+		_, err = rec.Manager().PromoteBackfillIndex(ctx, vchannel, indexID, actTT)
+		require.NoError(t, err)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err, "concurrent Lookup bypassed Decider during deferred CDC secondary promotion in round %d", round)
+		}
+
+		// Clean up promoted index before next round.
+		require.NoError(t, rec.Manager().DropIndex(ctx, vchannel, indexID))
+	}
+}

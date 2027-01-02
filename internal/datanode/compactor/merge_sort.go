@@ -55,7 +55,10 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		return nil, err
 	}
 
-	ttlFieldID := getTTLFieldID(plan.GetSchema())
+	ttlFieldID := int64(-1)
+	if !plan.GetDisableTtlFilter() {
+		ttlFieldID = getTTLFieldID(plan.GetSchema())
+	}
 	hasTTLField := ttlFieldID >= common.StartOfUserFieldID
 
 	segmentReaders := make([]storage.RecordReader, len(binlogs))
@@ -99,7 +102,13 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		if err != nil {
 			return err
 		}
-		segmentFilters[i] = compaction.NewEntityFilter(delta, plan.GetCollectionTtl(), t.currentTime, s.GetCommitTimestamp())
+		segmentFilters[i] = compaction.NewEntityFilter(
+			delta,
+			plan.GetCollectionTtl(),
+			t.currentTime,
+			s.GetCommitTimestamp(),
+			compaction.WithDisableTTLFilter(plan.GetDisableTtlFilter()),
+		)
 		return nil
 	}
 	var loads errgroup.Group

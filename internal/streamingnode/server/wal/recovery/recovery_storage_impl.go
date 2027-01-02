@@ -200,6 +200,20 @@ func WithRecoveryFatalHandler(onFatal func(error)) RecoveryStorageOption {
 	}
 }
 
+// WithBackfillScannerOpener supplies an independent read-only ordered WAL
+// scanner opener for primary-key-index backfill prewarm.
+// When applied during FrozenSnapshot.Recover after Stage already initialized
+// r.pkindex, propagate the opener into r.pkindex so backfill prewarm remains
+// available after PChannel failover or StreamingNode restart.
+func WithBackfillScannerOpener(opener func(ctx context.Context, vchannel string, startFrom message.MessageID) (snpkindex.BackfillScanner, error)) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) {
+		r.openBackfillScanner = opener
+		if r.pkindex != nil {
+			r.pkindex.SetOpenBackfillScanner(opener)
+		}
+	}
+}
+
 // InitialCheckpointFromBarrier establishes the first position of a new PChannel.
 func InitialCheckpointFromBarrier(lastTimeTickMessage message.ImmutableMessage) *utility.WALCheckpoint {
 	return &utility.WALCheckpoint{
@@ -222,6 +236,7 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 		dirtyCounter:           0,
 		persistNotifier:        make(chan struct{}, 1),
 		metrics:                metrics,
+		pendingActivationHolds: make(map[string]pendingActivationHold),
 	}
 	if cp != nil {
 		rs.installCheckpoint(cp)
@@ -307,10 +322,20 @@ type recoveryStorageImpl struct {
 	// creates it in initRecoveryModules, feeds it every persisted message,
 	// starts its installs and handover driver in Run at the barrier, and closes
 	// it in closeRecoveryResources.
-	pkindex       *snpkindex.Recovery
-	nodeScheduler nodescheduler.Scheduler
-	taskScheduler *scopedTaskScheduler
-	dirtyCounter  int // records the message count since last persist snapshot.
+	pkindex             *snpkindex.Recovery
+	openBackfillScanner func(ctx context.Context, vchannel string, startFrom message.MessageID) (snpkindex.BackfillScanner, error)
+	// currentDispatch holds the RetainedImmutableMessage currently being
+	// observed inside observeModulesMessage under r.mu so pkindex activation
+	// callbacks can clone durability holds on ActivatePKIndex. Cleared via defer.
+	currentDispatch message.RetainedImmutableMessage
+	// pendingActivationMu guards pendingActivationHolds. Lock order:
+	// r.mu -> pkindex.Recovery.mu -> pendingActivationMu. Never acquire r.mu or
+	// vchannel locks or call handle.Release() while holding pendingActivationMu.
+	pendingActivationMu    sync.Mutex
+	pendingActivationHolds map[string]pendingActivationHold
+	nodeScheduler          nodescheduler.Scheduler
+	taskScheduler          *scopedTaskScheduler
+	dirtyCounter           int // records the message count since last persist snapshot.
 	// used to trigger the recovery persist operation.
 	onFatal                func(error)
 	persistNotifier        chan struct{}
@@ -325,6 +350,55 @@ type recoveryStorageImpl struct {
 	// pendingSalvageCheckpoint holds the salvage checkpoint captured during force promote.
 	// Set under r.mu; consumed and persisted by the background task to avoid holding the lock.
 	pendingSalvageCheckpoint *utility.ReplicateCheckpoint
+}
+
+type pendingActivationHold struct {
+	indexID    int64
+	activateTT uint64
+	handle     message.RetainedImmutableMessage
+}
+
+func (r *recoveryStorageImpl) storePendingActivationHold(
+	vchannel string,
+	indexID int64,
+	activateTT uint64,
+	hold message.RetainedImmutableMessage,
+) {
+	if hold == nil {
+		return
+	}
+	var replaced message.RetainedImmutableMessage
+	r.pendingActivationMu.Lock()
+	if prev, ok := r.pendingActivationHolds[vchannel]; ok {
+		replaced = prev.handle
+	}
+	r.pendingActivationHolds[vchannel] = pendingActivationHold{
+		indexID:    indexID,
+		activateTT: activateTT,
+		handle:     hold.Clone(),
+	}
+	r.pendingActivationMu.Unlock()
+	if replaced != nil {
+		replaced.Release()
+	}
+}
+
+func (r *recoveryStorageImpl) takePendingActivationHold(
+	vchannel string,
+	indexID int64,
+	activateTT uint64,
+) message.RetainedImmutableMessage {
+	r.pendingActivationMu.Lock()
+	defer r.pendingActivationMu.Unlock()
+	cur, ok := r.pendingActivationHolds[vchannel]
+	if !ok {
+		return nil
+	}
+	if (indexID != 0 && cur.indexID != indexID) || (activateTT != 0 && cur.activateTT != activateTT) {
+		return nil
+	}
+	delete(r.pendingActivationHolds, vchannel)
+	return cur.handle
 }
 
 func (r *recoveryStorageImpl) installCheckpoint(checkpoint *WALCheckpoint) {
@@ -452,15 +526,48 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 						return snpkindex.VChannelState{}, false
 					}
 					return snpkindex.VChannelState{
-						EverWritten: st.EverWritten,
-						PKIndex:     st.PKIndex,
-						Schema:      st.Schema,
+						EverWritten:                st.EverWritten,
+						PKIndex:                    st.PKIndex,
+						Schema:                     st.Schema,
+						VChannelCheckpointTimeTick: st.VChannelCheckpointTimeTick,
 					}, true
 				},
 			},
-			Metas: vchannels,
-			Sched: r.nodeScheduler,
-			Tail:  r.pkindexTailLocked,
+			Metas:               vchannels,
+			Sched:               r.nodeScheduler,
+			Tail:                r.pkindexTailLocked,
+			OpenBackfillScanner: r.openBackfillScanner,
+			ApplyActivateOutcome: func(vchannel string, indexID int64, activateTT uint64, activateNow, deferredSecondary bool, failReason string) {
+				if activateNow {
+					// Keep VChannelMeta in BACKFILLING and hold ActivatePKIndex's
+					// RetainedImmutableMessage until the first post-activation
+					// handover commits a manifest covering activateTT and
+					// WALCheckpoint, after which MarkBackfillActivated flips
+					// VChannelMeta to ACTIVE and persists it before ACK.
+					r.storePendingActivationHold(vchannel, indexID, activateTT, r.currentDispatch)
+					return
+				}
+				if r.vchannelManager.ApplyActivatePKIndexOutcomeWithHold(
+					vchannel, indexID, activateTT, false, deferredSecondary, failReason, r.currentDispatch,
+				) {
+					r.notifyPersist()
+				}
+			},
+			MarkBackfillActivated: func(vchannel string, indexID int64, activateTT uint64) {
+				hold := r.takePendingActivationHold(vchannel, indexID, activateTT)
+				changed := r.vchannelManager.MarkBackfillActivatedWithHold(vchannel, indexID, activateTT, hold)
+				if hold != nil {
+					hold.Release()
+				}
+				if changed {
+					r.notifyPersist()
+				}
+			},
+			OnBackfillActivationAborted: func(vchannel string, indexID int64) {
+				if hold := r.takePendingActivationHold(vchannel, indexID, 0); hold != nil {
+					hold.Release()
+				}
+			},
 		})
 		if err != nil {
 			return merr.Wrap(err, "recover the primary key index")
@@ -598,6 +705,10 @@ func (r *recoveryStorageImpl) VChannelManager() *vchannel.PChannelRecoveryManage
 	return r.vchannelManager
 }
 
+func (r *recoveryStorageImpl) PKIndex() *snpkindex.Recovery {
+	return r.pkindex
+}
+
 // Close closes the recovery storage and wait the background task stop.
 func (r *recoveryStorageImpl) Close() {
 	r.backgroundTaskNotifier.Cancel()
@@ -631,6 +742,11 @@ func (r *recoveryStorageImpl) closeRecoveryResources() {
 	if r.taskScheduler != nil {
 		r.taskScheduler.Close()
 	}
+	// Clear pending activation holds without releasing unpersisted handles so
+	// shutdown never fake-completes an unpersisted ActivatePKIndex ACK.
+	r.pendingActivationMu.Lock()
+	clear(r.pendingActivationHolds)
+	r.pendingActivationMu.Unlock()
 	r.metrics.Close()
 }
 
@@ -873,6 +989,10 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 	if r.vchannelManager == nil {
 		panic("recovery modules are not initialized")
 	}
+	r.currentDispatch = retained
+	defer func() {
+		r.currentDispatch = nil
+	}()
 	// Publish Summary records and complete coverage before VChannel tasks
 	// can request the new materialization boundary.
 	msg := retained.Message()
@@ -906,6 +1026,11 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 		return nil, err
 	}
 	if r.pkindex != nil {
+		if msg.MessageType() == message.MessageTypePreparePKIndexBackfill && !funcutil.IsControlChannel(msg.VChannel()) {
+			if r.vchannelManager.ObservePreparePKIndexBackfill(message.MustAsImmutablePreparePKIndexBackfillMessageV2(msg)) {
+				r.notifyPersist()
+			}
+		}
 		// Before and after the barrier: the index applies live messages
 		// through the same call as startup replay.
 		return r.pkindex.ObserveMessage(ctx, msg), nil

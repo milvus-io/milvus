@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -354,6 +355,13 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			}
 		}),
 		recovery.WithRecoveryFatalHandler(roWAL.markUnavailable),
+		recovery.WithBackfillScannerOpener(func(ctx context.Context, vchannel string, startFrom message.MessageID) (snpkindex.BackfillScanner, error) {
+			return roWAL.Read(ctx, wal.ReadOption{
+				VChannel:               vchannel,
+				DeliverPolicy:          options.DeliverPolicyStartFrom(startFrom),
+				IgnorePauseConsumption: true,
+			})
+		}),
 		recovery.WithQueryViewRecovery(func(manager *vchannel.PChannelRecoveryManager) func() {
 			if readSide != nil {
 				detach := readSide.readQueries.BindWriter(manager)

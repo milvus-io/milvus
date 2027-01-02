@@ -107,7 +107,7 @@ func (s *MixCompactionTaskSuite) TestBuildCompactionRequestPKPolicy() {
 	} {
 		s.Run(tc.policy+"/namespace="+strconv.FormatBool(tc.namespace), func() {
 			key.SwapTempValue(tc.policy)
-			mt := NewMockCompactionMeta(s.T())
+			mt := NewDefaultMockCompactionMeta(s.T())
 			mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(meta.NewSegmentInfo(&datapb.SegmentInfo{
 				ID: 200, State: commonpb.SegmentState_Flushed, IsSorted: true, StorageVersion: 2,
 				Binlogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 1)},
@@ -148,7 +148,7 @@ func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_DeferredBloomFilter(
 	for _, enabled := range []bool{false, true} {
 		s.Run(strconv.FormatBool(enabled), func() {
 			s.Require().NoError(pt.Save(key, strconv.FormatBool(enabled)))
-			mt := NewMockCompactionMeta(s.T())
+			mt := NewDefaultMockCompactionMeta(s.T())
 			mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(&meta.SegmentInfo{
 				SegmentInfo: &datapb.SegmentInfo{
 					ID:      200,

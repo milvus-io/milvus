@@ -30,6 +30,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -73,6 +75,7 @@ func (r *Recovery) ObserveVolatileTimeTick(tt uint64) {
 		r.mu.Unlock()
 		return
 	}
+	r.advanceLivePrewarmsLocked(r.m.ctx, tt)
 	r.mu.Unlock()
 	r.m.observeVolatileTimeTick(tt)
 }
@@ -119,12 +122,16 @@ func (r *Recovery) fail(ctx context.Context, msg message.ImmutableMessage, err e
 // message moves the observed time tick of the pchannel. A handover reads
 // that tick before it rotates, so every write it covers is in the engine.
 func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (func(context.Context), error) {
+	if msg.TimeTick() > r.lastLiveMsgTT {
+		r.lastLiveMsgTT = msg.TimeTick()
+	}
 	switch msg.MessageType() {
 	case message.MessageTypeTimeTick, message.MessageTypeMVCCBarrier, message.MessageTypeRecoveryBarrier:
 		// Every write before the tick is in the engine by now, on this
 		// goroutine. The index passes the tick to the Decider of every
 		// vchannel and evaluates its handover triggers with the tail.
 		r.m.ObserveTimeTick(msg.TimeTick(), r.tail())
+		r.advanceLivePrewarmsLocked(ctx, msg.TimeTick())
 		return nil, nil
 	case message.MessageTypeManualFlush:
 		// A flush of a collection is broadcast to every vchannel of the
@@ -143,6 +150,7 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 		r.m.RequestFlushAll(msg.TimeTick())
 		if message.IsWALSwitch(msg) {
 			r.m.ObserveTimeTick(msg.TimeTick(), r.tail())
+			r.advanceLivePrewarmsLocked(ctx, msg.TimeTick())
 		}
 		return nil, nil
 	case message.MessageTypeCreateIndex:
@@ -154,6 +162,31 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 			return nil, nil
 		}
 		return r.observeCreateIndex(ctx, msg.VChannel(), header, msg.TimeTick())
+	case message.MessageTypePreparePKIndexBackfill:
+		if funcutil.IsControlChannel(msg.VChannel()) {
+			return nil, nil
+		}
+		header := message.MustAsImmutablePreparePKIndexBackfillMessageV2(msg).Header()
+		state, ok := r.m.VChannelState(msg.VChannel())
+		if ok && state.PKIndex != nil &&
+			state.PKIndex.GetIndexId() == header.GetIndexId() &&
+			state.PKIndex.GetState() == streamingpb.PKIndexVChannelState_PK_INDEX_VCHANNEL_STATE_BACKFILLING &&
+			state.PKIndex.GetCheckpointTimeTick() == msg.TimeTick() {
+			r.m.SetBackfillPin(msg.VChannel(), BackfillPin{
+				CollectionID:     header.GetCollectionId(),
+				IndexID:          header.GetIndexId(),
+				CutTimeTick:      msg.TimeTick(),
+				CutMessageID:     msg.LastConfirmedMessageID(),
+				ActivateTimeTick: state.PKIndex.GetActivateTimeTick(),
+			})
+		}
+		return nil, nil
+	case message.MessageTypeActivatePKIndex:
+		if funcutil.IsControlChannel(msg.VChannel()) {
+			return nil, nil
+		}
+		header := message.MustAsImmutableActivatePKIndexMessageV2(msg).Header()
+		return r.observeActivatePKIndex(ctx, msg.VChannel(), header, msg.TimeTick(), msg.ReplicateHeader() != nil)
 	case message.MessageTypeDropIndex:
 		if funcutil.IsControlChannel(msg.VChannel()) {
 			return nil, nil
@@ -167,17 +200,26 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 		if funcutil.IsControlChannel(msg.VChannel()) {
 			return nil, nil
 		}
-		return nil, r.m.ResetIndex(ctx, msg.VChannel(), msg.TimeTick())
+		if err := r.m.ResetIndex(ctx, msg.VChannel(), msg.TimeTick()); err != nil {
+			return nil, err
+		}
+		return r.observeBackfillMessageLocked(ctx, msg), nil
 	case message.MessageTypeDropCollection:
 		if funcutil.IsControlChannel(msg.VChannel()) {
 			return nil, nil
 		}
 		return r.dropIndex(msg.VChannel(), 0), nil
 	case message.MessageTypeTxn:
-		return nil, r.observeTxn(ctx, msg.(message.ImmutableTxnMessage))
+		if _, ok := r.targets[msg.VChannel()]; ok {
+			return nil, r.observeTxn(ctx, msg.(message.ImmutableTxnMessage))
+		}
+		return r.observeBackfillMessageLocked(ctx, msg), nil
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 		t, ok := r.targets[msg.VChannel()]
-		if !ok || msg.TimeTick() <= t.idx.LastCommittedTimeTick() || msg.TimeTick() < t.idx.EnableTimeTick() {
+		if !ok {
+			return r.observeBackfillMessageLocked(ctx, msg), nil
+		}
+		if msg.TimeTick() <= t.idx.LastCommittedTimeTick() || msg.TimeTick() < t.idx.EnableTimeTick() {
 			return nil, nil
 		}
 		w, err := r.writeOf(ctx, t, msg)
@@ -254,25 +296,37 @@ func (r *Recovery) observeCreateIndex(ctx context.Context, vchannel string, head
 	return after, nil
 }
 
-// observeDropIndex drops the Index of a vchannel when the DropIndex at tt
-// names its index ID, or names no index. A DropIndex at or before the enable
-// time tick of the open Index is the replay of a drop of an earlier index and
-// does nothing.
+// observeDropIndex drops the active or backfilling Index of a vchannel when
+// the DropIndex at tt names its index ID, or names no index. A DropIndex at or
+// before the enable/cut time tick of the index is the replay of a drop of an
+// earlier index and does nothing.
 func (r *Recovery) observeDropIndex(vchannel string, indexIDs []int64, tt uint64) func(context.Context) {
-	t, ok := r.targets[vchannel]
-	if !ok || t.idx.EnableTimeTick() >= tt {
-		return nil
+	var activeAfter func(context.Context)
+	if t, ok := r.targets[vchannel]; ok && t.idx.EnableTimeTick() < tt &&
+		(len(indexIDs) == 0 || slices.Contains(indexIDs, t.idx.IndexID())) {
+		activeAfter = r.dropIndex(vchannel, t.idx.IndexID())
 	}
-	if len(indexIDs) > 0 && !slices.Contains(indexIDs, t.idx.IndexID()) {
-		return nil
+
+	var backfillAfter func(context.Context)
+	pin, hasPin := r.m.BackfillPinOf(vchannel)
+	sess := r.prewarms[vchannel]
+	var matchID int64
+	if hasPin && pin.CutTimeTick < tt && (len(indexIDs) == 0 || slices.Contains(indexIDs, pin.IndexID)) {
+		matchID = pin.IndexID
+	} else if sess != nil && sess.cutTT < tt && (len(indexIDs) == 0 || slices.Contains(indexIDs, sess.indexID)) {
+		matchID = sess.indexID
 	}
-	return r.dropIndex(vchannel, t.idx.IndexID())
+	if matchID != 0 {
+		backfillAfter = r.dropBackfillLocked(vchannel, matchID)
+	}
+	return combineAfter(activeAfter, backfillAfter)
 }
 
 // dropIndex forgets the target of vchannel and detaches the matching Index at
 // once, so writes after the drop are not applied and a later CreateIndex can
-// open a new Index. indexID 0 matches any Index (collection drop). The
-// returned function cancels any pending install task, closes the Index, and
+// open a new Index. indexID 0 matches any Index (collection drop), including
+// any active backfill pin or prewarm session on the vchannel. The returned
+// function cancels any pending install task or prewarm, closes the Index, and
 // removes its local files outside the recovery storage lock.
 func (r *Recovery) dropIndex(vchannel string, indexID int64) func(context.Context) {
 	var handle nodescheduler.TaskHandle
@@ -281,18 +335,48 @@ func (r *Recovery) dropIndex(vchannel string, indexID int64) func(context.Contex
 		handle = r.handles[vchannel]
 		delete(r.handles, vchannel)
 	}
-	detached := r.m.DetachIndex(vchannel, indexID)
-	if !detached && handle == nil {
+	detached, abortedIndexID, aborted := r.m.detachIndexWithAbort(vchannel, indexID)
+	var activeAfter func(context.Context)
+	if detached || handle != nil || aborted {
+		activeAfter = func(ctx context.Context) {
+			if handle != nil {
+				handle.Cancel()
+				_ = handle.Wait(ctx)
+			}
+			if aborted && r.onBackfillActivationAborted != nil {
+				r.onBackfillActivationAborted(vchannel, abortedIndexID)
+			}
+			if detached || handle != nil {
+				if err := r.m.DropIndex(ctx, vchannel, indexID); err != nil {
+					r.logger.Warn(ctx, "failed to drop the primary key index",
+						mlog.FieldVChannel(vchannel), mlog.FieldIndexID(indexID), mlog.Err(err))
+				}
+			}
+		}
+	}
+	var backfillAfter func(context.Context)
+	if indexID == 0 {
+		backfillAfter = r.dropBackfillLocked(vchannel, 0)
+	}
+	return combineAfter(activeAfter, backfillAfter)
+}
+
+func combineAfter(fns ...func(context.Context)) func(context.Context) {
+	var nonNil []func(context.Context)
+	for _, fn := range fns {
+		if fn != nil {
+			nonNil = append(nonNil, fn)
+		}
+	}
+	if len(nonNil) == 0 {
 		return nil
 	}
+	if len(nonNil) == 1 {
+		return nonNil[0]
+	}
 	return func(ctx context.Context) {
-		if handle != nil {
-			handle.Cancel()
-			_ = handle.Wait(ctx)
-		}
-		if err := r.m.DropIndex(ctx, vchannel, indexID); err != nil {
-			r.logger.Warn(ctx, "failed to drop the primary key index",
-				mlog.FieldVChannel(vchannel), mlog.FieldIndexID(indexID), mlog.Err(err))
+		for _, fn := range nonNil {
+			fn(ctx)
 		}
 	}
 }
@@ -343,7 +427,15 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		if err != nil {
 			panic(fmt.Sprintf("the primary keys of a persisted delete of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
 		}
-		return Write{Deletes: pksOf(keys)}, nil
+		pks := pksOf(keys)
+		if body.GetPartitionID() != common.AllPartitionsID &&
+			t.idx.ActivateTimeTick() > 0 && msg.TimeTick() < t.idx.ActivateTimeTick() {
+			pks, err = filterPartitionMatchedDeletes(ctx, t.idx.eng, body.GetPartitionID(), pks)
+			if err != nil {
+				return Write{}, err
+			}
+		}
+		return Write{Deletes: pks}, nil
 	default:
 		return Write{}, nil
 	}
@@ -394,20 +486,34 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 
 	var deletes []dedup.PK
 	if msg.MessageType() == message.MessageTypeUpsert {
+		preActivate := t.idx.ActivateTimeTick() > 0 && msg.TimeTick() < t.idx.ActivateTimeTick()
 		for _, effect := range proj.GetDeleteEffects() {
-			if effect.GetAllPartitions() == nil {
-				// Partition-scoped delete effect: skip to preserve the superset invariant.
-				continue
-			}
 			keys := effect.GetPrimaryKeys()
 			if effect.GetAllInsertedKeys() != nil {
 				keys = rows.GetPrimaryKeys()
 			}
-			delPKs, err := pksFromProtoIDs(keys, t.pkDataType)
-			if err != nil {
-				panic(fmt.Sprintf("the delete keys of a persisted upsert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+			switch scope := effect.GetScope().(type) {
+			case *messagespb.UpsertDeleteEffect_AllPartitions:
+				delPKs, err := pksFromProtoIDs(keys, t.pkDataType)
+				if err != nil {
+					panic(fmt.Sprintf("the delete keys of a persisted upsert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+				}
+				deletes = append(deletes, delPKs...)
+			case *messagespb.UpsertDeleteEffect_PartitionId:
+				if !preActivate {
+					// Partition-scoped delete effect after activation: skip to preserve the superset invariant.
+					continue
+				}
+				delPKs, err := pksFromProtoIDs(keys, t.pkDataType)
+				if err != nil {
+					panic(fmt.Sprintf("the delete keys of a persisted upsert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
+				}
+				matched, err := filterPartitionMatchedDeletes(ctx, t.idx.eng, scope.PartitionId, delPKs)
+				if err != nil {
+					return Write{}, err
+				}
+				deletes = append(deletes, matched...)
 			}
-			deletes = append(deletes, delPKs...)
 		}
 	}
 	return Write{Deletes: deletes, Puts: puts}, nil

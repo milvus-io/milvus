@@ -122,6 +122,7 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 	if err != nil {
 		return nil, err
 	}
+	disableTTL := taskProto.GetDisableTtlFilter() || t.meta.IsCollectionTTLCompactionPaused(taskProto.GetCollectionID())
 	plan := &datapb.CompactionPlan{
 		PlanID:                    taskProto.GetPlanID(),
 		StartTime:                 taskProto.GetStartTime(),
@@ -136,6 +137,10 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
 		EnableManifestDelta:       true,
+		DisableTtlFilter:          disableTTL,
+	}
+	if disableTTL {
+		plan.CollectionTtl = 0
 	}
 	segments := make([]*meta.SegmentInfo, 0, len(taskProto.GetInputSegments()))
 	for _, segID := range taskProto.GetInputSegments() {

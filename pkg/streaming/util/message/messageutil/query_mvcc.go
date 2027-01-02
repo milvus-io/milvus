@@ -19,6 +19,7 @@ func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 		message.MessageTypePrepareShardSplit,
 		message.MessageTypeSwitchShardSplit,
 		message.MessageTypeCreateSnapshot,
+		message.MessageTypePreparePKIndexBackfill,
 		message.MessageTypeRestoreSnapshot,
 		message.MessageTypeRefreshExternalCollection,
 		message.MessageTypeDropPartition,

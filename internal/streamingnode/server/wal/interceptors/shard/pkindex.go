@@ -118,13 +118,58 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 	if err != nil {
 		return ctx, nil, a.translateLookupError(msg.VChannel(), err)
 	}
-	if !ok || target.Decider == nil {
+	if !ok {
+		return ctx, noopPKIndexRelease, nil
+	}
+	if target.Backfilling && target.Decider == nil {
+		return a.checkBackfillingWriteAllowed(ctx, msg)
+	}
+	if target.Decider == nil {
 		return ctx, noopPKIndexRelease, nil
 	}
 	if msg.MessageType() == message.MessageTypeDelete {
 		return a.acquireDelete(ctx, msg, target)
 	}
 	return a.acquireInsertOrUpsert(ctx, msg, target)
+}
+
+func (a *pkIndexAdapter) checkBackfillingWriteAllowed(ctx context.Context, msg message.MutableMessage) (context.Context, func(error), error) {
+	switch msg.MessageType() {
+	case message.MessageTypeInsert, message.MessageTypeUpsert:
+		if msg.TxnContext() != nil {
+			return ctx, nil, status.NewUnrecoverableError(
+				"transactional %s is not supported while primary key index backfill is in progress on vchannel %s",
+				msg.MessageType(), msg.VChannel(),
+			)
+		}
+		if msg.Version() != message.VersionV2 {
+			return ctx, nil, status.NewUnrecoverableError(
+				"legacy %s version %s is not supported while primary key index backfill is in progress on vchannel %s",
+				msg.MessageType(), msg.Version(), msg.VChannel(),
+			)
+		}
+		return ctx, noopPKIndexRelease, nil
+	case message.MessageTypeDelete:
+		body, err := utility.DecodeDeleteBody(ctx, msg)
+		if err != nil {
+			return ctx, nil, err
+		}
+		if len(body.GetSerializedExprPlan()) > 0 {
+			return ctx, nil, status.NewUnrecoverableError(
+				"delete by serialized expression plan is not supported while primary key index backfill is in progress on vchannel %s",
+				msg.VChannel(),
+			)
+		}
+		if msg.TxnContext() != nil {
+			return ctx, nil, status.NewUnrecoverableError(
+				"transactional delete is not supported while primary key index backfill is in progress on vchannel %s",
+				msg.VChannel(),
+			)
+		}
+		return ctx, noopPKIndexRelease, nil
+	default:
+		return ctx, noopPKIndexRelease, nil
+	}
 }
 
 func (a *pkIndexAdapter) acquireInsertOrUpsert(ctx context.Context, msg message.MutableMessage, target interceptors.PKIndexTarget) (context.Context, func(error), error) {
@@ -356,6 +401,7 @@ type pkIndexWaitError interface {
 // messages under the vchannel exclusive lock.
 type pkIndexDDLHandler interface {
 	OnCreateIndexPending(vchannel string, indexID int64, tt uint64)
+	OnBackfillPrepared(vchannel string, indexID int64, tt uint64)
 	OnDropIndexAppended(vchannel string, indexIDs []int64, tt uint64)
 }
 
@@ -380,6 +426,15 @@ func (a *pkIndexAdapter) onCreateIndexPending(vchannel string, indexID int64, tt
 	}
 	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
 		h.OnCreateIndexPending(vchannel, indexID, tt)
+	}
+}
+
+func (a *pkIndexAdapter) onBackfillPrepared(vchannel string, indexID int64, tt uint64) {
+	if a == nil {
+		return
+	}
+	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
+		h.OnBackfillPrepared(vchannel, indexID, tt)
 	}
 }
 

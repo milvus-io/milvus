@@ -195,9 +195,10 @@ func NewManager(cfg ManagerConfig) *Manager {
 // VChannelState is the primary key index state of a vchannel as the vchannel
 // module of the WAL recovery sees it now.
 type VChannelState struct {
-	EverWritten streamingpb.VChannelWriteHistory
-	PKIndex     *streamingpb.PKIndexOfVChannel
-	Schema      *schemapb.CollectionSchema
+	EverWritten                streamingpb.VChannelWriteHistory
+	PKIndex                    *streamingpb.PKIndexOfVChannel
+	Schema                     *schemapb.CollectionSchema
+	VChannelCheckpointTimeTick uint64
 }
 
 // PChannelConfig is what the WAL gives the primary key index of a pchannel.

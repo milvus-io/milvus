@@ -106,6 +106,14 @@ type SegmentCatalogMutation struct {
 	// publish several indexes together; removals may also batch.
 	SegmentIndexes []SegmentIndexMutation
 
+	// Deltalogs are applied via applyL0Deltalogs after filtering out paths
+	// already present in the opened StorageV3 manifest revision
+	// (ManifestUpdateResult.ExistingDeltaPaths), preventing post-restart
+	// double-counting of Stats.DeleteNumRows and Stats.DeltaBinlogCount.
+	Deltalogs []*datapb.FieldBinlog
+
+	// existingDeltaPaths is framework-owned, populated from ManifestUpdateResult.
+	existingDeltaPaths map[string]struct{}
 	// manifestHasIndex is framework-owned. A verified presence/emptiness result
 	// is installed atomically with the new pointer; nil preserves the marker.
 	manifestHasIndex *bool
@@ -446,6 +454,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 	if result.HasIndexes != nil {
 		commit.CatalogMutation.manifestHasIndex = result.HasIndexes
 	}
+	commit.CatalogMutation.existingDeltaPaths = result.ExistingDeltaPaths
 
 	// Release the executor before publication, which may enter other meta paths.
 	releaseIO()
@@ -533,7 +542,7 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			segment = latest
 		}
 
-		updated, err := m.applySegmentCatalogMutation(segment, commit.CatalogMutation)
+		updated, err := m.applySegmentCatalogMutationWithContext(ctx, segment, commit.CatalogMutation)
 		if err != nil {
 			// Preserve UpdateSegmentsInfo's contract for stale SaveBinlogPaths
 			// requests: the prepared immutable revision remains unpublished and
@@ -1140,7 +1149,67 @@ func validatePreparedManifest(baseManifest, preparedManifest string) error {
 	return nil
 }
 
+// filterDeltalogsByExistingPaths returns a deep-cloned slice of deltalogs with
+// entries whose LogPath appears in existingPaths (or was already seen earlier
+// in deltalogs) removed. Always cloning ensures applyL0Deltalogs's in-place
+// clearBinlogPaths never mutates the caller's input across catalog retries.
+func filterDeltalogsByExistingPaths(
+	ctx context.Context,
+	segmentID int64,
+	deltalogs []*datapb.FieldBinlog,
+	existingPaths map[string]struct{},
+) []*datapb.FieldBinlog {
+	if len(deltalogs) == 0 {
+		return nil
+	}
+	filtered := make([]*datapb.FieldBinlog, 0, len(deltalogs))
+	seenPaths := make(map[string]struct{})
+	for _, fb := range deltalogs {
+		if fb == nil || len(fb.GetBinlogs()) == 0 {
+			continue
+		}
+		kept := make([]*datapb.Binlog, 0, len(fb.GetBinlogs()))
+		for _, b := range fb.GetBinlogs() {
+			if b == nil {
+				continue
+			}
+			logPath := b.GetLogPath()
+			if logPath == "" {
+				if len(existingPaths) > 0 {
+					mlog.Warn(ctx, "segment manifest commit deltalog missing LogPath while existingDeltaPaths is non-empty",
+						mlog.FieldSegmentID(segmentID),
+						mlog.FieldFieldID(fb.GetFieldID()),
+						mlog.Int64("logID", b.GetLogID()))
+				}
+			} else {
+				if _, exists := existingPaths[logPath]; exists {
+					continue
+				}
+				if _, dup := seenPaths[logPath]; dup {
+					continue
+				}
+				seenPaths[logPath] = struct{}{}
+			}
+			kept = append(kept, proto.Clone(b).(*datapb.Binlog))
+		}
+		if len(kept) > 0 {
+			cloned := proto.Clone(fb).(*datapb.FieldBinlog)
+			cloned.Binlogs = kept
+			filtered = append(filtered, cloned)
+		}
+	}
+	return filtered
+}
+
 func (m *Meta) applySegmentCatalogMutation(current *SegmentInfo, mutation SegmentCatalogMutation) (*SegmentInfo, error) {
+	ctx := m.Ctx
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	return m.applySegmentCatalogMutationWithContext(ctx, current, mutation)
+}
+
+func (m *Meta) applySegmentCatalogMutationWithContext(ctx context.Context, current *SegmentInfo, mutation SegmentCatalogMutation) (*SegmentInfo, error) {
 	pack := &UpdateSegmentPack{
 		Meta:       m,
 		Segments:   make(map[int64]*SegmentInfo),
@@ -1163,6 +1232,12 @@ func (m *Meta) applySegmentCatalogMutation(current *SegmentInfo, mutation Segmen
 	segment := pack.Get(current.GetID())
 	if segment == nil {
 		segment = current.Clone()
+	}
+	if len(mutation.Deltalogs) > 0 {
+		filtered := filterDeltalogsByExistingPaths(ctx, current.GetID(), mutation.Deltalogs, mutation.existingDeltaPaths)
+		if len(filtered) > 0 {
+			applyL0Deltalogs(pack, current.GetID(), segment, filtered)
+		}
 	}
 	applySegmentCatalogTypedFields(segment, mutation)
 	if err := m.validateSegmentChangeVisibility(pack.Segments); err != nil {
@@ -1443,7 +1518,7 @@ func (m *Meta) CommitSegmentManifests(ctx context.Context, commits []SegmentMani
 	// Stage 3: publish all prepared pointers and the extra operators in one shot.
 	operators := make([]UpdateOperator, 0, len(prepared)+len(extraOperators))
 	for i := range prepared {
-		operators = append(operators, m.publishSegmentManifestOperator(prepared[i]))
+		operators = append(operators, m.publishSegmentManifestOperator(ctx, prepared[i]))
 	}
 	operators = append(operators, extraOperators...)
 	manifestUpdates, err = m.UpdateSegmentsInfoWithoutNotify(ctx, operators...)
@@ -1607,6 +1682,7 @@ func (m *Meta) submitSegmentManifest(ctx context.Context, io *packed.ManifestIOC
 	}
 	return m.submitManifestMutation(ctx, io, snapshot.GetManifestPath(), commit, func(result packed.ManifestUpdateResult, err error) {
 		commit.CatalogMutation.manifestHasIndex = result.HasIndexes
+		commit.CatalogMutation.existingDeltaPaths = result.ExistingDeltaPaths
 		complete(&preparedSegmentManifest{
 			commit:       commit,
 			manifestPath: result.ManifestPath,
@@ -1620,7 +1696,7 @@ func (m *Meta) submitSegmentManifest(ctx context.Context, io *packed.ManifestIOC
 // latest record, re-checks the CAS and monotonic-version guards, applies the commit's
 // caller operators and typed fields, then advances the manifest pointer. A segment
 // dropped during manifest I/O is skipped without failing the batch.
-func (m *Meta) publishSegmentManifestOperator(prepared preparedSegmentManifest) UpdateOperator {
+func (m *Meta) publishSegmentManifestOperator(ctx context.Context, prepared preparedSegmentManifest) UpdateOperator {
 	return func(modPack *UpdateSegmentPack) bool {
 		commit := prepared.commit
 		// Peek the latest record without seeding the pack, so a skip leaves nothing
@@ -1664,6 +1740,12 @@ func (m *Meta) publishSegmentManifestOperator(prepared preparedSegmentManifest) 
 		if segment == nil {
 			// Raced to a drop between the peek and Get; skip rather than fail.
 			return true
+		}
+		if len(commit.CatalogMutation.Deltalogs) > 0 {
+			filtered := filterDeltalogsByExistingPaths(ctx, commit.SegmentID, commit.CatalogMutation.Deltalogs, commit.CatalogMutation.existingDeltaPaths)
+			if len(filtered) > 0 {
+				applyL0Deltalogs(modPack, commit.SegmentID, segment, filtered)
+			}
 		}
 		applySegmentCatalogTypedFields(segment, commit.CatalogMutation)
 		moveFieldLogicalSizes(segment.SegmentInfo, prepared.manifestPath)

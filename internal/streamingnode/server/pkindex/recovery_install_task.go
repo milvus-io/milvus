@@ -104,6 +104,33 @@ func (idx *Index) install(ctx context.Context) error {
 	return nil
 }
 
+// installBaseForBackfill downloads and installs the R_base manifest tables into
+// a prewarming Index without calling MarkReady (so the Index remains invisible
+// to Lookup, Handover, and periodic manifest refresh until ActivatePKIndex
+// atomically promotes it).
+func (idx *Index) installBaseForBackfill(ctx context.Context, view ManifestView) error {
+	if !idx.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return errClosed("vchannel " + idx.vchannel)
+	}
+	defer idx.lifetime.Done()
+	ctx, cancel := contextutil.MergeContext(ctx, idx.ctx)
+	defer cancel()
+	if err := idx.closedOr(nil); err != nil {
+		return err
+	}
+	if err := idx.sstStore.reconcileDir(ctx, &view); err != nil {
+		return idx.closedOr(err)
+	}
+	if err := idx.sstStore.installIfNewer(ctx, idx.eng, view, nil, installGuard{
+		resetTT:              &idx.resetTT,
+		keepDownloadsOnError: true,
+	}); err != nil {
+		return idx.closedOr(err)
+	}
+	idx.lastCommitted.Store(view.CheckpointTimeTick)
+	return nil
+}
+
 // closedOr returns the closed error of the Index when the Index closed, else
 // err. The closed error wraps engine.ErrClosed and is marked
 // pkroot.ErrUnavailable.

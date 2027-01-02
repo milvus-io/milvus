@@ -125,7 +125,11 @@ func (t *mixCompactionTask) preCompact() error {
 	t.partitionID = t.plan.GetSegmentBinlogs()[0].GetPartitionID()
 	t.targetSize = t.plan.GetMaxSize()
 	t.bm25FieldIDs = GetBM25FieldIDs(t.plan.GetSchema())
-	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+	if t.plan.GetDisableTtlFilter() {
+		t.ttlFieldID = -1
+	} else {
+		t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
+	}
 	currSize := int64(0)
 	for _, segmentBinlog := range t.plan.GetSegmentBinlogs() {
 		for i, fieldBinlog := range segmentBinlog.GetFieldBinlogs() {
@@ -347,7 +351,13 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema,
 ) (deletedRowCount, expiredRowCount int64, err error) {
-	entityFilter := compaction.NewEntityFilter(input.delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
+	entityFilter := compaction.NewEntityFilter(
+		input.delta,
+		t.plan.GetCollectionTtl(),
+		t.currentTime,
+		seg.GetCommitTimestamp(),
+		compaction.WithDisableTTLFilter(t.plan.GetDisableTtlFilter()),
+	)
 
 	materializer, err := NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), input.existingFields)
 	if err != nil {

@@ -107,6 +107,61 @@ func (u *ManifestUpdates) isEmpty() bool {
 		len(u.Indexes) == 0 && len(u.DropIndexes) == 0 && len(u.DropColumns) == 0
 }
 
+func (u *ManifestUpdates) hasEffectiveChanges(dropIndexIDs []int64) bool {
+	return u.NewFiles != nil || len(u.ColumnGroups) > 0 || len(u.DeltaLogs) > 0 ||
+		len(u.Stats) > 0 || len(u.Indexes) > 0 || len(dropIndexIDs) > 0 ||
+		len(u.DropColumns) > 0
+}
+
+// filterExistingDeltaLogs filters out incoming delta logs whose Path is already
+// present in the opened base manifest revision (and deduplicates repeated paths
+// within incoming itself) without mutating incoming. existing records every
+// incoming path that was already present in manifest.
+func filterExistingDeltaLogs(
+	manifestPath string,
+	manifest *C.LoonManifest,
+	incoming []DeltaLogEntry,
+) ([]DeltaLogEntry, map[string]struct{}, error) {
+	existingLogs, err := deltaLogsFromManifest(manifestPath, manifest)
+	if err != nil {
+		return nil, nil, err
+	}
+	var present map[string]struct{}
+	if len(existingLogs) > 0 {
+		present = make(map[string]struct{})
+		for _, fb := range existingLogs {
+			for _, b := range fb.GetBinlogs() {
+				present[b.GetLogPath()] = struct{}{}
+			}
+		}
+	}
+	filtered := make([]DeltaLogEntry, 0, len(incoming))
+	var (
+		existing     map[string]struct{}
+		seenIncoming map[string]struct{}
+	)
+	for _, entry := range incoming {
+		if entry.Path != "" {
+			if _, ok := present[entry.Path]; ok {
+				if existing == nil {
+					existing = make(map[string]struct{})
+				}
+				existing[entry.Path] = struct{}{}
+				continue
+			}
+			if seenIncoming == nil {
+				seenIncoming = make(map[string]struct{}, len(incoming))
+			}
+			if _, dup := seenIncoming[entry.Path]; dup {
+				continue
+			}
+			seenIncoming[entry.Path] = struct{}{}
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, existing, nil
+}
+
 // CommitManifestUpdates opens a loon transaction at the revision named by
 // baseManifestPath, applies every change in updates, commits, and returns the
 // new manifest path. With no effective changes it returns baseManifestPath
@@ -134,9 +189,7 @@ func CommitManifestUpdates(baseManifestPath string,
 	if err != nil {
 		return "", err
 	}
-	if updates.NewFiles == nil && len(updates.ColumnGroups) == 0 && len(updates.DeltaLogs) == 0 &&
-		len(updates.Stats) == 0 && len(updates.Indexes) == 0 && len(dropIndexIDs) == 0 &&
-		len(updates.DropColumns) == 0 {
+	if !updates.hasEffectiveChanges(dropIndexIDs) {
 		return baseManifestPath, nil
 	}
 
@@ -160,7 +213,26 @@ func CommitManifestUpdates(baseManifestPath string,
 	}
 	defer C.loon_transaction_destroy(handle)
 
-	if err := applyManifestUpdates(handle, updates, dropIndexIDs); err != nil {
+	effectiveUpdates := updates
+	if len(updates.DeltaLogs) > 0 {
+		manifest, err := transactionManifest(handle)
+		if err != nil {
+			return "", err
+		}
+		filtered, _, err := filterExistingDeltaLogs(baseManifestPath, manifest, updates.DeltaLogs)
+		C.loon_manifest_destroy(manifest)
+		if err != nil {
+			return "", err
+		}
+		copied := *updates
+		copied.DeltaLogs = filtered
+		effectiveUpdates = &copied
+		if !effectiveUpdates.hasEffectiveChanges(dropIndexIDs) {
+			return baseManifestPath, nil
+		}
+	}
+
+	if err := applyManifestUpdates(handle, effectiveUpdates, dropIndexIDs); err != nil {
 		return "", err
 	}
 
