@@ -1245,6 +1245,17 @@ class TestMilvusClientV2Base(Base):
 
         func_name = sys._getframe().f_code.co_name
         res, check = api_request([client.create_privilege_group, privilege_group], **kwargs)
+        # Register successful creations before an expected-error assertion can raise.
+        tracked = getattr(self, "_rbac_privilege_groups", None)
+        if (
+            check
+            and tracked is not None
+            and isinstance(privilege_group, str)
+            and privilege_group
+            and privilege_group not in ct.built_in_privilege_groups
+            and privilege_group not in tracked
+        ):
+            tracked.append(privilege_group)
         check_result = ResponseChecker(
             res, func_name, check_task, check_items, check, privilege_group=privilege_group, **kwargs
         ).run()

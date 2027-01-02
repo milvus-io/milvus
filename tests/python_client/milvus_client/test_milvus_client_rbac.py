@@ -134,27 +134,6 @@ class _TestMilvusClientRbacTrackedBase(TestMilvusClientV2Base):
         self._rbac_databases = []
         super().setup_method(method)
 
-    def create_privilege_group(
-        self, client, privilege_group, timeout=None, check_task=None, check_items=None, **kwargs
-    ):
-        res, check = super().create_privilege_group(
-            client,
-            privilege_group,
-            timeout=timeout,
-            check_task=check_task,
-            check_items=check_items,
-            **kwargs,
-        )
-        if (
-            not isinstance(res, (Error, Exception))
-            and isinstance(privilege_group, str)
-            and privilege_group
-            and privilege_group not in ct.built_in_privilege_groups
-        ):
-            if privilege_group not in self._rbac_privilege_groups:
-                self._rbac_privilege_groups.append(privilege_group)
-        return res, check
-
     def create_database(self, client, db_name, properties=None, check_task=None, check_items=None, **kwargs):
         res, check = super().create_database(
             client, db_name, properties=properties, check_task=check_task, check_items=check_items, **kwargs
