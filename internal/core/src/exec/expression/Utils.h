@@ -19,6 +19,7 @@
 #include <fmt/core.h>
 
 #include "common/EasyAssert.h"
+#include "common/Json.h"
 #include "common/Types_fwd.h"
 #include "common/TypesPlanPb.h"
 #include "common/Vector.h"
@@ -115,7 +116,7 @@ CompareTwoJsonArray(T arr1, const proto::plan::Array& arr2) {
                 break;
             }
             case proto::plan::GenericValue::kFloatVal: {
-                auto val = it.template get<double>();
+                auto val = GetJsonDouble(it);
                 if (val.error() || val.value() != arr2.array(i).float_val()) {
                     return false;
                 }

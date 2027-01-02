@@ -77,6 +77,7 @@
 #include "parquet/arrow/writer.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
+#include "query/PlanProto.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Utils.h"
@@ -92,6 +93,7 @@
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "test_utils/Constants.h"
+#include "test_utils/DataGen.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/skip_metrics_test_utils.h"
@@ -1812,6 +1814,95 @@ TEST(JsonStatsThreeValuedAuditTest,
     check(evaluate(between_expr),
           {false, true, false, false, false, false, false},
           numeric_valid);
+}
+
+// One row with an integer above 64 bits must not fail the segment. Wherever such
+// an integer is compared, it counts as the nearest double.
+TEST(JsonStatsBigIntegerTest, RawDataIndexAndShreddingAgree) {
+    auto schema = std::make_shared<Schema>();
+    const auto json_fid = schema->AddDebugField("json", DataType::JSON);
+    const std::vector<std::string> rows = {
+        R"({"k": 1, "t": [1, "a"]})",
+        R"({"k": 2, "t": [2, "b"], "big": 123456789012345678901234567890})",
+        R"({"k": 3, "t": [3, "a", 123456789012345678901234567890]})",
+        R"({"k": 123456789012345678901234567890,
+            "t": [4, "c", [123456789012345678901234567890]]})",
+        R"({"k": "x", "t": -123456789012345678901234567890})",
+        // As double it equals the smallest 64-bit integer.
+        R"({"k": "y", "t": [-9223372036854775809, "d"]})",
+    };
+    const auto field = milvus::test::expr_index::JsonField(rows);
+
+    milvus::test::expr_index::RawFieldFiles files;
+    std::vector<segcore::SegmentSealedUPtr> segments;
+    for (int i = 0; i < 3; ++i) {
+        segments.push_back(segcore::CreateSealedSegment(schema));
+        segments.back()->LoadFieldData(files.Prepare(json_fid, {field}));
+    }
+    // Segment 0 has only the raw data.
+    auto& indexed = *segments[1];
+    auto& shredded = *segments[2];
+    for (const auto& [path, type] :
+         {std::pair("/k", "DOUBLE"), std::pair("/t", "ARRAY_DOUBLE")}) {
+        milvus::test::expr_index::InstallIndex(
+            indexed,
+            json_fid,
+            DataType::JSON,
+            milvus::test::expr_index::BuildIndex(
+                json_fid,
+                DataType::JSON,
+                index::INVERTED_INDEX_TYPE,
+                {field},
+                {{JSON_PATH, path}, {JSON_CAST_TYPE, type}}));
+    }
+    dynamic_cast<segcore::ChunkedSegmentSealedImpl&>(shredded)
+        .SetJsonStatsForTesting(
+            json_fid,
+            MakeTestJsonStatsSlot(BuildAndLoadJsonKeyStats(rows,
+                                                           json_fid,
+                                                           TestLocalPath,
+                                                           1204,
+                                                           2204,
+                                                           3204,
+                                                           json_fid.get(),
+                                                           5204,
+                                                           1)));
+
+    segcore::ScopedSchemaHandle parser(*schema);
+    const std::vector<std::pair<std::string, std::vector<bool>>> filters = {
+        {"json['k'] == 2", {0, 1, 0, 0, 0, 0}},
+        {"json['k'] > 2.5", {0, 0, 1, 1, 0, 0}},
+        {"json_contains(json['t'], 3)", {0, 0, 1, 0, 0, 0}},
+        {"json_contains(json['t'], 1.2345678901234568e29)", {0, 0, 1, 0, 0, 0}},
+        {"json_contains_any(json['t'], [1, 'a'])", {1, 0, 1, 0, 0, 0}},
+        {"json_contains_all(json['t'], [3, 'a'])", {0, 0, 1, 0, 0, 0}},
+        {"json_contains_any(json['t'], [1.2345678901234568e29, 'c'])",
+         {0, 0, 1, 1, 0, 0}},
+        {"json_contains_all(json['t'], [1.2345678901234568e29, 'a'])",
+         {0, 0, 1, 0, 0, 0}},
+        {"json_contains_any(json['t'], [[1.2345678901234568e29], 'b'])",
+         {0, 1, 0, 1, 0, 0}},
+        {"json_contains_any(json['t'], [-9223372036854775808, 'b'])",
+         {0, 1, 0, 0, 0, 1}},
+        {"json_contains_all(json['t'], [-9223372036854775808, 'd'])",
+         {0, 0, 0, 0, 0, 1}},
+    };
+    for (const auto& [filter, expected] : filters) {
+        const auto bytes = parser.Parse(filter);
+        proto::plan::PlanNode node;
+        ASSERT_TRUE(node.ParseFromArray(bytes.data(), bytes.size()));
+        const auto plan = std::make_shared<plan::FilterBitsNode>(
+            DEFAULT_PLANNODE_ID,
+            query::ProtoParser(schema).ParseExprs(node.query().predicates()));
+        for (size_t i = 0; i < segments.size(); ++i) {
+            const auto result = query::ExecuteQueryExpr(
+                plan, segments[i].get(), rows.size(), MAX_TIMESTAMP);
+            for (size_t row = 0; row < rows.size(); ++row) {
+                EXPECT_EQ(result[row], expected[row])
+                    << filter << " row " << row << " segment " << i;
+            }
+        }
+    }
 }
 
 TEST(JsonStatsBinaryRangeTest, ShreddingMatchesRawData) {
