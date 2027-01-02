@@ -30,6 +30,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -203,6 +205,66 @@ func (s *SearchIteratorSuite) TestSearchIteratorInit() {
 			s.ErrorIs(err, ErrServerVersionIncompatible)
 		})
 	})
+}
+
+// TestSearchIteratorCallOptions makes sure the gRPC call options passed to
+// SearchIterator reach every Search request the iterator issues: the V2
+// compatibility probe at creation time and each page request in Next.
+func (s *SearchIteratorSuite) TestSearchIteratorCallOptions() {
+	ctx := context.Background()
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	token := s.randString(16)
+
+	searchResults := func(ids []int64) *milvuspb.SearchResults {
+		return &milvuspb.SearchResults{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       int64(len(ids)),
+				FieldsData: []*schemapb.FieldData{
+					s.getInt64FieldData("ID", ids),
+				},
+				Ids: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{Data: ids},
+					},
+				},
+				Scores:  make([]float32, len(ids)),
+				Topks:   []int64{int64(len(ids))},
+				Recalls: make([]float32, len(ids)),
+				SearchIteratorV2Results: &schemapb.SearchIteratorV2Results{
+					Token:     token,
+					LastBound: 0.5,
+				},
+			},
+		}
+	}
+
+	s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionID: 1,
+		Schema:       s.schema.ProtoMessage(),
+	}, nil).Once()
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		s.NoError(grpc.SetHeader(ctx, metadata.Pairs("x-iterator-page", "probe")))
+		return searchResults([]int64{1}), nil
+	}).Once()
+
+	header := metadata.MD{}
+	iter, err := s.client.SearchIterator(ctx, NewSearchIteratorOption(collectionName, entity.FloatVector(lo.RepeatBy(128, func(_ int) float32 {
+		return rand.Float32()
+	}))), grpc.Header(&header))
+	s.Require().NoError(err)
+	s.Equal([]string{"probe"}, header.Get("x-iterator-page"))
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		s.NoError(grpc.SetHeader(ctx, metadata.Pairs("x-iterator-page", "page")))
+		return searchResults([]int64{2}), nil
+	}).Once()
+
+	rs, err := iter.Next(ctx)
+	s.Require().NoError(err)
+	s.EqualValues(1, rs.IDs.Len())
+	s.Equal([]string{"page"}, header.Get("x-iterator-page"))
 }
 
 func (s *SearchIteratorSuite) TestNext() {
@@ -886,6 +948,54 @@ func (s *QueryIteratorSuite) TestQueryIteratorInit() {
 			s.Error(err)
 		})
 	})
+}
+
+// TestQueryIteratorCallOptions makes sure the gRPC call options passed to
+// QueryIterator reach the initial Query request issued at creation time and
+// every following page request.
+func (s *QueryIteratorSuite) TestQueryIteratorCallOptions() {
+	ctx := context.Background()
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	s.setupCache(collectionName, s.schema)
+
+	queryResults := func(ids []int64) *milvuspb.QueryResults {
+		return &milvuspb.QueryResults{
+			Status: merr.Success(),
+			FieldsData: []*schemapb.FieldData{
+				s.getInt64FieldData("ID", ids),
+			},
+		}
+	}
+
+	s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+		s.NoError(grpc.SetHeader(ctx, metadata.Pairs("x-iterator-page", "initial")))
+		return queryResults([]int64{1, 2}), nil
+	}).Once()
+
+	header := metadata.MD{}
+	iter, err := s.client.QueryIterator(ctx, NewQueryIteratorOption(collectionName).
+		WithOutputFields("ID").
+		WithBatchSize(1), grpc.Header(&header))
+	s.Require().NoError(err)
+	s.Equal([]string{"initial"}, header.Get("x-iterator-page"))
+
+	// the cached rows are served without another RPC, so the header is unchanged
+	rs, err := iter.Next(ctx)
+	s.Require().NoError(err)
+	s.Equal(1, rs.ResultCount)
+	rs, err = iter.Next(ctx)
+	s.Require().NoError(err)
+	s.Equal(1, rs.ResultCount)
+	s.Equal([]string{"initial"}, header.Get("x-iterator-page"))
+
+	s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+		s.NoError(grpc.SetHeader(ctx, metadata.Pairs("x-iterator-page", "page")))
+		return queryResults(nil), nil
+	}).Once()
+
+	_, err = iter.Next(ctx)
+	s.ErrorIs(err, io.EOF)
+	s.Equal([]string{"page"}, header.Get("x-iterator-page"))
 }
 
 func (s *QueryIteratorSuite) TestQueryIteratorPreservesCallerOutputFields() {
