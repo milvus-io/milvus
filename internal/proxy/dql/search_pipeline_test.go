@@ -4385,11 +4385,12 @@ func (s *SearchPipelineSuite) TestParseOrderByFieldsEdgeCases() {
 			{Name: "f_double", DataType: schemapb.DataType_Double},
 			{Name: "f_string", DataType: schemapb.DataType_String},
 			{Name: "f_varchar", DataType: schemapb.DataType_VarChar},
+			{Name: "f_timestamptz", DataType: schemapb.DataType_Timestamptz},
 		},
 	}
 
 	// All these should be valid
-	for _, fieldName := range []string{"f_bool", "f_int8", "f_int16", "f_int32", "f_int64", "f_float", "f_double", "f_string", "f_varchar"} {
+	for _, fieldName := range []string{"f_bool", "f_int8", "f_int16", "f_int32", "f_int64", "f_float", "f_double", "f_string", "f_varchar", "f_timestamptz"} {
 		params = []*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: fieldName}}
 		result, err = parseOrderByFields(params, schemaAllTypes)
 		s.NoError(err, "field %s should be sortable", fieldName)
@@ -4416,25 +4417,22 @@ func (s *SearchPipelineSuite) TestParseOrderByFieldsEdgeCases() {
 	}
 }
 
-// Test isSortableFieldType function
-func (s *SearchPipelineSuite) TestIsSortableFieldType() {
-	// Sortable types
-	s.True(isSortableFieldType(schemapb.DataType_Bool))
-	s.True(isSortableFieldType(schemapb.DataType_Int8))
-	s.True(isSortableFieldType(schemapb.DataType_Int16))
-	s.True(isSortableFieldType(schemapb.DataType_Int32))
-	s.True(isSortableFieldType(schemapb.DataType_Int64))
-	s.True(isSortableFieldType(schemapb.DataType_Float))
-	s.True(isSortableFieldType(schemapb.DataType_Double))
-	s.True(isSortableFieldType(schemapb.DataType_String))
-	s.True(isSortableFieldType(schemapb.DataType_VarChar))
-
-	// Non-sortable types
-	// Note: JSON type requires path syntax (e.g., field["key"]) for sorting
-	s.False(isSortableFieldType(schemapb.DataType_JSON))
-	s.False(isSortableFieldType(schemapb.DataType_FloatVector))
-	s.False(isSortableFieldType(schemapb.DataType_BinaryVector))
-	s.False(isSortableFieldType(schemapb.DataType_Array))
+// Query and Search must accept the same order_by field types, and Search must
+// be able to compare every type it accepts.
+func (s *SearchPipelineSuite) TestOrderByTypesMatchQuery() {
+	for value, name := range schemapb.DataType_name {
+		dataType := schemapb.DataType(value)
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "f", DataType: dataType}}}
+		_, queryErr := translateOrderByFields([]string{"f"}, nil, schema)
+		_, searchErr := parseOrderByFields([]*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: "f"}}, schema)
+		s.Equal(queryErr == nil, searchErr == nil, name)
+		if searchErr == nil {
+			// The column is empty, so a type with its own comparison fails the
+			// bounds check. A type without one fails as unsupported instead.
+			_, err := compareFieldDataAt(&schemapb.FieldData{Type: dataType, FieldName: "f"}, 0, 0, false)
+			s.ErrorContains(err, "index out of bounds", name)
+		}
+	}
 }
 
 // Test compareFieldDataAt function
@@ -8008,6 +8006,46 @@ func (s *SearchPipelineSuite) TestOrderByOperatorReturnsTimestamptzField() {
 	tsField := sortedResult.Results.FieldsData[1]
 	s.Equal([]int64{4000, 3000, 0, 1000}, tsField.GetScalars().GetTimestamptzData().Data)
 	s.Equal([]bool{true, true, false, true}, typeutil.GetFieldDataValidData(tsField))
+}
+
+func (s *SearchPipelineSuite) TestOrderByOperatorSortsByTimestamptz() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "ts", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+	}}
+	for _, tc := range []struct {
+		orderBy       string
+		offset, limit int64
+		want          []int64
+	}{
+		{"ts", 0, 4, []int64{3, 1, 4, 2}},
+		{"ts:desc", 0, 4, []int64{2, 4, 1, 3}},
+		{"ts:desc:nulls_last", 1, 2, []int64{1, 3}},
+	} {
+		s.Run(tc.orderBy, func() {
+			fields, err := parseOrderByFields([]*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: tc.orderBy}}, schema)
+			s.Require().NoError(err)
+			result := &milvuspb.SearchResults{Results: &schemapb.SearchResultData{
+				Ids:    makeTestIntIDs([]int64{1, 2, 3, 4}),
+				Scores: []float32{0.9, 0.8, 0.7, 0.6},
+				Topks:  []int64{4},
+				FieldsData: []*schemapb.FieldData{{
+					Type:      schemapb.DataType_Timestamptz,
+					FieldName: "ts",
+					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+						// The placeholder of the NULL row falls between the real values.
+						ValidData: []bool{true, false, true, true},
+						Data: &schemapb.ScalarField_TimestamptzData{
+							TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{2000, 0, -1000, 2001}},
+						},
+					}},
+				}},
+			}}
+			op := &orderByOperator{orderByFields: fields, groupByFieldId: -1, offset: tc.offset, limit: tc.limit}
+			outputs, err := op.run(context.Background(), s.span, result)
+			s.Require().NoError(err)
+			s.Equal(tc.want, outputs[0].(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+		})
+	}
 }
 
 // Group-by on a TIMESTAMPTZ field is allowed (checkGroupByFieldType), so the
