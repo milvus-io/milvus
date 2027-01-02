@@ -19,13 +19,16 @@ package pkindex
 import (
 	"context"
 	"os"
+	"strconv"
 	"sync"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -173,10 +176,15 @@ func (r *Recovery) openIndex(ctx context.Context, vchannel string, collectionID 
 	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
 		return merr.WrapErrServiceInternalMsg("primary key of collection %d has the unsupported data type %s", collectionID, dt)
 	}
+	ezID, err := parseCollectionEzID(schema.GetProperties())
+	if err != nil {
+		return merr.Wrapf(err, "parse encryption zone of collection %d", collectionID)
+	}
 	idx, _, err := r.m.OpenIndex(ctx, IndexSpec{
 		VChannel:       vchannel,
 		CollectionID:   collectionID,
 		IndexID:        pk.GetIndexId(),
+		EzID:           ezID,
 		PKDataType:     dt,
 		EnableTimeTick: pk.GetCheckpointTimeTick(),
 	})
@@ -185,6 +193,32 @@ func (r *Recovery) openIndex(ctx context.Context, vchannel string, collectionID 
 	}
 	r.targets[vchannel] = &target{idx: idx, pkFieldID: pkField.GetFieldID(), pkDataType: dt}
 	return nil
+}
+
+// parseCollectionEzID extracts the optional collection encryption zone ID from
+// schema properties. It fails closed on malformed, non-positive, or duplicate
+// cipher.ezID entries so an encrypted collection cannot silently downgrade to
+// plaintext.
+func parseCollectionEzID(properties []*commonpb.KeyValuePair) (int64, error) {
+	var (
+		ezID  int64
+		found bool
+	)
+	for _, prop := range properties {
+		if prop.GetKey() != common.EncryptionEzIDKey {
+			continue
+		}
+		if found {
+			return 0, merr.WrapErrParameterInvalidMsg("duplicate %s property in collection schema", common.EncryptionEzIDKey)
+		}
+		parsed, err := strconv.ParseInt(prop.GetValue(), 10, 64)
+		if err != nil || parsed <= 0 {
+			return 0, merr.WrapErrParameterInvalidMsg("invalid %s property value %q in collection schema", common.EncryptionEzIDKey, prop.GetValue())
+		}
+		ezID = parsed
+		found = true
+	}
+	return ezID, nil
 }
 
 // lookupManifests reads the manifests of the indexed vchannels. A vchannel

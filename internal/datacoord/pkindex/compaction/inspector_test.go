@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -48,7 +49,7 @@ func fourL0() *pkindexpb.Manifest {
 
 func newTestInspector(t *testing.T, cfg Config, committer *fakeCommitter, sched *task.MockGlobalScheduler) *Inspector {
 	t.Helper()
-	return New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, committer, sched)
+	return New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, committer, sched, nil)
 }
 
 func TestInspectorPlansOnceAndProtectsOutputs(t *testing.T) {
@@ -262,7 +263,7 @@ func TestInspectorRefreshesManagerBehindObservedManifest(t *testing.T) {
 	require.NoError(t, err)
 	sched := task.NewMockGlobalScheduler(t)
 	cfg := testConfig()
-	insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched)
+	insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched, nil)
 	var planned *Task
 	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
 	insp.ManifestChanged(ctx, newer)
@@ -333,7 +334,7 @@ func TestInspectorContinuesPastStalledManifest(t *testing.T) {
 				}
 				sched := task.NewMockGlobalScheduler(t)
 				cfg := testConfig()
-				insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched)
+				insp := New(ctx, func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, mgr, sched, nil)
 				now := time.Now()
 				insp.observe(manifests[0], now)
 				insp.observe(manifests[1], now.Add(time.Second)) // same score, first channel runs first
@@ -397,7 +398,7 @@ func TestInspectorLaunchFailures(t *testing.T) {
 	})
 	t.Run("alloc fails", func(t *testing.T) {
 		committer := &fakeCommitter{current: fourL0()}
-		insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{err: errors.New("alloc")}).AllocN, committer, task.NewMockGlobalScheduler(t))
+		insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{err: errors.New("alloc")}).AllocN, committer, task.NewMockGlobalScheduler(t), nil)
 		insp.ManifestChanged(context.Background(), fourL0())
 		insp.inspect(time.Now())
 		_, dirty := insp.dirty[target]
@@ -423,7 +424,7 @@ func TestInspectorCloseCancelsIDAllocation(t *testing.T) {
 			close(entered)
 			<-ctx.Done()
 			return 0, 0, ctx.Err()
-		}, committer, sched)
+		}, committer, sched, nil)
 		insp.ManifestChanged(context.Background(), first)
 		insp.ManifestChanged(context.Background(), second)
 		insp.Start()
@@ -443,7 +444,7 @@ func TestInspectorDoesNotEnqueueAfterAllocationCancellation(t *testing.T) {
 	insp = New(context.Background(), func() Config { return cfg }, func(context.Context, int64) (int64, int64, error) {
 		insp.cancel() // Allocation may succeed concurrently with Close.
 		return 100, 102, nil
-	}, &fakeCommitter{current: fourL0()}, sched)
+	}, &fakeCommitter{current: fourL0()}, sched, nil)
 	insp.ManifestChanged(context.Background(), fourL0())
 	insp.inspect(time.Now())
 	require.Zero(t, insp.table.len())
@@ -469,7 +470,7 @@ func TestOversizedReservationReleasesCapacityAndReplans(t *testing.T) {
 			allocCalls++
 			require.LessOrEqual(t, n, int64(math.MaxUint32), "oversized reservation must fail before allocation")
 			return alloc.AllocN(ctx, n)
-		}, &fakeCommitter{current: m}, sched)
+		}, &fakeCommitter{current: m}, sched, nil)
 		insp.ManifestChanged(context.Background(), m)
 		insp.inspect(time.Now())
 		require.Len(t, queued, 1)
@@ -609,4 +610,80 @@ func TestInspectorManifestDropped(t *testing.T) {
 	insp.onTerminal(droppedTask)
 	require.NotContains(t, insp.dirty, target)
 	require.NotContains(t, insp.cooldown, target)
+}
+
+func TestInspectorManifestDroppedCancelsQueuedInitTask(t *testing.T) {
+	paramtable.Init()
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}
+	cfg := testConfig()
+	sched := task.NewMockGlobalScheduler(t)
+	var planned *Task
+	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { planned = tk.(*Task) }).Once()
+
+	insp := newTestInspector(t, cfg, &fakeCommitter{current: fourL0()}, sched)
+	insp.ManifestChanged(context.Background(), fourL0())
+	insp.inspect(time.Now())
+	require.NotNil(t, planned)
+	require.Equal(t, 1, insp.table.len())
+	require.Equal(t, taskcommon.Init, planned.GetTaskState())
+
+	// Dropping the manifest while the task is still in Init must transition the
+	// task to Failed immediately and free its MaxConcurrent table slot.
+	insp.ManifestDropped(context.Background(), target)
+	require.Equal(t, taskcommon.Failed, planned.GetTaskState())
+	require.Zero(t, insp.table.len())
+	require.NotContains(t, insp.dirty, target)
+	require.NotContains(t, insp.cooldown, target)
+}
+
+func TestInspectorKeyUnavailableReleasesSlotForHealthyDB(t *testing.T) {
+	paramtable.Init()
+	cfg := testConfig()
+	cfg.MaxConcurrent = 1
+	revokedManifest := fourL0() // collection 1, vchannel "v"
+	healthyManifest := &pkindexpb.Manifest{
+		CollectionId: 2, IndexId: 3, Vchannel: "v-healthy", Version: 4, SstBasePath: "sst/2/3/v-healthy",
+		Ssts: []*pkindexpb.SSTRef{ref(1, 0, 100), ref(2, 0, 100), ref(3, 0, 100), ref(4, 0, 100)},
+	}
+	committer := &fakeCommitter{
+		byTarget: map[manifest.Target]*pkindexpb.Manifest{
+			{CollectionID: 1, IndexID: 2, VChannel: "v"}:         revokedManifest,
+			{CollectionID: 2, IndexID: 3, VChannel: "v-healthy"}: healthyManifest,
+		},
+	}
+	sched := task.NewMockGlobalScheduler(t)
+	var enqueued []*Task
+	sched.EXPECT().Enqueue(mock.Anything).Run(func(tk task.Task) { enqueued = append(enqueued, tk.(*Task)) }).Times(2)
+
+	provider := func(_ context.Context, collectionID int64) (int64, []*commonpb.KeyValuePair, error) {
+		if collectionID == 1 {
+			return 0, nil, errors.New("kms key revoked")
+		}
+		return 0, nil, nil
+	}
+	insp := New(context.Background(), func() Config { return cfg }, (&fakeAlloc{next: 100}).AllocN, committer, sched, provider)
+	now := time.Now()
+	insp.ManifestChanged(context.Background(), revokedManifest)
+	insp.inspect(now)
+	require.Len(t, enqueued, 1)
+	require.Equal(t, 1, insp.table.len())
+
+	// Queue healthy DB while the single MaxConcurrent slot is held by the revoked DB.
+	insp.ManifestChanged(context.Background(), healthyManifest)
+	insp.inspect(now.Add(time.Second))
+	require.Len(t, enqueued, 1, "healthy DB waits while slot is held")
+
+	// On the first failed dispatch attempt, the revoked task fails immediately
+	// with keyUnavailableCooldown and releases the slot so healthy DB runs.
+	cluster := session.NewMockCluster(t)
+	enqueued[0].CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
+	require.Equal(t, taskcommon.Failed, enqueued[0].GetTaskState())
+	require.Zero(t, insp.table.len())
+	cd, ok := insp.cooldown[manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}]
+	require.True(t, ok)
+	require.Less(t, time.Until(cd), failureCooldown/2, "key-unavailable failure must use short cooldown")
+
+	insp.inspect(now.Add(2 * time.Second))
+	require.Len(t, enqueued, 2, "healthy DB must be scheduled once revoked task releases slot")
+	require.EqualValues(t, 2, enqueued[1].target.CollectionID)
 }

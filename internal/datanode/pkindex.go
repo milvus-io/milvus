@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/objstore"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -57,7 +58,18 @@ func initializePKIndexStore(ctx context.Context, timeout time.Duration, create f
 		cancel(err)
 		return nil, pkindex.MarkRemote(objectstorage.ToMilvusIoError("pkindex storage", err), "create pkindex chunk manager")
 	}
-	return objstore.New(cm), nil
+	return objstore.New(cm, objstore.WithCipherProvider(func() pkindex.Cipher {
+		return pkindex.AdaptHookCipher(hookutil.GetCipher())
+	})), nil
+}
+
+func hasPKIndexEZK(pluginCtx []*commonpb.KeyValuePair) bool {
+	for _, kv := range pluginCtx {
+		if kv.GetKey() == hookutil.CipherConfigUnsafeEZK && kv.GetValue() != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Each task creates its own store from the submitting cluster's configuration.

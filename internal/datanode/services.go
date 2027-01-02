@@ -1022,6 +1022,17 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex compaction request")), nil
 		}
+		if req.GetEzId() < 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pkindex compaction ez_id %d", req.GetEzId())), nil
+		}
+		if len(req.GetPluginContext()) > 0 {
+			if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
+				return merr.Status(err), nil
+			}
+		}
+		if req.GetEzId() > 0 && !hasPKIndexEZK(req.GetPluginContext()) {
+			return merr.Status(merr.WrapErrServiceUnavailableMsg("pkindex compaction request for ez %d is missing %s in plugin context", req.GetEzId(), hookutil.CipherConfigUnsafeEZK)), nil
+		}
 		clusterID, err := properties.GetClusterID()
 		if err != nil {
 			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil

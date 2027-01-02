@@ -147,6 +147,10 @@ message CompactionRequest {
   index.StorageConfig storage_config = 11;
   // The ID of the primary key index.
   int64 index_id = 12;
+  // CMEK plugin context (e.g., CipherConfigUnsafeEZK) for pooled workers.
+  repeated common.KeyValuePair plugin_context = 13;
+  // Encryption zone ID for CMEK SST encryption; 0 means plaintext.
+  int64 ez_id = 14;
 }
 
 // CompactionResult is the payload of a QueryTask of type PKIndexCompaction.

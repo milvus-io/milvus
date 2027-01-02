@@ -24,6 +24,7 @@ import (
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -66,12 +67,16 @@ func Open(ctx context.Context, deps OpenDeps) *Manager {
 		CacheBytes:   blockCacheBytes,
 		MaxOpenFiles: maxOpenFiles,
 	})
+	store := deps.Store
+	if scoped, ok := store.(pkroot.ScopedStore); ok {
+		store = scoped.WithCipherProvider(defaultCipherProvider)
+	}
 	mgr := NewManager(ManagerConfig{
 		Root:            root,
 		Shared:          shared,
 		AllocID:         deps.AllocID,
 		SyncIDAllocator: deps.SyncIDAllocator,
-		Store:           deps.Store,
+		Store:           store,
 		StorageRootPath: deps.StorageRootPath,
 		Committer:       deps.Committer,
 		Sched:           nodescheduler.Get(),
@@ -83,6 +88,12 @@ func Open(ctx context.Context, deps OpenDeps) *Manager {
 		mlog.Int64("blockCacheBytes", blockCacheBytes),
 		mlog.Int("maxOpenFiles", maxOpenFiles))
 	return mgr
+}
+
+// defaultCipherProvider resolves the process-wide Milvus hook.Cipher lazily
+// so Open does not eagerly initialize the cipher plugin during startup.
+func defaultCipherProvider() pkroot.Cipher {
+	return pkroot.AdaptHookCipher(hookutil.GetCipher())
 }
 
 // checkOpenFileLimit logs a warning when the soft limit of open files is too
