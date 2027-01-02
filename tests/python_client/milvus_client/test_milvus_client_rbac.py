@@ -2209,7 +2209,8 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         self.create_collection(client, col_b, default_dim, consistency_level="Strong")
 
         self.grant_privilege(client, role_name, "Collection", "Insert", col_a)
-        self.grant_privilege_v2(client, role_name, "DescribeCollection", collection_name=col_b)
+        # DescribeCollection is global. A collection-scoped read grant makes col_b visible without Insert.
+        self.grant_privilege_v2(client, role_name, "GetStatistics", collection_name=col_b)
         time.sleep(10)
 
         uri = f"http://{host}:{port}"
@@ -3230,8 +3231,8 @@ class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
         ]
         self.insert(user_client, collection_name, more_rows)
 
-        # Keep schema access after revoking the last write grant.
-        self.grant_privilege_v2(client, role_name, "DescribeCollection", collection_name=collection_name)
+        # Keep the collection visible after revoking the custom group's Insert grant.
+        self.grant_privilege_v2(client, role_name, "GetStatistics", collection_name=collection_name)
         self.revoke_privilege_v2(client, role_name, pg_name, collection_name=collection_name)
         self.remove_privileges_from_group(client, privilege_group=pg_name, privileges=["Insert"])
         time.sleep(30)
