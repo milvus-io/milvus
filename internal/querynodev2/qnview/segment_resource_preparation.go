@@ -21,20 +21,21 @@ import (
 // manager.mu protects its demand, handle and source references. Only the task
 // writes result, and only completion reads it after task cleanup.
 type segmentPreparation struct {
-	resource   *segmentResource
-	binding    *segmentBinding // nil after a queued load takes its own collection pin.
-	collection CollectionRuntimeGuard
-	replay     *typeutil.SharedReference[replayRange]
-	target     preparedSegmentRead
-	permit     *scheduler.Permit
-	handle     *scheduler.Handle
-	manifest   *packed.LoadManifest
-	result     LoadResult
-	finishOnce sync.Once
+	resource      *segmentResource
+	binding       *segmentBinding // nil after a queued load takes its own collection pin.
+	collection    CollectionRuntimeGuard
+	indexPolicies map[int64]indexCachePolicy
+	replay        *typeutil.SharedReference[replayRange]
+	target        preparedSegmentRead
+	permit        *scheduler.Permit
+	handle        *scheduler.Handle
+	manifest      *packed.LoadManifest
+	result        LoadResult
+	finishOnce    sync.Once
 }
 
 func (r *segmentResource) beginPreparationLocked(b *segmentBinding, snapshot *SegmentLoadInfoSnapshot, permit *scheduler.Permit) *segmentPreparation {
-	a := &segmentPreparation{resource: r, binding: b, collection: b.view.collection, permit: permit}
+	a := &segmentPreparation{resource: r, binding: b, collection: b.view.collection, indexPolicies: b.view.indexPolicies, permit: permit}
 	a.replay = b.view.buffer.Clone()
 	// Published reads may outlive the attempt and its original binding.
 	a.target = preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(*snapshot), snapshot: snapshot}
@@ -171,6 +172,7 @@ func (a *segmentPreparation) prepare(schedulerCtx context.Context) {
 	if err != nil {
 		return
 	}
+	applyQueryViewIndexCachePolicy(req.LoadInfo.IndexInfos, a.indexPolicies)
 	if a.manifest != nil {
 		ctx = packed.WithLoadManifest(ctx, a.manifest)
 	}

@@ -53,6 +53,10 @@ const (
 	MaxBeamWidth  = 16
 )
 
+// configableIndexParams contains index properties that can be changed without
+// rebuilding the index. They do not participate in build identity or artifacts,
+// but may still be consumed while loading the index. This is not the set of
+// parameters recognized by Knowhere.
 var (
 	configableIndexParams    = typeutil.NewSet[string]()
 	hotReloadableIndexParams = typeutil.NewSet[string]()
@@ -62,9 +66,15 @@ func init() {
 	configableIndexParams.Insert(common.MmapEnabledKey)
 	configableIndexParams.Insert(common.IndexOffsetCacheEnabledKey)
 	configableIndexParams.Insert(common.WarmupKey)
+	configableIndexParams.Insert(common.EvictableKey)
 	configableIndexParams.Insert(common.IndexVisibleKey)
 
 	hotReloadableIndexParams.Insert(common.IndexVisibleKey)
+}
+
+// RuntimeConfigTypeParamKeys returns field parameters that do not affect index identity.
+func RuntimeConfigTypeParamKeys() []string {
+	return []string{common.MmapEnabledKey, common.WarmupKey, common.EvictableKey}
 }
 
 func IsConfigableIndexParam(key string) bool {
@@ -92,6 +102,19 @@ func OnlyHotReloadableIndexParams(extraParams []*commonpb.KeyValuePair, deleteKe
 		}
 	}
 	return true
+}
+
+// FilterBuildParams removes runtime-configurable index properties that must not
+// affect index construction or the resulting build artifact.
+func FilterBuildParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	filtered := make([]*commonpb.KeyValuePair, 0, len(params))
+	for _, param := range params {
+		if IsConfigableIndexParam(param.GetKey()) {
+			continue
+		}
+		filtered = append(filtered, param)
+	}
+	return filtered
 }
 
 func getRowDataSizeOfFloatVector(numRows int64, dim int64) int64 {

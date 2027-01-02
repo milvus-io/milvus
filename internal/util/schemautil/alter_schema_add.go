@@ -334,11 +334,12 @@ func sameCapacity(a, b string) bool {
 // sub-fields of a struct, and sub-fields get no text index, so max_capacity,
 // max_length and the analyzer params are not alterable there. The
 // warmup.scalarField-style keys are only read from collection properties, so
-// a field only takes warmup.
+// fields take the unqualified warmup and evictable keys.
 var StructFieldAlterableKeys = []string{
 	common.MmapEnabledKey,
 	common.FieldDescriptionKey,
 	common.WarmupKey,
+	common.EvictableKey,
 }
 
 // StructAlterTarget reports whether name is a struct field or a struct

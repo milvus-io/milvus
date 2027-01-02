@@ -401,9 +401,13 @@ func TestFilterSegmentsByLoadFieldsKeepsChildFieldBinlogs(t *testing.T) {
 	require.Len(t, filtered, 1)
 	require.Len(t, filtered[0].GetBinlogs(), 2)
 	assert.Equal(t, int64(10), filtered[0].GetBinlogs()[0].GetFieldID())
+	assert.Equal(t, []int64{100}, filtered[0].GetBinlogs()[0].GetChildFields())
+	assert.Equal(t, []int64{100, 101}, segments[0].GetBinlogs()[0].GetChildFields())
 	assert.Equal(t, int64(200), filtered[0].GetBinlogs()[1].GetFieldID())
 	require.Len(t, filtered[0].GetStats().GetLoadResource().GetColumnGroups(), 2)
 	assert.Equal(t, int64(10), filtered[0].GetStats().GetLoadResource().GetColumnGroups()[0].GetGroupId())
+	assert.Equal(t, []int64{100}, filtered[0].GetStats().GetLoadResource().GetColumnGroups()[0].GetFieldIds())
+	assert.Equal(t, []int64{100, 101}, segments[0].GetStats().GetLoadResource().GetColumnGroups()[0].GetFieldIds())
 	assert.Equal(t, int64(200), filtered[0].GetStats().GetLoadResource().GetColumnGroups()[1].GetGroupId())
 }
 
@@ -439,7 +443,7 @@ func TestEstimateSegmentsLoadResourceForLoadConfigKeepsFullSchemaForChildFields(
 	schema := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "loaded", DataType: schemapb.DataType_Int64},
-			{FieldID: 101, Name: "sibling", DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "sibling", DataType: schemapb.DataType_Int64, TypeParams: []*commonpb.KeyValuePair{{Key: "mmap.enabled", Value: "false"}}},
 		},
 	}
 	segments := []*datapb.SegmentInfo{

@@ -366,6 +366,28 @@ func (s *IndexSuite) TestCreateIndex() {
 	})
 }
 
+func (s *IndexSuite) TestIndexEvictableProperties() {
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	fieldName := fmt.Sprintf("field_%s", s.randString(4))
+	indexName := fmt.Sprintf("idx_%s", s.randString(6))
+
+	createOpt := NewCreateIndexOption(
+		collectionName,
+		fieldName,
+		index.NewHNSWIndex(entity.L2, 32, 128),
+	).WithIndexName(indexName)
+	createOpt.WithExtraParam(common.EvictableKey, false)
+	createReq := createOpt.Request()
+	createParams := entity.KvPairsMap(createReq.GetExtraParams())
+	s.Equal("false", createParams[common.EvictableKey])
+
+	alterReq := NewAlterIndexPropertiesOption(collectionName, indexName).
+		WithProperty(common.EvictableKey, false).
+		Request()
+	alterParams := entity.KvPairsMap(alterReq.GetExtraParams())
+	s.Equal("false", alterParams[common.EvictableKey])
+}
+
 func (s *IndexSuite) TestListIndexes() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

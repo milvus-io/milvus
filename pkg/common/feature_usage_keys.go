@@ -69,6 +69,8 @@ var officialFeatureKeys = func() map[string]struct{} {
 		QueryModeKey,
 		WarmupKey, WarmupScalarFieldKey, WarmupScalarIndexKey,
 		WarmupVectorFieldKey, WarmupVectorIndexKey,
+		EvictableKey, EvictableScalarFieldKey, EvictableScalarIndexKey,
+		EvictableVectorFieldKey, EvictableVectorIndexKey,
 
 		// field type params without a constant in this package
 		"element_type",

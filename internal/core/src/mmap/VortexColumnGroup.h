@@ -65,6 +65,7 @@ class VortexColumnGroup {
         // Process-global stateless retriever (storage::MakeManifestKeyRetriever)
         // or empty for plaintext; CanReproject compares presence only.
         std::function<std::string(const std::string&)> key_retriever;
+        bool support_eviction = true;
     };
 
     struct Slice {

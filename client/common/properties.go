@@ -25,4 +25,10 @@ const (
 	CollectionTTLConfigKey = "collection.ttl.seconds"
 	MmapEnabledKey         = "mmap.enabled"
 	IndexVisibleKey        = "visible"
+
+	EvictableKey            = "evictable"
+	EvictableScalarFieldKey = "evictable.scalarField"
+	EvictableScalarIndexKey = "evictable.scalarIndex"
+	EvictableVectorFieldKey = "evictable.vectorField"
+	EvictableVectorIndexKey = "evictable.vectorIndex"
 )

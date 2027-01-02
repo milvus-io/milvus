@@ -120,13 +120,15 @@ TimestampIndexTranslator::TimestampIndexTranslator(
       column_(std::move(column)),
       num_rows_(num_rows),
       key_(fmt::format("seg_{}_ts_index", segment_id)),
-      meta_(milvus::cachinglayer::StorageType::MEMORY,
-            milvus::cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
-            milvus::cachinglayer::CellDataType::SCALAR_INDEX,
-            milvus::segcore::getCacheWarmupPolicy(warmup_policy,
-                                                  /* is_vector */ false,
-                                                  /* is_index */ false),
-            /* support_eviction */ true) {
+      meta_(
+          milvus::cachinglayer::StorageType::MEMORY,
+          milvus::cachinglayer::CellIdMappingMode::ALWAYS_ZERO,
+          milvus::cachinglayer::CellDataType::SCALAR_INDEX,
+          milvus::segcore::getCacheWarmupPolicy(warmup_policy,
+                                                /* is_vector */ false,
+                                                /* is_index */ false),
+          // TODO: Support configuring eviction for internal timestamp indexes.
+          /* support_eviction */ true) {
 }
 
 size_t
